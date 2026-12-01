@@ -565,6 +565,13 @@
       "expect": "554889e541574156"
     },
     {
+      "name": "GraphCensusRun",
+      "ghidra": "0x1e4a040",
+      "mode": "call",
+      "handler": "graph_census_run",
+      "expect": "554889e541574156"
+    },
+    {
       "name": "SndMgrPre",
       "ghidra": "0x1d12c70",
       "mode": "call",

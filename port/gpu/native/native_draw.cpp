@@ -59,6 +59,7 @@
 #include "native/native_a18_phantom.h"
 #include "native/native_physics.h"
 #include "native/native_physics_delay.h"
+#include "native/native_graph_census.h"
 #include "native/native_physics_trico.h"
 #include "native/native_render_scene.h"
 #include "native/native_frame_start.h"
@@ -7414,6 +7415,7 @@ u64 SchedPollAll(u64 m) {
 }
 
 u64 PS4_SYSV_ABI SchedPoll(u64 manager, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 ret, u64 caller_rsp) {
+    Core::GraphCensus::OnPoll(manager, ret);
     const bool all = manager != 0 && (Core::TestDelay::SchedAll() || Core::TestDelay::DropDepsOn());
     if (!FrameTimeline::capture_active.load(std::memory_order_relaxed) || manager == 0) {
         return all ? SchedPollAll(manager) : 0;
@@ -7454,6 +7456,7 @@ u64 PS4_SYSV_ABI SchedPoll(u64 manager, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, 
 }
 
 u64 PS4_SYSV_ABI SchedDispatch(u64 node, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 ret, u64 caller_rsp) {
+    Core::GraphCensus::OnDispatch(node, ret);
     if (!FrameTimeline::capture_active.load(std::memory_order_relaxed) || node == 0) {
         return 0;
     }
@@ -13264,6 +13267,9 @@ u64 FindHandler(const std::string& name) {
         return h;
     }
     if (const u64 h = NativePhysicsDelay::FindHandler(name.c_str()); h != 0) { // A15 delayed tasks
+        return h;
+    }
+    if (const u64 h = Core::GraphCensus::FindHandler(name.c_str()); h != 0) { // redesign stage 2b
         return h;
     }
     if (const u64 h = NativePhysicsTrico::FindHandler(name.c_str()); h != 0) { // A15 Trico

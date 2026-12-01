@@ -15,6 +15,7 @@
 #include <fmt/format.h>
 #include <nlohmann/json.hpp>
 
+#include "native/native_graph_census.h"
 #include "native/native_c_path.h"
 #include "native/native_draw.h"
 #include "native/native_frame.h"
@@ -737,17 +738,20 @@ u64 PS4_SYSV_ABI JobRun(u64 system, u64 job, u64, u64, u64, u64, u64, u64) {
         return (1ull << 63) | result;
     }
     const u64 owner = R<u64>(job);
+    Core::GraphCensus::OnJobStart(owner); // stage 2b census (off unless TLG_GRAPH_CENSUS=1)
     const u64 previous = R<u64>(tcb - 0x18);
     W<u64>(tcb - 0x18, owner);
     using Body = void(PS4_SYSV_ABI*)(u64);
     if ((R<u8>(job + 0x24) & 0x40) == 0) {
         reinterpret_cast<Body>(R<u64>(job + 8))(job + 0x30);
+        Core::GraphCensus::OnBodyStart(owner);
         reinterpret_cast<Body>(R<u64>(R<u64>(job + 0x30)))(job + 0x30);
     } else {
         s32 priority = 0;
         CallG(GetPrio, CallG(PthreadSelf), reinterpret_cast<u64>(&priority));
         CallG(SetPrio, CallG(PthreadSelf), static_cast<u64>(static_cast<u32>(priority - 1)));
         reinterpret_cast<Body>(R<u64>(job + 8))(job + 0x30);
+        Core::GraphCensus::OnBodyStart(owner);
         reinterpret_cast<Body>(R<u64>(R<u64>(job + 0x30)))(job + 0x30);
         CallG(SetPrio, CallG(PthreadSelf), static_cast<u64>(static_cast<u32>(priority)));
         job_runs_raised.fetch_add(1, std::memory_order_relaxed);
@@ -766,6 +770,7 @@ u64 PS4_SYSV_ABI JobRun(u64 system, u64 job, u64, u64, u64, u64, u64, u64) {
     u64 result = 0;
     if (owner != 0) {
         CallG(NodeSignal, owner + 0x58);
+        Core::GraphCensus::OnJobEnd(owner);
         result = R<s32>(owner + 0x78) > 0 ? 0 : 1;
     }
     job_runs.fetch_add(1, std::memory_order_relaxed);
