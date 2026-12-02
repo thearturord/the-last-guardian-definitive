@@ -158,6 +158,13 @@ struct StackMirror {
 };
 thread_local StackMirror mirror;
 
+/// KILL-EXPERIMENT only (TLG_TEST_QUERY_NOWAIT=1, off): the reader never waits the query pass; a tick whose result is not done yet is skipped
+/// (its hits are lost). Bounds the chain's ~3 ms GPU wait. Never a default.
+bool QueryNoWait() {
+    static const bool on = [] { const char* e = std::getenv("TLG_TEST_QUERY_NOWAIT"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+std::atomic<u64> sr_nowait_skipped{0}, sr_nowait_read{0};
 std::atomic<u64> sr_calls{0}, sr_rays{0}, sr_rays_kept{0}, sr_boxes{0}, sr_boxes_kept{0}, sr_index{0}, sr_hits{0}, sr_items{0};
 
 /// Records whose key (`key` offset, 32-bit) repeats keep the one with the smaller distance (+ 0xc), the engine's pairwise order.
@@ -333,6 +340,15 @@ private:
 
 void ReaderBody(u64 rd, u64 frame, Sink& sink, StackMirror& stack) {
     if (!sink.dry && R<u64>(rd + 0x2c0) != 0) {
+        if (QueryNoWait()) {
+            if ((R<u32>(R<u64>(rd + 0x2c0)) & 1) != 0) { // the unit is not done (0x11): skip this tick, no wait
+                sr_nowait_skipped.fetch_add(1, std::memory_order_relaxed);
+                // still a new async batch, or the compute context's command buffer fills up (handleReserveFailed); its packets go unread
+                Call1(0x0246e8e0, R<u64>(R<u64>(R<u64>(Global(RenderDevice)) + 0x2c8) + 0x30258));
+                return;
+            }
+            sr_nowait_read.fetch_add(1, std::memory_order_relaxed);
+        }
         Call1(0x02473180, R<u64>(rd + 0x2c0)); // the CPU waits the async queue's label
         W<u64>(R<u64>(rd + 0x2c0), 0x11);
         Call1(0x0246e8e0, R<u64>(R<u64>(R<u64>(Global(RenderDevice)) + 0x2c8) + 0x30258)); // a new async batch
@@ -1216,7 +1232,7 @@ nlohmann::json Report() {
                          {"pair", ComputeReport(pair_stats)}, {"dispatch_512k", ComputeReport(dispatch_stats)},
                          {"staging_created", flipped_staging_created.load()}, {"staging_failed", flipped_staging_failed.load()},
                          {"selector_miss", triple_selector_miss.load()}}},
-            {"reader", {{"calls", sr_calls.load()}, {"rays", sr_rays.load()}, {"rays_kept", sr_rays_kept.load()}, {"boxes", sr_boxes.load()},
+            {"reader", {{"nowait_test", QueryNoWait()}, {"nowait_skipped", sr_nowait_skipped.load()}, {"nowait_read", sr_nowait_read.load()}, {"calls", sr_calls.load()}, {"rays", sr_rays.load()}, {"rays_kept", sr_rays_kept.load()}, {"boxes", sr_boxes.load()},
                         {"boxes_kept", sr_boxes_kept.load()}, {"index", sr_index.load()}, {"hits", sr_hits.load()}, {"items", sr_items.load()}}},
             {"reader_tables", ReaderTablesReport()},
             {"fur", {{"calls", fur_calls.load()}, {"pending", fur_pending.load()}, {"packed", fur_packed.load()}}},

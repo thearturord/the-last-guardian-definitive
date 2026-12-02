@@ -266,6 +266,10 @@ void CollectResults(u64 d) {
         u64 zero, data;
         u32 one, pad2;
     } description{Global(CollectJob), 0, 0, 0, R<u64>(R<u64>(Global(0x0689eed8)) + 0x2c0), 1, 0};
+    static const bool nowait = [] { const char* e = std::getenv("TLG_TEST_QUERY_NOWAIT"); return e != nullptr && e[0] == '1'; }(); // kill-experiment only
+    if (nowait) {
+        description.data = 0; // no sync word: the job is not parked on the query pass's label
+    }
     const u64 job = CallA(JobCreate, reinterpret_cast<u64>(&description));
     W<u64>(job + 0x30, Global(JobRecordVtable));
     W<u64>(job + 0x38, 0);
