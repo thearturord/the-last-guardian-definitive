@@ -573,10 +573,10 @@ void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
         // draw pipe and the draw pipe for this lock (route pulse, 2026-10-27). The read gives up on
         // such a fault instead (runtime_fault_recover); the hash stays 0, so the next refresh
         // uploads the image.
-        // tlg (long Linux play crash, work issue 282): on Linux this runs inside the SIGSEGV
+        // tlg (issue #149, crash after long Linux play): on Linux this runs inside the SIGSEGV
         // handler, where SIGSEGV is blocked; a fault of the hash was then not delivered to the
         // handler (so the recovery below never ran) but killed the process (-11, after 45-60 min
-        // of one-process play on the box). The fault signals are unblocked for the read and the
+        // of play in one game process). The fault signals are unblocked for the read and the
         // caller's mask is put back after it, recovered or not. Windows delivers nested
         // exceptions to its handler as they are.
         const u8* addr = std::bit_cast<u8*>(image.info.guest_address);
@@ -2081,7 +2081,7 @@ void TextureCache::ReportMemory() {
                 num(lookups), num(candidates),
                 lookups ? static_cast<double>(candidates) / static_cast<double>(lookups) : 0.0);
     if (const u64 recovered = hash_reads_recovered.exchange(0, std::memory_order_relaxed)) {
-        // Each one ended the game before the fix (work issue 282).
+        // Each one ended the game before the fix (issue #149).
         std::printf("Texture cache: %llu image hash reads hit a protected page in the write-fault "
                     "handler and gave up (recovered; the image is uploaded again)\n",
                     num(recovered));
