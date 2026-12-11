@@ -114,6 +114,38 @@ constexpr u64 ManagerJob = 0x01296620, ManagerJobVtable = 0x026d1220, EntityJob 
 
 std::atomic<u64> condor_runs{0}, condor_char{0}, condor_simple{0}, condor_lua{0}, jobs_runs{0}, jobs_started{0};
 
+/// Kill experiment (test only, off): TLG_TEST_AI_EVERY=N runs the AI steps (A14a CondorTick, A14b EntityJobs) on every Nth call per manager only; a
+/// skipped call is the engine's own "no step" path (no updates, no jobs), and the game time of the skipped ticks is added to the step of the next run.
+/// Bounds what running AI at a lower rate than the picture can buy; behaviour is not kept (timers inside read App + 0x19c too).
+u32 AiEvery() {
+    static const u32 n = [] { const char* e = std::getenv("TLG_TEST_AI_EVERY"); const int v = e != nullptr ? std::atoi(e) : 1; return v > 1 ? static_cast<u32>(v) : 1u; }();
+    return n;
+}
+std::atomic<u64> ai_skipped{0};
+struct AiRate {
+    u32 calls = 0;
+    float owed = 0.0f;
+};
+std::mutex ai_rate_mutex;
+std::map<std::pair<u64, int>, AiRate> ai_rate; ///< key: manager, which step (0 CondorTick, 1 EntityJobs)
+/// false: skip this call (its step is owed to the next run). true: run, with `step` raised by what the skipped calls owed.
+bool AiRateRun(u64 manager, int which, float& step) {
+    const u32 every = AiEvery();
+    if (every == 1) {
+        return true;
+    }
+    std::scoped_lock lock{ai_rate_mutex};
+    AiRate& r = ai_rate[{manager, which}];
+    if (r.calls++ % every != 0) {
+        r.owed += step > 0.0f ? step : 0.0f;
+        ai_skipped.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    step += r.owed;
+    r.owed = 0.0f;
+    return true;
+}
+
 template <class T>
 void W(u64 address, T value) {
     std::memcpy(reinterpret_cast<void*>(address), &value, sizeof(T));
@@ -219,9 +251,13 @@ u64 PS4_SYSV_ABI CondorTick(u64 manager, u64, u64, u64, u64, u64, u64, u64) {
     if (LegacyOn()) {
         return 0;
     }
-    const u32 step_bits = R<u32>(R<u64>(Global(App)) + 0x19c);
+    u32 step_bits = R<u32>(R<u64>(Global(App)) + 0x19c);
     float step;
     std::memcpy(&step, &step_bits, 4);
+    if (!AiRateRun(manager, 0, step)) {
+        return 1;
+    }
+    std::memcpy(&step_bits, &step, 4);
     const u32 count = R<u32>(manager + 0x30);
     const float minimum = R<float>(Global(MinStep));
     using Update = void(PS4_SYSV_ABI*)(float, u64);
@@ -260,13 +296,18 @@ u64 PS4_SYSV_ABI EntityJobs(u64 manager, u64, u64, u64, u64, u64, u64, u64) {
     if (LegacyOn()) {
         return 0;
     }
-    const u32 step_bits = R<u32>(R<u64>(Global(App)) + 0x19c);
+    u32 step_bits = R<u32>(R<u64>(Global(App)) + 0x19c);
     float step;
     std::memcpy(&step, &step_bits, 4);
     if (0.0f >= step) { // the engine's test: NaN still runs
         jobs_runs.fetch_add(1, std::memory_order_relaxed);
         return 1;
     }
+    if (!AiRateRun(manager, 1, step)) {
+        jobs_runs.fetch_add(1, std::memory_order_relaxed);
+        return 1;
+    }
+    std::memcpy(&step_bits, &step, 4);
     u64 group = reinterpret_cast<u64(PS4_SYSV_ABI*)()>(Global(NewJobGroup))();
     JobDescriptor first{};
     first.callback = Global(ManagerJob);
@@ -1615,6 +1656,7 @@ nlohmann::json Report() {
             {"condor_tick", {{"runs", condor_runs.load()}, {"character_updates", condor_char.load()}, {"simple_updates", condor_simple.load()},
                              {"condor_lua", condor_lua.load()}}},
             {"entity_jobs", {{"runs", jobs_runs.load()}, {"jobs", jobs_started.load()}}},
+            {"test_ai_every", {{"every", AiEvery()}, {"skipped", ai_skipped.load()}}},
             {"manager_tick", {{"runs", manager_runs.load()}, {"added", manager_added.load()}, {"removed", manager_removed.load()},
                               {"released", manager_released.load()}, {"updates", manager_updates.load()}, {"jobs", manager_jobs.load()}}},
             {"probe_grids", {{"runs", probe_runs.load()}, {"updates", probe_updates.load()}, {"grids", probe_grids.load()}, {"cells", probe_cells.load()},
