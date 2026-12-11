@@ -121,6 +121,15 @@ std::mutex stats_lock;
 std::map<std::pair<u32, u32>, Edge> edges; // (to B, from A)
 std::map<std::pair<u64, u64>, u64> poll_sites, dispatch_sites; // (manager or 0, ghidra return) -> calls
 Series chain_gap_total, chain_len;
+/// 2026-12-11 (backward attribution): per node on the chain that ends the frame, how often and how long: span = its first job start -> done (its run and
+/// every job it made, waits included), gap = its last prerequisite done -> its first job start. Plus the whole chain (root job start -> last done) and
+/// the time between frame closes.
+struct ChainNode {
+    u64 count{0}, span_ns{0}, gap_ns{0};
+};
+std::map<u32, ChainNode> chain_nodes;
+Series chain_whole, frame_period;
+u64 last_close_t = 0;
 u64 frames_closed = 0, runs = 0, roots = 0, missing_done = 0, late_dispatch = 0, polls = 0;
 std::atomic<u64> jobs_seen{0}, jobs_unknown_owner{0}, done_marks{0};
 
@@ -200,20 +209,43 @@ void CloseFrame() {
         // the chain that ends the frame
         u64 total = 0;
         u32 length = 0;
-        for (u32 cur = end; cur != UINT32_MAX && length < 512;) {
+        u32 cur = end;
+        for (; cur != UINT32_MAX && length < 512;) {
             const s32 a = last[cur];
             if (a < 0) {
                 break;
             }
             Edge& e = edges[{cur, static_cast<u32>(a)}];
             ++e.on_chain;
-            const u64 j = job_t[cur].load(), t = done_t[a].load();
+            const u64 j = job_t[cur].load(), t = done_t[a].load(), dn = done_t[cur].load();
+            ChainNode& cn = chain_nodes[cur];
+            ++cn.count;
             if (j > t && t != 0) {
                 total += j - t;
+                cn.gap_ns += j - t;
+            }
+            if (dn > j && j != 0) {
+                cn.span_ns += dn - j;
             }
             ++length;
             cur = static_cast<u32>(a);
         }
+        if (cur != UINT32_MAX) { // the root the chain starts at
+            const u64 j = job_t[cur].load(), dn = done_t[cur].load();
+            ChainNode& cn = chain_nodes[cur];
+            ++cn.count;
+            if (dn > j && j != 0) {
+                cn.span_ns += dn - j;
+            }
+            if (end_t > j && j != 0) {
+                chain_whole.Add(end_t - j);
+            }
+        }
+        const u64 now = FrameTimeline::Now();
+        if (last_close_t != 0) {
+            frame_period.Add(now - last_close_t);
+        }
+        last_close_t = now;
         chain_gap_total.Add(total);
         chain_len.Add(length);
     }
@@ -269,6 +301,7 @@ nlohmann::json Endpoint(const DebugServer::Params& p) {
     std::lock_guard lock(stats_lock);
     if (p.contains("reset")) {
         edges.clear(), poll_sites.clear(), dispatch_sites.clear(), chain_gap_total.v.clear(), chain_len.v.clear();
+        chain_nodes.clear(), chain_whole.v.clear(), frame_period.v.clear(), last_close_t = 0;
         frames_closed = roots = missing_done = late_dispatch = polls = 0;
         return {{"reset", true}};
     }
@@ -300,6 +333,22 @@ nlohmann::json Endpoint(const DebugServer::Params& p) {
     std::vector<std::string> names(n);
     for (u32 i = 0; i < n; ++i) {
         names[i] = NodeName(node_ptr[i]);
+    }
+    j["chain_whole"] = Pct(chain_whole);
+    j["frame_period"] = Pct(frame_period);
+    {
+        std::vector<std::pair<double, nlohmann::json>> rows;
+        const double fr = static_cast<double>(frames_closed ? frames_closed : 1);
+        for (const auto& [node, cn] : chain_nodes) {
+            const double span = static_cast<double>(cn.span_ns) / fr / 1e6, gap = static_cast<double>(cn.gap_ns) / fr / 1e6;
+            rows.push_back({span + gap, {{"node", node < n ? names[node] : std::string("?")}, {"on_chain", static_cast<double>(cn.count) / fr},
+                                         {"span_ms_per_frame", span}, {"gap_ms_per_frame", gap},
+                                         {"span_ms_when_on", cn.count ? static_cast<double>(cn.span_ns) / static_cast<double>(cn.count) / 1e6 : 0.0}}});
+        }
+        std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (auto& r : rows) {
+            j["chain_nodes"].push_back(std::move(r.second));
+        }
     }
     if (p.contains("graph")) {
         for (u32 i = 0; i < n; ++i) {
