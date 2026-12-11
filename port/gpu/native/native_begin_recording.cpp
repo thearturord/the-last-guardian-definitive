@@ -23,6 +23,7 @@
 #include "native/native_draw.h"
 #include "native/native_hooks.h"
 #include "native/native_readbacks.h"
+#include "native/native_query_trace.h"
 
 #pragma clang fp contract(off)
 
@@ -239,6 +240,7 @@ u64 PS4_SYSV_ABI FrameStart(GuestHooks::MidContext* c) {
         return 0;
     }
     const u64 rd = c->r15, frame = c->rsi, sp = c->rsp;
+    Core::QueryTrace::NoteBeginRecording(); // query round trip trace (TLG_QUERY_TRACE=1, off)
     const u64 async_ctx = R<u64>(R<u64>(R<u64>(Global(RenderDevice)) + 0x2c8) + 0x30258);
     W<u64>(sp + 0x78, async_ctx);
     const u64 pending = rd + 0x2a8;
@@ -994,7 +996,10 @@ u64 PS4_SYSV_ABI Finish(GuestHooks::MidContext* c) {
     // issue 295: the table copies of this recording belong to the records the reader reads after this submit's label. Noted before the submit: the label still
     // says "pending" (the reader set it after its last read), so no read can pass it before this unit is done.
     NativeReadbacks::NoteRecordingSubmitted();
+    const u32 trace_seq = Core::QueryTrace::NoteB5(); // query round trip trace (TLG_QUERY_TRACE=1, off): this unit's submit is made on this thread now
+    Core::QueryTrace::SetSubmit(trace_seq);
     reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64)>(Global(0x02472ed0))(c->r13, R<u64>(rd + 0x2c0)); // the async queue submit, its label word gets 0x11
+    Core::QueryTrace::SetSubmit(0);
     W<u8>(Global(0x067d6b20), 1);
     c->rax = R<u64>(Global(0x02700698));
     return Global(0x01c4c415);

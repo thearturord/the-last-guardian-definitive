@@ -22,6 +22,7 @@
 #include "native/native_hooks.h"
 #include "native/native_log.h"
 #include "native/native_readbacks.h"
+#include "native/native_query_trace.h"
 
 namespace Core::NativeReadbacks {
 namespace {
@@ -349,7 +350,9 @@ void ReaderBody(u64 rd, u64 frame, Sink& sink, StackMirror& stack) {
             }
             sr_nowait_read.fetch_add(1, std::memory_order_relaxed);
         }
+        Core::QueryTrace::NoteReaderEnter(); // query round trip trace (TLG_QUERY_TRACE=1, off)
         Call1(0x02473180, R<u64>(rd + 0x2c0)); // the CPU waits the async queue's label
+        Core::QueryTrace::NoteReaderRead();
         W<u64>(R<u64>(rd + 0x2c0), 0x11);
         Call1(0x0246e8e0, R<u64>(R<u64>(R<u64>(Global(RenderDevice)) + 0x2c8) + 0x30258)); // a new async batch
     }

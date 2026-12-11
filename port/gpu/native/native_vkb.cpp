@@ -33,6 +33,7 @@
 #include "native/native_vkb_stream.h"
 #include "native/native_vkb_side_census.h"
 #include "native/native_vkb_work_census.h"
+#include "native/native_query_trace.h"
 
 namespace Core::Vkb {
 
@@ -492,6 +493,7 @@ struct Pending {
     bool graphics;
     u32 pipe_id;
     std::chrono::steady_clock::time_point made{}; ///< when the engine made the submit (V4g: the latency to its records)
+    u32 query_seq = 0; ///< query round trip trace (TLG_QUERY_TRACE=1): the B5 unit this submit carries, 0 none
 };
 std::atomic<u64> c_latency_us[2]{}, c_latency_n[2]{}, c_latency_max_us[2]{}, c_queue_us[2]{};
 void NoteQueued(u32 k, std::chrono::steady_clock::time_point made) {
@@ -513,7 +515,9 @@ void CompletionThread() {
             job = std::move(pending.front());
             pending.pop_front();
         }
+        Core::QueryTrace::NotePopped(job.query_seq);
         Stream::Wait(job.value);
+        Core::QueryTrace::NoteWaited(job.query_seq);
         // sensitivity experiment: TLG_VKB_COMPUTE_DELAY_US=N runs the records of a compute submit N us later (is the compute round trip on the frame's critical path)
         static const u64 compute_delay_us = [] { const char* e = std::getenv("TLG_VKB_COMPUTE_DELAY_US"); return e != nullptr ? std::strtoull(e, nullptr, 10) : 0ull; }();
         if (compute_delay_us != 0 && !job.graphics && !job.entries.empty()) {
@@ -524,6 +528,7 @@ void CompletionThread() {
         for (const Entry& entry : job.entries) {
             Run(entry, job.graphics, job.pipe_id);
         }
+        Core::QueryTrace::NoteLabel(job.query_seq);
         if (job.made != std::chrono::steady_clock::time_point{}) {
             const u64 us = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - job.made).count());
             const u32 k = job.graphics ? 0 : 1;
@@ -537,11 +542,11 @@ void CompletionThread() {
     }
 }
 
-void Complete(u64 value, std::vector<Entry>&& entries, bool graphics, u32 pipe_id, std::chrono::steady_clock::time_point made = {}) {
+void Complete(u64 value, std::vector<Entry>&& entries, bool graphics, u32 pipe_id, std::chrono::steady_clock::time_point made = {}, u32 query_seq = 0) {
     static std::once_flag started;
     std::call_once(started, [] { std::thread{CompletionThread}.detach(); });
     std::scoped_lock lock{pending_mutex};
-    pending.push_back({value, std::move(entries), graphics, pipe_id, made});
+    pending.push_back({value, std::move(entries), graphics, pipe_id, made, query_seq});
     c_overlap_most_pending.store(std::max<u64>(c_overlap_most_pending.load(std::memory_order_relaxed), pending.size()), std::memory_order_relaxed);
     pending_changed.notify_one();
 }
@@ -649,10 +654,13 @@ void SubmitGraphics() {
 void SubmitCompute(u32 queue, u32 pipe_id) {
     c_submits[1].fetch_add(1, std::memory_order_relaxed);
     if (Stream::Ready() && OverlapOn()) {
-        Stream::DeferUnlocked([entries = Take(queue), queue, pipe_id, made = std::chrono::steady_clock::now()](vk::CommandBuffer) mutable {
+        const u32 query_seq = Core::QueryTrace::CurrentSubmit(); // query round trip trace (TLG_QUERY_TRACE=1, off)
+        Stream::DeferUnlocked([entries = Take(queue), queue, pipe_id, made = std::chrono::steady_clock::now(), query_seq](vk::CommandBuffer) mutable {
             NoteQueued(1, made);
+            Core::QueryTrace::NoteRecorder(query_seq);
             // issue 74: this compute queue's held work goes now (the device context's stays held); the records once all of it is on the GPU
-            Stream::SubmitQueue(queue, [entries = std::move(entries), pipe_id, made](u64 value) mutable {
+            Stream::SubmitQueue(queue, [entries = std::move(entries), pipe_id, made, query_seq](u64 value) mutable {
+                Core::QueryTrace::NoteSubmitted(query_seq, value);
                 Compute::FrameDone();
                 static const bool early = [] { const char* e = std::getenv("TLG_VKB_EARLY_COMPUTE_FENCE"); return e != nullptr && e[0] == '1'; }(); // kill-experiment only
                 if (early) {
@@ -661,7 +669,7 @@ void SubmitCompute(u32 queue, u32 pipe_id) {
                     }
                     return;
                 }
-                Complete(value, std::move(entries), false, pipe_id, made);
+                Complete(value, std::move(entries), false, pipe_id, made, query_seq);
             });
         });
         return;

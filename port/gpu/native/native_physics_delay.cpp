@@ -18,6 +18,7 @@
 #include "native/native_guest.h"
 #include "native/native_hooks.h"
 #include "native/native_physics_delay.h"
+#include "native/native_query_trace.h"
 
 namespace Core::NativePhysicsDelay {
 using namespace Core::NativeGuest;
@@ -253,6 +254,7 @@ void ComputeFrame(u64 d) {
     SpinLock(d + 0x38);
     const u64 compute = R<u64>(R<u64>(Global(App)) + 0x48);
     reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64)>(Vcall(compute, 0x18))(compute, R<u64>(d + 0x28), 1);
+    Core::QueryTrace::NoteRequest(); // query round trip trace (TLG_QUERY_TRACE=1, off)
     SpinUnlock(d + 0x130);
     SpinUnlock(d + 0x38);
 }
@@ -275,6 +277,7 @@ void CollectResults(u64 d) {
     W<u64>(job + 0x38, 0);
     const u64 owner = R<u64>(job + 0x10);
     W<u64>(job + 0x38, owner != 0 ? (u64{R<u32>(owner + 0x1c)} << 32) | R<u32>(owner + 0x20) : 0);
+    Core::QueryTrace::NoteCollectMade();
     SubmitJob(job);
     SpinUnlock(d + 0x38);
 }
