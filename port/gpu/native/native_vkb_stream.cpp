@@ -36,6 +36,7 @@
 #include "native/shadps4/video_core/renderer_vulkan/vk_instance.h"
 #include "native/shadps4/video_core/renderer_vulkan/vk_scheduler.h"
 #include "native/native_query_trace.h"
+#include "native/native_g0_census.h"
 
 #include <vk_mem_alloc.h>
 #ifdef _WIN32
@@ -1500,7 +1501,18 @@ void CopyInStream(vk::Buffer source, u64 source_offset, vk::Buffer destination, 
 namespace {
 std::atomic<u64> c_held_at_split{0};
 size_t HeldCount();
+void RunJobBody(Job& job, bool lock_held);
 void RunJob(Job& job, bool lock_held) {
+    if (Core::G0Census::On()) [[unlikely]] { // G0 census: recording time by the job's pass class
+        const u8 cls = job.g0_class;
+        const auto t0 = std::chrono::steady_clock::now();
+        RunJobBody(job, lock_held);
+        Core::G0Census::NoteRecord(cls, static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()));
+        return;
+    }
+    RunJobBody(job, lock_held);
+}
+void RunJobBody(Job& job, bool lock_held) {
     t_job_census_tag = job.census_tag, t_job_census_program = job.census_program;
     if (job.locked || !job.transitions.empty()) {
         const bool shared = t_rec == &shared_rec; // R4a: a recording thread's state is its own (no lock; its submission is cut by the resolver)
@@ -1929,7 +1941,18 @@ void AddToSubmission(std::unique_ptr<Job> job) {
         FlushBatch();
     }
 }
+void ResolveBody(std::unique_ptr<Job> job);
 void Resolve(std::unique_ptr<Job> job) {
+    if (Core::G0Census::On()) [[unlikely]] { // G0 census: resolver time by the job's pass class
+        const u8 cls = job->g0_class;
+        const auto t0 = std::chrono::steady_clock::now();
+        ResolveBody(std::move(job));
+        Core::G0Census::NoteResolve(cls, static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()));
+        return;
+    }
+    ResolveBody(std::move(job));
+}
+void ResolveBody(std::unique_ptr<Job> job) {
     if (job->mark != 0) { // issue 74: a signal or wait of a game queue (no GPU work)
         (void)Hold(job, [](std::unique_ptr<Job> j) {
             if (j->locked || !j->transitions.empty()) {
@@ -2410,6 +2433,9 @@ void TagQueue(Job& job) {
 }
 } // namespace
 void EnqueueImpl(std::unique_ptr<Job> job) {
+    if (Core::G0Census::On() && job->g0_class == 0xff) [[unlikely]] {
+        job->g0_class = Core::G0Census::Current(); // G0 census: the class of the draw being captured on this thread
+    }
     if (Core::TestDelay::OwnCensusOn()) [[unlikely]] {
         job->census_tag = Core::TestDelay::OwnJobTag(), job->census_program = Core::TestDelay::OwnJobProgram();
     } else {

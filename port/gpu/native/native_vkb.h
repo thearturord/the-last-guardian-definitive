@@ -97,6 +97,8 @@ void Flip(const NativeFlip::Request& request);
 
 /// Graphics submits so far (the clock of deferred destruction)
 [[nodiscard]] u64 GraphicsSubmits();
+/// flips so far (G0 census frame counter)
+[[nodiscard]] u64 Flips();
 /// R3 census: the engine's frame allocator window (`JsDevice_AllocFrameGarlic`'s ring), noted by the allocator hook
 void NoteFrameRing(u64 base, u64 size);
 /// R3 census: the frame ring's window in the in-place import (false when unknown)

@@ -72,6 +72,7 @@
 #include "native/shadps4/video_core/renderer_vulkan/vk_shader_boundary.h"
 #include "native/shadps4/video_core/renderer_vulkan/vk_shader_util.h"
 #include "native/vkb_core/sampler.h"
+#include "native/native_g0_census.h"
 
 
 extern "C" int runtime_memory_read_backing(uintptr_t address, void* data, uint64_t size);
@@ -2923,7 +2924,19 @@ struct BatchJob final : Stream::Job {
         vk::Buffer index_buffer{};
         u64 index_offset{~0ull};
         vk::IndexType index_type{};
+        const bool g0 = Core::G0Census::On();
+        const u64 g0_pass = g0 ? Core::G0Census::PassKey(pass) : 0;
         for (const BatchDraw& d : draws) {
+            if (g0) [[unlikely]] { // G0 census: this draw as an indirect-draw candidate
+                u64 bucket = reinterpret_cast<u64>(static_cast<VkPipeline>(d.pipeline)) * 0x9e3779b97f4a7c15ull ^ reinterpret_cast<u64>(d.fixed);
+                for (const auto m : d.masks) {
+                    bucket = bucket * 31 + static_cast<u32>(m);
+                }
+                bucket = bucket * 31 + (d.jittered ? 1 : 0);
+                Core::G0Census::NoteDraw(g0_class, g0_pass, bucket, reinterpret_cast<u64>(static_cast<VkPipeline>(d.pipeline)), reinterpret_cast<u64>(d.fixed),
+                                         reinterpret_cast<u64>(static_cast<VkBuffer>(d.index_buffer)), static_cast<u32>(d.index_type), d.index_offset,
+                                         static_cast<bool>(d.args_buffer), true);
+            }
             if (d.pipeline != pipeline) {
                 cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, d.pipeline);
                 pipeline = d.pipeline;
@@ -3544,6 +3557,7 @@ bool JoinBatch(DrawJob& job) {
         t_batch->serial = serials.fetch_add(1, std::memory_order_relaxed);
         t_batch->engine_dsv = t_join_dsv, t_batch->engine_rtv0 = t_join_rtv0, t_batch->engine_rtvs = t_join_rtvs;
         t_batch->pass = job.pass;
+        t_batch->g0_class = Core::G0Census::On() ? Core::G0Census::ClassOfPass(job.pass) : u8{0xff};
         t_batch->attachment_uses = job.attachment_uses;
         t_batch->draws.reserve(1024);
         t_batch->uses.reserve(2048);
@@ -3557,6 +3571,16 @@ bool JoinBatch(DrawJob& job) {
 }
 
 void DrawJob::Run(vk::CommandBuffer cmd) {
+    if (Core::G0Census::On()) [[unlikely]] { // G0 census: a plain draw (its own descriptor push)
+        u64 bucket = reinterpret_cast<u64>(static_cast<VkPipeline>(pipeline)) * 0x9e3779b97f4a7c15ull ^ reinterpret_cast<u64>(fixed_state);
+        for (const auto m : masks) {
+            bucket = bucket * 31 + static_cast<u32>(m);
+        }
+        bucket = bucket * 31 + (jittered ? 1 : 0);
+        Core::G0Census::NoteDraw(Core::G0Census::ClassOfPass(pass), Core::G0Census::PassKey(pass), bucket, reinterpret_cast<u64>(static_cast<VkPipeline>(pipeline)),
+                                 reinterpret_cast<u64>(fixed_state), reinterpret_cast<u64>(static_cast<VkBuffer>(index_buffer)), static_cast<u32>(index_type),
+                                 index_offset, kind == 2, false);
+    }
     const VkbVulkan::FixedState& fixed = *fixed_state;
     struct JobTime {
         u64 t0;
@@ -4195,7 +4219,20 @@ void Draw(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
     }
     DrawImpl(ctx, kind, a1, a2, a3);
 }
+void DrawImplBody(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3);
 void DrawImpl(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
+    if (Core::G0Census::On()) [[unlikely]] { // G0 census: capture time by the class of the bound targets; jobs made meanwhile take the class
+        const u8 cls = Core::G0Census::ClassOfCtx(ctx);
+        Core::G0Census::SetCurrent(cls);
+        const u64 t0 = NowNs();
+        DrawImplBody(ctx, kind, a1, a2, a3);
+        Core::G0Census::NoteCapture(cls, NowNs() - t0);
+        Core::G0Census::SetCurrent(0xff);
+        return;
+    }
+    DrawImplBody(ctx, kind, a1, a2, a3);
+}
+void DrawImplBody(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
     c_draws.fetch_add(1, std::memory_order_relaxed);
     // sensitivity experiment: TLG_VKB_SPIN_NS=N spends N ns more per draw on the render thread (how much of its time is on the frame's critical path)
     static const u64 spin_ns = [] { const char* e = std::getenv("TLG_VKB_SPIN_NS"); return e != nullptr ? std::strtoull(e, nullptr, 10) : 0ull; }();

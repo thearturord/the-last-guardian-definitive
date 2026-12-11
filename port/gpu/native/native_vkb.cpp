@@ -466,6 +466,10 @@ u64 BeginLabelUnit(u64 address) {
     return unit;
 }
 
+u64 Flips() {
+    return c_flips.load(std::memory_order_relaxed);
+}
+
 u64 LabelUnitOf(u64 address) {
     std::scoped_lock lock{label_mutex};
     const auto it = label_units.find(address);
