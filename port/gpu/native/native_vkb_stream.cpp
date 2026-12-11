@@ -35,6 +35,7 @@
 #include "common/thread.h"
 #include "native/shadps4/video_core/renderer_vulkan/vk_instance.h"
 #include "native/shadps4/video_core/renderer_vulkan/vk_scheduler.h"
+#include "native/native_query_trace.h"
 
 #include <vk_mem_alloc.h>
 #ifdef _WIN32
@@ -1276,6 +1277,7 @@ namespace {
 std::vector<std::unique_ptr<Job>> TakeReleased(u32 queue);
 void AddToSubmission(std::unique_ptr<Job> job);
 void RunJob(Job& job, bool lock_held = false);
+void TraceQueryUnit(u32 seq, const std::vector<std::unique_ptr<Job>>& released);
 } // namespace
 
 extern std::atomic<void (*)(u32)> g_before_enqueue; // R3b (defined at Enqueue)
@@ -1289,7 +1291,11 @@ u64 SubmitImpl(u32 queue, Snapshot* snap) {
         hook(~0u); // R3b: the open batch belongs to this submission
     }
     if (Recorders() > 1 && on_recorder && t_rec == &shared_rec) {
-        for (std::unique_ptr<Job>& job : TakeReleased(queue)) { // issue 74: the queue's held jobs, in stream order (their Prepare ran in stream order)
+        std::vector<std::unique_ptr<Job>> released = TakeReleased(queue);
+        if (const u32 trace_seq = Core::QueryTrace::CurrentSubmit(); trace_seq != 0) {
+            TraceQueryUnit(trace_seq, released); // query round trip trace (TLG_QUERY_TRACE=1, off): this submission's content
+        }
+        for (std::unique_ptr<Job>& job : released) { // issue 74: the queue's held jobs, in stream order (their Prepare ran in stream order)
             AddToSubmission(std::move(job));
         }
         if (snap != nullptr) {
@@ -1601,6 +1607,22 @@ bool ReleaseAtSubmitOn() {
     return on;
 }
 constexpr u8 MarkSignal = 1, MarkWait = 2;
+/// query round trip trace (TLG_QUERY_TRACE=1, off): the query unit's submission content (resolver thread)
+void TraceQueryUnit(u32 seq, const std::vector<std::unique_ptr<Job>>& released) {
+    const u32 foreign = open_worker != nullptr ? open_jobs : 0u;
+    std::array<u32, static_cast<size_t>(Work::Count)> by_kind{};
+    u32 waits = 0, signals = 0;
+    for (const std::unique_ptr<Job>& job : released) {
+        if (job->mark == MarkWait) {
+            ++waits;
+        } else if (job->mark == MarkSignal) {
+            ++signals;
+        } else if (static_cast<size_t>(job->work) < by_kind.size()) {
+            ++by_kind[static_cast<size_t>(job->work)];
+        }
+    }
+    Core::QueryTrace::NoteUnitContent(seq, foreign, by_kind.data(), static_cast<u32>(by_kind.size()), waits, signals);
+}
 struct MarkJob final : Job {
     void Run(vk::CommandBuffer) override {}
     u64 label{};
@@ -3236,7 +3258,7 @@ std::vector<Stamps> FinishedStamps() {
     }
     const u64 done = instance->GetDevice().getSemaphoreCounterValue(timeline).value;
     const bool capture = FrameTimeline::capture_active.load(std::memory_order_relaxed);
-    if (capture) {
+    if (capture || Core::QueryTrace::On()) {
         CalibrateGpuClockLocked();
     }
     std::unique_lock stage_lock{stage_mutex};
@@ -3264,6 +3286,9 @@ std::vector<Stamps> FinishedStamps() {
         (void)instance->GetDevice().getQueryPoolResults(stamp_pools[s.pool], 0, s.count, r.ns.size() * sizeof(u64), r.ns.data(), sizeof(u64), vk::QueryResultFlagBits::e64);
         for (u64& t : r.ns) {
             t = static_cast<u64>(static_cast<double>(t) * stamp_period_ns);
+        }
+        if (Core::QueryTrace::On() && !r.ns.empty()) { // query round trip trace: this submission's GPU begin (its first work, after its leading barrier) and end
+            Core::QueryTrace::NoteGpuSubmission(s.value, gpu_clock.valid ? GpuToCpuNs(r.ns.front()) : 0, gpu_clock.valid ? GpuToCpuNs(r.ns.back()) : 0);
         }
         if (capture) {
             TimelineSubmissionLocked(s, r.ns);

@@ -460,7 +460,16 @@ u64 BeginLabelUnit(u64 address) {
     const u64 pending = 0x11;
     std::memcpy(reinterpret_cast<void*>(address), &pending, sizeof(pending));
     c_label_units.fetch_add(1, std::memory_order_relaxed);
+    if (Core::QueryTrace::CurrentSubmit() != 0) {
+        Core::QueryTrace::NoteLabelUnit(unit); // query round trip trace (TLG_QUERY_TRACE=1, off): the explicit unit number of this B5 unit
+    }
     return unit;
+}
+
+u64 LabelUnitOf(u64 address) {
+    std::scoped_lock lock{label_mutex};
+    const auto it = label_units.find(address);
+    return it != label_units.end() ? it->second : 0;
 }
 
 void Dma(const NativeSync::DmaCopy& dma, u32 queue) {
@@ -658,6 +667,7 @@ void SubmitCompute(u32 queue, u32 pipe_id) {
         Stream::DeferUnlocked([entries = Take(queue), queue, pipe_id, made = std::chrono::steady_clock::now(), query_seq](vk::CommandBuffer) mutable {
             NoteQueued(1, made);
             Core::QueryTrace::NoteRecorder(query_seq);
+            Core::QueryTrace::SetSubmit(query_seq); // the stream's SubmitImpl notes this submission's content
             // issue 74: this compute queue's held work goes now (the device context's stays held); the records once all of it is on the GPU
             Stream::SubmitQueue(queue, [entries = std::move(entries), pipe_id, made, query_seq](u64 value) mutable {
                 Core::QueryTrace::NoteSubmitted(query_seq, value);
@@ -671,6 +681,7 @@ void SubmitCompute(u32 queue, u32 pipe_id) {
                 }
                 Complete(value, std::move(entries), false, pipe_id, made, query_seq);
             });
+            Core::QueryTrace::SetSubmit(0);
         });
         return;
     }

@@ -33,6 +33,14 @@ void NoteWaited(u32 seq);
 void NoteLabel(u32 seq);
 void NoteCollectMade();
 void NoteReaderEnter();
-void NoteReaderRead();
+/// the reader's read: `consumed_unit` = the label unit number the label's newest unit has now (Core::Vkb::LabelUnitOf), the explicit link to a B5 unit
+void NoteReaderRead(u64 consumed_unit = 0);
+/// BeginLabelUnit on the submitting thread: the label unit number the current B5 unit got
+void NoteLabelUnit(u64 unit);
+/// a finished stamped submission: its timeline value and GPU begin / end mapped to the CPU clock (0 when not calibrated)
+void NoteGpuSubmission(u64 value, u64 begin_ns, u64 end_ns);
+/// the query unit's submission content (stream SubmitImpl on the resolver): jobs already open in it before the compute queue's release (foreign), the released
+/// jobs by Work kind (11 kinds), the label waits / signals among them
+void NoteUnitContent(u32 seq, u32 foreign, const u32* released_by_kind, u32 kinds, u32 waits, u32 signals);
 
 } // namespace Core::QueryTrace

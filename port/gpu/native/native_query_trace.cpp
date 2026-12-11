@@ -33,6 +33,7 @@ constexpr u32 Ring = 256;
 struct Slot {
     std::array<std::atomic<u64>, Steps> t{};
     std::atomic<u32> seq{0};
+    std::atomic<u64> value{0}, label_unit{0};
 };
 std::array<Slot, Ring> slots;
 std::atomic<u32> next_seq{0}, last_label_seq{0};
@@ -73,7 +74,25 @@ constexpr size_t MaxSamples = 20000;
 std::mutex stats_mutex;
 std::array<std::vector<s64>, NumIntervals> samples;
 u64 closed = 0, incomplete = 0, gpu_before_pop = 0;
-std::vector<s64> pickup_to_request; ///< each request: time since the render thread's last pick-up (does it miss that pick-up?)
+std::vector<s64> pickup_to_request;
+u64 id_match = 0, id_mismatch = 0, id_unknown = 0;
+// GPU stamps by timeline value (begin / end in the CPU clock), and the closed units waiting for them
+constexpr u64 GpuRing = 4096;
+struct GpuRow {
+    u64 value = 0, begin = 0, end = 0;
+};
+std::array<GpuRow, GpuRing> gpu_rows; // stats_mutex
+struct Finalize {
+    u32 seq;
+    u64 value, submitted, label;
+};
+std::deque<Finalize> to_finalize; // stats_mutex
+std::array<std::vector<s64>, 5> gpu_samples; // stats_mutex
+constexpr const char* GpuNames[5] = {"gpu_submitted_to_begin", "gpu_begin_to_end (own)", "gpu_prev_end_to_begin", "gpu_end_to_label", "gpu_prev_end_minus_submitted"};
+u64 gpu_finalized = 0, gpu_dropped = 0;
+// the query unit's submission content, summed over units (stats_mutex)
+u64 content_units = 0, content_foreign = 0, content_waits = 0, content_signals = 0;
+std::array<u64, 16> content_kind{}; ///< each request: time since the render thread's last pick-up (does it miss that pick-up?)
 
 // our own GPU waiter: the real completion time of each query unit, whatever the completion thread's order
 std::mutex waiter_mutex;
@@ -117,6 +136,14 @@ nlohmann::json Endpoint(const DebugServer::Params& p) {
         }
         closed = incomplete = gpu_before_pop = 0;
         pickup_to_request.clear();
+        id_match = id_mismatch = id_unknown = 0;
+        for (auto& g : gpu_samples) {
+            g.clear();
+        }
+        to_finalize.clear();
+        gpu_finalized = gpu_dropped = 0;
+        content_units = content_foreign = content_waits = content_signals = 0;
+        content_kind.fill(0);
         return {{"reset", true}};
     }
     nlohmann::json j;
@@ -126,6 +153,23 @@ nlohmann::json Endpoint(const DebugServer::Params& p) {
     j["incomplete"] = incomplete;
     j["gpu_done_before_popped"] = gpu_before_pop;
     j["pickup_to_next_request"] = Stats(pickup_to_request);
+    j["explicit_ids"] = {{"reader_unit_matches_newest_label", id_match}, {"reader_unit_differs", id_mismatch}, {"reader_unit_unknown", id_unknown}};
+    {
+        static constexpr const char* kinds[] = {"draw", "dispatch", "copy", "clear", "other", "upload", "copy_buffer", "copy_gds", "fill", "upload_initial", "upload_cpu_written"};
+        const double n = content_units ? static_cast<double>(content_units) : 1.0;
+        j["unit_content_per_unit"]["units"] = content_units;
+        j["unit_content_per_unit"]["foreign_jobs_open_before"] = static_cast<double>(content_foreign) / n;
+        j["unit_content_per_unit"]["label_waits"] = static_cast<double>(content_waits) / n;
+        j["unit_content_per_unit"]["label_signals"] = static_cast<double>(content_signals) / n;
+        for (size_t k = 0; k < 11; ++k) {
+            j["unit_content_per_unit"]["released"][kinds[k]] = static_cast<double>(content_kind[k]) / n;
+        }
+    }
+    j["gpu"]["finalized"] = gpu_finalized;
+    j["gpu"]["dropped_no_stamps"] = gpu_dropped;
+    for (size_t i = 0; i < gpu_samples.size(); ++i) {
+        j["gpu"][GpuNames[i]] = Stats(gpu_samples[i]);
+    }
     for (size_t i = 0; i < NumIntervals; ++i) {
         j["intervals"][Intervals[i].name] = Stats(samples[i]);
     }
@@ -166,6 +210,44 @@ void Close(u32 seq) {
     }
     if (t[GpuDone] != 0 && t[Popped] != 0 && t[GpuDone] <= t[Popped]) {
         ++gpu_before_pop;
+    }
+    if (const u64 v = s->value.load(std::memory_order_relaxed); v > 1 && to_finalize.size() < 4096) {
+        to_finalize.push_back({seq, v, t[Submitted], t[Label]});
+    }
+}
+/// stats_mutex held: units whose own and previous submissions' stamps are in
+void FinalizeLocked() {
+    while (!to_finalize.empty()) {
+        const Finalize f = to_finalize.front();
+        const GpuRow& own = gpu_rows[f.value % GpuRing];
+        const GpuRow& prev = gpu_rows[(f.value - 1) % GpuRing];
+        if (own.value != f.value || prev.value != f.value - 1) {
+            const u64 newest = gpu_rows[(f.value + 64) % GpuRing].value;
+            if (newest >= f.value + 64 || to_finalize.size() > 512) { // its stamps never came (an unstamped submission)
+                ++gpu_dropped;
+                to_finalize.pop_front();
+                continue;
+            }
+            return;
+        }
+        to_finalize.pop_front();
+        if (own.begin == 0 || own.end == 0 || prev.end == 0) {
+            ++gpu_dropped;
+            continue;
+        }
+        const auto add = [](size_t i, s64 v) {
+            if (gpu_samples[i].size() < MaxSamples) {
+                gpu_samples[i].push_back(v);
+            }
+        };
+        add(0, static_cast<s64>(own.begin) - static_cast<s64>(f.submitted));
+        add(1, static_cast<s64>(own.end) - static_cast<s64>(own.begin));
+        add(2, static_cast<s64>(own.begin) - static_cast<s64>(prev.end));
+        if (f.label != 0) {
+            add(3, static_cast<s64>(f.label) - static_cast<s64>(own.end));
+        }
+        add(4, static_cast<s64>(prev.end) - static_cast<s64>(f.submitted));
+        ++gpu_finalized;
     }
 }
 
@@ -223,6 +305,9 @@ void NoteSubmitted(u32 seq, u64 value) {
         return;
     }
     Set(seq, Submitted, Now());
+    if (Slot* sl = SlotOf(seq)) {
+        sl->value.store(value, std::memory_order_relaxed);
+    }
     {
         std::scoped_lock lock{waiter_mutex};
         waiter_queue.emplace_back(seq, value);
@@ -255,18 +340,66 @@ void NoteReaderEnter() {
     t_enter_collect = last_collect.load(std::memory_order_relaxed);
     t_enter_seq = last_label_seq.load(std::memory_order_acquire);
 }
-void NoteReaderRead() {
+void NoteReaderRead(u64 consumed_unit) {
     if (!On() || t_enter == 0) {
         return;
     }
     const u64 now = Now();
-    // the unit this read consumed: the newest one whose label is written by now (the reader waits for the next unit after its own last read)
-    const u32 seq = last_label_seq.load(std::memory_order_acquire);
+    const u32 guessed = last_label_seq.load(std::memory_order_acquire);
+    // explicit: the B5 unit whose label unit number is the one the label's newest unit has now
+    u32 seq = 0;
+    if (consumed_unit != 0) {
+        for (u32 back = 0; back < 64 && guessed > back; ++back) {
+            if (Slot* sl = SlotOf(guessed - back); sl != nullptr && sl->label_unit.load(std::memory_order_relaxed) == consumed_unit) {
+                seq = guessed - back;
+                break;
+            }
+        }
+    }
+    {
+        std::scoped_lock lock{stats_mutex};
+        if (seq == 0) {
+            ++id_unknown;
+        } else if (seq == guessed) {
+            ++id_match;
+        } else {
+            ++id_mismatch;
+        }
+    }
+    if (seq == 0) {
+        seq = guessed;
+    }
     Set(seq, CollectMade, t_enter_collect);
     Set(seq, Enter, t_enter);
     Set(seq, Read, now);
     Close(seq);
     t_enter = 0;
+}
+void NoteLabelUnit(u64 unit) {
+    if (Slot* sl = SlotOf(t_submit)) {
+        sl->label_unit.store(unit, std::memory_order_relaxed);
+    }
+}
+void NoteUnitContent(u32 seq, u32 foreign, const u32* released_by_kind, u32 kinds, u32 waits, u32 signals) {
+    if (!On() || seq == 0) {
+        return;
+    }
+    std::scoped_lock lock{stats_mutex};
+    ++content_units;
+    content_foreign += foreign;
+    content_waits += waits;
+    content_signals += signals;
+    for (u32 k = 0; k < kinds && k < content_kind.size(); ++k) {
+        content_kind[k] += released_by_kind[k];
+    }
+}
+void NoteGpuSubmission(u64 value, u64 begin_ns, u64 end_ns) {
+    if (!On() || value == 0) {
+        return;
+    }
+    std::scoped_lock lock{stats_mutex};
+    gpu_rows[value % GpuRing] = {value, begin_ns, end_ns};
+    FinalizeLocked();
 }
 
 } // namespace Core::QueryTrace
