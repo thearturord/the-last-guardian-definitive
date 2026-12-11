@@ -294,7 +294,7 @@ bool PartOff(const char* part) {
 }
 std::atomic<u64> dyntex_frames{0}, dyntex_filled{0}, dyntex_dropped{0};
 std::atomic<u64> target_frames{0}, target_rebuilds{0}, target_display_mode{0}, target_display_failed{0}, env_missing{0};
-std::atomic<u64> label_a{0}, label_b{0}, instance_runs{0}, tail_frames{0};
+std::atomic<u64> label_a{0}, label_b{0}, instance_runs{0}, tail_frames{0}, skip_scene_frames{0};
 // decoupling prototype (ExtraFrames): the last tick's RenderScene arguments, kept by RenderFrame's tail for the render thread's gap
 u64 x_rd = 0, x_fd = 0, x_main = 0;
 u32 x_flag = 0;
@@ -1091,6 +1091,22 @@ u64 PS4_SYSV_ABI ShadowAtlas(GuestHooks::MidContext* c) {
     Core::Vkb::Stream::TestTickCopy();         // stage 2 bound: a copy per tick of the tick outputs images read (test only, off)
     Core::TestDelay::XtickScene(true);
     Core::TestDelay::XCensusKind(extras ? 0 : -1);
+    // KILL EXPERIMENT only (TLG_TEST_SKIP_SCENE=N, off, never a default; 2026-12-11): RenderScene is not called at all, so the render thread does
+    // no scene walk and no draw preparation; BeginRecording (the tick's compute work and the physics query pass), RenderFrame's per-frame updates,
+    // the hand-off and the flip stay. Bounds the game simulation's own rate with the render thread's scene cost removed. Nothing is drawn, the
+    // overlay / UI items RenderScene would release keep their references (leak for the run's length), twin / extra frames do not apply.
+    // TLG_TEST_SKIP_SCENE=N: from RenderFrame tail N on (after the load: the title and loading screens still render).
+    static const u64 skip_scene_from = [] { const char* e = std::getenv("TLG_TEST_SKIP_SCENE"); return e != nullptr ? std::strtoull(e, nullptr, 10) : 0ull; }();
+    if (skip_scene_from != 0 && tail_frames.load(std::memory_order_relaxed) >= skip_scene_from) [[unlikely]] {
+        skip_scene_frames.fetch_add(1, std::memory_order_relaxed);
+        Core::TestDelay::XCensusKind(-1);
+        NativeRenderScene::SetDeferConsume(false);
+        NativeRenderScene::SetCollectConsume(false);
+        Core::TestDelay::XtickScene(false);
+        Core::TestDelay::XtickEnd();
+        tail_frames.fetch_add(1, std::memory_order_relaxed);
+        return Global(RenderFrameEnd);
+    }
     reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u32)>(Global(0x01c593d0))(rd, frame_data, main, rebuild_flag);
     Core::TestDelay::XCensusKind(-1);
     Core::TestDelay::NoteImage();
@@ -1464,6 +1480,7 @@ nlohmann::json Report() {
                               {"display_failed", target_display_failed.load()}, {"env_missing", env_missing.load()}}},
             {"rest_labels", {{"before_jobs", label_a.load()}, {"after_exposure", label_b.load()}, {"instance_runs", instance_runs.load()}}},
             {"rest_tail_render_scene", tail_frames.load()},
+            {"test_skip_scene_frames", skip_scene_frames.load()},
             {"extra_frames", {{"presents", x_presents.load()}, {"present_failed", x_present_failed.load()}, {"gaps_used", x_gaps_used.load()}, {"gaps_empty", x_gaps_empty.load()}, {"presenter_waits", x_presenter_waits.load()}, {"last_index", x_last_index.load()}, {"camera_refills", x_cam_refills.load()}, {"camera_cuts", x_cam_cuts.load()}, {"camera_no_view", x_cam_no_view.load()}, {"camera_frac_milli_sum", x_cam_frac_milli.load()}, {"object_refill_frames", x_obj_runs.load()}, {"object_blocks", x_obj_blocks.load()}, {"object_none", x_obj_none.load()}}}};
 }
 
