@@ -68,6 +68,7 @@ std::string tasks_asked = [] { const char* e = std::getenv("TLG_TEST_DELAY_TASK"
 std::atomic<u64> c_render{0}, c_resolver{0}, c_record{0}, c_gpu{0}, c_present{0}, c_gpu_skipped{0};
 std::atomic<bool> armed{false};
 std::atomic<bool> no_capture{false};
+std::atomic<u32> skip_shadows{0};
 std::atomic<bool> no_cs_waw{false};
 std::atomic<bool> sched_all{false};
 std::atomic<u64> c_sched_polls{0}, c_sched_moved{0}, c_sched_multi{0}, c_sched_idle{0};
@@ -344,6 +345,7 @@ nlohmann::json ReportJson() {
     j["task_list"] = tasks_asked;
     j["spans_registered"] = spans;
     j["no_capture"] = no_capture.load();
+    j["skip_shadows"] = skip_shadows.load();
     j["no_cs_waw"] = no_cs_waw.load();
     j["sched_all"] = {{"on", sched_all.load()}, {"polls", c_sched_polls.load()}, {"moved", c_sched_moved.load()}, {"polls_moving_several", c_sched_multi.load()},
                       {"polls_idle", c_sched_idle.load()}};
@@ -463,6 +465,7 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
             v->store(0, std::memory_order_relaxed);
         }
         no_capture.store(false, std::memory_order_relaxed);
+        skip_shadows.store(0, std::memory_order_relaxed);
         no_cs_waw.store(false, std::memory_order_relaxed);
         sched_all.store(false, std::memory_order_relaxed);
         drop_count.store(0, std::memory_order_release);
@@ -619,6 +622,9 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     }
     if (const auto it = p.find("no_cs_waw"); it != p.end()) {
         no_cs_waw.store(it->second == "1", std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("skip_shadows"); it != p.end()) {
+        skip_shadows.store(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)), std::memory_order_relaxed);
     }
     if (const auto it = p.find("no_capture"); it != p.end()) {
         no_capture.store(it->second == "1", std::memory_order_relaxed);
@@ -1410,6 +1416,9 @@ bool NoCsWaw() {
 
 bool NoCapture() {
     return no_capture.load(std::memory_order_relaxed);
+}
+u32 SkipShadows() {
+    return skip_shadows.load(std::memory_order_relaxed);
 }
 
 void AtTaskStart(u32 id) {

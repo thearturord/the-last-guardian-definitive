@@ -40,6 +40,9 @@ void AtTaskStart(u32 id);
 /// K2 (design review 2026-12-01): /test_delay?no_capture=1 makes every engine draw return before our capture, live (TLG_VKB_TEST_NO_CAPTURE=1 does it from
 /// the start); ?off=1 clears it. Kill experiment only: nothing is drawn.
 [[nodiscard]] bool NoCapture();
+/// Shadow bound (2026-12-12, /test_delay?skip_shadows=N, live; off): 1 the cascade shadow maps' z-passes are not drawn (CascadeShadows: clears stay, the
+/// maps are empty), 2 also the spot shadow atlas z-passes (RenderFrame tail). Kill experiment only: no shadows in the picture.
+[[nodiscard]] u32 SkipShadows();
 
 /// K3 (design review 2026-12-01): /test_delay?skip_dispatch_below=N skips every non-indirect compute dispatch (device context and async) with fewer than N
 /// workgroups, live; 0 / ?off=1 = none skipped. Kill experiment only: the picture and the game's GPU results are wrong.

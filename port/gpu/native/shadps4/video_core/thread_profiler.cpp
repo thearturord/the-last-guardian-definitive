@@ -116,6 +116,7 @@ bool IsProfilerUnwinding() noexcept {
 nlohmann::json ProfileThread(const std::string& thread_name, double seconds, u32 hz, u32 top, bool leaf_only) {
     const bool leaf_callers = leaf_only && top >= 1000 && top < 2000; // note 55: top + 1000 asks for one caller per sample (leaf=2 at the endpoint)
     const bool raw_pc = leaf_only && top >= 2000;                      // note 75: top + 2000 keeps each sample's exact instruction (leaf=3: source lines)
+    const bool folded = !leaf_only && top >= 3000;                     // 2026-12-12: top + 3000 (leaf=4) also lists every distinct stack with its count
     top = top % 1000;
     const u64 exe_module = reinterpret_cast<u64>(GetModuleHandleW(nullptr));
     const u32 tid = FindThreadId(thread_name);
@@ -312,6 +313,24 @@ nlohmann::json ProfileThread(const std::string& thread_name, double seconds, u32
                                      {"callers", array}};
     }
     j["time_outside_exe"] = outside_json;
+    if (folded) {
+        // each sample's stack, innermost first: "exe+rva" (ours), "<module>+rva", "guest+address" (no module: the game's code, only as the innermost frame)
+        std::unordered_map<std::string, u32> stacks;
+        for (size_t i = 0; i < count; ++i) {
+            std::string key;
+            for (u32 d = 0; d < samples[i].depth; ++d) {
+                u64 offset = 0;
+                const std::string module = DescribeAddress(samples[i].functions[d], exe_name.c_str(), exe_base, offset);
+                key += fmt::format("{}{}+{:x}", d ? ";" : "", module == exe_name ? "exe" : module == "unknown" ? "guest" : module, offset);
+            }
+            ++stacks[key];
+        }
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto& [k, n] : stacks) {
+            arr.push_back({{"n", n}, {"stack", k}});
+        }
+        j["stacks"] = arr;
+    }
     j["top_self"] = render([](const Counts& c) { return c.self; }, "self");
     j["top_inclusive"] = render([](const Counts& c) { return c.inclusive; }, "inclusive");
     return j;

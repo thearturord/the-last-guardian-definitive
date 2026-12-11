@@ -707,6 +707,9 @@ u64 PS4_SYSV_ABI CascadeShadows(GuestHooks::MidContext* c) {
             W<u8>(pass + 0x1d, 0);
             W<u32>(pass + 0x20, 3);
             W<u64>(pass + 0x28, 0);
+            if ((Core::TestDelay::SkipShadows() & 1) != 0) [[unlikely]] { // shadow bound (test only): the cascade's z-pass not drawn
+                continue;
+            }
             reinterpret_cast<Call2>(Global(DrawZPass))(rd, pass);
             s1_zpasses.fetch_add(1, std::memory_order_relaxed);
         }

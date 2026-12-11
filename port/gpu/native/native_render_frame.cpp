@@ -992,7 +992,9 @@ u64 PS4_SYSV_ABI ShadowAtlas(GuestHooks::MidContext* c) {
                         W<u8>(pass + 0x1d, R<s16>(data) < 0 ? 1 : 0);
                         W<u32>(pass + 0x20, 3);
                         W<u64>(pass + 0x28, view);
-                        reinterpret_cast<Call2>(Global(DrawZPass))(rd, pass);
+                        if ((Core::TestDelay::SkipShadows() & 2) == 0) { // shadow bound (test only): the spot atlas z-pass not drawn
+                            reinterpret_cast<Call2>(Global(DrawZPass))(rd, pass);
+                        }
                         atlas_zpasses.fetch_add(1, std::memory_order_relaxed);
                     }
                     reinterpret_cast<Call2>(Global(DecompressDepth))(R<u64>(rd + 0x2d8), R<u64>(dsv + 0x30));

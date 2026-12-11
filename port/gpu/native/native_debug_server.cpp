@@ -446,7 +446,8 @@ nlohmann::json Profile(const Params& params) {
     const u32 top = static_cast<u32>(std::min<u64>(ParseNumber(params, "top", 25), 999));
     static std::mutex profile_mutex; // one profile at a time
     std::scoped_lock lk{profile_mutex};
-    return VideoCore::ProfileThread(thread, seconds, hz, top + (ParseNumber(params, "leaf", 0) == 2 ? 1000 : ParseNumber(params, "leaf", 0) == 3 ? 2000 : 0), ParseNumber(params, "leaf", 0) != 0); // note 54: ?leaf=1 never unwinds
+    const u64 leaf = ParseNumber(params, "leaf", 0); // note 54: ?leaf=1 never unwinds; ?leaf=4: unwinds and lists every distinct stack (2026-12-12)
+    return VideoCore::ProfileThread(thread, seconds, hz, top + (leaf == 2 ? 1000 : leaf == 3 ? 2000 : leaf == 4 ? 3000 : 0), leaf != 0 && leaf != 4);
 }
 
 nlohmann::json SetPolicy(const Params& params) {
