@@ -5198,6 +5198,7 @@ void ParWorkerMain(u32 index) {
             ps.tasks.pop_front();
         }
         const auto t0 = std::chrono::steady_clock::now();
+        Core::Vkb::Stream::PassTracePick(task.splice);
         Core::Vkb::Graphics::SetDepthPass(task.kind == 0);
         Core::Vkb::Stream::SinkTo(task.splice);
         Core::TestDelay::TwinImageThread(true, task.twin_image);
@@ -5210,6 +5211,7 @@ void ParWorkerMain(u32 index) {
         Core::Vkb::Aa::UseFrameState(nullptr);
         Core::Vkb::Graphics::SetDepthPass(false);
         Core::Vkb::Stream::SinkTo(nullptr);
+        Core::Vkb::Stream::PassTraceWorkerEnd(task.splice);
         Core::Vkb::Stream::CloseSplice(task.splice);
         ps.busy[task.slot].store(false, std::memory_order_release);
         const u64 worked = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());

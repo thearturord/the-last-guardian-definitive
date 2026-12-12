@@ -114,6 +114,8 @@ void XtickTag(u64 tag);
 [[nodiscard]] u32 ExtraObjects();
 /// Bound test (/test_delay?gbuf_half=1): the G-buffer pass a worker takes gets only the first half of its batches (wrong picture: measures the walk's cost on the chain)
 [[nodiscard]] bool GbufHalf();
+/// Bound test (/test_delay?cut_after_pass=1, TLG_TEST_CUT_AFTER_PASS=1): the resolver closes its submission right after each parallel pass placeholder (the pass goes to the queue at once)
+bool CutAfterPass();
 /// Bound test (/test_delay?gskip=1): the G-buffer worker passes make no jobs (the walk skipped; placeholders still opened and closed; wrong picture)
 [[nodiscard]] bool GSkip();
 /// Run-ahead placeholders (TLG_VKB_SPLICE_AHEAD, default 1 since 2026-12-02, =0 the resolver waits at each placeholder as before; /test_delay?ahead=0|1): the resolver does not wait at a worker pass still being made

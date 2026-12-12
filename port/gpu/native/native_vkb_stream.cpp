@@ -240,6 +240,139 @@ std::atomic<u64> c_rec_run_ns[static_cast<u32>(Work::Count) + 1]{}, c_rec_run_n[
 std::atomic<u64> c_rec_spin_hits{0}; ///< note 82: jobs that arrived while the resolver spun (no sleep, no wake-up)
 bool RecTimesOn() { static const bool on = [] { const char* e = std::getenv("TLG_VKB_TIMES"); return e != nullptr && e[0] == '1'; }(); return on; } ///< TLG_VKB_TIMES=1 only
 u64 RecNs() { return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); }
+// ---------------------------------------------------------------------------------------------------- pass trace (TLG_PASS_TRACE=1, capture only, 2026-12-12)
+// Per placeholder (parallel pass): when the render thread opened it (in the frame: since the last flip drain), when a pass worker took it, its first job, the
+// worker's end (and the thread cycles it used), the close, when the resolver reached it, how long it waited there, when it left, the jobs queued behind it,
+// and when the submission holding its jobs went to the queue. Samples kept per label (the newest 4096), summarised in Report().
+std::atomic<u64> g_trace_frame_ns{0}; ///< the end of the last flip drain
+struct TraceSample {
+    u64 open_in_frame, pick_lat, first_lat, worker_wall, worker_cpu, close_lat, reach_after_open, wait, leave_after_close, reach_before_close;
+    u32 q_reach, q_leave, jobs;
+};
+struct TraceRing {
+    std::vector<TraceSample> s;
+    size_t next = 0;
+    std::vector<u64> submit_after_leave;
+    size_t next_sub = 0;
+};
+std::mutex trace_mutex;
+std::array<TraceRing, 16> trace_rings;
+struct TracePending {
+    u32 label;
+    u64 target, leave;
+};
+std::vector<TracePending> trace_pending; ///< (trace_mutex) placeholders left by the resolver whose submission is not on the queue yet
+std::array<std::atomic<u64>, static_cast<u32>(Work::Count) + 1> c_trace_behind{}; ///< kinds of the jobs that were queued behind a placeholder while the resolver waited
+std::atomic<u64> c_trace_behind_left{0};
+double TraceCyclesPerNs() {
+    static const double r = [] {
+        const u64 c0 = __rdtsc();
+        const auto t0 = std::chrono::steady_clock::now();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        const u64 c1 = __rdtsc();
+        const double ns = static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+        return static_cast<double>(c1 - c0) / ns;
+    }();
+    return r;
+}
+u64 TraceThreadCycles() {
+#ifdef _WIN32
+    ULONG64 c = 0;
+    QueryThreadCycleTime(GetCurrentThread(), &c);
+    return c;
+#else
+    return 0;
+#endif
+}
+void TraceDone(Splice* sp) {
+    if (!PassTraceOn() || sp->t_open == 0 || sp->t_reach == 0 || sp->t_close == 0) {
+        return;
+    }
+    const auto d = [](u64 a, u64 b) { return b > a ? b - a : 0; };
+    TraceSample t{d(sp->t_frame, sp->t_open), d(sp->t_open, sp->t_pick), d(sp->t_pick, sp->t_first), d(sp->t_pick, sp->t_wend),
+                  static_cast<u64>(static_cast<double>(sp->cpu_cycles) / TraceCyclesPerNs()), d(sp->t_wend, sp->t_close), d(sp->t_open, sp->t_reach), sp->wait_ns,
+                  d(sp->t_close, sp->t_leave), d(sp->t_reach, sp->t_close), sp->q_reach, sp->q_leave, sp->jobs_total};
+    std::scoped_lock lock{trace_mutex};
+    TraceRing& r = trace_rings[sp->label & 15];
+    if (r.s.size() < 4096) {
+        r.s.push_back(t);
+    } else {
+        r.s[r.next] = t;
+    }
+    r.next = (r.next + 1) % 4096;
+}
+void TraceSubmitted(u64 value) {
+    if (!PassTraceOn()) {
+        return;
+    }
+    const u64 now = RecNs();
+    std::scoped_lock lock{trace_mutex};
+    std::erase_if(trace_pending, [&](const TracePending& p) {
+        if (p.target > value) {
+            return false;
+        }
+        TraceRing& r = trace_rings[p.label & 15];
+        if (r.submit_after_leave.size() < 4096) {
+            r.submit_after_leave.push_back(now > p.leave ? now - p.leave : 0);
+        } else {
+            r.submit_after_leave[r.next_sub] = now > p.leave ? now - p.leave : 0;
+        }
+        r.next_sub = (r.next_sub + 1) % 4096;
+        return true;
+    });
+}
+nlohmann::json TraceReport() {
+    static constexpr const char* names[] = {"open_in_frame", "pick_latency", "first_job_after_pick", "worker_wall", "worker_cpu", "close_after_worker_end",
+                                            "resolver_reach_after_open", "resolver_wait", "resolver_leave_after_close", "resolver_reached_before_close"};
+    nlohmann::json out = nlohmann::json::object();
+    std::scoped_lock lock{trace_mutex};
+    for (u32 label = 0; label < 16; ++label) {
+        const TraceRing& r = trace_rings[label];
+        if (r.s.empty()) {
+            continue;
+        }
+        nlohmann::json j = nlohmann::json::object();
+        j["n"] = r.s.size();
+        for (u32 m = 0; m < 10; ++m) {
+            std::vector<u64> v;
+            v.reserve(r.s.size());
+            for (const TraceSample& t : r.s) {
+                const u64* f = &t.open_in_frame;
+                v.push_back(f[m]);
+            }
+            std::sort(v.begin(), v.end());
+            double sum = 0;
+            for (u64 x : v) {
+                sum += static_cast<double>(x);
+            }
+            j[names[m]] = {{"mean_ms", sum / static_cast<double>(v.size()) / 1e6}, {"p50_ms", static_cast<double>(v[v.size() / 2]) / 1e6},
+                           {"p90_ms", static_cast<double>(v[v.size() * 9 / 10]) / 1e6}};
+        }
+        double qr = 0, ql = 0, jobs = 0;
+        for (const TraceSample& t : r.s) {
+            qr += t.q_reach, ql += t.q_leave, jobs += t.jobs;
+        }
+        j["queued_behind_at_reach_mean"] = qr / static_cast<double>(r.s.size());
+        j["queued_behind_at_leave_mean"] = ql / static_cast<double>(r.s.size());
+        j["jobs_in_the_pass_mean"] = jobs / static_cast<double>(r.s.size());
+        if (!r.submit_after_leave.empty()) {
+            std::vector<u64> v = r.submit_after_leave;
+            std::sort(v.begin(), v.end());
+            j["submit_after_resolver_leave"] = {{"p50_ms", static_cast<double>(v[v.size() / 2]) / 1e6}, {"p90_ms", static_cast<double>(v[v.size() * 9 / 10]) / 1e6}};
+        }
+        out[std::to_string(label)] = std::move(j);
+    }
+    static constexpr const char* kinds[] = {"draw", "dispatch", "copy", "clear", "other", "upload", "copy_buffer", "copy_gds", "fill", "upload_initial", "upload_cpu_written", "query", "unknown"};
+    nlohmann::json behind = nlohmann::json::object();
+    for (u32 k = 0; k < c_trace_behind.size(); ++k) {
+        if (const u64 n = c_trace_behind[k].load(); n != 0) {
+            behind[k < std::size(kinds) ? kinds[k] : "other_kind"] = n;
+        }
+    }
+    out["jobs_queued_behind_a_waiting_placeholder_by_kind"] = std::move(behind);
+    out["cycles_per_ns"] = TraceCyclesPerNs();
+    return out;
+}
 constexpr size_t MaxJobs = 16384;
 std::atomic<u64> c_hazard_checks{0}, c_hazard_barriers{0}, c_begin_barriers{0};
 /// what made a barrier: [the command's kind][0 read after write, 1 write after write, 2 write after read][0 GDS, 1 null buffer, 2 other buffer, 3 image]
@@ -1403,6 +1536,7 @@ u64 SubmitLocked() {
             LOG_ERROR(Render_Vulkan, "vkb: frame stream submit failed: {}", vk::to_string(result));
         }
     }
+    TraceSubmitted(value);
     if (t_rec->current) {
         t_rec->in_flight.emplace_back(value, t_rec->current);
     }
@@ -2198,6 +2332,10 @@ void RecorderThread() {
             c_splice_by[static_cast<Splice*>(job.get())->label & 15].fetch_add(1, std::memory_order_relaxed);
             auto* sp = static_cast<Splice*>(job.get());
             c_splices.fetch_add(1, std::memory_order_relaxed);
+            if (PassTraceOn()) {
+                sp->t_reach = RecNs();
+                sp->q_reach = static_cast<u32>(queue_size.load(std::memory_order_relaxed));
+            }
             if (!job->transitions.empty()) { // the layout changes the engine's thread decided before the placeholder (they ride on its next job: this one)
                 auto t = std::make_unique<TransitionJob>();
                 t->transitions.swap(job->transitions);
@@ -2249,14 +2387,29 @@ void RecorderThread() {
                     FlushBatch(); // what is resolved so far goes to its recording thread while we wait
                 }
                 sp->pushed.wait(state, std::memory_order_acquire);
+                sp->wait_ns += RecNs() - w0;
                 c_splice_wait_us.fetch_add((RecNs() - w0) / 1000, std::memory_order_relaxed);
                 c_splice_wait_us_by[sp->label & 15].fetch_add((RecNs() - w0) / 1000, std::memory_order_relaxed);
             }
             job.release();
+            if (PassTraceOn()) {
+                sp->t_leave = RecNs();
+                sp->q_leave = static_cast<u32>(queue_size.load(std::memory_order_relaxed));
+                c_trace_behind_left.store(sp->wait_ns != 0 ? sp->q_leave : 0, std::memory_order_relaxed);
+                std::scoped_lock lock{trace_mutex};
+                trace_pending.push_back({sp->label, open_worker != nullptr ? open_value : closed_value.load(std::memory_order_relaxed) + 1, sp->t_leave});
+            }
             if (sp->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                TraceDone(sp);
                 delete sp;
             }
             continue;
+        }
+        if (PassTraceOn()) {
+            if (const u64 left = c_trace_behind_left.load(std::memory_order_relaxed); left != 0) {
+                c_trace_behind_left.store(left - 1, std::memory_order_relaxed);
+                c_trace_behind[job->splice ? static_cast<u32>(Work::Count) : static_cast<u32>(job->work)].fetch_add(1, std::memory_order_relaxed);
+            }
         }
         const u32 kind = job->locked ? static_cast<u32>(job->work) : static_cast<u32>(Work::Count);
         if (Recorders() > 1) {
@@ -2358,10 +2511,30 @@ bool PushToOldestSplice(std::unique_ptr<Job>& job) {
     }
     return false;
 }
+bool PassTraceOn() {
+    static const bool on = [] { const char* e = std::getenv("TLG_PASS_TRACE"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+void PassTracePick(Splice* splice) {
+    if (PassTraceOn() && splice != nullptr) {
+        splice->t_pick = RecNs();
+        splice->cpu_cycles = TraceThreadCycles();
+    }
+}
+void PassTraceWorkerEnd(Splice* splice) {
+    if (PassTraceOn() && splice != nullptr) {
+        splice->t_wend = RecNs();
+        splice->cpu_cycles = TraceThreadCycles() - splice->cpu_cycles;
+    }
+}
 Splice* OpenSplice() {
     auto job = std::make_unique<Splice>();
     job->work = Work::Draw;
     job->open_serial = OrderSerial();
+    if (PassTraceOn()) {
+        job->t_open = RecNs();
+        job->t_frame = g_trace_frame_ns.load(std::memory_order_relaxed);
+    }
     g_open_splices.fetch_add(1, std::memory_order_acq_rel);
     {
         std::scoped_lock lock{open_splices_mutex};
@@ -2382,11 +2555,15 @@ void CloseSplice(Splice* splice) {
     g_open_splices.fetch_sub(1, std::memory_order_acq_rel);
     {
         std::scoped_lock splice_lock{splice->m}; // (a heap mover job pushed under this lock is counted before the close)
+        if (PassTraceOn()) {
+            splice->t_close = RecNs();
+        }
         splice->closed.store(1, std::memory_order_release);
         splice->pushed.fetch_or(0x80000000u, std::memory_order_acq_rel);
     }
     splice->pushed.notify_all();
     if (splice->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        TraceDone(splice);
         delete splice;
     }
 }
@@ -2458,6 +2635,11 @@ void EnqueueImpl(std::unique_ptr<Job> job) {
         {
             std::scoped_lock lock{t_sink->m};
             t_sink->jobs.push_back(std::move(job));
+            if (PassTraceOn()) {
+                if (t_sink->jobs_total++ == 0) {
+                    t_sink->t_first = RecNs();
+                }
+            }
         }
         t_sink->pushed.fetch_add(1, std::memory_order_acq_rel);
         t_sink->pushed.notify_all();
@@ -2573,6 +2755,9 @@ void Drain() {
         }
     }
     c_drains.fetch_add(1, std::memory_order_relaxed);
+    if (PassTraceOn()) {
+        g_trace_frame_ns.store(RecNs(), std::memory_order_relaxed);
+    }
     c_drain_us.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()), std::memory_order_relaxed);
 }
 
@@ -3476,7 +3661,8 @@ nlohmann::json Report() {
         work["stamps"] = StampsForcedFull() ? "full (TLG_VKB_STAMPS=1)" : Core::FrameWalk::DebuggerMode() ? "full (debugger mode)" : "lean: the total and busy share are right; the whole submission counts as its first kind (TLG_VKB_STAMPS=1 or debugger mode for the split by kind)";
         work["timed_submissions"] = work_submits, work["whole_run"] = all, work["last_window"] = last;
     }
-    return {{"occlusion", {{"begun", c_q_begun.load()}, {"ended", c_q_ended.load()}, {"seen", c_q_seen.load()}, {"hidden", c_q_hidden.load()},
+    nlohmann::json pass_trace = PassTraceOn() ? TraceReport() : nlohmann::json{};
+    return {{"pass_trace", std::move(pass_trace)}, {"occlusion", {{"begun", c_q_begun.load()}, {"ended", c_q_ended.load()}, {"seen", c_q_seen.load()}, {"hidden", c_q_hidden.load()},
                            {"first_answers_visible", c_q_first.load()}, {"nested_ignored", c_q_nested.load()}, {"dropped_unanswered", c_q_dropped.load()},
                            {"ended_by_a_submit", c_q_cut_by_submit.load()}, {"end_without_begin", c_q_unmatched_end.load()},
                            {"carried_across_a_submit", c_q_carried.load()}, {"chained_answers", c_q_chained_answers.load()},

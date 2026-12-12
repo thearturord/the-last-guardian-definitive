@@ -105,6 +105,7 @@ std::atomic<bool> job_times_on{false};
 std::atomic<u32> xshots_extra{0}, xshots_real{0}, xshots_total{0};
 std::atomic<bool> gbuf_half{false};
 std::atomic<bool> gskip{false};
+std::atomic<bool> cut_after_pass{[] { const char* e = std::getenv("TLG_TEST_CUT_AFTER_PASS"); return e != nullptr && e[0] == '1'; }()};
 std::atomic<bool> splice_ahead{[] { const char* e = std::getenv("TLG_VKB_SPLICE_AHEAD"); return e == nullptr || e[0] != '0'; }()}; // DEFAULT since 2026-12-02 (owner)
 std::atomic<u32> gchunks{[] { const char* e = std::getenv("TLG_VKB_PAR_GCHUNKS"); return e != nullptr ? static_cast<u32>(std::atoi(e)) : 2u; }()};
 std::atomic<bool> gsplit{[] { const char* e = std::getenv("TLG_VKB_PAR_GSPLIT"); return e == nullptr || e[0] != '0'; }()};
@@ -542,6 +543,9 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     }
     if (const auto it = p.find("ahead"); it != p.end()) {
         splice_ahead.store(it->second == "1", std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("cut_after_pass"); it != p.end()) {
+        cut_after_pass.store(it->second == "1", std::memory_order_relaxed);
     }
     if (const auto it = p.find("gskip"); it != p.end()) {
         gskip.store(it->second == "1", std::memory_order_relaxed);
@@ -1174,6 +1178,9 @@ bool SpliceAhead() {
 
 bool GSkip() {
     return gskip.load(std::memory_order_relaxed);
+}
+bool CutAfterPass() {
+    return cut_after_pass.load(std::memory_order_relaxed);
 }
 
 bool GbufHalf() {

@@ -147,7 +147,14 @@ struct Splice final : Job {
     std::atomic<u32> refs{2}; ///< the resolver and the filling thread: the last one done deletes it
     u64 open_serial{};        ///< OrderSerial() when the engine's thread put it into the stream (move census)
     u32 label{0};             ///< census: what the placeholder holds (parallel passes: the view, 15 = a G-buffer chunk), for the wait by label
+    // pass trace (TLG_PASS_TRACE=1, capture only): steady-clock ns of each step of this placeholder's life
+    u64 t_frame{}, t_open{}, t_pick{}, t_first{}, t_wend{}, t_close{}, t_reach{}, t_leave{}, wait_ns{}, cpu_cycles{};
+    u32 q_reach{}, q_leave{}, jobs_total{};
 };
+bool PassTraceOn();
+/// pass trace: the worker took the placeholder's task / finished it (thread cycles it used in between)
+void PassTracePick(Splice* splice);
+void PassTraceWorkerEnd(Splice* splice);
 /// Issue 130 (api-contract.md W5, 2026-11-27): the engine's heap mover (GpuHeap_MoveOneResource / GpuHeap_DropTopMipsOverBudget, on a game worker) copies a resource
 /// to new memory and swaps the engine's pointers only once the copy has run on the GPU (on the PS4 the async copy runs ahead of the frame's graphics work). A pass drawn
 /// on one of our workers sits in the stream at its placeholder but reads the engine's pointers later, so a draw made after the swap must find the copy done in front
