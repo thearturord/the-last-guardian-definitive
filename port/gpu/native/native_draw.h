@@ -482,4 +482,9 @@ const StateTemplate* IndirectStateTemplate(const u32* packets, u32 dwords);
 /// without its PS4 packet: under the backend the same fence the InlineFence hooks record. False when the backend is off (the caller keeps the engine's code).
 bool GraphicsLabelFence(u64 address);
 
+/// Frozen-input equivalence test (freeze_sim, test only): the engine's frame allocator offset (`allocator + 4`, under the allocator lock), so each frame of the same tick
+/// rewinds to where the one before started once its GPU work is done (else the tick's frame ring fills: VolatileGarlic out of memory). 0 / no-op before the first allocation.
+[[nodiscard]] u32 FrameAllocMark();
+void FrameAllocRewind(u32 mark);
+
 } // namespace Core::NativeDraw

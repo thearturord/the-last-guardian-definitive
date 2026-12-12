@@ -7550,7 +7550,27 @@ u64 LockedFrameAlloc(u64 original, u64 allocator, u64 size, u64 alignment) {
     return block;
 }
 
+std::atomic<u64> g_frame_allocator{0}; ///< the engine's frame allocator (freeze_sim test)
+u32 FrameAllocMarkImpl() {
+    const u64 a = g_frame_allocator.load(std::memory_order_acquire);
+    if (a == 0) {
+        return 0;
+    }
+    std::scoped_lock lock{g_frame_alloc_mutex};
+    return Rd<u32>(a, 4);
+}
+void FrameAllocRewindImpl(u32 mark) {
+    const u64 a = g_frame_allocator.load(std::memory_order_acquire);
+    if (a == 0 || mark == 0) {
+        return;
+    }
+    std::scoped_lock lock{g_frame_alloc_mutex};
+    Wr<u32>(a, 4, mark);
+}
 u64 PS4_SYSV_ABI RingDiscover(u64 allocator, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 ret) {
+    if (allocator != 0) {
+        g_frame_allocator.store(allocator, std::memory_order_release);
+    }
     if (allocator != 0 && Core::Vkb::On()) {
         (void)Core::Vkb::PlaceFrameRing(allocator); // R3a (TLG_VKB_RING_VRAM=1), once
         Core::Vkb::NoteFrameRing(Rd<u64>(allocator, 0x18), Rd<u64>(allocator, 0x0) & 0xffffffffull);
@@ -15193,4 +15213,11 @@ bool GraphicsLabelFence(u64 address) {
     VkbGraphicsFence(address, 0x10, false);
     return true;
 }
+u32 FrameAllocMark() {
+    return FrameAllocMarkImpl();
+}
+void FrameAllocRewind(u32 mark) {
+    FrameAllocRewindImpl(mark);
+}
+
 } // namespace Core::NativeDraw

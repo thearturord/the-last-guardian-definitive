@@ -119,6 +119,7 @@ bool EnvOn(const char* name) { const char* e = std::getenv(name); return e != nu
 const bool batch_submit_default = EnvOn("TLG_COORD_BATCH_SUBMIT"), no_signal_cut_default = EnvOn("TLG_COORD_NO_SIGNAL_CUT"), fur_early_default = EnvOn("TLG_COORD_FUR_EARLY");
 std::atomic<bool> batch_submit{batch_submit_default}, no_signal_cut{no_signal_cut_default}, fur_early{fur_early_default};
 std::atomic<bool> seg_barrier_off{false}; ///< C3 kill experiment (test only)
+std::atomic<bool> freeze_sim{false}; ///< equivalence test: extra frames of the same tick until cleared (test only)
 std::atomic<u32> seg_cap{0}; ///< C3: a segment ends at this many draws (weight; 0: the default, TLG_VKB_SPLIT's 512)
 std::atomic<bool> splice_ahead{[] { const char* e = std::getenv("TLG_VKB_SPLICE_AHEAD"); return e == nullptr || e[0] != '0'; }()}; // DEFAULT since 2026-12-02 (owner)
 std::atomic<u32> gchunks{[] { const char* e = std::getenv("TLG_VKB_PAR_GCHUNKS"); return e != nullptr ? static_cast<u32>(std::atoi(e)) : 2u; }()};
@@ -487,6 +488,7 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
         batch_submit.store(batch_submit_default, std::memory_order_relaxed);
         seg_cap.store(0, std::memory_order_relaxed);
         seg_barrier_off.store(false, std::memory_order_relaxed);
+        freeze_sim.store(false, std::memory_order_relaxed);
         no_signal_cut.store(no_signal_cut_default, std::memory_order_relaxed);
         fur_early.store(fur_early_default, std::memory_order_relaxed);
         no_cs_waw.store(false, std::memory_order_relaxed);
@@ -571,6 +573,9 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     }
     if (const auto it = p.find("release_hold"); it != p.end()) {
         release_hold.store(it->second == "1", std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("freeze_sim"); it != p.end()) {
+        freeze_sim.store(it->second == "1", std::memory_order_relaxed);
     }
     if (const auto it = p.find("seg_barrier_off"); it != p.end()) {
         seg_barrier_off.store(it->second == "1", std::memory_order_relaxed);
@@ -1220,6 +1225,9 @@ bool GSplit() {
 
 bool ReleaseHold() {
     return release_hold.load(std::memory_order_relaxed);
+}
+bool FreezeSim() {
+    return freeze_sim.load(std::memory_order_relaxed);
 }
 bool SegBarrierOff() {
     return seg_barrier_off.load(std::memory_order_relaxed);

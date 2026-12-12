@@ -134,6 +134,9 @@ bool CutAfterPass();
 [[nodiscard]] u32 SegCap();
 /// C3 kill experiment (/test_delay?seg_barrier_off=1, test only): pre-recorded segments start without the full barrier
 [[nodiscard]] bool SegBarrierOff();
+/// Frozen-input equivalence test (/test_delay?extra_frames=1&freeze_sim=1, test only): the extra-frame loop renders the last tick again and again, its camera
+/// not extrapolated, and ignores the game's next request (the game waits on it: the simulation stands still) until freeze_sim=0
+[[nodiscard]] bool FreezeSim();
 [[nodiscard]] bool NoSignalCut();
 [[nodiscard]] bool FurEarly();
 /// The G-buffer worker pass split in two chunks for both pass workers (TLG_VKB_PAR_GSPLIT, default 1; /test_delay?gsplit=0|1 for the A/B)
