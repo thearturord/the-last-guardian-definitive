@@ -252,7 +252,7 @@ void EmitContext::DefineBufferProperties() {
         if (buffer.offset_row != ~0u) {
             // tlg L5: the binding's byte offset and size from the draw's row
             if (!Sirit::ValidId(row_base)) {
-                row_base = OpLoad(U32[1], OpAccessChain(TypePointer(spv::StorageClass::PushConstant, U32[1]), push_data_block, ConstU32(PushData::RowBaseIndex)));
+                row_base = LoadRowBase();
             }
             const Id rows_pointer{TypePointer(spv::StorageClass::StorageBuffer, U32[1])};
             const Id at{OpIAdd(U32[1], row_base, ConstU32(buffer.offset_row))};
@@ -349,7 +349,7 @@ void EmitContext::DefineInputs() {
             base_vertex =
                 DefineVariable(U32[1], spv::BuiltIn::BaseVertex, spv::StorageClass::Input);
         }
-        if (info.loads.Get(IR::Attribute::BaseInstance)) {
+        if (info.loads.Get(IR::Attribute::BaseInstance) || profile.row_base_from_draw) { // tlg G1: the row base is the draw's base instance
             base_instance =
                 DefineVariable(U32[1], spv::BuiltIn::BaseInstance, spv::StorageClass::Input);
         }
@@ -669,6 +669,11 @@ void EmitContext::DefineOutputs() {
                 ++num_attrs;
             }
 
+            if (profile.row_base_from_draw) { // tlg G1
+                row_base_out = DefineOutput(U32[1], RowBaseLocation);
+                Decorate(row_base_out, spv::Decoration::Flat);
+                Name(row_base_out, "row_base_out");
+            }
             if (VertexMotion()) {
                 motion_out_cur = DefineOutput(F32[4], MotionVectors::CurrentLocation);
                 motion_out_prev = DefineOutput(F32[4], MotionVectors::PreviousLocation);
@@ -767,6 +772,11 @@ void EmitContext::DefineOutputs() {
             Name(id, fmt::format("frag_color{}", i));
             frag_outputs[i] = GetAttributeInfo(num_format, id, num_components, true);
             ++num_render_targets;
+        }
+        if (profile.row_base_from_draw) { // tlg G1: the row base from the vertex stage
+            row_base_in = DefineInput(U32[1], RowBaseLocation);
+            Decorate(row_base_in, spv::Decoration::Flat);
+            Name(row_base_in, "row_base_in");
         }
         if (FragmentMotion() && !Sirit::ValidId(frag_outputs[MotionVectors::Output].id)) {
             motion_frag_out = DefineOutput(F32[4], MotionVectors::Output);
@@ -973,7 +983,7 @@ std::pair<Id, Id> EmitContext::BufferAliasHere(const BufferDefinition& buffer, P
         const auto& spv = buffer.aliases[a];
         return {spv.id, spv.pointer_type};
     }
-    const Id row_base{OpLoad(U32[1], OpAccessChain(TypePointer(spv::StorageClass::PushConstant, U32[1]), push_data_block, ConstU32(PushData::RowBaseIndex)))};
+    const Id row_base{LoadRowBase()};
     const Id index{OpIAdd(U32[1], row_base, ConstU32(buffer.indexed_row))};
     const Id slot{OpLoad(U32[1], OpAccessChain(TypePointer(spv::StorageClass::StorageBuffer, U32[1]), indexed_table, u32_zero_value, index))};
     Decorate(slot, spv::Decoration::NonUniform);
@@ -1026,7 +1036,7 @@ void EmitContext::DefineIndexedResources() {
     if (!indexed_table.value) {
         return;
     }
-    const Id row_base{OpLoad(U32[1], OpAccessChain(TypePointer(spv::StorageClass::PushConstant, U32[1]), push_data_block, ConstU32(PushData::RowBaseIndex)))};
+    const Id row_base{LoadRowBase()};
     const Id rows_pointer{TypePointer(spv::StorageClass::StorageBuffer, U32[1])};
     for (auto& buffer : buffers) {
         if (buffer.indexed_row == ~0u) {

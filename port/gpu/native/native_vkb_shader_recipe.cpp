@@ -343,9 +343,9 @@ struct Replay {
     Replay& operator=(const Replay&) = delete;
 };
 
-/// R2 (native_vkb_graphics.cpp, CompileStage): the game keeps a record-mode graphics stage under salt 1
+/// R2 (native_vkb_graphics.cpp, CompileStage): the game keeps a record-mode graphics stage under salt 1, and its draw-row twin (GPU-driven shadows G1) under salt 2
 bool RecordMode(const Recipe& rc) {
-    return rc.kind == 0 && rc.salt == 1;
+    return rc.kind == 0 && (rc.salt == 1 || rc.salt == 2);
 }
 
 /// The profile the game translates the stage with: a record-mode stage takes the record profile (the folder's profile with the constant
@@ -354,6 +354,9 @@ VkbShader::Profile StageProfile(const Recipe& rc, const VkbShader::Profile& prof
     VkbShader::Profile p = profile;
     if (RecordMode(rc)) {
         p.constant_offsets = true;
+    }
+    if (rc.kind == 0 && rc.salt == 2) {
+        p.row_base_from_draw = true; // G1: the row base from the draw (the game's row_profile); before 2026-12-12 these were translated as plain stages
     }
     return p;
 }

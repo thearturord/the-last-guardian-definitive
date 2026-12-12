@@ -82,6 +82,9 @@ struct SwVertexRuntimeInfo {
 /// tlg: object motion vectors for temporal upscaling. G-buffer vertex shaders store their
 /// clip-space positions per referenced vertex and read the previous frame's; the
 /// fragment shader writes the screen-space difference to an extra color attachment.
+/// tlg G1: the flat varying that carries the draw's row base from the vertex to the pixel stage (row_base_from_draw)
+constexpr u32 RowBaseLocation = 29;
+
 struct MotionVectors {
     static constexpr u32 CurrentLocation = 30;  ///< varying: current clip position
     static constexpr u32 PreviousLocation = 31; ///< varying: previous clip position, z = valid
