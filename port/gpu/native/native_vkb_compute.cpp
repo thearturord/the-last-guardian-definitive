@@ -1259,6 +1259,9 @@ void Record(u64 ctx, u64 shader, Variant& v, u32 x, u32 y, u32 z, u64 indirect_a
     const std::array<float, 2> aa_jitter = aa_combine ? Core::Vkb::Aa::OnCombineQueued() : std::array<float, 2>{};
     const bool aa_cut = fg_combine && Core::Vkb::Aa::TakeFrameCut(); // K4: the frame's camera cut, taken in game order with its jitter
     auto fg_camera = fg_combine ? Core::Vkb::FgCamera::Take(aa_cut) : nullptr; // F2b G2: its camera for DLSS frame generation (null when FG is off)
+    if (v.info->pgm_hash == Core::Vkb::Aa::CombineCs) {
+        Stream::NoPrerecordNext(); // COORD-1212 C3: the AA / FG combine reads the timeline value (never recorded ahead)
+    }
     Stream::Defer(Stream::Work::Dispatch, [aa_jitter, aa_cut, fg_camera = std::move(fg_camera), dump_views = std::move(dump_views), dump_buffers, uses = std::move(uses), gds_inits = std::move(gds_inits), buffer_infos = std::move(buffer_infos), image_infos = std::move(image_infos),
                                            sampler_infos = std::move(sampler_infos), image_types = std::move(image_types), pipeline = v.pipeline, layout = v.pipeline_layout, push,
                                            args_buffer, args_offset, x, y, z, sid = Rd<u64>(shader, 0x10), hash = v.info->pgm_hash,

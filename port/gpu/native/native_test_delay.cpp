@@ -111,6 +111,8 @@ std::atomic<bool> cut_after_pass{[] { const char* e = std::getenv("TLG_TEST_CUT_
 const bool release_hold_default = [] { const char* e = std::getenv("TLG_VKB_RELEASE_AT_SUBMIT"); return e == nullptr || e[0] != '0'; }();
 std::atomic<bool> release_hold{release_hold_default};
 std::atomic<bool> ahead_past_hold{false};
+const bool prerecord_default = [] { const char* e = std::getenv("TLG_COORD_PRERECORD"); return e != nullptr && e[0] == '1'; }();
+std::atomic<bool> prerecord{prerecord_default}; ///< COORD-1212 C3 (live: /test_delay?prerecord=0/1)
 std::atomic<bool> splice_ahead{[] { const char* e = std::getenv("TLG_VKB_SPLICE_AHEAD"); return e == nullptr || e[0] != '0'; }()}; // DEFAULT since 2026-12-02 (owner)
 std::atomic<u32> gchunks{[] { const char* e = std::getenv("TLG_VKB_PAR_GCHUNKS"); return e != nullptr ? static_cast<u32>(std::atoi(e)) : 2u; }()};
 std::atomic<bool> gsplit{[] { const char* e = std::getenv("TLG_VKB_PAR_GSPLIT"); return e == nullptr || e[0] != '0'; }()};
@@ -474,6 +476,7 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
         skip_shadows.store(0, std::memory_order_relaxed);
         release_hold.store(release_hold_default, std::memory_order_relaxed);
         ahead_past_hold.store(false, std::memory_order_relaxed);
+        prerecord.store(prerecord_default, std::memory_order_relaxed);
         no_cs_waw.store(false, std::memory_order_relaxed);
         sched_all.store(false, std::memory_order_relaxed);
         drop_count.store(0, std::memory_order_release);
@@ -556,6 +559,9 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     }
     if (const auto it = p.find("release_hold"); it != p.end()) {
         release_hold.store(it->second == "1", std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("prerecord"); it != p.end()) {
+        prerecord.store(it->second == "1", std::memory_order_relaxed);
     }
     if (const auto it = p.find("ahead_past_hold"); it != p.end()) {
         ahead_past_hold.store(it->second == "1", std::memory_order_relaxed);
@@ -1187,6 +1193,9 @@ bool GSplit() {
 
 bool ReleaseHold() {
     return release_hold.load(std::memory_order_relaxed);
+}
+bool Prerecord() {
+    return prerecord.load(std::memory_order_relaxed);
 }
 bool AheadPastHold() {
     return ahead_past_hold.load(std::memory_order_relaxed);

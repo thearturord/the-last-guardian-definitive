@@ -1305,7 +1305,7 @@ vk::DescriptorSet BigDescriptorSet(vk::DescriptorSetLayout set_layout) {
     thread_local vk::DescriptorPool current{};
     const auto device = instance->GetDevice();
     const auto fresh = [&]() -> vk::DescriptorPool {
-        if (!used.empty() && Stream::CompletedValue() >= used.front().last_value) {
+        if (!used.empty() && Stream::CompletedValue() >= Stream::ResolveValue(used.front().last_value)) {
             const vk::DescriptorPool pool = used.front().pool;
             used.pop_front();
             (void)device.resetDescriptorPool(pool);
@@ -1331,7 +1331,7 @@ vk::DescriptorSet BigDescriptorSet(vk::DescriptorSetLayout set_layout) {
             c_big_sets.fetch_add(1, std::memory_order_relaxed);
             return set;
         }
-        used.push_back({current, Stream::RecordingValue()}); // full: its sets go out with this submission at the latest
+        used.push_back({current, Stream::RecordingValueOrTicket()}); // full: its sets go out with this submission at the latest (C3: a ticket until its release)
         current = fresh();
     }
     return {};
@@ -2623,6 +2623,7 @@ void Record(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u
     job->pipeline = v.pipeline->Handle();
     job->pipeline_row = v.row_twin != nullptr ? v.row_twin->pipeline->Handle() : vk::Pipeline{};
     job->depth_format = v.depth_format;
+    job->no_prerecord = v.has_ps && v.ps.info && v.ps.info->pgm_hash == Core::Vkb::Aa::UpscalePs; // C3: the final quad (the AA notes its timeline value)
     job->layout = v.pipeline->GetLayout();
     job->push_descriptors = v.pipeline->UsesPushDescriptors();
     job->set_layout = v.pipeline->GetDescriptorSetLayout();
@@ -3668,6 +3669,7 @@ void FlushBatchHere() {
     if (Core::Vkb::Indirect::On() && Core::G0Census::ClassOfPass(t_batch->pass) == Core::G0Census::Shadow) {
         PlanIndirect(*t_batch);
     }
+    t_batch->no_prerecord = Core::Vkb::Indirect::Mode() == 2; // (C3: G2's verify reads the timeline value)
     std::unique_ptr<Stream::Job> job{t_batch};
     t_batch = nullptr;
     Stream::EnqueueNoHook(std::move(job));

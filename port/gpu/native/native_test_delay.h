@@ -124,6 +124,8 @@ bool CutAfterPass();
 /// run-ahead placeholders allowed while work is held (order not kept: bound only)
 [[nodiscard]] bool ReleaseHold();
 [[nodiscard]] bool AheadPastHold();
+/// COORD-1212 C3 (TLG_COORD_PRERECORD=1, live /test_delay?prerecord=0/1): held work recorded ahead
+[[nodiscard]] bool Prerecord();
 /// The G-buffer worker pass split in two chunks for both pass workers (TLG_VKB_PAR_GSPLIT, default 1; /test_delay?gsplit=0|1 for the A/B)
 [[nodiscard]] bool GSplit();
 /// How many chunks a split G-buffer pass gets (TLG_VKB_PAR_GCHUNKS, default 2; /test_delay?gchunks=N; capped by the pass workers)

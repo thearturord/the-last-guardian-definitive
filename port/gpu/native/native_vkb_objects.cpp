@@ -3713,6 +3713,7 @@ void R3dStaleCheck(const std::string& label) {
     if (vmaCreateBuffer(instance->GetAllocator(), &ci, &alloc, &host, &allocation, &info) != VK_SUCCESS || info.pMappedData == nullptr) {
         return;
     }
+    Stream::NoPrerecordNext(); // COORD-1212 C3: its recording reads the exact timeline value (readback / copy slot)
     Stream::Defer(Stream::Work::Other, [items, host, allocation, mapped = info.pMappedData, label](vk::CommandBuffer cmd) {
         const vk::MemoryBarrier2 barrier{.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands, .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
                                          .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands, .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite};
@@ -3857,6 +3858,7 @@ void StagingCopied(u64 texture_id, u32 sub) {
         slot.value = ~0ull, slot.serial = serial;
         buffer = slot.buffer;
     }
+    Stream::NoPrerecordNext(); // COORD-1212 C3: its recording reads the exact timeline value (readback / copy slot)
     Stream::Defer(Stream::Work::Copy, [image, buffer, width, height, depth, mip, layer, index, serial, key = std::pair<u64, u32>{texture_id, sub}](vk::CommandBuffer cmd) {
         Stream::Hazard(cmd, {Stream::ImageUse(image, false)});
         const vk::BufferImageCopy region{.imageSubresource = {vk::ImageAspectFlagBits::eColor, mip, layer, 1}, .imageExtent = {width, height, depth}};
@@ -4938,6 +4940,7 @@ bool CopyBuffer(u64 destination, u64 source, u64 bytes) {
         return false;
     }
     Stream::NoteBytes(Stream::Work::CopyBuffer, bytes);
+    Stream::NoPrerecordNext(); // COORD-1212 C3: its recording reads the exact timeline value (readback / copy slot)
     Stream::Defer(Stream::Work::CopyBuffer, [from, to, bytes, fur_traced, destination](vk::CommandBuffer cmd) {
         Stream::Hazard(cmd, {Stream::BufferUse(from.buffer, from.offset, bytes, false), Stream::BufferUse(to.buffer, to.offset, bytes, true)});
         cmd.copyBuffer(from.buffer, to.buffer, vk::BufferCopy{from.offset, to.offset, bytes});

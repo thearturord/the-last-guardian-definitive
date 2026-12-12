@@ -524,12 +524,36 @@ struct Rec {
     std::vector<std::pair<u64, u64>> touched; ///< U1: (handle, generation) of what the current command buffer's commands touched (open addressing, reset by generation)
     u64 census_generation = 0;
     u64 value = 0; ///< R4a: the timeline value of the submission this thread records (0: the shared recorder, which takes the next value at its submit)
+    u64 ticket = 0; ///< COORD-1212 C3: a pre-recorded segment's ticket while its value is not known (0: none)
 };
 Rec shared_rec;
 thread_local Rec* t_rec = &shared_rec;
+/// COORD-1212 C3: tickets stand for the value of a pre-recorded segment until its release (TicketBase + segment id; ticket_values: its value, 0 until known)
+constexpr u64 TicketBase = 1ull << 62;
+std::array<std::atomic<u64>, 8192> ticket_values{};
+thread_local bool t_ticket_ok = false; ///< the caller of RecValue takes a ticket (a lifetime it resolves later)
+struct PrerecSegment;
+std::unordered_map<const void*, PrerecSegment*> token_segment; ///< (resolver) C3: the segment of each held token
+std::atomic<u64> c_prerec_ticket_uses{0}, c_prerec_value_unhandled{0}, c_prerec_stage_skipped{0};
+std::atomic<u64> c_prerec_jobs{0}, c_prerec_segments{0}, c_prerec_old_way{0}, c_prerec_cut_queue{0}, c_prerec_cut_mark{0}, c_prerec_cut_submit{0}, c_prerec_cut_old{0},
+    c_prerec_cut_cap{0}, c_prerec_released{0}, c_prerec_submit_wait_us{0}, c_prerec_open_query_at_release{0}, c_prerec_rec_us{0};
+std::array<std::atomic<u64>, 6> c_prerec_old_by{}; ///< C3: held the old way because: 0 query job, 1 inside an open query, 2 no_prerecord, 3 not locked / placeholder / token, 4 debugger mode, 5 other
+thread_local bool t_no_prerecord_next = false;
+void PrerecClose(std::atomic<u64>& why); ///< C3 (resolver): the open segment ends
 /// the timeline value the command buffer being recorded will signal
 u64 RecValue() {
+    if (t_rec->value == 0 && t_rec->ticket != 0) [[unlikely]] { // C3: recorded ahead, its value comes at the release
+        (t_ticket_ok ? c_prerec_ticket_uses : c_prerec_value_unhandled).fetch_add(1, std::memory_order_relaxed); // (unhandled must stay 0: such a job is excluded)
+        return t_rec->ticket;
+    }
     return t_rec->value != 0 ? t_rec->value : next_value.load(std::memory_order_relaxed) + 1;
+}
+u64 ResolveTicket(u64 v) {
+    if (v < TicketBase) {
+        return v;
+    }
+    const u64 r = ticket_values[(v - TicketBase) & 8191].load(std::memory_order_acquire);
+    return r != 0 ? r : ~0ull;
 }
 void FullBarrierLocked(vk::CommandBuffer cmd) {
     const vk::MemoryBarrier2 barrier{.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands, .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
@@ -1437,6 +1461,7 @@ u64 SubmitImpl(u32 queue, Snapshot* snap) {
     }
     if (Recorders() > 1 && on_recorder && t_rec == &shared_rec) {
         Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::GameSubmitReach, 0, queue);
+        PrerecClose(c_prerec_cut_submit); // C3: a game submit ends the open segment (a release takes whole segments; nothing when none is open)
         std::vector<std::unique_ptr<Job>> released = TakeReleased(queue);
         if (const u32 trace_seq = Core::QueryTrace::CurrentSubmit(); trace_seq != 0) {
             TraceQueryUnit(trace_seq, released); // query round trip trace (TLG_QUERY_TRACE=1, off): this submission's content
@@ -1585,6 +1610,46 @@ u64 LastValue() {
 }
 u64 RecordingValue() {
     return RecValue();
+}
+namespace {
+nlohmann::json PrerecordReport(const Core::DebugServer::Params&) {
+    return {{"on", PrerecordOn()},
+            {"jobs_recorded_ahead", c_prerec_jobs.load()},
+            {"jobs_held_the_old_way", c_prerec_old_way.load()},
+            {"old_way_because", {{"query_job", c_prerec_old_by[0].load()}, {"inside_open_query", c_prerec_old_by[1].load()}, {"no_prerecord", c_prerec_old_by[2].load()},
+                                 {"unlocked_placeholder_token", c_prerec_old_by[3].load()}, {"debugger", c_prerec_old_by[4].load()}, {"other", c_prerec_old_by[5].load()}}},
+            {"segments", c_prerec_segments.load()},
+            {"segments_released", c_prerec_released.load()},
+            {"cuts", {{"queue_change", c_prerec_cut_queue.load()}, {"mark", c_prerec_cut_mark.load()}, {"game_submit", c_prerec_cut_submit.load()},
+                      {"old_way_job", c_prerec_cut_old.load()}, {"cap", c_prerec_cut_cap.load()}}},
+            {"lane_record_ms", c_prerec_rec_us.load() / 1000.0},
+            {"lane_submit_ms_incl_value_order_wait", c_prerec_submit_wait_us.load() / 1000.0},
+            {"ticket_uses", c_prerec_ticket_uses.load()},
+            {"value_reads_unhandled_must_be_0", c_prerec_value_unhandled.load()},
+            {"staging_given_up_in_lanes", c_prerec_stage_skipped.load()},
+            {"releases_inside_an_open_query", c_prerec_open_query_at_release.load()}};
+}
+} // namespace
+bool PrerecordOn() {
+    static const bool registered = [] {
+        Core::DebugServer::Register("/prerecord", "COORD-1212 C3 (TLG_COORD_PRERECORD=1, live /test_delay?prerecord=): held work recorded ahead: jobs, segments, cuts, lane times, checks",
+                                    PrerecordReport);
+        return true;
+    }();
+    (void)registered;
+    return Core::TestDelay::Prerecord();
+}
+u64 RecordingValueOrTicket() {
+    t_ticket_ok = true;
+    const u64 v = RecValue();
+    t_ticket_ok = false;
+    return v;
+}
+u64 ResolveValue(u64 value) {
+    return ResolveTicket(value);
+}
+void NoPrerecordNext() {
+    t_no_prerecord_next = true;
 }
 
 u64 CompletedValue() {
@@ -1822,6 +1887,235 @@ std::array<std::atomic<u64>, 65> c_held_by_queue{};
 size_t HeldCount() {
     return held.size();
 }
+// ---------------------------------------------------------------------------------------------------- COORD-1212 C3: held work recorded ahead
+// (TLG_COORD_PRERECORD=1, off; documents/native plan/render-coordination-plan.md). Issue 74 holds a game queue's work until the game's submit of that queue: the GPU
+// must not run it earlier (the game still writes its data between the call and the submit). Before C3 the work was also *recorded* only after that submit, so ~880
+// jobs a frame (heaviest) were recorded between the game's submit and vkQueueSubmit (C0: 2.7-3.2 ms). Now a held job that may be is handed to a pre-recording thread
+// (a lane) at once and recorded into a segment: one command buffer of one game queue, in stream order. A token takes its place among the held work, so holding,
+// releasing, marks and waits work as before. At the release the resolver closes its open submission and gives the segment the next timeline value: the lane submits
+// it in value order (SubmitLocked), with the stream's leading full barrier, so every barrier holds in GPU execution order, whatever order the CPU recorded in; inside
+// a segment, recording order is execution order. A segment ends at a queue change, a mark (signal / wait), the game's submit, a job that stays held the old way and
+// SegmentCap jobs, so a release always takes whole segments. Recorded ahead only: locked work without a query, outside an open query of its queue, not marked
+// no_prerecord (its recording reads the exact timeline value: readbacks, AA, dumps), not in debugger mode. The staging ring and descriptor recycling take a ticket
+// for the segment's value; a pre-recording thread never blocks on the ring (it reads in place instead).
+void RaiseClosed(u64 value);
+struct PrerecSegment {
+    u64 id{};
+    u8 queue{};
+    u32 lane{};
+    u32 jobs{};
+    bool closed{}; ///< (lane) no more jobs
+    std::atomic<u64> value{0}; ///< set at the release
+    Rec rec;
+};
+struct PrerecItem {
+    PrerecSegment* seg{};
+    std::unique_ptr<Job> job; ///< null: the segment is closed
+};
+struct Lane {
+    std::mutex m;
+    std::condition_variable cv;
+    std::deque<PrerecItem> items;
+    std::deque<PrerecSegment*> order; ///< (m) its segments not submitted yet, in the order they were opened
+    Rec home;                         ///< the command pool, and the submitted command buffers until done
+    std::atomic<bool> released{false};
+    bool started{};
+};
+constexpr u32 PrerecLanes = 2, SegmentCap = 256;
+std::array<Lane, PrerecLanes> lanes;
+PrerecSegment* open_seg = nullptr;           ///< (resolver)
+const PrerecSegment* last_released = nullptr; ///< (resolver; compared only: the lane may have submitted and deleted it already)
+u64 last_released_value = 0;                 ///< (resolver) its value
+std::array<bool, 65> held_query_open{};      ///< (resolver) a query began in the queue's held work and has not ended
+u64 next_segment = 0;
+
+void PrerecLaneThread(u32 index);
+void PrerecPost(PrerecSegment* seg, std::unique_ptr<Job> job) {
+    Lane& l = lanes[seg->lane];
+    {
+        std::scoped_lock lock{l.m};
+        l.items.push_back({seg, std::move(job)});
+    }
+    l.cv.notify_one();
+}
+/// (resolver) the open segment ends here
+void PrerecClose(std::atomic<u64>& why) {
+    if (open_seg == nullptr) {
+        return;
+    }
+    why.fetch_add(1, std::memory_order_relaxed);
+    PrerecPost(open_seg, nullptr);
+    open_seg = nullptr;
+}
+/// (resolver, in Hold after the job's layout changes went out) true: `job` is now a token, its real job went to a lane
+bool PrerecTake(std::unique_ptr<Job>& job) {
+    const u8 q = job->queue;
+    if (job->mark != 0) {
+        PrerecClose(c_prerec_cut_mark);
+        return false;
+    }
+    if (job->query != 0) {
+        held_query_open[q] = job->query > 0;
+    }
+    const bool ahead = job->locked && job->query == 0 && !held_query_open[q] && !job->no_prerecord && !job->splice && !job->token && q <= 64 &&
+                       !Core::FrameWalk::DebuggerMode();
+    if (!ahead) {
+        const u32 why = job->query != 0 ? 0u : held_query_open[q] ? 1u : job->no_prerecord ? 2u : (!job->locked || job->splice || job->token) ? 3u : Core::FrameWalk::DebuggerMode() ? 4u : 5u;
+        c_prerec_old_by[why].fetch_add(1, std::memory_order_relaxed);
+        PrerecClose(c_prerec_cut_old);
+        c_prerec_old_way.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    if (open_seg != nullptr && open_seg->queue != q) {
+        PrerecClose(c_prerec_cut_queue);
+    } else if (open_seg != nullptr && open_seg->jobs >= SegmentCap) {
+        PrerecClose(c_prerec_cut_cap);
+    }
+    if (open_seg == nullptr) {
+        open_seg = new PrerecSegment;
+        open_seg->id = ++next_segment;
+        open_seg->queue = q;
+        open_seg->lane = q == Core::Vkb::GraphicsQueue ? 0u : 1u;
+        ticket_values[open_seg->id & 8191].store(0, std::memory_order_release);
+        c_prerec_segments.fetch_add(1, std::memory_order_relaxed);
+        Lane& l = lanes[open_seg->lane];
+        {
+            std::scoped_lock lock{l.m}; // (known to its lane from the start: it submits its segments in value order, see PrerecLaneThread)
+            l.order.push_back(open_seg);
+        }
+        if (!l.started) {
+            l.started = true;
+            std::thread{PrerecLaneThread, open_seg->lane}.detach();
+        }
+    }
+    auto token = std::make_unique<TransitionJob>();
+    token->token = true;
+    token->queue = q;
+    token->work = job->work;
+    token->coord_id = job->coord_id;
+    token_segment.emplace(token.get(), open_seg);
+    ++open_seg->jobs;
+    c_prerec_jobs.fetch_add(1, std::memory_order_relaxed);
+    PrerecPost(open_seg, std::move(job));
+    job = std::move(token);
+    return true;
+}
+/// (resolver) a released token: its segment gets the next value (once), after what the resolver put in the stream so far
+void PrerecRelease(Job* token) {
+    const auto it = token_segment.find(token);
+    if (it == token_segment.end()) {
+        return;
+    }
+    PrerecSegment* seg = it->second;
+    token_segment.erase(it);
+    if (seg == last_released) {
+        Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Add, token->coord_id, last_released_value);
+        return;
+    }
+    last_released = seg;
+    if (seg == open_seg) {
+        PrerecClose(c_prerec_cut_submit); // (a release takes whole segments: the open one ends here)
+    }
+    if (open_query) {
+        c_prerec_open_query_at_release.fetch_add(1, std::memory_order_relaxed); // (D4-10: the engine's query runs on past this release; its draws here are not in it)
+    }
+    (void)CloseSubmission();
+    const u64 value = next_value.fetch_add(1, std::memory_order_relaxed) + 1;
+    RaiseClosed(value); // (Drain waits until it is on the queue)
+    ticket_values[seg->id & 8191].store(value, std::memory_order_release);
+    last_released_value = value;
+    Lane& l = lanes[seg->lane];
+    seg->value.store(value, std::memory_order_release); // (from here on the lane may submit and delete it: seg is not touched after the notify below)
+    Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Add, token->coord_id, value);
+    c_prerec_released.fetch_add(1, std::memory_order_relaxed);
+    {
+        std::scoped_lock lock{l.m};
+        l.released.store(true, std::memory_order_release);
+    }
+    l.cv.notify_one();
+}
+void PrerecSubmit(Lane& l, PrerecSegment* seg, u64 value) {
+    {
+        std::scoped_lock stage_lock{stage_mutex}; // its staging regions now carry its value
+        const u64 ticket = TicketBase + seg->id;
+        for (StageRegion& r : stage_in_flight) {
+            if (r.value == ticket) {
+                r.value = value;
+            }
+        }
+    }
+    t_rec = &seg->rec;
+    t_rec->value = value;
+    const u64 w0 = RecNs();
+    (void)SubmitLocked(); // in value order (its first barrier covers everything before it on the queue)
+    c_prerec_submit_wait_us.fetch_add((RecNs() - w0) / 1000, std::memory_order_relaxed);
+    for (auto& f : seg->rec.in_flight) {
+        l.home.in_flight.push_back(f);
+    }
+    t_rec = &l.home;
+    Collect();
+}
+void PrerecLaneThread(u32 index) {
+    Common::SetCurrentThreadName(index == 0 ? "vkb:Held1" : "vkb:Held2");
+    on_recorder = true;
+    Lane& l = lanes[index];
+    t_rec = &l.home;
+    MakePool();
+    PrerecSegment* recording = nullptr;
+    // The next segment to submit: the released one with the lowest value, once it is recorded. Segments of different game queues are released out of the order they
+    // were opened in (a compute queue's work may wait for the graphics submit while another queue's goes at its own), and the submissions go to the queue in value
+    // order: submitting a higher value first would wait for a lower one this lane has not recorded yet (the deadlock of 2026-12-12).
+    const auto next_to_submit = [&]() -> PrerecSegment* {
+        PrerecSegment* best = nullptr;
+        u64 best_value = ~0ull;
+        for (PrerecSegment* s : l.order) {
+            const u64 v = s->value.load(std::memory_order_acquire);
+            if (v != 0 && v < best_value) {
+                best_value = v, best = s;
+            }
+        }
+        return best != nullptr && best->closed ? best : nullptr;
+    };
+    for (;;) {
+        PrerecItem item;
+        {
+            std::unique_lock lock{l.m};
+            l.cv.wait(lock, [&] { return !l.items.empty() || next_to_submit() != nullptr; });
+            l.released.store(false, std::memory_order_relaxed);
+            while (PrerecSegment* seg = next_to_submit()) {
+                std::erase(l.order, seg);
+                lock.unlock();
+                PrerecSubmit(l, seg, seg->value.load(std::memory_order_acquire));
+                delete seg;
+                lock.lock();
+            }
+            if (l.items.empty()) {
+                continue;
+            }
+            item = std::move(l.items.front());
+            l.items.pop_front();
+        }
+        PrerecSegment* seg = item.seg;
+        if (seg != recording) {
+            recording = seg;
+            seg->rec.pool = l.home.pool; // (this thread's pool)
+            seg->rec.ticket = TicketBase + seg->id;
+        }
+        if (!item.job) {
+            std::scoped_lock lock{l.m};
+            seg->closed = true;
+            continue;
+        }
+        t_rec = &seg->rec;
+        const u64 r0 = RecNs();
+        t_preparing = nullptr;
+        RunJob(*item.job);
+        c_prerec_rec_us.fetch_add((RecNs() - r0) / 1000, std::memory_order_relaxed);
+        item.job.reset();
+        t_rec = &l.home;
+    }
+}
+
 bool Holds(const Job& job) {
     return ReleaseAtSubmitOn() && (job.locked || job.mark != 0) && job.queue <= 64;
 }
@@ -1939,6 +2233,13 @@ bool Hold(std::unique_ptr<Job>& job, Emit&& emit) {
         t->transitions.swap(job->transitions);
         emit(std::move(t));
     }
+    if (Recorders() > 1 && t_rec == &shared_rec) {
+        if (PrerecordOn()) { // COORD-1212 C3: recorded ahead by a lane, a token held in its place
+            (void)PrerecTake(job);
+        } else if (open_seg != nullptr) {
+            PrerecClose(c_prerec_cut_old); // (switched off live: the open segment ends before this job)
+        }
+    }
     const u8 q = job->queue;
     if (job->mark == MarkSignal) {
         if (held_count[q] == 0) {
@@ -1964,6 +2265,7 @@ bool Hold(std::unique_ptr<Job>& job, Emit&& emit) {
         c_held_most.store(held.size(), std::memory_order_relaxed);
     }
     if (held.size() >= MaxHeld) {
+        PrerecClose(c_prerec_cut_submit); // (C3: everything goes now: the open segment ends)
         WarnEarly("too much held work");
         std::deque<Held> all;
         all.swap(held);
@@ -2061,6 +2363,10 @@ u64 CloseSubmission() {
     return value;
 }
 void AddToSubmission(std::unique_ptr<Job> job) {
+    if (job->token) [[unlikely]] { // COORD-1212 C3: a released token: its segment (recorded ahead) gets its place and value here
+        PrerecRelease(job.get());
+        return;
+    }
     if (open_worker == nullptr) {
         open_value = next_value.fetch_add(1, std::memory_order_relaxed) + 1;
         open_worker = &workers[open_value % Recorders()];
@@ -2653,6 +2959,10 @@ void EnqueueImpl(std::unique_ptr<Job> job) {
     }
     c_jobs.fetch_add(1, std::memory_order_relaxed);
     TagQueue(*job); // issue 74 (before a splice takes it: its queue was taken where it was made)
+    if (t_no_prerecord_next) [[unlikely]] { // C3
+        job->no_prerecord = true;
+        t_no_prerecord_next = false;
+    }
     if (Core::Vkb::CoordTrace::Armed()) [[unlikely]] { // COORD-1212 trace: the job enters the stream
         job->coord_id = Core::Vkb::CoordTrace::NewId();
         const u64 a = static_cast<u64>(job->work) | static_cast<u64>(job->queue) << 8 | static_cast<u64>(job->mark) << 16 | static_cast<u64>(job->locked) << 24 |
@@ -2798,6 +3108,19 @@ void Drain() {
 }
 
 void Wait(u64 value) {
+    if (value >= TicketBase) [[unlikely]] { // C3: a ticket: its value once released (a wait before the release is not expected: counted, bounded)
+        const auto t0 = std::chrono::steady_clock::now();
+        u64 real = ResolveTicket(value);
+        while (real == ~0ull && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(1)) {
+            std::this_thread::yield();
+            real = ResolveTicket(value);
+        }
+        if (real == ~0ull) {
+            c_prerec_value_unhandled.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        value = real;
+    }
     if (instance == nullptr || value == 0) {
         return;
     }
@@ -3098,7 +3421,11 @@ bool StageRead(vk::Buffer& buffer, u64& offset, u64 size) {
     }
     size = copy_size; // the ring space and the copy below are for the copied range
     std::unique_lock stage_lock{stage_mutex}; // R4a: the ring, its regions and its stamps are shared by the recording threads
+    t_ticket_ok = true;
     const u64 mine = RecValue();
+    t_ticket_ok = false;
+    const u64 head_before = stage_head;
+    boost::container::small_vector<StageRegion, 8> popped; // C3: restored when a pre-recording thread gives the copy up
     u64 at = (stage_head + 255) & ~255ull;
     if (at + size > StageBytes) {
         at = 0;
@@ -3117,7 +3444,17 @@ bool StageRead(vk::Buffer& buffer, u64& offset, u64 size) {
             break;
         }
         wait_for = std::max(wait_for, r.value);
+        popped.push_back(r);
         stage_in_flight.pop_front();
+    }
+    if (t_rec->ticket != 0 && wait_for != 0 && (wait_for >= TicketBase || CompletedValue() < wait_for)) [[unlikely]] {
+        // C3: a pre-recording thread never waits here (the submission it would wait for may wait in value order for a segment of this thread): read in place
+        for (auto it = popped.rbegin(); it != popped.rend(); ++it) {
+            stage_in_flight.push_front(*it);
+        }
+        stage_head = head_before;
+        c_prerec_stage_skipped.fetch_add(1, std::memory_order_relaxed);
+        return false;
     }
     stage_head = at + size;
     stage_in_flight.push_back({at, at + size, mine}); // reserved now; the wait below runs without the lock (the submission it waits for may be another recording thread's)
