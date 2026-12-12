@@ -3875,6 +3875,7 @@ void StagingCopied(u64 texture_id, u32 sub) {
     c_staging_copies.fetch_add(1, std::memory_order_relaxed);
 }
 
+void Rb0NoteStaging(const std::string& shape, bool newest, bool waited, u64 us, u64 age); // RB0 census part 2 (below)
 bool StagingRead(u64 texture_id, u32 sub, u8* out, u32 row_pitch, u32 depth_pitch) {
     StagingCopy copy;
     u32 width = 0, height = 0, depth = 1, texel = 0;
@@ -3904,7 +3905,14 @@ bool StagingRead(u64 texture_id, u32 sub, u8* out, u32 row_pitch, u32 depth_pitc
     if (!newest) {
         c_staging_older.fetch_add(1, std::memory_order_relaxed);
     }
+    const bool rb0 = Rb0On();
+    const u64 rb0_done = rb0 ? Stream::CompletedValue() : 0;
+    const auto rb0_t0 = std::chrono::steady_clock::now();
     Stream::Wait(copy.value);
+    if (rb0) [[unlikely]] { // RB0 census part 2: does this CPU read block, and for how long (only a real block is counted)
+        const u64 us = rb0_done < copy.value ? static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - rb0_t0).count()) : 0;
+        Rb0NoteStaging(fmt::format("{}x{}x{} {}", width, height, depth, vk::to_string(format)), newest, rb0_done < copy.value, us, Stream::LastValue() - copy.value);
+    }
     // tier-1-readback-findings.md D4-04: the allocation may be host-visible without being host-coherent; the GPU's writes are visible to this read only after an invalidate
     // (a no-op on coherent memory)
     vmaInvalidateAllocation(instance->GetAllocator(), copy.allocation, 0, VK_WHOLE_SIZE);
@@ -4902,6 +4910,10 @@ struct Rb0Pending {
     std::shared_ptr<std::atomic<u64>> value;
 };
 std::mutex rb0_mutex;
+struct Rb0Staging {
+    u64 reads{}, older{}, waited{}, wait_us{}, max_wait_us{}, age_values{};
+};
+std::map<std::string, Rb0Staging> rb0_staging; ///< RB0 part 2: StagingRead by texture shape and format
 std::map<u64, Rb0Site_> rb0_sites;       ///< (kind << 48 | caller)
 std::map<u64, Rb0Pending> rb0_pending;   ///< destination -> the last copy into it not read yet
 u64 rb0_first_submit = ~0ull;
@@ -4930,7 +4942,13 @@ nlohmann::json Rb0Report(const Core::DebugServer::Params&) {
                          {"into_engine_memory", s.in_place}, {"into_our_device_copy", s.device_dst}, {"overwritten_before_any_map", s.replaced_unread},
                          {"pending_unread_now", u != unread.end() ? u->second.first : 0}, {"first_map_readers", cons}});
     }
-    return {{"on", Rb0On()}, {"frames", frames}, {"sites", sites}};
+    nlohmann::json staging = nlohmann::json::array();
+    for (const auto& [shape, st] : rb0_staging) {
+        staging.push_back({{"texture", shape}, {"reads", st.reads}, {"reads_per_frame", frames ? static_cast<double>(st.reads) / frames : 0.0}, {"older_copy_used", st.older},
+                           {"cpu_blocked", st.waited}, {"blocked_ms_total", st.wait_us / 1000.0}, {"blocked_us_max", st.max_wait_us},
+                           {"blocked_ms_per_frame", frames ? st.wait_us / 1000.0 / frames : 0.0}, {"mean_age_values", st.reads ? static_cast<double>(st.age_values) / st.reads : 0.0}});
+    }
+    return {{"on", Rb0On()}, {"frames", frames}, {"sites", sites}, {"staging_reads", staging}};
 }
 } // namespace
 bool Rb0On() {
@@ -4943,6 +4961,19 @@ bool Rb0On() {
         return v;
     }();
     return on;
+}
+void Rb0NoteStaging(const std::string& shape, bool newest, bool waited, u64 us, u64 age) {
+    std::scoped_lock lock{rb0_mutex};
+    Rb0Staging& st = rb0_staging[shape];
+    ++st.reads;
+    st.older += newest ? 0 : 1;
+    st.waited += waited ? 1 : 0;
+    st.wait_us += us;
+    st.max_wait_us = std::max(st.max_wait_us, us);
+    st.age_values += age;
+    if (rb0_first_submit == ~0ull) {
+        rb0_first_submit = GraphicsSubmits();
+    }
 }
 void Rb0Site(u32 kind, u64 caller) {
     t_rb0_kind = kind, t_rb0_caller = caller;
