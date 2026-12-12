@@ -120,6 +120,10 @@ bool CutAfterPass();
 [[nodiscard]] bool GSkip();
 /// Run-ahead placeholders (TLG_VKB_SPLICE_AHEAD, default 1 since 2026-12-02, =0 the resolver waits at each placeholder as before; /test_delay?ahead=0|1): the resolver does not wait at a worker pass still being made
 [[nodiscard]] bool SpliceAhead();
+/// COORD-1212 C2 bounds (live, /test_delay?release_hold=0 / ahead_past_hold=1; ?off restores the defaults): release-at-submit on / off (default: TLG_VKB_RELEASE_AT_SUBMIT);
+/// run-ahead placeholders allowed while work is held (order not kept: bound only)
+[[nodiscard]] bool ReleaseHold();
+[[nodiscard]] bool AheadPastHold();
 /// The G-buffer worker pass split in two chunks for both pass workers (TLG_VKB_PAR_GSPLIT, default 1; /test_delay?gsplit=0|1 for the A/B)
 [[nodiscard]] bool GSplit();
 /// How many chunks a split G-buffer pass gets (TLG_VKB_PAR_GCHUNKS, default 2; /test_delay?gchunks=N; capped by the pass workers)

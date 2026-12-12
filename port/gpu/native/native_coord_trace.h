@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// COORD-1212 C0 / C1 (documents/native plan/render-coordination-plan.md), 2026-12-12: observation-only event trace of the frame stream. Test only: compiled in,
+// inert until armed (/coord_trace?frames=N; ?dump=1 writes the events; ?reset=1). Every job that enters the stream gets an id while armed; its life is logged
+// with one steady-clock time domain: enqueue (thread, kind, game queue, mark, the placeholder it goes into), the resolver taking it, held / released (issue 74),
+// the submission it joins, its recording (thread, submission value) and every resource range it declares to the barrier tracker (Stream::Hazard / UsePass);
+// the resolver's waits at placeholders, run-ahead hand-offs, the game's submits (call and the resolver reaching them), vkQueueSubmit, the GPU interval of each
+// submission (calibrated stamps) and flips. Offline: scratchpad coord_graph.py builds the dependency graph from it.
+#pragma once
+
+#include <atomic>
+
+#include "common/types.h"
+
+namespace Core::Vkb::CoordTrace {
+
+enum Type : u8 {
+    Enq = 1,      ///< id, a: work | queue << 8 | mark << 16 | locked << 24 | is_placeholder << 25 | into_placeholder << 26; b: placeholder id (0: the stream)
+    MoverPush,    ///< id, b: placeholder id (the heap mover put the job into the oldest open placeholder)
+    Resolve,      ///< id (the resolver takes it, in stream order)
+    Hold,         ///< id (held until its queue's game submit)
+    Release,      ///< id (released at a game submit)
+    Add,          ///< id, a: submission value
+    RecBegin,     ///< id, a: submission value (recording thread)
+    RecEnd,       ///< id
+    Use,          ///< id (the job being recorded), a: handle, b: begin, c: end | write << 63
+    QueueSubmit,  ///< a: value
+    GameSubmitCall,  ///< a: queue (the game's thread)
+    GameSubmitReach, ///< a: queue (the resolver reaches the engine's submit job)
+    SpliceReach,  ///< id: placeholder (the resolver reaches it)
+    SpliceLeave,  ///< id: placeholder, a: wait ns
+    Ahead,        ///< id: placeholder, a: the runner's submission value
+    Gpu,          ///< a: value, b: GPU begin (steady ns), c: GPU end
+    Flip,
+    SpliceClose,  ///< id: placeholder (its worker closed it)
+};
+
+extern std::atomic<bool> g_armed;
+[[nodiscard]] inline bool Armed() {
+    return g_armed.load(std::memory_order_relaxed);
+}
+/// A new job id (0 when not armed)
+[[nodiscard]] u32 NewId();
+void Ev(u8 type, u32 id, u64 a = 0, u64 b = 0, u64 c = 0);
+/// The job being recorded on this thread (for Use events)
+void SetCurrent(u32 id);
+[[nodiscard]] u32 Current();
+/// At every flip (counts the armed frames down)
+void NoteFlip();
+
+} // namespace Core::Vkb::CoordTrace

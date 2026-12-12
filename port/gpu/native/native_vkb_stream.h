@@ -76,6 +76,7 @@ struct Job {
     std::atomic<Job*> queue_next{nullptr}; ///< note 60: the lock-free hand-over queue's link
     u64 census_tag{0}, census_program{0}; ///< decoupling stage 2 owner-2 census (/test_delay?own=1): generation | scene, program
     u8 g0_class{0xff}; ///< G0 census (TLG_G0_CENSUS=1): the pass class of the draw it was made for (0xff: none)
+    u32 coord_id{0};   ///< COORD-1212 trace (armed /coord_trace): the job's id (0: not traced)
 };
 /// A2 (note 46; TLG_VKB_JOB_POOL, default on, =0 off): the memory of jobs of one size is reused (a job is made on the engine's thread and freed on the recording thread,
 /// thousands a frame; each was a heap block of several KB)

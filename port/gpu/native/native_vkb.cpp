@@ -34,6 +34,7 @@
 #include "native/native_vkb_side_census.h"
 #include "native/native_vkb_work_census.h"
 #include "native/native_query_trace.h"
+#include "native/native_coord_trace.h"
 
 namespace Core::Vkb {
 
@@ -741,6 +742,7 @@ void FlipNow(const NativeFlip::Request& request) {
         }
     }
     c_flips.fetch_add(1, std::memory_order_relaxed);
+    Core::Vkb::CoordTrace::NoteFlip(); // COORD-1212 trace
 }
 } // namespace
 

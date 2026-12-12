@@ -37,6 +37,7 @@
 #include "native/shadps4/video_core/renderer_vulkan/vk_scheduler.h"
 #include "native/native_query_trace.h"
 #include "native/native_g0_census.h"
+#include "native/native_coord_trace.h"
 
 #include <vk_mem_alloc.h>
 #ifdef _WIN32
@@ -1163,6 +1164,11 @@ bool HoistCopy(vk::Buffer src, u64 src_offset, vk::Buffer dst, u64 dst_offset, u
 }
 thread_local u64 t_job_census_tag = 0, t_job_census_program = 0; ///< owner-2 census: the job being recorded on this thread
 bool Hazard(vk::CommandBuffer cmd, std::span<const Use> uses, Agent agent) {
+    if (Core::Vkb::CoordTrace::Armed()) [[unlikely]] {
+        for (const Use& u : uses) {
+            Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Use, Core::Vkb::CoordTrace::Current(), u.handle, u.begin, u.end | (u.write ? 1ull << 63 : 0ull));
+        }
+    }
     if (LegacyBarriers()) {
         EndPassLocked(EndWhy::Barrier);
         FullBarrierLocked(cmd); // the old rule: every command but a draw (draws call UsePass only)
@@ -1330,6 +1336,11 @@ void NotePassDraw(u32 flags, u64 ps_hash, u32 format, const vk::Viewport& viewpo
 }
 
 bool UsePass(vk::CommandBuffer cmd, const Pass& pass, std::span<const Use> attachments) {
+    if (Core::Vkb::CoordTrace::Armed()) [[unlikely]] {
+        for (const Use& u : attachments) {
+            Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Use, Core::Vkb::CoordTrace::Current(), u.handle, u.begin, u.end | (u.write ? 1ull << 63 : 0ull));
+        }
+    }
     if (t_rec->pass_open && t_rec->open_pass == pass) {
         if (!t_rec->pass_stamps.empty() && t_rec->pass_stamps.back().end == ~0u) {
             ++t_rec->pass_stamps.back().draws;
@@ -1425,6 +1436,7 @@ u64 SubmitImpl(u32 queue, Snapshot* snap) {
         hook(~0u); // R3b: the open batch belongs to this submission
     }
     if (Recorders() > 1 && on_recorder && t_rec == &shared_rec) {
+        Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::GameSubmitReach, 0, queue);
         std::vector<std::unique_ptr<Job>> released = TakeReleased(queue);
         if (const u32 trace_seq = Core::QueryTrace::CurrentSubmit(); trace_seq != 0) {
             TraceQueryUnit(trace_seq, released); // query round trip trace (TLG_QUERY_TRACE=1, off): this submission's content
@@ -1537,6 +1549,7 @@ u64 SubmitLocked() {
         }
     }
     TraceSubmitted(value);
+    Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::QueueSubmit, 0, value);
     if (t_rec->current) {
         t_rec->in_flight.emplace_back(value, t_rec->current);
     }
@@ -1637,6 +1650,14 @@ std::atomic<u64> c_held_at_split{0};
 size_t HeldCount();
 void RunJobBody(Job& job, bool lock_held);
 void RunJob(Job& job, bool lock_held) {
+    if (Core::Vkb::CoordTrace::Armed() && job.coord_id != 0) [[unlikely]] { // COORD-1212 trace: its recording, and the ranges it declares meanwhile
+        Core::Vkb::CoordTrace::SetCurrent(job.coord_id);
+        Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::RecBegin, job.coord_id, t_rec->value);
+        RunJobBody(job, lock_held);
+        Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::RecEnd, job.coord_id);
+        Core::Vkb::CoordTrace::SetCurrent(0);
+        return;
+    }
     if (Core::G0Census::On()) [[unlikely]] { // G0 census: recording time by the job's pass class
         const u8 cls = job.g0_class;
         const auto t0 = std::chrono::steady_clock::now();
@@ -1749,8 +1770,7 @@ struct TransitionJob final : Job {
 /// the stream at once (images keep one layout: later work of another queue may use the image). Nothing of ours waits on held work: a held job has no timeline value
 /// until it is in a submission. The R4a path: the resolver's (no lock). The single recorder and the direct path: under `mutex`.
 bool ReleaseAtSubmitOn() {
-    static const bool on = [] { const char* e = std::getenv("TLG_VKB_RELEASE_AT_SUBMIT"); return e == nullptr || e[0] != '0'; }();
-    return on;
+    return Core::TestDelay::ReleaseHold(); // (TLG_VKB_RELEASE_AT_SUBMIT is its default; /test_delay?release_hold= changes it live, COORD-1212 C2 bound)
 }
 constexpr u8 MarkSignal = 1, MarkWait = 2;
 /// query round trip trace (TLG_QUERY_TRACE=1, off): the query unit's submission content (resolver thread)
@@ -1847,6 +1867,7 @@ std::vector<std::unique_ptr<Job>> Pump() {
                     if (j.mark == MarkSignal) {
                         signal_went = true;
                     } else {
+                        Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Release, h.job->coord_id);
                         out.push_back(std::move(h.job));
                         c_released.fetch_add(1, std::memory_order_relaxed);
                     }
@@ -1937,6 +1958,7 @@ bool Hold(std::unique_ptr<Job>& job, Emit&& emit) {
         c_held.fetch_add(1, std::memory_order_relaxed);
     }
     ++held_count[q];
+    Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Hold, job->coord_id);
     held.push_back({std::move(job), graphics_cuts, 0});
     if (held.size() > c_held_most.load(std::memory_order_relaxed)) {
         c_held_most.store(held.size(), std::memory_order_relaxed);
@@ -2065,6 +2087,7 @@ void AddToSubmission(std::unique_ptr<Job> job) {
     }
     const bool counts = job->locked;
     const u32 weight = job->weight;
+    Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Add, job->coord_id, open_value);
     batch.push_back({job.release(), open_value});
     c_r4a_jobs.fetch_add(1, std::memory_order_relaxed);
     if (const u32 split = SplitJobs(); counts && split != 0 && (open_jobs += weight) >= split && !open_query) {
@@ -2087,6 +2110,7 @@ void Resolve(std::unique_ptr<Job> job) {
     ResolveBody(std::move(job));
 }
 void ResolveBody(std::unique_ptr<Job> job) {
+    Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Resolve, job->coord_id);
     if (job->mark != 0) { // issue 74: a signal or wait of a game queue (no GPU work)
         (void)Hold(job, [](std::unique_ptr<Job> j) {
             if (j->locked || !j->transitions.empty()) {
@@ -2259,6 +2283,7 @@ bool HandToRunner(Splice* sp) {
             r.sp = sp;
         }
         r.cv.notify_one();
+        Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Ahead, sp->coord_id, value);
         c_ahead_splices.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
@@ -2332,6 +2357,7 @@ void RecorderThread() {
             c_splice_by[static_cast<Splice*>(job.get())->label & 15].fetch_add(1, std::memory_order_relaxed);
             auto* sp = static_cast<Splice*>(job.get());
             c_splices.fetch_add(1, std::memory_order_relaxed);
+            Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::SpliceReach, sp->coord_id);
             if (PassTraceOn()) {
                 sp->t_reach = RecNs();
                 sp->q_reach = static_cast<u32>(queue_size.load(std::memory_order_relaxed));
@@ -2348,7 +2374,7 @@ void RecorderThread() {
             if (Recorders() > 1 && Core::TestDelay::SpliceAhead() && (sp->pushed.load(std::memory_order_acquire) & 0x80000000u) == 0) {
                 if (open_query) {
                     c_ahead_query_open.fetch_add(1, std::memory_order_relaxed); // (a query open across it: in order as before)
-                } else if (ReleaseAtSubmitOn() && !held.empty()) {
+                } else if (ReleaseAtSubmitOn() && !held.empty() && !Core::TestDelay::AheadPastHold()) { // (C2 bound: ahead_past_hold=1 runs ahead anyway)
                     // issue 74: a runner submits the pass at once, past the hold: it would reach the GPU before the held work made before it (lost geometry on AMD)
                     c_ahead_held_work.fetch_add(1, std::memory_order_relaxed);
                 } else if (HandToRunner(sp)) {
@@ -2392,6 +2418,7 @@ void RecorderThread() {
                 c_splice_wait_us_by[sp->label & 15].fetch_add((RecNs() - w0) / 1000, std::memory_order_relaxed);
             }
             job.release();
+            Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::SpliceLeave, sp->coord_id, sp->wait_ns);
             if (PassTraceOn()) {
                 sp->t_leave = RecNs();
                 sp->q_leave = static_cast<u32>(queue_size.load(std::memory_order_relaxed));
@@ -2504,6 +2531,7 @@ bool PushToOldestSplice(std::unique_ptr<Job>& job) {
         if (s->closed.load(std::memory_order_acquire) != 0) {
             continue;
         }
+        Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::MoverPush, job->coord_id, 0, s->coord_id);
         s->jobs.push_back(std::move(job));
         s->pushed.fetch_add(1, std::memory_order_acq_rel);
         s->pushed.notify_all();
@@ -2558,6 +2586,7 @@ void CloseSplice(Splice* splice) {
         if (PassTraceOn()) {
             splice->t_close = RecNs();
         }
+        Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::SpliceClose, splice->coord_id);
         splice->closed.store(1, std::memory_order_release);
         splice->pushed.fetch_or(0x80000000u, std::memory_order_acq_rel);
     }
@@ -2624,6 +2653,12 @@ void EnqueueImpl(std::unique_ptr<Job> job) {
     }
     c_jobs.fetch_add(1, std::memory_order_relaxed);
     TagQueue(*job); // issue 74 (before a splice takes it: its queue was taken where it was made)
+    if (Core::Vkb::CoordTrace::Armed()) [[unlikely]] { // COORD-1212 trace: the job enters the stream
+        job->coord_id = Core::Vkb::CoordTrace::NewId();
+        const u64 a = static_cast<u64>(job->work) | static_cast<u64>(job->queue) << 8 | static_cast<u64>(job->mark) << 16 | static_cast<u64>(job->locked) << 24 |
+                      static_cast<u64>(job->splice) << 25 | static_cast<u64>(t_sink != nullptr) << 26;
+        Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Enq, job->coord_id, a, t_sink != nullptr ? t_sink->coord_id : 0);
+    }
     if (t_mover) { // issue 130: the heap mover's copies ahead of every draw made after its swap
         if (PushToOldestSplice(job)) {
             c_mover_into_splice.fetch_add(1, std::memory_order_relaxed);
@@ -2683,6 +2718,7 @@ std::deque<PendingDone> pending_dones; ///< in the order of their submits
 std::mutex done_run_mutex;
 } // namespace
 void SubmitQueue(u32 queue, std::function<void(u64)> done) {
+    Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::GameSubmitCall, 0, queue);
     if (!ReleaseAtSubmitOn() || queue > 64) {
         done(Submit(queue));
         return;
@@ -3469,7 +3505,7 @@ std::vector<Stamps> FinishedStamps() {
     }
     const u64 done = instance->GetDevice().getSemaphoreCounterValue(timeline).value;
     const bool capture = FrameTimeline::capture_active.load(std::memory_order_relaxed);
-    if (capture || Core::QueryTrace::On()) {
+    if (capture || Core::QueryTrace::On() || Core::Vkb::CoordTrace::Armed()) { // (COORD-1212 trace: calibrated GPU stamps)
         CalibrateGpuClockLocked();
     }
     std::unique_lock stage_lock{stage_mutex};
@@ -3497,6 +3533,9 @@ std::vector<Stamps> FinishedStamps() {
         (void)instance->GetDevice().getQueryPoolResults(stamp_pools[s.pool], 0, s.count, r.ns.size() * sizeof(u64), r.ns.data(), sizeof(u64), vk::QueryResultFlagBits::e64);
         for (u64& t : r.ns) {
             t = static_cast<u64>(static_cast<double>(t) * stamp_period_ns);
+        }
+        if (Core::Vkb::CoordTrace::Armed() && !r.ns.empty() && gpu_clock.valid) { // COORD-1212 trace: the submission's GPU interval
+            Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Gpu, 0, s.value, GpuToCpuNs(r.ns.front()), GpuToCpuNs(r.ns.back()));
         }
         if (Core::QueryTrace::On() && !r.ns.empty()) { // query round trip trace: this submission's GPU begin (its first work, after its leading barrier) and end
             Core::QueryTrace::NoteGpuSubmission(s.value, gpu_clock.valid ? GpuToCpuNs(r.ns.front()) : 0, gpu_clock.valid ? GpuToCpuNs(r.ns.back()) : 0);
