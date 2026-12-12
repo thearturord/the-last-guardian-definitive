@@ -188,6 +188,11 @@ void R3dDumpTraced(const std::string& label); ///< debug R3d trace: the device b
 void R3dStaleCheck(const std::string& label); ///< debug (TLG_VKB_R3D_STALE_CHECK=<submit>): device copies vs engine memory, at the census trigger
 u64 R3dTraceSize(); ///< debug: TLG_VKB_R3D_TRACE=<bytes> (0: off)
 void R3dTraceMapRead(u64 memory, u64 bytes, u64 caller); ///< debug R3d trace: a Map READ against the fur copies into that memory
+/// RB0 census (ASTRA-RB-1212, debug, TLG_RB0=1, report /rb0; no behaviour change): who calls CopyBuffer (kind 1 AsyncCopyResource, 2 the Gnm DMA copy helper,
+/// with the engine caller), and the first engine Map READ of each copy's destination (its caller, age, whether the copy had finished on the GPU)
+[[nodiscard]] bool Rb0On();
+void Rb0Site(u32 kind, u64 caller);
+void Rb0MapRead(u64 memory, u64 bytes, u64 caller);
 /// R7 census (TLG_VKB_R7_CENSUS=1, note 56): a buffer binding as today's path resolved it (address from the descriptor words), against the engine object it came from.
 /// `bind`: 0 constant buffer, 1 buffer view (SRV), 2 UAV view, 3 vertex, 4 index; `object` the slot's object (a buffer, or a view for 1 and 2)
 bool R7CensusOn();

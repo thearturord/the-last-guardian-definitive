@@ -55,6 +55,7 @@
 #include "native/native_vkb_xbox_pad.h"
 #include "native/shadps4/video_core/renderer_vulkan/vk_host_import.h"
 #include "native/shadps4/video_core/renderer_vulkan/vk_instance.h"
+#include "native/native_test_delay.h"
 
 #include <vk_mem_alloc.h>
 #include <xxhash.h>
@@ -4884,6 +4885,95 @@ void R3dTraceMapRead(u64 memory, u64 bytes, u64 caller) {
                     it->second.second == 0 ? "NOT RECORDED YET" : Stream::CompletedValue() >= it->second.second ? "done" : "NOT DONE");
     }
 }
+
+// ---------------------------------------------------------------------------------------------------- RB0 census (ASTRA-RB-1212, debug, TLG_RB0=1, /rb0)
+namespace {
+thread_local u32 t_rb0_kind = 0;
+thread_local u64 t_rb0_caller = 0;
+struct Rb0Consumer {
+    u64 n{}, age_submits{}, max_age_submits{}, age_us{}, gpu_not_done{}, not_recorded{}, bytes{};
+};
+struct Rb0Site_ {
+    u64 calls{}, bytes{}, in_place{}, device_dst{}, replaced_unread{};
+    std::map<u64, Rb0Consumer> consumers; ///< by Map caller (Ghidra address)
+};
+struct Rb0Pending {
+    u64 end{}, site{}, ns{}, submit{}, bytes{};
+    std::shared_ptr<std::atomic<u64>> value;
+};
+std::mutex rb0_mutex;
+std::map<u64, Rb0Site_> rb0_sites;       ///< (kind << 48 | caller)
+std::map<u64, Rb0Pending> rb0_pending;   ///< destination -> the last copy into it not read yet
+u64 rb0_first_submit = ~0ull;
+u64 Rb0Ns() {
+    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+nlohmann::json Rb0Report(const Core::DebugServer::Params&) {
+    std::scoped_lock lock{rb0_mutex};
+    const u64 frames = rb0_first_submit == ~0ull ? 0 : GraphicsSubmits() - rb0_first_submit;
+    nlohmann::json sites = nlohmann::json::array();
+    std::map<u64, std::pair<u64, u64>> unread; // site -> (count, bytes) still pending
+    for (const auto& [at, p] : rb0_pending) {
+        auto& u = unread[p.site];
+        ++u.first, u.second += p.bytes;
+    }
+    for (const auto& [key, s] : rb0_sites) {
+        nlohmann::json cons = nlohmann::json::array();
+        for (const auto& [caller, c] : s.consumers) {
+            cons.push_back({{"map_caller", fmt::format("{:#x}", caller)}, {"reads", c.n}, {"bytes", c.bytes},
+                            {"mean_age_game_submits", c.n ? static_cast<double>(c.age_submits) / c.n : 0.0}, {"max_age_game_submits", c.max_age_submits},
+                            {"mean_age_ms", c.n ? c.age_us / 1000.0 / c.n : 0.0}, {"gpu_copy_not_done_at_map", c.gpu_not_done}, {"copy_not_recorded_at_map", c.not_recorded}});
+        }
+        const auto u = unread.find(key);
+        sites.push_back({{"kind", (key >> 48) == 1 ? "AsyncCopyResource" : (key >> 48) == 2 ? "DmaCopy" : (key >> 48) == 3 ? "CsCopyBufferDwords" : (key >> 48) == 4 ? "AsyncCsCopy" : "untagged"}, {"caller", fmt::format("{:#x}", key & 0xffffffffffffull)},
+                         {"calls", s.calls}, {"calls_per_frame", frames ? static_cast<double>(s.calls) / frames : 0.0}, {"bytes_per_frame", frames ? static_cast<double>(s.bytes) / frames : 0.0},
+                         {"into_engine_memory", s.in_place}, {"into_our_device_copy", s.device_dst}, {"overwritten_before_any_map", s.replaced_unread},
+                         {"pending_unread_now", u != unread.end() ? u->second.first : 0}, {"first_map_readers", cons}});
+    }
+    return {{"on", Rb0On()}, {"frames", frames}, {"sites", sites}};
+}
+} // namespace
+bool Rb0On() {
+    static const bool on = [] {
+        const char* e = std::getenv("TLG_RB0");
+        const bool v = e != nullptr && e[0] == '1';
+        if (v) {
+            Core::DebugServer::Register("/rb0", "RB0 census (TLG_RB0=1): CopyBuffer callers and the first engine Map READ of each destination", Rb0Report);
+        }
+        return v;
+    }();
+    return on;
+}
+void Rb0Site(u32 kind, u64 caller) {
+    t_rb0_kind = kind, t_rb0_caller = caller;
+}
+void Rb0MapRead(u64 memory, u64 bytes, u64 caller) {
+    if (!Rb0On()) {
+        return;
+    }
+    const u64 now = Rb0Ns(), submit = GraphicsSubmits(), done = Stream::CompletedValue();
+    std::scoped_lock lock{rb0_mutex};
+    auto it = rb0_pending.upper_bound(memory);
+    if (it != rb0_pending.begin() && std::prev(it)->second.end > memory) {
+        --it;
+    }
+    while (it != rb0_pending.end() && it->first < memory + std::max<u64>(bytes, 1)) {
+        const Rb0Pending& p = it->second;
+        Rb0Consumer& c = rb0_sites[p.site].consumers[caller];
+        ++c.n;
+        c.bytes += p.bytes;
+        c.age_submits += submit - p.submit;
+        c.max_age_submits = std::max(c.max_age_submits, submit - p.submit);
+        c.age_us += (now - p.ns) / 1000;
+        const u64 v = p.value->load(std::memory_order_acquire);
+        if (v == 0) {
+            ++c.not_recorded;
+        } else if (const u64 real = Stream::ResolveValue(v); real == ~0ull || real > done) {
+            ++c.gpu_not_done;
+        }
+        it = rb0_pending.erase(it);
+    }
+}
 bool CopyBuffer(u64 destination, u64 source, u64 bytes) {
     if (!device_ready || bytes == 0) {
         return false;
@@ -4940,10 +5030,33 @@ bool CopyBuffer(u64 destination, u64 source, u64 bytes) {
         return false;
     }
     Stream::NoteBytes(Stream::Work::CopyBuffer, bytes);
-    Stream::NoPrerecordNext(); // COORD-1212 C3: its recording reads the exact timeline value (readback / copy slot)
-    Stream::Defer(Stream::Work::CopyBuffer, [from, to, bytes, fur_traced, destination](vk::CommandBuffer cmd) {
+    if (fur_traced || !Core::TestDelay::FurEarly()) {
+        Stream::NoPrerecordNext(); // COORD-1212 C3: its recording reads the exact timeline value when fur tracing is on (C3b fur_early: only then)
+    }
+    std::shared_ptr<std::atomic<u64>> rb0_value;
+    if (Rb0On()) [[unlikely]] { // RB0 census (debug): this copy, by its caller, until the first engine Map READ of its destination
+        rb0_value = std::make_shared<std::atomic<u64>>(0);
+        const u64 site = static_cast<u64>(t_rb0_kind) << 48 | (t_rb0_caller & 0xffffffffffffull);
+        std::scoped_lock lock{rb0_mutex};
+        if (rb0_first_submit == ~0ull) {
+            rb0_first_submit = GraphicsSubmits();
+        }
+        Rb0Site_& st = rb0_sites[site];
+        ++st.calls;
+        st.bytes += bytes;
+        ++(to.device ? st.device_dst : st.in_place);
+        auto [it, fresh] = rb0_pending.insert_or_assign(destination, Rb0Pending{destination + bytes, site, Rb0Ns(), GraphicsSubmits(), bytes, rb0_value});
+        if (!fresh) {
+            ++st.replaced_unread; // (counted on the new copy's site: the earlier copy was overwritten before any Map READ)
+        }
+    }
+    t_rb0_kind = 0, t_rb0_caller = 0;
+    Stream::Defer(Stream::Work::CopyBuffer, [from, to, bytes, fur_traced, destination, rb0_value](vk::CommandBuffer cmd) {
         Stream::Hazard(cmd, {Stream::BufferUse(from.buffer, from.offset, bytes, false), Stream::BufferUse(to.buffer, to.offset, bytes, true)});
         cmd.copyBuffer(from.buffer, to.buffer, vk::BufferCopy{from.offset, to.offset, bytes});
+        if (rb0_value) {
+            rb0_value->store(Stream::RecordingValueOrTicket(), std::memory_order_release);
+        }
         if (fur_traced) {
             std::scoped_lock lock{fur_copy_mutex};
             fur_copy[destination].second = Stream::RecordingValue();

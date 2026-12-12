@@ -7764,6 +7764,9 @@ u64 TagCsCopy(u64 writer, u64 destination, u64 source, u64 bytes, u64 ret) {
         TakePendingDynamicMap(); // pointer trace: before a buffer copy that may read this thread's mapped buffer
         Core::Vkb::WorkCensus::Note("cs_copy", ret, bytes); // D2 census (debug)
         const Core::Vkb::QueueScope queue_scope{Core::Vkb::GraphicsQueue}; // issue 74: the device context's work
+        if (Core::Vkb::Rb0On()) [[unlikely]] {
+            Core::Vkb::Rb0Site(3, ret - ImageBase() + 0x1000000); // RB0 census: CsCopyBufferDwords' caller
+        }
         (void)Core::Vkb::CopyBuffer(destination, source, bytes); // V3c for buffers: our copy in the frame stream (the engine's copy shader and its packets are skipped)
         return 1;
     }
@@ -7820,6 +7823,9 @@ u64 PS4_SYSV_ABI TagAscCsCopy(u64 jcc, u64 destination, u64 source, u64 bytes_ar
         // api-contract.md W5b: the engine's buffer move (GpuHeap_MoveOneResource, the call at 01f7eec3) swaps the holder to the new buffer as soon as this returns
         if (ret - ImageBase() + 0x1000000 == 0x1f7eec8 && Core::Vkb::MoveBufferNow(destination, source, bytes)) {
             return 1;
+        }
+        if (Core::Vkb::Rb0On()) [[unlikely]] {
+            Core::Vkb::Rb0Site(4, ret - ImageBase() + 0x1000000); // RB0 census: the async context's buffer copy (FUN_02473340), its caller
         }
         (void)Core::Vkb::CopyBuffer(destination, source, bytes); // our copy in the frame stream
         return 1;
@@ -8101,6 +8107,9 @@ u64 PS4_SYSV_ABI TagAscCopyResource(u64 jcc, u64 destination, u64 source, u64 a3
         // our copy: a buffer's bytes, or a texture's first subresource (what the engine's memory copy of width x height bytes covers)
         const Core::Vkb::QueueScope queue_scope{AsyncQueueOf(jcc)}; // issue 74: the async compute context's work
         if (Rd<u32>(source, 0x124) == 1 && Rd<u32>(destination, 0x124) == 1) {
+            if (Core::Vkb::Rb0On()) [[unlikely]] {
+                Core::Vkb::Rb0Site(1, ret); // RB0 census: AsyncCopyResource's caller (as the hook receives it)
+            }
             (void)Core::Vkb::CopyBuffer(to, from, bytes);
         } else {
             (void)Core::Vkb::CopyTexture(Rd<u64>(destination, 0x10), 0, Rd<u64>(source, 0x10), 0);
@@ -8521,6 +8530,9 @@ u64 PS4_SYSV_ABI TagDmaCopy(u64 dcb, u64 destination, u64 source, u64 bytes, u64
     if (Core::Vkb::On()) {
         Core::Vkb::WorkCensus::Note("dma_copy", ret, size); // D2 census (debug)
         const Core::Vkb::QueueScope queue_scope{Core::Vkb::GraphicsQueue}; // issue 74: the device context's work
+        if (Core::Vkb::Rb0On()) [[unlikely]] {
+            Core::Vkb::Rb0Site(2, ret - ImageBase() + 0x1000000); // RB0 census: the DMA copy helper's caller
+        }
         if (size != 0 && !Core::Vkb::CopyBuffer(destination, source, size)) {
             Core::NativeSync::DmaCopy typed;
             typed.kind = Core::NativeSync::DmaCopy::Kind::MemoryToMemory;
@@ -10651,6 +10663,9 @@ void InstallUnmapSlot() {
 
 u64 PS4_SYSV_ABI TagMap(u64 ctx, u64 resource, u64 subresource, u64 type, u64 a4, u64 size, u64 ret, u64 caller_rsp) {
     static const bool map_census = [] { const char* e = std::getenv("TLG_VKB_MAP_CENSUS"); return e != nullptr && e[0] == '1'; }();
+    if (type == 1 && Core::Vkb::On() && Core::Vkb::Rb0On() && ctx != 0 && IsHeapPointer(resource) && (resource & 7) == 0 && Rd<u32>(resource, 0x124) == 1) [[unlikely]] {
+        Core::Vkb::Rb0MapRead(Rd<u64>(resource, 0x30), Rd<u32>(resource, 0x180), ret - ImageBase() + 0x1000000); // RB0 census: the engine's Map READ of a buffer
+    }
     if (type == 1 && Core::Vkb::On() && Core::Vkb::R3dTraceSize() != 0 && ctx != 0 && IsHeapPointer(resource) && (resource & 7) == 0 && Rd<u32>(resource, 0x124) == 1) {
         Core::Vkb::R3dTraceMapRead(Rd<u64>(resource, 0x30), Rd<u32>(resource, 0x180), ret - ImageBase() + 0x1000000); // debug R3d trace
     }

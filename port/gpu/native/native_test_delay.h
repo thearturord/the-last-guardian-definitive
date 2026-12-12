@@ -126,6 +126,16 @@ bool CutAfterPass();
 [[nodiscard]] bool AheadPastHold();
 /// COORD-1212 C3 (TLG_COORD_PRERECORD=1, live /test_delay?prerecord=0/1): held work recorded ahead
 [[nodiscard]] bool Prerecord();
+/// COORD-1212 C3b (live /test_delay?batch_submit= / no_signal_cut= / fur_early=; ?off restores TLG_COORD_BATCH_SUBMIT / _NO_SIGNAL_CUT / _FUR_EARLY):
+/// one submission owner sends consecutive ready values in one vkQueueSubmit2; pre-recorded segments are not cut at signal marks; buffer copies are recorded ahead
+/// unless fur tracing reads their timeline value
+[[nodiscard]] bool BatchSubmit();
+/// C3: a pre-recorded segment ends at this many draws (/test_delay?seg_cap=N; 0: the submission split's 512)
+[[nodiscard]] u32 SegCap();
+/// C3 kill experiment (/test_delay?seg_barrier_off=1, test only): pre-recorded segments start without the full barrier
+[[nodiscard]] bool SegBarrierOff();
+[[nodiscard]] bool NoSignalCut();
+[[nodiscard]] bool FurEarly();
 /// The G-buffer worker pass split in two chunks for both pass workers (TLG_VKB_PAR_GSPLIT, default 1; /test_delay?gsplit=0|1 for the A/B)
 [[nodiscard]] bool GSplit();
 /// How many chunks a split G-buffer pass gets (TLG_VKB_PAR_GCHUNKS, default 2; /test_delay?gchunks=N; capped by the pass workers)
