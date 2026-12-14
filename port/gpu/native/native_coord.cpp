@@ -2,6 +2,7 @@
 // COORD-1212-bazzite: switches, C4 identity / diagnostics (see native_coord.h). C5a and C5b add their parts below.
 #include "native/native_coord.h"
 #include "native/native_coord_frame.h"
+#include "native/native_coord_late.h"
 #include <algorithm>
 #include <array>
 #include <tuple>
@@ -101,6 +102,10 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
         route_kinds.store(route_kinds_default), route_queue.store(route_queue_default), route_strict.store(route_strict_default);
         declare_on.store(declare_default);
         Graph::SetOn(Graph::EnvDefault());
+        LateWrite::SetOn(LateWrite::EnvDefault());
+    }
+    if (const auto it = p.find("late_audit"); it != p.end()) {
+        LateWrite::SetOn(it->second == "1");
     }
     if (const auto it = p.find("split_submit"); it != p.end()) {
         split_submit.store(it->second == "1");

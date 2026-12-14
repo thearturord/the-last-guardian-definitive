@@ -112,6 +112,8 @@ struct BufferWindow {
     bool device{};
 };
 bool FindBuffer(u64 address, u64 size, BufferWindow& out);
+/// COORD-1212-bazzite C6a: the host bytes (the backing view the GPU reads) under [offset, offset + size) of `buffer` when it is an in-place window's buffer; else null
+[[nodiscard]] const u8* InPlaceBytes(u64 buffer, u64 offset, u64 size);
 /// tier-2 gap pass (debug): the buffer lives in our device memory (its engine memory is not updated by the GPU). No side effects.
 bool BufferOnDevice(u64 address, u64 size);
 /// Rows by pointer (G3): a generation per engine object pointer (hashed), bumped whenever an engine object is created or deleted at that pointer (the creation and

@@ -41,6 +41,7 @@
 #include "native/native_coord_trace.h"
 #include "native/native_coord.h"
 #include "native/native_coord_frame.h"
+#include "native/native_coord_late.h"
 
 #include <vk_mem_alloc.h>
 #ifdef _WIN32
@@ -281,6 +282,7 @@ Job* QueuePop() {
     return nullptr;
 }
 thread_local bool on_recorder = false;
+thread_local bool t_on_pool = false; ///< C5f: a graph pool thread
 thread_local Job* t_preparing = nullptr; ///< issue 111: the job whose Prepare runs now on the resolver (CopyInStream goes with it)
 thread_local bool t_in_locked_run = false; ///< issue 111: a locked job's Run on this recording thread (its lock held, its command buffer begun)
 std::atomic<u64> c_copies_first{0}, c_copies_first_mb{0}, c_copies_first_in_run{0}, c_copies_first_own_job{0};
@@ -630,7 +632,8 @@ u64 ResolveTicket(u64 v) {
 }
 /// COORD-1212-bazzite C5a: footprints are collected while the scheduler or the compute route is on
 bool FootprintsOn() {
-    return Core::Vkb::Coord::Sched() != 0 || Core::Vkb::Coord::ComputeRoute() || t_rec->route; // (a routed recording always: its ownership transfers need it)
+    return Core::Vkb::Coord::Sched() != 0 || Core::Vkb::Coord::ComputeRoute() || t_rec->route || // (a routed recording always: its ownership transfers need it)
+           Core::Vkb::Coord::LateWrite::On();                                                    // (C6a: the late-write audit reads the recorded uses)
 }
 void NoteFootprint(std::span<const Use> uses, u8 agents) {
     for (const Use& u : uses) {
@@ -821,6 +824,8 @@ void Init(const VkbVulkan::Instance& instance_) {
     RegisterCoordSelfTest();
     Core::Vkb::Coord::AddReport("c5c", PublicationReport);
     Core::Vkb::Coord::AddReport("graph", Core::Vkb::Coord::Graph::Report); // C5d-C5g
+    Core::Vkb::Coord::AddReport("late_write", Core::Vkb::Coord::LateWrite::Report); // C6a
+    Core::Vkb::Coord::LateWrite::Init([](u64 handle, u64 begin, u64 bytes) { return Core::Vkb::InPlaceBytes(handle, begin, bytes); }, [] { return SafeCompleted(); });
     const VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     MakeBuffer(RingBytes, usage | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, true, ring_buffer); // (G2: the indirect commands of the shadow groups ride in it too)
     MakeBuffer(64 << 10, usage, false, gds_buffer);
@@ -2125,6 +2130,10 @@ u64 SubmitLocked(bool partial) {
         return next_value.load(std::memory_order_relaxed);
     }
     const u64 value = worker ? t_rec->value : next_value.load(std::memory_order_relaxed) + 1;
+    if (!partial && Core::Vkb::Coord::LateWrite::On()) [[unlikely]] { // C6a: the in-place bytes this unit reads, hashed as it goes to the queue
+        namespace LW = Core::Vkb::Coord::LateWrite;
+        LW::AtSubmit(value, t_rec->fp, static_cast<u8>((t_rec->ticket != 0 ? LW::Held : LW::Stream) | (t_rec->route ? LW::Routed : 0) | (t_on_pool ? LW::Graph : 0)));
+    }
     if (t_rec->current) {
         EndPassLocked(EndWhy::Submit);
         if (t_rec->query_open) {
@@ -3442,6 +3451,7 @@ PoolTask* PoolTake(u32 index, bool& stole, u8& preferred) {
 void PoolThread(u32 index) {
     Common::SetCurrentThreadName(fmt::format("vkb:Pool{}", index + 1).c_str());
     on_recorder = true;
+    t_on_pool = true;
     t_rec = &pool_recs[index % pool_recs.size()];
     std::vector<Item> mine;
     for (;;) {
@@ -5391,7 +5401,7 @@ u64 Counter(const nlohmann::json& r, const char* a, const char* b, const char* c
     const nlohmann::json& x = c != nullptr ? r[a][b][c] : r[a][b];
     return x.is_number() ? x.get<u64>() : 0;
 }
-nlohmann::json SelfTest(const Core::DebugServer::Params&) {
+nlohmann::json SelfTest(const Core::DebugServer::Params& params) {
     nlohmann::json out = {{"config", Core::Vkb::Coord::Config()}, {"prerecord", PrerecordOn()}};
     if (!PrerecordOn() || Recorders() <= 1) {
         out["error"] = "needs /test_delay?prerecord=1 and the recording threads (TLG_VKB_RECORDERS >= 2), in a running scene";
@@ -5475,6 +5485,9 @@ nlohmann::json SelfTest(const Core::DebugServer::Params&) {
             }
             t = {{"attempts", attempts}, {"successor_value", last_v}, {"issued_ahead", issued}, {"held_conflict", conflict}, {"bytes_ok", bytes_ok}};
             t["pass"] = bytes_ok && (overlap ? !issued && conflict : issued);
+            // C6a: no attempt decided (every one blocked by unknown game units ahead) is not a wrong order: inconclusive, not failed (wrong bytes, or an
+            // overlapping successor issued ahead, are failures)
+            t["inconclusive"] = !decided && bytes_ok && !(overlap && issued);
             t["note"] = "an attempt can be blocked by game units ahead of it whose footprints are unknown (held_unknown): retried up to 8 times";
         }
         out[overlap ? "conflict" : "ahead"] = t;
@@ -5529,6 +5542,31 @@ nlohmann::json SelfTest(const Core::DebugServer::Params&) {
         Wait(LastValue());
         DropTestBuffer(dev);
         DropTestBuffer(host);
+    }
+    out["late_write"] = Core::Vkb::Coord::LateWrite::Probe(); // ---- C6a: the late-write audit's own controls
+    // ---- C6a (D14): the synchronization validation's positive control, on request only (it makes one validation error on purpose): two fills of the same
+    // range in one command buffer with no barrier between them. Run with TLG_VK_VALIDATION_SYNC=1: the log must show one SYNC-HAZARD-WRITE-AFTER-WRITE for it.
+    if (params.contains("sync_control")) {
+        nlohmann::json t;
+        OwnedBuffer b;
+        if (MakeTestBuffer(4096, true, b)) {
+            LOG_WARNING(Render_Vulkan, "C6a sync control: the next WRITE_AFTER_WRITE hazard on buffer {:#x} is made on purpose", reinterpret_cast<u64>(b.buffer));
+            {
+                Core::Vkb::QueueScope scope(56);
+                TestJob(Work::Other, 1, {}, [buf = b.buffer](vk::CommandBuffer cmd) {
+                    (void)Hazard(cmd, {BufferUse(vk::Buffer{buf}, 0, 4096, true)}, Agent::Transfer);
+                    cmd.fillBuffer(vk::Buffer{buf}, 0, 4096, 0x11111111u);
+                    cmd.fillBuffer(vk::Buffer{buf}, 0, 4096, 0x22222222u); // (no barrier: the hazard)
+                });
+            }
+            const u64 v = TestSubmit({56})[0];
+            Wait(v);
+            Wait(LastValue());
+            const u64 handle = reinterpret_cast<u64>(b.buffer);
+            DropTestBuffer(b);
+            t = {{"value", v}, {"buffer", handle}, {"check", "the log: SYNC-HAZARD-WRITE-AFTER-WRITE naming this buffer"}};
+        }
+        out["sync_control"] = t;
     }
     return out;
 }

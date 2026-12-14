@@ -2487,6 +2487,12 @@ void FillReadersCheck(u64 address, u64 size, int what) {
     }
 }
 
+const u8* InPlaceBytes(u64 buffer, u64 offset, u64 size) {
+    if (!device_ready || host_import == nullptr || !host_import->Available()) {
+        return nullptr;
+    }
+    return host_import->HostBytes(reinterpret_cast<VkBuffer>(buffer), offset, size);
+}
 BufferWindow SourceWindow(u64 address, u64 size) {
     FillReadersCheck(address, size, 1);
     BufferWindow out;
