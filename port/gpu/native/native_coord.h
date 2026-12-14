@@ -35,6 +35,9 @@ void AddReport(const char* name, nlohmann::json (*report)());
 /// an ordering boundary as before. Off: it is ordered by its declared uses only. That is safe because issued-ahead work is signalled in value order (a
 /// CPU waiting on the value never sees it before the work in front of it), and the exact-value recording is kept by keeping it off the prerecord lanes.
 [[nodiscard]] bool CpuConsumerBoundary();
+/// C6b (D23, TLG_COORD_UNIFIED / /coord?unified=, off): one set of recording workers. Each worker (Graph::PoolSize of them with the graph on) owns a lane of held
+/// segments and also takes the graph's stream tasks; its lane comes first, also while a stream task waits on its producer. Off: three held lanes and a separate pool.
+[[nodiscard]] bool UnifiedWorkers();
 /// C5b: pre-recorded segments of the game's compute queues go to our compute queue (when there is one); 0: the single-queue path
 [[nodiscard]] bool ComputeRoute();
 /// C5b bisection: the work kinds that may be routed (bits: 1 dispatch, 2 buffer copy, 4 fill, 8 GDS copy; default 15) and the one game queue routed (0: all)

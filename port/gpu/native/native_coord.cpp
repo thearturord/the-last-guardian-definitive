@@ -49,6 +49,8 @@ const bool declare_default = EnvU32("TLG_COORD_DECLARE", 0) != 0;
 std::atomic<bool> declare_on{declare_default};
 const bool cpu_boundary_default = EnvU32("TLG_COORD_CPU_BOUNDARY", 0) != 0;
 std::atomic<bool> cpu_boundary{cpu_boundary_default};
+const bool unified_default = EnvU32("TLG_COORD_UNIFIED", 0) != 0;
+std::atomic<bool> unified{unified_default};
 
 std::atomic<u64> c_split_proposed{0}, c_chunks{0}, c_chunks_last{0}, c_chunk_weight{0}, c_split_values{0};
 std::array<std::atomic<u64>, static_cast<size_t>(HoldWhy::Count)> c_split_held{};
@@ -104,8 +106,12 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
         route_kinds.store(route_kinds_default), route_queue.store(route_queue_default), route_strict.store(route_strict_default);
         declare_on.store(declare_default);
         cpu_boundary.store(cpu_boundary_default);
+        unified.store(unified_default);
         Graph::SetOn(Graph::EnvDefault());
         LateWrite::SetOn(LateWrite::EnvDefault());
+    }
+    if (const auto it = p.find("unified"); it != p.end()) {
+        unified.store(it->second == "1");
     }
     if (const auto it = p.find("cpu_boundary"); it != p.end()) {
         cpu_boundary.store(it->second == "1");
@@ -192,6 +198,9 @@ bool ComputeRoute() {
 }
 u32 RouteKinds() {
     return route_kinds.load(std::memory_order_relaxed);
+}
+bool UnifiedWorkers() {
+    return unified.load(std::memory_order_relaxed);
 }
 bool CpuConsumerBoundary() {
     return cpu_boundary.load(std::memory_order_relaxed);
@@ -802,7 +811,7 @@ nlohmann::json RouteReport() {
 }
 nlohmann::json Config() {
     return {{"split_submit", SplitSubmit()}, {"split_min", SplitMin()}, {"sched", Sched()}, {"compute_route", ComputeRoute()},
-            {"route_kinds", RouteKinds()}, {"route_queue", RouteQueue()}, {"route_strict", RouteStrict()}, {"declare", DeclareOn()}, {"graph", Graph::On()}, {"cpu_boundary", CpuConsumerBoundary()},
+            {"route_kinds", RouteKinds()}, {"route_queue", RouteQueue()}, {"route_strict", RouteStrict()}, {"declare", DeclareOn()}, {"graph", Graph::On()}, {"cpu_boundary", CpuConsumerBoundary()}, {"unified", UnifiedWorkers()},
             {"compute_queue", {{"available", ComputeQueueAvailable()}, {"family", cq_family.load()}, {"graphics_family", cq_same_family.load()}}}};
 }
 

@@ -2312,6 +2312,7 @@ u64 RecordingValue() {
 namespace {
 extern std::atomic<u64> c_prerec_fix_us, c_prerec_fix_regions, c_prerec_collect_us;
 nlohmann::json LaneBacklog();
+nlohmann::json UnifiedReport();
 nlohmann::json PrerecordReport(const Core::DebugServer::Params&) {
     return {{"on", PrerecordOn()},
             {"jobs_recorded_ahead", c_prerec_jobs.load()},
@@ -2329,6 +2330,7 @@ nlohmann::json PrerecordReport(const Core::DebugServer::Params&) {
             {"staging_given_up_in_lanes", c_prerec_stage_skipped.load()},
             {"releases_inside_an_open_query", c_prerec_open_query_at_release.load()},
             {"lane_segments_waiting", LaneBacklog()},
+            {"unified_workers", UnifiedReport()},
             {"submit_parts", {{"stage_fix_ms", c_prerec_fix_us.load() / 1000.0}, {"stage_regions_scanned", c_prerec_fix_regions.load()}, {"collect_ms", c_prerec_collect_us.load() / 1000.0},
                               {"stage_own_overlap", c_stage_own_overlap.load()}, {"stage_in_flight_now", [] {
                                   std::scoped_lock lock{stage_mutex};
@@ -2554,6 +2556,7 @@ std::vector<Item> batch; ///< items for open_worker not handed over yet
 // tasks: each prefers one pass kind (index % 4 when the pool has four or more threads) and takes another kind's oldest task when that one is older than its
 // own by more than the pool's size (work stealing; nothing is tied to a thread). Items stream to the task while the resolver goes on, as they did to a worker.
 // The task's submission goes to the owner (it orders by value), so recording order is free.
+struct Lane;
 struct PoolTask {
     u64 value{};
     u64 gid{};
@@ -2562,10 +2565,13 @@ struct PoolTask {
     std::mutex m;
     std::condition_variable cv;
     std::vector<Item> items;
+    std::atomic<bool> has_items{false}; ///< D23: items wait (set with them under m; read by its worker while it sleeps on its lane)
+    Lane* lane{};                        ///< (m) D23: the lane of the worker recording it, which sleeps on the lane's condition while the task waits on its producer
 };
 std::mutex pool_m;
 std::condition_variable pool_cv;
 std::array<std::deque<PoolTask*>, 4> pool_ready; ///< (pool_m) per pass kind, in value order
+std::atomic<u32> pool_ready_n{0};                ///< (written under pool_m) tasks in the ready queues (D23: a sleeping worker's wake condition)
 std::atomic<u32> pool_recording{0};
 bool pool_started = false;
 std::array<Rec, 8> pool_recs;
@@ -2677,14 +2683,22 @@ struct Lane {
     std::deque<PrerecSegment*> order; ///< (m) its segments not submitted yet, in the order they were opened
     Rec home;                         ///< the command pool, and the submitted command buffers until done
     std::atomic<bool> released{false};
-    bool waiting{};                   ///< (m) the lane sleeps
+    bool waiting{};                   ///< (m) the lane's thread sleeps on cv (any posting wakes it)
+    bool idle{};                      ///< (m) D23: ... and has no work at all (a dispatched stream task may wake it)
+    std::atomic<bool> has_items{false}; ///< (set under m) items were posted (D23: read without m between a stream task's jobs)
+    std::atomic<bool> in_task{false};   ///< D23: its thread records a stream task (counted in its load)
     std::vector<PrerecItem> local;    ///< (resolver) items not handed over yet (handed in batches: one wake-up per batch, not per job)
     bool started{};
     Rec compute_home;                 ///< C5b: the compute family's pool and its submitted command buffers (a queue of another family only)
+    Rec task_rec;                     ///< D23: the stream tasks its thread records (its own command pool)
 };
-constexpr u32 PrerecLanes = 3, SegmentCap = 256, LaneBatch = 32;
+constexpr u32 PrerecLanes = 3, MaxLanes = 8, SegmentCap = 256, LaneBatch = 32;
 u32 next_lane = 0; ///< (resolver) segments go round-robin over the lanes (any queue): the submission order is by value, not by lane
-std::array<Lane, PrerecLanes> lanes;
+std::array<Lane, MaxLanes> lanes;
+/// D23: the lanes in use: with unified workers and the graph, one per worker (Graph::PoolSize); otherwise the three held lanes
+u32 ActiveLanes() {
+    return Core::Vkb::Coord::UnifiedWorkers() && Core::Vkb::Coord::Graph::On() ? std::min(Core::Vkb::Coord::Graph::PoolSize(), MaxLanes) : PrerecLanes;
+}
 PrerecSegment* open_seg = nullptr;           ///< (resolver)
 u64 last_released_id = ~0ull; ///< (resolver) the id of the segment released last (ids are never reused; segment ids start at 0)
 u64 last_released_value = 0;                 ///< (resolver) its value
@@ -2702,6 +2716,7 @@ void PrerecFlushLane(Lane& l) {
         for (PrerecItem& item : l.local) {
             l.items.push_back(std::move(item));
         }
+        l.has_items.store(true, std::memory_order_release);
         wake = l.waiting;
     }
     l.local.clear();
@@ -2836,13 +2851,14 @@ bool PrerecTake(std::unique_ptr<Job>& job) {
         open_seg->queue = q;
         open_seg->rec.route = route; // C5b: recorded for the compute queue
         open_seg->rec.game_queue = q;
-        open_seg->lane = next_lane++ % PrerecLanes;
+        const u32 active = ActiveLanes();
+        open_seg->lane = next_lane++ % active;
         if (Core::Vkb::Coord::Graph::On()) { // C5h: a task of the frame graph; the graph sends it to the least loaded lane
             open_seg->gid = Core::Vkb::Coord::Graph::Open(0, q, true);
             size_t best = ~size_t{0};
-            for (u32 i = 0; i < PrerecLanes; ++i) {
+            for (u32 i = 0; i < active; ++i) {
                 std::scoped_lock lane_lock{lanes[i].m};
-                const size_t load = lanes[i].order.size() + lanes[i].items.size();
+                const size_t load = lanes[i].order.size() + lanes[i].items.size() + (lanes[i].in_task.load(std::memory_order_relaxed) ? 1 : 0); // (D23)
                 if (load < best) {
                     best = load, open_seg->lane = i;
                 }
@@ -3003,6 +3019,12 @@ void PrerecSubmitPart(Lane& l, PrerecSegment* seg, u64 value) {
     seg->rec.in_flight.clear();
     t_rec = &l.home;
 }
+std::atomic<u64> c_lane_tasks{0}, c_lane_task_serves{0}, c_lane_task_serve_us{0}, c_lane_wakes_by_dispatch{0};
+nlohmann::json UnifiedReport() { // D23
+    return {{"on", Core::Vkb::Coord::UnifiedWorkers()}, {"active_lanes", ActiveLanes()}, {"stream_tasks_on_lanes", c_lane_tasks.load()},
+            {"lane_served_inside_a_task", c_lane_task_serves.load()}, {"lane_served_inside_a_task_ms", c_lane_task_serve_us.load() / 1000.0},
+            {"idle_workers_woken_by_dispatch", c_lane_wakes_by_dispatch.load()}};
+}
 nlohmann::json LaneBacklog() {
     nlohmann::json a = nlohmann::json::array();
     for (Lane& l : lanes) {
@@ -3025,13 +3047,19 @@ vk::CommandPool LaneComputePool(Lane& l) {
     }
     return l.compute_home.pool;
 }
-void PrerecLaneThread(u32 index) {
-    Common::SetCurrentThreadName(index == 0 ? "vkb:Held1" : "vkb:Held2");
-    on_recorder = true;
-    Lane& l = lanes[index];
-    t_rec = &l.home;
-    MakePool();
+/// (lane thread) its lane's state
+struct LaneState {
     PrerecSegment* recording = nullptr;
+    std::deque<PrerecItem> mine;
+    bool scan = false;
+};
+/// (lane thread) nothing of its lane to do now
+bool LaneQuiet(Lane& l, const LaneState& w) {
+    return w.mine.empty() && !w.scan && !l.released.load(std::memory_order_acquire) && !l.has_items.load(std::memory_order_acquire);
+}
+/// (lane thread) one round of its lane's work, without waiting: released (and recorded) segments submitted, lowest value first; the posted items taken and
+/// recorded until a release comes (submitting comes before recording ahead: the frame waits on the former)
+void LaneServe(Lane& l, LaneState& w) {
     // The next segment to submit: the released one with the lowest value, once it is recorded. Segments of different game queues are released out of the order they
     // were opened in (a compute queue's work may wait for the graphics submit while another queue's goes at its own), and the submissions go to the queue in value
     // order: submitting a higher value first would wait for a lower one this lane has not recorded yet (the deadlock of 2026-12-12).
@@ -3046,90 +3074,126 @@ void PrerecLaneThread(u32 index) {
         }
         return best != nullptr && best->closed ? best : nullptr;
     };
-    std::deque<PrerecItem> mine;
-    bool scan = false;
+    {
+        std::unique_lock lock{l.m};
+        w.scan |= l.released.exchange(false, std::memory_order_acq_rel);
+        while (w.scan) { // released (and recorded) segments go first, lowest value first
+            PrerecSegment* seg = next_to_submit();
+            if (seg == nullptr) {
+                break;
+            }
+            std::erase(l.order, seg);
+            lock.unlock();
+            PrerecSubmit(l, seg, seg->value.load(std::memory_order_acquire));
+            if (w.recording == seg) {
+                w.recording = nullptr; // (a new segment can be allocated at this address: it must get its own pool, C5b: of its own family)
+            }
+            delete seg;
+            lock.lock();
+        }
+        w.scan = false;
+        while (!l.items.empty()) {
+            w.mine.push_back(std::move(l.items.front()));
+            l.items.pop_front();
+        }
+        l.has_items.store(false, std::memory_order_release);
+    }
+    while (!w.mine.empty()) {
+        if (l.released.load(std::memory_order_acquire)) [[unlikely]] {
+            break; // a release: its segment may be ready to submit; submitting comes before recording ahead (the frame waits on the former)
+        }
+        PrerecItem item = std::move(w.mine.front());
+        w.mine.pop_front();
+        PrerecSegment* seg = item.seg;
+        if (seg != w.recording || !seg->rec.pool) {
+            if (seg->gid != 0 && seg->rec.ticket == 0) {
+                Core::Vkb::Coord::Graph::NoteState(seg->gid, Core::Vkb::Coord::Graph::State::Recording); // C6b: its recording starts
+            }
+            w.recording = seg;
+            seg->rec.pool = seg->rec.route ? LaneComputePool(l) : l.home.pool; // (this thread's pool; C5b: of the compute queue's family)
+            seg->rec.pool_compute = seg->rec.route && !route_same_family;
+            seg->rec.ticket = TicketBase + seg->id;
+        }
+        if (!item.job) {
+            Core::Vkb::Coord::NoteBatchStep(seg->id, Core::Vkb::Coord::Step::Recorded);
+            if (seg->gid != 0) {
+                Core::Vkb::Coord::Graph::NoteState(seg->gid, Core::Vkb::Coord::Graph::State::Recorded); // C5h
+            }
+            std::scoped_lock lock{l.m};
+            seg->closed = true;
+            w.scan = true; // (a released segment may be complete now)
+            break;         // (submit it before recording on)
+        }
+        t_rec = &seg->rec;
+        const u64 r0 = RecNs();
+        t_preparing = nullptr;
+        const u32 weight = item.job->weight;
+        RunJob(*item.job);
+        const u64 rec_us = (RecNs() - r0) / 1000;
+        c_prerec_rec_us.fetch_add(rec_us, std::memory_order_relaxed);
+        if (Core::Vkb::Coord::UnifiedWorkers()) {
+            Core::Vkb::Coord::Graph::NoteHeldRecord(rec_us);
+        }
+        item.job.reset();
+        if (Core::Vkb::Coord::SplitSubmit() && !seg->rec.route) { // C4: a released segment the lane is still recording sends what it has (at least SplitMin draws) now
+            Rec& r = seg->rec;
+            r.chunk_weight += weight;
+            const bool closing_next = !w.mine.empty() && w.mine.front().seg == seg && !w.mine.front().job; // (its end is next: it goes whole at once anyway)
+            if (r.chunk_weight >= Core::Vkb::Coord::SplitMin() && !closing_next) {
+                const u64 v = seg->value.load(std::memory_order_acquire);
+                if (v == 0) {
+                    if (!r.chunk_held_noted) {
+                        r.chunk_held_noted = true;
+                        Core::Vkb::Coord::NoteSplitHeld(Core::Vkb::Coord::HoldWhy::NotReleased);
+                    }
+                } else if (r.query_open) {
+                    Core::Vkb::Coord::NoteSplitHeld(Core::Vkb::Coord::HoldWhy::QueryOpen);
+                } else if (r.current_has_work) {
+                    Core::Vkb::Coord::NoteSplitProposed();
+                    PrerecSubmitPart(l, seg, v);
+                }
+            }
+        }
+        t_rec = &l.home;
+    }
+    t_rec = &l.home;
+}
+PoolTask* PoolTryTake(u32 index, bool& stole, u8& preferred);
+void RunPoolTask(PoolTask* t, u32 index, bool stole, u8 preferred, Lane* l, LaneState* w);
+void PrerecLaneThread(u32 index) {
+    Common::SetCurrentThreadName(fmt::format("vkb:Lane{}", index + 1).c_str());
+    on_recorder = true;
+    Lane& l = lanes[index];
+    t_rec = &l.home;
+    MakePool();
+    LaneState w;
     for (;;) {
         {
             std::unique_lock lock{l.m};
-            if (mine.empty() && l.items.empty() && !l.released.load(std::memory_order_acquire) && !scan) {
-                l.waiting = true;
-                l.cv.wait(lock, [&] { return !l.items.empty() || l.released.load(std::memory_order_acquire); });
-                l.waiting = false;
-            }
-            scan |= l.released.exchange(false, std::memory_order_acq_rel);
-            while (scan) { // released (and recorded) segments go first, lowest value first
-                PrerecSegment* seg = next_to_submit();
-                if (seg == nullptr) {
-                    break;
+            const auto any = [&] {
+                return !l.items.empty() || l.released.load(std::memory_order_acquire) ||
+                       (Core::Vkb::Coord::UnifiedWorkers() && pool_ready_n.load(std::memory_order_acquire) != 0); // D23: a stream task to record
+            };
+            if (w.mine.empty() && !w.scan && !any()) {
+                const u64 i0 = RecNs();
+                while (!any()) {
+                    l.waiting = l.idle = true;
+                    l.cv.wait(lock);
+                    l.waiting = l.idle = false;
                 }
-                std::erase(l.order, seg);
-                lock.unlock();
-                PrerecSubmit(l, seg, seg->value.load(std::memory_order_acquire));
-                if (recording == seg) {
-                    recording = nullptr; // (a new segment can be allocated at this address: it must get its own pool, C5b: of its own family)
+                if (Core::Vkb::Coord::UnifiedWorkers()) {
+                    Core::Vkb::Coord::Graph::NotePoolWait((RecNs() - i0) / 1000); // D23: the worker had nothing (pool idle)
                 }
-                delete seg;
-                lock.lock();
-            }
-            scan = false;
-            while (!l.items.empty()) {
-                mine.push_back(std::move(l.items.front()));
-                l.items.pop_front();
             }
         }
-        while (!mine.empty()) {
-            if (l.released.load(std::memory_order_acquire)) [[unlikely]] {
-                break; // a release: its segment may be ready to submit; submitting comes before recording ahead (the frame waits on the former)
+        LaneServe(l, w);
+        if (Core::Vkb::Coord::UnifiedWorkers() && LaneQuiet(l, w)) { // D23: its lane has nothing: a stream task of the graph
+            bool stole = false;
+            u8 preferred = 0xff;
+            if (PoolTask* t = PoolTryTake(index, stole, preferred); t != nullptr) {
+                RunPoolTask(t, index, stole, preferred, &l, &w);
+                t_rec = &l.home;
             }
-            PrerecItem item = std::move(mine.front());
-            mine.pop_front();
-            PrerecSegment* seg = item.seg;
-            if (seg != recording || !seg->rec.pool) {
-                if (seg->gid != 0 && seg->rec.ticket == 0) {
-                    Core::Vkb::Coord::Graph::NoteState(seg->gid, Core::Vkb::Coord::Graph::State::Recording); // C6b: its recording starts
-                }
-                recording = seg;
-                seg->rec.pool = seg->rec.route ? LaneComputePool(l) : l.home.pool; // (this thread's pool; C5b: of the compute queue's family)
-                seg->rec.pool_compute = seg->rec.route && !route_same_family;
-                seg->rec.ticket = TicketBase + seg->id;
-            }
-            if (!item.job) {
-                Core::Vkb::Coord::NoteBatchStep(seg->id, Core::Vkb::Coord::Step::Recorded);
-                if (seg->gid != 0) {
-                    Core::Vkb::Coord::Graph::NoteState(seg->gid, Core::Vkb::Coord::Graph::State::Recorded); // C5h
-                }
-                std::scoped_lock lock{l.m};
-                seg->closed = true;
-                scan = true; // (a released segment may be complete now)
-                break;       // (submit it before recording on)
-            }
-            t_rec = &seg->rec;
-            const u64 r0 = RecNs();
-            t_preparing = nullptr;
-            const u32 weight = item.job->weight;
-            RunJob(*item.job);
-            c_prerec_rec_us.fetch_add((RecNs() - r0) / 1000, std::memory_order_relaxed);
-            item.job.reset();
-            if (Core::Vkb::Coord::SplitSubmit() && !seg->rec.route) { // C4: a released segment the lane is still recording sends what it has (at least SplitMin draws) now
-                Rec& r = seg->rec;
-                r.chunk_weight += weight;
-                const bool closing_next = !mine.empty() && mine.front().seg == seg && !mine.front().job; // (its end is next: it goes whole at once anyway)
-                if (r.chunk_weight >= Core::Vkb::Coord::SplitMin() && !closing_next) {
-                    const u64 v = seg->value.load(std::memory_order_acquire);
-                    if (v == 0) {
-                        if (!r.chunk_held_noted) {
-                            r.chunk_held_noted = true;
-                            Core::Vkb::Coord::NoteSplitHeld(Core::Vkb::Coord::HoldWhy::NotReleased);
-                        }
-                    } else if (r.query_open) {
-                        Core::Vkb::Coord::NoteSplitHeld(Core::Vkb::Coord::HoldWhy::QueryOpen);
-                    } else if (r.current_has_work) {
-                        Core::Vkb::Coord::NoteSplitProposed();
-                        PrerecSubmitPart(l, seg, v);
-                    }
-                }
-            }
-            t_rec = &l.home;
         }
     }
 }
@@ -3322,11 +3386,24 @@ void FlushBatch() {
         return;
     }
     if (open_task != nullptr) { // C5f: to the graph task (its recording thread may already be on it)
+        Lane* lane = nullptr;
         {
             std::scoped_lock lock{open_task->m};
             open_task->items.insert(open_task->items.end(), batch.begin(), batch.end());
+            open_task->has_items.store(true, std::memory_order_release);
+            lane = open_task->lane;
         }
         open_task->cv.notify_one();
+        if (lane != nullptr) { // D23: its worker sleeps on its lane
+            bool wake = false;
+            {
+                std::scoped_lock lock{lane->m};
+                wake = lane->waiting;
+            }
+            if (wake) {
+                lane->cv.notify_one();
+            }
+        }
         batch.clear();
         c_r4a_batches.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -3412,11 +3489,22 @@ u64 CloseSubmission() {
 }
 std::atomic<u64> c_graph_pass_cuts{0};
 void PoolThread(u32 index);
-/// C5f: the graph hands a recordable task to the pool (the ready queue of its pass kind)
+/// C5f: the graph hands a recordable task to the pool (the ready queue of its pass kind). D23 (unified workers): the lanes' threads take it; an idle one is
+/// woken, its preferred kind's first.
 void PoolDispatch(PoolTask* t) {
+    const bool unified = Core::Vkb::Coord::UnifiedWorkers();
+    const u32 n = std::min(Core::Vkb::Coord::Graph::PoolSize(), MaxLanes);
+    if (unified) {
+        for (u32 i = 0; i < n; ++i) { // (resolver: lane threads start on the resolver)
+            if (!lanes[i].started) {
+                lanes[i].started = true;
+                std::thread{PrerecLaneThread, i}.detach();
+            }
+        }
+    }
     {
         std::scoped_lock lock{pool_m};
-        if (!pool_started) {
+        if (!pool_started && !unified) {
             pool_started = true;
             for (u32 i = 0; i < Core::Vkb::Coord::Graph::PoolSize(); ++i) {
                 std::thread{PoolThread, i}.detach();
@@ -3424,26 +3512,47 @@ void PoolDispatch(PoolTask* t) {
         }
         Core::Vkb::Coord::Graph::NoteDispatched(t->gid); // C6b (before a pool thread can take it)
         pool_ready[t->kind % 4].push_back(t);
+        pool_ready_n.fetch_add(1, std::memory_order_release);
     }
     pool_cv.notify_all();
+    if (unified) {
+        const u32 kind = t->kind % 4;
+        for (u32 pass = 0; pass < 2; ++pass) { // its kind's workers first (with four or more), then any
+            for (u32 i = 0; i < n; ++i) {
+                if (pass == 0 && (n < 4 || i % 4 != kind)) {
+                    continue;
+                }
+                Lane& l = lanes[i];
+                bool wake = false;
+                {
+                    std::scoped_lock lock{l.m};
+                    if (l.idle) {
+                        l.idle = false; // (claimed: the next task wakes another)
+                        wake = true;
+                    }
+                }
+                if (wake) {
+                    c_lane_wakes_by_dispatch.fetch_add(1, std::memory_order_relaxed);
+                    l.cv.notify_one();
+                    return;
+                }
+            }
+        }
+    }
 }
-/// C5g: the next task for pool thread `index`: its preferred kind's oldest, unless another kind's oldest is older by more than the pool's size (stolen)
-PoolTask* PoolTake(u32 index, bool& stole, u8& preferred) {
+/// C5g: the next task for worker `index` (null: none): its preferred kind's oldest, unless another kind's oldest is older by more than the pool's size (stolen)
+PoolTask* PoolTryTakeLocked(u32 index, bool& stole, u8& preferred) {
     const u32 n = Core::Vkb::Coord::Graph::PoolSize();
     preferred = n >= 4 ? static_cast<u8>(index % 4) : 0xff;
-    std::unique_lock lock{pool_m};
-    const auto any = [] { return std::any_of(pool_ready.begin(), pool_ready.end(), [](const auto& q) { return !q.empty(); }); };
-    if (!any()) {
-        const u64 t0 = RecNs();
-        pool_cv.wait(lock, any);
-        Core::Vkb::Coord::Graph::NotePoolWait((RecNs() - t0) / 1000);
-    }
-    size_t oldest = 0;
+    size_t oldest = pool_ready.size();
     u64 oldest_value = ~0ull;
     for (size_t k = 0; k < pool_ready.size(); ++k) {
         if (!pool_ready[k].empty() && pool_ready[k].front()->value < oldest_value) {
             oldest = k, oldest_value = pool_ready[k].front()->value;
         }
+    }
+    if (oldest == pool_ready.size()) {
+        return nullptr;
     }
     size_t pick = oldest;
     if (preferred != 0xff && !pool_ready[preferred].empty() && pool_ready[preferred].front()->value <= oldest_value + n) {
@@ -3457,50 +3566,121 @@ PoolTask* PoolTake(u32 index, bool& stole, u8& preferred) {
     Core::Vkb::Coord::Graph::NoteReadyDepth(depth); // C6b
     PoolTask* t = pool_ready[pick].front();
     pool_ready[pick].pop_front();
+    pool_ready_n.fetch_sub(1, std::memory_order_release);
     return t;
+}
+PoolTask* PoolTryTake(u32 index, bool& stole, u8& preferred) {
+    if (pool_ready_n.load(std::memory_order_acquire) == 0) {
+        return nullptr;
+    }
+    std::scoped_lock lock{pool_m};
+    return PoolTryTakeLocked(index, stole, preferred);
+}
+PoolTask* PoolTake(u32 index, bool& stole, u8& preferred) {
+    std::unique_lock lock{pool_m};
+    const auto any = [] { return pool_ready_n.load(std::memory_order_relaxed) != 0; };
+    if (!any()) {
+        const u64 t0 = RecNs();
+        pool_cv.wait(lock, any);
+        Core::Vkb::Coord::Graph::NotePoolWait((RecNs() - t0) / 1000);
+    }
+    return PoolTryTakeLocked(index, stole, preferred);
+}
+/// (a pool thread, or D23 a lane's thread with its lane `l`) records the stream task and hands it to the owner. A lane's work comes first: between the task's
+/// jobs and while the task waits on its producer, the lane is served (its submissions go through the owner, which never waits for value order: the task's
+/// own value cannot block them).
+void RunPoolTask(PoolTask* t, u32 index, bool stole, u8 preferred, Lane* l, LaneState* w) {
+    Rec* own = l != nullptr ? &l->task_rec : &pool_recs[index % pool_recs.size()];
+    t_rec = own;
+    t_on_pool = true;
+    if (l != nullptr) {
+        l->in_task.store(true, std::memory_order_relaxed);
+        c_lane_tasks.fetch_add(1, std::memory_order_relaxed);
+    }
+    const u32 now = pool_recording.fetch_add(1, std::memory_order_relaxed) + 1;
+    Core::Vkb::Coord::Graph::NotePoolTake(static_cast<Core::Vkb::Coord::Graph::Pass>(preferred == 0xff ? 3 : preferred),
+                                          static_cast<Core::Vkb::Coord::Graph::Pass>(t->kind % 4), stole, now);
+    Core::Vkb::Coord::Graph::NoteState(t->gid, Core::Vkb::Coord::Graph::State::Recording);
+    u64 stall_ns = 0, lane_ns = 0;
+    const u64 task_t0 = RecNs();
+    // (the lane is served only while submissions go through the owner: a direct submission waits for value order, and this task's value comes first)
+    const auto serve = [&] {
+        if (l == nullptr || !Core::Vkb::Coord::NeedsOwner() || LaneQuiet(*l, *w)) {
+            return;
+        }
+        const u64 s0 = RecNs();
+        t_on_pool = false;
+        while (!LaneQuiet(*l, *w)) {
+            LaneServe(*l, *w);
+        }
+        t_on_pool = true;
+        t_rec = own;
+        lane_ns += RecNs() - s0;
+        c_lane_task_serves.fetch_add(1, std::memory_order_relaxed);
+    };
+    std::vector<Item> mine;
+    for (bool done = false; !done;) {
+        {
+            std::unique_lock lock{t->m};
+            if (t->items.empty()) { // C6b (D20): stalled on the producer (the task is open, its next items not made yet)
+                const u64 w0 = RecNs();
+                if (l == nullptr || !Core::Vkb::Coord::NeedsOwner()) {
+                    t->cv.wait(lock, [&] { return !t->items.empty(); });
+                    stall_ns += RecNs() - w0;
+                } else { // D23: asleep on its lane, woken by the task's items or the lane's
+                    t->lane = l;
+                    lock.unlock();
+                    {
+                        std::unique_lock lane_lock{l->m};
+                        while (!t->has_items.load(std::memory_order_acquire) && l->items.empty() && !l->released.load(std::memory_order_acquire)) {
+                            l->waiting = true;
+                            l->cv.wait(lane_lock);
+                            l->waiting = false;
+                        }
+                    }
+                    stall_ns += RecNs() - w0;
+                    serve();
+                    continue;
+                }
+            }
+            mine.swap(t->items);
+            t->has_items.store(false, std::memory_order_relaxed);
+        }
+        for (const Item& item : mine) {
+            if (l != nullptr && (l->released.load(std::memory_order_relaxed) || l->has_items.load(std::memory_order_relaxed))) [[unlikely]] {
+                serve();
+            }
+            t_rec->value = item.value;
+            if (item.job != nullptr) {
+                RunJob(*item.job);
+                delete item.job;
+            } else {
+                (void)SubmitLocked(); // (to the owner: in value order whatever the recording order)
+                done = true;
+            }
+        }
+        mine.clear();
+    }
+    Core::Vkb::Coord::Graph::NoteState(t->gid, Core::Vkb::Coord::Graph::State::Recorded);
+    Core::Vkb::Coord::Graph::NotePoolRecord((RecNs() - task_t0 - stall_ns - lane_ns) / 1000, stall_ns / 1000);
+    if (lane_ns != 0) {
+        c_lane_task_serve_us.fetch_add(lane_ns / 1000, std::memory_order_relaxed);
+    }
+    pool_recording.fetch_sub(1, std::memory_order_relaxed);
+    t_on_pool = false;
+    if (l != nullptr) {
+        l->in_task.store(false, std::memory_order_relaxed);
+    }
+    delete t;
 }
 void PoolThread(u32 index) {
     Common::SetCurrentThreadName(fmt::format("vkb:Pool{}", index + 1).c_str());
     on_recorder = true;
-    t_on_pool = true;
-    t_rec = &pool_recs[index % pool_recs.size()];
-    std::vector<Item> mine;
     for (;;) {
         bool stole = false;
         u8 preferred = 0xff;
         PoolTask* t = PoolTake(index, stole, preferred);
-        const u32 now = pool_recording.fetch_add(1, std::memory_order_relaxed) + 1;
-        Core::Vkb::Coord::Graph::NotePoolTake(static_cast<Core::Vkb::Coord::Graph::Pass>(preferred == 0xff ? 3 : preferred),
-                                              static_cast<Core::Vkb::Coord::Graph::Pass>(t->kind % 4), stole, now);
-        Core::Vkb::Coord::Graph::NoteState(t->gid, Core::Vkb::Coord::Graph::State::Recording);
-        u64 stall_ns = 0;
-        const u64 task_t0 = RecNs();
-        for (bool done = false; !done;) {
-            {
-                std::unique_lock lock{t->m};
-                if (t->items.empty()) { // C6b (D20): stalled on the producer (the task is open, its next items not made yet)
-                    const u64 w0 = RecNs();
-                    t->cv.wait(lock, [&] { return !t->items.empty(); });
-                    stall_ns += RecNs() - w0;
-                }
-                mine.swap(t->items);
-            }
-            for (const Item& item : mine) {
-                t_rec->value = item.value;
-                if (item.job != nullptr) {
-                    RunJob(*item.job);
-                    delete item.job;
-                } else {
-                    (void)SubmitLocked(); // (to the owner: in value order whatever the recording order)
-                    done = true;
-                }
-            }
-            mine.clear();
-        }
-        Core::Vkb::Coord::Graph::NoteState(t->gid, Core::Vkb::Coord::Graph::State::Recorded);
-        Core::Vkb::Coord::Graph::NotePoolRecord((RecNs() - task_t0 - stall_ns) / 1000, stall_ns / 1000);
-        pool_recording.fetch_sub(1, std::memory_order_relaxed);
-        delete t;
+        RunPoolTask(t, index, stole, preferred, nullptr, nullptr);
     }
 }
 void AddToSubmission(std::unique_ptr<Job> job) {

@@ -62,6 +62,8 @@ void NotePoolTake(Pass preferred, Pass taken, bool stole, u32 recording_now);
 void NotePoolWait(u64 us);
 /// C6b (D20): a pool thread's time recording a task and stalled on its producer (waiting for the task's next items)
 void NotePoolRecord(u64 record_us, u64 stall_us);
+/// D23: a unified worker recorded held work (counted in the pool's utilization)
+void NoteHeldRecord(u64 us);
 /// C6b: the ready queues' depth when a pool thread takes a task
 void NoteReadyDepth(u32 depth);
 /// C6b: a stream task went to the ready queue

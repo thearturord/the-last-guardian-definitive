@@ -152,6 +152,7 @@ std::atomic<u64> c_retire_scanned{0}, c_retire_dropped{0}, c_retire_drop_ns{0}, 
 thread_local std::array<std::pair<u64, Task*>, 2> t_open_tasks{};
 std::array<std::atomic<u64>, 8> c_boundary_why{}; ///< D18: boundaries by reason bit
 std::array<std::atomic<u64>, 18> c_shape{};       ///< D19: draws by pass shape (colour targets 0..8, x2 depth)
+std::atomic<u64> c_held_record_us{0}; ///< D23: held segments recorded by the unified workers
 std::atomic<u64> c_pool_record_us{0}, c_pool_stall_us{0}, c_ready_depth_sum{0}, c_ready_depth_n{0}, c_ready_depth_max{0};
 /// C6b: the graph's lock, timed: how long each site holds it (the overhead other threads see)
 enum Site : u32 { SOpen, SClose, SSetValue, SNoteState, SDispatched, SProducers, SSubmitted, SRetire, SBuild, SBuildTasks, SiteCount };
@@ -684,6 +685,9 @@ void NotePoolTake(Pass preferred, Pass taken, bool stole, u32 recording_now) {
 void NotePoolWait(u64 us) {
     c_pool_wait_us.fetch_add(us, std::memory_order_relaxed);
 }
+void NoteHeldRecord(u64 us) {
+    c_held_record_us.fetch_add(us, std::memory_order_relaxed);
+}
 void NotePoolRecord(u64 record_us, u64 stall_us) {
     c_pool_record_us.fetch_add(record_us, std::memory_order_relaxed);
     c_pool_stall_us.fetch_add(stall_us, std::memory_order_relaxed);
@@ -723,9 +727,10 @@ nlohmann::json Report() {
             {"by_pass", by_pass},
             {"pool", {{"preferred", c_pool_preferred.load()}, {"stolen", c_pool_steals.load()}, {"wait_us", c_pool_wait_us.load()},
                       {"most_recording_at_once", c_pool_most_recording.load()}, {"idle_no_task_us", c_pool_wait_us.load()},
-                      {"recording_us", c_pool_record_us.load()}, {"stalled_on_producer_us", c_pool_stall_us.load()},
-                      {"utilization_pct", [] {
-                           const u64 r = c_pool_record_us.load(), st = c_pool_stall_us.load(), w = c_pool_wait_us.load();
+                      {"recording_us", c_pool_record_us.load()}, {"held_recording_us", c_held_record_us.load()},
+                      {"stalled_on_producer_us", c_pool_stall_us.load()},
+                      {"utilization_pct", [] { // (recording, stream and D23 held, of the workers' recording + stalled + idle time)
+                           const u64 r = c_pool_record_us.load() + c_held_record_us.load(), st = c_pool_stall_us.load(), w = c_pool_wait_us.load();
                            return r + st + w != 0 ? r * 100 / (r + st + w) : 0;
                        }()},
                       {"ready_depth", {{"mean_x100", c_ready_depth_n.load() != 0 ? c_ready_depth_sum.load() * 100 / c_ready_depth_n.load() : 0},
