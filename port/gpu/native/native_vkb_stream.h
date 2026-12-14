@@ -68,8 +68,19 @@ struct Use {
 /// V4g: the recording thread. An engine call is resolved where it is made (its engine state read, our objects found) into a job; the job's Vulkan commands are recorded on
 /// our recording thread, in the order the jobs were made (the stream lock held, the command buffer begun; a job that is not a draw ends an open pass). An unlocked job (a submit)
 /// runs without the lock and gets no command buffer. `TLG_VKB_RECORDER=0` (or `TLG_VKB_OVERLAP=0`) runs every job at once on the calling thread.
+/// COORD-1212-bazzite C6a (D24): the host ring sections (1 MiB each, a bit each) whose data an owner (a job until it is recorded, then the recording until its
+/// submission) still needs. A section is reused only once no owner pins it and the value its owners were submitted with is done. Released (unpinned) when an
+/// owner goes away without its data having been recorded; handed to the current recording when that happens during recording.
+struct RingPins {
+    u64 mask{};
+    RingPins() = default;
+    RingPins(const RingPins&) = delete;
+    RingPins& operator=(const RingPins&) = delete;
+    ~RingPins();
+};
 struct Job {
     virtual ~Job() = default;
+    RingPins ring_pins; ///< D24: the host ring data it was made with (texture uploads), until it is recorded
     virtual void Run(vk::CommandBuffer cmd) = 0;
     /// R4a (note 65): run in stream order on the resolver before the job goes to a recording thread (a draw's late buffers)
     virtual void Prepare() {}
@@ -412,8 +423,11 @@ struct Slice {
 [[nodiscard]] Slice HostRing(u64 size, u64 alignment);
 /// Scene on the GPU R1: the host ring's buffer (the record-mode row table)
 vk::Buffer HostRingBuffer();
-/// R3c: changes when the host ring wraps (a per-thread chunk taken before is not used further)
+/// R3c: changes when the host ring wraps or skips a section (a per-thread chunk taken before is not used further)
 u64 HostRingGeneration();
+/// C6a (D24): the current owner (the recording on a recording thread, else the next job this thread enqueues) pins the ring sections of a slice of a chunk taken
+/// at `generation`; false: the ring moved on since (the chunk must be taken again)
+[[nodiscard]] bool PinRing(u64 offset, u64 size, u64 generation);
 /// The GDS stand-in (64 KiB, device local), a 64 KiB zero-initialised buffer for empty buffer slots, and a 1x1 image view in the general layout for empty image slots
 [[nodiscard]] vk::Buffer GdsBuffer();
 /// Kill-experiment TLG_VKB_HOST_SCRATCH=1 (wrong picture, fps bound only): a 256 MiB zeroed device-local buffer that stands in for every engine buffer read in place

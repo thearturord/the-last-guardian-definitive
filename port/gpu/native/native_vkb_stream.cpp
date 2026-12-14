@@ -24,6 +24,7 @@
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <bit>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -222,6 +223,15 @@ bool NoPassBarrier() {
     return on;
 }
 constexpr u64 RingBytes = 64ull << 20;
+/// C6a (D24): the ring in sections. Per section: the owners (jobs not recorded yet, recordings not submitted yet) that pin it, and the highest value its data
+/// was submitted with. A section is entered again (its data overwritten) only when nothing pins it and that value is done; a section still needed is skipped.
+constexpr u64 RingSection = 1ull << 20;
+constexpr u32 RingSections = static_cast<u32>(RingBytes / RingSection);
+static_assert(RingSections <= 64, "one bit per section in RingPins");
+std::array<std::atomic<u32>, RingSections> ring_unsub{};
+std::array<std::atomic<u64>, RingSections> ring_value{};
+u32 ring_cur_sec = ~0u; ///< (ring_mutex) the section the head is in
+std::atomic<u64> c_ring_skips{0}, c_ring_value_waits{0}, c_ring_full_waits{0}, c_ring_forced{0}, c_ring_pins_released{0}, c_ring_pins_retaken{0};
 u64 ring_head = 0;
 u64 frame_ring_bytes = 0;
 /// V4d: what the commands since the last barrier wrote and read, by handle (ranges; more than 32 ranges of one handle merge into one)
@@ -537,6 +547,7 @@ struct PassStamp {
 /// R4a (note 65): what one recording thread records into: its command pool, the command buffer of the submission it records, that buffer's pass, barrier tracking,
 /// stamps, staging copies and open query. The single recorder (and every thread before the recorder starts) shares one; each R4a recording thread has its own.
 struct Rec {
+    RingPins ring_pins; ///< C6a (D24): the host ring sections its recording since its last submission uses
     vk::CommandPool pool{};
     vk::CommandBuffer current{};
     bool current_has_work = false;
@@ -587,6 +598,49 @@ struct Rec {
 };
 Rec shared_rec;
 thread_local Rec* t_rec = &shared_rec;
+thread_local u32 t_in_run = 0;      ///< C6a (D24): inside RunJob (a recording owns what the ring hands out)
+thread_local RingPins t_pending_pins; ///< C6a (D24): ring data made outside a recording (a texture upload), for the next job this thread enqueues
+/// C6a (D24): who owns ring data handed out now: the recording, on a recording thread or inside a job's recording; else the next job this thread enqueues
+RingPins& RingOwner() {
+    return t_in_run != 0 || on_recorder ? t_rec->ring_pins : t_pending_pins;
+}
+void PinSection(RingPins& p, u32 s) {
+    const u64 bit = 1ull << s;
+    if ((p.mask & bit) == 0) {
+        p.mask |= bit;
+        ring_unsub[s].fetch_add(1, std::memory_order_seq_cst);
+    }
+}
+template <typename F>
+void ForEachPin(u64 mask, F&& f) {
+    while (mask != 0) {
+        const u32 s = static_cast<u32>(std::countr_zero(mask));
+        mask &= mask - 1;
+        f(s);
+    }
+}
+/// `src`'s pins become `dst`'s (a pin both hold counts once)
+void MergePins(RingPins& dst, RingPins& src) {
+    if (&dst == &src || src.mask == 0) {
+        return;
+    }
+    ForEachPin(src.mask, [&](u32 s) {
+        if ((dst.mask & (1ull << s)) != 0) {
+            ring_unsub[s].fetch_sub(1, std::memory_order_seq_cst);
+        }
+    });
+    dst.mask |= src.mask;
+    src.mask = 0;
+}
+/// (SubmitLocked) the recording's pins end: its sections are free once `value` is done
+void ConvertPins(RingPins& p, u64 value) {
+    ForEachPin(p.mask, [&](u32 s) {
+        for (u64 v = ring_value[s].load(std::memory_order_relaxed); value > v && !ring_value[s].compare_exchange_weak(v, value, std::memory_order_seq_cst);) {
+        }
+        ring_unsub[s].fetch_sub(1, std::memory_order_seq_cst);
+    });
+    p.mask = 0;
+}
 /// COORD-1212 C3: tickets stand for the value of a pre-recorded segment until its release (TicketBase + segment id; ticket_values: its value, 0 until known)
 constexpr u64 TicketBase = 1ull << 62;
 std::array<std::atomic<u64>, 8192> ticket_values{};
@@ -800,6 +854,21 @@ void Collect() {
 }
 
 } // namespace
+
+/// D24: an owner goes away with pins. During recording (a job recorded, then deleted on its recording thread, or a batch's draws): its data went into the
+/// recording, which keeps them. Otherwise its data was never recorded: free.
+RingPins::~RingPins() {
+    if (mask == 0) {
+        return;
+    }
+    if ((t_in_run != 0 || on_recorder) && &t_rec->ring_pins != this && &t_pending_pins != this) {
+        MergePins(t_rec->ring_pins, *this);
+        return;
+    }
+    ForEachPin(mask, [](u32 s) { ring_unsub[s].fetch_sub(1, std::memory_order_seq_cst); });
+    c_ring_pins_released.fetch_add(1, std::memory_order_relaxed);
+    mask = 0;
+}
 
 void RegisterCoordSelfTest();
 nlohmann::json PublicationReport();
@@ -2137,6 +2206,7 @@ u64 SubmitLocked(bool partial) {
         return next_value.load(std::memory_order_relaxed);
     }
     const u64 value = worker ? t_rec->value : next_value.load(std::memory_order_relaxed) + 1;
+    ConvertPins(t_rec->ring_pins, value); // C6a (D24): its ring data is free once this value is done
     if (!partial && Core::Vkb::Coord::LateWrite::On()) [[unlikely]] { // C6a: the in-place bytes this unit reads, hashed as it goes to the queue
         namespace LW = Core::Vkb::Coord::LateWrite;
         LW::AtSubmit(value, t_rec->fp, static_cast<u8>((t_rec->ticket != 0 ? LW::Held : LW::Stream) | (t_rec->route ? LW::Routed : 0) | (t_on_pool ? LW::Graph : 0)));
@@ -2428,6 +2498,15 @@ std::atomic<u64> c_held_at_split{0};
 size_t HeldCount();
 void RunJobBody(Job& job, bool lock_held);
 void RunJob(Job& job, bool lock_held) {
+    struct InRun { // C6a (D24): what the ring hands out now is the recording's; the job's own ring data goes with it
+        explicit InRun(Job& j) {
+            ++t_in_run;
+            MergePins(t_rec->ring_pins, j.ring_pins);
+        }
+        ~InRun() {
+            --t_in_run;
+        }
+    } in_run{job};
     if (Core::Vkb::CoordTrace::Armed() && job.coord_id != 0) [[unlikely]] { // COORD-1212 trace: its recording, and the ranges it declares meanwhile
         Core::Vkb::CoordTrace::SetCurrent(job.coord_id);
         Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::RecBegin, job.coord_id, t_rec->value);
@@ -4312,6 +4391,7 @@ void TagQueue(Job& job) {
 }
 } // namespace
 void EnqueueImpl(std::unique_ptr<Job> job) {
+    MergePins(job->ring_pins, t_pending_pins); // C6a (D24): ring data made for it (a texture upload) is its own until it is recorded
     if (Core::G0Census::On() && job->g0_class == 0xff) [[unlikely]] {
         job->g0_class = Core::G0Census::Current(); // G0 census: the class of the draw being captured on this thread
     }
@@ -4527,23 +4607,113 @@ std::atomic<u64> g_ring_generation{0};
 u64 HostRingGeneration() {
     return g_ring_generation.load(std::memory_order_acquire);
 }
-Slice HostRing(u64 size, u64 alignment) {
-    std::scoped_lock lock{ring_mutex};
-    alignment = std::max<u64>(alignment, 16);
-    u64 at = (ring_head + alignment - 1) & ~(alignment - 1);
-    if (at + size > RingBytes) {
-        at = 0;
-        c_ring_wraps.fetch_add(1, std::memory_order_relaxed);
-        g_ring_generation.fetch_add(1, std::memory_order_release); // R3c: per-thread chunks taken before the wrap are not used further
-        Wait(last_value.load(std::memory_order_relaxed)); // V4f: frames may still be on the GPU; the ring's start is reused only after they are done (a wrap is rare)
+/// (ring_mutex) D24: may section `s` be entered again (its data overwritten)? Nothing pins it, and its data's value is done. A value already on the queue
+/// is waited for (the GPU alone finishes it); one not on the queue yet (its unit is recorded or submitted by other threads, maybe by this one) is not: the
+/// section is skipped.
+bool RingSectionFree(u32 s) {
+    if (ring_unsub[s].load(std::memory_order_seq_cst) != 0) {
+        return false;
     }
+    const u64 v = ring_value[s].load(std::memory_order_seq_cst);
+    if (v == 0 || v <= SafeCompleted()) {
+        return true;
+    }
+    if (v <= last_value.load(std::memory_order_acquire)) {
+        c_ring_value_waits.fetch_add(1, std::memory_order_relaxed);
+        Wait(v);
+        return true;
+    }
+    return false;
+}
+Slice HostRing(u64 size, u64 alignment) {
+    std::unique_lock lock{ring_mutex};
+    alignment = std::max<u64>(alignment, 16);
+    const auto t0 = std::chrono::steady_clock::now();
+    bool forced = false, warned_full = false;
+    u32 scanned = 0;
+    u64 at = 0;
+    u32 first = 0, last = 0;
+    bool wrapped = false;
+    for (;;) {
+        at = (ring_head + alignment - 1) & ~(alignment - 1);
+        wrapped = false;
+        if (at + size > RingBytes) {
+            at = 0;
+            wrapped = true;
+        }
+        first = static_cast<u32>(at / RingSection), last = static_cast<u32>((at + size - 1) / RingSection);
+        u32 blocked = ~0u;
+        for (u32 sec = first; sec <= last && blocked == ~0u; ++sec) {
+            if ((sec == ring_cur_sec && !wrapped) || forced) {
+                continue; // (the section the head is in: entered already)
+            }
+            if (!RingSectionFree(sec)) {
+                blocked = sec;
+            }
+        }
+        if (blocked == ~0u) {
+            break;
+        }
+        // its data is still needed: the head goes past it (nothing is overwritten); per-thread chunks are taken again
+        c_ring_skips.fetch_add(1, std::memory_order_relaxed);
+        g_ring_generation.fetch_add(1, std::memory_order_seq_cst);
+        ring_head = std::min<u64>(u64{blocked + 1} * RingSection, RingBytes);
+        ring_cur_sec = ~0u;
+        if (++scanned > 2 * RingSections) { // every section is held by work not on the queue yet: wait for it to go out (other threads record and submit it)
+            if (!warned_full) {
+                warned_full = true;
+                c_ring_full_waits.fetch_add(1, std::memory_order_relaxed);
+            }
+            lock.unlock();
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+            lock.lock();
+            scanned = 0;
+            if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(2)) { // (should never happen: counted, warned)
+                forced = true;
+                c_ring_forced.fetch_add(1, std::memory_order_relaxed);
+                LOG_WARNING(Render_Vulkan, "vkb: the host ring is held whole by work not submitted for 2 s: a section is overwritten (stream.host_ring_forced)");
+            }
+        }
+    }
+    if (wrapped) {
+        c_ring_wraps.fetch_add(1, std::memory_order_relaxed);
+        g_ring_generation.fetch_add(1, std::memory_order_seq_cst); // R3c: per-thread chunks taken before the wrap are not used further
+    }
+    for (u32 sec = first; sec <= last; ++sec) {
+        if (sec != ring_cur_sec || wrapped) {
+            ring_value[sec].store(0, std::memory_order_seq_cst); // (entered: its old data is done with)
+        }
+    }
+    ring_cur_sec = last;
     frame_ring_bytes += size;
     if (frame_ring_bytes > RingBytes) {
-        c_ring_overrun.fetch_add(1, std::memory_order_relaxed); // one frame used more than the ring: its own earlier data is overwritten (counted)
+        c_ring_overrun.fetch_add(1, std::memory_order_relaxed); // one frame used more than the ring (counted)
     }
     ring_head = at + size;
     c_ring_bytes.fetch_add(size, std::memory_order_relaxed);
+    RingPins& owner = RingOwner();
+    for (u32 sec = first; sec <= last; ++sec) {
+        PinSection(owner, sec);
+    }
     return {vk::Buffer{ring_buffer.buffer}, at, static_cast<u8*>(ring_buffer.mapped) + at};
+}
+bool PinRing(u64 offset, u64 size, u64 generation) {
+    RingPins& owner = RingOwner();
+    const u32 first = static_cast<u32>(offset / RingSection), last = static_cast<u32>((offset + std::max<u64>(size, 1) - 1) / RingSection);
+    u64 added = 0;
+    for (u32 sec = first; sec <= last; ++sec) {
+        if ((owner.mask & (1ull << sec)) == 0) {
+            PinSection(owner, sec);
+            added |= 1ull << sec;
+        }
+    }
+    if (added != 0 && g_ring_generation.load(std::memory_order_seq_cst) != generation) { // the ring moved on before the pin: the section may be in use again
+        ForEachPin(added, [](u32 sec) { ring_unsub[sec].fetch_sub(1, std::memory_order_seq_cst); });
+        owner.mask &= ~added;
+        c_ring_pins_retaken.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    return true;
 }
 
 vk::Buffer HostRingBuffer() {
@@ -5520,7 +5690,17 @@ nlohmann::json Report() {
             {"wait_ms_mean", c_waits.load() ? static_cast<double>(c_wait_us_total.load()) / 1e3 / static_cast<double>(c_waits.load()) : 0.0},
             {"host_ring_mb_used", c_ring_bytes.load() >> 20},
             {"host_ring_wraps", c_ring_wraps.load()},
-            {"host_ring_overruns", c_ring_overrun.load()}};
+            {"host_ring_overruns", c_ring_overrun.load()},
+            {"host_ring_d24", {{"sections_skipped_still_needed", c_ring_skips.load()}, {"waits_for_a_queued_value", c_ring_value_waits.load()},
+                               {"ring_held_whole_waits", c_ring_full_waits.load()}, {"forced_overwrites_must_be_0", c_ring_forced.load()},
+                               {"owners_dropped_unrecorded", c_ring_pins_released.load()}, {"chunk_pins_retaken", c_ring_pins_retaken.load()},
+                               {"sections_pinned_now", [] {
+                                    u32 n = 0;
+                                    for (const auto& u : ring_unsub) {
+                                        n += u.load(std::memory_order_relaxed) != 0;
+                                    }
+                                    return n;
+                                }()}}}};
 }
 
 std::vector<Use> DeclareIf(std::initializer_list<Use> uses) {
@@ -5747,6 +5927,53 @@ nlohmann::json SelfTest(const Core::DebugServer::Params& params) {
         DropTestBuffer(host);
     }
     out["late_write"] = Core::Vkb::Coord::LateWrite::Probe(); // ---- C6a: the late-write audit's own controls
+    // ---- C6a (D24): the host ring never overwrites data an owner still needs. A slice is held by an owner that is never submitted (a job not recorded yet,
+    // as issue 74 holds them) while more than the whole ring is handed out after it: its bytes must be intact and its section skipped. Control: the same
+    // without the owner: its bytes must be overwritten (the check sees an overwrite). Uses the ring for real (game data in it is pinned by its own owners).
+    if (params.contains("ring")) {
+        const auto release_pending = [] {
+            ForEachPin(t_pending_pins.mask, [](u32 sec) { ring_unsub[sec].fetch_sub(1, std::memory_order_seq_cst); });
+            t_pending_pins.mask = 0;
+        };
+        const auto run = [&](bool hold) {
+            release_pending();
+            RingPins holder;
+            const Slice kept = HostRing(4096, 256);
+            if (hold) {
+                MergePins(holder, t_pending_pins);
+            } else {
+                release_pending();
+            }
+            std::memset(kept.data, 0x5a, 4096);
+            const u64 skips0 = c_ring_skips.load();
+            const u8* b = static_cast<const u8*>(kept.data);
+            const auto intact_now = [&] { return std::all_of(b, b + 4096, [](u8 x) { return x == 0x5a; }); };
+            // spread over time (the game's own units must reach the queue for their sections to be entered again): held, four rings; the control, until its
+            // section is entered again (at most eight rings)
+            u64 handed = 0;
+            for (; handed < (hold ? 4 : 8) * RingBytes; handed += 256 * 1024) {
+                const Slice x = HostRing(256 * 1024, 256);
+                std::memset(x.data, 0xa5, 256 * 1024);
+                release_pending(); // (each of these owners goes away at once)
+                if (handed % (4ull << 20) == 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                if (!hold && !intact_now()) {
+                    break;
+                }
+            }
+            const bool intact = intact_now();
+            nlohmann::json r = {{"section", kept.offset / RingSection}, {"intact", intact}, {"skips", c_ring_skips.load() - skips0}, {"rings_handed", handed / static_cast<double>(RingBytes)}};
+            if (hold) {
+                ForEachPin(holder.mask, [](u32 sec) { ring_unsub[sec].fetch_sub(1, std::memory_order_seq_cst); });
+                holder.mask = 0;
+            }
+            return r;
+        };
+        nlohmann::json held_r = run(true), control = run(false);
+        out["ring"] = {{"held", held_r}, {"control_unheld", control},
+                       {"pass", held_r["intact"].get<bool>() && held_r["skips"].get<u64>() > 0 && !control["intact"].get<bool>()}};
+    }
     // ---- C6a (D14): the synchronization validation's positive control, on request only (it makes one validation error on purpose): two fills of the same
     // range in one command buffer with no barrier between them. Run with TLG_VK_VALIDATION_SYNC=1: the log must show one SYNC-HAZARD-WRITE-AFTER-WRITE for it.
     if (params.contains("sync_control")) {

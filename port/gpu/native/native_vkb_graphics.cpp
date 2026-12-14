@@ -1713,10 +1713,17 @@ Stream::Slice RowSlice(u64 size) {
     if (size > Chunk) {
         return Stream::HostRing(size, 256);
     }
-    if (used + size > Chunk || generation != Stream::HostRingGeneration()) {
-        chunk = Stream::HostRing(Chunk, 256);
+    const auto take = [&] {
+        chunk = Stream::HostRing(Chunk, 256); // (pinned by this recording as it is taken)
         used = 0;
         generation = Stream::HostRingGeneration();
+    };
+    if (used + size > Chunk || generation != Stream::HostRingGeneration()) {
+        take();
+    }
+    // C6a (D24): the slice's section is pinned by the recording that uses it (the chunk was taken by an earlier one, maybe since submitted)
+    if (!Stream::PinRing(chunk.offset + used, size, generation)) {
+        take(); // (the ring moved on: the new chunk is pinned by this recording as it is taken)
     }
     Stream::Slice out{chunk.buffer, chunk.offset + used, static_cast<u8*>(chunk.data) + used};
     used += size;
