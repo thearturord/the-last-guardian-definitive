@@ -38,6 +38,7 @@
 #include "native/native_query_trace.h"
 #include "native/native_g0_census.h"
 #include "native/native_coord_trace.h"
+#include "native/native_coord.h"
 
 #include <vk_mem_alloc.h>
 #ifdef _WIN32
@@ -528,6 +529,9 @@ struct Rec {
     u64 value = 0; ///< R4a: the timeline value of the submission this thread records (0: the shared recorder, which takes the next value at its submit)
     u64 ticket = 0; ///< COORD-1212 C3: a pre-recorded segment's ticket while its value is not known (0: none)
     std::vector<u64> ticket_regions; ///< C3: seq of the staging regions registered with that ticket (given the value at the release)
+    u32 chunk_index = 0;  ///< C4: parts of this submission already handed to the owner (a part never goes twice)
+    u32 chunk_weight = 0; ///< C4: draws recorded since the last part
+    bool chunk_held_noted = false; ///< C4: the not-released hold was counted for this part
 };
 Rec shared_rec;
 thread_local Rec* t_rec = &shared_rec;
@@ -650,7 +654,7 @@ bool MakeBuffer(u64 size, VkBufferUsageFlags usage, bool host, OwnedBuffer& out)
     return true;
 }
 
-u64 SubmitLocked();
+u64 SubmitLocked(bool partial = false);
 void MakePool() {
     if (!t_rec->pool) {
         t_rec->pool = instance->GetDevice().createCommandPool({.flags = vk::CommandPoolCreateFlagBits::eResetCommandBuffer, .queueFamilyIndex = instance->GetGraphicsQueueFamilyIndex()}).value;
@@ -744,6 +748,7 @@ void Init(const VkbVulkan::Instance& instance_) {
     MakePool();
     const vk::SemaphoreTypeCreateInfo type{.semaphoreType = vk::SemaphoreType::eTimeline, .initialValue = 0};
     timeline = device.createSemaphore({.pNext = &type}).value;
+    Core::Vkb::Coord::Init(); // COORD-1212-bazzite: /coord
     const VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     MakeBuffer(RingBytes, usage | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, true, ring_buffer); // (G2: the indirect commands of the shadow groups ride in it too)
     MakeBuffer(64 << 10, usage, false, gds_buffer);
@@ -1458,7 +1463,7 @@ bool UsePass(vk::CommandBuffer cmd, const Pass& pass, std::span<const Use> attac
 }
 
 namespace {
-u64 SubmitLocked();
+u64 SubmitLocked(bool partial);
 u32 Recorders();
 u64 CloseSubmission();
 std::atomic<u64> c_splits{0};
@@ -1529,12 +1534,19 @@ struct SubmitItem {
     std::array<vk::CommandBuffer, 2> cmds{};
     u32 count{};
     u64 present_id{};
+    bool last{true}; ///< C4: false: a part of the submission `value` (no timeline signal); the part with last carries the signal
+    u32 chunk{};     ///< C4: the part's index within its value
+    u64 batch{};     ///< C4: the pre-recorded segment it comes from (0: none)
 };
 std::mutex submitter_mutex;
 std::condition_variable submitter_cv;
-std::map<u64, SubmitItem> submitter_pending; ///< (submitter_mutex) by value
+/// (submitter_mutex) by value: its parts in order. C4: the owner sends the parts that are there and keeps the entry (its cursor: what is left in it is what has not
+/// gone yet) until the last part, so a value's remainder never overtakes it and nothing already sent is sent again.
+std::map<u64, std::deque<SubmitItem>> submitter_pending;
 bool submitter_started = false;
 std::atomic<u64> c_batch_calls{0}, c_batch_items{0}, c_batch_most{0}, c_batch_wait_us{0};
+/// (owner) C4: the segments of submitted values, for their completion step
+std::deque<std::pair<u64, u64>> submitted_batches;
 void SubmitterPoke() {
     { std::scoped_lock lock{submitter_mutex}; }
     submitter_cv.notify_all();
@@ -1551,20 +1563,47 @@ void SubmitterThread() {
         {
             std::unique_lock lock{submitter_mutex};
             const u64 w0 = RecNs();
-            submitter_cv.wait_for(lock, std::chrono::milliseconds(2), [] {
-                return !submitter_pending.empty() && submitter_pending.begin()->first == last_value.load(std::memory_order_acquire) + 1;
-            });
-            u64 expect = last_value.load(std::memory_order_acquire) + 1;
-            if (submitter_pending.empty() || submitter_pending.begin()->first != expect) {
+            const auto ready = [] {
+                if (submitter_pending.empty()) {
+                    return false;
+                }
+                const auto& first = *submitter_pending.begin();
+                return first.first == last_value.load(std::memory_order_acquire) + 1 && !first.second.empty();
+            };
+            submitter_cv.wait_for(lock, std::chrono::milliseconds(2), ready);
+            if (!submitted_batches.empty()) { // C4: the completion step of what the GPU has finished
+                const u64 done = instance->GetDevice().getSemaphoreCounterValue(timeline).value;
+                while (!submitted_batches.empty() && submitted_batches.front().first <= done) {
+                    Core::Vkb::Coord::NoteBatchStep(submitted_batches.front().second, Core::Vkb::Coord::Step::Completed);
+                    submitted_batches.pop_front();
+                }
+            }
+            if (!ready()) {
                 continue;
             }
             c_batch_wait_us.fetch_add((RecNs() - w0) / 1000, std::memory_order_relaxed);
-            for (auto it = submitter_pending.begin(); it != submitter_pending.end() && it->first == expect; it = submitter_pending.erase(it), ++expect) {
-                run.push_back(it->second);
+            // the longest ready prefix in value order: whole values, then the parts there are of the first value not complete yet (its remainder stays pending)
+            u64 expect = last_value.load(std::memory_order_acquire) + 1;
+            for (auto it = submitter_pending.begin(); it != submitter_pending.end() && it->first == expect;) {
+                bool complete = false;
+                while (!it->second.empty() && !complete) {
+                    complete = it->second.front().last;
+                    run.push_back(it->second.front());
+                    it->second.pop_front();
+                }
+                if (!complete) {
+                    break;
+                }
+                it = submitter_pending.erase(it);
+                ++expect;
             }
+        }
+        if (run.empty()) {
+            continue;
         }
         cmd_infos.clear(), signals.clear(), latencies.clear(), submits.clear();
         cmd_infos.reserve(run.size() * 2), signals.reserve(run.size()), latencies.reserve(run.size()), submits.reserve(run.size());
+        u64 signaled = 0;
         for (const SubmitItem& item : run) {
             const u32 first = static_cast<u32>(cmd_infos.size());
             for (u32 i = 0; i < item.count; ++i) {
@@ -1572,23 +1611,43 @@ void SubmitterThread() {
                 info.commandBuffer = item.cmds[i];
                 cmd_infos.push_back(info);
             }
-            signals.push_back({.semaphore = timeline, .value = item.value, .stageMask = vk::PipelineStageFlagBits2::eAllCommands});
+            const bool signal = item.last; // C4: a part before the last signals nothing (its value is not done until all of it is)
+            if (signal) {
+                signals.push_back({.semaphore = timeline, .value = item.value, .stageMask = vk::PipelineStageFlagBits2::eAllCommands});
+                signaled = item.value;
+            }
             latencies.push_back({.sType = VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV, .pNext = nullptr, .presentID = item.present_id});
-            submits.push_back({.pNext = item.present_id != 0 ? &latencies.back() : nullptr, .commandBufferInfoCount = item.count,
-                               .pCommandBufferInfos = item.count != 0 ? &cmd_infos[first] : nullptr, .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &signals.back()});
+            submits.push_back({.pNext = signal && item.present_id != 0 ? &latencies.back() : nullptr, .commandBufferInfoCount = item.count,
+                               .pCommandBufferInfos = item.count != 0 ? &cmd_infos[first] : nullptr, .signalSemaphoreInfoCount = signal ? 1u : 0u,
+                               .pSignalSemaphoreInfos = signal ? &signals.back() : nullptr});
         }
         {
             std::scoped_lock queue_lock{VkbVulkan::Scheduler::submit_mutex};
             for (const SubmitItem& item : run) {
-                Core::Flight::Add(Core::Flight::Kind::QueueSubmit, 0, item.value, 0);
+                if (item.last) {
+                    Core::Flight::Add(Core::Flight::Kind::QueueSubmit, 0, item.value, 0);
+                }
             }
             if (const vk::Result result = instance->GetGraphicsQueue().submit2(submits); result != vk::Result::eSuccess) {
                 LOG_ERROR(Render_Vulkan, "vkb: frame stream submit (batched, {} submissions) failed: {}", run.size(), vk::to_string(result));
             }
         }
         for (const SubmitItem& item : run) {
+            if (item.chunk != 0 || !item.last) {
+                Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Chunk, 0, item.value, item.chunk, item.last ? 1 : 0);
+                if (item.last) {
+                    Core::Vkb::Coord::NoteChunk(item.value, item.chunk, 0, true); // (the parts before it are counted where they are cut)
+                }
+            }
+            if (!item.last) {
+                continue;
+            }
             TraceSubmitted(item.value);
             Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::QueueSubmit, 0, item.value);
+            if (item.batch != 0) {
+                Core::Vkb::Coord::NoteBatchStep(item.batch, Core::Vkb::Coord::Step::Submitted);
+                submitted_batches.emplace_back(item.value, item.batch);
+            }
         }
         c_batch_calls.fetch_add(1, std::memory_order_relaxed);
         c_batch_items.fetch_add(run.size(), std::memory_order_relaxed);
@@ -1596,8 +1655,10 @@ void SubmitterThread() {
             c_batch_most.store(run.size(), std::memory_order_relaxed);
         }
         c_submits.fetch_add(run.size(), std::memory_order_relaxed);
-        last_value.store(run.back().value, std::memory_order_release);
-        last_value.notify_all();
+        if (signaled != 0) {
+            last_value.store(signaled, std::memory_order_release);
+            last_value.notify_all();
+        }
     }
 }
 void SubmitterHand(const SubmitItem& item) {
@@ -1606,11 +1667,11 @@ void SubmitterHand(const SubmitItem& item) {
         submitter_started = true;
         std::thread{SubmitterThread}.detach();
     }
-    submitter_pending.emplace(item.value, item);
+    submitter_pending[item.value].push_back(item);
     submitter_cv.notify_all();
 }
 
-u64 SubmitLocked() {
+u64 SubmitLocked(bool partial) {
     t_rec->jobs_in_cmd = 0;
     if (instance == nullptr) {
         return 0;
@@ -1648,7 +1709,8 @@ u64 SubmitLocked() {
         }
         (void)t_rec->stage_cmd.end();
     }
-    const bool batched = worker && Core::TestDelay::BatchSubmit(); // C3b: the submission owner sends it (in value order, batched)
+    // C3b: the submission owner sends it (in value order, batched). C4/C5: any coordination path needs it; a part (partial) always goes through it.
+    const bool batched = worker && (Core::TestDelay::BatchSubmit() || Core::Vkb::Coord::NeedsOwner() || partial);
     if (worker && !batched) {
         // R4a: the submissions go to the queue in value order (each one's first barrier covers the ones before it)
         for (u64 last = last_value.load(std::memory_order_acquire); last + 1 != value; last = last_value.load(std::memory_order_acquire)) {
@@ -1686,7 +1748,9 @@ u64 SubmitLocked() {
     // F2b G4b: the work goes with the Reflex id of the frame the render thread is on (none unless Reflex runs)
     const VkLatencySubmissionPresentIdNV latency{.sType = VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV, .pNext = nullptr, .presentID = VkbVulkan::Reflex::SubmitId()};
     if (batched) [[unlikely]] {
-        SubmitItem item{.value = value, .count = cmd_count, .present_id = latency.presentID};
+        SubmitItem item{.value = value, .count = cmd_count, .present_id = latency.presentID, .last = !partial, .chunk = t_rec->chunk_index,
+                        .batch = t_rec->ticket != 0 ? t_rec->ticket - TicketBase : 0};
+        t_rec->chunk_index = partial ? t_rec->chunk_index + 1 : 0;
         for (u32 i = 0; i < cmd_count; ++i) {
             item.cmds[i] = cmd_infos[i].commandBuffer;
         }
@@ -2173,6 +2237,7 @@ bool PrerecTake(std::unique_ptr<Job>& job) {
         open_seg->id = ++next_segment;
         open_seg->queue = q;
         open_seg->lane = next_lane++ % PrerecLanes;
+        Core::Vkb::Coord::NoteBatchStep(open_seg->id, Core::Vkb::Coord::Step::Published);
         ticket_values[open_seg->id & 8191].store(0, std::memory_order_release);
         c_prerec_segments.fetch_add(1, std::memory_order_relaxed);
         Lane& l = lanes[open_seg->lane];
@@ -2190,6 +2255,7 @@ bool PrerecTake(std::unique_ptr<Job>& job) {
     token->queue = q;
     token->work = job->work;
     token->coord_id = job->coord_id;
+    job->coord_index = open_seg->jobs; // C4: its place in its batch
     token_segment.emplace(token.get(), TokenSeg{open_seg, open_seg->id});
     ++seg_tokens[open_seg->id].left;
     ++open_seg->jobs;
@@ -2228,6 +2294,7 @@ void PrerecRelease(Job* token) {
     const u64 value = next_value.fetch_add(1, std::memory_order_relaxed) + 1;
     RaiseClosed(value); // (Drain waits until it is on the queue)
     ticket_values[seg->id & 8191].store(value, std::memory_order_release);
+    Core::Vkb::Coord::NoteBatchStep(seg->id, Core::Vkb::Coord::Step::Authorized);
     last_released_value = value;
     st.released = true;
     st.value = value;
@@ -2250,10 +2317,11 @@ void PrerecRelease(Job* token) {
     }
 }
 std::atomic<u64> c_prerec_fix_us{0}, c_prerec_fix_regions{0}, c_prerec_collect_us{0};
-void PrerecSubmit(Lane& l, PrerecSegment* seg, u64 value) {
+/// (lane) the segment's staging regions registered so far carry its value now (found by their seq: the list is in seq order)
+void PrerecFixTickets(PrerecSegment* seg, u64 value) {
     const u64 f0 = RecNs();
     {
-        std::scoped_lock stage_lock{stage_mutex}; // its staging regions now carry its value (found by their seq: the list is in seq order)
+        std::scoped_lock stage_lock{stage_mutex};
         c_prerec_fix_regions.fetch_add(seg->rec.ticket_regions.size(), std::memory_order_relaxed);
         const u64 ticket = TicketBase + seg->id;
         for (const u64 seq : seg->rec.ticket_regions) {
@@ -2265,6 +2333,9 @@ void PrerecSubmit(Lane& l, PrerecSegment* seg, u64 value) {
         seg->rec.ticket_regions.clear();
     }
     c_prerec_fix_us.fetch_add((RecNs() - f0) / 1000, std::memory_order_relaxed);
+}
+void PrerecSubmit(Lane& l, PrerecSegment* seg, u64 value) {
+    PrerecFixTickets(seg, value);
     t_rec = &seg->rec;
     t_rec->value = value;
     const u64 w0 = RecNs();
@@ -2273,10 +2344,29 @@ void PrerecSubmit(Lane& l, PrerecSegment* seg, u64 value) {
     for (auto& f : seg->rec.in_flight) {
         l.home.in_flight.push_back(f);
     }
+    seg->rec.in_flight.clear();
     t_rec = &l.home;
     const u64 k0 = RecNs();
     Collect();
     c_prerec_collect_us.fetch_add((RecNs() - k0) / 1000, std::memory_order_relaxed);
+}
+/// COORD-1212-bazzite C4 (lane): a released segment still being recorded: what it has recorded so far goes to the owner as a part of its value now (no signal);
+/// the lane records on into a new command buffer (it begins with the stream's full barrier, so the part's writes are seen by the rest). The owner sends the
+/// parts in order and the value's signal only with the last one. Nothing of a part is recorded or sent twice: the part's command buffer is closed here.
+void PrerecSubmitPart(Lane& l, PrerecSegment* seg, u64 value) {
+    PrerecFixTickets(seg, value);
+    t_rec = &seg->rec;
+    t_rec->value = value; // (what it records from here on reads the real value)
+    const u32 weight = t_rec->chunk_weight;
+    (void)SubmitLocked(true);
+    Core::Vkb::Coord::NoteChunk(value, t_rec->chunk_index, weight, false);
+    t_rec->chunk_weight = 0;
+    t_rec->chunk_held_noted = false;
+    for (auto& f : seg->rec.in_flight) {
+        l.home.in_flight.push_back(f);
+    }
+    seg->rec.in_flight.clear();
+    t_rec = &l.home;
 }
 nlohmann::json LaneBacklog() {
     nlohmann::json a = nlohmann::json::array();
@@ -2352,6 +2442,7 @@ void PrerecLaneThread(u32 index) {
                 seg->rec.ticket = TicketBase + seg->id;
             }
             if (!item.job) {
+                Core::Vkb::Coord::NoteBatchStep(seg->id, Core::Vkb::Coord::Step::Recorded);
                 std::scoped_lock lock{l.m};
                 seg->closed = true;
                 scan = true; // (a released segment may be complete now)
@@ -2360,9 +2451,29 @@ void PrerecLaneThread(u32 index) {
             t_rec = &seg->rec;
             const u64 r0 = RecNs();
             t_preparing = nullptr;
+            const u32 weight = item.job->weight;
             RunJob(*item.job);
             c_prerec_rec_us.fetch_add((RecNs() - r0) / 1000, std::memory_order_relaxed);
             item.job.reset();
+            if (Core::Vkb::Coord::SplitSubmit()) { // C4: a released segment the lane is still recording sends what it has (at least SplitMin draws) now
+                Rec& r = seg->rec;
+                r.chunk_weight += weight;
+                const bool closing_next = !mine.empty() && mine.front().seg == seg && !mine.front().job; // (its end is next: it goes whole at once anyway)
+                if (r.chunk_weight >= Core::Vkb::Coord::SplitMin() && !closing_next) {
+                    const u64 v = seg->value.load(std::memory_order_acquire);
+                    if (v == 0) {
+                        if (!r.chunk_held_noted) {
+                            r.chunk_held_noted = true;
+                            Core::Vkb::Coord::NoteSplitHeld(Core::Vkb::Coord::HoldWhy::NotReleased);
+                        }
+                    } else if (r.query_open) {
+                        Core::Vkb::Coord::NoteSplitHeld(Core::Vkb::Coord::HoldWhy::QueryOpen);
+                    } else if (r.current_has_work) {
+                        Core::Vkb::Coord::NoteSplitProposed();
+                        PrerecSubmitPart(l, seg, v);
+                    }
+                }
+            }
             t_rec = &l.home;
         }
     }
@@ -3216,6 +3327,7 @@ void EnqueueImpl(std::unique_ptr<Job> job) {
         job->no_prerecord = true;
         t_no_prerecord_next = false;
     }
+    job->coord_frame = Core::Vkb::Coord::CurrentFrame(); // C4: the frame of its identity
     if (Core::Vkb::CoordTrace::Armed()) [[unlikely]] { // COORD-1212 trace: the job enters the stream
         job->coord_id = Core::Vkb::CoordTrace::NewId();
         const u64 a = static_cast<u64>(job->work) | static_cast<u64>(job->queue) << 8 | static_cast<u64>(job->mark) << 16 | static_cast<u64>(job->locked) << 24 |

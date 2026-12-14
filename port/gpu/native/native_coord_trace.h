@@ -32,6 +32,11 @@ enum Type : u8 {
     Gpu,          ///< a: value, b: GPU begin (steady ns), c: GPU end
     Flip,
     SpliceClose,  ///< id: placeholder (its worker closed it)
+    // COORD-1212-bazzite (appended: older dumps keep their numbers)
+    Chunk,        ///< C4: a part of a submission went to the queue: a: value, b: part index, c: 1 when it is the last part (carries the signal)
+    Proposal,     ///< C5a: the scheduler proposed a unit ahead of an unready predecessor: a: its value, b: the predecessor's value, c: 1 issued, 0 held (why in /coord)
+    Route,        ///< C5b: a unit went to the compute queue: a: its value, b: the compute timeline value it signals
+    Join,         ///< C5b: the graphics queue waits for the compute queue: a: the graphics value that waits, b: the compute value
 };
 
 extern std::atomic<bool> g_armed;
