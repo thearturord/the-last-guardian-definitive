@@ -201,6 +201,7 @@ namespace {
 std::shared_mutex gen_mutex;
 std::unordered_map<u64, u32> generations; ///< (gen_mutex) handles retired at least once: their current generation
 std::unordered_map<u64, u32> image_aspects; ///< (gen_mutex)
+std::unordered_map<u64, u32> image_layouts; ///< (gen_mutex) C6 D10: images not in GENERAL (rare)
 thread_local u64 t_gen_handle = 0;
 thread_local u32 t_gen_value = 0;
 thread_local u64 t_gen_epoch = ~0ull;
@@ -297,11 +298,25 @@ void Retire(u64 handle) {
     ++generations[handle];
     retire_epoch.fetch_add(1, std::memory_order_release);
     image_aspects.erase(handle);
+    image_layouts.erase(handle);
     c_retired.fetch_add(1, std::memory_order_relaxed);
 }
 void NoteImage(u64 handle, u32 aspect) {
     std::unique_lock lock{gen_mutex};
     image_aspects[handle] = aspect;
+}
+void NoteImageLayout(u64 handle, u32 layout) {
+    std::unique_lock lock{gen_mutex};
+    if (layout == 1u /* VK_IMAGE_LAYOUT_GENERAL */) {
+        image_layouts.erase(handle);
+    } else {
+        image_layouts[handle] = layout;
+    }
+}
+u32 ImageLayout(u64 handle) {
+    std::shared_lock lock{gen_mutex};
+    const auto it = image_layouts.find(handle);
+    return it != image_layouts.end() ? it->second : 1u;
 }
 u32 ImageAspect(u64 handle) {
     std::shared_lock lock{gen_mutex};

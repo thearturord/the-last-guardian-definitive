@@ -1758,13 +1758,14 @@ vk::CommandBuffer OwnershipCmd(vk::CommandPool pool, std::span<const Core::Vkb::
     const auto dst_access = release ? vk::AccessFlagBits2::eNone : vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
     for (const auto& r : ranges) {
         if (r.image) {
+            const auto layout = static_cast<vk::ImageLayout>(Core::Vkb::Coord::ImageLayout(r.handle)); // (C6 D10: the image's own layout, kept)
             u32 aspect = Core::Vkb::Coord::ImageAspect(r.handle);
             if (aspect == 0) {
                 Core::Vkb::Coord::NoteRouteFallback(Core::Vkb::Coord::RouteFallback::UnknownAspect);
                 aspect = static_cast<u32>(vk::ImageAspectFlagBits::eColor);
             }
             images.push_back({.srcStageMask = src_stage, .srcAccessMask = src_access, .dstStageMask = dst_stage, .dstAccessMask = dst_access,
-                              .oldLayout = vk::ImageLayout::eGeneral, .newLayout = vk::ImageLayout::eGeneral, .srcQueueFamilyIndex = src_family,
+                              .oldLayout = layout, .newLayout = layout, .srcQueueFamilyIndex = src_family,
                               .dstQueueFamilyIndex = dst_family, .image = vk::Image{reinterpret_cast<VkImage>(r.handle)},
                               .subresourceRange = {static_cast<vk::ImageAspectFlags>(aspect), 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS}});
         } else {
@@ -2035,6 +2036,16 @@ void SubmitterThread() {
                               vk::to_string(result));
                     route_failed.store(true);
                     Core::Vkb::Coord::NoteRouteFallback(Core::Vkb::Coord::RouteFallback::Failed);
+                    // C6 (D11): graphics may already wait for these compute values: unless the device is gone, let the compute queue drain and signal its timeline
+                    // from the host up to the last value handed out, so no graphics wait and no recycler (SafeCompleted) waits forever. The failed units' work is lost
+                    // (logged above); the route stays off.
+                    if (result != vk::Result::eErrorDeviceLost) {
+                        (void)instance->GetCoordComputeQueue().waitIdle();
+                        const vk::Device device = instance->GetDevice();
+                        if (device.getSemaphoreCounterValue(compute_timeline).value < owner_compute_next) {
+                            (void)device.signalSemaphore({.semaphore = compute_timeline, .value = owner_compute_next});
+                        }
+                    }
                 }
             }
         }
@@ -2315,6 +2326,7 @@ u64 CompletedValue() {
 
 void PendTransition(vk::Image image, vk::ImageLayout old_layout, vk::ImageAspectFlags aspect) {
     Core::Vkb::Coord::NoteImage(reinterpret_cast<u64>(static_cast<VkImage>(image)), static_cast<u32>(aspect)); // C5a/C5b: aspect for ownership transfers (always: rare)
+    Core::Vkb::Coord::NoteImageLayout(reinterpret_cast<u64>(static_cast<VkImage>(image)), static_cast<u32>(vk::ImageLayout::eGeneral)); // C6 D10: to GENERAL
     pending_transitions.push_back({image, old_layout, aspect});
 }
 

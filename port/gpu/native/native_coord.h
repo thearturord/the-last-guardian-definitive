@@ -101,7 +101,10 @@ struct Footprint {
 void Retire(u64 handle);
 /// Image registry (aspect bits as VkImageAspectFlags, from the image's move to the general layout): ownership transfers and subresource ranges need it
 void NoteImage(u64 handle, u32 aspect);
-[[nodiscard]] u32 ImageAspect(u64 handle); ///< 0: unknown
+[[nodiscard]] u32 ImageAspect(u64 handle);
+/// C6 (D10): an image's layout when it is not GENERAL (the stream's layout for engine images; a CPU-only texture can stay read-only); ownership transfers keep it
+void NoteImageLayout(u64 handle, u32 layout);
+[[nodiscard]] u32 ImageLayout(u64 handle); ///< VK_IMAGE_LAYOUT_GENERAL unless noted otherwise ///< 0: unknown
 /// The dependency of `later` on `earlier` (later runs after earlier in stream order): read after write, write after read, write after write on overlapping
 /// ranges of the same resource; any unknown bit on either side is a dependency too (an ordering boundary)
 enum class Dep : u8 { None, Raw, War, Waw, Unknown };

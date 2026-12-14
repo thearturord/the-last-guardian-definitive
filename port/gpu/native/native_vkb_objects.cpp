@@ -4091,6 +4091,7 @@ bool DisplayImageAt(u64 address, DisplayImage& out) {
     if (img.layout != vk::ImageLayout::eGeneral) {
         c_display_not_general.fetch_add(1, std::memory_order_relaxed); // never drawn into: the presenter's barrier starts from undefined, our tracking says general from here on
         img.layout = vk::ImageLayout::eGeneral;
+        Core::Vkb::Coord::NoteImageLayout(reinterpret_cast<u64>(static_cast<VkImage>(img.image)), static_cast<u32>(img.layout)); // C6 D10
     }
     out = {img.image, img.format, img.width, img.height, img.mutable_format};
     g_display_texture.store(at->second, std::memory_order_relaxed);
@@ -4332,6 +4333,7 @@ static void UploadCpuWritten(u64 texture_id, u32 subresource, std::span<const u8
         Image& img = it->second;
         if (img.layout == vk::ImageLayout::eUndefined) {
             img.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+            Core::Vkb::Coord::NoteImageLayout(reinterpret_cast<u64>(static_cast<VkImage>(img.image)), static_cast<u32>(img.layout)); // C6 D10
             BumpViewEpoch(); // note 46: A1 memo answers may change
         }
         image = img.image, format = img.format, mips = img.mips, layers = img.layers, layout = img.layout;
