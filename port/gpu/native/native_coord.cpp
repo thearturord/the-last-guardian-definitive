@@ -42,6 +42,8 @@ const u32 route_kinds_default = EnvU32("TLG_COORD_ROUTE_KINDS", 15), route_queue
 std::atomic<u32> route_kinds{route_kinds_default}, route_queue{route_queue_default};
 const bool route_strict_default = EnvU32("TLG_COORD_ROUTE_STRICT", 0) != 0;
 std::atomic<bool> route_strict{route_strict_default};
+const bool declare_default = EnvU32("TLG_COORD_DECLARE", 0) != 0;
+std::atomic<bool> declare_on{declare_default};
 
 std::atomic<u64> c_split_proposed{0}, c_chunks{0}, c_chunks_last{0}, c_chunk_weight{0}, c_split_values{0};
 std::array<std::atomic<u64>, static_cast<size_t>(HoldWhy::Count)> c_split_held{};
@@ -93,6 +95,7 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     if (p.contains("off")) {
         split_submit.store(split_default), split_min.store(split_min_default), sched.store(sched_default), compute_route.store(route_default);
         route_kinds.store(route_kinds_default), route_queue.store(route_queue_default), route_strict.store(route_strict_default);
+        declare_on.store(declare_default);
     }
     if (const auto it = p.find("split_submit"); it != p.end()) {
         split_submit.store(it->second == "1");
@@ -108,6 +111,9 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     }
     if (const auto it = p.find("route_kinds"); it != p.end()) {
         route_kinds.store(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)));
+    }
+    if (const auto it = p.find("declare"); it != p.end()) {
+        declare_on.store(it->second == "1");
     }
     if (const auto it = p.find("route_strict"); it != p.end()) {
         route_strict.store(it->second == "1");
@@ -150,6 +156,9 @@ bool ComputeRoute() {
 }
 u32 RouteKinds() {
     return route_kinds.load(std::memory_order_relaxed);
+}
+bool DeclareOn() {
+    return declare_on.load(std::memory_order_relaxed);
 }
 bool RouteStrict() {
     return route_strict.load(std::memory_order_relaxed);
@@ -219,6 +228,8 @@ std::array<std::atomic<u64>, static_cast<size_t>(Verdict::Count)> c_verdicts{};
 std::array<std::atomic<u64>, 5> c_deps{};
 std::atomic<u64> c_fp_seen{0}, c_fp_known{0}, c_fp_ranges{0};
 std::array<std::atomic<u64>, 8> c_fp_unknown_bit{};
+std::atomic<u64> c_decl_audited{0}, c_decl_clean{0}, c_decl_miss_values{0}, c_decl_miss_resource{0}, c_decl_miss_range{0}, c_decl_miss_write{0},
+    c_decl_unknown{0}; ///< C6 D5 audit
 std::atomic<u64> c_proposals{0}, c_issued{0}, c_cycles{0}, c_windows{0}, c_window_most{0}, c_producer_authorized{0}, c_barrier_narrowable{0};
 struct ProposalRow {
     u64 value, blocked_by;
@@ -566,6 +577,44 @@ ValueDecisions DecisionsFor(u64 value) {
     }
     return {true, (x & 2) != 0, (x & 4) != 0};
 }
+void AuditDeclared(u64 value, const Footprint& recorded) {
+    std::scoped_lock lock{declared_mutex};
+    const auto it = declared.find(value);
+    if (it == declared.end()) {
+        return;
+    }
+    const Footprint& d = it->second;
+    c_decl_audited.fetch_add(1, std::memory_order_relaxed);
+    if (!recorded.Known()) {
+        c_decl_unknown.fetch_add(1, std::memory_order_relaxed); // (the recording found something a declaration cannot cover: a query, a CPU consumer, ...)
+    }
+    u64 res = 0, range = 0, write = 0;
+    for (const Range& r : recorded.ranges) {
+        bool same = false, inside = false, ok = false;
+        for (const Range& x : d.ranges) {
+            if (x.handle != r.handle || x.generation != r.generation) {
+                continue;
+            }
+            same = true;
+            if (x.begin <= r.begin && r.end <= x.end) {
+                inside = true;
+                if (x.write || !r.write) {
+                    ok = true;
+                    break;
+                }
+            }
+        }
+        res += !same, range += same && !inside, write += inside && !ok;
+    }
+    c_decl_miss_resource.fetch_add(res, std::memory_order_relaxed);
+    c_decl_miss_range.fetch_add(range, std::memory_order_relaxed);
+    c_decl_miss_write.fetch_add(write, std::memory_order_relaxed);
+    if (res + range + write == 0 && recorded.Known()) {
+        c_decl_clean.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        c_decl_miss_values.fetch_add(1, std::memory_order_relaxed);
+    }
+}
 void Declare(u64 value, Footprint fp) {
     fp.declared = true;
     std::scoped_lock lock{declared_mutex};
@@ -631,7 +680,10 @@ nlohmann::json SchedReport() {
     return {{"footprints", {{"complete_seen", seen}, {"trusted", c_fp_known.load()}, {"untrusted_because", ub},
                             {"mean_ranges", seen != 0 ? c_fp_ranges.load() / seen : 0}}},
             {"windows", c_windows.load()}, {"window_most", c_window_most.load()}, {"verdicts", v}, {"edges_by_dep", dj}, {"proposals", c_proposals.load()},
-            {"issued_ahead", c_issued.load()}, {"cycles", c_cycles.load()}, {"declared_pending", n_declared}, {"handles_retired", c_retired.load()},
+            {"issued_ahead", c_issued.load()},
+            {"declarations", {{"audited", c_decl_audited.load()}, {"clean", c_decl_clean.load()}, {"values_missed", c_decl_miss_values.load()},
+                              {"ranges_undeclared_resource", c_decl_miss_resource.load()}, {"ranges_outside_declared", c_decl_miss_range.load()},
+                              {"writes_declared_as_reads", c_decl_miss_write.load()}, {"recorded_unknown", c_decl_unknown.load()}}}, {"cycles", c_cycles.load()}, {"declared_pending", n_declared}, {"handles_retired", c_retired.load()},
             {"producer_authorized", c_producer_authorized.load()}, {"barrier_narrowable", c_barrier_narrowable.load()}, {"last", last}};
 }
 
@@ -705,7 +757,7 @@ nlohmann::json RouteReport() {
 }
 nlohmann::json Config() {
     return {{"split_submit", SplitSubmit()}, {"split_min", SplitMin()}, {"sched", Sched()}, {"compute_route", ComputeRoute()},
-            {"route_kinds", RouteKinds()}, {"route_queue", RouteQueue()}, {"route_strict", RouteStrict()},
+            {"route_kinds", RouteKinds()}, {"route_queue", RouteQueue()}, {"route_strict", RouteStrict()}, {"declare", DeclareOn()},
             {"compute_queue", {{"available", ComputeQueueAvailable()}, {"family", cq_family.load()}, {"graphics_family", cq_same_family.load()}}}};
 }
 

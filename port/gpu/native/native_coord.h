@@ -27,6 +27,8 @@ void Init();
 /// C5a: 0 off, 1 shadow (footprints, graph and proposed order only: nothing changes on the GPU), 2 issue (a proven-independent ready unit goes to the GPU ahead
 /// of an unready predecessor, through the C4 owner; its timeline signal stays in value order)
 [[nodiscard]] u32 Sched();
+/// C6 (D5): engine producers publish their uses at resolve time (dispatches today); off by default (/coord?declare=1, TLG_COORD_DECLARE)
+[[nodiscard]] bool DeclareOn();
 /// C5b: pre-recorded segments of the game's compute queues go to our compute queue (when there is one); 0: the single-queue path
 [[nodiscard]] bool ComputeRoute();
 /// C5b bisection: the work kinds that may be routed (bits: 1 dispatch, 2 buffer copy, 4 fill, 8 GDS copy; default 15) and the one game queue routed (0: all)
@@ -143,6 +145,9 @@ struct Edge {
 std::vector<Decision> Propose(std::span<const Unit> window, std::span<const Edge> extra_edges = {});
 /// Notes a decision (counters, the last proposals ring, the trace's Proposal event)
 void NoteDecision(const Unit& unit, const Decision& d, bool issued);
+/// C6 (D5): the recorded footprint of `value` against what its producers declared (when they did): every recorded range must lie in a declared range of the same
+/// resource, a write in a declared write; misses are counted by kind (`/coord` c5a.declarations). The scheduler trusts a declaration only for an unrecorded unit.
+void AuditDeclared(u64 value, const Footprint& recorded);
 /// What the scheduler decided for `value` (the last 4096 values with a decision other than in order): any decision, issued ahead, held for a conflict
 struct ValueDecisions {
     bool any{}, issued{}, conflict{};

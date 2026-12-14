@@ -2184,6 +2184,7 @@ u64 SubmitLocked(bool partial) {
             item.fp = std::make_shared<Core::Vkb::Coord::Footprint>(std::move(t_rec->fp));
             item.fp->Seal();
             Core::Vkb::Coord::NoteFootprintSeen(*item.fp);
+            Core::Vkb::Coord::AuditDeclared(value, *item.fp); // C6 (D5): what was recorded against what was declared
         }
         if (!partial) {
             t_rec->fp.Clear();
@@ -2763,7 +2764,7 @@ bool PrerecTake(std::unique_ptr<Job>& job) {
     if (job->declared != nullptr && FootprintsOn()) { // C5a: publication (before recording, separate from the release)
         for (size_t i = 0; i < job->declared->size(); ++i) {
             const Use& u = (*job->declared)[i];
-            const bool image = job->declared_image != nullptr && i < job->declared_image->size() && (*job->declared_image)[i];
+            const bool image = u.image || (job->declared_image != nullptr && i < job->declared_image->size() && (*job->declared_image)[i]);
             open_seg->decl.Add(u.handle, u.begin, u.end, u.write, 7, image);
         }
     } else {

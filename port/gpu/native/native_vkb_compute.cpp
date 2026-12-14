@@ -41,6 +41,7 @@
 #include "native/vkb_core/vkb_device.h"
 #include "native/native_vkb_write_window.h"
 #include "native/native_vkb_objects.h"
+#include "native/native_coord.h"
 #include "native/native_vkb_stream.h"
 #include "native/native_test_delay.h"
 #include "native/native_vkb_util.h"
@@ -1262,7 +1263,17 @@ void Record(u64 ctx, u64 shader, Variant& v, u32 x, u32 y, u32 z, u64 indirect_a
     if (v.info->pgm_hash == Core::Vkb::Aa::CombineCs) {
         Stream::NoPrerecordNext(); // COORD-1212 C3: the AA / FG combine reads the timeline value (never recorded ahead)
     }
-    Stream::Defer(Stream::Work::Dispatch, [aa_jitter, aa_cut, fg_camera = std::move(fg_camera), dump_views = std::move(dump_views), dump_buffers, uses = std::move(uses), gds_inits = std::move(gds_inits), buffer_infos = std::move(buffer_infos), image_infos = std::move(image_infos),
+    // C6 (D5): the dispatch publishes its uses now (resolve time), so the scheduler can place it before it is recorded. Everything its recording touches must be
+    // in it: the bindings and the indirect arguments (`uses`), the GDS counters it initialises (whole GDS buffer). Not for the AA combine (it records native AA's
+    // own passes) or debug dumps. Audited per value (Coord::AuditDeclared).
+    std::vector<Stream::Use> declared;
+    if (Core::Vkb::Coord::DeclareOn() && v.info->pgm_hash != Core::Vkb::Aa::CombineCs && dump_views.empty() && !dump_buffers) {
+        declared.assign(uses.begin(), uses.end());
+        if (!gds_inits.empty()) {
+            declared.push_back(Stream::BufferUse(Stream::GdsBuffer(), 0, VK_WHOLE_SIZE, true));
+        }
+    }
+    Stream::DeferDeclared(Stream::Work::Dispatch, std::move(declared), [aa_jitter, aa_cut, fg_camera = std::move(fg_camera), dump_views = std::move(dump_views), dump_buffers, uses = std::move(uses), gds_inits = std::move(gds_inits), buffer_infos = std::move(buffer_infos), image_infos = std::move(image_infos),
                                            sampler_infos = std::move(sampler_infos), image_types = std::move(image_types), pipeline = v.pipeline, layout = v.pipeline_layout, push,
                                            args_buffer, args_offset, x, y, z, sid = Rd<u64>(shader, 0x10), hash = v.info->pgm_hash,
                                            stageable = std::move(stageable), lantern, job_async = v.async](vk::CommandBuffer cmd) mutable {

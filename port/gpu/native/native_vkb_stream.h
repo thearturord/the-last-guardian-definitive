@@ -212,6 +212,16 @@ void Defer(Work work, F&& f) {
     job->work = work;
     Enqueue(std::move(job));
 }
+/// C6 (D5): a job that publishes its uses before recording (they must cover everything its recording touches; audited per value)
+template <class F>
+void DeferDeclared(Work work, std::vector<Use> declared, F&& f) {
+    auto job = std::make_unique<FnJob<std::decay_t<F>>>(std::decay_t<F>(std::forward<F>(f)));
+    job->work = work;
+    if (!declared.empty()) {
+        job->declared = std::make_unique<std::vector<Use>>(std::move(declared));
+    }
+    Enqueue(std::move(job));
+}
 /// Issue 111: a job with its own Prepare (run in stream order on the resolver, R4a; not run with the single recorder or without the recording thread)
 template <class P, class F>
 struct FnPrepJob final : Job {
