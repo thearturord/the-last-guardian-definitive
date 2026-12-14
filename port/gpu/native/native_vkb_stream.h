@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
+#include <initializer_list>
 
 #include <array>
 #include <functional>
@@ -46,6 +47,11 @@ struct Transition {
 };
 void PendTransition(vk::Image image, vk::ImageLayout old_layout, vk::ImageAspectFlags aspect);
 
+struct Use;
+/// COORD-1212-bazzite C5c: where a job publishes its uses (Job::Publish)
+struct UseSink {
+    virtual void Add(const Use& use) = 0;
+};
 /// V4d: what a command reads or writes, for the barriers: a range of a buffer, or a whole image (by handle)
 struct Use {
     u64 handle{};
@@ -67,6 +73,10 @@ struct Job {
     virtual void Run(vk::CommandBuffer cmd) = 0;
     /// R4a (note 65): run in stream order on the resolver before the job goes to a recording thread (a draw's late buffers)
     virtual void Prepare() {}
+    /// COORD-1212-bazzite C5c: publishes everything its recording will touch (after Prepare, before recording) into `sink`; false: it cannot (then it is an
+    /// ordering boundary). Default: what its producer declared (`declared`). Draws and draw batches publish their own resolved uses (no copy). Only with
+    /// /coord?declare=1. The stream adds the buffer copies Prepare put in front of it (copies_first). Audited per value against the recording.
+    virtual bool Publish(UseSink& sink) const;
     Work work{Work::Other};
     bool locked{true};
     s8 query{}; ///< R4a: +1 opens an occlusion query, -1 ends it (our splits never cut a submission inside one; an engine submit inside one carries it on, D4-10)
@@ -212,6 +222,8 @@ void Defer(Work work, F&& f) {
     job->work = work;
     Enqueue(std::move(job));
 }
+/// C5c: `uses` when declarations are on (/coord?declare=1), else nothing (no allocation)
+std::vector<Use> DeclareIf(std::initializer_list<Use> uses);
 /// C6 (D5): a job that publishes its uses before recording (they must cover everything its recording touches; audited per value)
 template <class F>
 void DeferDeclared(Work work, std::vector<Use> declared, F&& f) {

@@ -381,7 +381,13 @@ void InitNewImages() {
     c_layout_jobs.fetch_add(1, std::memory_order_relaxed);
     c_layout_images.fetch_add(list.size(), std::memory_order_relaxed);
     const QueueScope no_queue{NoQueue}; // issue 74: a new image's layout belongs to no game queue (work of any queue may use the image next)
-    Stream::Defer(Stream::Work::Other, [list = std::move(list), zero](vk::CommandBuffer cmd) {
+    std::vector<Stream::Use> declared; // C5c: a new image's first layout (and zeros) is a write of it
+    if (Core::Vkb::Coord::DeclareOn()) {
+        for (const NewImage& n : list) {
+            declared.push_back(Stream::ImageUse(n.image, true));
+        }
+    }
+    Stream::DeferDeclared(Stream::Work::Other, std::move(declared), [list = std::move(list), zero](vk::CommandBuffer cmd) {
         boost::container::small_vector<vk::ImageMemoryBarrier2, 8> barriers;
         for (const NewImage& n : list) {
             barriers.push_back({.srcStageMask = vk::PipelineStageFlagBits2::eNone,
@@ -1836,7 +1842,10 @@ void BufferCreated(const Object& buffer) {
         }
         const u64 bytes = buffer.bytes;
         Stream::NoteBytes(Stream::Work::UploadInitial, bytes);
-        Stream::Defer(Stream::Work::UploadInitial, [w, handle, bytes](vk::CommandBuffer cmd) {
+        Stream::DeferDeclared(Stream::Work::UploadInitial,
+                              w.buffer ? Stream::DeclareIf({Stream::BufferUse(w.buffer, w.offset, bytes, false), Stream::BufferUse(vk::Buffer{handle}, 0, bytes, true)})
+                                       : Stream::DeclareIf({Stream::BufferUse(vk::Buffer{handle}, 0, bytes, true)}),
+                              [w, handle, bytes](vk::CommandBuffer cmd) {
             if (w.buffer) {
                 Stream::Hazard(cmd, {Stream::BufferUse(w.buffer, w.offset, bytes, false), Stream::BufferUse(vk::Buffer{handle}, 0, bytes, true)});
                 cmd.copyBuffer(w.buffer, vk::Buffer{handle}, vk::BufferCopy{w.offset, 0, bytes});
@@ -3081,7 +3090,8 @@ bool CopyTexture(u64 destination_id, u32 destination_sub, u64 source_id, u32 sou
         ++contract_counts[fmt::format("W texture copy {} -> {}", vk::to_string(from.format), vk::to_string(to.format))];
     }
     Stream::NoteBytes(Stream::Work::Copy, static_cast<u64>(region.extent.width) * region.extent.height * region.extent.depth * TexelBytes(to.format));
-    Stream::Defer(Stream::Work::Copy, [src = from.image, dst = to.image, region](vk::CommandBuffer cmd) {
+    Stream::DeferDeclared(Stream::Work::Copy, Stream::DeclareIf({Stream::ImageUse(from.image, false), Stream::ImageUse(to.image, true)}),
+                          [src = from.image, dst = to.image, region](vk::CommandBuffer cmd) {
         Stream::Hazard(cmd, {Stream::ImageUse(src, false), Stream::ImageUse(dst, true)});
         cmd.copyImage(src, vk::ImageLayout::eGeneral, dst, vk::ImageLayout::eGeneral, region);
     });
@@ -3310,7 +3320,10 @@ void BufferCpuWritten(u64 address, u64 size) {
             if (const BufferWindow src = SourceWindow(address, size); src.buffer && !skip_uploads_gw) {
                 census_at_end.copied = true;
                 Stream::NoteBytes(Stream::Work::UploadCpuWritten, size);
-                Stream::Defer(Stream::Work::UploadCpuWritten, [src, device = written_device, offset = written_offset, size](vk::CommandBuffer cmd) {
+                Stream::DeferDeclared(Stream::Work::UploadCpuWritten,
+                                      Stream::DeclareIf({Stream::BufferUse(src.buffer, src.offset, size, false),
+                                                         Stream::BufferUse(vk::Buffer{written_device}, written_offset, size, true)}),
+                                      [src, device = written_device, offset = written_offset, size](vk::CommandBuffer cmd) {
                     if (Stream::HoistCopy(src.buffer, src.offset, vk::Buffer{device}, offset, size)) {
                         return;
                     }
@@ -3363,7 +3376,9 @@ void BufferCpuWritten(u64 address, u64 size) {
     }
     census_at_end.copied = true;
     Stream::NoteBytes(Stream::Work::UploadCpuWritten, size);
-    Stream::Defer(Stream::Work::UploadCpuWritten, [w, device_buffer, offset, size](vk::CommandBuffer cmd) {
+    Stream::DeferDeclared(Stream::Work::UploadCpuWritten,
+                          Stream::DeclareIf({Stream::BufferUse(w.buffer, w.offset, size, false), Stream::BufferUse(vk::Buffer{device_buffer}, offset, size, true)}),
+                          [w, device_buffer, offset, size](vk::CommandBuffer cmd) {
         if (Stream::HoistCopy(w.buffer, w.offset, vk::Buffer{device_buffer}, offset, size)) {
             return;
         }
@@ -3865,7 +3880,8 @@ void StagingCopied(u64 texture_id, u32 sub) {
         buffer = slot.buffer;
     }
     Stream::NoPrerecordNext(); // COORD-1212 C3: its recording reads the exact timeline value (readback / copy slot)
-    Stream::Defer(Stream::Work::Copy, [image, buffer, width, height, depth, mip, layer, index, serial, key = std::pair<u64, u32>{texture_id, sub}](vk::CommandBuffer cmd) {
+    Stream::DeferDeclared(Stream::Work::Copy, Stream::DeclareIf({Stream::ImageUse(image, false), Stream::BufferUse(vk::Buffer{buffer}, 0, VK_WHOLE_SIZE, true)}),
+                          [image, buffer, width, height, depth, mip, layer, index, serial, key = std::pair<u64, u32>{texture_id, sub}](vk::CommandBuffer cmd) {
         Stream::Hazard(cmd, {Stream::ImageUse(image, false)});
         const vk::BufferImageCopy region{.imageSubresource = {vk::ImageAspectFlagBits::eColor, mip, layer, 1}, .imageExtent = {width, height, depth}};
         cmd.copyImageToBuffer(image, vk::ImageLayout::eGeneral, vk::Buffer{buffer}, region);
@@ -4193,7 +4209,7 @@ bool ClearColor(u64 view_id, const float* color) {
                                  color[2], color[3]));
     }
     lock.unlock();
-    Stream::Defer(Stream::Work::Clear, [image = clear_image, value, range](vk::CommandBuffer cmd) {
+    Stream::DeferDeclared(Stream::Work::Clear, Stream::DeclareIf({Stream::ImageUse(clear_image, true)}), [image = clear_image, value, range](vk::CommandBuffer cmd) {
         Stream::Hazard(cmd, {Stream::ImageUse(image, true)});
         cmd.clearColorImage(image, vk::ImageLayout::eGeneral, value, range);
     });
@@ -4233,7 +4249,7 @@ bool ClearDepthStencil(u64 view_id, u32 flags, float depth, u32 stencil) {
     }
     const vk::Image clear_image = i->second.image;
     lock.unlock();
-    Stream::Defer(Stream::Work::Clear, [image = clear_image, depth, stencil, range](vk::CommandBuffer cmd) {
+    Stream::DeferDeclared(Stream::Work::Clear, Stream::DeclareIf({Stream::ImageUse(clear_image, true)}), [image = clear_image, depth, stencil, range](vk::CommandBuffer cmd) {
         Stream::Hazard(cmd, {Stream::ImageUse(image, true)});
         cmd.clearDepthStencilImage(image, vk::ImageLayout::eGeneral, vk::ClearDepthStencilValue{depth, stencil}, range);
     });
@@ -4305,7 +4321,8 @@ bool TextureMapWritten(u64 texture_id, u32 subresource, const u8* data, u32 row_
                                      .imageOffset = {0, 0, 0},
                                      .imageExtent = extent};
     Stream::NoteBytes(Stream::Work::Copy, bytes);
-    Stream::Defer(Stream::Work::Copy, [buffer = ring.buffer, image, region](vk::CommandBuffer cmd) {
+    // (C5c: the host ring is written by the CPU only; the copy's GPU access to it is a read of its own slice)
+    Stream::DeferDeclared(Stream::Work::Copy, Stream::DeclareIf({Stream::ImageUse(image, true)}), [buffer = ring.buffer, image, region](vk::CommandBuffer cmd) {
         Stream::Hazard(cmd, {Stream::ImageUse(image, true)});
         cmd.copyBufferToImage(buffer, image, vk::ImageLayout::eGeneral, region);
     });
@@ -4503,7 +4520,9 @@ u32 MemoryLoaded(u64 address, u64 bytes, bool gnf_payload, const u8* data) {
             continue;
         }
         Stream::NoteBytes(Stream::Work::UploadCpuWritten, c.bytes);
-        Stream::Defer(Stream::Work::UploadCpuWritten, [src, c](vk::CommandBuffer cmd) {
+        Stream::DeferDeclared(Stream::Work::UploadCpuWritten,
+                              Stream::DeclareIf({Stream::BufferUse(src.buffer, src.offset, c.bytes, false), Stream::BufferUse(vk::Buffer{c.device}, c.offset, c.bytes, true)}),
+                              [src, c](vk::CommandBuffer cmd) {
             if (Stream::HoistCopy(src.buffer, src.offset, vk::Buffer{c.device}, c.offset, c.bytes)) {
                 return;
             }
@@ -4765,7 +4784,8 @@ void TextureMoved(u64 new_id, u64 old_id, u32 first_mip) {
         return;
     }
     Stream::NoteBytes(Stream::Work::Copy, bytes);
-    Stream::Defer(Stream::Work::Copy, [src, dst, regions = std::move(regions)](vk::CommandBuffer cmd) {
+    Stream::DeferDeclared(Stream::Work::Copy, Stream::DeclareIf({Stream::ImageUse(src, false), Stream::ImageUse(dst, true)}),
+                          [src, dst, regions = std::move(regions)](vk::CommandBuffer cmd) {
         Stream::Hazard(cmd, {Stream::ImageUse(src, false), Stream::ImageUse(dst, true)});
         cmd.copyImage(src, vk::ImageLayout::eGeneral, dst, vk::ImageLayout::eGeneral, regions);
     });
@@ -4867,7 +4887,7 @@ void TextureLayerCopied(u64 dst_id, u32 dst_layer, u64 src_id, u32 src_layer, u3
     const vk::Image src = s->second.image, dst = d->second.image;
     lock.unlock(); // (no job is made under this module's lock: the recording thread's tick takes it)
     Stream::NoteBytes(Stream::Work::Copy, u64{region.extent.width} * region.extent.height * TexelBytes(d->second.format));
-    Stream::Defer(Stream::Work::Copy, [src, dst, region](vk::CommandBuffer cmd) {
+    Stream::DeferDeclared(Stream::Work::Copy, Stream::DeclareIf({Stream::ImageUse(src, false), Stream::ImageUse(dst, true)}), [src, dst, region](vk::CommandBuffer cmd) {
         Stream::Hazard(cmd, {Stream::ImageUse(src, false), Stream::ImageUse(dst, true)});
         cmd.copyImage(src, vk::ImageLayout::eGeneral, dst, vk::ImageLayout::eGeneral, region);
     });
@@ -5089,7 +5109,9 @@ bool CopyBuffer(u64 destination, u64 source, u64 bytes) {
         }
     }
     t_rb0_kind = 0, t_rb0_caller = 0;
-    Stream::Defer(Stream::Work::CopyBuffer, [from, to, bytes, fur_traced, destination, rb0_value](vk::CommandBuffer cmd) {
+    Stream::DeferDeclared(Stream::Work::CopyBuffer,
+                          Stream::DeclareIf({Stream::BufferUse(from.buffer, from.offset, bytes, false), Stream::BufferUse(to.buffer, to.offset, bytes, true)}),
+                          [from, to, bytes, fur_traced, destination, rb0_value](vk::CommandBuffer cmd) {
         Stream::Hazard(cmd, {Stream::BufferUse(from.buffer, from.offset, bytes, false), Stream::BufferUse(to.buffer, to.offset, bytes, true)});
         cmd.copyBuffer(from.buffer, to.buffer, vk::BufferCopy{from.offset, to.offset, bytes});
         if (rb0_value) {
@@ -5125,7 +5147,9 @@ bool CopyFromGds(u64 gds_offset, u64 destination, u64 bytes) {
         return false;
     }
     Stream::NoteBytes(Stream::Work::CopyGds, bytes);
-    Stream::Defer(Stream::Work::CopyGds, [gds_offset, to, bytes](vk::CommandBuffer cmd) {
+    Stream::DeferDeclared(Stream::Work::CopyGds,
+                          Stream::DeclareIf({Stream::BufferUse(Stream::GdsBuffer(), gds_offset, bytes, false), Stream::BufferUse(to.buffer, to.offset, bytes, true)}),
+                          [gds_offset, to, bytes](vk::CommandBuffer cmd) {
         Stream::Hazard(cmd, {Stream::BufferUse(Stream::GdsBuffer(), gds_offset, bytes, false), Stream::BufferUse(to.buffer, to.offset, bytes, true)});
         cmd.copyBuffer(Stream::GdsBuffer(), to.buffer, vk::BufferCopy{gds_offset, to.offset, bytes});
         if (!to.device) {
@@ -5151,7 +5175,7 @@ bool FillBuffer(u64 destination, u64 bytes, u32 value) {
         c_fill_unresolved.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
-    Stream::Defer(Stream::Work::Clear, [to, bytes, value](vk::CommandBuffer cmd) {
+    Stream::DeferDeclared(Stream::Work::Clear, Stream::DeclareIf({Stream::BufferUse(to.buffer, to.offset, bytes, true)}), [to, bytes, value](vk::CommandBuffer cmd) {
         Stream::Hazard(cmd, {Stream::BufferUse(to.buffer, to.offset, bytes, true)});
         cmd.fillBuffer(to.buffer, to.offset, bytes, value);
         if (!to.device) {
@@ -5257,7 +5281,9 @@ bool FillPattern(u64 destination, u64 bytes, u64 source, u32 dwords) {
     const u64 source_base = from.offset & ~(align - 1), destination_base = to.offset & ~(align - 1);
     if (!FillDoubling() && FillPatternPipeline().pipeline && ((from.offset - source_base) & 3) == 0 && ((to.offset - destination_base) & 3) == 0 && bytes / 4 <= 0xffffffffull) {
         // one dispatch, as the engine's own shader: destination[i] = source[i mod pattern]
-        Stream::Defer(Stream::Work::Fill, [to, from, bytes, first, source_base, destination_base](vk::CommandBuffer cmd) {
+        Stream::DeferDeclared(Stream::Work::Fill,
+                              Stream::DeclareIf({Stream::BufferUse(from.buffer, from.offset, first, false), Stream::BufferUse(to.buffer, to.offset, bytes, true)}),
+                              [to, from, bytes, first, source_base, destination_base](vk::CommandBuffer cmd) {
             Stream::Hazard(cmd, {Stream::BufferUse(from.buffer, from.offset, first, false), Stream::BufferUse(to.buffer, to.offset, bytes, true)}, Stream::Agent::Compute);
             const FillPipeline& p = FillPatternPipeline();
             const vk::DescriptorBufferInfo source_info{.buffer = from.buffer, .offset = source_base, .range = from.offset - source_base + first};
@@ -5293,7 +5319,9 @@ bool FillPattern(u64 destination, u64 bytes, u64 source, u32 dwords) {
         }
         return true;
     }
-    Stream::Defer(Stream::Work::Fill, [to, from, bytes, first](vk::CommandBuffer cmd) {
+    Stream::DeferDeclared(Stream::Work::Fill,
+                          Stream::DeclareIf({Stream::BufferUse(from.buffer, from.offset, first, false), Stream::BufferUse(to.buffer, to.offset, bytes, true)}),
+                          [to, from, bytes, first](vk::CommandBuffer cmd) {
         Stream::Hazard(cmd, {Stream::BufferUse(from.buffer, from.offset, first, false), Stream::BufferUse(to.buffer, to.offset, bytes, true)}, Stream::Agent::Transfer);
         cmd.copyBuffer(from.buffer, to.buffer, vk::BufferCopy{from.offset, to.offset, first});
         const vk::MemoryBarrier2 step{.srcStageMask = vk::PipelineStageFlagBits2::eAllTransfer, .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,

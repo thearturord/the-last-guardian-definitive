@@ -49,6 +49,7 @@
 #include "native/native_shader_env.h"
 #include "native/native_target_inputs.h"
 #include "native/native_vkb_objects.h"
+#include "native/native_coord.h"
 #include "native/native_vkb_stream.h"
 #include "native/native_test_delay.h"
 #include "native/native_vkb_util.h"
@@ -1258,6 +1259,7 @@ struct DrawJob final : Stream::Job {
     bool hdr_out{};   ///< the engine's HDR output pass with an upscale session: `image_map` holds its images (Aa::RunUpscaleHdr)
     std::vector<std::pair<u32, VkImage>> image_map; ///< index into b.images -> the image it views (the HDR output pass only; empty otherwise)
     void Run(vk::CommandBuffer cmd) override;
+    bool Publish(Stream::UseSink& sink) const override;
     static void* operator new(size_t) {
         return Stream::JobBlocks<sizeof(DrawJob)>::Get();
     }
@@ -2683,6 +2685,49 @@ bool ResolveOnRecorder() {
     }();
     return on;
 }
+/// COORD-1212-bazzite C5c: a draw publishes what it binds (its resolved uses: buffers, images, vertex / index / indirect arguments, record-mode rows) and its targets
+/// (attachments, written: load, store and clear included). It cannot when a late resource was not found (it is skipped or resolved again while recording), in a
+/// debug dump or capture, or when it is one of the draws that hand work to native AA / frame generation / the HDR output (they record into images of their own).
+std::array<std::atomic<u64>, 6> c_draw_unpublished{}; ///< C5c: switch off, not prepared, late resource missing, debug, AA / FG / HDR hand-over, HDR UI format
+nlohmann::json DrawPublicationReport() {
+    return {{"switch_off", c_draw_unpublished[0].load()}, {"not_prepared", c_draw_unpublished[1].load()}, {"late_missing", c_draw_unpublished[2].load()},
+            {"debug", c_draw_unpublished[3].load()}, {"aa_handover", c_draw_unpublished[4].load()}, {"hdr_ui_format", c_draw_unpublished[5].load()}};
+}
+bool DrawJob::Publish(Stream::UseSink& sink) const {
+    static const bool registered = [] { Core::Vkb::Coord::AddReport("c5c_draws_unpublished", DrawPublicationReport); return true; }();
+    (void)registered;
+    const auto no = [](u32 why) {
+        c_draw_unpublished[why].fetch_add(1, std::memory_order_relaxed);
+        return false;
+    };
+    if (!Core::Vkb::Coord::DeclareOn()) {
+        return no(0);
+    }
+    if (!prepared) {
+        return no(1);
+    }
+    if (!prepared_ok) {
+        return no(2);
+    }
+    if (!dump_views.empty() || dump_buffers || capture || debug_id != 0) {
+        return no(3);
+    }
+    if (hdr_out || ps_hash == Core::Vkb::Aa::MotionPassPs || ps_hash == Core::Vkb::Aa::UpscalePs || vs_hash == Core::Vkb::Aa::SmaaVs) {
+        return no(4);
+    }
+    // (the HDR UI hand-over: the recording's own test, less its session check, so a superset: an 11/11/10 colour pass narrower than the draw's viewport)
+    if (color_format0 == static_cast<u32>(vk::Format::eB10G11R11UfloatPack32) && pass.color_count == 1 &&
+        (fixed_state == nullptr || static_cast<float>(pass.extent.width) < fixed_state->viewports[0].width)) {
+        return no(5);
+    }
+    for (const Stream::Use& u : uses) {
+        sink.Add(u);
+    }
+    for (const Stream::Use& u : attachment_uses) {
+        sink.Add(u);
+    }
+    return true;
+}
 bool DrawJob::ResolveLate() {
     const u64 alignment = instance->StorageMinAlignment();
     c_late_buffers.fetch_add(late.size(), std::memory_order_relaxed);
@@ -2926,6 +2971,20 @@ struct BatchJob final : Stream::Job {
     std::vector<BatchDraw> draws;
     vk::Format depth_format{};          ///< G2 verify: the pass's depth format (the pipelines')
     Core::Vkb::Indirect::Plan plan;     ///< G2: the indirect groups of a depth-only shadow batch (made at the flush; invalid: per draw)
+    /// COORD-1212-bazzite C5c: a batch publishes its resolved uses and its targets. Not in G2 verify mode (it draws into shared twin images of its own). The
+    /// planned indirect commands ride in the host ring (written by the CPU at the flush, read by this batch only).
+    bool Publish(Stream::UseSink& sink) const override {
+        if (!Core::Vkb::Coord::DeclareOn() || Core::Vkb::Indirect::Mode() == 2 || draws.empty()) {
+            return false;
+        }
+        for (const Stream::Use& u : uses) {
+            sink.Add(u);
+        }
+        for (const Stream::Use& u : attachment_uses) {
+            sink.Add(u);
+        }
+        return true;
+    }
     void Run(vk::CommandBuffer cmd) override {
         for (BatchDraw& d : draws) { // V4h: an index buffer read in place gets its copy in front of the submission
             if (d.index_size != 0) {

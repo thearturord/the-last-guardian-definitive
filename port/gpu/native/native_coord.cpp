@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <string>
+#include <vector>
 #include <nlohmann/json.hpp>
 #include "common/logging/log.h"
 #include "native/native_debug_server.h"
@@ -91,6 +92,8 @@ nlohmann::json C4Report() {
             {"median_step_gap_us", gaps}};
 }
 
+std::mutex extra_mutex;
+std::vector<std::pair<std::string, nlohmann::json (*)()>> extra_reports;
 nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     if (p.contains("off")) {
         split_submit.store(split_default), split_min.store(split_min_default), sched.store(sched_default), compute_route.store(route_default);
@@ -124,7 +127,14 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     if (p.size() != 0) {
         LOG_INFO(Render_Vulkan, "COORD-1212-bazzite configuration: {}", Config().dump());
     }
-    return {{"config", Config()}, {"c4", C4Report()}, {"c5a", SchedReport()}, {"c5b", RouteReport()}};
+    nlohmann::json out = {{"config", Config()}, {"c4", C4Report()}, {"c5a", SchedReport()}, {"c5b", RouteReport()}};
+    {
+        std::scoped_lock lock{extra_mutex};
+        for (const auto& [name, report] : extra_reports) {
+            out[name] = report();
+        }
+    }
+    return out;
 }
 
 struct Registrar {
@@ -137,6 +147,16 @@ struct Registrar {
 
 void Init() {
     static Registrar registrar; // (at the stream's Init: the debug server's registry exists then)
+}
+void AddReport(const char* name, nlohmann::json (*report)()) {
+    std::scoped_lock lock{extra_mutex};
+    for (auto& [n, r] : extra_reports) {
+        if (n == name) {
+            r = report;
+            return;
+        }
+    }
+    extra_reports.emplace_back(name, report);
 }
 nlohmann::json Report() {
     return Endpoint({});

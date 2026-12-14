@@ -20,6 +20,8 @@ namespace Core::Vkb::Coord {
 void Init();
 /// The whole /coord report (configuration, C4, C5a, C5b)
 [[nodiscard]] nlohmann::json Report();
+/// Sections other parts add to /coord (name, report; the stream's publication counters, the frame graph); set once at their Init
+void AddReport(const char* name, nlohmann::json (*report)());
 /// C4: a released pre-recorded segment whose lane is still recording it goes to the GPU in parts: what is recorded so far (at least SplitMin draws) is
 /// submitted without the timeline signal, the rest follows; only the last part signals the segment's value
 [[nodiscard]] bool SplitSubmit();

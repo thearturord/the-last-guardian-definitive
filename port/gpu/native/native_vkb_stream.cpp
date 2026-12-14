@@ -798,6 +798,7 @@ void Collect() {
 } // namespace
 
 void RegisterCoordSelfTest();
+nlohmann::json PublicationReport();
 void Init(const VkbVulkan::Instance& instance_) {
     std::scoped_lock lock{mutex};
     if (instance != nullptr) {
@@ -817,6 +818,7 @@ void Init(const VkbVulkan::Instance& instance_) {
     }
     Core::Vkb::Coord::SetComputeQueue(route_ready, route_family, route_same_family);
     RegisterCoordSelfTest();
+    Core::Vkb::Coord::AddReport("c5c", PublicationReport);
     const VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     MakeBuffer(RingBytes, usage | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, true, ring_buffer); // (G2: the indirect commands of the shadow groups ride in it too)
     MakeBuffer(64 << 10, usage, false, gds_buffer);
@@ -2704,6 +2706,28 @@ bool Routable(const Job& job) {
     return true;
 }
 /// (resolver, in Hold after the job's layout changes went out) true: `job` is now a token, its real job went to a lane
+std::atomic<u64> c_published_jobs{0};
+std::array<std::atomic<u64>, static_cast<size_t>(Work::Count)> c_unpublished_jobs{}; ///< C5c: per work kind, jobs that could not publish their uses
+/// C5c: a job's published uses into a segment's declared footprint, with the buffer copies its Prepare put in front of it
+bool PublishJob(const Job& job, Core::Vkb::Coord::Footprint& decl) {
+    struct Sink final : UseSink {
+        Core::Vkb::Coord::Footprint& fp;
+        explicit Sink(Core::Vkb::Coord::Footprint& f) : fp(f) {}
+        void Add(const Use& u) override {
+            fp.Add(u.handle, u.begin, u.end, u.write, 7, u.image);
+        }
+    } sink{decl};
+    if (!job.Publish(sink)) {
+        return false;
+    }
+    for (const Job::Copy& c : job.copies_first) {
+        if (c.source) {
+            sink.Add(BufferUse(c.source, c.source_offset, c.bytes, false));
+        }
+        sink.Add(BufferUse(c.destination, 0, VK_WHOLE_SIZE, true)); // (the destination offset is not kept: the whole buffer, conservatively)
+    }
+    return true;
+}
 bool PrerecTake(std::unique_ptr<Job>& job) {
     const u8 q = job->queue;
     if (job->mark != 0) {
@@ -2761,14 +2785,11 @@ bool PrerecTake(std::unique_ptr<Job>& job) {
     token->work = job->work;
     token->coord_id = job->coord_id;
     job->coord_index = open_seg->jobs; // C4: its place in its batch
-    if (job->declared != nullptr && FootprintsOn()) { // C5a: publication (before recording, separate from the release)
-        for (size_t i = 0; i < job->declared->size(); ++i) {
-            const Use& u = (*job->declared)[i];
-            const bool image = u.image || (job->declared_image != nullptr && i < job->declared_image->size() && (*job->declared_image)[i]);
-            open_seg->decl.Add(u.handle, u.begin, u.end, u.write, 7, image);
-        }
+    if (FootprintsOn() && PublishJob(*job, open_seg->decl)) { // C5a / C5c: publication (before recording, separate from the release)
+        c_published_jobs.fetch_add(1, std::memory_order_relaxed);
     } else {
         open_seg->all_declared = false;
+        c_unpublished_jobs[static_cast<size_t>(job->work) % c_unpublished_jobs.size()].fetch_add(1, std::memory_order_relaxed);
     }
     token_segment.emplace(token.get(), TokenSeg{open_seg, open_seg->id});
     ++seg_tokens[open_seg->id].left;
@@ -5061,6 +5082,31 @@ nlohmann::json Report() {
             {"host_ring_overruns", c_ring_overrun.load()}};
 }
 
+std::vector<Use> DeclareIf(std::initializer_list<Use> uses) {
+    return Core::Vkb::Coord::DeclareOn() ? std::vector<Use>(uses) : std::vector<Use>{};
+}
+bool Job::Publish(UseSink& sink) const {
+    if (declared == nullptr) {
+        return false;
+    }
+    for (size_t i = 0; i < declared->size(); ++i) {
+        Use u = (*declared)[i];
+        u.image = u.image || (declared_image != nullptr && i < declared_image->size() && (*declared_image)[i]);
+        sink.Add(u);
+    }
+    return true;
+}
+nlohmann::json PublicationReport() {
+    nlohmann::json by = nlohmann::json::object();
+    static constexpr const char* names[] = {"draw", "dispatch", "copy", "clear", "other", "upload", "copy_buffer", "copy_gds", "fill", "upload_initial",
+                                            "upload_cpu_written"};
+    for (size_t i = 0; i < c_unpublished_jobs.size() && i < std::size(names); ++i) {
+        if (const u64 n = c_unpublished_jobs[i].load(); n != 0) {
+            by[names[i]] = n;
+        }
+    }
+    return {{"published_jobs", c_published_jobs.load()}, {"unpublished_by_kind", by}};
+}
 // ---------------------------------------------------------------------------------------------------- COORD-1212-bazzite: interface self-test (/coord_selftest)
 // Synthetic jobs through the real path (held on unused game queues 57..60, recorded by the lanes, released by a game-style submit on the resolver, sent by
 // the owner), each doing real GPU work into a buffer of its own whose bytes the CPU checks afterwards:
