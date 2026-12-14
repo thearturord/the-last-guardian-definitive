@@ -1201,6 +1201,17 @@ using LateImages = boost::container::small_vector<LateImage, 16>;
 using LateTargets = boost::container::small_vector<LateTarget, 9>;
 bool ResolveOnRecorder();
 bool LateImagesOn();
+/// COORD-1212-bazzite C5g: the logical recording workload of a draw's pass: depth only (shadow maps, depth pre-passes) = shadow; depth and three or more colour
+/// targets (the G-buffer's) = G-buffer; anything else = other
+u8 PassKindOf(const Stream::Pass& pass) {
+    if (pass.color_count == 0 && pass.depth) {
+        return 0;
+    }
+    if (pass.color_count >= 3 && pass.depth) {
+        return 1;
+    }
+    return 3;
+}
 struct DrawJob final : Stream::Job {
     LateList late; ///< R2b: resolved first in Run, on the recording thread (R4a: in Prepare, on the resolver)
     LateImages late_images;   ///< R2b part 2b
@@ -1260,6 +1271,9 @@ struct DrawJob final : Stream::Job {
     std::vector<std::pair<u32, VkImage>> image_map; ///< index into b.images -> the image it views (the HDR output pass only; empty otherwise)
     void Run(vk::CommandBuffer cmd) override;
     bool Publish(Stream::UseSink& sink) const override;
+    u8 PassKind() const override {
+        return PassKindOf(pass);
+    }
     static void* operator new(size_t) {
         return Stream::JobBlocks<sizeof(DrawJob)>::Get();
     }
@@ -2971,6 +2985,9 @@ struct BatchJob final : Stream::Job {
     std::vector<BatchDraw> draws;
     vk::Format depth_format{};          ///< G2 verify: the pass's depth format (the pipelines')
     Core::Vkb::Indirect::Plan plan;     ///< G2: the indirect groups of a depth-only shadow batch (made at the flush; invalid: per draw)
+    u8 PassKind() const override {
+        return PassKindOf(pass);
+    }
     /// COORD-1212-bazzite C5c: a batch publishes its resolved uses and its targets. Not in G2 verify mode (it draws into shared twin images of its own). The
     /// planned indirect commands ride in the host ring (written by the CPU at the flush, read by this batch only).
     bool Publish(Stream::UseSink& sink) const override {

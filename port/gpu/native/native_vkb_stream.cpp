@@ -40,6 +40,7 @@
 #include "native/native_g0_census.h"
 #include "native/native_coord_trace.h"
 #include "native/native_coord.h"
+#include "native/native_coord_frame.h"
 
 #include <vk_mem_alloc.h>
 #ifdef _WIN32
@@ -819,6 +820,7 @@ void Init(const VkbVulkan::Instance& instance_) {
     Core::Vkb::Coord::SetComputeQueue(route_ready, route_family, route_same_family);
     RegisterCoordSelfTest();
     Core::Vkb::Coord::AddReport("c5c", PublicationReport);
+    Core::Vkb::Coord::AddReport("graph", Core::Vkb::Coord::Graph::Report); // C5d-C5g
     const VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     MakeBuffer(RingBytes, usage | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, true, ring_buffer); // (G2: the indirect commands of the shadow groups ride in it too)
     MakeBuffer(64 << 10, usage, false, gds_buffer);
@@ -1660,7 +1662,21 @@ void SchedStep(u64 expect, std::vector<SubmitItem>& early) {
         }
         window.push_back(u);
     }
-    const std::vector<Core::Vkb::Coord::Decision> ds = Core::Vkb::Coord::Propose(window);
+    // C5e: the early frame graph's producer edges for the window (known before recording, across the window's start)
+    std::vector<Core::Vkb::Coord::Edge> graph_edges;
+    if (Core::Vkb::Coord::Graph::On()) {
+        std::vector<u64> producers;
+        for (const Core::Vkb::Coord::Unit& u : window) {
+            producers.clear();
+            Core::Vkb::Coord::Graph::ProducerValues(u.value, producers);
+            for (const u64 p : producers) {
+                if (p >= expect) {
+                    graph_edges.push_back({p, u.value});
+                }
+            }
+        }
+    }
+    const std::vector<Core::Vkb::Coord::Decision> ds = Core::Vkb::Coord::Propose(window, graph_edges);
     const bool issue_on = Core::Vkb::Coord::Sched() == 2;
     for (size_t i = 0; i < window.size(); ++i) {
         const Core::Vkb::Coord::Unit& u = window[i];
@@ -1912,6 +1928,7 @@ void RouteUnit(const SubmitItem& item, std::vector<vk::CommandBufferSubmitInfo>&
     Core::Vkb::Coord::NoteRouted(item.value, cv, static_cast<u32>(transfer.size()));
     Core::Vkb::Coord::NoteCollection(item.game_queue, item.value, cv);
 }
+u64 owner_graph_retire_ns = 0;
 void SubmitterThread() {
     Common::SetCurrentThreadName("vkb:Submit");
     std::vector<SubmitItem> run;
@@ -2077,6 +2094,11 @@ void SubmitterThread() {
         if (signaled != 0) {
             last_value.store(signaled, std::memory_order_release);
             last_value.notify_all();
+            Core::Vkb::Coord::Graph::NoteSubmittedUpTo(signaled); // C5e: execution readiness of what depends on them
+        }
+        if (const u64 now = RecNs(); now - owner_graph_retire_ns > 2'000'000) { // C5d: frame data of completed work goes (every 2 ms at most)
+            owner_graph_retire_ns = now;
+            Core::Vkb::Coord::Graph::Retire(SafeCompleted());
         }
     }
 }
@@ -2510,6 +2532,32 @@ bool open_query = false;
 u64 open_query_address = 0; ///< D4-10: the block of the open query
 bool resume_query = false;  ///< D4-10: a submission closed inside a query: the next one begins with its continuation
 std::vector<Item> batch; ///< items for open_worker not handed over yet
+// ---------------------------------------------------------------------------------------------------- COORD-1212-bazzite C5f / C5g: graph-driven, pass-aware recording
+// With graph mode (/coord?graph=1, taken at a submission boundary) a stream submission is a task of the frame graph. The graph dispatches it into the ready
+// queue of its pass kind as soon as it is recordable (it has its value; nothing it records is made by another recording); the shared pool's threads take
+// tasks: each prefers one pass kind (index % 4 when the pool has four or more threads) and takes another kind's oldest task when that one is older than its
+// own by more than the pool's size (work stealing; nothing is tied to a thread). Items stream to the task while the resolver goes on, as they did to a worker.
+// The task's submission goes to the owner (it orders by value), so recording order is free.
+struct PoolTask {
+    u64 value{};
+    u64 gid{};
+    u8 kind{3};
+    bool dispatched{}; ///< (resolver) in a ready queue (once its pass kind is known: PassCut jobs of one kind, or its close)
+    std::mutex m;
+    std::condition_variable cv;
+    std::vector<Item> items;
+};
+std::mutex pool_m;
+std::condition_variable pool_cv;
+std::array<std::deque<PoolTask*>, 4> pool_ready; ///< (pool_m) per pass kind, in value order
+std::atomic<u32> pool_recording{0};
+bool pool_started = false;
+std::array<Rec, 8> pool_recs;
+PoolTask* open_task = nullptr;    ///< (resolver) graph mode: the open stream task
+u32 open_task_kind_jobs = 0;      ///< (resolver) jobs of the open task's dominant kind
+std::array<u32, 4> open_task_kinds{}; ///< (resolver) the open task's jobs by pass kind (weight)
+Worker graph_sentinel;            ///< open_worker while a graph task is open (only its non-null-ness is used)
+void PoolDispatch(PoolTask* t);
 std::atomic<u64> c_r4a_submissions{0}, c_r4a_jobs{0}, c_r4a_transition_jobs{0}, c_r4a_worker_waits{0}, c_r4a_batches{0};
 struct TransitionJob final : Job {
     void Run(vk::CommandBuffer) override {}
@@ -2600,6 +2648,7 @@ struct PrerecSegment {
     Rec rec;
     Core::Vkb::Coord::Footprint decl; ///< C5a (resolver): the uses its jobs' producers published
     bool all_declared = true;         ///< C5a (resolver): every job of it published its uses
+    u64 gid = 0;                      ///< C5h: its task in the frame graph (0: graph mode was off when it opened)
 };
 struct PrerecItem {
     PrerecSegment* seg{};
@@ -2664,6 +2713,12 @@ void PrerecClose(std::atomic<u64>& why) {
         return;
     }
     why.fetch_add(1, std::memory_order_relaxed);
+    if (open_seg->gid != 0) { // C5h: the segment's task closes with what its jobs published
+        if (Core::Vkb::Coord::Footprint* fp = Core::Vkb::Coord::Graph::TaskFootprint(open_seg->gid); fp != nullptr) {
+            *fp = open_seg->decl;
+        }
+        (void)Core::Vkb::Coord::Graph::Close(open_seg->gid);
+    }
     PrerecPost(open_seg, nullptr);
     open_seg = nullptr;
 }
@@ -2766,6 +2821,17 @@ bool PrerecTake(std::unique_ptr<Job>& job) {
         open_seg->rec.route = route; // C5b: recorded for the compute queue
         open_seg->rec.game_queue = q;
         open_seg->lane = next_lane++ % PrerecLanes;
+        if (Core::Vkb::Coord::Graph::On()) { // C5h: a task of the frame graph; the graph sends it to the least loaded lane
+            open_seg->gid = Core::Vkb::Coord::Graph::Open(0, q, true);
+            size_t best = ~size_t{0};
+            for (u32 i = 0; i < PrerecLanes; ++i) {
+                std::scoped_lock lane_lock{lanes[i].m};
+                const size_t load = lanes[i].order.size() + lanes[i].items.size();
+                if (load < best) {
+                    best = load, open_seg->lane = i;
+                }
+            }
+        }
         Core::Vkb::Coord::NoteBatchStep(open_seg->id, Core::Vkb::Coord::Step::Published);
         ticket_values[open_seg->id & 8191].store(0, std::memory_order_release);
         c_prerec_segments.fetch_add(1, std::memory_order_relaxed);
@@ -2785,9 +2851,15 @@ bool PrerecTake(std::unique_ptr<Job>& job) {
     token->work = job->work;
     token->coord_id = job->coord_id;
     job->coord_index = open_seg->jobs; // C4: its place in its batch
-    if (FootprintsOn() && PublishJob(*job, open_seg->decl)) { // C5a / C5c: publication (before recording, separate from the release)
+    if ((FootprintsOn() || open_seg->gid != 0) && PublishJob(*job, open_seg->decl)) { // C5a / C5c: publication (before recording, separate from the release)
         c_published_jobs.fetch_add(1, std::memory_order_relaxed);
+        if (open_seg->gid != 0) {
+            Core::Vkb::Coord::Graph::AddJob(open_seg->gid, static_cast<Core::Vkb::Coord::Graph::Pass>(job->PassKind()), job->weight, true);
+        }
     } else {
+        if (open_seg->gid != 0) {
+            Core::Vkb::Coord::Graph::AddJob(open_seg->gid, static_cast<Core::Vkb::Coord::Graph::Pass>(job->PassKind()), job->weight, false);
+        }
         open_seg->all_declared = false;
         c_unpublished_jobs[static_cast<size_t>(job->work) % c_unpublished_jobs.size()].fetch_add(1, std::memory_order_relaxed);
     }
@@ -2829,6 +2901,9 @@ void PrerecRelease(Job* token) {
     const u64 value = next_value.fetch_add(1, std::memory_order_relaxed) + 1;
     RaiseClosed(value); // (Drain waits until it is on the queue)
     ticket_values[seg->id & 8191].store(value, std::memory_order_release);
+    if (seg->gid != 0) {
+        Core::Vkb::Coord::Graph::SetValue(seg->gid, value); // C5h
+    }
     Core::Vkb::Coord::NoteBatchStep(seg->id, Core::Vkb::Coord::Step::Authorized);
     last_released_value = value;
     st.released = true;
@@ -3001,6 +3076,9 @@ void PrerecLaneThread(u32 index) {
             }
             if (!item.job) {
                 Core::Vkb::Coord::NoteBatchStep(seg->id, Core::Vkb::Coord::Step::Recorded);
+                if (seg->gid != 0) {
+                    Core::Vkb::Coord::Graph::NoteState(seg->gid, Core::Vkb::Coord::Graph::State::Recorded); // C5h
+                }
                 std::scoped_lock lock{l.m};
                 seg->closed = true;
                 scan = true; // (a released segment may be complete now)
@@ -3224,6 +3302,16 @@ void FlushBatch() {
     if (batch.empty() || open_worker == nullptr) {
         return;
     }
+    if (open_task != nullptr) { // C5f: to the graph task (its recording thread may already be on it)
+        {
+            std::scoped_lock lock{open_task->m};
+            open_task->items.insert(open_task->items.end(), batch.begin(), batch.end());
+        }
+        open_task->cv.notify_one();
+        batch.clear();
+        c_r4a_batches.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     Worker& w = *open_worker;
     bool wake = false;
     {
@@ -3279,22 +3367,136 @@ u64 CloseSubmission() {
                     open_query_address);
         }
     }
+    PoolTask* closing = open_task;
+    if (open_task != nullptr) { // C5e: the task's edges; its declared footprint for the submission scheduler (before its end goes out: declared before audited)
+        const u64 gid = open_task->gid;
+        (void)Core::Vkb::Coord::Graph::Close(gid);
+        if (Core::Vkb::Coord::Sched() != 0) {
+            if (const Core::Vkb::Coord::Footprint* fp = Core::Vkb::Coord::Graph::CompleteFootprint(gid); fp != nullptr) {
+                Core::Vkb::Coord::Footprint copy = *fp;
+                copy.declared = true;
+                Core::Vkb::Coord::Declare(value, std::move(copy));
+            }
+        }
+    }
+    const bool undispatched = closing != nullptr && !closing->dispatched; // (read before its end goes out: a dispatched task may be finished and deleted after)
     batch.push_back({nullptr, value});
     FlushBatch();
+    if (closing != nullptr) {
+        if (undispatched) {
+            closing->dispatched = true;
+            PoolDispatch(closing); // (from here on the pool may finish and delete it)
+        }
+        open_task = nullptr;
+        open_task_kind_jobs = 0;
+    }
     closed_value.store(value, std::memory_order_release);
     open_worker = nullptr;
     open_jobs = 0;
     c_r4a_submissions.fetch_add(1, std::memory_order_relaxed);
     return value;
 }
+std::atomic<u64> c_graph_pass_cuts{0};
+void PoolThread(u32 index);
+/// C5f: the graph hands a recordable task to the pool (the ready queue of its pass kind)
+void PoolDispatch(PoolTask* t) {
+    {
+        std::scoped_lock lock{pool_m};
+        if (!pool_started) {
+            pool_started = true;
+            for (u32 i = 0; i < Core::Vkb::Coord::Graph::PoolSize(); ++i) {
+                std::thread{PoolThread, i}.detach();
+            }
+        }
+        pool_ready[t->kind % 4].push_back(t);
+    }
+    pool_cv.notify_all();
+}
+/// C5g: the next task for pool thread `index`: its preferred kind's oldest, unless another kind's oldest is older by more than the pool's size (stolen)
+PoolTask* PoolTake(u32 index, bool& stole, u8& preferred) {
+    const u32 n = Core::Vkb::Coord::Graph::PoolSize();
+    preferred = n >= 4 ? static_cast<u8>(index % 4) : 0xff;
+    std::unique_lock lock{pool_m};
+    const auto any = [] { return std::any_of(pool_ready.begin(), pool_ready.end(), [](const auto& q) { return !q.empty(); }); };
+    if (!any()) {
+        const u64 t0 = RecNs();
+        pool_cv.wait(lock, any);
+        Core::Vkb::Coord::Graph::NotePoolWait((RecNs() - t0) / 1000);
+    }
+    size_t oldest = 0;
+    u64 oldest_value = ~0ull;
+    for (size_t k = 0; k < pool_ready.size(); ++k) {
+        if (!pool_ready[k].empty() && pool_ready[k].front()->value < oldest_value) {
+            oldest = k, oldest_value = pool_ready[k].front()->value;
+        }
+    }
+    size_t pick = oldest;
+    if (preferred != 0xff && !pool_ready[preferred].empty() && pool_ready[preferred].front()->value <= oldest_value + n) {
+        pick = preferred;
+    }
+    stole = preferred != 0xff && pick != preferred;
+    PoolTask* t = pool_ready[pick].front();
+    pool_ready[pick].pop_front();
+    return t;
+}
+void PoolThread(u32 index) {
+    Common::SetCurrentThreadName(fmt::format("vkb:Pool{}", index + 1).c_str());
+    on_recorder = true;
+    t_rec = &pool_recs[index % pool_recs.size()];
+    std::vector<Item> mine;
+    for (;;) {
+        bool stole = false;
+        u8 preferred = 0xff;
+        PoolTask* t = PoolTake(index, stole, preferred);
+        const u32 now = pool_recording.fetch_add(1, std::memory_order_relaxed) + 1;
+        Core::Vkb::Coord::Graph::NotePoolTake(static_cast<Core::Vkb::Coord::Graph::Pass>(preferred == 0xff ? 3 : preferred),
+                                              static_cast<Core::Vkb::Coord::Graph::Pass>(t->kind % 4), stole, now);
+        Core::Vkb::Coord::Graph::NoteState(t->gid, Core::Vkb::Coord::Graph::State::Recording);
+        for (bool done = false; !done;) {
+            {
+                std::unique_lock lock{t->m};
+                t->cv.wait(lock, [&] { return !t->items.empty(); });
+                mine.swap(t->items);
+            }
+            for (const Item& item : mine) {
+                t_rec->value = item.value;
+                if (item.job != nullptr) {
+                    RunJob(*item.job);
+                    delete item.job;
+                } else {
+                    (void)SubmitLocked(); // (to the owner: in value order whatever the recording order)
+                    done = true;
+                }
+            }
+            mine.clear();
+        }
+        Core::Vkb::Coord::Graph::NoteState(t->gid, Core::Vkb::Coord::Graph::State::Recorded);
+        pool_recording.fetch_sub(1, std::memory_order_relaxed);
+        delete t;
+    }
+}
 void AddToSubmission(std::unique_ptr<Job> job) {
     if (job->token) [[unlikely]] { // COORD-1212 C3: a released token: its segment (recorded ahead) gets its place and value here
         PrerecRelease(job.get());
         return;
     }
+    if (open_task != nullptr && job->locked && !open_query && Core::Vkb::Coord::Graph::PassCut() != 0 && open_task_kind_jobs >= Core::Vkb::Coord::Graph::PassCut() &&
+        job->PassKind() != open_task->kind) {
+        (void)CloseSubmission(); // C5g: a stream task ends where the pass kind changes (a new task for the new kind)
+        c_graph_pass_cuts.fetch_add(1, std::memory_order_relaxed);
+    }
     if (open_worker == nullptr) {
         open_value = next_value.fetch_add(1, std::memory_order_relaxed) + 1;
         open_worker = &workers[open_value % Recorders()];
+        if (Core::Vkb::Coord::Graph::On() && Recorders() > 1) { // C5f: a task of the frame graph, recorded by the pool
+            open_worker = &graph_sentinel;
+            open_task = new PoolTask;
+            open_task->value = open_value;
+            open_task->kind = job->PassKind();
+            open_task->gid = Core::Vkb::Coord::Graph::Open(open_value, job->queue, false);
+            open_task_kind_jobs = 0;
+            open_task_kinds = {};
+        }
         if (resume_query) { // D4-10: the query cut at the last submission goes on first thing in this one
             resume_query = false;
             if (open_query) {
@@ -3318,6 +3520,32 @@ void AddToSubmission(std::unique_ptr<Job> job) {
     }
     const bool counts = job->locked;
     const u32 weight = job->weight;
+    if (open_task != nullptr) { // C5d: the job joins the task's frame data; its published uses its footprint
+        // what a footprint cannot vouch for is a boundary (as for a held segment): a game label, a run-ahead splice (a whole worker pass), a token, a query or
+        // a draw inside one, a CPU consumer, the debugger
+        bool published = job->mark == 0 && !job->splice && !job->token && job->query == 0 && !open_query && !job->no_prerecord &&
+                         !Core::FrameWalk::DebuggerMode();
+        if (Core::Vkb::Coord::Footprint* fp = Core::Vkb::Coord::Graph::TaskFootprint(open_task->gid); published && fp != nullptr) {
+            for (const Transition& tr : job->transitions) { // (a layout change writes the whole image; an unlocked job records only these)
+                fp->Add(reinterpret_cast<u64>(static_cast<VkImage>(tr.image)), 0, ~0ull, true, 7, true);
+            }
+            published = !job->locked || PublishJob(*job, *fp);
+        }
+        Core::Vkb::Coord::Graph::AddJob(open_task->gid, static_cast<Core::Vkb::Coord::Graph::Pass>(job->PassKind()), weight, published);
+        if (job->locked) {
+            const u8 k = job->PassKind() % 4;
+            open_task_kinds[k] += weight;
+            if (open_task_kinds[k] > open_task_kinds[open_task->kind]) {
+                open_task->kind = k; // (its dominant kind so far)
+            }
+            open_task_kind_jobs = open_task_kinds[open_task->kind];
+        }
+        // C5g: dispatched once its kind is known (PassCut jobs of one kind; or at its close): recording starts while the resolver adds the rest
+        if (!open_task->dispatched && (Core::Vkb::Coord::Graph::PassCut() == 0 || open_task_kind_jobs >= Core::Vkb::Coord::Graph::PassCut())) {
+            open_task->dispatched = true;
+            PoolDispatch(open_task);
+        }
+    }
     Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Add, job->coord_id, open_value);
     batch.push_back({job.release(), open_value});
     c_r4a_jobs.fetch_add(1, std::memory_order_relaxed);

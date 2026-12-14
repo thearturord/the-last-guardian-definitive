@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // COORD-1212-bazzite: switches, C4 identity / diagnostics (see native_coord.h). C5a and C5b add their parts below.
 #include "native/native_coord.h"
+#include "native/native_coord_frame.h"
 #include <algorithm>
 #include <array>
 #include <tuple>
@@ -99,6 +100,7 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
         split_submit.store(split_default), split_min.store(split_min_default), sched.store(sched_default), compute_route.store(route_default);
         route_kinds.store(route_kinds_default), route_queue.store(route_queue_default), route_strict.store(route_strict_default);
         declare_on.store(declare_default);
+        Graph::SetOn(Graph::EnvDefault());
     }
     if (const auto it = p.find("split_submit"); it != p.end()) {
         split_submit.store(it->second == "1");
@@ -114,6 +116,9 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     }
     if (const auto it = p.find("route_kinds"); it != p.end()) {
         route_kinds.store(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)));
+    }
+    if (const auto it = p.find("graph"); it != p.end()) {
+        Graph::SetOn(it->second == "1");
     }
     if (const auto it = p.find("declare"); it != p.end()) {
         declare_on.store(it->second == "1");
@@ -187,7 +192,7 @@ u32 RouteQueue() {
     return route_queue.load(std::memory_order_relaxed);
 }
 bool NeedsOwner() {
-    return SplitSubmit() || Sched() != 0 || ComputeRoute(); // (shadow scheduling observes the owner's pending values too)
+    return SplitSubmit() || Sched() != 0 || ComputeRoute() || Graph::On(); // (shadow scheduling observes the owner's pending values too; C5f: the pool records out of order)
 }
 nlohmann::json Config();
 
@@ -489,10 +494,12 @@ std::vector<Decision> Propose(std::span<const Unit> window, std::span<const Edge
     for (size_t i = 0; i < n; ++i) {
         index[window[i].value] = static_cast<u32>(i);
     }
+    std::vector<std::vector<u32>> forced(n); ///< preds from the handed-in edges (cross-queue waits, the frame graph): binding whatever the footprints say
     for (const Edge& e : extra_edges) {
         const auto f = index.find(e.from), t = index.find(e.to);
         if (f != index.end() && t != index.end()) {
             preds[t->second].push_back(f->second);
+            forced[t->second].push_back(f->second);
         }
     }
     // acyclic? (Kahn over the whole window)
@@ -551,6 +558,10 @@ std::vector<Decision> Propose(std::span<const Unit> window, std::span<const Edge
                 continue;
             }
             const bool unready_pred = !(window[i].authorized && window[i].recorded);
+            if (std::find(forced[j].begin(), forced[j].end(), i) != forced[j].end()) {
+                d = {Verdict::HeldConflict, window[i].value, Dep::Raw}; // (a handed-in edge: its producer goes first)
+                break;
+            }
             const Footprint* a = u.fp;
             const Footprint* b = window[i].fp;
             const Dep dep = a != nullptr && b != nullptr ? DependsOn(*a, *b) : Dep::Unknown;
@@ -777,7 +788,7 @@ nlohmann::json RouteReport() {
 }
 nlohmann::json Config() {
     return {{"split_submit", SplitSubmit()}, {"split_min", SplitMin()}, {"sched", Sched()}, {"compute_route", ComputeRoute()},
-            {"route_kinds", RouteKinds()}, {"route_queue", RouteQueue()}, {"route_strict", RouteStrict()}, {"declare", DeclareOn()},
+            {"route_kinds", RouteKinds()}, {"route_queue", RouteQueue()}, {"route_strict", RouteStrict()}, {"declare", DeclareOn()}, {"graph", Graph::On()},
             {"compute_queue", {{"available", ComputeQueueAvailable()}, {"family", cq_family.load()}, {"graphics_family", cq_same_family.load()}}}};
 }
 

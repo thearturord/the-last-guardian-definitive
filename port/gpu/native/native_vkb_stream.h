@@ -77,6 +77,10 @@ struct Job {
     /// ordering boundary). Default: what its producer declared (`declared`). Draws and draw batches publish their own resolved uses (no copy). Only with
     /// /coord?declare=1. The stream adds the buffer copies Prepare put in front of it (copies_first). Audited per value against the recording.
     virtual bool Publish(UseSink& sink) const;
+    /// COORD-1212-bazzite C5g: its logical recording workload (Coord::Graph::Pass: 0 shadow, 1 G-buffer, 2 compute, 3 other). Draws and batches from their pass.
+    [[nodiscard]] virtual u8 PassKind() const {
+        return work == Work::Dispatch || work == Work::CopyGds ? 2 : 3;
+    }
     Work work{Work::Other};
     bool locked{true};
     s8 query{}; ///< R4a: +1 opens an occlusion query, -1 ends it (our splits never cut a submission inside one; an engine submit inside one carries it on, D4-10)
