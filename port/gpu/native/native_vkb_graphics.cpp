@@ -1315,20 +1315,30 @@ thread_local u64 t_cbc_epoch = 0;
 /// note 41: descriptor sets for the pipelines whose bindings exceed the push descriptor limit (32 on this GPU; the boy's G-buffer pipeline has 35). Pools are reused once
 /// the stream's timeline passes the last submission that used them. Recording thread only.
 std::atomic<u64> c_big_sets{0}, c_big_pools{0};
+/// COORD-1212-bazzite C6a (lifetime): a pool is reset only once every recording that took a set from it is done. A recording thread does not record in value
+/// order (a held lane interleaves segments whose values come at their releases, in any order; a pool thread takes tasks by pass kind), so the value of the
+/// recording that filled the pool does not cover the sets taken before it: each pool keeps the value or ticket of every recording it served.
 vk::DescriptorSet BigDescriptorSet(vk::DescriptorSetLayout set_layout) {
     struct Pool {
         vk::DescriptorPool pool;
-        u64 last_value;
+        std::vector<u64> users; ///< values or tickets (C3: a ticket until its release) of the recordings that took sets from it
     };
     thread_local std::deque<Pool> used; // R4a: per recording thread
     thread_local vk::DescriptorPool current{};
+    thread_local std::vector<u64> current_users;
     const auto device = instance->GetDevice();
+    const auto done = [](const Pool& p) {
+        const u64 completed = Stream::CompletedValue();
+        return std::all_of(p.users.begin(), p.users.end(), [&](u64 v) { const u64 real = Stream::ResolveValue(v); return real != ~0ull && completed >= real; });
+    };
     const auto fresh = [&]() -> vk::DescriptorPool {
-        if (!used.empty() && Stream::CompletedValue() >= Stream::ResolveValue(used.front().last_value)) {
-            const vk::DescriptorPool pool = used.front().pool;
-            used.pop_front();
-            (void)device.resetDescriptorPool(pool);
-            return pool;
+        for (auto it = used.begin(); it != used.end() && it - used.begin() < 4; ++it) { // (the oldest few: a pool of a held segment may wait on its release)
+            if (done(*it)) {
+                const vk::DescriptorPool pool = it->pool;
+                used.erase(it);
+                (void)device.resetDescriptorPool(pool);
+                return pool;
+            }
         }
         static constexpr std::array<vk::DescriptorPoolSize, 5> sizes{{{vk::DescriptorType::eStorageBuffer, 8192}, {vk::DescriptorType::eSampledImage, 8192},
                                                                        {vk::DescriptorType::eStorageImage, 2048}, {vk::DescriptorType::eSampler, 2048},
@@ -1348,9 +1358,13 @@ vk::DescriptorSet BigDescriptorSet(vk::DescriptorSetLayout set_layout) {
         const vk::DescriptorSetAllocateInfo info{.descriptorPool = current, .descriptorSetCount = 1, .pSetLayouts = &set_layout};
         if (device.allocateDescriptorSets(&info, &set) == vk::Result::eSuccess) {
             c_big_sets.fetch_add(1, std::memory_order_relaxed);
+            if (const u64 user = Stream::RecordingValueOrTicket(); std::find(current_users.begin(), current_users.end(), user) == current_users.end()) {
+                current_users.push_back(user);
+            }
             return set;
         }
-        used.push_back({current, Stream::RecordingValueOrTicket()}); // full: its sets go out with this submission at the latest (C3: a ticket until its release)
+        used.push_back({current, std::move(current_users)}); // full: reset once all its users are done
+        current_users.clear();
         current = fresh();
     }
     return {};
