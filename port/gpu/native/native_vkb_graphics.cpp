@@ -1274,6 +1274,9 @@ struct DrawJob final : Stream::Job {
     u8 PassKind() const override {
         return PassKindOf(pass);
     }
+    u16 PassShape() const override {
+        return static_cast<u16>(pass.color_count << 1 | (pass.depth ? 1 : 0));
+    }
     static void* operator new(size_t) {
         return Stream::JobBlocks<sizeof(DrawJob)>::Get();
     }
@@ -2992,6 +2995,9 @@ struct BatchJob final : Stream::Job {
     Core::Vkb::Indirect::Plan plan;     ///< G2: the indirect groups of a depth-only shadow batch (made at the flush; invalid: per draw)
     u8 PassKind() const override {
         return PassKindOf(pass);
+    }
+    u16 PassShape() const override {
+        return static_cast<u16>(pass.color_count << 1 | (pass.depth ? 1 : 0));
     }
     /// COORD-1212-bazzite C5c: a batch publishes its resolved uses and its targets. Not in G2 verify mode (it draws into shared twin images of its own). The
     /// planned indirect commands ride in the host ring (written by the CPU at the flush, read by this batch only).

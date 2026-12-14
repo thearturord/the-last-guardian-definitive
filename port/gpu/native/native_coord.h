@@ -31,6 +31,10 @@ void AddReport(const char* name, nlohmann::json (*report)());
 [[nodiscard]] u32 Sched();
 /// C6 (D5): engine producers publish their uses at resolve time (dispatches today); off by default (/coord?declare=1, TLG_COORD_DECLARE)
 [[nodiscard]] bool DeclareOn();
+/// C6b (D18): /coord?cpu_boundary=1 (TLG_COORD_CPU_BOUNDARY, default off): a CPU consumer (readback, AA hand-over: its recording reads the exact value) is
+/// an ordering boundary as before. Off: it is ordered by its declared uses only. That is safe because issued-ahead work is signalled in value order (a
+/// CPU waiting on the value never sees it before the work in front of it), and the exact-value recording is kept by keeping it off the prerecord lanes.
+[[nodiscard]] bool CpuConsumerBoundary();
 /// C5b: pre-recorded segments of the game's compute queues go to our compute queue (when there is one); 0: the single-queue path
 [[nodiscard]] bool ComputeRoute();
 /// C5b bisection: the work kinds that may be routed (bits: 1 dispatch, 2 buffer copy, 4 fill, 8 GDS copy; default 15) and the one game queue routed (0: all)

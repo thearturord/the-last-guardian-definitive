@@ -1673,7 +1673,14 @@ void SchedStep(u64 expect, std::vector<SubmitItem>& early) {
         std::vector<u64> producers;
         for (const Core::Vkb::Coord::Unit& u : window) {
             producers.clear();
-            Core::Vkb::Coord::Graph::ProducerValues(u.value, producers);
+            if (!Core::Vkb::Coord::Graph::ProducerValues(u.value, producers)) {
+                for (const Core::Vkb::Coord::Unit& before : window) { // (its edges are not made yet: after everything before it)
+                    if (before.value < u.value) {
+                        graph_edges.push_back({before.value, u.value});
+                    }
+                }
+                continue;
+            }
             for (const u64 p : producers) {
                 if (p >= expect) {
                     graph_edges.push_back({p, u.value});
@@ -2484,7 +2491,7 @@ void RunJobBody(Job& job, bool lock_held) {
                 if (job.query != 0) {
                     t_rec->fp.unknown |= Core::Vkb::Coord::UnknownQuery;
                 }
-                if (job.no_prerecord) {
+                if (job.no_prerecord && Core::Vkb::Coord::CpuConsumerBoundary()) {
                     t_rec->fp.unknown |= Core::Vkb::Coord::UnknownCpuConsumer;
                 }
                 if (t_rec->fp.uses == uses_before && job.query == 0) {
@@ -2863,11 +2870,11 @@ bool PrerecTake(std::unique_ptr<Job>& job) {
     if ((FootprintsOn() || open_seg->gid != 0) && PublishJob(*job, open_seg->decl)) { // C5a / C5c: publication (before recording, separate from the release)
         c_published_jobs.fetch_add(1, std::memory_order_relaxed);
         if (open_seg->gid != 0) {
-            Core::Vkb::Coord::Graph::AddJob(open_seg->gid, static_cast<Core::Vkb::Coord::Graph::Pass>(job->PassKind()), job->weight, true);
+            Core::Vkb::Coord::Graph::AddJob(open_seg->gid, static_cast<Core::Vkb::Coord::Graph::Pass>(job->PassKind()), job->weight, true, 0, job->PassShape());
         }
     } else {
         if (open_seg->gid != 0) {
-            Core::Vkb::Coord::Graph::AddJob(open_seg->gid, static_cast<Core::Vkb::Coord::Graph::Pass>(job->PassKind()), job->weight, false);
+            Core::Vkb::Coord::Graph::AddJob(open_seg->gid, static_cast<Core::Vkb::Coord::Graph::Pass>(job->PassKind()), job->weight, false, 0, job->PassShape());
         }
         open_seg->all_declared = false;
         c_unpublished_jobs[static_cast<size_t>(job->work) % c_unpublished_jobs.size()].fetch_add(1, std::memory_order_relaxed);
@@ -3078,6 +3085,9 @@ void PrerecLaneThread(u32 index) {
             mine.pop_front();
             PrerecSegment* seg = item.seg;
             if (seg != recording || !seg->rec.pool) {
+                if (seg->gid != 0 && seg->rec.ticket == 0) {
+                    Core::Vkb::Coord::Graph::NoteState(seg->gid, Core::Vkb::Coord::Graph::State::Recording); // C6b: its recording starts
+                }
                 recording = seg;
                 seg->rec.pool = seg->rec.route ? LaneComputePool(l) : l.home.pool; // (this thread's pool; C5b: of the compute queue's family)
                 seg->rec.pool_compute = seg->rec.route && !route_same_family;
@@ -3379,14 +3389,9 @@ u64 CloseSubmission() {
     PoolTask* closing = open_task;
     if (open_task != nullptr) { // C5e: the task's edges; its declared footprint for the submission scheduler (before its end goes out: declared before audited)
         const u64 gid = open_task->gid;
-        (void)Core::Vkb::Coord::Graph::Close(gid);
-        if (Core::Vkb::Coord::Sched() != 0) {
-            if (const Core::Vkb::Coord::Footprint* fp = Core::Vkb::Coord::Graph::CompleteFootprint(gid); fp != nullptr) {
-                Core::Vkb::Coord::Footprint copy = *fp;
-                copy.declared = true;
-                Core::Vkb::Coord::Declare(value, std::move(copy));
-            }
-        }
+        // (the builder thread seals it and declares it for the submission scheduler: off the resolver; a later declaration only means fewer chances
+        // to issue ahead, never a wrong one)
+        (void)Core::Vkb::Coord::Graph::Close(gid, Core::Vkb::Coord::Sched() != 0 ? value : 0);
     }
     const bool undispatched = closing != nullptr && !closing->dispatched; // (read before its end goes out: a dispatched task may be finished and deleted after)
     batch.push_back({nullptr, value});
@@ -3417,6 +3422,7 @@ void PoolDispatch(PoolTask* t) {
                 std::thread{PoolThread, i}.detach();
             }
         }
+        Core::Vkb::Coord::Graph::NoteDispatched(t->gid); // C6b (before a pool thread can take it)
         pool_ready[t->kind % 4].push_back(t);
     }
     pool_cv.notify_all();
@@ -3444,6 +3450,11 @@ PoolTask* PoolTake(u32 index, bool& stole, u8& preferred) {
         pick = preferred;
     }
     stole = preferred != 0xff && pick != preferred;
+    u32 depth = 0;
+    for (const auto& q : pool_ready) {
+        depth += static_cast<u32>(q.size());
+    }
+    Core::Vkb::Coord::Graph::NoteReadyDepth(depth); // C6b
     PoolTask* t = pool_ready[pick].front();
     pool_ready[pick].pop_front();
     return t;
@@ -3462,10 +3473,16 @@ void PoolThread(u32 index) {
         Core::Vkb::Coord::Graph::NotePoolTake(static_cast<Core::Vkb::Coord::Graph::Pass>(preferred == 0xff ? 3 : preferred),
                                               static_cast<Core::Vkb::Coord::Graph::Pass>(t->kind % 4), stole, now);
         Core::Vkb::Coord::Graph::NoteState(t->gid, Core::Vkb::Coord::Graph::State::Recording);
+        u64 stall_ns = 0;
+        const u64 task_t0 = RecNs();
         for (bool done = false; !done;) {
             {
                 std::unique_lock lock{t->m};
-                t->cv.wait(lock, [&] { return !t->items.empty(); });
+                if (t->items.empty()) { // C6b (D20): stalled on the producer (the task is open, its next items not made yet)
+                    const u64 w0 = RecNs();
+                    t->cv.wait(lock, [&] { return !t->items.empty(); });
+                    stall_ns += RecNs() - w0;
+                }
                 mine.swap(t->items);
             }
             for (const Item& item : mine) {
@@ -3481,6 +3498,7 @@ void PoolThread(u32 index) {
             mine.clear();
         }
         Core::Vkb::Coord::Graph::NoteState(t->gid, Core::Vkb::Coord::Graph::State::Recorded);
+        Core::Vkb::Coord::Graph::NotePoolRecord((RecNs() - task_t0 - stall_ns) / 1000, stall_ns / 1000);
         pool_recording.fetch_sub(1, std::memory_order_relaxed);
         delete t;
     }
@@ -3533,15 +3551,20 @@ void AddToSubmission(std::unique_ptr<Job> job) {
     if (open_task != nullptr) { // C5d: the job joins the task's frame data; its published uses its footprint
         // what a footprint cannot vouch for is a boundary (as for a held segment): a game label, a run-ahead splice (a whole worker pass), a token, a query or
         // a draw inside one, a CPU consumer, the debugger
-        bool published = job->mark == 0 && !job->splice && !job->token && job->query == 0 && !open_query && !job->no_prerecord &&
-                         !Core::FrameWalk::DebuggerMode();
+        bool published = job->mark == 0 && !job->splice && !job->token && job->query == 0 && !open_query &&
+                         !(job->no_prerecord && Core::Vkb::Coord::CpuConsumerBoundary()) && !Core::FrameWalk::DebuggerMode();
         if (Core::Vkb::Coord::Footprint* fp = Core::Vkb::Coord::Graph::TaskFootprint(open_task->gid); published && fp != nullptr) {
             for (const Transition& tr : job->transitions) { // (a layout change writes the whole image; an unlocked job records only these)
                 fp->Add(reinterpret_cast<u64>(static_cast<VkImage>(tr.image)), 0, ~0ull, true, 7, true);
             }
             published = !job->locked || PublishJob(*job, *fp);
         }
-        Core::Vkb::Coord::Graph::AddJob(open_task->gid, static_cast<Core::Vkb::Coord::Graph::Pass>(job->PassKind()), weight, published);
+        namespace G = Core::Vkb::Coord::Graph;
+        const u8 why = static_cast<u8>((job->mark != 0 ? G::Label : 0) | (job->splice ? G::Splice : 0) | (job->token ? G::Token : 0) |
+                                       (job->query != 0 ? G::Query : 0) | (open_query && job->query == 0 ? G::InsideQuery : 0) |
+                                       (job->no_prerecord && Core::Vkb::Coord::CpuConsumerBoundary() ? G::CpuConsumer : 0) |
+                                       (Core::FrameWalk::DebuggerMode() ? G::Debugger : 0));
+        G::AddJob(open_task->gid, static_cast<G::Pass>(job->PassKind()), weight, published, why, job->PassShape());
         if (job->locked) {
             const u8 k = job->PassKind() % 4;
             open_task_kinds[k] += weight;

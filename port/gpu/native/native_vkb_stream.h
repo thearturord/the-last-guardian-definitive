@@ -81,6 +81,10 @@ struct Job {
     [[nodiscard]] virtual u8 PassKind() const {
         return work == Work::Dispatch || work == Work::CopyGds ? 2 : 3;
     }
+    /// C6b (D19): a draw's pass shape (colour targets << 1 | depth), 0xffff outside a pass
+    [[nodiscard]] virtual u16 PassShape() const {
+        return 0xffff;
+    }
     Work work{Work::Other};
     bool locked{true};
     s8 query{}; ///< R4a: +1 opens an occlusion query, -1 ends it (our splits never cut a submission inside one; an engine submit inside one carries it on, D4-10)
