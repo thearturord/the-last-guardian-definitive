@@ -643,22 +643,46 @@ void AuditDeclared(u64 value, const Footprint& recorded) {
         c_decl_unknown.fetch_add(1, std::memory_order_relaxed); // (the recording found something a declaration cannot cover: a query, a CPU consumer, ...)
     }
     u64 res = 0, range = 0, write = 0;
-    for (const Range& r : recorded.ranges) {
-        bool same = false, inside = false, ok = false;
-        for (const Range& x : d.ranges) {
-            if (x.handle != r.handle || x.generation != r.generation) {
-                continue;
+    if (d.sealed) { // C6b: sorted by (handle, generation, write, begin), each (handle, generation, write) run disjoint: one binary search per recorded range
+        const auto key = [](const Range& x) { return std::tie(x.handle, x.generation); };
+        const auto covered = [&](u64 h, u32 g, bool w, const Range& r) { // the one candidate: the last range of the run that begins at or before r
+            const Range probe{.handle = h, .generation = g, .write = w, .begin = r.begin};
+            auto it = std::upper_bound(d.ranges.begin(), d.ranges.end(), probe, [](const Range& a, const Range& b) {
+                return std::tie(a.handle, a.generation, a.write, a.begin) < std::tie(b.handle, b.generation, b.write, b.begin);
+            });
+            if (it == d.ranges.begin()) {
+                return false;
             }
-            same = true;
-            if (x.begin <= r.begin && r.end <= x.end) {
-                inside = true;
-                if (x.write || !r.write) {
-                    ok = true;
-                    break;
+            --it;
+            return it->handle == h && it->generation == g && it->write == w && it->begin <= r.begin && r.end <= it->end;
+        };
+        for (const Range& r : recorded.ranges) {
+            const auto first = std::lower_bound(d.ranges.begin(), d.ranges.end(), r, [&](const Range& a, const Range& b) { return key(a) < key(b); });
+            const bool same = first != d.ranges.end() && key(*first) == key(r);
+            const bool as_write = same && covered(r.handle, r.generation, true, r);
+            const bool as_read = same && !r.write && covered(r.handle, r.generation, false, r);
+            const bool inside = as_write || as_read || (same && r.write && covered(r.handle, r.generation, false, r));
+            const bool ok = as_write || as_read;
+            res += !same, range += same && !inside, write += inside && !ok;
+        }
+    } else {
+        for (const Range& r : recorded.ranges) {
+            bool same = false, inside = false, ok = false;
+            for (const Range& x : d.ranges) {
+                if (x.handle != r.handle || x.generation != r.generation) {
+                    continue;
+                }
+                same = true;
+                if (x.begin <= r.begin && r.end <= x.end) {
+                    inside = true;
+                    if (x.write || !r.write) {
+                        ok = true;
+                        break;
+                    }
                 }
             }
+            res += !same, range += same && !inside, write += inside && !ok;
         }
-        res += !same, range += same && !inside, write += inside && !ok;
     }
     c_decl_miss_resource.fetch_add(res, std::memory_order_relaxed);
     c_decl_miss_range.fetch_add(range, std::memory_order_relaxed);
