@@ -536,7 +536,21 @@ constexpr u64 TicketBase = 1ull << 62;
 std::array<std::atomic<u64>, 8192> ticket_values{};
 thread_local bool t_ticket_ok = false; ///< the caller of RecValue takes a ticket (a lifetime it resolves later)
 struct PrerecSegment;
-std::unordered_map<const void*, PrerecSegment*> token_segment; ///< (resolver) C3: the segment of each held token
+/// (resolver) C3: the segment of each held token, with its id. The id is kept here, not read through the pointer: the first release of a
+/// segment lets its lane submit and delete it while its other tokens are still in this map (use after free; glibc reuses the freed
+/// block's first 16 bytes, where id and lane are, so the old by-id check crashed on Linux: lanes[garbage]; 2026-12-14)
+struct TokenSeg {
+    PrerecSegment* seg;
+    u64 id;
+};
+std::unordered_map<const void*, TokenSeg> token_segment;
+/// (resolver) per segment id: its tokens not released yet, and its value once released. Only the first release reads the segment.
+struct SegTokens {
+    u32 left = 0;
+    bool released = false;
+    u64 value = 0;
+};
+std::unordered_map<u64, SegTokens> seg_tokens;
 std::atomic<u64> c_prerec_ticket_uses{0}, c_prerec_value_unhandled{0}, c_prerec_stage_skipped{0};
 std::atomic<u64> c_prerec_jobs{0}, c_prerec_segments{0}, c_prerec_old_way{0}, c_prerec_cut_queue{0}, c_prerec_cut_mark{0}, c_prerec_cut_submit{0}, c_prerec_cut_old{0},
     c_prerec_cut_cap{0}, c_prerec_released{0}, c_prerec_submit_wait_us{0}, c_prerec_open_query_at_release{0}, c_prerec_rec_us{0};
@@ -2176,7 +2190,8 @@ bool PrerecTake(std::unique_ptr<Job>& job) {
     token->queue = q;
     token->work = job->work;
     token->coord_id = job->coord_id;
-    token_segment.emplace(token.get(), open_seg);
+    token_segment.emplace(token.get(), TokenSeg{open_seg, open_seg->id});
+    ++seg_tokens[open_seg->id].left;
     ++open_seg->jobs;
     open_seg->weight += job->weight;
     c_prerec_jobs.fetch_add(1, std::memory_order_relaxed);
@@ -2190,12 +2205,18 @@ void PrerecRelease(Job* token) {
     if (it == token_segment.end()) {
         return;
     }
-    PrerecSegment* seg = it->second;
+    const TokenSeg ts = it->second;
     token_segment.erase(it);
-    if (seg->id == last_released_id) { // (by id, never by address: a submitted segment is deleted and a new one may get its address; 2026-12-12)
-        Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Add, token->coord_id, last_released_value);
+    SegTokens& st = seg_tokens[ts.id];
+    if (st.released) { // (its segment may be deleted already: never touch ts.seg here; by id, never by address, 2026-12-12)
+        Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Add, token->coord_id, st.value);
+        if (--st.left == 0) {
+            seg_tokens.erase(ts.id);
+        }
         return;
     }
+    // The first release of this segment: it is alive (its lane deletes it only after the value below is set).
+    PrerecSegment* seg = ts.seg;
     last_released_id = seg->id;
     if (seg == open_seg) {
         PrerecClose(c_prerec_cut_submit); // (a release takes whole segments: the open one ends here)
@@ -2208,6 +2229,11 @@ void PrerecRelease(Job* token) {
     RaiseClosed(value); // (Drain waits until it is on the queue)
     ticket_values[seg->id & 8191].store(value, std::memory_order_release);
     last_released_value = value;
+    st.released = true;
+    st.value = value;
+    if (--st.left == 0) {
+        seg_tokens.erase(ts.id); // (st is not used after this)
+    }
     Lane& l = lanes[seg->lane];
     PrerecFlushLane(l); // (its items are all there before it can be submitted)
     seg->value.store(value, std::memory_order_release); // (from here on the lane may submit and delete it: seg is not touched after the notify below)
