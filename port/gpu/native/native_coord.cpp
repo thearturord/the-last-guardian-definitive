@@ -38,6 +38,10 @@ std::atomic<bool> split_submit{split_default};
 std::atomic<u32> split_min{split_min_default};
 std::atomic<u32> sched{sched_default};
 std::atomic<bool> compute_route{route_default};
+const u32 route_kinds_default = EnvU32("TLG_COORD_ROUTE_KINDS", 15), route_queue_default = EnvU32("TLG_COORD_ROUTE_QUEUE", 0);
+std::atomic<u32> route_kinds{route_kinds_default}, route_queue{route_queue_default};
+const bool route_strict_default = EnvU32("TLG_COORD_ROUTE_STRICT", 0) != 0;
+std::atomic<bool> route_strict{route_strict_default};
 
 std::atomic<u64> c_split_proposed{0}, c_chunks{0}, c_chunks_last{0}, c_chunk_weight{0}, c_split_values{0};
 std::array<std::atomic<u64>, static_cast<size_t>(HoldWhy::Count)> c_split_held{};
@@ -88,6 +92,7 @@ nlohmann::json C4Report() {
 nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     if (p.contains("off")) {
         split_submit.store(split_default), split_min.store(split_min_default), sched.store(sched_default), compute_route.store(route_default);
+        route_kinds.store(route_kinds_default), route_queue.store(route_queue_default), route_strict.store(route_strict_default);
     }
     if (const auto it = p.find("split_submit"); it != p.end()) {
         split_submit.store(it->second == "1");
@@ -101,10 +106,19 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     if (const auto it = p.find("compute_route"); it != p.end()) {
         compute_route.store(it->second == "1");
     }
+    if (const auto it = p.find("route_kinds"); it != p.end()) {
+        route_kinds.store(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)));
+    }
+    if (const auto it = p.find("route_strict"); it != p.end()) {
+        route_strict.store(it->second == "1");
+    }
+    if (const auto it = p.find("route_queue"); it != p.end()) {
+        route_queue.store(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)));
+    }
     if (p.size() != 0) {
         LOG_INFO(Render_Vulkan, "COORD-1212-bazzite configuration: {}", Config().dump());
     }
-    return {{"config", Config()}, {"c4", C4Report()}, {"c5a", SchedReport()}};
+    return {{"config", Config()}, {"c4", C4Report()}, {"c5a", SchedReport()}, {"c5b", RouteReport()}};
 }
 
 struct Registrar {
@@ -117,6 +131,9 @@ struct Registrar {
 
 void Init() {
     static Registrar registrar; // (at the stream's Init: the debug server's registry exists then)
+}
+nlohmann::json Report() {
+    return Endpoint({});
 }
 
 bool SplitSubmit() {
@@ -131,12 +148,19 @@ u32 Sched() {
 bool ComputeRoute() {
     return compute_route.load(std::memory_order_relaxed);
 }
+u32 RouteKinds() {
+    return route_kinds.load(std::memory_order_relaxed);
+}
+bool RouteStrict() {
+    return route_strict.load(std::memory_order_relaxed);
+}
+u32 RouteQueue() {
+    return route_queue.load(std::memory_order_relaxed);
+}
 bool NeedsOwner() {
     return SplitSubmit() || Sched() != 0 || ComputeRoute(); // (shadow scheduling observes the owner's pending values too)
 }
-nlohmann::json Config() {
-    return {{"split_submit", SplitSubmit()}, {"split_min", SplitMin()}, {"sched", Sched()}, {"compute_route", ComputeRoute()}};
-}
+nlohmann::json Config();
 
 void NoteSplitProposed() {
     c_split_proposed.fetch_add(1, std::memory_order_relaxed);
@@ -179,6 +203,8 @@ std::unordered_map<u64, u32> generations; ///< (gen_mutex) handles retired at le
 std::unordered_map<u64, u32> image_aspects; ///< (gen_mutex)
 thread_local u64 t_gen_handle = 0;
 thread_local u32 t_gen_value = 0;
+thread_local u64 t_gen_epoch = ~0ull;
+std::atomic<u64> retire_epoch{0}; ///< one per Retire: a thread's cached generation is good only while no handle was retired since (a retired handle can come back)
 std::atomic<u64> c_retired{0};
 
 bool Overlap(const Range& a, const Range& b) {
@@ -200,6 +226,7 @@ struct ProposalRow {
 };
 std::mutex rows_mutex;
 std::deque<ProposalRow> rows; ///< the last proposals (C6 compares them with the original order)
+std::array<std::atomic<u64>, 4096> value_decisions{}; ///< per value slot: value << 3 | conflict << 2 | issued << 1 | any
 } // namespace
 
 void Footprint::Add(u64 handle, u64 begin, u64 end, bool write, u8 agent, bool image) {
@@ -208,11 +235,12 @@ void Footprint::Add(u64 handle, u64 begin, u64 end, bool write, u8 agent, bool i
     }
     ++uses;
     u32 gen = 0;
-    if (handle == t_gen_handle) {
+    const u64 epoch = retire_epoch.load(std::memory_order_acquire);
+    if (handle == t_gen_handle && epoch == t_gen_epoch) {
         gen = t_gen_value;
     } else {
         gen = Generation(handle);
-        t_gen_handle = handle, t_gen_value = gen;
+        t_gen_handle = handle, t_gen_value = gen, t_gen_epoch = epoch;
     }
     // merge into an entry of the same resource and kind whose range touches (most uses repeat the last one or two resources)
     const size_t n = ranges.size();
@@ -267,6 +295,7 @@ u32 Generation(u64 handle) {
 void Retire(u64 handle) {
     std::unique_lock lock{gen_mutex};
     ++generations[handle];
+    retire_epoch.fetch_add(1, std::memory_order_release);
     image_aspects.erase(handle);
     c_retired.fetch_add(1, std::memory_order_relaxed);
 }
@@ -502,11 +531,25 @@ void NoteDecision(const Unit& unit, const Decision& d, bool issued) {
         c_issued.fetch_add(1, std::memory_order_relaxed);
     }
     Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Proposal, 0, unit.value, d.blocked_by, issued ? 1 : 0);
+    {
+        std::atomic<u64>& slot = value_decisions[unit.value & 4095];
+        u64 old = slot.load(std::memory_order_relaxed);
+        u64 bits = (old >> 3) == unit.value ? old & 7 : 0;
+        bits |= 1 | (issued ? 2 : 0) | (d.verdict == Verdict::HeldConflict ? 4 : 0);
+        slot.store(unit.value << 3 | bits, std::memory_order_relaxed);
+    }
     std::scoped_lock lock{rows_mutex};
     rows.push_back({unit.value, d.blocked_by, static_cast<u8>(d.verdict), static_cast<u8>(d.dep), issued});
     if (rows.size() > 64) {
         rows.pop_front();
     }
+}
+ValueDecisions DecisionsFor(u64 value) {
+    const u64 x = value_decisions[value & 4095].load(std::memory_order_relaxed);
+    if ((x >> 3) != value) {
+        return {};
+    }
+    return {true, (x & 2) != 0, (x & 4) != 0};
 }
 void Declare(u64 value, Footprint fp) {
     fp.declared = true;
@@ -575,6 +618,80 @@ nlohmann::json SchedReport() {
             {"windows", c_windows.load()}, {"window_most", c_window_most.load()}, {"verdicts", v}, {"edges_by_dep", dj}, {"proposals", c_proposals.load()},
             {"issued_ahead", c_issued.load()}, {"cycles", c_cycles.load()}, {"declared_pending", n_declared}, {"handles_retired", c_retired.load()},
             {"producer_authorized", c_producer_authorized.load()}, {"barrier_narrowable", c_barrier_narrowable.load()}, {"last", last}};
+}
+
+bool AnyOverlap(const Footprint& a, const Footprint& b) {
+    bool any = false;
+    ForOverlaps(a, b, [&](const Range&, const Range&) {
+        any = true;
+        return false;
+    });
+    return any;
+}
+
+// ------------------------------------------------------------------------------------------------ C5b
+namespace {
+std::atomic<bool> cq_available{false}, cq_same_family{false};
+std::atomic<u32> cq_family{~0u};
+std::array<std::atomic<u64>, static_cast<size_t>(RouteFallback::Count)> c_route_fallback{};
+std::atomic<u64> c_routed{0}, c_joins{0}, c_joins_forced{0}, c_transfers{0}, c_collections{0};
+struct CollectionRow {
+    u32 queue;
+    u64 graphics_value, compute_value;
+};
+std::mutex collect_mutex;
+std::deque<CollectionRow> collections;
+} // namespace
+void SetComputeQueue(bool available, u32 family, bool same_family) {
+    cq_available.store(available), cq_family.store(family), cq_same_family.store(same_family);
+}
+bool ComputeQueueAvailable() {
+    return cq_available.load(std::memory_order_relaxed);
+}
+void NoteRouteFallback(RouteFallback why) {
+    c_route_fallback[static_cast<size_t>(why)].fetch_add(1, std::memory_order_relaxed);
+}
+void NoteRouted(u64 value, u64 compute_value, u32 transfers) {
+    c_routed.fetch_add(1, std::memory_order_relaxed);
+    c_transfers.fetch_add(transfers, std::memory_order_relaxed);
+    Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Route, 0, value, compute_value);
+}
+void NoteJoin(u64 graphics_value, u64 compute_value, bool forced, u32 transfers) {
+    c_joins.fetch_add(1, std::memory_order_relaxed);
+    if (forced) {
+        c_joins_forced.fetch_add(1, std::memory_order_relaxed);
+    }
+    c_transfers.fetch_add(transfers, std::memory_order_relaxed);
+    Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Join, 0, graphics_value, compute_value);
+}
+void NoteCollection(u32 game_queue, u64 graphics_value, u64 compute_value) {
+    c_collections.fetch_add(1, std::memory_order_relaxed);
+    std::scoped_lock lock{collect_mutex};
+    collections.push_back({game_queue, graphics_value, compute_value});
+    if (collections.size() > 32) {
+        collections.pop_front();
+    }
+}
+nlohmann::json RouteReport() {
+    static constexpr const char* names[] = {"no_queue", "switch_off", "not_a_compute_queue", "work_kind", "transitions", "no_prerecord", "single_recorder", "failed",
+                                            "direct_path_while_active", "unknown_image_aspect"};
+    nlohmann::json fb = nlohmann::json::object(), rows = nlohmann::json::array();
+    for (size_t i = 0; i < c_route_fallback.size(); ++i) {
+        fb[names[i]] = c_route_fallback[i].load();
+    }
+    {
+        std::scoped_lock lock{collect_mutex};
+        for (const CollectionRow& r : collections) {
+            rows.push_back({{"game_queue", r.queue}, {"graphics_value", r.graphics_value}, {"compute_value", r.compute_value}});
+        }
+    }
+    return {{"routed_units", c_routed.load()}, {"joins", c_joins.load()}, {"joins_forced", c_joins_forced.load()}, {"ownership_transfers", c_transfers.load()},
+            {"fallbacks", fb}, {"collections", c_collections.load()}, {"last_collections", rows}};
+}
+nlohmann::json Config() {
+    return {{"split_submit", SplitSubmit()}, {"split_min", SplitMin()}, {"sched", Sched()}, {"compute_route", ComputeRoute()},
+            {"route_kinds", RouteKinds()}, {"route_queue", RouteQueue()}, {"route_strict", RouteStrict()},
+            {"compute_queue", {{"available", ComputeQueueAvailable()}, {"family", cq_family.load()}, {"graphics_family", cq_same_family.load()}}}};
 }
 
 } // namespace Core::Vkb::Coord

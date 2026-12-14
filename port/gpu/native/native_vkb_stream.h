@@ -51,12 +51,13 @@ struct Use {
     u64 handle{};
     u64 begin{}, end{};
     bool write{};
+    bool image{}; ///< COORD-1212-bazzite C5b: the handle is an image (ownership transfers must never treat it as a buffer)
 };
 [[nodiscard]] inline Use BufferUse(vk::Buffer buffer, u64 offset, u64 size, bool write) {
     return {reinterpret_cast<u64>(static_cast<VkBuffer>(buffer)), offset, size == VK_WHOLE_SIZE ? ~0ull : offset + size, write};
 }
 [[nodiscard]] inline Use ImageUse(vk::Image image, bool write) {
-    return {reinterpret_cast<u64>(static_cast<VkImage>(image)), 0, ~0ull, write};
+    return {reinterpret_cast<u64>(static_cast<VkImage>(image)), 0, ~0ull, write, true};
 }
 /// V4g: the recording thread. An engine call is resolved where it is made (its engine state read, our objects found) into a job; the job's Vulkan commands are recorded on
 /// our recording thread, in the order the jobs were made (the stream lock held, the command buffer begun; a job that is not a draw ends an open pass). An unlocked job (a submit)

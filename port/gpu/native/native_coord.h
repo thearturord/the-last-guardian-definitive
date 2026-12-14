@@ -18,6 +18,8 @@ namespace Core::Vkb::Coord {
 // ------------------------------------------------------------------------------------------------ switches
 /// Registers /coord (the stream's Init)
 void Init();
+/// The whole /coord report (configuration, C4, C5a, C5b)
+[[nodiscard]] nlohmann::json Report();
 /// C4: a released pre-recorded segment whose lane is still recording it goes to the GPU in parts: what is recorded so far (at least SplitMin draws) is
 /// submitted without the timeline signal, the rest follows; only the last part signals the segment's value
 [[nodiscard]] bool SplitSubmit();
@@ -27,6 +29,11 @@ void Init();
 [[nodiscard]] u32 Sched();
 /// C5b: pre-recorded segments of the game's compute queues go to our compute queue (when there is one); 0: the single-queue path
 [[nodiscard]] bool ComputeRoute();
+/// C5b bisection: the work kinds that may be routed (bits: 1 dispatch, 2 buffer copy, 4 fill, 8 GDS copy; default 15) and the one game queue routed (0: all)
+[[nodiscard]] u32 RouteKinds();
+[[nodiscard]] u32 RouteQueue();
+/// C5b: join before every graphics submission (no graphics work beside routed work; the conservative mode)
+[[nodiscard]] bool RouteStrict();
 /// Any C4/C5 path needs the one submission owner (C3b's) for the frame stream's lane and worker submissions
 [[nodiscard]] bool NeedsOwner();
 /// The effective configuration (for logs and reports): the switches, and what actually ran (fallbacks)
@@ -133,6 +140,11 @@ struct Edge {
 std::vector<Decision> Propose(std::span<const Unit> window, std::span<const Edge> extra_edges = {});
 /// Notes a decision (counters, the last proposals ring, the trace's Proposal event)
 void NoteDecision(const Unit& unit, const Decision& d, bool issued);
+/// What the scheduler decided for `value` (the last 4096 values with a decision other than in order): any decision, issued ahead, held for a conflict
+struct ValueDecisions {
+    bool any{}, issued{}, conflict{};
+};
+[[nodiscard]] ValueDecisions DecisionsFor(u64 value);
 /// Declared footprints: a producer publishes its unit's uses before it is recorded (C5a publication, separate from authorization)
 void Declare(u64 value, Footprint fp);
 [[nodiscard]] const Footprint* Declared(u64 value);
@@ -145,5 +157,20 @@ void NoteNarrowable(u32 n);
 /// A complete footprint the owner received (counts trusted ones and, per unknown bit, the others: C6 audit of what keeps units from going ahead)
 void NoteFootprintSeen(const Footprint& fp);
 [[nodiscard]] nlohmann::json SchedReport();
+/// Any overlap of two footprints on one resource, reads included (a queue-family ownership transfer is needed for any access, not only for writes)
+[[nodiscard]] bool AnyOverlap(const Footprint& a, const Footprint& b);
+
+// ------------------------------------------------------------------------------------------------ C5b: compute queue route
+/// Set by the stream at Init: whether the device has the coordination compute queue, its family, and whether it is the graphics family
+void SetComputeQueue(bool available, u32 family, bool same_family);
+[[nodiscard]] bool ComputeQueueAvailable();
+enum class RouteFallback : u8 { NoQueue, SwitchOff, NotComputeQueue, WorkKind, Transitions, NoPrerecord, SingleRecorder, Failed, DirectPathActive, UnknownAspect, Count };
+void NoteRouteFallback(RouteFallback why);
+void NoteRouted(u64 value, u64 compute_value, u32 transfers);
+void NoteJoin(u64 graphics_value, u64 compute_value, bool forced, u32 transfers);
+/// The game's compute-queue submit whose results (labels, readbacks: e.g. physics units) depend on routed work: the graphics value its records wait for and
+/// the compute value it implies (collection pairs a result with the generation that produced it)
+void NoteCollection(u32 game_queue, u64 graphics_value, u64 compute_value);
+[[nodiscard]] nlohmann::json RouteReport();
 
 } // namespace Core::Vkb::Coord

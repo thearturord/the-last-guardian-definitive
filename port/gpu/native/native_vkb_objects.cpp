@@ -529,9 +529,11 @@ Image* MakeImage(const Object& texture) {
         VkbVulkan::SetObjectName(instance->GetDevice(), img.image, "vkb tex {} {}x{}x{} mips {} layers {} {} {} usage {} bind {:#x}", texture.id, img.width, img.height, img.depth,
                                  img.mips, img.layers, vk::to_string(img.format), path, texture.usage, texture.bind);
     }
-    t_new_images.push_back({img.image, !img.is_depth ? vk::ImageAspectFlags{vk::ImageAspectFlagBits::eColor}
-                                      : HasStencil(img.format) ? (vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil)
-                                                               : vk::ImageAspectFlags{vk::ImageAspectFlagBits::eDepth},
+    const vk::ImageAspectFlags new_aspect = !img.is_depth ? vk::ImageAspectFlags{vk::ImageAspectFlagBits::eColor}
+                                            : HasStencil(img.format) ? (vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil)
+                                                                     : vk::ImageAspectFlags{vk::ImageAspectFlagBits::eDepth};
+    Core::Vkb::Coord::NoteImage(reinterpret_cast<u64>(static_cast<VkImage>(img.image)), static_cast<u32>(new_aspect)); // C5b: ownership transfers need the aspect
+    t_new_images.push_back({img.image, new_aspect,
                             !img.is_depth && (texture.bind & BindRenderTarget) == 0, !vk::componentsAreCompressed(img.format)});
     // teal light (s10_Pit, AMD): the light grids are bound as UAV, so they count as GPU-written and no CPU-fill path (MemoryLoaded) gives them the engine's
     // contents, but the engine fills them on the CPU; each such volume gets one copy of the engine's memory (VolumeFirstCopy, next frame)
