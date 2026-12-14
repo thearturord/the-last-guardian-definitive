@@ -50,4 +50,100 @@ void NoteChunk(u64 value, u32 index, u32 weight, bool last);
 void NoteBatchStep(u64 batch, Step step);
 [[nodiscard]] u32 CurrentFrame();
 
+// ------------------------------------------------------------------------------------------------ C5a: resources, footprints, dependencies, scheduling
+/// What a unit's GPU work does to one resource: a byte range of a buffer, or a subresource range of an image (mip << 16 | layer, both ends inclusive-exclusive;
+/// [0, ~0) is all of it), by allocation identity (the Vulkan handle and its generation: a handle reused after a destroy is another resource)
+enum Agent : u8 { AgentGraphics = 1, AgentCompute = 2, AgentTransfer = 4, AgentHost = 8 };
+struct Range {
+    u64 handle{};
+    u32 generation{};
+    bool image{};
+    bool write{};
+    u8 agents{};
+    u64 begin{}, end{};
+};
+/// Why a footprint cannot be trusted as complete (any bit: the unit is an ordering boundary)
+enum Unknown : u32 {
+    UnknownNone = 0,
+    UnknownUndeclared = 1,   ///< a job that records GPU work declared no use
+    UnknownQuery = 2,        ///< an occlusion query (its result block is written by our completion thread)
+    UnknownLabel = 4,        ///< a game label signal / wait (a cross-queue edge the game owns)
+    UnknownCpuConsumer = 8,  ///< a readback or other job whose recording reads the exact value (no_prerecord: a CPU consumer waits on it)
+    UnknownPresent = 16,     ///< presentation / the flip's images
+    UnknownIncomplete = 32,  ///< recording has not finished (its later jobs are not known yet)
+    UnknownPendingWrite = 64,///< the game may still write its inputs (not authorized)
+    UnknownCancelled = 128,  ///< the unit was dropped (switch change, teardown): never issue ahead of it
+};
+struct Footprint {
+    std::vector<Range> ranges; ///< merged: one entry per (resource, read/write) where ranges touch
+    u32 unknown{UnknownNone};
+    u32 uses{};                ///< uses noted (before merging)
+    bool declared{};           ///< published by its producer before recording (not observed while recording)
+    void Add(u64 handle, u64 begin, u64 end, bool write, u8 agent, bool image = false);
+    void Merge(const Footprint& other);
+    void Clear();
+    /// Sorted by resource and start, overlapping entries of one kind merged: done once the footprint is complete (DependsOn / BarrierFor need it)
+    void Seal();
+    bool sealed{};
+    [[nodiscard]] bool Known() const {
+        return unknown == UnknownNone;
+    }
+};
+/// The resource generation table: a destroyed handle's next use is a new resource (our objects' deferred destroy calls Retire)
+[[nodiscard]] u32 Generation(u64 handle);
+void Retire(u64 handle);
+/// Image registry (aspect bits as VkImageAspectFlags, from the image's move to the general layout): ownership transfers and subresource ranges need it
+void NoteImage(u64 handle, u32 aspect);
+[[nodiscard]] u32 ImageAspect(u64 handle); ///< 0: unknown
+/// The dependency of `later` on `earlier` (later runs after earlier in stream order): read after write, write after read, write after write on overlapping
+/// ranges of the same resource; any unknown bit on either side is a dependency too (an ordering boundary)
+enum class Dep : u8 { None, Raw, War, Waw, Unknown };
+[[nodiscard]] Dep DependsOn(const Footprint& later, const Footprint& earlier);
+/// The barrier `later` needs after `earlier` (stage / access bits as VkPipelineStageFlags2 / VkAccessFlags2); none when they are independent
+struct BarrierSpec {
+    bool needed{};
+    u64 src_stages{}, src_access{}, dst_stages{}, dst_access{};
+};
+[[nodiscard]] BarrierSpec BarrierFor(const Footprint& later, const Footprint& earlier);
+[[nodiscard]] u64 StagesOf(u8 agents);
+
+/// A scheduling unit: one timeline value of the frame stream (a pre-recorded segment or a recording thread's submission)
+struct Unit {
+    u64 value{};
+    u64 batch{};            ///< its segment (0: a recording thread's submission)
+    u8 queue{0xff};         ///< the game queue (0xff: none / mixed)
+    bool authorized{};      ///< released at the game's submit of its queue (or an earlier producer authorization)
+    bool recorded{};        ///< its command buffers are complete
+    bool submitted{};
+    const Footprint* fp{};  ///< observed (recorded) or declared
+};
+/// The scheduler's verdict for a ready unit behind unready predecessors in value order
+enum class Verdict : u8 { InOrder, Issue, HeldUnknown, HeldConflict, HeldNotReady, HeldCycle, Count };
+struct Decision {
+    Verdict verdict{Verdict::InOrder};
+    u64 blocked_by{};       ///< the predecessor that decided it (0: none)
+    Dep dep{Dep::None};
+};
+/// The graph over `window` (in value order, unsubmitted units): which ready unit may go ahead of the unready ones before it. Builds the edges (each later unit
+/// against every earlier one), checks they are acyclic (Kahn; extra edges from cross-queue waits included), and returns per unit the verdict. Proposed order:
+/// the ready units in value order, each after the units it depends on.
+struct Edge {
+    u64 from{}, to{}; ///< `to` must wait for `from`
+};
+std::vector<Decision> Propose(std::span<const Unit> window, std::span<const Edge> extra_edges = {});
+/// Notes a decision (counters, the last proposals ring, the trace's Proposal event)
+void NoteDecision(const Unit& unit, const Decision& d, bool issued);
+/// Declared footprints: a producer publishes its unit's uses before it is recorded (C5a publication, separate from authorization)
+void Declare(u64 value, Footprint fp);
+[[nodiscard]] const Footprint* Declared(u64 value);
+void ForgetDeclared(u64 below_value);
+/// Producer authorization (earlier than the game's submit): only for work whose producer proved its inputs final; off unless sched is 2
+[[nodiscard]] bool ProducerAuthorizationOn();
+void NoteProducerAuthorized();
+/// Barrier generation: a unit issued ahead whose predecessors need no barrier against it (the full barrier it starts with could be narrowed; counted)
+void NoteNarrowable(u32 n);
+/// A complete footprint the owner received (counts trusted ones and, per unknown bit, the others: C6 audit of what keeps units from going ahead)
+void NoteFootprintSeen(const Footprint& fp);
+[[nodiscard]] nlohmann::json SchedReport();
+
 } // namespace Core::Vkb::Coord

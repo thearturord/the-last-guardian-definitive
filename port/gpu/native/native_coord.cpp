@@ -3,6 +3,7 @@
 #include "native/native_coord.h"
 #include <algorithm>
 #include <array>
+#include <tuple>
 #include <chrono>
 #include <cstdlib>
 #include <mutex>
@@ -11,6 +12,12 @@
 #include "common/logging/log.h"
 #include "native/native_debug_server.h"
 #include "native/native_vkb.h"
+#include "native/native_coord_trace.h"
+#include "native/shadps4/video_core/renderer_vulkan/vk_common.h"
+#include <deque>
+#include <map>
+#include <shared_mutex>
+#include <unordered_map>
 
 namespace Core::Vkb::Coord {
 namespace {
@@ -97,7 +104,7 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     if (p.size() != 0) {
         LOG_INFO(Render_Vulkan, "COORD-1212-bazzite configuration: {}", Config().dump());
     }
-    return {{"config", Config()}, {"c4", C4Report()}};
+    return {{"config", Config()}, {"c4", C4Report()}, {"c5a", SchedReport()}};
 }
 
 struct Registrar {
@@ -125,7 +132,7 @@ bool ComputeRoute() {
     return compute_route.load(std::memory_order_relaxed);
 }
 bool NeedsOwner() {
-    return SplitSubmit() || Sched() == 2 || ComputeRoute();
+    return SplitSubmit() || Sched() != 0 || ComputeRoute(); // (shadow scheduling observes the owner's pending values too)
 }
 nlohmann::json Config() {
     return {{"split_submit", SplitSubmit()}, {"split_min", SplitMin()}, {"sched", Sched()}, {"compute_route", ComputeRoute()}};
@@ -163,6 +170,411 @@ void NoteBatchStep(u64 batch, Step step) {
 }
 u32 CurrentFrame() {
     return static_cast<u32>(Core::Vkb::Flips());
+}
+
+// ------------------------------------------------------------------------------------------------ C5a
+namespace {
+std::shared_mutex gen_mutex;
+std::unordered_map<u64, u32> generations; ///< (gen_mutex) handles retired at least once: their current generation
+std::unordered_map<u64, u32> image_aspects; ///< (gen_mutex)
+thread_local u64 t_gen_handle = 0;
+thread_local u32 t_gen_value = 0;
+std::atomic<u64> c_retired{0};
+
+bool Overlap(const Range& a, const Range& b) {
+    return a.handle == b.handle && a.generation == b.generation && a.begin < b.end && b.begin < a.end;
+}
+
+std::mutex declared_mutex;
+std::map<u64, Footprint> declared; ///< (declared_mutex) by value
+
+std::array<std::atomic<u64>, static_cast<size_t>(Verdict::Count)> c_verdicts{};
+std::array<std::atomic<u64>, 5> c_deps{};
+std::atomic<u64> c_fp_seen{0}, c_fp_known{0}, c_fp_ranges{0};
+std::array<std::atomic<u64>, 8> c_fp_unknown_bit{};
+std::atomic<u64> c_proposals{0}, c_issued{0}, c_cycles{0}, c_windows{0}, c_window_most{0}, c_producer_authorized{0}, c_barrier_narrowable{0};
+struct ProposalRow {
+    u64 value, blocked_by;
+    u8 verdict, dep;
+    bool issued;
+};
+std::mutex rows_mutex;
+std::deque<ProposalRow> rows; ///< the last proposals (C6 compares them with the original order)
+} // namespace
+
+void Footprint::Add(u64 handle, u64 begin, u64 end, bool write, u8 agent, bool image) {
+    if (handle == 0) {
+        return;
+    }
+    ++uses;
+    u32 gen = 0;
+    if (handle == t_gen_handle) {
+        gen = t_gen_value;
+    } else {
+        gen = Generation(handle);
+        t_gen_handle = handle, t_gen_value = gen;
+    }
+    // merge into an entry of the same resource and kind whose range touches (most uses repeat the last one or two resources)
+    const size_t n = ranges.size();
+    for (size_t i = n; i > 0 && i + 8 > n; --i) {
+        Range& r = ranges[i - 1];
+        if (r.handle == handle && r.generation == gen && r.write == write && r.image == image && begin <= r.end && r.begin <= end) {
+            r.begin = std::min(r.begin, begin), r.end = std::max(r.end, end), r.agents |= agent;
+            return;
+        }
+    }
+    ranges.push_back({handle, gen, image, write, agent, begin, end});
+}
+void Footprint::Merge(const Footprint& other) {
+    for (const Range& r : other.ranges) {
+        ranges.push_back(r);
+    }
+    unknown |= other.unknown;
+    uses += other.uses;
+}
+void Footprint::Clear() {
+    ranges.clear();
+    unknown = UnknownNone;
+    uses = 0;
+    declared = false;
+    sealed = false;
+}
+void Footprint::Seal() {
+    std::sort(ranges.begin(), ranges.end(), [](const Range& a, const Range& b) {
+        return std::tie(a.handle, a.generation, a.write, a.begin) < std::tie(b.handle, b.generation, b.write, b.begin);
+    });
+    size_t out = 0;
+    for (size_t i = 0; i < ranges.size(); ++i) {
+        if (out != 0) {
+            Range& last = ranges[out - 1];
+            const Range& r = ranges[i];
+            if (last.handle == r.handle && last.generation == r.generation && last.write == r.write && r.begin <= last.end) {
+                last.end = std::max(last.end, r.end), last.agents |= r.agents, last.image |= r.image;
+                continue;
+            }
+        }
+        ranges[out++] = ranges[i];
+    }
+    ranges.resize(out);
+    sealed = true;
+}
+
+u32 Generation(u64 handle) {
+    std::shared_lock lock{gen_mutex};
+    const auto it = generations.find(handle);
+    return it != generations.end() ? it->second : 0u;
+}
+void Retire(u64 handle) {
+    std::unique_lock lock{gen_mutex};
+    ++generations[handle];
+    image_aspects.erase(handle);
+    c_retired.fetch_add(1, std::memory_order_relaxed);
+}
+void NoteImage(u64 handle, u32 aspect) {
+    std::unique_lock lock{gen_mutex};
+    image_aspects[handle] = aspect;
+}
+u32 ImageAspect(u64 handle) {
+    std::shared_lock lock{gen_mutex};
+    const auto it = image_aspects.find(handle);
+    return it != image_aspects.end() ? it->second : 0u;
+}
+
+namespace {
+/// Calls f(l, e) for every pair of entries of the same resource whose ranges overlap (both sealed: a merge over the sorted resources; unsealed: all pairs)
+template <class F>
+void ForOverlaps(const Footprint& later, const Footprint& earlier, F&& f) {
+    const auto key = [](const Range& r) { return std::pair{r.handle, r.generation}; };
+    if (!later.sealed || !earlier.sealed) {
+        for (const Range& l : later.ranges) {
+            for (const Range& e : earlier.ranges) {
+                if (Overlap(l, e) && !f(l, e)) {
+                    return;
+                }
+            }
+        }
+        return;
+    }
+    size_t i = 0, j = 0;
+    const auto& L = later.ranges;
+    const auto& E = earlier.ranges;
+    while (i < L.size() && j < E.size()) {
+        const auto kl = key(L[i]), ke = key(E[j]);
+        if (kl < ke) {
+            ++i;
+        } else if (ke < kl) {
+            ++j;
+        } else {
+            size_t i2 = i, j2 = j;
+            while (i2 < L.size() && key(L[i2]) == kl) {
+                ++i2;
+            }
+            while (j2 < E.size() && key(E[j2]) == ke) {
+                ++j2;
+            }
+            for (size_t a = i; a < i2; ++a) {
+                for (size_t b = j; b < j2; ++b) {
+                    if (Overlap(L[a], E[b]) && !f(L[a], E[b])) {
+                        return;
+                    }
+                }
+            }
+            i = i2, j = j2;
+        }
+    }
+}
+} // namespace
+Dep DependsOn(const Footprint& later, const Footprint& earlier) {
+    if (!later.Known() || !earlier.Known()) {
+        return Dep::Unknown;
+    }
+    Dep found = Dep::None;
+    ForOverlaps(later, earlier, [&](const Range& l, const Range& e) {
+        if (!(l.write || e.write)) {
+            return true;
+        }
+        const Dep d = e.write ? (l.write ? Dep::Waw : Dep::Raw) : Dep::War;
+        found = d;
+        return d != Dep::Raw; // (the strongest: data flows; stop there)
+    });
+    return found;
+}
+u64 StagesOf(u8 agents) {
+    u64 s = 0;
+    if (agents & AgentGraphics) {
+        s |= VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+    }
+    if (agents & AgentCompute) {
+        s |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+    }
+    if (agents & AgentTransfer) {
+        s |= VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+    }
+    if (agents & AgentHost) {
+        s |= VK_PIPELINE_STAGE_2_HOST_BIT;
+    }
+    return s != 0 ? s : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+}
+BarrierSpec BarrierFor(const Footprint& later, const Footprint& earlier) {
+    BarrierSpec b{};
+    if (!later.Known() || !earlier.Known()) { // an ordering boundary: the full barrier
+        return {true, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
+    }
+    u8 src = 0, dst = 0;
+    bool src_write = false, dst_write = false, dst_read = false;
+    ForOverlaps(later, earlier, [&](const Range& l, const Range& e) {
+        if (l.write || e.write) {
+            src |= e.agents, dst |= l.agents;
+            src_write |= e.write;
+            (l.write ? dst_write : dst_read) = true;
+        }
+        return true;
+    });
+    if (src == 0) {
+        return b;
+    }
+    b.needed = true;
+    b.src_stages = StagesOf(src);
+    b.src_access = src_write ? VK_ACCESS_2_MEMORY_WRITE_BIT : 0; // (write after read: an execution dependency only)
+    b.dst_stages = StagesOf(dst);
+    b.dst_access = (dst_read ? VK_ACCESS_2_MEMORY_READ_BIT : 0) | (dst_write ? VK_ACCESS_2_MEMORY_WRITE_BIT : 0);
+    return b;
+}
+
+std::vector<Decision> Propose(std::span<const Unit> window, std::span<const Edge> extra_edges) {
+    const size_t n = window.size();
+    std::vector<Decision> out(n);
+    c_windows.fetch_add(1, std::memory_order_relaxed);
+    if (n > c_window_most.load(std::memory_order_relaxed)) {
+        c_window_most.store(n, std::memory_order_relaxed);
+    }
+    // the edges: j depends on i (i < j) by footprint; plus the cross-queue waits handed in
+    std::vector<std::vector<u32>> preds(n);
+    std::vector<Dep> first_dep(n, Dep::None);
+    std::vector<u64> first_by(n, 0);
+    for (size_t j = 0; j < n; ++j) {
+        for (size_t i = 0; i < j; ++i) {
+            const Footprint* a = window[j].fp;
+            const Footprint* b = window[i].fp;
+            Dep d = Dep::Unknown;
+            if (a != nullptr && b != nullptr) {
+                d = DependsOn(*a, *b);
+            }
+            if (d != Dep::None) {
+                preds[j].push_back(static_cast<u32>(i));
+                if (first_dep[j] == Dep::None) {
+                    first_dep[j] = d, first_by[j] = window[i].value;
+                }
+                c_deps[static_cast<size_t>(d)].fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+    std::unordered_map<u64, u32> index;
+    for (size_t i = 0; i < n; ++i) {
+        index[window[i].value] = static_cast<u32>(i);
+    }
+    for (const Edge& e : extra_edges) {
+        const auto f = index.find(e.from), t = index.find(e.to);
+        if (f != index.end() && t != index.end()) {
+            preds[t->second].push_back(f->second);
+        }
+    }
+    // acyclic? (Kahn over the whole window)
+    std::vector<u32> indegree(n, 0);
+    std::vector<std::vector<u32>> succ(n);
+    for (size_t j = 0; j < n; ++j) {
+        for (const u32 i : preds[j]) {
+            succ[i].push_back(static_cast<u32>(j));
+            ++indegree[j];
+        }
+    }
+    std::vector<u32> queue;
+    for (size_t i = 0; i < n; ++i) {
+        if (indegree[i] == 0) {
+            queue.push_back(static_cast<u32>(i));
+        }
+    }
+    size_t seen = 0;
+    std::vector<bool> acyclic(n, false);
+    while (!queue.empty()) {
+        const u32 i = queue.back();
+        queue.pop_back();
+        acyclic[i] = true;
+        ++seen;
+        for (const u32 j : succ[i]) {
+            if (--indegree[j] == 0) {
+                queue.push_back(j);
+            }
+        }
+    }
+    if (seen != n) {
+        c_cycles.fetch_add(1, std::memory_order_relaxed);
+    }
+    // the verdicts: a ready unit goes ahead only when every unsubmitted unit before it is independent of it and nothing waits in a cycle
+    bool all_before_ready = true;
+    for (size_t j = 0; j < n; ++j) {
+        const Unit& u = window[j];
+        Decision& d = out[j];
+        const bool ready = u.authorized && u.recorded && !u.submitted;
+        if (!ready) {
+            d.verdict = Verdict::HeldNotReady;
+            all_before_ready = false;
+            continue;
+        }
+        if (all_before_ready) {
+            d.verdict = Verdict::InOrder; // (nothing unready before it: the original order sends it now)
+            continue;
+        }
+        if (!acyclic[j]) {
+            d.verdict = Verdict::HeldCycle;
+            continue;
+        }
+        d.verdict = Verdict::Issue;
+        for (const u32 i : preds[j]) {
+            if (window[i].submitted) {
+                continue;
+            }
+            const bool unready_pred = !(window[i].authorized && window[i].recorded);
+            const Footprint* a = u.fp;
+            const Footprint* b = window[i].fp;
+            const Dep dep = a != nullptr && b != nullptr ? DependsOn(*a, *b) : Dep::Unknown;
+            if (dep == Dep::Unknown) {
+                d = {Verdict::HeldUnknown, window[i].value, dep};
+                break;
+            }
+            if (dep != Dep::None || !unready_pred) { // (a ready predecessor it depends on goes in order first: no jump over it either)
+                d = {Verdict::HeldConflict, window[i].value, dep};
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+void NoteDecision(const Unit& unit, const Decision& d, bool issued) {
+    c_verdicts[static_cast<size_t>(d.verdict)].fetch_add(1, std::memory_order_relaxed);
+    if (d.verdict == Verdict::InOrder) {
+        return;
+    }
+    c_proposals.fetch_add(1, std::memory_order_relaxed);
+    if (issued) {
+        c_issued.fetch_add(1, std::memory_order_relaxed);
+    }
+    Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Proposal, 0, unit.value, d.blocked_by, issued ? 1 : 0);
+    std::scoped_lock lock{rows_mutex};
+    rows.push_back({unit.value, d.blocked_by, static_cast<u8>(d.verdict), static_cast<u8>(d.dep), issued});
+    if (rows.size() > 64) {
+        rows.pop_front();
+    }
+}
+void Declare(u64 value, Footprint fp) {
+    fp.declared = true;
+    std::scoped_lock lock{declared_mutex};
+    declared[value] = std::move(fp);
+}
+const Footprint* Declared(u64 value) {
+    std::scoped_lock lock{declared_mutex};
+    const auto it = declared.find(value);
+    return it != declared.end() ? &it->second : nullptr; // (std::map: stable until ForgetDeclared drops it, which only the owner does)
+}
+void ForgetDeclared(u64 below_value) {
+    std::scoped_lock lock{declared_mutex};
+    declared.erase(declared.begin(), declared.lower_bound(below_value));
+}
+bool ProducerAuthorizationOn() {
+    return Sched() == 2;
+}
+void NoteProducerAuthorized() {
+    c_producer_authorized.fetch_add(1, std::memory_order_relaxed);
+}
+void NoteFootprintSeen(const Footprint& fp) {
+    c_fp_seen.fetch_add(1, std::memory_order_relaxed);
+    c_fp_ranges.fetch_add(fp.ranges.size(), std::memory_order_relaxed);
+    if (fp.Known()) {
+        c_fp_known.fetch_add(1, std::memory_order_relaxed);
+    }
+    for (u32 b = 0; b < 8; ++b) {
+        if (fp.unknown & (1u << b)) {
+            c_fp_unknown_bit[b].fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
+void NoteNarrowable(u32 n) {
+    c_barrier_narrowable.fetch_add(n, std::memory_order_relaxed);
+}
+nlohmann::json SchedReport() {
+    static constexpr const char* verdicts[] = {"in_order", "issue", "held_unknown", "held_conflict", "held_not_ready", "held_cycle"};
+    static constexpr const char* deps[] = {"none", "raw", "war", "waw", "unknown"};
+    nlohmann::json v = nlohmann::json::object(), dj = nlohmann::json::object(), last = nlohmann::json::array();
+    for (size_t i = 0; i < c_verdicts.size(); ++i) {
+        v[verdicts[i]] = c_verdicts[i].load();
+    }
+    for (size_t i = 0; i < c_deps.size(); ++i) {
+        dj[deps[i]] = c_deps[i].load();
+    }
+    {
+        std::scoped_lock lock{rows_mutex};
+        for (const ProposalRow& r : rows) {
+            last.push_back({{"value", r.value}, {"blocked_by", r.blocked_by}, {"verdict", verdicts[r.verdict]}, {"dep", deps[r.dep]}, {"issued", r.issued}});
+        }
+    }
+    size_t n_declared = 0;
+    {
+        std::scoped_lock lock{declared_mutex};
+        n_declared = declared.size();
+    }
+    static constexpr const char* bits[] = {"undeclared", "query", "label", "cpu_consumer", "present", "incomplete", "pending_write", "cancelled"};
+    nlohmann::json ub = nlohmann::json::object();
+    for (u32 b = 0; b < 8; ++b) {
+        ub[bits[b]] = c_fp_unknown_bit[b].load();
+    }
+    const u64 seen = c_fp_seen.load();
+    return {{"footprints", {{"complete_seen", seen}, {"trusted", c_fp_known.load()}, {"untrusted_because", ub},
+                            {"mean_ranges", seen != 0 ? c_fp_ranges.load() / seen : 0}}},
+            {"windows", c_windows.load()}, {"window_most", c_window_most.load()}, {"verdicts", v}, {"edges_by_dep", dj}, {"proposals", c_proposals.load()},
+            {"issued_ahead", c_issued.load()}, {"cycles", c_cycles.load()}, {"declared_pending", n_declared}, {"handles_retired", c_retired.load()},
+            {"producer_authorized", c_producer_authorized.load()}, {"barrier_narrowable", c_barrier_narrowable.load()}, {"last", last}};
 }
 
 } // namespace Core::Vkb::Coord

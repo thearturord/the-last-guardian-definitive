@@ -532,6 +532,7 @@ struct Rec {
     u32 chunk_index = 0;  ///< C4: parts of this submission already handed to the owner (a part never goes twice)
     u32 chunk_weight = 0; ///< C4: draws recorded since the last part
     bool chunk_held_noted = false; ///< C4: the not-released hold was counted for this part
+    Core::Vkb::Coord::Footprint fp; ///< C5a: what this submission's GPU work declared so far (all its parts), while footprints are on
 };
 Rec shared_rec;
 thread_local Rec* t_rec = &shared_rec;
@@ -576,6 +577,15 @@ u64 ResolveTicket(u64 v) {
     }
     const u64 r = ticket_values[(v - TicketBase) & 8191].load(std::memory_order_acquire);
     return r != 0 ? r : ~0ull;
+}
+/// COORD-1212-bazzite C5a: footprints are collected while the scheduler or the compute route is on
+bool FootprintsOn() {
+    return Core::Vkb::Coord::Sched() != 0 || Core::Vkb::Coord::ComputeRoute();
+}
+void NoteFootprint(std::span<const Use> uses, u8 agents) {
+    for (const Use& u : uses) {
+        t_rec->fp.Add(u.handle, u.begin, u.end, u.write, agents);
+    }
 }
 void FullBarrierLocked(vk::CommandBuffer cmd) {
     const vk::MemoryBarrier2 barrier{.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands, .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
@@ -1274,6 +1284,9 @@ bool Hazard(vk::CommandBuffer cmd, std::span<const Use> uses, Agent agent) {
     if (cls == 0) {
         cls = t_rec->current_work == Work::Draw ? 1 : t_rec->current_work == Work::Dispatch ? 2 : (IsCopyKind(t_rec->current_work) || t_rec->current_work == Work::Clear || IsUploadKind(t_rec->current_work)) ? 4 : 7;
     }
+    if (FootprintsOn()) [[unlikely]] { // C5a: the submission's footprint (the same declarations the barrier tracker trusts)
+        NoteFootprint(uses, cls);
+    }
     u8 src = 0;
     bool counted = false;
     bool only_cs_buffer_waw = cls == 2; // note 32 bound test: the only conflict is a dispatch writing a buffer earlier dispatches wrote
@@ -1397,6 +1410,9 @@ bool UsePass(vk::CommandBuffer cmd, const Pass& pass, std::span<const Use> attac
         for (const Use& u : attachments) {
             Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Use, Core::Vkb::CoordTrace::Current(), u.handle, u.begin, u.end | (u.write ? 1ull << 63 : 0ull));
         }
+    }
+    if (FootprintsOn()) [[unlikely]] {
+        NoteFootprint(attachments, Core::Vkb::Coord::AgentGraphics);
     }
     if (t_rec->pass_open && t_rec->open_pass == pass) {
         if (!t_rec->pass_stamps.empty() && t_rec->pass_stamps.back().end == ~0u) {
@@ -1537,6 +1553,7 @@ struct SubmitItem {
     bool last{true}; ///< C4: false: a part of the submission `value` (no timeline signal); the part with last carries the signal
     u32 chunk{};     ///< C4: the part's index within its value
     u64 batch{};     ///< C4: the pre-recorded segment it comes from (0: none)
+    std::shared_ptr<Core::Vkb::Coord::Footprint> fp; ///< C5a: the whole submission's footprint (the last part; sealed), footprints on
 };
 std::mutex submitter_mutex;
 std::condition_variable submitter_cv;
@@ -1547,6 +1564,70 @@ bool submitter_started = false;
 std::atomic<u64> c_batch_calls{0}, c_batch_items{0}, c_batch_most{0}, c_batch_wait_us{0};
 /// (owner) C4: the segments of submitted values, for their completion step
 std::deque<std::pair<u64, u64>> submitted_batches;
+u64 submitter_gen = 0; ///< (submitter_mutex) changes at every hand-over (C5a: the window is evaluated again only then)
+std::unordered_set<u64> parts_sent;   ///< (submitter_mutex) C4: values a part of which went already (their footprint is not complete: never issued ahead)
+std::unordered_set<u64> issued_ahead; ///< (submitter_mutex) C5a: values whose work went ahead; their pending entry is the signal only
+std::unordered_set<u64> decided;      ///< (submitter_mutex) C5a: values a non-trivial decision was noted for
+constexpr u64 SchedWindow = 16;
+/// (owner, submitter_mutex held) COORD-1212-bazzite C5a: the units from `expect` (the first value that cannot go in order) over the next SchedWindow values:
+/// a recorded, released unit whose every unsubmitted predecessor is proven independent (footprints from recording or from its producers) is proposed ahead.
+/// sched=1 notes the proposal only; sched=2 sends its command buffers now without a signal (into `early`) and leaves its value's signal in order (the pending
+/// entry becomes an empty submission that signals it), so every timeline value still means "all work up to it is done".
+void SchedStep(u64 expect, std::vector<SubmitItem>& early) {
+    if (submitter_pending.empty() || submitter_pending.rbegin()->first <= expect) {
+        return;
+    }
+    const u64 hi = std::min(submitter_pending.rbegin()->first, expect + SchedWindow - 1);
+    std::vector<Core::Vkb::Coord::Unit> window;
+    window.reserve(hi - expect + 1);
+    for (u64 v = expect; v <= hi; ++v) {
+        Core::Vkb::Coord::Unit u{.value = v};
+        if (issued_ahead.contains(v)) {
+            u.authorized = u.recorded = u.submitted = true;
+        } else if (const auto it = submitter_pending.find(v); it != submitter_pending.end() && !it->second.empty() && it->second.back().last &&
+                                                               !parts_sent.contains(v) && it->second.front().chunk == 0) {
+            u.authorized = u.recorded = true; // (handed over whole: released and recorded)
+            u.batch = it->second.back().batch;
+            u.fp = it->second.back().fp.get();
+        } else {
+            u.fp = Core::Vkb::Coord::Declared(v); // (its producers' footprint, published at the release: authorized, still being recorded)
+            u.authorized = u.fp != nullptr;
+        }
+        window.push_back(u);
+    }
+    const std::vector<Core::Vkb::Coord::Decision> ds = Core::Vkb::Coord::Propose(window);
+    const bool issue_on = Core::Vkb::Coord::Sched() == 2;
+    for (size_t i = 0; i < window.size(); ++i) {
+        const Core::Vkb::Coord::Unit& u = window[i];
+        const Core::Vkb::Coord::Decision& d = ds[i];
+        if (u.submitted || d.verdict == Core::Vkb::Coord::Verdict::InOrder || d.verdict == Core::Vkb::Coord::Verdict::HeldNotReady) {
+            continue;
+        }
+        const bool issue = issue_on && d.verdict == Core::Vkb::Coord::Verdict::Issue;
+        if (decided.insert(u.value).second || issue) {
+            Core::Vkb::Coord::NoteDecision(u, d, issue);
+        }
+        if (!issue) {
+            continue;
+        }
+        std::deque<SubmitItem>& q = submitter_pending[u.value];
+        SubmitItem signal_only{.value = u.value, .count = 0, .last = true, .batch = u.batch};
+        u32 narrowable = 0;
+        for (size_t k = 0; k < i; ++k) { // barrier generation: the predecessors that would need no barrier against it
+            if (!window[k].submitted && window[k].fp != nullptr && u.fp != nullptr && !Core::Vkb::Coord::BarrierFor(*u.fp, *window[k].fp).needed) {
+                ++narrowable;
+            }
+        }
+        Core::Vkb::Coord::NoteNarrowable(narrowable);
+        for (SubmitItem& item : q) {
+            item.last = false; // (its work goes now; the value is signalled in order later)
+            early.push_back(std::move(item));
+        }
+        q.clear();
+        q.push_back(signal_only);
+        issued_ahead.insert(u.value);
+    }
+}
 void SubmitterPoke() {
     { std::scoped_lock lock{submitter_mutex}; }
     submitter_cv.notify_all();
@@ -1558,6 +1639,7 @@ void SubmitterThread() {
     std::vector<vk::SemaphoreSubmitInfo> signals;
     std::vector<VkLatencySubmissionPresentIdNV> latencies;
     std::vector<vk::SubmitInfo2> submits;
+    u64 sched_gen = 0;
     for (;;) {
         run.clear();
         {
@@ -1578,10 +1660,13 @@ void SubmitterThread() {
                     submitted_batches.pop_front();
                 }
             }
-            if (!ready()) {
-                continue;
+            const bool in_order = ready();
+            if (!in_order && (Core::Vkb::Coord::Sched() == 0 || submitter_gen == sched_gen)) {
+                continue; // (C5a: with the scheduler on, a new hand-over is looked at even when the next value is not ready)
             }
-            c_batch_wait_us.fetch_add((RecNs() - w0) / 1000, std::memory_order_relaxed);
+            if (in_order) {
+                c_batch_wait_us.fetch_add((RecNs() - w0) / 1000, std::memory_order_relaxed);
+            }
             // the longest ready prefix in value order: whole values, then the parts there are of the first value not complete yet (its remainder stays pending)
             u64 expect = last_value.load(std::memory_order_acquire) + 1;
             for (auto it = submitter_pending.begin(); it != submitter_pending.end() && it->first == expect;) {
@@ -1592,10 +1677,19 @@ void SubmitterThread() {
                     it->second.pop_front();
                 }
                 if (!complete) {
+                    parts_sent.insert(expect);
                     break;
                 }
+                parts_sent.erase(expect);
+                issued_ahead.erase(expect);
+                decided.erase(expect);
                 it = submitter_pending.erase(it);
                 ++expect;
+            }
+            if (Core::Vkb::Coord::Sched() != 0 && submitter_gen != sched_gen) { // C5a: what cannot go in order: may a later unit go ahead?
+                sched_gen = submitter_gen;
+                SchedStep(expect, run);
+                Core::Vkb::Coord::ForgetDeclared(expect);
             }
         }
         if (run.empty()) {
@@ -1668,6 +1762,7 @@ void SubmitterHand(const SubmitItem& item) {
         std::thread{SubmitterThread}.detach();
     }
     submitter_pending[item.value].push_back(item);
+    ++submitter_gen;
     submitter_cv.notify_all();
 }
 
@@ -1751,6 +1846,14 @@ u64 SubmitLocked(bool partial) {
         SubmitItem item{.value = value, .count = cmd_count, .present_id = latency.presentID, .last = !partial, .chunk = t_rec->chunk_index,
                         .batch = t_rec->ticket != 0 ? t_rec->ticket - TicketBase : 0};
         t_rec->chunk_index = partial ? t_rec->chunk_index + 1 : 0;
+        if (!partial && FootprintsOn()) {
+            item.fp = std::make_shared<Core::Vkb::Coord::Footprint>(std::move(t_rec->fp));
+            item.fp->Seal();
+            Core::Vkb::Coord::NoteFootprintSeen(*item.fp);
+        }
+        if (!partial) {
+            t_rec->fp.Clear();
+        }
         for (u32 i = 0; i < cmd_count; ++i) {
             item.cmds[i] = cmd_infos[i].commandBuffer;
         }
@@ -1814,6 +1917,7 @@ u64 SubmitLocked(bool partial) {
     t_rec->stamping = false;
     t_rec->current = vk::CommandBuffer{};
     t_rec->current_has_work = false;
+    t_rec->fp.Clear();
     last_value.store(value, std::memory_order_release);
     last_value.notify_all();
     if (submitter_started) {
@@ -1887,6 +1991,7 @@ u64 CompletedValue() {
 }
 
 void PendTransition(vk::Image image, vk::ImageLayout old_layout, vk::ImageAspectFlags aspect) {
+    Core::Vkb::Coord::NoteImage(reinterpret_cast<u64>(static_cast<VkImage>(image)), static_cast<u32>(aspect)); // C5a/C5b: aspect for ownership transfers (always: rare)
     pending_transitions.push_back({image, old_layout, aspect});
 }
 
@@ -1987,6 +2092,11 @@ void RunJobBody(Job& job, bool lock_held) {
             }
             cmd.pipelineBarrier2({.imageMemoryBarrierCount = static_cast<u32>(barriers.size()), .pImageMemoryBarriers = barriers.data()});
             t_rec->current_has_work = true;
+            if (FootprintsOn()) [[unlikely]] { // C5a: a layout change writes the whole image
+                for (const Transition& t : job.transitions) {
+                    t_rec->fp.Add(reinterpret_cast<u64>(static_cast<VkImage>(t.image)), 0, ~0ull, true, 7, true);
+                }
+            }
         }
         if (job.locked) {
             if (!job.copies_first.empty()) {
@@ -1998,8 +2108,20 @@ void RunJobBody(Job& job, bool lock_held) {
             MarkWork(cmd, job.work);
             t_rec->current_has_work = true;
             t_in_locked_run = true;
+            const u32 uses_before = t_rec->fp.uses;
             job.Run(cmd);
             t_in_locked_run = false;
+            if (FootprintsOn()) [[unlikely]] { // C5a: what the footprint cannot vouch for
+                if (job.query != 0) {
+                    t_rec->fp.unknown |= Core::Vkb::Coord::UnknownQuery;
+                }
+                if (job.no_prerecord) {
+                    t_rec->fp.unknown |= Core::Vkb::Coord::UnknownCpuConsumer;
+                }
+                if (t_rec->fp.uses == uses_before && job.query == 0) {
+                    t_rec->fp.unknown |= Core::Vkb::Coord::UnknownUndeclared; // GPU work that declared nothing
+                }
+            }
             if (const u32 split = SplitJobs(); shared && split != 0 && (t_rec->jobs_in_cmd += job.weight) >= split && !t_rec->query_open) {
                 (void)SubmitLocked(); // its records (none: the engine's fences go with the engine's submits) need nothing
                 c_splits.fetch_add(1, std::memory_order_relaxed);
@@ -2138,6 +2260,8 @@ struct PrerecSegment {
     bool closed{}; ///< (lane) no more jobs
     std::atomic<u64> value{0}; ///< set at the release
     Rec rec;
+    Core::Vkb::Coord::Footprint decl; ///< C5a (resolver): the uses its jobs' producers published
+    bool all_declared = true;         ///< C5a (resolver): every job of it published its uses
 };
 struct PrerecItem {
     PrerecSegment* seg{};
@@ -2256,6 +2380,15 @@ bool PrerecTake(std::unique_ptr<Job>& job) {
     token->work = job->work;
     token->coord_id = job->coord_id;
     job->coord_index = open_seg->jobs; // C4: its place in its batch
+    if (job->declared != nullptr && FootprintsOn()) { // C5a: publication (before recording, separate from the release)
+        for (size_t i = 0; i < job->declared->size(); ++i) {
+            const Use& u = (*job->declared)[i];
+            const bool image = job->declared_image != nullptr && i < job->declared_image->size() && (*job->declared_image)[i];
+            open_seg->decl.Add(u.handle, u.begin, u.end, u.write, 7, image);
+        }
+    } else {
+        open_seg->all_declared = false;
+    }
     token_segment.emplace(token.get(), TokenSeg{open_seg, open_seg->id});
     ++seg_tokens[open_seg->id].left;
     ++open_seg->jobs;
@@ -2298,6 +2431,10 @@ void PrerecRelease(Job* token) {
     last_released_value = value;
     st.released = true;
     st.value = value;
+    if (seg->all_declared && seg->jobs != 0 && Core::Vkb::Coord::Sched() != 0) { // C5a: its producers' footprint, known before its recording ends
+        seg->decl.Seal();
+        Core::Vkb::Coord::Declare(value, std::move(seg->decl));
+    }
     if (--st.left == 0) {
         seg_tokens.erase(ts.id); // (st is not used after this)
     }
@@ -2480,6 +2617,10 @@ void PrerecLaneThread(u32 index) {
 }
 
 bool Holds(const Job& job) {
+    if (job.producer_authorized && job.mark == 0 && Core::Vkb::Coord::ProducerAuthorizationOn()) [[unlikely]] {
+        Core::Vkb::Coord::NoteProducerAuthorized(); // C5a: its producer authorized it before the game's submit: it goes at the next cut
+        return false;
+    }
     return ReleaseAtSubmitOn() && (job.locked || job.mark != 0) && job.queue <= 64;
 }
 void WarnEarly(const char* why) {
@@ -3732,6 +3873,9 @@ bool StageRead(vk::Buffer& buffer, u64& offset, u64 size) {
         return false;
     }
     const Use u = BufferUse(buffer, offset, size, false);
+    if (FootprintsOn()) [[unlikely]] {
+        t_rec->fp.Add(u.handle, u.begin, u.end, false, Core::Vkb::Coord::AgentTransfer);
+    }
     if (Touches(t_rec->cmd_written, u) != 0) { // (a write in an earlier submission is before the copy in queue order)
         c_stage_written.fetch_add(1, std::memory_order_relaxed); // our GPU work wrote it earlier in this submission: the copy in front would miss that
         return false;

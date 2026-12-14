@@ -46,6 +46,18 @@ struct Transition {
 };
 void PendTransition(vk::Image image, vk::ImageLayout old_layout, vk::ImageAspectFlags aspect);
 
+/// V4d: what a command reads or writes, for the barriers: a range of a buffer, or a whole image (by handle)
+struct Use {
+    u64 handle{};
+    u64 begin{}, end{};
+    bool write{};
+};
+[[nodiscard]] inline Use BufferUse(vk::Buffer buffer, u64 offset, u64 size, bool write) {
+    return {reinterpret_cast<u64>(static_cast<VkBuffer>(buffer)), offset, size == VK_WHOLE_SIZE ? ~0ull : offset + size, write};
+}
+[[nodiscard]] inline Use ImageUse(vk::Image image, bool write) {
+    return {reinterpret_cast<u64>(static_cast<VkImage>(image)), 0, ~0ull, write};
+}
 /// V4g: the recording thread. An engine call is resolved where it is made (its engine state read, our objects found) into a job; the job's Vulkan commands are recorded on
 /// our recording thread, in the order the jobs were made (the stream lock held, the command buffer begun; a job that is not a draw ends an open pass). An unlocked job (a submit)
 /// runs without the lock and gets no command buffer. `TLG_VKB_RECORDER=0` (or `TLG_VKB_OVERLAP=0`) runs every job at once on the calling thread.
@@ -81,6 +93,11 @@ struct Job {
     bool token{false};        ///< COORD-1212 C3: a held job's stand-in whose real job is recorded ahead (resolver internal)
     u32 coord_frame{0};       ///< COORD-1212-bazzite C4: the frame (flips so far) it was made in; with queue, its batch and coord_index its stable identity
     u32 coord_index{0};       ///< C4: its place in its batch (a pre-recorded segment)
+    /// COORD-1212-bazzite C5a: the uses its producer published before it is recorded (null: not declared; observed while recording only). image: begin/end ~0.
+    std::unique_ptr<std::vector<Use>> declared;
+    std::unique_ptr<std::vector<bool>> declared_image; ///< C5a: per declared use, an image
+    /// C5a: its producer authorized it earlier than the game's submit of its queue (proved its inputs final); honoured only with /coord?sched=2
+    bool producer_authorized{false};
 };
 /// A2 (note 46; TLG_VKB_JOB_POOL, default on, =0 off): the memory of jobs of one size is reused (a job is made on the engine's thread and freed on the recording thread,
 /// thousands a frame; each was a heap block of several KB)
@@ -279,18 +296,6 @@ struct Recording {
 /// V4: the same for a draw: an open render pass stays open (Record ends it: every other command runs outside a pass)
 [[nodiscard]] Recording RecordDraw();
 
-/// V4d: what a command reads or writes, for the barriers: a range of a buffer, or a whole image (by handle)
-struct Use {
-    u64 handle{};
-    u64 begin{}, end{};
-    bool write{};
-};
-[[nodiscard]] inline Use BufferUse(vk::Buffer buffer, u64 offset, u64 size, bool write) {
-    return {reinterpret_cast<u64>(static_cast<VkBuffer>(buffer)), offset, size == VK_WHOLE_SIZE ? ~0ull : offset + size, write};
-}
-[[nodiscard]] inline Use ImageUse(vk::Image image, bool write) {
-    return {reinterpret_cast<u64>(static_cast<VkImage>(image)), 0, ~0ull, write};
-}
 /// V4d: before a command is recorded (lock held: the recording's): one full memory barrier when the command touches a range an earlier command wrote since the last barrier,
 /// or writes a range one read since then (an open pass ends first); then the command's uses are noted. True: a barrier was recorded.
 /// `TLG_LEGACY_VKB_BARRIERS=1` brings back the old rule (a barrier before every command but a draw, and at every pass change).

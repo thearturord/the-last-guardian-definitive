@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "native/native_coord.h"
 #include "native/vkb_core/vkb_device.h"
 #include "native/native_a18_phantom.h"
 #include "native/native_vkb_objects.h"
@@ -682,11 +683,13 @@ void DestroyDue(u32 now, bool all) {
             c_views_destroyed.fetch_add(1, std::memory_order_relaxed);
         }
         if (d.image) {
+            Core::Vkb::Coord::Retire(reinterpret_cast<u64>(static_cast<VkImage>(d.image))); // C5a: its handle's next use is another resource
             vmaDestroyImage(instance->GetAllocator(), static_cast<VkImage>(d.image), d.allocation);
             c_images_destroyed.fetch_add(1, std::memory_order_relaxed);
         }
         if (d.buffer) {
             Indexed::ForgetBuffer(vk::Buffer{d.buffer}); // R1
+            Core::Vkb::Coord::Retire(reinterpret_cast<u64>(d.buffer)); // C5a
             vmaDestroyBuffer(instance->GetAllocator(), d.buffer, d.buffer_allocation);
             c_dev_destroyed.fetch_add(1, std::memory_order_relaxed);
         }
