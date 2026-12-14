@@ -295,6 +295,7 @@ std::atomic<u64> c_dev_buffers{0}, c_dev_failed{0}, c_dev_bytes{0}, c_dev_destro
 std::map<std::string, u64> refused_pairs; ///< (mutex) our view's type, the type a module wanted
 std::atomic<u64> c_other_views{0}, c_other_view_refused{0}, c_tex_copies{0}, c_tex_copy_no_image{0}, c_tex_copy_mismatch{0};
 std::atomic<u64> c_display_found{0}, c_display_missed{0}, c_display_not_general{0};
+std::atomic<u32> g_display_width{0}, g_display_height{0}; ///< C6 benchmarks: the size of the image the engine last presented (its render size)
 std::atomic<u64> c_attach_views{0}, c_attach_refused{0}, c_clears_color{0}, c_clears_depth{0}, c_clear_no_view{0};
 std::atomic<u64> c_samplers_made{0}, c_samplers_invalid{0}, c_sampler_minmax{0}, c_sampler_border_rounded{0}, c_sampler_mirror_once{0};
 std::unordered_map<u64, vk::Sampler> samplers; ///< by engine sampler id (mutex)
@@ -4116,6 +4117,7 @@ bool DisplayImageAt(u64 address, DisplayImage& out) {
         Core::Vkb::Coord::NoteImageLayout(reinterpret_cast<u64>(static_cast<VkImage>(img.image)), static_cast<u32>(img.layout)); // C6 D10
     }
     out = {img.image, img.format, img.width, img.height, img.mutable_format};
+    g_display_width.store(img.width, std::memory_order_relaxed), g_display_height.store(img.height, std::memory_order_relaxed);
     g_display_texture.store(at->second, std::memory_order_relaxed);
     c_display_found.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -5471,7 +5473,8 @@ nlohmann::json ObjectsReport() {
                           {"cube_bindings_as_array", c_cube_as_array.load()},
                           {"xbox_pad", XboxPad::Report()},
                           {"texture_pack", TexturePack::Report()},
-                          {"display", {{"presented_from_our_image", c_display_found.load()}, {"no_image_at_the_display_buffer", c_display_missed.load()},
+                          {"display", {{"presented_image_size", fmt::format("{}x{}", g_display_width.load(), g_display_height.load())},
+                                       {"presented_from_our_image", c_display_found.load()}, {"no_image_at_the_display_buffer", c_display_missed.load()},
                                        {"never_drawn_into", c_display_not_general.load()}}},
                           {"attachments", {{"format_views_made", c_attach_views.load()}, {"refused", c_attach_refused.load()}}},
                           {"clears", {{"color", c_clears_color.load()}, {"depth_stencil", c_clears_depth.load()}, {"no_view", c_clear_no_view.load()}}},
