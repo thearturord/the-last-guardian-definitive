@@ -437,6 +437,7 @@ nlohmann::json TraceReport() {
 }
 constexpr size_t MaxJobs = 16384;
 std::atomic<u64> c_hazard_checks{0}, c_hazard_barriers{0}, c_begin_barriers{0};
+std::atomic<u64> c_sched_step_ns{0}, c_sched_step_n{0}, c_declare_ns{0}, c_declare_n{0}; ///< C6d (D25): the submitter's scheduling step; a held segment's declaration
 /// what made a barrier: [the command's kind][0 read after write, 1 write after write, 2 write after read][0 GDS, 1 null buffer, 2 other buffer, 3 image]
 std::atomic<u64> c_hazard_cause[6][3][4];
 bool LegacyBarriers() {
@@ -689,9 +690,18 @@ bool FootprintsOn() {
     return Core::Vkb::Coord::Sched() != 0 || Core::Vkb::Coord::ComputeRoute() || t_rec->route || // (a routed recording always: its ownership transfers need it)
            Core::Vkb::Coord::LateWrite::On();                                                    // (C6a: the late-write audit reads the recorded uses)
 }
+std::atomic<u64> c_publish_ns{0}, c_publish_n{0}; ///< C6d (D25): held jobs' publication into their segment's declaration (resolver)
+std::atomic<u64> c_fp_calls{0}, c_fp_uses{0}, c_fp_sampled_ns{0}, c_fp_sampled{0}; ///< C6d (D25): footprint collection while recording (1 call in 64 timed)
+thread_local u32 t_fp_tick = 0;
 void NoteFootprint(std::span<const Use> uses, u8 agents) {
+    const bool timed = (++t_fp_tick & 63) == 0;
+    const u64 t0 = timed ? RecNs() : 0;
     for (const Use& u : uses) {
         t_rec->fp.Add(u.handle, u.begin, u.end, u.write, agents, u.image);
+    }
+    if (timed) {
+        c_fp_sampled_ns.fetch_add(RecNs() - t0, std::memory_order_relaxed), c_fp_sampled.fetch_add(1, std::memory_order_relaxed);
+        c_fp_calls.fetch_add(64, std::memory_order_relaxed), c_fp_uses.fetch_add(uses.size() * 64, std::memory_order_relaxed);
     }
 }
 void FullBarrierLocked(vk::CommandBuffer cmd) {
@@ -1714,7 +1724,10 @@ constexpr u64 SchedWindow = 16;
 /// a recorded, released unit whose every unsubmitted predecessor is proven independent (footprints from recording or from its producers) is proposed ahead.
 /// sched=1 notes the proposal only; sched=2 sends its command buffers now without a signal (into `early`) and leaves its value's signal in order (the pending
 /// entry becomes an empty submission that signals it), so every timeline value still means "all work up to it is done".
-void SchedStep(u64 expect, std::vector<SubmitItem>& early) {
+/// (submitter, `lock` held on entry and exit) C6d (D25): the window is read under the lock; the graph edges and the proposal are made without it (a step took
+/// 30 us, and every hand-over waits for this mutex). What the window points at stays: only this thread removes pending items and forgets declarations, a map
+/// keeps its nodes, and a unit is issued only when its value is complete (nothing more of it can arrive meanwhile).
+void SchedStep(u64 expect, std::vector<SubmitItem>& early, std::unique_lock<std::mutex>& lock) {
     if (submitter_pending.empty() || submitter_pending.rbegin()->first <= expect) {
         return;
     }
@@ -1737,6 +1750,7 @@ void SchedStep(u64 expect, std::vector<SubmitItem>& early) {
         }
         window.push_back(u);
     }
+    lock.unlock();
     // C5e: the early frame graph's producer edges for the window (known before recording, across the window's start)
     std::vector<Core::Vkb::Coord::Edge> graph_edges;
     if (Core::Vkb::Coord::Graph::On()) {
@@ -1759,6 +1773,7 @@ void SchedStep(u64 expect, std::vector<SubmitItem>& early) {
         }
     }
     const std::vector<Core::Vkb::Coord::Decision> ds = Core::Vkb::Coord::Propose(window, graph_edges);
+    lock.lock();
     const bool issue_on = Core::Vkb::Coord::Sched() == 2;
     for (size_t i = 0; i < window.size(); ++i) {
         const Core::Vkb::Coord::Unit& u = window[i];
@@ -2011,6 +2026,7 @@ void RouteUnit(const SubmitItem& item, std::vector<vk::CommandBufferSubmitInfo>&
     Core::Vkb::Coord::NoteCollection(item.game_queue, item.value, cv);
 }
 u64 owner_graph_retire_ns = 0;
+
 void SubmitterThread() {
     Common::SetCurrentThreadName("vkb:Submit");
     std::vector<SubmitItem> run;
@@ -2069,7 +2085,9 @@ void SubmitterThread() {
             }
             if (Core::Vkb::Coord::Sched() != 0 && submitter_gen != sched_gen) { // C5a: what cannot go in order: may a later unit go ahead?
                 sched_gen = submitter_gen;
-                SchedStep(expect, run);
+                const u64 s0 = RecNs();
+                SchedStep(expect, run, lock);
+                c_sched_step_ns.fetch_add(RecNs() - s0, std::memory_order_relaxed), c_sched_step_n.fetch_add(1, std::memory_order_relaxed);
                 forget_below = expect; // (C6d: after this run's audits)
             }
         }
@@ -2766,6 +2784,7 @@ struct PrerecSegment {
     Rec rec;
     Core::Vkb::Coord::Footprint decl; ///< C5a (resolver): the uses its jobs' producers published
     bool all_declared = true;         ///< C5a (resolver): every job of it published its uses
+    bool declare_pending = false;     ///< C6d (D25): released with a declaration the lane seals and publishes (set before the value; the lane's from then on)
     u64 gid = 0;                      ///< C5h: its task in the frame graph (0: graph mode was off when it opened)
 };
 struct PrerecItem {
@@ -2979,7 +2998,10 @@ bool PrerecTake(std::unique_ptr<Job>& job) {
     token->work = job->work;
     token->coord_id = job->coord_id;
     job->coord_index = open_seg->jobs; // C4: its place in its batch
-    if ((FootprintsOn() || open_seg->gid != 0) && PublishJob(*job, open_seg->decl)) { // C5a / C5c: publication (before recording, separate from the release)
+    const u64 pj0 = RecNs();
+    const bool published = (FootprintsOn() || open_seg->gid != 0) && PublishJob(*job, open_seg->decl);
+    c_publish_ns.fetch_add(RecNs() - pj0, std::memory_order_relaxed), c_publish_n.fetch_add(1, std::memory_order_relaxed);
+    if (published) { // C5a / C5c: publication (before recording, separate from the release)
         c_published_jobs.fetch_add(1, std::memory_order_relaxed);
         if (open_seg->gid != 0) {
             Core::Vkb::Coord::Graph::AddJob(open_seg->gid, static_cast<Core::Vkb::Coord::Graph::Pass>(job->PassKind()), job->weight, true, 0, job->PassShape());
@@ -3037,8 +3059,9 @@ void PrerecRelease(Job* token) {
     st.released = true;
     st.value = value;
     if (seg->all_declared && seg->jobs != 0 && Core::Vkb::Coord::Sched() != 0) { // C5a: its producers' footprint, known before its recording ends
-        seg->decl.Seal();
-        Core::Vkb::Coord::Declare(value, std::move(seg->decl));
+        // C6d (D25): sealing and publishing it took 15 us a segment here (the release is on the serial path); the lane does it when it sees the release, before
+        // the value can be submitted. Until then the scheduler sees the value as not authorized (it is held, as without a declaration).
+        seg->declare_pending = true;
     }
     if (--st.left == 0) {
         seg_tokens.erase(ts.id); // (st is not used after this)
@@ -3076,7 +3099,19 @@ void PrerecFixTickets(PrerecSegment* seg, u64 value) {
     }
     c_prerec_fix_us.fetch_add((RecNs() - f0) / 1000, std::memory_order_relaxed);
 }
+/// C6d (D25, lane): a released segment's declaration, sealed and published by its lane (once; before any of it is submitted)
+void PrerecDeclare(PrerecSegment* seg, u64 value) {
+    if (!seg->declare_pending) {
+        return;
+    }
+    seg->declare_pending = false;
+    const u64 d0 = RecNs();
+    seg->decl.Seal();
+    Core::Vkb::Coord::Declare(value, std::move(seg->decl));
+    c_declare_ns.fetch_add(RecNs() - d0, std::memory_order_relaxed), c_declare_n.fetch_add(1, std::memory_order_relaxed);
+}
 void PrerecSubmit(Lane& l, PrerecSegment* seg, u64 value) {
+    PrerecDeclare(seg, value);
     PrerecFixTickets(seg, value);
     t_rec = &seg->rec;
     t_rec->value = value;
@@ -3101,6 +3136,7 @@ void PrerecSubmit(Lane& l, PrerecSegment* seg, u64 value) {
 /// the lane records on into a new command buffer (it begins with the stream's full barrier, so the part's writes are seen by the rest). The owner sends the
 /// parts in order and the value's signal only with the last one. Nothing of a part is recorded or sent twice: the part's command buffer is closed here.
 void PrerecSubmitPart(Lane& l, PrerecSegment* seg, u64 value) {
+    PrerecDeclare(seg, value);
     PrerecFixTickets(seg, value);
     t_rec = &seg->rec;
     t_rec->value = value; // (what it records from here on reads the real value)
@@ -3148,6 +3184,7 @@ struct LaneState {
     PrerecSegment* recording = nullptr;
     std::deque<PrerecItem> mine;
     bool scan = false;
+    std::vector<PrerecSegment*> declare; ///< C6d (D25): released segments whose declarations this round publishes
 };
 /// (lane thread) nothing of its lane to do now
 bool LaneQuiet(Lane& l, const LaneState& w) {
@@ -3188,12 +3225,21 @@ void LaneServe(Lane& l, LaneState& w) {
             lock.lock();
         }
         w.scan = false;
+        for (PrerecSegment* s : l.order) { // C6d (D25): released segments still being recorded: their declarations, below (outside the lock)
+            if (s->value.load(std::memory_order_acquire) != 0 && s->declare_pending) { // (the flag is read only after the release's value)
+                w.declare.push_back(s);
+            }
+        }
         while (!l.items.empty()) {
             w.mine.push_back(std::move(l.items.front()));
             l.items.pop_front();
         }
         l.has_items.store(false, std::memory_order_release);
     }
+    for (PrerecSegment* s : w.declare) { // (this thread deletes segments, so these are alive)
+        PrerecDeclare(s, s->value.load(std::memory_order_acquire));
+    }
+    w.declare.clear();
     while (!w.mine.empty()) {
         if (l.released.load(std::memory_order_acquire)) [[unlikely]] {
             break; // a release: its segment may be ready to submit; submitting comes before recording ahead (the frame waits on the former)
@@ -5710,6 +5756,9 @@ nlohmann::json Report() {
             {"host_ring_mb_used", c_ring_bytes.load() >> 20},
             {"host_ring_wraps", c_ring_wraps.load()},
             {"host_ring_overruns", c_ring_overrun.load()},
+            {"sched_cost_d25", {{"publish_n", c_publish_n.load()}, {"publish_mean_ns", c_publish_n.load() != 0 ? c_publish_ns.load() / c_publish_n.load() : 0}, {"fp_calls_est", c_fp_calls.load()}, {"fp_uses_est", c_fp_uses.load()},
+                                {"fp_call_mean_ns", c_fp_sampled.load() != 0 ? c_fp_sampled_ns.load() / c_fp_sampled.load() : 0}, {"steps", c_sched_step_n.load()}, {"step_mean_ns", c_sched_step_n.load() != 0 ? c_sched_step_ns.load() / c_sched_step_n.load() : 0},
+                                {"declares", c_declare_n.load()}, {"declare_mean_ns", c_declare_n.load() != 0 ? c_declare_ns.load() / c_declare_n.load() : 0}}},
             {"host_ring_d24", {{"sections_skipped_still_needed", c_ring_skips.load()}, {"waits_for_a_queued_value", c_ring_value_waits.load()},
                                {"ring_held_whole_waits", c_ring_full_waits.load()}, {"forced_overwrites_must_be_0", c_ring_forced.load()},
                                {"owners_dropped_unrecorded", c_ring_pins_released.load()}, {"chunk_pins_retaken", c_ring_pins_retaken.load()},

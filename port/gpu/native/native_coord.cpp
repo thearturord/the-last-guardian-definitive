@@ -293,7 +293,7 @@ struct GenSlot {
     u64 handle = 0, epoch = ~0ull;
     u32 value = 0;
 };
-constexpr size_t GenSlots = 64;
+constexpr size_t GenSlots = 1024; // (64 hit 66% of the uses: the per-submission working set is larger)
 thread_local std::array<GenSlot, GenSlots> t_gen{};
 std::atomic<u64> c_gen_hits{0}, c_gen_lookups{0};
 thread_local u64 t_gen_hits = 0, t_gen_lookups = 0;
@@ -331,7 +331,7 @@ void Footprint::Add(u64 handle, u64 begin, u64 end, bool write, u8 agent, bool i
     ++uses;
     u32 gen = 0;
     const u64 epoch = retire_epoch.load(std::memory_order_acquire);
-    GenSlot& slot = t_gen[(handle ^ (handle >> 6) ^ (handle >> 17)) & (GenSlots - 1)];
+    GenSlot& slot = t_gen[(handle * 0x9E3779B97F4A7C15ull) >> 54]; // (Fibonacci hash: the handles are aligned pointers; 1024 slots)
     if (slot.handle == handle && slot.epoch == epoch) {
         gen = slot.value;
         ++t_gen_hits;
