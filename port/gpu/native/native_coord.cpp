@@ -50,6 +50,10 @@ std::atomic<bool> declare_on{declare_default};
 const bool cpu_boundary_default = EnvU32("TLG_COORD_CPU_BOUNDARY", 0) != 0;
 std::atomic<bool> cpu_boundary{cpu_boundary_default};
 const bool unified_default = EnvU32("TLG_COORD_UNIFIED", 0) != 0;
+/// C6d: the declaration audit runs on every Nth value (1: every value, the default; 0: none). The scheduler never reads it: a verification, not a decision.
+const u32 audit_default = EnvU32("TLG_COORD_AUDIT", 1);
+std::atomic<u32> audit_every{audit_default};
+std::atomic<u64> c_fp_submit_ns{0}, c_fp_submit_n{0}, c_audit_ns{0}, c_audit_n{0}, c_audit_skipped{0};
 std::atomic<bool> unified{unified_default};
 
 std::atomic<u64> c_split_proposed{0}, c_chunks{0}, c_chunks_last{0}, c_chunk_weight{0}, c_split_values{0};
@@ -107,6 +111,7 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
         declare_on.store(declare_default);
         cpu_boundary.store(cpu_boundary_default);
         unified.store(unified_default);
+        audit_every.store(audit_default);
         Graph::SetOn(Graph::EnvDefault());
         LateWrite::SetOn(LateWrite::EnvDefault());
     }
@@ -136,6 +141,12 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     }
     if (const auto it = p.find("graph"); it != p.end()) {
         Graph::SetOn(it->second == "1");
+    }
+    if (const auto it = p.find("audit"); it != p.end()) {
+        audit_every.store(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)));
+    }
+    if (p.contains("graph_reset")) {
+        Graph::ResetStats();
     }
     if (const auto it = p.find("declare"); it != p.end()) {
         declare_on.store(it->second == "1");
@@ -208,6 +219,23 @@ bool CpuConsumerBoundary() {
 bool DeclareOn() {
     return declare_on.load(std::memory_order_relaxed);
 }
+bool AuditWanted(u64 value) {
+    const u32 n = audit_every.load(std::memory_order_relaxed);
+    if (n != 0 && value % n == 0) {
+        return true;
+    }
+    c_audit_skipped.fetch_add(1, std::memory_order_relaxed);
+    return false;
+}
+void NoteFootprintSubmit(u64 ns, u64 audit_ns) {
+    c_fp_submit_ns.fetch_add(ns, std::memory_order_relaxed);
+    c_fp_submit_n.fetch_add(1, std::memory_order_relaxed);
+    c_audit_ns.fetch_add(audit_ns, std::memory_order_relaxed);
+}
+void NoteAudit(u64 ns) {
+    c_audit_ns.fetch_add(ns, std::memory_order_relaxed);
+    c_audit_n.fetch_add(1, std::memory_order_relaxed);
+}
 bool RouteStrict() {
     return route_strict.load(std::memory_order_relaxed);
 }
@@ -259,9 +287,16 @@ std::shared_mutex gen_mutex;
 std::unordered_map<u64, u32> generations; ///< (gen_mutex) handles retired at least once: their current generation
 std::unordered_map<u64, u32> image_aspects; ///< (gen_mutex)
 std::unordered_map<u64, u32> image_layouts; ///< (gen_mutex) C6 D10: images not in GENERAL (rare)
-thread_local u64 t_gen_handle = 0;
-thread_local u32 t_gen_value = 0;
-thread_local u64 t_gen_epoch = ~0ull;
+/// C6d: each thread's last generations, direct-mapped by handle; an entry counts only while no handle was retired since it was read (the epoch), as the one-entry
+/// cache before it did. The lookups it saves took the shared generation lock (lanes, recorder and resolver all add footprints).
+struct GenSlot {
+    u64 handle = 0, epoch = ~0ull;
+    u32 value = 0;
+};
+constexpr size_t GenSlots = 64;
+thread_local std::array<GenSlot, GenSlots> t_gen{};
+std::atomic<u64> c_gen_hits{0}, c_gen_lookups{0};
+thread_local u64 t_gen_hits = 0, t_gen_lookups = 0;
 std::atomic<u64> retire_epoch{0}; ///< one per Retire: a thread's cached generation is good only while no handle was retired since (a retired handle can come back)
 std::atomic<u64> c_retired{0};
 
@@ -296,11 +331,18 @@ void Footprint::Add(u64 handle, u64 begin, u64 end, bool write, u8 agent, bool i
     ++uses;
     u32 gen = 0;
     const u64 epoch = retire_epoch.load(std::memory_order_acquire);
-    if (handle == t_gen_handle && epoch == t_gen_epoch) {
-        gen = t_gen_value;
+    GenSlot& slot = t_gen[(handle ^ (handle >> 6) ^ (handle >> 17)) & (GenSlots - 1)];
+    if (slot.handle == handle && slot.epoch == epoch) {
+        gen = slot.value;
+        ++t_gen_hits;
     } else {
         gen = Generation(handle);
-        t_gen_handle = handle, t_gen_value = gen, t_gen_epoch = epoch;
+        slot = {handle, epoch, gen};
+        if ((++t_gen_lookups & 255) == 0) { // (the counters in batches: no shared write per use)
+            c_gen_lookups.fetch_add(256, std::memory_order_relaxed);
+            c_gen_hits.fetch_add(t_gen_hits, std::memory_order_relaxed);
+            t_gen_hits = 0;
+        }
     }
     // merge into an entry of the same resource and kind whose range touches (most uses repeat the last one or two resources)
     const size_t n = ranges.size();
@@ -761,7 +803,11 @@ nlohmann::json SchedReport() {
             {"issued_ahead", c_issued.load()},
             {"declarations", {{"audited", c_decl_audited.load()}, {"clean", c_decl_clean.load()}, {"values_missed", c_decl_miss_values.load()},
                               {"ranges_undeclared_resource", c_decl_miss_resource.load()}, {"ranges_outside_declared", c_decl_miss_range.load()},
-                              {"writes_declared_as_reads", c_decl_miss_write.load()}, {"recorded_unknown", c_decl_unknown.load()}}}, {"cycles", c_cycles.load()}, {"declared_pending", n_declared}, {"handles_retired", c_retired.load()},
+                              {"writes_declared_as_reads", c_decl_miss_write.load()}, {"recorded_unknown", c_decl_unknown.load()},
+                              {"skipped_by_rate", c_audit_skipped.load()}}},
+            {"generation_cache", {{"lookups", c_gen_lookups.load()}, {"hits", c_gen_hits.load()}}},
+            {"footprint_at_submit", {{"n", c_fp_submit_n.load()}, {"mean_ns", c_fp_submit_n.load() != 0 ? c_fp_submit_ns.load() / c_fp_submit_n.load() : 0},
+                                     {"audit_mean_ns", c_audit_n.load() != 0 ? c_audit_ns.load() / c_audit_n.load() : 0}, {"audits_on_submitter", c_audit_n.load()}}}, {"cycles", c_cycles.load()}, {"declared_pending", n_declared}, {"handles_retired", c_retired.load()},
             {"producer_authorized", c_producer_authorized.load()}, {"barrier_narrowable", c_barrier_narrowable.load()}, {"last", last}};
 }
 
@@ -835,7 +881,7 @@ nlohmann::json RouteReport() {
 }
 nlohmann::json Config() {
     return {{"split_submit", SplitSubmit()}, {"split_min", SplitMin()}, {"sched", Sched()}, {"compute_route", ComputeRoute()},
-            {"route_kinds", RouteKinds()}, {"route_queue", RouteQueue()}, {"route_strict", RouteStrict()}, {"declare", DeclareOn()}, {"graph", Graph::On()}, {"cpu_boundary", CpuConsumerBoundary()}, {"unified", UnifiedWorkers()},
+            {"route_kinds", RouteKinds()}, {"route_queue", RouteQueue()}, {"route_strict", RouteStrict()}, {"declare", DeclareOn()}, {"audit_every", audit_every.load()}, {"graph", Graph::On()}, {"cpu_boundary", CpuConsumerBoundary()}, {"unified", UnifiedWorkers()},
             {"compute_queue", {{"available", ComputeQueueAvailable()}, {"family", cq_family.load()}, {"graphics_family", cq_same_family.load()}}}};
 }
 

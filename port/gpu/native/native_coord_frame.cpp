@@ -128,6 +128,12 @@ struct Stat {
         }
         return 1ull << (buckets.size() - 1);
     }
+    void Reset() {
+        n.store(0), sum.store(0), max.store(0);
+        for (auto& b : buckets) {
+            b.store(0);
+        }
+    }
     nlohmann::json Json() const {
         const u64 c = n.load();
         return {{"n", c}, {"mean_us", c != 0 ? sum.load() / c / 1000 : 0}, {"p50_us_below", PercentileUs(0.5)}, {"p95_us_below", PercentileUs(0.95)},
@@ -684,6 +690,16 @@ void NotePoolTake(Pass preferred, Pass taken, bool stole, u32 recording_now) {
 }
 void NotePoolWait(u64 us) {
     c_pool_wait_us.fetch_add(us, std::memory_order_relaxed);
+}
+void ResetStats() {
+    for (Stat* st : {&s_producer_span, &s_ready_wait, &s_record, &s_tail_after_close, &s_submit_latency, &s_held_release, &s_frame_span}) {
+        st->Reset();
+    }
+    for (std::atomic<u64>* c : {&c_frame_parallel_x100_sum, &c_frame_parallel_n, &c_frame_parallel_x100_max, &c_pool_steals, &c_pool_preferred, &c_pool_wait_us,
+                                &c_pool_most_recording, &c_pool_record_us, &c_pool_stall_us, &c_ready_depth_sum, &c_ready_depth_n, &c_ready_depth_max,
+                                &c_held_record_us}) {
+        c->store(0);
+    }
 }
 void NoteHeldRecord(u64 us) {
     c_held_record_us.fetch_add(us, std::memory_order_relaxed);

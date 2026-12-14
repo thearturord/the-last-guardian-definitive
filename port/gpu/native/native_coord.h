@@ -31,6 +31,12 @@ void AddReport(const char* name, nlohmann::json (*report)());
 [[nodiscard]] u32 Sched();
 /// C6 (D5): engine producers publish their uses at resolve time (dispatches today); off by default (/coord?declare=1, TLG_COORD_DECLARE)
 [[nodiscard]] bool DeclareOn();
+/// C6d: whether this value's recorded footprint is audited against its declaration (`TLG_COORD_AUDIT` / `/coord?audit=N`: every Nth value, 0 none)
+[[nodiscard]] bool AuditWanted(u64 value);
+/// C6d: the submitting thread's footprint work for one value (seal, census, audit) and the audit's part of it
+void NoteFootprintSubmit(u64 ns, u64 audit_ns);
+/// C6d: one declaration audit (the submitter's, after the queue submit)
+void NoteAudit(u64 ns);
 /// C6b (D18): /coord?cpu_boundary=1 (TLG_COORD_CPU_BOUNDARY, default off): a CPU consumer (readback, AA hand-over: its recording reads the exact value) is
 /// an ordering boundary as before. Off: it is ordered by its declared uses only. That is safe because issued-ahead work is signalled in value order (a
 /// CPU waiting on the value never sees it before the work in front of it), and the exact-value recording is kept by keeping it off the prerecord lanes.

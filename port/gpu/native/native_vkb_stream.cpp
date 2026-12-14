@@ -1694,6 +1694,7 @@ struct SubmitItem {
     std::shared_ptr<Core::Vkb::Coord::Footprint> fp; ///< C5a: the whole submission's footprint (the last part; sealed), footprints on
     bool route{};    ///< C5b: recorded for the compute queue (a whole segment, never parts, never sent ahead)
     u8 game_queue{0xff}; ///< C5b: the game queue of a pre-recorded segment (collection pairs its results with the compute value)
+    bool audit{};    ///< C6d: the submitter audits fp against the value's declaration after the queue submit (off the recording thread)
 };
 std::mutex submitter_mutex;
 std::condition_variable submitter_cv;
@@ -2019,6 +2020,7 @@ void SubmitterThread() {
     std::vector<vk::SubmitInfo2> submits;
     std::vector<vk::SemaphoreSubmitInfo> waits;
     u64 sched_gen = 0;
+    u64 forget_below = 0; ///< C6d: declarations below it go once the run's audits are done
     for (;;) {
         run.clear();
         {
@@ -2068,7 +2070,7 @@ void SubmitterThread() {
             if (Core::Vkb::Coord::Sched() != 0 && submitter_gen != sched_gen) { // C5a: what cannot go in order: may a later unit go ahead?
                 sched_gen = submitter_gen;
                 SchedStep(expect, run);
-                Core::Vkb::Coord::ForgetDeclared(expect);
+                forget_below = expect; // (C6d: after this run's audits)
             }
         }
         if (run.empty()) {
@@ -2165,6 +2167,17 @@ void SubmitterThread() {
                 Core::Vkb::Coord::NoteBatchStep(item.batch, Core::Vkb::Coord::Step::Submitted);
                 submitted_batches.emplace_back(item.value, item.batch);
             }
+        }
+        for (const SubmitItem& item : run) { // C6d: the declaration audits, after the work is on the queue
+            if (item.audit && item.fp) {
+                const u64 a0 = RecNs();
+                Core::Vkb::Coord::AuditDeclared(item.value, *item.fp);
+                Core::Vkb::Coord::NoteAudit(RecNs() - a0);
+            }
+        }
+        if (forget_below != 0) {
+            Core::Vkb::Coord::ForgetDeclared(forget_below);
+            forget_below = 0;
         }
         c_batch_calls.fetch_add(1, std::memory_order_relaxed);
         c_batch_items.fetch_add(run.size(), std::memory_order_relaxed);
@@ -2291,10 +2304,14 @@ u64 SubmitLocked(bool partial) {
         }
         item.game_queue = t_rec->game_queue;
         if (!partial && FootprintsOn()) {
+            const u64 t0 = RecNs();
             item.fp = std::make_shared<Core::Vkb::Coord::Footprint>(std::move(t_rec->fp));
             item.fp->Seal();
             Core::Vkb::Coord::NoteFootprintSeen(*item.fp);
-            Core::Vkb::Coord::AuditDeclared(value, *item.fp); // C6 (D5): what was recorded against what was declared
+            // C6 (D5): what was recorded against what was declared. C6d: the submitter does it after the queue submit (it took 18 us a value on this thread,
+            // on the recording's critical path); the declaration is kept until then
+            item.audit = Core::Vkb::Coord::DeclareOn() && Core::Vkb::Coord::AuditWanted(value);
+            Core::Vkb::Coord::NoteFootprintSubmit(RecNs() - t0, 0);
         }
         if (!partial) {
             t_rec->fp.Clear();
@@ -3583,6 +3600,7 @@ void PoolDispatch(PoolTask* t) {
     }
     {
         std::scoped_lock lock{pool_m};
+        // (separate pool threads take tasks only while unified is off; lanes' threads only while it is on: a live switch moves the work, never both)
         if (!pool_started && !unified) {
             pool_started = true;
             for (u32 i = 0; i < Core::Vkb::Coord::Graph::PoolSize(); ++i) {
@@ -3657,7 +3675,8 @@ PoolTask* PoolTryTake(u32 index, bool& stole, u8& preferred) {
 }
 PoolTask* PoolTake(u32 index, bool& stole, u8& preferred) {
     std::unique_lock lock{pool_m};
-    const auto any = [] { return pool_ready_n.load(std::memory_order_relaxed) != 0; };
+    // (D23: under unified workers the lanes' threads take the tasks: a separate pool thread started earlier waits; every dispatch wakes it to look again)
+    const auto any = [] { return pool_ready_n.load(std::memory_order_relaxed) != 0 && !Core::Vkb::Coord::UnifiedWorkers(); };
     if (!any()) {
         const u64 t0 = RecNs();
         pool_cv.wait(lock, any);
