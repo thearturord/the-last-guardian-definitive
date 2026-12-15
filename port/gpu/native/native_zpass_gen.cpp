@@ -409,6 +409,7 @@ struct Target {
     u32 c8_step{0};
     void* c8_interleave{nullptr}; // C8c verify: the candidate's draws up to this step are described right after this reference draw (C8SpotInterleave)
     void (*c8_interleave_fn)(void*, u32){nullptr}; // C8d: the family's interleave (null: C8SpotInterleave)
+    void (*c8_pre_draw_fn)(void*, u32){nullptr};   // C8d: called before the reference draw of step c8_step (right after its BindMaterial; null: none)
 
     template <class T>
     T Get(u32 offset) const {
@@ -961,6 +962,9 @@ void CountReuse(const Target& t) {
 void C8SpotInterleave(void* state, u32 step); // (C8c verify, the spot section)
 void IssueDraw(Target& t, u32 kind, u64 count, u64 first, u64 a3 = 0) {
     if (t.worker) {
+        if (t.c8_pre_draw_fn != nullptr && t.c8_interleave != nullptr) {
+            t.c8_pre_draw_fn(t.c8_interleave, t.c8_step); // (C8d: the candidate's material buffer read at the moment the reference read its own)
+        }
         const size_t records = t.c8_ref != nullptr ? t.c8_ref->draws.size() : 0;
         if (!NativeDraw::IssueWorkerDraw(reinterpret_cast<u64>(t.base), kind == 0 ? 0u : 2u, count, first, a3)) {
             ++t.refused;
@@ -4037,6 +4041,9 @@ struct C8SpotDraw {
     u64 g_staged{0}, g_value{0};
     u32 g_from{0}, g_size{0};
     u64 material{0}; // C8d: the step's material (its constant buffer slot words are read again at the draw: C8RereadMaterialCb)
+    u64 record{0}, batch{0}; // C8d: the step's primitive record and batch (diagnostics)
+    bool reread_swapped{false}; // C8d: the last C8RereadMaterialCb changed a slot
+    bool reread_pre{false};     // C8d verify: read again before the reference draw (C8GbufPreDraw); the describe does not read it again
 };
 struct C8SpotRsEvent {
     u32 before_draw{}; // the draws described before it
@@ -4750,8 +4757,9 @@ bool C8SpotCan(Core::Vkb::Graphics::DrawDesc& dd, Core::Vkb::Graphics::NativeWhy
 }
 
 /// C8d: the material's constant buffer slots (CB 2 of both stages: ctx 0x290 / 0x310; CB 3: 0x298 / 0x318 with a second buffer) read again from the material
-/// at the draw, as the legacy run's BindMaterial reads them right before its draw: the material's render object keeps two buffers and an index (+ 0x440) the
-/// engine flips when it updates the material's constants, so the object the build read (before the whole pass) can be the other one by the draw. Engine
+/// at the draw, as the legacy run's BindMaterial reads them right before its draw: the material's render object keeps three buffers per slot (0xb0 apart) and
+/// an index (+ 0x440) the engine advances when it updates the material's constants, so the object the build read (before the whole pass) can be an older one
+/// by the draw. Engine
 /// ranges only (the build names them Engine). True: a slot changed (counted by the caller).
 bool C8RereadMaterialCb(C8SpotDraw& dr) {
     namespace G = Core::Vkb::Graphics;
@@ -4777,6 +4785,7 @@ bool C8RereadMaterialCb(C8SpotDraw& dr) {
         b.cb.buffer = C8Ref(now);
         changed = true;
     }
+    dr.reread_swapped = changed;
     return changed;
 }
 
@@ -4786,9 +4795,31 @@ bool C8RereadMaterialCb(C8SpotDraw& dr) {
 /// position) is taken; owned ranges (CB 12, group data) are never touched. `ref_ctx`: the worker's context right after the reference draw. Per range taken
 /// with different bytes: `moved` (the race measured: another thread renamed or rewrote the buffer between the two reads); an engine slot whose object differs
 /// from the reference's: `differs` (left as it is: a mismatch).
-std::atomic<u32> g_c8_cb_differs_logged{0};
+std::string Hex64(u64 v) {
+    return fmt::format("{:#x}", v);
+}
+/// One engine constant buffer slot whose object differed between the candidate and the reference's context (the /c8 samples)
+struct C8CbSample {
+    bool set{false};
+    u32 step{}, stage{}, slot{};
+    u64 cand{}, cand_id{}, ref{}, ref_id{}, material{}, index_word{};
+    std::array<u64, 3> buffers{};
+};
+/// The material's buffers for constant buffer slot 2 (+ 0xc0) or 3 (+ 0x2d0): 0xb0 apart, the render object's index (+ 0x440, low half) selecting one; the
+/// slot 2 table ends where slot 3's begins (0xc0 + 3 * 0xb0 = 0x2d0), so three of each (the index seen up to 2)
+std::array<u64, 3> C8MaterialBuffers(u64 material, u32 slot, u64* index_word) {
+    if (material == 0 || (slot != 2 && slot != 3)) {
+        return {};
+    }
+    const u64 object = R<u64>(material + 0x38);
+    const u64 at = slot == 2 ? 0xc0 : 0x2d0;
+    if (index_word != nullptr) {
+        *index_word = R<u64>(object + 0x440);
+    }
+    return {R<u64>(object + at), R<u64>(object + at + 0xb0), R<u64>(object + at + 0x160)};
+}
 void C8AdoptEngineRanges(const Core::Vkb::Graphics::DrawDesc& dd, Core::C8::DrawRecord& cand, Core::C8::DrawRecord& ref, const u8* ref_ctx, u32& moved,
-                         u32& differs, u64 material, u32 step) {
+                         u32& differs, u64 material, u32 step, C8CbSample* sample = nullptr) {
     namespace G = Core::Vkb::Graphics;
     using Core::C8::BindKind;
     if (ref_ctx == nullptr || cand.range_count == 0 || cand.range_count != ref.range_count) {
@@ -4827,16 +4858,12 @@ void C8AdoptEngineRanges(const Core::Vkb::Graphics::DrawDesc& dd, Core::C8::Draw
         const u64 cand_id = sb->cb.buffer.id != 0 ? sb->cb.buffer.id : (IsHeapPointer(sb->cb.buffer.object) ? R<u64>(sb->cb.buffer.object + 0x10) : 0);
         const u64 ref_id = bound != 0 && IsHeapPointer(bound) ? R<u64>(bound + 0x10) : 0;
         if (bound != sb->cb.buffer.object) {
-            ++differs;
-            if (g_c8_cb_differs_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
-                u64 index_word = 0, at0 = 0, at1 = 0;
-                if (material != 0) {
-                    const u64 object = R<u64>(material + 0x38);
-                    index_word = R<u64>(object + 0x440);
-                    at0 = R<u64>(object + 0xc0), at1 = R<u64>(object + 0xc0 + 0xb0);
-                }
-                LOG_INFO(Core, "C8d cb identity differs: step {} stage {} slot {} cand {:#x} id {:#x} ref {:#x} id {:#x} material {:#x} index_word {:#x} buffers[0] {:#x} [1] {:#x}",
-                         step, stage, slot, sb->cb.buffer.object, cand_id, bound, ref_id, material, index_word, at0, at1);
+            ++differs; // (strict: a different object is a mismatch, whatever the bytes)
+            if (sample != nullptr && !sample->set) {
+                u64 index_word = 0;
+                const std::array<u64, 3> buffers = C8MaterialBuffers(material, slot, &index_word);
+                *sample = {.set = true, .step = step, .stage = stage, .slot = slot, .cand = sb->cb.buffer.object, .cand_id = cand_id, .ref = bound, .ref_id = ref_id,
+                           .material = material, .index_word = index_word, .buffers = buffers};
             }
         }
         cand.MixRangeIdentity(range, cand_id);
@@ -5232,6 +5259,7 @@ struct C8GbufState {
     std::atomic<u64> verify_engine_bytes_moved{0}, verify_engine_identity_differs{0};
     std::atomic<u64> material_cb_reread{0}, oc_pick{0};
     std::mutex oc_mutex;
+    std::vector<nlohmann::json> cb_samples; // (oc_mutex) the first engine constant buffer slots whose object differed (C8AdoptEngineRanges)
     std::map<u32, std::pair<u64, u64>> oc_by_key; // outcheck: key (C8GbufOutcheckKey) -> (checks begun, their native draws)
 };
 C8GbufState& C8GB() {
@@ -5655,6 +5683,7 @@ bool C8BuildGbufPass(const GPlan& plan, const C8GbufInputs& in, C8GbufPass& out)
             C8GbufDraw& dr = out.draws[out.count++];
             dr.step = s, dr.triangles = triangles, dr.vs = vs, dr.ps = ps, dr.raster = raster_object, dr.material = material;
             dr.depth_stencil = depth_stencil, dr.stencil_ref = stencil_ref;
+            dr.record = step.record, dr.batch = level.batch, dr.reread_swapped = false, dr.reread_pre = false;
             G::DrawDesc& dd = dr.desc;
             dd.Clear();
             if (level.group) {
@@ -5814,7 +5843,7 @@ void C8GbufDescribeOne(C8GbufDescribed& st, u32 j) {
         C8GB().verify_owned_moved.fetch_add(1, std::memory_order_relaxed);
     }
     G::DrawDesc& dd = dr.desc;
-    if (C8RereadMaterialCb(dr)) {
+    if (!dr.reread_pre && C8RereadMaterialCb(dr)) { // (normally done before the reference draw: C8GbufPreDraw)
         C8GB().material_cb_reread.fetch_add(1, std::memory_order_relaxed);
     }
     Core::C8::DrawRecord& rec = st.recs[j];
@@ -5828,9 +5857,31 @@ void C8GbufDescribeOne(C8GbufDescribed& st, u32 j) {
     if (ok && st.ref != nullptr && st.issued != nullptr && !st.issued->empty() && st.issued->back().first == dr.step && st.issued->back().second != 0 &&
         !st.ref->draws.empty()) {
         u32 moved = 0, differs = 0;
-        C8AdoptEngineRanges(dd, rec, st.ref->draws.back(), st.ref_ctx, moved, differs, dr.material, dr.step);
-        C8GB().verify_engine_bytes_moved.fetch_add(moved, std::memory_order_relaxed);
-        C8GB().verify_engine_identity_differs.fetch_add(differs, std::memory_order_relaxed);
+        C8CbSample sample;
+        C8AdoptEngineRanges(dd, rec, st.ref->draws.back(), st.ref_ctx, moved, differs, dr.material, dr.step, &sample);
+        C8GbufState& c = C8GB();
+        c.verify_engine_bytes_moved.fetch_add(moved, std::memory_order_relaxed);
+        c.verify_engine_identity_differs.fetch_add(differs, std::memory_order_relaxed);
+        if (sample.set) {
+            const auto ring_index = [&](u64 object) -> int {
+                for (int k = 0; k < 3; ++k) {
+                    if (object != 0 && sample.buffers[k] == object) {
+                        return k;
+                    }
+                }
+                return -1;
+            };
+            std::scoped_lock lock{c.oc_mutex};
+            if (c.cb_samples.size() < 16) {
+                c.cb_samples.push_back({{"chunk", st.chunk}, {"step", sample.step}, {"batch", Hex64(dr.batch)}, {"record", Hex64(dr.record)},
+                                        {"stage", sample.stage}, {"slot", sample.slot}, {"cand", Hex64(sample.cand)}, {"cand_id", Hex64(sample.cand_id)},
+                                        {"ref", Hex64(sample.ref)}, {"ref_id", Hex64(sample.ref_id)}, {"material", Hex64(sample.material)},
+                                        {"index_word_now", Hex64(sample.index_word)},
+                                        {"buffers_now", {Hex64(sample.buffers[0]), Hex64(sample.buffers[1]), Hex64(sample.buffers[2])}},
+                                        {"cand_buffer_index_now", ring_index(sample.cand)}, {"ref_buffer_index_now", ring_index(sample.ref)},
+                                        {"reread_before_reference_draw", dr.reread_pre}, {"reread_swapped", dr.reread_swapped}});
+            }
+        }
     }
     st.ok[j] = ok ? 1 : 0;
     st.why[j] = w;
@@ -5851,6 +5902,21 @@ void C8GbufInterleave(void* state, u32 step) {
     C8GbufDescribed& st = *static_cast<C8GbufDescribed*>(state);
     while (st.next < st.pass->count && st.pass->draws[st.next].step <= step) {
         C8GbufDescribeOne(st, st.next++);
+    }
+}
+/// Verify, right before the reference's draw of `step` (its BindMaterial has just read the material's buffer index): the candidate draw of that step reads the
+/// material's buffer now, as the pilot does right before its DrawNative. The engine advances the index (three buffers per slot) while the chunk runs; read
+/// after the reference draw, the candidate could see the next buffer.
+void C8GbufPreDraw(void* state, u32 step) {
+    C8GbufDescribed& st = *static_cast<C8GbufDescribed*>(state);
+    for (u32 j = st.next; j < st.pass->count && st.pass->draws[j].step <= step; ++j) {
+        C8GbufDraw& dr = st.pass->draws[j];
+        if (dr.step == step && !dr.reread_pre) {
+            dr.reread_pre = true;
+            if (C8RereadMaterialCb(dr)) {
+                C8GB().material_cb_reread.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
     }
 }
 
@@ -6217,6 +6283,10 @@ nlohmann::json C8GbufReport() {
                         {"owned_bytes_moved_since_build", v(c.verify_owned_moved)}, {"engine_cb_bytes_moved_between_reads", v(c.verify_engine_bytes_moved)},
                         {"engine_cb_object_differs", v(c.verify_engine_identity_differs)}}},
             {"material_cb_reread", v(c.material_cb_reread)},
+            {"cb_identity_samples", [&] {
+                 std::scoped_lock lock{c.oc_mutex};
+                 return nlohmann::json(c.cb_samples);
+             }()},
             {"views_by_kind", kinds},
             {"by_chunk", chunks},
             {"census_tagged_chunks", v(c.census_tagged_chunks)},
@@ -8645,6 +8715,7 @@ void ParWorkG(ParTask& task, u32 index) {
         t_c8_gdescribed.ref = &c8_ref, t_c8_gdescribed.issued = &c8_issued, t_c8_gdescribed.ref_ctx = args.t.base;
         args.t.c8_interleave = &t_c8_gdescribed;
         args.t.c8_interleave_fn = &C8GbufInterleave;
+        args.t.c8_pre_draw_fn = &C8GbufPreDraw;
     }
     struct C8Scope { // (outside the guarded call: cleared even when the run faults) the reference sink (verify), the stage-0 census tag (the family selected)
         C8Scope(Core::C8::PassRecord* r, bool census) : sink{r != nullptr}, tag{census} {
