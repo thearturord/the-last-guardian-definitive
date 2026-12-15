@@ -127,6 +127,9 @@ enum class NativeWhy : u32 {
 /// user data (BindStage writes the variant's shared flat state). A lean batch opened through Submit with the twin skips the mutex too. CanDrawNative uses the
 /// cache as with the lean row. The work recorded is the plain path's. Report: graphics native.w2 (draws by path, mutex acquisitions, owned blocks by site).
 [[nodiscard]] bool NativeLeanRtOn();
+/// C8 rev. 3 §4 (/c8_bench): native draws by path (lean_append, lean_open_*, rt_free, rt_locked, plain), all threads and par workers (vkb:Pass*) apart; whether
+/// the lean and the RT rows are on (cumulative)
+[[nodiscard]] nlohmann::json NativePathReport();
 /// C8c verify: the candidate's canonical record (no side effect); false: refused
 bool DescribeNative(const DrawDesc& desc, Core::C8::DrawRecord& out);
 /// C8b: native draws whose Submit failed after DrawNative accepted them (DrawNative still returns true: the work may be half built). A diagnostic total

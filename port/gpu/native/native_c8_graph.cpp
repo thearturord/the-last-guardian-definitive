@@ -17,6 +17,7 @@
 #include <nlohmann/json.hpp>
 #include "common/logging/log.h"
 #include "native/native_coord.h"
+#include "native/native_debug_server.h"
 #include "native/native_vkb.h"
 #include "native/native_vkb_stream.h"
 
@@ -94,6 +95,13 @@ struct Trace {
     u64 commit_frame{}, submit_frame{}, fence{};
     u64 actual{};              ///< fence probe: the timeline value the unit's work actually went out with (0: unknown)
     u64 actual_frame{}, complete_frame{}, complete_ns{};
+    // rev. 3 §5: the named release decision (issue 74: the game's graphics submit, SubmitAndFlip) against native readiness (the commit)
+    u64 release_seq0{};      ///< the graphics queue's game releases before the commit
+    u64 game_release_ns{};   ///< the first game graphics release after the commit (the call's time)
+    u64 game_release_frame{};
+    bool game_release_deferred{}; ///< that release's work waited behind another queue's label
+    u64 gpu_submit_ns{};     ///< the vkQueueSubmit2 of the value the unit went out with (fence probe)
+    u8 category{};           ///< 0 steady, 1 within the load window, 2 right after a failed unit
     bool staged{};
     u32 worker{NoWorker}, steps{}, recorded{}, deps{}, waits{};
     St final{St::Declared};
@@ -113,6 +121,7 @@ struct Rec {
     bool fenced{};
     bool probe_done{};
     bool slack_noted{};
+    bool release_lost{};
     u32 recorded{};
     std::shared_ptr<std::atomic<u64>> probe; ///< staged units: the value (or ticket) the probe job recorded; 0 until it ran
     Trace tr;
@@ -168,6 +177,16 @@ public:
         if (live) {
             be.stage_begin = LiveStageBegin, be.stage_commit = LiveStageCommit, be.stage_discard = LiveStageDiscard, be.flush_batch = LiveFlushBatch;
             be.resolve = LiveResolve;
+            be.release_seq = [] { return Core::Vkb::Stream::GameReleaseSeq(0); };
+            be.release_after = [](u64 seq, u64& ns, bool& deferred) {
+                Core::Vkb::Stream::ReleaseMark m;
+                if (!Core::Vkb::Stream::GameReleaseAfter(0, seq, m)) {
+                    return false;
+                }
+                ns = m.ns, deferred = m.deferred;
+                return true;
+            };
+            be.gpu_submit_ns = [](u64 value, u64& ns) { return Core::Vkb::Stream::GpuSubmitNs(value, ns); };
             const char* fp = std::getenv("TLG_C8_FENCE_PROBE");
             be.probe = fp != nullptr && fp[0] == '0' ? nullptr : LiveProbe;
             const char* e = std::getenv("TLG_C8_INJECT_FAIL");
@@ -190,6 +209,14 @@ public:
     std::vector<u64> signalled;
     u64 next_id{1}, epoch{}, load_frame{};
     u32 consecutive_failures{};
+    bool last_unit_failed{};
+    // rev. 3 §5 (evidence only): per category (0 steady, 1 load window, 2 after a failure)
+    struct ReleaseStats {
+        u64 units{}, native_earlier{}, earlier_sum_ns{}, earlier_max_ns{}, game_waited_for_unit{}, waited_sum_ns{}, waited_max_ns{}, deferred{}, lost{};
+        std::array<u64, 4> lag_flips{}; ///< game release frame - commit frame: 0, 1, 2, more
+        u64 gpu_n{}, release_to_gpu_sum_ns{}, commit_to_gpu_sum_ns{}, commit_to_gpu_max_ns{};
+    };
+    std::array<ReleaseStats, 3> release_stats{};
     bool blocked{};
     std::string block_reason;
     std::deque<Trace> done;
@@ -490,10 +517,15 @@ public:
             if (st == St::Committed || st == St::Partial) {
                 r->tr.commit_ns = NowNs();
                 r->tr.commit_frame = be.frame();
+                r->tr.release_seq0 = be.release_seq != nullptr ? be.release_seq() : 0;
+                r->tr.category = r->tr.commit_frame <= load_frame + LoadWindowFlips ? 1 : last_unit_failed ? 2 : 0;
             }
             r->retire = r->retire || !u.hold || Failed(st);
             if (Failed(st)) {
                 CascadeLocked(r->id);
+            }
+            if (st != St::Cancelled) {
+                last_unit_failed = st != St::Committed;
             }
             if (st == St::Committed || st == St::Partial) {
                 r->tr.staged = staged;
@@ -532,6 +564,7 @@ public:
             out.reason = "cancelled", out.fallback = true;
             return finish(St::Cancelled, RecordStatus::Cancelled);
         }
+        const u64 t_pre = NowNs();
         bool pre_ok = !(live && epoch != 0 && u.version.load_epoch != epoch);
         if (!pre_ok) {
             why = "stale_epoch";
@@ -569,6 +602,10 @@ public:
         if (r->cancel.load(std::memory_order_acquire)) {
             out.reason = "cancelled", out.fallback = true;
             return finish(St::Cancelled, RecordStatus::Cancelled);
+        }
+        const u64 t_steps = NowNs();
+        if (live) {
+            Bench::Add(Bench::Phase::Preflight, t_steps - t_pre);
         }
         // ---- the steps, in order, into the private stage; commit at one stream position or discard
         const u32 inject_at = inject == 0 || n_draw == 0 ? ~0u : n_pre + (inject == 1 ? 0 : inject == 2 ? n_draw / 2 : n_draw - 1);
@@ -637,6 +674,10 @@ public:
             }
             return finish(St::Partial, RecordStatus::Partial);
         }
+        const u64 t_commit = NowNs();
+        if (live) {
+            Bench::Add(Bench::Phase::Record, t_commit - t_steps);
+        }
         if (staged) {
             if (be.flush_batch != nullptr) {
                 be.flush_batch(); // (the unit's last lean rows into the stage)
@@ -652,6 +693,9 @@ public:
                 std::scoped_lock lock{m};
                 ++stage_split; // (a placeholder bypassed the stage: committed, but not at one position; counted, must be 0)
             }
+        }
+        if (live) {
+            Bench::Add(Bench::Phase::Commit, NowNs() - t_commit);
         }
         return finish(St::Committed, RecordStatus::Committed);
     }
@@ -737,6 +781,38 @@ public:
                 if (r.recorded == 0) {
                     release = r.retire;
                 } else {
+                    if (be.release_after != nullptr && r.tr.game_release_ns == 0 && !r.release_lost) { // the named decision's time (issue 74 graphics release)
+                        u64 ns = 0;
+                        bool deferred = false;
+                        if (be.release_after(r.tr.release_seq0, ns, deferred)) {
+                            r.tr.game_release_ns = ns, r.tr.game_release_frame = frame, r.tr.game_release_deferred = deferred;
+                            ReleaseStats& rs = release_stats[r.tr.category];
+                            ++rs.units;
+                            rs.deferred += deferred ? 1 : 0;
+                            ++rs.lag_flips[std::min<u64>(frame - r.tr.commit_frame, 3)];
+                            if (ns >= r.tr.commit_ns) { // native readiness (the commit) came first: the release decision held the unit this long
+                                const u64 d = ns - r.tr.commit_ns;
+                                ++rs.native_earlier, rs.earlier_sum_ns += d, rs.earlier_max_ns = std::max(rs.earlier_max_ns, d);
+                            } else { // the game's submit came first: the stream waited at the unit's placeholder (the unit was on the release's path)
+                                const u64 d = r.tr.commit_ns - ns;
+                                ++rs.game_waited_for_unit, rs.waited_sum_ns += d, rs.waited_max_ns = std::max(rs.waited_max_ns, d);
+                            }
+                        } else if (frame > r.tr.commit_frame + 32) {
+                            r.release_lost = true; // (out of the release ring: counted)
+                            ++release_stats[r.tr.category].lost;
+                        }
+                    }
+                    if (be.gpu_submit_ns != nullptr && r.tr.gpu_submit_ns == 0 && r.tr.actual != 0) {
+                        u64 ns = 0;
+                        if (be.gpu_submit_ns(r.tr.actual, ns)) {
+                            r.tr.gpu_submit_ns = ns;
+                            ReleaseStats& rs = release_stats[r.tr.category];
+                            ++rs.gpu_n;
+                            rs.release_to_gpu_sum_ns += r.tr.game_release_ns != 0 && ns > r.tr.game_release_ns ? ns - r.tr.game_release_ns : 0;
+                            const u64 c2g = ns > r.tr.commit_ns ? ns - r.tr.commit_ns : 0;
+                            rs.commit_to_gpu_sum_ns += c2g, rs.commit_to_gpu_max_ns = std::max(rs.commit_to_gpu_max_ns, c2g);
+                        }
+                    }
                     if (r.tr.submit_frame == 0 && frame > r.tr.commit_frame) { // the game's submit that released the work went (issue 74)
                         r.tr.submit_frame = frame, r.tr.submit_ns = NowNs();
                         const u64 early = r.tr.submit_ns > r.tr.commit_ns ? r.tr.submit_ns - r.tr.commit_ns : 0;
@@ -840,6 +916,30 @@ public:
                             {"value_known_after_flips", lag_known_flips}, {"completed_after_flips", lag_complete_flips},
                             {"complete_after_commit_mean_us", probes_resolved ? complete_ns_sum / probes_resolved / 1000 : 0},
                             {"complete_after_commit_max_us", complete_ns_max / 1000}};
+        {
+            nlohmann::json rel = nlohmann::json::object();
+            constexpr const char* names[] = {"steady", "load_window", "after_failure"};
+            for (u32 i = 0; i < 3; ++i) {
+                const ReleaseStats& rs = release_stats[i];
+                rel[names[i]] = {{"units", rs.units},
+                                 {"native_ready_first", rs.native_earlier},
+                                 {"held_by_release_mean_us", rs.native_earlier ? rs.earlier_sum_ns / rs.native_earlier / 1000 : 0},
+                                 {"held_by_release_max_us", rs.earlier_max_ns / 1000},
+                                 {"release_waited_for_unit", rs.game_waited_for_unit},
+                                 {"waited_mean_us", rs.game_waited_for_unit ? rs.waited_sum_ns / rs.game_waited_for_unit / 1000 : 0},
+                                 {"waited_max_us", rs.waited_max_ns / 1000},
+                                 {"release_deferred_by_label", rs.deferred},
+                                 {"release_frame_minus_commit_frame", {{"0", rs.lag_flips[0]}, {"1", rs.lag_flips[1]}, {"2", rs.lag_flips[2]}, {"more", rs.lag_flips[3]}}},
+                                 {"lost", rs.lost},
+                                 {"gpu_submits", rs.gpu_n},
+                                 {"release_to_gpu_submit_mean_us", rs.gpu_n ? rs.release_to_gpu_sum_ns / rs.gpu_n / 1000 : 0},
+                                 {"commit_to_gpu_submit_mean_us", rs.gpu_n ? rs.commit_to_gpu_sum_ns / rs.gpu_n / 1000 : 0},
+                                 {"commit_to_gpu_submit_max_us", rs.commit_to_gpu_max_ns / 1000}};
+            }
+            j["release_decision"] = {{"decision", "issue74.graphics_release_at_SubmitAndFlip (Stream::SubmitQueue(0)); evidence only, nothing replaced"},
+                                     {"native_readiness", "the unit's commit (declared prerequisites committed, external waits signalled, staged jobs in the stream)"},
+                                     {"by_category", rel}};
+        }
         j["would_release_early"] = {{"units", early_n}, {"mean_us", early_n ? early_sum_ns / early_n / 1000 : 0}, {"max_us", early_max_ns / 1000}};
         nlohmann::json tr = nlohmann::json::array();
         const auto rel = [](u64 t, u64 base) -> s64 { return t == 0 || base == 0 ? -1 : static_cast<s64>((t - base) / 1000); };
@@ -851,7 +951,9 @@ public:
                           {"assigned_us", rel(t.assigned_ns, b)}, {"first_record_us", rel(t.first_record_ns, b)}, {"commit_us", rel(t.commit_ns, b)},
                           {"submit_us", rel(t.submit_ns, b)}, {"released_us", rel(t.released_ns, b)}, {"commit_frame", t.commit_frame},
                           {"submit_frame", t.submit_frame}, {"fence", t.fence},
-                          {"actual", t.actual}, {"actual_frame", t.actual_frame}, {"complete_frame", t.complete_frame}, {"staged", t.staged}});
+                          {"actual", t.actual}, {"actual_frame", t.actual_frame}, {"complete_frame", t.complete_frame}, {"staged", t.staged},
+                          {"game_release_us", rel(t.game_release_ns, b)}, {"game_release_frame", t.game_release_frame},
+                          {"game_release_deferred", t.game_release_deferred}, {"gpu_submit_us", rel(t.gpu_submit_ns, b)}, {"category", t.category}});
         }
         j["traces"] = tr;
         return j;
@@ -1330,3 +1432,70 @@ std::string SelfTest() {
 }
 
 } // namespace Core::C8::Graph
+
+// ------------------------------------------------------------------------------------------------ C8 rev. 3 §4: /c8_bench
+namespace Core::C8::Bench {
+namespace {
+struct PhaseStat {
+    std::atomic<u64> n{0}, ns{0}, max_ns{0};
+};
+std::array<PhaseStat, static_cast<size_t>(Phase::Count)> phases{};
+constexpr const char* PhaseNames[] = {"kick_scan", "kick_publish", "kick_build", "kick_declare", "worker_preflight", "worker_record", "worker_commit"};
+static_assert(std::size(PhaseNames) == static_cast<size_t>(Phase::Count));
+std::mutex sections_mutex;
+std::vector<std::pair<const char*, nlohmann::json (*)()>> sections;
+u64 Now() {
+    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+} // namespace
+void Add(Phase p, u64 ns) {
+    PhaseStat& st = phases[static_cast<size_t>(p)];
+    st.n.fetch_add(1, std::memory_order_relaxed);
+    st.ns.fetch_add(ns, std::memory_order_relaxed);
+    for (u64 m = st.max_ns.load(std::memory_order_relaxed); ns > m && !st.max_ns.compare_exchange_weak(m, ns, std::memory_order_relaxed);) {
+    }
+}
+Scope::Scope(Phase p) : phase(p), t0(Now()) {}
+Scope::~Scope() {
+    Add(phase, Now() - t0);
+}
+void AddSection(const char* name, nlohmann::json (*fn)()) {
+    std::scoped_lock lock{sections_mutex};
+    for (const auto& [n, f] : sections) {
+        if (std::strcmp(n, name) == 0) {
+            return;
+        }
+    }
+    sections.emplace_back(name, fn);
+}
+nlohmann::json Report() {
+    nlohmann::json j;
+    nlohmann::json ph = nlohmann::json::object();
+    for (size_t i = 0; i < phases.size(); ++i) {
+        ph[PhaseNames[i]] = {{"n", phases[i].n.load()}, {"ns", phases[i].ns.load()}, {"max_us", phases[i].max_ns.load() / 1000}};
+    }
+    j["phases"] = ph;
+    const nlohmann::json g = Graph::Report();
+    j["units"] = {{"declared", g.value("declared", 0)}, {"record", g.value("record", nlohmann::json::object())}, {"refused", g.value("refused", nlohmann::json::object())},
+                  {"cancelled", g.value("cancelled", 0)}, {"blocked", g.value("blocked", false)}, {"staging", g.value("staging", nlohmann::json::object())}};
+    j["native_paths"] = Vkb::Graphics::NativePathReport(); // which native path the draws took, worker threads (vkb:Pass*) apart
+    std::vector<std::pair<const char*, nlohmann::json (*)()>> copy;
+    {
+        std::scoped_lock lock{sections_mutex};
+        copy = sections;
+    }
+    for (const auto& [name, fn] : copy) {
+        j[name] = fn();
+    }
+    return j;
+}
+void RegisterEndpoint() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        Core::DebugServer::Register("/c8_bench",
+                                    "C8 rev3 benchmark block (cumulative; read once per window outside the timing): ParKick phase costs, worker preflight / record / "
+                                    "commit, graph units and fallbacks, native draw paths by thread kind, sections other modules add",
+                                    [](const Core::DebugServer::Params&) -> nlohmann::json { return Report(); });
+    });
+}
+} // namespace Core::C8::Bench

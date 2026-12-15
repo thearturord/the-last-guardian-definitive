@@ -1273,7 +1273,8 @@ void RegisterEndpoint() {
                                         }
                                         return out;
                                     });
-        Core::C8::Verify::RegisterEndpoint(); // (C8v: /c8_verify; also registered at its first use)
+        Core::C8::Verify::RegisterEndpoint();
+        Core::C8::Bench::RegisterEndpoint(); // (rev3: /c8_bench, the paired comparison counters) // (C8v: /c8_verify; also registered at its first use)
         Core::DebugServer::Register("/c8_graph", "C8 rev3 graph units (TLG_C8_SPOT_VIEW=1): readiness, assignment, recording, retirement trace; ?selftest=1 runs the offline cases",
                                     [](const Core::DebugServer::Params& params) -> nlohmann::json {
                                         nlohmann::json out = Core::C8::Graph::Report();

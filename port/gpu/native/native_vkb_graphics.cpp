@@ -6012,8 +6012,17 @@ std::atomic<u64> c_native_lean_opened{0}, c_native_lean_not_eligible{0}, c_nativ
 enum class NativePath : u32 { LeanAppend, LeanOpenLocked, LeanOpenFree, RtFree, RtLocked, Plain, Count };
 constexpr std::array<const char*, static_cast<size_t>(NativePath::Count)> NativePathNames{"lean_append", "lean_open_locked", "lean_open_free", "rt_free", "rt_locked", "plain"};
 std::array<std::atomic<u64>, static_cast<size_t>(NativePath::Count)> c_native_path{};
+std::array<std::atomic<u64>, static_cast<size_t>(NativePath::Count)> c_native_path_worker{}; ///< C8 rev. 3 §4: the same, on the par workers (vkb:Pass*)
+/// C8 rev. 3 §4: this thread is a par worker (its name starts with vkb:Pass; looked at once per thread)
+bool OnParWorker() {
+    thread_local const s8 worker = Common::GetCurrentThreadName().rfind("vkb:Pass", 0) == 0 ? 1 : 0;
+    return worker != 0;
+}
 inline void NotePath(NativePath p) {
     c_native_path[static_cast<size_t>(p)].fetch_add(1, std::memory_order_relaxed);
+    if (OnParWorker()) {
+        c_native_path_worker[static_cast<size_t>(p)].fetch_add(1, std::memory_order_relaxed);
+    }
 }
 std::atomic<u64> c_native_rt_not_eligible{0}, c_native_rt_refused{0};
 /// C8d (P-A5): a native draw as a lean row. Taken where a captured draw would take its record-mode twin (a record pass, an indexed or indirect draw, no
@@ -6126,6 +6135,15 @@ bool DrawNativeRt(const DrawDesc& desc, Site site) {
 }
 } // namespace
 
+nlohmann::json NativePathReport() {
+    nlohmann::json all = nlohmann::json::object(), worker = nlohmann::json::object();
+    for (size_t i = 0; i < c_native_path.size(); ++i) {
+        all[NativePathNames[i]] = c_native_path[i].load(std::memory_order_relaxed);
+        worker[NativePathNames[i]] = c_native_path_worker[i].load(std::memory_order_relaxed);
+    }
+    return {{"all_threads", all}, {"par_workers", worker}, {"lean", NativeLeanOn()}, {"lean_rt", NativeLeanRtOn()},
+            {"submit_failed", c_native_submit_failed.load(std::memory_order_relaxed)}};
+}
 bool NativeLeanOn() {
     static const bool on = [] { const char* e = std::getenv("TLG_C8_NATIVE_LEAN"); return e != nullptr && e[0] == '1'; }();
     return on;

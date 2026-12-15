@@ -458,6 +458,20 @@ struct StageResult {
 StageResult StageCommit();
 u32 StageDiscard(); ///< returns the jobs dropped
 [[nodiscard]] nlohmann::json StageReport();
+/// C8 rev. 3 §5 (evidence only; nothing here changes a release): the game's releases of its queues (issue 74: SubmitQueue, the graphics queue's at
+/// SubmitAndFlip, a compute queue's at its kick) and when submission values reached the GPU queue
+struct ReleaseMark {
+    u64 seq{};   ///< per queue, 1, 2, ...
+    u64 ns{};    ///< steady clock at the game's submit call (the release decision)
+    u64 value{}; ///< the timeline value the release handed out
+    u32 queue{};
+    bool deferred{}; ///< part of the released work still waited behind another queue's label (released later, at that queue's submit)
+};
+[[nodiscard]] u64 GameReleaseSeq(u32 queue);
+/// The first release of `queue` after its release number `seq` still in the ring (the last 256 releases of all queues)
+[[nodiscard]] bool GameReleaseAfter(u32 queue, u64 seq, ReleaseMark& out);
+/// When the submission carrying `value` went to vkQueueSubmit2 (the first submitted value >= `value` in the last 1024)
+[[nodiscard]] bool GpuSubmitNs(u64 value, u64& ns);
 /// The GDS stand-in (64 KiB, device local), a 64 KiB zero-initialised buffer for empty buffer slots, and a 1x1 image view in the general layout for empty image slots
 [[nodiscard]] vk::Buffer GdsBuffer();
 /// Kill-experiment TLG_VKB_HOST_SCRATCH=1 (wrong picture, fps bound only): a 256 MiB zeroed device-local buffer that stands in for every engine buffer read in place

@@ -174,6 +174,10 @@ struct Backend {
     /// Fence probe: enqueue (into the open stage) a job that stores the timeline value (or ticket) its recording goes out with into *slot
     void (*probe)(std::shared_ptr<std::atomic<u64>> slot){};
     u64 (*resolve)(u64 value_or_ticket){}; ///< Stream::ResolveValue (~0: not known yet)
+    /// rev. 3 §5 evidence (Stream::GameReleaseSeq / GameReleaseAfter / GpuSubmitNs for the graphics queue); null: not logged
+    u64 (*release_seq)(){};
+    bool (*release_after)(u64 seq, u64& ns, bool& deferred){};
+    bool (*gpu_submit_ns)(u64 value, u64& ns){};
 };
 /// Fault injection (TLG_C8_INJECT_FAIL=first|middle|last): 0 off, 1 the first draw, 2 the middle draw (n / 2), 3 the last draw fails as a drop
 void SetInjectFail(u32 where);
@@ -190,3 +194,30 @@ void SetWorkers(u32 n);
 [[nodiscard]] std::string SelfTest();
 
 } // namespace Core::C8::Graph
+
+/// C8 rev. 3 §4 benchmark block (/c8_bench): what actually ran on the measured path, read once per window outside the timing (cumulative; the harness takes
+/// before/after differences). Always on (a few steady-clock reads per unit); no switch of its own.
+namespace Core::C8::Bench {
+enum class Phase : u8 {
+    KickScan,      ///< render thread, ParKick: the spot view's scan (P)
+    KickPublish,   ///< render thread, ParKick: PublishSpot (P)
+    KickBuild,     ///< render thread, ParKick: BuildSpotPlan (P)
+    KickDeclare,   ///< render thread, ParKick: Graph::Declare (P)
+    Preflight,     ///< worker: the graph's preflight of a unit
+    Record,        ///< worker: the unit's steps (DrawNativeEx into the stage)
+    Commit,        ///< worker: flush + probe + StageCommit
+    Count
+};
+void Add(Phase p, u64 ns);
+/// RAII timer for one phase
+struct Scope {
+    explicit Scope(Phase p);
+    ~Scope();
+    Phase phase;
+    u64 t0;
+};
+/// Another module's compact section (name: static storage; called at each /c8_bench read)
+void AddSection(const char* name, nlohmann::json (*fn)());
+void RegisterEndpoint();
+[[nodiscard]] nlohmann::json Report();
+} // namespace Core::C8::Bench

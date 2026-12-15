@@ -381,7 +381,26 @@ void TraceDone(Splice* sp) {
     }
     r.next = (r.next + 1) % 4096;
 }
+/// C8 rev. 3 §5 (evidence only): when each submission value reached vkQueueSubmit2 (ring of the last 1024) and each game release (ring of the last 256)
+struct GpuSubmitMark {
+    u64 value{}, ns{};
+};
+std::mutex release_marks_mutex;
+std::array<GpuSubmitMark, 1024> gpu_submit_marks{};
+u64 gpu_submit_count = 0; ///< (release_marks_mutex)
+std::array<ReleaseMark, 256> release_marks{};
+std::array<u64, 65> release_seq{}; ///< (release_marks_mutex) per game queue: releases so far
+u64 release_count = 0;             ///< (release_marks_mutex)
+u64 MarkNs() {
+    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+void NoteGpuSubmit(u64 value) {
+    const u64 now = MarkNs();
+    std::scoped_lock lock{release_marks_mutex};
+    gpu_submit_marks[gpu_submit_count++ % gpu_submit_marks.size()] = {value, now};
+}
 void TraceSubmitted(u64 value) {
+    NoteGpuSubmit(value);
     if (Core::QueryTrace::On()) {
         Core::QueryTrace::NoteQueueSubmit(value);
     }
@@ -4672,6 +4691,35 @@ u32 StageDiscard() {
     jobs.clear(); // (each job's RingPins releases its never-recorded ring sections, D24)
     return n;
 }
+u64 GameReleaseSeq(u32 queue) {
+    std::scoped_lock lock{release_marks_mutex};
+    return queue <= 64 ? release_seq[queue] : 0;
+}
+bool GameReleaseAfter(u32 queue, u64 seq, ReleaseMark& out) {
+    std::scoped_lock lock{release_marks_mutex};
+    const u64 n = std::min<u64>(release_count, release_marks.size());
+    bool found = false;
+    for (u64 i = 0; i < n; ++i) {
+        const ReleaseMark& m = release_marks[(release_count - n + i) % release_marks.size()];
+        if (m.queue == queue && m.seq > seq && (!found || m.seq < out.seq)) {
+            out = m, found = true;
+        }
+    }
+    return found;
+}
+bool GpuSubmitNs(u64 value, u64& ns) {
+    std::scoped_lock lock{release_marks_mutex};
+    const u64 n = std::min<u64>(gpu_submit_count, gpu_submit_marks.size());
+    for (u64 i = 0; i < n; ++i) { // (oldest first: the first submission whose value reaches `value` carried it)
+        const GpuSubmitMark& m = gpu_submit_marks[(gpu_submit_count - n + i) % gpu_submit_marks.size()];
+        if (m.value >= value) {
+            ns = m.ns;
+            return true;
+        }
+    }
+    return false;
+}
+
 nlohmann::json StageReport() {
     return {{"begun", c_stage_begun.load()},         {"refused", c_stage_refused.load()},       {"commits", c_stage_commits.load()},
             {"commit_jobs", c_stage_commit_jobs.load()}, {"into_sink", c_stage_into_sink.load()}, {"discards", c_stage_discards.load()},
@@ -4700,8 +4748,15 @@ void SubmitQueue(u32 queue, std::function<void(u64)> done) {
         done(Submit(queue));
         return;
     }
+    const u64 release_ns = MarkNs();
     Snapshot snap{};
     const u64 value = SubmitImpl(queue, &snap);
+    {
+        std::scoped_lock lock{release_marks_mutex};
+        const u64 seq = ++release_seq[queue];
+        const bool deferred = snap.seq >= snap.oldest_waiting[queue]; // (part of its work waits behind another queue's label: SubmitQueue's own test)
+        release_marks[release_count++ % release_marks.size()] = {.seq = seq, .ns = release_ns, .value = value, .queue = queue, .deferred = deferred};
+    }
     std::vector<std::function<void(u64)>> ready;
     {
         std::scoped_lock lock{done_mutex};
