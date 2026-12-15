@@ -6157,6 +6157,7 @@ struct Saved {
     u64 view_id{};
     // C8f (F6): a buffer target (no image, no shadow image: its S1 copy is in the check's readback buffer at + 3 x half + the plane's offset)
     bool is_buffer{};
+    u32 multiset{}; ///< C8f: Target::multiset_dwords
     vk::Buffer buf{};
     u64 buf_offset{};
     vk::Image image{}; ///< the engine's
@@ -6188,8 +6189,32 @@ struct Diff {
     u32 width{}, height{}, layer{}, x{}, y{};
     u32 texel{};
     std::array<u8, 16> ref{}, native{};
+    // C8f: a buffer target's difference: dwords differing, the first and last of them, and the smallest aligned power-of-two segment (in dwords) at which
+    // every segment holds the same multiset on both sides (0: none, not even the whole range: values differ, not only their order)
+    bool buffer{};
+    u64 differing_dwords{}, first_dword{}, last_dword{};
+    u32 multiset_segment{};
 };
 enum class Step : u8 { Save, Reference, Finish, Abort };
+
+/// C8f: true when every aligned segment of `seg` dwords of `a` and `b` (`count` dwords) holds the same values in any order
+bool SegmentsSameMultiset(const u32* a, const u32* b, u64 count, u64 seg) {
+    std::vector<u32> x, y;
+    for (u64 at = 0; at < count; at += seg) {
+        const u64 n = std::min<u64>(seg, count - at);
+        if (std::memcmp(a + at, b + at, n * 4) == 0) {
+            continue;
+        }
+        x.assign(a + at, a + at + n);
+        y.assign(b + at, b + at + n);
+        std::sort(x.begin(), x.end());
+        std::sort(y.begin(), y.end());
+        if (x != y) {
+            return false;
+        }
+    }
+    return true;
+}
 } // namespace
 
 struct Check {
@@ -6225,6 +6250,9 @@ struct State {
     /// C8d: the results by Meta::view (the G-buffer's diagnostic key, C8GbufOutcheckKey; other families their view): equal_changed, equal_unchanged,
     /// different, control_caught, control_missed_changed, control_missed_unchanged (mutex)
     std::map<u64, std::array<u64, 6>> by_view;
+    /// C8f: buffer planes that differed, by the smallest multiset segment (dwords; 0: values differ) (mutex); planes a multiset compare found equal
+    std::map<u32, u64> buffer_segments;
+    std::atomic<u64> multiset_equal_planes{0};
     std::atomic<u64> bytes_copied{0}, bytes_compared{0}, shadows_made{0}, shadows_retired{0}, compare_us{0};
 };
 State& O() {
@@ -6502,6 +6530,39 @@ void Compare(Check& c) {
             if (std::memcmp(r, n, p.bytes) == 0) {
                 continue;
             }
+            if (t.is_buffer) { // C8f: what kind of difference (values, or their order only), and the multiset compare when the target asks for it
+                const auto* rw = reinterpret_cast<const u32*>(r);
+                const auto* nw = reinterpret_cast<const u32*>(n);
+                const u64 count = p.bytes / 4;
+                u32 segment = 0;
+                for (u64 seg = 1; segment == 0; seg *= 2) {
+                    if (SegmentsSameMultiset(rw, nw, count, seg)) {
+                        segment = static_cast<u32>(std::min<u64>(seg, count));
+                    }
+                    if (seg >= count) {
+                        break;
+                    }
+                }
+                {
+                    std::scoped_lock lock{s.mutex};
+                    ++s.buffer_segments[segment];
+                }
+                if (t.multiset != 0 && SegmentsSameMultiset(rw, nw, count, t.multiset)) {
+                    s.multiset_equal_planes.fetch_add(1, std::memory_order_relaxed);
+                    continue; // (equal under the target's compare)
+                }
+                if (!have_first) {
+                    u64 differing = 0, first_at = 0, last_at = 0;
+                    for (u64 i = 0; i < count; ++i) {
+                        if (rw[i] != nw[i]) {
+                            first_at = differing++ == 0 ? i : first_at;
+                            last_at = i;
+                        }
+                    }
+                    first.buffer = true, first.differing_dwords = differing, first.first_dword = first_at, first.last_dword = last_at;
+                    first.multiset_segment = segment;
+                }
+            }
             same = false;
             u64 differing = 0;
             const u64 count = p.bytes / p.texel;
@@ -6514,6 +6575,8 @@ void Compare(Check& c) {
                     Diff d{.meta = c.meta, .view_id = t.view_id, .format = t.format, .stencil = p.aspect == vk::ImageAspectFlagBits::eStencil, .width = t.width,
                            .height = t.height, .layer = static_cast<u32>(i / per_layer), .x = static_cast<u32>(i % per_layer % t.width),
                            .y = static_cast<u32>(i % per_layer / t.width), .texel = std::min<u32>(p.texel, 16)};
+                    d.buffer = first.buffer, d.differing_dwords = first.differing_dwords, d.first_dword = first.first_dword, d.last_dword = first.last_dword;
+                    d.multiset_segment = first.multiset_segment; // (C8f: set just above for a buffer target)
                     std::memcpy(d.ref.data(), r + i * p.texel, d.texel);
                     std::memcpy(d.native.data(), n + i * p.texel, d.texel);
                     first = d;
@@ -6710,6 +6773,22 @@ u32 ShadowFor(State& s, const Saved& t, u64 readback_more, bool& fresh, const ch
 
 /// The copy description of one target (no side effects). False: `why`.
 bool Describe(const Target& in, Saved& t, const char*& why) {
+    if (in.gds) { // C8f: a range of the GDS stand-in
+        if (in.size == 0 || (in.size & 3) != 0 || in.offset + in.size > (64u << 10) || (in.offset & 3) != 0) {
+            why = "gds_range";
+            return false;
+        }
+        t.is_buffer = true;
+        t.multiset = 0;
+        t.view_id = 0x6d5; // ("GDS")
+        t.buf = GdsBuffer();
+        t.buf_offset = in.offset;
+        t.format = vk::Format::eR32Uint;
+        t.width = static_cast<u32>(in.size / 4), t.height = 1, t.layers = 1;
+        t.plane_count = 1;
+        t.planes[0] = {.aspect = vk::ImageAspectFlagBits::eColor, .texel = 4};
+        return true;
+    }
     if (in.buffer != 0) { // C8f (F6): a buffer range, compared as dwords (texel 4, one row)
         Core::Vkb::BufferWindow w;
         if (in.size == 0 || (in.size & 3) != 0 || !Core::Vkb::BufferOfObject(in.buffer, in.offset, in.size, w)) {
@@ -6721,6 +6800,7 @@ bool Describe(const Target& in, Saved& t, const char*& why) {
             return false;
         }
         t.is_buffer = true;
+        t.multiset = in.multiset_dwords;
         t.view_id = in.buffer;
         t.buf = w.buffer;
         t.buf_offset = w.offset;
@@ -6915,6 +6995,10 @@ nlohmann::json Report() {
                          {"y", d.y},
                          {"ref", HexBytes(d.ref.data(), d.texel)},
                          {"native", HexBytes(d.native.data(), d.texel)}});
+        if (d.buffer) {
+            first.back()["buffer"] = {{"differing_dwords", d.differing_dwords}, {"first_dword", d.first_dword}, {"last_dword", d.last_dword},
+                                      {"multiset_segment_dwords", d.multiset_segment}};
+        }
     }
     u32 shadows = 0;
     for (const Shadow& e : s.pool) {
@@ -6945,6 +7029,14 @@ nlohmann::json Report() {
                  }
                  return j;
              }()},
+            {"buffer_differences_by_multiset_segment", [&] {
+                 nlohmann::json j = nlohmann::json::object();
+                 for (const auto& [seg, n] : s.buffer_segments) {
+                     j[std::to_string(seg)] = n;
+                 }
+                 return j;
+             }()},
+            {"buffer_planes_equal_as_multiset", v(s.multiset_equal_planes)},
             {"skipped_by_reason", s.skipped},
             {"dropped_by_reason", s.dropped},
             {"bytes_copied", v(s.bytes_copied)},

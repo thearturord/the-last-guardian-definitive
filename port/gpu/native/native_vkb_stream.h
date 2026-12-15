@@ -488,6 +488,12 @@ struct Target {
     /// a range the CPU sees in place is refused: buffer_in_place). Saved into the check's own readback buffer; compared exactly, as dwords.
     u64 buffer{};
     u64 offset{}, size{};
+    /// C8f: a range of the GDS stand-in instead (`offset`, `size` inside its 64 KiB; a pass's own append counter range only: other ranges may belong to
+    /// work of other threads between the steps)
+    bool gds{};
+    /// C8f: a buffer target compared in aligned segments of this many dwords, each as a sorted multiset (0: exact). For lists a pass appends to with atomics
+    /// (their order is not deterministic); the report's buffer diagnostics name the segment size at which a difference is a permutation only.
+    u32 multiset_dwords{};
 };
 struct Meta {
     u64 frame{};     ///< presents so far

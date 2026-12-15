@@ -438,6 +438,11 @@ struct C8TcState {
     std::atomic<u64> adapter_setters{0}, adapter_update{0};
     std::atomic<u64> oc_seen{0}, oc_sampled{0}, oc_native_passes{0}, oc_aa_passes{0}, oc_aborted{0};
     std::array<std::atomic<u64>, static_cast<size_t>(CP::NativeWhy::Count)> refusals{}; // CanDispatchNative before the pass (pilot), by reason
+    // the A/A question (c8f tcaa): per dispatch, the reference records that bind the GDS stand-in (an append counter there is state the six buffer targets do
+    // not hold) and that carry GDS initial counts (state word 5: the counter base, only with inits)
+    std::array<std::atomic<u64>, 3> ref_gds_bound{}, ref_gds_inits{};
+    std::atomic<u64> oc_gds_targets{0}, oc_multiset_targets{0}, oc_describe_refused{0};
+    nlohmann::json oc_last_targets = nlohmann::json::array(); // (mutex) the last check's targets: UAV index (0 .. 5: + 0x70, 0x98, 0x80, 0x20, 0x48, 0x50) or gds
     std::mutex mutex;
     std::map<u32, u64> diff_offsets; // the first differing context offset of a boundary difference -> dispatches (at most 64 offsets)
 };
@@ -595,6 +600,15 @@ void C8TcAfter(C8TcRun& run, u32 i) {
             z.variant_missing.fetch_add(1, std::memory_order_relaxed);
         }
     }
+    if (captured) {
+        const CC::DrawRecord& r = run.ref->draws[run.records_before];
+        bool gds = false;
+        for (u32 b = 0; b < r.binding_count && b < r.bindings.size(); ++b) {
+            gds |= r.bindings[b].slot == 0x700 && r.bindings[b].kind == static_cast<u8>(CC::BindKind::Other);
+        }
+        z.ref_gds_bound[i].fetch_add(gds ? 1 : 0, std::memory_order_relaxed);
+        z.ref_gds_inits[i].fetch_add(r.state_count > 5 && r.state[5] != 0 ? 1 : 0, std::memory_order_relaxed);
+    }
     if (captured && (have || placeholder)) {
         put(run.ref_out, run.ref->draws[run.records_before]);
         put(run.cand_out, described);
@@ -715,14 +729,52 @@ Core::Vkb::Stream::Outcheck::Check* C8TcOutcheckBegin(C8TcRun& run, u64 cull, co
             }
         }
     }
-    std::array<O::Target, 6> targets{};
+    // does any of the three bind the GDS stand-in (an append counter): then the pass's counter range is a target too (saved, restored, compared), so that
+    // the second pass (native, or A/A) appends from the same start. The descriptions say it (DescribeNative: the variant's GDS binding, slot 0x700).
+    bool gds = false;
+    for (u32 i = 0; i < 3; ++i) {
+        thread_local CC::DrawRecord rec;
+        rec = CC::DrawRecord{};
+        if (!CP::DescribeNative(run.desc[i], rec)) {
+            z.oc_describe_refused.fetch_add(1, std::memory_order_relaxed);
+            O::Skip("describe_refused");
+            return nullptr;
+        }
+        for (u32 b = 0; b < rec.binding_count && b < rec.bindings.size(); ++b) {
+            gds |= rec.bindings[b].slot == 0x700 && rec.bindings[b].kind == static_cast<u8>(CC::BindKind::Other);
+        }
+    }
+    // TLG_C8_TC_MULTISET="i:dwords,...": UAV target i (0 .. 5) compared in aligned segments of `dwords`, each as a sorted multiset (the tile lists' append
+    // order), set from the A/A run's buffer diagnostics; every other target exact
+    static const std::array<u32, 6> multiset = [] {
+        std::array<u32, 6> m{};
+        const char* e = std::getenv("TLG_C8_TC_MULTISET");
+        for (const char* p = e; p != nullptr && *p != 0;) {
+            char* end = nullptr;
+            const unsigned long index = std::strtoul(p, &end, 10);
+            if (end == p || *end != ':') {
+                break;
+            }
+            const unsigned long dwords = std::strtoul(end + 1, &end, 10);
+            if (index < 6) {
+                m[index] = static_cast<u32>(dwords);
+            }
+            p = *end == ',' ? end + 1 : end;
+        }
+        return m;
+    }();
+    std::array<O::Target, 7> targets{};
+    nlohmann::json described = nlohmann::json::array();
     u32 n = 0;
+    u32 uav = 0;
     for (const u32 field : {0x70u, 0x98u, 0x80u, 0x20u, 0x48u, 0x50u}) {
+        const u32 index = uav++;
         const u64 view = R<u64>(cull + field);
         if (view == 0) {
             continue;
         }
         O::Target t{};
+        t.multiset_dwords = multiset[index];
         if (R<u32>(view + 0x44) == 1) { // a buffer view: its range of its buffer
             const u64 buffer = R<u64>(view + 0x30);
             const u64 bytes = buffer != 0 ? R<u32>(buffer + 0x180) : 0;
@@ -742,7 +794,22 @@ Core::Vkb::Stream::Outcheck::Check* C8TcOutcheckBegin(C8TcRun& run, u64 cull, co
         }
         if (!seen_before) {
             targets[n++] = t;
+            described.push_back({{"uav", index}, {"buffer", t.buffer}, {"offset", t.offset}, {"size", t.size}, {"view_id", t.view_id},
+                                 {"multiset_dwords", t.multiset_dwords}});
+            z.oc_multiset_targets.fetch_add(t.multiset_dwords != 0 ? 1 : 0, std::memory_order_relaxed);
         }
+    }
+    if (gds) {
+        const u32 base = R<u32>(run.ctx + 0x130b8);
+        if (base + 32 <= (64u << 10)) {
+            targets[n++] = O::Target{.offset = base, .size = 32, .gds = true}; // (the counters of UAV slots 0 .. 7: gds_base + 4 slot)
+            described.push_back({{"gds", true}, {"offset", base}, {"size", 32}});
+            z.oc_gds_targets.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    {
+        std::scoped_lock lock{z.mutex};
+        z.oc_last_targets = std::move(described);
     }
     const u64 k = z.oc_sampled.fetch_add(1, std::memory_order_relaxed);
     control = cfg.control && (cfg.every_control || k % 4 == 3);
@@ -936,7 +1003,14 @@ nlohmann::json C8TileCullReport() {
                         {"boundary_dispatches", v(z.boundary_dispatches)}, {"boundary_context_differs", v(z.boundary_differs)},
                         {"boundary_first_differing_offsets", offsets}, {"boundary_object_words_differ", v(z.object_words_differ)}}},
             {"outcheck", {{"passes_seen", v(z.oc_seen)}, {"sampled", v(z.oc_sampled)}, {"native_passes", v(z.oc_native_passes)},
-                          {"aa_control_passes", v(z.oc_aa_passes)}, {"aborted", v(z.oc_aborted)}}}};
+                          {"aa_control_passes", v(z.oc_aa_passes)}, {"aborted", v(z.oc_aborted)}, {"gds_targets", v(z.oc_gds_targets)},
+                          {"multiset_targets", v(z.oc_multiset_targets)}, {"describe_refused", v(z.oc_describe_refused)},
+                          {"last_targets", [&] {
+                              std::scoped_lock lock{z.mutex};
+                              return z.oc_last_targets;
+                          }()}}},
+            {"reference_gds", {{"bound_by_dispatch", {v(z.ref_gds_bound[0]), v(z.ref_gds_bound[1]), v(z.ref_gds_bound[2])}},
+                               {"initial_counts_by_dispatch", {v(z.ref_gds_inits[0]), v(z.ref_gds_inits[1]), v(z.ref_gds_inits[2])}}}}};
 }
 
 u64 PS4_SYSV_ABI ShadowViewPass(u64 pass, u64 ctx_object, u64 frame, u64 view, u64 scene, u64, u64, u64) {
