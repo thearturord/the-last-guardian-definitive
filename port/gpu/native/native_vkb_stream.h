@@ -497,16 +497,21 @@ struct Target {
     /// C8f: a buffer target compared exactly but for the dwords [multiset_first, multiset_first + multiset_count), compared as one sorted multiset (an
     /// unordered append list inside the range); takes precedence over multiset_dwords. 0: none.
     u32 multiset_first{}, multiset_count{};
+    /// C8f: with Meta::poison, the dwords [poison_first, poison_first + poison_count) of this buffer target start both compared passes as Meta::poison_value;
+    /// the rest of the target starts both from the true pre-state (S1). 0: this target is not poisoned.
+    u32 poison_first{}, poison_count{};
+    u32 label{}; ///< C8f: the caller's name for the target (reported with its differences; the tile cull: its UAV index)
 };
 struct Meta {
     u64 frame{};     ///< presents so far
     u64 view{};      ///< the pass instance's view (list kind)
     u64 seq{};       ///< the instance's number in its family
     bool control{};  ///< a positive control: the native pass was changed on purpose (a difference is expected and counted apart)
-    /// C8f: poisoned pre-state (engine buffer targets only; Begin refuses image and GDS targets with it). After the save (S1) every target is filled with `poison_value`
-    /// (and so is the S0 region: the "changed" classification then counts the dwords the original wrote), the original pass runs from it; Reference fills
-    /// the targets with it again (not S1) before the native pass; Finish (after N) and Abort put S1 back: the caller then runs the pass once more from the
-    /// true pre-state (its output is the frame's). Both compared passes start from the same poison, so a dword one side writes and the other does not
+    /// C8f: poisoned pre-state (engine buffer targets only; Begin refuses image and GDS targets with it). After the save (S1) each target's poison range
+    /// (Target::poison_first / poison_count; none: the target is not poisoned) is filled with `poison_value` (in the S0 region too: the "changed"
+    /// classification then counts the range's dwords the original wrote), the original pass runs; Reference puts S1 back and fills the ranges again before
+    /// the native pass; Finish (after N) and Abort put S1 back: the caller then runs the pass once more from the true pre-state (its output is the frame's).
+    /// Both compared passes start from the same state: S1 outside the ranges, the poison inside, so a range dword one side writes and the other does not
     /// differs, whatever the pre-state held.
     bool poison{};
     u32 poison_value{0xdeadbeefu};

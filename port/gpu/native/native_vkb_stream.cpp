@@ -6159,6 +6159,7 @@ struct Saved {
     bool is_buffer{};
     u32 multiset{}; ///< C8f: Target::multiset_dwords
     u32 ms_first{}, ms_count{}; ///< C8f: Target::multiset_first / multiset_count
+    u32 poison_first{}, poison_count{}, label{}; ///< C8f: Target::poison_first / poison_count (dwords, clamped to the target), label
     vk::Buffer buf{};
     u64 buf_offset{};
     vk::Image image{}; ///< the engine's
@@ -6195,6 +6196,14 @@ struct Diff {
     bool buffer{};
     u64 differing_dwords{}, first_dword{}, last_dword{};
     u32 multiset_segment{};
+};
+/// C8f: one differing buffer plane of a check: the target's label and the dword ranges that differ (runs closer than 16 dwords joined; at most 8)
+struct BufferDiff {
+    Meta meta;
+    u32 label{}, target{};
+    u64 view_id{};
+    u64 differing{};
+    std::vector<std::pair<u64, u64>> ranges; ///< [first, last]
 };
 enum class Step : u8 { Save, Reference, Finish, Abort };
 
@@ -6253,6 +6262,8 @@ struct State {
     std::map<u64, std::array<u64, 6>> by_view;
     /// C8f: buffer planes that differed, by the smallest multiset segment (dwords; 0: values differ) (mutex); planes a multiset compare found equal
     std::map<u32, u64> buffer_segments;
+    std::deque<BufferDiff> buffer_diffs; ///< C8f: the last 32 differing buffer planes (mutex)
+    std::map<u32, u64> buffer_diffs_by_label; ///< C8f: differing buffer planes by target label (mutex)
     std::atomic<u64> multiset_equal_planes{0};
     std::atomic<u64> bytes_copied{0}, bytes_compared{0}, shadows_made{0}, shadows_retired{0}, compare_us{0};
 };
@@ -6272,7 +6283,7 @@ std::vector<Use> UsesOf(const Check& c, Step step) {
             const Plane& p = t.planes[0];
             const auto target = [&](bool write) { uses.push_back(BufferUse(t.buf, t.buf_offset, p.bytes, write)); };
             switch (step) {
-            case Step::Save: target(c.meta.poison), buffer(p, 3, true), buffer(p, 2, true); break;
+            case Step::Save: target(c.meta.poison && t.poison_count != 0), buffer(p, 3, true), buffer(p, 2, true); break;
             case Step::Reference: target(true), buffer(p, 0, true), buffer(p, 3, false); break;
             case Step::Finish: target(c.meta.poison), buffer(p, 1, true), buffer(p, 3, false); break;
             case Step::Abort: target(true), buffer(p, 0, false), buffer(p, 3, false); break;
@@ -6349,12 +6360,12 @@ void RecordStep(vk::CommandBuffer cmd, Check& c, Step step) {
             case Step::Save:
                 Hazard(cmd, {BufferUse(t.buf, t.buf_offset, p.bytes, false), BufferUse(buffer, region(3), p.bytes, true), BufferUse(buffer, region(2), p.bytes, true)});
                 copy(t.buf, t.buf_offset, buffer, region(3));
-                if (c.meta.poison) { // C8f: S0 (the classification's baseline) and the target: the poison
-                    cmd.fillBuffer(buffer, region(2), p.bytes, c.meta.poison_value);
-                    Hazard(cmd, {BufferUse(t.buf, t.buf_offset, p.bytes, true)});
-                    cmd.fillBuffer(t.buf, t.buf_offset, p.bytes, c.meta.poison_value);
-                } else {
-                    copy(t.buf, t.buf_offset, buffer, region(2));
+                copy(t.buf, t.buf_offset, buffer, region(2));
+                if (c.meta.poison && t.poison_count != 0) { // C8f: the poison range, in S0 (the classification's baseline) and in the target
+                    const u64 at = u64{t.poison_first} * 4, n = u64{t.poison_count} * 4;
+                    Hazard(cmd, {BufferUse(buffer, region(2) + at, n, true), BufferUse(t.buf, t.buf_offset + at, n, true)});
+                    cmd.fillBuffer(buffer, region(2) + at, n, c.meta.poison_value);
+                    cmd.fillBuffer(t.buf, t.buf_offset + at, n, c.meta.poison_value);
                 }
                 s.s0_bytes.fetch_add(p.bytes, std::memory_order_relaxed);
                 bytes += 2 * p.bytes;
@@ -6363,10 +6374,11 @@ void RecordStep(vk::CommandBuffer cmd, Check& c, Step step) {
                 Hazard(cmd, {BufferUse(t.buf, t.buf_offset, p.bytes, false), BufferUse(buffer, region(0), p.bytes, true)});
                 copy(t.buf, t.buf_offset, buffer, region(0));
                 Hazard(cmd, {BufferUse(buffer, region(3), p.bytes, false), BufferUse(t.buf, t.buf_offset, p.bytes, true)});
-                if (c.meta.poison) {
-                    cmd.fillBuffer(t.buf, t.buf_offset, p.bytes, c.meta.poison_value); // (C8f: the native pass starts from the poison too)
-                } else {
-                    copy(buffer, region(3), t.buf, t.buf_offset);
+                copy(buffer, region(3), t.buf, t.buf_offset);
+                if (c.meta.poison && t.poison_count != 0) { // (C8f: the native pass starts from the same state: S1, the poison range)
+                    const u64 at = u64{t.poison_first} * 4, n = u64{t.poison_count} * 4;
+                    Hazard(cmd, {BufferUse(t.buf, t.buf_offset + at, n, true)});
+                    cmd.fillBuffer(t.buf, t.buf_offset + at, n, c.meta.poison_value);
                 }
                 bytes += 2 * p.bytes;
                 break;
@@ -6577,6 +6589,28 @@ void Compare(Check& c) {
                 } else if (t.multiset != 0 && SegmentsSameMultiset(rw, nw, count, t.multiset)) {
                     s.multiset_equal_planes.fetch_add(1, std::memory_order_relaxed);
                     continue; // (equal under the target's compare)
+                }
+                { // C8f: the differing ranges of this plane, by the target's label
+                    BufferDiff bd{.meta = c.meta, .label = t.label, .target = static_cast<u32>(&t - c.targets.data()), .view_id = t.view_id};
+                    for (u64 i = 0; i < count; ++i) {
+                        if (rw[i] == nw[i]) {
+                            continue;
+                        }
+                        ++bd.differing;
+                        if (!bd.ranges.empty() && i <= bd.ranges.back().second + 16) {
+                            bd.ranges.back().second = i;
+                        } else if (bd.ranges.size() < 8) {
+                            bd.ranges.push_back({i, i});
+                        } else {
+                            bd.ranges.back().second = i; // (the eighth range runs to the end)
+                        }
+                    }
+                    std::scoped_lock lock{s.mutex};
+                    ++s.buffer_diffs_by_label[t.label];
+                    s.buffer_diffs.push_back(std::move(bd));
+                    while (s.buffer_diffs.size() > 32) {
+                        s.buffer_diffs.pop_front();
+                    }
                 }
                 if (!have_first) {
                     u64 differing = 0, first_at = 0, last_at = 0;
@@ -6829,6 +6863,13 @@ bool Describe(const Target& in, Saved& t, const char*& why) {
         t.is_buffer = true;
         t.multiset = in.multiset_dwords;
         t.ms_first = in.multiset_first, t.ms_count = in.multiset_count;
+        t.label = in.label;
+        {
+            const u64 dwords = in.size / 4;
+            const u64 first = std::min<u64>(in.poison_first, dwords);
+            t.poison_first = static_cast<u32>(first);
+            t.poison_count = static_cast<u32>(std::min<u64>(in.poison_count, dwords - first));
+        }
         t.view_id = in.buffer;
         t.buf = w.buffer;
         t.buf_offset = w.offset;
@@ -7068,6 +7109,25 @@ nlohmann::json Report() {
                  return j;
              }()},
             {"buffer_planes_equal_as_multiset", v(s.multiset_equal_planes)},
+            {"buffer_differences_by_label", [&] {
+                 nlohmann::json j = nlohmann::json::object();
+                 for (const auto& [label, n] : s.buffer_diffs_by_label) {
+                     j[std::to_string(label)] = n;
+                 }
+                 return j;
+             }()},
+            {"buffer_differences_last", [&] {
+                 nlohmann::json j = nlohmann::json::array();
+                 for (const BufferDiff& d : s.buffer_diffs) {
+                     nlohmann::json ranges = nlohmann::json::array();
+                     for (const auto& [a, b] : d.ranges) {
+                         ranges.push_back({a, b});
+                     }
+                     j.push_back({{"frame", d.meta.frame}, {"view", d.meta.view}, {"instance", d.meta.seq}, {"control", d.meta.control}, {"label", d.label},
+                                  {"target", d.target}, {"view_id", d.view_id}, {"differing_dwords", d.differing}, {"ranges", ranges}});
+                 }
+                 return j;
+             }()},
             {"skipped_by_reason", s.skipped},
             {"dropped_by_reason", s.dropped},
             {"bytes_copied", v(s.bytes_copied)},

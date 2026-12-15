@@ -414,6 +414,7 @@ struct C8TcRun {
     std::vector<std::pair<u64, u32>> writes;
     bool described_all{true}, unresolved{false};
     u32 captured{0}, issued{0};
+    bool oc_poison{false}; // outcheck: this check's Meta::poison (a poison range was set: the final pass makes the frame's output)
     void Reset(u32 r, u64 c) {
         role = r, ctx = c, setters = 0;
         native_off = failed = false;
@@ -425,6 +426,7 @@ struct C8TcRun {
         writes.clear();
         described_all = true, unresolved = false;
         captured = issued = 0;
+        oc_poison = false;
     }
 };
 thread_local C8TcRun t_c8_tc;
@@ -455,7 +457,7 @@ struct C8TcOutcheckConfig {
     u64 every{32};
     bool control{false}, aa{false}, every_control{false};
     char control_kind{'1'};
-    bool poison{true};             ///< TLG_C8_OUTCHECK_POISON (default on for the tile cull; 0 off; 1 0xdeadbeef; another number: that dword)
+    bool poison{true};             ///< TLG_C8_OUTCHECK_POISON (0 off; 1 / unset 0xdeadbeef; another number: that dword); the ranges: TLG_C8_TC_POISON
     u32 poison_value{0xdeadbeefu};
 };
 const C8TcOutcheckConfig& C8TcOC() {
@@ -757,6 +759,33 @@ Core::Vkb::Stream::Outcheck::Check* C8TcOutcheckBegin(C8TcRun& run, u64 cull, co
     struct Ms {
         u32 segment{}, first{}, count{};
     };
+    // TLG_C8_TC_POISON="i:first+count,...": the dwords of UAV target i both compared passes start as the poison (only a range the pass provably writes
+    // whole: the append list, 1:5376+5376, after an A/A with it shows 0 different); every other dword starts both from the true pre-state. Unset: no poison.
+    struct Pr {
+        u32 first{}, count{};
+    };
+    static const std::array<Pr, 6> poison_ranges = [] {
+        std::array<Pr, 6> m{};
+        const char* e = std::getenv("TLG_C8_TC_POISON");
+        for (const char* p = e; p != nullptr && *p != 0;) {
+            char* end = nullptr;
+            const unsigned long index = std::strtoul(p, &end, 10);
+            if (end == p || *end != ':') {
+                break;
+            }
+            const unsigned long a = std::strtoul(end + 1, &end, 10);
+            if (*end != '+') {
+                break;
+            }
+            const unsigned long b = std::strtoul(end + 1, &end, 10);
+            if (index < 6) {
+                m[index] = Pr{static_cast<u32>(a), static_cast<u32>(b)};
+            }
+            p = *end == ',' ? end + 1 : end;
+        }
+        return m;
+    }();
+    bool any_poison = false;
     static const std::array<Ms, 6> multiset = [] {
         std::array<Ms, 6> m{};
         const char* e = std::getenv("TLG_C8_TC_MULTISET");
@@ -791,6 +820,11 @@ Core::Vkb::Stream::Outcheck::Check* C8TcOutcheckBegin(C8TcRun& run, u64 cull, co
         O::Target t{};
         t.multiset_dwords = multiset[index].segment;
         t.multiset_first = multiset[index].first, t.multiset_count = multiset[index].count;
+        t.label = index;
+        if (cfg.poison && R<u32>(view + 0x44) == 1) { // (buffer targets only)
+            t.poison_first = poison_ranges[index].first, t.poison_count = poison_ranges[index].count;
+            any_poison |= t.poison_count != 0;
+        }
         if (R<u32>(view + 0x44) == 1) { // a buffer view: its range of its buffer
             const u64 buffer = R<u64>(view + 0x30);
             const u64 bytes = buffer != 0 ? R<u32>(buffer + 0x180) : 0;
@@ -811,7 +845,8 @@ Core::Vkb::Stream::Outcheck::Check* C8TcOutcheckBegin(C8TcRun& run, u64 cull, co
         if (!seen_before) {
             targets[n++] = t;
             described.push_back({{"uav", index}, {"buffer", t.buffer}, {"offset", t.offset}, {"size", t.size}, {"view_id", t.view_id},
-                                 {"multiset_dwords", t.multiset_dwords}, {"multiset_first", t.multiset_first}, {"multiset_count", t.multiset_count}});
+                                 {"multiset_dwords", t.multiset_dwords}, {"multiset_first", t.multiset_first}, {"multiset_count", t.multiset_count},
+                                 {"poison_first", t.poison_first}, {"poison_count", t.poison_count}});
             z.oc_multiset_targets.fetch_add(t.multiset_dwords != 0 || t.multiset_count != 0 ? 1 : 0, std::memory_order_relaxed);
         }
     }
@@ -830,8 +865,9 @@ Core::Vkb::Stream::Outcheck::Check* C8TcOutcheckBegin(C8TcRun& run, u64 cull, co
     const u64 k = z.oc_sampled.fetch_add(1, std::memory_order_relaxed);
     control = cfg.control && (cfg.every_control || k % 4 == 3);
     const O::Meta meta{.frame = Core::DebugServer::PresentCount(), .view = aa ? C8TcViewAA : C8TcView, .seq = id.frame, .control = control,
-                       .poison = cfg.poison, .poison_value = cfg.poison_value};
+                       .poison = any_poison, .poison_value = cfg.poison_value};
     const char* why = nullptr;
+    run.oc_poison = any_poison;
     return O::Begin(std::span<const O::Target>{targets.data(), n}, meta, why);
 }
 
@@ -840,7 +876,7 @@ void C8TcOutcheckNative(C8TcRun& run, Core::Vkb::Stream::Outcheck::Check* check,
     namespace O = Core::Vkb::Stream::Outcheck;
     C8TcState& z = C8Tc();
     O::Reference(check);
-    const bool poison = C8TcOC().poison;
+    const bool poison = run.oc_poison;
     // Poisoned checks (Meta::poison): Finish / Abort put the true pre-state back; the frame's output is then made once more from it: the native dispatches
     // (proven equal by this check unless it reports a difference) or, after a native failure and for A/A, the legacy dispatches (their context counters
     // + 0x34 / + 0x3c count once more; the rest of the context the same)
@@ -1049,7 +1085,8 @@ nlohmann::json C8TileCullReport() {
             {"outcheck", {{"passes_seen", v(z.oc_seen)}, {"sampled", v(z.oc_sampled)}, {"native_passes", v(z.oc_native_passes)},
                           {"aa_control_passes", v(z.oc_aa_passes)}, {"aborted", v(z.oc_aborted)}, {"gds_targets", v(z.oc_gds_targets)},
                           {"multiset_targets", v(z.oc_multiset_targets)}, {"describe_refused", v(z.oc_describe_refused)},
-                          {"poison", C8TcOC().poison}, {"final_pass_native", v(z.oc_final_native)}, {"final_pass_legacy", v(z.oc_final_legacy)},
+                          {"poison_value", C8TcOC().poison ? C8TcOC().poison_value : 0u}, {"final_pass_native", v(z.oc_final_native)},
+                          {"final_pass_legacy", v(z.oc_final_legacy)},
                           {"last_targets", [&] {
                               std::scoped_lock lock{z.mutex};
                               return z.oc_last_targets;
