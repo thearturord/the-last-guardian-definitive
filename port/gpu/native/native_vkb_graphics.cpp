@@ -1370,7 +1370,10 @@ constexpr std::array<const char*, static_cast<size_t>(NativeWhy::Count)> NativeW
     "not_ready", "kind", "no_fixed", "variant_missing", "flat_stage", "record_stage", "attributes", "slot_missing", "unsupported", "hand_over", "object_stale", "fetch_missing",
     "flat_slot_missing", "flat_input"};
 Stream::Slice RowSlice(u64 size);
-Stream::Slice OwnedSlice(std::span<const u8> bytes);
+/// C8d (P-A5): `site` 0 a lean row (FastRowT<true>), 1 a plain-path binding (BindStage); the written / reused counters are split by it
+Stream::Slice OwnedSlice(std::span<const u8> bytes, u32 site);
+bool NativeOwnedOnceOn();
+std::atomic<u64> c_owned_copied{0}, c_owned_bytes_copied{0}; ///< W2: owned blocks the plain path copied per draw (no dedupe), and their bytes
 bool BuildFlatFromDesc(const DrawDesc& in, const Stage& st, Core::NativeDraw::UserLayout& out);
 bool NativeRow(const Decoded& d, const Stage& st, u32* row, boost::container::small_vector<Stream::Use, 64>& uses, u64 serial);
 /// C8d (P-A5): a serial no batch has (FastRow pushes every hazard under it): the row of a native draw that opens a batch through Submit (per thread, as the tables)
@@ -1662,11 +1665,13 @@ bool BindStage(const Decoded& d, Stage& st, vk::CommandBuffer cmd, VkbShader::Pu
             // C8b: a native draw's own constant bytes: copied now into this thread's host ring chunk (pinned by the job enqueued next, D24); no guest read, no use
             const u64 size = static_cast<u64>(owned.size());
             Stream::Slice slice{};
-            if (NativeLeanOn()) { // C8d (P-A5): one ring copy per distinct block
-                slice = OwnedSlice(owned);
+            if (NativeLeanOn() || NativeOwnedOnceOn()) { // C8d (P-A5): one ring copy per distinct block (W2: also with TLG_C8_NATIVE_OWNED_ONCE=1 alone)
+                slice = OwnedSlice(owned, 1);
             } else {
                 slice = RowSlice(size);
                 std::memcpy(slice.data, owned.data(), owned.size());
+                c_owned_copied.fetch_add(1, std::memory_order_relaxed);
+                c_owned_bytes_copied.fetch_add(size, std::memory_order_relaxed);
             }
             push.buf_offsets[buffer_index] = 0;
             b.buffers.push_back({slice.buffer, slice.offset, size});
@@ -1894,18 +1899,29 @@ struct OwnedBlocks {
 };
 thread_local OwnedBlocks* t_owned_blocks = nullptr;
 std::atomic<u64> c_owned_reused{0}, c_owned_written{0}, c_owned_bytes_written{0}, c_owned_bytes_reused{0}, c_owned_ring_differs{0};
+/// W2 counters: OwnedSlice's written / reused blocks and bytes by site (0 lean row, 1 plain BindStage); the plain path's per-draw copies (no dedupe)
+std::array<std::atomic<u64>, 2> c_owned_site_written{}, c_owned_site_reused{}, c_owned_site_bytes_written{}, c_owned_site_bytes_reused{};
+/// W2 (TLG_C8_NATIVE_OWNED_ONCE=1, default off): the plain path's owned constant blocks go through OwnedSlice (written once per distinct block, a ring offset
+/// per draw) without the native lean row. TLG_C8_NATIVE_LEAN=1 already does this; the switch decouples it. The bytes bound are the same.
+bool NativeOwnedOnceOn() {
+    static const bool on = [] { const char* e = std::getenv("TLG_C8_NATIVE_OWNED_ONCE"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
 /// TLG_C8_NATIVE_LEAN_DEDUPE: 0 off (every block copied, as before P-A5), 1 on (default), 2 on with a check: a reuse first compares the ring slice's bytes with
 /// the block (a mapped read) and counts a difference (native.lean.owned_ring_differs; the block is then written again). The bisect for an overwritten slice.
 u32 OwnedDedupe() {
     static const u32 mode = [] { const char* e = std::getenv("TLG_C8_NATIVE_LEAN_DEDUPE"); return e == nullptr ? 1u : static_cast<u32>(std::strtoul(e, nullptr, 10)); }();
     return mode;
 }
-Stream::Slice OwnedSlice(std::span<const u8> bytes) {
+Stream::Slice OwnedSlice(std::span<const u8> bytes, u32 site) {
+    site &= 1;
     if (OwnedDedupe() == 0) {
         const Stream::Slice slice = RowSlice(bytes.size());
         std::memcpy(slice.data, bytes.data(), bytes.size());
         c_owned_written.fetch_add(1, std::memory_order_relaxed);
         c_owned_bytes_written.fetch_add(bytes.size(), std::memory_order_relaxed);
+        c_owned_site_written[site].fetch_add(1, std::memory_order_relaxed);
+        c_owned_site_bytes_written[site].fetch_add(bytes.size(), std::memory_order_relaxed);
         return slice;
     }
     if (t_owned_blocks == nullptr) {
@@ -1944,12 +1960,16 @@ Stream::Slice OwnedSlice(std::span<const u8> bytes) {
     if (same && Stream::PinRing(e.slice.offset, size, e.generation)) {
         c_owned_reused.fetch_add(1, std::memory_order_relaxed);
         c_owned_bytes_reused.fetch_add(size, std::memory_order_relaxed);
+        c_owned_site_reused[site].fetch_add(1, std::memory_order_relaxed);
+        c_owned_site_bytes_reused[site].fetch_add(size, std::memory_order_relaxed);
         return e.slice;
     }
     const Stream::Slice slice = RowSlice(size);
     std::memcpy(slice.data, bytes.data(), size);
     c_owned_written.fetch_add(1, std::memory_order_relaxed);
     c_owned_bytes_written.fetch_add(size, std::memory_order_relaxed);
+    c_owned_site_written[site].fetch_add(1, std::memory_order_relaxed);
+    c_owned_site_bytes_written[site].fetch_add(size, std::memory_order_relaxed);
     if (Stream::HostRingGeneration() == generation) { // (a slice from a chunk taken at another generation is not remembered)
         e = {h, generation, slice, size, static_cast<u32>(t.shadow.size())};
         t.shadow.insert(t.shadow.end(), bytes.begin(), bytes.end());
@@ -4174,7 +4194,7 @@ bool FastRowT(u64 ctx, const StageObjects* so, const Stage& st, u32* row, boost:
         u64 object = 0;
         if constexpr (Native) {
             if (const std::span<const u8> owned = i < so->owned.size() ? so->owned[i] : std::span<const u8>{}; !owned.empty()) { // C8d: the draw's own bytes
-                const Stream::Slice slice = OwnedSlice(owned);
+                const Stream::Slice slice = OwnedSlice(owned, 0);
                 row[at++] = Core::Vkb::Indexed::BufferSlot(slice.buffer);
                 row[at++] = static_cast<u32>(slice.offset);
                 row[at++] = static_cast<u32>(owned.size());
@@ -5861,11 +5881,22 @@ struct NativeSlot {
     Variant* plain{};
     Variant* twin{};
     u64 twins_made{};
+    bool plain_flat{}, twin_flat{}; ///< W2: a stage of the variant has flat user data (BindStage writes its shared st.live: Submit keeps the graphics mutex)
 };
 struct NativeSlots {
     std::array<NativeSlot, 1024> slots{};
 };
 thread_local NativeSlots* t_native_slots = nullptr;
+/// W2 counters: graphics mutex acquisitions on the native path, inside DrawNative (per native draw) and in the probes (CanDrawNative, DescribeNative)
+std::atomic<u64> c_native_locks_draw{0}, c_native_locks_probe{0};
+thread_local bool t_native_in_draw = false; ///< W2: set by DrawNative (its locks count as draw locks)
+inline void NoteNativeLock() {
+    (t_native_in_draw ? c_native_locks_draw : c_native_locks_probe).fetch_add(1, std::memory_order_relaxed);
+}
+/// W2: does Submit of this variant write state shared by the variant (the flat user data of a stage: st.live, st.info's flat buffer)? Then it keeps the mutex.
+bool VariantWritesShared(const Variant& v) {
+    return FlatStage(v.vs) || (v.has_ps && FlatStage(v.ps));
+}
 std::atomic<u64> c_native_cache_hits{0}, c_native_cache_misses{0}, c_native_cache_verify{0}, c_native_cache_verify_diff{0};
 bool NativeLeanVerify() {
     static const bool on = [] { const char* e = std::getenv("TLG_C8_NATIVE_LEAN_VERIFY"); return e != nullptr && e[0] == '1'; }();
@@ -5921,6 +5952,7 @@ const NativeSlot* NativeLookup(const DrawDesc& in, NativeWhy& why) {
         c_native_cache_hits.fetch_add(1, std::memory_order_relaxed);
         if (NativeLeanVerify()) [[unlikely]] {
             std::scoped_lock lock{mutex};
+            NoteNativeLock();
             Variant* v = nullptr;
             u64 key = 0;
             NativeWhy w = NativeWhy::Unsupported;
@@ -5939,12 +5971,14 @@ const NativeSlot* NativeLookup(const DrawDesc& in, NativeWhy& why) {
     }
     c_native_cache_misses.fetch_add(1, std::memory_order_relaxed);
     std::scoped_lock lock{mutex};
+    NoteNativeLock();
     Variant* v = nullptr;
     u64 key = 0;
     if (!CanDrawNativeLocked(in, v, key, why)) {
         return nullptr;
     }
     s.hash = h, s.words = words, s.key = key, s.plain = v, s.twin = RecordTwinLocked(key), s.twins_made = made;
+    s.plain_flat = VariantWritesShared(*v), s.twin_flat = s.twin != nullptr && VariantWritesShared(*s.twin);
     return &s;
 }
 } // namespace
@@ -5970,6 +6004,16 @@ void NoteSubmitFailed(const DrawDesc& desc, u64 key, Site site) {
 
 std::atomic<u64> c_native_lean_opened{0}, c_native_lean_not_eligible{0}, c_native_lean_no_twin{0}, c_native_lean_decode{0}, c_native_lean_row_fallback{0},
     c_native_lean_engine_cb{0};
+/// W2: the path a native draw took (issued, or dropped by Submit as the captured path drops it): appended as a lean row; a lean batch opened through Submit with
+/// the twin, under the graphics mutex or (TLG_C8_NATIVE_LEAN_RT=1) without it; the RT path's Submit with the plain variant without the mutex or, for a variant
+/// with flat user data, with it; the plain path (the mutex for the whole draw)
+enum class NativePath : u32 { LeanAppend, LeanOpenLocked, LeanOpenFree, RtFree, RtLocked, Plain, Count };
+constexpr std::array<const char*, static_cast<size_t>(NativePath::Count)> NativePathNames{"lean_append", "lean_open_locked", "lean_open_free", "rt_free", "rt_locked", "plain"};
+std::array<std::atomic<u64>, static_cast<size_t>(NativePath::Count)> c_native_path{};
+inline void NotePath(NativePath p) {
+    c_native_path[static_cast<size_t>(p)].fetch_add(1, std::memory_order_relaxed);
+}
+std::atomic<u64> c_native_rt_not_eligible{0}, c_native_rt_refused{0};
 /// C8d (P-A5): a native draw as a lean row. Taken where a captured draw would take its record-mode twin (a record pass, an indexed or indirect draw, no
 /// reference sink on this thread, the G1 row tables on), when the variant has a twin: appended to the open batch of its targets without the graphics mutex,
 /// or, for the first draw of a batch (or one LeanAppend's tests refuse), issued through Submit with the twin under the mutex, which opens the batch as a
@@ -6006,10 +6050,17 @@ bool DrawNativeLean(const DrawDesc& desc, Site site) {
     if (NativeLeanAppend(t_decoded, twin, *desc.fixed)) {
         c_native_engine_constants.fetch_add(t_decoded.engine_cbs, std::memory_order_relaxed);
         c_native_draws.fetch_add(1, std::memory_order_relaxed);
+        NotePath(NativePath::LeanAppend);
         return true;
     }
     c_native_lean_refused.fetch_add(1, std::memory_order_relaxed);
-    std::scoped_lock lock{mutex}; // (as the current path's Submit; once per batch)
+    // W2 (TLG_C8_NATIVE_LEAN_RT=1): the twin has no flat stage (RecordEligibleStage), so its Submit writes no variant-shared state: no mutex
+    const bool lock_free = NativeLeanRtOn() && !s->twin_flat;
+    std::unique_lock<decltype(mutex)> lock{mutex, std::defer_lock};
+    if (!lock_free) {
+        lock.lock(); // (as the current path's Submit; once per batch)
+        NoteNativeLock();
+    }
     t_submit_why = SubmitWhy::None;
     t_row_failed = false;
     const bool ok = Submit(t_decoded, twin, *desc.fixed);
@@ -6027,6 +6078,48 @@ bool DrawNativeLean(const DrawDesc& desc, Site site) {
     }
     c_native_lean_opened.fetch_add(1, std::memory_order_relaxed);
     c_native_draws.fetch_add(1, std::memory_order_relaxed);
+    NotePath(lock_free ? NativePath::LeanOpenFree : NativePath::LeanOpenLocked);
+    return true;
+}
+
+/// W2 (TLG_C8_NATIVE_LEAN_RT=1): a native draw the lean row did not take (an auto draw, a variant with no record-mode twin, a pass out of record mode: the
+/// render-thread families) issued through Submit with its plain variant, as the plain path issues it, but with the variant from the per-thread cache
+/// (NativeLookup: the mutex only on a miss) and without the graphics mutex around Submit unless a stage has flat user data (BindStage writes st.live). The
+/// captured draw it replaces takes the same Submit (JoinBatch batches it when it would batch: a record-mode twin only, which the lean row handles), so the
+/// recorded work is the same. True: issued or dropped by Submit (counted as the plain path counts). False: refused here; the plain path runs.
+bool DrawNativeRt(const DrawDesc& desc, Site site) {
+    if (t_reference_sink != nullptr) {
+        c_native_rt_not_eligible.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    NativeWhy why = NativeWhy::Unsupported;
+    const NativeSlot* s = NativeLookup(desc, why);
+    if (s == nullptr) {
+        c_native_rt_refused.fetch_add(1, std::memory_order_relaxed);
+        return false; // (the plain path refuses it again and counts the reason)
+    }
+    Variant& v = *s->plain;
+    const ForgetNative forget{t_decoded};
+    if (!DecodeFromDesc(desc, v, t_decoded, why)) {
+        c_native_rt_refused.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    const bool locked = s->plain_flat;
+    std::unique_lock<decltype(mutex)> lock{mutex, std::defer_lock};
+    if (locked) {
+        lock.lock();
+        NoteNativeLock();
+    }
+    c_native_engine_constants.fetch_add(t_decoded.engine_cbs, std::memory_order_relaxed);
+    t_submit_why = SubmitWhy::None;
+    if (!Submit(t_decoded, v, *desc.fixed)) {
+        c_native_submit_failed.fetch_add(1, std::memory_order_relaxed);
+        NoteSubmitFailed(desc, s->key, site);
+        t_last_drop = t_submit_why;
+        return true;
+    }
+    c_native_draws.fetch_add(1, std::memory_order_relaxed);
+    NotePath(locked ? NativePath::RtLocked : NativePath::RtFree);
     return true;
 }
 } // namespace
@@ -6035,16 +6128,32 @@ bool NativeLeanOn() {
     static const bool on = [] { const char* e = std::getenv("TLG_C8_NATIVE_LEAN"); return e != nullptr && e[0] == '1'; }();
     return on;
 }
+bool NativeLeanRtOn() {
+    static const bool on = [] { const char* e = std::getenv("TLG_C8_NATIVE_LEAN_RT"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+namespace {
+/// W2: DrawNative's scope (its graphics mutex acquisitions count as draw locks)
+struct NativeDrawScope {
+    NativeDrawScope() { t_native_in_draw = true; }
+    ~NativeDrawScope() { t_native_in_draw = false; }
+};
+} // namespace
 
 bool DrawNative(const DrawDesc& desc, Site site) {
     t_last_drop = SubmitWhy::None;
     const Core::Vkb::QueueScope queue_scope{Core::Vkb::GraphicsQueue}; // issue 74: the device context's queue, as TakeDraw sets it
     const u64 base = Core::NativeDraw::ImageBase();
     Core::Vkb::WorkCensus::Note("draw_native", base != 0 && site.ghidra != 0 ? base + site.ghidra - 0x1000000 : 0); // (its own name: "draw_inline" stays 0 for a migrated draw)
+    const NativeDrawScope draw_scope;
     if (NativeLeanOn() && DrawNativeLean(desc, site)) { // C8d (P-A5)
         return true;
     }
+    if (NativeLeanRtOn() && DrawNativeRt(desc, site)) { // W2
+        return true;
+    }
     std::scoped_lock lock{mutex}; // as the captured path: Submit may touch variant-shared stage state
+    NoteNativeLock();
     const ForgetNative forget{t_decoded}; // (on every exit: no span into desc.constants outlives this call)
     Variant* v = nullptr;
     u64 key = 0;
@@ -6063,11 +6172,12 @@ bool DrawNative(const DrawDesc& desc, Site site) {
         return true;
     }
     c_native_draws.fetch_add(1, std::memory_order_relaxed);
+    NotePath(NativePath::Plain);
     return true;
 }
 
 bool CanDrawNative(const DrawDesc& desc, NativeWhy* why) {
-    if (NativeLeanOn()) { // C8d (P-A5): the variant from the per-thread cache (the graphics mutex only on a miss); the same answer
+    if (NativeLeanOn() || NativeLeanRtOn()) { // C8d (P-A5): the variant from the per-thread cache (the graphics mutex only on a miss); the same answer
         NativeWhy w = NativeWhy::Unsupported;
         const ForgetNative forget{t_probe};
         const NativeSlot* s = NativeLookup(desc, w);
@@ -6078,6 +6188,7 @@ bool CanDrawNative(const DrawDesc& desc, NativeWhy* why) {
         return ok;
     }
     std::scoped_lock lock{mutex};
+    NoteNativeLock();
     Variant* v = nullptr;
     u64 key = 0;
     NativeWhy w = NativeWhy::Unsupported;
@@ -6125,6 +6236,7 @@ bool WritesDepthStencil(const VkbVulkan::FixedState& fixed) {
 }
 bool DescribeNative(const DrawDesc& desc, Core::C8::DrawRecord& out) {
     std::scoped_lock lock{mutex};
+    NoteNativeLock();
     Variant* v = nullptr;
     u64 key = 0;
     NativeWhy why = NativeWhy::Unsupported;
@@ -6202,7 +6314,26 @@ nlohmann::json NativeReport() {
               {"owned_bytes_written_reused", {c_owned_bytes_written.load(), c_owned_bytes_reused.load()}},
               {"dedupe", OwnedDedupe()},
               {"owned_ring_differs", c_owned_ring_differs.load()},
-              {"engine_cb_fallback", c_native_lean_engine_cb.load()}}}};
+              {"engine_cb_fallback", c_native_lean_engine_cb.load()}}},
+            {"w2", [] { // W2: draws per path, graphics mutex acquisitions, owned constant blocks by site
+                 nlohmann::json paths = nlohmann::json::object();
+                 for (u32 i = 0; i < NativePathNames.size(); ++i) {
+                     paths[NativePathNames[i]] = c_native_path[i].load();
+                 }
+                 const u64 draws = c_native_draws.load(), locks = c_native_locks_draw.load();
+                 return nlohmann::json{
+                     {"lean_rt_on", NativeLeanRtOn()},
+                     {"owned_once_on", NativeOwnedOnceOn()},
+                     {"draws_by_path", paths},
+                     {"rt_not_eligible_refused", {c_native_rt_not_eligible.load(), c_native_rt_refused.load()}},
+                     {"mutex_draw_probe", {locks, c_native_locks_probe.load()}},
+                     {"mutex_per_draw", draws != 0 ? static_cast<double>(locks) / static_cast<double>(draws) : 0.0},
+                     {"owned_row_written_reused_blocks", {c_owned_site_written[0].load(), c_owned_site_reused[0].load()}},
+                     {"owned_row_written_reused_bytes", {c_owned_site_bytes_written[0].load(), c_owned_site_bytes_reused[0].load()}},
+                     {"owned_bind_written_reused_blocks", {c_owned_site_written[1].load(), c_owned_site_reused[1].load()}},
+                     {"owned_bind_written_reused_bytes", {c_owned_site_bytes_written[1].load(), c_owned_site_bytes_reused[1].load()}},
+                     {"owned_bind_copied_blocks_bytes", {c_owned_copied.load(), c_owned_bytes_copied.load()}}};
+             }()}};
 }
 
 nlohmann::json TargetCensusReport() {

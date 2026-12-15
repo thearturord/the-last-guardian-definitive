@@ -122,6 +122,11 @@ enum class NativeWhy : u32 {
 /// of a batch opens it through Submit with the twin. Owned constant blocks are written into the host ring once per distinct block. Any other draw, and a
 /// draw whose row cannot be built, takes the current path. DescribeNative is not changed.
 [[nodiscard]] bool NativeLeanOn();
+/// W2 (TLG_C8_NATIVE_LEAN_RT=1, default off): a native draw the lean row does not take (auto draws, variants with no record-mode twin: the render-thread
+/// families) finds its plain variant through the same per-thread cache and is submitted without the graphics mutex, unless a stage of the variant has flat
+/// user data (BindStage writes the variant's shared flat state). A lean batch opened through Submit with the twin skips the mutex too. CanDrawNative uses the
+/// cache as with the lean row. The work recorded is the plain path's. Report: graphics native.w2 (draws by path, mutex acquisitions, owned blocks by site).
+[[nodiscard]] bool NativeLeanRtOn();
 /// C8c verify: the candidate's canonical record (no side effect); false: refused
 bool DescribeNative(const DrawDesc& desc, Core::C8::DrawRecord& out);
 /// C8b: native draws whose Submit failed after DrawNative accepted them (DrawNative still returns true: the work may be half built). A pass compares it before and after.
