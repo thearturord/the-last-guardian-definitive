@@ -7008,6 +7008,9 @@ struct C8ZState {
     // (0 verify describe, 1 pilot, 2 outcheck) and C8SpotRefresh's class; the retries that then succeeded
     std::array<std::array<std::atomic<u64>, 6>, 3> stale_refreshed{}, stale_replaced{};
     std::array<std::atomic<u64>, 3> stale_retry_ok{};
+    // C8m fix (reg8): verify draws described after a refresh by id whose candidate bindings differed from the reference only by the pointer generation the
+    // refresh made current (same slot, kind, id, offset, size): the candidate takes the reference's generation (bindings, draws). Only with a refresh event.
+    std::atomic<u64> verify_refreshed_gen_equal{0}, verify_refreshed_gen_equal_draws{0};
     // C8m: outcheck draws left out because they hand work to the AA / frame generation / HDR output from their job (a redraw would run the hand-over twice),
     // or because that is not known yet (no variant)
     std::atomic<u64> oc_handover_skipped{0}, oc_handover_unknown{0};
@@ -7251,7 +7254,7 @@ bool C8ZHook(void* state, Target& t, u32 phase, u32 kind, u64 count, u64 first, 
         r.ordinal = static_cast<u32>(out.draws.size() - 1);
     };
     thread_local CC::DrawRecord described;
-    bool have = false, placeholder = false;
+    bool have = false, placeholder = false, refreshed = false;
     if (!d.built) {
         run.described_all = false;
         z.verify_not_built.fetch_add(1, std::memory_order_relaxed);
@@ -7263,6 +7266,7 @@ bool C8ZHook(void* state, Target& t, u32 phase, u32 kind, u64 count, u64 first, 
             if (!G::CanDrawNative(d.desc, &w) && w == G::NativeWhy::ObjectStale && C8ZRefreshStale(z, d.desc, 0)) {
                 described = CC::DrawRecord{};
                 have = G::DescribeNative(d.desc, described);
+                refreshed = have;
                 z.stale_retry_ok[0].fetch_add(have ? 1 : 0, std::memory_order_relaxed);
             }
         }
@@ -7297,6 +7301,30 @@ bool C8ZHook(void* state, Target& t, u32 phase, u32 kind, u64 count, u64 first, 
                 placeholder = true;
                 z.verify_variant_missing.fetch_add(1, std::memory_order_relaxed);
             }
+        }
+    }
+    if (captured && have && refreshed) {
+        // C8m fix (reg8): the refresh re-read the pointer generation of the same object after the reference captured it (a gen-only bump between the two):
+        // compare like with like. A candidate binding takes the reference's generation only when slot, kind, id (handle), offset and size are all equal;
+        // any other difference stays (and a generation difference without a refresh event is never touched).
+        const CC::DrawRecord& ref = run.ref->draws[run.records_before];
+        u32 equalized = 0;
+        for (u32 b = 0; b < described.binding_count; ++b) {
+            CC::Binding& cb = described.bindings[b];
+            for (u32 k = 0; k < ref.binding_count; ++k) {
+                const CC::Binding& rb = ref.bindings[k];
+                if (rb.slot == cb.slot && rb.kind == cb.kind && rb.handle == cb.handle && rb.handle != 0 && rb.offset == cb.offset && rb.size == cb.size) {
+                    if (rb.generation != cb.generation) {
+                        cb.generation = rb.generation;
+                        ++equalized;
+                    }
+                    break;
+                }
+            }
+        }
+        if (equalized != 0) {
+            z.verify_refreshed_gen_equal.fetch_add(equalized, std::memory_order_relaxed);
+            z.verify_refreshed_gen_equal_draws.fetch_add(1, std::memory_order_relaxed);
         }
     }
     if (captured && (have || placeholder)) {
@@ -7770,6 +7798,7 @@ nlohmann::json C8ZReportOf(C8ZState& z) { // (C8g: the forward family's counters
                  }
                  return j;
              }()},
+            {"verify_refreshed_gen_equal", {{"bindings", v(z.verify_refreshed_gen_equal)}, {"draws", v(z.verify_refreshed_gen_equal_draws)}}},
             {"outcheck_hand_over", {{"skipped", v(z.oc_handover_skipped)}, {"unknown_skipped", v(z.oc_handover_unknown)}}},
             {"decision", {{"runs", v(z.decision_runs)}, {"faults", v(z.decision_faults)}, {"lookup_pending", v(z.decision_lookup_pending)},
                           {"steps_differ_from_live", v(z.decision_steps_differ)}}},

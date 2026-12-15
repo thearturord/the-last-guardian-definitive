@@ -518,6 +518,15 @@ std::atomic<u64> s22_frames{0}, s22_pixel{0}, s22_compute{0}, s22_cleared{0}, s2
 std::atomic<u64> s23_frames{0}, s23_filters{0};
 std::atomic<u64> s24_frames{0}, s24_modes[6]{}, s24_pro{0}, s24_smaa{0}, s24_temporal{0};
 std::atomic<u64> s25_frames{0}, s25_waits{0}, s25_post{0}, s25_engine{0}, s25_debug{0};
+// C8n (native plan/c8/c8m-s25-contract.md; TLG_C8_S25=1, default off): S25's HDR branch (render device + 0x18a51, not Pro) and the HDR output tail after S28
+// in port code. hdr: S25 HDR frames done by the port (hdr_post: with PostFilterDriver mode 3, hdr_skip: + 0xb4 / AA mode 4, no post chain); pro: Pro
+// checkerboard frames left to the engine (0x01c6942b as before); out: HDR output draws by the port; out_engine: tails left to the engine (over 8 targets).
+std::atomic<u64> s25_hdr{0}, s25_hdr_post{0}, s25_hdr_skip{0}, s25_pro{0}, s25_out{0}, s25_out_engine{0};
+/// TLG_C8_S25=1: the S25 HDR branch and the HDR output tail in port code (C8n). Unset: both stay with the engine, as before (bit-identical).
+bool S25PortOn() {
+    static const bool on = [] { const char* e = std::getenv("TLG_C8_S25"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
 std::atomic<u64> s26_frames{0}, s26_items{0}, s26_holders{0};
 std::atomic<u64> s27_frames{0}, s27_lists{0}, s27_spheres{0};
 std::atomic<u64> s28_frames{0}, s28_list{0}, s28_sprites{0}, s28_released{0}, s28_cleared{0};
@@ -4815,31 +4824,32 @@ u64 PS4_SYSV_ABI FinalCopy(GuestHooks::MidContext* c) {
         LabelWait(reinterpret_cast<u64(PS4_SYSV_ABI*)(u64)>(Virtual(x, 0xa8))(x));
         s25_waits.fetch_add(1, std::memory_order_relaxed);
     }
-    if (R<u8>(rd + 0x18a51) != 0 || R<u64>(rd + 0x8930) != 0) {
-        s25_engine.fetch_add(1, std::memory_order_relaxed);
-        return Global(0x01c6942b); // HDR output / Pro checkerboard: the engine continues after its wait
-    }
-    W<u64>(sp + 0x310, 0);
-    W<u32>(sp + 0x340, 0);
-    if (R<u32>(sp + 0xb4) == 0 && R<u32>(sp + 0x94) != 4) {
+    if (R<u8>(rd + 0x18a51) != 0 && R<u64>(rd + 0x8930) == 0 && S25PortOn()) {
+        // C8n: the HDR branch (0x01c69439-0x01c697e3, not Pro): the view swap of the non-HDR branch with + 0x1520 kept too, PostFilterDriver mode 3, then the
+        // final target = the set's + 0x1520 view (4 targets from it at the display viewport), the HDR scene result (S + 0x1510 after the post chain) into
+        // rsp + 0x310 for the HDR output tail (after S28), the views restored. Then the shared tail below (0x01c69c57).
         const u64 s = R<u64>(e + 0x48);
-        const u64 saved_export = R<u64>(rd + 0x2e0);
-        W<u64>(sp + 0x380, saved_export);
-        const u64 saved_1510 = R<u64>(s + 0x1510), saved_1518 = R<u64>(s + 0x1518);
-        W<u64>(sp + 0x3b0, saved_1510);
-        if ((R<u8>(e + 0x59) & 1) != 0) {
-            W<u64>(rd + 0x2e0, R<u64>(s + 0x1538));
+        W<u32>(sp + 0x340, 0);
+        if (R<u32>(sp + 0xb4) != 0 || R<u32>(sp + 0x94) == 4) {
+            W<u64>(sp + 0x310, R<u64>(s + 0x1538)); // (no post chain: the final view is the HDR source)
+            s25_hdr_skip.fetch_add(1, std::memory_order_relaxed);
         } else {
-            const u32 index = R<u32>(view + 0xa4c);
-            W<u64>(rd + 0x2e0, R<u64>(R<u64>(R<u64>(e + 0x18) + 0x20 + 8ull * (index != 0xffffffffu ? index : 0)) + 0x48));
-        }
-        UnbindTargets(rd, 0);
-        reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u32)>(Global(PostFilterDriver))(sp + 0x860, rd, R<u64>(rd + 0x2d8), view, 3, R<u32>(sp + 0x9c));
-        const u64 g = R<u64>(rd + 0x2d8);
-        if (R<u32>(rd + 0x3c8) != 0) {
+            const u64 saved_export = R<u64>(rd + 0x2e0);
+            const u64 saved_1510 = R<u64>(s + 0x1510), saved_1518 = R<u64>(s + 0x1518), saved_1520 = R<u64>(s + 0x1520);
+            W<u64>(sp + 0x380, saved_export);
+            W<u64>(sp + 0x3b0, saved_1510);
+            if ((R<u8>(e + 0x59) & 1) != 0) {
+                W<u64>(rd + 0x2e0, R<u64>(s + 0x1538));
+            } else {
+                const u32 index = R<u32>(view + 0xa4c);
+                W<u64>(rd + 0x2e0, R<u64>(R<u64>(R<u64>(e + 0x18) + 0x20 + 8ull * (index != 0xffffffffu ? index : 0)) + 0x48));
+            }
+            UnbindTargets(rd, 0);
+            reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u32)>(Global(PostFilterDriver))(sp + 0x860, rd, R<u64>(rd + 0x2d8), view, 3, R<u32>(sp + 0x9c));
             W<u32>(sp + 0x340, 1);
+            const u64 g = R<u64>(rd + 0x2d8);
             W<u32>(g + 0x4484, 4);
-            W<u64>(g + 0x4488, R<u64>(rd + 0x2f8));
+            W<u64>(g + 0x4488, R<u64>(R<u64>(e + 0x48) + 0x1520));
             std::memset(reinterpret_cast<void*>(g + 0x4490), 0, 0x38);
             W<u8>(g + 0x44c8, 1);
             W<u64>(g + 0x44d0, 0);
@@ -4852,37 +4862,86 @@ u64 PS4_SYSV_ABI FinalCopy(GuestHooks::MidContext* c) {
             W<u32>(g + 0x44fc, 0);
             W<u32>(g + 0x4500, 0x3f800000);
             W<u8>(g + 0x466c, 1);
-        } else {
-            W<u64>(sp + 0x370, saved_1518);
-            const u64 e3 = R<u64>(e + 0x18);
-            const u64 depth = R<u64>(R<u64>(rd + 0x3b0) + 0x48);
-            const u32 index = R<u32>(view + 0xa4c);
-            if (index != 0xffffffffu) {
-                W<u32>(g + 0x4484, 1);
-                W<u64>(g + 0x4488, R<u64>(e3 + 0x50 + 8ull * index));
+            W<u64>(rd + 0x2e0, saved_export);
+            W<u64>(sp + 0x310, R<u64>(R<u64>(e + 0x48) + 0x1510)); // (the HDR result, read before the restore)
+            W<u64>(R<u64>(e + 0x48) + 0x1510, saved_1510);
+            W<u64>(R<u64>(e + 0x48) + 0x1518, saved_1518);
+            W<u64>(R<u64>(e + 0x48) + 0x1520, saved_1520);
+            s25_hdr_post.fetch_add(1, std::memory_order_relaxed);
+        }
+        s25_hdr.fetch_add(1, std::memory_order_relaxed);
+    } else if (R<u8>(rd + 0x18a51) != 0 || R<u64>(rd + 0x8930) != 0) {
+        s25_engine.fetch_add(1, std::memory_order_relaxed);
+        if (R<u64>(rd + 0x8930) != 0) {
+            s25_pro.fetch_add(1, std::memory_order_relaxed);
+        }
+        return Global(0x01c6942b); // HDR output / Pro checkerboard: the engine continues after its wait
+    } else {
+        W<u64>(sp + 0x310, 0);
+        W<u32>(sp + 0x340, 0);
+        if (R<u32>(sp + 0xb4) == 0 && R<u32>(sp + 0x94) != 4) {
+            const u64 s = R<u64>(e + 0x48);
+            const u64 saved_export = R<u64>(rd + 0x2e0);
+            W<u64>(sp + 0x380, saved_export);
+            const u64 saved_1510 = R<u64>(s + 0x1510), saved_1518 = R<u64>(s + 0x1518);
+            W<u64>(sp + 0x3b0, saved_1510);
+            if ((R<u8>(e + 0x59) & 1) != 0) {
+                W<u64>(rd + 0x2e0, R<u64>(s + 0x1538));
+            } else {
+                const u32 index = R<u32>(view + 0xa4c);
+                W<u64>(rd + 0x2e0, R<u64>(R<u64>(R<u64>(e + 0x18) + 0x20 + 8ull * (index != 0xffffffffu ? index : 0)) + 0x48));
+            }
+            UnbindTargets(rd, 0);
+            reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u32)>(Global(PostFilterDriver))(sp + 0x860, rd, R<u64>(rd + 0x2d8), view, 3, R<u32>(sp + 0x9c));
+            const u64 g = R<u64>(rd + 0x2d8);
+            if (R<u32>(rd + 0x3c8) != 0) {
+                W<u32>(sp + 0x340, 1);
+                W<u32>(g + 0x4484, 4);
+                W<u64>(g + 0x4488, R<u64>(rd + 0x2f8));
                 std::memset(reinterpret_cast<void*>(g + 0x4490), 0, 0x38);
                 W<u8>(g + 0x44c8, 1);
-                W<u64>(g + 0x44d0, depth);
+                W<u64>(g + 0x44d0, 0);
                 W<u8>(g + 0x44d8, 1);
+                W<u32>(g + 0x44e8, 1);
+                W<u32>(g + 0x44ec, 0);
+                W<u32>(g + 0x44f0, 0);
+                W<float>(g + 0x44f4, R<float>(sp + 0x330));
+                W<float>(g + 0x44f8, R<float>(sp + 0x320));
+                W<u32>(g + 0x44fc, 0);
+                W<u32>(g + 0x4500, 0x3f800000);
+                W<u8>(g + 0x466c, 1);
             } else {
-                W<u64>(sp + 0x368, depth);
-                SetTargetList(rd, e3, depth); // over 8 targets the engine asserts
+                W<u64>(sp + 0x370, saved_1518);
+                const u64 e3 = R<u64>(e + 0x18);
+                const u64 depth = R<u64>(R<u64>(rd + 0x3b0) + 0x48);
+                const u32 index = R<u32>(view + 0xa4c);
+                if (index != 0xffffffffu) {
+                    W<u32>(g + 0x4484, 1);
+                    W<u64>(g + 0x4488, R<u64>(e3 + 0x50 + 8ull * index));
+                    std::memset(reinterpret_cast<void*>(g + 0x4490), 0, 0x38);
+                    W<u8>(g + 0x44c8, 1);
+                    W<u64>(g + 0x44d0, depth);
+                    W<u8>(g + 0x44d8, 1);
+                } else {
+                    W<u64>(sp + 0x368, depth);
+                    SetTargetList(rd, e3, depth); // over 8 targets the engine asserts
+                }
+                W<u32>(sp + 0x340, 0);
+                Viewport(rd, R<u32>(e3 + 0x84), R<u32>(e3 + 0x88));
             }
-            W<u32>(sp + 0x340, 0);
-            Viewport(rd, R<u32>(e3 + 0x84), R<u32>(e3 + 0x88));
+            {
+                const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+                std::memcpy(reinterpret_cast<void*>(sp + 0x780), identity, sizeof(identity));
+                std::memset(reinterpret_cast<void*>(sp + 0x4e0), 0, 0x10);
+                W<u64>(sp + 0x310, 0);
+                reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64)>(Global(0x01c6ffa0))(rd, R<u64>(s + 0x1510), sp + 0x780, sp + 0x4e0, 0);
+            }
+            W<u64>(rd + 0x2e0, saved_export);
+            W<u64>(R<u64>(e + 0x48) + 0x1510, saved_1510);
+            W<u64>(R<u64>(e + 0x48) + 0x1518, saved_1518);
+            s25_post.fetch_add(1, std::memory_order_relaxed);
         }
-        {
-            const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-            std::memcpy(reinterpret_cast<void*>(sp + 0x780), identity, sizeof(identity));
-            std::memset(reinterpret_cast<void*>(sp + 0x4e0), 0, 0x10);
-            W<u64>(sp + 0x310, 0);
-            reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64)>(Global(0x01c6ffa0))(rd, R<u64>(s + 0x1510), sp + 0x780, sp + 0x4e0, 0);
-        }
-        W<u64>(rd + 0x2e0, saved_export);
-        W<u64>(R<u64>(e + 0x48) + 0x1510, saved_1510);
-        W<u64>(R<u64>(e + 0x48) + 0x1518, saved_1518);
-        s25_post.fetch_add(1, std::memory_order_relaxed);
-    }
+    } // (the non-HDR branch)
     s25_frames.fetch_add(1, std::memory_order_relaxed);
     const u32 debug_view = R<u32>(R<u64>(sp + 0x88) + 0x304);
     if (debug_view - 1 <= 0x16) {
@@ -5160,6 +5219,79 @@ void BindMesh(u64 rd, u64 mesh) {
 }
 } // namespace
 
+namespace {
+/// C8n (TLG_C8_S25=1): the HDR output tail of RenderScene (0x01c6c5a3-0x01c6ca38, after S28; HDR only): the final targets (4 from render device + 0x2f8 at
+/// the display viewport with + 0x3c8, else the final set (the view's slot + 0xa4c, or the whole set) with depth + 0x3b0 -> + 0x48 at the set's size), the HDR
+/// output constants (UpdateSubresource of + 0x18a70 from + 0x18a60), depth-stencil + 0x3bf8, blend + 0x3ca8, rasterizer (render device global) + 0x3c20, no
+/// input layout, topology 5, VS / PS (render device global) + 0x838 / + 0xff8, stage CB + 0x310 = + 0x18a70, SRV 0x980 = rsp + 0x310 (the HDR scene result,
+/// S25), DrawAuto(3) through the C8 Post family (effect HdrOutput), SRV cleared. False (nothing written): the engine runs the tail (over 8 targets: its assert).
+bool HdrOutput(u64 rd, u64 view, u64 sp, u64 e) {
+    const bool display = R<u32>(rd + 0x3c8) != 0;
+    const u64 e3 = R<u64>(e + 0x18);
+    const u32 index = R<u32>(view + 0xa4c);
+    if (!display && index == 0xffffffffu && R<u32>(e3 + 0x80) >= 9) {
+        return false;
+    }
+    const bool c8 = Core::NativeZPassGen::C8PostBegin(Core::NativeZPassGen::C8PostHdrOutput);
+    u64 g = R<u64>(rd + 0x2d8);
+    if (display) {
+        W<u32>(g + 0x4484, 4);
+        W<u64>(g + 0x4488, R<u64>(rd + 0x2f8));
+        std::memset(reinterpret_cast<void*>(g + 0x4490), 0, 0x38);
+        W<u8>(g + 0x44c8, 1);
+        W<u64>(g + 0x44d0, 0);
+        W<u8>(g + 0x44d8, 1);
+        W<u32>(g + 0x44e8, 1);
+        W<u32>(g + 0x44ec, 0);
+        W<u32>(g + 0x44f0, 0);
+        W<float>(g + 0x44f4, R<float>(sp + 0x330));
+        W<float>(g + 0x44f8, R<float>(sp + 0x320));
+        W<u32>(g + 0x44fc, 0);
+        W<u32>(g + 0x4500, 0x3f800000);
+        W<u8>(g + 0x466c, 1);
+    } else {
+        const u64 depth = R<u64>(R<u64>(rd + 0x3b0) + 0x48);
+        if (index != 0xffffffffu) {
+            W<u32>(g + 0x4484, 1);
+            W<u64>(g + 0x4488, R<u64>(e3 + 0x50 + 8ull * index));
+            std::memset(reinterpret_cast<void*>(g + 0x4490), 0, 0x38);
+            W<u8>(g + 0x44c8, 1);
+            W<u64>(g + 0x44d0, depth);
+            W<u8>(g + 0x44d8, 1);
+        } else {
+            SetTargetList(rd, e3, depth); // (checked above: at most 8)
+        }
+        Viewport(rd, R<u32>(e3 + 0x84), R<u32>(e3 + 0x88));
+    }
+    UpdateBuffer(R<u64>(rd + 0x2d8), R<u64>(rd + 0x18a70), rd + 0x18a60);
+    Core::NativeZPassGen::C8PostAdapter(1); // (the constants' UpdateSubresource)
+    g = R<u64>(rd + 0x2d8);
+    if (R<u64>(g + 0x46c8) != R<u64>(rd + 0x3bf8)) {
+        W<u64>(g + 0x46c8, R<u64>(rd + 0x3bf8));
+        W<u8>(g + 0x46d8, 1);
+    }
+    SetBlend(rd, 0x3ca8);
+    const u64 device = R<u64>(Global(0x0689eed8)); // (the engine reads the rasterizer and the shaders through the global, not r13)
+    W<u64>(g + 0x46e0, R<u64>(device + 0x3c20));
+    W<u32>(g + 0x46e8, 0);
+    W<u8>(g + 0x46ec, 1);
+    W<u64>(g + 0x68, 0);
+    Topology(rd, 5);
+    SetShader(g, 0x4698, R<u64>(device + 0x838), 1);
+    SetShader(g, 0x4690, R<u64>(device + 0xff8), 2);
+    const u64 source = R<u64>(sp + 0x310);
+    W<u64>(g + 0x310, R<u64>(rd + 0x18a70));
+    W<u64>(g + 0x980, source);
+    Core::NativeZPassGen::C8PostDraw(g, 3, 0, 0x01c6ca21, Global(DrawVertices)); // (the family off: DrawVertices as the engine)
+    W<u64>(R<u64>(rd + 0x2d8) + 0x980, 0);
+    if (c8) {
+        Core::NativeZPassGen::C8PostEnd();
+    }
+    s25_out.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+} // namespace
+
 u64 PS4_SYSV_ABI UiSprites(GuestHooks::MidContext* c) {
     if (LegacyOn("UiSprites")) {
         return 0;
@@ -5256,6 +5388,12 @@ u64 PS4_SYSV_ABI UiSprites(GuestHooks::MidContext* c) {
     c->r13 = rd;
     (void)e;
     s28_frames.fetch_add(1, std::memory_order_relaxed);
+    if (R<u8>(rd + 0x18a51) != 0 && S25PortOn()) {
+        if (HdrOutput(rd, view, sp, R<u64>(sp + 0xd0))) {
+            return Global(0x01c6ca38); // (the function's exit: stack guard check, epilogue)
+        }
+        s25_out_engine.fetch_add(1, std::memory_order_relaxed);
+    }
     return Global(0x01c6c5a3);
 }
 
@@ -5477,7 +5615,8 @@ nlohmann::json Report() {
             {"s27_overlay_lists", {{"frames", s27_frames.load()}, {"lists", s27_lists.load()}, {"spheres", s27_spheres.load()}}},
             {"s26_overlay", {{"frames", s26_frames.load()}, {"items", s26_items.load()}, {"holders", s26_holders.load()}}},
             {"s25_final_copy", {{"frames", s25_frames.load()}, {"waits", s25_waits.load()}, {"post", s25_post.load()}, {"engine", s25_engine.load()},
-                                {"debug", s25_debug.load()}}},
+                                {"debug", s25_debug.load()}, {"port_on", S25PortOn()}, {"hdr", s25_hdr.load()}, {"hdr_post", s25_hdr_post.load()},
+                                {"hdr_skip", s25_hdr_skip.load()}, {"pro", s25_pro.load()}, {"out", s25_out.load()}, {"out_engine", s25_out_engine.load()}}},
             {"s24_final_aa", {{"frames", s24_frames.load()}, {"pro", s24_pro.load()}, {"mode0", s24_modes[0].load()}, {"mode1", s24_modes[1].load()},
                               {"mode2", s24_modes[2].load()}, {"mode3", s24_modes[3].load()}, {"mode4", s24_modes[4].load()}, {"other", s24_modes[5].load()},
                               {"smaa", s24_smaa.load()}, {"temporal", s24_temporal.load()}}},

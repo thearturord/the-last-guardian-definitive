@@ -56,7 +56,8 @@ nlohmann::json Report();
 /// setup (false: the family is off for it; C8PostDraw then draws as before); C8PostDraw instead of the engine's DrawVertices(ctx, count, first) (the
 /// legacy draw function `draw_function` when the family does not take the draw); C8PostEnd after the effect. C8PostAdapter: an engine call the effect still
 /// makes (0 the shader variant cache 0x01c8ffd0, 1 UpdateSubresource, 2 a render target clear). Render thread; one effect at a time.
-enum C8PostEffect : u32 { C8PostTemporal = 0, C8PostSmaa = 1 };
+/// C8n: C8PostHdrOutput, the HDR output pass after S28 (only with TLG_C8_S25=1; its draw is a hand-over draw: outcheck leaves it to verify).
+enum C8PostEffect : u32 { C8PostTemporal = 0, C8PostSmaa = 1, C8PostHdrOutput = 2 };
 bool C8PostBegin(u32 effect);
 void C8PostDraw(u64 ctx, u32 count, u32 first, u64 site_ghidra, u64 draw_function);
 void C8PostEnd();
