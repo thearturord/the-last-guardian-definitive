@@ -421,6 +421,12 @@ struct Target {
     bool c8_model_rs{false};
     bool c8_unmodelled{false}; // C8g: the dry decision run met a leaf it cannot model (a resource set through a special entry, or a buffer of another shape)
     u32 engine_rs{0}, engine_group{0}, native_rs{0}, native_group{0};
+    // C8 special entries (TLG_C8_SPECIAL=1): the native resource set leaf of a special-entry batch calls the entry's resource table virtual (+ 0x58) into its
+    // own block (dry) or the staging block (live): `special_table` counts those calls (adapter); the dry run keeps the block it got (`rs_block`, the buffer's
+    // whole size: the virtual may write past the material's matrices) for the leaf verify's compare
+    u32 special_table{0};
+    bool rs_special{false};
+    std::vector<u8> rs_block;
     // C8g (forward, render thread; null otherwise): the variant search of GenerateForward through the family (its port cache; FUN_01c822c0 on a miss, and
     // always in verify, as the reference); the engine leaf calls a run made (prologue, special entry token)
     u64 (*c8_find_variant)(void* state, u64 rd, u64 material, u32 flags, u32 mesh_word, u32* token){nullptr};
@@ -1300,6 +1306,15 @@ LeafStats& Leaf() {
 /// answers 0 and notes it (the caller leaves the primitive out; the engine's thread makes the texture at its own next use)
 thread_local bool t_par_worker = false, t_par_lookup_failed = false;
 /// C8 native leaves (TLG_C8_NATIVE_LEAVES=1, default off): see Target::c8_native_leaves. Read once.
+/// C8 special entries (TLG_C8_SPECIAL=1; native plan/c8/c8m-special-entry-contract.md): a batch with the vertex modifier entry (batch + 0x48, class 0x26dbfc8)
+/// is no longer declined by the zpass family, and the C8 resource set leaf (the dry decision, the native leaves, the leaf verify) models FUN_01c92f30 with the
+/// entry: the entry's virtual + 0x58 fills the matrices block and the texture table (a counted adapter), the rest is the native leaf. Default off.
+bool C8SpecialOn() {
+    static const bool on = [] { const char* e = std::getenv("TLG_C8_SPECIAL"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+constexpr u64 SpecialEntryClass = 0x26dbfc8; // (the vertex modifier entry's vtable, ghidra address)
+thread_local u32 t_c8_special_dry_calls = 0; // (C8 special entries: the entry's virtual called by a dry run on this thread; the families' decisions note them)
 bool C8NativeLeavesOn() {
     static const bool on = [] { const char* e = std::getenv("TLG_C8_NATIVE_LEAVES"); return e != nullptr && e[0] == '1'; }();
     return on;
@@ -1311,6 +1326,7 @@ thread_local bool t_c8_native_lookup = false, t_c8_lookup_verify = false;
 thread_local u32 t_c8_lookup_native = 0, t_c8_lookup_engine = 0;
 struct C8LeafVerifyStats {
     std::atomic<u64> rs_compared{}, rs_ctx_differs{}, rs_device_differs{}, rs_not_modelled{};
+    std::atomic<u64> rs_special_compared{}, rs_special_table{}, rs_special_differs{}; // (C8 special entries: compared binds with the entry; of those, the entry's virtual answered; differing)
     std::atomic<u64> gb_compared{}, gb_ctx_differs{}, gb_device_differs{}, gb_not_modelled{};
     std::atomic<u64> pro_compared{}, pro_ctx_differs{}, pro_block_differs{}, pro_not_modelled{};
     std::atomic<u64> lookup_compared{}, lookup_differs{}, lookup_engine_only{};
@@ -1983,7 +1999,11 @@ void ResourceSetStep(Target& t, u64 rd, u64 material, u64 special, bool shadow_o
         C8LeafVerifyRs(t, rd, material, special); // (C8 native leaves, verify: the native leaf over a copy, then the engine's, compared)
         return;
     }
-    const bool native = (NativeResourceSetOn() || t.worker || (t.c8_model_rs && !t.live) || t.c8_native_leaves) && special == 0;
+    // C8 special entries: the C8 leaf (dry decision, native leaves, leaf verify's copy) models a special-entry bind of the known class; workers and
+    // TLG_GEN_NATIVE_LEAF keep the engine's
+    const bool special_native = special != 0 && C8SpecialOn() && !t.worker && ((t.c8_model_rs && !t.live) || t.c8_native_leaves) &&
+                                R<u64>(special) - NativeDraw::ImageBase() + 0x1000000 == SpecialEntryClass;
+    const bool native = ((NativeResourceSetOn() || t.worker || (t.c8_model_rs && !t.live) || t.c8_native_leaves) && special == 0) || special_native;
     if (!native) {
         if (special != 0 && NativeResourceSetOn()) {
             RsStats().engine_special.fetch_add(1, std::memory_order_relaxed);
@@ -2003,7 +2023,7 @@ void ResourceSetStep(Target& t, u64 rd, u64 material, u64 special, bool shadow_o
     if (!t.live && !shadow_ok && !t.c8_model_rs) { // (C8g: the dry decision models every step's bind, also in a pass with a special entry: the shadow verify's
         return;                                     // rule is not the decision's; without it, every step of such a pass kept the copy's stale tables)
     }
-    if (!(R<s32>(material + 0x1bc) != 0 || R<u64>(material + 0x48) != 0)) {
+    if (special == 0 && !(R<s32>(material + 0x1bc) != 0 || R<u64>(material + 0x48) != 0)) { // (with a special entry the function always binds)
         RsStats().native.fetch_add(1, std::memory_order_relaxed); // the engine's function does nothing for this material
         return;
     }
@@ -2026,33 +2046,66 @@ void ResourceSetStep(Target& t, u64 rd, u64 material, u64 special, bool shadow_o
     const u64 list = R<u64>(R<u64>(Global(GlobalContext)) + 0x38);
     std::array<u64, 8> slot;
     slot.fill(RenderDataOf(table, R<u64>(list + 0x30)));
-    // the matrices: up to seven 16 byte entries from the material into the block at renderDev + 0x3790 (the shadow keeps its own copy)
-    const u32 n = std::min<u32>(7, R<u32>(material + 0x180));
+    u32 n = 0;
     std::array<u8, 112> matrices{};
-    if (n != 0) {
-        std::memcpy(matrices.data(), reinterpret_cast<const void*>(R<u64>(material + 0x178)), n * 16);
-    }
-    // the textures: the material's list is read under its spin lock
-    auto* lock = reinterpret_cast<std::atomic<s32>*>(material + 0x1a4);
-    for (;;) {
-        s32 expected = 0;
-        if (lock->compare_exchange_strong(expected, 1)) {
-            break;
+    u32 mask = 0;
+    bool from_special = false;
+    if (special != 0) {
+        // FUN_01c92f30 L46-47 (special entry): the entry's virtual + 0x58(entry, {block, texture table}, material, 0) fills the staging block (renderDev + 0x3790;
+        // the dry run: its own copy of it) and the eight textures (pre-filled with the default, as the engine's local table); nonzero: the stage mask, and the
+        // material's own matrices and textures are not read. Zero: the material's path below, as the engine's.
+        thread_local std::vector<u8> own;
+        u8* block = reinterpret_cast<u8*>(rd2910 + 0xe80);
+        const u32 bytes = R<u32>(buffer + 0x180);
+        if (!t.live) {
+            own.assign(std::max<u32>(bytes, 0x1000), 0);
+            std::memcpy(own.data(), block, bytes);
+            block = own.data();
         }
-        std::this_thread::yield();
-    }
-    const u32 count = std::min<u32>(8, R<u32>(material + 0x198));
-    const u64 entries = R<u64>(material + 400);
-    for (u32 i = 0; i < count; ++i) {
-        u64 data = RenderDataOf(table, R<u64>(entries + u64{i} * 8));
-        if (data == 0) {
-            data = RenderDataOf(table, R<u64>(list + 0x38));
+        struct {
+            u64 block, textures;
+        } args{reinterpret_cast<u64>(block), reinterpret_cast<u64>(slot.data())};
+        ++t.special_table;
+        t_c8_special_dry_calls += t.live ? 0u : 1u;
+        const u32 r = reinterpret_cast<u32(PS4_SYSV_ABI*)(u64, void*, u64, u64)>(R<u64>(R<u64>(special) + 0x58))(special, &args, material, 0);
+        if (r != 0) {
+            from_special = true;
+            mask = r;
+            if (!t.live) {
+                t.rs_special = true;
+                t.rs_block.assign(block, block + bytes);
+            }
         }
-        slot[i] = data;
     }
-    {
-        s32 expected = 1;
-        lock->compare_exchange_strong(expected, 0);
+    if (!from_special) {
+        // the matrices: up to seven 16 byte entries from the material into the block at renderDev + 0x3790 (the shadow keeps its own copy)
+        n = std::min<u32>(7, R<u32>(material + 0x180));
+        if (n != 0) {
+            std::memcpy(matrices.data(), reinterpret_cast<const void*>(R<u64>(material + 0x178)), n * 16);
+        }
+        // the textures: the material's list is read under its spin lock
+        auto* lock = reinterpret_cast<std::atomic<s32>*>(material + 0x1a4);
+        for (;;) {
+            s32 expected = 0;
+            if (lock->compare_exchange_strong(expected, 1)) {
+                break;
+            }
+            std::this_thread::yield();
+        }
+        const u32 count = std::min<u32>(8, R<u32>(material + 0x198));
+        const u64 entries = R<u64>(material + 400);
+        for (u32 i = 0; i < count; ++i) {
+            u64 data = RenderDataOf(table, R<u64>(entries + u64{i} * 8));
+            if (data == 0) {
+                data = RenderDataOf(table, R<u64>(list + 0x38));
+            }
+            slot[i] = data;
+        }
+        {
+            s32 expected = 1;
+            lock->compare_exchange_strong(expected, 0);
+        }
+        mask = R<u32>(material + 0x170);
     }
     if (t.worker && t_par_lookup_failed) {
         t_par_lookup_failed = false;
@@ -2060,7 +2113,6 @@ void ResourceSetStep(Target& t, u64 rd, u64 material, u64 special, bool shadow_o
         ++t.rs_fail;
         return;
     }
-    const u32 mask = R<u32>(material + 0x170);
     if ((mask & 1) != 0) {
         for (u32 i = 0; i < 8; ++i) {
             t.Set<u64>(0xa40 + i * 8, slot[i]);
@@ -2395,19 +2447,26 @@ void C8LeafVerifyRs(Target& t, u64 rd, u64 material, u64 special) {
     const u64 buffer = R<u64>(rd2910 + 0xef0);
     const s64 version_before = buffer != 0 ? R<s64>(buffer + 0x160) : 0;
     ++t.engine_rs;
+    t.special_table += d.special_table; // (C8 special entries: the native leaf's call of the entry's virtual over the copy)
     reinterpret_cast<GuestBind>(Global(FunctionBindResources))(rd2910, reinterpret_cast<u64>(t.base), material, special);
-    if (special != 0 || d.c8_unmodelled || lookup_failed) {
+    if ((special != 0 && !C8SpecialOn()) || d.c8_unmodelled || lookup_failed) {
         v.rs_not_modelled.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     v.rs_compared.fetch_add(1, std::memory_order_relaxed);
+    if (special != 0) {
+        v.rs_special_compared.fetch_add(1, std::memory_order_relaxed);
+        v.rs_special_table.fetch_add(d.rs_special ? 1 : 0, std::memory_order_relaxed);
+    }
     u32 code = C8LeafCtxDiff(t.base, copy.data());
     if (code != 0) {
         v.rs_ctx_differs.fetch_add(1, std::memory_order_relaxed);
         C8LeafDiffer("resource_set", "ctx", code & 0x7fffffffu);
     } else if (d.rs_pending) {
         u32 dev = 0;
-        if (d.rs_n != 0 && std::memcmp(d.rs_bytes.data(), reinterpret_cast<const void*>(rd2910 + 0xe80), d.rs_n * 16) != 0) {
+        if (d.rs_special && std::memcmp(d.rs_block.data(), reinterpret_cast<const void*>(rd2910 + 0xe80), d.rs_block.size()) != 0) {
+            dev = 8; // (C8 special entries: the block the entry's virtual filled over the copy against the engine's)
+        } else if (d.rs_n != 0 && std::memcmp(d.rs_bytes.data(), reinterpret_cast<const void*>(rd2910 + 0xe80), d.rs_n * 16) != 0) {
             dev = 6; // (the matrices block)
         } else if (R<u64>(rd2910 + 0xef0) != buffer) {
             dev = 7;
@@ -2419,6 +2478,9 @@ void C8LeafVerifyRs(Target& t, u64 rd, u64 material, u64 special) {
             v.rs_device_differs.fetch_add(1, std::memory_order_relaxed);
             C8LeafDiffer("resource_set", "device", dev);
         }
+    }
+    if (special != 0 && code != 0) {
+        v.rs_special_differs.fetch_add(1, std::memory_order_relaxed);
     }
     C8LeafNote(t, 1, code);
 }
@@ -2527,9 +2589,10 @@ nlohmann::json C8LeafReport() {
             first[k] = n;
         }
     }
-    return {{"switch_TLG_C8_NATIVE_LEAVES", C8NativeLeavesOn()},
+    return {{"switch_TLG_C8_NATIVE_LEAVES", C8NativeLeavesOn()}, {"switch_TLG_C8_SPECIAL", C8SpecialOn()},
             {"verify_resource_set_FUN_01c92f30", {{"compared", g(v.rs_compared)}, {"ctx_differs", g(v.rs_ctx_differs)}, {"device_differs", g(v.rs_device_differs)},
-                                                   {"not_modelled", g(v.rs_not_modelled)}}},
+                                                   {"not_modelled", g(v.rs_not_modelled)}, {"special_compared", g(v.rs_special_compared)},
+                                                   {"special_by_entry_table", g(v.rs_special_table)}, {"special_differs", g(v.rs_special_differs)}}},
             {"verify_group_bind_FUN_01ee4e50", {{"compared", g(v.gb_compared)}, {"ctx_differs", g(v.gb_ctx_differs)}, {"device_differs", g(v.gb_device_differs)},
                                                  {"not_modelled", g(v.gb_not_modelled)}}},
             {"verify_forward_prologue_FUN_01c710f0", {{"compared", g(v.pro_compared)}, {"ctx_differs", g(v.pro_ctx_differs)},
@@ -7518,8 +7581,8 @@ bool C8ZPass(const Plan& plan) {
     if (!CC::Live()) {
         return decline("live_off");
     }
-    if (std::any_of(plan.batches.begin(), plan.batches.end(), [](const BatchLevel& b) { return b.special != 0; })) {
-        return decline("special_entry");
+    if (!C8SpecialOn() && std::any_of(plan.batches.begin(), plan.batches.end(), [](const BatchLevel& b) { return b.special != 0; })) {
+        return decline("special_entry"); // (TLG_C8_SPECIAL=1: taken; its draws are vertex plus pixel draws, the bind is modelled or an adapter)
     }
     if (plan.steps.empty()) {
         return decline(CC::Reason::EmptyView);
@@ -7543,6 +7606,7 @@ bool C8ZPass(const Plan& plan) {
     C8ZRun& dry = t_c8_z_dry;
     dry.Reset(0, view);
     z.decision_runs.fetch_add(1, std::memory_order_relaxed);
+    t_c8_special_dry_calls = 0;
     {
         struct A {
             const Plan* plan;
@@ -7569,6 +7633,7 @@ bool C8ZPass(const Plan& plan) {
         const bool lookup_failed = t_par_lookup_failed;
         t_par_worker = was_worker;
         t_par_lookup_failed = false;
+        CC::NoteAdapter(CC::Pass::ZPass, CC::AdapterKind::SpecialTable, t_c8_special_dry_calls); // (C8 special entries: the decision's calls)
         if (!ok) {
             z.decision_faults.fetch_add(1, std::memory_order_relaxed);
             return decline("decision_fault");
@@ -7640,6 +7705,7 @@ bool C8ZPass(const Plan& plan) {
             z.tail_draws.fetch_add(run.legacy, std::memory_order_relaxed);
         }
         CC::NoteAdapter(CC::Pass::ZPass, CC::AdapterKind::ResourceSet, live.engine_rs);
+        CC::NoteAdapter(CC::Pass::ZPass, CC::AdapterKind::SpecialTable, live.special_table); // (C8 special entries)
         CC::NoteAdapter(CC::Pass::ZPass, CC::AdapterKind::GroupBind, live.engine_group);
         CC::NoteAdapter(CC::Pass::ZPass, CC::AdapterKind::FrameRing, live.native_rs + live.native_group);
         CC::NoteAdapter(CC::Pass::ZPass, CC::AdapterKind::TextureLookup, lookup_engine);
@@ -8045,6 +8111,7 @@ bool C8FPass(const FPlan& plan) {
     C8FSetup(dry);
     bool dry_unmodelled = false;
     z.decision_runs.fetch_add(1, std::memory_order_relaxed);
+    t_c8_special_dry_calls = 0;
     {
         static const u32 role_decision = 0;
         struct A {
@@ -8068,6 +8135,8 @@ bool C8FPass(const FPlan& plan) {
                 a->unmodelled = t.c8_unmodelled;
             },
             &a);
+        CC::NoteAdapter(CC::Pass::Forward, CC::AdapterKind::SpecialTable, t_c8_special_dry_calls); // (C8 special entries: the decision's calls)
+        t_c8_special_dry_calls = 0;
         dry_unmodelled = a.unmodelled;
         const bool lookup_failed = t_par_lookup_failed;
         t_par_worker = was_worker;
@@ -8092,6 +8161,7 @@ bool C8FPass(const FPlan& plan) {
     }
     const auto adapters = [&](const Target& live) {
         CC::NoteAdapter(CC::Pass::Forward, CC::AdapterKind::ResourceSet, live.engine_rs);
+        CC::NoteAdapter(CC::Pass::Forward, CC::AdapterKind::SpecialTable, live.special_table); // (C8 special entries)
         CC::NoteAdapter(CC::Pass::Forward, CC::AdapterKind::ForwardPrologue, live.engine_prologue);
         CC::NoteAdapter(CC::Pass::Forward, CC::AdapterKind::SpecialToken, live.engine_special);
         CC::NoteAdapter(CC::Pass::Forward, CC::AdapterKind::FrameRing, live.native_rs + live.native_prologue);
@@ -8425,6 +8495,7 @@ bool C8M1Pass(const GPlan& plan) {
     }
     const auto adapters = [&](const Target& live) {
         CC::NoteAdapter(CC::Pass::GBufferMode1, CC::AdapterKind::ResourceSet, live.engine_rs);
+        CC::NoteAdapter(CC::Pass::GBufferMode1, CC::AdapterKind::SpecialTable, live.special_table); // (C8 special entries)
         CC::NoteAdapter(CC::Pass::GBufferMode1, CC::AdapterKind::FrameRing, live.native_rs);
         z.adapter_engine_rs.fetch_add(live.engine_rs, std::memory_order_relaxed);
         z.native_rs.fetch_add(live.native_rs, std::memory_order_relaxed);

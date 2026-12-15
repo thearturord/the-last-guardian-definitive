@@ -127,6 +127,8 @@ enum class AdapterKind : u8 {
     ContextWait,     ///< C8 async: the context's wait virtual (+ 0x78) a compute loop calls after its dispatches (the skinning loop's), per call
     Pm4Packet,       ///< C8 async: the context's PM4 packet virtual (+ 0xb8) a compute loop calls (the wet loop's, at its start and end), per call
     Readback,        ///< C8 async: a readback of the wet loop (CopyResource into its staging resource, Map, memcpy, Unmap), per object
+    SpecialTable,    ///< C8 special entries (TLG_C8_SPECIAL=1): the vertex modifier entry's resource table virtual (+ 0x58, class 0x26dbfc8) the native resource set leaf
+                     ///< calls for a special-entry batch (FUN_01c92f30's own call), per primitive
     Count
 };
 
