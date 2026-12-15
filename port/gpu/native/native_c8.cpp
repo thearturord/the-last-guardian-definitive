@@ -28,7 +28,8 @@ constexpr size_t PassCount = static_cast<size_t>(Pass::Count);
 constexpr size_t CounterCount = static_cast<size_t>(Counter::Count);
 constexpr size_t LegacyCount = static_cast<size_t>(LegacyKind::Count);
 constexpr size_t ControlCount = static_cast<size_t>(Control::Count);
-constexpr u32 FallbackSlots = 16;
+constexpr u32 FallbackSlots = 32;
+constexpr u32 CoverageKinds = 16;
 constexpr u32 LastMismatches = 4;
 constexpr u64 ControlsEvery = 256;
 constexpr size_t NotFound = static_cast<size_t>(-1);
@@ -138,6 +139,8 @@ struct PassState {
     std::array<std::atomic<u64>, LegacyCount> legacy{};
     std::array<FallbackEntry, FallbackSlots> fallbacks{};
     std::atomic<u64> fallback_overflow{0};
+    // Coverage by view type: attempted instances and their draws, eligible instances and their draws
+    std::array<std::atomic<u64>, CoverageKinds> cov_views{}, cov_draws{}, cov_native_views{}, cov_native_draws{};
 };
 
 struct Slot {
@@ -500,6 +503,17 @@ void Fallback(Pass pass, const char* reason) {
         }
     }
     ps.fallback_overflow.fetch_add(1, std::memory_order_relaxed);
+}
+
+void NoteCoverage(Pass pass, u32 kind, u64 draws, bool native, u64 native_draws) {
+    PassState& ps = P(pass);
+    const u32 k = std::min(kind, CoverageKinds - 1);
+    ps.cov_views[k].fetch_add(1, std::memory_order_relaxed);
+    ps.cov_draws[k].fetch_add(draws, std::memory_order_relaxed);
+    if (native) {
+        ps.cov_native_views[k].fetch_add(1, std::memory_order_relaxed);
+        ps.cov_native_draws[k].fetch_add(native_draws, std::memory_order_relaxed);
+    }
 }
 
 u64 GetFallback(Pass pass, const char* reason) {
@@ -924,6 +938,18 @@ nlohmann::json Report() {
         }
         j["fallback_by_reason"] = fallbacks;
         j["fallback_overflow"] = ps.fallback_overflow.load(std::memory_order_relaxed);
+        nlohmann::json coverage = nlohmann::json::object();
+        for (u32 k = 0; k < CoverageKinds; ++k) {
+            const u64 views = ps.cov_views[k].load(std::memory_order_relaxed);
+            if (views == 0) {
+                continue;
+            }
+            coverage[std::to_string(k)] = {{"views", views},
+                                           {"draws", ps.cov_draws[k].load(std::memory_order_relaxed)},
+                                           {"native_views", ps.cov_native_views[k].load(std::memory_order_relaxed)},
+                                           {"native_draws", ps.cov_native_draws[k].load(std::memory_order_relaxed)}};
+        }
+        j["coverage_by_kind"] = coverage;
         // Every attempted view is either eligible or fell back; a nonzero difference means a path that neither counts.
         const u64 attempted = ps.counters[static_cast<size_t>(Counter::ViewsAttempted)].load(std::memory_order_relaxed);
         const u64 eligible = ps.counters[static_cast<size_t>(Counter::ViewsEligible)].load(std::memory_order_relaxed);

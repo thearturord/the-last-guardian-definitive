@@ -2990,12 +2990,40 @@ void ShadowCompare(const VkbVulkan::FixedState* got) {
     t_prev_valid = true;
 }
 
+/// C8b: every context word the fixed state reads (pure reads; Build reads them all first, then builds from them)
+FixedInputs Gather(u64 ctx) {
+    FixedInputs in;
+    in.blend = Rd<u64>(ctx, Ctx::BlendState);
+    in.raster = Rd<u64>(ctx, Ctx::RasterizerState);
+    in.depth_stencil = Rd<u64>(ctx, Ctx::DepthStencilState);
+    in.dsv = Rd<u64>(ctx, Ctx::DepthStencilView);
+    in.topology = Rd<u32>(ctx, Ctx::Topology);
+    in.ps = Rd<u64>(ctx, Ctx::PixelShader);
+    in.target7 = Rd<u64>(ctx, 0x130e0) != 0;
+    in.stencil_ref = Rd<u8>(ctx, Ctx::StencilRef);
+    for (u32 i = 0; i < 4; ++i) {
+        in.blend_factor[i] = Rd<u32>(ctx, Ctx::BlendFactor + i * 4);
+    }
+    for (u32 i = 0; i < 6; ++i) {
+        in.viewport[i] = Rd<u32>(ctx, Ctx::Viewport + i * 4);
+    }
+    return in;
+}
+
+const VkbVulkan::FixedState* BuildFrom(const FixedInputs& in, const DeviceAddresses& dev, std::array<u64, KeyWords>* key_out, bool shadow);
 /// The fixed-function state of the draw the context describes, or null when an object is not what the builder knows.
 const VkbVulkan::FixedState* Build(u64 ctx, const DeviceAddresses& dev) {
-    t_key_valid = false;
-    u64 blend = Rd<u64>(ctx, Ctx::BlendState);
-    u64 raster = Rd<u64>(ctx, Ctx::RasterizerState);
-    u64 ds = Rd<u64>(ctx, Ctx::DepthStencilState);
+    return BuildFrom(Gather(ctx), dev, nullptr, true);
+}
+
+/// C8b: the same from explicit inputs. `key_out`: the key words once computed. `shadow`: the note 153 shadow of this thread is kept (the captured draws only).
+const VkbVulkan::FixedState* BuildFrom(const FixedInputs& in, const DeviceAddresses& dev, std::array<u64, KeyWords>* key_out, bool shadow) {
+    if (shadow) {
+        t_key_valid = false;
+    }
+    u64 blend = in.blend;
+    u64 raster = in.raster;
+    u64 ds = in.depth_stencil;
     if (blend == 0) {
         blend = Rd<u64>(dev.device, 0x30280);
     }
@@ -3008,15 +3036,15 @@ const VkbVulkan::FixedState* Build(u64 ctx, const DeviceAddresses& dev) {
     if (blend == 0 || raster == 0 || ds == 0 || dev.topology_table == 0) {
         { Live().fixed_null[0].fetch_add(1, std::memory_order_relaxed); return nullptr; }
     }
-    const u64 dsv = Rd<u64>(ctx, Ctx::DepthStencilView);
+    const u64 dsv = in.dsv;
     const u32 dsv_flags = dsv ? Rd<u32>(dsv, 0x48) : 0;
     const u64 dsv_block = dsv ? dsv + 0x58 : 0;
-    const u32 topology = Rd<u32>(ctx, Ctx::Topology);
-    const u64 ps = Rd<u64>(ctx, Ctx::PixelShader);
+    const u32 topology = in.topology;
+    const u64 ps = in.ps;
     const u64 ps_gnm = ps ? Rd<u64>(ps, 0x120) : 0;
     const u32 ps_mask = ps_gnm ? Rd<u32>(ps_gnm + 8, 44) : 0xfu;
-    const bool target7 = Rd<u64>(ctx, 0x130e0) != 0;
-    const u32 stencil_ref = Rd<u8>(ctx, Ctx::StencilRef);
+    const bool target7 = in.target7;
+    const u32 stencil_ref = in.stencil_ref;
 
     std::array<u64, KeyWords> key{};
     key[0] = blend;
@@ -3031,16 +3059,19 @@ const VkbVulkan::FixedState* Build(u64 ctx, const DeviceAddresses& dev) {
     key[9] = dsv_block ? Rd<u64>(dsv_block, 8) : 0;
     key[10] = dsv_block ? Rd<u32>(dsv_block, 8 * 4) | u64(Rd<u32>(dsv_block, 12 * 4)) << 32 : 0;
     for (u32 i = 0; i < 4; ++i) {
-        key[11 + i] = Rd<u32>(ctx, Ctx::BlendFactor + i * 4);
+        key[11 + i] = in.blend_factor[i];
     }
     for (u32 i = 0; i < 6; ++i) {
-        key[15 + i] = Rd<u32>(ctx, Ctx::Viewport + i * 4);
+        key[15 + i] = in.viewport[i];
+    }
+    if (key_out != nullptr) {
+        *key_out = key;
     }
     u64 hash = 0xcbf29ce484222325ull;
     for (const u64 word : key) {
         hash = (hash ^ word) * 0x100000001b3ull;
     }
-    if (Core::HookDiff::DiffOn()) [[unlikely]] {
+    if (shadow && Core::HookDiff::DiffOn()) [[unlikely]] {
         t_key = key;
         t_key_valid = true;
         if (Core::HookDiff::DiffReal() && t_prev_valid && t_prev_state != nullptr && t_prev_key == key) {
@@ -3089,7 +3120,7 @@ const VkbVulkan::FixedState* Build(u64 ctx, const DeviceAddresses& dev) {
         }
     }
     for (u32 i = 0; i < 4; ++i) {
-        s.blend_constants[i] = Rd<float>(ctx, Ctx::BlendFactor + i * 4);
+        s.blend_constants[i] = std::bit_cast<float>(in.blend_factor[i]);
     }
     if (Core::Vkb::ContractCensusOn()) { // api-contract.md S7 / S10 (debug): per fixed state built
         Core::Vkb::ContractNote(fmt::format("S7 alpha to coverage {}", Rd<u8>(blend, 0x30)));
@@ -3170,12 +3201,12 @@ const VkbVulkan::FixedState* Build(u64 ctx, const DeviceAddresses& dev) {
     }
     // viewport (the context's rectangle and depth range) and the scissor the pipeline derives from it
     {
-        const float x = Rd<float>(ctx, Ctx::Viewport + 0);
-        const float y = Rd<float>(ctx, Ctx::Viewport + 4);
-        const float w = Rd<float>(ctx, Ctx::Viewport + 8);
-        const float h = Rd<float>(ctx, Ctx::Viewport + 12);
-        const float z_near = Rd<float>(ctx, Ctx::Viewport + 16);
-        const float z_far = Rd<float>(ctx, Ctx::Viewport + 20);
+        const float x = std::bit_cast<float>(in.viewport[0]);
+        const float y = std::bit_cast<float>(in.viewport[1]);
+        const float w = std::bit_cast<float>(in.viewport[2]);
+        const float h = std::bit_cast<float>(in.viewport[3]);
+        const float z_near = std::bit_cast<float>(in.viewport[4]);
+        const float z_far = std::bit_cast<float>(in.viewport[5]);
         const auto to_u32 = [](float f) { return static_cast<u32>(static_cast<s64>(f)); };
         const u32 left = to_u32(x);
         const u32 top = to_u32(y);
@@ -15238,6 +15269,15 @@ void BuildAsyncLayout(u64 jcc, bool tags, UserLayout& out) {
 }
 const VkbVulkan::FixedState* FixedStateOf(u64 ctx) {
     return Fixed::Build(ctx, ResolveDevice());
+}
+const VkbVulkan::FixedState* FixedStateFrom(const FixedInputs& in, std::array<u64, 24>* key) {
+    return Fixed::BuildFrom(in, ResolveDevice(), key, false);
+}
+const VkbVulkan::FixedState* FixedStateOf(u64 ctx, std::array<u64, 24>* key) {
+    return Fixed::BuildFrom(Fixed::Gather(ctx), ResolveDevice(), key, false);
+}
+void FlushPendingMaps() {
+    TakePendingDynamicMap();
 }
 bool VertexElementOf(u64 ctx, u32 element_index, VertexElement& out) {
     const u64 layout = Rd<u64>(ctx, Ctx::InputLayout);

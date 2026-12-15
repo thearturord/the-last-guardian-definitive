@@ -65,9 +65,12 @@ void Count(Pass pass, Counter counter, u64 n = 1);
 void NoteLegacy(Pass pass, LegacyKind kind, u64 n = 1);
 [[nodiscard]] u64 GetLegacy(Pass pass, LegacyKind kind);
 /// One instance fell back to the original path (counts ViewsFallback too). `reason` must have static storage duration: use one of Reason:: or a literal.
-/// The table keeps 16 distinct reasons per family; more go to an overflow counter.
+/// The table keeps 32 distinct reasons per family; more go to an overflow counter.
 void Fallback(Pass pass, const char* reason);
 [[nodiscard]] u64 GetFallback(Pass pass, const char* reason);
+/// Coverage by view type (the family's own numbering, for decals the list kind 6 .. 11; 0 .. 15, larger values count as 15): one attempted instance with `draws`
+/// work items (primitives scanned), and whether it was eligible (`native`: described in verify, executed in pilot) with `native_draws` draws.
+void NoteCoverage(Pass pass, u32 kind, u64 draws, bool native, u64 native_draws);
 
 namespace Reason {
 inline constexpr char EmptyView[] = "empty_view";
@@ -83,7 +86,7 @@ inline constexpr char BuildError[] = "build_error";
 // Differential records.
 
 inline constexpr u32 MaxStateWords = 32;
-inline constexpr u32 MaxBindings = 16;
+inline constexpr u32 MaxBindings = 64; // C8b: a decal pixel stage alone names 5 per-draw views plus the pass table (c8b-vkb-typed-entry.md section 10)
 inline constexpr u32 ConstHeadBytes = 0x200;
 
 /// FNV-1a 64. Both sides must hash with this so that the hashes compare.

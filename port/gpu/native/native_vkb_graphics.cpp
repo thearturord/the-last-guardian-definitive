@@ -30,7 +30,9 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 #include <boost/container/small_vector.hpp>
@@ -75,6 +77,8 @@
 #include "native/vkb_core/sampler.h"
 #include "native/native_g0_census.h"
 #include "native/native_vkb_indirect.h"
+#include "native/native_c8.h"
+#include "native/native_vkb_work_census.h"
 
 
 extern "C" int runtime_memory_read_backing(uintptr_t address, void* data, uint64_t size);
@@ -452,12 +456,12 @@ u32 IndirectSgprs(u64 vs) {
 /// spikes, 650 ms of GPU time a frame). A shader that names no register cannot add it: Vulkan does. A fetch shader that reads another register than the one named
 /// keeps the old way (Vulkan adds it) and is counted. Where the hardware index offset is 0 this is the normal renderer's rule (GetDrawOffsets), read from the
 /// engine's side. TLG_VKB_BASE_VERTEX=0: the old way, Vulkan always adds it.
-u32 VulkanFirstVertex(u64 ctx, const Variant& v, u32 first) {
+bool BaseVertexOn() {
     static const bool on = [] { const char* e = std::getenv("TLG_VKB_BASE_VERTEX"); return e == nullptr || e[0] != '0'; }();
-    if (!on || first == 0) {
-        return first;
-    }
-    const u64 vs = Rd<u64>(ctx, CtxVertexShader);
+    return on;
+}
+/// (C8b: the rule on the bound vertex shader object `vs`; the callers return `first` unchanged when the switch is off or `first` is 0, before reading `vs`)
+u32 VulkanFirstVertexOf(u64 vs, const Variant& v, u32 first) {
     const u32 location = vs != 0 ? (Rd<u8>(Rd<u64>(vs, 0x120), 0x27) & 0xfu) : 0u;
     const bool fetch_reads = v.has_fetch && v.fetch.vertex_offset_sgpr != -1;
     if (location == 0 || fetch_reads) {
@@ -467,6 +471,12 @@ u32 VulkanFirstVertex(u64 ctx, const Variant& v, u32 first) {
     }
     c_base_vertex_shader.fetch_add(1, std::memory_order_relaxed);
     return 0;
+}
+u32 VulkanFirstVertex(u64 ctx, const Variant& v, u32 first) {
+    if (!BaseVertexOn() || first == 0) {
+        return first;
+    }
+    return VulkanFirstVertexOf(Rd<u64>(ctx, CtxVertexShader), v, first);
 }
 
 /// A3 (note 47; TLG_VKB_FAST_KEY, default on, =0 the full key): the same key value as VariantKeyFull, made cheaper. Only the set bits of the
@@ -493,22 +503,25 @@ u64 ObjectClassMemo(u64 object) {
     return e.cls;
 }
 u64 VariantKeyFull(u64 ctx, u64 vs, u64 ps, u64 fetch, const VkbVulkan::FixedState* fixed, bool indirect);
-u64 VariantKeyFast(u64 ctx, u64 vs, u64 ps, u64 fetch, const VkbVulkan::FixedState* fixed, bool indirect) {
+/// C8b: VariantKeyFast's computation over a source of the draw's words: `src.InputLayout()`, `src.Views()` (TargetViews' array), `src.Dsv()` and
+/// `src.Srv(stage, slot)` (the object in a shader resource slot). The context source reads them lazily, in the order the key always read them.
+template <typename Src>
+u64 VariantKeyCore(const Src& src, u64 vs, u64 ps, u64 fetch, const VkbVulkan::FixedState* fixed, bool indirect) {
     u64 h = Mix(0x6a, Rd<u64>(vs, 0x10));
     if (indirect) {
         h = Mix(h, 0x1d00000000ull | IndirectSgprs(vs));
     }
     h = Mix(h, ps != 0 ? Rd<u64>(ps, 0x10) : 0);
     h = Mix(h, fetch);
-    h = Mix(h, Rd<u64>(ctx, CtxInputLayout));
+    h = Mix(h, src.InputLayout());
     h = Mix(h, reinterpret_cast<u64>(fixed));
-    const auto views = TargetViews(ctx);
+    const std::array<u64, 8> views = src.Views();
     for (u32 slot = 0; slot < 8; ++slot) {
         if (u64 a, b; TargetKey(views[slot], false, a, b)) { // D3: the engine's format and samples
             h = Mix(Mix(Mix(h, slot), a), b);
         }
     }
-    if (const u64 dsv = Rd<u64>(ctx, CtxDepthStencilView); dsv != 0) {
+    if (const u64 dsv = src.Dsv(); dsv != 0) {
         if (u64 a, b; TargetKey(dsv, true, a, b)) {
             h = Mix(Mix(h, a), b);
         }
@@ -523,11 +536,30 @@ u64 VariantKeyFast(u64 ctx, u64 vs, u64 ps, u64 fetch, const VkbVulkan::FixedSta
         for (u32 half = 0; half < 2; ++half) {
             for (u64 bits = masks[half]; bits != 0; bits &= bits - 1) {
                 const u32 s = half * 64 + static_cast<u32>(std::countr_zero(bits));
-                h = Mix(Mix(h, stage << 8 | s), ObjectClassMemo(Rd<u64>(ctx, SrvTable(stage) + s * 8)));
+                h = Mix(Mix(h, stage << 8 | s), ObjectClassMemo(src.Srv(stage, s)));
             }
         }
     }
     return h;
+}
+/// The key's words from the device context
+struct CtxKeySource {
+    u64 ctx;
+    u64 InputLayout() const {
+        return Rd<u64>(ctx, CtxInputLayout);
+    }
+    std::array<u64, 8> Views() const {
+        return TargetViews(ctx);
+    }
+    u64 Dsv() const {
+        return Rd<u64>(ctx, CtxDepthStencilView);
+    }
+    u64 Srv(u32 stage, u32 slot) const {
+        return Rd<u64>(ctx, SrvTable(stage) + slot * 8);
+    }
+};
+u64 VariantKeyFast(u64 ctx, u64 vs, u64 ps, u64 fetch, const VkbVulkan::FixedState* fixed, bool indirect) {
+    return VariantKeyCore(CtxKeySource{ctx}, vs, ps, fetch, fixed, indirect);
 }
 std::atomic<u64> c_key_checks{0}, c_key_differences{0};
 u64 VariantKey(u64 ctx, u64 vs, u64 ps, u64 fetch, const VkbVulkan::FixedState* fixed, bool indirect) {
@@ -1283,7 +1315,56 @@ struct DrawJob final : Stream::Job {
     static void operator delete(void* p) {
         Stream::JobBlocks<sizeof(DrawJob)>::Put(p);
     }
+    u64 view_epoch{~0ull}; ///< C8b: ViewEpoch() when the targets were looked up (the target memo's epoch; ~0: the memo was off)
+    u64 ring_generation{}; ///< C8b: HostRingGeneration() after its owned constants were copied (0: none)
 };
+
+/// C8b (native plan/c8/c8b-vkb-typed-entry.md): the draw's state, decoded from the device context (a captured draw) or from a DrawDesc (a native one), before
+/// anything is resolved. Submit reads only this; the context pointer is kept for the debug tools and the context-only paths (record-mode rows, flat user data,
+/// the AA jitter's reads), which a native draw never takes.
+struct StageObjects {
+    boost::container::small_vector<u64, 16> buffers, images, samplers; ///< per Source of the stage: the engine object in its slot (0: none, not a slot)
+    boost::container::small_vector<std::span<const u8>, 16> owned;     ///< per buffer Source: owned constant bytes (empty: none; always empty when captured)
+    void Clear() {
+        buffers.clear(), images.clear(), samplers.clear(), owned.clear();
+    }
+};
+struct Decoded {
+    u64 ctx{}; ///< the device context of a captured draw; 0: a native draw
+    u32 kind{};
+    u64 a1{}, a2{}, a3{};
+    u32 instances{1};
+    u64 vs{}, ps{};
+    u32 rtv_count{};
+    std::array<u64, 8> rtv{}; ///< TargetViews' array (slot 7: the target-7 object)
+    u64 rtv0{};               ///< the render target word of slot 0 as the context holds it (also when the count is 0: the batch join and the draw table use it)
+    u64 dsv{}, rtv_hash{};
+    u32 engine_cbs{};         ///< native only: constant buffers bound from the engine's renamed memory (L2)
+    u64 index_view{};
+    u32 index_format{}, index_type{}; ///< ctx + 0x60 / + 0x64 (kinds 0 and 2)
+    bool stages{};                    ///< the stage objects below were decoded (not for a record-mode variant, which reads its rows from the context)
+    StageObjects stage[2];            ///< 0 vertex, 1 pixel
+    boost::container::small_vector<std::pair<bool, Core::NativeDraw::VertexElement>, 8> vertex; ///< per fetch attribute: found, the element
+    boost::container::small_vector<std::pair<u32, u64>, 16> srv; ///< native only: the pixel stage's shader resource slots named (slot, object), for the AA jitter
+    const DrawDesc* native{};                                  ///< native only: the description
+    /// The scalar fields to their defaults; the vectors emptied (their capacity kept)
+    void Reset() {
+        ctx = 0, kind = 0, a1 = a2 = a3 = 0, instances = 1, vs = ps = 0, rtv_count = 0, rtv = {}, rtv0 = 0, dsv = rtv_hash = 0, engine_cbs = 0, index_view = 0;
+        index_format = index_type = 0;
+        stages = false;
+        stage[0].Clear(), stage[1].Clear();
+        vertex.clear(), srv.clear();
+        native = nullptr;
+    }
+};
+thread_local Decoded t_decoded; ///< (capacity reused; one draw at a time per thread)
+thread_local Core::C8::PassRecord* t_reference_sink = nullptr; ///< C8c verify: the captured draws' records go here (SetReferenceSink)
+std::atomic<u64> c_native_draws{0}, c_native_engine_constants{0}, c_native_owned_bytes{0}, c_native_submit_failed{0},
+    c_native_reference_records{0};
+std::array<std::atomic<u64>, static_cast<size_t>(NativeWhy::Count)> c_native_refused{};
+constexpr std::array<const char*, static_cast<size_t>(NativeWhy::Count)> NativeWhyNames{
+    "not_ready", "kind", "no_fixed", "variant_missing", "flat_stage", "record_stage", "attributes", "slot_missing", "unsupported", "hand_over", "object_stale"};
+Stream::Slice RowSlice(u64 size);
 
 /// Binds one stage (stream recording held, outside a pass: images may be moved to the general layout). False: the draw cannot run (counted).
 /// R5 TLG_VKB_DRAW_DUMP: one line into log/vkb_draw_dump.txt (its own file: the game log drops lines when it is busy)
@@ -1413,8 +1494,9 @@ vk::Sampler ConstantSamplerFor(const Stage& st, u32 i, bool is_depth, Core::Vkb:
 
 /// Set by Record around the HDR output pass's BindStage calls: each image bound goes into the job's map (index into Bound::images, its image)
 thread_local std::vector<std::pair<u32, VkImage>>* t_image_map = nullptr;
-bool BindStage(u64 ctx, Stage& st, vk::CommandBuffer cmd, VkbShader::PushData& push, u32& buffer_index, Bound& b, Ranges& ranges,
+bool BindStage(const Decoded& d, Stage& st, vk::CommandBuffer cmd, VkbShader::PushData& push, u32& buffer_index, Bound& b, Ranges& ranges,
                boost::container::small_vector<Stream::Use, 64>& uses, LateList* late_list, LateImages* late_images = nullptr, Core::Vkb::Aa::SamplerLook look = {}) {
+    const StageObjects& so = d.stage[st.index & 1]; // C8b: the slot objects, decoded before (SlotObject at the capture, or the DrawDesc's slots)
     if (StageCensusOn()) {
         for (u32 k = 0; k < 3; ++k) {
             t_stage_hash[k] = 0xcbf29ce484222325ull ^ reinterpret_cast<u64>(st.info.get());
@@ -1534,10 +1616,23 @@ bool BindStage(u64 ctx, Stage& st, vk::CommandBuffer cmd, VkbShader::PushData& p
             return Core::Vkb::FindBuffer(address, size, w) && bind_window(address, size, w);
         };
         bool ok = false;
-        if (src.cls == Source::Class::Slot && src.kind != 4) {
+        if (const std::span<const u8> owned = i < so.owned.size() ? so.owned[i] : std::span<const u8>{}; !owned.empty()) {
+            // C8b: a native draw's own constant bytes: copied now into this thread's host ring chunk (pinned by the job enqueued next, D24); no guest read, no use
+            const u64 size = static_cast<u64>(owned.size());
+            const Stream::Slice slice = RowSlice(size);
+            std::memcpy(slice.data, owned.data(), owned.size());
+            push.buf_offsets[buffer_index] = 0;
+            b.buffers.push_back({slice.buffer, slice.offset, size});
+            b.guest.resize(b.buffers.size());
+            b.guest.back() = {0, size};
+            b.stageable.resize(b.buffers.size());
+            b.stageable.back() = 0;
+            c_native_owned_bytes.fetch_add(size, std::memory_order_relaxed);
+            ok = true;
+        } else if (src.cls == Source::Class::Slot && src.kind != 4) {
             // R7 (note 56): by the engine object in the slot. A constant buffer's current data is where the engine renamed it (its buffer address word, the engine's own
             // pointer to the data; every constant buffer is renamed); a buffer view is its buffer from offset 0, the whole buffer (note 56 census: always so)
-            const u64 object = SlotObject(ctx, st.index, src.kind, src.slot);
+            const u64 object = i < so.buffers.size() ? so.buffers[i] : 0;
             if (object != 0 && src.kind == 3) {
                 const u64 address = static_cast<u64>(Rd<u32>(object, 0x60)) | static_cast<u64>(Rd<u32>(object, 0x64) & 0xffu) << 32;
                 const u64 size = Rd<u32>(object, 0x180);
@@ -1580,8 +1675,12 @@ bool BindStage(u64 ctx, Stage& st, vk::CommandBuffer cmd, VkbShader::PushData& p
             ok = src.size != 0 && bind_range(src.address, src.size);
         } else if (src.cls == Source::Class::Special) {
             if (desc.buffer_type == VkbShader::BufferType::Flatbuf) {
+                if (d.ctx == 0) { // C8b: a native draw has no context to rebuild it from (DrawNative refuses flat stages before this; kept as a guard)
+                    c_skip_special.fetch_add(1, std::memory_order_relaxed);
+                    return false;
+                }
                 // RESIDUAL (as for compute): the flat user data is rebuilt from the engine objects per draw
-                Core::NativeDraw::BuildUserLayout(ctx, st.index, st.shader, st.index == 0 ? 0x28 : 0x3c, false, st.live);
+                Core::NativeDraw::BuildUserLayout(d.ctx, st.index, st.shader, st.index == 0 ? 0x28 : 0x3c, false, st.live);
                 st.info->user_data = std::span<const u32>{st.live.sgpr.data(), st.live.sgpr.size()};
                 st.info->RefreshFlatBuf();
                 if (t_depth_pass && DepthCensusOn()) { // X0 census: the flat user data of the cascades' stages (size, same as the stage's previous draw)
@@ -1631,7 +1730,7 @@ bool BindStage(u64 ctx, Stage& st, vk::CommandBuffer cmd, VkbShader::PushData& p
     const u32 first_image = static_cast<u32>(b.images.size());
     for (u32 i = 0; i < st.images.size(); ++i) {
         const Source& src = st.images[i];
-        const u64 object = src.cls == Source::Class::Slot && src.kind == 1 ? SlotObject(ctx, st.index, 1, src.slot) : 0;
+        const u64 object = i < so.images.size() ? so.images[i] : 0;
         if (late_img != nullptr) { // R2b part 2b: the view id now, our view by the resolver
             if (object == 0) {
                 c_skip_image.fetch_add(1, std::memory_order_relaxed);
@@ -1662,8 +1761,7 @@ bool BindStage(u64 ctx, Stage& st, vk::CommandBuffer cmd, VkbShader::PushData& p
     }
     const u32 first_sampler = static_cast<u32>(b.samplers.size());
     for (u32 i = 0; i < st.samplers.size(); ++i) {
-        const Source& src = st.samplers[i];
-        const u64 object = src.cls == Source::Class::Slot && src.kind == 2 ? SlotObject(ctx, st.index, 2, src.slot) : 0;
+        const u64 object = i < so.samplers.size() ? so.samplers[i] : 0;
         const bool is_depth = i < info.samplers.size() && info.samplers[i].is_depth;
         const Core::Vkb::Aa::SamplerLook own = Core::Vkb::Aa::ForSampler(look, is_depth);
         const vk::Sampler sampler = st.constant_samplers[i] ? ConstantSamplerFor(st, i, is_depth, own)
@@ -2064,16 +2162,28 @@ bool RecordAll() {
     static const bool on = [] { const char* e = std::getenv("TLG_VKB_RECORD_ALL"); return e == nullptr || e[0] != '0'; }();
     return on;
 }
-inline u64 RtvHash(u64 ctx) {
-    u64 h = 0xcbf29ce484222325ull ^ Rd<u32>(ctx, CtxRenderTargetCount);
+/// The batch join key of the colour targets: the count and the eight render target words (C8b: one core for the context and a native draw's targets)
+inline u64 RtvHashOf(u32 count, const std::array<u64, 8>& raw) {
+    u64 h = 0xcbf29ce484222325ull ^ count;
     for (u32 i = 0; i < 8; ++i) {
-        h = (h ^ Rd<u64>(ctx, CtxRenderTargets + i * 8)) * 0x100000001b3ull;
+        h = (h ^ raw[i]) * 0x100000001b3ull;
     }
     return h;
 }
-/// F1c: the draw's AA sub-pixel offset (the scene geometry is jittered), decided in game order; the job path and the lean batch path (issue 134) both use it
-bool AaDrawJitter(u64 ctx, const Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u64 a1, u64 a2, u64 a3, u32 instances, std::array<float, 2>& jitter) {
-    const u64 dsv = Rd<u64>(ctx, CtxDepthStencilView);
+inline u64 RtvHash(u64 ctx) {
+    const u32 count = Rd<u32>(ctx, CtxRenderTargetCount);
+    std::array<u64, 8> raw;
+    for (u32 i = 0; i < 8; ++i) {
+        raw[i] = Rd<u64>(ctx, CtxRenderTargets + i * 8);
+    }
+    return RtvHashOf(count, raw);
+}
+/// F1c: the draw's AA sub-pixel offset (the scene geometry is jittered), decided in game order; the job path and the lean batch path (issue 134) both use it.
+/// C8b: over a source of the draw's words (`src.Dsv()`, `src.IndexView()`, `src.IndexType()`, `src.Ps()`, `src.Srv(slot)` of the pixel stage), read lazily in
+/// the order this function always read them.
+template <typename Src>
+bool AaDrawJitterCore(const Src& src, const Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u64 a1, u64 a2, u64 a3, u32 instances, std::array<float, 2>& jitter) {
+    const u64 dsv = src.Dsv();
     // the depth texture's id (+0x30 resource, +0x10 id): the motion pass and the G-buffer bind the same depth through different view objects
     const u64 dsv_resource = dsv != 0 && IsHeapPointer(dsv) ? Rd<u64>(dsv, 0x30) : 0;
     const u64 dsv_id = dsv_resource != 0 && IsHeapPointer(dsv_resource) ? Rd<u64>(dsv_resource, 0x10) : 0;
@@ -2088,20 +2198,20 @@ bool AaDrawJitter(u64 ctx, const Variant& v, const VkbVulkan::FixedState& fixed,
     u64 mesh = 0;
     if (!Core::Vkb::Aa::MeshKeySwitch()) {
         mesh = Mix(Mix(Mix(a1, a2), a3), v.vs.info ? v.vs.info->pgm_hash : 0ull);
-    } else if (const u64 index_view = Rd<u64>(ctx, 0x58); (kind == 0 || kind == 2) && index_view != 0) {
+    } else if (const u64 index_view = src.IndexView(); (kind == 0 || kind == 2) && index_view != 0) {
         const u64 index_address = static_cast<u64>(Rd<u32>(index_view, 0x64) & 0xff) << 32 | (Rd<u32>(index_view, 0x60) & 0xfffffffeu);
-        const u64 index_bytes = Rd<u32>(ctx, 0x64) == 1 ? 4 : 2;
+        const u64 index_bytes = src.IndexType() == 1 ? 4 : 2;
         mesh = index_address == 0 ? 0 : kind == 0 ? Mix(index_address + a2 * index_bytes, a1) : Mix(Mix(index_address, a1), a2);
     }
     // does the pixel shader read a scene depth (decals, lights): its used texture slots' resources against the scene depth ids
     bool samples_depth = false;
-    const u64 ps_object = Rd<u64>(ctx, CtxPixelShader);
+    const u64 ps_object = src.Ps();
     if (Core::Vkb::Aa::IsSceneDepth(dsv_id) && ps_object != 0 && IsHeapPointer(ps_object)) {
         const u64 masks[2] = {Rd<u64>(ps_object, 0x30 + 0xc0), Rd<u64>(ps_object, 0x30 + 0xc8)};
         for (u32 half = 0; half < 2 && !samples_depth; ++half) {
             for (u64 bits = masks[half]; bits != 0 && !samples_depth; bits &= bits - 1) {
                 const u32 s = half * 64 + static_cast<u32>(std::countr_zero(bits));
-                const u64 view = Rd<u64>(ctx, SrvTable(1) + s * 8);
+                const u64 view = src.Srv(s);
                 const u64 resource = view != 0 && IsHeapPointer(view) ? Rd<u64>(view, 0x30) : 0;
                 samples_depth = resource != 0 && IsHeapPointer(resource) && Core::Vkb::Aa::IsSceneDepth(Rd<u64>(resource, 0x10));
             }
@@ -2110,10 +2220,352 @@ bool AaDrawJitter(u64 ctx, const Variant& v, const VkbVulkan::FixedState& fixed,
     return Core::Vkb::Aa::DrawJitter(dsv_id, fixed.depth_write, geometry, samples_depth, mesh, jitter);
 }
 
-void Record(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u64 a1, u64 a2, u64 a3) {
+/// The AA jitter's words from the device context (the lean batch path)
+struct CtxAaSource {
+    u64 ctx;
+    u64 Dsv() const {
+        return Rd<u64>(ctx, CtxDepthStencilView);
+    }
+    u64 IndexView() const {
+        return Rd<u64>(ctx, 0x58);
+    }
+    u32 IndexType() const {
+        return Rd<u32>(ctx, 0x64);
+    }
+    u64 Ps() const {
+        return Rd<u64>(ctx, CtxPixelShader);
+    }
+    u64 Srv(u32 slot) const {
+        return Rd<u64>(ctx, SrvTable(1) + slot * 8);
+    }
+};
+bool AaDrawJitter(u64 ctx, const Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u64 a1, u64 a2, u64 a3, u32 instances, std::array<float, 2>& jitter) {
+    return AaDrawJitterCore(CtxAaSource{ctx}, v, fixed, kind, a1, a2, a3, instances, jitter);
+}
+/// C8b: the AA jitter's words from the decoded draw (a captured draw's shader resource slots are still read from its context, when the jitter asks for them)
+struct DecodedAaSource {
+    const Decoded& d;
+    u64 Dsv() const {
+        return d.dsv;
+    }
+    u64 IndexView() const {
+        return d.index_view;
+    }
+    u32 IndexType() const {
+        return d.index_type;
+    }
+    u64 Ps() const {
+        return d.ps;
+    }
+    u64 Srv(u32 slot) const {
+        if (d.ctx != 0) {
+            return Rd<u64>(d.ctx, SrvTable(1) + slot * 8);
+        }
+        for (const auto& [s, object] : d.srv) {
+            if (s == slot) {
+                return object;
+            }
+        }
+        return 0;
+    }
+};
+bool AaDrawJitter(const Decoded& d, const Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u64 a1, u64 a2, u64 a3, u32 instances, std::array<float, 2>& jitter) {
+    return AaDrawJitterCore(DecodedAaSource{d}, v, fixed, kind, a1, a2, a3, instances, jitter);
+}
+u32 VulkanFirstVertex(const Decoded& d, const Variant& v, u32 first) {
+    if (!BaseVertexOn() || first == 0) {
+        return first;
+    }
+    return VulkanFirstVertexOf(d.vs, v, first);
+}
+
+/// C8b: what Record read from the device context, read first: the same reads with the same SlotObject guards, on the same thread, and nothing between here and
+/// the old use points writes the context or the objects read (pure reads moved earlier). `stages`: the stage slot objects too (a record-mode variant reads its
+/// rows from the context instead; they are decoded for it only for the C8c reference record).
+void DecodeFromContext(u64 ctx, const Variant& v, u32 kind, u64 a1, u64 a2, u64 a3, bool stages, Decoded& d) {
+    d.Reset();
+    d.ctx = ctx, d.kind = kind, d.a1 = a1, d.a2 = a2, d.a3 = a3;
+    d.vs = Rd<u64>(ctx, CtxVertexShader);
+    d.ps = Rd<u64>(ctx, CtxPixelShader);
+    d.rtv_count = Rd<u32>(ctx, CtxRenderTargetCount);
+    d.rtv = TargetViews(ctx);
+    d.rtv0 = Rd<u64>(ctx, CtxRenderTargets);
+    d.dsv = Rd<u64>(ctx, CtxDepthStencilView);
+    d.rtv_hash = RtvHash(ctx);
+    d.instances = std::max(Rd<u32>(ctx, 0x4724), 1u);
+    d.index_view = Rd<u64>(ctx, 0x58);
+    d.index_format = Rd<u32>(ctx, 0x60);
+    d.index_type = Rd<u32>(ctx, 0x64);
+    d.stages = stages;
+    if (stages) {
+        for (const Stage* st : {&v.vs, &v.ps}) {
+            if (st == &v.ps && !v.has_ps) {
+                continue;
+            }
+            StageObjects& so = d.stage[st->index & 1];
+            for (const Source& src : st->buffers) { // (BindStage's buffer slot read)
+                so.buffers.push_back(src.cls == Source::Class::Slot && src.kind != 4 ? SlotObject(ctx, st->index, src.kind, src.slot) : 0);
+            }
+            for (const Source& src : st->images) {
+                so.images.push_back(src.cls == Source::Class::Slot && src.kind == 1 ? SlotObject(ctx, st->index, 1, src.slot) : 0);
+            }
+            for (const Source& src : st->samplers) {
+                so.samplers.push_back(src.cls == Source::Class::Slot && src.kind == 2 ? SlotObject(ctx, st->index, 2, src.slot) : 0);
+            }
+        }
+    }
+    for (u32 i = 0; i < v.attributes.size(); ++i) {
+        Core::NativeDraw::VertexElement e{};
+        const bool found = v.attributes[i].cls == Source::Class::Slot && Core::NativeDraw::VertexElementOf(ctx, v.attributes[i].slot, e);
+        d.vertex.push_back({found, e});
+    }
+}
+
+/// C8b: a named object as SlotObject would take it from a slot (0: none, not a heap pointer, not aligned)
+u64 GuardedObject(u64 object) {
+    return object != 0 && IsHeapPointer(object) && (object & 7) == 0 ? object : 0;
+}
+/// C8b: the description's binding of a slot (null: not named); `slots` is sorted by (stage, kind, slot)
+const SlotBinding* FindSlot(const DrawDesc& in, u32 stage, u32 kind, u32 slot) {
+    using Key = std::tuple<u32, u32, u32>;
+    const Key key{stage, kind, slot};
+    const auto it = std::lower_bound(in.slots.begin(), in.slots.end(), key,
+                                     [](const SlotBinding& s, const Key& k) { return Key{s.stage, s.kind, s.slot} < k; });
+    return it != in.slots.end() && it->stage == stage && it->kind == kind && it->slot == slot ? &*it : nullptr;
+}
+/// C8b: TargetViews' array of a description (slots past the count empty; slot 7: the target-7 object)
+std::array<u64, 8> ViewsOf(const DrawDesc& in) {
+    std::array<u64, 8> views{};
+    for (u32 slot = 0; slot < 7; ++slot) {
+        views[slot] = slot < in.rtv_count ? in.rtv[slot].object : 0;
+    }
+    views[7] = in.rtv[7].object;
+    return views;
+}
+/// C8b: the same state from an explicit description (reads no context). False: a Source cannot be bound from it (`why` set). The constant spans point into
+/// `in.constants`: `in` must outlive the use of `d`.
+bool DecodeFromDesc(const DrawDesc& in, const Variant& v, Decoded& d, NativeWhy& why) {
+    const auto refuse = [&](NativeWhy w) {
+        why = w;
+        return false;
+    };
+    d.Reset();
+    d.native = &in;
+    d.kind = in.kind, d.a1 = in.count, d.a2 = in.first, d.a3 = 0;
+    d.instances = std::max(in.instances, 1u);
+    d.vs = in.vs.object, d.ps = in.ps.object;
+    d.rtv_count = in.rtv_count;
+    d.rtv = ViewsOf(in);
+    d.rtv0 = d.rtv[0];
+    d.dsv = in.dsv.object;
+    std::array<u64, 8> raw = d.rtv;
+    raw[7] = 0; // (RtvHash reads the eighth render target word, not the target-7 object; a native draw has none)
+    d.rtv_hash = RtvHashOf(in.rtv_count, raw);
+    d.stages = true;
+    for (const Stage* st : {&v.vs, &v.ps}) {
+        if (st == &v.ps && !v.has_ps) {
+            continue;
+        }
+        StageObjects& so = d.stage[st->index & 1];
+        for (const Source& src : st->buffers) {
+            u64 object = 0;
+            std::span<const u8> owned{};
+            if (src.cls == Source::Class::Slot) {
+                if (src.kind == 4) {
+                    return refuse(NativeWhy::Unsupported); // an unordered access view in a graphics stage (a captured draw is skipped for it)
+                }
+                const SlotBinding* s = FindSlot(in, st->index, src.kind, src.slot);
+                if (s == nullptr) {
+                    return refuse(NativeWhy::SlotMissing);
+                }
+                if (src.kind == 3) {
+                    if (s->cb.kind == ConstRange::Kind::Owned) {
+                        if (s->cb.size == 0 || static_cast<u64>(s->cb.offset) + s->cb.size > in.constants.size()) {
+                            return refuse(NativeWhy::Unsupported);
+                        }
+                        owned = std::span<const u8>{in.constants.data() + s->cb.offset, s->cb.size};
+                    } else if (s->cb.kind == ConstRange::Kind::Engine) {
+                        object = GuardedObject(s->cb.buffer.object);
+                        if (object == 0) {
+                            return refuse(NativeWhy::SlotMissing);
+                        }
+                        ++d.engine_cbs; // L2: still the engine's renamed memory
+                    } else {
+                        return refuse(NativeWhy::SlotMissing);
+                    }
+                } else {
+                    object = GuardedObject(s->object.object);
+                    if (object == 0) {
+                        return refuse(NativeWhy::SlotMissing);
+                    }
+                }
+            } else if (src.cls != Source::Class::ProgramConstant && src.cls != Source::Class::Special) {
+                return refuse(NativeWhy::Unsupported); // (unmapped: a captured draw is skipped for it)
+            }
+            so.buffers.push_back(object);
+            so.owned.push_back(owned);
+        }
+        for (const Source& src : st->images) {
+            if (src.cls != Source::Class::Slot || src.kind != 1) {
+                return refuse(NativeWhy::Unsupported);
+            }
+            const SlotBinding* s = FindSlot(in, st->index, 1, src.slot);
+            const u64 object = s != nullptr ? GuardedObject(s->object.object) : 0;
+            if (object == 0) {
+                return refuse(NativeWhy::SlotMissing);
+            }
+            so.images.push_back(object);
+        }
+        for (u32 i = 0; i < st->samplers.size(); ++i) {
+            const Source& src = st->samplers[i];
+            if (i < st->constant_samplers.size() && st->constant_samplers[i]) { // the shader's own S#: no slot
+                so.samplers.push_back(0);
+                continue;
+            }
+            if (src.cls != Source::Class::Slot || src.kind != 2) {
+                return refuse(NativeWhy::Unsupported);
+            }
+            const SlotBinding* s = FindSlot(in, st->index, 2, src.slot);
+            const u64 object = s != nullptr ? GuardedObject(s->object.object) : 0;
+            if (object == 0) {
+                return refuse(NativeWhy::SlotMissing);
+            }
+            so.samplers.push_back(object);
+        }
+    }
+    for (const SlotBinding& s : in.slots) { // the AA jitter: the pixel stage's shader resource slots, by slot
+        if (s.stage == 1 && s.kind == 1) {
+            d.srv.push_back({s.slot, GuardedObject(s.object.object)});
+        }
+    }
+    return true;
+}
+
+/// C8c: the canonical record of a decoded draw (section 10 of native plan/c8/c8b-vkb-typed-entry.md), built before anything is resolved. It reads engine
+/// objects and constant bytes and resolves nothing. Content only: identity fields of `r` are the caller's. A constant buffer binding carries its size only (its
+/// bytes go to the constants: ring placement and the renamed object never enter the record, so owned and engine bytes compare).
+thread_local std::vector<u8> t_canonical_bytes;
+void Canonical(const Decoded& d, const Variant& v, const VkbVulkan::FixedState& fixed, u64 variant_key, const std::array<u64, 24>& fixed_key, Core::C8::DrawRecord& r) {
+    using Core::C8::BindKind;
+    r.vs = v.vs.info ? v.vs.info->pgm_hash : 0ull;
+    r.ps = v.has_ps && v.ps.info ? v.ps.info->pgm_hash : 0ull;
+    std::array<u32, 56> w{};
+    w[0] = d.kind;
+    w[1] = static_cast<u32>(d.a1);
+    w[2] = static_cast<u32>(d.a2);
+    w[3] = static_cast<u32>(d.a3);
+    w[4] = d.instances;
+    w[5] = d.rtv_count;
+    w[6] = static_cast<u32>(variant_key);
+    w[7] = static_cast<u32>(variant_key >> 32);
+    for (u32 k = 0; k < 24; ++k) {
+        const u64 word = k == 0 || k == 2 || k == 4 ? 0 : fixed_key[k]; // (the state objects' pointers; their ids stay)
+        w[8 + k * 2] = static_cast<u32>(word);
+        w[9 + k * 2] = static_cast<u32>(word >> 32);
+    }
+    r.SetState(w.data(), static_cast<u32>(w.size()));
+    r.state_hash = Core::C8::Hash64(&fixed, sizeof(fixed)); // (interned: equal key words give the same object, so the same bytes)
+    r.binding_count = 0;
+    r.overflow = false;
+    const auto id_of = [](u64 object) -> u64 { return object != 0 ? Rd<u64>(object, 0x10) : 0; };
+    const auto gen_of = [](u64 object) -> u64 { return object != 0 ? Core::Vkb::ObjectPointerGen(object) : 0; };
+    const auto add = [&](u32 slot, BindKind kind, u64 handle, u64 generation, u64 offset, u64 size) {
+        (void)r.AddBinding(Core::C8::Binding{static_cast<u16>(slot), static_cast<u8>(kind), handle, generation, offset, size}); // (past MaxBindings: overflow)
+    };
+    for (u32 cb = 0; cb < std::min<u32>(d.rtv_count, 7); ++cb) {
+        if (d.rtv[cb] != 0) {
+            add(cb, BindKind::ColorTarget, id_of(d.rtv[cb]), gen_of(d.rtv[cb]), 0, 0);
+        }
+    }
+    if (d.rtv[7] != 0) {
+        add(7, BindKind::ColorTarget, id_of(d.rtv[7]), gen_of(d.rtv[7]), 0, 0);
+    }
+    if (d.dsv != 0) {
+        add(0, BindKind::DepthTarget, id_of(d.dsv), gen_of(d.dsv), 0, 0);
+    }
+    std::vector<u8>& bytes = t_canonical_bytes;
+    bytes.clear();
+    for (const Stage* st : {&v.ps, &v.vs}) {
+        if (!d.stages || (st == &v.ps && !v.has_ps)) {
+            continue;
+        }
+        const StageObjects& so = d.stage[st->index & 1];
+        const u32 base = (st->index & 1) << 8;
+        for (u32 i = 0; i < st->buffers.size(); ++i) {
+            const Source& src = st->buffers[i];
+            if (src.cls != Source::Class::Slot) {
+                continue; // (program constants and special buffers: the variant's own, equal by its key)
+            }
+            const u64 object = i < so.buffers.size() ? so.buffers[i] : 0;
+            if (src.kind == 3) {
+                const std::span<const u8> owned = i < so.owned.size() ? so.owned[i] : std::span<const u8>{};
+                const u8* data = nullptr;
+                u32 size = 0;
+                if (!owned.empty()) {
+                    data = owned.data(), size = static_cast<u32>(owned.size());
+                } else if (object != 0) { // where the engine renamed it (BindStage's address and size)
+                    const u64 address = static_cast<u64>(Rd<u32>(object, 0x60)) | static_cast<u64>(Rd<u32>(object, 0x64) & 0xffu) << 32;
+                    const u32 n = Rd<u32>(object, 0x180);
+                    if (address != 0 && n != 0 && n <= 65536) {
+                        data = reinterpret_cast<const u8*>(address), size = n;
+                    }
+                }
+                add(base | src.slot, BindKind::UniformBuffer, 0, 0, 0, size);
+                const size_t at = bytes.size();
+                bytes.resize(at + sizeof(u32) + size);
+                std::memcpy(bytes.data() + at, &size, sizeof(u32));
+                if (size != 0) {
+                    std::memcpy(bytes.data() + at + sizeof(u32), data, size);
+                }
+                continue;
+            }
+            u64 offset = 0, size = 0;
+            if (object != 0 && (Rd<u32>(object, 0x44) == 1 || Rd<u32>(object, 0x44) == 0xb)) { // a buffer view: its range of its buffer
+                const u64 buffer = Rd<u64>(object, 0x30);
+                const u64 buffer_bytes = buffer != 0 ? Rd<u32>(buffer, 0x180) : 0;
+                size = buffer_bytes;
+                Core::Vkb::ViewRange(object, true, buffer, buffer_bytes, offset, size);
+            }
+            add(base | src.slot, BindKind::StorageBuffer, id_of(object), gen_of(object), offset, size);
+        }
+        for (u32 i = 0; i < st->images.size(); ++i) {
+            const u64 object = i < so.images.size() ? so.images[i] : 0;
+            add(base | st->images[i].slot, BindKind::Texture, id_of(object), gen_of(object), 0, 0);
+        }
+        for (u32 i = 0; i < st->samplers.size(); ++i) {
+            if (i < st->constant_samplers.size() && st->constant_samplers[i]) {
+                add(base | st->samplers[i].slot, BindKind::Sampler, static_cast<u64>(st->constant_ids[i]) | 1ull << 63, 0, 0, 0);
+                continue;
+            }
+            const u64 object = i < so.samplers.size() ? so.samplers[i] : 0;
+            add(base | st->samplers[i].slot, BindKind::Sampler, id_of(object), gen_of(object), 0, 0);
+        }
+    }
+    r.SetConstants(bytes.data(), static_cast<u32>(bytes.size()));
+    r.args = Core::C8::DrawArgs{static_cast<u32>(d.a1), d.instances, static_cast<u32>(d.a2)};
+}
+/// C8c verify: the captured draw's canonical record into `sink` (its fixed key words and variant key computed again from the context: pure reads, the same
+/// interned state). False: nothing appended.
+bool ReferenceRecord(u64 ctx, const Decoded& d, const Variant& v, const VkbVulkan::FixedState& fixed, Core::C8::PassRecord& sink) {
+    std::array<u64, 24> key{};
+    const VkbVulkan::FixedState* again = Core::NativeDraw::FixedStateOf(ctx, &key);
+    const u64 variant_key = VariantKey(ctx, d.vs, d.ps, Core::NativeDraw::FetchObjectOf(ctx, d.vs), &fixed, d.kind == 2);
+    if (again != &fixed) {
+        sink.unresolved = true; // (cannot happen while the context is unchanged since the draw's own lookup)
+    }
+    Canonical(d, v, fixed, variant_key, key, sink.AddDraw());
+    c_native_reference_records.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+/// C8b: the old body of Record: resolves, publishes and enqueues the decoded draw (captured or native). It reads the device context only in the debug tools
+/// (`d.ctx` set) and for a record-mode variant's rows. False: the draw was dropped (each reason counted as before); every early return of the old body is here.
+bool Submit(const Decoded& d, Variant& v, const VkbVulkan::FixedState& fixed) {
+    const u32 kind = d.kind;
+    const u64 a1 = d.a1, a2 = d.a2, a3 = d.a3;
     Core::TestDelay::XtickTag(v.ps.info != nullptr ? v.ps.info->pgm_hash : 0); // stage 2 cross-tick probe
     if (Core::TestDelay::TwinCensusOn()) [[unlikely]] { // stage 2 census per pass
-        Core::TestDelay::TwinPass(Rd<u64>(ctx, CtxDepthStencilView), Rd<u64>(ctx, CtxRenderTargets));
+        Core::TestDelay::TwinPass(d.dsv, d.rtv0);
     }
     if (Core::Vkb::FillReadersOn() || Core::Vkb::R3dTraceSize() != 0) {
         Core::Vkb::CensusTag((v.has_ps && v.ps.info ? v.ps.info->pgm_hash : 0x10000000000ull) | (v.vs.info ? u64{v.vs.info->pgm_hash} << 32 : 0)); // note 49 census: a draw, its pixel shader (debug R3d trace: vertex shader above)
@@ -2135,7 +2587,7 @@ void Record(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u
         return out;
     }();
     if (!skip_ps.empty() && v.has_ps && v.ps.info && std::find(skip_ps.begin(), skip_ps.end(), v.ps.info->pgm_hash) != skip_ps.end()) {
-        return;
+        return false;
     }
     const u64 t0 = TimesOn() ? NowNs() : 0; // note 60: no clock reads per draw with the timers off
     // views the engine made through a path its view-creation hooks do not see are noted at their first use (their description is kept at + 0x40)
@@ -2148,14 +2600,14 @@ void Record(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u
     bool targets_reused = false, targets_keep = target_memo;
     if (target_memo) {
         target_key.epoch = Core::Vkb::ViewEpoch();
-        const auto targets = TargetViews(ctx);
+        const auto& targets = d.rtv;
         target_key.color_count = std::min<u32>(v.key.num_color_attachments, 8);
         target_key.mrt_mask = v.key.mrt_mask;
         for (u32 cb = 0; cb < target_key.color_count; ++cb) {
             target_key.ids[cb] = targets[cb] != 0 ? Rd<u64>(targets[cb], 0x10) : 0;
             target_key.formats[cb] = v.color_formats[cb];
         }
-        const u64 dsv = Rd<u64>(ctx, CtxDepthStencilView);
+        const u64 dsv = d.dsv;
         target_key.depth_id = dsv != 0 ? Rd<u64>(dsv, 0x10) : 0;
         target_key.depth = v.key.z_format != Core::NativeTarget::DepthTarget::ZFormat::Invalid;
         target_key.stencil = v.key.stencil_format != Core::NativeTarget::DepthTarget::StencilFormat::Invalid;
@@ -2177,7 +2629,7 @@ void Record(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u
         return true;
     };
     if (!targets_reused) { // issue 82: a reused target set had every view known at the last draw, and none has gone since (the epoch)
-        const auto targets = TargetViews(ctx);
+        const auto& targets = d.rtv;
         for (u32 cb = 0; cb < v.key.num_color_attachments; ++cb) {
             if (targets[cb] != 0 && !view_known(Rd<u64>(targets[cb], 0x10)) && Core::Vkb::ViewFormat(Rd<u64>(targets[cb], 0x10)) == vk::Format::eUndefined) {
                 Core::NativeDevice::NoteView(Core::NativeDevice::Kind::RenderTargetView, targets[cb], targets[cb] + 0x40);
@@ -2185,7 +2637,7 @@ void Record(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u
                 targets_keep = false; // noted just now: the next draw checks again
             }
         }
-        if (const u64 dsv = Rd<u64>(ctx, CtxDepthStencilView); dsv != 0 && !view_known(Rd<u64>(dsv, 0x10)) && Core::Vkb::ViewFormat(Rd<u64>(dsv, 0x10)) == vk::Format::eUndefined) {
+        if (const u64 dsv = d.dsv; dsv != 0 && !view_known(Rd<u64>(dsv, 0x10)) && Core::Vkb::ViewFormat(Rd<u64>(dsv, 0x10)) == vk::Format::eUndefined) {
             Core::NativeDevice::NoteView(Core::NativeDevice::Kind::DepthStencilView, dsv, dsv + 0x40);
             c_late_views.fetch_add(1, std::memory_order_relaxed);
             targets_keep = false;
@@ -2201,7 +2653,7 @@ void Record(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u
     auto& uses = job->uses;                       // V4d: read by this draw
     pass.color_count = v.key.num_color_attachments;
     u32 width = ~0u, height = ~0u, layers = ~0u;
-    const auto views = TargetViews(ctx);
+    const auto& views = d.rtv;
     const bool late_images = LateImagesOn(); // R2b part 2b: the targets by view id, resolved later
     if (late_images) {
         for (u32 cb = 0; cb < pass.color_count; ++cb) {
@@ -2211,28 +2663,30 @@ void Record(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u
             job->late_targets.push_back({.view_id = Rd<u64>(views[cb], 0x10), .format = v.color_formats[cb], .cb = static_cast<u8>(cb)});
         }
         if (v.key.z_format != Core::NativeTarget::DepthTarget::ZFormat::Invalid) {
-            const u64 dsv = Rd<u64>(ctx, CtxDepthStencilView);
+            const u64 dsv = d.dsv;
             if (dsv == 0) {
                 c_skip_depth.fetch_add(1, std::memory_order_relaxed);
-                return;
+                return false;
             }
             job->late_targets.push_back({.view_id = Rd<u64>(dsv, 0x10), .format = vk::Format::eUndefined, .cb = 0xff});
             job->want_stencil = v.key.stencil_format != Core::NativeTarget::DepthTarget::StencilFormat::Invalid;
         }
         if (job->late_targets.empty()) {
             c_skip_no_attachment.fetch_add(1, std::memory_order_relaxed);
-            return;
+            return false;
         }
         width = height = layers = 0; // set by the resolver
     }
-    if (Core::Vkb::ContractCensusOn()) { // api-contract.md C17 (debug): domain / hull / geometry shader slots (ctx + 0x4678 / 0x4680 / 0x4688), topology >= 10 (patches)
+    if (Core::Vkb::ContractCensusOn() && d.ctx != 0) { // api-contract.md C17 (debug): domain / hull / geometry shader slots (ctx + 0x4678 / 0x4680 / 0x4688), topology >= 10 (patches)
+        const u64 ctx = d.ctx;
         const u64 ds = Rd<u64>(ctx, 0x4678), hs = Rd<u64>(ctx, 0x4680), gs = Rd<u64>(ctx, 0x4688);
         const u32 topology = Rd<u32>(ctx, 0x4480);
         if (ds != 0 || hs != 0 || gs != 0 || topology >= 10) {
             Core::Vkb::ContractNote(fmt::format("C17 draw with stages ds {} hs {} gs {}, topology {}", ds != 0, hs != 0, gs != 0, topology));
         }
     }
-    if (Core::Vkb::ContractCensusOn() && Rd<u64>(ctx, CtxTarget7) != 0) { // api-contract.md C10 (debug): the target-7 mode (the Pro's ID buffer, note 10)
+    if (Core::Vkb::ContractCensusOn() && d.ctx != 0 && Rd<u64>(d.ctx, CtxTarget7) != 0) { // api-contract.md C10 (debug): the target-7 mode (the Pro's ID buffer, note 10)
+        const u64 ctx = d.ctx;
         const auto describe = [](u64 view) -> std::string {
             const u64 resource = view != 0 ? Rd<u64>(view, 0x30) : 0;
             return resource == 0 ? std::string("none") : fmt::format("{}x{} dxgi {}", Rd<u32>(resource, 0x180), Rd<u32>(resource, 0x184), Rd<u32>(resource, 0x190));
@@ -2267,7 +2721,7 @@ void Record(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u
                             resource ? Rd<u64>(resource, 0x30) : 0);
             }
             c_skip_target.fetch_add(1, std::memory_order_relaxed);
-            return;
+            return false;
         }
         if (Core::Vkb::ContractCensusOn()) { // api-contract.md V7 (debug): the RTV's DXGI sRGB-ness (29, 91, 93; 90 / 92 typeless map to sRGB in the engine table) against our attachment format
             const u32 dxgi = Rd<u32>(views[cb], 0x40);
@@ -2280,11 +2734,11 @@ void Record(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u
         width = std::min(width, a.extent.width), height = std::min(height, a.extent.height), layers = std::min(layers, a.layers);
     }
     if (!late_images && !targets_reused && v.key.z_format != Core::NativeTarget::DepthTarget::ZFormat::Invalid) {
-        const u64 dsv = Rd<u64>(ctx, CtxDepthStencilView);
+        const u64 dsv = d.dsv;
         Core::Vkb::Attachment a;
         if (dsv == 0 || !Core::Vkb::AttachmentFor(Rd<u64>(dsv, 0x10), vk::Format::eUndefined, cmd, a)) {
             c_skip_depth.fetch_add(1, std::memory_order_relaxed);
-            return;
+            return false;
         }
         pass.depth = a.view;
         attachment_uses.push_back(Stream::ImageUse(a.image, true));
@@ -2293,7 +2747,7 @@ void Record(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u
     }
     if (width == ~0u) {
         c_skip_no_attachment.fetch_add(1, std::memory_order_relaxed);
-        return;
+        return false;
     }
 #if defined(__clang__)
     pass.extent = {width, height};
@@ -2331,10 +2785,10 @@ void Record(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u
         // R3: the draw's row in the host ring (the row table); the shaders read every resource through it
         const Stream::Slice slice = RowSlice(std::max<u32>(v.row_dwords, 1) * 4);
         u32* row = reinterpret_cast<u32*>(slice.data);
-        if ((v.has_ps && !BuildRow(ctx, v.ps, row, uses)) || !BuildRow(ctx, v.vs, row, uses)) {
+        if (d.ctx == 0 || (v.has_ps && !BuildRow(d.ctx, v.ps, row, uses)) || !BuildRow(d.ctx, v.vs, row, uses)) { // (a native draw never has a record-mode variant)
             c_rec_row_fail.fetch_add(1, std::memory_order_relaxed);
             t_row_failed = true; // the caller draws it the plain way
-            return;
+            return false;
         }
         push.buf_offsets.fill(0);
         push.row_base = static_cast<u32>(slice.offset / 4);
@@ -2347,11 +2801,11 @@ void Record(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u
         explicit MapScope(std::vector<std::pair<u32, VkImage>>* m) { t_image_map = m; }
         ~MapScope() { t_image_map = nullptr; }
     } map_scope{job->hdr_out ? &job->image_map : nullptr};
-    if (v.has_ps && !BindStage(ctx, v.ps, cmd, push, buffer_index, b, ranges, uses, late, late_imgs, look)) {
-        return;
+    if (v.has_ps && !BindStage(d, v.ps, cmd, push, buffer_index, b, ranges, uses, late, late_imgs, look)) {
+        return false;
     }
-    if (!BindStage(ctx, v.vs, cmd, push, buffer_index, b, ranges, uses, late, late_imgs, look)) {
-        return;
+    if (!BindStage(d, v.vs, cmd, push, buffer_index, b, ranges, uses, late, late_imgs, look)) {
+        return false;
     }
     }
     if (dc) {
@@ -2371,7 +2825,11 @@ void Record(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u
         Core::NativeDraw::VertexElement e;
         Core::Vkb::BufferWindow w;
         bool vertex_late = false;
-        if (late != nullptr && v.attributes[i].cls == Source::Class::Slot && Core::NativeDraw::VertexElementOf(ctx, v.attributes[i].slot, e) && e.bytes > attribute.inst_offset) {
+        const bool have = i < d.vertex.size() && d.vertex[i].first; // C8b: VertexElementOf at the decode (a pure read: the same answer as here)
+        if (have) {
+            e = d.vertex[i].second;
+        }
+        if (late != nullptr && have && e.bytes > attribute.inst_offset) {
             // R2b: the frame ring now, any other buffer by the recording thread
             const u64 size = e.bytes - attribute.inst_offset;
             if (e.buffer != 0) {
@@ -2385,10 +2843,10 @@ void Record(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u
                 late->push_back({.offset = e.address + attribute.inst_offset, .size = size, .slot = static_cast<u16>(i), .what = LateBuffer::Vertex});
                 vertex_late = true;
             }
-        } else if (v.attributes[i].cls != Source::Class::Slot || !Core::NativeDraw::VertexElementOf(ctx, v.attributes[i].slot, e) || e.bytes <= attribute.inst_offset ||
+        } else if (!have || e.bytes <= attribute.inst_offset ||
             !Core::Vkb::BufferOfObject(e.buffer, e.start + attribute.inst_offset, e.bytes - attribute.inst_offset, w)) { // R7: by the slot's buffer object
             c_skip_vertex.fetch_add(1, std::memory_order_relaxed);
-            return;
+            return false;
         }
         const u32 data_format = attribute.data_format != 0 ? attribute.data_format : e.data_format;
         const u32 num_format = attribute.data_format != 0 ? attribute.num_format : e.num_format;
@@ -2419,8 +2877,8 @@ void Record(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u
     vk::Buffer& args_buffer = job->args_buffer;
     u64& args_offset = job->args_offset;
     if (kind == 0 || kind == 2) {
-        const u64 view = Rd<u64>(ctx, 0x58);
-        const u32 type = Rd<u32>(ctx, 0x64);
+        const u64 view = d.index_view;
+        const u32 type = d.index_type;
         const u64 address = view != 0 ? (static_cast<u64>(Rd<u32>(view, 0x64) & 0xff) << 32 | (Rd<u32>(view, 0x60) & 0xfffffffeu)) : 0;
         index_type = type == 1 ? vk::IndexType::eUint32 : vk::IndexType::eUint16;
         const u64 index_bytes = type == 1 ? 4 : 2;
@@ -2428,7 +2886,7 @@ void Record(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u
         const u64 index_range = kind == 0 ? (a2 + a1) * index_bytes : static_cast<u64>(view != 0 ? Rd<u32>(view, 0x68) : 0) * index_bytes;
         Core::Vkb::BufferWindow w;
         bool index_late = false;
-        if (late != nullptr && view != 0 && address != 0 && index_range != 0 && Rd<u32>(ctx, 0x60) == 0x39 && type <= 1) {
+        if (late != nullptr && view != 0 && address != 0 && index_range != 0 && d.index_format == 0x39 && type <= 1) {
             // R2b: the frame ring now, any other buffer by the recording thread
             const u64 memory = Rd<u64>(view, 0x30);
             if (memory == 0 || !Core::Vkb::BufferInRing(memory, index_range, w)) {
@@ -2440,15 +2898,15 @@ void Record(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u
                 index_late = true;
             } else if ((w.offset % index_bytes) != 0) {
                 c_skip_index.fetch_add(1, std::memory_order_relaxed);
-                return;
+                return false;
             }
         }
         if (!index_late) {
         // R7 (note 56): the index buffer object's own memory from its start (census: always so)
         const bool found = late != nullptr ? static_cast<bool>(w.buffer) : view != 0 && Core::Vkb::BufferOfObject(view, 0, index_range, w);
-        if (address == 0 || index_range == 0 || Rd<u32>(ctx, 0x60) != 0x39 || type > 1 || !found || (w.offset % index_bytes) != 0) {
+        if (address == 0 || index_range == 0 || d.index_format != 0x39 || type > 1 || !found || (w.offset % index_bytes) != 0) {
             c_skip_index.fetch_add(1, std::memory_order_relaxed);
-            return;
+            return false;
         }
         if (Core::Vkb::R7CensusOn()) {
             Core::Vkb::R7Census(4, view, address, index_range); // note 56
@@ -2470,7 +2928,7 @@ void Record(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u
                              .what = LateBuffer::Args});
         } else if (packed == 0 || !Core::Vkb::BufferOfObject(a1, static_cast<u32>(a2), 20, w) || (w.offset & 3) != 0) {
             c_skip_indirect.fetch_add(1, std::memory_order_relaxed);
-            return;
+            return false;
         }
         if (late == nullptr) { // (R2b: else filled by DrawJob::ResolveLate)
             args_buffer = w.buffer, args_offset = w.offset;
@@ -2489,14 +2947,14 @@ void Record(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u
             image_types[ranges[r + 1].first + k] = st.info->images[k].is_written ? vk::DescriptorType::eStorageImage : vk::DescriptorType::eSampledImage;
         }
     }
-    const u32 instances = std::max(Rd<u32>(ctx, 0x4724), 1u);
+    const u32 instances = d.instances;
     job->instances = instances;
     {
         static const u64 dump_hash = [] { const char* e = std::getenv("TLG_VKB_DRAW_DUMP"); return e != nullptr ? std::strtoull(e, nullptr, 16) : 0ull; }();
         static std::atomic<u32> dump_draws{0};
         const u64 ps = v.has_ps && v.ps.info ? v.ps.info->pgm_hash : 0ull;
         if (dump_hash != 0 && (ps == dump_hash || (ps & 0xffffffffull) == dump_hash) && [] { const u32 n = dump_draws.fetch_add(1, std::memory_order_relaxed); return n == 100 || n == 400 || n == 1000; }()) {
-            DrawDumpLine(fmt::format("draw: kind {} a1 {} a2 {} a3 {} instances {} (ctx+0x4724 {}); pass {}x{} layers {} colors {}", kind, a1, a2, a3, instances, Rd<u32>(ctx, 0x4724), pass.extent.width, pass.extent.height, pass.layers, pass.color_count));
+            DrawDumpLine(fmt::format("draw: kind {} a1 {} a2 {} a3 {} instances {} (ctx+0x4724 {}); pass {}x{} layers {} colors {}", kind, a1, a2, a3, instances, d.ctx != 0 ? Rd<u32>(d.ctx, 0x4724) : instances, pass.extent.width, pass.extent.height, pass.layers, pass.color_count));
         }
     }
     // note 41, debug only: TLG_VKB_DRAW_CENSUS=1: every draw of the graphics submissions from TLG_VKB_IMAGE_DUMP_AT (default 2600) on for about one frame (8 submissions),
@@ -2538,7 +2996,8 @@ void Record(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u
                 }
             }
         }
-        if (census && Core::Vkb::GraphicsSubmits() >= census_at.load(std::memory_order_relaxed) && Core::Vkb::GraphicsSubmits() < census_at.load(std::memory_order_relaxed) + 8) {
+        if (census && d.ctx != 0 && Core::Vkb::GraphicsSubmits() >= census_at.load(std::memory_order_relaxed) && Core::Vkb::GraphicsSubmits() < census_at.load(std::memory_order_relaxed) + 8) {
+            const u64 ctx = d.ctx; // (the census line reads the context: captured draws only)
             std::string text = fmt::format("submit {} vs {:#x} ps {:#x} kind {} a1 {} a2 {} instances {} pass {}x{} colors {} depth {}", Core::Vkb::GraphicsSubmits(),
                                            v.vs.info ? v.vs.info->pgm_hash : 0ull, v.has_ps && v.ps.info ? v.ps.info->pgm_hash : 0ull, kind, a1, a2, instances, pass.extent.width, pass.extent.height, pass.color_count,
                                            pass.depth ? 1 : 0);
@@ -2615,19 +3074,20 @@ void Record(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u
             for (const Stage* st : {&v.vs, &v.ps}) {
                 for (u32 i = 0; i < st->images.size(); ++i) {
                     const Source& src = st->images[i];
-                    const u64 object = src.cls == Source::Class::Slot && src.kind == 1 ? SlotObject(ctx, st->index, 1, src.slot) : 0;
+                    const u64 object = d.ctx != 0 ? (src.cls == Source::Class::Slot && src.kind == 1 ? SlotObject(d.ctx, st->index, 1, src.slot) : 0)
+                                                  : (i < d.stage[st->index & 1].images.size() ? d.stage[st->index & 1].images[i] : 0);
                     if (object != 0) {
                         dump_views.push_back({Rd<u64>(object, 0x10), fmt::format("{}{}_in{}_slot{}", prefix, st == &v.ps ? "ps" : "vs", i, src.slot)});
                     }
                 }
             }
-            const auto targets = TargetViews(ctx);
+            const auto& targets = d.rtv;
             for (u32 cb = 0; cb < v.key.num_color_attachments; ++cb) {
                 if (targets[cb] != 0) {
                     dump_views.push_back({Rd<u64>(targets[cb], 0x10), fmt::format("{}out{}", prefix, cb)});
                 }
             }
-            if (const u64 dsv = Rd<u64>(ctx, CtxDepthStencilView); dsv != 0) {
+            if (const u64 dsv = d.dsv; dsv != 0) {
                 dump_views.push_back({Rd<u64>(dsv, 0x10), prefix + "depth"});
             }
             // and the buffers: the guest bytes now (at the draw call), the GPU's copy after the draw
@@ -2653,8 +3113,8 @@ void Record(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u
     if (Core::Marker::Enabled()) {
         Core::Marker::NoteRow({.vs_hash = v.vs.info ? v.vs.info->pgm_hash : 0ull,
                                .ps_hash = v.has_ps && v.ps.info ? v.ps.info->pgm_hash : 0ull,
-                               .color0 = Rd<u64>(ctx, 0x4488), // engine render target view of slot 0 (Ctx::RenderTargets)
-                               .depth = Rd<u64>(ctx, 0x44d0),  // engine depth stencil view (Ctx::DepthStencilView)
+                               .color0 = d.rtv0, // engine render target view of slot 0 (Ctx::RenderTargets)
+                               .depth = d.dsv,     // engine depth stencil view (Ctx::DepthStencilView)
                                .frame = static_cast<u32>(Core::DebugServer::PresentCount()),
                                .count = static_cast<u32>(a1),
                                .instances = instances,
@@ -2675,10 +3135,15 @@ void Record(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u
     job->fixed_state = &fixed; // interned by FixedStateOf, never freed
     job->masks = v.key.write_masks;
     job->kind = kind, job->a1 = a1, job->a2 = a2, job->a3 = a3;
-    job->first_vertex = kind == 2 ? 0u : VulkanFirstVertex(ctx, v, static_cast<u32>(kind == 0 ? a3 : a2));
+    job->first_vertex = kind == 2 ? 0u : VulkanFirstVertex(d, v, static_cast<u32>(kind == 0 ? a3 : a2));
     job->jittered = false;
     if (Core::Vkb::Aa::On()) [[unlikely]] { // F1c: decided here, in game order (two recording threads must not see different offsets within a frame)
-        job->jittered = AaDrawJitter(ctx, v, fixed, kind, a1, a2, a3, instances, job->jitter);
+        job->jittered = AaDrawJitter(d, v, fixed, kind, a1, a2, a3, instances, job->jitter);
+    }
+    job->view_epoch = target_key.epoch;
+    const auto owns = [](const StageObjects& so) { return std::any_of(so.owned.begin(), so.owned.end(), [](std::span<const u8> bytes) { return !bytes.empty(); }); };
+    if (d.ctx == 0 && (owns(d.stage[0]) || owns(d.stage[1]))) {
+        job->ring_generation = Stream::HostRingGeneration(); // (the owned constants' chunks were taken at or before this generation)
     }
     job->ps_hash = v.has_ps && v.ps.info ? v.ps.info->pgm_hash : 0ull;
     job->color_format0 = static_cast<u32>(v.color_formats[0]);
@@ -2693,17 +3158,30 @@ void Record(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u
         }
     }
     job->work = Stream::Work::Draw;
-    t_join_dsv = Rd<u64>(ctx, CtxDepthStencilView), t_join_rtv0 = Rd<u64>(ctx, CtxRenderTargets), t_join_rtvs = RtvHash(ctx);
+    t_join_dsv = d.dsv, t_join_rtv0 = d.rtv0, t_join_rtvs = d.rtv_hash;
     if (job->record && BatchOn() && JoinBatch(*job)) { // R3b
         phase(3);
         c_recorded.fetch_add(1, std::memory_order_relaxed);
-        return;
+        return true;
     }
     Stream::Enqueue(std::move(job));
     phase(3);
     c_recorded.fetch_add(1, std::memory_order_relaxed);
     if (TimesOn()) {
         c_record_ns.fetch_add(NowNs() - t0, std::memory_order_relaxed);
+    }
+    return true;
+}
+
+/// The captured draw: decoded from the context, then submitted (C8b: Record's old body is Submit). C8c verify: with a reference sink set on this thread, its
+/// canonical record goes there first, before anything is resolved.
+void Record(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u64 a1, u64 a2, u64 a3) {
+    Core::C8::PassRecord* const sink = t_reference_sink;
+    DecodeFromContext(ctx, v, kind, a1, a2, a3, !v.record || sink != nullptr, t_decoded);
+    const bool noted = sink != nullptr && ReferenceRecord(ctx, t_decoded, v, fixed, *sink);
+    (void)Submit(t_decoded, v, fixed);
+    if (noted && v.record && t_row_failed) { // R3: the row could not be built: the caller records the same draw again the plain way (and notes it then)
+        sink->draws.pop_back();
     }
 }
 
@@ -4676,6 +5154,172 @@ void DrawImplBody(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
     }
 }
 
+// ---- C8b: the typed entry (native plan/c8/c8b-vkb-typed-entry.md, section 5) -------------------------------------------------------------------------------
+namespace {
+/// The variant key's words from a description (VariantKeyCore: the same value VariantKeyFast gives for a context holding the same objects)
+struct DescKeySource {
+    const DrawDesc& in;
+    u64 InputLayout() const {
+        return in.input_layout;
+    }
+    std::array<u64, 8> Views() const {
+        return ViewsOf(in);
+    }
+    u64 Dsv() const {
+        return in.dsv.object;
+    }
+    u64 Srv(u32 stage, u32 slot) const {
+        const SlotBinding* s = FindSlot(in, stage, 1, slot);
+        return s != nullptr ? s->object.object : 0;
+    }
+};
+u64 VariantKeyFrom(const DrawDesc& in) {
+    return VariantKeyCore(DescKeySource{in}, in.vs.object, in.ps.object, in.fetch, in.fixed, false);
+}
+/// Package 4 (L1): the object named is still the one the producer took (its pointer's generation, and its id when given)
+bool Fresh(const ObjectRef& r) {
+    if (r.object == 0) {
+        return true;
+    }
+    if (Core::Vkb::ObjectPointerGen(r.object) != r.pointer_gen) {
+        return false;
+    }
+    return r.id == 0 || (IsHeapPointer(r.object) && Rd<u64>(r.object, 0x10) == r.id); // (the id is read only from a heap object)
+}
+/// What DrawNative checks before it decodes (graphics mutex held): no side effect. `out`: the variant; `key`: its key.
+bool CanDrawNativeLocked(const DrawDesc& in, Variant*& out, u64& key, NativeWhy& why) {
+    const auto refuse = [&](NativeWhy w) {
+        why = w;
+        return false;
+    };
+    if (instance == nullptr) { // (Ready() made the device's objects: no variant exists before it)
+        return refuse(NativeWhy::NotReady);
+    }
+    if (in.kind != 1 || in.input_layout != 0 || in.fetch != 0) { // C8b: auto draws with no vertex input only
+        return refuse(NativeWhy::Kind);
+    }
+    if (in.fixed == nullptr) {
+        return refuse(NativeWhy::NoFixed);
+    }
+    bool fresh = Fresh(in.vs) && Fresh(in.ps) && Fresh(in.dsv);
+    for (u32 cb = 0; fresh && cb < 8; ++cb) {
+        fresh = (cb < 7 && cb >= in.rtv_count) || Fresh(in.rtv[cb]);
+    }
+    for (const SlotBinding& s : in.slots) {
+        fresh = fresh && (s.kind == 3 ? s.cb.kind != ConstRange::Kind::Engine || Fresh(s.cb.buffer) : Fresh(s.object));
+    }
+    if (!fresh) {
+        return refuse(NativeWhy::ObjectStale);
+    }
+    // the captured path's checks (DrawImplBody): a vertex shader with its Gnm block, no vertex shader variant, a pixel shader with its block or none
+    const u64 vs = in.vs.object, ps = in.ps.object;
+    if (vs == 0 || !IsHeapPointer(vs) || Rd<u64>(vs, 0x120) == 0 || (ps != 0 && (!IsHeapPointer(ps) || Rd<u64>(ps, 0x120) == 0)) || Rd<u64>(vs, 0x420) != 0) {
+        return refuse(NativeWhy::Unsupported);
+    }
+    key = VariantKeyFrom(in);
+    const auto it = variants.find(key);
+    if (it == variants.end() || !it->second || !it->second->ok) { // no Compile here: it reads a device context (L6)
+        return refuse(NativeWhy::VariantMissing);
+    }
+    Variant& v = *it->second;
+    if (v.record) {
+        return refuse(NativeWhy::RecordStage);
+    }
+    const auto flat = [](const Stage& st) {
+        return st.has_flat || (st.info && std::any_of(st.info->buffers.begin(), st.info->buffers.end(),
+                                                      [](const auto& b) { return b.buffer_type == VkbShader::BufferType::Flatbuf; }));
+    };
+    if (flat(v.vs) || (v.has_ps && flat(v.ps))) { // L5: rebuilt from the context per draw
+        return refuse(NativeWhy::FlatStage);
+    }
+    if (!v.attributes.empty()) {
+        return refuse(NativeWhy::Attributes);
+    }
+    const u64 ps_hash = v.has_ps && v.ps.info ? v.ps.info->pgm_hash : 0ull;
+    if (v.hdr_out || ps_hash == Core::Vkb::Aa::MotionPassPs || ps_hash == Core::Vkb::Aa::UpscalePs || (v.vs.info && v.vs.info->pgm_hash == Core::Vkb::Aa::SmaaVs)) {
+        return refuse(NativeWhy::HandOver); // (they hand work to the AA, frame generation or the HDR output)
+    }
+    if (LateImagesOn()) { // (a debug path: not in C8b)
+        return refuse(NativeWhy::Unsupported);
+    }
+    out = &v;
+    return true;
+}
+thread_local Decoded t_probe; ///< CanDrawNative / DescribeNative (capacity reused)
+} // namespace
+
+bool DrawNative(const DrawDesc& desc, Site site) {
+    const Core::Vkb::QueueScope queue_scope{Core::Vkb::GraphicsQueue}; // issue 74: the device context's queue, as TakeDraw sets it
+    const u64 base = Core::NativeDraw::ImageBase();
+    Core::Vkb::WorkCensus::Note("draw_native", base != 0 && site.ghidra != 0 ? base + site.ghidra - 0x1000000 : 0); // (its own name: "draw_inline" stays 0 for a migrated draw)
+    std::scoped_lock lock{mutex}; // as the captured path: Submit may touch variant-shared stage state
+    Variant* v = nullptr;
+    u64 key = 0;
+    NativeWhy why = NativeWhy::Unsupported;
+    if (!CanDrawNativeLocked(desc, v, key, why) || !DecodeFromDesc(desc, *v, t_decoded, why)) {
+        c_native_refused[std::min<size_t>(static_cast<size_t>(why), c_native_refused.size() - 1)].fetch_add(1, std::memory_order_relaxed);
+        return false; // nothing was resolved, allocated or enqueued
+    }
+    c_native_engine_constants.fetch_add(t_decoded.engine_cbs, std::memory_order_relaxed);
+    if (!Submit(t_decoded, *v, *desc.fixed)) {
+        // a target or resource was not found: dropped as a captured draw would be (ring slices may be pinned already); the caller must not issue it again
+        c_native_submit_failed.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    c_native_draws.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+bool CanDrawNative(const DrawDesc& desc, NativeWhy* why) {
+    std::scoped_lock lock{mutex};
+    Variant* v = nullptr;
+    u64 key = 0;
+    NativeWhy w = NativeWhy::Unsupported;
+    const bool ok = CanDrawNativeLocked(desc, v, key, w) && DecodeFromDesc(desc, *v, t_probe, w);
+    t_probe.native = nullptr; // (no pointer into the caller's description is kept)
+    if (!ok && why != nullptr) {
+        *why = w;
+    }
+    return ok;
+}
+
+u64 NativeSubmitFailed() {
+    return c_native_submit_failed.load(std::memory_order_relaxed);
+}
+bool DescribeNative(const DrawDesc& desc, Core::C8::DrawRecord& out) {
+    std::scoped_lock lock{mutex};
+    Variant* v = nullptr;
+    u64 key = 0;
+    NativeWhy why = NativeWhy::Unsupported;
+    if (!CanDrawNativeLocked(desc, v, key, why) || !DecodeFromDesc(desc, *v, t_probe, why)) {
+        t_probe.native = nullptr;
+        return false;
+    }
+    Canonical(t_probe, *v, *desc.fixed, key, desc.fixed_key, out); // section 10 order; owned bytes from the description
+    t_probe.native = nullptr;
+    for (StageObjects& so : t_probe.stage) {
+        so.owned.clear(); // (the spans pointed into the caller's description)
+    }
+    return true;
+}
+
+void SetReferenceSink(Core::C8::PassRecord* sink) {
+    t_reference_sink = sink;
+}
+
+nlohmann::json NativeReport() {
+    nlohmann::json refused = nlohmann::json::object();
+    for (u32 i = 0; i < NativeWhyNames.size(); ++i) {
+        refused[NativeWhyNames[i]] = c_native_refused[i].load();
+    }
+    return {{"draws", c_native_draws.load()},
+            {"refused", refused},
+            {"submit_failed", c_native_submit_failed.load()},
+            {"engine_constants", c_native_engine_constants.load()},
+            {"owned_bytes", c_native_owned_bytes.load()},
+            {"reference_records", c_native_reference_records.load()}};
+}
+
 nlohmann::json TargetCensusReport() {
     std::scoped_lock lock{target_census_mutex};
     nlohmann::json j = nlohmann::json::object();
@@ -4746,6 +5390,7 @@ nlohmann::json Report() {
                               {"samplers", {c_src[stage][2][0].load(), c_src[stage][2][1].load()}}};
     };
     return {{"draws", draws},
+            {"native", NativeReport()}, // C8b: the typed entry (DrawNative)
             {"gd_census", GdReport()},
             {"raw_only_draws_misses", {c_raw_draws.load(), c_raw_misses.load()}},
             {"fast_row", {{"rows_hits_misses_ring", {c_fast_rows.load(), c_fast_hits.load(), c_fast_misses.load(), c_fast_ring.load()}}, {"refused", c_fast_refused.load()}, {"verify_diff", {c_fast_verify.load(), c_fast_verify_diff.load()}}}},

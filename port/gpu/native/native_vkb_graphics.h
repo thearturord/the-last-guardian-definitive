@@ -3,11 +3,21 @@
 
 #pragma once
 
+#include <array>
+#include <utility>
+#include <vector>
 #include <nlohmann/json_fwd.hpp>
 #include "common/types.h"
 
 namespace VkbShader {
 struct Info;
+}
+namespace VkbVulkan {
+struct FixedState;
+}
+namespace Core::C8 {
+struct DrawRecord;
+struct PassRecord;
 }
 
 /// V4 of the engine-to-Vulkan backend (documents/tlg/native plan/engine-vulkan-backend.md): the engine's draws as our own graphics pipelines and passes.
@@ -18,6 +28,67 @@ namespace Core::Vkb::Graphics {
 
 /// A draw of the device context `ctx` (game thread): kind 0 indexed, 1 auto, 2 indirect; the engine's arguments
 void Draw(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3);
+
+/// C8b (native plan/c8/c8b-vkb-typed-entry.md): a draw described explicitly, with no device context. The engine's resources are named by object, id (+0x10,
+/// never reused) and pointer generation; the backend resolves them to its own objects as for a captured draw. Owned constant bytes are copied into the host
+/// ring by DrawNative on the calling thread; the caller keeps them until it returns.
+struct Site {
+    u64 ghidra{}; ///< the original draw site this draw replaces (the decal loop's 0x01c727a7); 0: none
+    u8 family{};  ///< Core::C8::Pass
+};
+struct ObjectRef {
+    u64 object{};
+    u64 id{};          ///< object + 0x10 when the producer took it (0: not checked)
+    u32 pointer_gen{}; ///< Core::Vkb::ObjectPointerGen(object) when the producer took it
+};
+struct ConstRange {
+    enum class Kind : u8 { None, Owned, Engine };
+    Kind kind{Kind::None};
+    u32 offset{}, size{}; ///< Owned: the bytes [offset, offset + size) of DrawDesc::constants
+    ObjectRef buffer{};   ///< Engine: the engine's constant buffer, bound where the engine renamed it (a legacy dependency, counted)
+};
+struct SlotBinding {
+    u8 stage{}; ///< 0 vertex, 1 pixel
+    u8 kind{};  ///< 1 shader resource view, 2 sampler, 3 constant buffer
+    u8 slot{};
+    ObjectRef object{}; ///< kinds 1 and 2
+    ConstRange cb{};    ///< kind 3
+};
+struct DrawDesc {
+    u32 kind{1}; ///< C8b: 1 (auto) only
+    u32 count{}, first{}, instances{1};
+    ObjectRef vs{}, ps{};
+    u64 fetch{}, input_layout{};
+    const VkbVulkan::FixedState* fixed{}; ///< interned (Core::NativeDraw::FixedStateFrom)
+    std::array<u64, 24> fixed_key{};      ///< its key words (FixedStateFrom's `key`)
+    u32 rtv_count{};
+    std::array<ObjectRef, 8> rtv{}; ///< slot 7: the target-7 object
+    ObjectRef dsv{};
+    std::vector<SlotBinding> slots; ///< sorted by (stage, kind, slot): every slot the stages read and every SRV slot their masks name
+    std::vector<u8> constants;
+    /// Back to the defaults; the two vectors keep their capacity (one DrawDesc per producer thread)
+    void Clear() {
+        std::vector<SlotBinding> keep_slots = std::move(slots);
+        std::vector<u8> keep_constants = std::move(constants);
+        keep_slots.clear(), keep_constants.clear();
+        *this = DrawDesc{};
+        slots = std::move(keep_slots), constants = std::move(keep_constants);
+    }
+};
+/// Refusal reasons of DrawNative / CanDrawNative (graphics report "native.refused")
+enum class NativeWhy : u32 { NotReady, Kind, NoFixed, VariantMissing, FlatStage, RecordStage, Attributes, SlotMissing, Unsupported, HandOver, ObjectStale, Count };
+/// The draw is issued through the same resolution, publication and recording as a captured one (graphics queue). False: nothing was done (refused, counted
+/// by reason). True with the report's native.submit_failed advanced: the draw was dropped while it was resolved, as a captured draw would be; the caller must
+/// not issue it again.
+[[nodiscard]] bool DrawNative(const DrawDesc& desc, Site site);
+/// What DrawNative checks before it does anything, with no side effect (a whole pass is checked before its first draw)
+[[nodiscard]] bool CanDrawNative(const DrawDesc& desc, NativeWhy* why = nullptr);
+/// C8c verify: the candidate's canonical record (no side effect); false: refused
+bool DescribeNative(const DrawDesc& desc, Core::C8::DrawRecord& out);
+/// C8b: native draws whose Submit failed after DrawNative accepted them (DrawNative still returns true: the work may be half built). A pass compares it before and after.
+[[nodiscard]] u64 NativeSubmitFailed();
+/// C8c verify: while set on this thread, every captured draw appends its canonical record (built before resolution) to `sink` (null: off)
+void SetReferenceSink(Core::C8::PassRecord* sink);
 /// note 109 census (debug): this thread is inside a shadow cascade pass (set by the Z pass hook)
 void SetDepthPass(bool on);
 /// R3b: the open batch of record-mode draws goes into the stream (the end of a pass)

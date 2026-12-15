@@ -223,6 +223,23 @@ void BuildAsyncLayout(u64 jcc, bool tags, UserLayout& out);
 /// V4: the fixed-function state of the draw the device context `ctx` is about to make, from its blend, rasterizer and depth-stencil objects, topology and viewport (cached per state;
 /// null when one is missing or holds a value Vulkan has no equivalent for)
 [[nodiscard]] const VkbVulkan::FixedState* FixedStateOf(u64 ctx);
+/// C8b: what FixedStateOf reads from the device context, given explicitly (native plan/c8/c8b-vkb-typed-entry.md section 5.1)
+struct FixedInputs {
+    u64 blend{}, raster{}, depth_stencil{}; ///< 0: the device's default object (device + 0x30280 / 0x30278 / 0x30288)
+    u64 dsv{}, ps{};                         ///< the depth stencil view and the pixel shader object (0: none)
+    u32 topology{};
+    bool target7{};                          ///< ctx + 0x130e0 is set
+    u8 stencil_ref{};
+    std::array<u32, 4> blend_factor{};       ///< the bits of the four floats
+    std::array<u32, 6> viewport{};           ///< the bits of x, y, width, height, near, far
+};
+/// C8b: the fixed state of explicit inputs: the same interned state FixedStateOf gives for a context holding them. `key`: its 24 key words (set whenever they
+/// were computed, also when the result is null). Does not touch the note 153 shadow of this thread.
+[[nodiscard]] const VkbVulkan::FixedState* FixedStateFrom(const FixedInputs& in, std::array<u64, 24>* key = nullptr);
+/// C8c verify: FixedStateOf with its key words (no note 153 shadow update)
+[[nodiscard]] const VkbVulkan::FixedState* FixedStateOf(u64 ctx, std::array<u64, 24>* key);
+/// C8b: this thread's pending in-place Map (and texture Map) is taken now, as the next captured draw would take it
+void FlushPendingMaps();
 /// V4: the fetch shader of the vertex shader `vs` with the bound input layout (its fetch object, + 0x30 its code), 0 when there is none
 [[nodiscard]] u64 FetchObjectOf(u64 ctx, u64 vs);
 /// V4: element `element` of the bound input layout as the vertex buffer table describes it (the engine's V#, decoded): where its data starts, how many bytes the buffer has from
