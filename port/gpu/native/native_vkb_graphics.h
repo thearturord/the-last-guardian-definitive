@@ -96,6 +96,8 @@ struct DrawDesc {
 /// Refusal reasons of DrawNative / CanDrawNative (graphics report "native.refused")
 /// C8d (P-A7) FetchMissing: an input layout with no fetch shader for the vertex shader yet (the captured path's fetch gate: the engine makes it at a captured draw),
 /// or a fetch object other than the one the vertex shader has now (Core::NativeDraw::FetchObjectFor)
+/// C8l: HandOver is no longer given (the AA / frame generation / HDR output hand-overs are made from the job, as for a captured draw), unless
+/// TLG_C8_NATIVE_HANDOVER=0.
 /// C8i: flat user-data stages are described (FlatStage is no longer given). FlatSlotMissing: a slot the stage's flat layout reads (a direct input, or a slot the
 /// engine's masks name for a table input) has no entry in `slots` (an entry naming no object is an empty slot), or a vertex buffer slot an input layout
 /// element uses has no entry in `vertex`. FlatInput: an input the layout cannot be built from a description for (an unordered access view in a graphics

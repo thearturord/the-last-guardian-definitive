@@ -5818,9 +5818,17 @@ bool CanDrawNativeLocked(const DrawDesc& in, Variant*& out, u64& key, NativeWhy&
     if (!v.attributes.empty() && in.input_layout == 0) { // (C8c P-A6: the attributes are decoded from the description's input layout and vertex slots)
         return refuse(NativeWhy::Attributes);
     }
+    // C8l: the draws that hand work to the AA, frame generation or the HDR output (the HDR output pass, the motion pass, the final enlarge quad, the game's
+    // SMAA) are no longer refused. Every hand-over is made from the job's own fields, the same for a captured and a native draw: Submit sets the HDR pass's
+    // image map (BindStage, from the decoded objects), the final quad's no-prerecord and the AA jitter (from the decoded description); DrawJob::Run notes the
+    // motion pass, runs the AA upscale in place of the final quad, upscales for the HDR pass and clears the SMAA edge weights instead of drawing them (by the
+    // pixel / vertex shader hashes); JoinBatch and both lean paths send them alone, as for a captured draw. A native one must be issued in game order on the
+    // thread the captured one would be (the AA decisions are made in that order). TLG_C8_NATIVE_HANDOVER=0: the old refusal (HandOver), to bisect.
+    static const bool handover = [] { const char* e = std::getenv("TLG_C8_NATIVE_HANDOVER"); return e == nullptr || e[0] != '0'; }();
     const u64 ps_hash = v.has_ps && v.ps.info ? v.ps.info->pgm_hash : 0ull;
-    if (v.hdr_out || ps_hash == Core::Vkb::Aa::MotionPassPs || ps_hash == Core::Vkb::Aa::UpscalePs || (v.vs.info && v.vs.info->pgm_hash == Core::Vkb::Aa::SmaaVs)) {
-        return refuse(NativeWhy::HandOver); // (they hand work to the AA, frame generation or the HDR output)
+    if (!handover &&
+        (v.hdr_out || ps_hash == Core::Vkb::Aa::MotionPassPs || ps_hash == Core::Vkb::Aa::UpscalePs || (v.vs.info && v.vs.info->pgm_hash == Core::Vkb::Aa::SmaaVs))) {
+        return refuse(NativeWhy::HandOver);
     }
     if (LateImagesOn()) { // (a debug path: not in C8b)
         return refuse(NativeWhy::Unsupported);
