@@ -9269,6 +9269,16 @@ u64 PS4_SYSV_ABI LightWrites(u64 object, u64 source, u64 a2, u64 a3, u64 a4, u64
     if (!light_ring || original == 0 || !IsHeapPointer(object)) {
         return 0;
     }
+    // C7e.2 E4 sizing (with /test_delay?job_times=1): the whole fill (the game's function and the ring copy below) is timed
+    struct FillTime {
+        bool on;
+        std::chrono::steady_clock::time_point t0;
+        ~FillTime() {
+            if (on) {
+                Core::TestDelay::NoteLightFill(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()));
+            }
+        }
+    } fill_time{Core::TestDelay::JobTimesOn(), Core::TestDelay::JobTimesOn() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}};
     reinterpret_cast<GuestDraw6>(original)(object, source, a2, a3, a4, a5);
     Guarded([&]() -> u64 {
         const u64 holder = Rd<u64>(ImageBase() + 0x6b03558 - 0x1000000, 0);

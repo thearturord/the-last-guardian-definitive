@@ -84,6 +84,7 @@ struct Variant {
     bool has_flat{}, multi_binding{};
     bool async{}; ///< compiled for the async compute context
     bool ok{};
+    bool wide2{}; ///< C7e E1: patched InstanceCull (WideCull2Patch); dispatched WideGrid wide while Core::TestDelay::WideCull2()
     u32 grid_x{0}; ///< native replacement module (research section 13): the game's 1x1x1 dispatch runs as grid_x groups (0: as the game asks)
     std::vector<Core::Vkb::WriteWindow::Window> windows; ///< R5 (note 38): per buffer binding, the range one dispatch can write
 };
@@ -105,6 +106,15 @@ bool NativeCullOn() {
 }
 constexpr u32 WideGrid = 64;
 constexpr std::array<u64, 1> WideLoopShaders{0xa3c4525b}; ///< the culling loop (research sections 12, 30-34)
+/// C7e E1 (TEST, off: TLG_VKB_WIDE_CULL2=1): CS_InstanceCull 0xeb218825 has the same loop shape (KB 1524). Its module is patched like the culling loop;
+/// the patched loop steps by local size * the dispatch's group count (NumWorkgroups), so a 1x1x1 dispatch of it is the game's loop: the live switch
+/// (/test_delay?wide_cull2=0/1) picks 64 groups or the game's 1 per dispatch.
+constexpr u64 WideLoopShader2 = 0xeb218825;
+bool WideCull2Patch() {
+    static const bool on = [] { const char* e = std::getenv("TLG_VKB_WIDE_CULL2"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+std::atomic<u64> c_wide2_modules{0}, c_wide2_dispatches{0}, c_wide2_failed{0};
 std::atomic<u64> c_native_cull_modules{0}, c_native_cull_dispatches{0}, c_native_cull_failed{0};
 
 /// The SPIR-V patch: exactly one loop counter `phi = OpIAdd(phi, local size x)` that starts at `workgroup id x * local size x + ...` (our recompiler's global
@@ -540,6 +550,15 @@ void Compile(u64 ctx, u64 shader, Variant& v) {
             LOG_WARNING(Render_Vulkan, "vkb wide loop: shader {:#x} does not have the loop shape, left as it is", v.info->pgm_hash);
         }
     }
+    if (WideCull2Patch() && (v.info->pgm_hash & 0xffffffffull) == WideLoopShader2) {
+        if (WidenGridLoop(spv)) {
+            v.wide2 = true;
+            c_wide2_modules.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            c_wide2_failed.fetch_add(1, std::memory_order_relaxed);
+            LOG_WARNING(Render_Vulkan, "vkb wide loop 2: shader {:#x} does not have the loop shape, left as it is", v.info->pgm_hash);
+        }
+    }
     const vk::Device device = instance->GetDevice();
     v.module = VkbVulkan::CompileSPV(spv, device);
     Core::Vkb::ShaderDump::Keep(v.async ? Core::Vkb::ShaderDump::Stage::AsyncCompute : Core::Vkb::ShaderDump::Stage::Compute, v.info->pgm_hash, spv, params.code); // note 89
@@ -892,6 +911,10 @@ void Record(u64 ctx, u64 shader, Variant& v, u32 x, u32 y, u32 z, u64 indirect_a
     if (v.grid_x != 0 && indirect_address == 0 && x == 1 && y == 1 && z == 1) {
         x = v.grid_x;
         c_native_cull_dispatches.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (v.wide2 && indirect_address == 0 && x == 1 && y == 1 && z == 1 && Core::TestDelay::WideCull2()) {
+        x = WideGrid;
+        c_wide2_dispatches.fetch_add(1, std::memory_order_relaxed);
     }
     if (Core::Vkb::FillReadersOn() || Core::Vkb::R3dTraceSize() != 0) {
         Core::Vkb::CensusTag((1ull << 63) | shader); // note 49 census: compute, the engine's shader id
@@ -1583,6 +1606,7 @@ nlohmann::json Report() {
             {"most_variants_of_one_shader", most},
             {"compiled", compiled},
             {"native_cull", {{"on", NativeCullOn()}, {"modules", c_native_cull_modules.load()}, {"dispatches", c_native_cull_dispatches.load()}, {"failed", c_native_cull_failed.load()}}},
+            {"wide_cull2", {{"patched", WideCull2Patch()}, {"live", Core::TestDelay::WideCull2()}, {"modules", c_wide2_modules.load()}, {"dispatches", c_wide2_dispatches.load()}, {"failed", c_wide2_failed.load()}}},
             {"failed", c_failed.load()},
             {"failed_unsupported_input_type", c_failed_unsupported_input.load()},
             {"failed_translation", c_failed_translation.load()},

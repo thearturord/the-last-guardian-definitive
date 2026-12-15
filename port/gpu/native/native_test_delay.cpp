@@ -107,6 +107,8 @@ std::mutex xcensus_mutex;
 std::unordered_map<u64, std::array<u64, 2>> xcensus_counts;
 std::array<std::atomic<u64>, 2> xcensus_images{};
 std::atomic<bool> job_times_on{false};
+std::atomic<u64> c_light_fills{0}, c_light_fill_ns{0};
+std::atomic<bool> wide_cull2_on{[] { const char* e = std::getenv("TLG_VKB_WIDE_CULL2"); return e != nullptr && e[0] == '1'; }()};
 std::atomic<u32> xshots_extra{0}, xshots_real{0}, xshots_total{0};
 std::atomic<bool> gbuf_half{false};
 std::atomic<bool> gskip{false};
@@ -510,6 +512,7 @@ nlohmann::json ReportJson() {
     j["k7"] = {{"on", k7_on.load()}, {"cap_us", k7_cap_us.load()}, {"gates", c_k7_gates.load()}, {"waits", c_k7_waits.load()}, {"wait_us", c_k7_wait_us.load()},
                {"capped", c_k7_capped.load()}, {"offset_us", k7_offset_us.load()}, {"offsets", c_k7_offsets.load()}, {"ids_known", id_phys_update.load() != ~0u && id_phys_end.load() != ~0u && id_begin_rec.load() != ~0u}};
     j["sema"] = SemaJson();
+    j["light_fill"] = {{"fills", c_light_fills.load()}, {"ns", c_light_fill_ns.load()}};
     j["skip_dispatch_below"] = skip_below.load();
     j["skipped_dispatches"] = c_skipped_dispatches.load();
     return j;
@@ -686,6 +689,9 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     }
     if (const auto it = p.find("nap_yield"); it != p.end()) {
         NativeFrame::SetNapYield(it->second == "1");
+    }
+    if (const auto it = p.find("wide_cull2"); it != p.end()) {
+        wide_cull2_on.store(it->second == "1", std::memory_order_relaxed);
     }
     if (const auto it = p.find("stats_perthread"); it != p.end()) {
         NativeFrame::SetStatsPerThread(it->second == "1");
@@ -1366,6 +1372,13 @@ u32 ExtraFrames() {
 
 bool JobTimesOn() {
     return job_times_on.load(std::memory_order_relaxed);
+}
+void NoteLightFill(u64 ns) {
+    c_light_fills.fetch_add(1, std::memory_order_relaxed);
+    c_light_fill_ns.fetch_add(ns, std::memory_order_relaxed);
+}
+bool WideCull2() {
+    return wide_cull2_on.load(std::memory_order_relaxed);
 }
 
 bool OwnCensusOn() {

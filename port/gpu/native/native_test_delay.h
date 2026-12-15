@@ -104,6 +104,9 @@ void XtickTag(u64 tag);
 [[nodiscard]] bool OwnCensusOn();
 /// CPU census of the engine's job workers (/test_delay?job_times=1): wall time per job callback, time in the worker loop outside jobs and semaphore sleeps
 [[nodiscard]] bool JobTimesOn();
+/// C7e E1 (TLG_VKB_WIDE_CULL2=1 patches InstanceCull 0xeb218825 for the wide loop; live /test_delay?wide_cull2=0/1 dispatches it wide or as the game's 1x1x1)
+[[nodiscard]] bool WideCull2();
+void NoteLightFill(u64 ns); ///< C7e.2 E4 sizing: one material light-buffer fill (LightWrites hook), counted while job_times is on
 /// Havok probe (TLG_HAVOK_PROBE=1): the runtime's per thread kind wait / yield meters (src/runtime_sema.c).
 nlohmann::json HavokRuntimeJson();
 /// Decoupling prototype (/test_delay?extra_frames=N): up to N extra frames of the last tick rendered and presented in the render thread's gap
