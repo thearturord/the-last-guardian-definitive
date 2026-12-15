@@ -4,6 +4,8 @@
 #include "native/native_test_delay.h"
 #include "native/native_frame.h"
 #include "native/native_systems.h"
+#include "native/native_physics.h"
+#include "native/native_draw.h"
 
 #include <algorithm>
 #include <array>
@@ -20,6 +22,7 @@
 #include <deque>
 #include <unordered_set>
 #include <x86intrin.h>
+#include <fmt/format.h>
 #include <nlohmann/json.hpp>
 
 #include "common/logging/log.h"
@@ -266,6 +269,42 @@ nlohmann::json SemaJson() {
     j["waits"] = m[8];
     return j;
 }
+} // namespace (reopened below)
+/// Havok probe (TLG_HAVOK_PROBE=1, src/runtime_sema.c): the per thread kind meters and the yield sites appended to the K4 meters.
+nlohmann::json HavokRuntimeJson() {
+    nlohmann::json j;
+    if (sema_meters_fn == nullptr) {
+        j["meters"] = "not connected";
+        return j;
+    }
+    constexpr int Base = 9, Kinds = 4, PerKind = 12, Sites = 8, Total = Base + Kinds * PerKind + Sites * 3;
+    u64 m[Total]{};
+    sema_meters_fn(m, Total);
+    const double r = TscPerUs() / 1000.0; // cycles per ns
+    static const char* const kind_names[Kinds] = {"other", "havok_worker", "game_worker", "main"};
+    for (int k = 0; k < Kinds; ++k) {
+        const u64* v = m + Base + k * PerKind;
+        j["kinds"][kind_names[k]] = {{"sema_blocks", v[0]}, {"sema_block_ns", static_cast<u64>(v[1] / r)}, {"hk_blocks", v[2]},
+                                     {"hk_block_ns", static_cast<u64>(v[3] / r)}, {"hk_wake_latency_ns", static_cast<u64>(v[4] / r)},
+                                     {"hk_nowait", v[5]}, {"hk_signals", v[6]}, {"hk_signal_woke", v[7]}, {"mutex_contended", v[8]},
+                                     {"mutex_wait_ns", static_cast<u64>(v[9] / r)}, {"yields", v[10]}, {"yield_ns", static_cast<u64>(v[11] / r)}};
+    }
+    j["spin_hits"] = m[6];
+    j["spin_ns"] = static_cast<u64>(m[7] / r);
+    j["spin_us_setting"] = sema_spin_us.load();
+    const u64 base = NativeDraw::ImageBase();
+    for (int i = 0; i < Sites; ++i) {
+        const u64* v = m + Base + Kinds * PerKind + 3 * i;
+        if (v[0] == 0) {
+            continue;
+        }
+        const u64 site = v[0] >= base && v[0] < base + 0x8000000 ? v[0] - base + 0x1000000 : v[0];
+        j["yield_sites"].push_back({{"site", fmt::format("{:#x}", site)}, {"in_image", v[0] >= base && v[0] < base + 0x8000000}, {"yields", v[1]},
+                                    {"ns", static_cast<u64>(v[2] / r)}});
+    }
+    return j;
+}
+namespace {
 std::atomic<u64> skip_below{0}, c_skipped_dispatches{0};
 std::mutex skip_keep_mutex;
 std::vector<u64> skip_keep{0xe15f3156, 0x9369a7f3, 0x950403da, 0xb664417a, 0xb5a91460, 0xbdcd8c92};
@@ -542,6 +581,13 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
             *sema_spin_cycles = us != 0 ? (static_cast<u64>(static_cast<double>(us) * TscPerUs()) | (u64{1} << 63)) : 0;
         }
     }
+    if (const auto it = p.find("hk_spin"); it != p.end()) { // Havok research: only the hkSemaphore waits (Havok workers, the step's caller) spin up to us before blocking
+        const u64 us = std::strtoull(it->second.c_str(), nullptr, 10);
+        sema_spin_us.store(us, std::memory_order_relaxed);
+        if (sema_spin_cycles != nullptr) {
+            *sema_spin_cycles = us != 0 ? (static_cast<u64>(static_cast<double>(us) * TscPerUs()) | (u64{1} << 62)) : 0;
+        }
+    }
     if (const auto it = p.find("sched_all"); it != p.end()) {
         sched_all.store(it->second == "1", std::memory_order_relaxed);
     }
@@ -632,6 +678,9 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     }
     if (const auto it = p.find("query_wake"); it != p.end()) {
         NativeFrame::SetQueryWake(it->second == "1", false);
+    }
+    if (const auto it = p.find("havok_probe"); it != p.end()) {
+        NativePhysics::SetProbe(it->second == "1");
     }
     if (const auto it = p.find("job_times"); it != p.end()) {
         job_times_on.store(it->second == "1", std::memory_order_relaxed);

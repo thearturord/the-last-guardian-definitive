@@ -3674,6 +3674,30 @@
       "mode": "mid",
       "handler": "extra_frames",
       "expect": "803d20abcc040075"
+    },
+    {
+      "name": "HavokProbeCollide",
+      "ghidra": "0x1050880",
+      "mode": "call",
+      "handler": "havok_probe_collide",
+      "havok_probe_only": true,
+      "expect": "554889e541574156"
+    },
+    {
+      "name": "HavokProbeSolve",
+      "ghidra": "0x10514a0",
+      "mode": "call",
+      "handler": "havok_probe_solve",
+      "havok_probe_only": true,
+      "expect": "554889e541574156"
+    },
+    {
+      "name": "HavokProbeMeshQuery",
+      "ghidra": "0x1f851f0",
+      "mode": "call",
+      "handler": "havok_probe_mesh_query",
+      "havok_probe_only": true,
+      "expect": "554889e541574156"
     }
   ]
 }

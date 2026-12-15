@@ -522,4 +522,8 @@ u64 FindHandler(const char* name) {
     return 0;
 }
 
+std::string NodeNameOf(u64 node) {
+    return NodeName(node);
+}
+
 } // namespace Core::GraphCensus

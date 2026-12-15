@@ -3,6 +3,7 @@
 
 #include <string>
 
+#include <nlohmann/json_fwd.hpp>
 #include "common/types.h"
 
 /// Sensitivity test switches (skill perf-leads, 2026-12-01; causal profiling in the style of Coz). Each adds a fixed amount of work to ONE part of the frame:
@@ -103,6 +104,8 @@ void XtickTag(u64 tag);
 [[nodiscard]] bool OwnCensusOn();
 /// CPU census of the engine's job workers (/test_delay?job_times=1): wall time per job callback, time in the worker loop outside jobs and semaphore sleeps
 [[nodiscard]] bool JobTimesOn();
+/// Havok probe (TLG_HAVOK_PROBE=1): the runtime's per thread kind wait / yield meters (src/runtime_sema.c).
+nlohmann::json HavokRuntimeJson();
 /// Decoupling prototype (/test_delay?extra_frames=N): up to N extra frames of the last tick rendered and presented in the render thread's gap
 [[nodiscard]] u32 ExtraFrames();
 /// Extra frames test (/test_delay?extra_s10=1 or TLG_EXTRA_FRAMES_S10=1): the extra frames run RenderScene's S10 particle step too (normally skipped)

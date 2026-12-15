@@ -15,5 +15,7 @@ namespace Core::NativePhysics {
 
 u64 FindHandler(const char* name);
 nlohmann::json Report();
+/// Havok probe (diagnostic, TLG_HAVOK_PROBE=1 installs its hooks): live on / off (/test_delay?havok_probe=0/1).
+void SetProbe(bool on);
 
 } // namespace Core::NativePhysics

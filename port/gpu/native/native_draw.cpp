@@ -7301,7 +7301,22 @@ struct JobShadow {
     u64 start;
     u64 exec;
     u64 setup;
+    u64 task; ///< job + 0: the engine task the job runs for (the runner makes it the thread's current task)
 };
+/// Names of the tasks seen in this capture (once per task: CaptureNote takes a lock).
+void NoteTaskName(u64 task) {
+    static thread_local std::unordered_set<u64> noted;
+    static thread_local u64 last_count = 0;
+    const u64 count = FrameTimeline::capture_count.load(std::memory_order_relaxed);
+    if (count < last_count) { // a new capture started: its file needs the names again
+        noted.clear();
+    }
+    last_count = count;
+    if (task == 0 || !noted.insert(task).second) {
+        return;
+    }
+    FrameTimeline::CaptureNote(task, Core::GraphCensus::NodeNameOf(task).c_str());
+}
 thread_local JobShadow job_shadow[512];
 thread_local u32 job_depth = 0;
 
@@ -7317,6 +7332,10 @@ u64 PS4_SYSV_ABI JobSpanExit() {
         const auto ghidra = [base](u64 address) { return address >= base ? address - base + 0x1000000 : address; };
         FrameTimeline::Record(FrameTimeline::GuestSpanInfo, ghidra(e.exec), end, ghidra(e.setup));
         FrameTimeline::Record(FrameTimeline::GuestSpan, (end - e.start) | (u64{JobSpanId} << 48), end, e.start);
+        if (e.task != 0) {
+            FrameTimeline::Record(FrameTimeline::TaskOfJob, e.task, end, 1);
+            NoteTaskName(e.task);
+        }
     }
     return e.ret;
 }
@@ -7336,7 +7355,9 @@ u64 PS4_SYSV_ABI JobSpanEnter(u64 pool, u64 job, u64 a2, u64 a3, u64 a4, u64 a5,
     e.ret = ret;
     e.exec = 0;
     e.setup = 0;
+    e.task = 0;
     if (job != 0) {
+        e.task = *reinterpret_cast<const u64*>(job);
         e.setup = *reinterpret_cast<const u64*>(job + 8);
         if (const u64 table = *reinterpret_cast<const u64*>(job + 0x30); table != 0) {
             e.exec = *reinterpret_cast<const u64*>(table);

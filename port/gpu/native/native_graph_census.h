@@ -3,6 +3,7 @@
 // /graph_census). Counters and per-edge samples only, no timeline capture.
 #pragma once
 
+#include <string>
 #include "common/types.h"
 
 namespace Core::GraphCensus {
@@ -19,5 +20,7 @@ void OnBodyStart(u64 owner);
 void OnJobEnd(u64 owner);
 
 u64 FindHandler(const char* name);
+/// The engine task's name (its interned name), else its vtable as text.
+std::string NodeNameOf(u64 node);
 
 } // namespace Core::GraphCensus

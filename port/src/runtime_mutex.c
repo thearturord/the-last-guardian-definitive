@@ -97,7 +97,10 @@ static int32_t lock_mutex(GuestMutex **mutex, uintptr_t frame) {
     int r = pthread_mutex_trylock(&m->native);
     if (r == EBUSY) {
         runtime_wait_begin("mutex", m, m->name, (const void *const *)&m->owner, frame);
+        const int probe = runtime_havok_probe_on();
+        const uint64_t t0 = probe ? __builtin_ia32_rdtsc() : 0;
         r = pthread_mutex_lock(&m->native);
+        if (probe) runtime_mutex_meter(__builtin_ia32_rdtsc() - t0);
         runtime_wait_end();
     }
     e = orbis_error(r);

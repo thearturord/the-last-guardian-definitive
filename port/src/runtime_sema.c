@@ -39,6 +39,7 @@ typedef struct Sema {
     int32_t count, initial, maximum;
     unsigned active;
     int deleted;
+    int hk; /* Havok probe: named hkSemaphore */
     char name[32];
     Waiter *first;
     struct Sema *next;
@@ -52,9 +53,40 @@ static size_t created, deleted, acquired, signaled, timed_out;
  * set live by the GPU library's /test_delay?sema_spin=us). Test only. */
 static volatile uint64_t runtime_sema_spin_cycles;
 enum { M_SIGNALS, M_SIGNAL_CYCLES, M_WAKES, M_BLOCKS, M_BLOCK_CYCLES, M_WAKE_LATENCY_CYCLES, M_SPIN_HITS, M_SPIN_CYCLES, M_WAITS, M_COUNT };
-static uint64_t meters[M_COUNT];
+/* Havok probe (TLG_HAVOK_PROBE=1, read once; off: nothing is counted): per thread kind (0 other, 1 HavokWorkerThread, 2 workerThread*, 3 main)
+ * blocking semaphore waits, hkSemaphore waits / wake latency / signals, contended mutexes and yields, in TSC cycles; plus the yields by guest
+ * call site. Appended to the K4 meters (sema_meters index M_COUNT on). Diagnostic only: it changes no wait. */
+enum { HK_KINDS=4, K_SEMA_BLOCKS=0, K_SEMA_BLOCK_CYC, K_HK_BLOCKS, K_HK_BLOCK_CYC, K_HK_WAKE_CYC, K_HK_NOWAIT, K_HK_SIGNALS, K_HK_SIGNAL_WOKE,
+       K_MUTEX_CONT, K_MUTEX_CYC, K_YIELDS, K_YIELD_CYC, K_COUNT, YIELD_SITES=8 };
+static uint64_t meters[M_COUNT+HK_KINDS*K_COUNT+YIELD_SITES*3];
 static void meter(int i,uint64_t v) { __atomic_add_fetch(&meters[i],v,__ATOMIC_RELAXED); }
-static void sema_meters(uint64_t *out,int n) { for (int i=0;i<n && i<M_COUNT;++i) out[i]=__atomic_load_n(&meters[i],__ATOMIC_RELAXED); }
+static void sema_meters(uint64_t *out,int n) { for (int i=0;i<n && i<(int)(sizeof(meters)/sizeof(meters[0]));++i) out[i]=__atomic_load_n(&meters[i],__ATOMIC_RELAXED); }
+int runtime_havok_probe_on(void) {
+    static int on=-1;
+    int v=__atomic_load_n(&on,__ATOMIC_RELAXED);
+    if (v<0) { const char *e=getenv("TLG_HAVOK_PROBE"); v=e && *e=='1'; __atomic_store_n(&on,v,__ATOMIC_RELAXED); }
+    return v;
+}
+static int thread_kind(void) {
+    static _Thread_local int kind=-1;
+    if (kind<0) {
+        const char *n=runtime_thread_current_name();
+        kind=!strncmp(n,"HavokWorker",11) ? 1 : !strncmp(n,"workerThread",12) ? 2 : !strcmp(n,"main") ? 3 : 0;
+    }
+    return kind;
+}
+void runtime_kind_meter(int k,uint64_t v) { meter(M_COUNT+thread_kind()*K_COUNT+k,v); }
+void runtime_mutex_meter(uint64_t cycles) { runtime_kind_meter(K_MUTEX_CONT,1); runtime_kind_meter(K_MUTEX_CYC,cycles); }
+/* a yield by the guest (scePthreadYield): counted per call site (the return address), first come first served in 8 slots */
+void runtime_yield_meter(uintptr_t site,uint64_t cycles) {
+    runtime_kind_meter(K_YIELDS,1); runtime_kind_meter(K_YIELD_CYC,cycles);
+    uint64_t *t=&meters[M_COUNT+HK_KINDS*K_COUNT];
+    for (int i=0;i<YIELD_SITES;++i) {
+        uint64_t a=__atomic_load_n(&t[3*i],__ATOMIC_RELAXED);
+        if (!a) { uint64_t z=0; if (__atomic_compare_exchange_n(&t[3*i],&z,(uint64_t)site,0,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) a=site; else a=z; }
+        if (a==(uint64_t)site) { __atomic_add_fetch(&t[3*i+1],1,__ATOMIC_RELAXED); __atomic_add_fetch(&t[3*i+2],cycles,__ATOMIC_RELAXED); return; }
+    }
+}
 static Sema *find(uint32_t id) {
     for (Sema *s=registry;s;s=s->next) if (s->id==id) return s;
     return NULL;
@@ -144,6 +176,7 @@ static int32_t wait_count_fast(uint32_t id,int32_t need,uint32_t *timeout,int bl
         }
         spin=is_main ? spin&~(UINT64_C(1)<<63) : 0;
     }
+    if (spin>>62==1) spin=s->hk ? spin&~(UINT64_C(1)<<62) : 0; /* Havok research (/test_delay?hk_spin=us): bit 62 = only hkSemaphore waits spin */
     if (spin && __atomic_load_n(&s->count,__ATOMIC_RELAXED)<need) { /* K4: spin on the count before taking the lock and maybe sleeping */
         const uint64_t t0=__rdtsc(), end=t0+spin;
         int hit=0;
@@ -160,7 +193,7 @@ static int32_t wait_count_fast(uint32_t id,int32_t need,uint32_t *timeout,int bl
     int32_t result=0;
     if (s->deleted) result=ERR(3);
     else if (need<=0 || need>s->maximum) result=ERR(22);
-    else if (s->count>=need) { s->count-=need; __atomic_add_fetch(&acquired,1,__ATOMIC_RELAXED); }
+    else if (s->count>=need) { s->count-=need; __atomic_add_fetch(&acquired,1,__ATOMIC_RELAXED); if (block && s->hk && runtime_havok_probe_on()) runtime_kind_meter(K_HK_NOWAIT,1); }
     else if (!block) result=ERR(16);
     else if (timeout && !*timeout) { result=ERR(60); __atomic_add_fetch(&timed_out,1,__ATOMIC_RELAXED); }
     else {
@@ -188,6 +221,13 @@ static int32_t wait_count_fast(uint32_t id,int32_t need,uint32_t *timeout,int bl
             const uint64_t resumed=__rdtsc();
             meter(M_BLOCKS,1); meter(M_BLOCK_CYCLES,resumed-blocked_at);
             if (w.signaled_tsc && resumed>w.signaled_tsc) meter(M_WAKE_LATENCY_CYCLES,resumed-w.signaled_tsc);
+            if (runtime_havok_probe_on()) {
+                runtime_kind_meter(K_SEMA_BLOCKS,1); runtime_kind_meter(K_SEMA_BLOCK_CYC,resumed-blocked_at);
+                if (s->hk) {
+                    runtime_kind_meter(K_HK_BLOCKS,1); runtime_kind_meter(K_HK_BLOCK_CYC,resumed-blocked_at);
+                    if (w.signaled_tsc && resumed>w.signaled_tsc) runtime_kind_meter(K_HK_WAKE_CYC,resumed-w.signaled_tsc);
+                }
+            }
         }
         runtime_wait_end();
         result=w.result;
@@ -210,6 +250,7 @@ static ABI int32_t sem_create(uint32_t *out,const char *name,uint32_t attr,
     pthread_mutex_lock(&lock);
     if (next_id==UINT32_MAX) { pthread_mutex_unlock(&lock); free(s); return ERR(28); }
     snprintf(s->name,sizeof(s->name),"%s",name);
+    s->hk=!strcmp(s->name,"hkSemaphore");
     s->id=next_id++; s->attr=attr; s->count=s->initial=initial; s->maximum=maximum;
     host_check(pthread_mutex_init(&s->mu,NULL));
     s->next=registry; registry=s; *out=s->id; __atomic_add_fetch(&created,1,__ATOMIC_RELAXED);
@@ -290,13 +331,15 @@ static int32_t signal_fast(uint32_t id,int32_t count) {
     else {
         s->count+=count; __atomic_add_fetch(&signaled,1,__ATOMIC_RELAXED);
         Waiter **p=&s->first;
+        int woke=0;
         while (*p) {
             Waiter *w=*p;
             if (w->need>s->count) { p=&w->next; continue; }
             s->count-=w->need; *p=w->next; w->done=1;
-            w->signaled_tsc=__rdtsc(); meter(M_WAKES,1);
+            w->signaled_tsc=__rdtsc(); meter(M_WAKES,1); ++woke;
             host_check(pthread_cond_signal(w->wake));
         }
+        if (s->hk && runtime_havok_probe_on()) { runtime_kind_meter(K_HK_SIGNALS,1); if (woke) runtime_kind_meter(K_HK_SIGNAL_WOKE,woke); }
     }
     pthread_mutex_unlock(&s->mu);
     meter(M_SIGNALS,1); meter(M_SIGNAL_CYCLES,__rdtsc()-t0);

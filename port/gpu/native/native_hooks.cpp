@@ -757,6 +757,13 @@ void InstallForEboot(VAddr base, u64 image_size, bool game_only) {
                 return h.value("query_trace_only", false);
             }), hooks.end());
         }
+        // Havok probe (native_physics.cpp): its timing hooks only with TLG_HAVOK_PROBE=1
+        if (const char* e = std::getenv("TLG_HAVOK_PROBE"); !(e != nullptr && e[0] == '1') && config.contains("hooks")) {
+            auto& hooks = config.at("hooks");
+            hooks.erase(std::remove_if(hooks.begin(), hooks.end(), [](const auto& h) {
+                return h.value("havok_probe_only", false);
+            }), hooks.end());
+        }
     } catch (const std::exception& e) {
         TLG_LOG(HOOK, Error, "guest hooks: cannot read {}: {}", source, e.what());
         return;
