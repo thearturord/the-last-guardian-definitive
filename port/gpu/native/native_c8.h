@@ -84,6 +84,9 @@ enum class AdapterKind : u8 { FindVariant, DefaultLookup, FrameRing, UpdateSubre
 void Count(Pass pass, Counter counter, u64 n = 1);
 [[nodiscard]] u64 Get(Pass pass, Counter counter);
 /// An original-path call reached inside a selected instance, by scope. Report key legacy_calls_on_native_instances: the NativeInstance total, which must stay 0.
+/// A/B live switch (/test_delay c8=0|1, default 1): 0 sends every selected instance to the original path (fallback reason live_off) without changing the mode
+void SetLive(bool on);
+[[nodiscard]] bool Live();
 void NoteLegacy(Pass pass, LegacyKind kind, u64 n = 1, LegacyScope scope = LegacyScope::NativeInstance);
 [[nodiscard]] u64 GetLegacy(Pass pass, LegacyKind kind, LegacyScope scope = LegacyScope::NativeInstance);
 /// A temporary adapter call made for a native or candidate instance (not a leak; listed as remaining work).

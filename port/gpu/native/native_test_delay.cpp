@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Sensitivity test switches: see native_test_delay.h. Test only, all off unless set.
 
+#include "native/native_c8.h"
 #include "native/native_test_delay.h"
 #include "native/native_frame.h"
 #include "native/native_systems.h"
@@ -409,6 +410,7 @@ nlohmann::json ReportJson() {
     j["task_list"] = tasks_asked;
     j["spans_registered"] = spans;
     j["no_capture"] = no_capture.load();
+    j["c8"] = Core::C8::Live();
     j["skip_shadows"] = skip_shadows.load();
     j["no_cs_waw"] = no_cs_waw.load();
     j["sched_all"] = {{"on", sched_all.load()}, {"polls", c_sched_polls.load()}, {"moved", c_sched_moved.load()}, {"polls_moving_several", c_sched_multi.load()},
@@ -544,6 +546,7 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
         sched_all.store(false, std::memory_order_relaxed);
         drop_count.store(0, std::memory_order_release);
         twin_on.store(false, std::memory_order_relaxed);
+        Core::C8::SetLive(true);
         twin_census.store(false, std::memory_order_relaxed);
         publish_ids.store(false, std::memory_order_relaxed);
         xtick_on.store(false, std::memory_order_relaxed);
@@ -601,6 +604,9 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     }
     if (const auto it = p.find("sched_all"); it != p.end()) {
         sched_all.store(it->second == "1", std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("c8"); it != p.end()) {
+        Core::C8::SetLive(it->second != "0");
     }
     if (const auto it = p.find("twin"); it != p.end()) {
         twin_on.store(it->second == "1", std::memory_order_relaxed);

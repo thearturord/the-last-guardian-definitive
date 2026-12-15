@@ -480,6 +480,16 @@ bool OutcheckOn(Pass pass) {
 namespace {
 std::atomic<nlohmann::json (*)()> g_outcheck_report{nullptr};
 } // namespace
+
+namespace {
+std::atomic<bool> g_live{true};
+} // namespace
+void SetLive(bool on) {
+    g_live.store(on, std::memory_order_relaxed);
+}
+bool Live() {
+    return g_live.load(std::memory_order_relaxed);
+}
 void SetOutcheckReport(nlohmann::json (*report)()) {
     g_outcheck_report.store(report, std::memory_order_release);
 }

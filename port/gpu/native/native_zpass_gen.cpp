@@ -7262,6 +7262,8 @@ bool HandleDecal(u64 render_device, u64 view, u64 a3, u64 a4, u64 desc, u32 flag
             why = "generator_declined";
         } else if (C8D().disabled.load(std::memory_order_relaxed)) {
             why = "family_disabled";
+        } else if (!Core::C8::Live()) {
+            why = "live_off"; // (A/B window: /test_delay c8=0)
         } else if (fur_call && !C8FurOn()) {
             why = "fur_branch"; // (kinds 9 / 11 between which FurShells runs; TLG_C8_FUR=1 takes them native, c8b-fur.md)
         } else if (!C8BuildDecalPass(plan, pass)) {
