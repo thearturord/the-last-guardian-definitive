@@ -37,14 +37,14 @@ constexpr u32 LastMismatches = 4;
 constexpr u64 ControlsEvery = 256;
 constexpr size_t NotFound = static_cast<size_t>(-1);
 
-constexpr const char* PassNames[] = {"decal", "spot", "light_mask", "gbuffer", "zpass"};
+constexpr const char* PassNames[] = {"decal", "spot", "light_mask", "gbuffer", "zpass", "tile_cull"};
 constexpr const char* CounterNames[] = {"views_attempted", "views_eligible",  "views_fallback", "views_executed_native", "views_verified",  "views_mismatched",
                                         "views_unresolved", "draws_native",    "draws_reference", "controls_run",        "controls_caught", "controls_not_applicable"};
 constexpr const char* LegacyNames[] = {"ctx_write",      "update_subresource", "find_variant", "set_index_buffer", "inline_draw_hook",
                                        "recapture",      "handle_lookup",      "forward_prologue", "engine_loop"};
 constexpr const char* ScopeNames[] = {"native_instance", "fallback", "reference"};
 constexpr const char* AdapterNames[] = {"find_variant", "default_lookup", "frame_ring", "update_subresource", "group_publish", "atlas_clear", "view_constants",
-                                        "decompress_depth", "view_lookup", "resource_set", "group_bind"};
+                                        "decompress_depth", "view_lookup", "resource_set", "group_bind", "ctx_setter"};
 constexpr const char* ControlNames[] = {"drop_draw", "stale_generation", "swap_draws", "flip_const_byte", "wrong_binding_offset", "flip_effect"};
 constexpr const char* KindNames[] = {"none", "identity", "field", "reorder", "missing", "extra", "side_effect", "unresolved"};
 static_assert(std::size(PassNames) == PassCount);
@@ -96,7 +96,8 @@ Config Load() {
             c.mode_invalid = true; // an unknown word keeps the mode off
         }
     }
-    constexpr u32 all = (1u << PassCount) - 1;
+    // `all`: every family but tile_cull (C8f: by name only until its pilot is verified, so that `all` runs stay the graphics evidence they were)
+    constexpr u32 all = ((1u << PassCount) - 1) & ~(1u << static_cast<u32>(Pass::TileCull));
     const char* p = std::getenv("TLG_C8_PASSES");
     if (p == nullptr) {
         c.pass_mask = 1u << static_cast<u32>(Pass::Decal); // (C8b's set: the C8c families only by name, so that a C8b run is unchanged)
@@ -293,6 +294,12 @@ bool FieldDiff(const DrawRecord& a, const DrawRecord& b, Diff& d) {
     }
     if (a.args.first != b.args.first) {
         return set("args.first", 0, a.args.first, b.args.first);
+    }
+    if (a.args.groups_z != b.args.groups_z) { // C8f: dispatches (draws keep 0 on both sides)
+        return set("args.groups_z", 0, a.args.groups_z, b.args.groups_z);
+    }
+    if (a.args.kind != b.args.kind) {
+        return set("args.kind", 0, static_cast<u64>(a.args.kind), static_cast<u64>(b.args.kind));
     }
     if (a.overflow != b.overflow) {
         return set("overflow", 0, a.overflow ? 1 : 0, b.overflow ? 1 : 0);
@@ -1228,7 +1235,7 @@ void RegisterEndpoint() {
     static std::once_flag once;
     std::call_once(once, [] {
         Core::DebugServer::Register("/c8",
-                                    "C8 native front end (TLG_C8_MODE=off|verify|pilot|outcheck, TLG_C8_PASSES=decal|spot|light_mask|gbuffer|zpass|all): mode, coverage counters, fallbacks by reason, original "
+                                    "C8 native front end (TLG_C8_MODE=off|verify|pilot|outcheck, TLG_C8_PASSES=decal|spot|light_mask|gbuffer|zpass|tile_cull|all (all: but tile_cull)): mode, coverage counters, fallbacks by reason, original "
                                     "calls reached, the last first mismatches, negative controls; ?selftest=1 runs the controls on a synthetic record",
                                     [](const Core::DebugServer::Params& params) -> nlohmann::json {
                                         const auto it = params.find("selftest");
@@ -1279,6 +1286,12 @@ bool RunSelfTests() {
         other = base;
         other.draws[1].args.instances = 2;
         check(std::strcmp(Compare(base, other).field, "args.instances") == 0, "draw args difference");
+        other = base;
+        other.draws[1].args.groups_z = 3; // C8f: a dispatch's third group count
+        check(std::strcmp(Compare(base, other).field, "args.groups_z") == 0, "dispatch groups difference");
+        other = base;
+        other.draws[1].args.kind = ArgsKind::Dispatch;
+        check(std::strcmp(Compare(base, other).field, "args.kind") == 0, "draw / dispatch kind difference");
     }
     // Inserted draw in the middle and at the end; missing tail draw.
     {

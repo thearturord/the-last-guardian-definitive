@@ -3794,7 +3794,12 @@ struct C8OutcheckConfig {
     bool control{false};
     char control_kind{'1'}; ///< 1: flip the first draw's owned constant byte 0; 2: issue no native draw (N = the saved targets: caught iff the pass changes a pixel); 3: leave out the middle draw
     bool every_control{false}; ///< C8d (TLG_C8_OUTCHECK_CONTROL=4): kind 2 on every sampled G-buffer check (the other families: kind 2 on every fourth, as 2)
+    /// C8d (TLG_C8_OUTCHECK_CONTROL=aa): the A/A control of the worker families (G-buffer, spot): the "native" step is the legacy run of the chunk / view again
+    /// (C8OutcheckAA), reported under Meta.view | C8OutcheckAAView; any difference there is the outcheck's own (input moved between the two runs). The
+    /// render-thread families (decal, Z views) are not changed by it (they run their native step, no control).
+    bool aa{false};
 };
+constexpr u64 C8OutcheckAAView = 0x10000; // (an A/A check's Meta.view: the family's key | this)
 const C8OutcheckConfig& C8OC() {
     static const C8OutcheckConfig cfg = [] {
         C8OutcheckConfig c;
@@ -3805,6 +3810,7 @@ const C8OutcheckConfig& C8OC() {
         c.control = k != nullptr && (k[0] == '1' || k[0] == '2' || k[0] == '3' || k[0] == '4');
         c.control_kind = c.control ? (k[0] == '4' ? '2' : k[0]) : '1';
         c.every_control = c.control && k[0] == '4';
+        c.aa = k != nullptr && std::strcmp(k, "aa") == 0;
         Core::C8::SetOutcheckReport(&Core::Vkb::Stream::Outcheck::Report);
         return c;
     }();
@@ -5115,16 +5121,83 @@ Core::Vkb::Stream::Outcheck::Check* C8SpotOutcheckBegin(C8SpotPass& pass, const 
     const std::array<O::Target, 1> targets = {O::Target{.view_id = dsv.id != 0 ? dsv.id : R<u64>(dsv.object + 0x10), .depth = true}};
     const u64 k = c.oc_sampled.fetch_add(1, std::memory_order_relaxed);
     control = cfg.control && k % 4 == 3;
-    const O::Meta meta{.frame = Core::DebugServer::PresentCount(), .view = id.view, .seq = id.frame, .control = control};
+    const O::Meta meta{.frame = Core::DebugServer::PresentCount(), .view = id.view | (cfg.aa ? C8OutcheckAAView : 0), .seq = id.frame, .control = control};
     const char* why = nullptr;
     return O::Begin(std::span<const O::Target>{targets.data(), targets.size()}, meta, why);
 }
 
+/// C8d outcheck diagnostic (sampled worker checks, G-buffer and spot): per native redraw, what can differ between the reference's capture and the redraw
+/// after it. `cb_moved`: the draw's constant bytes now (DescribeNative at the redraw) differ from the verified record's (the reference's bytes, adopted at
+/// its draw): an engine constant buffer rewritten in between; `vertex_in_place`: a vertex buffer the GPU reads where the CPU writes it (not a device copy:
+/// CPU-written geometry can change between the two); `material_moved`: the material's buffer index moved on since the reference's bind (the redraw keeps
+/// the reference's buffer). Kept per instance (Meta.seq, the stream report's first_differences "instance"), the last 64.
+struct C8OcNotesState {
+    std::mutex mutex;
+    std::deque<nlohmann::json> instances;
+    std::atomic<u64> draws{0}, cb_moved{0}, vertex_in_place{0}, material_moved{0};
+};
+C8OcNotesState& C8OcNotes() {
+    static C8OcNotesState state;
+    return state;
+}
+struct C8OcNoter {
+    const char* family;
+    u64 seq;
+    nlohmann::json flagged = nlohmann::json::array();
+    u32 draws{0};
+    void Note(u32 i, const C8SpotDraw& dr, const Core::C8::DrawRecord* verified) {
+        namespace G = Core::Vkb::Graphics;
+        C8OcNotesState& n = C8OcNotes();
+        ++draws;
+        bool cb_moved = false, vertex_in_place = false, material_moved = false;
+        if (verified != nullptr) {
+            thread_local Core::C8::DrawRecord now;
+            now = Core::C8::DrawRecord{};
+            cb_moved = G::DescribeNative(dr.desc, now) && now.const_hash != verified->const_hash;
+        }
+        for (u32 k = 0; k < dr.desc.vertex_count && k < dr.desc.vertex.size(); ++k) {
+            if (const u64 object = dr.desc.vertex[k].buffer.object; object != 0) {
+                Core::Vkb::BufferWindow w;
+                vertex_in_place |= Core::Vkb::BufferOfObject(object, 0, R<u32>(object + 0x180), w) && !w.device;
+            }
+        }
+        if (dr.material != 0) {
+            thread_local C8SpotDraw copy;
+            copy = dr;
+            material_moved = C8RereadMaterialCb(copy);
+        }
+        n.draws.fetch_add(1, std::memory_order_relaxed);
+        n.cb_moved.fetch_add(cb_moved ? 1 : 0, std::memory_order_relaxed);
+        n.vertex_in_place.fetch_add(vertex_in_place ? 1 : 0, std::memory_order_relaxed);
+        n.material_moved.fetch_add(material_moved ? 1 : 0, std::memory_order_relaxed);
+        if ((cb_moved || vertex_in_place || material_moved) && flagged.size() < 32) {
+            flagged.push_back({{"draw", i}, {"step", dr.step}, {"kind", dr.desc.kind}, {"count", dr.desc.count}, {"record", Hex64(dr.record)},
+                               {"batch", Hex64(dr.batch)}, {"cb_moved", cb_moved}, {"vertex_in_place", vertex_in_place}, {"material_moved", material_moved}});
+        }
+    }
+    void Done() {
+        C8OcNotesState& n = C8OcNotes();
+        std::scoped_lock lock{n.mutex};
+        n.instances.push_back({{"family", family}, {"instance", seq}, {"draws", draws}, {"flagged", std::move(flagged)}});
+        while (n.instances.size() > 64) {
+            n.instances.pop_front();
+        }
+    }
+};
+nlohmann::json C8OcNotesReport() {
+    C8OcNotesState& n = C8OcNotes();
+    std::scoped_lock lock{n.mutex};
+    return {{"draws", n.draws.load(std::memory_order_relaxed)}, {"cb_moved", n.cb_moved.load(std::memory_order_relaxed)},
+            {"vertex_in_place", n.vertex_in_place.load(std::memory_order_relaxed)}, {"material_moved", n.material_moved.load(std::memory_order_relaxed)},
+            {"instances", nlohmann::json(std::vector<nlohmann::json>(n.instances.begin(), n.instances.end()))}};
+}
+
 /// Outcheck, after the reference: R, S0 back, the native draws (no boundary: the reference applied it), N. Controls as C8OutcheckNative.
-void C8SpotOutcheckNative(C8SpotPass& pass, Core::Vkb::Stream::Outcheck::Check* check, bool control) {
+void C8SpotOutcheckNative(C8SpotPass& pass, Core::Vkb::Stream::Outcheck::Check* check, bool control, u64 seq) {
     namespace G = Core::Vkb::Graphics;
     namespace O = Core::Vkb::Stream::Outcheck;
     O::Reference(check);
+    C8OcNoter noter{"spot", seq};
     const char kind = C8OC().control_kind;
     std::vector<u8>* flip = nullptr;
     for (u32 i = 0; i < pass.count && control && kind == '1'; ++i) { // (the first draw with owned bytes)
@@ -5145,7 +5218,9 @@ void C8SpotOutcheckNative(C8SpotPass& pass, Core::Vkb::Stream::Outcheck::Check* 
         if (i >= skip_from && i < skip_to) {
             continue;
         }
-        if (C8RereadMaterialCb(pass.draws[i])) {
+        // the material's buffer as the reference bound it (read at its bind: C8SpotPreDraw); read again only for a draw verify did not reach
+        noter.Note(i, pass.draws[i], t_c8_described.ok.size() > i && t_c8_described.ok[i] != 0 ? &t_c8_described.recs[i] : nullptr);
+        if (!pass.draws[i].reread_pre && C8RereadMaterialCb(pass.draws[i])) {
             C8S().material_cb_reread.fetch_add(1, std::memory_order_relaxed);
         }
         const G::DrawDesc& dd = pass.draws[i].desc;
@@ -5165,10 +5240,12 @@ void C8SpotOutcheckNative(C8SpotPass& pass, Core::Vkb::Stream::Outcheck::Check* 
     }
     C8S().oc_native_draws.fetch_add(emitted, std::memory_order_relaxed);
     if (failed) {
+        noter.Done();
         O::Abort(check, emitted == 0 && skip_from != 0 ? "native_refused_at_draw" : "native_failed");
         return;
     }
     C8S().oc_native_passes.fetch_add(1, std::memory_order_relaxed);
+    noter.Done();
     O::Finish(check);
 }
 
@@ -6210,16 +6287,17 @@ Core::Vkb::Stream::Outcheck::Check* C8GbufOutcheckBegin(C8GbufPass& pass, const 
         ++e.first;
         e.second += pass.count;
     }
-    const O::Meta meta{.frame = Core::DebugServer::PresentCount(), .view = key, .seq = id.frame, .control = control};
+    const O::Meta meta{.frame = Core::DebugServer::PresentCount(), .view = key | (cfg.aa ? C8OutcheckAAView : 0), .seq = id.frame, .control = control};
     const char* why = nullptr;
     return O::Begin(std::span<const O::Target>{targets.data(), n}, meta, why);
 }
 
 /// Outcheck, after the reference: R, S0 back, the native draws (an Image drop skipped as in the pilot), N. Controls as C8OutcheckNative.
-void C8GbufOutcheckNative(C8GbufPass& pass, Core::Vkb::Stream::Outcheck::Check* check, bool control) {
+void C8GbufOutcheckNative(C8GbufPass& pass, Core::Vkb::Stream::Outcheck::Check* check, bool control, u64 seq) {
     namespace G = Core::Vkb::Graphics;
     namespace O = Core::Vkb::Stream::Outcheck;
     O::Reference(check);
+    C8OcNoter noter{"gbuffer", seq};
     const char kind = C8OC().control_kind;
     std::vector<u8>* flip = nullptr;
     for (u32 i = 0; i < pass.count && control && kind == '1'; ++i) {
@@ -6239,7 +6317,10 @@ void C8GbufOutcheckNative(C8GbufPass& pass, Core::Vkb::Stream::Outcheck::Check* 
         if (i >= skip_from && i < skip_to) {
             continue;
         }
-        if (C8RereadMaterialCb(pass.draws[i])) {
+        // the material's buffer as the reference bound it (read at its bind: C8GbufPreDraw); read again only for a draw verify did not reach. (Before C8d's
+        // A/A work the redraw read it again here, after the whole reference: the index could have moved on to the next frame's buffer.)
+        noter.Note(i, pass.draws[i], t_c8_gdescribed.ok.size() > i && t_c8_gdescribed.ok[i] != 0 ? &t_c8_gdescribed.recs[i] : nullptr);
+        if (!pass.draws[i].reread_pre && C8RereadMaterialCb(pass.draws[i])) {
             C8GB().material_cb_reread.fetch_add(1, std::memory_order_relaxed);
         }
         const G::DrawDesc& dd = pass.draws[i].desc;
@@ -6260,10 +6341,12 @@ void C8GbufOutcheckNative(C8GbufPass& pass, Core::Vkb::Stream::Outcheck::Check* 
     C8GB().oc_native_draws.fetch_add(emitted, std::memory_order_relaxed);
     if (failed) {
         C8GB().oc_aborted.fetch_add(1, std::memory_order_relaxed);
+        noter.Done();
         O::Abort(check, emitted == 0 && skip_from != 0 ? "native_refused_at_draw" : "native_failed");
         return;
     }
     C8GB().oc_native_passes.fetch_add(1, std::memory_order_relaxed);
+    noter.Done();
     O::Finish(check);
 }
 
@@ -9305,7 +9388,7 @@ void C8SpotVerifyDone(const ParTask& task, const Plan& plan, C8SpotPass& c8p, co
             Core::Vkb::Stream::Outcheck::Reference(oc);
             Core::Vkb::Stream::Outcheck::Abort(oc, "reference_faulted");
         } else {
-            C8SpotOutcheckNative(c8p, oc, oc_control); // (the depth target keeps the native output; the descriptions are unchanged for the compare)
+            C8SpotOutcheckNative(c8p, oc, oc_control, task.c8_id.frame); // (the depth target keeps the native output; the descriptions are unchanged for the compare)
         }
     }
     if (faulted) {
@@ -9370,7 +9453,7 @@ void C8GbufVerifyDone(const ParTask& task, const GPlan& plan, C8GbufPass& c8p, c
             Core::Vkb::Stream::Outcheck::Reference(oc);
             Core::Vkb::Stream::Outcheck::Abort(oc, "reference_faulted");
         } else {
-            C8GbufOutcheckNative(c8p, oc, oc_control); // (the targets keep the native output; the descriptions are unchanged for the compare)
+            C8GbufOutcheckNative(c8p, oc, oc_control, task.c8_id.frame); // (the targets keep the native output; the descriptions are unchanged for the compare)
         }
     }
     if (faulted) {
@@ -9414,6 +9497,31 @@ void C8GbufVerifyDone(const ParTask& task, const GPlan& plan, C8GbufPass& c8p, c
     }
 }
 u64 ParListFor(u32 slot, bool desc);
+/// C8d outcheck A/A control (TLG_C8_OUTCHECK_CONTROL=aa; G-buffer and spot, on the worker, after the reference and its ParDone): R and the saved targets back,
+/// then the legacy run of the same chunk / view again as the "native" step, N. `ctx_before`: the context snapshot as it was before the reference (the run
+/// changes its copy). The second run continues the task's ring arena after the reference's pieces (the reference's draws still read them on the GPU), uses
+/// the same visibility answers, no sink, no statistics. Its draws go into the same splice, after the reference's. It must make the same draws as the
+/// reference (count, refusals) and fit the arena, else the check is dropped (aa_run_differs). `run(t2)`: the guarded legacy run; false: it faulted.
+template <class Run>
+void C8OutcheckAA(Core::Vkb::Stream::Outcheck::Check* oc, const ParTask& task, u32 index, const Target& first, std::vector<u8>& ctx_before, Run&& run) {
+    namespace O = Core::Vkb::Stream::Outcheck;
+    O::Reference(oc);
+    Target t2;
+    ParTarget(t2, task, index);
+    t2.base = ctx_before.data();
+    t2.arena_used = first.arena_used;
+    t2.arena_need = first.arena_used;
+    t2.use_culled = first.use_culled;
+    if (!run(t2)) {
+        O::Abort(oc, "aa_fault");
+        return;
+    }
+    if (t2.arena_need > t2.arena_size || t2.draws != first.draws || t2.refused != first.refused) {
+        O::Abort(oc, "aa_run_differs");
+        return;
+    }
+    O::Finish(oc);
+}
 void ParWorkG(ParTask& task, u32 index) {
     ParState& ps = PS();
     if (Core::TestDelay::GSkip()) [[unlikely]] { // bound test: no walk, no jobs (the caller still closes the placeholder and frees the slot)
@@ -9551,6 +9659,11 @@ void ParWorkG(ParTask& task, u32 index) {
         C8GB().census_tagged_chunks.fetch_add(1, std::memory_order_relaxed);
     }
     bool reference_faulted = false;
+    const bool c8_aa = oc != nullptr && C8OC().aa; // (C8d: the A/A control: the snapshot before the reference, for the second legacy run)
+    thread_local std::vector<u8> c8_aa_ctx;
+    if (c8_aa) {
+        c8_aa_ctx.assign(args.t.base, args.t.base + ps.snapshots[task.slot].size());
+    }
     {
     const C8Scope c8_scope{c8_verify ? &c8_ref : nullptr, c8_census};
     if (!NativeDraw::GuardedCall(
@@ -9575,8 +9688,34 @@ void ParWorkG(ParTask& task, u32 index) {
     ps.moved_cb.fetch_add(args.t.moved_cb, std::memory_order_relaxed);
     ps.moved_vb.fetch_add(args.t.moved_vb, std::memory_order_relaxed);
     ParDone(args.t, task, plan.steps.size());
+    Core::Vkb::Stream::Outcheck::Check* oc_native = oc;
+    if (c8_aa && !reference_faulted) {
+        oc_native = nullptr;
+        C8OutcheckAA(oc, task, index, args.t, c8_aa_ctx, [&](Target& t2) {
+            Args a2{};
+            a2.t = std::move(t2);
+            a2.plan = &plan;
+            a2.rd = rd;
+            a2.rs_object = ps.rs_objects[task.slot].data();
+            const bool ok = NativeDraw::GuardedCall(
+                [](void* p) {
+                    auto* a = static_cast<Args*>(p);
+                    if (R<u64>(a->rd + 0x2910 + 0xef0) != 0) {
+                        std::memcpy(a->t.rs_clone, a->rs_object, 0x200);
+                        const u32 size = std::min<u32>(R<u32>(reinterpret_cast<u64>(a->rs_object) + 0x180), 4096);
+                        std::memcpy(a->t.rs_stage, reinterpret_cast<const void*>(a->rd + 0x2910 + 0xe80), size);
+                    } else {
+                        a->t.rs_clone = nullptr;
+                    }
+                    GenerateGBuffer(a->t, *a->plan, a->plan->flags);
+                },
+                &a2);
+            t2 = std::move(a2.t);
+            return ok;
+        });
+    }
     if (c8_verify) {
-        C8GbufVerifyDone(task, plan, c8p, args.t, c8_ref, c8_issued, reference_faulted, oc, oc_control);
+        C8GbufVerifyDone(task, plan, c8p, args.t, c8_ref, c8_issued, reference_faulted, oc_native, oc_control);
     }
 }
 void ParWork(ParTask& task, u32 index) {
@@ -9707,6 +9846,11 @@ void ParWork(ParTask& task, u32 index) {
         bool on;
     };
     bool reference_faulted = false;
+    const bool c8_aa = oc != nullptr && C8OC().aa; // (C8d: the A/A control: the snapshot before the reference, for the second legacy run)
+    thread_local std::vector<u8> c8_aa_ctx;
+    if (c8_aa) {
+        c8_aa_ctx.assign(t.base, t.base + ps.snapshots[task.slot].size());
+    }
     {
     const SinkScope sink_scope{c8_verify ? &c8_ref : nullptr};
     if (!NativeDraw::GuardedCall(
@@ -9729,8 +9873,34 @@ void ParWork(ParTask& task, u32 index) {
     }
     }
     ParDone(t, task, plan.steps.size());
+    Core::Vkb::Stream::Outcheck::Check* oc_native = oc;
+    if (c8_aa && !reference_faulted) {
+        oc_native = nullptr;
+        C8OutcheckAA(oc, task, index, t, c8_aa_ctx, [&](Target& t2) {
+            Args a2{};
+            a2.t = std::move(t2);
+            a2.plan = &plan;
+            a2.rd = rd;
+            a2.rs_object = ps.rs_objects[task.slot].data();
+            const bool ok = NativeDraw::GuardedCall(
+                [](void* p) {
+                    auto* a = static_cast<Args*>(p);
+                    if (R<u64>(a->rd + 0x2910 + 0xef0) != 0) {
+                        std::memcpy(a->t.rs_clone, a->rs_object, 0x200);
+                        const u32 size = std::min<u32>(R<u32>(reinterpret_cast<u64>(a->rs_object) + 0x180), 4096);
+                        std::memcpy(a->t.rs_stage, reinterpret_cast<const void*>(a->rd + 0x2910 + 0xe80), size);
+                    } else {
+                        a->t.rs_clone = nullptr;
+                    }
+                    Generate(a->t, *a->plan);
+                },
+                &a2);
+            t2 = std::move(a2.t);
+            return ok;
+        });
+    }
     if (c8_verify) {
-        C8SpotVerifyDone(task, plan, c8p, t, c8_ref, c8_issued, reference_faulted, oc, oc_control);
+        C8SpotVerifyDone(task, plan, c8p, t, c8_ref, c8_issued, reference_faulted, oc_native, oc_control);
     }
 }
 std::array<std::atomic<u64>, 16> g_worker_ns_by{}, g_worker_tasks_by{}; ///< census: worker walk time and tasks by pass (view, 15 = G-buffer chunk)
@@ -11210,7 +11380,9 @@ nlohmann::json Report() {
     out["site_generators"] = NativeSiteGen::Report(); // B7 (core/native_site_gen.cpp)
     out["c8"] = Core::C8::Report(); // C8 native front end (native_c8.cpp)
     out["c8"]["decal_producer"] = C8DecalReport(); // C8b: the native decal producer's own counters, adapters included
-    out["c8"]["zpass_producer"] = C8ZReport(); // C8e: the render thread's Z views (by view: decision refusals, pilot, verify boundary, outcheck)
+    out["c8"]["tile_cull_producer"] = Core::NativePostEffects::C8TileCullReport(); // C8f: the tile light cull (native_post_effects.cpp)
+    out["c8"]["zpass_producer"] = C8ZReport();
+    out["c8"]["outcheck_draw_notes"] = C8OcNotesReport(); // C8d: per sampled worker check, the redraws whose inputs may have moved since the reference // C8e: the render thread's Z views (by view: decision refusals, pilot, verify boundary, outcheck)
     out["c8"]["gbuffer_producer"] = C8GbufReport(); // C8d: the G-buffer view's (per chunk: census, verify refusals; pilot image skips)
     out["c8"]["spot_producer"] = C8SpotReport();   // C8c: the spot shadow view's (per view: stage 0 draws, census, verify refusals)
     nlohmann::json views_on = nlohmann::json::array();

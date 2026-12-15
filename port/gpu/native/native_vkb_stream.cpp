@@ -6155,6 +6155,10 @@ struct Plane {
 };
 struct Saved {
     u64 view_id{};
+    // C8f (F6): a buffer target (no image, no shadow image: its S1 copy is in the check's readback buffer at + 3 x half + the plane's offset)
+    bool is_buffer{};
+    vk::Buffer buf{};
+    u64 buf_offset{};
     vk::Image image{}; ///< the engine's
     vk::Format format{};
     vk::ImageAspectFlags aspect{};
@@ -6194,7 +6198,7 @@ struct Check {
     VkBuffer buffer{};
     VmaAllocation allocation{};
     void* mapped{};
-    u64 half{};        ///< N at + half, S0 (the targets before the original pass) at + 2 x half
+    u64 half{};        ///< N at + half, S0 (the targets before the original pass) at + 2 x half; C8f: buffer targets' saved copy (S1) at + 3 x half
     u64 bytes{};       ///< the readback buffer's size
     u64 value{};       ///< the timeline value of its last copy (set where that copy is recorded)
     bool aborted{};
@@ -6235,6 +6239,17 @@ std::vector<Use> UsesOf(const Check& c, Step step) {
     std::vector<Use> uses;
     const auto buffer = [&](const Plane& p, u32 region, bool write) { uses.push_back(BufferUse(vk::Buffer{c.buffer}, p.offset + region * c.half, p.bytes, write)); };
     for (const Saved& t : c.targets) {
+        if (t.is_buffer) { // C8f (F6)
+            const Plane& p = t.planes[0];
+            const auto target = [&](bool write) { uses.push_back(BufferUse(t.buf, t.buf_offset, p.bytes, write)); };
+            switch (step) {
+            case Step::Save: target(false), buffer(p, 3, true), buffer(p, 2, true); break;
+            case Step::Reference: target(true), buffer(p, 0, true), buffer(p, 3, false); break;
+            case Step::Finish: target(false), buffer(p, 1, true); break;
+            case Step::Abort: target(true), buffer(p, 0, false); break;
+            }
+            continue;
+        }
         const vk::Image shadow = t.shadow_image;
         switch (step) {
         case Step::Save:
@@ -6294,6 +6309,40 @@ void RecordStep(vk::CommandBuffer cmd, Check& c, Step step) {
         u64 target_bytes = 0;
         for (u32 k = 0; k < t.plane_count; ++k) {
             target_bytes += t.planes[k].bytes;
+        }
+        if (t.is_buffer) { // C8f (F6): buffer copies; the target's range, the check's regions R (0), N (1), S0 (2), S1 (3)
+            const Plane& p = t.planes[0];
+            const auto region = [&](u32 r) { return r * c.half + p.offset; };
+            const auto copy = [&](vk::Buffer src, u64 src_offset, vk::Buffer dst, u64 dst_offset) {
+                cmd.copyBuffer(src, dst, vk::BufferCopy{.srcOffset = src_offset, .dstOffset = dst_offset, .size = p.bytes});
+            };
+            switch (step) {
+            case Step::Save:
+                Hazard(cmd, {BufferUse(t.buf, t.buf_offset, p.bytes, false), BufferUse(buffer, region(3), p.bytes, true), BufferUse(buffer, region(2), p.bytes, true)});
+                copy(t.buf, t.buf_offset, buffer, region(3));
+                copy(t.buf, t.buf_offset, buffer, region(2));
+                s.s0_bytes.fetch_add(p.bytes, std::memory_order_relaxed);
+                bytes += 2 * p.bytes;
+                break;
+            case Step::Reference:
+                Hazard(cmd, {BufferUse(t.buf, t.buf_offset, p.bytes, false), BufferUse(buffer, region(0), p.bytes, true)});
+                copy(t.buf, t.buf_offset, buffer, region(0));
+                Hazard(cmd, {BufferUse(buffer, region(3), p.bytes, false), BufferUse(t.buf, t.buf_offset, p.bytes, true)});
+                copy(buffer, region(3), t.buf, t.buf_offset);
+                bytes += 2 * p.bytes;
+                break;
+            case Step::Finish:
+                Hazard(cmd, {BufferUse(t.buf, t.buf_offset, p.bytes, false), BufferUse(buffer, region(1), p.bytes, true)});
+                copy(t.buf, t.buf_offset, buffer, region(1));
+                bytes += p.bytes;
+                break;
+            case Step::Abort:
+                Hazard(cmd, {BufferUse(buffer, region(0), p.bytes, false), BufferUse(t.buf, t.buf_offset, p.bytes, true)});
+                copy(buffer, region(0), t.buf, t.buf_offset);
+                bytes += p.bytes;
+                break;
+            }
+            continue;
         }
         switch (step) {
         case Step::Save:
@@ -6416,7 +6465,9 @@ void Release(Check* c) {
     std::scoped_lock lock{s.mutex};
     s.readback_bytes -= c->bytes;
     for (const Saved& t : c->targets) {
-        s.pool[t.shadow].busy = false;
+        if (!t.is_buffer) {
+            s.pool[t.shadow].busy = false;
+        }
     }
     --s.in_flight;
     delete c;
@@ -6469,7 +6520,7 @@ void Compare(Check& c) {
                     have_first = true;
                 }
             }
-            texels.emplace_back(vk::to_string(t.format) + (p.aspect == vk::ImageAspectFlagBits::eStencil ? ".stencil" : ""), differing);
+            texels.emplace_back(t.is_buffer ? std::string{"buffer"} : vk::to_string(t.format) + (p.aspect == vk::ImageAspectFlagBits::eStencil ? ".stencil" : ""), differing);
         }
     }
     // An equal check proves something only where the original pass changed its targets: the texels where R differs from S0 (the targets before it)
@@ -6659,6 +6710,26 @@ u32 ShadowFor(State& s, const Saved& t, u64 readback_more, bool& fresh, const ch
 
 /// The copy description of one target (no side effects). False: `why`.
 bool Describe(const Target& in, Saved& t, const char*& why) {
+    if (in.buffer != 0) { // C8f (F6): a buffer range, compared as dwords (texel 4, one row)
+        Core::Vkb::BufferWindow w;
+        if (in.size == 0 || (in.size & 3) != 0 || !Core::Vkb::BufferOfObject(in.buffer, in.offset, in.size, w)) {
+            why = "buffer_unknown";
+            return false;
+        }
+        if (!w.device) {
+            why = "buffer_in_place"; // (the CPU may read it: a restore would race the engine)
+            return false;
+        }
+        t.is_buffer = true;
+        t.view_id = in.buffer;
+        t.buf = w.buffer;
+        t.buf_offset = w.offset;
+        t.format = vk::Format::eR32Uint;
+        t.width = static_cast<u32>(in.size / 4), t.height = 1, t.layers = 1;
+        t.plane_count = 1;
+        t.planes[0] = {.aspect = vk::ImageAspectFlagBits::eColor, .texel = 4};
+        return true;
+    }
     Core::Vkb::ViewImage vi;
     if (!Core::Vkb::ViewImageFor(in.view_id, vi)) {
         why = "view_unknown";
@@ -6743,7 +6814,8 @@ Check* Begin(std::span<const Target> targets, const Meta& meta, const char*& why
         c->targets.push_back(t);
     }
     c->half = at;
-    c->bytes = 3 * at; // R, N, S0
+    const bool any_buffer = std::any_of(c->targets.begin(), c->targets.end(), [](const Saved& t) { return t.is_buffer; });
+    c->bytes = (any_buffer ? 4 : 3) * at; // R, N, S0 (C8f: S1, the buffer targets' saved copy)
     const VkBufferCreateInfo bci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = c->bytes,
                                  .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     std::unique_lock lock{s.mutex};
@@ -6753,12 +6825,17 @@ Check* Begin(std::span<const Target> targets, const Meta& meta, const char*& why
     }
     u32 taken = 0;
     for (; taken < c->targets.size(); ++taken) {
+        if (c->targets[taken].is_buffer) {
+            continue; // (C8f: no shadow image)
+        }
         const char* reason = nullptr;
         bool fresh = false;
         const u32 slot = ShadowFor(s, c->targets[taken], c->bytes, fresh, reason);
         if (slot == ~0u) {
             for (u32 i = 0; i < taken; ++i) {
-                s.pool[c->targets[i].shadow].busy = false;
+                if (!c->targets[i].is_buffer) {
+                    s.pool[c->targets[i].shadow].busy = false;
+                }
             }
             lock.unlock();
             return skip(reason);
@@ -6787,7 +6864,9 @@ Check* Begin(std::span<const Target> targets, const Meta& meta, const char*& why
     {
         std::scoped_lock relock{s.mutex};
         for (const Saved& t : c->targets) {
-            s.pool[t.shadow].fresh = false; // (the save below moves a fresh one to the general layout first)
+            if (!t.is_buffer) {
+                s.pool[t.shadow].fresh = false; // (the save below moves a fresh one to the general layout first)
+            }
         }
     }
     s.begun.fetch_add(1, std::memory_order_relaxed);

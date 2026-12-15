@@ -37,5 +37,7 @@ u64 PS4_SYSV_ABI DrawLightVolumes(u64 device, u64 gbuffer, u64 targets, u64 dept
 u64 FindHandler(const char* name);
 
 [[nodiscard]] nlohmann::json Report();
+/// C8f: the tile light cull family's report (TLG_C8_PASSES=tile_cull; the /c8 key "tile_cull_producer")
+[[nodiscard]] nlohmann::json C8TileCullReport();
 
 } // namespace Core::NativePostEffects

@@ -258,6 +258,11 @@ void FlushPendingMaps();
 /// vertex buffers). `ctx` may be a private copy of a context. `stamp_objects` false: the engine objects' stamps are not written (a dry run). `stamped`, when given,
 /// gets every object stamped (or that would be), in order, repeats included.
 void DrawContextEffects(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3, bool stamp_objects, std::vector<u64>* stamped = nullptr);
+/// C8f (F5): what a captured dispatch of the device context leaves in `ctx` and the engine's objects besides the dispatch itself (TakeDispatchImpl after
+/// Compute::Dispatch: ComputeSideEffects when ctx + 0x4670 is set: the last-use stamps of the shader, its samplers, views and resources, a buffer UAV's
+/// view + 0x84 and ctx + 0x4f18; then ctx + 0x34 += 1 and, when direct, ctx + 0x3c += x y z). `ctx` may be a private copy. `write_objects` false: the
+/// engine objects' words are not written (a dry run); `object_writes`, when given, gets every (address, u32 value) written (or that would be), in order.
+void DispatchContextEffects(u64 ctx, u32 x, u32 y, u32 z, bool indirect, bool write_objects, std::vector<std::pair<u64, u32>>* object_writes = nullptr);
 /// C8c: the usage flags and last-use stamp `stamp` a captured draw's first use of these targets leaves in them (ApplyTargetSideEffects for explicit targets: the
 /// first `rtv_count` colour views, at most 7, and the depth stencil view). Idempotent.
 void TargetSideEffects(u32 rtv_count, const u64* rtv, u64 dsv, u32 stamp);

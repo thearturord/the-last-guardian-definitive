@@ -1889,8 +1889,21 @@ struct OwnedBlocks {
     u64 generation{~0ull};
 };
 thread_local OwnedBlocks* t_owned_blocks = nullptr;
-std::atomic<u64> c_owned_reused{0}, c_owned_written{0}, c_owned_bytes_written{0}, c_owned_bytes_reused{0};
+std::atomic<u64> c_owned_reused{0}, c_owned_written{0}, c_owned_bytes_written{0}, c_owned_bytes_reused{0}, c_owned_ring_differs{0};
+/// TLG_C8_NATIVE_LEAN_DEDUPE: 0 off (every block copied, as before P-A5), 1 on (default), 2 on with a check: a reuse first compares the ring slice's bytes with
+/// the block (a mapped read) and counts a difference (native.lean.owned_ring_differs; the block is then written again). The bisect for an overwritten slice.
+u32 OwnedDedupe() {
+    static const u32 mode = [] { const char* e = std::getenv("TLG_C8_NATIVE_LEAN_DEDUPE"); return e == nullptr ? 1u : static_cast<u32>(std::strtoul(e, nullptr, 10)); }();
+    return mode;
+}
 Stream::Slice OwnedSlice(std::span<const u8> bytes) {
+    if (OwnedDedupe() == 0) {
+        const Stream::Slice slice = RowSlice(bytes.size());
+        std::memcpy(slice.data, bytes.data(), bytes.size());
+        c_owned_written.fetch_add(1, std::memory_order_relaxed);
+        c_owned_bytes_written.fetch_add(bytes.size(), std::memory_order_relaxed);
+        return slice;
+    }
     if (t_owned_blocks == nullptr) {
         t_owned_blocks = new OwnedBlocks;
     }
@@ -1914,8 +1927,17 @@ Stream::Slice OwnedSlice(std::span<const u8> bytes) {
     }
     h ^= h >> 29;
     OwnedBlock& e = t.blocks[(h * 0x9e3779b97f4a7c15ull) >> 56];
-    if (e.hash == h && e.size == size && e.generation == generation && std::memcmp(t.shadow.data() + e.shadow, bytes.data(), size) == 0 &&
-        Stream::PinRing(e.slice.offset, size, e.generation)) {
+    bool same = e.hash == h && e.size == size && e.generation == generation && std::memcmp(t.shadow.data() + e.shadow, bytes.data(), size) == 0;
+    if (same && OwnedDedupe() == 2 && std::memcmp(e.slice.data, bytes.data(), size) != 0) [[unlikely]] {
+        same = false;
+        c_owned_ring_differs.fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<u32> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+            LOG_WARNING(Render_Vulkan, "native lean dedupe: the ring slice at {:#x} ({} bytes, generation {}) no longer holds its block (ring generation now {})",
+                        e.slice.offset, size, e.generation, Stream::HostRingGeneration());
+        }
+    }
+    if (same && Stream::PinRing(e.slice.offset, size, e.generation)) {
         c_owned_reused.fetch_add(1, std::memory_order_relaxed);
         c_owned_bytes_reused.fetch_add(size, std::memory_order_relaxed);
         return e.slice;
@@ -5655,8 +5677,9 @@ bool NativeLeanVerify() {
     static const bool on = [] { const char* e = std::getenv("TLG_C8_NATIVE_LEAN_VERIFY"); return e != nullptr && e[0] == '1'; }();
     return on;
 }
+/// A reference's identity: its id (never reused; CheckDescNative compares it and the generation per draw), or without one its pointer generation
 inline u64 RefWord(const ObjectRef& r) {
-    return (r.id * 0x9e3779b97f4a7c15ull) ^ r.pointer_gen;
+    return r.id != 0 ? r.id * 0x9e3779b97f4a7c15ull : u64{r.pointer_gen} | 1ull << 63;
 }
 void NativeWords(const DrawDesc& in, std::array<u64, 12>& w) {
     w[0] = in.vs.object, w[1] = RefWord(in.vs), w[2] = in.ps.object, w[3] = RefWord(in.ps);
@@ -5669,11 +5692,12 @@ void NativeWords(const DrawDesc& in, std::array<u64, 12>& w) {
         t = (t ^ RefWord(r)) * 0x100000001b3ull;
     }
     w[10] = t;
+    // the shader resource views by class only (VariantKeyCore reads ObjectClassMemo of each one; a texture of the same class keeps the variant), by slot
     u64 v = 0x84222325ull;
     for (const SlotBinding& b : in.slots) {
         if (b.kind == 1) {
-            v = (v ^ (u64{b.stage} << 16 | b.slot) ^ (b.object.object << 20)) * 0x100000001b3ull;
-            v = (v ^ RefWord(b.object)) * 0x100000001b3ull;
+            v = (v ^ (u64{b.stage} << 16 | b.slot)) * 0x100000001b3ull;
+            v = (v ^ ObjectClassMemo(b.object.object)) * 0x100000001b3ull;
         }
     }
     w[11] = v;
@@ -5750,7 +5774,8 @@ void NoteSubmitFailed(const DrawDesc& desc, u64 key, Site site) {
                 desc.vs.id, desc.ps.id, desc.dsv.id, desc.rtv_count, desc.index.view.id, desc.args.id, desc.args_offset);
 }
 
-std::atomic<u64> c_native_lean_opened{0}, c_native_lean_not_eligible{0}, c_native_lean_no_twin{0}, c_native_lean_decode{0}, c_native_lean_row_fallback{0};
+std::atomic<u64> c_native_lean_opened{0}, c_native_lean_not_eligible{0}, c_native_lean_no_twin{0}, c_native_lean_decode{0}, c_native_lean_row_fallback{0},
+    c_native_lean_engine_cb{0};
 /// C8d (P-A5): a native draw as a lean row. Taken where a captured draw would take its record-mode twin (a record pass, an indexed or indirect draw, no
 /// reference sink on this thread, the G1 row tables on), when the variant has a twin: appended to the open batch of its targets without the graphics mutex,
 /// or, for the first draw of a batch (or one LeanAppend's tests refuse), issued through Submit with the twin under the mutex, which opens the batch as a
@@ -5775,6 +5800,13 @@ bool DrawNativeLean(const DrawDesc& desc, Site site) {
     const ForgetNative forget{t_decoded};
     if (!DecodeFromDesc(desc, twin, t_decoded, why)) {
         c_native_lean_decode.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    // bisect lever (TLG_C8_NATIVE_LEAN_ENGINE_CB=0): a draw that binds an engine constant buffer takes the current path. The lean row copies a pool constant
+    // buffer (a material) at the native draw (FastRow's R7 copy); the plain path reads it in place at execution (note 98)
+    static const bool engine_cb = [] { const char* e = std::getenv("TLG_C8_NATIVE_LEAN_ENGINE_CB"); return e == nullptr || e[0] != '0'; }();
+    if (!engine_cb && t_decoded.engine_cbs != 0) {
+        c_native_lean_engine_cb.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
     if (NativeLeanAppend(t_decoded, twin, *desc.fixed)) {
@@ -5957,7 +5989,10 @@ nlohmann::json NativeReport() {
               {"cache_hits_misses", {c_native_cache_hits.load(), c_native_cache_misses.load()}},
               {"cache_verify_diff", {c_native_cache_verify.load(), c_native_cache_verify_diff.load()}},
               {"owned_blocks_written_reused", {c_owned_written.load(), c_owned_reused.load()}},
-              {"owned_bytes_written_reused", {c_owned_bytes_written.load(), c_owned_bytes_reused.load()}}}}};
+              {"owned_bytes_written_reused", {c_owned_bytes_written.load(), c_owned_bytes_reused.load()}},
+              {"dedupe", OwnedDedupe()},
+              {"owned_ring_differs", c_owned_ring_differs.load()},
+              {"engine_cb_fallback", c_native_lean_engine_cb.load()}}}};
 }
 
 nlohmann::json TargetCensusReport() {

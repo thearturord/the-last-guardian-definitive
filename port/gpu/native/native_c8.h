@@ -36,7 +36,8 @@ enum class RunMode : u8 { Off = 0, Verify = 1, Pilot = 2, Outcheck = 3 };
 /// - 4) << 2), opt-in by name (TLG_C8_PASSES=gbuffer).
 /// C8e: ZPass = the render thread's Z views of the depth loop (view 0 and the cascades 5 / 6 / 7; coverage kind = the view type), opt-in by name
 /// (TLG_C8_PASSES=zpass).
-enum class Pass : u8 { Decal = 0, Spot = 1, LightMask = 2, GBuffer = 3, ZPass = 4, Count };
+/// C8f: TileCull = the tile light cull's three compute dispatches (S13, A10a; render thread; DispatchNative), opt-in by name (TLG_C8_PASSES=tile_cull).
+enum class Pass : u8 { Decal = 0, Spot = 1, LightMask = 2, GBuffer = 3, ZPass = 4, TileCull = 5, Count };
 
 /// The launch mode (TLG_C8_MODE, read once). Any thread.
 RunMode Mode();
@@ -104,6 +105,7 @@ enum class AdapterKind : u8 {
     ViewLookup,
     ResourceSet,
     GroupBind,
+    CtxSetter, ///< C8f: an engine context setter replayed at a native compute pass's end (the tile cull's SetCsUavs / SetCsResources / SetCsShader / SetCsConstants)
     Count
 };
 
@@ -171,10 +173,14 @@ struct Binding {
     u64 size = 0;
 };
 
+/// C8f: Draw (vertices, instances, first) or Dispatch (vertices = x, instances = y, groups_z = z; DispatchIndirect: all 0, the argument address is a binding)
+enum class ArgsKind : u8 { Draw = 0, Dispatch = 1, DispatchIndirect = 2 };
 struct DrawArgs {
     u32 vertices = 0;
     u32 instances = 0;
     u32 first = 0;
+    u32 groups_z = 0;               // dispatches only (0 for draws)
+    ArgsKind kind = ArgsKind::Draw;
 };
 
 struct DrawRecord {

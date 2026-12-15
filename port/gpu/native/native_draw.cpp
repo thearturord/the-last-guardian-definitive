@@ -6323,25 +6323,26 @@ void RunComputeTracking(u64 ctx) {
 /// What PrepareDispatch and the compute part of the constant update engine flush (FUN_0247dad0) leave in the engine's
 /// objects besides command packets: the last-use stamps of the shader, its samplers and views, and the append / consume
 /// counter range. The descriptor tables of the flush are rebuilt by the next flush that runs (nothing reads them here).
-void ComputeSideEffects(u64 ctx) {
+template <class WriteObject>
+void ComputeSideEffectsCore(u64 ctx, WriteObject&& write_object) {
     const auto valid = [](u64 pointer) { return IsHeapPointer(pointer) && (pointer & 7) == 0; };
     const u64 cs = Rd<u64>(ctx, 0x4670);
     const u32 stamp = Rd<u32>(ctx, 0x47ac);
-    Wr<u32>(cs, 0x2c, stamp);
+    write_object(cs + 0x2c, stamp);
     const u32 samplers = Rd<u32>(cs, 0xb0) & 0xffff;
     for (u32 slot = 0; slot < 16; ++slot) {
         if (((samplers >> slot) & 1) != 0) {
             if (const u64 sampler = Rd<u64>(ctx, 5 * 0x80 + 0x280 + slot * 8); valid(sampler)) {
-                Wr<u32>(sampler, 0x2c, stamp);
+                write_object(sampler + 0x2c, stamp);
             }
         }
     }
     for (u32 slot = 0; slot < 128; ++slot) {
         if (((Rd<u64>(cs, slot < 64 ? 0xc0 : 0xc8) >> (slot & 63)) & 1) != 0) {
             if (const u64 view = Rd<u64>(ctx, 0x1980 + slot * 8); valid(view)) {
-                Wr<u32>(view, 0x2c, stamp);
+                write_object(view + 0x2c, stamp);
                 if (const u64 resource = Rd<u64>(view, 0x30); valid(resource)) {
-                    Wr<u32>(resource, 0x2c, stamp);
+                    write_object(resource + 0x2c, stamp);
                 }
             }
         }
@@ -6349,14 +6350,18 @@ void ComputeSideEffects(u64 ctx) {
     for (u32 bits = Rd<u32>(cs, 0xd0), slot = 0; bits != 0; bits >>= 1, ++slot) {
         if ((bits & 1) != 0) {
             if (const u64 view = Rd<u64>(ctx, 0x2098 + slot * 8); valid(view)) {
-                Wr<u32>(view, 0x2c, stamp);
+                write_object(view + 0x2c, stamp);
                 if (Rd<u32>(view, 0x44) == 1) {
-                    Wr<u32>(view, 0x84, slot);
+                    write_object(view + 0x84, slot);
                     Wr<u32>(ctx, 0x4f18, Rd<u32>(ctx, 0x130b8) << 16 | 0x10);
                 }
             }
         }
     }
+}
+/// C8f: `write_object(address, value)` writes one u32 of an engine object (a dry run only notes it); the context's own words are written as before
+void ComputeSideEffects(u64 ctx) {
+    ComputeSideEffectsCore(ctx, [](u64 address, u32 value) { Wr<u32>(address, 0, value); });
 }
 
 /// Cheap identity of the bound render and depth views (the flags and stamps of a target bind depend on these only).
@@ -15374,6 +15379,22 @@ void DrawContextEffects(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3, bool stamp_ob
 }
 void TargetSideEffects(u32 rtv_count, const u64* rtv, u64 dsv, u32 stamp) {
     TargetEffectsOf(stamp, std::min<u32>(rtv_count, 7), rtv, dsv);
+}
+void DispatchContextEffects(u64 ctx, u32 x, u32 y, u32 z, bool indirect, bool write_objects, std::vector<std::pair<u64, u32>>* object_writes) {
+    if (Rd<u64>(ctx, 0x4670) != 0) {
+        ComputeSideEffectsCore(ctx, [&](u64 address, u32 value) {
+            if (object_writes != nullptr) {
+                object_writes->push_back({address, value});
+            }
+            if (write_objects) {
+                Wr<u32>(address, 0, value);
+            }
+        });
+    }
+    Wr<u32>(ctx, 0x34, Rd<u32>(ctx, 0x34) + 1);
+    if (!indirect) {
+        Wr<u32>(ctx, 0x3c, Rd<u32>(ctx, 0x3c) + x * y * z);
+    }
 }
 namespace {
 /// VertexElementOf's computation over a source of the vertex buffer table: `src.Buffer(slot)`, `src.Offset(slot)`, `src.Stride(slot)`, read in the order the

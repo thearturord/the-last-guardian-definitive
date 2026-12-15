@@ -484,6 +484,10 @@ namespace Outcheck {
 struct Target {
     u64 view_id{}; ///< the engine view (+ 0x10)
     bool depth{};  ///< a depth stencil view (both aspects are copied when the image has stencil)
+    /// C8f (F6): a buffer range instead of an image (view_id 0): the engine buffer object `buffer`, bytes [offset, offset + size) (resolved with BufferOfObject;
+    /// a range the CPU sees in place is refused: buffer_in_place). Saved into the check's own readback buffer; compared exactly, as dwords.
+    u64 buffer{};
+    u64 offset{}, size{};
 };
 struct Meta {
     u64 frame{};     ///< presents so far

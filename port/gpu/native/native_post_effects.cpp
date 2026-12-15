@@ -25,6 +25,14 @@
 #include "native/native_draw.h"
 #include "native/native_hooks.h"
 #include "native/native_post_effects.h"
+#include "native/native_c8.h"
+#include "native/native_debug_server.h"
+#include "native/native_vkb_compute.h"
+#include "native/native_vkb_objects.h"
+#include "native/native_vkb_stream.h"
+#include <map>
+#include <span>
+#include <cstdio>
 
 namespace Core::NativePostEffects {
 namespace {
@@ -271,6 +279,8 @@ namespace {
 thread_local std::array<u64, 8> traced_args{};
 
 void TileLightCullBody(u64 cull, u64 ctx_object, u64 in0, u64 in1, u64 in2, u64 view, u64 frame);
+void TileCullConstants(u64 cull, u64 view, u64 frame);
+void C8TileCull(u64 cull, u64 ctx_object, u64 in0, u64 in1, u64 in2); // (C8f, below)
 } // namespace
 
 u64 PS4_SYSV_ABI TileLightCull(u64 cull, u64 ctx_object, u64 in0, u64 in1, u64 in2, u64 view, u64, u64 caller_rsp) {
@@ -283,7 +293,12 @@ u64 PS4_SYSV_ABI TileLightCull(u64 cull, u64 ctx_object, u64 in0, u64 in1, u64 i
         NativeCtxTrace::BeginEngine(ctx_object);
         return 0;
     }
-    TileLightCullBody(cull, ctx_object, in0, in1, in2, view, frame);
+    if (Core::C8::PassOn(Core::C8::Pass::TileCull)) {
+        TileCullConstants(cull, view, frame);
+        C8TileCull(cull, ctx_object, in0, in1, in2); // (C8f: the family; it completes the pass natively or legacy)
+    } else {
+        TileLightCullBody(cull, ctx_object, in0, in1, in2, view, frame);
+    }
     cull_calls.fetch_add(1, std::memory_order_relaxed);
     return 1;
 }
@@ -297,9 +312,9 @@ u64 PS4_SYSV_ABI TileLightCullEnd(GuestHooks::MidContext*) {
 }
 
 namespace {
-void TileLightCullBody(u64 cull, u64 ctx_object, u64 in0, u64 in1, u64 in2, u64 view, u64 frame) {
+/// The cull constants (cull + 0xa0 .. + 0x14f), the body's first part (the legacy body and the C8f family both start with it)
+void TileCullConstants(u64 cull, u64 view, u64 frame) {
     const u64 device = Device();
-    const Context ctx{ctx_object};
     const u64 tiles = R<u64>(cull); // tile counts x / y (two 32-bit words)
     // the cull constants at + 0xa0: the 4 rows at frame + 0x00 (projection), the first three columns of the 4x4 at frame + 0x80 (as rows), the depth range of the
     // object at frame + 0x298, tile counts, the device's screen size words, the view's two words
@@ -321,9 +336,337 @@ void TileLightCullBody(u64 cull, u64 ctx_object, u64 in0, u64 in1, u64 in2, u64 
     W<u32>(cull + 0x144, R<u32>(view + 0x40));
     W<u32>(cull + 0x148, 0);
     W<u32>(cull + 0x14c, 0);
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------- C8f: the tile light cull producer
+// C8f (native plan/c8/c8f-dispatch-native-contract.md section 5; TLG_C8_PASSES=tile_cull with TLG_C8_MODE=verify|outcheck|pilot; default off, and not in `all`):
+// the three dispatches of the tile light cull (S13) as explicit descriptions (Core::Vkb::Compute::DispatchDesc), issued with DispatchNative.
+//   description  C8TcBuild, before the pass, from the body's own inputs: the shader of each dispatch (device + 0x1298 / 0x12a8 / 0x12b8), its group counts,
+//                the SRVs (in0, in1, in2, the device's four shared views, the list pass's cull + 0x68) and UAVs (cull + 0x70 / 0x98 / 0x80, then + 0x20 /
+//                0x48 / 0x50; initial counts none: ~0, as SetCsUavs(..., nullptr)) the body binds, the cull constants (cull + 0xa0, the constant buffer
+//                object's size) as owned bytes naming the object (cull + 0x150), and every other slot of the compute tables (samplers, the other SRV, CB
+//                and UAV slots with their initial counts) as the context holds them when the pass starts (nothing writes them during it). GDS base
+//                ctx + 0x130b8.
+//   pilot        CanDispatchNative on all three first (a refusal: the whole pass legacy). Then the body runs with its context setters and the constant
+//                buffer's UpdateSubresource as they are (counted adapters: ctx_setter, update_subresource; the context the later passes find is the
+//                legacy one by construction) and each dispatch replaced: the pending Maps taken (as TakeDispatch does before each dispatch), DispatchNative,
+//                then what the captured dispatch leaves in the context and the engine's objects (DispatchContextEffects: stamps, a buffer UAV's
+//                view + 0x84, ctx + 0x4f18, ctx + 0x34 / + 0x3c). A refusal at the first dispatch: that one and the rest legacy (the whole pass's
+//                fallback); later: a legacy tail (leak gate). A Submit failure switches the family off.
+//   verify       the body runs legacy with the compute reference sink. At each dispatch, before it: the candidate's draw path over a copy of the context
+//                (DispatchContextEffects, object writes noted); after it: DescribeNative of the pre-built description, the reference's record when the
+//                sink took one, and the boundary: the copy against the live context (bytes 0 .. 0x13100) and the noted object words against the objects
+//                now. Paired by dispatch (the three in order).
+//   outcheck     a sampled verify instance: the buffers behind the six UAV views (view + 0x30, the view's range) saved before the reference; after it R,
+//                the buffers back, the three native dispatches, N (buffer targets: native_vkb_stream Outcheck, F6). TLG_C8_OUTCHECK_CONTROL=aa: the A/A
+//                control: the "native" step is the legacy dispatches again (no sink), reported under view 0x7caa; any difference there is inherent to
+//                the shaders (the list pass appends with atomics), before any native compare is trusted.
+namespace CP = Core::Vkb::Compute;
+namespace CG = Core::Vkb::Graphics;
+namespace CC = Core::C8;
+
+constexpr u32 C8TcCtxBytes = 0x13100;  // (the context words the backend reads end at + 0x130e8)
+constexpr u64 C8TcSite = 0x01c98c50;   // RenderDev_TileLightCull (the engine function the dispatches belong to)
+constexpr u64 C8TcView = 0x7c00, C8TcViewAA = 0x7caa; // outcheck Meta.view keys
+
+CG::ObjectRef C8TcRef(u64 object) {
+    if (object == 0) {
+        return {};
+    }
+    return {.object = object, .id = R<u64>(object + 0x10), .pointer_gen = Core::Vkb::ObjectPointerGen(object)};
+}
+const char* C8TcWhy(CP::NativeWhy why) {
+    static constexpr const char* names[] = {"vkb_not_ready", "vkb_no_shader", "vkb_variant_missing", "vkb_slot_missing", "vkb_flat_unresolved",
+                                            "vkb_unsupported", "vkb_hand_over", "vkb_object_stale", "vkb_queue_mismatch", "vkb_zero_groups"};
+    const u32 i = static_cast<u32>(why);
+    return i < std::size(names) ? names[i] : "vkb_unknown";
+}
+CC::SideEffect C8TcEffect(u32 tag, const void* bytes, u32 size) {
+    u32 low = 0;
+    if (size <= 4) {
+        std::memcpy(&low, bytes, size);
+    } else {
+        low = static_cast<u32>(CC::Hash64(bytes, size));
+    }
+    return {CC::Effect::Other, (u64{tag} << 32) | low};
+}
+
+struct C8TcArgs {
+    u32 x{}, y{}, z{};
+    bool fenced{};
+};
+/// One run of the family over the pass (render thread, thread-local): the pilot (role 1) or the verify reference (role 2)
+struct C8TcRun {
+    u32 role{0};
+    u64 ctx{0};
+    std::array<CP::DispatchDesc, 3> desc;
+    std::array<C8TcArgs, 3> args{};
+    u32 setters{0};
+    // pilot
+    bool native_off{false}, failed{false};
+    u32 emitted{0}, legacy{0};
+    const char* why{nullptr};
+    // verify
+    CC::PassRecord* ref{nullptr};
+    CC::PassRecord ref_out, cand_out;
+    size_t records_before{0};
+    std::vector<u8> scratch;
+    std::vector<std::pair<u64, u32>> writes;
+    bool described_all{true}, unresolved{false};
+    u32 captured{0}, issued{0};
+    void Reset(u32 r, u64 c) {
+        role = r, ctx = c, setters = 0;
+        native_off = failed = false;
+        emitted = legacy = 0;
+        why = nullptr;
+        ref = nullptr;
+        ref_out = {}, cand_out = {};
+        records_before = 0;
+        writes.clear();
+        described_all = true, unresolved = false;
+        captured = issued = 0;
+    }
+};
+thread_local C8TcRun t_c8_tc;
+
+struct C8TcState {
+    std::atomic<u64> seq{0};
+    std::atomic<bool> disabled{false};
+    std::atomic<u64> passes{0}, built{0}, native_passes{0}, native_dispatches{0}, submit_failed{0}, refused_at_first{0}, tail_passes{0}, tail_dispatches{0};
+    std::atomic<u64> ref_issued{0}, ref_captured{0}, described{0}, describe_refused{0}, variant_missing{0}, unresolved{0};
+    std::atomic<u64> boundary_dispatches{0}, boundary_differs{0}, object_words_differ{0};
+    std::atomic<u64> adapter_setters{0}, adapter_update{0};
+    std::atomic<u64> oc_seen{0}, oc_sampled{0}, oc_native_passes{0}, oc_aa_passes{0}, oc_aborted{0};
+    std::array<std::atomic<u64>, static_cast<size_t>(CP::NativeWhy::Count)> refusals{}; // CanDispatchNative before the pass (pilot), by reason
+    std::mutex mutex;
+    std::map<u32, u64> diff_offsets; // the first differing context offset of a boundary difference -> dispatches (at most 64 offsets)
+};
+C8TcState& C8Tc() {
+    static C8TcState state;
+    return state;
+}
+
+struct C8TcOutcheckConfig {
+    u64 every{32};
+    bool control{false}, aa{false}, every_control{false};
+    char control_kind{'1'};
+};
+const C8TcOutcheckConfig& C8TcOC() {
+    static const C8TcOutcheckConfig cfg = [] {
+        C8TcOutcheckConfig c;
+        if (const char* e = std::getenv("TLG_C8_OUTCHECK_EVERY"); e != nullptr && e[0] != 0) {
+            c.every = std::max<u64>(std::strtoull(e, nullptr, 10), 1);
+        }
+        const std::string k = [] { const char* e = std::getenv("TLG_C8_OUTCHECK_CONTROL"); return e != nullptr ? std::string{e} : std::string{}; }();
+        c.aa = k == "aa";
+        c.control = !c.aa && !k.empty() && (k[0] == '1' || k[0] == '2' || k[0] == '3' || k[0] == '4');
+        c.control_kind = c.control ? (k[0] == '4' ? '2' : k[0]) : '1';
+        c.every_control = c.control && k[0] == '4';
+        CC::SetOutcheckReport(&Core::Vkb::Stream::Outcheck::Report);
+        return c;
+    }();
+    return cfg;
+}
+
+/// The three descriptions from the body's inputs and the context as the pass starts (see the section's head). The cull constants must be written. Null: built.
+const char* C8TcBuild(C8TcRun& run, u64 cull, u64 ctx, u64 in0, u64 in1, u64 in2) {
+    const u64 device = Device();
+    const u64 tiles = R<u64>(cull);
+    const u64 constants = R<u64>(cull + 0x150);
+    if (constants == 0) {
+        return "no_constant_buffer";
+    }
+    const u32 cb_size = R<u32>(constants + 0x180);
+    if (cb_size == 0 || cb_size > 0xb0) {
+        return "constant_buffer_size"; // (the body fills 0xb0 bytes)
+    }
+    const std::array<u64, 8> srvs = {in0, in1, in2, R<u64>(device + 0x4458), R<u64>(device + 0x4448), R<u64>(device + 0x4460), R<u64>(device + 0x4468),
+                                     R<u64>(cull + 0x68)};
+    const std::array<std::array<u64, 3>, 2> uavs = {{{R<u64>(cull + 0x70), R<u64>(cull + 0x98), R<u64>(cull + 0x80)},
+                                                     {R<u64>(cull + 0x20), R<u64>(cull + 0x48), R<u64>(cull + 0x50)}}};
+    const std::array<u64, 3> shaders = {R<u64>(device + 0x1298), R<u64>(device + 0x12a8), R<u64>(device + 0x12b8)};
+    run.args = {{{1, 1, 1, true}, {static_cast<u32>(tiles), static_cast<u32>(tiles >> 32), 1, true}, {R<u32>(cull + 0x58), static_cast<u32>(tiles >> 32), 1, false}}};
+    const u32 gds_base = R<u32>(ctx + 0x130b8);
+    for (u32 i = 0; i < 3; ++i) {
+        if (shaders[i] == 0) {
+            return "no_shader";
+        }
+        CP::DispatchDesc& d = run.desc[i];
+        d.Clear();
+        d.queue = CP::DispatchDesc::Queue::Graphics;
+        d.fenced = run.args[i].fenced;
+        d.x = run.args[i].x, d.y = run.args[i].y, d.z = run.args[i].z;
+        d.cs = C8TcRef(shaders[i]);
+        d.gds_base = gds_base;
+        d.constants.assign(reinterpret_cast<const u8*>(cull + 0xa0), reinterpret_cast<const u8*>(cull + 0xa0) + cb_size);
+        const u32 srv_count = i == 2 ? 8 : 7;
+        for (u32 s = 0; s < 128; ++s) { // 1: shader resource views
+            if (const u64 object = s < srv_count ? srvs[s] : R<u64>(ctx + 0x1980 + s * 8); object != 0) {
+                d.slots.push_back({.kind = 1, .slot = static_cast<u8>(s), .object = C8TcRef(object)});
+            }
+        }
+        for (u32 s = 0; s < 16; ++s) { // 2: samplers (the body binds none)
+            if (const u64 object = R<u64>(ctx + 0x2000 + s * 8); object != 0) {
+                d.slots.push_back({.kind = 2, .slot = static_cast<u8>(s), .object = C8TcRef(object)});
+            }
+        }
+        d.slots.push_back({.kind = 3, .slot = 0, .cb = {.kind = CG::ConstRange::Kind::Owned, .offset = 0, .size = cb_size, .buffer = C8TcRef(constants)}});
+        for (u32 s = 1; s < 16; ++s) { // 3: the other constant buffers (the engine's, bound where it renamed them)
+            if (const u64 object = R<u64>(ctx + 0x500 + s * 8); object != 0) {
+                d.slots.push_back({.kind = 3, .slot = static_cast<u8>(s), .cb = {.kind = CG::ConstRange::Kind::Engine, .buffer = C8TcRef(object)}});
+            }
+        }
+        for (u32 s = 0; s < 8; ++s) { // 4: unordered access views
+            const u64 object = s < 3 ? uavs[i == 2 ? 1 : 0][s] : R<u64>(ctx + 0x2098 + s * 8);
+            if (object != 0) {
+                d.slots.push_back({.kind = 4, .slot = static_cast<u8>(s), .object = C8TcRef(object), .initial_count = s < 3 ? ~0u : R<u32>(ctx + 0x20d8 + 4 * s)});
+            }
+        }
+    }
+    return nullptr;
+}
+
+/// The family's part of a dispatch of the body (before it). True: taken natively (the legacy dispatch is not made).
+bool C8TcDispatch(C8TcRun& run, u32 i) {
+    const C8TcArgs& a = run.args[i];
+    if (run.role == 1) {
+        if (run.native_off) {
+            ++run.legacy;
+            return false;
+        }
+        Core::NativeDraw::FlushPendingMaps(); // (TakeDispatch takes this thread's pending Map before each dispatch)
+        const u64 failed_before = CP::NativeSubmitFailed();
+        if (!CP::DispatchNative(run.desc[i], CG::Site{.ghidra = C8TcSite, .family = static_cast<u8>(CC::Pass::TileCull)})) {
+            CP::NativeWhy w{};
+            run.why = run.why != nullptr ? run.why : CP::CanDispatchNative(run.desc[i], &w) ? "vkb_refused_at_dispatch" : C8TcWhy(w);
+            run.native_off = true;
+            ++run.legacy;
+            return false; // (this dispatch and the rest of the pass legacy)
+        }
+        ++run.emitted;
+        if (CP::NativeSubmitFailed() != failed_before) {
+            run.failed = true; // (dropped while resolved, as a captured dispatch would be: not issued again; the rest legacy)
+            run.native_off = true;
+        }
+        Core::NativeDraw::DispatchContextEffects(run.ctx, a.x, a.y, a.z, false, true);
+        return true;
+    }
+    if (run.role == 2) {
+        std::memcpy(run.scratch.data(), reinterpret_cast<const void*>(run.ctx), C8TcCtxBytes);
+        run.writes.clear();
+        Core::NativeDraw::DispatchContextEffects(reinterpret_cast<u64>(run.scratch.data()), a.x, a.y, a.z, false, false, &run.writes);
+        run.records_before = run.ref->draws.size();
+    }
+    return false;
+}
+
+/// Verify, after the reference's dispatch `i`: the pair and the boundary entries
+void C8TcAfter(C8TcRun& run, u32 i) {
+    if (run.role != 2) {
+        return;
+    }
+    C8TcState& z = C8Tc();
+    ++run.issued;
+    const bool captured = run.ref->draws.size() != run.records_before;
+    run.captured += captured ? 1 : 0;
+    const auto put = [](CC::PassRecord& out, const CC::DrawRecord& src) {
+        CC::DrawRecord& r = out.draws.emplace_back(src);
+        r.epoch = out.id.epoch;
+        r.frame = out.id.frame;
+        r.view = out.id.view;
+        r.pass_index = out.id.pass_index;
+        r.ordinal = static_cast<u32>(out.draws.size() - 1);
+    };
+    thread_local CC::DrawRecord described;
+    described = CC::DrawRecord{};
+    const CP::DispatchDesc& d = run.desc[i];
+    bool have = CP::DescribeNative(d, described), placeholder = false; // (after the reference: it compiled the variant if the module had none)
+    (have ? z.described : z.describe_refused).fetch_add(1, std::memory_order_relaxed);
+    if (!have) {
+        run.described_all = false;
+        CP::NativeWhy w{};
+        if (!CP::CanDispatchNative(d, &w) && w == CP::NativeWhy::VariantMissing && captured) {
+            // the reference's variant exists now and the candidate's key still finds none: the keys differ (a mismatch, not unresolved)
+            described = CC::DrawRecord{};
+            const std::array<u32, 8> words = {0x10u, d.x, d.y, d.z, 0u, 0u, 0xffffffffu, 0xffffffffu};
+            described.SetState(words.data(), static_cast<u32>(words.size()));
+            described.args = {d.x, d.y, 0, d.z, CC::ArgsKind::Dispatch};
+            placeholder = true;
+            z.variant_missing.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    if (captured && (have || placeholder)) {
+        put(run.ref_out, run.ref->draws[run.records_before]);
+        put(run.cand_out, described);
+    } else {
+        run.unresolved = true;
+        z.unresolved.fetch_add(1, std::memory_order_relaxed);
+    }
+    // the boundary of this dispatch: the candidate's effects over the copy against the legacy dispatch's context, every byte; the engine objects' words
+    z.boundary_dispatches.fetch_add(1, std::memory_order_relaxed);
+    const u8* live = reinterpret_cast<const u8*>(run.ctx);
+    const u8* cand = run.scratch.data();
+    u32 cand_word = 0, ref_word = 0;
+    if (std::memcmp(live, cand, C8TcCtxBytes) != 0) {
+        u32 at = 0;
+        while (at + 4 <= C8TcCtxBytes && std::memcmp(live + at, cand + at, 4) == 0) {
+            at += 4;
+        }
+        std::memcpy(&cand_word, cand + at, 4);
+        std::memcpy(&ref_word, live + at, 4);
+        cand_word ^= 0x80000000u | at; // (the entry names the offset; the words differ)
+        ref_word ^= 0x80000000u | at;
+        z.boundary_differs.fetch_add(1, std::memory_order_relaxed);
+        std::scoped_lock lock{z.mutex};
+        if (z.diff_offsets.size() < 64 || z.diff_offsets.contains(at)) {
+            ++z.diff_offsets[at];
+        }
+    }
+    const u32 tag = 0x40000000u | 0x3c0000u | (i & 0xffffu);
+    run.cand_out.effects.push_back(C8TcEffect(tag, &cand_word, 4));
+    run.ref_out.effects.push_back(C8TcEffect(tag, &ref_word, 4));
+    thread_local std::vector<u64> cand_words, ref_words; // (address, value) flat
+    cand_words.clear(), ref_words.clear();
+    for (const auto& [address, value] : run.writes) {
+        cand_words.insert(cand_words.end(), {address, u64{value}});
+        ref_words.insert(ref_words.end(), {address, u64{R<u32>(address)}});
+    }
+    if (cand_words != ref_words) {
+        z.object_words_differ.fetch_add(1, std::memory_order_relaxed);
+    }
+    const u32 object_tag = 0x40000000u | 0x3d0000u | (i & 0xffffu);
+    run.cand_out.effects.push_back(C8TcEffect(object_tag, cand_words.data(), static_cast<u32>(cand_words.size() * 8)));
+    run.ref_out.effects.push_back(C8TcEffect(object_tag, ref_words.data(), static_cast<u32>(ref_words.size() * 8)));
+}
+
+/// The body after the constants: the constant block's update, the bindings, the three dispatches, the bindings cleared. `run` (C8f; null: legacy): the family
+/// takes each dispatch (C8TcDispatch / C8TcAfter) and counts the setter calls.
+void TileCullDispatches(u64 cull, u64 ctx_object, u64 in0, u64 in1, u64 in2, C8TcRun* run) {
+    const u64 device = Device();
+    const Context ctx{ctx_object};
+    const u64 tiles = R<u64>(cull);
+    const auto setter = [&] {
+        if (run != nullptr) {
+            ++run->setters;
+        }
+    };
+    const auto dispatch = [&](u32 i, u32 x, u32 y, u32 z, bool fenced) {
+        if (run != nullptr && C8TcDispatch(*run, i)) {
+            return;
+        }
+        if (fenced) {
+            ctx.Dispatch(x, y, z);
+        } else {
+            ctx.Dispatch58(x, y, z);
+        }
+        if (run != nullptr) {
+            C8TcAfter(*run, i);
+        }
+    };
     const u64 constants = R<u64>(cull + 0x150);
     ctx.UpdateSubresource(constants, cull + 0xa0);
     ctx.SetCsConstants(0, 1, &constants);
+    setter();
     const u64 shared[4] = {R<u64>(device + 0x4458), R<u64>(device + 0x4448), R<u64>(device + 0x4460), R<u64>(device + 0x4468)};
     {
         const u64 uavs[3] = {R<u64>(cull + 0x70), R<u64>(cull + 0x98), R<u64>(cull + 0x80)};
@@ -331,9 +674,11 @@ void TileLightCullBody(u64 cull, u64 ctx_object, u64 in0, u64 in1, u64 in2, u64 
         const u64 inputs[7] = {in0, in1, in2, shared[0], shared[1], shared[2], shared[3]};
         ctx.SetCsResources(0, 7, inputs);
         ctx.SetCsShader(R<u64>(device + 0x1298)); // clear
-        ctx.Dispatch(1, 1, 1);
+        setter(), setter(), setter();
+        dispatch(0, 1, 1, 1, true);
         ctx.SetCsShader(R<u64>(device + 0x12a8)); // per tile
-        ctx.Dispatch(static_cast<u32>(tiles), static_cast<u32>(tiles >> 32), 1);
+        setter();
+        dispatch(1, static_cast<u32>(tiles), static_cast<u32>(tiles >> 32), 1, true);
     }
     {
         const u64 uavs[3] = {R<u64>(cull + 0x20), R<u64>(cull + 0x48), R<u64>(cull + 0x50)};
@@ -341,14 +686,258 @@ void TileLightCullBody(u64 cull, u64 ctx_object, u64 in0, u64 in1, u64 in2, u64 
         const u64 inputs[8] = {in0, in1, in2, shared[0], shared[1], shared[2], shared[3], R<u64>(cull + 0x68)};
         ctx.SetCsResources(0, 8, inputs);
         ctx.SetCsShader(R<u64>(device + 0x12b8)); // list pass
-        ctx.Dispatch58(R<u32>(cull + 0x58), static_cast<u32>(tiles >> 32), 1);
+        setter(), setter(), setter();
+        dispatch(2, R<u32>(cull + 0x58), static_cast<u32>(tiles >> 32), 1, false);
     }
     const u64 none[8] = {};
     ctx.SetCsUavs(0, 6, none, nullptr);
     ctx.SetCsResources(0, 8, none);
     ctx.SetCsShader(0);
+    setter(), setter(), setter();
+}
+
+/// Outcheck, before the reference: the buffers (or texture views) behind the six UAV views saved. Null: not checked.
+Core::Vkb::Stream::Outcheck::Check* C8TcOutcheckBegin(C8TcRun& run, u64 cull, const CC::PassIdentity& id, bool& control, bool& aa) {
+    namespace O = Core::Vkb::Stream::Outcheck;
+    C8TcState& z = C8Tc();
+    const C8TcOutcheckConfig& cfg = C8TcOC();
+    const u64 seen = z.oc_seen.fetch_add(1, std::memory_order_relaxed);
+    if (seen >= 8 && seen % cfg.every != 0) {
+        return nullptr;
+    }
+    aa = cfg.aa;
+    if (!aa) {
+        for (u32 i = 0; i < 3; ++i) {
+            CP::NativeWhy w{};
+            if (!CP::CanDispatchNative(run.desc[i], &w)) {
+                O::Skip(C8TcWhy(w));
+                return nullptr;
+            }
+        }
+    }
+    std::array<O::Target, 6> targets{};
+    u32 n = 0;
+    for (const u32 field : {0x70u, 0x98u, 0x80u, 0x20u, 0x48u, 0x50u}) {
+        const u64 view = R<u64>(cull + field);
+        if (view == 0) {
+            continue;
+        }
+        O::Target t{};
+        if (R<u32>(view + 0x44) == 1) { // a buffer view: its range of its buffer
+            const u64 buffer = R<u64>(view + 0x30);
+            const u64 bytes = buffer != 0 ? R<u32>(buffer + 0x180) : 0;
+            u64 offset = 0, size = bytes;
+            Core::Vkb::ViewRange(view, false, buffer, bytes, offset, size);
+            if (buffer == 0 || size == 0) {
+                O::Skip("uav_buffer_unknown");
+                return nullptr;
+            }
+            t.buffer = buffer, t.offset = offset, t.size = size & ~u64{3};
+        } else {
+            t.view_id = R<u64>(view + 0x10); // (a texture UAV: the image form)
+        }
+        bool seen_before = false;
+        for (u32 k = 0; k < n; ++k) {
+            seen_before |= targets[k].view_id == t.view_id && targets[k].buffer == t.buffer && targets[k].offset == t.offset;
+        }
+        if (!seen_before) {
+            targets[n++] = t;
+        }
+    }
+    const u64 k = z.oc_sampled.fetch_add(1, std::memory_order_relaxed);
+    control = cfg.control && (cfg.every_control || k % 4 == 3);
+    const O::Meta meta{.frame = Core::DebugServer::PresentCount(), .view = aa ? C8TcViewAA : C8TcView, .seq = id.frame, .control = control};
+    const char* why = nullptr;
+    return O::Begin(std::span<const O::Target>{targets.data(), n}, meta, why);
+}
+
+/// Outcheck, after the reference: R, the buffers back, the native dispatches (A/A: the legacy dispatches again, outside the sink), N
+void C8TcOutcheckNative(C8TcRun& run, Core::Vkb::Stream::Outcheck::Check* check, bool control, bool aa, u64 cull, u64 ctx_object, u64 in0, u64 in1, u64 in2) {
+    namespace O = Core::Vkb::Stream::Outcheck;
+    C8TcState& z = C8Tc();
+    O::Reference(check);
+    if (aa) {
+        TileCullDispatches(cull, ctx_object, in0, in1, in2, nullptr); // (the A/A control: a second legacy pass; its context counters + 0x34 / + 0x3c count twice)
+        z.oc_aa_passes.fetch_add(1, std::memory_order_relaxed);
+        O::Finish(check);
+        return;
+    }
+    const char kind = C8TcOC().control_kind;
+    std::vector<u8>& flip = run.desc[0].constants;
+    const bool flipped = control && kind == '1' && !flip.empty();
+    const u32 skip_from = control && kind == '2' ? 0u : control && kind == '3' ? 1u : ~0u;
+    const u32 skip_to = control && kind == '2' ? 3u : control && kind == '3' ? 2u : 0u;
+    if (flipped) {
+        flip[0] ^= 0x01;
+    }
+    bool failed = false;
+    u32 emitted = 0;
+    const u64 failed_before = CP::NativeSubmitFailed();
+    for (u32 i = 0; i < 3; ++i) {
+        if (i >= skip_from && i < skip_to) {
+            continue;
+        }
+        Core::NativeDraw::FlushPendingMaps();
+        if (!CP::DispatchNative(run.desc[i], CG::Site{.ghidra = C8TcSite, .family = static_cast<u8>(CC::Pass::TileCull)}) ||
+            CP::NativeSubmitFailed() != failed_before) {
+            failed = true;
+            break;
+        }
+        ++emitted;
+    }
+    if (flipped) {
+        flip[0] ^= 0x01;
+    }
+    if (failed) {
+        z.oc_aborted.fetch_add(1, std::memory_order_relaxed);
+        O::Abort(check, emitted == 0 && skip_from != 0 ? "native_refused_at_dispatch" : "native_failed");
+        return;
+    }
+    z.oc_native_passes.fetch_add(1, std::memory_order_relaxed);
+    O::Finish(check);
+}
+
+/// The pass under the family (the cull constants written by the caller). Always completes the pass: natively, or legacy with a fallback reason.
+void C8TileCull(u64 cull, u64 ctx_object, u64 in0, u64 in1, u64 in2) {
+    C8TcState& z = C8Tc();
+    z.passes.fetch_add(1, std::memory_order_relaxed);
+    CC::Count(CC::Pass::TileCull, CC::Counter::ViewsAttempted);
+    const auto legacy = [&](const char* why) {
+        CC::Fallback(CC::Pass::TileCull, why);
+        CC::NoteCoverage(CC::Pass::TileCull, 0, 3, false, 0);
+        TileCullDispatches(cull, ctx_object, in0, in1, in2, nullptr);
+    };
+    if (z.disabled.load(std::memory_order_relaxed)) {
+        return legacy("family_disabled");
+    }
+    if (!CC::Live()) {
+        return legacy("live_off");
+    }
+    C8TcRun& run = t_c8_tc;
+    run.Reset(0, ctx_object);
+    if (const char* why = C8TcBuild(run, cull, ctx_object, in0, in1, in2); why != nullptr) {
+        return legacy(why);
+    }
+    z.built.fetch_add(1, std::memory_order_relaxed);
+    if (CC::PilotOn(CC::Pass::TileCull)) {
+        for (u32 i = 0; i < 3; ++i) {
+            CP::NativeWhy w{};
+            if (!CP::CanDispatchNative(run.desc[i], &w)) {
+                z.refusals[static_cast<u32>(w)].fetch_add(1, std::memory_order_relaxed);
+                return legacy(C8TcWhy(w));
+            }
+        }
+        run.role = 1;
+        TileCullDispatches(cull, ctx_object, in0, in1, in2, &run);
+        if (run.emitted == 0) {
+            // refused at its first dispatch: the whole pass went the legacy way (its setters and constant update are the legacy body's own)
+            z.refused_at_first.fetch_add(1, std::memory_order_relaxed);
+            CC::Fallback(CC::Pass::TileCull, run.why != nullptr ? run.why : "vkb_refused_at_dispatch");
+            CC::NoteCoverage(CC::Pass::TileCull, 0, 3, false, 0);
+            return;
+        }
+        CC::NoteAdapter(CC::Pass::TileCull, CC::AdapterKind::CtxSetter, run.setters);
+        CC::NoteAdapter(CC::Pass::TileCull, CC::AdapterKind::UpdateSubresource, 1);
+        z.adapter_setters.fetch_add(run.setters, std::memory_order_relaxed);
+        z.adapter_update.fetch_add(1, std::memory_order_relaxed);
+        z.native_dispatches.fetch_add(run.emitted, std::memory_order_relaxed);
+        if (run.legacy != 0) {
+            z.tail_passes.fetch_add(1, std::memory_order_relaxed);
+            z.tail_dispatches.fetch_add(run.legacy, std::memory_order_relaxed);
+            CC::NoteLegacy(CC::Pass::TileCull, CC::LegacyKind::Recapture, run.legacy, CC::LegacyScope::NativeInstance); // (the leak gate)
+        }
+        CC::Count(CC::Pass::TileCull, CC::Counter::ViewsEligible);
+        CC::Count(CC::Pass::TileCull, CC::Counter::DrawsNative, run.emitted);
+        if (run.failed) {
+            z.submit_failed.fetch_add(1, std::memory_order_relaxed);
+            z.disabled.store(true, std::memory_order_relaxed);
+        } else if (run.legacy == 0) {
+            z.native_passes.fetch_add(1, std::memory_order_relaxed);
+            CC::Count(CC::Pass::TileCull, CC::Counter::ViewsExecutedNative);
+        }
+        CC::NoteCoverage(CC::Pass::TileCull, 0, 3, true, run.emitted);
+        return;
+    }
+    // Verify (outcheck included)
+    const CC::PassIdentity id{.pass = CC::Pass::TileCull, .image = 0, .epoch = 0, .frame = z.seq.fetch_add(1, std::memory_order_relaxed), .view = 0, .pass_index = 0};
+    CC::PassRecord ref;
+    ref.id = id;
+    run.role = 2;
+    run.ref = &ref;
+    run.ref_out.id = id;
+    run.cand_out.id = id;
+    run.scratch.resize(C8TcCtxBytes);
+    bool oc_control = false, oc_aa = false;
+    Core::Vkb::Stream::Outcheck::Check* const oc = CC::OutcheckOn(CC::Pass::TileCull) ? C8TcOutcheckBegin(run, cull, id, oc_control, oc_aa) : nullptr;
+    {
+        struct SinkScope {
+            explicit SinkScope(CC::PassRecord* r) { CP::SetReferenceSink(r); }
+            ~SinkScope() { CP::SetReferenceSink(nullptr); }
+        } sink_scope{&ref};
+        TileCullDispatches(cull, ctx_object, in0, in1, in2, &run);
+    }
+    if (oc != nullptr) {
+        C8TcOutcheckNative(run, oc, oc_control, oc_aa, cull, ctx_object, in0, in1, in2);
+    }
+    z.ref_issued.fetch_add(run.issued, std::memory_order_relaxed);
+    z.ref_captured.fetch_add(run.captured, std::memory_order_relaxed);
+    CC::Count(CC::Pass::TileCull, CC::Counter::DrawsReference, run.issued);
+    if (run.captured != ref.draws.size() || run.issued != 3) {
+        run.unresolved = true; // (records the hook did not see issued, or a dispatch it did not see: not expected)
+    }
+    run.ref_out.unresolved = run.unresolved;
+    run.cand_out.unresolved = run.unresolved;
+    const bool described_all = run.described_all;
+    CC::Submit(CC::Side::Reference, std::move(run.ref_out));
+    CC::Submit(CC::Side::Candidate, std::move(run.cand_out));
+    if (described_all) {
+        CC::Count(CC::Pass::TileCull, CC::Counter::ViewsEligible);
+        CC::Count(CC::Pass::TileCull, CC::Counter::DrawsNative, 3);
+        CC::NoteCoverage(CC::Pass::TileCull, 0, 3, true, 3);
+    } else {
+        CC::Fallback(CC::Pass::TileCull, "vkb_describe_refused"); // (the reference ran: it was the fallback)
+        CC::NoteCoverage(CC::Pass::TileCull, 0, 3, false, 0);
+    }
+}
+
+void TileLightCullBody(u64 cull, u64 ctx_object, u64 in0, u64 in1, u64 in2, u64 view, u64 frame) {
+    TileCullConstants(cull, view, frame);
+    TileCullDispatches(cull, ctx_object, in0, in1, in2, nullptr);
 }
 } // namespace
+
+nlohmann::json C8TileCullReport() {
+    C8TcState& z = C8Tc();
+    const auto v = [](const std::atomic<u64>& a) { return a.load(std::memory_order_relaxed); };
+    nlohmann::json refusals = nlohmann::json::object(), offsets = nlohmann::json::object();
+    for (u32 w = 0; w < z.refusals.size(); ++w) {
+        if (const u64 n = v(z.refusals[w]); n != 0) {
+            refusals[C8TcWhy(static_cast<CP::NativeWhy>(w))] = n;
+        }
+    }
+    {
+        std::scoped_lock lock{z.mutex};
+        for (const auto& [at, n] : z.diff_offsets) {
+            char key[16];
+            std::snprintf(key, sizeof(key), "0x%x", at);
+            offsets[key] = n;
+        }
+    }
+    return {{"disabled_by_submit_failure", z.disabled.load(std::memory_order_relaxed)},
+            {"passes", v(z.passes)},
+            {"built", v(z.built)},
+            {"pilot", {{"passes_native", v(z.native_passes)}, {"dispatches_native", v(z.native_dispatches)}, {"submit_failed", v(z.submit_failed)},
+                       {"refused_at_first_dispatch", v(z.refused_at_first)}, {"legacy_tail_passes", v(z.tail_passes)}, {"legacy_tail_dispatches", v(z.tail_dispatches)},
+                       {"refusals_before_pass", refusals}}},
+            {"adapters", {{"ctx_setter_calls", v(z.adapter_setters)}, {"update_subresource", v(z.adapter_update)}}},
+            {"verify", {{"reference_dispatches_issued", v(z.ref_issued)}, {"reference_dispatches_captured", v(z.ref_captured)},
+                        {"candidate_described", v(z.described)}, {"candidate_refused", v(z.describe_refused)},
+                        {"candidate_variant_missing_as_mismatch", v(z.variant_missing)}, {"dispatches_unresolved", v(z.unresolved)},
+                        {"boundary_dispatches", v(z.boundary_dispatches)}, {"boundary_context_differs", v(z.boundary_differs)},
+                        {"boundary_first_differing_offsets", offsets}, {"boundary_object_words_differ", v(z.object_words_differ)}}},
+            {"outcheck", {{"passes_seen", v(z.oc_seen)}, {"sampled", v(z.oc_sampled)}, {"native_passes", v(z.oc_native_passes)},
+                          {"aa_control_passes", v(z.oc_aa_passes)}, {"aborted", v(z.oc_aborted)}}}};
+}
 
 u64 PS4_SYSV_ABI ShadowViewPass(u64 pass, u64 ctx_object, u64 frame, u64 view, u64 scene, u64, u64, u64) {
     if (LegacyOn() || VerifyOn("sv")) {
