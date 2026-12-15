@@ -6194,7 +6194,7 @@ struct Check {
     VkBuffer buffer{};
     VmaAllocation allocation{};
     void* mapped{};
-    u64 half{};        ///< N at + half
+    u64 half{};        ///< N at + half, S0 (the targets before the original pass) at + 2 x half
     u64 bytes{};       ///< the readback buffer's size
     u64 value{};       ///< the timeline value of its last copy (set where that copy is recorded)
     bool aborted{};
@@ -6214,6 +6214,7 @@ struct State {
     std::condition_variable cv;
     bool worker{};
     std::atomic<u64> begun{0}, checked{0}, equal{0}, different{0}, control_run{0}, control_caught{0}, control_missed{0};
+    std::atomic<u64> equal_changed{0}, equal_unchanged{0}, changed_texels{0}, s0_bytes{0}; ///< equal checks by whether the original pass changed a texel (R != S0)
     std::atomic<u64> bytes_copied{0}, bytes_compared{0}, shadows_made{0}, shadows_retired{0}, compare_us{0};
 };
 State& O() {
@@ -6226,31 +6227,34 @@ void NoteHighWater(State& s) { // (s.mutex held)
 
 std::vector<Use> UsesOf(const Check& c, Step step) {
     std::vector<Use> uses;
-    const auto buffer = [&](const Plane& p, bool n, bool write) { uses.push_back(BufferUse(vk::Buffer{c.buffer}, p.offset + (n ? c.half : 0), p.bytes, write)); };
+    const auto buffer = [&](const Plane& p, u32 region, bool write) { uses.push_back(BufferUse(vk::Buffer{c.buffer}, p.offset + region * c.half, p.bytes, write)); };
     for (const Saved& t : c.targets) {
         const vk::Image shadow = t.shadow_image;
         switch (step) {
         case Step::Save:
             uses.push_back(ImageUse(t.image, false));
             uses.push_back(ImageUse(shadow, true));
+            for (u32 i = 0; i < t.plane_count; ++i) {
+                buffer(t.planes[i], 2, true);
+            }
             break;
         case Step::Reference:
             uses.push_back(ImageUse(t.image, true)); // (read into R, then written from S0)
             uses.push_back(ImageUse(shadow, false));
             for (u32 i = 0; i < t.plane_count; ++i) {
-                buffer(t.planes[i], false, true);
+                buffer(t.planes[i], 0, true);
             }
             break;
         case Step::Finish:
             uses.push_back(ImageUse(t.image, false));
             for (u32 i = 0; i < t.plane_count; ++i) {
-                buffer(t.planes[i], true, true);
+                buffer(t.planes[i], 1, true);
             }
             break;
         case Step::Abort:
             uses.push_back(ImageUse(t.image, true));
             for (u32 i = 0; i < t.plane_count; ++i) {
-                buffer(t.planes[i], false, false);
+                buffer(t.planes[i], 0, false);
             }
             break;
         }
@@ -6300,7 +6304,19 @@ void RecordStep(vk::CommandBuffer cmd, Check& c, Step step) {
                 cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_general});
             }
             cmd.copyImage(t.image, vk::ImageLayout::eGeneral, t.shadow_image, vk::ImageLayout::eGeneral, WholeCopy(t, true));
-            bytes += target_bytes;
+            { // S0 for the compare's classification: the same targets, read back as they are before the original pass
+                std::array<Use, 3> to_s0{ImageUse(t.image, false)};
+                u32 n = 1;
+                for (u32 k = 0; k < t.plane_count; ++k) {
+                    to_s0[n++] = BufferUse(buffer, 2 * c.half + t.planes[k].offset, t.planes[k].bytes, true);
+                }
+                Hazard(cmd, std::span<const Use>{to_s0.data(), n});
+                for (u32 k = 0; k < t.plane_count; ++k) {
+                    cmd.copyImageToBuffer(t.image, vk::ImageLayout::eGeneral, buffer, PlaneCopy(t, t.planes[k], 2 * c.half));
+                }
+            }
+            s.s0_bytes.fetch_add(target_bytes, std::memory_order_relaxed);
+            bytes += 2 * target_bytes;
             break;
         case Step::Reference: {
             std::array<Use, 3> to_r{ImageUse(t.image, false)};
@@ -6345,7 +6361,7 @@ void RecordStep(vk::CommandBuffer cmd, Check& c, Step step) {
         }
         }
     }
-    if (step == Step::Reference || step == Step::Finish) {
+    if (step == Step::Save || step == Step::Reference || step == Step::Finish) {
         HostBarrier(cmd);
     }
     s.bytes_copied.fetch_add(bytes, std::memory_order_relaxed);
@@ -6408,7 +6424,8 @@ std::string HexBytes(const u8* p, u32 n) {
     return out;
 }
 
-/// R against N, exact (no tolerance): per plane the texels that differ and the first of them (layer, row, column order)
+/// R against N, exact (no tolerance): per plane the texels that differ and the first of them (layer, row, column order). An equal check is then
+/// equal_changed (R != S0: the original pass changed texels, the native pass made the same ones) or equal_unchanged (N == R == S0: nothing to prove).
 void Compare(Check& c) {
     State& s = O();
     const auto t0 = std::chrono::steady_clock::now();
@@ -6449,12 +6466,35 @@ void Compare(Check& c) {
             texels.emplace_back(vk::to_string(t.format) + (p.aspect == vk::ImageAspectFlagBits::eStencil ? ".stencil" : ""), differing);
         }
     }
+    // An equal check proves something only where the original pass changed its targets: the texels where R differs from S0 (the targets before it)
+    u64 changed = 0;
+    if (same && !c.meta.control) {
+        for (const Saved& t : c.targets) {
+            for (u32 k = 0; k < t.plane_count; ++k) {
+                const Plane& p = t.planes[k];
+                const u8* r = base + p.offset;
+                const u8* s0 = base + 2 * c.half + p.offset;
+                compared += p.bytes;
+                if (std::memcmp(r, s0, p.bytes) == 0) {
+                    continue;
+                }
+                const u64 count = p.bytes / p.texel;
+                for (u64 i = 0; i < count; ++i) {
+                    changed += std::memcmp(r + i * p.texel, s0 + i * p.texel, p.texel) != 0 ? 1 : 0;
+                }
+            }
+        }
+    }
     s.bytes_compared.fetch_add(compared, std::memory_order_relaxed);
     s.checked.fetch_add(1, std::memory_order_relaxed);
-    if (c.meta.control) { // a positive control: never a real difference
+    if (c.meta.control) { // a positive control: never a real difference (caught iff N != R)
         (same ? s.control_missed : s.control_caught).fetch_add(1, std::memory_order_relaxed);
     } else {
         (same ? s.equal : s.different).fetch_add(1, std::memory_order_relaxed);
+        if (same) {
+            (changed != 0 ? s.equal_changed : s.equal_unchanged).fetch_add(1, std::memory_order_relaxed);
+            s.changed_texels.fetch_add(changed, std::memory_order_relaxed);
+        }
         if (!same) {
             std::scoped_lock lock{s.mutex};
             for (const auto& [format, n] : texels) {
@@ -6689,7 +6729,7 @@ Check* Begin(std::span<const Target> targets, const Meta& meta, const char*& why
         c->targets.push_back(t);
     }
     c->half = at;
-    c->bytes = 2 * at;
+    c->bytes = 3 * at; // R, N, S0
     const VkBufferCreateInfo bci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = c->bytes,
                                  .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     std::unique_lock lock{s.mutex};
@@ -6796,6 +6836,9 @@ nlohmann::json Report() {
     }();
     return {{"instances", {{"begun", v(s.begun)}, {"checked", v(s.checked)}, {"pending", s.in_flight}, {"dropped", dropped_total}}},
             {"equal", v(s.equal)},
+            {"equal_changed", v(s.equal_changed)},
+            {"equal_unchanged", v(s.equal_unchanged)},
+            {"changed_texels", v(s.changed_texels)},
             {"different", v(s.different)},
             {"different_texels_by_format", s.diff_texels},
             {"first_differences", first},
@@ -6803,6 +6846,7 @@ nlohmann::json Report() {
             {"skipped_by_reason", s.skipped},
             {"dropped_by_reason", s.dropped},
             {"bytes_copied", v(s.bytes_copied)},
+            {"bytes_copied_s0_readback", v(s.s0_bytes)},
             {"bytes_compared", v(s.bytes_compared)},
             {"compare_us", v(s.compare_us)},
             {"memory", {{"shadow_images", shadows}, {"shadow_bytes", s.shadow_bytes}, {"readback_bytes", s.readback_bytes}, {"high_water_bytes", s.high_water},

@@ -7181,6 +7181,14 @@ bool DecalEnabled() {
     return DCfg().on;
 }
 
+/// C8b fur (native plan/c8/c8b-fur.md): TLG_C8_FUR=1 lets the fur-branch calls of TransparentListPass (kinds 9 = level 0 and 11 = level 1 while desc + 0x5a0 != 0)
+/// go native. FurShells rewrites everything it reads of this pass's boundary but the SRV wipe and the shader pair, both boundary entries verify compares. Off: they
+/// keep the decline. Kind 10 (full resolution, drawn before the fur branch) is never declined for fur (the old `type >= 9` test caught it too).
+bool C8FurOn() {
+    static const bool on = [] { const char* e = std::getenv("TLG_C8_FUR"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+
 bool HandleDecal(u64 render_device, u64 view, u64 a3, u64 a4, u64 desc, u32 flags, s32 type, u32 width, u32 height, u64 original_loop) {
     const DConfig& cfg = DCfg();
     if (!cfg.on || original_loop == 0) {
@@ -7226,7 +7234,9 @@ bool HandleDecal(u64 render_device, u64 view, u64 a3, u64 a4, u64 desc, u32 flag
     // C8 (TLG_C8_MODE, decal family selected): every pass instance is attempted; it is eligible (verify: the candidate was described; pilot: it executed natively)
     // or falls back to the paths below with a reason. Coverage by list kind (6 .. 11).
     const bool c8 = Core::C8::PassOn(Core::C8::Pass::Decal);
-    const u32 kind_slot = plan.type >= 0 && plan.type < 16 ? static_cast<u32>(plan.type) : 15;
+    const bool fur_call = (plan.type == 9 || plan.type == 11) && R<u32>(desc + 0x5a0) != 0;
+    // coverage slot: kinds 6 .. 11; the fur branch's calls apart (12 = kind 9 under fur, 14 = kind 11 under fur), with their own denominators and checker identity
+    const u32 kind_slot = fur_call ? static_cast<u32>(plan.type) + 3 : plan.type >= 0 && plan.type < 16 ? static_cast<u32>(plan.type) : 15;
     if (c8) {
         Core::C8::Count(Core::C8::Pass::Decal, Core::C8::Counter::ViewsAttempted);
         C8D().kind_views[kind_slot].fetch_add(1, std::memory_order_relaxed);
@@ -7252,8 +7262,8 @@ bool HandleDecal(u64 render_device, u64 view, u64 a3, u64 a4, u64 desc, u32 flag
             why = "generator_declined";
         } else if (C8D().disabled.load(std::memory_order_relaxed)) {
             why = "family_disabled";
-        } else if (plan.type >= 9 && R<u32>(desc + 0x5a0) != 0) {
-            why = "fur_branch"; // (TransparentListPass's fur levels: FurShells runs between this pass's calls on the same constant buffer; contract section 1)
+        } else if (fur_call && !C8FurOn()) {
+            why = "fur_branch"; // (kinds 9 / 11 between which FurShells runs; TLG_C8_FUR=1 takes them native, c8b-fur.md)
         } else if (!C8BuildDecalPass(plan, pass)) {
             why = pass.reason != nullptr ? pass.reason : Core::C8::Reason::BuildError;
         }
