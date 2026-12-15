@@ -14,8 +14,18 @@
 //   3. R against N on the compare thread: the raw verdict (bytes) stays visible; then per texel the largest channel difference in normalized units: max, mean,
 //      a histogram, the texels above the threshold; pass iff max <= max_abs and the fraction above the threshold <= fraction (TLG_C8_VERIFY_TOL=thr,max,frac;
 //      default 2/255, 8/255, 0.001; the stencil plane exact). A failing check writes a heat map (PGM, |R - N| scaled to the threshold x 4).
-//   Controls (must fail): RemoveCaster (the native spot run leaves out its largest caster draw: P's hook), WrongMatrix (the N run's light-space rows
-//   +0x20..+0x3f of the mask constants scaled by 1.05 / 0.95), Shift (the native slot put back shifted by 8 texels: a translated light projection).
+//   Controls (must fail), applied to the N run only (the frame is untouched; the native slot is put back before the real call):
+//     ClearOne / ClearZero  the slot's depth cleared to 1.0 / 0.0 (every caster gone / everything occluded, whichever depth convention: one of the two
+//                           must change every footprint texel whose shadow state is not already that extreme)
+//     WrongMatrix           rows +0x20 and +0x30 of the mask constants swapped (the light-space lookup transposed)
+//     Shift                 the native slot shifted by TLG_C8_VERIFY_SHIFT texels (default 64: a translated light projection)
+//     RemoveCaster          the native spot run leaves out its largest caster draw (P's hook; the frame keeps that slot): informative only, a caster
+//                           outside the visible footprint cannot be caught
+//   Evidence only from eligible checks: the mask plane's footprint (texels the consumer wrote, R vs S0) >= TLG_C8_VERIFY_MIN_FOOTPRINT (default 64).
+//   `sensitivity` gives the per-control catch rates over eligible checks and `evidence_ready` (WrongMatrix and Shift >= 80 %, and the better of ClearOne
+//   / ClearZero >= 80 %, each with >= 5 eligible checks).
+//   No wait: KickDecide (ParKick, render thread) reserves the legacy snapshot; the worker's legacy run fills it (SnapshotTakeInto, in its placeholder,
+//   ahead in stream order); the light mask puts it at once. A reservation the worker never filled copies nothing and the sample is ignored.
 //
 // Final image (no matched-state final image is possible without running the frame's post chain twice, which re-runs engine side effects; freeze_sim is
 // excluded by D22): pairs of consecutive frames at the same place, one keeping the native slot, the next keeping the legacy slot (Meta::keep_reference on the
@@ -36,8 +46,27 @@ namespace Core::C8::Verify {
 /// Registers /c8_verify (once; also done at the first use)
 void RegisterEndpoint();
 
-// ------------------------------------------------------------------------------------------------ spot outcheck side (P's hooks, the worker of the S1 view)
+// ------------------------------------------------------------------------------------------------ spot side, preferred flow (decided at ParKick)
+enum class SpotControl : u8;
+struct SpotDecision {
+    bool want{};          ///< force the S1 spot outcheck of this view instance
+    SpotControl control{}; ///< the native spot run's control (RemoveCaster: leave out CasterToRemove's draw; set Meta::control)
+    bool keep_legacy{};   ///< final image: set Meta::keep_reference
+    u64 token{};          ///< the reservation (0: none)
+};
+/// ParKick (render thread), the S1 view of `slot`, publication seq `seq`, its depth view: the decision for this instance (carry it in the ParTask). On a
+/// downstream frame the legacy snapshot is reserved here, so the light mask later in the frame needs no wait.
+[[nodiscard]] SpotDecision KickDecide(u32 slot, u64 seq, u64 dsv_view_id);
+/// Worker, the legacy run done (its targets hold the legacy output; before Outcheck::Reference): fills the reservation (in this worker's placeholder)
+void LegacySlotDoneFor(const SpotDecision& d, u64 dsv_view_id);
+/// Worker: the instance's outcheck did not happen (Begin refused, the legacy run faulted). Call it before the placeholder closes.
+void LegacySlotSkippedFor(const SpotDecision& d, const char* why);
+/// Worker, after Outcheck::Finish of a final-image sample
+void FinalSampleTakenFor(const SpotDecision& d);
+
+// ------------------------------------------------------------------------------------------------ spot outcheck side, the earlier per-call API (kept; it waits)
 enum class SpotControl : u8 { None, RemoveCaster };
+static_assert(sizeof(SpotDecision) > 0);
 /// Should the S1 spot outcheck of `slot` be sampled on this frame (forces the sampling on downstream / final frames)
 [[nodiscard]] bool WantSlot(u32 slot);
 /// The native spot run's control on this frame (RemoveCaster: leave out the draw CasterToRemove names; the outcheck's Meta::control must be set)

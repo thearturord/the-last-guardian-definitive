@@ -2036,20 +2036,16 @@ u64 PS4_SYSV_ABI SkyboxCloudHook(u64 rd, u64 w, u64 h, u64 samples, u64, u64, u6
     return Handled;
 }
 /// C8 rev. 3 verification (native_c8_verify, TLG_C8_VERIFY=downstream): the call's draws for the downstream dual run; `wrong_matrix`: the control (the shade's
-/// light-space rows + 0x20 .. + 0x3f of its constants scaled by 1.05 / 0.95, put back after)
+/// constant rows + 0x20 and + 0x30 swapped, put back after)
 bool C8LmDownstreamDraw(void* p, bool wrong_matrix) {
     C8LightMask& lm = *static_cast<C8LightMask*>(p);
     std::vector<u8>& cb = lm.draws[lm.count - 1].constants;
     std::array<u8, 0x20> saved{};
     const bool perturb = wrong_matrix && cb.size() >= 0x40;
-    if (perturb) {
+    if (perturb) { // rows + 0x20 and + 0x30 swapped (the light-space lookup transposed: wrong for almost every texel)
         std::memcpy(saved.data(), cb.data() + 0x20, 0x20);
-        for (u32 i = 0; i < 8; ++i) {
-            float v;
-            std::memcpy(&v, cb.data() + 0x20 + 4 * i, 4);
-            v *= i < 4 ? 1.05f : 0.95f;
-            std::memcpy(cb.data() + 0x20 + 4 * i, &v, 4);
-        }
+        std::memcpy(cb.data() + 0x20, saved.data() + 0x10, 0x10);
+        std::memcpy(cb.data() + 0x30, saved.data(), 0x10);
     }
     const G::Site site{.ghidra = LightMaskSite, .family = static_cast<u8>(Core::C8::Pass::LightMask)};
     bool ok = true;

@@ -7403,10 +7403,13 @@ struct Snap {
     u64 last_value{};      ///< the timeline value of the last job that used it (recorded where the job is recorded)
     u32 pending{};         ///< its jobs made and not recorded yet
     bool dropped{};
+    bool taken{true};      ///< its Take job was made (a reservation: false until SnapshotTakeInto); a Put from an untaken snapshot copies nothing
+    bool fresh{};          ///< a reservation: the pool image's layout is still undefined (the Take moves it)
 };
 std::map<u64, Snap> snaps;  ///< (O().mutex)
 u64 next_snap = 1;          ///< (O().mutex)
-std::atomic<u64> c_snap_taken{0}, c_snap_put{0}, c_snap_refused{0}, c_snap_freed{0}, c_snap_unrecorded{0};
+std::atomic<u64> c_snap_taken{0}, c_snap_put{0}, c_snap_refused{0}, c_snap_freed{0}, c_snap_unrecorded{0}, c_snap_reserved{0}, c_snap_put_untaken{0},
+    c_snap_cleared{0};
 /// Frees dropped snapshots whose GPU work is done (O().mutex held)
 void FreeSnaps(State& s) {
     const u64 done = CompletedValue();
@@ -7429,6 +7432,18 @@ struct SnapJob final : Job {
     bool ran{};
     void Run(vk::CommandBuffer cmd) override {
         ran = true;
+        if (!take) { // a Put from a reserved snapshot whose Take was never made (the legacy run did not happen): nothing to copy
+            State& s = O();
+            std::scoped_lock lock{s.mutex};
+            const auto it = snaps.find(handle);
+            if (it == snaps.end() || !it->second.taken) {
+                c_snap_put_untaken.fetch_add(1, std::memory_order_relaxed);
+                if (it != snaps.end()) {
+                    --it->second.pending;
+                }
+                return;
+            }
+        }
         const vk::Image from = take ? src.image : src.shadow_image, to = take ? dst.shadow_image : dst.image;
         Hazard(cmd, {ImageUse(from, false), ImageUse(to, true)});
         if (fresh) {
@@ -7510,6 +7525,93 @@ u64 SnapshotTake(u64 view_id, bool depth, u32 queue, const char*& why) {
     c_snap_taken.fetch_add(1, std::memory_order_relaxed);
     return handle;
 }
+u64 SnapshotReserve(u64 view_id, bool depth, const char*& why) {
+    State& s = O();
+    if (instance == nullptr || !Ready()) {
+        why = "stream_not_ready";
+        c_snap_refused.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    Saved t;
+    if (!Describe(Target{.view_id = view_id, .depth = depth}, t, why) || t.is_buffer) {
+        c_snap_refused.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    std::scoped_lock lock{s.mutex};
+    FreeSnaps(s);
+    bool fresh = false;
+    const u32 slot = ShadowFor(s, t, 0, fresh, why);
+    if (slot == ~0u) {
+        c_snap_refused.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    Snap e;
+    e.t = t;
+    e.t.shadow = slot, e.t.shadow_image = s.pool[slot].image;
+    e.taken = false, e.fresh = fresh;
+    s.pool[slot].fresh = false;
+    const u64 handle = next_snap++;
+    snaps.emplace(handle, std::move(e));
+    NoteHighWater(s);
+    c_snap_reserved.fetch_add(1, std::memory_order_relaxed);
+    return handle;
+}
+bool SnapshotTakeInto(u64 handle, u64 view_id, bool depth, u32 queue, const char*& why) {
+    State& s = O();
+    Saved t;
+    if (!Describe(Target{.view_id = view_id, .depth = depth}, t, why) || t.is_buffer) {
+        c_snap_refused.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    auto job = std::make_unique<SnapJob>();
+    {
+        std::scoped_lock lock{s.mutex};
+        const auto it = snaps.find(handle);
+        if (it == snaps.end() || it->second.dropped || it->second.taken) {
+            why = "reservation_unknown";
+            c_snap_refused.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        const Saved& e = it->second.t;
+        if (e.image != t.image || e.format != t.format || e.width != t.width || e.height != t.height || e.layers != t.layers) {
+            why = "reservation_shape_differs";
+            c_snap_refused.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        it->second.taken = true;
+        ++it->second.pending;
+        job->src = t, job->dst = e, job->fresh = it->second.fresh;
+    }
+    job->handle = handle, job->take = true;
+    PutSnapJob(std::move(job), queue);
+    c_snap_taken.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+namespace {
+struct ClearJob final : Job {
+    Saved t;
+    float depth{};
+    void Run(vk::CommandBuffer cmd) override {
+        Hazard(cmd, {ImageUse(t.image, true)});
+        const vk::ImageSubresourceRange range{vk::ImageAspectFlagBits::eDepth, t.mip, 1, t.layer, t.layers};
+        cmd.clearDepthStencilImage(t.image, vk::ImageLayout::eGeneral, vk::ClearDepthStencilValue{depth, 0}, range);
+    }
+};
+} // namespace
+bool ImageClearDepth(u64 view_id, float depth, u32 queue, const char*& why) {
+    Saved t;
+    if (!Describe(Target{.view_id = view_id, .depth = true}, t, why) || t.is_buffer) {
+        c_snap_refused.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    auto job = std::make_unique<ClearJob>();
+    job->t = t, job->depth = depth;
+    const Core::Vkb::QueueScope scope{queue};
+    job->work = Work::Other;
+    Enqueue(std::move(job));
+    c_snap_cleared.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
 bool SnapshotPut(u64 handle, u64 view_id, bool depth, s32 dx, s32 dy, u32 queue, const char*& why) {
     State& s = O();
     Saved t;
@@ -7564,6 +7666,7 @@ nlohmann::json SnapshotReport() {
     std::scoped_lock lock{s.mutex};
     FreeSnaps(s);
     return {{"taken", c_snap_taken.load()}, {"put", c_snap_put.load()}, {"refused", c_snap_refused.load()}, {"freed", c_snap_freed.load()},
+            {"reserved", c_snap_reserved.load()}, {"put_untaken", c_snap_put_untaken.load()}, {"depth_clears", c_snap_cleared.load()},
             {"live", snaps.size()}, {"jobs_not_recorded", c_snap_unrecorded.load()}};
 }
 

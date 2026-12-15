@@ -608,6 +608,12 @@ void Skip(const char* why);
 /// The snapshot was taken from the image `view_id` resolves to now (same Vulkan image, mip and first layer)
 [[nodiscard]] bool SnapshotSameImage(u64 handle, u64 view_id, bool depth);
 void SnapshotDrop(u64 handle);
+/// A snapshot entry reserved now (no copy yet) for a Take another thread makes later (SnapshotTakeInto). A Put from it before its Take was made (in stream
+/// order the Take must come first: the taking thread's placeholder sits ahead of the putting thread's jobs) copies nothing (counted put_untaken).
+[[nodiscard]] u64 SnapshotReserve(u64 view_id, bool depth, const char*& why);
+[[nodiscard]] bool SnapshotTakeInto(u64 handle, u64 view_id, bool depth, u32 queue, const char*& why);
+/// The depth aspect of `view_id`'s image cleared to `depth` (a verification control; a stream job on `queue`)
+[[nodiscard]] bool ImageClearDepth(u64 view_id, float depth, u32 queue, const char*& why);
 [[nodiscard]] nlohmann::json SnapshotReport();
 } // namespace Outcheck
 

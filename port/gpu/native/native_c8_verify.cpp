@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <fmt/format.h>
@@ -22,6 +23,7 @@
 #include "common/logging/log.h"
 #include "native/native_capture.h"
 #include "native/native_debug_server.h"
+#include "native/native_render_frame.h"
 
 namespace Core::C8::Verify {
 namespace {
@@ -31,8 +33,10 @@ namespace O = Core::Vkb::Stream::Outcheck;
 struct Config {
     bool downstream{}, final_image{};
     u32 every{8};       ///< frames per sample period (TLG_C8_VERIFY_EVERY)
-    u32 wait_us{4000};  ///< the light mask's wait for the slot snapshot of its frame (TLG_C8_VERIFY_WAIT_US)
+    u32 wait_us{4000};  ///< the earlier per-call API only: the light mask's wait for the slot snapshot of its frame (TLG_C8_VERIFY_WAIT_US)
     float thr{2.0f / 255.0f}, max_abs{8.0f / 255.0f}, fraction{0.001f}; ///< TLG_C8_VERIFY_TOL=thr,max,fraction (normalized units)
+    s32 shift{64};             ///< the Shift control in texels (TLG_C8_VERIFY_SHIFT)
+    u64 min_footprint{64};     ///< mask texels the consumer must write for a check to count (TLG_C8_VERIFY_MIN_FOOTPRINT)
     std::string dir{"log/c8_verify"}; ///< heat maps, screenshots, manifest (TLG_C8_VERIFY_DIR)
 };
 const Config& Cfg() {
@@ -54,6 +58,12 @@ const Config& Cfg() {
                 k.thr = a, k.max_abs = b, k.fraction = f;
             }
         }
+        if (const char* v = std::getenv("TLG_C8_VERIFY_SHIFT"); v != nullptr && std::atoi(v) > 0) {
+            k.shift = std::atoi(v);
+        }
+        if (const char* v = std::getenv("TLG_C8_VERIFY_MIN_FOOTPRINT"); v != nullptr) {
+            k.min_footprint = static_cast<u64>(std::max(0, std::atoi(v)));
+        }
         if (const char* v = std::getenv("TLG_C8_VERIFY_DIR"); v != nullptr && v[0] != 0) {
             k.dir = v;
         }
@@ -64,8 +74,7 @@ const Config& Cfg() {
 u64 Frame() {
     return Core::DebugServer::PresentCount();
 }
-/// The frame's role. Downstream: phase 0 of each period. Final image: phases 2 and 3 (a pair of consecutive frames). The downstream sample number d
-/// = frame / every picks the control: d % 6 == 3 WrongMatrix, 4 Shift, 5 RemoveCaster (others none).
+/// The frame's role. Downstream: phase 0 of each period. Final image: phases 2 and 3 (a pair of consecutive frames).
 enum class Role : u8 { None, Downstream, FinalFirst, FinalSecond };
 Role RoleOf(u64 frame) {
     const Config& c = Cfg();
@@ -78,29 +87,42 @@ Role RoleOf(u64 frame) {
     }
     return Role::None;
 }
-enum class Control : u8 { None, WrongMatrix, Shift, RemoveCaster, Count };
-constexpr const char* ControlNames[] = {"none", "wrong_matrix", "shift_8", "remove_caster"};
+/// The downstream sample number d = frame / every picks the control: d % 8 == 1 ClearOne, 2 ClearZero, 3 WrongMatrix, 4 Shift, 5 RemoveCaster; 0, 6, 7 none
+enum class Control : u8 { None, ClearOne, ClearZero, WrongMatrix, Shift, RemoveCaster, Count };
+constexpr const char* ControlNames[] = {"none", "clear_one", "clear_zero", "wrong_matrix", "shift", "remove_caster"};
+static_assert(std::size(ControlNames) == static_cast<size_t>(Control::Count));
 Control ControlOf(u64 frame) {
-    const u64 d = frame / Cfg().every;
-    return d % 6 == 3 ? Control::WrongMatrix : d % 6 == 4 ? Control::Shift : d % 6 == 5 ? Control::RemoveCaster : Control::None;
+    switch ((frame / Cfg().every) % 8) {
+    case 1: return Control::ClearOne;
+    case 2: return Control::ClearZero;
+    case 3: return Control::WrongMatrix;
+    case 4: return Control::Shift;
+    case 5: return Control::RemoveCaster;
+    default: return Control::None;
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ state
+enum class Fill : u8 { Pending, Taken, Skipped };
 struct Entry {
-    u64 frame{};
-    u64 handle{};        ///< the legacy snapshot (0: skipped)
+    u64 frame{};          ///< present count when made
+    u64 handle{};         ///< the legacy snapshot (0: skipped)
     u64 dsv_view_id{};
     u64 seq{};
     Control control{};
     bool consumed{};
     const char* skipped{};
+    // preferred flow (KickDecide): a reservation the worker fills
+    u64 token{};
+    u64 fd{};             ///< RenderFrameData at the reservation (the light mask must be in the same rendered frame)
+    std::shared_ptr<std::atomic<u8>> fill; ///< Fill (null: the earlier flow, where the snapshot was taken before the entry existed)
 };
 struct Record {
     u64 tag{}, frame{}, seq{};
     u32 slot{};
     Control control{};
     std::string plane;
-    bool exact{}, pass{};
+    bool exact{}, pass{}, mask{}, eligible{};
     u64 texels{}, differing{}, over{}, changed_vs_before{};
     float max_abs{}, mean_abs{};
     std::string heatmap;
@@ -112,18 +134,24 @@ struct Sample {
     bool aborted{};
     const char* why{};
     u32 planes{}, planes_failed{};
+    std::shared_ptr<std::atomic<u8>> fill; ///< the reservation's fill state (null: taken before)
+};
+/// Per control, over the mask plane of each sample: checks, eligible (footprint), caught raw (any byte differs), caught over tolerance (fail), exact
+struct ControlStats {
+    u64 checks{}, eligible{}, caught_raw{}, caught_tol{}, exact{}, footprint_sum{};
 };
 struct State {
     std::mutex m;
     std::condition_variable cv;
-    std::map<u32, Entry> slots; ///< by slot: the newest legacy snapshot
+    std::map<u32, Entry> slots; ///< by slot: the newest legacy snapshot or reservation
     std::map<u64, Sample> samples; ///< by tag, until its planes were compared (bounded)
-    u64 next_tag{1};
+    u64 next_tag{1}, next_token{1};
     std::map<std::string, u64> skipped;
     std::array<u64, 8> histogram{}; ///< largest channel difference: 0, <=1/1024, <=1/255, <=2/255, <=4/255, <=16/255, <=64/255, more
     u64 planes{}, planes_exact{}, planes_pass{}, planes_fail{}, texels{}, differing{}, over{}, heatmaps{};
     float max_abs{};
-    std::array<std::array<u64, 4>, static_cast<size_t>(Control::Count)> by_control{}; ///< per control: checks, failing (caught), passing (missed), exact
+    std::array<ControlStats, static_cast<size_t>(Control::Count)> by_control{};
+    std::array<u64, 5> footprint_hist{}; ///< mask texels the consumer wrote: 0, <64, <1024, <16384, more
     std::deque<Record> last;
     u64 waits{}, wait_us_total{}, wait_us_max{};
     // final image
@@ -133,6 +161,10 @@ struct State {
 State& S() {
     static State s;
     return s;
+}
+bool DepthFormat(vk::Format f) {
+    return f == vk::Format::eD16Unorm || f == vk::Format::eD32Sfloat || f == vk::Format::eD32SfloatS8Uint || f == vk::Format::eD24UnormS8Uint ||
+           f == vk::Format::eD16UnormS8Uint || f == vk::Format::eX8D24UnormPack32;
 }
 
 // ------------------------------------------------------------------------------------------------ decoding (normalized channel values)
@@ -216,6 +248,7 @@ void Tolerant(const O::PlaneView& v) {
     rec.tag = v.meta->tag, rec.frame = v.meta->frame, rec.seq = v.meta->seq, rec.slot = static_cast<u32>(v.meta->view & 0xffff);
     const vk::Format f = static_cast<vk::Format>(v.format);
     rec.plane = vk::to_string(f) + (v.stencil ? ".stencil" : "");
+    rec.mask = !v.stencil && !DepthFormat(f); // (the consumer's continuous output; the depth-stencil planes are the volume mark's)
     rec.exact = v.exact_equal;
     const u64 count = u64{v.width} * v.height * v.layers;
     rec.texels = count;
@@ -264,16 +297,25 @@ void Tolerant(const O::PlaneView& v) {
     const float max_allowed = v.stencil ? 0.0f : cfg.max_abs;
     const double frac_allowed = v.stencil ? 0.0 : cfg.fraction;
     rec.pass = rec.exact || (decodable && rec.max_abs <= max_allowed && static_cast<double>(rec.over) <= frac_allowed * static_cast<double>(count));
+    rec.eligible = rec.mask && rec.changed_vs_before >= cfg.min_footprint;
     std::scoped_lock lock{s.m};
     auto it = s.samples.find(rec.tag);
-    const bool aborted = it != s.samples.end() && it->second.aborted;
-    rec.control = it != s.samples.end() ? it->second.control : Control::None;
-    if (aborted) {
-        ++s.skipped["aborted_compare_ignored"];
+    if (it == s.samples.end()) {
+        ++s.skipped["sample_unknown_at_compare"];
         return;
     }
+    // a reservation the worker never filled: the R run saw the native slot (Put copied nothing): not a check
+    if (it->second.fill != nullptr && it->second.fill->load(std::memory_order_acquire) != static_cast<u8>(Fill::Taken)) {
+        it->second.aborted = true, it->second.why = "legacy_not_taken";
+    }
+    if (it->second.aborted) {
+        ++s.skipped[it->second.why != nullptr ? fmt::format("compare_ignored_{}", it->second.why) : std::string{"compare_ignored"}];
+        return;
+    }
+    rec.control = it->second.control;
     if (!rec.pass && s.heatmaps < 16 && !heat.empty()) {
-        rec.heatmap = fmt::format("{}/heat_f{}_s{}_{}_{}.pgm", cfg.dir, rec.frame, rec.seq, ControlNames[static_cast<size_t>(rec.control)], v.stencil ? "stencil" : "plane");
+        rec.heatmap = fmt::format("{}/heat_f{}_s{}_{}_{}.pgm", cfg.dir, rec.frame, rec.seq, ControlNames[static_cast<size_t>(rec.control)],
+                                  v.stencil ? "stencil" : rec.mask ? "mask" : "depth");
         WriteHeatmap(rec.heatmap, heat, v.width, v.height);
         ++s.heatmaps;
     }
@@ -285,14 +327,21 @@ void Tolerant(const O::PlaneView& v) {
     for (size_t i = 0; i < hist.size(); ++i) {
         s.histogram[i] += hist[i];
     }
-    auto& bc = s.by_control[static_cast<size_t>(rec.control)];
-    ++bc[0];
-    ++bc[rec.pass ? 2 : 1];
-    bc[3] += rec.exact ? 1 : 0;
-    if (it != s.samples.end()) {
-        ++it->second.planes;
-        it->second.planes_failed += rec.pass ? 0 : 1;
+    if (rec.mask) { // the evidence is the consumer's own output: eligibility and the controls' catch rates
+        const u64 fp = rec.changed_vs_before;
+        ++s.footprint_hist[fp == 0 ? 0 : fp < 64 ? 1 : fp < 1024 ? 2 : fp < 16384 ? 3 : 4];
+        ControlStats& cs = s.by_control[static_cast<size_t>(rec.control)];
+        ++cs.checks;
+        if (rec.eligible) {
+            ++cs.eligible;
+            cs.footprint_sum += fp;
+            cs.caught_raw += rec.exact ? 0 : 1;
+            cs.caught_tol += rec.pass ? 0 : 1;
+            cs.exact += rec.exact ? 1 : 0;
+        }
     }
+    ++it->second.planes;
+    it->second.planes_failed += rec.pass ? 0 : 1;
     s.last.push_back(std::move(rec));
     while (s.last.size() > 24) {
         s.last.pop_front();
@@ -303,6 +352,15 @@ void Skip(const char* why) {
     State& s = S();
     std::scoped_lock lock{s.m};
     ++s.skipped[why != nullptr ? why : "unknown"];
+}
+/// (s.m held) a slot's entry is replaced: its snapshot goes unless the light mask took it
+void ReplaceEntry(State& s, u32 slot, Entry&& e) {
+    Entry& old = s.slots[slot];
+    if (old.handle != 0 && !old.consumed) {
+        O::SnapshotDrop(old.handle);
+        ++s.skipped["snapshot_not_consumed"];
+    }
+    old = std::move(e);
 }
 } // namespace
 
@@ -318,12 +376,92 @@ void RegisterEndpoint() {
     std::call_once(once, [] {
         Core::DebugServer::Register("/c8_verify",
                                     "C8 rev3 independent verification of the S1 spot view (TLG_C8_VERIFY=downstream|final|all, outcheck mode): downstream light mask "
-                                    "dual run (legacy slot vs native slot), raw and toleranced differences, controls, heat maps; final-image frame pairs manifest",
+                                    "dual run (legacy slot vs native slot), raw and toleranced differences, eligibility and control sensitivity, heat maps; "
+                                    "final-image frame pairs manifest",
                                     [](const Core::DebugServer::Params&) -> nlohmann::json { return Report(); });
     });
 }
 
-// ------------------------------------------------------------------------------------------------ spot outcheck side
+// ------------------------------------------------------------------------------------------------ spot side, preferred flow
+SpotDecision KickDecide(u32 slot, u64 seq, u64 dsv_view_id) {
+    SpotDecision d{};
+    if (slot != 0 || (!Cfg().downstream && !Cfg().final_image)) {
+        return d;
+    }
+    RegisterEndpoint();
+    const u64 f = Frame();
+    const Role role = RoleOf(f);
+    if (role == Role::None) {
+        return d;
+    }
+    d.want = true;
+    d.keep_legacy = role == Role::FinalSecond && (f / Cfg().every) % 2 == 0;
+    if (role != Role::Downstream) {
+        return d;
+    }
+    const Control control = ControlOf(f);
+    d.control = control == Control::RemoveCaster ? SpotControl::RemoveCaster : SpotControl::None;
+    const char* why = nullptr;
+    const u64 handle = O::SnapshotReserve(dsv_view_id, true, why);
+    State& s = S();
+    std::scoped_lock lock{s.m};
+    if (handle == 0) {
+        ++s.skipped[why != nullptr ? why : "reserve_refused"];
+        return d;
+    }
+    d.token = s.next_token++;
+    Entry e{.frame = f, .handle = handle, .dsv_view_id = dsv_view_id, .seq = seq, .control = control};
+    e.token = d.token, e.fd = Core::NativeRenderFrame::RenderFrameData();
+    e.fill = std::make_shared<std::atomic<u8>>(static_cast<u8>(Fill::Pending));
+    ReplaceEntry(s, slot, std::move(e));
+    return d;
+}
+void LegacySlotDoneFor(const SpotDecision& d, u64 dsv_view_id) {
+    if (d.token == 0) {
+        return;
+    }
+    State& s = S();
+    u64 handle = 0;
+    std::shared_ptr<std::atomic<u8>> fill;
+    {
+        std::scoped_lock lock{s.m};
+        for (auto& [slot, e] : s.slots) {
+            if (e.token == d.token) {
+                handle = e.handle, fill = e.fill;
+            }
+        }
+    }
+    if (handle == 0 || fill == nullptr) {
+        Skip("reservation_gone"); // (replaced by a newer frame's before this worker got here)
+        return;
+    }
+    const char* why = nullptr;
+    const bool ok = O::SnapshotTakeInto(handle, dsv_view_id, true, 0, why); // (this worker's placeholder: ahead of the light mask in stream order)
+    fill->store(static_cast<u8>(ok ? Fill::Taken : Fill::Skipped), std::memory_order_release);
+    if (!ok) {
+        Skip(why != nullptr ? why : "take_into_refused");
+    }
+}
+void LegacySlotSkippedFor(const SpotDecision& d, const char* why) {
+    if (d.token == 0) {
+        return;
+    }
+    State& s = S();
+    std::scoped_lock lock{s.m};
+    for (auto& [slot, e] : s.slots) {
+        if (e.token == d.token && e.fill != nullptr) {
+            e.fill->store(static_cast<u8>(Fill::Skipped), std::memory_order_release);
+        }
+    }
+    ++s.skipped[why != nullptr ? why : "spot_outcheck_skipped"];
+}
+void FinalSampleTakenFor(const SpotDecision& d) {
+    if (d.want) {
+        FinalSampleTaken(0, d.keep_legacy);
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ spot side, the earlier per-call API
 bool WantSlot(u32 slot) {
     if (slot != 0 || (!Cfg().downstream && !Cfg().final_image)) {
         return false;
@@ -362,16 +500,10 @@ void LegacySlotDone(u32 slot, u64 dsv_view_id, u64 version_seq, SpotControl cont
     State& s = S();
     {
         std::scoped_lock lock{s.m};
-        Entry& e = s.slots[slot];
-        if (e.handle != 0 && !e.consumed) {
-            O::SnapshotDrop(e.handle); // (an older snapshot the light mask never took)
-            ++s.skipped["snapshot_not_consumed"];
-        }
-        e = Entry{.frame = f, .handle = handle, .dsv_view_id = dsv_view_id, .seq = version_seq,
-                  .control = control == SpotControl::RemoveCaster ? Control::RemoveCaster
-                             : ControlOf(f) == Control::RemoveCaster ? Control::None // (the spot side did not apply it: no control claimed)
-                                                                     : ControlOf(f),
-                  .skipped = handle == 0 ? why : nullptr};
+        const Control c = control == SpotControl::RemoveCaster ? Control::RemoveCaster
+                          : ControlOf(f) == Control::RemoveCaster ? Control::None // (the spot side did not apply it: no control claimed)
+                                                                  : ControlOf(f);
+        ReplaceEntry(s, slot, Entry{.frame = f, .handle = handle, .dsv_view_id = dsv_view_id, .seq = version_seq, .control = c, .skipped = handle == 0 ? why : nullptr});
         if (handle == 0) {
             ++s.skipped[why != nullptr ? why : "snapshot_refused"];
         }
@@ -382,12 +514,8 @@ void LegacySlotSkipped(u32 slot, const char* why) {
     State& s = S();
     {
         std::scoped_lock lock{s.m};
-        Entry& e = s.slots[slot];
-        if (e.handle != 0 && !e.consumed) {
-            O::SnapshotDrop(e.handle);
-        }
-        e = Entry{.frame = Frame(), .skipped = why != nullptr ? why : "spot_outcheck_skipped"};
-        ++s.skipped[e.skipped];
+        ReplaceEntry(s, slot, Entry{.frame = Frame(), .skipped = why != nullptr ? why : "spot_outcheck_skipped"});
+        ++s.skipped[why != nullptr ? why : "spot_outcheck_skipped"];
     }
     s.cv.notify_all();
 }
@@ -416,7 +544,17 @@ void FinalSampleTaken(u32 slot, bool kept_legacy) {
 
 // ------------------------------------------------------------------------------------------------ light mask side
 bool WantLightMask(u32 index) {
-    return index == 0 && Cfg().downstream && RoleOf(Frame()) == Role::Downstream;
+    if (index != 0 || !Cfg().downstream) {
+        return false;
+    }
+    State& s = S();
+    std::scoped_lock lock{s.m};
+    const auto it = s.slots.find(index);
+    if (it != s.slots.end() && it->second.fill != nullptr) { // a reservation of this rendered frame, not yet used
+        const Entry& e = it->second;
+        return !e.consumed && e.handle != 0 && e.fd == Core::NativeRenderFrame::RenderFrameData() && Frame() <= e.frame + 1;
+    }
+    return RoleOf(Frame()) == Role::Downstream; // (the earlier flow)
 }
 void LightMaskDownstream(u32 index, u64 atlas_srv_view_id, std::span<const O::Target> targets, DrawFn draw, void* ctx) {
     RegisterEndpoint();
@@ -427,32 +565,46 @@ void LightMaskDownstream(u32 index, u64 atlas_srv_view_id, std::span<const O::Ta
     {
         std::unique_lock lock{s.m};
         Entry& slot = s.slots[index];
-        if (slot.frame != f) { // the worker's spot outcheck of this frame has not registered yet: a bounded wait (verification runs only)
-            const auto t0 = std::chrono::steady_clock::now();
-            s.cv.wait_for(lock, std::chrono::microseconds(cfg.wait_us), [&] { return s.slots[index].frame == f; });
-            const u64 us = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
-            ++s.waits, s.wait_us_total += us, s.wait_us_max = std::max(s.wait_us_max, us);
+        if (slot.fill != nullptr) { // the preferred flow: reserved at ParKick, no wait
+            if (slot.consumed || slot.handle == 0 || slot.fd != Core::NativeRenderFrame::RenderFrameData() || f > slot.frame + 1) {
+                ++s.skipped["reservation_not_this_frame"];
+                return;
+            }
+            if (slot.fill->load(std::memory_order_acquire) == static_cast<u8>(Fill::Skipped)) {
+                ++s.skipped["legacy_skipped"];
+                slot.consumed = true;
+                O::SnapshotDrop(slot.handle);
+                return;
+            }
+        } else {
+            if (slot.frame != f) { // the earlier flow: wait (bounded) for the worker's snapshot of this frame
+                const auto t0 = std::chrono::steady_clock::now();
+                s.cv.wait_for(lock, std::chrono::microseconds(cfg.wait_us), [&] { return s.slots[index].frame == f; });
+                const u64 us = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+                ++s.waits, s.wait_us_total += us, s.wait_us_max = std::max(s.wait_us_max, us);
+            }
+            Entry& now = s.slots[index];
+            if (now.frame != f) {
+                ++s.skipped["snapshot_late"];
+                return;
+            }
+            if (now.consumed) {
+                ++s.skipped["second_consumer_call"];
+                return;
+            }
+            if (now.handle == 0) {
+                ++s.skipped["snapshot_missing"];
+                now.consumed = true;
+                return;
+            }
         }
         Entry& now = s.slots[index];
-        if (now.frame != f) {
-            ++s.skipped["snapshot_late"];
-            return;
-        }
-        if (now.consumed) {
-            ++s.skipped["second_consumer_call"]; // (one dual run per frame and slot: the first call)
-            return;
-        }
-        if (now.handle == 0) {
-            ++s.skipped["snapshot_missing"];
-            now.consumed = true;
-            return;
-        }
         now.consumed = true;
         e = now;
     }
     const auto drop_legacy = [&] { O::SnapshotDrop(e.handle); };
     if (!O::SnapshotSameImage(e.handle, atlas_srv_view_id, false) && !O::SnapshotSameImage(e.handle, atlas_srv_view_id, true)) {
-        Skip("atlas_image_differs"); // (the consumer samples another image than the slot the S1 view drew: index != slot, or the SRV is not resolvable)
+        Skip("atlas_image_differs"); // (the consumer samples another image than the slot the S1 view drew)
         drop_legacy();
         return;
     }
@@ -467,7 +619,7 @@ void LightMaskDownstream(u32 index, u64 atlas_srv_view_id, std::span<const O::Ta
     {
         std::scoped_lock lock{s.m};
         tag = s.next_tag++;
-        s.samples[tag] = Sample{.frame = f, .seq = e.seq, .slot = index, .control = e.control};
+        s.samples[tag] = Sample{.frame = f, .seq = e.seq, .slot = index, .control = e.control, .fill = e.fill};
         while (s.samples.size() > 64) {
             s.samples.erase(s.samples.begin());
         }
@@ -497,17 +649,26 @@ void LightMaskDownstream(u32 index, u64 atlas_srv_view_id, std::span<const O::Ta
         fail("draw_failed_reference");
     }
     O::Reference(check); // (R; the targets get S0 back)
-    // N: the consumer over the native slot (a control changes it on purpose)
-    const s32 shift = e.control == Control::Shift ? 8 : 0;
+    // N: the consumer over the native slot; a control changes the slot or the lookup on purpose (N only)
+    const s32 shift = e.control == Control::Shift ? cfg.shift : 0;
+    bool restore = shift != 0;
     if (!O::SnapshotPut(native_save, e.dsv_view_id, true, shift, 0, 0, why)) {
         fail("put_native_refused");
-    } else if (ok && !draw(ctx, e.control == Control::WrongMatrix)) {
+    }
+    if (ok && (e.control == Control::ClearOne || e.control == Control::ClearZero)) {
+        restore = true;
+        if (!O::ImageClearDepth(e.dsv_view_id, e.control == Control::ClearOne ? 1.0f : 0.0f, 0, why)) {
+            fail("clear_refused");
+        }
+    }
+    if (ok && !draw(ctx, e.control == Control::WrongMatrix)) {
         fail("draw_failed_native");
     }
     O::Finish(check); // (N; the targets get S0 back: the real call runs on unchanged targets)
-    if (shift != 0 && !O::SnapshotPut(native_save, e.dsv_view_id, true, 0, 0, 0, why)) {
-        LOG_ERROR(Render_Vulkan, "c8 verify: the native slot could not be put back after the shift control ({})", why != nullptr ? why : "?");
-        fail("restore_after_shift_refused");
+    if (restore && !O::SnapshotPut(native_save, e.dsv_view_id, true, 0, 0, 0, why)) {
+        LOG_ERROR(Render_Vulkan, "c8 verify: the native slot could not be put back after the {} control ({})", ControlNames[static_cast<size_t>(e.control)],
+                  why != nullptr ? why : "?");
+        fail("restore_after_control_refused");
     }
     O::SnapshotDrop(native_save);
     drop_legacy();
@@ -524,18 +685,27 @@ nlohmann::json Report() {
     nlohmann::json last = nlohmann::json::array();
     for (const Record& r : s.last) {
         last.push_back({{"frame", r.frame}, {"seq", r.seq}, {"slot", r.slot}, {"control", ControlNames[static_cast<size_t>(r.control)]}, {"plane", r.plane},
-                        {"exact", r.exact}, {"pass", r.pass}, {"texels", r.texels}, {"differing", r.differing}, {"over_threshold", r.over},
-                        {"max_abs", r.max_abs}, {"mean_abs", r.mean_abs}, {"consumer_changed_texels", r.changed_vs_before}, {"heatmap", r.heatmap}});
+                        {"mask_plane", r.mask}, {"eligible", r.eligible}, {"exact", r.exact}, {"pass", r.pass}, {"texels", r.texels}, {"differing", r.differing},
+                        {"over_threshold", r.over}, {"max_abs", r.max_abs}, {"mean_abs", r.mean_abs}, {"consumer_changed_texels", r.changed_vs_before},
+                        {"heatmap", r.heatmap}});
     }
     nlohmann::json controls = nlohmann::json::object();
+    const auto rate = [](u64 a, u64 b) { return b != 0 ? static_cast<double>(a) / static_cast<double>(b) : 0.0; };
     for (size_t i = 0; i < s.by_control.size(); ++i) {
-        const auto& b = s.by_control[i];
-        if (i == 0) {
-            controls["none"] = {{"planes", b[0]}, {"fail", b[1]}, {"pass", b[2]}, {"exact", b[3]}};
-        } else {
-            controls[ControlNames[i]] = {{"planes", b[0]}, {"caught_fail", b[1]}, {"missed_pass", b[2]}, {"exact_missed", b[3]}};
-        }
+        const ControlStats& c = s.by_control[i];
+        controls[ControlNames[i]] = {{"mask_checks", c.checks}, {"eligible", c.eligible}, {"exact", c.exact}, {"differs_raw", c.caught_raw},
+                                     {"fails_tolerance", c.caught_tol}, {"catch_rate", i == 0 ? 0.0 : rate(c.caught_tol, c.eligible)},
+                                     {"mean_footprint", c.eligible ? c.footprint_sum / c.eligible : 0}};
     }
+    const auto sensitive = [&](Control c) {
+        const ControlStats& x = s.by_control[static_cast<size_t>(c)];
+        return x.eligible >= 5 && rate(x.caught_tol, x.eligible) >= 0.8;
+    };
+    const ControlStats& one = s.by_control[static_cast<size_t>(Control::ClearOne)];
+    const ControlStats& zero = s.by_control[static_cast<size_t>(Control::ClearZero)];
+    const bool clear_ok = sensitive(Control::ClearOne) || sensitive(Control::ClearZero);
+    const bool ready = clear_ok && sensitive(Control::WrongMatrix) && sensitive(Control::Shift);
+    const ControlStats& none = s.by_control[0];
     u64 aborted = 0;
     for (const auto& [tag, smp] : s.samples) {
         aborted += smp.aborted ? 1 : 0;
@@ -544,16 +714,25 @@ nlohmann::json Report() {
     for (const auto& m : s.manifest) {
         manifest.push_back(m);
     }
-    return {{"config", {{"downstream", cfg.downstream}, {"final", cfg.final_image}, {"every", cfg.every}, {"wait_us", cfg.wait_us},
+    return {{"config", {{"downstream", cfg.downstream}, {"final", cfg.final_image}, {"every", cfg.every}, {"shift", cfg.shift},
+                        {"min_footprint", cfg.min_footprint},
                         {"tolerance", {{"threshold", cfg.thr}, {"max_abs", cfg.max_abs}, {"fraction", cfg.fraction}, {"stencil", "exact"}}}, {"dir", cfg.dir}}},
             {"downstream",
-             {{"planes", s.planes}, {"exact", s.planes_exact}, {"pass", s.planes_pass}, {"fail", s.planes_fail},
+             {{"evidence",
+               {{"evidence_ready", ready},
+                {"rule", "WrongMatrix and Shift caught (over tolerance) in >= 80 % of >= 5 eligible checks, and ClearOne or ClearZero likewise"},
+                {"no_control_eligible", none.eligible}, {"no_control_eligible_exact", none.exact}, {"no_control_eligible_fail", none.caught_tol},
+                {"clear_one_rate", rate(one.caught_tol, one.eligible)}, {"clear_zero_rate", rate(zero.caught_tol, zero.eligible)}}},
+              {"sensitivity", controls},
+              {"mask_footprint", {{"0", s.footprint_hist[0]}, {"lt_64", s.footprint_hist[1]}, {"lt_1024", s.footprint_hist[2]}, {"lt_16384", s.footprint_hist[3]},
+                                  {"ge_16384", s.footprint_hist[4]}}},
+              {"planes", s.planes}, {"exact", s.planes_exact}, {"pass", s.planes_pass}, {"fail", s.planes_fail},
               {"raw", {{"texels", s.texels}, {"differing_texels", s.differing}, {"over_threshold", s.over}, {"max_abs", s.max_abs},
                        {"histogram_largest_channel_diff", {{"0", s.histogram[0]}, {"le_1_1024", s.histogram[1]}, {"le_1_255", s.histogram[2]},
                                                            {"le_2_255", s.histogram[3]}, {"le_4_255", s.histogram[4]}, {"le_16_255", s.histogram[5]},
                                                            {"le_64_255", s.histogram[6]}, {"gt_64_255", s.histogram[7]}}}}},
-              {"by_control", controls}, {"aborted_recent", aborted}, {"skipped", s.skipped}, {"heatmaps", s.heatmaps},
-              {"snapshot_wait", {{"waits", s.waits}, {"mean_us", s.waits ? s.wait_us_total / s.waits : 0}, {"max_us", s.wait_us_max}}},
+              {"aborted_recent", aborted}, {"skipped", s.skipped}, {"heatmaps", s.heatmaps},
+              {"snapshot_wait_earlier_flow", {{"waits", s.waits}, {"mean_us", s.waits ? s.wait_us_total / s.waits : 0}, {"max_us", s.wait_us_max}}},
               {"last", last}}},
             {"final", {{"counts", s.final_counts}, {"manifest", manifest},
                        {"method", "consecutive frame pairs: test = (native, legacy) slot kept, A/A = (native, native); compare offline with c8r-tools/c8v_final_pairs.py"}}},
