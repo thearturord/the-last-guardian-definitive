@@ -4337,7 +4337,9 @@ C8PilotResult C8DecalPilot(const DPlan& plan, const C8DecalPass& pass, const cha
     C8D().native_draws.fetch_add(emitted, std::memory_order_relaxed);
     if (failed) {
         C8D().submit_failed.fetch_add(1, std::memory_order_relaxed);
-        C8D().disabled.store(true, std::memory_order_relaxed);
+        if (!G::LastDrawResult().injected) { // (rev3: an injected test drop fails only its own pass, not the family on every worker)
+            C8D().disabled.store(true, std::memory_order_relaxed);
+        }
         return C8PilotResult::Failed;
     }
     C8D().native_passes.fetch_add(1, std::memory_order_relaxed);
@@ -5225,7 +5227,9 @@ C8PilotResult C8SpotPilot(C8SpotPass& pass, const char*& why, u32& emitted, s64&
     C8S().native_draws.fetch_add(emitted, std::memory_order_relaxed);
     if (failed) {
         C8S().submit_failed.fetch_add(1, std::memory_order_relaxed);
-        C8S().disabled.store(true, std::memory_order_relaxed);
+        if (!G::LastDrawResult().injected) { // (rev3: an injected test drop fails only its own pass, not the family on every worker)
+            C8S().disabled.store(true, std::memory_order_relaxed);
+        }
         return C8PilotResult::Failed;
     }
     C8S().native_passes.fetch_add(1, std::memory_order_relaxed);
@@ -6774,7 +6778,9 @@ C8PilotResult C8GbufPilot(C8GbufPass& pass, const char*& why, u32& emitted, s64&
     C8GB().native_draws.fetch_add(emitted, std::memory_order_relaxed);
     if (failed) {
         C8GB().submit_failed.fetch_add(1, std::memory_order_relaxed);
-        C8GB().disabled.store(true, std::memory_order_relaxed);
+        if (!G::LastDrawResult().injected) { // (rev3: an injected test drop fails only its own pass, not the family on every worker)
+            C8GB().disabled.store(true, std::memory_order_relaxed);
+        }
         return C8PilotResult::Failed;
     }
     C8GB().native_passes.fetch_add(1, std::memory_order_relaxed);

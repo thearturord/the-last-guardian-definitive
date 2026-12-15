@@ -6159,7 +6159,10 @@ bool InjectDropNow() {
         t_inject_env = 0;
         if (const char* e = std::getenv("TLG_C8_INJECT_DROP"); e != nullptr && e[0] != '\0') {
             const std::string spec{e};
-            const size_t colon = spec.find(':');
+            size_t colon = spec.rfind(':'); // (thread names contain ':': the count is the part after the last ':' when it is a number)
+            if (colon != std::string::npos && (colon + 1 >= spec.size() || spec.find_first_not_of("0123456789", colon + 1) != std::string::npos)) {
+                colon = std::string::npos;
+            }
             const std::string name = spec.substr(0, colon);
             const u32 every = colon == std::string::npos ? 1u : static_cast<u32>(std::max(1l, std::strtol(spec.c_str() + colon + 1, nullptr, 10)));
             if (!name.empty() && Common::GetCurrentThreadName().find(name) != std::string::npos && t_inject_every == 0) {
