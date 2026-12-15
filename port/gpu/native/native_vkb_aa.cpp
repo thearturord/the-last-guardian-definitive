@@ -1442,6 +1442,17 @@ bool SmaaRowOffSwitch() {
     return on;
 }
 
+/// C8 rev. 3 (SMAA coverage): ClearGameSmaa's decision without counting it (HandOverDraw: a game SMAA draw is a hand-over only when the job would clear it).
+bool WouldClearGameSmaa() {
+    if (Running()) {
+        return true;
+    }
+    const auto& settings = TlgSettings::Get();
+    const bool row_off = settings.upscaler == TlgSettings::UpscalerOff && !settings.game_smaa && TlgSettings::RenderPreset() == TlgSettings::NativeAA &&
+                         !TlgSettings::AaOn();
+    return row_off && SmaaRowOffSwitch();
+}
+
 bool ClearGameSmaa() {
     if (Running()) {
         c_smaa_cleared_aa.fetch_add(1, std::memory_order_relaxed);

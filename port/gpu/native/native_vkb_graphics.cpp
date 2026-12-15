@@ -6212,7 +6212,7 @@ int HandOverDraw(const DrawDesc& desc) {
     const Variant& v = *it->second;
     const u64 ps_hash = v.has_ps && v.ps.info ? v.ps.info->pgm_hash : 0ull;
     const bool handover = v.hdr_out || ps_hash == Core::Vkb::Aa::MotionPassPs || ps_hash == Core::Vkb::Aa::UpscalePs ||
-                          (v.vs.info && v.vs.info->pgm_hash == Core::Vkb::Aa::SmaaVs); // (CanDrawNativeLocked's C8l list)
+                          (v.vs.info && v.vs.info->pgm_hash == Core::Vkb::Aa::SmaaVs && Core::Vkb::Aa::WouldClearGameSmaa()); // (CanDrawNativeLocked's C8l list; a game SMAA draw the job draws rather than clears is a plain draw)
     return handover ? 1 : 0;
 }
 
