@@ -50,7 +50,9 @@ enum class RunMode : u8 { Off = 0, Verify = 1, Pilot = 2, Outcheck = 3 };
 /// (Integration: Skin/Wet were 10/11 in their worktree; GBufferMode1 kept 10.)
 /// C8p: Particles = the particle simulation's dispatch tail (0x01cf0490 from 0x01cf1e37, S13 item callback; render thread; DispatchNative), opt-in by name
 /// (TLG_C8_PASSES=particles), not in `all`.
-enum class Pass : u8 { Decal = 0, Spot = 1, LightMask = 2, GBuffer = 3, ZPass = 4, TileCull = 5, Forward = 6, Instancing = 7, Post = 8, DeferredDecal = 9, GBufferMode1 = 10, Skin = 11, Wet = 12, Particles = 13, Count };
+/// C8r: A4f = RenderFrame's render jobs (A4f, render thread; one instance per job call; coverage kind = the job's class index), with TLG_C8_A4F_PORT=1,
+/// opt-in by name (TLG_C8_PASSES=a4f), not in `all`.
+enum class Pass : u8 { Decal = 0, Spot = 1, LightMask = 2, GBuffer = 3, ZPass = 4, TileCull = 5, Forward = 6, Instancing = 7, Post = 8, DeferredDecal = 9, GBufferMode1 = 10, Skin = 11, Wet = 12, Particles = 13, A4f = 14, Count };
 
 /// The launch mode (TLG_C8_MODE, read once). Any thread.
 RunMode Mode();

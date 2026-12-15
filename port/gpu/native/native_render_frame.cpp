@@ -93,6 +93,7 @@
 // rbx = FrameData, r12 = the frame counter; the code after reads the render device from rsp + 0x50 and keeps rbx and r12; r11 = F.
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -260,6 +261,94 @@ std::map<std::pair<u64, u32>, A4fClass> a4f_classes; ///< (vtable Ghidra address
 u64 GhidraOf(u64 address) {
     const u64 base = NativeDraw::ImageBase();
     return base != 0 && address >= base ? address - base + 0x1000000 : address;
+}
+/// C8r: the A4f job classes found by the census (cave, 3,714 frames; all kind 0) by their virtual + 0x30 (Ghidra):
+///   0x01990b10 (vtable 0x026dc300): `ret` (a one-byte function): nothing to port; the native path does not call it (its code byte checked once).
+///   0x01990c60 (vtable 0x026dc290): Water_VertexWorker: when job + 0x68 is 0 it returns at once (`cmpl $0, 0x68(%r14); je` to the epilogue, which only
+///     checks the stack guard): the native path makes that test; with + 0x68 set it calls the engine (counted fallback: a compute job, CSSet* / Dispatch /
+///     UpdateSubresource / wait through the context, not ported yet).
+///   0x0199bf00 (vtable 0x026dc488): Water_SimulateCompute: the wet simulation, already the B5 generator's (WetSim hook, TLG_WET_GEN, C8 family `wet`).
+///   0x01bcac40 (vtable 0x026e3c70): ParticleSim_Compute, and 0x01d7d260 (vtable 0x026ea490): Emitters_UpdateCompute: engine calls (counted fallbacks; see
+///     native plan/c8/c8r-a4f-port.md for what they emit and why they are not ported in this package).
+/// TLG_C8_A4F_PORT=1 with TLG_C8_PASSES=a4f: pilot takes the native decisions above; verify / outcheck run the engine's call and check that a job the native
+/// path would not call changed nothing (the job's first 0x100 bytes and the graphics context's 0x13100 bytes: verified, else mismatched).
+enum class A4fKind : u32 { NoOp, WaterVertex, WaterSim, Particles, Emitters, Other, Count };
+constexpr const char* A4fKindNames[] = {"noop_01990b10", "water_vertex_01990c60", "water_sim_0199bf00", "particles_01bcac40", "emitters_01d7d260", "other"};
+A4fKind A4fKindOf(u64 fn_ghidra) {
+    switch (fn_ghidra) {
+    case 0x01990b10: return A4fKind::NoOp;
+    case 0x01990c60: return A4fKind::WaterVertex;
+    case 0x0199bf00: return A4fKind::WaterSim;
+    case 0x01bcac40: return A4fKind::Particles;
+    case 0x01d7d260: return A4fKind::Emitters;
+    default: return A4fKind::Other;
+    }
+}
+bool A4fPortOn() {
+    static const bool on = [] { const char* e = std::getenv("TLG_C8_A4F_PORT"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+std::array<std::atomic<u64>, static_cast<size_t>(A4fKind::Count)> a4f_native{}, a4f_engine{}, a4f_verified{}, a4f_mismatched{};
+/// The job as the native path decides it: true when the engine's function would do nothing (the native path skips it)
+bool A4fNothingToDo(A4fKind k, u64 job, u64 fn) {
+    if (k == A4fKind::NoOp) {
+        static const bool is_ret = [fn] { return R<u8>(fn) == 0xc3; }(); // (the eboot's byte; a hook cannot patch a one-byte function)
+        return is_ret;
+    }
+    if (k == A4fKind::WaterVertex) {
+        return R<u32>(job + 0x68) == 0;
+    }
+    return false;
+}
+/// One A4f job through the C8 family (TLG_C8_A4F_PORT=1, the family on, Live()); false: not taken (the caller calls the engine as before)
+bool A4fJob(u64 job, u64 context, u64 frame_data, u64 fn) {
+    namespace CC = Core::C8;
+    if (!A4fPortOn() || !CC::PassOn(CC::Pass::A4f)) {
+        return false;
+    }
+    const A4fKind k = A4fKindOf(GhidraOf(fn));
+    const u32 ki = static_cast<u32>(k);
+    CC::Count(CC::Pass::A4f, CC::Counter::ViewsAttempted);
+    if (!CC::Live()) {
+        CC::Fallback(CC::Pass::A4f, "live_off");
+        CC::NoteCoverage(CC::Pass::A4f, ki, 1, false, 0);
+        return false;
+    }
+    const bool nothing = A4fNothingToDo(k, job, fn);
+    if (!nothing) {
+        static constexpr const char* reasons[] = {"noop_not_ret", "water_vertex_active", "water_sim_wet_family", "particles_not_ported", "emitters_not_ported", "class_unknown"};
+        CC::Fallback(CC::Pass::A4f, reasons[ki]);
+        CC::NoteCoverage(CC::Pass::A4f, ki, 1, false, 0);
+        a4f_engine[ki].fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    CC::Count(CC::Pass::A4f, CC::Counter::ViewsEligible);
+    if (CC::PilotOn(CC::Pass::A4f)) {
+        CC::Count(CC::Pass::A4f, CC::Counter::ViewsExecutedNative);
+        CC::NoteCoverage(CC::Pass::A4f, ki, 1, true, 0);
+        a4f_native[ki].fetch_add(1, std::memory_order_relaxed);
+        return true; // (the engine's function would have done nothing)
+    }
+    // verify / outcheck: the engine's call, checked to have changed nothing the native path leaves alone
+    thread_local std::vector<u8> ctx_before, job_before;
+    ctx_before.resize(0x13100), job_before.resize(0x100);
+    std::memcpy(ctx_before.data(), reinterpret_cast<const void*>(context), ctx_before.size());
+    std::memcpy(job_before.data(), reinterpret_cast<const void*>(job), job_before.size());
+    reinterpret_cast<JobFn>(fn)(job, context, frame_data);
+    const bool same = std::memcmp(ctx_before.data(), reinterpret_cast<const void*>(context), ctx_before.size()) == 0 &&
+                      std::memcmp(job_before.data(), reinterpret_cast<const void*>(job), job_before.size()) == 0;
+    CC::Count(CC::Pass::A4f, same ? CC::Counter::ViewsVerified : CC::Counter::ViewsMismatched);
+    (same ? a4f_verified : a4f_mismatched)[ki].fetch_add(1, std::memory_order_relaxed);
+    CC::NoteCoverage(CC::Pass::A4f, ki, 1, true, 0);
+    return true;
+}
+nlohmann::json A4fPortReport() {
+    nlohmann::json j = nlohmann::json::object();
+    j["on"] = A4fPortOn();
+    for (u32 i = 0; i < static_cast<u32>(A4fKind::Count); ++i) {
+        j[A4fKindNames[i]] = {{"native", a4f_native[i].load()}, {"engine", a4f_engine[i].load()}, {"verified", a4f_verified[i].load()}, {"mismatched", a4f_mismatched[i].load()}};
+    }
+    return j;
 }
 nlohmann::json A4fCensusReport() {
     nlohmann::json out = nlohmann::json::array();
@@ -1525,12 +1614,14 @@ u64 PS4_SYSV_ABI RenderJobs(GuestHooks::MidContext* c) {
                     const auto t0 = std::chrono::steady_clock::now();
                     {
                         const Core::Vkb::WorkCensus::Scope work_scope{scope};
-                        reinterpret_cast<JobFn>(fn)(job, context, frame_data);
+                        if (!A4fJob(job, context, frame_data, fn)) {
+                            reinterpret_cast<JobFn>(fn)(job, context, frame_data);
+                        }
                     }
                     const u64 ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
                     std::scoped_lock census_lock{a4f_mutex};
                     a4f_classes[{vtable, kind}].ns += ns;
-                } else {
+                } else if (!A4fJob(job, context, frame_data, fn)) {
                     reinterpret_cast<JobFn>(fn)(job, context, frame_data);
                 }
                 ++counts[kind];
@@ -1644,7 +1735,7 @@ nlohmann::json Report() {
                                   {"z_passes", atlas_zpasses.load()}, {"border_quads", atlas_border_quads.load()}, {"atlas_full", atlas_full.load()}}},
             {"a4g_auto_exposure", {{"frames", exposure_frames.load()}, {"map_failed", exposure_map_failed.load()}, {"no_entity", exposure_no_entity.load()},
                                    {"last_value", [] { const u32 v = exposure_last.load(); float f; std::memcpy(&f, &v, 4); return f; }()}}},
-            {"a4f_render_jobs", {{"frames", job_frames.load()}, {"async", jobs_async.load()}, {"graphics", jobs_graphics.load()}, {"census_on", A4fCensusOn()},
+            {"a4f_render_jobs", {{"frames", job_frames.load()}, {"async", jobs_async.load()}, {"graphics", jobs_graphics.load()}, {"census_on", A4fCensusOn()}, {"c8_port", A4fPortReport()},
                                  {"classes", A4fCensusReport()}}},
             {"a4e_view_scan", {{"frames", scan_frames.load()}, {"without_main_view", scan_without_main.load()}, {"secondary_views", scan_secondary.load()},
                                {"resolution_changes", scan_resolution_changes.load()}}},
