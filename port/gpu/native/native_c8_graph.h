@@ -184,6 +184,10 @@ void SetInjectFail(u32 where);
 /// The generation check for the live backend (main: the engine object table); null: not checked
 void SetGenerationCheck(bool (*current)(const Access&));
 void SetWorkers(u32 n);
+/// (P, r3p6) The workers' load outside this graph (live: the par queue's busy worker and tasks routed to it), added to the graph's own count when a worker
+/// is chosen; with it, ties rotate instead of going to the lowest id. Null (the default and the self-test): this graph's units only, lowest id on ties.
+/// Called under the graph's lock: must not call back into the graph.
+void SetWorkerLoad(u32 (*load)(WorkerId));
 
 /// /coord-style report: counters, the edge census, the rev. 3 §5 release comparison and the last units' traces
 [[nodiscard]] nlohmann::json Report();

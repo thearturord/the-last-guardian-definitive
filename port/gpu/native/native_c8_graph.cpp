@@ -202,6 +202,8 @@ public:
     u32 inject{};
     u32 audit{2}; ///< 0 off, 1 count undeclared uses, 2 refuse the unit in its preflight
     u32 workers{2};
+    u32 (*external_load)(WorkerId){}; ///< (P, r3p6) the workers' own queue occupancy (the par queue: busy + tasks routed to it); null: units of this graph only
+    u32 rr{0};                         ///< with external_load: ties go round-robin instead of to the lowest id
 
     std::mutex m;
     std::map<u64, std::unique_ptr<Rec>> recs; ///< live units by id (declaration order)
@@ -389,7 +391,24 @@ public:
                 ++load[o->worker];
             }
         }
-        r.worker = static_cast<WorkerId>(std::min_element(load.begin(), load.end()) - load.begin());
+        if (external_load != nullptr) {
+            // live: the work the workers already hold outside this graph (G-buffer chunks, other passes) counts too, and equal loads rotate, so that an
+            // idle set of workers does not send every unit to worker 0 (sv4inj: every slot-0 unit on vkb:Pass1)
+            for (u32 w = 0; w < workers; ++w) {
+                load[w] += external_load(w);
+            }
+            const u32 start = rr++ % std::max<u32>(workers, 1);
+            u32 best = start;
+            for (u32 k = 1; k < workers; ++k) {
+                const u32 w = (start + k) % workers;
+                if (load[w] < load[best]) {
+                    best = w;
+                }
+            }
+            r.worker = static_cast<WorkerId>(best);
+        } else {
+            r.worker = static_cast<WorkerId>(std::min_element(load.begin(), load.end()) - load.begin());
+        }
         r.tr.worker = r.worker, r.tr.assigned_ns = NowNs();
         return r.worker;
     }
@@ -1052,6 +1071,10 @@ void SetInjectFail(u32 where) {
 void SetGenerationCheck(bool (*current)(const Access&)) {
     std::scoped_lock lock{Global().m};
     Global().be.generation_current = current;
+}
+void SetWorkerLoad(u32 (*load)(WorkerId)) {
+    std::scoped_lock lock{Global().m};
+    Global().external_load = load;
 }
 void SetWorkers(u32 n) {
     std::scoped_lock lock{Global().m};
