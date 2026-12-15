@@ -13633,6 +13633,9 @@ u64 FindHandler(const std::string& name) {
     if (name == "render_scene_s20") { // A6b (engine ownership plan)
         return reinterpret_cast<u64>(&NativeRenderScene::TemporalResolve);
     }
+    if (name == "particle_sim_tail") { // C8p (native plan/c8/c8p-particle-sim-tail-contract.md)
+        return reinterpret_cast<u64>(&NativeRenderScene::ParticleSimTail);
+    }
     if (name == "render_scene_s21") { // A6b (engine ownership plan)
         return reinterpret_cast<u64>(&NativeRenderScene::LateCallbacks);
     }

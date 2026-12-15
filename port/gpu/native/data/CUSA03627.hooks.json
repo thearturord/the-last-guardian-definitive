@@ -2437,6 +2437,13 @@
       "expect": "4c89f183b9800700"
     },
     {
+      "name": "ParticleSimTail",
+      "ghidra": "0x1cf1e37",
+      "mode": "mid",
+      "handler": "particle_sim_tail",
+      "expect": "4d8bb76003000048"
+    },
+    {
       "name": "RenderSceneS19Transparents",
       "ghidra": "0x1c6674b",
       "mode": "mid",

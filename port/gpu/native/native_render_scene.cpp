@@ -293,6 +293,7 @@
 #include "native/native_c8.h"
 #include "native/native_debug_server.h"
 #include "native/native_vkb_graphics.h"
+#include "native/native_vkb_compute.h" // C8p: DispatchNative
 #include "native/native_vkb_objects.h"
 #include "native/native_vkb_stream.h"
 #include "native/shadps4/core/guest_heap.h"
@@ -3470,6 +3471,393 @@ nlohmann::json ItemReport() {
 }
 } // namespace
 
+// ------------------------------------------------------------------------------------------------------------------------------- C8p: the particle simulation's tail
+// C8p (native plan/c8/c8p-particle-sim-tail-contract.md; TLG_C8_PASSES=particles with TLG_C8_MODE=verify|outcheck|pilot; default off, not in `all`). The
+// item virtual + 0x50 of the particle class (0x01cf0490, S13) stays the engine's up to 0x01cf1e37 (the CPU state machine: rand() seeding, its buffers made
+// or remade, the constants S + 0x280 .. 0x35f with AVX float math). Its tail, read off the binary (0x01cf1e30 .. 0x01cf1f41; r15 = S, rax = the render
+// device rd; H = S + 0x360, the 0x38 byte holder):
+//   UpdateSubresource(ctx, H[6] (+ 0x30), 0, null, H[4] (+ 0x20), 0, 0); RenderDev_UpdateDynamicResource 0x01c458b0 (H[2], ctx, S + 0x258 WBuf, 0) and
+//   (H[3], ctx, S + 0x260 EBuf, 0); then CS CB 1 (ctx + 0x508) = H[6], CS SRV 1 / 2 / 3 (+ 0x1988 / 0x1990 / 0x1998) = H[2] + 0x28, H[3] + 0x28, rd + 0x41b0
+//   (the cascade shadow array), CS UAV 0 / 1 (+ 0x2098 / 0x20a0) = H[0] + 0x30, H[1] + 0x30, CS ctx + 0x4670 = rd + 0x1738; JsDeviceContext_Dispatch
+//   0x0247e340 (ctx, ([S + 0x248] + 0x48 + 0xff) >> 8, 1, 1); CB 1, SRV 1 .. 3 and UAV 0 / 1 cleared (the shader stays).
+// The family takes it with a mid hook at 0x01cf1e37 ("particle_sim_tail"; displaced: mov r14, [r15 + 0x360]) and continues at 0x01cf1f41 (the stack check).
+// With the family off (or not under TLG_VKB) the handler returns 0 and the engine's tail runs.
+//   tail         ParticleTail: the same calls in port code (the three engine updates stay: counted adapters update_subresource 3; the slot words are the
+//                port's), the dispatch through the family.
+//   description  at the dispatch, from the tail's inputs (the shader, the group count, CB 1 as the engine buffer it renamed, SRV 1 .. 3, UAV 0 / 1) and
+//                the context's other compute slots and their initial counts as they are; GDS base ctx + 0x130b8.
+//   pilot        CanDispatchNative first (a refusal: the legacy dispatch); FlushPendingMaps, DispatchNative, DispatchContextEffects (the captured dispatch's
+//                context and object writes). A Submit failure switches the family off.
+//   verify       the legacy dispatch with the compute reference sink; before it the candidate's effects over a copy of the context (object writes noted);
+//                after it DescribeNative and the pair, the boundary (the copy against the live context, every byte of 0x13100; the noted object words).
+//   outcheck     a sampled verify instance: the buffers behind UAV 0 / 1 (DBuf: read-modify-write particle state; RBuf: the render buffer) saved before the
+//                reference; after it R, the buffers back, the native dispatch (A/A, TLG_C8_OUTCHECK_CONTROL=aa: the legacy dispatch again), N. Run A/A
+//                first. Meta.view 0x7f00 (A/A 0x7faa).
+namespace {
+namespace CP = Core::Vkb::Compute;
+constexpr u64 ParticleTailResume = 0x01cf1f41, ParticleTailSite = 0x01cf1f17, JsDispatch = 0x0247e340, UpdateDynamicResource = 0x01c458b0;
+constexpr u32 PsCtxBytes = 0x13100;
+constexpr u64 PsView = 0x7f00, PsViewAA = 0x7faa;
+CG::ObjectRef PsRef(u64 object) {
+    if (object == 0) {
+        return {};
+    }
+    return {.object = object, .id = R<u64>(object + 0x10), .pointer_gen = Core::Vkb::ObjectPointerGen(object)};
+}
+const char* PsWhy(CP::NativeWhy why) {
+    static constexpr const char* names[] = {"vkb_not_ready", "vkb_no_shader", "vkb_variant_missing", "vkb_slot_missing", "vkb_flat_unresolved",
+                                            "vkb_unsupported", "vkb_hand_over", "vkb_object_stale", "vkb_queue_mismatch", "vkb_zero_groups"};
+    const u32 i = static_cast<u32>(why);
+    return i < std::size(names) ? names[i] : "vkb_unknown";
+}
+CC::SideEffect PsEffect(u32 tag, const void* bytes, u32 size) {
+    u32 low = 0;
+    if (size <= 4) {
+        std::memcpy(&low, bytes, size);
+    } else {
+        low = static_cast<u32>(CC::Hash64(bytes, size));
+    }
+    return {CC::Effect::Other, (u64{tag} << 32) | low};
+}
+struct PsState {
+    std::atomic<u64> seq{0};
+    std::atomic<bool> disabled{false};
+    std::atomic<u64> tails{0}, engine_tails{0}, native{0}, legacy_refused{0}, submit_failed{0}, adapter_updates{0};
+    std::atomic<u64> ref_issued{0}, ref_captured{0}, described{0}, describe_refused{0}, variant_missing{0}, unresolved{0};
+    std::atomic<u64> boundary_differs{0}, object_words_differ{0};
+    std::atomic<u64> oc_seen{0}, oc_sampled{0}, oc_native{0}, oc_aa{0}, oc_aborted{0};
+    std::array<std::atomic<u64>, static_cast<size_t>(CP::NativeWhy::Count)> refusals{};
+    std::mutex mutex;
+    std::map<u32, u64> diff_offsets;
+};
+PsState& Ps() {
+    static PsState state;
+    return state;
+}
+struct PsOutcheckConfig {
+    u64 every{32};
+    bool aa{false};
+};
+const PsOutcheckConfig& PsOC() {
+    static const PsOutcheckConfig cfg = [] {
+        PsOutcheckConfig c;
+        if (const char* e = std::getenv("TLG_C8_OUTCHECK_EVERY"); e != nullptr && e[0] != 0) {
+            c.every = std::max<u64>(std::strtoull(e, nullptr, 10), 1);
+        }
+        const std::string k = [] { const char* e = std::getenv("TLG_C8_OUTCHECK_CONTROL"); return e != nullptr ? std::string{e} : std::string{}; }();
+        c.aa = k == "aa"; // (the A/A control; the positive controls of the other families are not wired here)
+        CC::SetOutcheckReport(&Core::Vkb::Stream::Outcheck::Report);
+        return c;
+    }();
+    return cfg;
+}
+/// The dispatch's description at the dispatch (the tail's slot words written)
+void PsBuild(CP::DispatchDesc& d, u64 ctx, u64 rd, u64 sim, u32 x) {
+    const u64 h = R<u64>(sim + 0x360);
+    d.Clear();
+    d.queue = CP::DispatchDesc::Queue::Graphics;
+    d.x = x, d.y = 1, d.z = 1;
+    d.cs = PsRef(R<u64>(rd + 0x1738));
+    d.gds_base = R<u32>(ctx + 0x130b8);
+    const std::array<u64, 3> srv = {R<u64>(R<u64>(h + 0x10) + 0x28), R<u64>(R<u64>(h + 0x18) + 0x28), R<u64>(rd + 0x41b0)};
+    for (u32 s = 0; s < 128; ++s) { // 1: shader resource views (1 .. 3 the tail's)
+        if (const u64 object = s >= 1 && s <= 3 ? srv[s - 1] : R<u64>(ctx + 0x1980 + s * 8); object != 0) {
+            d.slots.push_back({.kind = 1, .slot = static_cast<u8>(s), .object = PsRef(object)});
+        }
+    }
+    for (u32 s = 0; s < 16; ++s) { // 2: samplers (the context's)
+        if (const u64 object = R<u64>(ctx + 0x2000 + s * 8); object != 0) {
+            d.slots.push_back({.kind = 2, .slot = static_cast<u8>(s), .object = PsRef(object)});
+        }
+    }
+    for (u32 s = 0; s < 16; ++s) { // 3: constant buffers (1 the tail's, renamed by its UpdateSubresource; the engine's buffer objects)
+        if (const u64 object = s == 1 ? R<u64>(h + 0x30) : R<u64>(ctx + 0x500 + s * 8); object != 0) {
+            d.slots.push_back({.kind = 3, .slot = static_cast<u8>(s), .cb = {.kind = CG::ConstRange::Kind::Engine, .buffer = PsRef(object)}});
+        }
+    }
+    const std::array<u64, 2> uav = {R<u64>(R<u64>(h) + 0x30), R<u64>(R<u64>(h + 8) + 0x30)};
+    for (u32 s = 0; s < 8; ++s) { // 4: unordered access views (0 / 1 the tail's; initial counts as the context holds them: the tail sets none)
+        if (const u64 object = s < 2 ? uav[s] : R<u64>(ctx + 0x2098 + s * 8); object != 0) {
+            d.slots.push_back({.kind = 4, .slot = static_cast<u8>(s), .object = PsRef(object), .initial_count = R<u32>(ctx + 0x20d8 + 4 * s)});
+        }
+    }
+}
+/// Outcheck, before the reference: the buffers behind UAV 0 / 1 saved. Null: not checked.
+Core::Vkb::Stream::Outcheck::Check* PsOutcheckBegin(const CP::DispatchDesc& d, u64 sim, u64 seq, bool aa) {
+    namespace O = Core::Vkb::Stream::Outcheck;
+    PsState& z = Ps();
+    const PsOutcheckConfig& cfg = PsOC();
+    const u64 seen = z.oc_seen.fetch_add(1, std::memory_order_relaxed);
+    if (seen >= 8 && seen % cfg.every != 0) {
+        return nullptr;
+    }
+    if (!aa) {
+        CP::NativeWhy w{};
+        if (!CP::CanDispatchNative(d, &w)) {
+            O::Skip(PsWhy(w));
+            return nullptr;
+        }
+    }
+    const u64 h = R<u64>(sim + 0x360);
+    std::array<O::Target, 2> targets{};
+    u32 n = 0;
+    for (const u64 view : {R<u64>(R<u64>(h) + 0x30), R<u64>(R<u64>(h + 8) + 0x30)}) {
+        if (view == 0) {
+            continue;
+        }
+        O::Target t{};
+        t.label = n;
+        if (R<u32>(view + 0x44) == 1) {
+            const u64 buffer = R<u64>(view + 0x30);
+            const u64 bytes = buffer != 0 ? R<u32>(buffer + 0x180) : 0;
+            u64 offset = 0, size = bytes;
+            Core::Vkb::ViewRange(view, false, buffer, bytes, offset, size);
+            if (buffer == 0 || size == 0) {
+                O::Skip("uav_buffer_unknown");
+                return nullptr;
+            }
+            t.buffer = buffer, t.offset = offset, t.size = size & ~u64{3};
+        } else {
+            t.view_id = R<u64>(view + 0x10);
+        }
+        if (n == 1 && targets[0].buffer == t.buffer && targets[0].view_id == t.view_id && targets[0].offset == t.offset) {
+            continue;
+        }
+        targets[n++] = t;
+    }
+    if (n == 0) {
+        O::Skip("no_targets");
+        return nullptr;
+    }
+    z.oc_sampled.fetch_add(1, std::memory_order_relaxed);
+    const O::Meta meta{.frame = Core::DebugServer::PresentCount(), .view = aa ? PsViewAA : PsView, .seq = seq, .control = false};
+    const char* why = nullptr;
+    return O::Begin(std::span<const O::Target>{targets.data(), n}, meta, why);
+}
+/// The tail in port code (see the section's head). `family`: the dispatch goes through the family (pilot / verify / outcheck); else legacy.
+void ParticleTail(u64 sim, u64 rd, bool family) {
+    PsState& z = Ps();
+    const u64 ctx = R<u64>(rd + 0x2d8);
+    const u64 h = R<u64>(sim + 0x360);
+    UpdateBuffer(ctx, R<u64>(h + 0x30), R<u64>(h + 0x20));
+    reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64)>(Global(UpdateDynamicResource))(R<u64>(h + 0x10), ctx, R<u64>(sim + 0x258), 0);
+    reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64)>(Global(UpdateDynamicResource))(R<u64>(h + 0x18), ctx, R<u64>(sim + 0x260), 0);
+    W<u64>(ctx + 0x508, R<u64>(h + 0x30));
+    W<u64>(ctx + 0x1988, R<u64>(R<u64>(h + 0x10) + 0x28));
+    W<u64>(ctx + 0x1990, R<u64>(R<u64>(h + 0x18) + 0x28));
+    W<u64>(ctx + 0x1998, R<u64>(rd + 0x41b0));
+    W<u64>(ctx + 0x2098, R<u64>(R<u64>(h) + 0x30));
+    W<u64>(ctx + 0x20a0, R<u64>(R<u64>(h + 8) + 0x30));
+    W<u64>(ctx + 0x4670, R<u64>(rd + 0x1738));
+    const u32 x = (R<u32>(R<u64>(sim + 0x248) + 0x48) + 0xffu) >> 8;
+    const auto legacy = [&] { reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u32, u32, u32)>(Global(JsDispatch))(ctx, x, 1, 1); };
+    if (!family) {
+        legacy();
+    } else {
+        z.tails.fetch_add(1, std::memory_order_relaxed);
+        CC::Count(CC::Pass::Particles, CC::Counter::ViewsAttempted);
+        CC::NoteAdapter(CC::Pass::Particles, CC::AdapterKind::UpdateSubresource, 3); // (the constant block and the two dynamic buffers: the engine's)
+        z.adapter_updates.fetch_add(3, std::memory_order_relaxed);
+        thread_local CP::DispatchDesc d;
+        PsBuild(d, ctx, rd, sim, x);
+        if (CC::PilotOn(CC::Pass::Particles)) {
+            CP::NativeWhy w{};
+            bool done = false;
+            if (!CP::CanDispatchNative(d, &w)) {
+                z.refusals[static_cast<u32>(w)].fetch_add(1, std::memory_order_relaxed);
+                CC::Fallback(CC::Pass::Particles, PsWhy(w));
+            } else {
+                Core::NativeDraw::FlushPendingMaps();
+                const u64 failed_before = CP::NativeSubmitFailed();
+                done = CP::DispatchNative(d, CG::Site{.ghidra = ParticleTailSite, .family = static_cast<u8>(CC::Pass::Particles)});
+                if (!done) {
+                    CC::Fallback(CC::Pass::Particles, CP::CanDispatchNative(d, &w) ? "vkb_refused_at_dispatch" : PsWhy(w));
+                } else if (CP::NativeSubmitFailed() != failed_before) {
+                    z.submit_failed.fetch_add(1, std::memory_order_relaxed);
+                    z.disabled.store(true, std::memory_order_relaxed); // (dropped while resolved, as a captured dispatch would be)
+                }
+            }
+            if (done) {
+                Core::NativeDraw::DispatchContextEffects(ctx, x, 1, 1, false, true);
+                z.native.fetch_add(1, std::memory_order_relaxed);
+                CC::Count(CC::Pass::Particles, CC::Counter::ViewsEligible);
+                CC::Count(CC::Pass::Particles, CC::Counter::ViewsExecutedNative);
+                CC::Count(CC::Pass::Particles, CC::Counter::DrawsNative, 1);
+                CC::NoteCoverage(CC::Pass::Particles, 0, 1, true, 1);
+            } else {
+                z.legacy_refused.fetch_add(1, std::memory_order_relaxed);
+                CC::NoteCoverage(CC::Pass::Particles, 0, 1, false, 0);
+                legacy();
+            }
+        } else {
+            // verify (outcheck included)
+            const CC::PassIdentity id{.pass = CC::Pass::Particles, .image = 0, .epoch = 0, .frame = z.seq.fetch_add(1, std::memory_order_relaxed), .view = 0,
+                                      .pass_index = 0};
+            CC::PassRecord ref, ref_out, cand_out;
+            ref.id = ref_out.id = cand_out.id = id;
+            thread_local std::vector<u8> scratch;
+            thread_local std::vector<std::pair<u64, u32>> writes;
+            scratch.assign(reinterpret_cast<const u8*>(ctx), reinterpret_cast<const u8*>(ctx) + PsCtxBytes);
+            writes.clear();
+            Core::NativeDraw::DispatchContextEffects(reinterpret_cast<u64>(scratch.data()), x, 1, 1, false, false, &writes);
+            const bool aa = PsOC().aa;
+            Core::Vkb::Stream::Outcheck::Check* const oc = CC::OutcheckOn(CC::Pass::Particles) ? PsOutcheckBegin(d, sim, id.frame, aa) : nullptr;
+            {
+                struct SinkScope {
+                    explicit SinkScope(CC::PassRecord* r) { CP::SetReferenceSink(r); }
+                    ~SinkScope() { CP::SetReferenceSink(nullptr); }
+                } sink_scope{&ref};
+                legacy();
+            }
+            if (oc != nullptr) {
+                namespace O = Core::Vkb::Stream::Outcheck;
+                O::Reference(oc);
+                if (aa) {
+                    legacy(); // (the A/A control: the legacy dispatch again, outside the sink; its context counters count twice)
+                    z.oc_aa.fetch_add(1, std::memory_order_relaxed);
+                    O::Finish(oc);
+                } else {
+                    Core::NativeDraw::FlushPendingMaps();
+                    const u64 failed_before = CP::NativeSubmitFailed();
+                    if (CP::DispatchNative(d, CG::Site{.ghidra = ParticleTailSite, .family = static_cast<u8>(CC::Pass::Particles)}) &&
+                        CP::NativeSubmitFailed() == failed_before) {
+                        z.oc_native.fetch_add(1, std::memory_order_relaxed);
+                        O::Finish(oc);
+                    } else {
+                        z.oc_aborted.fetch_add(1, std::memory_order_relaxed);
+                        O::Abort(oc, "native_failed");
+                    }
+                }
+            }
+            z.ref_issued.fetch_add(1, std::memory_order_relaxed);
+            const bool captured = ref.draws.size() == 1;
+            z.ref_captured.fetch_add(captured ? 1 : 0, std::memory_order_relaxed);
+            CC::Count(CC::Pass::Particles, CC::Counter::DrawsReference, 1);
+            thread_local CC::DrawRecord described;
+            described = CC::DrawRecord{};
+            bool have = CP::DescribeNative(d, described), placeholder = false; // (after the reference: it compiled the variant if the module had none)
+            (have ? z.described : z.describe_refused).fetch_add(1, std::memory_order_relaxed);
+            if (!have) {
+                CP::NativeWhy w{};
+                if (!CP::CanDispatchNative(d, &w) && w == CP::NativeWhy::VariantMissing && captured) {
+                    described = CC::DrawRecord{};
+                    const std::array<u32, 8> words = {0x10u, d.x, d.y, d.z, 0u, 0u, 0xffffffffu, 0xffffffffu};
+                    described.SetState(words.data(), static_cast<u32>(words.size()));
+                    described.args = {d.x, d.y, 0, d.z, CC::ArgsKind::Dispatch};
+                    placeholder = true;
+                    z.variant_missing.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            const auto put = [](CC::PassRecord& out, const CC::DrawRecord& src) {
+                CC::DrawRecord& r = out.draws.emplace_back(src);
+                r.epoch = out.id.epoch;
+                r.frame = out.id.frame;
+                r.view = out.id.view;
+                r.pass_index = out.id.pass_index;
+                r.ordinal = static_cast<u32>(out.draws.size() - 1);
+            };
+            const bool paired = captured && (have || placeholder);
+            if (paired) {
+                put(ref_out, ref.draws[0]);
+                put(cand_out, described);
+            } else {
+                z.unresolved.fetch_add(1, std::memory_order_relaxed);
+            }
+            // the boundary: the candidate's effects over the copy against the legacy dispatch's context, every byte; the engine objects' words
+            const u8* live = reinterpret_cast<const u8*>(ctx);
+            u32 cand_word = 0, ref_word = 0;
+            if (std::memcmp(live, scratch.data(), PsCtxBytes) != 0) {
+                u32 at = 0;
+                while (at + 4 <= PsCtxBytes && std::memcmp(live + at, scratch.data() + at, 4) == 0) {
+                    at += 4;
+                }
+                std::memcpy(&cand_word, scratch.data() + at, 4);
+                std::memcpy(&ref_word, live + at, 4);
+                cand_word ^= 0x80000000u | at;
+                ref_word ^= 0x80000000u | at;
+                z.boundary_differs.fetch_add(1, std::memory_order_relaxed);
+                std::scoped_lock lock{z.mutex};
+                if (z.diff_offsets.size() < 64 || z.diff_offsets.contains(at)) {
+                    ++z.diff_offsets[at];
+                }
+            }
+            cand_out.effects.push_back(PsEffect(0x40000000u | 0x3c0000u, &cand_word, 4));
+            ref_out.effects.push_back(PsEffect(0x40000000u | 0x3c0000u, &ref_word, 4));
+            thread_local std::vector<u64> cand_words, ref_words;
+            cand_words.clear(), ref_words.clear();
+            for (const auto& [address, value] : writes) {
+                cand_words.insert(cand_words.end(), {address, u64{value}});
+                ref_words.insert(ref_words.end(), {address, u64{R<u32>(address)}});
+            }
+            if (cand_words != ref_words) {
+                z.object_words_differ.fetch_add(1, std::memory_order_relaxed);
+            }
+            cand_out.effects.push_back(PsEffect(0x40000000u | 0x3d0000u, cand_words.data(), static_cast<u32>(cand_words.size() * 8)));
+            ref_out.effects.push_back(PsEffect(0x40000000u | 0x3d0000u, ref_words.data(), static_cast<u32>(ref_words.size() * 8)));
+            ref_out.unresolved = cand_out.unresolved = !paired;
+            CC::Submit(CC::Side::Reference, std::move(ref_out));
+            CC::Submit(CC::Side::Candidate, std::move(cand_out));
+            if (have) {
+                CC::Count(CC::Pass::Particles, CC::Counter::ViewsEligible);
+                CC::Count(CC::Pass::Particles, CC::Counter::DrawsNative, 1);
+                CC::NoteCoverage(CC::Pass::Particles, 0, 1, true, 1);
+            } else {
+                CC::Fallback(CC::Pass::Particles, "vkb_describe_refused"); // (the reference ran: it was the fallback)
+                CC::NoteCoverage(CC::Pass::Particles, 0, 1, false, 0);
+            }
+        }
+    }
+    W<u64>(ctx + 0x508, 0);
+    W<u64>(ctx + 0x1988, 0);
+    W<u64>(ctx + 0x1990, 0);
+    W<u64>(ctx + 0x1998, 0);
+    W<u64>(ctx + 0x2098, 0);
+    W<u64>(ctx + 0x20a0, 0);
+}
+nlohmann::json ParticleTailReport() {
+    PsState& z = Ps();
+    const auto v = [](const std::atomic<u64>& a) { return a.load(std::memory_order_relaxed); };
+    nlohmann::json refusals = nlohmann::json::object(), offsets = nlohmann::json::object();
+    for (u32 w = 0; w < z.refusals.size(); ++w) {
+        if (const u64 n = v(z.refusals[w]); n != 0) {
+            refusals[PsWhy(static_cast<CP::NativeWhy>(w))] = n;
+        }
+    }
+    {
+        std::scoped_lock lock{z.mutex};
+        for (const auto& [at, n] : z.diff_offsets) {
+            offsets[fmt::format("{:#x}", at)] = n;
+        }
+    }
+    return {{"disabled_by_submit_failure", z.disabled.load()}, {"tails_by_family", v(z.tails)}, {"tails_engine", v(z.engine_tails)},
+            {"adapter_update_calls", v(z.adapter_updates)},
+            {"pilot", {{"dispatches_native", v(z.native)}, {"legacy_refused", v(z.legacy_refused)}, {"submit_failed", v(z.submit_failed)}, {"refusals", refusals}}},
+            {"verify", {{"reference_issued", v(z.ref_issued)}, {"reference_captured", v(z.ref_captured)}, {"candidate_described", v(z.described)},
+                        {"candidate_refused", v(z.describe_refused)}, {"candidate_variant_missing_as_mismatch", v(z.variant_missing)},
+                        {"unresolved", v(z.unresolved)}, {"boundary_context_differs", v(z.boundary_differs)}, {"boundary_first_differing_offsets", offsets},
+                        {"boundary_object_words_differ", v(z.object_words_differ)}}},
+            {"outcheck", {{"seen", v(z.oc_seen)}, {"sampled", v(z.oc_sampled)}, {"native", v(z.oc_native)}, {"aa_control", v(z.oc_aa)}, {"aborted", v(z.oc_aborted)}}}};
+}
+} // namespace
+
+u64 PS4_SYSV_ABI ParticleSimTail(GuestHooks::MidContext* c) {
+    if (!Core::Vkb::On() || !CC::PassOn(CC::Pass::Particles)) {
+        return 0; // (the engine's tail: the displaced instruction runs)
+    }
+    PsState& z = Ps();
+    const u64 sim = c->r15, rd = c->rax;
+    if (rd != R<u64>(Global(RenderDeviceGlobal)) || R<u64>(sim + 0x360) == 0) {
+        z.engine_tails.fetch_add(1, std::memory_order_relaxed);
+        return 0; // (not the shape read off the binary)
+    }
+    const bool family = !z.disabled.load(std::memory_order_relaxed) && CC::Live();
+    if (!family) {
+        CC::Fallback(CC::Pass::Particles, z.disabled.load() ? "family_disabled" : "live_off");
+    }
+    ParticleTail(sim, rd, family);
+    return Global(ParticleTailResume);
+}
+
 u64 PS4_SYSV_ABI LightCull(GuestHooks::MidContext* c) {
     SkyEnd(c); // S12's verify end sits at this address
     if (LegacyOn("LightCull") || !Core::Vkb::On()) {
@@ -5852,6 +6240,7 @@ nlohmann::json Report() {
             {"s20_temporal", {{"frames", s20_frames.load()}, {"forward", s20_forward.load()}, {"resolve", s20_resolve.load()}}},
             {"s19_transparents", {{"frames", s19_frames.load()}, {"callbacks", s19_callbacks.load()}, {"gpu_jobs", s19_gpu_jobs.load()}}},
             {"c8o_item_callbacks", ItemReport()},
+            {"c8p_particle_sim_tail", ParticleTailReport()},
             {"s18b_late_decals", {{"frames", s18b_frames.load()}, {"depth_flag", s18b_depth_flag.load()}, {"shadow_mask", s18b_shadow_mask.load()}, {"boxes", s18b_boxes.load()},
                                   {"forward", s18b_forward.load()}}},
             {"s18a_fog_apply", {{"frames", s18a_frames.load()}, {"applied", s18a_applied.load()}}},
