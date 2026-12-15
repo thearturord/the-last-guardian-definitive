@@ -4,6 +4,7 @@
 #pragma once
 
 #include <string_view>
+#include <nlohmann/json_fwd.hpp>
 #include "common/types.h"
 
 // Guest function hooks (x86_64 only).
@@ -78,6 +79,9 @@ u64 FaultStack(u32 index);
 
 /// Called once per presented frame: writes the call counts and recorded arguments.
 void OnFrame();
+
+/// C8 JS-layer census (TLG_C8_JS_CENSUS=1|2, debug, default off): the report of the debug server's /js_census (rows per inherited JS-layer function)
+[[nodiscard]] nlohmann::json JsCensusReport();
 
 /// A stub that a call hook can put in place of the return address of the hooked function: the function then returns into `exit_handler`
 /// (called with the return value registers saved; it returns the original return address). Created on first use.
