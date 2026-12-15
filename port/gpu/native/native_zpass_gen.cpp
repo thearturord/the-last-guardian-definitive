@@ -67,6 +67,8 @@
 #include "native/native_world.h"
 #include "native/native_site_gen.h"
 #include "native/native_c8.h"
+#include "native/native_guest.h"
+#include "native/native_special_table.h"
 #include "native/native_debug_server.h"
 #include "native/native_vkb_aa.h"
 #include "native/native_vkb_compute.h"
@@ -425,7 +427,7 @@ struct Target {
     // C8 special entries (TLG_C8_SPECIAL=1): the native resource set leaf of a special-entry batch calls the entry's resource table virtual (+ 0x58) into its
     // own block (dry) or the staging block (live): `special_table` counts those calls (adapter); the dry run keeps the block it got (`rs_block`, the buffer's
     // whole size: the virtual may write past the material's matrices) for the leaf verify's compare
-    u32 special_table{0};
+    u32 special_table{0}, special_table_native{0};
     bool rs_special{false};
     std::vector<u8> rs_block;
     // C8g (forward, render thread; null otherwise): the variant search of GenerateForward through the family (its port cache; FUN_01c822c0 on a miss, and
@@ -1316,6 +1318,32 @@ bool C8SpecialOn() {
 }
 constexpr u64 SpecialEntryClass = 0x26dbfc8; // (the vertex modifier entry's vtable, ghidra address)
 thread_local u32 t_c8_special_dry_calls = 0; // (C8 special entries: the entry's virtual called by a dry run on this thread; the families' decisions note them)
+/// C8r (native plan/c8/c8r-special-table-leaf.md): the entry's resource table virtual natively (SpecialTable::Body, native_special_table.h: 0x0198c800 and its
+/// snapshot 0x01d894e0 read off the code; offline bit-exact against the engine's machine code, c8r-tools/st_test.cpp) with TLG_C8_NATIVE_LEAVES=1 and
+/// TLG_C8_SPECIAL=1, when the entry's slot + 0x58 is that function. The leaf's remaining guest calls: FUN_01c59060 through HandleLookup (the lookup leaf's
+/// rules), the libc pthread_self / mutex lock / unlock imports for the two recursive locks, and a last reference's delete (slot + 0x10 or 0x01cd54c0), as
+/// every native engine-ownership leaf (native_guest.h).
+constexpr u64 FunctionSpecialTable = 0x0198c800;
+u64 HandleLookup(u64 render_device, u64 object);
+struct C8SpecialEnv {
+    u64 G(u64 g) { return Core::NativeGuest::Global(g); }
+    u64 Lookup(u64 table, u64 object) { return HandleLookup(table, object); }
+    u64 Tcb() { return Core::NativeGuest::GuestTcb(); }
+    u64 Self() { return Core::NativeGuest::CallA(Core::NativeGuest::PthreadSelf); }
+    void MutexLock(u64 m) { Core::NativeGuest::CallA(Core::NativeGuest::MutexLock, m); }
+    void MutexUnlock(u64 m) { Core::NativeGuest::CallA(Core::NativeGuest::MutexUnlock, m); }
+    void Release(u64 object) { Core::NativeGuest::Release(object); }
+};
+bool C8NativeLeavesOn();
+bool C8SpecialTableNative(u64 special) {
+    return C8NativeLeavesOn() && C8SpecialOn() && Core::NativeGuest::Vcall(special, 0x58) == Core::NativeGuest::Global(FunctionSpecialTable);
+}
+std::atomic<u64> c_special_table_native{0};
+u32 C8SpecialTableCall(u64 special, u64 out, u64 material, u32 mode) {
+    c_special_table_native.fetch_add(1, std::memory_order_relaxed);
+    C8SpecialEnv env;
+    return SpecialTable::Body(env, special, out, material, mode);
+}
 bool C8NativeLeavesOn() {
     static const bool on = [] { const char* e = std::getenv("TLG_C8_NATIVE_LEAVES"); return e != nullptr && e[0] == '1'; }();
     return on;
@@ -1327,7 +1355,8 @@ thread_local bool t_c8_native_lookup = false, t_c8_lookup_verify = false;
 thread_local u32 t_c8_lookup_native = 0, t_c8_lookup_engine = 0;
 struct C8LeafVerifyStats {
     std::atomic<u64> rs_compared{}, rs_ctx_differs{}, rs_device_differs{}, rs_not_modelled{};
-    std::atomic<u64> rs_special_compared{}, rs_special_table{}, rs_special_differs{}; // (C8 special entries: compared binds with the entry; of those, the entry's virtual answered; differing)
+    std::atomic<u64> rs_special_compared{}, rs_special_table{}, rs_special_differs{};
+    std::atomic<u64> table_compared{}, table_ret_differs{}, table_block_differs{}, table_tex_differs{}; // (C8r: the entry's virtual, native leaf against the engine's, per bind) // (C8 special entries: compared binds with the entry; of those, the entry's virtual answered; differing)
     std::atomic<u64> gb_compared{}, gb_ctx_differs{}, gb_device_differs{}, gb_not_modelled{};
     std::atomic<u64> pro_compared{}, pro_ctx_differs{}, pro_block_differs{}, pro_not_modelled{};
     std::atomic<u64> lookup_compared{}, lookup_differs{}, lookup_engine_only{};
@@ -2066,9 +2095,15 @@ void ResourceSetStep(Target& t, u64 rd, u64 material, u64 special, bool shadow_o
         struct {
             u64 block, textures;
         } args{reinterpret_cast<u64>(block), reinterpret_cast<u64>(slot.data())};
-        ++t.special_table;
-        t_c8_special_dry_calls += t.live ? 0u : 1u;
-        const u32 r = reinterpret_cast<u32(PS4_SYSV_ABI*)(u64, void*, u64, u64)>(R<u64>(R<u64>(special) + 0x58))(special, &args, material, 0);
+        u32 r = 0;
+        if (C8SpecialTableNative(special)) {
+            ++t.special_table_native; // (C8r: the virtual's native leaf, bit-exact offline against the engine's code)
+            r = C8SpecialTableCall(special, reinterpret_cast<u64>(&args), material, 0);
+        } else {
+            ++t.special_table;
+            t_c8_special_dry_calls += t.live ? 0u : 1u;
+            r = reinterpret_cast<u32(PS4_SYSV_ABI*)(u64, void*, u64, u64)>(R<u64>(R<u64>(special) + 0x58))(special, &args, material, 0);
+        }
         if (r != 0) {
             from_special = true;
             mask = r;
@@ -2429,6 +2464,49 @@ u32 C8LeafBufferDiff(u64 buffer, u32 size, s64 version_before, u32 stamp, const 
     }
     return 0;
 }
+/// C8r leaf verify (verify's live run, TLG_C8_NATIVE_LEAVES=1 + TLG_C8_SPECIAL=1): the entry's virtual run twice from the same inputs, the native leaf and
+/// the engine's, each into its own copy of the staging block and its own texture table (pre-filled with the default, as the bind does); the return value,
+/// the block's first 0x50 bytes (what mode 0 writes) and the eight slots compared. The bind then calls the engine's a third time (the reference).
+void C8LeafVerifyTable(u64 rd, u64 special, u64 material) {
+    C8LeafVerifyStats& v = C8LeafV();
+    const u64 rd2910 = rd + 0x2910;
+    const u64 buffer = R<u64>(rd2910 + 0xef0);
+    const u32 bytes = buffer != 0 ? std::min<u32>(R<u32>(buffer + 0x180), 0x1000) : 0x80;
+    thread_local std::array<u8, 0x1000> block_n, block_e;
+    std::memcpy(block_n.data(), reinterpret_cast<const void*>(rd2910 + 0xe80), bytes);
+    std::memcpy(block_e.data(), reinterpret_cast<const void*>(rd2910 + 0xe80), bytes);
+    const u64 table = R<u64>(Global(GlobalObjectTable));
+    const u64 list = R<u64>(R<u64>(Global(GlobalContext)) + 0x38);
+    std::array<u64, 8> tex_n, tex_e;
+    tex_n.fill(RenderDataOf(table, R<u64>(list + 0x30)));
+    tex_e = tex_n;
+    struct {
+        u64 block, textures;
+    } out_n{reinterpret_cast<u64>(block_n.data()), reinterpret_cast<u64>(tex_n.data())}, out_e{reinterpret_cast<u64>(block_e.data()), reinterpret_cast<u64>(tex_e.data())};
+    const u32 rn = C8SpecialTableCall(special, reinterpret_cast<u64>(&out_n), material, 0);
+    const u32 re = reinterpret_cast<u32(PS4_SYSV_ABI*)(u64, void*, u64, u64)>(R<u64>(R<u64>(special) + 0x58))(special, &out_e, material, 0);
+    v.table_compared.fetch_add(1, std::memory_order_relaxed);
+    if (rn != re) {
+        v.table_ret_differs.fetch_add(1, std::memory_order_relaxed);
+        C8LeafDiffer("special_table", "ret", rn ^ re);
+    }
+    if (std::memcmp(block_n.data(), block_e.data(), std::min<u32>(bytes, 0x50)) != 0) {
+        u32 at = 0;
+        while (block_n[at] == block_e[at]) {
+            ++at;
+        }
+        v.table_block_differs.fetch_add(1, std::memory_order_relaxed);
+        C8LeafDiffer("special_table", "block", at);
+    }
+    if (tex_n != tex_e) {
+        u32 at = 0;
+        while (tex_n[at] == tex_e[at]) {
+            ++at;
+        }
+        v.table_tex_differs.fetch_add(1, std::memory_order_relaxed);
+        C8LeafDiffer("special_table", "slot", at);
+    }
+}
 void C8LeafVerifyRs(Target& t, u64 rd, u64 material, u64 special) {
     C8LeafVerifyStats& v = C8LeafV();
     const u64 rd2910 = rd + 0x2910;
@@ -2449,6 +2527,9 @@ void C8LeafVerifyRs(Target& t, u64 rd, u64 material, u64 special) {
     const s64 version_before = buffer != 0 ? R<s64>(buffer + 0x160) : 0;
     ++t.engine_rs;
     t.special_table += d.special_table; // (C8 special entries: the native leaf's call of the entry's virtual over the copy)
+    if (special != 0 && C8SpecialTableNative(special)) {
+        C8LeafVerifyTable(rd, special, material); // (C8r: the virtual itself, native against the engine's)
+    }
     reinterpret_cast<GuestBind>(Global(FunctionBindResources))(rd2910, reinterpret_cast<u64>(t.base), material, special);
     if ((special != 0 && !C8SpecialOn()) || d.c8_unmodelled || lookup_failed) {
         v.rs_not_modelled.fetch_add(1, std::memory_order_relaxed);
@@ -2594,6 +2675,9 @@ nlohmann::json C8LeafReport() {
             {"verify_resource_set_FUN_01c92f30", {{"compared", g(v.rs_compared)}, {"ctx_differs", g(v.rs_ctx_differs)}, {"device_differs", g(v.rs_device_differs)},
                                                    {"not_modelled", g(v.rs_not_modelled)}, {"special_compared", g(v.rs_special_compared)},
                                                    {"special_by_entry_table", g(v.rs_special_table)}, {"special_differs", g(v.rs_special_differs)}}},
+            {"special_table_0198c800", {{"native_calls", c_special_table_native.load(std::memory_order_relaxed)}, {"verify_compared", g(v.table_compared)},
+                                        {"verify_ret_differs", g(v.table_ret_differs)}, {"verify_block_differs", g(v.table_block_differs)},
+                                        {"verify_slot_differs", g(v.table_tex_differs)}}},
             {"verify_group_bind_FUN_01ee4e50", {{"compared", g(v.gb_compared)}, {"ctx_differs", g(v.gb_ctx_differs)}, {"device_differs", g(v.gb_device_differs)},
                                                  {"not_modelled", g(v.gb_not_modelled)}}},
             {"verify_forward_prologue_FUN_01c710f0", {{"compared", g(v.pro_compared)}, {"ctx_differs", g(v.pro_ctx_differs)},
