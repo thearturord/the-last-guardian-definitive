@@ -312,6 +312,7 @@ struct PortUnit {
         NativeWhy refused{NativeWhy::Count}; ///< Count: accepted
     };
     std::unordered_map<u64, std::vector<VariantEntry>> variants;
+    std::unordered_map<u64, u64> classes; ///< r3g13: a shader resource object's class (ObjectClassMemo: what of it the variant depends on), once per unit
 };
 struct PortDraw {
     std::shared_ptr<const PortUnit> unit;
@@ -6662,19 +6663,23 @@ bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
     const auto vref = [&](const ObjectRef& r) { vw.push_back(r.object), vw.push_back(r.id); };
     vw.push_back(u64{desc.kind} | u64{desc.rtv_count} << 8 | u64{desc.vertex_count} << 16 | u64{desc.index.format} << 24 | u64{desc.index.type} << 40 |
                  u64{desc.args_offset & 3} << 48 | u64{desc.index.view.object != 0} << 56 | u64{desc.args.object != 0} << 57);
+    // r3g13: what the pipeline depends on: the shaders, fetch, layout, fixed state, the targets, and each shader resource slot's object CLASS (its format,
+    // kind, resource kind: ObjectClassMemo, once per object per unit), not the object: draws binding other objects of the same classes share the variant
     vref(desc.vs), vref(desc.ps);
     vw.push_back(desc.fetch), vw.push_back(desc.input_layout), vw.push_back(reinterpret_cast<u64>(desc.fixed));
-    for (const ObjectRef& r : desc.rtv) {
-        vref(r);
+    for (u32 cb = 0; cb < 8; ++cb) {
+        if (cb < desc.rtv_count || cb == 7) {
+            vref(desc.rtv[cb]);
+        }
     }
     vref(desc.dsv);
-    if (desc.slot_set) {
-        vw.push_back(reinterpret_cast<u64>(desc.slot_set.get())), vw.push_back(desc.slot_set->hash);
-    } else {
-        for (const SlotBinding& b : SlotsOf(desc)) {
-            if (b.kind == 1) {
-                vw.push_back(u64{b.stage} << 16 | b.slot), vref(b.object);
+    for (const SlotBinding& b : SlotsOf(desc)) {
+        if (b.kind == 1) {
+            auto [it, made] = unit.classes.try_emplace(b.object.object, 0);
+            if (made) {
+                it->second = ObjectClassMemo(b.object.object);
             }
+            vw.push_back(u64{b.stage} << 16 | b.slot), vw.push_back(it->second);
         }
     }
     u64 vh = 0xcbf29ce484222325ull;

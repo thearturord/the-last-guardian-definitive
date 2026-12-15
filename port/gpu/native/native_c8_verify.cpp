@@ -134,6 +134,7 @@ struct Entry {
     u64 token{};
     u64 fd{};             ///< RenderFrameData at the reservation (the light mask must be in the same rendered frame)
     std::shared_ptr<std::atomic<u8>> fill; ///< Fill (null: the earlier flow, where the snapshot was taken before the entry existed)
+    u32 rx{}, ry{}, rw{}, rh{}; ///< r3g13: the slot's viewport in the atlas (rw 0: unknown: the whole image)
 };
 struct Record {
     u64 tag{}, frame{}, seq{};
@@ -159,6 +160,7 @@ struct Sample {
     std::shared_ptr<std::atomic<u8>> fill; ///< the reservation's fill state (null: taken before)
     u64 legacy{};      ///< r3g10: the legacy snapshot's handle (its Put may have run before its Take in stream order)
     u64 slot_diff{};   ///< r3g12: the legacy slot against the native slot (O::SnapshotDiff; 0: none)
+    u32 rx{}, ry{}, rw{}, rh{}; ///< r3g13: the slot's rectangle the dual run changed (rw 0: the whole image)
     u64 probe{};       ///< (P, r3p8) the one-texel probe of the slot after the clear control (0: none)
     u32 probe_expect{}; ///< its expected bits (the clear value)
 };
@@ -366,6 +368,7 @@ void Tolerant(const O::PlaneView& v) {
                             {"control", ControlNames[static_cast<size_t>(it->second.control)]}, {"outcome", outcome}, {"eligible", rec.eligible},
                             {"footprint", rec.changed_vs_before}, {"not_eligible", rec.not_eligible != nullptr ? rec.not_eligible : ""},
                             {"exact", rec.exact}, {"pass", rec.pass}, {"probe", rec.probe}, {"diff", rec.diff}, {"slot_diff", rec.slot_diff},
+                            {"slot_rect", it->second.rw != 0 ? fmt::format("({},{}) {}x{}", it->second.rx, it->second.ry, it->second.rw, it->second.rh) : std::string{"whole image"}},
                             {"fill", it->second.fill == nullptr ? "n/a" : it->second.fill->load() == static_cast<u8>(Fill::Taken) ? "taken"
                                                                          : it->second.fill->load() == static_cast<u8>(Fill::Skipped) ? "skipped" : "pending"}});
         while (s.checks.size() > 96) {
@@ -382,6 +385,10 @@ void Tolerant(const O::PlaneView& v) {
                             : sd.differing == 0 ? fmt::format("slots equal ({}x{}x{})", sd.width, sd.height, sd.layers)
                             : fmt::format("{} of {} slot texels differ, box ({},{})..({},{}); legacy clear / native drawn {}, native clear / legacy drawn {}, both drawn {}, max {:.5f}",
                                           sd.differing, sd.texels, sd.x0, sd.y0, sd.x1, sd.y1, sd.a_clear_b_drawn, sd.b_clear_a_drawn, sd.both_drawn, sd.max_abs);
+            if (sd.outside != 0) {
+                rec.slot_diff += fmt::format("; outside the slot rectangle {} differ, box ({},{})..({},{}) (other atlas regions: not compared by the dual run)",
+                                             sd.outside, sd.ox0, sd.oy0, sd.ox1, sd.oy1);
+            }
             ++s.slot_diffs[sd.a_untaken ? "legacy_not_taken" : sd.differing == 0 ? "slots_equal" : sd.both_drawn > sd.a_clear_b_drawn + sd.b_clear_a_drawn ? "both_drew_different_depth"
                                                                                                                                                          : "caster_in_one_only"];
             break;
@@ -490,6 +497,9 @@ void RegisterEndpoint() {
 
 // ------------------------------------------------------------------------------------------------ spot side, preferred flow
 SpotDecision KickDecide(u32 slot, u64 seq, u64 dsv_view_id) {
+    return KickDecide(slot, seq, dsv_view_id, 0, 0, 0, 0);
+}
+SpotDecision KickDecide(u32 slot, u64 seq, u64 dsv_view_id, u32 rx, u32 ry, u32 rw, u32 rh) {
     SpotDecision d{};
     if (slot == 0 && Cfg().readers) { // r3g6: which bindings read the slot's image this frame and the next (the consumer search)
         RegisterEndpoint();
@@ -522,6 +532,9 @@ SpotDecision KickDecide(u32 slot, u64 seq, u64 dsv_view_id) {
     d.token = s.next_token++;
     Entry e{.frame = f, .handle = handle, .dsv_view_id = dsv_view_id, .seq = seq, .control = control};
     e.token = d.token, e.fd = Core::NativeRenderFrame::RenderFrameData();
+    if (rw != 0 && rh != 0) {
+        e.rx = rx, e.ry = ry, e.rw = rw, e.rh = rh;
+    }
     e.fill = std::make_shared<std::atomic<u8>>(static_cast<u8>(Fill::Pending));
     ReplaceEntry(s, slot, std::move(e));
     return d;
@@ -753,7 +766,7 @@ void ConsumerDownstream(Consumer consumer, u32 index, u64 atlas_srv_view_id, std
     u64 slot_diff = 0;
     if (e.control == Control::None) { // r3g12: an uncontrolled check: its inputs compared (legacy slot against native slot)
         const char* dwhy = nullptr;
-        slot_diff = O::SnapshotDiff(e.handle, native_save, queue, dwhy);
+        slot_diff = O::SnapshotDiffRect(e.handle, native_save, e.rx, e.ry, e.rw, e.rh, queue, dwhy);
         if (slot_diff == 0) {
             Skip(dwhy != nullptr ? dwhy : "slot_diff_refused");
         }
@@ -762,7 +775,8 @@ void ConsumerDownstream(Consumer consumer, u32 index, u64 atlas_srv_view_id, std
     {
         std::scoped_lock lock{s.m};
         tag = s.next_tag++;
-        s.samples[tag] = Sample{.frame = f, .seq = e.seq, .slot = index, .control = e.control, .fill = e.fill, .legacy = e.handle, .slot_diff = slot_diff};
+        s.samples[tag] = Sample{.frame = f, .seq = e.seq, .slot = index, .control = e.control, .fill = e.fill, .legacy = e.handle, .slot_diff = slot_diff,
+                                .rx = e.rx, .ry = e.ry, .rw = e.rw, .rh = e.rh};
         while (s.samples.size() > 64) {
             s.samples.erase(s.samples.begin());
         }
@@ -786,7 +800,8 @@ void ConsumerDownstream(Consumer consumer, u32 index, u64 atlas_srv_view_id, std
         ++s.skipped[reason];
     };
     // R: the consumer over the legacy slot (RepeatNative: over the native slot too)
-    if (!O::SnapshotPut(e.control == Control::RepeatNative ? native_save : e.handle, e.dsv_view_id, true, 0, 0, queue, why)) {
+    // (r3g13: only the slot's rectangle: everything else of the atlas stays the native snapshot's, the same for R and N)
+    if (!O::SnapshotPutRect(e.control == Control::RepeatNative ? native_save : e.handle, e.dsv_view_id, true, 0, 0, e.rx, e.ry, e.rw, e.rh, queue, why)) {
         fail("put_legacy_refused");
     } else if (!draw(ctx, false)) {
         fail("draw_failed_reference");
@@ -795,17 +810,22 @@ void ConsumerDownstream(Consumer consumer, u32 index, u64 atlas_srv_view_id, std
     // N: the consumer over the native slot; a control changes the slot or the lookup on purpose (N only)
     const s32 shift = e.control == Control::Shift ? cfg.shift : 0;
     bool restore = shift != 0;
-    if (!O::SnapshotPut(native_save, e.dsv_view_id, true, shift, 0, queue, why)) {
+    if (!O::SnapshotPut(native_save, e.dsv_view_id, true, 0, 0, queue, why)) { // (the whole native image back: R's rectangle undone)
         fail("put_native_refused");
+    } else if (shift != 0 && !O::SnapshotPutRect(native_save, e.dsv_view_id, true, shift, 0, e.rx, e.ry, e.rw, e.rh, queue, why)) { // (the shift inside the slot)
+        fail("put_shift_refused");
     }
     if (ok && (e.control == Control::ClearOne || e.control == Control::ClearZero)) {
         restore = true;
         const float value = e.control == Control::ClearOne ? 1.0f : 0.0f;
-        if (!O::ImageClearDepth(e.dsv_view_id, value, queue, why)) {
+        const bool cleared = e.rw != 0 ? O::ImageFillDepthRect(e.dsv_view_id, value, e.rx, e.ry, e.rw, e.rh, queue, why) // r3g13: the slot only
+                                       : O::ImageClearDepth(e.dsv_view_id, value, queue, why);
+        if (!cleared) {
             fail("clear_refused");
         } else {
             // (P, r3p8) self-check: one texel of the slot image right after the clear (stream order: before the N draws); the compare reads it back
-            const u64 probe = O::ImageProbeTexel(e.dsv_view_id, 32768, 32768, queue, why);
+            const u64 probe = e.rw != 0 ? O::ImageProbeTexelXY(e.dsv_view_id, e.rx + e.rw / 2, e.ry + e.rh / 2, queue, why)
+                                        : O::ImageProbeTexel(e.dsv_view_id, 32768, 32768, queue, why);
             std::scoped_lock lock{s.m};
             if (auto it = s.samples.find(tag); it != s.samples.end()) {
                 it->second.probe = probe;

@@ -606,6 +606,10 @@ void Skip(const char* why);
 /// Put: the snapshot into `view_id`'s image (same format, extent and layers, else false), shifted by (dx, dy) texels (a control: the uncovered strip keeps what the
 /// image held). Both aspects of a depth-stencil image.
 [[nodiscard]] bool SnapshotPut(u64 handle, u64 view_id, bool depth, s32 dx, s32 dy, u32 queue, const char*& why);
+/// r3g13: a Put into the destination's rectangle only (its source shifted by dx / dy, clipped); the rest of the image is untouched (rw / rh 0: SnapshotPut)
+[[nodiscard]] bool SnapshotPutRect(u64 handle, u64 view_id, bool depth, s32 dx, s32 dy, u32 rx, u32 ry, u32 rw, u32 rh, u32 queue, const char*& why);
+/// r3g13: the depth of the rectangle set to `depth` (the slot-only clear controls), on `queue`
+[[nodiscard]] bool ImageFillDepthRect(u64 view_id, float depth, u32 rx, u32 ry, u32 rw, u32 rh, u32 queue, const char*& why);
 /// r3g10: a Put of this snapshot ran (on the GPU timeline's recording) before its Take was made: it copied nothing (the reader saw what the image held)
 [[nodiscard]] bool SnapshotPutRanUntaken(u64 handle);
 /// The snapshot was taken from the image `view_id` resolves to now (same Vulkan image, mip and first layer)
@@ -621,6 +625,8 @@ void SnapshotDrop(u64 handle);
 /// (fx, fy): its position as fractions of the extent in 1/65536 (32768, 32768: the centre).
 /// The verification's self-check that a Put / clear reached the image the consumer reads. 0: refused (`why`).
 [[nodiscard]] u64 ImageProbeTexel(u64 view_id, u32 fx, u32 fy, u32 queue, const char*& why);
+/// r3g13: the same at texel (x, y) (clamped to the image)
+[[nodiscard]] u64 ImageProbeTexelXY(u64 view_id, u32 x, u32 y, u32 queue, const char*& why);
 enum class ProbeState : u8 { Pending, Ready, Lost };
 /// The probe's 32 bits once the GPU passed its copy (Ready); Lost: the slot was reused (more than 256 probes in flight) or the handle is unknown
 [[nodiscard]] ProbeState ImageProbeResult(u64 handle, u32& bits);
@@ -633,8 +639,12 @@ struct SnapDiff {
     u32 x0{}, y0{}, x1{}, y1{};      ///< the differing texels' box (valid when differing != 0)
     u64 a_clear_b_drawn{}, b_clear_a_drawn{}, both_drawn{}; ///< by the clear values 0.0 / 1.0: a caster in one only, or both drew different depths
     float max_abs{};
+    u64 outside{}; ///< r3g13: differing texels outside the rectangle (not counted above); their box
+    u32 ox0{~0u}, oy0{~0u}, ox1{}, oy1{};
 };
 [[nodiscard]] u64 SnapshotDiff(u64 a, u64 b, u32 queue, const char*& why);
+/// r3g13: the same with the slot's rectangle: `differing` and the classes count inside it, `outside` the rest
+[[nodiscard]] u64 SnapshotDiffRect(u64 a, u64 b, u32 rx, u32 ry, u32 rw, u32 rh, u32 queue, const char*& why);
 [[nodiscard]] ProbeState SnapshotDiffResult(u64 id, SnapDiff& out); ///< Ready: `out` filled and the readback freed
 [[nodiscard]] nlohmann::json SnapshotReport();
 } // namespace Outcheck

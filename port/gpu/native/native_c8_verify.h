@@ -57,6 +57,10 @@ struct SpotDecision {
 /// ParKick (render thread), the S1 view of `slot`, publication seq `seq`, its depth view: the decision for this instance (carry it in the ParTask). On a
 /// downstream frame the legacy snapshot is reserved here, so the light mask later in the frame needs no wait.
 [[nodiscard]] SpotDecision KickDecide(u32 slot, u64 seq, u64 dsv_view_id);
+/// r3g13: the same with the slot's viewport rectangle in the atlas image (SpotViewInput::atlas_rect: x, y, w, h). The dual run then changes only that
+/// rectangle: R gets the legacy slot there, everything else of the atlas is the native snapshot's for both runs; the clear and shift controls stay inside
+/// it; the slot diff counts inside and outside apart. Without it (w or h 0) the whole image, as before.
+[[nodiscard]] SpotDecision KickDecide(u32 slot, u64 seq, u64 dsv_view_id, u32 rx, u32 ry, u32 rw, u32 rh);
 /// Worker, the legacy run done (its targets hold the legacy output; before Outcheck::Reference): fills the reservation (in this worker's placeholder)
 void LegacySlotDoneFor(const SpotDecision& d, u64 dsv_view_id);
 /// Worker: the instance's outcheck did not happen (Begin refused, the legacy run faulted). Call it before the placeholder closes.

@@ -7475,6 +7475,7 @@ struct SnapJob final : Job {
     Saved src, dst;         ///< take: src = the engine's, dst = the snapshot's entry; put: src = the snapshot's, dst = the engine's target
     bool fresh{};
     s32 dx{}, dy{};
+    u32 rx{}, ry{}, rw{}, rh{}; ///< r3g13: a put limited to this rectangle of the destination (rw 0: the whole image, shifted by dx / dy as before)
     bool ran{};
     void Run(vk::CommandBuffer cmd) override {
         ran = true;
@@ -7505,7 +7506,19 @@ struct SnapJob final : Job {
             cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_general});
         }
         const u32 ax = static_cast<u32>(std::abs(dx)), ay = static_cast<u32>(std::abs(dy));
-        if (ax < src.width && ay < src.height) {
+        if (!take && rw != 0) { // r3g13: only the rectangle (its source shifted by dx / dy, clipped to the image); the rest of the target is left as it is
+            const s64 W = src.width, H = src.height;
+            const s64 x0 = std::max<s64>({rx, dx, 0}), x1 = std::min<s64>({s64{rx} + rw, W, W + dx});
+            const s64 y0 = std::max<s64>({ry, dy, 0}), y1 = std::min<s64>({s64{ry} + rh, H, H + dy});
+            if (x1 > x0 && y1 > y0) {
+                const vk::ImageCopy region{.srcSubresource = {src.aspect, 0, 0, src.layers},
+                                           .srcOffset = {static_cast<s32>(x0 - dx), static_cast<s32>(y0 - dy), 0},
+                                           .dstSubresource = EngineLayers(dst, dst.aspect),
+                                           .dstOffset = {static_cast<s32>(x0), static_cast<s32>(y0), 0},
+                                           .extent = {static_cast<u32>(x1 - x0), static_cast<u32>(y1 - y0), EngineDepth(src)}};
+                cmd.copyImage(from, vk::ImageLayout::eGeneral, to, vk::ImageLayout::eGeneral, region);
+            }
+        } else if (ax < src.width && ay < src.height) {
             const vk::ImageSubresourceLayers engine_take = EngineLayers(src, src.aspect), ours{src.aspect, 0, 0, src.layers},
                 engine_put = EngineLayers(dst, dst.aspect);
             const vk::ImageCopy region{.srcSubresource = take ? engine_take : ours,
@@ -7674,6 +7687,9 @@ bool ImageClearDepth(u64 view_id, float depth, u32 queue, const char*& why) {
     return true;
 }
 bool SnapshotPut(u64 handle, u64 view_id, bool depth, s32 dx, s32 dy, u32 queue, const char*& why) {
+    return SnapshotPutRect(handle, view_id, depth, dx, dy, 0, 0, 0, 0, queue, why);
+}
+bool SnapshotPutRect(u64 handle, u64 view_id, bool depth, s32 dx, s32 dy, u32 rx, u32 ry, u32 rw, u32 rh, u32 queue, const char*& why) {
     State& s = O();
     Saved t;
     if (!Describe(Target{.view_id = view_id, .depth = depth}, t, why) || t.is_buffer) {
@@ -7699,8 +7715,99 @@ bool SnapshotPut(u64 handle, u64 view_id, bool depth, s32 dx, s32 dy, u32 queue,
         job->src = src, job->dst = t;
     }
     job->handle = handle, job->take = false, job->dx = dx, job->dy = dy;
+    job->rx = rx, job->ry = ry, job->rw = rh != 0 ? rw : 0, job->rh = rh;
     PutSnapJob(std::move(job), queue);
     c_snap_put.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+// r3g13: a depth rectangle filled with one value (the slot-only clear controls): a staging buffer of the value copied into the rectangle
+namespace {
+struct FillBuffer {
+    VkBuffer buffer{VK_NULL_HANDLE};
+    VmaAllocation allocation{};
+    u64 value{}; ///< the timeline value of the copy that read it (0: not recorded yet)
+};
+std::vector<FillBuffer> fill_buffers; ///< (O().mutex) freed once the GPU passed them
+struct FillJob final : Job {
+    Saved t;
+    VkBuffer buffer{};
+    u32 rx{}, ry{}, rw{}, rh{};
+    u64 index{};
+    void Run(vk::CommandBuffer cmd) override {
+        Hazard(cmd, {ImageUse(t.image, true)});
+        const vk::BufferImageCopy region{.bufferOffset = 0, .bufferRowLength = 0, .bufferImageHeight = 0, .imageSubresource = EngineLayers(t, vk::ImageAspectFlagBits::eDepth),
+                                         .imageOffset = {static_cast<s32>(rx), static_cast<s32>(ry), 0}, .imageExtent = {rw, rh, EngineDepth(t)}};
+        cmd.copyBufferToImage(vk::Buffer{buffer}, t.image, vk::ImageLayout::eGeneral, region);
+        const u64 value = RecordingValue();
+        State& s = O();
+        std::scoped_lock lock{s.mutex};
+        for (FillBuffer& f : fill_buffers) {
+            if (f.buffer == buffer) {
+                f.value = value;
+            }
+        }
+    }
+};
+} // namespace
+bool ImageFillDepthRect(u64 view_id, float depth, u32 rx, u32 ry, u32 rw, u32 rh, u32 queue, const char*& why) {
+    State& s = O();
+    if (instance == nullptr || !Ready()) {
+        why = "stream_not_ready";
+        return false;
+    }
+    Saved t;
+    if (!Describe(Target{.view_id = view_id, .depth = true}, t, why) || t.is_buffer) {
+        return false;
+    }
+    rw = rx < t.width ? std::min(rw, t.width - rx) : 0, rh = ry < t.height ? std::min(rh, t.height - ry) : 0;
+    if (rw == 0 || rh == 0) {
+        why = "fill_rect_empty";
+        return false;
+    }
+    const bool d16 = t.format == vk::Format::eD16Unorm;
+    const u64 texel = d16 ? 2 : 4, bytes = u64{rw} * rh * t.layers * texel;
+    auto job = std::make_unique<FillJob>();
+    {
+        std::scoped_lock lock{s.mutex};
+        const u64 done = CompletedValue();
+        for (auto it = fill_buffers.begin(); it != fill_buffers.end();) { // (the ones the GPU passed)
+            if (it->value != 0 && it->value <= done) {
+                vmaDestroyBuffer(instance->GetAllocator(), it->buffer, it->allocation);
+                it = fill_buffers.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        const VkBufferCreateInfo bci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
+        VmaAllocationCreateInfo alloc{};
+        alloc.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+        alloc.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        VmaAllocationInfo info{};
+        FillBuffer f;
+        if (vmaCreateBuffer(instance->GetAllocator(), &bci, &alloc, &f.buffer, &f.allocation, &info) != VK_SUCCESS || info.pMappedData == nullptr) {
+            why = "fill_buffer_failed";
+            return false;
+        }
+        u8* p = static_cast<u8*>(info.pMappedData);
+        if (d16) {
+            const u16 v = static_cast<u16>(std::clamp(depth, 0.0f, 1.0f) * 65535.0f + 0.5f);
+            for (u64 i = 0; i < bytes / 2; ++i) {
+                std::memcpy(p + i * 2, &v, 2);
+            }
+        } else {
+            for (u64 i = 0; i < bytes / 4; ++i) {
+                std::memcpy(p + i * 4, &depth, 4);
+            }
+        }
+        vmaFlushAllocation(instance->GetAllocator(), f.allocation, 0, VK_WHOLE_SIZE);
+        fill_buffers.push_back(f);
+        job->t = t, job->buffer = f.buffer, job->rx = rx, job->ry = ry, job->rw = rw, job->rh = rh;
+    }
+    const Core::Vkb::QueueScope scope{queue};
+    job->work = Work::Other;
+    job->no_prerecord = true;
+    Enqueue(std::move(job));
+    c_snap_cleared.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 bool SnapshotSameImage(u64 handle, u64 view_id, bool depth) {
@@ -7754,7 +7861,14 @@ struct ProbeJob final : Job {
     }
 };
 } // namespace
+u64 ProbeTexelImpl(u64 view_id, u32 fx, u32 fy, bool absolute, u32 queue, const char*& why);
 u64 ImageProbeTexel(u64 view_id, u32 fx, u32 fy, u32 queue, const char*& why) {
+    return ProbeTexelImpl(view_id, fx, fy, false, queue, why);
+}
+u64 ImageProbeTexelXY(u64 view_id, u32 x, u32 y, u32 queue, const char*& why) {
+    return ProbeTexelImpl(view_id, x, y, true, queue, why);
+}
+u64 ProbeTexelImpl(u64 view_id, u32 fx, u32 fy, bool absolute, u32 queue, const char*& why) {
     State& s = O();
     if (instance == nullptr || !Ready()) {
         why = "stream_not_ready";
@@ -7786,7 +7900,8 @@ u64 ImageProbeTexel(u64 view_id, u32 fx, u32 fy, u32 queue, const char*& why) {
         const u64 handle = probes.next++;
         const u32 slot = static_cast<u32>(handle % ProbeSlots);
         probes.handle[slot] = handle, probes.value[slot] = 0;
-        const u32 x = static_cast<u32>((u64{std::min<u32>(fx, 0xffff)} * t.width) >> 16), y = static_cast<u32>((u64{std::min<u32>(fy, 0xffff)} * t.height) >> 16);
+        const u32 x = absolute ? fx : static_cast<u32>((u64{std::min<u32>(fx, 0xffff)} * t.width) >> 16),
+                  y = absolute ? fy : static_cast<u32>((u64{std::min<u32>(fy, 0xffff)} * t.height) >> 16);
         job->t = t, job->x = std::min(x, t.width - 1), job->y = std::min(y, t.height - 1), job->slot = slot, job->handle = handle;
     }
     const u64 handle = job->handle;
@@ -7821,6 +7936,7 @@ struct DiffEntry {
     u32 width{}, height{}, layers{}, texel{};
     vk::Format format{};
     bool a_untaken{};
+    u32 rx{}, ry{}, rw{}, rh{}; ///< r3g13: the slot's rectangle (rw 0: the whole image is "inside")
 };
 std::map<u64, DiffEntry> diffs; ///< (O().mutex)
 u64 next_diff = 1;
@@ -7869,6 +7985,9 @@ float DepthAt(vk::Format f, const u8* p) {
 }
 } // namespace
 u64 SnapshotDiff(u64 a, u64 b, u32 queue, const char*& why) {
+    return SnapshotDiffRect(a, b, 0, 0, 0, 0, queue, why);
+}
+u64 SnapshotDiffRect(u64 a, u64 b, u32 rx, u32 ry, u32 rw, u32 rh, u32 queue, const char*& why) {
     State& s = O();
     if (instance == nullptr || !Ready()) {
         why = "stream_not_ready";
@@ -7911,6 +8030,7 @@ u64 SnapshotDiff(u64 a, u64 b, u32 queue, const char*& why) {
         e.mapped = static_cast<const u8*>(info.pMappedData);
         ++sa->second.pending, ++sb->second.pending; // (kept until the copy is recorded)
         job->id = next_diff++, job->a = a, job->b = b;
+        e.rx = rx, e.ry = ry, e.rw = rh != 0 ? rw : 0, e.rh = rh;
         diffs.emplace(job->id, e);
     }
     const u64 id = job->id;
@@ -7936,6 +8056,9 @@ ProbeState SnapshotDiffResult(u64 id, SnapDiff& out) {
         diffs.erase(it);
     }
     out = SnapDiff{.a_untaken = e.a_untaken, .width = e.width, .height = e.height, .layers = e.layers, .texels = u64{e.width} * e.height * e.layers};
+    if (e.rw != 0) {
+        out.texels = u64{e.rw} * e.rh * e.layers;
+    }
     u32 x0 = ~0u, y0 = ~0u, x1 = 0, y1 = 0;
     const u64 plane = u64{e.width} * e.height;
     for (u64 i = 0; i < out.texels; ++i) {
@@ -7943,6 +8066,14 @@ ProbeState SnapshotDiffResult(u64 id, SnapDiff& out) {
         const u8* pb = e.mapped + e.bytes + i * e.texel;
         if (std::memcmp(pa, pb, e.texel) == 0) {
             continue;
+        }
+        if (e.rw != 0) { // r3g13: differences outside the slot's rectangle counted apart (other lights' regions: not this slot's contents)
+            const u32 x = static_cast<u32>(i % e.width), y = static_cast<u32>((i % plane) / e.width);
+            if (x < e.rx || y < e.ry || x >= e.rx + e.rw || y >= e.ry + e.rh) {
+                ++out.outside;
+                out.ox0 = std::min(out.ox0, x), out.oy0 = std::min(out.oy0, y), out.ox1 = std::max(out.ox1, x), out.oy1 = std::max(out.oy1, y);
+                continue;
+            }
         }
         ++out.differing;
         const float da = DepthAt(e.format, pa), db = DepthAt(e.format, pb);

@@ -14114,7 +14114,7 @@ bool SpotViewKick(ParTask& task, u64 rd, u64 desc, u64 ctx, u32 view, u8 mode) {
         // C8v (revision after sv4ds): want / control / keep_legacy decided here, and on a downstream frame the legacy snapshot reserved, so the light
         // mask later in this frame needs no wait (outcheck mode only: no other mode makes both the legacy and the native slot). The plan's slot, version
         // and depth view are the input's (BuildSpotPlan copies them).
-        task.view_verify = Core::C8::Verify::KickDecide(input->slot, input->version.seq, input->dsv.id);
+        task.view_verify = Core::C8::Verify::KickDecide(input->slot, input->version.seq, input->dsv.id, input->atlas_rect.x, input->atlas_rect.y, input->atlas_rect.w, input->atlas_rect.h);
         struct SwapArgs {
             u64 rd, other;
             u32 slot;
