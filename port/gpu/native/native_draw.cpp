@@ -6335,12 +6335,10 @@ void RefreshTargets(u64 ctx) {
     }
 }
 
-/// What the game's target bind leaves in the resources and views: usage flags and the last-use stamp.
-void ApplyTargetSideEffects(u64 ctx) {
-    const u32 stamp = Rd<u32>(ctx, 0x47ac);
-    const u32 count = Rd<u32>(ctx, Ctx::RenderTargetCount);
+/// What the game's target bind leaves in the resources and views: usage flags and the last-use stamp. `views`: the first `count` (at most 7) colour views.
+void TargetEffectsOf(u32 stamp, u32 count, const u64* views, u64 dsv) {
     for (u32 slot = 0; slot < count && slot < 7; ++slot) {
-        const u64 view = Rd<u64>(ctx, Ctx::RenderTargets + slot * 8);
+        const u64 view = views[slot];
         if (view == 0) {
             continue;
         }
@@ -6352,12 +6350,20 @@ void ApplyTargetSideEffects(u64 ctx) {
         }
         Wr<u32>(view, 0x2c, stamp);
     }
-    if (const u64 dsv = Rd<u64>(ctx, Ctx::DepthStencilView); dsv != 0) {
+    if (dsv != 0) {
         if (const u64 resource = Rd<u64>(dsv, 0x30); resource != 0) {
             Wr<u8>(resource, 0x135, Rd<u8>(resource, 0x135) | 0x40);
         }
         Wr<u32>(dsv, 0x2c, stamp);
     }
+}
+void ApplyTargetSideEffects(u64 ctx) {
+    const u32 count = std::min<u32>(Rd<u32>(ctx, Ctx::RenderTargetCount), 7);
+    std::array<u64, 7> views{};
+    for (u32 slot = 0; slot < count; ++slot) {
+        views[slot] = Rd<u64>(ctx, Ctx::RenderTargets + slot * 8);
+    }
+    TargetEffectsOf(Rd<u32>(ctx, 0x47ac), count, views.data(), Rd<u64>(ctx, Ctx::DepthStencilView));
 }
 
 /// The shadow copies PrepareDraw keeps of the first vertex / first instance registers of the vertex stage (stage 2 of a
@@ -6384,8 +6390,10 @@ void FirstVertexShadows(u64 ctx) {
     }
 }
 
-/// What the game's draw functions and PrepareDraw leave in the engine's objects besides command packets.
-void ExecSideEffects(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
+/// What the game's draw functions and PrepareDraw leave in the engine's objects besides command packets. `stamp_object(object, value)` writes one last-use
+/// stamp (C8c: a dry run only notes it).
+template <class Stamp>
+void ExecSideEffectsCore(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3, Stamp&& stamp_object) {
     if (kind == 2) {
         Wr<u32>(ctx, 0x4720, 0);
         const u32 stamp = Rd<u32>(ctx, 0x47ac);
@@ -6393,7 +6401,7 @@ void ExecSideEffects(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
                                  Rd<u64>(ctx, Ctx::BlendState), Rd<u64>(ctx, Ctx::RasterizerState),
                                  Rd<u64>(ctx, Ctx::DepthStencilState)}) {
             if (object != 0) {
-                Wr<u32>(object, 0x2c, stamp);
+                stamp_object(object, stamp);
             }
         }
         return;
@@ -6411,19 +6419,22 @@ void ExecSideEffects(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
                              Rd<u64>(ctx, Ctx::BlendState), Rd<u64>(ctx, Ctx::RasterizerState),
                              Rd<u64>(ctx, Ctx::DepthStencilState)}) {
         if (object != 0) {
-            Wr<u32>(object, 0x2c, stamp);
+            stamp_object(object, stamp);
         }
     }
     if (const u64 layout = Rd<u64>(ctx, Ctx::InputLayout); layout != 0) {
-        Wr<u32>(layout, 0x2c, stamp);
+        stamp_object(layout, stamp);
         const u32 elements = Rd<u32>(layout, Layout::ElementCount);
         for (u32 e = 0; e < elements && e < 32; ++e) {
             const u32 vertex_slot = Rd<u32>(layout + Layout::Elements + e * Layout::ElementStride, 8);
             if (const u64 buffer = vertex_slot < 32 ? Rd<u64>(ctx, Ctx::VertexBufferSlots + vertex_slot * 8) : 0; buffer != 0) {
-                Wr<u32>(buffer, 0x2c, stamp);
+                stamp_object(buffer, stamp);
             }
         }
     }
+}
+void ExecSideEffects(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
+    ExecSideEffectsCore(ctx, kind, a1, a2, a3, [](u64 object, u32 stamp) { Wr<u32>(object, 0x2c, stamp); });
 }
 
 /// Set when the PrepareDraw hook skipped PrepareDraw of an inlined draw: the constant update engine flush that the
@@ -15285,6 +15296,19 @@ u64 ThreadCapturedDraws() {
 void FlushPendingMaps() {
     TakePendingDynamicMap();
 }
+void DrawContextEffects(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3, bool stamp_objects, std::vector<u64>* stamped) {
+    ExecSideEffectsCore(ctx, kind, a1, a2, a3, [&](u64 object, u32 stamp) {
+        if (stamped != nullptr) {
+            stamped->push_back(object);
+        }
+        if (stamp_objects) {
+            Wr<u32>(object, 0x2c, stamp);
+        }
+    });
+}
+void TargetSideEffects(u32 rtv_count, const u64* rtv, u64 dsv, u32 stamp) {
+    TargetEffectsOf(stamp, std::min<u32>(rtv_count, 7), rtv, dsv);
+}
 namespace {
 /// VertexElementOf's computation over a source of the vertex buffer table: `src.Buffer(slot)`, `src.Offset(slot)`, `src.Stride(slot)`, read in the order the
 /// context version always read them
@@ -15368,6 +15392,9 @@ bool VertexElementFrom(u64 layout, u32 element_index, const VertexSlot* slots, u
 u64 FetchObjectOf(u64 ctx, u64 vs) {
     // the fetch shader object belongs to the input layout; without a layout the game binds the shader with no fetch address
     return Rd<u64>(ctx, Ctx::InputLayout) != 0 ? Rd<u64>(vs + 0x30, 0xe0) : 0;
+}
+u64 FetchObjectFor(u64 input_layout, u64 vs) {
+    return input_layout != 0 && vs != 0 ? Rd<u64>(vs + 0x30, 0xe0) : 0;
 }
 
 VAddr ImageBase() {

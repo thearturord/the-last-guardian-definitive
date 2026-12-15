@@ -94,7 +94,9 @@ struct DrawDesc {
     }
 };
 /// Refusal reasons of DrawNative / CanDrawNative (graphics report "native.refused")
-enum class NativeWhy : u32 { NotReady, Kind, NoFixed, VariantMissing, FlatStage, RecordStage, Attributes, SlotMissing, Unsupported, HandOver, ObjectStale, Count };
+/// C8d (P-A7) FetchMissing: an input layout with no fetch shader for the vertex shader yet (the captured path's fetch gate: the engine makes it at a captured draw),
+/// or a fetch object other than the one the vertex shader has now (Core::NativeDraw::FetchObjectFor)
+enum class NativeWhy : u32 { NotReady, Kind, NoFixed, VariantMissing, FlatStage, RecordStage, Attributes, SlotMissing, Unsupported, HandOver, ObjectStale, FetchMissing, Count };
 /// The draw is issued through the same resolution, publication and recording as a captured one (graphics queue). False: nothing was done (refused, counted
 /// by reason). True with the report's native.submit_failed advanced: the draw was dropped while it was resolved, as a captured draw would be; the caller must
 /// not issue it again.
@@ -105,6 +107,17 @@ enum class NativeWhy : u32 { NotReady, Kind, NoFixed, VariantMissing, FlatStage,
 bool DescribeNative(const DrawDesc& desc, Core::C8::DrawRecord& out);
 /// C8b: native draws whose Submit failed after DrawNative accepted them (DrawNative still returns true: the work may be half built). A pass compares it before and after.
 [[nodiscard]] u64 NativeSubmitFailed();
+/// C8d (P-A8): why the last DrawNative on this thread had its Submit fail; None when it did not (or nothing was submitted). Image: an image or texture view the
+/// backend does not know yet (submit_failed_by bind_image / bind_image_late), which the captured path also skips draw by draw (c_skip_image): a producer may count
+/// it as a skipped draw rather than a pass failure. Other: any other drop.
+enum class NativeDrop : u8 { None, Image, Other };
+[[nodiscard]] NativeDrop LastNativeDrop();
+/// C8d: the Submit exit behind LastNativeDrop (a graphics.native.submit_failed_by name; "none" when it did not fail). Static storage.
+[[nodiscard]] const char* LastNativeDropName();
+/// C8d stage 0 census: while `tag` (1 .. 15; 0 off) is set on this thread, every captured draw is counted under it with the variant it uses (graphics report
+/// native.census.<tag>: draws by kind, lean, variants with a flat stage, with attributes, with attributes and no input layout, with no pixel shader, record-mode,
+/// layout without a fetch shader, distinct variants). The G-buffer producer tags view 15.
+void SetCensusTag(u32 tag);
 /// C8b outcheck: a draw with this fixed state may write its depth stencil target (depth write or clear; stencil test with a write mask, or a stencil clear)
 [[nodiscard]] bool WritesDepthStencil(const VkbVulkan::FixedState& fixed);
 /// C8b L4: bindings of native draws that are still staged from guest memory at recording time (a remaining legacy dependency, reported)

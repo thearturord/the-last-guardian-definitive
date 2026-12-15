@@ -240,6 +240,17 @@ struct FixedInputs {
 [[nodiscard]] const VkbVulkan::FixedState* FixedStateOf(u64 ctx, std::array<u64, 24>* key);
 /// C8b: this thread's pending in-place Map (and texture Map) is taken now, as the next captured draw would take it
 void FlushPendingMaps();
+/// C8c (light mask): what a captured draw of kind 0 or 1 (or 2) leaves in the device context `ctx` besides the draw itself (ExecSideEffects: the instance count
+/// back to 1, the first vertex word and its shadows, the draw counters + 0x30 / + 0x38, the last-use stamps of the shaders, state objects, input layout and its
+/// vertex buffers). `ctx` may be a private copy of a context. `stamp_objects` false: the engine objects' stamps are not written (a dry run). `stamped`, when given,
+/// gets every object stamped (or that would be), in order, repeats included.
+void DrawContextEffects(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3, bool stamp_objects, std::vector<u64>* stamped = nullptr);
+/// C8c: the usage flags and last-use stamp `stamp` a captured draw's first use of these targets leaves in them (ApplyTargetSideEffects for explicit targets: the
+/// first `rtv_count` colour views, at most 7, and the depth stencil view). Idempotent.
+void TargetSideEffects(u32 rtv_count, const u64* rtv, u64 dsv, u32 stamp);
+/// C8c: FetchObjectOf for explicit inputs: the fetch object of vertex shader `vs` with input layout `input_layout` bound (0 without a layout, or while the engine
+/// has not made it: a captured draw then runs the engine's own path once)
+[[nodiscard]] u64 FetchObjectFor(u64 input_layout, u64 vs);
 /// C8b: draws this thread's capture hook (TakeDraw) has taken so far. A native pass samples it before and after: any rise is a legacy capture inside the pass.
 [[nodiscard]] u64 ThreadCapturedDraws();
 /// V4: the fetch shader of the vertex shader `vs` with the bound input layout (its fetch object, + 0x30 its code), 0 when there is none

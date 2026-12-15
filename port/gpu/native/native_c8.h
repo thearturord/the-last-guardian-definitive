@@ -4,8 +4,8 @@
 //
 //   TLG_C8_MODE=off|verify|pilot   read once at the first call (default off). verify: the reference path runs and draws as today, the candidate only builds
 //                                  its record; both records go to the sink and are compared. pilot: the candidate executes; no comparison.
-//   TLG_C8_PASSES=decal[,..]       the pass families the mode applies to (comma list: decal, spot, light_mask; "all" = every family). Unset = decal
-//                                  (the C8b set; the C8c families are opt-in by name).
+//   TLG_C8_PASSES=decal[,..]       the pass families the mode applies to (comma list: decal, spot, light_mask, gbuffer; "all" = every family). Unset = decal
+//                                  (the C8b set; the C8c / C8d families are opt-in by name).
 //
 // Endpoint /c8 (registered at the first mode read when the mode is not off; ?selftest=1 runs the negative controls on a synthetic record). The same report
 // is meant for the /zpassgen key "c8".
@@ -32,7 +32,9 @@ namespace Core::C8 {
 enum class RunMode : u8 { Off = 0, Verify = 1, Pilot = 2, Outcheck = 3 };
 /// C8c: Spot = the spot shadow atlas Z pass (views 1 / 2 on the P1 workers), LightMask = the shadowed spot-light mask (render thread). The C8c families are selected
 /// by name only (TLG_C8_PASSES=spot / light_mask, or all): unset TLG_C8_PASSES keeps the C8b set (decal).
-enum class Pass : u8 { Decal = 0, Spot = 1, LightMask = 2, Count };
+/// C8d: GBuffer = the main G-buffer list on the P1 workers (one instance per chunk: PassIdentity.pass_index = chunk; coverage kind = chunk | (colour targets
+/// - 4) << 2), opt-in by name (TLG_C8_PASSES=gbuffer).
+enum class Pass : u8 { Decal = 0, Spot = 1, LightMask = 2, GBuffer = 3, Count };
 
 /// The launch mode (TLG_C8_MODE, read once). Any thread.
 RunMode Mode();

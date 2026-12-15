@@ -34,6 +34,7 @@
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <boost/container/small_vector.hpp>
 #include <nlohmann/json.hpp>
@@ -1365,7 +1366,7 @@ std::atomic<u64> c_native_draws{0}, c_native_engine_constants{0}, c_native_owned
     c_native_reference_records{0};
 std::array<std::atomic<u64>, static_cast<size_t>(NativeWhy::Count)> c_native_refused{};
 constexpr std::array<const char*, static_cast<size_t>(NativeWhy::Count)> NativeWhyNames{
-    "not_ready", "kind", "no_fixed", "variant_missing", "flat_stage", "record_stage", "attributes", "slot_missing", "unsupported", "hand_over", "object_stale"};
+    "not_ready", "kind", "no_fixed", "variant_missing", "flat_stage", "record_stage", "attributes", "slot_missing", "unsupported", "hand_over", "object_stale", "fetch_missing"};
 Stream::Slice RowSlice(u64 size);
 /// C8c: why Submit (or a BindStage it called) dropped a draw: written at each failing exit (failure paths only), read by DrawNative for native.submit_failed_by.
 /// Every exit keeps its own skip counter as before.
@@ -1378,6 +1379,17 @@ constexpr const char* SubmitWhyNames[] = {"none", "skip_ps", "late_depth", "late
                                           "bind_image_late", "bind_image", "bind_sampler", "vertex", "index_align", "index", "indirect"};
 static_assert(std::size(SubmitWhyNames) == static_cast<size_t>(SubmitWhy::Count));
 thread_local SubmitWhy t_submit_why = SubmitWhy::None;
+/// C8d stage 0 census (SetCensusTag): per tag, the captured draws and the variants they use (graphics report native.census)
+enum class CensusKey : u8 { Draws, Indexed, Auto, Indirect, Lean, NotCompiled, FlatStage, Attributes, AttributesNoLayout, NoPs, RecordStage, LayoutNoFetch, Count };
+constexpr const char* CensusNames[] = {"draws", "indexed", "auto", "indirect", "lean", "not_compiled", "flat_stage", "attributes", "attributes_no_layout", "no_ps",
+                                       "record_stage", "layout_no_fetch"};
+static_assert(std::size(CensusNames) == static_cast<size_t>(CensusKey::Count));
+thread_local u32 t_census_tag = 0;
+std::array<std::array<std::atomic<u64>, static_cast<size_t>(CensusKey::Count)>, 16> c_census{};
+std::array<std::unordered_set<u64>, 16> census_variants; ///< distinct variant keys per tag (graphics mutex; bounded at 65,536 each)
+void CensusCount(CensusKey key) {
+    c_census[t_census_tag & 15][static_cast<size_t>(key)].fetch_add(1, std::memory_order_relaxed);
+}
 bool SubmitFail(SubmitWhy why) {
     t_submit_why = why;
     return false;
@@ -5069,6 +5081,13 @@ void DrawImplBody(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
         c_special.fetch_add(1, std::memory_order_relaxed);
         return;
     }
+    if (t_census_tag != 0) [[unlikely]] { // C8d stage 0 census
+        CensusCount(CensusKey::Draws);
+        CensusCount(kind == 0 ? CensusKey::Indexed : kind == 2 ? CensusKey::Indirect : CensusKey::Auto);
+        if (Rd<u64>(ctx, 0x68) != 0 && Core::NativeDraw::FetchObjectOf(ctx, vs) == 0) {
+            CensusCount(CensusKey::LayoutNoFetch);
+        }
+    }
     // R7 step D: a record-mode draw of a cascade finds its pipeline and fixed state in the per-thread cache, keyed by every context word the fixed state and
     // the variant key read (state objects and their ids, shaders, input layout, targets, viewport, blend factor, stencil reference, topology, the objects in the
     // shader slots the stages use); a hit is the slow path's answer by construction (TLG_VKB_R7_VERIFY=1 checks it)
@@ -5112,6 +5131,9 @@ void DrawImplBody(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
                 }
             }
             if (LeanAppend(ctx, cv, *slot.fixed, kind, a1, a2, a3)) {
+                if (t_census_tag != 0) [[unlikely]] {
+                    CensusCount(CensusKey::Lean);
+                }
                 return;
             }
             c_lean_refused.fetch_add(1, std::memory_order_relaxed);
@@ -5160,7 +5182,35 @@ void DrawImplBody(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
     }
     if (!it->second->ok) {
         c_skip_not_compiled.fetch_add(1, std::memory_order_relaxed);
+        if (t_census_tag != 0) [[unlikely]] {
+            CensusCount(CensusKey::NotCompiled);
+        }
         return;
+    }
+    if (t_census_tag != 0) [[unlikely]] { // C8d stage 0 census: what CanDrawNative would say of this variant (the plain one; graphics mutex held)
+        const Variant& cv = *it->second;
+        const auto flat = [](const Stage& st) {
+            return st.has_flat || (st.info && std::any_of(st.info->buffers.begin(), st.info->buffers.end(),
+                                                          [](const auto& b) { return b.buffer_type == VkbShader::BufferType::Flatbuf; }));
+        };
+        if (flat(cv.vs) || (cv.has_ps && flat(cv.ps))) {
+            CensusCount(CensusKey::FlatStage);
+        }
+        if (!cv.attributes.empty()) {
+            CensusCount(CensusKey::Attributes);
+            if (Rd<u64>(ctx, 0x68) == 0) {
+                CensusCount(CensusKey::AttributesNoLayout);
+            }
+        }
+        if (!cv.has_ps) {
+            CensusCount(CensusKey::NoPs);
+        }
+        if (cv.record) {
+            CensusCount(CensusKey::RecordStage);
+        }
+        if (auto& seen = census_variants[t_census_tag & 15]; seen.size() < 65536) {
+            seen.insert(key);
+        }
     }
     if (GdCensusOn()) {
         GdCensus(ctx, *it->second, kind);
@@ -5296,6 +5346,9 @@ bool CanDrawNativeLocked(const DrawDesc& in, Variant*& out, u64& key, NativeWhy&
         static_cast<size_t>(in.vertex_count) > in.vertex.size() || (in.input_layout == 0 && in.vertex_count != 0)) {
         return refuse(NativeWhy::Kind);
     }
+    if (in.input_layout != 0 && (in.fetch == 0 || in.fetch != Core::NativeDraw::FetchObjectFor(in.input_layout, in.vs.object))) {
+        return refuse(NativeWhy::FetchMissing); // C8d (P-A7): TakeDrawWorker's fetch gate; a stale fetch object would key another variant
+    }
     if (in.fixed == nullptr) {
         return refuse(NativeWhy::NoFixed);
     }
@@ -5363,6 +5416,7 @@ struct ForgetNative {
 
 namespace {
 std::array<std::atomic<u64>, static_cast<size_t>(SubmitWhy::Count)> c_native_submit_failed_by{};
+thread_local SubmitWhy t_last_drop = SubmitWhy::None; ///< C8d (P-A8): the last DrawNative's Submit exit on this thread
 /// C8c: a native draw Submit dropped, by reason; the first 8 logged (reason, kind, variant key, thread, whether its jobs go into a placeholder of a pass made on
 /// another thread, the shaders, the first image or buffer it names when that was the reason's object)
 void NoteSubmitFailed(const DrawDesc& desc, u64 key, Site site) {
@@ -5381,6 +5435,7 @@ void NoteSubmitFailed(const DrawDesc& desc, u64 key, Site site) {
 } // namespace
 
 bool DrawNative(const DrawDesc& desc, Site site) {
+    t_last_drop = SubmitWhy::None;
     const Core::Vkb::QueueScope queue_scope{Core::Vkb::GraphicsQueue}; // issue 74: the device context's queue, as TakeDraw sets it
     const u64 base = Core::NativeDraw::ImageBase();
     Core::Vkb::WorkCensus::Note("draw_native", base != 0 && site.ghidra != 0 ? base + site.ghidra - 0x1000000 : 0); // (its own name: "draw_inline" stays 0 for a migrated draw)
@@ -5399,6 +5454,7 @@ bool DrawNative(const DrawDesc& desc, Site site) {
         // a target or resource was not found: dropped as a captured draw would be (ring slices may be pinned already); the caller must not issue it again
         c_native_submit_failed.fetch_add(1, std::memory_order_relaxed);
         NoteSubmitFailed(desc, key, site);
+        t_last_drop = t_submit_why;
         return true;
     }
     c_native_draws.fetch_add(1, std::memory_order_relaxed);
@@ -5418,6 +5474,14 @@ bool CanDrawNative(const DrawDesc& desc, NativeWhy* why) {
     return ok;
 }
 
+NativeDrop LastNativeDrop() {
+    return t_last_drop == SubmitWhy::None ? NativeDrop::None
+           : t_last_drop == SubmitWhy::BindImage || t_last_drop == SubmitWhy::BindImageLate ? NativeDrop::Image
+                                                                                            : NativeDrop::Other;
+}
+const char* LastNativeDropName() {
+    return t_last_drop == SubmitWhy::None ? "none" : SubmitWhyNames[static_cast<size_t>(t_last_drop)];
+}
 u64 NativeStageableBindings() {
     return c_native_stageable.load(std::memory_order_relaxed);
 }
@@ -5444,6 +5508,9 @@ bool DescribeNative(const DrawDesc& desc, Core::C8::DrawRecord& out) {
 void SetReferenceSink(Core::C8::PassRecord* sink) {
     t_reference_sink = sink;
 }
+void SetCensusTag(u32 tag) {
+    t_census_tag = tag & 15;
+}
 
 nlohmann::json NativeReport() {
     nlohmann::json refused = nlohmann::json::object();
@@ -5464,7 +5531,23 @@ nlohmann::json NativeReport() {
             }
         }
     }
+    nlohmann::json census = nlohmann::json::object();
+    for (u32 t = 1; t < c_census.size(); ++t) {
+        if (c_census[t][static_cast<size_t>(CensusKey::Draws)].load() == 0) {
+            continue;
+        }
+        nlohmann::json row = nlohmann::json::object();
+        for (u32 k = 0; k < c_census[t].size(); ++k) {
+            row[CensusNames[k]] = c_census[t][k].load();
+        }
+        {
+            std::scoped_lock lock{mutex};
+            row["distinct_variants"] = census_variants[t].size();
+        }
+        census[std::to_string(t)] = row;
+    }
     return {{"draws", c_native_draws.load()},
+            {"census", census},
             {"refused", refused},
             {"submit_failed", c_native_submit_failed.load()},
             {"submit_failed_by", failed_by},

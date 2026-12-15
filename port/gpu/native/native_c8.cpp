@@ -37,7 +37,7 @@ constexpr u32 LastMismatches = 4;
 constexpr u64 ControlsEvery = 256;
 constexpr size_t NotFound = static_cast<size_t>(-1);
 
-constexpr const char* PassNames[] = {"decal", "spot", "light_mask"};
+constexpr const char* PassNames[] = {"decal", "spot", "light_mask", "gbuffer"};
 constexpr const char* CounterNames[] = {"views_attempted", "views_eligible",  "views_fallback", "views_executed_native", "views_verified",  "views_mismatched",
                                         "views_unresolved", "draws_native",    "draws_reference", "controls_run",        "controls_caught", "controls_not_applicable"};
 constexpr const char* LegacyNames[] = {"ctx_write",      "update_subresource", "find_variant", "set_index_buffer", "inline_draw_hook",
@@ -1129,7 +1129,7 @@ void RegisterEndpoint() {
     static std::once_flag once;
     std::call_once(once, [] {
         Core::DebugServer::Register("/c8",
-                                    "C8 native front end (TLG_C8_MODE=off|verify|pilot|outcheck, TLG_C8_PASSES=decal): mode, coverage counters, fallbacks by reason, original "
+                                    "C8 native front end (TLG_C8_MODE=off|verify|pilot|outcheck, TLG_C8_PASSES=decal|spot|light_mask|gbuffer|all): mode, coverage counters, fallbacks by reason, original "
                                     "calls reached, the last first mismatches, negative controls; ?selftest=1 runs the controls on a synthetic record",
                                     [](const Core::DebugServer::Params& params) -> nlohmann::json {
                                         const auto it = params.find("selftest");
