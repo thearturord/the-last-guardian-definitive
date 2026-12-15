@@ -13943,6 +13943,7 @@ struct SpotViewState {
     // (r3p12) G's port handles (TLG_C8_PORT_HANDLES=1): units resolved on the worker, draws resolved / refused (by reason), objects copied, the resolver's reads
     std::atomic<u64> port_units{0}, port_resolved{0}, port_refused{0}, port_objects{0}, port_resolver_reads{0}, port_resolve_ns{0};
     std::map<std::string, u64> port_refused_why;
+    std::map<std::string, u64> describe_refused_why; ///< (r3p13) verify: the candidate DescribeNative refusals by CanDrawNative's reason
     // (r3p12) the AO downstream target census (C8AoDownstream): which view was given and why
     std::atomic<u64> ao_calls{0}, ao_target_uav{0}, ao_target_srv{0}, ao_uav_not_2d{0}, ao_srv_not_2d{0}, ao_uav_unknown{0}, ao_srv_unknown{0}, ao_same_image{0};
     std::atomic<u64> ao_uav_type{0}, ao_uav_layers{0}, ao_uav_levels{0}, ao_uav_depth{0}, ao_srv_type{0}, ao_srv_layers{0}, ao_srv_levels{0};
@@ -14130,27 +14131,18 @@ bool SpotViewKick(ParTask& task, u64 rd, u64 desc, u64 ctx, u32 view, u8 mode) {
 
 /// (r3p9) The plan, built on the worker that took the task (pure: no guest read may happen in it). False: the build failed (counted; the legacy run takes
 /// the view).
-std::shared_ptr<Core::C8::View::ViewPlan> SpotViewBuild(const ParTask& task) {
+/// (r3p12, r3p13) TLG_C8_PORT_HANDLES=1: G's port handles for a unit's draws (desc.port; a refused draw keeps the current path). Its engine reads are the
+/// resolver's, counted apart.
+void SpotViewResolve(Core::C8::View::ViewPlan& plan) {
     namespace CV = Core::C8::View;
     SpotViewState& sv = SVS();
-    auto vplan = std::make_shared<CV::ViewPlan>();
-    const auto t0 = std::chrono::steady_clock::now();
-    CV::BuildResult built;
-    {
-        CV::NoGuestReadScope guard;
-        built = CV::BuildSpotPlan(*task.view_input, *vplan);
-        sv.builder_guest_reads.fetch_add(guard.Reads(), std::memory_order_relaxed);
+    if (!Core::Vkb::Graphics::PortHandlesOn()) {
+        return;
     }
-    sv.worker_build_ns.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
-                                 std::memory_order_relaxed);
-    sv.worker_builds.fetch_add(1, std::memory_order_relaxed);
-    if (!built.ok || vplan->draws.empty()) {
-        sv.build_failed.fetch_add(1, std::memory_order_relaxed);
-        return nullptr;
-    }
+    auto* vplan = &plan;
     // (r3p12) TLG_C8_PORT_HANDLES=1: G's port handles, once per unit, right after the build (before Declare / the reference run): each draw's variant and
     // port-owned copies of the objects it names (desc.port; a refused draw keeps the current path). Its engine reads are the resolver's, counted apart.
-    if (Core::Vkb::Graphics::PortHandlesOn()) {
+    {
         const auto r0 = std::chrono::steady_clock::now();
         Core::Vkb::Graphics::PortResolver resolver;
         u64 reads = 0;
@@ -14173,6 +14165,30 @@ std::shared_ptr<Core::C8::View::ViewPlan> SpotViewBuild(const ParTask& task) {
         sv.port_resolver_reads.fetch_add(reads, std::memory_order_relaxed);
         sv.port_resolve_ns.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - r0).count()),
                                      std::memory_order_relaxed);
+    }
+}
+/// `resolve`: the port handles right after the build (the pilot, before Declare). Verify / outcheck resolve after their legacy reference run (r3p13): the
+/// resolver's time (6.9 ms a unit in ph1) before the reference let the live material ring advance under it (ph1ver: material_n1 294 draws, was 4-16).
+std::shared_ptr<Core::C8::View::ViewPlan> SpotViewBuild(const ParTask& task, bool resolve = true) {
+    namespace CV = Core::C8::View;
+    SpotViewState& sv = SVS();
+    auto vplan = std::make_shared<CV::ViewPlan>();
+    const auto t0 = std::chrono::steady_clock::now();
+    CV::BuildResult built;
+    {
+        CV::NoGuestReadScope guard;
+        built = CV::BuildSpotPlan(*task.view_input, *vplan);
+        sv.builder_guest_reads.fetch_add(guard.Reads(), std::memory_order_relaxed);
+    }
+    sv.worker_build_ns.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
+                                 std::memory_order_relaxed);
+    sv.worker_builds.fetch_add(1, std::memory_order_relaxed);
+    if (!built.ok || vplan->draws.empty()) {
+        sv.build_failed.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
+    if (resolve) {
+        SpotViewResolve(*vplan);
     }
     return vplan;
 }
@@ -14717,6 +14733,10 @@ void SpotViewVerifyDone(const ParTask& task, Core::C8::PassRecord& ref, bool ref
             cand_refused[i] = 1;
             G::NativeWhy w{};
             (void)G::CanDrawNative(plan.draws[i].desc, &w);
+            {
+                std::scoped_lock lock{sv.mutex}; // (r3p13) every refusal by reason (the samples keep only the last 32 views)
+                sv.describe_refused_why[fmt::format("{}{}", C8WhyName(w), plan.draws[i].desc.port != nullptr ? ":with_port" : "")] += 1;
+            }
             if (refused_json.size() < 8) {
                 refused_json.push_back({{"cand_ordinal", i}, {"why", C8WhyName(w)}});
             }
@@ -15223,7 +15243,23 @@ nlohmann::json SpotViewReport() {
                                              {"stage_rejected_why", [&] { std::scoped_lock lock{sv.mutex}; return nlohmann::json(sv.late_rejected_why); }()},
                                              {"stage_jobs_discarded", v(sv.late_stage_jobs_discarded)}}},
                                            {"pending", [] { std::scoped_lock lock{SVDQ().m}; return SVDQ().pending.size(); }()}}}}},
+            // (r3p13) also here, not only in /c8_bench spot_view: the port handles, the AO consumer's target census, the group publish under the guest ring
+            {"port_handles", [&] {
+                 std::scoped_lock lock{sv.mutex};
+                 return nlohmann::json{{"on", Core::Vkb::Graphics::PortHandlesOn()}, {"units", v(sv.port_units)}, {"draws_resolved", v(sv.port_resolved)},
+                                       {"draws_refused", v(sv.port_refused)}, {"refused_why", sv.port_refused_why}, {"objects_copied", v(sv.port_objects)},
+                                       {"resolver_guest_reads", v(sv.port_resolver_reads)}, {"resolve_ns", v(sv.port_resolve_ns)}};
+             }()},
+            {"ao_downstream", {{"calls", v(sv.ao_calls)}, {"target_uav", v(sv.ao_target_uav)}, {"target_srv", v(sv.ao_target_srv)},
+                               {"uav_not_2d", v(sv.ao_uav_not_2d)}, {"srv_not_2d", v(sv.ao_srv_not_2d)}, {"uav_unknown", v(sv.ao_uav_unknown)},
+                               {"srv_unknown", v(sv.ao_srv_unknown)}, {"same_image", v(sv.ao_same_image)},
+                               {"last_uav", {{"vk_image_type", v(sv.ao_uav_type)}, {"layers", v(sv.ao_uav_layers)}, {"levels", v(sv.ao_uav_levels)},
+                                             {"depth", v(sv.ao_uav_depth)}}},
+                               {"last_srv", {{"vk_image_type", v(sv.ao_srv_type)}, {"layers", v(sv.ao_srv_layers)}, {"levels", v(sv.ao_srv_levels)}}}}},
+            {"group_publish", {{"groups_published_engine_frame_ring", c_par_group_publish.load()}, {"groups_published_guest_ring", c_par_group_guest.load()},
+                               {"guest_ring", Core::Vkb::GuestRing::Report()}}},
             {"verify", {{"views", v(sv.verify_views)}, {"equal", v(sv.verify_equal)}, {"mismatched", v(sv.verify_mismatched)},
+                        {"describe_refused_why", [&] { std::scoped_lock lock{sv.mutex}; return nlohmann::json(sv.describe_refused_why); }()},
                         {"reference_faulted", v(sv.verify_reference_faulted)}, {"describe_refused", v(sv.verify_describe_refused)},
                         {"ref_draws", v(sv.verify_ref_draws)}, {"cand_draws", v(sv.verify_cand_draws)}, {"set_equal", v(sv.verify_set_equal)},
                         {"set_differs", v(sv.verify_set_differs)}, {"only_ref", v(sv.verify_only_ref)}, {"only_cand", v(sv.verify_only_cand)},
@@ -15310,7 +15346,7 @@ void ParWork(ParTask& task, u32 index) {
     }
     // (r3p9) verify / outcheck: the plan is built here, on the worker, before the legacy reference run (the kick only published)
     if ((task.view_mode == 1 || task.view_mode == 3) && task.view_input != nullptr && task.view_plan == nullptr) {
-        task.view_plan = SpotViewBuild(task);
+        task.view_plan = SpotViewBuild(task, false); // (resolved after the reference run, below)
         if (task.view_plan == nullptr && task.view_mode == 3 && task.view_verify.token != 0) {
             Core::C8::Verify::LegacySlotSkippedFor(task.view_verify, "plan_build_failed"); // (the light mask's reservation is released with a reason)
         }
@@ -15488,6 +15524,9 @@ void ParWork(ParTask& task, u32 index) {
     ParDone(t, task, plan.steps.size());
     if (view_check) {
         SpotViewVerifyNote vnote;
+        if (task.view_plan != nullptr) {
+            SpotViewResolve(*task.view_plan); // (r3p13: after the reference; before the outcheck's native run, which records through the handles)
+        }
         SpotViewVerifyDone(task, view_ref, reference_faulted, view_legacy, &vnote);
         if (view_oc != nullptr) {
             if (reference_faulted) {
