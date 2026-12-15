@@ -112,6 +112,10 @@ enum class NativeWhy : u32 {
 [[nodiscard]] bool DrawNative(const DrawDesc& desc, Site site);
 /// What DrawNative checks before it does anything, with no side effect (a whole pass is checked before its first draw)
 [[nodiscard]] bool CanDrawNative(const DrawDesc& desc, NativeWhy* why = nullptr);
+/// C8m: does this draw hand work to the AA, frame generation or the HDR output from its job (the HDR output pass, the motion pass, the final enlarge quad,
+/// the game's SMAA: CanDrawNativeLocked's C8l list)? 1 yes, 0 no, -1 unknown (no variant of its key yet, or the description's own checks refuse it). An
+/// outcheck must not draw such a draw a second time (the hand-over would run twice); no side effect.
+[[nodiscard]] int HandOverDraw(const DrawDesc& desc);
 /// C8d (P-A5, TLG_C8_NATIVE_LEAN=1, default off): the native lean row. CanDrawNative and DrawNative find the variant through a per-thread cache keyed by the
 /// description's words (the graphics mutex only on a miss). In a record pass (a cascade or worker z pass, or every pass with TLG_VKB_RECORD_ALL on), an
 /// indexed or indirect draw whose variant has a record-mode twin appends a row to the open batch of its targets, as a lean captured draw does; the first draw

@@ -6088,6 +6088,22 @@ bool CanDrawNative(const DrawDesc& desc, NativeWhy* why) {
     }
     return ok;
 }
+int HandOverDraw(const DrawDesc& desc) {
+    std::scoped_lock lock{mutex};
+    NativeWhy why{};
+    if (!CheckDescNative(desc, why)) {
+        return -1;
+    }
+    const auto it = variants.find(VariantKeyFrom(desc));
+    if (it == variants.end() || !it->second || !it->second->ok) {
+        return -1;
+    }
+    const Variant& v = *it->second;
+    const u64 ps_hash = v.has_ps && v.ps.info ? v.ps.info->pgm_hash : 0ull;
+    const bool handover = v.hdr_out || ps_hash == Core::Vkb::Aa::MotionPassPs || ps_hash == Core::Vkb::Aa::UpscalePs ||
+                          (v.vs.info && v.vs.info->pgm_hash == Core::Vkb::Aa::SmaaVs); // (CanDrawNativeLocked's C8l list)
+    return handover ? 1 : 0;
+}
 
 NativeDrop LastNativeDrop() {
     return t_last_drop == SubmitWhy::None ? NativeDrop::None

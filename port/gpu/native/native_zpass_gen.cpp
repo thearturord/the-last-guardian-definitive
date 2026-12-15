@@ -5394,6 +5394,7 @@ struct C8GbufState {
     std::atomic<u64> verify_gate_paired{0}, census_tagged_chunks{0};
     std::atomic<u64> verify_engine_bytes_moved{0}, verify_engine_identity_differs{0};
     std::atomic<u64> material_cb_reread{0}, oc_pick{0};
+    std::atomic<u64> oc_handover_skipped{0}; // C8m: sampled chunks left out of outcheck for a hand-over draw (or one not known yet)
     std::mutex oc_mutex;
     std::vector<nlohmann::json> cb_samples; // (oc_mutex) the first engine constant buffer slots whose object differed (C8AdoptEngineRanges)
     std::map<u32, std::pair<u64, u64>> oc_by_key; // outcheck: key (C8GbufOutcheckKey) -> (checks begun, their native draws)
@@ -6290,6 +6291,13 @@ Core::Vkb::Stream::Outcheck::Check* C8GbufOutcheckBegin(C8GbufPass& pass, const 
             return nullptr;
         }
     }
+    for (u32 i = 0; i < pass.count; ++i) {
+        if (const int h = G::HandOverDraw(pass.draws[i].desc); h != 0) { // C8m: a hand-over draw (the motion pass's sky ...) is not redrawn: its job's hand-over would run twice
+            c.oc_handover_skipped.fetch_add(1, std::memory_order_relaxed);
+            O::Skip(h > 0 ? "hand_over_draw" : "hand_over_unknown");
+            return nullptr;
+        }
+    }
     std::array<O::Target, 9> targets{};
     u32 n = 0;
     const auto add = [&](const G::ObjectRef& r, bool depth) {
@@ -6441,7 +6449,7 @@ nlohmann::json C8GbufReport() {
             {"by_chunk", chunks},
             {"census_tagged_chunks", v(c.census_tagged_chunks)},
             {"outcheck", {{"passes_seen", v(c.oc_seen)}, {"sampled", v(c.oc_sampled)}, {"native_passes", v(c.oc_native_passes)}, {"native_draws", v(c.oc_native_draws)},
-                          {"aborted", v(c.oc_aborted)}, {"by_key", [&] {
+                          {"aborted", v(c.oc_aborted)}, {"hand_over_skipped", v(c.oc_handover_skipped)}, {"by_key", [&] {
                               nlohmann::json j = nlohmann::json::object();
                               std::scoped_lock lock{c.oc_mutex};
                               for (const auto& [key, e] : c.oc_by_key) {
@@ -6574,7 +6582,25 @@ struct C8ZState {
     std::array<std::array<std::atomic<u64>, static_cast<size_t>(Core::Vkb::Graphics::NativeWhy::Count) + 1>, 16> describe_refusals{};
     std::array<std::atomic<u64>, 16> describe_refused_uncaptured{};
     std::vector<nlohmann::json> describe_samples; // (mutex) at most 8
+    // C8m: ObjectStale references refreshed by id (the same object, its pointer generation taken again) or replaced (the draw stays refused), by scope
+    // (0 verify describe, 1 pilot, 2 outcheck) and C8SpotRefresh's class; the retries that then succeeded
+    std::array<std::array<std::atomic<u64>, 6>, 3> stale_refreshed{}, stale_replaced{};
+    std::array<std::atomic<u64>, 3> stale_retry_ok{};
+    // C8m: outcheck draws left out because they hand work to the AA / frame generation / HDR output from their job (a redraw would run the hand-over twice),
+    // or because that is not known yet (no variant)
+    std::atomic<u64> oc_handover_skipped{0}, oc_handover_unknown{0};
 };
+/// C8m: a description refused as ObjectStale: its references refreshed by id (C8SpotRefresh, counted in `z` by `scope`). True: something was refreshed (the
+/// caller tries once more); false: nothing to refresh (an object was replaced: the draw stays refused).
+bool C8ZRefreshStale(C8ZState& z, Core::Vkb::Graphics::DrawDesc& dd, u32 scope) {
+    std::array<u32, 6> refreshed{}, replaced{};
+    const bool any = C8SpotRefresh(dd, refreshed, replaced);
+    for (u32 i = 0; i < 6; ++i) {
+        z.stale_refreshed[scope][i].fetch_add(refreshed[i], std::memory_order_relaxed);
+        z.stale_replaced[scope][i].fetch_add(replaced[i], std::memory_order_relaxed);
+    }
+    return any;
+}
 C8ZState& C8Z() {
     static C8ZState state;
     return state;
@@ -6749,6 +6775,11 @@ bool C8ZHook(void* state, Target& t, u32 phase, u32 kind, u64 count, u64 first, 
             if (!drawn) {
                 G::NativeWhy w{};
                 why = G::CanDrawNative(dd, &w) ? "vkb_refused_at_draw" : C8WhyName(w);
+                C8ZState& zs = run.stats != nullptr ? *run.stats : C8Z();
+                if (w == G::NativeWhy::ObjectStale && C8ZRefreshStale(zs, dd, 1)) { // (C8m: refreshed by id, tried once more)
+                    drawn = G::DrawNative(dd, site);
+                    zs.stale_retry_ok[1].fetch_add(drawn ? 1 : 0, std::memory_order_relaxed);
+                }
             }
         }
         if (!drawn) {
@@ -6805,6 +6836,14 @@ bool C8ZHook(void* state, Target& t, u32 phase, u32 kind, u64 count, u64 first, 
     } else {
         described = CC::DrawRecord{};
         have = G::DescribeNative(d.desc, described);
+        if (!have) { // C8m: a stale reference refreshed by id, described once more
+            G::NativeWhy w{};
+            if (!G::CanDrawNative(d.desc, &w) && w == G::NativeWhy::ObjectStale && C8ZRefreshStale(z, d.desc, 0)) {
+                described = CC::DrawRecord{};
+                have = G::DescribeNative(d.desc, described);
+                z.stale_retry_ok[0].fetch_add(have ? 1 : 0, std::memory_order_relaxed);
+            }
+        }
         (have ? z.verify_described : z.verify_describe_refused).fetch_add(1, std::memory_order_relaxed);
         if (!have) {
             run.described_all = false;
@@ -6942,6 +6981,11 @@ void C8ZOutcheckNative(C8ZRun& run, Core::Vkb::Stream::Outcheck::Check* check, b
             O::Abort(check, "not_described");
             return;
         }
+        if (const int h = G::HandOverDraw(run.draws[i].desc); h != 0) { // C8m: a hand-over draw is not drawn twice (R back: the reference's output stays)
+            (h > 0 ? z.oc_handover_skipped : z.oc_handover_unknown).fetch_add(1, std::memory_order_relaxed);
+            O::Abort(check, h > 0 ? "hand_over_draw" : "hand_over_unknown");
+            return;
+        }
     }
     const char kind = C8OC().control_kind;
     std::vector<u8>* flip = run.count != 0 && !run.draws[0].desc.constants.empty() ? &run.draws[0].desc.constants : nullptr;
@@ -6957,9 +7001,17 @@ void C8ZOutcheckNative(C8ZRun& run, Core::Vkb::Stream::Outcheck::Check* check, b
         if (i >= skip_from && i < skip_to) {
             continue;
         }
-        const G::DrawDesc& dd = run.draws[i].desc;
+        G::DrawDesc& dd = run.draws[i].desc;
         const G::Site site{.ghidra = dd.kind == 0 ? run.oc_site_indexed : run.oc_site_indirect, .family = static_cast<u8>(run.family)};
-        if (!G::DrawNative(dd, site)) {
+        bool drawn = G::DrawNative(dd, site);
+        if (!drawn) { // C8m: a stale reference refreshed by id, tried once more
+            G::NativeWhy w{};
+            if (!G::CanDrawNative(dd, &w) && w == G::NativeWhy::ObjectStale && C8ZRefreshStale(z, dd, 2)) {
+                drawn = G::DrawNative(dd, site);
+                z.stale_retry_ok[2].fetch_add(drawn ? 1 : 0, std::memory_order_relaxed);
+            }
+        }
+        if (!drawn) {
             failed = true;
             break;
         }
@@ -7271,6 +7323,21 @@ nlohmann::json C8ZReportOf(C8ZState& z) { // (C8g: the forward family's counters
     return {{"disabled_by_submit_failure", z.disabled.load(std::memory_order_relaxed)},
             {"views", views},
             {"verify_describe_refusal_samples", describe_samples},
+            {"stale", [&] {
+                 static constexpr const char* scopes[] = {"verify", "pilot", "outcheck"};
+                 static constexpr const char* classes[] = {"shaders", "targets", "index_args_vertex", "srv", "sampler", "cb"};
+                 nlohmann::json j = nlohmann::json::object();
+                 for (u32 sc = 0; sc < 3; ++sc) {
+                     nlohmann::json r = nlohmann::json::object(), x = nlohmann::json::object();
+                     for (u32 i = 0; i < 6; ++i) {
+                         r[classes[i]] = v(z.stale_refreshed[sc][i]);
+                         x[classes[i]] = v(z.stale_replaced[sc][i]);
+                     }
+                     j[scopes[sc]] = {{"refreshed_same_object", r}, {"replaced_object", x}, {"retry_ok", v(z.stale_retry_ok[sc])}};
+                 }
+                 return j;
+             }()},
+            {"outcheck_hand_over", {{"skipped", v(z.oc_handover_skipped)}, {"unknown_skipped", v(z.oc_handover_unknown)}}},
             {"decision", {{"runs", v(z.decision_runs)}, {"faults", v(z.decision_faults)}, {"lookup_pending", v(z.decision_lookup_pending)},
                           {"steps_differ_from_live", v(z.decision_steps_differ)}}},
             {"pilot", {{"passes_native", v(z.native_passes)}, {"draws_native", v(z.native_draws)}, {"image_skips", v(z.image_skips)},
@@ -7876,12 +7943,22 @@ void C8PostDrawImpl(u64 ctx, u32 count, u32 first, u64 site_ghidra, u64 draw_fun
     bool oc_control = false;
     const bool aa = C8OC().aa;
     Core::Vkb::Stream::Outcheck::Check* oc = nullptr;
-    if (CC::OutcheckOn(CC::Pass::Post)) {
-        CC::PassIdentity oc_id = in.id;
-        oc_id.view = in.effect | (aa ? C8OutcheckAAView : 0);
-        oc = C8ZOutcheckBegin(ctx, oc_id, oc_control, z);
-    }
     (void)C8ZHook(&run, t, 0, 3, count, first, 0); // (the candidate's description and draw effects over a copy)
+    if (CC::OutcheckOn(CC::Pass::Post)) {
+        // C8m: a draw that hands work to the AA / frame generation / HDR output from its job (the game's SMAA edge weights: cleared instead of drawn while
+        // our AA runs or with AA off; the final quad: the upscale) is not redrawn: the redraw (native, or A/A's legacy) would run the hand-over twice. Left
+        // to verify; unknown (no variant yet) is left out too. Decided before Begin, so nothing is saved or restored around it.
+        const C8ZDraw& d0 = run.draws[run.count];
+        const int h = d0.built ? G::HandOverDraw(d0.desc) : -1;
+        if (h != 0) {
+            (h > 0 ? z.oc_handover_skipped : z.oc_handover_unknown).fetch_add(1, std::memory_order_relaxed);
+            Core::Vkb::Stream::Outcheck::Skip(h > 0 ? "hand_over_draw" : "hand_over_unknown");
+        } else {
+            CC::PassIdentity oc_id = in.id;
+            oc_id.view = in.effect | (aa ? C8OutcheckAAView : 0);
+            oc = C8ZOutcheckBegin(ctx, oc_id, oc_control, z);
+        }
+    }
     {
         struct SinkScope {
             explicit SinkScope(CC::PassRecord* r) { G::SetReferenceSink(r); }
@@ -7903,7 +7980,17 @@ void C8PostDrawImpl(u64 ctx, u32 count, u32 first, u64 site_ghidra, u64 draw_fun
             O::Abort(oc, "not_described");
         } else if (oc_control && kind == '2') {
             O::Finish(oc); // (the drop control: no native draw)
-        } else if (!G::DrawNative(d.desc, G::Site{.ghidra = site_ghidra, .family = static_cast<u8>(CC::Pass::Post)}) ||
+        } else if (![&] {
+                       const G::Site site{.ghidra = site_ghidra, .family = static_cast<u8>(CC::Pass::Post)};
+                       G::DrawDesc& dd = run.draws[run.count - 1].desc;
+                       bool drawn = G::DrawNative(dd, site);
+                       G::NativeWhy w{};
+                       if (!drawn && !G::CanDrawNative(dd, &w) && w == G::NativeWhy::ObjectStale && C8ZRefreshStale(z, dd, 2)) { // (C8m)
+                           drawn = G::DrawNative(dd, site);
+                           z.stale_retry_ok[2].fetch_add(drawn ? 1 : 0, std::memory_order_relaxed);
+                       }
+                       return drawn;
+                   }() ||
                    G::LastNativeDrop() == G::NativeDrop::Other) {
             z.oc_aborted.fetch_add(1, std::memory_order_relaxed);
             O::Abort(oc, "native_failed");
