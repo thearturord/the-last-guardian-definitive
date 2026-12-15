@@ -407,6 +407,7 @@ struct Target {
     Core::C8::PassRecord* c8_ref{nullptr};
     std::vector<std::pair<u32, u8>>* c8_issued{nullptr};
     u32 c8_step{0};
+    void* c8_interleave{nullptr}; // C8c verify: the candidate's draws up to this step are described right after this reference draw (C8SpotInterleave)
 
     template <class T>
     T Get(u32 offset) const {
@@ -956,6 +957,7 @@ void CountReuse(const Target& t) {
     recent[next++ & 7] = h;
 }
 
+void C8SpotInterleave(void* state, u32 step); // (C8c verify, the spot section)
 void IssueDraw(Target& t, u32 kind, u64 count, u64 first, u64 a3 = 0) {
     if (t.worker) {
         const size_t records = t.c8_ref != nullptr ? t.c8_ref->draws.size() : 0;
@@ -964,6 +966,9 @@ void IssueDraw(Target& t, u32 kind, u64 count, u64 first, u64 a3 = 0) {
         }
         if (t.c8_issued != nullptr) {
             t.c8_issued->push_back({t.c8_step, static_cast<u8>(t.c8_ref != nullptr && t.c8_ref->draws.size() != records ? 1 : 0)}); // (C8c verify: the sink's record)
+        }
+        if (t.c8_interleave != nullptr) {
+            C8SpotInterleave(t.c8_interleave, t.c8_step);
         }
         return;
     }
@@ -4017,6 +4022,16 @@ struct C8SpotDraw {
     u32 step{};
     s32 triangles{};
     u64 vs{}, ps{}, raster{};
+    // where its owned bytes come from (verify re-reads them when the reference reads its own: C8SpotInterleave): CB 12's size (0: not owned; the bytes at 0);
+    // the group's data at `group_at`: the staged bytes, then the engine half's tail (g_size 0: not owned)
+    u32 cb12_size{0}, group_at{0};
+    u64 g_staged{0}, g_value{0};
+    u32 g_from{0}, g_size{0};
+};
+struct C8SpotRsEvent {
+    u32 before_draw{}; // the draws described before it
+    u64 material{};
+    u32 n{};           // the matrices it copies into the staging block (16 bytes each)
 };
 struct C8SpotFixed {
     u64 raster{}, ps{};
@@ -4037,6 +4052,8 @@ struct C8SpotPass {
     u32 stamp{0};                                    // the snapshot's ctx + 0x47ac
     u64 blend{0}, depth_stencil{0};                  // A4h's, for every draw of the pass
     std::unordered_map<u64, Core::Vkb::Graphics::ObjectRef> refs; // C8Ref memo (one pass)
+    std::array<u8, ParStageBytes> stage0{};  // the staging block before the pass (verify replays the resource set's matrices over it)
+    std::vector<C8SpotRsEvent> rs_events;    // each resource set update of the staging block, in order
 };
 thread_local C8SpotPass t_c8_spot;
 thread_local std::vector<u8> t_c8_spot_culled;
@@ -4052,7 +4069,8 @@ struct C8SpotState {
     std::array<std::atomic<u64>, 16> view_kind0{}, view_kind2{}, view_ps_null{};  // census from the described draws, by view
     std::array<std::array<std::atomic<u64>, static_cast<size_t>(Core::Vkb::Graphics::NativeWhy::Count)>, 3> refusals{}; // CanDrawNative refusals in verify, by view 0 .. 2
     std::atomic<u64> oc_seen{0}, oc_sampled{0}, oc_native_passes{0}, oc_native_draws{0};
-    std::atomic<u64> pilot_retried_draws{0}; // pilot: a draw DrawNative refused as ObjectStale mid-pass, taken after the refresh
+    std::atomic<u64> pilot_retried_draws{0};
+    std::atomic<u64> verify_owned_moved{0}; // verify: candidate draws whose owned bytes changed between the build and the reference's read (re-read: C8SpotDescribeOne) // pilot: a draw DrawNative refused as ObjectStale mid-pass, taken after the refresh
     // ObjectStale references by scope (0 verify, 1 pilot, 2 outcheck) and binding class (C8SpotRefresh): the same object (id unchanged, generation taken again) or a
     // replaced one (the draw stays refused)
     std::array<std::array<std::atomic<u64>, 6>, 3> stale_refreshed{}, stale_replaced{};
@@ -4179,6 +4197,10 @@ bool C8BuildSpotPass(const Plan& plan, const C8SpotInputs& in, C8SpotPass& out) 
         std::memcpy(&size, in.rs_object + 0x180, 4);
         std::memcpy(stage.data(), reinterpret_cast<const void*>(rd + 0x2910 + 0xe80), std::min<u32>(size, ParStageBytes));
     }
+    out.stage0 = stage;
+    out.rs_events.clear();
+    u64 g_staged = 0, g_value = 0;
+    u32 g_from = 0;
 
     // ---- The fixed inputs A4h left (blend, depth-stencil, factors, viewport, targets: the pass writes none of them)
     const u64 blend = sw(0x46f0), depth_stencil = sw(0x46e0), dsv = sw(0x44d0), target7 = sw(0x130e0);
@@ -4255,6 +4277,7 @@ bool C8BuildSpotPass(const Plan& plan, const C8SpotInputs& in, C8SpotPass& out) 
                     std::memcpy(cb_group.data() + from_staged, reinterpret_cast<const void*>(value + from_staged), size - from_staged);
                 }
                 group_owned = true;
+                g_staged = staged, g_value = value, g_from = from_staged;
                 put64(0x340, level.g340);
             }
             put(0x800, level.gtable.data(), level.table_dwords * 8);
@@ -4340,6 +4363,7 @@ bool C8BuildSpotPass(const Plan& plan, const C8SpotInputs& in, C8SpotPass& out) 
                             if (n != 0) {
                                 std::memcpy(stage.data(), matrices.data(), n * 16);
                             }
+                            out.rs_events.push_back({out.count, material, n});
                             cb12.assign(stage.data(), stage.data() + size);
                             cb12_owned = true;
                             put64(0x2e0, buffer); // (the image's word: the slot is bound, its bytes are owned)
@@ -4465,6 +4489,10 @@ bool C8BuildSpotPass(const Plan& plan, const C8SpotInputs& in, C8SpotPass& out) 
                 dd.constants.resize(group_at + cb_group.size());
                 std::memcpy(dd.constants.data() + group_at, cb_group.data(), cb_group.size());
             }
+            dr.cb12_size = cb12_owned ? static_cast<u32>(cb12.size()) : 0;
+            dr.group_at = group_at;
+            dr.g_size = group_owned ? static_cast<u32>(cb_group.size()) : 0;
+            dr.g_staged = g_staged, dr.g_value = g_value, dr.g_from = g_from;
             // the slots, sorted by (stage, kind, slot): non-zero shader resources and samplers; every constant buffer slot named
             for (u8 st = 0; st < 2; ++st) {
                 for (u32 i = 0; i < 128; ++i) {
@@ -4702,13 +4730,84 @@ bool C8SpotCan(Core::Vkb::Graphics::DrawDesc& dd, Core::Vkb::Graphics::NativeWhy
     return any && G::CanDrawNative(dd, &why);
 }
 
+/// Verify: the candidate described in step with the reference (fair time of read). Right after the reference's draw of step s, every candidate draw up to s is
+/// described; before that, its owned bytes are read again from their sources (the resource set's matrices replayed over the staging block as the pass left
+/// it, the group's staged data), as the reference has just read its own. The build's other inputs are the snapshots or engine objects the reference reads too;
+/// the generations in the canonical record are read at the same moment.
+struct C8SpotDescribed {
+    C8SpotPass* pass{};
+    u32 next{0}, next_event{0};
+    std::array<u8, ParStageBytes> replay{};
+    std::vector<Core::C8::DrawRecord> recs;
+    std::vector<u8> ok;
+    std::vector<Core::Vkb::Graphics::NativeWhy> why;
+};
+thread_local C8SpotDescribed t_c8_described;
+
+void C8SpotDescribeOne(C8SpotDescribed& st, u32 j) {
+    namespace G = Core::Vkb::Graphics;
+    C8SpotPass& pass = *st.pass;
+    C8SpotDraw& dr = pass.draws[j];
+    G::DrawDesc& dd = dr.desc;
+    while (st.next_event < pass.rs_events.size() && pass.rs_events[st.next_event].before_draw <= j) {
+        const C8SpotRsEvent& e = pass.rs_events[st.next_event++];
+        if (e.n != 0) {
+            std::memcpy(st.replay.data(), reinterpret_cast<const void*>(R<u64>(e.material + 0x178)), e.n * 16);
+        }
+    }
+    const u64 before = dd.constants.empty() ? 0 : Core::C8::Hash64(dd.constants.data(), dd.constants.size());
+    if (dr.cb12_size != 0) {
+        std::memcpy(dd.constants.data(), st.replay.data(), dr.cb12_size);
+    }
+    if (dr.g_size != 0) {
+        std::memcpy(dd.constants.data() + dr.group_at, reinterpret_cast<const void*>(dr.g_staged), dr.g_from);
+        if (dr.g_from < dr.g_size && dr.g_value != 0) {
+            std::memcpy(dd.constants.data() + dr.group_at + dr.g_from, reinterpret_cast<const void*>(dr.g_value + dr.g_from), dr.g_size - dr.g_from);
+        }
+    }
+    if (!dd.constants.empty() && Core::C8::Hash64(dd.constants.data(), dd.constants.size()) != before) {
+        C8S().verify_owned_moved.fetch_add(1, std::memory_order_relaxed); // (the source changed between the build and the reference's read: the race measured)
+    }
+    Core::C8::DrawRecord& rec = st.recs[j];
+    rec = Core::C8::DrawRecord{};
+    bool ok = G::DescribeNative(dd, rec);
+    G::NativeWhy w{};
+    if (!ok && C8SpotCan(dd, w, 0)) { // (ObjectStale on unchanged objects: refreshed, described again)
+        rec = Core::C8::DrawRecord{};
+        ok = G::DescribeNative(dd, rec);
+    }
+    st.ok[j] = ok ? 1 : 0;
+    st.why[j] = w;
+    (ok ? C8S().verify_described : C8S().verify_describe_refused).fetch_add(1, std::memory_order_relaxed);
+}
+void C8SpotInterleaveBegin(C8SpotPass& pass, C8SpotDescribed& st) {
+    st.pass = &pass;
+    st.next = st.next_event = 0;
+    st.replay = pass.stage0;
+    if (st.recs.size() < pass.count) {
+        st.recs.resize(pass.count);
+    }
+    st.ok.assign(pass.count, 0);
+    st.why.assign(pass.count, Core::Vkb::Graphics::NativeWhy::NotReady);
+}
+void C8SpotInterleave(void* state, u32 step) {
+    C8SpotDescribed& st = *static_cast<C8SpotDescribed*>(state);
+    while (st.next < st.pass->count && st.pass->draws[st.next].step <= step) {
+        C8SpotDescribeOne(st, st.next++);
+    }
+}
+void C8SpotInterleaveFinish(C8SpotDescribed& st) { // (the candidate's draws after the reference's last: described now)
+    C8SpotInterleave(&st, ~0u);
+}
+
 /// Verify on the worker: the reference's records (per issued draw: its plan step and whether the sink took a record) paired with the candidate's DescribeNative
 /// records by plan step (a draw only one side has stays: missing / extra), plus the boundary entries. A pair with a side that has no record (the sink missed a
 /// reference draw; the backend would not describe a candidate draw: ObjectStale after the refresh, SlotMissing ...) is left out of both records and the instance
 /// is unresolved, never a mismatch; VariantMissing on the candidate (no variant of its key exists: its key differs from every one the reference made) is a
 /// placeholder record, a mismatch, as A7. True: every candidate draw was described.
-bool C8SpotCompare(C8SpotPass& cand, const Core::C8::PassRecord& ref, const std::vector<std::pair<u32, u8>>& issued, const Core::C8::PassIdentity& id,
-                   bool unresolved_in, std::vector<Core::C8::SideEffect>&& ref_effects, std::vector<Core::C8::SideEffect>&& cand_effects, u32 view) {
+bool C8SpotCompare(C8SpotPass& cand, const C8SpotDescribed& st, const Core::C8::PassRecord& ref, const std::vector<std::pair<u32, u8>>& issued,
+                   const Core::C8::PassIdentity& id, bool unresolved_in, std::vector<Core::C8::SideEffect>&& ref_effects,
+                   std::vector<Core::C8::SideEffect>&& cand_effects, u32 view) {
     namespace G = Core::Vkb::Graphics;
     C8SpotState& c = C8S();
     Core::C8::PassRecord ref_out, cand_out;
@@ -4743,42 +4842,38 @@ bool C8SpotCompare(C8SpotPass& cand, const Core::C8::PassRecord& ref, const std:
             ++i;
         }
         bool have_cand = false, placeholder = false;
+        const Core::C8::DrawRecord* cr = nullptr;
         if (take_cand) {
-            G::DrawDesc& dd = cand.draws[j].desc;
-            described = Core::C8::DrawRecord{};
-            have_cand = G::DescribeNative(dd, described);
-            if (!have_cand) {
-                G::NativeWhy w{};
-                if (C8SpotCan(dd, w, 0)) { // (ObjectStale on unchanged objects: refreshed, described again)
-                    described = Core::C8::DrawRecord{};
-                    have_cand = G::DescribeNative(dd, described);
+            const G::DrawDesc& dd = cand.draws[j].desc;
+            have_cand = j < st.ok.size() && st.ok[j] != 0; // (described in step with the reference: C8SpotInterleave)
+            if (have_cand) {
+                cr = &st.recs[j];
+            } else {
+                described_all = false;
+                const G::NativeWhy w = j < st.why.size() ? st.why[j] : G::NativeWhy::NotReady;
+                if (view < 3 && static_cast<u32>(w) < c.refusals[view].size()) {
+                    c.refusals[view][static_cast<u32>(w)].fetch_add(1, std::memory_order_relaxed); // (also the G9 census: FlatStage, Attributes ...)
                 }
-                if (!have_cand) {
-                    described_all = false;
-                    if (view < 3 && static_cast<u32>(w) < c.refusals[view].size()) {
-                        c.refusals[view][static_cast<u32>(w)].fetch_add(1, std::memory_order_relaxed); // (also the G9 census: FlatStage, Attributes ...)
-                    }
-                    if (w == G::NativeWhy::VariantMissing && !ref_dropped) {
-                        described = Core::C8::DrawRecord{};
-                        const std::array<u32, 8> words = {dd.kind, dd.count, dd.first, 0u, dd.instances, dd.rtv_count, 0xffffffffu, 0xffffffffu};
-                        described.SetState(words.data(), static_cast<u32>(words.size()));
-                        described.args = {dd.count, dd.instances, dd.first};
-                        placeholder = true;
-                        c.verify_variant_missing.fetch_add(1, std::memory_order_relaxed);
-                    }
+                if (w == G::NativeWhy::VariantMissing && !ref_dropped) {
+                    described = Core::C8::DrawRecord{};
+                    const std::array<u32, 8> words = {dd.kind, dd.count, dd.first, 0u, dd.instances, dd.rtv_count, 0xffffffffu, 0xffffffffu};
+                    described.SetState(words.data(), static_cast<u32>(words.size()));
+                    described.args = {dd.count, dd.instances, dd.first};
+                    placeholder = true;
+                    cr = &described;
+                    c.verify_variant_missing.fetch_add(1, std::memory_order_relaxed);
                 }
             }
-            (have_cand ? c.verify_described : c.verify_describe_refused).fetch_add(1, std::memory_order_relaxed);
             ++j;
         }
         const bool cand_record = have_cand || placeholder;
         if (take_ref && take_cand && r != nullptr && cand_record) {
             put(ref_out, *r);
-            put(cand_out, described);
+            put(cand_out, *cr);
         } else if (take_ref && !take_cand && r != nullptr) {
             put(ref_out, *r); // (a draw only the reference made: missing)
         } else if (take_cand && !take_ref && cand_record) {
-            put(cand_out, described); // (only the candidate: extra)
+            put(cand_out, *cr); // (only the candidate: extra)
         } else {
             unresolved = true; // (a side has no record of the step: neither side's record goes in, so later draws stay paired)
             c.verify_unresolved_draws.fetch_add(1, std::memory_order_relaxed);
@@ -4930,7 +5025,7 @@ nlohmann::json C8SpotReport() {
             {"verify", {{"reference_draws_issued", v(c.ref_issued)}, {"reference_draws_captured", v(c.ref_captured)}, {"candidate_draws_described", v(c.verify_described)},
                         {"candidate_draws_refused", v(c.verify_describe_refused)}, {"candidate_variant_missing_as_mismatch", v(c.verify_variant_missing)},
                         {"draws_unresolved", v(c.verify_unresolved_draws)}, {"arena_short_unresolved", v(c.verify_arena_short)},
-                        {"reference_faults", v(c.verify_generate_faults)}}},
+                        {"reference_faults", v(c.verify_generate_faults)}, {"owned_bytes_moved_since_build", v(c.verify_owned_moved)}}},
             {"views_by_kind", kinds},
             {"by_view", views},
             {"outcheck", {{"verify_instances_seen", v(c.oc_seen)}, {"sampled", v(c.oc_sampled)}, {"native_passes", v(c.oc_native_passes)}, {"native_draws", v(c.oc_native_draws)}}}};
@@ -7168,7 +7263,8 @@ void C8SpotVerifyDone(const ParTask& task, const Plan& plan, C8SpotPass& c8p, co
     if (arena_short) {
         c.verify_arena_short.fetch_add(1, std::memory_order_relaxed);
     }
-    if (C8SpotCompare(c8p, ref, issued, task.c8_id, arena_short, std::move(ref_effects), std::move(cand_effects), task.view)) {
+    C8SpotInterleaveFinish(t_c8_described);
+    if (C8SpotCompare(c8p, t_c8_described, ref, issued, task.c8_id, arena_short, std::move(ref_effects), std::move(cand_effects), task.view)) {
         CC::Count(CC::Pass::Spot, CC::Counter::ViewsEligible);
         CC::Count(CC::Pass::Spot, CC::Counter::DrawsNative, c8p.count);
         c.kind_native[task.c8_kind & 15].fetch_add(1, std::memory_order_relaxed);
@@ -7342,6 +7438,8 @@ void ParWork(ParTask& task, u32 index) {
         t.use_culled = &t_c8_spot_culled;
         t.c8_ref = &c8_ref;
         t.c8_issued = &c8_issued;
+        C8SpotInterleaveBegin(c8p, t_c8_described);
+        t.c8_interleave = &t_c8_described;
     }
     struct SinkScope { // (outside the guarded call: cleared even when the run faults)
         explicit SinkScope(Core::C8::PassRecord* r) : on{r != nullptr} {

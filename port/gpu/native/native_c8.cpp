@@ -652,6 +652,33 @@ const char* KindName(MismatchKind kind) {
     return k < std::size(KindNames) ? KindNames[k] : "invalid";
 }
 
+/// C8c: where a Field difference sits in the reference's record (see Mismatch::located)
+static void Locate(const DrawRecord& a, Mismatch& m) {
+    const u32 binds = std::min<u32>(a.binding_count, MaxBindings);
+    if (std::strncmp(m.field, "binding.", 8) == 0 && m.index < binds) {
+        const Binding& b = a.bindings[m.index];
+        m.located = true, m.bind_slot = b.slot, m.bind_kind = b.kind, m.range_size = static_cast<u32>(b.size);
+        return;
+    }
+    if (std::strcmp(m.field, "constants.byte") != 0) {
+        return;
+    }
+    u64 at = 0;
+    for (u32 i = 0; i < binds; ++i) {
+        const Binding& b = a.bindings[i];
+        if (b.kind != static_cast<u8>(BindKind::UniformBuffer)) {
+            continue;
+        }
+        const u64 end = at + 4 + b.size;
+        if (m.index < end) {
+            m.located = true, m.bind_slot = b.slot, m.bind_kind = b.kind, m.range_size = static_cast<u32>(b.size);
+            m.range_offset = m.index < at + 4 ? ~0u : static_cast<u32>(m.index - at - 4);
+            return;
+        }
+        at = end;
+    }
+}
+
 Mismatch Compare(const PassRecord& ref, const PassRecord& cand) {
     Mismatch m;
     m.id = ref.id;
@@ -708,7 +735,9 @@ Mismatch Compare(const PassRecord& ref, const PassRecord& cand) {
             if (j != NotFound && k != NotFound) {
                 return fail(MismatchKind::Reorder, i, "draw_order", 0, i, j);
             }
-            return fail(MismatchKind::Field, i, d.field, d.index, d.ref, d.cand);
+            fail(MismatchKind::Field, i, d.field, d.index, d.ref, d.cand);
+            Locate(a, m);
+            return m;
         }
         if (a.ordinal != b.ordinal) {
             return fail(MismatchKind::Identity, i, "draw.ordinal", 0, a.ordinal, b.ordinal);
@@ -769,6 +798,15 @@ nlohmann::json ToJson(const Mismatch& m) {
     j["cand"] = Hex(m.cand);
     j["ref_draws"] = m.ref_draws;
     j["cand_draws"] = m.cand_draws;
+    if (m.located) {
+        static constexpr const char* kinds[] = {"none", "texture", "sampler", "uniform_buffer", "storage_buffer", "vertex_buffer", "index_buffer", "color_target",
+                                                "depth_target", "other"};
+        j["at"] = {{"stage", m.bind_slot >> 8}, {"slot", m.bind_slot & 0xff}, {"class", m.bind_kind < std::size(kinds) ? kinds[m.bind_kind] : "?"},
+                   {"range_size", m.range_size}};
+        if (std::strcmp(m.field, "constants.byte") == 0) {
+            j["at"]["offset"] = m.range_offset == ~0u ? nlohmann::json("size_word") : nlohmann::json(m.range_offset);
+        }
+    }
     return j;
 }
 

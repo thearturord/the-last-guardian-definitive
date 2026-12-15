@@ -213,6 +213,13 @@ struct Mismatch {
     u32 index = 0;
     u64 ref = 0, cand = 0;
     u32 ref_draws = 0, cand_draws = 0;
+    // C8c: where a field difference sits (located: set for binding.* and for constants.byte). binding.*: the reference's binding `index` (slot: stage << 8 |
+    // slot for shader slots; kind: BindKind). constants.byte: the constant range holding byte `index` of the canonical constants (each UniformBuffer binding in
+    // record order owns [4-byte size][size bytes]): its slot and size, and the byte's offset inside the range (range_offset ~0u: in the size word).
+    bool located = false;
+    u16 bind_slot = 0;
+    u8 bind_kind = 0;
+    u32 range_offset = 0, range_size = 0;
     explicit operator bool() const {
         return kind != MismatchKind::None;
     }
