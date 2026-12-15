@@ -418,6 +418,11 @@ struct Target {
     bool (*c8_z_fn)(void*, Target&, u32 phase, u32 kind, u64 count, u64 first, u64 a3){nullptr};
     bool c8_model_rs{false};
     u32 engine_rs{0}, engine_group{0}, native_rs{0}, native_group{0};
+    // C8g (forward, render thread; null otherwise): the variant search of GenerateForward through the family (its port cache; FUN_01c822c0 on a miss, and
+    // always in verify, as the reference); the engine leaf calls a run made (prologue, special entry token)
+    u64 (*c8_find_variant)(void* state, u64 rd, u64 material, u32 flags, u32 mesh_word, u32* token){nullptr};
+    void* c8_fv{nullptr};
+    u32 engine_prologue{0}, engine_special{0};
 
     template <class T>
     T Get(u32 offset) const {
@@ -2311,9 +2316,10 @@ void GenerateForward(Target& t, const FPlan& plan) {
         t.Set<u32>(0x4480, 4);
         t.Or8(0x447c, 1);
     }
-    if (NativePrologueOn() && R<u64>(rd + 0x2d8) == plan.ctx) {
+    if ((NativePrologueOn() || (t.c8_model_rs && !t.live)) && R<u64>(rd + 0x2d8) == plan.ctx) { // (C8g: the dry decision run models it natively)
         Timed(CallId::ForwardPrologue, [&] { ForwardPrologueNative(t, rd, plan.a1, plan.a2, plan.mode); });
     } else if (t.live) {
+        ++t.engine_prologue; // (C8g: an adapter of a native forward instance)
         Timed(CallId::ForwardPrologue, [&] { reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64)>(Global(FunctionForwardPrologue))(rd, plan.a1, plan.a2, plan.mode); });
     }
     const auto state_words = [&](u64 entry) {
@@ -2382,6 +2388,7 @@ void GenerateForward(Target& t, const FPlan& plan) {
                 std::array<u32, 2> out{0, 0};
                 Timed(CallId::SpecialToken, [&] {
                     if (!SpecialTokenNative(out.data(), fb.special, step.material)) {
+                        ++t.engine_special; // (C8g: an adapter of a native forward instance)
                         reinterpret_cast<void(PS4_SYSV_ABI*)(void*, u64, u64)>(R<u64>(R<u64>(fb.special) + 0x48))(out.data(), fb.special, step.material);
                     }
                 });
@@ -2409,7 +2416,9 @@ void GenerateForward(Target& t, const FPlan& plan) {
             }
             HandleRefInc(token);
             std::array<s32, 2> token_slot{static_cast<s32>(token), 0};
-            const u64 variant = Timed(CallId::FindVariant, [&] { return FindVariant(rd + 1000, step.material, fb.variant_flags, 0, fb.mesh_word, reinterpret_cast<u32*>(token_slot.data())); });
+            const u64 variant = t.c8_find_variant != nullptr // (C8g: the family's port cache)
+                                    ? t.c8_find_variant(t.c8_fv, rd, step.material, fb.variant_flags, fb.mesh_word, reinterpret_cast<u32*>(token_slot.data()))
+                                    : Timed(CallId::FindVariant, [&] { return FindVariant(rd + 1000, step.material, fb.variant_flags, 0, fb.mesh_word, reinterpret_cast<u32*>(token_slot.data())); });
             if (token != 0) {
                 HandleRefDec(token);
             }
@@ -2420,6 +2429,7 @@ void GenerateForward(Target& t, const FPlan& plan) {
                 BindMaterial(t, step.material);
                 t.slot_material = 0;
                 const s32 triangles = R<s32>(step.record + 0x14);
+                t.c8_step = s; // (C8g verify: the step this draw pairs by)
                 IssueDraw(t, 0, static_cast<u32>(triangles * 3), R<u32>(step.record + 0x10), (fb.variant_flags & 0x100) == 0 ? fb.base_vertex : 0);
                 if (t.live) {
                     W<s32>(rd + 0x10, R<s32>(rd + 0x10) + 1);
@@ -6473,9 +6483,16 @@ struct C8ZFixed {
     const VkbVulkan::FixedState* fixed{};
     std::array<u64, 24> key{};
 };
+struct C8ZState;
 /// One run of the family over a view (thread-local, capacities reused): the dry decision (role 0), the pilot (1) or the verify reference (2)
+/// C8g: the forward family (Pass::Forward) runs the same hook over GenerateForward: `family`, `stats` (null: the Z family's), `vertex_input` (the forward
+/// draws' input layout and base vertex are described; the Z views refuse them) and the outcheck redraw's sites are set by its driver; Reset keeps them.
 struct C8ZRun {
     u32 role{0};
+    Core::C8::Pass family{Core::C8::Pass::ZPass};
+    C8ZState* stats{nullptr};
+    bool vertex_input{false};
+    u64 oc_site_indexed{0x01c76433}, oc_site_indirect{0x01c7640f};
     u32 view{0};
     std::vector<C8ZDraw> draws; // decision and verify: one per draw, in order; pilot: [0] only
     u32 count{0};
@@ -6546,11 +6563,16 @@ const char* C8ZDesc(u64 c, u32 kind, u64 count, u64 first, u64 a3, C8ZRun& run, 
     if (vs == 0 || R<u64>(vs + 0x420) != 0) {
         return "special_stage"; // (a vertex shader variant: the backend's special path)
     }
-    if (R<u64>(c + 0x68) != 0) {
+    if (!run.vertex_input && R<u64>(c + 0x68) != 0) {
         return "input_layout"; // (Generate's prologue clears it: a Z view draws without vertex input)
     }
-    if (a3 != 0) {
+    if (!run.vertex_input && a3 != 0) {
         return "base_vertex";
+    }
+    const u64 layout = run.vertex_input ? R<u64>(c + 0x68) : 0;
+    const u64 fetch = layout != 0 ? Core::NativeDraw::FetchObjectFor(layout, vs) : 0;
+    if (layout != 0 && fetch == 0) {
+        return "fetch_missing"; // (C8g: the captured path's fetch gate: the engine makes the fetch shader at that draw; the legacy draw takes it)
     }
     const u64 raster = R<u64>(c + 0x46c8), blend = R<u64>(c + 0x46f0), depth_stencil = R<u64>(c + 0x46e0), dsv = R<u64>(c + 0x44d0);
     const u32 topology = R<u32>(c + 0x4480);
@@ -6589,7 +6611,7 @@ const char* C8ZDesc(u64 c, u32 kind, u64 count, u64 first, u64 a3, C8ZRun& run, 
         dd.kind = 0;
         dd.count = static_cast<u32>(count);
         dd.first = static_cast<u32>(first);
-        dd.base_vertex = 0;
+        dd.base_vertex = static_cast<s32>(static_cast<u32>(a3)); // (0 for the Z views: refused above otherwise)
         dd.instances = 1; // (the captured draw sets the instance word to 1 first: R5)
     } else {
         dd.kind = 2;
@@ -6600,7 +6622,15 @@ const char* C8ZDesc(u64 c, u32 kind, u64 count, u64 first, u64 a3, C8ZRun& run, 
     dd.index = {.view = C8Ref(R<u64>(c + 0x58)), .format = R<u32>(c + 0x60), .type = R<u32>(c + 0x64)};
     dd.vs = C8Ref(vs);
     dd.ps = C8Ref(ps);
-    dd.fetch = 0, dd.input_layout = 0, dd.vertex_count = 0;
+    dd.fetch = fetch, dd.input_layout = layout, dd.vertex_count = 0;
+    if (layout != 0) { // C8g: the vertex buffer slots the input layout reads (0x70 / 0x78, strides 0x170 / 0x174, offsets 0x1f0 / 0x1f4), as the G-buffer's
+        for (u32 slot = 0; slot < 2; ++slot) {
+            if (const u64 buffer = R<u64>(c + 0x70 + slot * 8); buffer != 0) {
+                dd.vertex[dd.vertex_count++] = {.slot = static_cast<u8>(slot), .buffer = C8Ref(buffer), .stride = R<u32>(c + 0x170 + slot * 4),
+                                                .offset = R<u32>(c + 0x1f0 + slot * 4)};
+            }
+        }
+    }
     dd.fixed = fixed->fixed;
     dd.fixed_key = fixed->key;
     dd.rtv_count = std::min<u32>(R<u32>(c + 0x4484), 7);
@@ -6679,7 +6709,7 @@ bool C8ZHook(void* state, Target& t, u32 phase, u32 kind, u64 count, u64 first, 
         const char* why = C8ZDesc(c, kind, count, first, a3, run, dd);
         bool drawn = false;
         if (why == nullptr) {
-            const G::Site site{.ghidra = kind == 0 ? t.indexed_site : t.indirect_site, .family = static_cast<u8>(CC::Pass::ZPass)};
+            const G::Site site{.ghidra = kind == 0 ? t.indexed_site : t.indirect_site, .family = static_cast<u8>(run.family)};
             drawn = G::DrawNative(dd, site);
             if (!drawn) {
                 G::NativeWhy w{};
@@ -6718,7 +6748,7 @@ bool C8ZHook(void* state, Target& t, u32 phase, u32 kind, u64 count, u64 first, 
         run.records_before = run.ref->draws.size();
         return false; // (the reference draws)
     }
-    C8ZState& z = C8Z();
+    C8ZState& z = run.stats != nullptr ? *run.stats : C8Z();
     C8ZDraw& d = run.draws[run.count];
     const u32 i = run.count++;
     const bool captured = run.ref->draws.size() != run.records_before;
@@ -6807,9 +6837,8 @@ bool C8ZHook(void* state, Target& t, u32 phase, u32 kind, u64 count, u64 first, 
 }
 
 /// Outcheck, before the reference of a sampled verify instance: the view's depth stencil view (and its colour targets, if any) saved. Null: not checked.
-Core::Vkb::Stream::Outcheck::Check* C8ZOutcheckBegin(u64 ctx, const Core::C8::PassIdentity& id, bool& control) {
+Core::Vkb::Stream::Outcheck::Check* C8ZOutcheckBegin(u64 ctx, const Core::C8::PassIdentity& id, bool& control, C8ZState& z) {
     namespace O = Core::Vkb::Stream::Outcheck;
-    C8ZState& z = C8Z();
     const C8OutcheckConfig& cfg = C8OC();
     const u64 seen = z.oc_seen.fetch_add(1, std::memory_order_relaxed);
     if (seen >= 8 && seen % cfg.every != 0) {
@@ -6851,7 +6880,7 @@ Core::Vkb::Stream::Outcheck::Check* C8ZOutcheckBegin(u64 ctx, const Core::C8::Pa
 void C8ZOutcheckNative(C8ZRun& run, Core::Vkb::Stream::Outcheck::Check* check, bool control) {
     namespace G = Core::Vkb::Graphics;
     namespace O = Core::Vkb::Stream::Outcheck;
-    C8ZState& z = C8Z();
+    C8ZState& z = run.stats != nullptr ? *run.stats : C8Z();
     O::Reference(check);
     for (u32 i = 0; i < run.count; ++i) {
         if (!run.draws[i].built) {
@@ -6875,7 +6904,7 @@ void C8ZOutcheckNative(C8ZRun& run, Core::Vkb::Stream::Outcheck::Check* check, b
             continue;
         }
         const G::DrawDesc& dd = run.draws[i].desc;
-        const G::Site site{.ghidra = dd.kind == 0 ? 0x01c76433ull : 0x01c7640full, .family = static_cast<u8>(Core::C8::Pass::ZPass)};
+        const G::Site site{.ghidra = dd.kind == 0 ? run.oc_site_indexed : run.oc_site_indirect, .family = static_cast<u8>(run.family)};
         if (!G::DrawNative(dd, site)) {
             failed = true;
             break;
@@ -7089,7 +7118,7 @@ bool C8ZPass(const Plan& plan) {
     run.cand_out.id = id;
     run.scratch.resize(C8ZCtxBytes);
     bool oc_control = false;
-    Core::Vkb::Stream::Outcheck::Check* const oc = CC::OutcheckOn(CC::Pass::ZPass) ? C8ZOutcheckBegin(ctx, id, oc_control) : nullptr;
+    Core::Vkb::Stream::Outcheck::Check* const oc = CC::OutcheckOn(CC::Pass::ZPass) ? C8ZOutcheckBegin(ctx, id, oc_control, C8Z()) : nullptr;
     if (oc != nullptr) {
         run.freeze = true;
         run.renamed.push_back(R<u64>(plan.render_device + 0x2910 + 0xef0)); // the resource set's buffer (UpdateSubresource per step)
@@ -7151,8 +7180,7 @@ bool C8ZPass(const Plan& plan) {
     return true;
 }
 
-nlohmann::json C8ZReport() {
-    C8ZState& z = C8Z();
+nlohmann::json C8ZReportOf(C8ZState& z) { // (C8g: the forward family's counters have the same shape)
     const auto v = [](const std::atomic<u64>& a) { return a.load(std::memory_order_relaxed); };
     nlohmann::json views = nlohmann::json::object();
     for (u32 k = 0; k < 16; ++k) {
@@ -7195,6 +7223,377 @@ nlohmann::json C8ZReport() {
                         {"boundary_stamps_differ", v(z.stamp_differs)}}},
             {"outcheck", {{"passes_seen", v(z.oc_seen)}, {"sampled", v(z.oc_sampled)}, {"native_passes", v(z.oc_native_passes)},
                           {"native_draws", v(z.oc_native_draws)}, {"aborted", v(z.oc_aborted)}, {"frozen_constant_buffers", v(z.oc_frozen_cbs)}}}};
+}
+nlohmann::json C8ZReport() {
+    return C8ZReportOf(C8Z());
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------- C8g: the forward lists
+// C8g (native plan/c8/c8g-forward-contract.md; TLG_C8_PASSES=forward with TLG_C8_MODE=verify|outcheck|pilot; default off, not in `all`): DrawForwardPass's lists
+// (HandleForward: S16 + 0x700 / + 0x760, S18b, S20) on the render thread, by the Z family's mechanism (C8ZRun / C8ZHook / C8ZDesc with vertex input): the state
+// setup stays GenerateForward's own (live; the context the later passes find is the legacy one by construction), the draws change hands. Identity
+// {Forward, seq, mode, 0}; coverage kind = the mode.
+//   variant      GenerateForward's per-primitive FUN_01c822c0 goes through C8FFindVariant: the port cache (A7's rule: the material by pointer, id and pointer
+//                generation, its selection words C8DecalSelection, and the search's flags, mesh word and handle; both shaders' pointer generations). A miss
+//                asks the engine (adapter find_variant). Verify asks the engine always (the reference) and compares the cache's answer with it.
+//   decision     GenerateForward dry over a context copy (the prologue and the resource set as the native leaves make them; texture lookups by the worker
+//                rule), each draw described; pilot: CanDrawNative on each; a refusal: the whole list legacy.
+//   pilot        TargetSideEffects once, then the live GenerateForward: per draw C8ZDesc from the live context, DrawNative, DrawContextEffects.
+//   verify       the live GenerateForward with the legacy draws and the reference sink; per draw the description from the live context at its bind
+//                (BindMaterial's constant buffer as bound), DescribeNative after it, and the boundary (DrawContextEffects over a copy against the
+//                legacy draw's context, every byte; the stamps).
+//   outcheck     the list's colour targets and depth stencil view; the resource set's buffer (renamed per primitive) frozen at each draw.
+// Adapters (per native instance): find_variant (cache misses), resource_set (FUN_01c92f30, TLG_GEN_NATIVE_LEAF < 4), forward_prologue (FUN_01c710f0,
+// TLG_GEN_NATIVE_LEAF < 2), special_token (a special entry's virtual + 0x48 the port cannot answer), frame_ring (the native leaves' ring blocks).
+
+struct C8FVariantEntry {
+    u64 id{};
+    u32 gen{};
+    u64 selection{};
+    u64 variant{}, vs{}, ps{};
+    u32 vs_gen{}, ps_gen{};
+};
+struct C8FState {
+    std::mutex mutex;
+    std::unordered_map<u64, C8FVariantEntry> variants; // key: Hash(material, flags, mesh word, handle)
+    std::atomic<u64> hits{0}, misses{0}, resets{0}, variant_null{0}, verify_compared{0}, verify_differs{0}, verify_uncached{0};
+    std::vector<nlohmann::json> samples; // (mutex) the first 8 cache answers that differed from the engine's
+    std::atomic<u64> engine_prologue{0}, engine_special{0};
+};
+C8FState& C8F() {
+    static C8FState state;
+    return state;
+}
+C8ZState& C8FZ() { // the forward family's view / pilot / verify / outcheck counters (the Z family's shape)
+    static C8ZState state;
+    return state;
+}
+thread_local C8ZRun t_c8_f_dry, t_c8_f_live;
+
+/// Target::c8_find_variant for GenerateForward. `state`: the role (u32: 0 decision, 1 pilot, 2 verify).
+u64 C8FFindVariant(void* state, u64 rd, u64 material, u32 flags, u32 mesh_word, u32* token) {
+    namespace CC = Core::C8;
+    const u32 role = *static_cast<const u32*>(state);
+    C8FState& f = C8F();
+    const std::array<u64, 4> key_words = {material, flags, mesh_word, token != nullptr ? *token : 0u};
+    const u64 key = CC::Hash64(key_words.data(), sizeof(key_words));
+    const u64 id = R<u64>(material + 0x10);
+    const u32 gen = Core::Vkb::ObjectPointerGen(material);
+    const u64 selection = C8DecalSelection(material);
+    u64 cached = 0;
+    bool hit = false;
+    {
+        std::scoped_lock lock{f.mutex};
+        if (const auto it = f.variants.find(key); it != f.variants.end()) {
+            const C8FVariantEntry& e = it->second;
+            hit = e.id == id && e.gen == gen && e.selection == selection && Core::Vkb::ObjectPointerGen(e.vs) == e.vs_gen && Core::Vkb::ObjectPointerGen(e.ps) == e.ps_gen;
+            cached = hit ? e.variant : 0;
+        }
+    }
+    if (hit && role != 2) {
+        f.hits.fetch_add(1, std::memory_order_relaxed);
+        return cached;
+    }
+    if (role == 2) {
+        CC::NoteLegacy(CC::Pass::Forward, CC::LegacyKind::FindVariant, 1, CC::LegacyScope::Reference); // (the reference's own search)
+    } else {
+        f.misses.fetch_add(1, std::memory_order_relaxed);
+        CC::NoteAdapter(CC::Pass::Forward, CC::AdapterKind::FindVariant);
+    }
+    const u64 variant = Timed(CallId::FindVariant, [&] { return FindVariant(rd + 1000, material, flags, 0, mesh_word, token); });
+    if (role == 2) {
+        if (hit) {
+            f.verify_compared.fetch_add(1, std::memory_order_relaxed);
+            if (cached != variant) {
+                f.verify_differs.fetch_add(1, std::memory_order_relaxed);
+                std::scoped_lock lock{f.mutex};
+                if (f.samples.size() < 8) {
+                    f.samples.push_back({{"material", Hex64(material)}, {"flags", flags}, {"mesh_word", mesh_word}, {"cached", Hex64(cached)}, {"engine", Hex64(variant)}});
+                }
+            }
+        } else {
+            f.verify_uncached.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    if (variant == 0) {
+        f.variant_null.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    const u64 vs = R<u64>(variant + 8), ps = R<u64>(variant + 0x18);
+    if (vs == 0 || R<u64>(vs + 0x420) != 0) {
+        return variant; // (not cached: asked again next time, as the loop asks every draw)
+    }
+    std::scoped_lock lock{f.mutex};
+    if (f.variants.size() >= 4096) {
+        f.variants.clear();
+        f.resets.fetch_add(1, std::memory_order_relaxed);
+    }
+    // (the selection words read again after the search: it may store its answer in the material, + 0x1d0, as A7's cache)
+    f.variants[key] = {id, gen, C8DecalSelection(material), variant, vs, ps, Core::Vkb::ObjectPointerGen(vs), Core::Vkb::ObjectPointerGen(ps)};
+    return variant;
+}
+
+void C8FDecline(u32 mode, const char* why, u64 draws) {
+    namespace CC = Core::C8;
+    CC::Count(CC::Pass::Forward, CC::Counter::ViewsAttempted);
+    C8FZ().view_attempts[mode & 15].fetch_add(1, std::memory_order_relaxed);
+    C8FZ().view_draws[mode & 15].fetch_add(draws, std::memory_order_relaxed);
+    CC::Fallback(CC::Pass::Forward, why);
+    CC::NoteCoverage(CC::Pass::Forward, mode & 15, draws, false, 0);
+}
+
+/// The run's family settings (C8ZRun keeps them across Reset)
+void C8FSetup(C8ZRun& run) {
+    run.family = Core::C8::Pass::Forward;
+    run.stats = &C8FZ();
+    run.vertex_input = true;
+    run.oc_site_indexed = run.oc_site_indirect = ForwardIndexedSite;
+}
+void C8FTarget(Target& t, C8ZRun& run, const u32* role) {
+    t.indexed_site = ForwardIndexedSite;
+    t.indexed_a4 = 1;
+    t.c8_z = &run;
+    t.c8_z_fn = &C8ZHook;
+    t.c8_find_variant = &C8FFindVariant;
+    t.c8_fv = const_cast<u32*>(role);
+}
+
+/// C8g: the forward list `plan` (Ok) under the family. True: the list ran here, GenerateForward included (the generator's counters are the caller's); false:
+/// a fallback before anything was done (counted; the caller runs GenerateForward as usual).
+bool C8FPass(const FPlan& plan) {
+    namespace CC = Core::C8;
+    namespace G = Core::Vkb::Graphics;
+    C8ZState& z = C8FZ();
+    C8FState& f = C8F();
+    const u32 mode = plan.mode;
+    const u32 slot = mode & 15;
+    const u64 planned = plan.steps.size();
+    const auto decline = [&](const char* why) {
+        C8FDecline(mode, why, planned);
+        return false;
+    };
+    if (z.disabled.load(std::memory_order_relaxed)) {
+        return decline("family_disabled");
+    }
+    if (!CC::Live()) {
+        return decline("live_off");
+    }
+    if (plan.steps.empty()) {
+        return decline(CC::Reason::EmptyView);
+    }
+    const u64 ctx = plan.ctx;
+    // the decision: GenerateForward dry over a copy of the context
+    thread_local std::vector<u8> copy;
+    copy.resize(C8ZCtxBytes);
+    std::memcpy(copy.data(), reinterpret_cast<const void*>(ctx), C8ZCtxBytes);
+    C8ZRun& dry = t_c8_f_dry;
+    dry.Reset(0, mode);
+    C8FSetup(dry);
+    z.decision_runs.fetch_add(1, std::memory_order_relaxed);
+    {
+        static const u32 role_decision = 0;
+        struct A {
+            const FPlan* plan;
+            C8ZRun* run;
+            u8* base;
+        } a{&plan, &dry, copy.data()};
+        const bool was_worker = t_par_worker;
+        t_par_worker = true; // (HandleLookup's worker rule: no engine call)
+        t_par_lookup_failed = false;
+        const bool ok = NativeDraw::GuardedCall(
+            [](void* p) {
+                auto* a = static_cast<A*>(p);
+                Target t;
+                t.live = false;
+                t.base = a->base;
+                t.c8_model_rs = true;
+                C8FTarget(t, *a->run, &role_decision);
+                GenerateForward(t, *a->plan);
+            },
+            &a);
+        const bool lookup_failed = t_par_lookup_failed;
+        t_par_worker = was_worker;
+        t_par_lookup_failed = false;
+        if (!ok) {
+            z.decision_faults.fetch_add(1, std::memory_order_relaxed);
+            return decline("decision_fault");
+        }
+        if (lookup_failed) {
+            z.decision_lookup_pending.fetch_add(1, std::memory_order_relaxed);
+            return decline("lookup_pending");
+        }
+    }
+    if (dry.why != nullptr) {
+        return decline(dry.why);
+    }
+    if (dry.count == 0) {
+        return decline(CC::Reason::EmptyView); // (no primitive found a variant)
+    }
+    const auto adapters = [&](const Target& live) {
+        CC::NoteAdapter(CC::Pass::Forward, CC::AdapterKind::ResourceSet, live.engine_rs);
+        CC::NoteAdapter(CC::Pass::Forward, CC::AdapterKind::ForwardPrologue, live.engine_prologue);
+        CC::NoteAdapter(CC::Pass::Forward, CC::AdapterKind::SpecialToken, live.engine_special);
+        CC::NoteAdapter(CC::Pass::Forward, CC::AdapterKind::FrameRing, live.native_rs);
+        z.adapter_engine_rs.fetch_add(live.engine_rs, std::memory_order_relaxed);
+        z.native_rs.fetch_add(live.native_rs, std::memory_order_relaxed);
+        f.engine_prologue.fetch_add(live.engine_prologue, std::memory_order_relaxed);
+        f.engine_special.fetch_add(live.engine_special, std::memory_order_relaxed);
+    };
+    if (CC::PilotOn(CC::Pass::Forward)) {
+        for (u32 i = 0; i < dry.count; ++i) {
+            G::NativeWhy w{};
+            if (!G::CanDrawNative(dry.draws[i].desc, &w)) {
+                z.refusals[slot][static_cast<u32>(w)].fetch_add(1, std::memory_order_relaxed);
+                return decline(C8WhyName(w));
+            }
+        }
+        C8ZRun& run = t_c8_f_live;
+        run.Reset(1, mode);
+        C8FSetup(run);
+        {
+            std::array<u64, 7> rtv{};
+            const u32 rtv_count = std::min<u32>(R<u32>(ctx + 0x4484), 7);
+            for (u32 i = 0; i < rtv_count; ++i) {
+                rtv[i] = R<u64>(ctx + 0x4488 + i * 8);
+            }
+            NativeDraw::TargetSideEffects(rtv_count, rtv.data(), R<u64>(ctx + 0x44d0), R<u32>(ctx + 0x47ac));
+        }
+        static const u32 role_pilot = 1;
+        const u64 captured_before = Core::NativeDraw::ThreadCapturedDraws();
+        Target live;
+        live.live = true;
+        live.base = reinterpret_cast<u8*>(ctx);
+        C8FTarget(live, run, &role_pilot);
+        Timed(CallId::PassForward, [&] { GenerateForward(live, plan); });
+        const u64 captured = Core::NativeDraw::ThreadCapturedDraws() - captured_before;
+        z.view_draws[slot].fetch_add(planned, std::memory_order_relaxed);
+        CC::Count(CC::Pass::Forward, CC::Counter::ViewsAttempted);
+        z.view_attempts[slot].fetch_add(1, std::memory_order_relaxed);
+        if (run.emitted == 0) {
+            z.refused_at_draw.fetch_add(1, std::memory_order_relaxed);
+            CC::Fallback(CC::Pass::Forward, run.why != nullptr ? run.why : "vkb_refused_at_draw");
+            CC::NoteCoverage(CC::Pass::Forward, slot, planned, false, 0);
+            if (captured != 0) {
+                CC::NoteLegacy(CC::Pass::Forward, CC::LegacyKind::Recapture, captured, CC::LegacyScope::Fallback);
+            }
+            return true;
+        }
+        if (captured != 0) {
+            CC::NoteLegacy(CC::Pass::Forward, CC::LegacyKind::Recapture, captured, CC::LegacyScope::NativeInstance); // (a legacy tail, or a leak)
+        }
+        if (run.legacy != 0) {
+            z.tail_passes.fetch_add(1, std::memory_order_relaxed);
+            z.tail_draws.fetch_add(run.legacy, std::memory_order_relaxed);
+        }
+        adapters(live);
+        z.native_draws.fetch_add(run.emitted, std::memory_order_relaxed);
+        z.image_skips.fetch_add(run.image_skips, std::memory_order_relaxed);
+        z.view_native_draws[slot].fetch_add(run.emitted, std::memory_order_relaxed);
+        CC::Count(CC::Pass::Forward, CC::Counter::ViewsEligible);
+        CC::Count(CC::Pass::Forward, CC::Counter::DrawsNative, run.emitted);
+        if (run.failed) {
+            z.submit_failed.fetch_add(1, std::memory_order_relaxed);
+            z.disabled.store(true, std::memory_order_relaxed);
+            std::scoped_lock lock{z.mutex};
+            ++z.drops[run.drop_name != nullptr ? run.drop_name : "other"];
+        } else if (run.legacy == 0) {
+            z.native_passes.fetch_add(1, std::memory_order_relaxed);
+            z.view_native[slot].fetch_add(1, std::memory_order_relaxed);
+            CC::Count(CC::Pass::Forward, CC::Counter::ViewsExecutedNative);
+        }
+        CC::NoteCoverage(CC::Pass::Forward, slot, planned, true, run.emitted);
+        return true;
+    }
+    // Verify (outcheck included)
+    for (u32 i = 0; i < dry.count; ++i) {
+        G::NativeWhy w{};
+        if (!G::CanDrawNative(dry.draws[i].desc, &w)) {
+            z.refusals[slot][static_cast<u32>(w)].fetch_add(1, std::memory_order_relaxed); // (diagnostic: the reference may make the variant)
+        }
+    }
+    const CC::PassIdentity id{.pass = CC::Pass::Forward, .image = 0, .epoch = 0, .frame = z.seq.fetch_add(1, std::memory_order_relaxed), .view = mode, .pass_index = 0};
+    CC::PassRecord ref;
+    ref.id = id;
+    C8ZRun& run = t_c8_f_live;
+    run.Reset(2, mode);
+    C8FSetup(run);
+    run.ref = &ref;
+    run.ref_out.id = id;
+    run.cand_out.id = id;
+    run.scratch.resize(C8ZCtxBytes);
+    bool oc_control = false;
+    Core::Vkb::Stream::Outcheck::Check* const oc = CC::OutcheckOn(CC::Pass::Forward) ? C8ZOutcheckBegin(ctx, id, oc_control, z) : nullptr;
+    if (oc != nullptr) {
+        run.freeze = true;
+        run.renamed.push_back(R<u64>(plan.render_device + 0x2910 + 0xef0)); // the resource set's buffer (UpdateSubresource per primitive)
+    }
+    static const u32 role_verify = 2;
+    Target live;
+    live.live = true;
+    live.base = reinterpret_cast<u8*>(ctx);
+    C8FTarget(live, run, &role_verify);
+    {
+        struct SinkScope {
+            explicit SinkScope(CC::PassRecord* r) { G::SetReferenceSink(r); }
+            ~SinkScope() { G::SetReferenceSink(nullptr); }
+        } sink_scope{&ref};
+        Timed(CallId::PassForward, [&] { GenerateForward(live, plan); });
+    }
+    if (oc != nullptr) {
+        C8ZOutcheckNative(run, oc, oc_control);
+    }
+    z.view_draws[slot].fetch_add(planned, std::memory_order_relaxed);
+    CC::Count(CC::Pass::Forward, CC::Counter::ViewsAttempted);
+    z.view_attempts[slot].fetch_add(1, std::memory_order_relaxed);
+    bool same_steps = dry.count == run.count;
+    for (u32 i = 0; same_steps && i < run.count; ++i) {
+        same_steps = dry.draws[i].step == run.draws[i].step;
+    }
+    if (!same_steps) {
+        z.decision_steps_differ.fetch_add(1, std::memory_order_relaxed);
+    }
+    z.ref_issued.fetch_add(run.count, std::memory_order_relaxed);
+    z.ref_captured.fetch_add(run.captured, std::memory_order_relaxed);
+    CC::Count(CC::Pass::Forward, CC::Counter::DrawsReference, run.count);
+    if (run.captured != ref.draws.size()) {
+        run.unresolved = true;
+    }
+    run.ref_out.unresolved = run.unresolved;
+    run.cand_out.unresolved = run.unresolved;
+    const bool described_all = run.described_all;
+    const u32 count = run.count;
+    CC::Submit(CC::Side::Reference, std::move(run.ref_out));
+    CC::Submit(CC::Side::Candidate, std::move(run.cand_out));
+    if (described_all) {
+        CC::Count(CC::Pass::Forward, CC::Counter::ViewsEligible);
+        CC::Count(CC::Pass::Forward, CC::Counter::DrawsNative, count);
+        z.view_native[slot].fetch_add(1, std::memory_order_relaxed);
+        z.view_native_draws[slot].fetch_add(count, std::memory_order_relaxed);
+        CC::NoteCoverage(CC::Pass::Forward, slot, planned, true, count);
+    } else {
+        CC::Fallback(CC::Pass::Forward, "vkb_describe_refused");
+        CC::NoteCoverage(CC::Pass::Forward, slot, planned, false, 0);
+    }
+    return true;
+}
+
+nlohmann::json C8FReport() {
+    C8FState& f = C8F();
+    const auto v = [](const std::atomic<u64>& a) { return a.load(std::memory_order_relaxed); };
+    nlohmann::json out = C8ZReportOf(C8FZ());
+    size_t entries = 0;
+    nlohmann::json samples;
+    {
+        std::scoped_lock lock{f.mutex};
+        entries = f.variants.size();
+        samples = nlohmann::json(f.samples);
+    }
+    out["variant_cache"] = {{"entries", entries}, {"hits", v(f.hits)}, {"misses", v(f.misses)}, {"resets", v(f.resets)}, {"no_variant", v(f.variant_null)},
+                            {"verify_compared", v(f.verify_compared)}, {"verify_differs", v(f.verify_differs)}, {"verify_uncached", v(f.verify_uncached)},
+                            {"verify_differ_samples", samples}};
+    out["adapters"]["engine_forward_prologue"] = v(f.engine_prologue);
+    out["adapters"]["engine_special_token"] = v(f.engine_special);
+    return out;
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------- the skinning loop (B3)
@@ -10929,18 +11328,26 @@ bool HandleForward(u64 render_device, u64 a1, u64 a2, u64 list, u64 mode, u64 or
         std::scoped_lock lock{s.mutex};
         ++fs.eligible;
     }
+    // C8g (TLG_C8_PASSES=forward): the list under the family (C8FPass: false is a fallback before anything was done)
+    const bool c8f = Core::C8::PassOn(Core::C8::Pass::Forward);
     if (plan.Ok()) {
-        Target live;
-        live.live = true;
-        live.base = reinterpret_cast<u8*>(plan.ctx);
-        live.indexed_site = ForwardIndexedSite;
-        live.indexed_a4 = 1;
-        Timed(CallId::PassForward, [&] { GenerateForward(live, plan); });
+        if (!c8f || !C8FPass(plan)) {
+            Target live;
+            live.live = true;
+            live.base = reinterpret_cast<u8*>(plan.ctx);
+            live.indexed_site = ForwardIndexedSite;
+            live.indexed_a4 = 1;
+            Timed(CallId::PassForward, [&] { GenerateForward(live, plan); });
+        }
         std::scoped_lock lock{s.mutex};
         ++fs.v.generated;
         fs.v.generated_batches += plan.batches.size();
         fs.v.generated_draws += plan.steps.size();
         return true;
+    }
+    if (c8f) {
+        C8FDecline(plan.mode, "generator_declined", plan.steps.size());
+        Core::C8::NoteLegacy(Core::C8::Pass::Forward, Core::C8::LegacyKind::EngineLoop, 1, Core::C8::LegacyScope::Fallback);
     }
     reinterpret_cast<Loop>(original_loop)(render_device, a1, a2, list, mode);
     std::scoped_lock lock{s.mutex};
@@ -11382,6 +11789,7 @@ nlohmann::json Report() {
     out["c8"]["decal_producer"] = C8DecalReport(); // C8b: the native decal producer's own counters, adapters included
     out["c8"]["tile_cull_producer"] = Core::NativePostEffects::C8TileCullReport(); // C8f: the tile light cull (native_post_effects.cpp)
     out["c8"]["zpass_producer"] = C8ZReport();
+    out["c8"]["forward_producer"] = C8FReport(); // C8g: the forward lists (the Z family's counters, plus the variant cache)
     out["c8"]["outcheck_draw_notes"] = C8OcNotesReport(); // C8d: per sampled worker check, the redraws whose inputs may have moved since the reference // C8e: the render thread's Z views (by view: decision refusals, pilot, verify boundary, outcheck)
     out["c8"]["gbuffer_producer"] = C8GbufReport(); // C8d: the G-buffer view's (per chunk: census, verify refusals; pilot image skips)
     out["c8"]["spot_producer"] = C8SpotReport();   // C8c: the spot shadow view's (per view: stage 0 draws, census, verify refusals)
