@@ -20,6 +20,7 @@
 #include "native/native_debug_server.h"
 #include "native/native_vkb.h"
 #include "native/native_vkb_stream.h"
+#include "native/native_vkb_objects.h" // r3g9: GuestRing::SetHold
 
 namespace Core::C8::Graph {
 namespace {
@@ -123,6 +124,7 @@ struct Rec {
     bool slack_noted{};
     bool release_lost{};
     u32 recorded{};
+    u64 declared_frame{}; ///< r3g9: be.frame() at Declare (the guest ring hold: its publication's blocks stay until it recorded)
     std::shared_ptr<std::atomic<u64>> probe; ///< staged units: the value (or ticket) the probe job recorded; 0 until it ran
     Trace tr;
 };
@@ -162,6 +164,7 @@ bool VersionLess(const Version& a, const Version& b) {
     return std::tie(a.load_epoch, a.frame, a.seq) < std::tie(b.load_epoch, b.frame, b.seq);
 }
 
+u64 OldestUnrecordedFrame();
 class Instance {
 public:
     explicit Instance(const Backend* fake) {
@@ -195,6 +198,10 @@ public:
             audit = a == nullptr ? 2 : static_cast<u32>(std::clamp(std::atoi(a), 0, 2));
             const char* mp = std::getenv("TLG_C8_MERGED_PREFLIGHT");
             merged = mp == nullptr || mp[0] != '0';
+            // r3g9: the guest ring (TLG_C8_GUEST_RING=1) keeps every section written since the oldest unit not yet recorded was declared: a unit's
+            // publication (the group publish renames into the ring before the kick) is read when the unit records, which may be frames later (staged,
+            // late or delayed records); once recorded its jobs pin what they resolved (D24)
+            Core::Vkb::GuestRing::SetHold(&OldestUnrecordedFrame);
             const char* w = std::getenv("TLG_C8_WORKERS");
             workers = w == nullptr ? 2 : static_cast<u32>(std::clamp(std::atoi(w), 1, 16));
         }
@@ -278,6 +285,7 @@ public:
             }
         }
         auto rec = std::make_unique<Rec>();
+        rec->declared_frame = be.frame();
         for (const Access& a : unit.accesses) { // the existing tracker's model: buffers by bytes, images whole
             const bool image = HasRect(a.rect);
             rec->fp.Add(a.resource_id, image ? 0 : (a.size == 0 ? 0 : a.offset), image ? ~0ull : EndOf(a), a.write, Coord::AgentGraphics, image);
@@ -1059,6 +1067,17 @@ public:
 Instance& Global() {
     static Instance g{nullptr};
     return g;
+}
+u64 OldestUnrecordedFrame() {
+    Instance& g = Global();
+    std::scoped_lock lock{g.m};
+    u64 oldest = ~0ull;
+    for (const auto& [id, r] : g.recs) {
+        if (r->st == St::Declared || r->st == St::Recording) {
+            oldest = std::min(oldest, r->declared_frame);
+        }
+    }
+    return oldest;
 }
 
 } // namespace

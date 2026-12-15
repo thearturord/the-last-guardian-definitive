@@ -296,7 +296,11 @@ struct PortDraw {
     const void* variant{};                                ///< the plain Variant (never destroyed)
     u64 key{};
     std::vector<Core::NativeDraw::VertexElement> elements; ///< per fetch attribute, as DecodeFromDesc decodes it
+    /// r3g9: per stage (0 vertex, 1 pixel) with flat user data, its layout built at publication by BuildFlatFromDesc (the shader object and the slot objects
+    /// read then); BindStage's flat walk reads it instead of building st.live
+    std::array<std::shared_ptr<const Core::NativeDraw::UserLayout>, 2> flat;
 };
+std::atomic<u64> c_port_flat_resolved{0}, c_port_flat_bound{0};
 namespace {
 thread_local const PortObject* t_port_last = nullptr;
 const u8* PortWords(u64 object) {
@@ -1902,14 +1906,24 @@ bool BindStage(const Decoded& d, Stage& st, vk::CommandBuffer cmd, VkbShader::Pu
             if (desc.buffer_type == VkbShader::BufferType::Flatbuf) {
                 // RESIDUAL (as for compute): the flat user data is rebuilt from the engine objects per draw (C8i: a native draw's from its description, by the
                 // same builder; the graphics mutex is held, as for st.live of a captured draw)
+                const Core::NativeDraw::UserLayout* port_flat =
+                    t_port != nullptr && d.native != nullptr && t_port == d.native->port.get() ? t_port->flat[st.index & 1].get() : nullptr;
                 if (d.ctx != 0) {
                     Nd::BuildUserLayout(d.ctx, st.index, st.shader, st.index == 0 ? 0x28 : 0x3c, false, st.live);
+                } else if (port_flat != nullptr) { // r3g9: built at publication (no shader or slot object read here)
+                    c_port_flat_bound.fetch_add(1, std::memory_order_relaxed);
                 } else if (d.native == nullptr || !BuildFlatFromDesc(*d.native, st, st.live)) {
                     c_skip_special.fetch_add(1, std::memory_order_relaxed);
                     return SubmitFail(SubmitWhy::BindFlatNative);
                 }
-                st.info->user_data = std::span<const u32>{st.live.sgpr.data(), st.live.sgpr.size()};
-                st.info->RefreshFlatBuf();
+                if (port_flat != nullptr) { // (the walker reads the publication's tables now; the span is put back on st.live after: nothing keeps pointing at them)
+                    st.info->user_data = std::span<const u32>{port_flat->sgpr.data(), port_flat->sgpr.size()};
+                    st.info->RefreshFlatBuf();
+                    st.info->user_data = std::span<const u32>{st.live.sgpr.data(), st.live.sgpr.size()};
+                } else {
+                    st.info->user_data = std::span<const u32>{st.live.sgpr.data(), st.live.sgpr.size()};
+                    st.info->RefreshFlatBuf();
+                }
                 if (t_depth_pass && DepthCensusOn()) { // X0 census: the flat user data of the cascades' stages (size, same as the stage's previous draw)
                     u64 h = 0xcbf29ce484222325ull;
                     for (const u32 w : st.info->flattened_ud_buf) {
@@ -2849,6 +2863,7 @@ bool DecodeFromDesc(const DrawDesc& in, const Variant& v, Decoded& d, NativeWhy&
     d.Reset();
     d.native = &in;
     d.kind = in.kind;
+    const PortDraw* const port = t_port != nullptr && t_port == in.port.get() ? t_port : nullptr; // r3g8/r3g9: what was decoded at publication
     if (in.kind == 2) {
         d.a1 = GuardedObject(in.args.object), d.a2 = in.args_offset, d.a3 = 0; // (Submit, kind 2: a1 the argument buffer object, a2 the offset)
     } else {
@@ -2956,7 +2971,6 @@ bool DecodeFromDesc(const DrawDesc& in, const Variant& v, Decoded& d, NativeWhy&
             table[i] = {.slot = in.vertex[i].slot, .buffer = GuardedObject(in.vertex[i].buffer.object), .offset = in.vertex[i].offset, .stride = in.vertex[i].stride};
         }
         const u64 layout = GuardedObject(in.input_layout);
-        const PortDraw* port = t_port != nullptr && t_port == in.port.get() ? t_port : nullptr; // r3g8: the elements decoded at publication
         for (u32 i = 0; i < v.attributes.size(); ++i) {
             Core::NativeDraw::VertexElement e{};
             const bool found = port != nullptr ? i < port->elements.size() && (e = port->elements[i], true)
@@ -2969,6 +2983,9 @@ bool DecodeFromDesc(const DrawDesc& in, const Variant& v, Decoded& d, NativeWhy&
         }
     }
     for (const Stage* st : {&v.vs, &v.ps}) { // C8i: a flat stage's layout is built from the description at the bind (BindStage): all it reads named
+        if (port != nullptr && port->flat[st->index & 1]) {
+            continue; // r3g9: checked and built at publication
+        }
         if ((st != &v.ps || v.has_ps) && FlatStage(*st) && !FlatDescribable(in, *st, why)) {
             return false;
         }
@@ -6470,7 +6487,8 @@ nlohmann::json PortReport() {
     }
     return {{"on", PortHandlesOn()}, {"resolved", c_port_resolved.load(std::memory_order_relaxed)}, {"objects_copied", c_port_objects.load(std::memory_order_relaxed)},
             {"draws", c_port_draws.load(std::memory_order_relaxed)}, {"word_misses", c_port_miss.load(std::memory_order_relaxed)},
-            {"variant_gone", c_port_variant_gone.load(std::memory_order_relaxed)}, {"refused_at_resolve", refused}};
+            {"variant_gone", c_port_variant_gone.load(std::memory_order_relaxed)}, {"refused_at_resolve", refused},
+            {"flat_stages_resolved", c_port_flat_resolved.load(std::memory_order_relaxed)}, {"flat_stages_bound", c_port_flat_bound.load(std::memory_order_relaxed)}};
 }
 nlohmann::json NativePathReport() {
     nlohmann::json all = nlohmann::json::object(), worker = nlohmann::json::object();
@@ -6519,8 +6537,22 @@ bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
             return refuse(why);
         }
     }
-    if (FlatStage(v->vs) || (v->has_ps && FlatStage(v->ps))) {
-        return refuse(NativeWhy::FlatStage); // (its layout is built from the shader object at the bind: the current path)
+    // r3g9: a flat stage's user data layout is built here, once, from the description (as BindStage would build it at every bind)
+    std::array<std::shared_ptr<const Core::NativeDraw::UserLayout>, 2> flat{};
+    for (const Stage* st : {&v->vs, &v->ps}) {
+        if ((st == &v->ps && !v->has_ps) || !FlatStage(*st)) {
+            continue;
+        }
+        NativeWhy fw = NativeWhy::FlatInput;
+        if (!FlatDescribable(desc, *st, fw)) {
+            return refuse(fw);
+        }
+        auto layout = std::make_shared<Core::NativeDraw::UserLayout>();
+        if (!BuildFlatFromDesc(desc, *st, *layout)) {
+            return refuse(NativeWhy::FlatInput);
+        }
+        flat[st->index & 1] = std::move(layout);
+        c_port_flat_resolved.fetch_add(1, std::memory_order_relaxed);
     }
     PortUnit& unit = *unit_;
     bool ok = true;
@@ -6576,7 +6608,7 @@ bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
         return refuse(NativeWhy::Unsupported);
     }
     auto pd = std::make_shared<PortDraw>();
-    pd->unit = unit_, pd->variant = v, pd->key = key;
+    pd->unit = unit_, pd->variant = v, pd->key = key, pd->flat = std::move(flat);
     if (!v->attributes.empty()) { // the input elements, as DecodeFromDesc decodes them (the layout and vertex buffer objects read here, once)
         std::array<Core::NativeDraw::VertexSlot, 2> table{};
         for (u32 i = 0; i < static_cast<u32>(desc.vertex_count); ++i) {

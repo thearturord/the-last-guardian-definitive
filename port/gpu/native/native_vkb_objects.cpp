@@ -2316,10 +2316,18 @@ bool Make() {
 }
 /// (alloc_mutex) May section `s` take new blocks: its newest block is at least the lap old (the engine may still find older renamed data by address until
 /// then, as in its own frame ring), and nothing that read it by address is still pinned or on the GPU (D24)
+std::atomic<u64 (*)()> g_hold{nullptr}; ///< r3g9 (SetHold)
+std::atomic<u64> c_skips_held{0};
 bool SectionFree(u32 s, u32 frame) {
     if (used[s] && frame < last_frame[s] + Cfg().lap) {
         c_skips_lap.fetch_add(1, std::memory_order_relaxed);
         return false;
+    }
+    if (const auto hold = g_hold.load(std::memory_order_acquire); used[s] && hold != nullptr) {
+        if (const u64 oldest = hold(); oldest != ~0ull && u64{last_frame[s]} + 1 >= oldest) { // (a unit declared since this section was written has not recorded)
+            c_skips_held.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
     }
     if (!Stream::GuestSectionFree(s)) {
         c_skips_pinned.fetch_add(1, std::memory_order_relaxed);
@@ -2331,6 +2339,9 @@ bool SectionFree(u32 s, u32 frame) {
 
 bool On() {
     return Cfg().on && Core::Vkb::On();
+}
+void SetHold(u64 (*hold)()) {
+    g_hold.store(hold, std::memory_order_release);
 }
 Block Alloc(u64 bytes, u64 alignment) {
     if (!On() || bytes == 0 || !Make()) {
@@ -2388,7 +2399,7 @@ nlohmann::json Report() {
             {"route", made ? route : "not made"},
             {"base", guest_ring_base.load()},
             {"mb", Cfg().bytes >> 20},
-            {"lap_frames", Cfg().lap},
+            {"lap_frames", Cfg().lap}, {"skips_held_by_unrecorded_units", c_skips_held.load(std::memory_order_relaxed)},
             {"allocs", c_allocs.load()},
             {"mb_handed_out", c_bytes.load() >> 20},
             {"binds", c_guest_binds.load()},

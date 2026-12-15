@@ -255,6 +255,9 @@ struct Block {
 };
 /// A block of `bytes` (at most a section) aligned to `alignment`: the producer writes it now, before any work that reads it is made. Engine's thread or any.
 [[nodiscard]] Block Alloc(u64 bytes, u64 alignment);
+/// r3g9: a section written at a frame >= hold() - 1 is not entered again (hold: the oldest frame whose readers may still resolve addresses in the ring
+/// without a pin yet: the C8 graph's oldest unrecorded unit; ~0: none). Called only when a section would be entered again; must not allocate from the ring.
+void SetHold(u64 (*hold)());
 [[nodiscard]] nlohmann::json Report();
 } // namespace GuestRing
 /// R2b (note 64): a buffer range in the frame ring, by arithmetic (resolved at the capture: ring windows are never resolved later)

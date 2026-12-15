@@ -6352,6 +6352,7 @@ void RegisterCoordSelfTest() {
 // readback buffer (R and N) is made per check and freed after its compare. Both count against TLG_C8_OUTCHECK_MB (default 256); the high-water mark is reported.
 // A shadow image stays with its check until that check was compared (the GPU passed every copy that reads or writes it), so no two checks share one in flight.
 namespace Outcheck {
+std::atomic<u64> c_volume_targets{0}; ///< r3g9: 3D targets described (all slices compared as layers)
 namespace {
 constexpr u32 PoolMax = 16;
 constexpr u32 PendingMax = 4; ///< checks between Begin and their compare
@@ -6405,6 +6406,7 @@ struct Saved {
     vk::Format format{};
     vk::ImageAspectFlags aspect{};
     u32 mip{}, layer{}, layers{}, width{}, height{};
+    bool volume{}; ///< r3g9: the engine image is 3D: its `layers` depth slices (all of them) are the shadow's array layers (a 3D <-> 2D array copy)
     u32 shadow{}; ///< its pool entry
     vk::Image shadow_image{}; ///< (the entry's image: it stays while the entry is busy)
     bool fresh{};             ///< the shadow image's layout is still undefined: the save moves it to the general layout first
@@ -6568,14 +6570,21 @@ std::vector<Use> UsesOf(const Check& c, Step step) {
     return uses;
 }
 
-vk::ImageCopy WholeCopy(const Saved& t, bool to_shadow) {
-    const vk::ImageSubresourceLayers engine{t.aspect, t.mip, t.layer, t.layers}, ours{t.aspect, 0, 0, t.layers};
-    return {.srcSubresource = to_shadow ? engine : ours, .srcOffset = {0, 0, 0}, .dstSubresource = to_shadow ? ours : engine, .dstOffset = {0, 0, 0},
-            .extent = {t.width, t.height, 1}};
+/// r3g9: the engine side of a copy: the view's layers, or for a 3D image its one layer with `layers` depth slices (extent depth)
+vk::ImageSubresourceLayers EngineLayers(const Saved& t, vk::ImageAspectFlags aspect) {
+    return t.volume ? vk::ImageSubresourceLayers{aspect, t.mip, 0, 1} : vk::ImageSubresourceLayers{aspect, t.mip, t.layer, t.layers};
 }
-vk::BufferImageCopy PlaneCopy(const Saved& t, const Plane& p, u64 base) {
-    return {.bufferOffset = base + p.offset, .bufferRowLength = 0, .bufferImageHeight = 0, .imageSubresource = {p.aspect, t.mip, t.layer, t.layers},
-            .imageOffset = {0, 0, 0}, .imageExtent = {t.width, t.height, 1}};
+u32 EngineDepth(const Saved& t) {
+    return t.volume ? t.layers : 1u;
+}
+vk::ImageCopy WholeCopy(const Saved& t, bool to_shadow) {
+    const vk::ImageSubresourceLayers engine = EngineLayers(t, t.aspect), ours{t.aspect, 0, 0, t.layers};
+    return {.srcSubresource = to_shadow ? engine : ours, .srcOffset = {0, 0, 0}, .dstSubresource = to_shadow ? ours : engine, .dstOffset = {0, 0, 0},
+            .extent = {t.width, t.height, EngineDepth(t)}}; // (3D <-> 2D array: the depth equals the array side's layer count)
+}
+vk::BufferImageCopy PlaneCopy(const Saved& t, const Plane& p, u64 base) { // (a 3D image reads back slice after slice: the same layout as its layers)
+    return {.bufferOffset = base + p.offset, .bufferRowLength = 0, .bufferImageHeight = 0, .imageSubresource = EngineLayers(t, p.aspect),
+            .imageOffset = {0, 0, 0}, .imageExtent = {t.width, t.height, EngineDepth(t)}};
 }
 void HostBarrier(vk::CommandBuffer cmd) { // the copies into the readback buffer, for the host's read after the timeline wait
     const vk::MemoryBarrier2 barrier{.srcStageMask = vk::PipelineStageFlagBits2::eTransfer, .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
@@ -7164,12 +7173,17 @@ bool Describe(const Target& in, Saved& t, const char*& why) {
         why = "target_msaa";
         return false;
     }
-    if (vi.type != vk::ImageType::e2D) {
+    const bool volume = vi.type == vk::ImageType::e3D; // r3g9: a 3D target (the AO history): all its depth slices, compared as layers
+    if (vi.type != vk::ImageType::e2D && !volume) {
         why = "target_not_2d";
         return false;
     }
     if (vi.range.levelCount != 1 || vi.range.layerCount == 0) {
         why = "view_range";
+        return false;
+    }
+    if (volume && (vi.is_depth || in.depth)) {
+        why = "view_kind";
         return false;
     }
     if (vi.is_depth != in.depth) {
@@ -7181,6 +7195,11 @@ bool Describe(const Target& in, Saved& t, const char*& why) {
     t.format = vi.format;
     t.mip = vi.range.baseMipLevel, t.layer = vi.range.baseArrayLayer, t.layers = vi.range.layerCount;
     t.width = vi.width, t.height = vi.height;
+    t.volume = volume;
+    if (volume) {
+        t.layer = 0, t.layers = std::max(1u, vi.depth); // (ViewImageFor gives the depth at the view's mip)
+        c_volume_targets.fetch_add(1, std::memory_order_relaxed);
+    }
     t.plane_count = 0;
     if (!vi.is_depth) {
         const u32 texel = ColorTexel(vi.format);
@@ -7359,7 +7378,7 @@ nlohmann::json Report() {
         }
         return n;
     }();
-    return {{"instances", {{"begun", v(s.begun)}, {"checked", v(s.checked)}, {"pending", s.in_flight}, {"dropped", dropped_total}}},
+    return {{"volume_targets", v(c_volume_targets)}, {"instances", {{"begun", v(s.begun)}, {"checked", v(s.checked)}, {"pending", s.in_flight}, {"dropped", dropped_total}}},
             {"equal", v(s.equal)},
             {"equal_changed", v(s.equal_changed)},
             {"equal_unchanged", v(s.equal_unchanged)},
@@ -7425,6 +7444,8 @@ struct Snap {
 };
 std::map<u64, Snap> snaps;  ///< (O().mutex)
 u64 next_snap = 1;          ///< (O().mutex)
+/// r3g9: reservations freed before their Take was made (the consumer used and dropped them first: its Put copied nothing), so a late Take can say so
+std::deque<u64> freed_untaken; ///< (O().mutex) bounded
 std::atomic<u64> c_snap_taken{0}, c_snap_put{0}, c_snap_refused{0}, c_snap_freed{0}, c_snap_unrecorded{0}, c_snap_reserved{0}, c_snap_put_untaken{0},
     c_snap_cleared{0};
 /// Frees dropped snapshots whose GPU work is done (O().mutex held)
@@ -7432,6 +7453,12 @@ void FreeSnaps(State& s) {
     const u64 done = CompletedValue();
     for (auto it = snaps.begin(); it != snaps.end();) {
         if (it->second.dropped && it->second.pending == 0 && it->second.last_value <= done) {
+            if (!it->second.taken) {
+                freed_untaken.push_back(it->first);
+                if (freed_untaken.size() > 256) {
+                    freed_untaken.pop_front();
+                }
+            }
             s.pool[it->second.t.shadow].busy = false;
             c_snap_freed.fetch_add(1, std::memory_order_relaxed);
             it = snaps.erase(it);
@@ -7473,13 +7500,13 @@ struct SnapJob final : Job {
         }
         const u32 ax = static_cast<u32>(std::abs(dx)), ay = static_cast<u32>(std::abs(dy));
         if (ax < src.width && ay < src.height) {
-            const vk::ImageSubresourceLayers engine_take{src.aspect, src.mip, src.layer, src.layers}, ours{src.aspect, 0, 0, src.layers},
-                engine_put{dst.aspect, dst.mip, dst.layer, dst.layers};
+            const vk::ImageSubresourceLayers engine_take = EngineLayers(src, src.aspect), ours{src.aspect, 0, 0, src.layers},
+                engine_put = EngineLayers(dst, dst.aspect);
             const vk::ImageCopy region{.srcSubresource = take ? engine_take : ours,
                                        .srcOffset = {dx < 0 ? static_cast<s32>(ax) : 0, dy < 0 ? static_cast<s32>(ay) : 0, 0},
                                        .dstSubresource = take ? ours : engine_put,
                                        .dstOffset = {dx > 0 ? dx : 0, dy > 0 ? dy : 0, 0},
-                                       .extent = {src.width - ax, src.height - ay, 1}};
+                                       .extent = {src.width - ax, src.height - ay, EngineDepth(src)}};
             cmd.copyImage(from, vk::ImageLayout::eGeneral, to, vk::ImageLayout::eGeneral, region);
         }
         const u64 value = RecordingValue(); // (never recorded ahead: the exact value)
@@ -7588,7 +7615,10 @@ bool SnapshotTakeInto(u64 handle, u64 view_id, bool depth, u32 queue, const char
         // and can reach its Put and drop on the CPU before the worker reaches this (sv7ds: reservation_unknown 62, legacy_not_taken 186); the Put job sits
         // later in stream order than this Take, so filling it now still serves that Put. Only a freed entry (gone from `snaps`) or a second fill is refused.
         if (it == snaps.end() || it->second.taken) {
-            why = it == snaps.end() ? "reservation_freed" : "reservation_taken_twice";
+            // r3g9: a reservation freed untaken: the consumer reached its Put (and dropped it) before the legacy run's Take was made, so the consumer's
+            // dual run is earlier in stream order than the S1 unit that fills the slot (an ordering fact about the consumer, not a lifetime bug)
+            const bool consumer_first = it == snaps.end() && std::find(freed_untaken.begin(), freed_untaken.end(), handle) != freed_untaken.end();
+            why = it != snaps.end() ? "reservation_taken_twice" : consumer_first ? "reservation_freed_consumer_first" : "reservation_freed";
             c_snap_refused.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
