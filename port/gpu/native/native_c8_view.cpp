@@ -31,6 +31,8 @@ struct Counters {
     std::atomic<u64> published_casters{0}, published_bytes{0}, published_empty{0}, unproven_views{0};
     std::atomic<u64> live_inputs{0}, live_bytes{0}, peak_live_inputs{0};
     std::atomic<u64> pass_object_vsharp_differs{0}, material_selected{0};
+    std::atomic<u64> material_live_same{0}, material_live_ahead{0}, views_live_same{0}, views_live_differs{0}, matrices_first_seen{0}, matrices_changed{0};
+    std::array<std::atomic<u64>, 4> unproven_bit{};
     // CopyCb: where the bytes were read (0 frame ring, 1 guest ring, 2 guest memory) and each refusal by condition (and by ConstSource)
     std::array<std::atomic<u64>, 3> const_from{};
     std::atomic<u64> const_address_zero{0}, const_size_zero{0}, const_size_too_big{0}, const_straddle{0}, const_unresolvable{0};
@@ -71,6 +73,11 @@ struct MatVersion {
     u32 ring_index{};
     u64 buffer_object{}, buffer_id{};
     std::vector<u8> bytes;
+    // group 0 only: the light object's texture views as this fill left them (its dirty path refreshes them; c8t-spot-publication.md §2): the nine PS views
+    // (+0x450, 0x48 bytes), the secondary's nine (+0x498, 0x48 bytes, when `second`), then [u32 n][n views] of the VS list (+0x4f0 / +0x4f8, at most 62)
+    // and of the PS list (+0x4e0 / +0x4e8, at most 72)
+    std::vector<u8> views;
+    bool second{false}; ///< +0x444 after the fill (the secondary group exists)
 };
 class MaterialStore {
 public:
@@ -78,7 +85,8 @@ public:
     static constexpr u32 MaxBytes = 0x1000;
     enum class Sel : u8 { Found, Missing, Evicted };
 
-    void Note(u64 light, u32 group, u32 ring_index, u64 buffer_object, u64 buffer_id, const void* bytes, u32 size) {
+    void Note(u64 light, u32 group, u32 ring_index, u64 buffer_object, u64 buffer_id, const void* bytes, u32 size, std::vector<u8>* views = nullptr,
+              bool second = false) {
         if (size == 0 || size > MaxBytes || bytes == nullptr || group > 1) {
             rejected_.fetch_add(1, std::memory_order_relaxed);
             return;
@@ -95,6 +103,12 @@ public:
         }
         v.epoch = epoch_, v.seq = ++seq_, v.ring_index = ring_index, v.buffer_object = buffer_object, v.buffer_id = buffer_id;
         v.bytes.assign(static_cast<const u8*>(bytes), static_cast<const u8*>(bytes) + size);
+        v.second = second;
+        if (views != nullptr) {
+            v.views.swap(*views);
+        } else {
+            v.views.clear();
+        }
         r.newest_epoch = epoch_;
         r.head = (r.head + 1) % Keep;
         ++fills_;
@@ -152,6 +166,7 @@ public:
         out.epoch = best->epoch, out.seq = best->seq, out.ring_index = best->ring_index;
         out.buffer_object = best->buffer_object, out.buffer_id = best->buffer_id;
         out.bytes = best->bytes;
+        out.views = best->views, out.second = best->second;
         ++sel_found_;
         return Sel::Found;
     }
@@ -176,6 +191,10 @@ public:
         }
         return false;
     }
+    u64 EpochNow() {
+        std::scoped_lock lock{m_};
+        return epoch_;
+    }
     void Cancel() {
         std::scoped_lock lock{m_};
         map_.clear();
@@ -186,7 +205,7 @@ public:
     nlohmann::json Report() {
         std::scoped_lock lock{m_};
         return {{"lights", map_.size()}, {"fills", fills_}, {"rejected", rejected_.load()}, {"evictions", evictions_}, {"epoch", epoch_},
-                {"select_found", sel_found_}, {"select_missing", sel_missing_}, {"select_evicted", sel_evicted_}, {"cancels", cancels_}};
+                {"epoch_now", epoch_}, {"select_found", sel_found_}, {"select_missing", sel_missing_}, {"select_evicted", sel_evicted_}, {"cancels", cancels_}};
     }
 
 private:
@@ -277,6 +296,31 @@ std::shared_ptr<const SpotViewInput> Seal(std::unique_ptr<SpotViewInput> in) {
     });
 }
 
+// ----------------------------------------------------------------------------------------------- material+0x178 change census (per load)
+struct MatrixCensus {
+    std::mutex m;
+    std::unordered_map<u64, u64> first; ///< material -> hash of its +0x178 bytes when first seen in this load
+};
+MatrixCensus& Matrices() {
+    static MatrixCensus c;
+    return c;
+}
+bool MatricesChanged(u64 material, const u8* bytes, u32 size) {
+    const u64 h = Core::C8::Hash64(bytes, size, size);
+    MatrixCensus& c = Matrices();
+    std::scoped_lock lock{c.m};
+    const auto [it, inserted] = c.first.try_emplace(material, h);
+    if (inserted) {
+        C().matrices_first_seen.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    if (it->second != h) {
+        C().matrices_changed.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    return false;
+}
+
 // -------------------------------------------------------------------------------------------------------------------------------- publication
 constexpr u32 ParStageBytes = 4096; // the resource-set staging block's size bound (as the generator's)
 
@@ -302,7 +346,6 @@ struct Publisher {
     u64 material_epoch{};
     PublishWhy why{PublishWhy::Ok};
     std::unordered_map<u64, u32> cb_memo;                  // engine CB object -> block (bytes at its V# at publication)
-    std::unordered_map<u64, std::array<u32, 2>> mat_memo;  // light object -> material blocks (group 1, group 2)
     std::unordered_map<u64, G::ObjectRef> refs;
 
     bool Fail(PublishWhy w) {
@@ -378,15 +421,26 @@ struct Publisher {
         return block;
     }
     /// Material CB 2 / 3 of light object `light` for this frame's material epoch (version store; the live ring is read only for its identity)
-    bool Material(u64 light, std::array<u32, 2>& blocks, std::array<u64, 2>& objects, bool second) {
-        if (const auto it = mat_memo.find(light); it != mat_memo.end()) {
-            blocks = it->second;
+    struct MatPick {
+        std::array<u32, 2> blocks{NoBlock, NoBlock};
+        std::vector<u8> views;
+        bool second{false};
+    };
+    std::unordered_map<u64, MatPick> mat_pick; // light object -> its selected version (one per publication)
+    /// Material CB 2 / 3 and the texture views of light object `light` for this frame's material epoch (version store; the live ring is read only for its
+    /// identity and the run metric). `second`, `views`: as the selected fill left them.
+    bool Material(u64 light, std::array<u32, 2>& blocks, std::array<u64, 2>& objects, bool& second, const std::vector<u8>*& views) {
+        if (const auto it = mat_pick.find(light); it != mat_pick.end()) {
+            blocks = it->second.blocks;
+            second = it->second.second;
+            views = &it->second.views;
             objects = {blocks[0] != NoBlock ? in.constants[blocks[0]].engine_object : 0, blocks[1] != NoBlock ? in.constants[blocks[1]].engine_object : 0};
             return true;
         }
+        MatPick pick;
         blocks = {NoBlock, NoBlock};
         objects = {0, 0};
-        for (u32 group = 0; group < (second ? 2u : 1u); ++group) {
+        for (u32 group = 0; group < (group == 0 || pick.second ? 2u : 1u); ++group) {
             MatVersion v;
             switch (Store().Select(light, group, material_epoch, v)) {
             case MaterialStore::Sel::Missing:
@@ -401,6 +455,13 @@ struct Publisher {
             if (live == 0 || live != v.buffer_object || GR<u64>(live + 0x10) != v.buffer_id) {
                 return Fail(PublishWhy::MaterialIdentity);
             }
+            if (group == 0) {
+                pick.second = v.second;
+                pick.views = std::move(v.views);
+                // run metric: has the live ring already moved past the frame's version (what a live reader at this moment would bind)?
+                const u32 live_index = GR<u32>(light + 0x440);
+                (live_index == v.ring_index ? C().material_live_same : C().material_live_ahead).fetch_add(1, std::memory_order_relaxed);
+            }
             blocks[group] = AddBlock(group == 0 ? ConstSource::Material : ConstSource::MaterialSecond, v.buffer_object, std::move(v.bytes), v.ring_index, v.seq,
                                      v.buffer_id);
             in.constants[blocks[group]].owner = light;
@@ -408,7 +469,10 @@ struct Publisher {
             objects[group] = v.buffer_object;
             C().material_selected.fetch_add(1, std::memory_order_relaxed);
         }
-        mat_memo.emplace(light, blocks);
+        pick.blocks = blocks;
+        const auto [it, inserted] = mat_pick.emplace(light, std::move(pick));
+        second = it->second.second;
+        views = &it->second.views;
         return true;
     }
 
@@ -521,7 +585,6 @@ bool Publisher::Run() {
                 in.constants[block].source = ConstSource::Group;
                 cb_block[1][8] = block;
                 group_bound = true;
-                in.unproven |= UnprovenGroupStaging;
                 put64(0x340, level.g340);
             }
             put(0x800, level.gtable.data(), std::min<u32>(level.table_dwords, 64) * 8);
@@ -574,7 +637,11 @@ bool Publisher::Run() {
                     std::array<u8, 112> matrices{};
                     if (n != 0) {
                         GCopy(matrices.data(), GR<u64>(material + 0x178), n * 16);
-                        in.unproven |= UnprovenMaterialMatrices;
+                        // the primitive's resource set (descriptor pairs, KB notes 814 / 1013: built with the material): marked only when this material's bytes
+                        // changed since first seen in this load (then a runtime writer exists that is not traced)
+                        if (MatricesChanged(material, matrices.data(), n * 16)) {
+                            in.unproven |= UnprovenMaterialMatrices;
+                        }
                     }
                     auto* lock = reinterpret_cast<std::atomic<s32>*>(material + 0x1a4);
                     for (;;) {
@@ -620,37 +687,44 @@ bool Publisher::Run() {
             }
             // ---- material views and constants (views under the reader lock; constant bytes from the version store)
             u64 light = 0;
-            bool second = false;
+            std::array<u8, 0x48> live_views{};
             ReaderLock(material + 0x1e0);
-            {
-                light = GR<u64>(material + 0x38);
-                std::array<u8, 0x48> b{};
-                GCopy(b.data(), light + 0x450, 0x48);
-                put(0x980, b.data(), 0x48);
-                second = GR<u32>(light + 0x444) != 0;
-                if (second) {
-                    GCopy(b.data(), light + 0x498, 0x48);
-                    put(0x9d0, b.data(), 0x48);
-                }
-                if (const u64 views = GR<u64>(light + 0x4f0); views != 0) {
-                    const u32 n = std::min<u32>(GR<u32>(light + 0x4f8), 62);
-                    std::vector<u8> v(n * 8);
-                    GCopy(v.data(), views, v.size());
-                    put(0x790, v.data(), static_cast<u32>(v.size()));
-                }
-                if (const u64 views = GR<u64>(light + 0x4e0); views != 0) {
-                    const u32 n = std::min<u32>(GR<u32>(light + 0x4e8), 72);
-                    std::vector<u8> v(n * 8);
-                    GCopy(v.data(), views, v.size());
-                    put(0xb38, v.data(), static_cast<u32>(v.size()));
-                }
-            }
+            light = GR<u64>(material + 0x38);
+            GCopy(live_views.data(), light + 0x450, 0x48); // (diagnostic only: compared with the version's)
             ReaderUnlock(material + 0x1e0);
-            in.unproven |= UnprovenTextureViews;
+            bool second = false;
+            const std::vector<u8>* mat_views = nullptr;
             std::array<u32, 2> mat_blocks{};
             std::array<u64, 2> mat_objects{};
-            if (!Material(light, mat_blocks, mat_objects, second)) {
+            if (!Material(light, mat_blocks, mat_objects, second, mat_views)) {
                 return false;
+            }
+            // the texture views as the selected fill left them (the producer event: the fill's dirty path writes them), not as the light object holds them now
+            {
+                const std::vector<u8>& v = *mat_views;
+                const size_t fixed = second ? 0x90 : 0x48;
+                if (v.size() < fixed + 8) {
+                    return Fail(PublishWhy::MaterialMissing); // (a version stored without its views: the producer hook predates this build)
+                }
+                put(0x980, v.data(), 0x48);
+                (std::memcmp(v.data(), live_views.data(), 0x48) == 0 ? C().views_live_same : C().views_live_differs).fetch_add(1, std::memory_order_relaxed);
+                size_t at = 0x48;
+                if (second) {
+                    put(0x9d0, v.data() + at, 0x48);
+                    at += 0x48;
+                }
+                for (const u32 dst : {0x790u, 0xb38u}) {
+                    u32 n = 0;
+                    std::memcpy(&n, v.data() + at, 4);
+                    at += 4;
+                    if (at + n * 8ull > v.size()) {
+                        return Fail(PublishWhy::MaterialMissing);
+                    }
+                    if (n != 0) {
+                        put(dst, v.data() + at, n * 8);
+                    }
+                    at += n * 8ull;
+                }
             }
             put64(0x290, mat_objects[0]);
             put64(0x310, mat_objects[0]);
@@ -845,6 +919,9 @@ std::shared_ptr<const SpotViewInput> PublishSpot(const PublishPoint& at, Publish
             c.published_casters.fetch_add(in->casters.size(), std::memory_order_relaxed);
             c.published_empty.fetch_add(in->casters.empty() ? 1 : 0, std::memory_order_relaxed);
             c.unproven_views.fetch_add(in->unproven != 0 ? 1 : 0, std::memory_order_relaxed);
+            for (u32 b = 0; b < c.unproven_bit.size(); ++b) {
+                c.unproven_bit[b].fetch_add((in->unproven >> b) & 1u, std::memory_order_relaxed);
+            }
             u64 bytes = 0;
             for (const BufferBytes& b : in->constants) {
                 bytes += b.bytes.size();
@@ -864,7 +941,26 @@ void NoteMaterialConstants(u64 light_object, u32 group, u32 ring_index, u64 buff
     if (!On() || light_object == 0 || buffer_object == 0) {
         return;
     }
-    Store().Note(light_object, group, ring_index, buffer_object, GR<u64>(buffer_object + 0x10), bytes, size);
+    std::vector<u8> views;
+    bool second = false;
+    if (group == 0) {
+        // the texture views the fill's dirty path just wrote (the producer event of the views as of the constants): see MatVersion::views
+        second = GR<u32>(light_object + 0x444) != 0;
+        const size_t fixed = second ? 0x90 : 0x48;
+        views.resize(fixed);
+        GCopy(views.data(), light_object + 0x450, fixed);
+        for (const auto [list, count, max] : {std::array<u32, 3>{0x4f0, 0x4f8, 62}, std::array<u32, 3>{0x4e0, 0x4e8, 72}}) {
+            const u64 at = GR<u64>(light_object + list);
+            const u32 n = at != 0 ? std::min<u32>(GR<u32>(light_object + count), max) : 0;
+            const size_t pos = views.size();
+            views.resize(pos + 4 + n * 8ull);
+            std::memcpy(views.data() + pos, &n, 4);
+            if (n != 0) {
+                GCopy(views.data() + pos + 4, at, n * 8ull);
+            }
+        }
+    }
+    Store().Note(light_object, group, ring_index, buffer_object, GR<u64>(buffer_object + 0x10), bytes, size, group == 0 ? &views : nullptr, second);
 }
 void NoteSceneDrawBegin(u64) {
     if (On()) {
@@ -882,6 +978,11 @@ bool NewerMaterialMatches(u64 light, u32 group, u64 epoch, u64 range_hash) {
 void CancelLoad() {
     Ledger().load_epoch.fetch_add(1, std::memory_order_acq_rel);
     Store().Cancel();
+    std::scoped_lock lock{Matrices().m};
+    Matrices().first.clear();
+}
+u64 MaterialEpochNow() {
+    return Store().EpochNow();
 }
 u64 LoadEpoch() {
     return Ledger().load_epoch.load(std::memory_order_acquire);
@@ -1148,6 +1249,12 @@ nlohmann::json Report() {
               {"refused_by_source", {{"inherited", v(c.const_by_source[0])}, {"pass_object", v(c.const_by_source[1])}, {"group", v(c.const_by_source[5])}}},
               {"last_refused_address", v(c.const_last_address)}, {"last_refused_size", v(c.const_last_size)}}},
             {"material_selected", v(c.material_selected)},
+            {"material_version_intent",
+             {{"live_ring_same_as_frame_version", v(c.material_live_same)}, {"live_ring_ahead_of_frame_version", v(c.material_live_ahead)},
+              {"views_live_same", v(c.views_live_same)}, {"views_live_differs", v(c.views_live_differs)}}},
+            {"unproven_bits",
+             {{"material_matrices", v(c.unproven_bit[0])}, {"group_staging", v(c.unproven_bit[1])}, {"texture_views", v(c.unproven_bit[2])},
+              {"per_object_overlap", v(c.unproven_bit[3])}, {"matrices_first_seen", v(c.matrices_first_seen)}, {"matrices_changed", v(c.matrices_changed)}}},
             {"builds", v(c.builds)},
             {"build_failed", v(c.build_failed)},
             {"built_draws", v(c.built_draws)},

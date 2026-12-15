@@ -177,9 +177,9 @@ struct SideEffects {
 };
 /// Fields copied at publication whose writer is not yet traced to a proven event (c8t-spot-publication.md §4); a nonzero mask is reported, never hidden
 enum Unproven : u32 {
-    UnprovenMaterialMatrices = 1u << 0, ///< material+0x178 float4s (resource-set CB 12): writer not in the KB
-    UnprovenGroupStaging = 1u << 1,     ///< uploader staged bytes: copied where the engine's own loop binds them (render order), writer thread not traced
-    UnprovenTextureViews = 1u << 2,     ///< light buffer +0x450.. views: the fill's dirty path may refresh them in update N+1 (identity only, no bytes)
+    UnprovenMaterialMatrices = 1u << 0, ///< material+0x178 (the resource set's descriptor pairs): set only when they changed since first seen in this load
+    UnprovenGroupStaging = 1u << 1,     ///< no longer set: the group CB version is defined by the engine's group bind (KB note 2487), which is where it is copied
+    UnprovenTextureViews = 1u << 2,     ///< no longer set: the views are versioned with the material constants at the fill (the producer event)
     UnprovenPerObjectOverlap = 1u << 3, ///< SceneDraw(N+1) began before publication ended (scene slot group margin 1, see the trace §2 row PassObject)
 };
 /// The published view: immutable after PublishSpot (shared_ptr<const>); retired when the last holder (the graph ticket) drops it
@@ -257,6 +257,8 @@ void NoteSceneDrawEnd(u64 fd);
 /// Stage load / reload / teardown: every published input and stored version of the old load becomes stale
 void CancelLoad();
 [[nodiscard]] u64 LoadEpoch();
+/// The material epoch now (the delayed-worker test measures how far the producer advanced while a unit was held)
+[[nodiscard]] u64 MaterialEpochNow();
 
 // ----------------------------------------------------------------------------------------------------------------------------- the plan (deliverable 3)
 enum class LoadOp : u8 { ClearExternal, Clear, Load };

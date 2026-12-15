@@ -13348,6 +13348,10 @@ struct ParTask {
     Core::C8::Graph::Ticket view_ticket{};                ///< pilot
     std::shared_ptr<std::vector<u8>> view_culled;         ///< per scanned step, the visibility answer read at publication (the reference run uses it: H7)
     Core::Vkb::Graphics::ObjectRef view_swap_dsv{};       ///< outcheck swap-slot control: the other slot's depth view
+    u64 view_plan_hash{0};                                ///< PlanHash at the build (the delayed-worker test compares it at the record)
+    u64 view_kick_present{0};                             ///< the present count at the kick
+    bool view_delay{false};                               ///< this unit is held before its record (TLG_C8_VIEW_DELAY_FLIPS, sampled at the kick)
+    u32 target_worker{~0u};                               ///< the par worker the C8 graph chose for it (~0: any worker takes it)
 };
 struct ParState {
     std::mutex m;
@@ -13874,6 +13878,15 @@ struct SpotViewState {
     std::atomic<u64> verify_ref_draws{0}, verify_cand_draws{0}, verify_set_equal{0}, verify_set_differs{0}, verify_only_ref{0}, verify_only_cand{0};
     std::atomic<u64> diff_structure{0}, diff_material_n1{0}, diff_material_other{0}, diff_per_object{0}, diff_group{0}, diff_resource_set{0}, diff_inherited{0};
     std::atomic<u64> culled_size_mismatch{0};
+    // verify pairing by plan step (the reference's issued steps from Generate's observer): unpaired draws by reason, and the material version census
+    std::atomic<u64> paired_draws{0}, pairing_failed{0};
+    std::atomic<u64> extra_cand_legacy_draw_refused{0}, extra_cand_legacy_not_issued{0}, extra_cand_visibility_live{0}, extra_ref_plan_missing{0};
+    std::atomic<u64> material_draws_checked{0}, material_same{0}, material_ref_newer{0}, material_ref_other{0};
+    // delayed-worker test (TLG_C8_VIEW_DELAY_FLIPS)
+    std::atomic<u64> delay_units{0}, delay_flips{0}, delay_epochs{0}, delay_timeouts{0}, delay_plan_equal{0}, delay_plan_differs{0}, delay_input_equal{0},
+        delay_input_differs{0}, delay_refused_stale{0};
+    // worker choice: assigned at the kick (routed), at the worker (routed again), recorded on the chosen worker
+    std::atomic<u64> assigned_at_kick{0}, requeued_to_chosen{0}, recorded_on_chosen{0};
     std::atomic<u64> oc_seen{0}, oc_sampled{0}, oc_controls{0}, oc_swap{0}, oc_native_draws{0}, oc_finished{0}, oc_aborted{0};
     std::mutex mutex;
     std::deque<nlohmann::json> samples; ///< the last raw first-mismatches (verify)
@@ -13898,6 +13911,8 @@ u8 SpotViewMode(u32 view) {
     return 2;
 }
 
+u32 SpotViewDelayFlips();
+u64 SpotViewDelayEvery();
 /// ParKick, after ParPublishGroups and before the context's end-state writes: scan, publish, plan, declare. False: the existing path takes the view.
 bool SpotViewKick(ParTask& task, u64 rd, u64 desc, u64 ctx, u32 view, u8 mode) {
     namespace CV = Core::C8::View;
@@ -14016,6 +14031,10 @@ bool SpotViewKick(ParTask& task, u64 rd, u64 desc, u64 ctx, u32 view, u8 mode) {
         static std::once_flag workers;
         std::call_once(workers, [] { Gr::SetWorkers(ParWorkers()); });
         const Core::Vkb::Graphics::Site site{.ghidra = SpotIndexedSite, .family = static_cast<u8>(Core::C8::Pass::Spot)};
+        // the delayed-worker test: the build's hash (the record compares a rebuild from the same input against it), the unit sampled for a hold
+        task.view_plan_hash = CV::PlanHash(*vplan);
+        task.view_kick_present = Core::DebugServer::PresentCount();
+        task.view_delay = SpotViewDelayFlips() != 0 && (sv.declared.load(std::memory_order_relaxed) % SpotViewDelayEvery()) == 0;
         Gr::Refusal refusal{};
         const Gr::Ticket t = Gr::DeclareView(input, std::move(*vplan), site, {}, {}, {}, published_ns, &refusal);
         if (!t) {
@@ -14025,6 +14044,13 @@ bool SpotViewKick(ParTask& task, u64 rd, u64 desc, u64 ctx, u32 view, u8 mode) {
         }
         sv.declared.fetch_add(1, std::memory_order_relaxed);
         task.view_ticket = t;
+        // the worker is chosen before any recording, here when the unit is ready now: ParSend routes the task to it (the other workers leave it)
+        if (Gr::Ready(t)) {
+            if (const Gr::WorkerId w = Gr::Assign(t); w != Gr::NoWorker && w < ParWorkers()) {
+                task.target_worker = w;
+                sv.assigned_at_kick.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
     } else {
         task.view_plan = vplan;
         if (mode == 3) {
@@ -14072,6 +14098,55 @@ void SpotViewEffects(const Core::C8::View::SpotViewInput& in) {
     C8S().view_triangles[1].fetch_add(static_cast<u64>(in.effects.triangles), std::memory_order_relaxed);
 }
 
+/// TLG_C8_VIEW_DELAY_FLIPS=N (default 0: off): a sampled pilot unit (1 in TLG_C8_VIEW_DELAY_EVERY, default 16) is held on its worker before its record until
+/// N presents passed since its kick, at most TLG_C8_VIEW_DELAY_MS (default 100: the held splice also holds the stream behind it, so the cap keeps the game
+/// moving), while the producer (the material fills, the next SceneDraws) advances. At the record the input's hash and a rebuild's PlanHash must equal the
+/// build's; a version made stale meanwhile (slot reused, load cancelled) is refused before any recording.
+u32 SpotViewDelayFlips() {
+    static const u32 n = [] { const char* e = std::getenv("TLG_C8_VIEW_DELAY_FLIPS"); return e != nullptr ? static_cast<u32>(std::strtoul(e, nullptr, 10)) : 0u; }();
+    return n;
+}
+u64 SpotViewDelayEvery() {
+    static const u64 n = [] { const char* e = std::getenv("TLG_C8_VIEW_DELAY_EVERY"); return e != nullptr ? std::max<u64>(std::strtoull(e, nullptr, 10), 1) : 16ull; }();
+    return n;
+}
+u64 SpotViewDelayMs() {
+    static const u64 n = [] { const char* e = std::getenv("TLG_C8_VIEW_DELAY_MS"); return e != nullptr ? std::strtoull(e, nullptr, 10) : 100ull; }();
+    return n;
+}
+/// The hold and the checks (worker, before Admit). False: the unit must not be recorded (its input changed: never expected).
+bool SpotViewDelayCheck(const ParTask& task) {
+    namespace CV = Core::C8::View;
+    SpotViewState& sv = SVS();
+    const u64 epoch0 = CV::MaterialEpochNow();
+    const auto t0 = std::chrono::steady_clock::now();
+    bool timed_out = false;
+    while (Core::DebugServer::PresentCount() < task.view_kick_present + SpotViewDelayFlips()) {
+        if (std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(SpotViewDelayMs())) {
+            timed_out = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    sv.delay_units.fetch_add(1, std::memory_order_relaxed);
+    sv.delay_timeouts.fetch_add(timed_out ? 1 : 0, std::memory_order_relaxed);
+    sv.delay_flips.fetch_add(Core::DebugServer::PresentCount() - task.view_kick_present, std::memory_order_relaxed);
+    sv.delay_epochs.fetch_add(CV::MaterialEpochNow() - epoch0, std::memory_order_relaxed);
+    const bool input_same = CV::InputHash(*task.view_input) == task.view_input->bytes_hash;
+    (input_same ? sv.delay_input_equal : sv.delay_input_differs).fetch_add(1, std::memory_order_relaxed);
+    thread_local CV::ViewPlan rebuilt;
+    bool plan_same = false;
+    {
+        CV::NoGuestReadScope guard;
+        plan_same = CV::BuildSpotPlan(*task.view_input, rebuilt).ok && CV::PlanHash(rebuilt) == task.view_plan_hash;
+        sv.recorder_guest_reads.fetch_add(guard.Reads(), std::memory_order_relaxed);
+    }
+    (plan_same ? sv.delay_plan_equal : sv.delay_plan_differs).fetch_add(1, std::memory_order_relaxed);
+    return input_same && plan_same;
+}
+thread_local bool t_par_worker_main = false;        ///< this thread is a par worker's main loop (a task can be routed to another worker from here)
+thread_local u32 t_par_requeue_to = ~0u;            ///< ParWork asks the main loop to hand the task to this worker (nothing of it was done here)
+
 /// Pilot, on the worker, inside the task's splice. True: the view is done (committed, or a partial commit that must not be replayed); false: the legacy
 /// worker run takes the whole view (nothing of the unit reached the stream).
 bool SpotViewPilot(ParTask& task, u32 index) {
@@ -14081,17 +14156,31 @@ bool SpotViewPilot(ParTask& task, u32 index) {
     const Gr::Ticket t = task.view_ticket;
     Gr::RecordResult r;
     bool recorded = false;
+    // a unit the graph has not assigned yet (not ready at the kick) gets its worker now, before any work: another worker's unit is handed to it
+    if (task.target_worker == ~0u && t_par_worker_main && Gr::Ready(t)) {
+        if (const Gr::WorkerId w = Gr::Assign(t); w != Gr::NoWorker && w != index && w < ParWorkers()) {
+            sv.requeued_to_chosen.fetch_add(1, std::memory_order_relaxed);
+            t_par_requeue_to = w;
+            return true; // (the main loop routes it; nothing was recorded here)
+        }
+    }
+    const bool delayed = task.view_delay && SpotViewDelayFlips() != 0;
+    const bool delay_ok = !delayed || SpotViewDelayCheck(task);
     {
         CV::NoGuestReadScope guard; // the recorder: no producer read of guest memory (R<T>, C8Ref, the material reread are instrumented)
-        if (CV::Admit(*task.view_input) != CV::AdmitWhy::Ok) {
+        const CV::AdmitWhy admit = delay_ok ? CV::Admit(*task.view_input) : CV::AdmitWhy::Count;
+        if (admit != CV::AdmitWhy::Ok) {
             sv.admit_refused.fetch_add(1, std::memory_order_relaxed);
+            sv.delay_refused_stale.fetch_add(delayed ? 1 : 0, std::memory_order_relaxed);
         } else if (!Gr::Ready(t)) {
             sv.not_ready.fetch_add(1, std::memory_order_relaxed);
         } else if (const Gr::WorkerId w = Gr::Assign(t); w == Gr::NoWorker) {
             sv.not_ready.fetch_add(1, std::memory_order_relaxed);
         } else {
             if (w != index) {
-                sv.assigned_other.fetch_add(1, std::memory_order_relaxed); // (the task is already on this worker's splice: recorded here under the chosen id)
+                sv.assigned_other.fetch_add(1, std::memory_order_relaxed); // (only where routing is impossible: TLG_VKB_PAR_INLINE)
+            } else {
+                sv.recorded_on_chosen.fetch_add(1, std::memory_order_relaxed);
             }
             r = Gr::Record(t, w);
             recorded = true;
@@ -14145,11 +14234,75 @@ u64 SpotViewRecordKey(const Core::C8::DrawRecord& r) {
     return h;
 }
 
-/// Verify (and outcheck), after the legacy run: the plan's draws described and compared raw with the reference's records
-void SpotViewVerifyDone(const ParTask& task, Core::C8::PassRecord& ref, bool reference_faulted) {
+/// What the legacy reference run did besides its records (the observer and Generate's own counters), for the pairing
+struct SpotViewLegacy {
+    const std::vector<std::pair<u32, u8>>* issued{}; ///< per issued worker draw: its plan step, 1 when the sink took a record for it
+    u32 refused{}, rs_fail{}, group_fail{}, unlearned{};
+    u32 worker_steps{};
+    bool shared_culled{};
+};
+/// Classifies one paired (reference, candidate) draw. Material ranges are counted for the version census whatever the outcome.
+const char* SpotViewClassify(const Core::C8::View::SpotViewInput& in, const Core::C8::View::SpotCaster& c, const Core::C8::DrawRecord& a,
+                             const Core::C8::DrawRecord& b) {
+    namespace CV = Core::C8::View;
+    using Core::C8::BindKind;
+    SpotViewState& sv = SVS();
+    const bool same = Core::C8::SameContent(a, b);
+    const bool structure = !same && !SpotViewSameStructure(a, b);
+    bool material_only = true, all_n1 = true, any = false;
+    const char* other = nullptr;
+    bool counted = false;
+    u32 k = 0;
+    for (u32 j = 0; j < std::min<u32>(a.binding_count, Core::C8::MaxBindings) && !structure; ++j) {
+        if (a.bindings[j].kind != static_cast<u8>(BindKind::UniformBuffer)) {
+            continue;
+        }
+        const u32 range = k++;
+        if (range >= a.range_count || range >= b.range_count) {
+            continue;
+        }
+        const u32 stage = a.bindings[j].slot >> 8, slot = a.bindings[j].slot & 0xff;
+        const bool differs = a.range_hash[range] != b.range_hash[range];
+        if (slot == 2 || slot == 3) {
+            bool n1 = false;
+            if (differs) {
+                for (const CV::Binding& bb : c.bindings) {
+                    if (bb.kind == 3 && bb.slot == slot && bb.block != CV::NoBlock) {
+                        const CV::BufferBytes& blk = in.constants[bb.block];
+                        n1 = CV::NewerMaterialMatches(blk.owner, slot - 2, blk.epoch, a.range_hash[range]);
+                        break;
+                    }
+                }
+            }
+            if (slot == 2 && stage == 1 && !counted) { // (one census entry per draw: the pixel stage's CB 2)
+                counted = true;
+                sv.material_draws_checked.fetch_add(1, std::memory_order_relaxed);
+                (!differs ? sv.material_same : n1 ? sv.material_ref_newer : sv.material_ref_other).fetch_add(1, std::memory_order_relaxed);
+            }
+            if (differs) {
+                any = true;
+                all_n1 = all_n1 && n1;
+            }
+            continue;
+        }
+        if (differs) {
+            any = true;
+            material_only = false;
+            other = slot == 1 ? "per_object" : slot == 12 ? "resource_set" : (stage == 1 && slot == 8) ? "group" : "inherited";
+        }
+    }
+    if (same) {
+        return nullptr;
+    }
+    return structure || !any ? "structure" : material_only ? (all_n1 ? "material_n1" : "material_other") : other;
+}
+
+/// Verify (and outcheck), after the legacy run: the plan's draws described and compared raw with the reference's records. Records are paired by plan step
+/// (both scans walk the same list copy; the reference's steps come from Generate's observer), so one dropped draw does not shift every later pair; the
+/// unpaired draws on either side are reported with the reason the legacy run gave. The positional first mismatch is kept as well (raw, unaltered).
+void SpotViewVerifyDone(const ParTask& task, Core::C8::PassRecord& ref, bool reference_faulted, const SpotViewLegacy& legacy) {
     namespace CV = Core::C8::View;
     namespace G = Core::Vkb::Graphics;
-    using Core::C8::BindKind;
     SpotViewState& sv = SVS();
     sv.verify_views.fetch_add(1, std::memory_order_relaxed);
     if (reference_faulted) {
@@ -14184,51 +14337,27 @@ void SpotViewVerifyDone(const ParTask& task, Core::C8::PassRecord& ref, bool ref
     (only_ref.empty() && only_cand.empty() ? sv.verify_set_equal : sv.verify_set_differs).fetch_add(1, std::memory_order_relaxed);
     sv.verify_only_ref.fetch_add(only_ref.size(), std::memory_order_relaxed);
     sv.verify_only_cand.fetch_add(only_cand.size(), std::memory_order_relaxed);
-    // by record, raw (no adoption, no reread): the first divergence, then each differing pair classified
-    const Core::C8::Mismatch first = Core::C8::Compare(ref, cand);
-    (first ? sv.verify_mismatched : sv.verify_equal).fetch_add(1, std::memory_order_relaxed);
-    nlohmann::json classes = nlohmann::json::object();
-    const u32 n = static_cast<u32>(std::min(ref.draws.size(), cand.draws.size()));
-    for (u32 i = 0; i < n; ++i) {
-        const Core::C8::DrawRecord &a = ref.draws[i], &b = cand.draws[i];
-        if (Core::C8::SameContent(a, b)) {
-            continue;
-        }
-        const char* cls = "structure";
-        if (SpotViewSameStructure(a, b)) {
-            // which constant ranges differ: the k-th UniformBuffer binding owns range k
-            const CV::SpotCaster& c = in.casters[plan.draws[i].caster];
-            bool material_only = true, all_n1 = true, any = false;
-            const char* other = nullptr;
-            u32 k = 0;
-            for (u32 j = 0; j < std::min<u32>(a.binding_count, Core::C8::MaxBindings); ++j) {
-                if (a.bindings[j].kind != static_cast<u8>(BindKind::UniformBuffer)) {
-                    continue;
-                }
-                const u32 range = k++;
-                if (range >= a.range_count || a.range_hash[range] == b.range_hash[range]) {
-                    continue;
-                }
-                any = true;
-                const u32 stage = a.bindings[j].slot >> 8, slot = a.bindings[j].slot & 0xff;
-                if (slot == 2 || slot == 3) {
-                    // the caster's material block for this slot (either stage names the same block)
-                    bool n1 = false;
-                    for (const CV::Binding& bb : c.bindings) {
-                        if (bb.kind == 3 && bb.slot == slot && bb.block != CV::NoBlock) {
-                            const CV::BufferBytes& blk = in.constants[bb.block];
-                            n1 = CV::NewerMaterialMatches(blk.owner, slot - 2, blk.epoch, a.range_hash[range]);
-                            break;
-                        }
-                    }
-                    all_n1 = all_n1 && n1;
-                    continue;
-                }
-                material_only = false;
-                other = slot == 1 ? "per_object" : slot == 12 ? "resource_set" : (stage == 1 && slot == 8) ? "group" : "inherited";
+    const Core::C8::Mismatch first = Core::C8::Compare(ref, cand); // (positional, raw)
+    // ---- pairing by plan step
+    std::unordered_map<u32, u32> ref_of_step;       // step -> reference ordinal
+    std::unordered_map<u32, u8> issued_of_step;     // step -> 1 issued and recorded, 2 issued without a record
+    bool pairing_ok = legacy.issued != nullptr;
+    if (pairing_ok) {
+        u32 k = 0;
+        for (const auto& [step, recorded] : *legacy.issued) {
+            if (recorded != 0) {
+                ref_of_step[step] = k++;
             }
-            cls = !any ? "structure" : material_only ? (all_n1 ? "material_n1" : "material_other") : other;
+            issued_of_step[step] = recorded != 0 ? 1 : 2;
         }
+        pairing_ok = k == ref.draws.size();
+    }
+    if (!pairing_ok) {
+        sv.pairing_failed.fetch_add(1, std::memory_order_relaxed);
+    }
+    nlohmann::json classes = nlohmann::json::object(), unpaired = nlohmann::json::array();
+    bool mismatched = false;
+    const auto note = [&](const char* cls) {
         classes[cls] = classes.value(cls, 0) + 1;
         std::atomic<u64>& counter = std::strcmp(cls, "material_n1") == 0      ? sv.diff_material_n1
                                     : std::strcmp(cls, "material_other") == 0 ? sv.diff_material_other
@@ -14238,12 +14367,73 @@ void SpotViewVerifyDone(const ParTask& task, Core::C8::PassRecord& ref, bool ref
                                     : std::strcmp(cls, "inherited") == 0      ? sv.diff_inherited
                                                                               : sv.diff_structure;
         counter.fetch_add(1, std::memory_order_relaxed);
+    };
+    const auto caster_json = [&](u32 i) {
+        const CV::SpotCaster& c = in.casters[plan.draws[i].caster];
+        const u32 s = c.step;
+        const bool culled_at_publication = task.view_culled != nullptr && s < task.view_culled->size() && (*task.view_culled)[s] != 0;
+        return nlohmann::json{{"cand_ordinal", i}, {"step", s}, {"batch", c.batch}, {"kind", c.kind}, {"count", c.count}, {"first", c.first},
+                              {"triangles", c.triangles}, {"alpha_test", c.alpha_test}, {"material_id", c.material_id}, {"culled_at_publication", culled_at_publication}};
+    };
+    if (pairing_ok) {
+        std::unordered_map<u32, u32> cand_of_step;
+        for (u32 i = 0; i < cand.draws.size(); ++i) {
+            const u32 step = in.casters[plan.draws[i].caster].step;
+            cand_of_step[step] = i;
+            const auto r = ref_of_step.find(step);
+            if (r == ref_of_step.end()) {
+                // the plan draws a step the legacy run did not record: why the legacy run left it out
+                mismatched = true;
+                const auto is = issued_of_step.find(step);
+                const char* why = is != issued_of_step.end() ? "legacy_draw_refused" // (IssueWorkerDraw refused it, or the sink saw no record: t.refused)
+                                  : !legacy.shared_culled    ? "visibility_live"     // (the legacy run read the visibility cache itself)
+                                                             : "legacy_not_issued";  // (Generate skipped the step: rs / group failure, unlearned on the worker)
+                (std::strcmp(why, "legacy_draw_refused") == 0 ? sv.extra_cand_legacy_draw_refused
+                 : std::strcmp(why, "visibility_live") == 0   ? sv.extra_cand_visibility_live
+                                                              : sv.extra_cand_legacy_not_issued)
+                    .fetch_add(1, std::memory_order_relaxed);
+                if (unpaired.size() < 16) {
+                    nlohmann::json j = caster_json(i);
+                    j["side"] = "plan_only", j["legacy_reason"] = why;
+                    unpaired.push_back(std::move(j));
+                }
+                continue;
+            }
+            sv.paired_draws.fetch_add(1, std::memory_order_relaxed);
+            if (const char* cls = SpotViewClassify(in, in.casters[plan.draws[i].caster], ref.draws[r->second], cand.draws[i]); cls != nullptr) {
+                mismatched = true;
+                note(cls);
+            }
+        }
+        for (const auto& [step, k] : ref_of_step) {
+            if (cand_of_step.find(step) == cand_of_step.end()) {
+                mismatched = true;
+                sv.extra_ref_plan_missing.fetch_add(1, std::memory_order_relaxed); // (a plan bug unless the step was culled at publication and not in the reference)
+                if (unpaired.size() < 16) {
+                    const bool culled_at_publication = task.view_culled != nullptr && step < task.view_culled->size() && (*task.view_culled)[step] != 0;
+                    unpaired.push_back({{"side", "reference_only"}, {"step", step}, {"ref_ordinal", k}, {"culled_at_publication", culled_at_publication}});
+                }
+            }
+        }
+    } else {
+        const u32 n = static_cast<u32>(std::min(ref.draws.size(), cand.draws.size()));
+        for (u32 i = 0; i < n; ++i) {
+            if (const char* cls = SpotViewClassify(in, in.casters[plan.draws[i].caster], ref.draws[i], cand.draws[i]); cls != nullptr) {
+                note(cls);
+            }
+        }
+        mismatched = static_cast<bool>(first);
     }
-    if (first || !only_ref.empty() || !only_cand.empty()) {
+    (mismatched ? sv.verify_mismatched : sv.verify_equal).fetch_add(1, std::memory_order_relaxed);
+    if (mismatched || !only_ref.empty() || !only_cand.empty()) {
         std::scoped_lock lock{sv.mutex};
         sv.samples.push_back({{"seq", in.version.seq}, {"frame", in.version.frame}, {"material_epoch", in.version.material_epoch}, {"ref_draws", ref.draws.size()},
-                              {"cand_draws", cand.draws.size()}, {"first", Core::C8::ToJson(first)}, {"only_ref", only_ref.size()},
-                              {"only_cand", only_cand.size()}, {"classes", classes}, {"unproven", in.unproven}});
+                              {"cand_draws", cand.draws.size()}, {"first_positional", Core::C8::ToJson(first)}, {"paired_by_step", pairing_ok},
+                              {"only_ref", only_ref.size()}, {"only_cand", only_cand.size()}, {"classes", classes}, {"unpaired", unpaired},
+                              {"legacy", {{"refused", legacy.refused}, {"rs_fail", legacy.rs_fail}, {"group_fail", legacy.group_fail},
+                                          {"unlearned", legacy.unlearned}, {"worker_steps", legacy.worker_steps}, {"published_steps",
+                                          task.view_culled != nullptr ? task.view_culled->size() : 0}, {"shared_culled", legacy.shared_culled}}},
+                              {"unproven", in.unproven}});
         while (sv.samples.size() > 32) {
             sv.samples.pop_front();
         }
@@ -14350,12 +14540,24 @@ nlohmann::json SpotViewReport() {
                       {"builder_guest_reads_must_be_0", v(sv.builder_guest_reads)}, {"declared", v(sv.declared)}, {"declare_refused", declare_refused}}},
             {"pilot", {{"admit_refused", v(sv.admit_refused)}, {"not_ready", v(sv.not_ready)}, {"assigned_other", v(sv.assigned_other)}, {"record", record},
                        {"committed_draws", v(sv.committed_draws)}, {"fallback_legacy", v(sv.fallback_legacy)}, {"partial_tail_omitted", v(sv.partial_tail_omitted)},
-                       {"recorder_guest_reads_must_be_0", v(sv.recorder_guest_reads)}, {"scopes_with_reads", v(sv.scopes_with_reads)}}},
+                       {"recorder_guest_reads_must_be_0", v(sv.recorder_guest_reads)}, {"scopes_with_reads", v(sv.scopes_with_reads)},
+                       {"worker_choice", {{"assigned_at_kick", v(sv.assigned_at_kick)}, {"requeued_to_chosen", v(sv.requeued_to_chosen)},
+                                          {"recorded_on_chosen", v(sv.recorded_on_chosen)}, {"assigned_other_must_be_0", v(sv.assigned_other)}}},
+                       {"delayed_worker", {{"flips_wanted", SpotViewDelayFlips()}, {"units", v(sv.delay_units)}, {"flips_held", v(sv.delay_flips)},
+                                           {"material_epochs_advanced", v(sv.delay_epochs)}, {"timeouts", v(sv.delay_timeouts)},
+                                           {"plan_hash_equal", v(sv.delay_plan_equal)}, {"plan_hash_differs_must_be_0", v(sv.delay_plan_differs)},
+                                           {"input_hash_equal", v(sv.delay_input_equal)}, {"input_hash_differs_must_be_0", v(sv.delay_input_differs)},
+                                           {"stale_refused", v(sv.delay_refused_stale)}}}}},
             {"verify", {{"views", v(sv.verify_views)}, {"equal", v(sv.verify_equal)}, {"mismatched", v(sv.verify_mismatched)},
                         {"reference_faulted", v(sv.verify_reference_faulted)}, {"describe_refused", v(sv.verify_describe_refused)},
                         {"ref_draws", v(sv.verify_ref_draws)}, {"cand_draws", v(sv.verify_cand_draws)}, {"set_equal", v(sv.verify_set_equal)},
                         {"set_differs", v(sv.verify_set_differs)}, {"only_ref", v(sv.verify_only_ref)}, {"only_cand", v(sv.verify_only_cand)},
-                        {"culled_size_mismatch", v(sv.culled_size_mismatch)},
+                        {"culled_size_mismatch", v(sv.culled_size_mismatch)}, {"paired_draws", v(sv.paired_draws)}, {"pairing_failed", v(sv.pairing_failed)},
+                        {"plan_only_draws", {{"legacy_draw_refused", v(sv.extra_cand_legacy_draw_refused)}, {"legacy_not_issued", v(sv.extra_cand_legacy_not_issued)},
+                                             {"visibility_live", v(sv.extra_cand_visibility_live)}}},
+                        {"reference_only_draws_plan_missing", v(sv.extra_ref_plan_missing)},
+                        {"material_version_census", {{"draws_checked", v(sv.material_draws_checked)}, {"same_as_plan", v(sv.material_same)},
+                                                     {"reference_bound_newer_version", v(sv.material_ref_newer)}, {"reference_other", v(sv.material_ref_other)}}},
                         {"raw_differences", {{"material_n1_version", v(sv.diff_material_n1)}, {"material_other", v(sv.diff_material_other)},
                                              {"per_object", v(sv.diff_per_object)}, {"group", v(sv.diff_group)}, {"resource_set", v(sv.diff_resource_set)},
                                              {"inherited", v(sv.diff_inherited)}, {"structure", v(sv.diff_structure)}}},
@@ -14466,6 +14668,7 @@ void ParWork(ParTask& task, u32 index) {
     // C8 rev3 (S1 spot view): verify / outcheck: the legacy run is the reference, observed through the sink; outcheck saves the slot first
     const bool view_check = (task.view_mode == 1 || task.view_mode == 3) && task.view_input != nullptr && task.view_plan != nullptr;
     CC::PassRecord view_ref;
+    std::vector<std::pair<u32, u8>> view_issued;
     bool view_oc_control = false;
     Core::Vkb::Stream::Outcheck::Check* const view_oc = view_check && task.view_mode == 3 ? SpotViewOutcheckBegin(task, view_oc_control) : nullptr;
     if (view_check) {
@@ -14489,6 +14692,8 @@ void ParWork(ParTask& task, u32 index) {
         } else {
             SVS().culled_size_mismatch.fetch_add(1, std::memory_order_relaxed);
         }
+        t.c8_ref = &view_ref; // (the observer: per issued draw its plan step and whether the sink took a record; nothing else reads c8_ref here)
+        t.c8_issued = &view_issued;
     }
     if (c8_verify) {
         t.use_culled = &t_c8_spot_culled;
@@ -14539,9 +14744,11 @@ void ParWork(ParTask& task, u32 index) {
         reference_faulted = true;
     }
     }
+    const SpotViewLegacy view_legacy{.issued = &view_issued, .refused = t.refused, .rs_fail = t.rs_fail, .group_fail = t.group_fail, .unlearned = t.unlearned,
+                                     .worker_steps = static_cast<u32>(plan.steps.size()), .shared_culled = t.use_culled != nullptr};
     ParDone(t, task, plan.steps.size());
     if (view_check) {
-        SpotViewVerifyDone(task, view_ref, reference_faulted);
+        SpotViewVerifyDone(task, view_ref, reference_faulted, view_legacy);
         if (view_oc != nullptr) {
             if (reference_faulted) {
                 Core::Vkb::Stream::Outcheck::Abort(view_oc, "reference_faulted");
@@ -14592,10 +14799,17 @@ void ParWorkerMain(u32 index) {
         ParTask task;
         {
             std::unique_lock lock{ps.m};
-            ps.cv.wait(lock, [&] { return !ps.tasks.empty(); });
-            task = ps.tasks.front();
-            ps.tasks.pop_front();
+            // the oldest task for any worker or routed to this one (C8 rev3: the graph's worker choice, made before recording)
+            auto mine = ps.tasks.end();
+            ps.cv.wait(lock, [&] {
+                mine = std::find_if(ps.tasks.begin(), ps.tasks.end(), [&](const ParTask& x) { return x.target_worker == ~0u || x.target_worker == index; });
+                return mine != ps.tasks.end();
+            });
+            task = std::move(*mine);
+            ps.tasks.erase(mine);
         }
+        t_par_worker_main = true;
+        t_par_requeue_to = ~0u;
         const auto t0 = std::chrono::steady_clock::now();
         Core::Vkb::Stream::PassTracePick(task.splice);
         Core::Vkb::Graphics::SetDepthPass(task.kind == 0);
@@ -14604,6 +14818,21 @@ void ParWorkerMain(u32 index) {
         Core::TestDelay::XtickThread(true, task.xtick_gen);
         Core::Vkb::Aa::UseFrameState(&task.aa);
         ParWork(task, index);
+        if (t_par_requeue_to != ~0u) { // routed to the graph's chosen worker: nothing was recorded here; the splice stays open for it
+            Core::TestDelay::TwinImageThread(false, ~0u);
+            Core::TestDelay::XtickThread(false, 0);
+            Core::Vkb::Aa::UseFrameState(nullptr);
+            Core::Vkb::Graphics::SetDepthPass(false);
+            Core::Vkb::Stream::SinkTo(nullptr);
+            task.target_worker = t_par_requeue_to;
+            t_par_requeue_to = ~0u;
+            {
+                std::scoped_lock lock{ps.m};
+                ps.tasks.push_front(std::move(task));
+            }
+            ps.cv.notify_all();
+            continue;
+        }
         Core::TestDelay::TwinImageThread(false, ~0u);
         Core::TestDelay::XtickThread(false, 0);
         Core::Vkb::Graphics::FlushBatch();
@@ -14939,7 +15168,11 @@ void ParSend(ParTask task) {
         std::scoped_lock lock{ps.m};
         ps.tasks.push_back(task);
     }
-    ps.cv.notify_one();
+    if (task.target_worker != ~0u) {
+        ps.cv.notify_all(); // (C8 rev3: routed to one worker; notify_one could wake another, which would sleep again)
+    } else {
+        ps.cv.notify_one();
+    }
     ps.passes.fetch_add(1, std::memory_order_relaxed);
     // debug (TLG_VKB_PAR_SYNC=1, no gain by design): the engine's thread waits until the worker is done (rules a timing race in or out)
     static const bool sync = [] { const char* e = std::getenv("TLG_VKB_PAR_SYNC"); return e != nullptr && e[0] == '1'; }();
