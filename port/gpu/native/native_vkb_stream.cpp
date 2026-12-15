@@ -231,6 +231,11 @@ constexpr u32 RingSections = static_cast<u32>(RingBytes / RingSection);
 static_assert(RingSections <= 64, "one bit per section in RingPins");
 std::array<std::atomic<u32>, RingSections> ring_unsub{};
 std::array<std::atomic<u64>, RingSections> ring_value{};
+/// C8 guest ring: the same per section (one bit per section in RingPins::guest; 64 sections at most)
+constexpr u32 GuestSections = 64;
+std::array<std::atomic<u32>, GuestSections> guest_unsub{};
+std::array<std::atomic<u64>, GuestSections> guest_value{};
+std::atomic<u64> c_guest_pins{0}, c_guest_value_waits{0}, c_guest_pins_released{0};
 u32 ring_cur_sec = ~0u; ///< (ring_mutex) the section the head is in
 std::atomic<u64> c_ring_skips{0}, c_ring_value_waits{0}, c_ring_full_waits{0}, c_ring_forced{0}, c_ring_pins_released{0}, c_ring_pins_retaken{0};
 u64 ring_head = 0;
@@ -629,7 +634,7 @@ void ForEachPin(u64 mask, F&& f) {
 }
 /// `src`'s pins become `dst`'s (a pin both hold counts once)
 void MergePins(RingPins& dst, RingPins& src) {
-    if (&dst == &src || src.mask == 0) {
+    if (&dst == &src || (src.mask == 0 && src.guest == 0)) {
         return;
     }
     ForEachPin(src.mask, [&](u32 s) {
@@ -637,17 +642,24 @@ void MergePins(RingPins& dst, RingPins& src) {
             ring_unsub[s].fetch_sub(1, std::memory_order_seq_cst);
         }
     });
-    dst.mask |= src.mask;
-    src.mask = 0;
+    ForEachPin(src.guest, [&](u32 s) {
+        if ((dst.guest & (1ull << s)) != 0) {
+            guest_unsub[s].fetch_sub(1, std::memory_order_seq_cst);
+        }
+    });
+    dst.mask |= src.mask, dst.guest |= src.guest;
+    src.mask = 0, src.guest = 0;
 }
 /// (SubmitLocked) the recording's pins end: its sections are free once `value` is done
 void ConvertPins(RingPins& p, u64 value) {
-    ForEachPin(p.mask, [&](u32 s) {
-        for (u64 v = ring_value[s].load(std::memory_order_relaxed); value > v && !ring_value[s].compare_exchange_weak(v, value, std::memory_order_seq_cst);) {
+    const auto convert = [value](std::atomic<u64>& slot, std::atomic<u32>& unsub) {
+        for (u64 v = slot.load(std::memory_order_relaxed); value > v && !slot.compare_exchange_weak(v, value, std::memory_order_seq_cst);) {
         }
-        ring_unsub[s].fetch_sub(1, std::memory_order_seq_cst);
-    });
-    p.mask = 0;
+        unsub.fetch_sub(1, std::memory_order_seq_cst);
+    };
+    ForEachPin(p.mask, [&](u32 s) { convert(ring_value[s], ring_unsub[s]); });
+    ForEachPin(p.guest, [&](u32 s) { convert(guest_value[s], guest_unsub[s]); });
+    p.mask = 0, p.guest = 0;
 }
 /// COORD-1212 C3: tickets stand for the value of a pre-recorded segment until its release (TicketBase + segment id; ticket_values: its value, 0 until known)
 constexpr u64 TicketBase = 1ull << 62;
@@ -876,16 +888,22 @@ void Collect() {
 /// D24: an owner goes away with pins. During recording (a job recorded, then deleted on its recording thread, or a batch's draws): its data went into the
 /// recording, which keeps them. Otherwise its data was never recorded: free.
 RingPins::~RingPins() {
-    if (mask == 0) {
+    if (mask == 0 && guest == 0) {
         return;
     }
     if ((t_in_run != 0 || on_recorder) && &t_rec->ring_pins != this && &t_pending_pins != this) {
         MergePins(t_rec->ring_pins, *this);
         return;
     }
-    ForEachPin(mask, [](u32 s) { ring_unsub[s].fetch_sub(1, std::memory_order_seq_cst); });
-    c_ring_pins_released.fetch_add(1, std::memory_order_relaxed);
-    mask = 0;
+    if (mask != 0) {
+        ForEachPin(mask, [](u32 s) { ring_unsub[s].fetch_sub(1, std::memory_order_seq_cst); });
+        c_ring_pins_released.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (guest != 0) {
+        ForEachPin(guest, [](u32 s) { guest_unsub[s].fetch_sub(1, std::memory_order_seq_cst); });
+        c_guest_pins_released.fetch_add(1, std::memory_order_relaxed);
+    }
+    mask = 0, guest = 0;
 }
 
 void RegisterCoordSelfTest();
@@ -4783,6 +4801,44 @@ Slice HostRing(u64 size, u64 alignment) {
         PinSection(owner, sec);
     }
     return {vk::Buffer{ring_buffer.buffer}, at, static_cast<u8*>(ring_buffer.mapped) + at};
+}
+void PinGuestRing(u32 first, u32 last) {
+    RingPins& owner = t_preparing != nullptr ? t_preparing->ring_pins : RingOwner(); // (a job's Prepare on the resolver: the job itself)
+    for (u32 s = first; s <= last && s < GuestSections; ++s) {
+        if ((owner.guest & (1ull << s)) == 0) {
+            owner.guest |= 1ull << s;
+            guest_unsub[s].fetch_add(1, std::memory_order_seq_cst);
+            c_guest_pins.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
+bool GuestSectionFree(u32 s) {
+    if (s >= GuestSections || guest_unsub[s].load(std::memory_order_seq_cst) != 0) {
+        return false;
+    }
+    const u64 v = guest_value[s].load(std::memory_order_seq_cst);
+    if (v == 0 || v <= SafeCompleted()) {
+        return true;
+    }
+    if (v <= last_value.load(std::memory_order_acquire)) {
+        c_guest_value_waits.fetch_add(1, std::memory_order_relaxed);
+        Wait(v);
+        return true;
+    }
+    return false;
+}
+void GuestSectionEntered(u32 s) {
+    if (s < GuestSections) {
+        guest_value[s].store(0, std::memory_order_seq_cst);
+    }
+}
+nlohmann::json GuestPinReport() {
+    u32 pinned = 0;
+    for (const auto& u : guest_unsub) {
+        pinned += u.load(std::memory_order_relaxed) != 0 ? 1 : 0;
+    }
+    return {{"pins", c_guest_pins.load()}, {"value_waits", c_guest_value_waits.load()}, {"owners_dropped_unrecorded", c_guest_pins_released.load()},
+            {"sections_pinned_now", pinned}};
 }
 bool PinRing(u64 offset, u64 size, u64 generation) {
     RingPins& owner = RingOwner();

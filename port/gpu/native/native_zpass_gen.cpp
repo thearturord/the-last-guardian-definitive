@@ -13130,7 +13130,8 @@ namespace {
 bool ParOn() { // default on under TLG_VKB since 2026-11-21 (owner play: heaviest and spears saves); TLG_VKB_PAR_ZPASS=0: the engine's loop
     return ParZpassSwitch();
 }
-std::atomic<u64> c_par_group_publish{0}; // P2: instance group binds made on the engine's thread at hand-overs
+std::atomic<u64> c_par_group_publish{0}; // P2: instance group binds made on the engine's thread at hand-overs (renamed into the engine's frame ring)
+std::atomic<u64> c_par_group_guest{0};   // C8 guest ring: the same renamed into the port's guest-addressable ring (no engine allocation)
 constexpr size_t ParCtxBytes = 0x13100; // the device context's words our draw path reads (the highest: + 0x130e8)
 constexpr u32 ParSlots = 8; // (2026-12-02: 4 -> 8, room for the G-buffer chunks next to the cascade passes)
 // the render device's words the worker reads (the highest: the visibility lists at + 0x10988, 0x18 each, list index at + 0x10978): copied at the hand-over like the context.
@@ -13903,7 +13904,7 @@ void ParPublish() {
                           {"views_off", ps.views_off.load()}, {"steps", ps.steps.load()}, {"drawn", ps.drawn.load()}, {"refused", ps.refused.load()},
                           {"unlearned", ps.unlearned.load()}, {"rs_fail", ps.rs_fail.load()}, {"group_fail", ps.group_fail.load()}, {"arena_short", ps.arena_short.load()}, {"c8_owned_arena_skipped_lazy_failed", {C8OwnedArenaOn(), c_owned_arena_skipped.load(), c_owned_arena_lazy.load(), c_owned_arena_lazy_failed.load()}},
                           {"worker_ms", static_cast<double>(ps.worker_ns.load()) / 1e6}, {"reasons", reasons},
-                          {"groups_published", c_par_group_publish.load()}, {"moved_checked", ps.moved_checked.load()}, {"moved_cb", ps.moved_cb.load()}, {"moved_vb", ps.moved_vb.load()}, {"draw", NativeDraw::WorkerDrawStats()}};
+                          {"groups_published", c_par_group_publish.load()}, {"groups_published_guest_ring", c_par_group_guest.load()}, {"moved_checked", ps.moved_checked.load()}, {"moved_cb", ps.moved_cb.load()}, {"moved_vb", ps.moved_vb.load()}, {"draw", NativeDraw::WorkerDrawStats()}};
     {
         static const char* why[12] = {"no list", "mode 1", "query mode 1", "query mode 2", "query mode 5", "view off", "loop asked (learn)", "list unreadable",
                                       "first-use pieces missing (learn)", "no worker slot", "list copy failed", "TAKEN by a worker"};
@@ -13961,11 +13962,16 @@ void ParPublishGroups(u64 list, u32 stamp) {
                 std::memcpy(reinterpret_cast<void*>(value), reinterpret_cast<const void*>(staged), static_cast<size_t>(staged_bytes));
                 W<u64>(node, value);
                 const u32 size = R<u32>(buffer + 0x180);
-                void* block = reinterpret_cast<void*>(reinterpret_cast<u64(PS4_SYSV_ABI*)(u64, u64, u64)>(Global(FunctionAllocFrameGarlic))(R<u64>(holder + 0x10238), size, 0x10));
+                // C8 guest ring (TLG_C8_GUEST_RING=1): the rename's block is port memory with a guest address (the engine's readers find it through the buffer
+                // object as in its frame ring); full or off: the engine's frame ring block, as before (the counted group_publish adapter)
+                const Core::Vkb::GuestRing::Block guest = Core::Vkb::GuestRing::Alloc(size, 0x10);
+                void* block = guest.address != 0 ? static_cast<void*>(guest.data)
+                                                 : reinterpret_cast<void*>(reinterpret_cast<u64(PS4_SYSV_ABI*)(u64, u64, u64)>(Global(FunctionAllocFrameGarlic))(
+                                                       R<u64>(holder + 0x10238), size, 0x10));
                 std::memcpy(block, reinterpret_cast<const void*>(value), size);
-                WriteRename(buffer, reinterpret_cast<u64>(block), size, a->stamp);
+                WriteRename(buffer, guest.address != 0 ? guest.address : reinterpret_cast<u64>(block), size, a->stamp);
                 W<u8>(uploader + 0x28, R<u8>(uploader + 0x28) ^ 1);
-                c_par_group_publish.fetch_add(1, std::memory_order_relaxed);
+                (guest.address != 0 ? c_par_group_guest : c_par_group_publish).fetch_add(1, std::memory_order_relaxed);
             }
         },
         &args);

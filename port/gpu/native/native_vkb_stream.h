@@ -73,6 +73,7 @@ struct Use {
 /// owner goes away without its data having been recorded; handed to the current recording when that happens during recording.
 struct RingPins {
     u64 mask{};
+    u64 guest{}; ///< C8 guest ring (TLG_C8_GUEST_RING=1): its sections the owner's work reads by address (resolved into the port's guest-addressable ring)
     RingPins() = default;
     RingPins(const RingPins&) = delete;
     RingPins& operator=(const RingPins&) = delete;
@@ -428,6 +429,15 @@ u64 HostRingGeneration();
 /// C6a (D24): the current owner (the recording on a recording thread, else the next job this thread enqueues) pins the ring sections of a slice of a chunk taken
 /// at `generation`; false: the ring moved on since (the chunk must be taken again)
 [[nodiscard]] bool PinRing(u64 offset, u64 size, u64 generation);
+/// C8 guest ring (native_vkb_objects.h GuestRing): the D24 rule for its sections. A resolution of an address inside the ring pins sections [first, last] on
+/// the current owner (the job whose Prepare runs, the recording, else the next job this thread enqueues), released into the value it is submitted with.
+void PinGuestRing(u32 first, u32 last);
+/// May guest ring section `s` be entered again: nothing pins it and the value its readers were submitted with is done (waited for when it is on the queue;
+/// false while it is not on the queue yet)
+[[nodiscard]] bool GuestSectionFree(u32 s);
+/// Guest ring section `s` is entered (its old data is done with)
+void GuestSectionEntered(u32 s);
+[[nodiscard]] nlohmann::json GuestPinReport();
 /// The GDS stand-in (64 KiB, device local), a 64 KiB zero-initialised buffer for empty buffer slots, and a 1x1 image view in the general layout for empty image slots
 [[nodiscard]] vk::Buffer GdsBuffer();
 /// Kill-experiment TLG_VKB_HOST_SCRATCH=1 (wrong picture, fps bound only): a 256 MiB zeroed device-local buffer that stands in for every engine buffer read in place

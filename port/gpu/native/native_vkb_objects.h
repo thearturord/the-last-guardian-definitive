@@ -219,6 +219,21 @@ bool BufferOfObjectFields(u64 buffer, u64 id, u64 memory, u64 bytes, u64 offset,
 /// R7: a constant buffer's current data (the engine renames every constant buffer, note 56): in the frame ring, our window by arithmetic. False: elsewhere (the caller
 /// copies its bytes at the draw, as a D3D11 driver versions a constant buffer per draw).
 bool ConstantInRing(u64 address, u64 size, BufferWindow& out);
+/// C8 guest ring (TLG_C8_GUEST_RING=1; off: nothing is made, nothing resolves differently): port-owned device memory with guest addresses, for a native
+/// producer that renames an engine buffer into port memory (the engine's later readers find the data through the buffer object's address, as in its frame
+/// ring). Device-local, CPU-visible and coherent, mapped below 40 bits (TLG_C8_GUEST_RING_MB, default 16, in 64 sections). Every resolution of an address in
+/// it (ConstantInRing, BufferInRing, BufferOfObject, FindBuffer: by arithmetic, never cached) pins the sections it reads on the work that reads them (D24); a
+/// section takes new blocks only once its newest block is TLG_C8_GUEST_RING_LAP frames old (default 3) and nothing that read it is pinned or on the GPU.
+namespace GuestRing {
+[[nodiscard]] bool On();
+struct Block {
+    u64 address{}; ///< the guest address (0: none; the caller takes its fallback)
+    u8* data{};    ///< where the CPU writes it (the same memory)
+};
+/// A block of `bytes` (at most a section) aligned to `alignment`: the producer writes it now, before any work that reads it is made. Engine's thread or any.
+[[nodiscard]] Block Alloc(u64 bytes, u64 alignment);
+[[nodiscard]] nlohmann::json Report();
+} // namespace GuestRing
 /// R2b (note 64): a buffer range in the frame ring, by arithmetic (resolved at the capture: ring windows are never resolved later)
 bool BufferInRing(u64 address, u64 size, BufferWindow& out);
 void NoteConstantCopied();

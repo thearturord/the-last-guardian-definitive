@@ -853,10 +853,31 @@ VmaAllocation vram_ring_allocation{};
 std::atomic<u64> c_ring_vram_binds{0}, c_ring_vram_straddle{0};
 std::atomic<u64> host_side_ring_base{0}, host_side_ring_size{0};
 constexpr u64 VramRingSlack = 16ull << 20; ///< bound ranges may reach past the ring's end (the guest memory behind it was readable): our block is that much larger
+// C8 guest ring (TLG_C8_GUEST_RING=1): port-owned device memory at guest addresses (placed below 40 bits as the frame ring is), handed out by GuestRing::Alloc
+// for a native producer's renames. Resolved by arithmetic like the frame ring (never cached); every resolution pins the sections it reads (D24).
+std::atomic<u64> guest_ring_base{0}, guest_ring_end{0}, guest_section_bytes{0};
+VkBuffer guest_ring_buffer{};
+VmaAllocation guest_ring_allocation{};
+std::atomic<u64> c_guest_binds{0}, c_guest_straddle{0};
+inline bool InGuestRing(u64 address, u64 size, BufferWindow& out) {
+    const u64 base = guest_ring_base.load(std::memory_order_acquire);
+    if (base == 0 || address < base || address >= guest_ring_end.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    if (address + size > guest_ring_end.load(std::memory_order_relaxed)) {
+        c_guest_straddle.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    const u64 section = guest_section_bytes.load(std::memory_order_relaxed);
+    Stream::PinGuestRing(static_cast<u32>((address - base) / section), static_cast<u32>((address - base + std::max<u64>(size, 1) - 1) / section));
+    c_guest_binds.fetch_add(1, std::memory_order_relaxed);
+    out = {vk::Buffer{guest_ring_buffer}, address - base, true};
+    return true;
+}
 inline bool InVramRing(u64 address, u64 size, BufferWindow& out) {
     const u64 base = vram_ring_base.load(std::memory_order_acquire);
     if (base == 0 || address < base || address >= vram_ring_end.load(std::memory_order_relaxed)) {
-        return false;
+        return InGuestRing(address, size, out); // (C8 guest ring: the port's guest-addressable ring resolves as the frame ring does; off: never)
     }
     if (address + size > vram_ring_end.load(std::memory_order_relaxed)) {
         c_ring_vram_straddle.fetch_add(1, std::memory_order_relaxed);
@@ -2064,20 +2085,21 @@ void RingDecided(const char* route) {
 }
 
 #ifndef _WIN32
-/// The ring's memory mapped at an address below 40 bits: null when the placed route cannot be taken (the reason in ring_placed_failure).
-void* MapRingPlaced(VmaAllocation allocation) {
+/// The ring's memory mapped at an address below 40 bits: null when the placed route cannot be taken (the reason in `failure_out`; C8: the frame ring's and the
+/// guest ring's)
+void* MapRingPlaced(VmaAllocation allocation, std::string& failure_out) {
     VmaAllocationInfo info{};
     vmaGetAllocationInfo(instance->GetAllocator(), allocation, &info);
     const u64 align = instance->PlacedMapAlignment();
     if (info.offset != 0 || info.size % align != 0) {
-        ring_placed_failure = fmt::format("the memory block (offset {:#x}, {} bytes) is not a whole, {}-aligned allocation", info.offset, info.size, align);
+        failure_out = fmt::format("the memory block (offset {:#x}, {} bytes) is not a whole, {}-aligned allocation", info.offset, info.size, align);
         return nullptr;
     }
     // the runtime hands out its low memory page by page; a stricter alignment is reached by asking for more and using an aligned part of it
     const u64 bytes = info.size + (align > 4096 ? align : 0);
     void* const low = runtime_low_map(bytes, PROT_NONE);
     if (low == nullptr) {
-        ring_placed_failure = fmt::format("the runtime has no free address range of {} MiB below 40 bits", bytes >> 20);
+        failure_out = fmt::format("the runtime has no free address range of {} MiB below 40 bits", bytes >> 20);
         return nullptr;
     }
     const u64 at = (reinterpret_cast<u64>(low) + align - 1) & ~(align - 1);
@@ -2086,7 +2108,7 @@ void* MapRingPlaced(VmaAllocation allocation) {
     void* mapped = nullptr;
     const vk::Result result = instance->GetDevice().mapMemory2KHR(&map, &mapped);
     if (result != vk::Result::eSuccess || reinterpret_cast<u64>(mapped) != at) {
-        ring_placed_failure = fmt::format("the driver did not map it at {:#x} ({}, got {})", at, vk::to_string(result), mapped);
+        failure_out = fmt::format("the driver did not map it at {:#x} ({}, got {})", at, vk::to_string(result), mapped);
         if (result == vk::Result::eSuccess) {
             (void)instance->GetDevice().unmapMemory2KHR(vk::MemoryUnmapInfo{.memory = info.deviceMemory});
         }
@@ -2132,7 +2154,7 @@ bool PlaceFrameRing(u64 allocator) {
         void* host = info.pMappedData;
         bool vma_mapped = false; // mapped by vmaMapMemory (unmapped again before the buffer is destroyed)
 #ifndef _WIN32
-        if (want_placed && (host = MapRingPlaced(vram_ring_allocation)) == nullptr) {
+        if (want_placed && (host = MapRingPlaced(vram_ring_allocation, ring_placed_failure)) == nullptr) {
             // the placed route failed: the driver's own address, as on a driver without the feature (named here and in the report: principle 5)
             LOG_WARNING(Render_Vulkan, "vkb R3a: the frame ring cannot be mapped below 40 bits: {}; the driver's own address is tried", ring_placed_failure);
             vma_mapped = vmaMapMemory(instance->GetAllocator(), vram_ring_allocation, &host) == VK_SUCCESS;
@@ -2181,6 +2203,187 @@ void NoteBufferMap(u32 usage, u32 type, bool in_place, u64 bytes) {
     c_map_count[usage][type][in_place ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
     c_map_bytes[usage][type][in_place ? 1 : 0].fetch_add(bytes, std::memory_order_relaxed);
 }
+
+namespace GuestRing {
+namespace {
+struct Config {
+    bool on{false};
+    u64 bytes{16ull << 20};
+    u32 lap{3};
+};
+const Config& Cfg() {
+    static const Config c = [] {
+        Config k;
+        const char* e = std::getenv("TLG_C8_GUEST_RING");
+        k.on = e != nullptr && e[0] == '1';
+        if (const char* m = std::getenv("TLG_C8_GUEST_RING_MB"); m != nullptr && m[0] != 0) {
+            k.bytes = std::clamp<u64>(std::strtoull(m, nullptr, 10), 4, 256) << 20;
+        }
+        if (const char* l = std::getenv("TLG_C8_GUEST_RING_LAP"); l != nullptr && l[0] != 0) {
+            k.lap = static_cast<u32>(std::clamp<u64>(std::strtoull(l, nullptr, 10), 2, 16));
+        }
+        return k;
+    }();
+    return c;
+}
+constexpr u32 Sections = 64; ///< (one bit per section in RingPins::guest)
+std::mutex alloc_mutex;
+u64 head = 0;             ///< (alloc_mutex)
+u32 cur_section = ~0u;    ///< (alloc_mutex) the section the head is in
+std::array<u32, Sections> last_frame{}; ///< (alloc_mutex) the frame of the newest block in each section
+std::array<bool, Sections> used{};      ///< (alloc_mutex) the section has held a block
+u8* host_base = nullptr;
+const char* route = "off";
+std::string failure;
+std::atomic<u64> c_allocs{0}, c_bytes{0}, c_skips_lap{0}, c_skips_pinned{0}, c_full{0}, c_too_big{0}, c_wraps{0};
+/// Makes the ring once (the device is ready): dedicated device-local, CPU-visible, coherent memory, mapped below 40 bits (the placed route, as the frame ring),
+/// or at the driver's address when that is below 40 bits. False: off (`failure` says why).
+bool Make() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        if (!device_ready) {
+            failure = "the device was not ready at the first allocation";
+            return;
+        }
+        const u64 bytes = Cfg().bytes;
+#ifndef _WIN32
+        const bool want_placed = instance->IsMapMemoryPlacedSupported();
+#else
+        const bool want_placed = false;
+#endif
+        const u64 align = want_placed ? instance->PlacedMapAlignment() : 1;
+        const VkBufferCreateInfo ci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                                    .size = (bytes + align - 1) / align * align,
+                                    .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                             VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                                             VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                                    .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+        VmaAllocationCreateInfo alloc{};
+        alloc.usage = VMA_MEMORY_USAGE_UNKNOWN;
+        alloc.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        alloc.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT | (want_placed ? 0 : VMA_ALLOCATION_CREATE_MAPPED_BIT);
+        VmaAllocationInfo info{};
+        if (vmaCreateBuffer(instance->GetAllocator(), &ci, &alloc, &guest_ring_buffer, &guest_ring_allocation, &info) != VK_SUCCESS) {
+            failure = "no device-local CPU-visible memory";
+            guest_ring_buffer = VK_NULL_HANDLE;
+            return;
+        }
+        void* host = info.pMappedData;
+        bool vma_mapped = false;
+#ifndef _WIN32
+        if (want_placed && (host = MapRingPlaced(guest_ring_allocation, failure)) == nullptr) {
+            vma_mapped = vmaMapMemory(instance->GetAllocator(), guest_ring_allocation, &host) == VK_SUCCESS;
+            host = vma_mapped ? host : nullptr;
+        }
+#endif
+        const u64 mapped = reinterpret_cast<u64>(host);
+        if (host == nullptr || mapped + bytes > (1ull << 40)) {
+            // (the engine's buffer descriptions hold 40 bit addresses, as for the frame ring)
+            failure += host == nullptr ? " (not mapped)" : fmt::format(" (mapped at {:#x}: above 40 bits)", mapped);
+            if (vma_mapped) {
+                vmaUnmapMemory(instance->GetAllocator(), guest_ring_allocation);
+            }
+            vmaDestroyBuffer(instance->GetAllocator(), guest_ring_buffer, guest_ring_allocation);
+            guest_ring_buffer = VK_NULL_HANDLE;
+            return;
+        }
+        std::memset(host, 0, bytes);
+        host_base = static_cast<u8*>(host);
+        route = want_placed && failure.empty() ? "device memory, placed below 40 bits" : "device memory, at the driver's address";
+        guest_section_bytes.store(bytes / Sections, std::memory_order_relaxed);
+        guest_ring_end.store(mapped + bytes, std::memory_order_relaxed);
+        guest_ring_base.store(mapped, std::memory_order_release);
+        LOG_INFO(Render_Vulkan, "vkb C8 guest ring: {} MiB at {:#x} ({}), lap {} frames", bytes >> 20, mapped, route, Cfg().lap);
+    });
+    return guest_ring_base.load(std::memory_order_acquire) != 0;
+}
+/// (alloc_mutex) May section `s` take new blocks: its newest block is at least the lap old (the engine may still find older renamed data by address until
+/// then, as in its own frame ring), and nothing that read it by address is still pinned or on the GPU (D24)
+bool SectionFree(u32 s, u32 frame) {
+    if (used[s] && frame < last_frame[s] + Cfg().lap) {
+        c_skips_lap.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    if (!Stream::GuestSectionFree(s)) {
+        c_skips_pinned.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    return true;
+}
+} // namespace
+
+bool On() {
+    return Cfg().on && Core::Vkb::On();
+}
+Block Alloc(u64 bytes, u64 alignment) {
+    if (!On() || bytes == 0 || !Make()) {
+        return {};
+    }
+    const u64 section = guest_section_bytes.load(std::memory_order_relaxed), total = section * Sections;
+    const u64 base = guest_ring_base.load(std::memory_order_acquire);
+    alignment = std::max<u64>(alignment, 16);
+    if (bytes > section) {
+        c_too_big.fetch_add(1, std::memory_order_relaxed); // (a block stays inside one section)
+        return {};
+    }
+    const u32 frame = Core::Vkb::Coord::CurrentFrame();
+    std::scoped_lock lock{alloc_mutex};
+    for (u32 tries = 0; tries <= Sections; ++tries) {
+        u64 at = (head + alignment - 1) & ~(alignment - 1);
+        if (at + bytes > total) {
+            at = 0;
+            cur_section = ~0u; // (the section at the start is entered again: checked)
+            c_wraps.fetch_add(1, std::memory_order_relaxed);
+        }
+        u32 s = static_cast<u32>(at / section);
+        if ((at + bytes - 1) / section != s) { // (to the next section's start)
+            at = (u64{s} + 1) * section;
+            if (at + bytes > total) {
+                at = 0;
+                c_wraps.fetch_add(1, std::memory_order_relaxed);
+            }
+            s = static_cast<u32>(at / section);
+            cur_section = ~0u;
+        }
+        if (s != cur_section) {
+            if (!SectionFree(s, frame)) {
+                head = ((u64{s} + 1) * section) % total; // (its data is still needed: the head goes past it)
+                cur_section = ~0u;
+                continue;
+            }
+            Stream::GuestSectionEntered(s);
+            cur_section = s;
+        }
+        used[s] = true;
+        last_frame[s] = frame;
+        head = at + bytes;
+        c_allocs.fetch_add(1, std::memory_order_relaxed);
+        c_bytes.fetch_add(bytes, std::memory_order_relaxed);
+        return {base + at, host_base + at};
+    }
+    c_full.fetch_add(1, std::memory_order_relaxed); // (every section is within its lap or still read: the caller takes its fallback)
+    return {};
+}
+nlohmann::json Report() {
+    const bool made = guest_ring_base.load(std::memory_order_acquire) != 0;
+    return {{"on", Cfg().on},
+            {"made", made},
+            {"route", made ? route : "not made"},
+            {"base", guest_ring_base.load()},
+            {"mb", Cfg().bytes >> 20},
+            {"lap_frames", Cfg().lap},
+            {"allocs", c_allocs.load()},
+            {"mb_handed_out", c_bytes.load() >> 20},
+            {"binds", c_guest_binds.load()},
+            {"ranges_leaving_it", c_guest_straddle.load()},
+            {"section_skips_lap", c_skips_lap.load()},
+            {"section_skips_pinned", c_skips_pinned.load()},
+            {"full_fallbacks", c_full.load()},
+            {"too_big_fallbacks", c_too_big.load()},
+            {"wraps", c_wraps.load()},
+            {"pins", Stream::GuestPinReport()}};
+}
+} // namespace GuestRing
 
 bool HostSideRing(u64& base, u64& size) {
     base = host_side_ring_base.load(std::memory_order_acquire);
@@ -5563,6 +5766,7 @@ nlohmann::json ObjectsReport() {
                           {"frame_ring_in_device_memory", {{"on", vram_ring_base.load() != 0}, {"route", ring_decided.load(std::memory_order_acquire) ? ring_route : RingVramOn() ? "not placed yet" : "off (TLG_VKB_RING_VRAM=0)"},
                                                            {"placed_failure", ring_decided.load(std::memory_order_acquire) ? ring_placed_failure : std::string{}}, {"base", vram_ring_base.load()}, {"binds", c_ring_vram_binds.load()},
                                                            {"ranges_leaving_it", c_ring_vram_straddle.load()}}},
+                          {"guest_ring", GuestRing::Report()}, // C8 (TLG_C8_GUEST_RING=1)
                           {"in_place_sources", {{"note", "binds read in place (TLG_VKB_SOURCE_CENSUS=1): engine buffer static / dynamic / staging, frame ring, other"},
                                                 {"binds", {c_src_binds[0].load(), c_src_binds[1].load(), c_src_binds[2].load(), c_src_binds[3].load(), c_src_binds[4].load()}},
                                                 {"mb", {c_src_bytes[0].load() >> 20, c_src_bytes[1].load() >> 20, c_src_bytes[2].load() >> 20, c_src_bytes[3].load() >> 20,
