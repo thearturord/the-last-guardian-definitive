@@ -1369,6 +1369,16 @@ struct GBatch {
     u64 v588{0}, v590{0};
     u64 e588{0}, e590{0}; // the table entry objects the two values come from
     u64 v68_group{0};     // group: ctx + 0x68
+    // mode 1 (TLG_GEN_MODE1=1; S6's view + 0x6b8 list; c8l-mode1-contract.md): the loop's other binding order (decompile L128-L199). The skinned stream
+    // (batch + 0x40, its views object + 0x38 made by FUN_01c45170(.., 9, 1, 0, 0) at first use) joins the mesh's: either as stage-0 SRVs (the "pair" shape:
+    // the mesh table's first entry valid: ctx + 0x580 / 0x588 / 0x590 / 0x598, ctx + 0x68 = 0) or as vertex buffers 0 / 1 (ctx + 0x70 / 0x78, strides
+    // + 0x170 / 0x174, offsets + 0x1f0 = 0; ctx + 0x580 / 0x588; ctx + 0x68 left as it is). A batch without the skinned stream is left out (after its stencil
+    // and second stream words). The instance group is not bound (every draw is DrawIndexedCommon), but the loop's group tail (ctx + 0x70 .. cleared) still
+    // runs for a batch with one.
+    u64 m1_588{0}, m1_598{0}; // the skinned views' + 0x28 (SRV), the mesh table's second entry value (pair)
+    u64 m1_70{0}, m1_78{0};   // vertex buffers 0 (the mesh's views object + 0x20) and 1 (the skinned views' + 0x20)
+    u32 m1_170{0}, m1_174{0}; // their strides (mesh views + 0x40, skinned views + 0x40)
+    bool m1_tail{false};      // batch + 0x38 != 0: the group tail runs
 };
 
 struct GStep {
@@ -1403,6 +1413,36 @@ struct GScanArgs {
     bool worker{false}; // P2: the live context's shaders are the engine thread's
 };
 
+/// W4 (c8l-mode1-contract.md): TLG_GEN_MODE1=1 lets the G-buffer generator take mode 1 lists (S6's view + 0x6b8, query mode 0) on the render thread. Default
+/// off: such a list is declined ("mode 1 ...") and runs the engine's loop, as before. TLG_GEN_MODE1=check: on, and the port proof (GenMode1Proof) on sampled
+/// lists: the engine's loop (R) against the generator (N), same frame, same targets, plus the context words both leave.
+bool GenMode1Check() {
+    static const bool on = [] {
+        const char* e = std::getenv("TLG_GEN_MODE1");
+        return e != nullptr && std::strcmp(e, "check") == 0;
+    }();
+    return on;
+}
+bool GenMode1On() {
+    static const bool on = [] {
+        const char* e = std::getenv("TLG_GEN_MODE1");
+        return e != nullptr && (e[0] == '1' || std::strcmp(e, "check") == 0);
+    }();
+    return on;
+}
+struct GMode1Stats {
+    std::atomic<u64> passes{0}, generated{0}, draws{0}, pair_batches{0}, vb_batches{0}, skipped_batches{0}, tail_batches{0};
+    // the port proof (TLG_GEN_MODE1=check)
+    std::atomic<u64> proof_seen{0}, proof_checks{0}, proof_skipped{0}, proof_ctx_equal{0}, proof_ctx_differs{0}, proof_full_differs{0}, proof_counters_differ{0};
+    std::mutex mutex;
+    std::map<u32, u64> proof_written_differs, proof_full_first_differs; // (mutex) first differing context offset -> checks (at most 64 offsets each)
+};
+constexpr u64 GenMode1ProofView = 0x206b8; // (the port proof's outcheck Meta.view: S6's list offset | 0x20000)
+GMode1Stats& GM1() {
+    static GMode1Stats stats;
+    return stats;
+}
+
 void ScanGBuffer(GScanArgs& a) {
     GPlan& plan = *a.plan;
     const u64 rd = a.render_device;
@@ -1413,8 +1453,8 @@ void ScanGBuffer(GScanArgs& a) {
         plan.Decline("no list or no device context");
         return;
     }
-    if (plan.mode == 1) {
-        plan.Decline("mode 1 (the other binding order, never seen)");
+    if (plan.mode == 1 && !GenMode1On()) {
+        plan.Decline("mode 1 (the other binding order, never seen)"); // (W4: TLG_GEN_MODE1=1 takes it; the reason's text kept for the reports' continuity)
     }
     if (plan.query_mode == 1 || plan.query_mode == 2 || plan.query_mode == 5) {
         plan.Decline("query mode 1, 2, 5 (queries or a target switch)");
@@ -1481,8 +1521,49 @@ void ScanGBuffer(GScanArgs& a) {
         FillBatchLevel(gb.level, batch, default_object);
         gb.level.first_step = static_cast<u32>(plan.steps.size());
         const u64 inner = gb.level.inner;
-        const u64 group = R<u64>(batch + 0x38);
-        if (group == 0) {
+        if (plan.mode == 1) { // (W4: the loop's mode 1 binding order, decompile L128-L199; see GBatch)
+            const u64 skin = R<u64>(batch + 0x40);
+            if (skin == 0) {
+                gb.has_mesh = false; // (the loop leaves the batch here: no level words, no group tail)
+                plan.batches.push_back(gb);
+                continue;
+            }
+            const u64 views = R<u64>(skin + 0x38);
+            if (views == 0) {
+                plan.Decline("mode 1: skinned stream views not created yet (the loop creates them at first use)");
+                continue;
+            }
+            gb.m1_588 = R<u64>(views + 0x28);
+            gb.m1_tail = R<u64>(batch + 0x38) != 0;
+            bool pair = false;
+            if (R<u32>(inner + 0x68) != 0) {
+                const u64 array = R<u64>(inner + 0x60);
+                const u64 first = R<u64>(array);
+                if (first != default_object && first != 0 && R<u64>(first + 0x38) != 0) {
+                    u64 second = R<u64>(array + 8);
+                    if (second == default_object) {
+                        second = 0;
+                    }
+                    if (second == 0 || R<u64>(second + 0x38) == 0) {
+                        plan.Decline("mode 1: table with a valid first entry and no second one (the loop reads through a null pointer)");
+                        continue;
+                    }
+                    pair = true;
+                    gb.pair = true;
+                    gb.v590 = R<u64>(R<u64>(first + 0x38) + 0x28);
+                    gb.e590 = first;
+                    gb.m1_598 = R<u64>(R<u64>(second + 0x38) + 0x28);
+                    gb.e588 = second; // (mode 1: the entry + 0x598's value comes from)
+                }
+            }
+            if (!pair) {
+                const u64 mesh_views = R<u64>(R<u64>(inner + 0x48) + 0x38);
+                gb.m1_70 = R<u64>(mesh_views + 0x20);
+                gb.m1_170 = R<u32>(mesh_views + 0x40);
+                gb.m1_78 = R<u64>(views + 0x20);
+                gb.m1_174 = R<u32>(views + 0x40);
+            }
+        } else if (const u64 group = R<u64>(batch + 0x38); group == 0) {
             const u32 count = R<u32>(inner + 0x68);
             if (count != 0) {
                 const u64 array = R<u64>(inner + 0x60);
@@ -1625,10 +1706,41 @@ void GenerateGBuffer(Target& t, const GPlan& plan, u32 pass_flags) {
         if (!gb.has_mesh) {
             continue;
         }
-        t.batch_owner = level.batch;
-        t.Set<u64>(0x580, level.value_580);
-        t.batch_owner = 0;
-        if (!level.group) {
+        if (plan.mode == 1) { // (W4: the loop's mode 1 binding order, in its write order; see GBatch)
+            if (gb.pair) {
+                t.batch_owner = level.batch;
+                t.Set<u64>(0x580, level.value_580);
+                t.batch_owner = 0;
+                t.Set<u64>(0x588, gb.m1_588);
+                t.table_entry = gb.e590;
+                t.Set<u64>(0x590, gb.v590);
+                t.table_entry = gb.e588;
+                t.Set<u64>(0x598, gb.m1_598);
+                t.table_entry = 0;
+                t.Set<u64>(0x68, 0);
+            } else {
+                t.Set<u64>(0x70, gb.m1_70);
+                t.Set<u64>(0x78, gb.m1_78);
+                t.Set<u32>(0x170, gb.m1_170);
+                t.Set<u32>(0x174, gb.m1_174);
+                t.Set<u64>(0x1f0, 0);
+                t.batch_owner = level.batch;
+                t.Set<u64>(0x580, level.value_580);
+                t.batch_owner = 0;
+                t.Set<u64>(0x588, gb.m1_588);
+            }
+            t.batch_owner = level.batch;
+            t.Set<u64>(0x58, level.view_58);
+            t.batch_owner = 0;
+            t.Set<u64>(0x60, 0x39);
+        } else {
+            t.batch_owner = level.batch;
+            t.Set<u64>(0x580, level.value_580);
+            t.batch_owner = 0;
+        }
+        if (plan.mode == 1) {
+            // (bound above: no instance group bind in mode 1)
+        } else if (!level.group) {
             t.Set<u64>(0x68, 0);
             t.batch_owner = level.batch;
             t.Set<u64>(0x58, level.view_58);
@@ -1734,7 +1846,7 @@ void GenerateGBuffer(Target& t, const GPlan& plan, u32 pass_flags) {
                 t.triangles += triangles;
             }
         }
-        if (level.group) {
+        if (level.group || gb.m1_tail) { // (W4: mode 1 runs the loop's group tail for a batch with a group too)
             const std::array<u8, 0x30> zeros{};
             t.Put(0x70, zeros.data(), 16);
             t.Set<u64>(0x170, 0);
@@ -8163,6 +8275,446 @@ nlohmann::json C8FReport() {
     return out;
 }
 
+// ------------------------------------------------------------------------------------------------------------------------------- C8l: S6's mode 1 list
+// C8l (native plan/c8/c8l-mode1-contract.md; TLG_C8_PASSES=gbuffer_mode1 with TLG_C8_MODE=verify|outcheck|pilot, and TLG_GEN_MODE1=1; default off, not in
+// `all`): DrawGBufferPrimitives(kind 1, view + 0x6b8, stencil 0x10, query mode 0) from S6 (GBufferSecond), generated by GenerateGBuffer's mode 1 on the render
+// thread (HandleGBuffer; ParKickG refuses mode 1 so the list never reaches a P1 worker). The forward family's mechanism (C8ZRun / C8ZHook / C8ZDesc with
+// vertex input: the non-pair batches bind vertex buffers 0 / 1 through the input layout ctx + 0x68 = renderDev + 0x3d98). The state setup stays
+// GenerateGBuffer's own (live), the draws change hands. Identity {GBufferMode1, seq, 1, 0}; coverage kind 1. No query, no predication, no GetData (query
+// mode 0; modes 1 / 2 / 5 stay declined by the scan).
+//   decision  GenerateGBuffer dry over a context copy (the resource set as the native leaf binds it, texture lookups by the worker rule); pilot: CanDrawNative
+//             on each (a missing variant, or a dry run with an unmodelled leaf, is decided at the live draws).
+//   pilot     TargetSideEffects once (the six targets, depth), the live GenerateGBuffer: per draw C8ZDesc, DrawNative, DrawContextEffects.
+//   verify    the live GenerateGBuffer with the legacy draws and the reference sink; per draw the description at its bind, DescribeNative after it, the boundary.
+//   outcheck  the six colour targets and the depth stencil view; the resource set's buffer (renamed per primitive) frozen at each draw.
+// Adapters (per native instance): resource_set (FUN_01c92f30, TLG_GEN_NATIVE_LEAF < 4), frame_ring (the native leaf's ring blocks), view_lookup (FUN_01c59060
+// for ctx + 0xb60, once per list, in the scan; C8d's adapter).
+
+C8ZState& C8M1Z() {
+    static C8ZState state;
+    return state;
+}
+thread_local C8ZRun t_c8_m1_dry, t_c8_m1_live;
+constexpr u32 C8M1Slot = 1; // (the coverage kind and the identity's view: the loop's kind)
+
+void C8M1Decline(const char* why, u64 draws) {
+    namespace CC = Core::C8;
+    CC::Count(CC::Pass::GBufferMode1, CC::Counter::ViewsAttempted);
+    C8M1Z().view_attempts[C8M1Slot].fetch_add(1, std::memory_order_relaxed);
+    C8M1Z().view_draws[C8M1Slot].fetch_add(draws, std::memory_order_relaxed);
+    CC::Fallback(CC::Pass::GBufferMode1, why);
+    CC::NoteCoverage(CC::Pass::GBufferMode1, C8M1Slot, draws, false, 0);
+}
+void C8M1Setup(C8ZRun& run) {
+    run.family = Core::C8::Pass::GBufferMode1;
+    run.stats = &C8M1Z();
+    run.vertex_input = true;
+    run.per_draw_legacy = true;
+    run.oc_site_indexed = run.oc_site_indirect = GBufferIndexedSite;
+}
+void C8M1Target(Target& t, C8ZRun& run) {
+    t.indexed_site = GBufferIndexedSite;
+    t.indirect_site = GBufferIndirectSite;
+    t.indexed_a4 = 0;
+    t.c8_z = &run;
+    t.c8_z_fn = &C8ZHook;
+}
+
+/// C8l: the mode 1 list `plan` (Ok, mode 1) under the family. True: the list ran here, GenerateGBuffer included (the generator's counters are the caller's);
+/// false: a fallback before anything was done (counted; the caller runs GenerateGBuffer as usual).
+bool C8M1Pass(const GPlan& plan) {
+    namespace CC = Core::C8;
+    namespace G = Core::Vkb::Graphics;
+    C8ZState& z = C8M1Z();
+    constexpr u32 slot = C8M1Slot;
+    const u64 planned = plan.steps.size();
+    const auto decline = [&](const char* why) {
+        C8M1Decline(why, planned);
+        return false;
+    };
+    if (z.disabled.load(std::memory_order_relaxed)) {
+        return decline("family_disabled");
+    }
+    if (!CC::Live()) {
+        return decline("live_off");
+    }
+    if (plan.steps.empty()) {
+        return decline(CC::Reason::EmptyView);
+    }
+    CC::NoteAdapter(CC::Pass::GBufferMode1, CC::AdapterKind::ViewLookup); // (the scan's FUN_01c59060 for ctx + 0xb60, once per list, as the loop's; C8d's adapter)
+    const u64 ctx = plan.ctx;
+    // the decision: GenerateGBuffer dry over a copy of the context
+    thread_local std::vector<u8> copy;
+    copy.resize(C8ZCtxBytes);
+    std::memcpy(copy.data(), reinterpret_cast<const void*>(ctx), C8ZCtxBytes);
+    C8ZRun& dry = t_c8_m1_dry;
+    dry.Reset(0, slot);
+    C8M1Setup(dry);
+    bool dry_unmodelled = false;
+    z.decision_runs.fetch_add(1, std::memory_order_relaxed);
+    {
+        struct A {
+            const GPlan* plan;
+            C8ZRun* run;
+            u8* base;
+            bool unmodelled;
+        } a{&plan, &dry, copy.data(), false};
+        const bool was_worker = t_par_worker;
+        t_par_worker = true; // (HandleLookup's worker rule: no engine call)
+        t_par_lookup_failed = false;
+        const bool ok = NativeDraw::GuardedCall(
+            [](void* p) {
+                auto* a = static_cast<A*>(p);
+                Target t;
+                t.live = false;
+                t.base = a->base;
+                t.c8_model_rs = true;
+                C8M1Target(t, *a->run);
+                GenerateGBuffer(t, *a->plan, a->plan->flags);
+                a->unmodelled = t.c8_unmodelled;
+            },
+            &a);
+        dry_unmodelled = a.unmodelled;
+        const bool lookup_failed = t_par_lookup_failed;
+        t_par_worker = was_worker;
+        t_par_lookup_failed = false;
+        if (!ok) {
+            z.decision_faults.fetch_add(1, std::memory_order_relaxed);
+            return decline("decision_fault");
+        }
+        if (lookup_failed) {
+            z.decision_lookup_pending.fetch_add(1, std::memory_order_relaxed);
+            return decline("lookup_pending");
+        }
+    }
+    if (dry.why != nullptr) {
+        return decline(dry.why);
+    }
+    if (dry.count == 0) {
+        return decline(CC::Reason::EmptyView);
+    }
+    const auto adapters = [&](const Target& live) {
+        CC::NoteAdapter(CC::Pass::GBufferMode1, CC::AdapterKind::ResourceSet, live.engine_rs);
+        CC::NoteAdapter(CC::Pass::GBufferMode1, CC::AdapterKind::FrameRing, live.native_rs);
+        z.adapter_engine_rs.fetch_add(live.engine_rs, std::memory_order_relaxed);
+        z.native_rs.fetch_add(live.native_rs, std::memory_order_relaxed);
+    };
+    if (CC::PilotOn(CC::Pass::GBufferMode1)) {
+        for (u32 i = 0; i < dry.count; ++i) {
+            G::NativeWhy w{};
+            if (!G::CanDrawNative(dry.draws[i].desc, &w)) {
+                z.refusals[slot][static_cast<u32>(w)].fetch_add(1, std::memory_order_relaxed);
+                // (C8g's rule: a missing variant, or any refusal of a dry run that could not model a leaf, is decided at the live draws)
+                if (w == G::NativeWhy::VariantMissing || dry_unmodelled) {
+                    break;
+                }
+                return decline(C8WhyName(w));
+            }
+        }
+        C8ZRun& run = t_c8_m1_live;
+        run.Reset(1, slot);
+        C8M1Setup(run);
+        {
+            std::array<u64, 7> rtv{};
+            const u32 rtv_count = std::min<u32>(R<u32>(ctx + 0x4484), 7);
+            for (u32 i = 0; i < rtv_count; ++i) {
+                rtv[i] = R<u64>(ctx + 0x4488 + i * 8);
+            }
+            NativeDraw::TargetSideEffects(rtv_count, rtv.data(), R<u64>(ctx + 0x44d0), R<u32>(ctx + 0x47ac));
+        }
+        const u64 captured_before = Core::NativeDraw::ThreadCapturedDraws();
+        Target live;
+        live.live = true;
+        live.base = reinterpret_cast<u8*>(ctx);
+        C8M1Target(live, run);
+        Timed(CallId::PassGBuffer, [&] { GenerateGBuffer(live, plan, plan.flags); });
+        const u64 captured = Core::NativeDraw::ThreadCapturedDraws() - captured_before;
+        z.view_draws[slot].fetch_add(planned, std::memory_order_relaxed);
+        CC::Count(CC::Pass::GBufferMode1, CC::Counter::ViewsAttempted);
+        z.view_attempts[slot].fetch_add(1, std::memory_order_relaxed);
+        if (run.emitted == 0) {
+            z.refused_at_draw.fetch_add(1, std::memory_order_relaxed);
+            CC::Fallback(CC::Pass::GBufferMode1, run.why != nullptr ? run.why : "vkb_refused_at_draw");
+            CC::NoteCoverage(CC::Pass::GBufferMode1, slot, planned, false, 0);
+            if (captured != 0) {
+                CC::NoteLegacy(CC::Pass::GBufferMode1, CC::LegacyKind::Recapture, captured, CC::LegacyScope::Fallback);
+            }
+            return true;
+        }
+        if (captured != 0) {
+            CC::NoteLegacy(CC::Pass::GBufferMode1, CC::LegacyKind::Recapture, captured, CC::LegacyScope::NativeInstance); // (a legacy tail, or a leak)
+        }
+        if (run.legacy != 0) {
+            z.tail_passes.fetch_add(1, std::memory_order_relaxed);
+            z.tail_draws.fetch_add(run.legacy, std::memory_order_relaxed);
+        }
+        adapters(live);
+        z.native_draws.fetch_add(run.emitted, std::memory_order_relaxed);
+        z.image_skips.fetch_add(run.image_skips, std::memory_order_relaxed);
+        z.view_native_draws[slot].fetch_add(run.emitted, std::memory_order_relaxed);
+        CC::Count(CC::Pass::GBufferMode1, CC::Counter::ViewsEligible);
+        CC::Count(CC::Pass::GBufferMode1, CC::Counter::DrawsNative, run.emitted);
+        if (run.failed) {
+            z.submit_failed.fetch_add(1, std::memory_order_relaxed);
+            z.disabled.store(true, std::memory_order_relaxed);
+            std::scoped_lock lock{z.mutex};
+            ++z.drops[run.drop_name != nullptr ? run.drop_name : "other"];
+        } else if (run.legacy == 0) {
+            z.native_passes.fetch_add(1, std::memory_order_relaxed);
+            z.view_native[slot].fetch_add(1, std::memory_order_relaxed);
+            CC::Count(CC::Pass::GBufferMode1, CC::Counter::ViewsExecutedNative);
+        }
+        CC::NoteCoverage(CC::Pass::GBufferMode1, slot, planned, true, run.emitted);
+        return true;
+    }
+    // Verify (outcheck included)
+    for (u32 i = 0; i < dry.count; ++i) {
+        G::NativeWhy w{};
+        if (!G::CanDrawNative(dry.draws[i].desc, &w)) {
+            z.refusals[slot][static_cast<u32>(w)].fetch_add(1, std::memory_order_relaxed); // (diagnostic: the reference may make the variant)
+        }
+    }
+    const CC::PassIdentity id{.pass = CC::Pass::GBufferMode1, .image = 0, .epoch = 0, .frame = z.seq.fetch_add(1, std::memory_order_relaxed), .view = slot, .pass_index = 0};
+    CC::PassRecord ref;
+    ref.id = id;
+    C8ZRun& run = t_c8_m1_live;
+    run.Reset(2, slot);
+    C8M1Setup(run);
+    run.ref = &ref;
+    run.ref_out.id = id;
+    run.cand_out.id = id;
+    run.scratch.resize(C8ZCtxBytes);
+    bool oc_control = false;
+    Core::Vkb::Stream::Outcheck::Check* const oc = CC::OutcheckOn(CC::Pass::GBufferMode1) ? C8ZOutcheckBegin(ctx, id, oc_control, z) : nullptr;
+    if (oc != nullptr) {
+        run.freeze = true;
+        run.renamed.push_back(R<u64>(plan.render_device + 0x2910 + 0xef0)); // the resource set's buffer (UpdateSubresource per primitive)
+    }
+    Target live;
+    live.live = true;
+    live.base = reinterpret_cast<u8*>(ctx);
+    C8M1Target(live, run);
+    {
+        struct SinkScope {
+            explicit SinkScope(CC::PassRecord* r) { G::SetReferenceSink(r); }
+            ~SinkScope() { G::SetReferenceSink(nullptr); }
+        } sink_scope{&ref};
+        Timed(CallId::PassGBuffer, [&] { GenerateGBuffer(live, plan, plan.flags); });
+    }
+    if (oc != nullptr) {
+        C8ZOutcheckNative(run, oc, oc_control);
+    }
+    z.view_draws[slot].fetch_add(planned, std::memory_order_relaxed);
+    CC::Count(CC::Pass::GBufferMode1, CC::Counter::ViewsAttempted);
+    z.view_attempts[slot].fetch_add(1, std::memory_order_relaxed);
+    bool same_steps = dry.count == run.count;
+    for (u32 i = 0; same_steps && i < run.count; ++i) {
+        same_steps = dry.draws[i].step == run.draws[i].step;
+    }
+    if (!same_steps) {
+        z.decision_steps_differ.fetch_add(1, std::memory_order_relaxed);
+    }
+    z.ref_issued.fetch_add(run.count, std::memory_order_relaxed);
+    z.ref_captured.fetch_add(run.captured, std::memory_order_relaxed);
+    CC::Count(CC::Pass::GBufferMode1, CC::Counter::DrawsReference, run.count);
+    if (run.captured != ref.draws.size()) {
+        run.unresolved = true;
+    }
+    run.ref_out.unresolved = run.unresolved;
+    run.cand_out.unresolved = run.unresolved;
+    const bool described_all = run.described_all;
+    const u32 count = run.count;
+    CC::Submit(CC::Side::Reference, std::move(run.ref_out));
+    CC::Submit(CC::Side::Candidate, std::move(run.cand_out));
+    if (described_all) {
+        CC::Count(CC::Pass::GBufferMode1, CC::Counter::ViewsEligible);
+        CC::Count(CC::Pass::GBufferMode1, CC::Counter::DrawsNative, count);
+        z.view_native[slot].fetch_add(1, std::memory_order_relaxed);
+        z.view_native_draws[slot].fetch_add(count, std::memory_order_relaxed);
+        CC::NoteCoverage(CC::Pass::GBufferMode1, slot, planned, true, count);
+    } else {
+        CC::Fallback(CC::Pass::GBufferMode1, "vkb_describe_refused");
+        CC::NoteCoverage(CC::Pass::GBufferMode1, slot, planned, false, 0);
+    }
+    return true;
+}
+
+nlohmann::json C8M1Report() {
+    const auto v = [](const std::atomic<u64>& a) { return a.load(std::memory_order_relaxed); };
+    nlohmann::json out = C8ZReportOf(C8M1Z());
+    GMode1Stats& m = GM1();
+    out["generator"] = {{"enabled", GenMode1On()}, {"passes", v(m.passes)}, {"generated", v(m.generated)}, {"draws", v(m.draws)},
+                        {"pair_batches", v(m.pair_batches)}, {"vertex_buffer_batches", v(m.vb_batches)}, {"skipped_batches_no_skinned_stream", v(m.skipped_batches)},
+                        {"group_tail_batches", v(m.tail_batches)}};
+    std::scoped_lock lock{m.mutex};
+    out["port_proof"] = {{"enabled", GenMode1Check()}, {"outcheck_view", Hex64(GenMode1ProofView)}, {"seen", v(m.proof_seen)}, {"checks", v(m.proof_checks)},
+                         {"skipped", v(m.proof_skipped)}, {"ctx_written_equal", v(m.proof_ctx_equal)}, {"ctx_written_differs", v(m.proof_ctx_differs)},
+                         {"ctx_full_differs", v(m.proof_full_differs)}, {"device_counters_differ", v(m.proof_counters_differ)},
+                         {"ctx_written_first_differs_by_offset", m.proof_written_differs}, {"ctx_full_first_differs_by_offset", m.proof_full_first_differs}};
+    return out;
+}
+
+/// W4 port proof (TLG_GEN_MODE1=check; c8l-mode1-contract.md §5): on a sampled mode 1 list (the first 8, then every TLG_C8_OUTCHECK_EVERY-th), both loops run
+/// in the same frame into the same targets: the targets saved (S0), the engine's loop (R), the targets back, the context words the generator writes put back
+/// as they were before the loop (the shader slots keep their reference counts; the device's draw counters + 0x10 / + 0x14 too), the generator (N). The
+/// outcheck compares R and N (Meta.view 0x206b8); here the context both leave: over the words the generator writes (`proof_ctx_*`) and over the whole context
+/// above + 0x40 (`proof_full_differs`: includes the draw path's words, which differ only if the draws differ). The draw counters at + 0x30 / + 0x38 run on
+/// (both loops' draws are real). True: the list ran here (twice); false: not sampled or not possible (the caller generates as usual).
+bool GenMode1Proof(const GPlan& plan, u64 original_loop, u64 mode, u64 list, u64 args, u64 flags, u64 query_mode, u64 param7) {
+    namespace O = Core::Vkb::Stream::Outcheck;
+    GMode1Stats& m = GM1();
+    const u64 seen = m.proof_seen.fetch_add(1, std::memory_order_relaxed);
+    if (seen >= 8 && seen % C8OC().every != 0) {
+        return false;
+    }
+    const u64 ctx = plan.ctx, rd = plan.render_device;
+    thread_local std::vector<u8> before, after, dry;
+    before.resize(C8ZCtxBytes);
+    after.resize(C8ZCtxBytes);
+    std::memcpy(before.data(), reinterpret_cast<const void*>(ctx), C8ZCtxBytes);
+    dry = before;
+    // the words the generator writes: its dry run over a copy, as logged (the resource set as the native leaf binds it)
+    std::vector<std::pair<u32, u32>> written;
+    {
+        struct A {
+            const GPlan* plan;
+            u8* base;
+            std::vector<std::pair<u32, u32>>* written;
+            bool unmodelled;
+        } a{&plan, dry.data(), &written, false};
+        const bool was_worker = t_par_worker;
+        t_par_worker = true;
+        t_par_lookup_failed = false;
+        const bool ok = NativeDraw::GuardedCall(
+            [](void* p) {
+                auto* a = static_cast<A*>(p);
+                Target t;
+                t.live = false;
+                t.base = a->base;
+                t.c8_model_rs = true;
+                t.indexed_site = GBufferIndexedSite;
+                t.indirect_site = GBufferIndirectSite;
+                t.indexed_a4 = 0;
+                GenerateGBuffer(t, *a->plan, a->plan->flags);
+                a->unmodelled = t.c8_unmodelled;
+                for (size_t at = 0; at + 8 <= t.arena.size();) {
+                    u32 offset = 0, size = 0;
+                    std::memcpy(&offset, t.arena.data() + at, 4);
+                    std::memcpy(&size, t.arena.data() + at + 4, 4);
+                    const u32 n = size & ~OrMask;
+                    a->written->push_back({offset, n});
+                    at += 8 + n;
+                }
+            },
+            &a);
+        const bool lookup_failed = t_par_lookup_failed;
+        t_par_worker = was_worker;
+        t_par_lookup_failed = false;
+        if (!ok || lookup_failed || a.unmodelled) {
+            m.proof_skipped.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+    }
+    std::array<O::Target, 9> targets{};
+    u32 n = 0;
+    const auto add = [&](u64 object, bool depth) {
+        if (object == 0) {
+            return;
+        }
+        const u64 view_id = R<u64>(object + 0x10);
+        for (u32 i = 0; i < n; ++i) {
+            if (targets[i].view_id == view_id) {
+                return;
+            }
+        }
+        targets[n++] = {.view_id = view_id, .depth = depth};
+    };
+    const u32 rtv_count = std::min<u32>(R<u32>(ctx + 0x4484), 7);
+    for (u32 i = 0; i < rtv_count; ++i) {
+        add(R<u64>(ctx + 0x4488 + i * 8), false);
+    }
+    add(R<u64>(ctx + 0x130e0), false);
+    add(R<u64>(ctx + 0x44d0), true);
+    if (n == 0) {
+        m.proof_skipped.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    const O::Meta meta{.frame = Core::DebugServer::PresentCount(), .view = GenMode1ProofView, .seq = seen, .control = false};
+    const char* why = nullptr;
+    O::Check* const check = O::Begin(std::span<const O::Target>{targets.data(), n}, meta, why);
+    if (check == nullptr) {
+        m.proof_skipped.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    const s32 d10 = R<s32>(rd + 0x10), d14 = R<s32>(rd + 0x14);
+    using Loop = void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u64, u64);
+    reinterpret_cast<Loop>(original_loop)(rd, mode, list, args, flags, query_mode, param7); // R
+    O::Reference(check);
+    std::memcpy(after.data(), reinterpret_cast<const void*>(ctx), C8ZCtxBytes);
+    const s32 e10 = R<s32>(rd + 0x10), e14 = R<s32>(rd + 0x14);
+    // the generator's words back as the loop found them; the shader slots move their references with them (ScanGBuffer declined a pass whose slot shader had a
+    // single reference, so the shaders the loop released are still alive)
+    for (const auto& [offset, size] : written) {
+        if (u64{offset} + size <= C8ZCtxBytes) {
+            std::memcpy(reinterpret_cast<void*>(ctx + offset), before.data() + offset, size);
+        }
+    }
+    for (const u32 slot : {0x4698u, 0x4690u}) {
+        u64 held = 0, now = 0;
+        std::memcpy(&held, after.data() + slot, 8);
+        now = R<u64>(ctx + slot);
+        if (now == held) {
+            continue;
+        }
+        if (now != 0) {
+            reinterpret_cast<std::atomic<s64>*>(now + 8)->fetch_add(1);
+        }
+        if (held != 0 && reinterpret_cast<std::atomic<s64>*>(held + 8)->fetch_sub(1) == 1) {
+            reinterpret_cast<void(PS4_SYSV_ABI*)(u64)>(R<u64>(R<u64>(held) + 0x10))(held);
+        }
+    }
+    W<s32>(rd + 0x10, d10);
+    W<s32>(rd + 0x14, d14);
+    Target live;
+    live.live = true;
+    live.base = reinterpret_cast<u8*>(ctx);
+    live.indexed_site = GBufferIndexedSite;
+    live.indirect_site = GBufferIndirectSite;
+    live.indexed_a4 = 0;
+    Timed(CallId::PassGBuffer, [&] { GenerateGBuffer(live, plan, plan.flags); }); // N
+    O::Finish(check);
+    m.proof_checks.fetch_add(1, std::memory_order_relaxed);
+    if (R<s32>(rd + 0x10) != e10 || R<s32>(rd + 0x14) != e14) {
+        m.proof_counters_differ.fetch_add(1, std::memory_order_relaxed);
+    }
+    const u8* now = reinterpret_cast<const u8*>(ctx);
+    u32 first_written = ~0u;
+    for (const auto& [offset, size] : written) {
+        if (u64{offset} + size <= C8ZCtxBytes && std::memcmp(now + offset, after.data() + offset, size) != 0) {
+            first_written = std::min(first_written, offset);
+        }
+    }
+    u32 first_full = ~0u;
+    for (u32 at = 0x40; at + 4 <= C8ZCtxBytes; at += 4) {
+        if (std::memcmp(now + at, after.data() + at, 4) != 0) {
+            first_full = at;
+            break;
+        }
+    }
+    (first_written == ~0u ? m.proof_ctx_equal : m.proof_ctx_differs).fetch_add(1, std::memory_order_relaxed);
+    m.proof_full_differs.fetch_add(first_full != ~0u ? 1 : 0, std::memory_order_relaxed);
+    if (first_written != ~0u || first_full != ~0u) {
+        std::scoped_lock lock{m.mutex};
+        if (first_written != ~0u && (m.proof_written_differs.size() < 64 || m.proof_written_differs.contains(first_written))) {
+            ++m.proof_written_differs[first_written];
+        }
+        if (first_full != ~0u && (m.proof_full_first_differs.size() < 64 || m.proof_full_first_differs.contains(first_full))) {
+            ++m.proof_full_first_differs[first_full];
+        }
+    }
+    return true;
+}
+
 // ------------------------------------------------------------------------------------------------------------------------------- C8j: the fullscreen post draws
 // C8j (native plan/c8/c8j-post-contract.md; TLG_C8_PASSES=post with TLG_C8_MODE=verify|outcheck|pilot; default off, not in `all`): the port's own post effects
 // (native_render_scene.cpp: S20 TemporalResolve, S24 Smaa) call C8PostBegin / C8PostDraw / C8PostEnd around their DrawVertices calls. Their state setup stays
@@ -12893,20 +13445,45 @@ bool HandleGBuffer(u64 render_device, u64 mode, u64 list, u64 args, u64 flags, u
         std::scoped_lock lock{s.mutex};
         ++gs.eligible;
     }
+    // W4 / C8l (TLG_GEN_MODE1=1; TLG_C8_PASSES=gbuffer_mode1): S6's mode 1 list (the generator's mode 1 binding order; the family over it)
+    const bool m1 = plan.mode == 1;
+    const bool c8m1 = m1 && Core::C8::PassOn(Core::C8::Pass::GBufferMode1);
+    if (m1) {
+        GMode1Stats& m = GM1();
+        m.passes.fetch_add(1, std::memory_order_relaxed);
+        if (plan.Ok()) {
+            m.generated.fetch_add(1, std::memory_order_relaxed);
+            m.draws.fetch_add(plan.steps.size(), std::memory_order_relaxed);
+            for (const GBatch& gb : plan.batches) {
+                m.pair_batches.fetch_add(gb.has_mesh && gb.pair ? 1 : 0, std::memory_order_relaxed);
+                m.vb_batches.fetch_add(gb.has_mesh && !gb.pair ? 1 : 0, std::memory_order_relaxed);
+                m.skipped_batches.fetch_add(!gb.has_mesh ? 1 : 0, std::memory_order_relaxed);
+                m.tail_batches.fetch_add(gb.m1_tail ? 1 : 0, std::memory_order_relaxed);
+            }
+        }
+    }
     if (plan.Ok()) {
-        Target live;
-        live.live = true;
-        live.base = reinterpret_cast<u8*>(plan.ctx);
-        live.indexed_site = GBufferIndexedSite;
-        live.indirect_site = GBufferIndirectSite;
-        live.indexed_a4 = 0;
-        Timed(CallId::PassGBuffer, [&] { GenerateGBuffer(live, plan, plan.flags); });
+        if (m1 && GenMode1Check() && GenMode1Proof(plan, original_loop, mode, list, args, flags, query_mode, param7)) {
+            // (W4 port proof: the list ran twice, the engine's loop (R) and the generator (N); N's output is the frame's)
+        } else if (!c8m1 || !C8M1Pass(plan)) {
+            Target live;
+            live.live = true;
+            live.base = reinterpret_cast<u8*>(plan.ctx);
+            live.indexed_site = GBufferIndexedSite;
+            live.indirect_site = GBufferIndirectSite;
+            live.indexed_a4 = 0;
+            Timed(CallId::PassGBuffer, [&] { GenerateGBuffer(live, plan, plan.flags); });
+        }
         std::scoped_lock lock{s.mutex};
         ++gs.v.generated;
         gs.v.generated_batches += plan.batches.size();
         gs.v.generated_draws += plan.steps.size();
         gs.v.group_batches += plan.group_batches;
         return true;
+    }
+    if (c8m1) {
+        C8M1Decline("generator_declined", plan.steps.size());
+        Core::C8::NoteLegacy(Core::C8::Pass::GBufferMode1, Core::C8::LegacyKind::EngineLoop, 1, Core::C8::LegacyScope::Fallback);
     }
     reinterpret_cast<Loop>(original_loop)(render_device, mode, list, args, flags, query_mode, param7);
     std::scoped_lock lock{s.mutex};
@@ -13422,6 +13999,7 @@ nlohmann::json Report() {
     out["c8"]["tile_cull_producer"] = Core::NativePostEffects::C8TileCullReport(); // C8f: the tile light cull (native_post_effects.cpp)
     out["c8"]["zpass_producer"] = C8ZReport();
     out["c8"]["forward_producer"] = C8FReport();
+    out["c8"]["gbuffer_mode1_producer"] = C8M1Report(); // C8l (W4): S6's mode 1 list (generator counters under "generator")
     out["c8"]["post_producer"] = C8ZReportOf(C8PZ()); // C8j: the port's post draws (S20 temporal, S24 SMAA), by effect // C8g: the forward lists (the Z family's counters, plus the variant cache)
     out["c8"]["outcheck_draw_notes"] = C8OcNotesReport(); // C8d: per sampled worker check, the redraws whose inputs may have moved since the reference // C8e: the render thread's Z views (by view: decision refusals, pilot, verify boundary, outcheck)
     out["c8"]["gbuffer_producer"] = C8GbufReport(); // C8d: the G-buffer view's (per chunk: census, verify refusals; pilot image skips)

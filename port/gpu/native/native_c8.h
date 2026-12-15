@@ -43,7 +43,9 @@ enum class RunMode : u8 { Off = 0, Verify = 1, Pilot = 2, Outcheck = 3 };
 /// opt-in by name (TLG_C8_PASSES=post), not in `all`.
 /// C8k: DeferredDecal = S7's projected decals (DeferredDecals, render thread; one unit cube per decal into the G-buffer; The Nest only), opt-in by name
 /// (TLG_C8_PASSES=deferred_decal), not in `all`.
-enum class Pass : u8 { Decal = 0, Spot = 1, LightMask = 2, GBuffer = 3, ZPass = 4, TileCull = 5, Forward = 6, Instancing = 7, Post = 8, DeferredDecal = 9, Count };
+/// C8l (W4): GBufferMode1 = S6's mode 1 list (DrawGBufferPrimitives kind 1, view + 0x6b8; render thread; needs TLG_GEN_MODE1=1; coverage kind 1), opt-in
+/// by name (TLG_C8_PASSES=gbuffer_mode1), not in `all`.
+enum class Pass : u8 { Decal = 0, Spot = 1, LightMask = 2, GBuffer = 3, ZPass = 4, TileCull = 5, Forward = 6, Instancing = 7, Post = 8, DeferredDecal = 9, GBufferMode1 = 10, Count };
 
 /// The launch mode (TLG_C8_MODE, read once). Any thread.
 RunMode Mode();
