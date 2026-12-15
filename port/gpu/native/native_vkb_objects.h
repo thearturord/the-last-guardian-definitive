@@ -48,10 +48,12 @@ bool ViewForCompute(u64 view_id, vk::ImageViewType want, vk::CommandBuffer cmd, 
 /// (graphics BindStage / FastRow: the stage's program hash, bit 63 set for the pixel stage; 0: untagged, the compute paths) and the game queue (CurrentQueue).
 void WatchImageOfView(u64 view_id, const char* label, u32 frames = 600);
 void SetReaderTag(u64 tag);
+/// `shader`: the binding stage's engine shader object (r3g7: on a census hit its program figure, code address (+0xb8) >> 8, is reported: the key of /stats
+/// shader_names, which names the class file and entry)
 struct ReaderTagScope {
-    explicit ReaderTagScope(u64 tag);
+    explicit ReaderTagScope(u64 tag, u64 shader = 0);
     ~ReaderTagScope();
-    u64 prev;
+    u64 prev, prev_shader;
 };
 [[nodiscard]] nlohmann::json WatchReport();
 /// The view type an image binding of a recompiled module declares, for its T#'s host view type (`GetHostViewType`): the type `ViewForCompute` is asked for. Draws and

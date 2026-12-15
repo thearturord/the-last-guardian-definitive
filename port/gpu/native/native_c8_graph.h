@@ -280,6 +280,13 @@ enum class Phase : u8 {
     Preflight,     ///< worker: the graph's preflight of a unit
     Record,        ///< worker: the unit's steps (DrawNativeEx into the stage)
     Commit,        ///< worker: flush + probe + StageCommit
+    // r3g7: inside a unit (Graphics::UnitValidation open), per native draw: where the worker's time goes (sub-phases of Preflight / Record)
+    PreflightCanDraw, ///< the per-draw backend preflight (CanDrawNative; 0 with the merged preflight)
+    DrawLookup,       ///< DrawNativeEx: CanDrawNativeLocked (checks, freshness, variant key and find; the mutex wait apart)
+    DrawDecode,       ///< DrawNativeEx: DecodeFromDesc
+    DrawSubmit,       ///< DrawNativeEx: Submit (BindStage included)
+    DrawBind,         ///< Submit's BindStage calls (part of DrawSubmit)
+    DrawLock,         ///< DrawNativeEx: the graphics mutex wait
     Count
 };
 void Add(Phase p, u64 ns);

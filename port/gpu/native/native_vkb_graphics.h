@@ -4,6 +4,8 @@
 #pragma once
 
 #include <array>
+#include <memory>
+#include <span>
 #include <utility>
 #include <vector>
 #include <nlohmann/json_fwd.hpp>
@@ -41,11 +43,25 @@ struct ObjectRef {
     u64 id{};          ///< object + 0x10 when the producer took it (0: not checked)
     u32 pointer_gen{}; ///< Core::Vkb::ObjectPointerGen(object) when the producer took it
 };
+/// C8 rev3 r3g7: an immutable constant block shared by many draws (a unit's material or pass block). Made once by the producer (MakeConstBlock: the bytes are
+/// moved in, the hash computed there once); never changed afterwards. Draws refer to it by ConstRange::Kind::Shared; the backend binds it through its owned
+/// block dedupe with this hash (no per-draw copy into DrawDesc::constants, no rehash). The bytes bound and the canonical record are those of an Owned range
+/// holding the same bytes.
+struct ConstBlock {
+    std::vector<u8> bytes;
+    u64 hash{}; ///< ConstBlockHash(bytes)
+};
+/// The owned block hash the backend's dedupe uses (FNV-1a over 8-byte words, then the tail bytes, seeded with the size; folded)
+[[nodiscard]] u64 ConstBlockHash(std::span<const u8> bytes);
+/// The only way to make a ConstBlock (non-empty bytes; the hash set). Thread-safe; the block may be shared across threads and units.
+[[nodiscard]] std::shared_ptr<const ConstBlock> MakeConstBlock(std::vector<u8> bytes);
 struct ConstRange {
-    enum class Kind : u8 { None, Owned, Engine };
+    enum class Kind : u8 { None, Owned, Engine, Shared };
     Kind kind{Kind::None};
-    u32 offset{}, size{}; ///< Owned: the bytes [offset, offset + size) of DrawDesc::constants
-    ObjectRef buffer{};   ///< Engine: the engine's constant buffer, bound where the engine renamed it (a legacy dependency, counted)
+    u32 offset{}, size{}; ///< Owned: the bytes [offset, offset + size) of DrawDesc::constants. Shared: unused (0): the whole block is bound
+    ObjectRef buffer{};   ///< Engine: the engine's constant buffer, bound where the engine renamed it (a legacy dependency, counted). Owned / Shared: optional
+                          ///< (the engine buffer it replaces, for the producer's audits)
+    std::shared_ptr<const ConstBlock> block; ///< Shared (r3g7): the block (kept alive by the description; graphics draws only, a dispatch refuses it)
 };
 struct SlotBinding {
     u8 stage{}; ///< 0 vertex, 1 pixel

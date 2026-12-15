@@ -3126,9 +3126,11 @@ struct AtlasWatch {
 std::vector<AtlasWatch> atlas_watched; ///< (watch_mutex)
 struct ReaderStats {
     u64 binds{}, frames{}, last_frame{~0ull};
+    u64 program{}; ///< r3g7: the binding shader's code address >> 8 (the /stats shader_names key; 0: unknown)
 };
 std::map<std::tuple<std::string, u64, u32>, ReaderStats> readers; ///< (watch_mutex) by (label, tag, queue)
 thread_local u64 t_reader_tag = 0;
+thread_local u64 t_reader_shader = 0;
 void NoteWatched(u64 view_id, vk::Image found) {
     VkImage img = static_cast<VkImage>(found);
     if (img == VK_NULL_HANDLE) {
@@ -3153,6 +3155,9 @@ void NoteWatched(u64 view_id, vk::Image found) {
         if (w.image == img) {
             ReaderStats& r = readers[{w.label, t_reader_tag, static_cast<u32>(Core::Vkb::CurrentQueue())}];
             ++r.binds;
+            if (r.program == 0 && t_reader_shader != 0 && IsHeapPointer(t_reader_shader)) {
+                r.program = Util::Rd<u64>(t_reader_shader, 0xb8) >> 8;
+            }
             if (r.last_frame != frame) {
                 ++r.frames, r.last_frame = frame;
             }
@@ -3195,11 +3200,11 @@ void WatchImageOfView(u64 view_id, const char* label, u32 frames) {
 void SetReaderTag(u64 tag) {
     t_reader_tag = tag;
 }
-ReaderTagScope::ReaderTagScope(u64 tag) : prev(t_reader_tag) {
-    t_reader_tag = tag;
+ReaderTagScope::ReaderTagScope(u64 tag, u64 shader) : prev(t_reader_tag), prev_shader(t_reader_shader) {
+    t_reader_tag = tag, t_reader_shader = shader;
 }
 ReaderTagScope::~ReaderTagScope() {
-    t_reader_tag = prev;
+    t_reader_tag = prev, t_reader_shader = prev_shader;
 }
 nlohmann::json WatchReport() {
     std::scoped_lock lock{watch_mutex};
@@ -3209,7 +3214,8 @@ nlohmann::json WatchReport() {
     }
     for (const auto& [key, st] : readers) {
         const auto& [label, tag, queue] = key;
-        r.push_back({{"label", label}, {"tag", fmt::format("{:#x}", tag)}, {"queue", queue}, {"binds", st.binds}, {"frames", st.frames}, {"last_frame", st.last_frame}});
+        r.push_back({{"label", label}, {"tag", fmt::format("{:#x}", tag)}, {"queue", queue}, {"binds", st.binds}, {"frames", st.frames}, {"last_frame", st.last_frame},
+                     {"program", fmt::format("{:#x}", st.program)}});
     }
     return {{"on", g_watch_on.load(std::memory_order_relaxed)}, {"frame", Core::Vkb::Coord::CurrentFrame()}, {"atlas_watched", w}, {"readers", r},
             {"tag", "graphics: the binding stage's program hash, bit 63 set for the pixel stage; 0: untagged (compute)"}};

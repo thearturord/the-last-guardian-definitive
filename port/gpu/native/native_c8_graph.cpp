@@ -193,6 +193,8 @@ public:
             inject = e == nullptr ? 0 : !std::strcmp(e, "first") ? 1 : !std::strcmp(e, "middle") ? 2 : !std::strcmp(e, "last") ? 3 : 0;
             const char* a = std::getenv("TLG_C8_GRAPH_AUDIT");
             audit = a == nullptr ? 2 : static_cast<u32>(std::clamp(std::atoi(a), 0, 2));
+            const char* mp = std::getenv("TLG_C8_MERGED_PREFLIGHT");
+            merged = mp == nullptr || mp[0] != '0';
             const char* w = std::getenv("TLG_C8_WORKERS");
             workers = w == nullptr ? 2 : static_cast<u32>(std::clamp(std::atoi(w), 1, 16));
         }
@@ -232,6 +234,10 @@ public:
         discarded_jobs{}, unstaged{}, stage_split{};
     // r3g5 H4: the resize / teardown calls the backend made (OnResize at the engine's main target re-creation, Teardown at the orderly exit)
     u64 resizes{}, resize_cancelled{}, teardowns{}, teardown_cancelled{}, teardown_held{};
+    // r3g7: merged preflight (TLG_C8_MERGED_PREFLIGHT, default on, live only): a staged unit's draws are validated once, by the record itself (DrawNativeEx);
+    // a draw it rejects discards the stage (FailedClean, the fallback once), as a preflight refusal did. Unstaged: the per-draw preflight as before.
+    bool merged{false};
+    u64 merged_units{}, merged_rejects{}, merged_unstaged_preflights{};
     // fence probe (rev. 3 §2 retirement margin)
     std::array<u64, 8> lag_known_flips{}, lag_complete_flips{}; ///< flips from the commit until the actual value was known / completed (7: 7 or more)
     u64 probes{}, probes_resolved{}, probes_lost{}, fence_short{}, fence_slack_sum{}, complete_ns_sum{}, complete_ns_max{};
@@ -609,13 +615,32 @@ public:
                 pre_ok = false, out.failed_at = i, why = fmt::format("{}:{}", u.pre[i].name, why);
             }
         }
+        const bool merge = merged && be.stage_begin != nullptr; // (the draws' backend check moves into the staged record; confirmed once the stage opened)
+        const auto draw_preflight = [&]() {
+            const u64 t0 = live ? NowNs() : 0;
+            struct Done {
+                bool live;
+                u64 t0;
+                ~Done() {
+                    if (live) {
+                        Bench::Add(Bench::Phase::PreflightCanDraw, NowNs() - t0);
+                    }
+                }
+            } done{live, t0};
+            for (u32 i = 0; pre_ok && i < n_draw; ++i) {
+                G::NativeWhy nw{};
+                if (!be.can_draw(u.draws[i], &nw)) {
+                    pre_ok = false, out.failed_at = n_pre + i, why = fmt::format("can_draw:{}", static_cast<u32>(nw));
+                }
+            }
+        };
         for (u32 i = 0; pre_ok && i < n_draw; ++i) {
-            G::NativeWhy nw{};
-            if (!be.can_draw(u.draws[i], &nw)) {
-                pre_ok = false, out.failed_at = n_pre + i, why = fmt::format("can_draw:{}", static_cast<u32>(nw));
-            } else if (!AuditDraw(*r, u.draws[i], why)) {
+            if (!AuditDraw(*r, u.draws[i], why)) { // (the declared-access audit stays here: no engine read)
                 pre_ok = false, out.failed_at = n_pre + i;
             }
+        }
+        if (!merge) {
+            draw_preflight();
         }
         for (u32 i = 0; pre_ok && i < u.post.size(); ++i) {
             if (u.post[i].check && !u.post[i].check(why)) {
@@ -642,8 +667,21 @@ public:
             }
             staged = be.stage_begin();
         }
+        if (merge && !staged) { // r3g7: no private stage (nested, recorder off): a late rejection could not be discarded, so the per-draw preflight runs now
+            draw_preflight();
+            {
+                std::scoped_lock lock{m};
+                ++merged_unstaged_preflights;
+            }
+            if (!pre_ok) {
+                out.reason = "preflight:" + why, out.fallback = true;
+                return finish(St::Refused, RecordStatus::Refused);
+            }
+        }
+        const bool merged_now = merge && staged;
         {
             std::scoped_lock lock{m};
+            merged_units += merged_now ? 1 : 0;
             r->tr.first_record_ns = NowNs();
             ++(staged ? staged_commits : unstaged); // (staged_commits is corrected below on a discard)
         }
@@ -667,6 +705,10 @@ public:
             }
             out.failed_at = s, out.failure = res;
             out.tail_omitted = out.steps - s - 1;
+            if (merged_now && res.outcome == G::DrawOutcome::Rejected) {
+                std::scoped_lock lock{m};
+                ++merged_rejects; // (r3g7: what the separate preflight refused before; discarded below, the fallback once)
+            }
             out.reason = fmt::format("step {} {}{}", s, res.outcome == G::DrawOutcome::Rejected ? "rejected" : "dropped", res.injected ? " (injected)" : "");
             if (staged) {
                 // nothing of the unit reached the stream: its open batch rows go into the stage, then all of it is dropped (ring pins released, layout
@@ -920,6 +962,7 @@ public:
         j["released"] = released;
         j["cancelled"] = cancelled;
         j["cascade_cancels"] = cascade_cancels;
+        j["merged_preflight"] = {{"on", merged}, {"units", merged_units}, {"rejected_in_record", merged_rejects}, {"unstaged_preflights", merged_unstaged_preflights}};
         j["resize"] = {{"calls", resizes}, {"cancelled", resize_cancelled}, {"requests", ResizeRequests()}};
         j["teardown"] = {{"calls", teardowns}, {"cancelled", teardown_cancelled}, {"held_after", teardown_held}};
         j["wrong_worker"] = wrong_worker;
@@ -1500,7 +1543,8 @@ struct PhaseStat {
     std::atomic<u64> n{0}, ns{0}, max_ns{0};
 };
 std::array<PhaseStat, static_cast<size_t>(Phase::Count)> phases{};
-constexpr const char* PhaseNames[] = {"kick_scan", "kick_publish", "kick_build", "kick_declare", "worker_preflight", "worker_record", "worker_commit"};
+constexpr const char* PhaseNames[] = {"kick_scan", "kick_publish", "kick_build", "kick_declare", "worker_preflight", "worker_record", "worker_commit",
+                                     "preflight_can_draw", "draw_lookup", "draw_decode", "draw_submit", "draw_bind", "draw_lock"};
 static_assert(std::size(PhaseNames) == static_cast<size_t>(Phase::Count));
 std::mutex sections_mutex;
 std::vector<std::pair<const char*, nlohmann::json (*)()>> sections;

@@ -130,6 +130,24 @@ inline u64 ObjectClass(u64 object) {
     }
     return Util::ObjectClass(object);
 }
+/// r3g7: inside a C8 unit (UnitValidation open on this thread): the per-stage worker timers below run (Bench draw_* phases)
+thread_local u32 t_in_unit = 0;
+struct UnitTimer {
+    explicit UnitTimer(Core::C8::Bench::Phase p) : phase(p), t0(t_in_unit != 0 ? NowSteadyNs() : 0) {}
+    ~UnitTimer() {
+        if (t0 != 0) {
+            Core::C8::Bench::Add(phase, NowSteadyNs() - t0);
+        }
+    }
+    static u64 NowSteadyNs() {
+        return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    }
+    UnitTimer(const UnitTimer&) = delete;
+    UnitTimer& operator=(const UnitTimer&) = delete;
+    Core::C8::Bench::Phase phase;
+    u64 t0;
+};
+using BP = Core::C8::Bench::Phase;
 using ReadSite = Core::C8::Reads::SiteScope;
 using RS = Core::C8::Reads::Site;
 /// r3g5 H1: the native_draw.cpp readers, one note per call that names an object (they read engine objects inside, not instrumented there)
@@ -1386,8 +1404,9 @@ struct DrawJob final : Stream::Job {
 struct StageObjects {
     boost::container::small_vector<u64, 16> buffers, images, samplers; ///< per Source of the stage: the engine object in its slot (0: none, not a slot)
     boost::container::small_vector<std::span<const u8>, 16> owned;     ///< per buffer Source: owned constant bytes (empty: none; always empty when captured)
+    boost::container::small_vector<u64, 16> owned_hash;                ///< r3g7: per buffer Source: a shared block's precomputed hash (0: hash at the bind)
     void Clear() {
-        buffers.clear(), images.clear(), samplers.clear(), owned.clear();
+        buffers.clear(), images.clear(), samplers.clear(), owned.clear(), owned_hash.clear();
     }
 };
 struct Decoded {
@@ -1429,7 +1448,7 @@ constexpr std::array<const char*, static_cast<size_t>(NativeWhy::Count)> NativeW
     "flat_slot_missing", "flat_input"};
 Stream::Slice RowSlice(u64 size);
 /// C8d (P-A5): `site` 0 a lean row (FastRowT<true>), 1 a plain-path binding (BindStage); the written / reused counters are split by it
-Stream::Slice OwnedSlice(std::span<const u8> bytes, u32 site);
+Stream::Slice OwnedSlice(std::span<const u8> bytes, u32 site, u64 known_hash = 0);
 bool NativeOwnedOnceOn();
 std::atomic<u64> c_owned_copied{0}, c_owned_bytes_copied{0}; ///< W2: owned blocks the plain path copied per draw (no dedupe), and their bytes
 bool BuildFlatFromDesc(const DrawDesc& in, const Stage& st, Core::NativeDraw::UserLayout& out);
@@ -1599,7 +1618,8 @@ thread_local std::vector<std::pair<u32, VkImage>>* t_image_map = nullptr;
 bool BindStage(const Decoded& d, Stage& st, vk::CommandBuffer cmd, VkbShader::PushData& push, u32& buffer_index, Bound& b, Ranges& ranges,
                boost::container::small_vector<Stream::Use, 64>& uses, LateList* late_list, LateImages* late_images = nullptr, Core::Vkb::Aa::SamplerLook look = {}) {
     const ReadSite read_site{RS::Bind}; // r3g5 H1
-    const Core::Vkb::ReaderTagScope reader_tag{st.info ? (st.info->pgm_hash & ~(1ull << 63)) | u64{st.index & 1} << 63 : 0}; // r3g6 atlas reader census
+    const UnitTimer bind_timer{BP::DrawBind}; // r3g7
+    const Core::Vkb::ReaderTagScope reader_tag{st.info ? (st.info->pgm_hash & ~(1ull << 63)) | u64{st.index & 1} << 63 : 0, st.shader}; // r3g6/r3g7 atlas reader census
     const StageObjects& so = d.stage[st.index & 1]; // C8b: the slot objects, decoded before (SlotObject at the capture, or the DrawDesc's slots)
     if (StageCensusOn()) {
         for (u32 k = 0; k < 3; ++k) {
@@ -1727,8 +1747,9 @@ bool BindStage(const Decoded& d, Stage& st, vk::CommandBuffer cmd, VkbShader::Pu
             // C8b: a native draw's own constant bytes: copied now into this thread's host ring chunk (pinned by the job enqueued next, D24); no guest read, no use
             const u64 size = static_cast<u64>(owned.size());
             Stream::Slice slice{};
-            if (NativeLeanOn() || NativeOwnedOnceOn()) { // C8d (P-A5): one ring copy per distinct block (W2: also with TLG_C8_NATIVE_OWNED_ONCE=1 alone)
-                slice = OwnedSlice(owned, 1);
+            const u64 known = i < so.owned_hash.size() ? so.owned_hash[i] : 0;
+            if (NativeLeanOn() || NativeOwnedOnceOn() || known != 0) { // C8d (P-A5): one ring copy per distinct block (W2: also with TLG_C8_NATIVE_OWNED_ONCE=1
+                slice = OwnedSlice(owned, 1, known);                    // alone; r3g7: always for a shared block)
             } else {
                 slice = RowSlice(size);
                 std::memcpy(slice.data, owned.data(), owned.size());
@@ -1960,6 +1981,7 @@ struct OwnedBlocks {
     u64 generation{~0ull};
 };
 thread_local OwnedBlocks* t_owned_blocks = nullptr;
+std::atomic<u64> c_owned_hash_known{0}, c_shared_blocks_bound{0}; ///< r3g7: OwnedSlice calls with a precomputed hash; Shared ranges decoded
 std::atomic<u64> c_owned_reused{0}, c_owned_written{0}, c_owned_bytes_written{0}, c_owned_bytes_reused{0}, c_owned_ring_differs{0};
 /// W2 counters: OwnedSlice's written / reused blocks and bytes by site (0 lean row, 1 plain BindStage); the plain path's per-draw copies (no dedupe)
 std::array<std::atomic<u64>, 2> c_owned_site_written{}, c_owned_site_reused{}, c_owned_site_bytes_written{}, c_owned_site_bytes_reused{};
@@ -1975,7 +1997,7 @@ u32 OwnedDedupe() {
     static const u32 mode = [] { const char* e = std::getenv("TLG_C8_NATIVE_LEAN_DEDUPE"); return e == nullptr ? 1u : static_cast<u32>(std::strtoul(e, nullptr, 10)); }();
     return mode;
 }
-Stream::Slice OwnedSlice(std::span<const u8> bytes, u32 site) {
+Stream::Slice OwnedSlice(std::span<const u8> bytes, u32 site, u64 known_hash) {
     site &= 1;
     if (OwnedDedupe() == 0) {
         const Stream::Slice slice = RowSlice(bytes.size());
@@ -1997,17 +2019,10 @@ Stream::Slice OwnedSlice(std::span<const u8> bytes, u32 site) {
         t.generation = generation;
     }
     const u32 size = static_cast<u32>(bytes.size());
-    u64 h = 0xcbf29ce484222325ull ^ size;
-    u32 i = 0;
-    for (; i + 8 <= size; i += 8) {
-        u64 w;
-        std::memcpy(&w, bytes.data() + i, 8);
-        h = (h ^ w) * 0x100000001b3ull;
+    const u64 h = known_hash != 0 ? known_hash : ConstBlockHash(bytes); // r3g7: a shared block's hash, computed once at MakeConstBlock
+    if (known_hash != 0) {
+        c_owned_hash_known.fetch_add(1, std::memory_order_relaxed);
     }
-    for (; i < size; ++i) {
-        h = (h ^ bytes[i]) * 0x100000001b3ull;
-    }
-    h ^= h >> 29;
     OwnedBlock& e = t.blocks[(h * 0x9e3779b97f4a7c15ull) >> 56];
     bool same = e.hash == h && e.size == size && e.generation == generation && std::memcmp(t.shadow.data() + e.shadow, bytes.data(), size) == 0;
     if (same && OwnedDedupe() == 2 && std::memcmp(e.slice.data, bytes.data(), size) != 0) [[unlikely]] {
@@ -2773,6 +2788,7 @@ bool DecodeFromDesc(const DrawDesc& in, const Variant& v, Decoded& d, NativeWhy&
         for (const Source& src : st->buffers) {
             u64 object = 0;
             std::span<const u8> owned{};
+            u64 owned_hash = 0;
             if (src.cls == Source::Class::Slot) {
                 if (src.kind == 4) {
                     return refuse(NativeWhy::Unsupported); // an unordered access view in a graphics stage (a captured draw is skipped for it)
@@ -2787,6 +2803,13 @@ bool DecodeFromDesc(const DrawDesc& in, const Variant& v, Decoded& d, NativeWhy&
                             return refuse(NativeWhy::Unsupported);
                         }
                         owned = std::span<const u8>{in.constants.data() + s->cb.offset, s->cb.size};
+                    } else if (s->cb.kind == ConstRange::Kind::Shared) { // r3g7: the shared immutable block, its hash known
+                        if (!s->cb.block || s->cb.block->bytes.empty() || s->cb.block->hash == 0) {
+                            return refuse(NativeWhy::Unsupported);
+                        }
+                        owned = std::span<const u8>{s->cb.block->bytes};
+                        owned_hash = s->cb.block->hash;
+                        c_shared_blocks_bound.fetch_add(1, std::memory_order_relaxed);
                     } else if (s->cb.kind == ConstRange::Kind::Engine) {
                         object = GuardedObject(s->cb.buffer.object);
                         if (object == 0) {
@@ -2807,6 +2830,7 @@ bool DecodeFromDesc(const DrawDesc& in, const Variant& v, Decoded& d, NativeWhy&
             }
             so.buffers.push_back(object);
             so.owned.push_back(owned);
+            so.owned_hash.push_back(owned_hash);
         }
         for (const Source& src : st->images) {
             if (src.cls != Source::Class::Slot || src.kind != 1) {
@@ -4236,7 +4260,7 @@ void FastPublish(FastTables& f) {
 template <bool Native>
 bool FastRowT(u64 ctx, const StageObjects* so, const Stage& st, u32* row, boost::container::small_vector<Stream::Use, 64>& uses, u64 serial) {
     const ReadSite read_site{RS::Row}; // r3g5 H1
-    const Core::Vkb::ReaderTagScope reader_tag{st.info ? (st.info->pgm_hash & ~(1ull << 63)) | u64{st.index & 1} << 63 : 0}; // r3g6 atlas reader census
+    const Core::Vkb::ReaderTagScope reader_tag{st.info ? (st.info->pgm_hash & ~(1ull << 63)) | u64{st.index & 1} << 63 : 0, st.shader}; // r3g6/r3g7 atlas reader census
     (void)ctx, (void)so; // (each instantiation reads one of them)
     using BT = VkbShader::BufferType;
     FastTables& f = Fast();
@@ -4261,7 +4285,7 @@ bool FastRowT(u64 ctx, const StageObjects* so, const Stage& st, u32* row, boost:
         u64 object = 0;
         if constexpr (Native) {
             if (const std::span<const u8> owned = i < so->owned.size() ? so->owned[i] : std::span<const u8>{}; !owned.empty()) { // C8d: the draw's own bytes
-                const Stream::Slice slice = OwnedSlice(owned, 0);
+                const Stream::Slice slice = OwnedSlice(owned, 0, i < so->owned_hash.size() ? so->owned_hash[i] : 0);
                 row[at++] = Core::Vkb::Indexed::BufferSlot(slice.buffer);
                 row[at++] = static_cast<u32>(slice.offset);
                 row[at++] = static_cast<u32>(owned.size());
@@ -6074,6 +6098,7 @@ struct ForgetNative {
     ~ForgetNative() {
         d.native = nullptr;
         d.stage[0].owned.clear(), d.stage[1].owned.clear();
+        d.stage[0].owned_hash.clear(), d.stage[1].owned_hash.clear();
         d.srv.clear();
     }
 };
@@ -6355,9 +6380,33 @@ nlohmann::json NativePathReport() {
         memo[MemoKindNames[i]] = {{"hit", c_memo_hit[i].load(std::memory_order_relaxed)}, {"miss", c_memo_miss[i].load(std::memory_order_relaxed)}};
     }
     return {{"all_threads", all}, {"par_workers", worker}, {"lean", NativeLeanOn()}, {"lean_rt", NativeLeanRtOn()},
-            {"submit_failed", c_native_submit_failed.load(std::memory_order_relaxed)}, {"unit_memo", memo}};
+            {"submit_failed", c_native_submit_failed.load(std::memory_order_relaxed)}, {"unit_memo", memo},
+            {"shared_blocks", {{"decoded", c_shared_blocks_bound.load(std::memory_order_relaxed)}, {"hash_known_binds", c_owned_hash_known.load(std::memory_order_relaxed)}}}};
+}
+u64 ConstBlockHash(std::span<const u8> bytes) { // (OwnedSlice's hash: changing it changes nothing bound, only which blocks dedupe)
+    const u32 size = static_cast<u32>(bytes.size());
+    u64 h = 0xcbf29ce484222325ull ^ size;
+    u32 i = 0;
+    for (; i + 8 <= size; i += 8) {
+        u64 w;
+        std::memcpy(&w, bytes.data() + i, 8);
+        h = (h ^ w) * 0x100000001b3ull;
+    }
+    for (; i < size; ++i) {
+        h = (h ^ bytes[i]) * 0x100000001b3ull;
+    }
+    h ^= h >> 29;
+    return h;
+}
+std::shared_ptr<const ConstBlock> MakeConstBlock(std::vector<u8> bytes) {
+    auto b = std::make_shared<ConstBlock>();
+    b->bytes = std::move(bytes);
+    const u64 h = ConstBlockHash(b->bytes);
+    b->hash = h != 0 ? h : 1; // (0 means "not known"; a hash only picks the slot, the dedupe compares the bytes)
+    return b;
 }
 UnitValidation::UnitValidation() {
+    ++t_in_unit; // (r3g7: the stage timers, with or without the memo)
     if (!UnitMemoOn()) {
         return;
     }
@@ -6372,6 +6421,7 @@ UnitValidation::UnitValidation() {
     }
 }
 UnitValidation::~UnitValidation() {
+    --t_in_unit;
     if (!UnitMemoOn() || !t_unit_memo_store) {
         return;
     }
@@ -6494,20 +6544,38 @@ DrawResult DrawNativeExImpl(const DrawDesc& desc, const Site& site) {
     if (NativeLeanRtOn() && DrawNativeRt(desc, site)) { // W2
         return issued();
     }
-    std::scoped_lock lock{mutex}; // as the captured path: Submit may touch variant-shared stage state
+    std::unique_lock lock{mutex, std::defer_lock}; // as the captured path: Submit may touch variant-shared stage state
+    {
+        const UnitTimer timer{BP::DrawLock}; // r3g7
+        lock.lock();
+    }
     NoteNativeLock();
     const ForgetNative forget{t_decoded}; // (on every exit: no span into desc.constants outlives this call)
     Variant* v = nullptr;
     u64 key = 0;
     NativeWhy why = NativeWhy::Unsupported;
-    if (!CanDrawNativeLocked(desc, v, key, why) || !DecodeFromDesc(desc, *v, t_decoded, why)) {
+    bool can = false, decoded = false;
+    {
+        const UnitTimer timer{BP::DrawLookup};
+        can = CanDrawNativeLocked(desc, v, key, why);
+    }
+    if (can) {
+        const UnitTimer timer{BP::DrawDecode};
+        decoded = DecodeFromDesc(desc, *v, t_decoded, why);
+    }
+    if (!can || !decoded) {
         c_native_refused[std::min<size_t>(static_cast<size_t>(why), c_native_refused.size() - 1)].fetch_add(1, std::memory_order_relaxed);
         r.why = why;
         return r; // nothing was resolved, allocated or enqueued
     }
     c_native_engine_constants.fetch_add(t_decoded.engine_cbs, std::memory_order_relaxed);
     t_submit_why = SubmitWhy::None;
-    if (!Submit(t_decoded, *v, *desc.fixed)) {
+    bool submitted = false;
+    {
+        const UnitTimer timer{BP::DrawSubmit};
+        submitted = Submit(t_decoded, *v, *desc.fixed);
+    }
+    if (!submitted) {
         // a target or resource was not found: dropped as a captured draw would be (ring slices may be pinned already); the caller must not issue it again
         c_native_submit_failed.fetch_add(1, std::memory_order_relaxed);
         NoteSubmitFailed(desc, key, site);
