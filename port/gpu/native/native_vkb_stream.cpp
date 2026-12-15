@@ -13,6 +13,7 @@
 #include "native/native_vkb.h"
 
 #include <ctime>
+#include <cmath>
 #include <tuple>
 #include <map>
 #include <algorithm>
@@ -7807,6 +7808,154 @@ ProbeState ImageProbeResult(u64 handle, u32& bits) {
         return ProbeState::Pending;
     }
     std::memcpy(&bits, probes.mapped + u64{slot} * 16, 4);
+    return ProbeState::Ready;
+}
+// ------------------------------------------------------------------------------------------------ r3g12: snapshot against snapshot, on the host
+namespace {
+struct DiffEntry {
+    VkBuffer buffer{VK_NULL_HANDLE};
+    VmaAllocation allocation{};
+    const u8* mapped{};
+    u64 bytes{}; ///< one image's bytes (b at + bytes)
+    u64 value{}; ///< the copy's timeline value (0: not recorded yet)
+    u32 width{}, height{}, layers{}, texel{};
+    vk::Format format{};
+    bool a_untaken{};
+};
+std::map<u64, DiffEntry> diffs; ///< (O().mutex)
+u64 next_diff = 1;
+struct DiffJob final : Job {
+    u64 id{}, a{}, b{};
+    void Run(vk::CommandBuffer cmd) override {
+        State& s = O();
+        std::scoped_lock lock{s.mutex};
+        const auto d = diffs.find(id);
+        const auto sa = snaps.find(a), sb = snaps.find(b);
+        if (sa != snaps.end()) {
+            --sa->second.pending;
+        }
+        if (sb != snaps.end()) {
+            --sb->second.pending;
+        }
+        if (d == diffs.end() || sa == snaps.end() || sb == snaps.end()) {
+            return;
+        }
+        d->second.a_untaken = !sa->second.taken;
+        const Saved& ta = sa->second.t;
+        const Saved& tb = sb->second.t;
+        Hazard(cmd, {ImageUse(ta.shadow_image, false), ImageUse(tb.shadow_image, false)});
+        const auto region = [&](const Saved& t, u64 offset) {
+            return vk::BufferImageCopy{.bufferOffset = offset, .bufferRowLength = 0, .bufferImageHeight = 0,
+                                       .imageSubresource = {vk::ImageAspectFlagBits::eDepth, 0, 0, t.layers}, .imageOffset = {0, 0, 0},
+                                       .imageExtent = {t.width, t.height, 1}};
+        };
+        cmd.copyImageToBuffer(ta.shadow_image, vk::ImageLayout::eGeneral, vk::Buffer{d->second.buffer}, region(ta, 0));
+        cmd.copyImageToBuffer(tb.shadow_image, vk::ImageLayout::eGeneral, vk::Buffer{d->second.buffer}, region(tb, d->second.bytes));
+        HostBarrier(cmd);
+        const u64 value = RecordingValue();
+        d->second.value = value;
+        sa->second.last_value = std::max(sa->second.last_value, value), sb->second.last_value = std::max(sb->second.last_value, value);
+    }
+};
+float DepthAt(vk::Format f, const u8* p) {
+    if (f == vk::Format::eD16Unorm) {
+        u16 v;
+        std::memcpy(&v, p, 2);
+        return static_cast<float>(v) / 65535.0f;
+    }
+    float v;
+    std::memcpy(&v, p, 4);
+    return v;
+}
+} // namespace
+u64 SnapshotDiff(u64 a, u64 b, u32 queue, const char*& why) {
+    State& s = O();
+    if (instance == nullptr || !Ready()) {
+        why = "stream_not_ready";
+        return 0;
+    }
+    auto job = std::make_unique<DiffJob>();
+    {
+        std::scoped_lock lock{s.mutex};
+        const auto sa = snaps.find(a), sb = snaps.find(b);
+        if (sa == snaps.end() || sb == snaps.end()) {
+            why = "diff_snapshot_unknown";
+            return 0;
+        }
+        const Saved& ta = sa->second.t;
+        const Saved& tb = sb->second.t;
+        if (ta.width != tb.width || ta.height != tb.height || ta.layers != tb.layers || ta.format != tb.format || ta.plane_count == 0 ||
+            ta.planes[0].aspect != vk::ImageAspectFlagBits::eDepth) {
+            why = "diff_shapes_differ";
+            return 0;
+        }
+        if (diffs.size() >= 8) {
+            why = "diff_too_many";
+            return 0;
+        }
+        DiffEntry e;
+        e.width = ta.width, e.height = ta.height, e.layers = ta.layers, e.texel = ta.planes[0].texel, e.format = ta.format;
+        if (e.format == vk::Format::eD32SfloatS8Uint) {
+            e.texel = 4; // (the depth aspect alone reads back as 4 bytes a texel)
+        }
+        e.bytes = u64{e.width} * e.height * e.layers * e.texel;
+        const VkBufferCreateInfo bci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = e.bytes * 2, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        VmaAllocationCreateInfo alloc{};
+        alloc.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+        alloc.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        VmaAllocationInfo info{};
+        if (vmaCreateBuffer(instance->GetAllocator(), &bci, &alloc, &e.buffer, &e.allocation, &info) != VK_SUCCESS || info.pMappedData == nullptr) {
+            why = "diff_buffer_failed";
+            return 0;
+        }
+        e.mapped = static_cast<const u8*>(info.pMappedData);
+        ++sa->second.pending, ++sb->second.pending; // (kept until the copy is recorded)
+        job->id = next_diff++, job->a = a, job->b = b;
+        diffs.emplace(job->id, e);
+    }
+    const u64 id = job->id;
+    const Core::Vkb::QueueScope scope{queue};
+    job->work = Work::Other;
+    job->no_prerecord = true;
+    Enqueue(std::move(job));
+    return id;
+}
+ProbeState SnapshotDiffResult(u64 id, SnapDiff& out) {
+    State& s = O();
+    DiffEntry e;
+    {
+        std::scoped_lock lock{s.mutex};
+        const auto it = diffs.find(id);
+        if (it == diffs.end()) {
+            return ProbeState::Lost;
+        }
+        if (it->second.value == 0 || CompletedValue() < it->second.value) {
+            return ProbeState::Pending;
+        }
+        e = it->second;
+        diffs.erase(it);
+    }
+    out = SnapDiff{.a_untaken = e.a_untaken, .width = e.width, .height = e.height, .layers = e.layers, .texels = u64{e.width} * e.height * e.layers};
+    u32 x0 = ~0u, y0 = ~0u, x1 = 0, y1 = 0;
+    const u64 plane = u64{e.width} * e.height;
+    for (u64 i = 0; i < out.texels; ++i) {
+        const u8* pa = e.mapped + i * e.texel;
+        const u8* pb = e.mapped + e.bytes + i * e.texel;
+        if (std::memcmp(pa, pb, e.texel) == 0) {
+            continue;
+        }
+        ++out.differing;
+        const float da = DepthAt(e.format, pa), db = DepthAt(e.format, pb);
+        const bool ca = da == 0.0f || da == 1.0f, cb = db == 0.0f || db == 1.0f;
+        out.a_clear_b_drawn += ca && !cb ? 1 : 0, out.b_clear_a_drawn += cb && !ca ? 1 : 0, out.both_drawn += !ca && !cb ? 1 : 0;
+        out.max_abs = std::max(out.max_abs, std::fabs(da - db));
+        const u32 x = static_cast<u32>(i % e.width), y = static_cast<u32>((i % plane) / e.width);
+        x0 = std::min(x0, x), y0 = std::min(y0, y), x1 = std::max(x1, x), y1 = std::max(y1, y);
+    }
+    if (out.differing != 0) {
+        out.x0 = x0, out.y0 = y0, out.x1 = x1, out.y1 = y1;
+    }
+    vmaDestroyBuffer(instance->GetAllocator(), e.buffer, e.allocation);
     return ProbeState::Ready;
 }
 nlohmann::json SnapshotReport() {

@@ -624,6 +624,18 @@ void SnapshotDrop(u64 handle);
 enum class ProbeState : u8 { Pending, Ready, Lost };
 /// The probe's 32 bits once the GPU passed its copy (Ready); Lost: the slot was reused (more than 256 probes in flight) or the handle is unknown
 [[nodiscard]] ProbeState ImageProbeResult(u64 handle, u32& bits);
+/// r3g12: the two snapshots' contents compared on the host (the S1 slot as the legacy and the native runs left it): copied into a readback buffer by a
+/// job in stream order (after both Takes; `queue` the caller's), read once the GPU passed it. Depth planes only (D16 / D32). At most 8 outstanding.
+struct SnapDiff {
+    bool a_untaken{};                ///< `a`'s Take had not run when the copy ran (its contents are not the legacy slot's)
+    u32 width{}, height{}, layers{};
+    u64 texels{}, differing{};
+    u32 x0{}, y0{}, x1{}, y1{};      ///< the differing texels' box (valid when differing != 0)
+    u64 a_clear_b_drawn{}, b_clear_a_drawn{}, both_drawn{}; ///< by the clear values 0.0 / 1.0: a caster in one only, or both drew different depths
+    float max_abs{};
+};
+[[nodiscard]] u64 SnapshotDiff(u64 a, u64 b, u32 queue, const char*& why);
+[[nodiscard]] ProbeState SnapshotDiffResult(u64 id, SnapDiff& out); ///< Ready: `out` filled and the readback freed
 [[nodiscard]] nlohmann::json SnapshotReport();
 } // namespace Outcheck
 

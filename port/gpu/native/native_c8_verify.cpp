@@ -147,6 +147,7 @@ struct Record {
     const char* not_eligible{}; ///< (P, r3p8) why this plane is not evidence (null: eligible)
     const char* probe{"none"};  ///< (P, r3p8) the clear control's one-texel self-check: none, ok, mismatch, pending, lost
     std::string diff; ///< r3g11: where R and N differ (box, per layer / slice, the S0 relation), for the investigation of uncontrolled differences
+    std::string slot_diff; ///< r3g12: where the inputs differ: the legacy slot against the native slot (texels, box, caster in one only / both drew)
 };
 struct Sample {
     u64 frame{}, seq{};
@@ -157,6 +158,7 @@ struct Sample {
     u32 planes{}, planes_failed{};
     std::shared_ptr<std::atomic<u8>> fill; ///< the reservation's fill state (null: taken before)
     u64 legacy{};      ///< r3g10: the legacy snapshot's handle (its Put may have run before its Take in stream order)
+    u64 slot_diff{};   ///< r3g12: the legacy slot against the native slot (O::SnapshotDiff; 0: none)
     u64 probe{};       ///< (P, r3p8) the one-texel probe of the slot after the clear control (0: none)
     u32 probe_expect{}; ///< its expected bits (the clear value)
 };
@@ -174,6 +176,7 @@ struct State {
     std::map<u64, Sample> samples; ///< by tag, until its planes were compared (bounded)
     u64 next_tag{1}, next_token{1};
     std::map<std::string, u64> skipped;
+    std::map<std::string, u64> slot_diffs; ///< r3g12: the legacy / native slot comparison of each check, by class
     std::array<u64, 8> histogram{}; ///< largest channel difference: 0, <=1/1024, <=1/255, <=2/255, <=4/255, <=16/255, <=64/255, more
     u64 planes{}, planes_exact{}, planes_pass{}, planes_fail{}, texels{}, differing{}, over{}, heatmaps{};
     float max_abs{};
@@ -362,13 +365,30 @@ void Tolerant(const O::PlaneView& v) {
         s.checks.push_back({{"tag", rec.tag}, {"frame", rec.frame}, {"seq", rec.seq}, {"plane", rec.plane}, {"mask_plane", rec.mask},
                             {"control", ControlNames[static_cast<size_t>(it->second.control)]}, {"outcome", outcome}, {"eligible", rec.eligible},
                             {"footprint", rec.changed_vs_before}, {"not_eligible", rec.not_eligible != nullptr ? rec.not_eligible : ""},
-                            {"exact", rec.exact}, {"pass", rec.pass}, {"probe", rec.probe}, {"diff", rec.diff},
+                            {"exact", rec.exact}, {"pass", rec.pass}, {"probe", rec.probe}, {"diff", rec.diff}, {"slot_diff", rec.slot_diff},
                             {"fill", it->second.fill == nullptr ? "n/a" : it->second.fill->load() == static_cast<u8>(Fill::Taken) ? "taken"
                                                                          : it->second.fill->load() == static_cast<u8>(Fill::Skipped) ? "skipped" : "pending"}});
         while (s.checks.size() > 96) {
             s.checks.pop_front();
         }
     };
+    // r3g12: the inputs: the legacy slot (R's) against the native slot (N's), compared on the host (the copy ran before the puts in stream order)
+    if (rec.mask && it->second.slot_diff != 0) {
+        O::SnapDiff sd;
+        switch (O::SnapshotDiffResult(it->second.slot_diff, sd)) {
+        case O::ProbeState::Ready:
+            it->second.slot_diff = 0;
+            rec.slot_diff = sd.a_untaken ? std::string{"legacy not taken when compared"}
+                            : sd.differing == 0 ? fmt::format("slots equal ({}x{}x{})", sd.width, sd.height, sd.layers)
+                            : fmt::format("{} of {} slot texels differ, box ({},{})..({},{}); legacy clear / native drawn {}, native clear / legacy drawn {}, both drawn {}, max {:.5f}",
+                                          sd.differing, sd.texels, sd.x0, sd.y0, sd.x1, sd.y1, sd.a_clear_b_drawn, sd.b_clear_a_drawn, sd.both_drawn, sd.max_abs);
+            ++s.slot_diffs[sd.a_untaken ? "legacy_not_taken" : sd.differing == 0 ? "slots_equal" : sd.both_drawn > sd.a_clear_b_drawn + sd.b_clear_a_drawn ? "both_drew_different_depth"
+                                                                                                                                                         : "caster_in_one_only"];
+            break;
+        case O::ProbeState::Pending: rec.slot_diff = "pending"; break;
+        case O::ProbeState::Lost: rec.slot_diff = "lost"; break;
+        }
+    }
     // the clear control's self-check: the probe taken after the clear, before the N draws (GPU done by now: the compare runs after the check's N copy)
     if (rec.mask && it->second.probe != 0) {
         u32 bits = 0;
@@ -730,11 +750,19 @@ void ConsumerDownstream(Consumer consumer, u32 index, u64 atlas_srv_view_id, std
         drop_legacy();
         return;
     }
+    u64 slot_diff = 0;
+    if (e.control == Control::None) { // r3g12: an uncontrolled check: its inputs compared (legacy slot against native slot)
+        const char* dwhy = nullptr;
+        slot_diff = O::SnapshotDiff(e.handle, native_save, queue, dwhy);
+        if (slot_diff == 0) {
+            Skip(dwhy != nullptr ? dwhy : "slot_diff_refused");
+        }
+    }
     u64 tag = 0;
     {
         std::scoped_lock lock{s.m};
         tag = s.next_tag++;
-        s.samples[tag] = Sample{.frame = f, .seq = e.seq, .slot = index, .control = e.control, .fill = e.fill, .legacy = e.handle};
+        s.samples[tag] = Sample{.frame = f, .seq = e.seq, .slot = index, .control = e.control, .fill = e.fill, .legacy = e.handle, .slot_diff = slot_diff};
         while (s.samples.size() > 64) {
             s.samples.erase(s.samples.begin());
         }
@@ -860,7 +888,7 @@ nlohmann::json Report() {
                        {"histogram_largest_channel_diff", {{"0", s.histogram[0]}, {"le_1_1024", s.histogram[1]}, {"le_1_255", s.histogram[2]},
                                                            {"le_2_255", s.histogram[3]}, {"le_4_255", s.histogram[4]}, {"le_16_255", s.histogram[5]},
                                                            {"le_64_255", s.histogram[6]}, {"gt_64_255", s.histogram[7]}}}}},
-              {"aborted_recent", aborted}, {"skipped", s.skipped}, {"heatmaps", s.heatmaps},
+              {"aborted_recent", aborted}, {"skipped", s.skipped}, {"heatmaps", s.heatmaps}, {"slot_diffs", s.slot_diffs},
               {"clear_self_check", {{"probe_ok", s.probe_ok}, {"probe_mismatch_clear_did_not_reach_image", s.probe_mismatch}, {"probe_pending", s.probe_pending},
                                     {"probe_lost", s.probe_lost}, {"clear_reached_but_mask_exact", s.clear_reached_mask_exact},
                                     {"clear_reached_and_mask_changed", s.clear_reached_mask_changed}}},

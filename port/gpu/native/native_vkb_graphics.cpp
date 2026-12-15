@@ -301,6 +301,17 @@ struct PortUnit {
     std::shared_ptr<void> memo;
     /// r3g11: the input elements by (variant, layout, vertex table)
     std::map<std::vector<u64>, std::vector<Core::NativeDraw::VertexElement>> elements;
+    /// r3g12: the resolver's flat table of the unit's distinct references (object pointer -> its copy; open addressing, grown at half load)
+    std::vector<std::pair<u64, const PortObject*>> refs = std::vector<std::pair<u64, const PortObject*>>(1024);
+    u32 ref_count{};
+    /// r3g12: the variant per description words (no engine read: objects, ids, shader resource slots, fixed state, the structural fields)
+    struct VariantEntry {
+        std::vector<u64> words;
+        const void* variant{};
+        u64 key{};
+        NativeWhy refused{NativeWhy::Count}; ///< Count: accepted
+    };
+    std::unordered_map<u64, std::vector<VariantEntry>> variants;
 };
 struct PortDraw {
     std::shared_ptr<const PortUnit> unit;
@@ -6072,8 +6083,10 @@ static_assert(std::size(StaleRefNames) == static_cast<size_t>(StaleRef::Count) &
 std::array<std::array<std::atomic<u64>, static_cast<size_t>(StaleHow::Count)>, static_cast<size_t>(StaleRef::Count)> c_native_stale{};
 
 
+thread_local bool t_fresh_by_copy = false; ///< r3g12: PortResolver decides freshness from its copies (ids, generations): CheckDescNative's Fresh passes
+std::atomic<u64> c_port_sampler_gen_only{0}, c_port_variant_hits{0}, c_port_variant_misses{0};
 bool Fresh(const ObjectRef& r, StaleRef what) {
-    if (r.object == 0) {
+    if (r.object == 0 || t_fresh_by_copy) {
         return true;
     }
     const bool gen_same = Core::Vkb::ObjectPointerGen(r.object) == r.pointer_gen;
@@ -6521,7 +6534,8 @@ nlohmann::json PortReport() {
             {"draws", c_port_draws.load(std::memory_order_relaxed)}, {"word_misses", c_port_miss.load(std::memory_order_relaxed)},
             {"variant_gone", c_port_variant_gone.load(std::memory_order_relaxed)}, {"refused_at_resolve", refused},
             {"object_cache_hits", c_port_cache_hits.load(std::memory_order_relaxed)}, {"object_recopied", c_port_cache_recopied.load(std::memory_order_relaxed)},
-            {"elements_hits", c_port_elements_hits.load(std::memory_order_relaxed)}, {"flat_stages_resolved", c_port_flat_resolved.load(std::memory_order_relaxed)}, {"flat_stages_bound", c_port_flat_bound.load(std::memory_order_relaxed)}};
+            {"elements_hits", c_port_elements_hits.load(std::memory_order_relaxed)}, {"variant_hits", c_port_variant_hits.load(std::memory_order_relaxed)},
+            {"variant_misses", c_port_variant_misses.load(std::memory_order_relaxed)}, {"sampler_gen_only_accepted", c_port_sampler_gen_only.load(std::memory_order_relaxed)}, {"flat_stages_resolved", c_port_flat_resolved.load(std::memory_order_relaxed)}, {"flat_stages_bound", c_port_flat_bound.load(std::memory_order_relaxed)}};
 }
 nlohmann::json NativePathReport() {
     nlohmann::json all = nlohmann::json::object(), worker = nlohmann::json::object();
@@ -6572,10 +6586,10 @@ struct PortObjShard {
     std::unordered_map<u64, std::shared_ptr<const PortObject>> map;
 };
 std::array<PortObjShard, 16> g_port_objs;
-enum class PortKind : u8 { View, Buffer, Sampler, Fetch, Layout };
+enum class PortKind : u8 { View, Buffer, Sampler, Fetch, Layout, Shader };
 std::shared_ptr<const PortObject> PortObjectFor(u64 object, PortKind kind) {
     u64 size = kind == PortKind::View ? PortViewBytes : kind == PortKind::Buffer ? PortBufferBytes : kind == PortKind::Sampler ? PortSamplerBytes
-             : kind == PortKind::Fetch ? PortFetchBytes : PortLayoutMin;
+             : kind == PortKind::Fetch ? PortFetchBytes : kind == PortKind::Shader ? 0x18 : PortLayoutMin;
     const u32 gen = Core::Vkb::ObjectPointerGen(object);
     // (the words that can change while the generation holds, compared at every use: a buffer's V# address and rename sequence; a view's V# words, which a
     // buffer view carries for its buffer)
@@ -6641,30 +6655,79 @@ bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
     u64 t0 = now();
     // the checks and the variant: CheckDescNative with the unit's memo (each distinct object validated once), then the per-thread variant cache keyed by
     // the description's words (shaders, fetch, layout, fixed state, targets, shader resource classes): the graphics mutex only on a miss
-    if (!unit.memo) {
-        auto m = std::make_shared<UnitMemo>();
-        m->epoch = 1;
-        unit.memo = m;
+    // r3g12: the variant per unit by the description's words (no read); on a miss the checks and NativeLookup with the unit memo, freshness left to the
+    // copies below (by id; a sampler's generation-only change is the hashed generation table's churn: its id is the object's identity)
+    thread_local std::vector<u64> vw;
+    vw.clear();
+    const auto vref = [&](const ObjectRef& r) { vw.push_back(r.object), vw.push_back(r.id); };
+    vw.push_back(u64{desc.kind} | u64{desc.rtv_count} << 8 | u64{desc.vertex_count} << 16 | u64{desc.index.format} << 24 | u64{desc.index.type} << 40 |
+                 u64{desc.args_offset & 3} << 48 | u64{desc.index.view.object != 0} << 56 | u64{desc.args.object != 0} << 57);
+    vref(desc.vs), vref(desc.ps);
+    vw.push_back(desc.fetch), vw.push_back(desc.input_layout), vw.push_back(reinterpret_cast<u64>(desc.fixed));
+    for (const ObjectRef& r : desc.rtv) {
+        vref(r);
     }
-    struct MemoSwap {
-        UnitMemo* prev;
-        explicit MemoSwap(UnitMemo* m) : prev(t_unit_memo) {
-            t_unit_memo = m;
+    vref(desc.dsv);
+    if (desc.slot_set) {
+        vw.push_back(reinterpret_cast<u64>(desc.slot_set.get())), vw.push_back(desc.slot_set->hash);
+    } else {
+        for (const SlotBinding& b : SlotsOf(desc)) {
+            if (b.kind == 1) {
+                vw.push_back(u64{b.stage} << 16 | b.slot), vref(b.object);
+            }
         }
-        ~MemoSwap() {
-            t_unit_memo = prev;
+    }
+    u64 vh = 0xcbf29ce484222325ull;
+    for (const u64 x : vw) {
+        vh = (vh ^ x) * 0x100000001b3ull;
+    }
+    const PortUnit::VariantEntry* ve = nullptr;
+    if (const auto it = unit.variants.find(vh); it != unit.variants.end()) {
+        for (const auto& e : it->second) {
+            if (e.words == vw) {
+                ve = &e;
+                break;
+            }
         }
-    } memo_swap{static_cast<UnitMemo*>(unit.memo.get())};
-    const NativeSlot* slot = NativeLookup(desc, why);
-    if (slot == nullptr) {
+    }
+    if (ve == nullptr) {
+        c_port_variant_misses.fetch_add(1, std::memory_order_relaxed);
+        if (!unit.memo) {
+            auto m = std::make_shared<UnitMemo>();
+            m->epoch = 1;
+            unit.memo = m;
+        }
+        struct Swap {
+            UnitMemo* prev;
+            bool prev_fresh;
+            explicit Swap(UnitMemo* m) : prev(t_unit_memo), prev_fresh(t_fresh_by_copy) {
+                t_unit_memo = m, t_fresh_by_copy = true;
+            }
+            ~Swap() {
+                t_unit_memo = prev, t_fresh_by_copy = prev_fresh;
+            }
+        } swap{static_cast<UnitMemo*>(unit.memo.get())};
+        PortUnit::VariantEntry e;
+        e.words = vw;
+        if (const NativeSlot* slot = NativeLookup(desc, why); slot == nullptr) {
+            e.refused = why;
+        } else if (slot->plain->record) {
+            e.refused = NativeWhy::RecordStage;
+        } else {
+            e.variant = slot->plain, e.key = slot->key;
+        }
+        auto& bucket = unit.variants[vh];
+        bucket.push_back(std::move(e));
+        ve = &bucket.back();
+    } else {
+        c_port_variant_hits.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (ve->refused != NativeWhy::Count) {
         Core::C8::Bench::Add(BP::ResolveVariant, now() - t0);
-        return refuse(why);
+        return refuse(ve->refused);
     }
-    Variant* const v = slot->plain;
-    const u64 key = slot->key;
-    if (v->record) {
-        return refuse(NativeWhy::RecordStage);
-    }
+    Variant* const v = const_cast<Variant*>(static_cast<const Variant*>(ve->variant));
+    const u64 key = ve->key;
     u64 t1 = now();
     Core::C8::Bench::Add(BP::ResolveVariant, t1 - t0);
     // r3g9: a flat stage's user data layout is built here, once, from the description (as BindStage would build it at every bind)
@@ -6686,13 +6749,23 @@ bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
     }
     u64 t2 = now();
     bool ok = true;
+    NativeWhy stale = NativeWhy::Count;
+    const auto find_ref = [&](u64 object) -> std::pair<u64, const PortObject*>& {
+        const size_t mask = unit.refs.size() - 1;
+        for (size_t at = ((object >> 4) * 0x9e3779b97f4a7c15ull >> 40) & mask;; at = (at + 1) & mask) {
+            if (unit.refs[at].first == object || unit.refs[at].first == 0) {
+                return unit.refs[at];
+            }
+        }
+    };
     const auto copy = [&](u64 object, PortKind kind) -> const PortObject* {
         object = GuardedObject(object);
         if (object == 0) {
             return nullptr;
         }
-        if (const auto it = unit.index.find(object); it != unit.index.end() && (kind != PortKind::Layout || it->second->words.size() >= PortLayoutMin)) {
-            return it->second.get();
+        auto& slot = find_ref(object);
+        if (slot.first == object && (kind != PortKind::Layout || slot.second->words.size() >= PortLayoutMin)) {
+            return slot.second; // (this unit resolved it already: no lookup, no read)
         }
         std::shared_ptr<const PortObject> o = PortObjectFor(object, kind);
         if (!o) {
@@ -6700,11 +6773,39 @@ bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
             return nullptr;
         }
         const PortObject* raw = o.get();
+        const bool fresh_slot = slot.first == 0;
+        slot = {object, raw};
         unit.index[object] = std::move(o);
+        if (fresh_slot && ++unit.ref_count * 2 > unit.refs.size()) { // (grow: rehash)
+            std::vector<std::pair<u64, const PortObject*>> old(unit.refs.size() * 2);
+            old.swap(unit.refs);
+            for (const auto& [k, p] : old) {
+                if (k != 0) {
+                    find_ref(k) = {k, p};
+                }
+            }
+        }
         return raw;
     };
-    const auto view = [&](u64 object) { // a view: its resource or buffer (+ 0x30) too
-        if (const PortObject* o = copy(object, PortKind::View); o != nullptr) {
+    // the reference's freshness against its copy: the producer's id (ids are never reused); the pointer generation too, but for a sampler (the port's
+    // samplers live by id; a generation-only change there is the hashed table's churn, counted)
+    const auto checked = [&](const ObjectRef& r, PortKind kind) -> const PortObject* {
+        const PortObject* o = copy(r.object, kind);
+        if (o != nullptr && stale == NativeWhy::Count) {
+            if (r.id != 0 && o->id != r.id) {
+                stale = NativeWhy::ObjectStale;
+            } else if (o->gen != r.pointer_gen) {
+                if (kind == PortKind::Sampler && r.id != 0) {
+                    c_port_sampler_gen_only.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    stale = NativeWhy::ObjectStale;
+                }
+            }
+        }
+        return o;
+    };
+    const auto view = [&](const ObjectRef& r) { // a view: its resource or buffer (+ 0x30) too
+        if (const PortObject* o = checked(r, PortKind::View); o != nullptr) {
             u64 behind = 0;
             std::memcpy(&behind, o->words.data() + 0x30, 8);
             if (GuardedObject(behind) != 0) {
@@ -6713,28 +6814,34 @@ bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
         }
     };
     for (u32 cb = 0; cb < 8; ++cb) {
-        view(desc.rtv[cb].object);
+        if (cb < desc.rtv_count || cb == 7) {
+            view(desc.rtv[cb]);
+        }
     }
-    view(desc.dsv.object);
+    view(desc.dsv);
+    checked(desc.vs, PortKind::Shader), checked(desc.ps, PortKind::Shader);
     copy(desc.fetch, PortKind::Fetch), copy(desc.input_layout, PortKind::Layout); // (the canonical record's flat identity words)
-    copy(desc.index.view.object, PortKind::Buffer);
-    copy(desc.args.object, PortKind::Buffer);
+    checked(desc.index.view, PortKind::Buffer);
+    checked(desc.args, PortKind::Buffer);
     for (u32 i = 0; i < static_cast<u32>(desc.vertex_count) && i < desc.vertex.size(); ++i) {
-        copy(desc.vertex[i].buffer.object, PortKind::Buffer);
+        checked(desc.vertex[i].buffer, PortKind::Buffer);
     }
     for (const SlotBinding& b : SlotsOf(desc)) {
         if (b.kind == 1) {
-            view(b.object.object);
+            view(b.object);
         } else if (b.kind == 2) {
-            copy(b.object.object, PortKind::Sampler);
+            checked(b.object, PortKind::Sampler);
         } else if (b.kind == 3 && b.cb.kind == ConstRange::Kind::Engine) {
-            copy(b.cb.buffer.object, PortKind::Buffer);
+            checked(b.cb.buffer, PortKind::Buffer);
         }
     }
     u64 t3 = now();
     Core::C8::Bench::Add(BP::ResolveCopy, t3 - t2);
     if (!ok) {
         return refuse(NativeWhy::Unsupported);
+    }
+    if (stale != NativeWhy::Count) {
+        return refuse(stale);
     }
     auto pd = std::make_shared<PortDraw>();
     pd->unit = unit_, pd->variant = v, pd->key = key, pd->flat = std::move(flat);
