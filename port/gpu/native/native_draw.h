@@ -240,6 +240,8 @@ struct FixedInputs {
 [[nodiscard]] const VkbVulkan::FixedState* FixedStateOf(u64 ctx, std::array<u64, 24>* key);
 /// C8b: this thread's pending in-place Map (and texture Map) is taken now, as the next captured draw would take it
 void FlushPendingMaps();
+/// C8b: draws this thread's capture hook (TakeDraw) has taken so far. A native pass samples it before and after: any rise is a legacy capture inside the pass.
+[[nodiscard]] u64 ThreadCapturedDraws();
 /// V4: the fetch shader of the vertex shader `vs` with the bound input layout (its fetch object, + 0x30 its code), 0 when there is none
 [[nodiscard]] u64 FetchObjectOf(u64 ctx, u64 vs);
 /// V4: element `element` of the bound input layout as the vertex buffer table describes it (the engine's V#, decoded): where its data starts, how many bytes the buffer has from

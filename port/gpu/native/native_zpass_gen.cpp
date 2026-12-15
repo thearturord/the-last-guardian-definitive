@@ -2452,7 +2452,7 @@ struct DPlan {
     bool scanned{false};
     bool no_work{false}; // desc + 0x480 + type * 0x18 is zero: the function does nothing at all
     bool any_mesh{false};
-    bool c8{false};                    // C8: the decal family is selected (TLG_C8_MODE): the original calls this run reaches are counted (Core::C8::NoteLegacy)
+    s32 c8_scope{-1};                  // C8: the decal family is selected (TLG_C8_MODE): the Core::C8::LegacyScope the original calls of this run count in (-1: none)
     DRefObserver* observer{nullptr};   // C8c verify: the reference run notes its issued draws here
     std::vector<const char*> reasons;
     u64 render_device{0}, ctx{0}, view{0}, a3{0}, a4{0}, desc{0};
@@ -2686,8 +2686,8 @@ void GenerateDecal(Target& t, const DPlan& plan) {
     const u64 rd = plan.render_device, desc = plan.desc;
     // C8: the original calls of a selected instance are counted where they are made (the bypassed sites of the native pass)
     const auto note = [&](Core::C8::LegacyKind kind) {
-        if (plan.c8 && t.live) {
-            Core::C8::NoteLegacy(Core::C8::Pass::Decal, kind);
+        if (plan.c8_scope >= 0 && t.live) {
+            Core::C8::NoteLegacy(Core::C8::Pass::Decal, kind, 1, static_cast<Core::C8::LegacyScope>(plan.c8_scope));
         }
     };
     const bool wide_state = plan.type == 10 || plan.type == 7; // the loop's two state object families
@@ -2719,9 +2719,11 @@ void GenerateDecal(Target& t, const DPlan& plan) {
     t.Set<u8>(0x46ec, 1);
     t.Set<u64>(0x68, 0);
     const u64 object_list = R<u64>(R<u64>(Global(GlobalContext)) + 0x38);
+    note(Core::C8::LegacyKind::HandleLookup);
     HandleLookup(rd, R<u64>(object_list + 0x50)); // the loop calls it for its side effect (the render data of the default object)
     u64 last_view_data = 0; // the render data the last view_of call read its view from (a word the engine's other threads can replace: tagged for the verify compare)
     const auto view_of = [&](u64 object) -> u64 {
+        note(Core::C8::LegacyKind::HandleLookup);
         const u64 data = HandleLookup(rd, object);
         last_view_data = data;
         return data != 0 ? R<u64>(data + 0x48) : 0;
@@ -2749,6 +2751,7 @@ void GenerateDecal(Target& t, const DPlan& plan) {
         t.Set<u64>(0x368, buffer_b);
     }
     const float scale = (plan.flags & 2) != 0 ? 1.0f : 0.0f;
+    note(Core::C8::LegacyKind::ForwardPrologue); // (either form; the port's form makes its own lookups, not counted one by one)
     if (NativePrologueOn() && R<u64>(rd + 0x2d8) == plan.ctx) {
         Timed(CallId::ForwardPrologue, [&] { ForwardPrologueNative(t, rd, plan.view, desc, 0); });
     } else if (t.live) {
@@ -2806,6 +2809,7 @@ void GenerateDecal(Target& t, const DPlan& plan) {
                 view_d = view_of(object);
                 data_d = last_view_data;
             }
+            note(Core::C8::LegacyKind::HandleLookup);
             const u64 data_e = HandleLookup(rd, R<u64>(R<u64>(d + 0x218) + p * 8));
             if (data_e == 0) {
                 continue;
@@ -2969,6 +2973,7 @@ struct C8DecalDraw {
     u64 blend{};      // the blend state object of the draw
     u64 vs{}, ps{};
     u32 instances{};  // as the backend counts them (at least 1)
+    s32 raw_instances{}; // record + 0x14 as the loop leaves it in ctx + 0x4724 (the engine counters add it unclamped)
 };
 
 struct C8FixedEntry {
@@ -3011,7 +3016,7 @@ struct C8DecalState {
     std::atomic<bool> disabled{false}; // a native draw failed inside a pass: the family stays on the original path until restart
     std::atomic<u64> built{0}, built_draws{0}, native_passes{0}, native_draws{0}, submit_failed{0};
     std::atomic<u64> cache_hits{0}, cache_misses{0}, cache_resets{0}, variant_null{0};
-    std::atomic<u64> ref_issued{0}, ref_captured{0}, verify_described{0}, verify_describe_refused{0}, verify_unresolved_draws{0};
+    std::atomic<u64> ref_issued{0}, ref_captured{0}, verify_described{0}, verify_describe_refused{0}, verify_unresolved_draws{0}, verify_variant_missing{0};
     std::atomic<u64> adapter_find_variant{0}, adapter_default_lookup{0}, adapter_frame_ring{0}, adapter_frame_ring_null{0}, adapter_update_subresource{0};
     std::array<std::atomic<u64>, 16> kind_views{}, kind_native{};
 };
@@ -3074,7 +3079,7 @@ u64 C8DecalVariant(u64 rd, u64 d, u64& vs, u64& ps) {
     }
     c.cache_misses.fetch_add(1, std::memory_order_relaxed);
     c.adapter_find_variant.fetch_add(1, std::memory_order_relaxed);
-    Core::C8::NoteLegacy(Core::C8::Pass::Decal, Core::C8::LegacyKind::FindVariant); // (adapter)
+    Core::C8::NoteAdapter(Core::C8::Pass::Decal, Core::C8::AdapterKind::FindVariant); // (an adapter, not a leak: the legacy counters are the bypass gate)
     std::array<s32, 2> token{0, 0};
     const u64 variant = Timed(CallId::FindVariant, [&] {
         return reinterpret_cast<u64(PS4_SYSV_ABI*)(u64, u64, u32, u32, u32, void*, u64)>(Global(FunctionFindVariant))(rd + 1000, d, 0, 0, 0, token.data(), 0);
@@ -3084,11 +3089,16 @@ u64 C8DecalVariant(u64 rd, u64 d, u64& vs, u64& ps) {
         return 0;
     }
     vs = R<u64>(variant + 8), ps = R<u64>(variant + 0x18);
+    if (vs == 0 || R<u64>(vs + 0x420) != 0) {
+        return variant; // not cached: a pair without a plain vertex shader (still loading, or a special stage) is asked again next time, as the loop asks every draw
+    }
     std::scoped_lock lock{c.mutex};
     if (c.variants.size() >= 4096) {
         c.variants.clear(); // (bounded: effect objects come and go with the stage)
         c.cache_resets.fetch_add(1, std::memory_order_relaxed);
     }
+    // The selection words are read again after the search on purpose: FUN_01c822c0 may store its answer in the material (+ 0x1d0), and the next lookup's
+    // pre-call words must equal what the entry holds. (The contract's "variant-list generation" (E5) is replaced by this selection hash.)
     c.variants[d] = {id, gen, C8DecalSelection(d), variant, vs, ps, Core::Vkb::ObjectPointerGen(vs), Core::Vkb::ObjectPointerGen(ps)};
     return variant;
 }
@@ -3372,6 +3382,7 @@ bool C8BuildDecalPass(const DPlan& plan, C8DecalPass& out) {
             C8DecalDraw& dr = out.draws[out.count++];
             dr.step = s, dr.blend = blend, dr.vs = vs, dr.ps = ps;
             dr.instances = std::max(static_cast<u32>(instances), 1u);
+            dr.raw_instances = instances;
             G::DrawDesc& dd = dr.desc;
             dd.Clear();
             dd.kind = 1;
@@ -3439,16 +3450,26 @@ void C8DecalBegin(const DPlan& plan) {
     }
     const u64 object_list = R<u64>(R<u64>(Global(GlobalContext)) + 0x38);
     C8D().adapter_default_lookup.fetch_add(1, std::memory_order_relaxed);
+    Core::C8::NoteAdapter(Core::C8::Pass::Decal, Core::C8::AdapterKind::DefaultLookup);
     HandleLookup(plan.render_device, R<u64>(object_list + 0x50));
 }
 
+/// What C8DecalEnd does outside the device context words: written in a live run, only reported in a dry run (verify).
+struct C8BoundaryDevice {
+    s32 rd10_add{0}, rd14_add{0};  // renderDev + 0x10 / + 0x14 (draws, 2 x instances)
+    u32 stamp{0};                  // the last-use stamp (ctx + 0x47ac) put at + 0x2c of every object in `stamped`
+    std::vector<u64> stamped;      // raster, depth-stencil, then each distinct vertex shader, pixel shader and blend object of the draws, in draw order
+    u64 fwd_block_hash{0};         // the bytes of the user table block (ctx + 0x13048 / 0x13070 point at it)
+};
+
 /// The boundary after the native draws (once per pass): the state the loop leaves in the device context and the engine objects for the passes after it
 /// (contract section 4, E1 .. E9). The draws themselves read none of it. `emitted`: the draws DrawNative took.
-void C8DecalEnd(const DPlan& plan, const C8DecalPass& pass, u32 emitted) {
+/// `t`: the target of the context words. Live: the device context. Dry (verify; `dry` true): a private copy of the context taken before the reference ran; the engine
+/// calls (frame ring, UpdateSubresource), the device words and the object stamps are not made or written but reported in `dev`, and the table pointers are not
+/// written (a fresh ring block has a fresh address: its content is reported instead).
+void C8DecalEnd(const DPlan& plan, const C8DecalPass& pass, u32 emitted, Target& t, bool dry, C8BoundaryDevice& dev) {
     const u64 rd = plan.render_device, ctx = plan.ctx;
-    Target t;
-    t.live = true;
-    t.base = reinterpret_cast<u8*>(ctx);
+    dev = C8BoundaryDevice{};
     const auto raster_object = [&](u64 object) {
         if (t.Get<u64>(0x46c8) != object) {
             t.Set<u64>(0x46c8, object);
@@ -3477,32 +3498,40 @@ void C8DecalEnd(const DPlan& plan, const C8DecalPass& pass, u32 emitted) {
     // E8: the forward prologue's user tables (0x13048 pixel, 0x13070 vertex) and their capacities persist after the pass: a fresh frame-ring block with the same bytes
     // (adapter: the engine's frame allocator). Its shader resource slots are wiped by the epilogue and not written.
     {
-        const u64 holder = R<u64>(Global(GlobalDeviceHolder));
-        u8* block = reinterpret_cast<u8*>(reinterpret_cast<u64(PS4_SYSV_ABI*)(u64, u64, u64)>(Global(FunctionAllocFrameGarlic))(R<u64>(holder + 0x10238), 0x340, 4));
-        C8D().adapter_frame_ring.fetch_add(1, std::memory_order_relaxed);
         if (t.Get<u32>(0x13088) < 2) {
             t.Set<u32>(0x13088, 2);
         }
         if (t.Get<u32>(0x13060) < 2) {
             t.Set<u32>(0x13060, 2);
         }
-        if (block != nullptr) {
-            std::memcpy(block, pass.fwd_block.data(), pass.fwd_block.size());
-            t.Set<u64>(0x13070, reinterpret_cast<u64>(block));
-            t.Set<u64>(0x13048, reinterpret_cast<u64>(block));
-        } else {
-            C8D().adapter_frame_ring_null.fetch_add(1, std::memory_order_relaxed);
+        dev.fwd_block_hash = Core::C8::Hash64(pass.fwd_block.data(), pass.fwd_block.size());
+        if (!dry) {
+            const u64 holder = R<u64>(Global(GlobalDeviceHolder));
+            u8* block = reinterpret_cast<u8*>(reinterpret_cast<u64(PS4_SYSV_ABI*)(u64, u64, u64)>(Global(FunctionAllocFrameGarlic))(R<u64>(holder + 0x10238), 0x340, 4));
+            C8D().adapter_frame_ring.fetch_add(1, std::memory_order_relaxed);
+            Core::C8::NoteAdapter(Core::C8::Pass::Decal, Core::C8::AdapterKind::FrameRing);
+            if (block != nullptr) {
+                std::memcpy(block, pass.fwd_block.data(), pass.fwd_block.size());
+                t.Set<u64>(0x13070, reinterpret_cast<u64>(block));
+                t.Set<u64>(0x13048, reinterpret_cast<u64>(block));
+            } else {
+                C8D().adapter_frame_ring_null.fetch_add(1, std::memory_order_relaxed);
+            }
         }
     }
     // E6: renderDev + 0x3990 holds the last primitive's block and the buffer at renderDev + 0x3b80 was last updated from it: one update with the same bytes
     // (adapter). With no primitive updated the loop wrote only the pass part and made no update.
-    std::memcpy(reinterpret_cast<void*>(rd + DecalStageBase), pass.block.data(), DecalStageBytes);
+    if (!dry) {
+        std::memcpy(reinterpret_cast<void*>(rd + DecalStageBase), pass.block.data(), DecalStageBytes);
+    }
     if (pass.updated) {
-        C8D().adapter_update_subresource.fetch_add(1, std::memory_order_relaxed);
-        Core::C8::NoteLegacy(Core::C8::Pass::Decal, Core::C8::LegacyKind::UpdateSubresource); // (adapter)
-        Timed(CallId::DecalUpdate, [&] {
-            reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u64, u64)>(R<u64>(R<u64>(ctx) + 0xd0))(ctx, R<u64>(rd + 0x3b80), 0, 0, rd + DecalStageBase, 0, 0);
-        });
+        if (!dry) {
+            C8D().adapter_update_subresource.fetch_add(1, std::memory_order_relaxed);
+            Core::C8::NoteAdapter(Core::C8::Pass::Decal, Core::C8::AdapterKind::UpdateSubresource);
+            Timed(CallId::DecalUpdate, [&] {
+                reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u64, u64)>(R<u64>(R<u64>(ctx) + 0xd0))(ctx, R<u64>(rd + 0x3b80), 0, 0, rd + DecalStageBase, 0, 0);
+            });
+        }
         // The per-primitive words the loop writes at every updated primitive (idempotent: their last value)
         t.Set<u64>(0x58, 0);
         t.Set<u64>(0x60, 0x39);
@@ -3512,8 +3541,8 @@ void C8DecalEnd(const DPlan& plan, const C8DecalPass& pass, u32 emitted) {
         }
     }
     if (pass.drew) {
-        // E2: the shader pair of the last primitive with a variant, reference counted once (the pass's pair is released, the last one counted); the dirty bits as
-        // the loop's SetShader calls left them
+        // E2: the shader pair of the last primitive with a variant, reference counted once (the pass's pair is released, the last one counted; a dry target counts
+        // nothing); the dirty bits as the loop's SetShader calls left them
         SetShader(t, 0x4698, pass.last_vs, 1);
         SetShader(t, 0x4690, pass.last_ps, 2);
         t.Or8(0x46a0, static_cast<u8>((pass.vs_changed ? 1 : 0) | (pass.ps_changed ? 2 : 0)));
@@ -3534,30 +3563,31 @@ void C8DecalEnd(const DPlan& plan, const C8DecalPass& pass, u32 emitted) {
     if (emitted != 0) {
         // E3: PrepareDrawSideEffects of the inline draws, once: 0x47a0, the first vertex shadows of the last vertex shader, the last-use stamps of every state object
         // and shader the pass drew with
-        W<u32>(ctx + 0x47a0, 0);
-        if (const u64 vs = R<u64>(ctx + 0x4698); vs != 0) {
+        t.Set<u32>(0x47a0, 0);
+        if (const u64 vs = t.Get<u64>(0x4698); vs != 0) {
             const u32 vertex_location = R<u8>(vs + 0x30 + 0xe8);
             const u32 instance_location = R<u8>(vs + 0x30 + 0xe9);
             if (vertex_location == 0) {
-                W<u32>(ctx + 0x4764 + 2 * 4, 0);
+                t.Set<u32>(0x4764 + 2 * 4, 0);
             } else {
-                W<u32>(ctx + 0x472c + 2 * 4, R<u32>(ctx + 0x479c));
-                W<u32>(ctx + 0x4764 + 2 * 4, vertex_location);
+                t.Set<u32>(0x472c + 2 * 4, t.Get<u32>(0x479c));
+                t.Set<u32>(0x4764 + 2 * 4, vertex_location);
             }
             if (instance_location == 0) {
-                W<u32>(ctx + 0x4780 + 2 * 4, 0);
+                t.Set<u32>(0x4780 + 2 * 4, 0);
             } else {
-                W<u32>(ctx + 0x4748 + 2 * 4, R<u32>(ctx + 0x47a0));
-                W<u32>(ctx + 0x4780 + 2 * 4, instance_location);
+                t.Set<u32>(0x4748 + 2 * 4, t.Get<u32>(0x47a0));
+                t.Set<u32>(0x4780 + 2 * 4, instance_location);
             }
         }
-        const u32 stamp = R<u32>(ctx + 0x47ac);
-        std::vector<u64> stamped;
-        stamped.reserve(8);
+        dev.stamp = t.Get<u32>(0x47ac);
+        dev.stamped.reserve(8);
         const auto stamp_object = [&](u64 object) {
-            if (object != 0 && std::find(stamped.begin(), stamped.end(), object) == stamped.end()) {
-                stamped.push_back(object);
-                W<u32>(object + 0x2c, stamp);
+            if (object != 0 && std::find(dev.stamped.begin(), dev.stamped.end(), object) == dev.stamped.end()) {
+                dev.stamped.push_back(object);
+                if (!dry) {
+                    W<u32>(object + 0x2c, dev.stamp);
+                }
             }
         };
         stamp_object(pass.raster);
@@ -3569,14 +3599,18 @@ void C8DecalEnd(const DPlan& plan, const C8DecalPass& pass, u32 emitted) {
             stamp_object(dr.vs);
             stamp_object(dr.ps);
             stamp_object(dr.blend);
-            ctx_vertices += dr.instances * dr.desc.count;
-            triangles += static_cast<s32>(dr.instances) * 2;
+            ctx_vertices += static_cast<u32>(dr.raw_instances) * dr.desc.count; // (TakeDrawImpl: ctx + 0x38 += ctx + 0x4724 * count, unclamped)
+            triangles += dr.raw_instances * 2;                                  // (the loop: renderDev + 0x14 += instances * 2)
         }
         // E1: the counters, with the sums of the emitted draws: the context's (ctx + 0x30 draws, + 0x38 instances x vertices) and the device's (+ 0x10, + 0x14)
-        W<u32>(ctx + 0x30, R<u32>(ctx + 0x30) + emitted);
-        W<u32>(ctx + 0x38, R<u32>(ctx + 0x38) + ctx_vertices);
-        W<s32>(rd + 0x10, R<s32>(rd + 0x10) + static_cast<s32>(emitted));
-        W<s32>(rd + 0x14, R<s32>(rd + 0x14) + triangles);
+        t.Set<u32>(0x30, t.Get<u32>(0x30) + emitted);
+        t.Set<u32>(0x38, t.Get<u32>(0x38) + ctx_vertices);
+        dev.rd10_add = static_cast<s32>(emitted);
+        dev.rd14_add = triangles;
+        if (!dry) {
+            W<s32>(rd + 0x10, R<s32>(rd + 0x10) + dev.rd10_add);
+            W<s32>(rd + 0x14, R<s32>(rd + 0x14) + dev.rd14_add);
+        }
     }
     // E9: the epilogue: every shader resource slot of both stages zero (TransparentListPass's next Batch, the composite and FurShells set only their own), and the
     // raster state the loop leaves when a mesh entered
@@ -3590,12 +3624,69 @@ void C8DecalEnd(const DPlan& plan, const C8DecalPass& pass, u32 emitted) {
     }
 }
 
+/// C8c verify of the boundary: the device context words C8DecalEnd writes (and the counters it adds to), in a fixed order. Not compared (and why):
+///  - the shader objects' reference counts (+ 8): the dry run cannot apply them without changing the engine's objects, and the loop's per-draw add / release pairs
+///    are not observable afterwards; the slot words (0x4698 / 0x4690, the pointers) are compared;
+///  - the table pointers 0x13048 / 0x13070: a fresh ring block per pass on each side (address-free rule); their equality and the block's bytes are compared;
+///  - renderDev + 0x3b80's V# and generation (renamed by UpdateSubresource to a new ring address); the block's bytes at renderDev + 0x3990 are compared;
+///  - the begin boundary's target flags and stamps (idempotent, and applied again by the next captured draw with new targets).
+struct C8BoundaryWord {
+    u32 offset, size;
+};
+constexpr std::array<C8BoundaryWord, 35> C8BoundaryWords = {{
+    {0x46c8, 8}, {0x46d8, 1}, {0x46f0, 8}, {0x46f8, 8}, {0x4700, 8}, {0x4708, 4}, {0x470c, 1}, {0x46e0, 8}, {0x46e8, 4}, {0x46ec, 1}, {0x68, 8},   {0x2e0, 8},
+    {0x2e8, 8},  {0x360, 8}, {0x368, 8},  {0x13060, 4}, {0x13088, 4}, {0x58, 8},  {0x60, 8},   {0x4480, 4}, {0x447c, 1}, {0x4698, 8}, {0x4690, 8}, {0x46a0, 1},
+    {0x4724, 4}, {0x4470, 8}, {0x4478, 4}, {0x479c, 4}, {0x47a0, 4}, {0x4734, 4}, {0x476c, 4}, {0x4750, 4}, {0x4788, 4}, {0x30, 4},  {0x38, 4},
+}};
+constexpr u32 C8TagDevice = 0x80000000u, C8TagSpecial = 0x40000000u;
+
+/// One boundary entry: the word's tag in the high half (context offset; | C8TagDevice for a render device word; | C8TagSpecial for a hash or a stamp), the low
+/// 32 bits of a hash of its bytes (the value itself for words of 4 bytes or less)
+Core::C8::SideEffect C8Effect(u32 tag, const void* bytes, u32 size) {
+    u32 low = 0;
+    if (size <= 4) {
+        std::memcpy(&low, bytes, size);
+    } else {
+        low = static_cast<u32>(Core::C8::Hash64(bytes, size));
+    }
+    return {Core::C8::Effect::Other, (u64{tag} << 32) | low};
+}
+
+/// The boundary entries of one side. `words`: the context words after the pass (the live context for the reference, the dry copy for the candidate).
+/// `block`: renderDev + 0x3990's bytes after the pass; `rd10_add` / `rd14_add`: the device counters' increase; `tables_hash`: the user table block's bytes,
+/// `tables_same`: 0x13048 and 0x13070 hold the same block; `stamped` / `stamp_of`: the stamp each listed object holds after the pass.
+template <class StampOf>
+void C8BoundaryEffects(const u8* words, const u8* block, s32 rd10_add, s32 rd14_add, u64 tables_hash, bool tables_same, const std::vector<u64>& stamped,
+                       StampOf&& stamp_of, std::vector<Core::C8::SideEffect>& out) {
+    out.clear();
+    for (const C8BoundaryWord& w : C8BoundaryWords) {
+        out.push_back(C8Effect(w.offset, words + w.offset, w.size));
+    }
+    out.push_back(C8Effect(C8TagSpecial | 0x580, words + 0x580, 0x800)); // E9: both stages' shader resource tables
+    out.push_back(C8Effect(C8TagDevice | 0x10, &rd10_add, 4));             // E1
+    out.push_back(C8Effect(C8TagDevice | 0x14, &rd14_add, 4));
+    out.push_back(C8Effect(C8TagDevice | DecalStageBase, block, DecalStageBytes)); // E6
+    out.push_back(C8Effect(C8TagSpecial | 0x13048, &tables_hash, 8));               // E8
+    const u32 same = tables_same ? 1 : 0;
+    out.push_back(C8Effect(C8TagSpecial | 0x13070, &same, 4));
+    for (u32 i = 0; i < stamped.size(); ++i) { // E3
+        const u32 stamp = stamp_of(i);
+        out.push_back(C8Effect(C8TagSpecial | 0x2c0000 | i, &stamp, 4));
+    }
+}
+
 enum class C8PilotResult : u8 { Refused, Executed, Failed };
 
-/// Pilot: the pass through the typed backend entry. Refused (`why` set): a draw the backend would not take; nothing happened. Executed: every draw issued and the
-/// boundary applied. Failed: a draw was refused after the first one was issued (the rest are not issued, never again; the family is switched off).
-C8PilotResult C8DecalPilot(const DPlan& plan, const C8DecalPass& pass, const char*& why) {
+/// Pilot: the pass through the typed backend entry.
+///  Refused (`why` set): a draw the backend would not take, found before any draw was issued; the caller runs the whole pass on the original path this frame.
+///    (The begin boundary may have run: it is idempotent and the original path does the same.)
+///  Executed: every draw issued and the end boundary applied.
+///  Failed: the backend dropped or refused a draw after the first was issued; the rest are never issued, the end boundary is applied for the whole pass and the
+///    family is switched off.
+/// `emitted`: the draws the backend took.
+C8PilotResult C8DecalPilot(const DPlan& plan, const C8DecalPass& pass, const char*& why, u32& emitted) {
     namespace G = Core::Vkb::Graphics;
+    emitted = 0;
     for (u32 i = 0; i < pass.count; ++i) {
         G::NativeWhy w{};
         if (!G::CanDrawNative(pass.draws[i].desc, &w)) {
@@ -3603,13 +3694,19 @@ C8PilotResult C8DecalPilot(const DPlan& plan, const C8DecalPass& pass, const cha
             return C8PilotResult::Refused;
         }
     }
+    const u64 captured_before = Core::NativeDraw::ThreadCapturedDraws(); // capture-hook leak gate (must not move inside a native pass)
     C8DecalBegin(plan);
     const G::Site site{.ghidra = DecalDrawSite, .family = static_cast<u8>(Core::C8::Pass::Decal)};
-    u32 emitted = 0;
     bool failed = false;
     const u64 submit_failed_before = G::NativeSubmitFailed();
     for (u32 i = 0; i < pass.count; ++i) {
         if (!G::DrawNative(pass.draws[i].desc, site)) {
+            if (emitted == 0) {
+                // refused before anything was issued (nothing was done): the original path takes the whole pass
+                G::NativeWhy w{};
+                why = G::CanDrawNative(pass.draws[i].desc, &w) ? "vkb_refused_at_draw" : C8WhyName(w);
+                return C8PilotResult::Refused;
+            }
             failed = true;
             break;
         }
@@ -3619,7 +3716,15 @@ C8PilotResult C8DecalPilot(const DPlan& plan, const C8DecalPass& pass, const cha
             break;
         }
     }
-    C8DecalEnd(plan, pass, emitted);
+    C8BoundaryDevice dev;
+    Target t;
+    t.live = true;
+    t.base = reinterpret_cast<u8*>(plan.ctx);
+    C8DecalEnd(plan, pass, emitted, t, false, dev);
+    if (const u64 leaked = Core::NativeDraw::ThreadCapturedDraws() - captured_before; leaked != 0) {
+        // a draw went through the context capture hook inside the native pass: counted against the bypass gate (legacy_calls_on_native_instances)
+        Core::C8::NoteLegacy(Core::C8::Pass::Decal, Core::C8::LegacyKind::Recapture, leaked, Core::C8::LegacyScope::NativeInstance);
+    }
     C8D().native_draws.fetch_add(emitted, std::memory_order_relaxed);
     if (failed) {
         C8D().submit_failed.fetch_add(1, std::memory_order_relaxed);
@@ -3631,13 +3736,22 @@ C8PilotResult C8DecalPilot(const DPlan& plan, const C8DecalPass& pass, const cha
 }
 
 /// Verify: the reference pass's records (from the backend's sink) and the candidate's (DescribeNative now, after the reference made any variant the backend lacked),
-/// paired by primitive. A reference draw the sink did not get, or a candidate draw the backend would not describe, drops the pair and marks both records unresolved
-/// (never a match). A draw only one side has stays (missing / extra). Both go to the checker.
-void C8DecalCompare(const C8DecalPass& cand, const Core::C8::PassRecord& ref, const DRefObserver& obs, const Core::C8::PassIdentity& id) {
+/// paired by primitive, plus both sides' boundary entries (`ref_effects`, `cand_effects`). Then both go to the checker.
+///  - A reference draw the sink did not get drops the pair: unresolved (never a match).
+///  - A candidate draw the backend would not describe: VariantMissing means the candidate's variant key differs from every variant the reference made (wrong fixed
+///    state, targets or SRV classes): a placeholder record (no program keys, the state words with an unknown variant key) stands in for it, so the pair is a
+///    mismatch; unless the reference also dropped that draw (unresolved). Any other refusal (ObjectStale, SlotMissing ...) is unresolved.
+///  - A draw only one side has stays (missing / extra).
+/// True: every candidate draw was described (the instance is eligible); false: the instance counts as a fallback (vkb_describe_refused).
+bool C8DecalCompare(const C8DecalPass& cand, const Core::C8::PassRecord& ref, const DRefObserver& obs, const Core::C8::PassIdentity& id,
+                    std::vector<Core::C8::SideEffect>&& ref_effects, std::vector<Core::C8::SideEffect>&& cand_effects) {
+    namespace G = Core::Vkb::Graphics;
     C8DecalState& c = C8D();
     Core::C8::PassRecord ref_out, cand_out;
     ref_out.id = id;
     cand_out.id = id;
+    ref_out.effects = std::move(ref_effects);
+    cand_out.effects = std::move(cand_effects);
     const auto put = [](Core::C8::PassRecord& out, const Core::C8::DrawRecord& src) {
         Core::C8::DrawRecord& r = out.draws.emplace_back(src);
         r.epoch = out.id.epoch;
@@ -3647,7 +3761,7 @@ void C8DecalCompare(const C8DecalPass& cand, const Core::C8::PassRecord& ref, co
         r.ordinal = static_cast<u32>(out.draws.size() - 1);
     };
     thread_local Core::C8::DrawRecord described;
-    bool unresolved = false;
+    bool unresolved = false, described_all = true;
     size_t i = 0, j = 0, k = 0; // i: the reference's issued draws, k: its records, j: the candidate's draws
     while (i < obs.steps.size() || j < cand.count) {
         const u32 rs = i < obs.steps.size() ? obs.steps[i] : ~0u;
@@ -3655,26 +3769,42 @@ void C8DecalCompare(const C8DecalPass& cand, const Core::C8::PassRecord& ref, co
         const bool take_ref = rs != ~0u && rs <= cs;
         const bool take_cand = cs != ~0u && cs <= rs;
         const Core::C8::DrawRecord* r = nullptr;
+        bool ref_dropped = false; // issued, but the sink got no record
         if (take_ref) {
             if (obs.captured[i] != 0 && k < ref.draws.size()) {
                 r = &ref.draws[k];
             }
+            ref_dropped = obs.captured[i] == 0;
             k += obs.captured[i] != 0 ? 1 : 0;
             ++i;
         }
-        bool have_cand = false;
+        bool have_cand = false, placeholder = false;
         if (take_cand) {
+            const G::DrawDesc& dd = cand.draws[j].desc;
             described = Core::C8::DrawRecord{};
-            have_cand = Core::Vkb::Graphics::DescribeNative(cand.draws[j].desc, described);
+            have_cand = G::DescribeNative(dd, described);
             (have_cand ? c.verify_described : c.verify_describe_refused).fetch_add(1, std::memory_order_relaxed);
+            if (!have_cand) {
+                described_all = false;
+                G::NativeWhy w{};
+                if (!G::CanDrawNative(dd, &w) && w == G::NativeWhy::VariantMissing && !ref_dropped) {
+                    described = Core::C8::DrawRecord{};
+                    const std::array<u32, 8> words = {dd.kind, dd.count, dd.first, 0u, dd.instances, dd.rtv_count, 0xffffffffu, 0xffffffffu};
+                    described.SetState(words.data(), static_cast<u32>(words.size()));
+                    described.args = {dd.count, dd.instances, dd.first};
+                    placeholder = true;
+                    c.verify_variant_missing.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
             ++j;
         }
-        if (take_ref && take_cand && r != nullptr && have_cand) {
+        const bool cand_record = have_cand || placeholder;
+        if (take_ref && take_cand && r != nullptr && cand_record) {
             put(ref_out, *r);
             put(cand_out, described);
         } else if (take_ref && !take_cand && r != nullptr) {
             put(ref_out, *r);
-        } else if (take_cand && !take_ref && have_cand) {
+        } else if (take_cand && !take_ref && cand_record) {
             put(cand_out, described);
         } else {
             unresolved = true;
@@ -3688,6 +3818,7 @@ void C8DecalCompare(const C8DecalPass& cand, const Core::C8::PassRecord& ref, co
     cand_out.unresolved = unresolved;
     Core::C8::Submit(Core::C8::Side::Reference, std::move(ref_out));
     Core::C8::Submit(Core::C8::Side::Candidate, std::move(cand_out));
+    return described_all;
 }
 
 nlohmann::json C8DecalReport() {
@@ -3712,7 +3843,8 @@ nlohmann::json C8DecalReport() {
             {"pilot_submit_failed", v(c.submit_failed)},
             {"variant_cache", {{"entries", cached}, {"hits", v(c.cache_hits)}, {"misses", v(c.cache_misses)}, {"resets", v(c.cache_resets)}, {"no_variant", v(c.variant_null)}}},
             {"verify", {{"reference_draws_issued", v(c.ref_issued)}, {"reference_draws_captured", v(c.ref_captured)}, {"candidate_draws_described", v(c.verify_described)},
-                        {"candidate_draws_refused", v(c.verify_describe_refused)}, {"draws_unresolved", v(c.verify_unresolved_draws)}}},
+                        {"candidate_draws_refused", v(c.verify_describe_refused)}, {"candidate_variant_missing_as_mismatch", v(c.verify_variant_missing)},
+                        {"draws_unresolved", v(c.verify_unresolved_draws)}}},
             {"adapters", {{"find_variant", v(c.adapter_find_variant)}, {"default_lookup", v(c.adapter_default_lookup)}, {"frame_ring", v(c.adapter_frame_ring)},
                           {"frame_ring_null", v(c.adapter_frame_ring_null)}, {"update_subresource", v(c.adapter_update_subresource)}}},
             {"views_by_kind", kinds}};
@@ -6978,6 +7110,7 @@ bool HandleDecal(u64 render_device, u64 view, u64 a3, u64 a4, u64 desc, u32 flag
         if (c8) {
             Core::C8::Fallback(Core::C8::Pass::Decal, Core::C8::Reason::EmptyView);
             Core::C8::NoteCoverage(Core::C8::Pass::Decal, kind_slot, 0, false, 0);
+            Core::C8::NoteLegacy(Core::C8::Pass::Decal, Core::C8::LegacyKind::EngineLoop, 1, Core::C8::LegacyScope::Fallback);
         }
         run_loop(); // the engine's function does nothing for an empty list
         return true;
@@ -7000,21 +7133,25 @@ bool HandleDecal(u64 render_device, u64 view, u64 a3, u64 a4, u64 desc, u32 flag
             why = pass.reason != nullptr ? pass.reason : Core::C8::Reason::BuildError;
         }
         if (why == nullptr && pilot) {
-            // Pilot: the candidate draws, the legacy producer and the per-draw context capture do not run
+            // Pilot: the candidate draws; the legacy producer and the per-draw context capture do not run. Any original call this instance still made would count in
+            // the NativeInstance scope (the leak gate); its adapters count apart.
+            plan.c8_scope = static_cast<s32>(Core::C8::LegacyScope::NativeInstance);
             C8PilotResult result = C8PilotResult::Refused;
-            Timed(CallId::PassDecal, [&] { result = C8DecalPilot(plan, pass, why); });
+            u32 emitted = 0;
+            Timed(CallId::PassDecal, [&] { result = C8DecalPilot(plan, pass, why, emitted); });
             if (result != C8PilotResult::Refused) {
                 Core::C8::Count(Core::C8::Pass::Decal, Core::C8::Counter::ViewsEligible);
-                Core::C8::Count(Core::C8::Pass::Decal, Core::C8::Counter::DrawsNative, pass.count);
+                Core::C8::Count(Core::C8::Pass::Decal, Core::C8::Counter::DrawsNative, emitted);
                 if (result == C8PilotResult::Executed) {
                     Core::C8::Count(Core::C8::Pass::Decal, Core::C8::Counter::ViewsExecutedNative);
                     C8D().kind_native[kind_slot].fetch_add(1, std::memory_order_relaxed);
                 }
-                Core::C8::NoteCoverage(Core::C8::Pass::Decal, kind_slot, plan.steps.size(), true, pass.count);
+                Core::C8::NoteCoverage(Core::C8::Pass::Decal, kind_slot, plan.steps.size(), true, emitted);
                 return true;
             }
         } else if (why == nullptr) {
-            // Verify: the reference (GenerateDecal, live) runs alone and draws; its captured records and the candidate's described ones are compared
+            // Verify: the reference (GenerateDecal, live) runs alone and draws; its captured records and the candidate's described ones are compared, and so are
+            // the boundaries: the live context and device words after the reference against C8DecalEnd run dry over a copy of the context taken before it
             const Core::C8::PassIdentity id{.pass = Core::C8::Pass::Decal,
                                             .image = 0,
                                             .epoch = 0,
@@ -7025,8 +7162,13 @@ bool HandleDecal(u64 render_device, u64 view, u64 a3, u64 a4, u64 desc, u32 flag
             ref.id = id;
             DRefObserver observer;
             observer.sink = &ref;
-            plan.c8 = true;
+            plan.c8_scope = static_cast<s32>(Core::C8::LegacyScope::Reference);
             plan.observer = &observer;
+            thread_local std::vector<u8> before; // the context before the reference (the dry run's target)
+            constexpr size_t CopyBytes = 0x13100; // (the context words the backend reads end at + 0x130e8, as the P2 snapshot copies; the boundary's highest is + 0x13088)
+            before.resize(CopyBytes);
+            std::memcpy(before.data(), reinterpret_cast<const void*>(plan.ctx), CopyBytes);
+            const s32 rd10_before = R<s32>(render_device + 0x10), rd14_before = R<s32>(render_device + 0x14);
             Target live;
             live.live = true;
             live.base = reinterpret_cast<u8*>(plan.ctx);
@@ -7038,28 +7180,50 @@ bool HandleDecal(u64 render_device, u64 view, u64 a3, u64 a4, u64 desc, u32 flag
                 Timed(CallId::PassDecal, [&] { GenerateDecal(live, plan); });
             }
             plan.observer = nullptr;
+            // The boundary entries. Candidate: C8DecalEnd dry over the copy (as if every described draw were issued). Reference: what the loop left.
+            std::vector<Core::C8::SideEffect> ref_effects, cand_effects;
+            {
+                Target dry;
+                dry.live = false;
+                dry.base = before.data();
+                C8BoundaryDevice dev;
+                C8DecalEnd(plan, pass, pass.count, dry, true, dev);
+                C8BoundaryEffects(before.data(), pass.block.data(), dev.rd10_add, dev.rd14_add, dev.fwd_block_hash, true, dev.stamped,
+                                  [&](u32) { return dev.stamp; }, cand_effects);
+                const u8* now = reinterpret_cast<const u8*>(plan.ctx);
+                const u64 tables = R<u64>(plan.ctx + 0x13048);
+                const u64 tables_hash = tables != 0 ? Core::C8::Hash64(reinterpret_cast<const void*>(tables), 0x340) : 0;
+                C8BoundaryEffects(now, reinterpret_cast<const u8*>(render_device + DecalStageBase), R<s32>(render_device + 0x10) - rd10_before,
+                                  R<s32>(render_device + 0x14) - rd14_before, tables_hash, tables == R<u64>(plan.ctx + 0x13070), dev.stamped,
+                                  [&](u32 i) { return R<u32>(dev.stamped[i] + 0x2c); }, ref_effects);
+            }
             u64 captured = 0;
             for (const u8 c : observer.captured) {
                 captured += c;
             }
             C8D().ref_issued.fetch_add(observer.steps.size(), std::memory_order_relaxed);
             C8D().ref_captured.fetch_add(captured, std::memory_order_relaxed);
-            Core::C8::Count(Core::C8::Pass::Decal, Core::C8::Counter::ViewsEligible);
-            Core::C8::Count(Core::C8::Pass::Decal, Core::C8::Counter::DrawsNative, pass.count);
             Core::C8::Count(Core::C8::Pass::Decal, Core::C8::Counter::DrawsReference, observer.steps.size());
-            C8D().kind_native[kind_slot].fetch_add(1, std::memory_order_relaxed);
-            Core::C8::NoteCoverage(Core::C8::Pass::Decal, kind_slot, plan.steps.size(), true, pass.count);
-            C8DecalCompare(pass, ref, observer, id);
+            if (C8DecalCompare(pass, ref, observer, id, std::move(ref_effects), std::move(cand_effects))) {
+                Core::C8::Count(Core::C8::Pass::Decal, Core::C8::Counter::ViewsEligible);
+                Core::C8::Count(Core::C8::Pass::Decal, Core::C8::Counter::DrawsNative, pass.count);
+                C8D().kind_native[kind_slot].fetch_add(1, std::memory_order_relaxed);
+                Core::C8::NoteCoverage(Core::C8::Pass::Decal, kind_slot, plan.steps.size(), true, pass.count);
+            } else {
+                Core::C8::Fallback(Core::C8::Pass::Decal, "vkb_describe_refused"); // (the reference ran: it was the fallback)
+                Core::C8::NoteCoverage(Core::C8::Pass::Decal, kind_slot, plan.steps.size(), false, 0);
+            }
             std::scoped_lock lock{s.mutex};
             ++ds.v.generated;
             ds.v.generated_batches += plan.batches.size();
             ds.v.generated_draws += plan.steps.size();
             return true;
         }
-        // Fallback for the whole pass, before any side effect of the candidate: the paths below run it, their original calls counted
+        // Fallback for the whole pass, before any side effect of the candidate (in pilot also after a refusal before the first draw): the paths below run it,
+        // their original calls counted in the Fallback scope (apart from the leak gate)
         Core::C8::Fallback(Core::C8::Pass::Decal, why);
         Core::C8::NoteCoverage(Core::C8::Pass::Decal, kind_slot, plan.steps.size(), false, 0);
-        plan.c8 = true;
+        plan.c8_scope = static_cast<s32>(Core::C8::LegacyScope::Fallback);
     }
     if (plan.Ok()) {
         Target live;
@@ -7071,6 +7235,9 @@ bool HandleDecal(u64 render_device, u64 view, u64 a3, u64 a4, u64 desc, u32 flag
         ds.v.generated_batches += plan.batches.size();
         ds.v.generated_draws += plan.steps.size();
         return true;
+    }
+    if (c8) {
+        Core::C8::NoteLegacy(Core::C8::Pass::Decal, Core::C8::LegacyKind::EngineLoop, 1, Core::C8::LegacyScope::Fallback);
     }
     run_loop();
     std::scoped_lock lock{s.mutex};

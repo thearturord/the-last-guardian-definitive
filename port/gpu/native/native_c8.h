@@ -57,13 +57,32 @@ enum class Counter : u8 {
     ControlsNotApplicable, // controls a real record had nothing to mutate for (for example no binding)
     Count
 };
-enum class LegacyKind : u8 { CtxWrite, UpdateSubresource, FindVariant, SetIndexBuffer, InlineDrawHook, Recapture, Count };
+enum class LegacyKind : u8 {
+    CtxWrite,          // the per-draw context words
+    UpdateSubresource, // the per-draw constant buffer update
+    FindVariant,       // the engine's variant search
+    SetIndexBuffer,    // the engine's index buffer call
+    InlineDrawHook,    // the inlined draw through the draw hook (context capture)
+    Recapture,
+    HandleLookup,      // the engine's render data lookup (FUN_01c59060), per view
+    ForwardPrologue,   // the forward prologue (FUN_01c710f0, or its port)
+    EngineLoop,        // the engine's own loop function ran the instance
+    Count
+};
+/// Whose original-path call it is. NativeInstance: inside an instance the candidate executes (pilot): the bypass leak gate, 0 by requirement. Fallback: an
+/// instance that went back to the original path (counted by reason as well). Reference: the verify reference run (the original path by design).
+enum class LegacyScope : u8 { NativeInstance, Fallback, Reference, Count };
+/// The original calls a native instance still makes on purpose (temporary adapters), counted apart from the leak gate.
+enum class AdapterKind : u8 { FindVariant, DefaultLookup, FrameRing, UpdateSubresource, Count };
 
 void Count(Pass pass, Counter counter, u64 n = 1);
 [[nodiscard]] u64 Get(Pass pass, Counter counter);
-/// An original-path call reached inside a selected instance. In pilot mode these must stay 0 for executed instances.
-void NoteLegacy(Pass pass, LegacyKind kind, u64 n = 1);
-[[nodiscard]] u64 GetLegacy(Pass pass, LegacyKind kind);
+/// An original-path call reached inside a selected instance, by scope. Report key legacy_calls_on_native_instances: the NativeInstance total, which must stay 0.
+void NoteLegacy(Pass pass, LegacyKind kind, u64 n = 1, LegacyScope scope = LegacyScope::NativeInstance);
+[[nodiscard]] u64 GetLegacy(Pass pass, LegacyKind kind, LegacyScope scope = LegacyScope::NativeInstance);
+/// A temporary adapter call made for a native or candidate instance (not a leak; listed as remaining work).
+void NoteAdapter(Pass pass, AdapterKind kind, u64 n = 1);
+[[nodiscard]] u64 GetAdapter(Pass pass, AdapterKind kind);
 /// One instance fell back to the original path (counts ViewsFallback too). `reason` must have static storage duration: use one of Reason:: or a literal.
 /// The table keeps 32 distinct reasons per family; more go to an overflow counter.
 void Fallback(Pass pass, const char* reason);

@@ -6822,6 +6822,7 @@ bool On() {
     }();
     return on;
 }
+thread_local u64 t_captured_draws = 0; ///< C8b: draws this thread's capture hook took (inline or not)
 std::atomic<u64> draws{0}, inline_draws{0}, dispatches{0}, indirect_dispatches{0}, async_dispatches{0};
 std::atomic<u64> instance_resets{0}; ///< R5: draws whose instance count the engine's entry write set back to 1
 /// perf (heaviest save): our time on the engine thread per captured draw / dispatch (TakeDraw, TakeDispatch whole) and inside Graphics::Draw / Compute::Dispatch
@@ -6952,6 +6953,7 @@ u64 TakeDrawImpl(u64 ctx, u64 a1, u64 a2, u64 a3, u32 kind, bool inline_draw) {
     if (TimesOn()) {
         note_shader_ns.fetch_add(TakeNs() - n0, std::memory_order_relaxed);
     }
+    ++t_captured_draws; // C8b: per-thread capture count (ThreadCapturedDraws), sampled around native passes
     if (inline_draw) {
         inline_draws.fetch_add(1, std::memory_order_relaxed);
         TakePendingDynamicMap(); // pointer trace: as for every draw
@@ -15275,6 +15277,9 @@ const VkbVulkan::FixedState* FixedStateFrom(const FixedInputs& in, std::array<u6
 }
 const VkbVulkan::FixedState* FixedStateOf(u64 ctx, std::array<u64, 24>* key) {
     return Fixed::BuildFrom(Fixed::Gather(ctx), ResolveDevice(), key, false);
+}
+u64 ThreadCapturedDraws() {
+    return Vkb::t_captured_draws;
 }
 void FlushPendingMaps() {
     TakePendingDynamicMap();

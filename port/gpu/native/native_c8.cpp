@@ -27,6 +27,8 @@ namespace {
 constexpr size_t PassCount = static_cast<size_t>(Pass::Count);
 constexpr size_t CounterCount = static_cast<size_t>(Counter::Count);
 constexpr size_t LegacyCount = static_cast<size_t>(LegacyKind::Count);
+constexpr size_t ScopeCount = static_cast<size_t>(LegacyScope::Count);
+constexpr size_t AdapterCount = static_cast<size_t>(AdapterKind::Count);
 constexpr size_t ControlCount = static_cast<size_t>(Control::Count);
 constexpr u32 FallbackSlots = 32;
 constexpr u32 CoverageKinds = 16;
@@ -37,12 +39,17 @@ constexpr size_t NotFound = static_cast<size_t>(-1);
 constexpr const char* PassNames[] = {"decal"};
 constexpr const char* CounterNames[] = {"views_attempted", "views_eligible",  "views_fallback", "views_executed_native", "views_verified",  "views_mismatched",
                                         "views_unresolved", "draws_native",    "draws_reference", "controls_run",        "controls_caught", "controls_not_applicable"};
-constexpr const char* LegacyNames[] = {"ctx_write", "update_subresource", "find_variant", "set_index_buffer", "inline_draw_hook", "recapture"};
+constexpr const char* LegacyNames[] = {"ctx_write",      "update_subresource", "find_variant", "set_index_buffer", "inline_draw_hook",
+                                       "recapture",      "handle_lookup",      "forward_prologue", "engine_loop"};
+constexpr const char* ScopeNames[] = {"native_instance", "fallback", "reference"};
+constexpr const char* AdapterNames[] = {"find_variant", "default_lookup", "frame_ring", "update_subresource"};
 constexpr const char* ControlNames[] = {"drop_draw", "stale_generation", "swap_draws", "flip_const_byte", "wrong_binding_offset"};
 constexpr const char* KindNames[] = {"none", "identity", "field", "reorder", "missing", "extra", "side_effect", "unresolved"};
 static_assert(std::size(PassNames) == PassCount);
 static_assert(std::size(CounterNames) == CounterCount);
 static_assert(std::size(LegacyNames) == LegacyCount);
+static_assert(std::size(ScopeNames) == ScopeCount);
+static_assert(std::size(AdapterNames) == AdapterCount);
 static_assert(std::size(ControlNames) == ControlCount);
 static_assert(std::size(KindNames) == static_cast<size_t>(MismatchKind::Unresolved) + 1);
 
@@ -136,7 +143,8 @@ struct FallbackEntry {
 
 struct PassState {
     std::array<std::atomic<u64>, CounterCount> counters{};
-    std::array<std::atomic<u64>, LegacyCount> legacy{};
+    std::array<std::array<std::atomic<u64>, LegacyCount>, ScopeCount> legacy{};
+    std::array<std::atomic<u64>, AdapterCount> adapters{};
     std::array<FallbackEntry, FallbackSlots> fallbacks{};
     std::atomic<u64> fallback_overflow{0};
     // Coverage by view type: attempted instances and their draws, eligible instances and their draws
@@ -159,6 +167,7 @@ struct State {
     std::atomic<u64> submitted_ref{0}, submitted_cand{0}, ignored{0}, compared{0}, duplicates{0}, abandoned{0};
     std::atomic<u64> evicted_waiting_ref{0}, evicted_waiting_cand{0}; // dropped at the cap: which side never came
     std::atomic<u64> verified_pairs{0};
+    std::atomic<u64> verified_empty{0}; // equal because both sides issued no draw: not evidence, never a control sample
 
     std::mutex result_mutex; // guards the fields below
     std::array<Mismatch, LastMismatches> last{};
@@ -343,6 +352,11 @@ void CompareAndNote(const PassRecord& ref, const PassRecord& cand) {
     const Pass pass = ref.id.pass;
     s.compared.fetch_add(1, std::memory_order_relaxed);
     const Mismatch m = Compare(ref, cand);
+    if (m.kind == MismatchKind::None && ref.draws.empty() && cand.draws.empty()) {
+        // Equal because neither side drew (the effects, if any, were equal too): not evidence, and never a control sample (a control on it would run nothing)
+        s.verified_empty.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     if (m.kind == MismatchKind::None) {
         Count(pass, Counter::ViewsVerified);
         // The controls on a copy of a real record: the first verified pair of the launch and every 256th after it.
@@ -471,15 +485,25 @@ u64 Get(Pass pass, Counter counter) {
     const size_t c = static_cast<size_t>(counter);
     return c < CounterCount ? P(pass).counters[c].load(std::memory_order_relaxed) : 0;
 }
-void NoteLegacy(Pass pass, LegacyKind kind, u64 n) {
-    const size_t k = static_cast<size_t>(kind);
-    if (k < LegacyCount) {
-        P(pass).legacy[k].fetch_add(n, std::memory_order_relaxed);
+void NoteLegacy(Pass pass, LegacyKind kind, u64 n, LegacyScope scope) {
+    const size_t k = static_cast<size_t>(kind), sc = static_cast<size_t>(scope);
+    if (k < LegacyCount && sc < ScopeCount) {
+        P(pass).legacy[sc][k].fetch_add(n, std::memory_order_relaxed);
     }
 }
-u64 GetLegacy(Pass pass, LegacyKind kind) {
+u64 GetLegacy(Pass pass, LegacyKind kind, LegacyScope scope) {
+    const size_t k = static_cast<size_t>(kind), sc = static_cast<size_t>(scope);
+    return k < LegacyCount && sc < ScopeCount ? P(pass).legacy[sc][k].load(std::memory_order_relaxed) : 0;
+}
+void NoteAdapter(Pass pass, AdapterKind kind, u64 n) {
     const size_t k = static_cast<size_t>(kind);
-    return k < LegacyCount ? P(pass).legacy[k].load(std::memory_order_relaxed) : 0;
+    if (k < AdapterCount) {
+        P(pass).adapters[k].fetch_add(n, std::memory_order_relaxed);
+    }
+}
+u64 GetAdapter(Pass pass, AdapterKind kind) {
+    const size_t k = static_cast<size_t>(kind);
+    return k < AdapterCount ? P(pass).adapters[k].load(std::memory_order_relaxed) : 0;
 }
 
 void Fallback(Pass pass, const char* reason) {
@@ -919,15 +943,30 @@ nlohmann::json Report() {
             counters[CounterNames[i]] = ps.counters[i].load(std::memory_order_relaxed);
         }
         j["counters"] = counters;
+        // The original calls by scope. legacy_calls_on_native_instances is the pilot gate: it must be 0 (adapters and fallbacks are counted apart).
         nlohmann::json legacy = nlohmann::json::object();
-        u64 legacy_total = 0;
-        for (size_t i = 0; i < LegacyCount; ++i) {
-            const u64 v = ps.legacy[i].load(std::memory_order_relaxed);
-            legacy[LegacyNames[i]] = v;
-            legacy_total += v;
+        u64 on_native = 0;
+        for (size_t sc = 0; sc < ScopeCount; ++sc) {
+            nlohmann::json kinds = nlohmann::json::object();
+            u64 total = 0;
+            for (size_t i = 0; i < LegacyCount; ++i) {
+                const u64 v = ps.legacy[sc][i].load(std::memory_order_relaxed);
+                kinds[LegacyNames[i]] = v;
+                total += v;
+            }
+            kinds["total"] = total;
+            legacy[ScopeNames[sc]] = kinds;
+            if (sc == static_cast<size_t>(LegacyScope::NativeInstance)) {
+                on_native = total;
+            }
         }
         j["legacy_calls_reached"] = legacy;
-        j["legacy_calls_total"] = legacy_total;
+        j["legacy_calls_on_native_instances"] = on_native;
+        nlohmann::json adapters = nlohmann::json::object();
+        for (size_t i = 0; i < AdapterCount; ++i) {
+            adapters[AdapterNames[i]] = ps.adapters[i].load(std::memory_order_relaxed);
+        }
+        j["adapter_calls"] = adapters;
         nlohmann::json fallbacks = nlohmann::json::object();
         for (const FallbackEntry& e : ps.fallbacks) {
             const char* name = e.name.load(std::memory_order_acquire);
@@ -957,7 +996,12 @@ nlohmann::json Report() {
         j["attempted_minus_eligible_minus_fallback"] = static_cast<s64>(attempted) - static_cast<s64>(eligible) - static_cast<s64>(fallback);
         const u64 run = ps.counters[static_cast<size_t>(Counter::ControlsRun)].load(std::memory_order_relaxed);
         const u64 caught = ps.counters[static_cast<size_t>(Counter::ControlsCaught)].load(std::memory_order_relaxed);
-        controls_valid = controls_valid && caught == run;
+        // A selected family in verify mode needs at least one control run on a real record (with draws), and every run caught
+        if (VerifyOn(pass)) {
+            controls_valid = controls_valid && run > 0 && caught == run;
+        } else {
+            controls_valid = controls_valid && caught == run;
+        }
         families[PassNames[p]] = std::move(j);
     }
     out["passes"] = selected;
@@ -967,6 +1011,7 @@ nlohmann::json Report() {
                    {"submitted_candidate", s.submitted_cand.load(std::memory_order_relaxed)},
                    {"ignored_not_verify", s.ignored.load(std::memory_order_relaxed)},
                    {"compared", s.compared.load(std::memory_order_relaxed)},
+                   {"verified_empty", s.verified_empty.load(std::memory_order_relaxed)},
                    {"duplicate_side", s.duplicates.load(std::memory_order_relaxed)},
                    {"abandoned", s.abandoned.load(std::memory_order_relaxed)},
                    {"dropped_waiting_reference", s.evicted_waiting_ref.load(std::memory_order_relaxed)},

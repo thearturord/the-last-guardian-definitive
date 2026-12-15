@@ -87,6 +87,8 @@ enum class NativeWhy : u32 { NotReady, Kind, NoFixed, VariantMissing, FlatStage,
 bool DescribeNative(const DrawDesc& desc, Core::C8::DrawRecord& out);
 /// C8b: native draws whose Submit failed after DrawNative accepted them (DrawNative still returns true: the work may be half built). A pass compares it before and after.
 [[nodiscard]] u64 NativeSubmitFailed();
+/// C8b L4: bindings of native draws that are still staged from guest memory at recording time (a remaining legacy dependency, reported)
+[[nodiscard]] u64 NativeStageableBindings();
 /// C8c verify: while set on this thread, every captured draw appends its canonical record (built before resolution) to `sink` (null: off)
 void SetReferenceSink(Core::C8::PassRecord* sink);
 /// note 109 census (debug): this thread is inside a shadow cascade pass (set by the Z pass hook)

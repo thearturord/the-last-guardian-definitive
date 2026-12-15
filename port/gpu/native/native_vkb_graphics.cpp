@@ -1359,6 +1359,7 @@ struct Decoded {
 };
 thread_local Decoded t_decoded; ///< (capacity reused; one draw at a time per thread)
 thread_local Core::C8::PassRecord* t_reference_sink = nullptr; ///< C8c verify: the captured draws' records go here (SetReferenceSink)
+std::atomic<u64> c_native_stageable{0};
 std::atomic<u64> c_native_draws{0}, c_native_engine_constants{0}, c_native_owned_bytes{0}, c_native_submit_failed{0},
     c_native_reference_records{0};
 std::array<std::atomic<u64>, static_cast<size_t>(NativeWhy::Count)> c_native_refused{};
@@ -1592,6 +1593,9 @@ bool BindStage(const Decoded& d, Stage& st, vk::CommandBuffer cmd, VkbShader::Pu
             b.guest.back() = {address, size};
             b.stageable.resize(b.buffers.size());
             b.stageable.back() = !w.device && !desc.is_written ? 1 : 0;
+            if (b.stageable.back() != 0 && d.ctx == 0) {
+                c_native_stageable.fetch_add(1, std::memory_order_relaxed); // L4: a native draw's binding staged from guest memory at recording time
+            }
             uses.push_back(Stream::BufferUse(w.buffer, w.offset, size, desc.is_written));
             Core::Vkb::NoteBind(1, w, size, desc.is_written);
             return true;
@@ -5246,6 +5250,16 @@ bool CanDrawNativeLocked(const DrawDesc& in, Variant*& out, u64& key, NativeWhy&
     return true;
 }
 thread_local Decoded t_probe; ///< CanDrawNative / DescribeNative (capacity reused)
+/// C8b: a decoded native draw forgets its description: the owned spans and the pointer into the caller's DrawDesc (no later Record or probe may see them).
+/// RAII, so every exit of DrawNative / CanDrawNative / DescribeNative clears them.
+struct ForgetNative {
+    Decoded& d;
+    ~ForgetNative() {
+        d.native = nullptr;
+        d.stage[0].owned.clear(), d.stage[1].owned.clear();
+        d.srv.clear();
+    }
+};
 } // namespace
 
 bool DrawNative(const DrawDesc& desc, Site site) {
@@ -5253,6 +5267,7 @@ bool DrawNative(const DrawDesc& desc, Site site) {
     const u64 base = Core::NativeDraw::ImageBase();
     Core::Vkb::WorkCensus::Note("draw_native", base != 0 && site.ghidra != 0 ? base + site.ghidra - 0x1000000 : 0); // (its own name: "draw_inline" stays 0 for a migrated draw)
     std::scoped_lock lock{mutex}; // as the captured path: Submit may touch variant-shared stage state
+    const ForgetNative forget{t_decoded}; // (on every exit: no span into desc.constants outlives this call)
     Variant* v = nullptr;
     u64 key = 0;
     NativeWhy why = NativeWhy::Unsupported;
@@ -5275,14 +5290,17 @@ bool CanDrawNative(const DrawDesc& desc, NativeWhy* why) {
     Variant* v = nullptr;
     u64 key = 0;
     NativeWhy w = NativeWhy::Unsupported;
+    const ForgetNative forget{t_probe}; // (no pointer into the caller's description is kept)
     const bool ok = CanDrawNativeLocked(desc, v, key, w) && DecodeFromDesc(desc, *v, t_probe, w);
-    t_probe.native = nullptr; // (no pointer into the caller's description is kept)
     if (!ok && why != nullptr) {
         *why = w;
     }
     return ok;
 }
 
+u64 NativeStageableBindings() {
+    return c_native_stageable.load(std::memory_order_relaxed);
+}
 u64 NativeSubmitFailed() {
     return c_native_submit_failed.load(std::memory_order_relaxed);
 }
@@ -5291,15 +5309,11 @@ bool DescribeNative(const DrawDesc& desc, Core::C8::DrawRecord& out) {
     Variant* v = nullptr;
     u64 key = 0;
     NativeWhy why = NativeWhy::Unsupported;
+    const ForgetNative forget{t_probe}; // (the spans point into the caller's description: cleared on every exit)
     if (!CanDrawNativeLocked(desc, v, key, why) || !DecodeFromDesc(desc, *v, t_probe, why)) {
-        t_probe.native = nullptr;
         return false;
     }
     Canonical(t_probe, *v, *desc.fixed, key, desc.fixed_key, out); // section 10 order; owned bytes from the description
-    t_probe.native = nullptr;
-    for (StageObjects& so : t_probe.stage) {
-        so.owned.clear(); // (the spans pointed into the caller's description)
-    }
     return true;
 }
 
@@ -5315,6 +5329,7 @@ nlohmann::json NativeReport() {
     return {{"draws", c_native_draws.load()},
             {"refused", refused},
             {"submit_failed", c_native_submit_failed.load()},
+            {"stageable_bindings", c_native_stageable.load()},
             {"engine_constants", c_native_engine_constants.load()},
             {"owned_bytes", c_native_owned_bytes.load()},
             {"reference_records", c_native_reference_records.load()}};
