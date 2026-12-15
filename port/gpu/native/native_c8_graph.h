@@ -287,6 +287,10 @@ enum class Phase : u8 {
     DrawSubmit,       ///< DrawNativeEx: Submit (BindStage included)
     DrawBind,         ///< Submit's BindStage calls (part of DrawSubmit)
     DrawLock,         ///< DrawNativeEx: the graphics mutex wait
+    // r3g11: PortResolver::Resolve, per description
+    ResolveVariant,   ///< the description's checks and its variant (CheckDescNative with the unit memo, the per-thread variant cache; the mutex on a miss)
+    ResolveCopy,      ///< the object copies (the process-wide object cache: validated, or copied when new or changed)
+    ResolveRest,      ///< flat layouts, input elements, the PortDraw
     Count
 };
 void Add(Phase p, u64 ns);

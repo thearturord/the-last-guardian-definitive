@@ -1563,7 +1563,8 @@ struct PhaseStat {
 };
 std::array<PhaseStat, static_cast<size_t>(Phase::Count)> phases{};
 constexpr const char* PhaseNames[] = {"kick_scan", "kick_publish", "kick_build", "kick_declare", "worker_preflight", "worker_record", "worker_commit",
-                                     "preflight_can_draw", "draw_lookup", "draw_decode", "draw_submit", "draw_bind", "draw_lock"};
+                                     "preflight_can_draw", "draw_lookup", "draw_decode", "draw_submit", "draw_bind", "draw_lock",
+                                     "resolve_variant", "resolve_copy", "resolve_rest"};
 static_assert(std::size(PhaseNames) == static_cast<size_t>(Phase::Count));
 std::mutex sections_mutex;
 std::vector<std::pair<const char*, nlohmann::json (*)()>> sections;

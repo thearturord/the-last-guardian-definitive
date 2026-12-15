@@ -121,14 +121,17 @@ using Util::Mix;
 // r3g5 H1: every engine-object read of this file goes through Rd (and the few raw reads note themselves): counted when the thread is inside the C8 guard
 // (View::NoGuestReadScope: the unit's producer, or a tagged job's Prepare / Run), one thread-local test otherwise
 // r3g8 port handles: while a native draw with a PortDraw records on this thread (PortScope), Rd serves the words of the objects its resolver copied
-constexpr u32 PortWindow = 0x440; ///< bytes copied per engine object (views to + 0x84, resources and buffers to + 0x1a4; r3g10: shaders to + 0x428, input layouts to + 0x434)
+// r3g11: the words copied per object kind (what the record path and the canonical record read): views to + 0x84, resources and buffers to + 0x1a4 (their
+// rename words + 0x60 .. + 0x6c and the rename sequence + 0x160 included), samplers to + 0x64, the fetch shader to + 0x38, an input layout to its last element
+constexpr u32 PortViewBytes = 0x88, PortBufferBytes = 0x1a8, PortSamplerBytes = 0x68, PortFetchBytes = 0x38, PortLayoutMin = 0x438;
 thread_local const PortDraw* t_port = nullptr;
 std::atomic<u64> c_port_miss{0}; ///< Rd of an object or offset the draw's resolver did not copy (then read from the engine, counted by Reads)
 const u8* PortWords(u64 object);
+const u8* PortWordsSized(u64 object, u64 need); ///< (the copy holds at least `need` bytes)
 template <typename T>
 T Rd(u64 base, u64 offset) {
     if (t_port != nullptr) [[unlikely]] {
-        if (const u8* w = PortWords(base); w != nullptr && offset + sizeof(T) <= PortWindow) {
+        if (const u8* w = PortWordsSized(base, offset + sizeof(T)); w != nullptr) {
             T value;
             std::memcpy(&value, w + offset, sizeof(T));
             return value;
@@ -286,18 +289,18 @@ struct Variant {
 // r3g8 port handles (see PortResolver in the header)
 struct PortObject {
     u64 object{}, id{};
-    u32 gen{}; ///< r3g10: ObjectPointerGen when copied (the canonical record's generation of a port draw: as at publication)
-    std::array<u8, PortWindow> words{};
+    u32 gen{};      ///< r3g10: ObjectPointerGen when copied (the canonical record's generation of a port draw: as at publication)
+    u64 rename{};   ///< r3g11: + 0x160 (the engine's rename sequence: moves at every rename of a buffer) when copied
+    u64 address{};  ///< r3g11: + 0x60 (a buffer's V# address words) when copied
+    std::vector<u8> words; ///< the object's first words (its kind's size)
 };
 struct PortDraw;
 struct PortUnit {
-    std::deque<PortObject> objects;                       ///< (stable addresses) the copies, in the order taken
-    std::unordered_map<u64, const PortObject*> index;     ///< by engine object pointer
-    // r3g10: the resolver's memo (a UnitMemo: freshness, shader bits, fetch gate, variant key, across the unit's descriptions) and the port draws by
-    // description words (every word the checks, the variant, the elements and the flat layouts depend on): an equal description reuses its PortDraw
+    std::unordered_map<u64, std::shared_ptr<const PortObject>> index; ///< by engine object pointer (shared with the process-wide object cache)
+    // r3g10: the resolver's memo (a UnitMemo: freshness, shader bits, fetch gate, variant key, across the unit's descriptions)
     std::shared_ptr<void> memo;
-    std::map<std::vector<u64>, std::shared_ptr<const PortDraw>> draws;
-    u64 draw_hits{}, draw_misses{};
+    /// r3g11: the input elements by (variant, layout, vertex table)
+    std::map<std::vector<u64>, std::vector<Core::NativeDraw::VertexElement>> elements;
 };
 struct PortDraw {
     std::shared_ptr<const PortUnit> unit;
@@ -308,31 +311,31 @@ struct PortDraw {
     /// read then); BindStage's flat walk reads it instead of building st.live
     std::array<std::shared_ptr<const Core::NativeDraw::UserLayout>, 2> flat;
 };
-std::atomic<u64> c_port_flat_resolved{0}, c_port_flat_bound{0}, c_port_draw_hits{0};
+std::atomic<u64> c_port_flat_resolved{0}, c_port_flat_bound{0}, c_port_cache_hits{0}, c_port_cache_recopied{0}, c_port_elements_hits{0};
 namespace {
 thread_local const PortObject* t_port_last = nullptr;
 const PortObject* PortFind(u64 object) {
     if (t_port == nullptr || object == 0) {
         return nullptr;
     }
-    const auto& index = t_port->unit->index;
-    const auto it = index.find(object);
-    return it != index.end() ? it->second : nullptr;
-}
-const u8* PortWords(u64 object) {
-    if (t_port == nullptr || object == 0) {
-        return nullptr;
-    }
     if (const PortObject* last = t_port_last; last != nullptr && last->object == object) {
-        return last->words.data();
+        return last;
     }
     const auto& index = t_port->unit->index;
     const auto it = index.find(object);
     if (it == index.end()) {
         return nullptr;
     }
-    t_port_last = it->second;
-    return it->second->words.data();
+    t_port_last = it->second.get();
+    return t_port_last;
+}
+const u8* PortWords(u64 object) {
+    const PortObject* o = PortFind(object);
+    return o != nullptr ? o->words.data() : nullptr;
+}
+const u8* PortWordsSized(u64 object, u64 need) {
+    const PortObject* o = PortFind(object);
+    return o != nullptr && need <= o->words.size() ? o->words.data() : nullptr;
 }
 /// The port draw of the native draw recording on this thread (restored at scope end)
 struct PortScope {
@@ -6517,7 +6520,8 @@ nlohmann::json PortReport() {
     return {{"on", PortHandlesOn()}, {"resolved", c_port_resolved.load(std::memory_order_relaxed)}, {"objects_copied", c_port_objects.load(std::memory_order_relaxed)},
             {"draws", c_port_draws.load(std::memory_order_relaxed)}, {"word_misses", c_port_miss.load(std::memory_order_relaxed)},
             {"variant_gone", c_port_variant_gone.load(std::memory_order_relaxed)}, {"refused_at_resolve", refused},
-            {"draw_cache_hits", c_port_draw_hits.load(std::memory_order_relaxed)}, {"flat_stages_resolved", c_port_flat_resolved.load(std::memory_order_relaxed)}, {"flat_stages_bound", c_port_flat_bound.load(std::memory_order_relaxed)}};
+            {"object_cache_hits", c_port_cache_hits.load(std::memory_order_relaxed)}, {"object_recopied", c_port_cache_recopied.load(std::memory_order_relaxed)},
+            {"elements_hits", c_port_elements_hits.load(std::memory_order_relaxed)}, {"flat_stages_resolved", c_port_flat_resolved.load(std::memory_order_relaxed)}, {"flat_stages_bound", c_port_flat_bound.load(std::memory_order_relaxed)}};
 }
 nlohmann::json NativePathReport() {
     nlohmann::json all = nlohmann::json::object(), worker = nlohmann::json::object();
@@ -6558,8 +6562,66 @@ bool PortHandlesOn() {
 PortResolver::PortResolver() : unit_(std::make_shared<PortUnit>()) {}
 PortResolver::~PortResolver() = default;
 u32 PortResolver::Objects() const {
-    return static_cast<u32>(unit_->objects.size());
+    return static_cast<u32>(unit_->index.size());
 }
+namespace {
+// r3g11: the process-wide port object cache: a copy stays valid while the object's pointer generation holds (no create or delete at that pointer since);
+// a buffer's rename words (+ 0x60 address, + 0x160 rename sequence) are compared at every use, so a renamed buffer is copied again
+struct PortObjShard {
+    std::mutex m;
+    std::unordered_map<u64, std::shared_ptr<const PortObject>> map;
+};
+std::array<PortObjShard, 16> g_port_objs;
+enum class PortKind : u8 { View, Buffer, Sampler, Fetch, Layout };
+std::shared_ptr<const PortObject> PortObjectFor(u64 object, PortKind kind) {
+    u64 size = kind == PortKind::View ? PortViewBytes : kind == PortKind::Buffer ? PortBufferBytes : kind == PortKind::Sampler ? PortSamplerBytes
+             : kind == PortKind::Fetch ? PortFetchBytes : PortLayoutMin;
+    const u32 gen = Core::Vkb::ObjectPointerGen(object);
+    // (the words that can change while the generation holds, compared at every use: a buffer's V# address and rename sequence; a view's V# words, which a
+    // buffer view carries for its buffer)
+    const bool buffer = kind == PortKind::Buffer, mutable_words = buffer || kind == PortKind::View;
+    u64 rename = 0, address = 0;
+    if (mutable_words) {
+        const u64 a = buffer ? 0x60 : 0x74, r = buffer ? 0x160 : 0x7c;
+        Core::C8::Reads::Note(object + a, Core::C8::Reads::Reader::GraphicsRaw);
+        std::memcpy(&address, reinterpret_cast<const void*>(object + a), 8);
+        std::memcpy(&rename, reinterpret_cast<const void*>(object + r), 8);
+    }
+    PortObjShard& shard = g_port_objs[(object >> 4) & 15];
+    {
+        std::scoped_lock lock{shard.m};
+        if (const auto it = shard.map.find(object); it != shard.map.end()) {
+            const PortObject& o = *it->second;
+            if (o.gen == gen && o.words.size() >= size && (!mutable_words || (o.rename == rename && o.address == address))) {
+                c_port_cache_hits.fetch_add(1, std::memory_order_relaxed);
+                return it->second;
+            }
+            c_port_cache_recopied.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    if (kind == PortKind::Layout) { // (its elements: count at + 0x430, 0x20 bytes each from + 0x38)
+        u32 count = 0;
+        std::memcpy(&count, reinterpret_cast<const void*>(object + Core::NativeDraw::LayoutElementCount), 4);
+        size = std::max<u64>(size, Core::NativeDraw::LayoutElements + u64{std::min(count, 64u)} * Core::NativeDraw::LayoutElementStride);
+    }
+    if (!IsHeapPointer(object + size - 1)) {
+        return nullptr;
+    }
+    Core::C8::Reads::Note(object, Core::C8::Reads::Reader::GraphicsRaw); // (one copy: the publication's read)
+    auto o = std::make_shared<PortObject>();
+    o->object = object, o->gen = gen, o->rename = rename, o->address = address;
+    o->words.resize(size);
+    std::memcpy(o->words.data(), reinterpret_cast<const void*>(object), size);
+    std::memcpy(&o->id, o->words.data() + 0x10, 8);
+    c_port_objects.fetch_add(1, std::memory_order_relaxed);
+    std::scoped_lock lock{shard.m};
+    if (shard.map.size() > (1u << 16)) {
+        shard.map.clear(); // (bounded: objects that died stay until here)
+    }
+    shard.map[object] = o;
+    return o;
+}
+} // namespace
 bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
     const ReadSite read_site{RS::Resolve};
     desc.port.reset();
@@ -6575,39 +6637,10 @@ bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
         return refuse(NativeWhy::Unsupported);
     }
     PortUnit& unit = *unit_;
-    // r3g10: an equal description (every word its checks, variant, elements and flat layouts depend on) reuses the unit's PortDraw: no check, no read
-    thread_local std::vector<u64> words;
-    words.clear();
-    const auto ref = [&](const ObjectRef& r) { words.push_back(r.object), words.push_back(r.id), words.push_back(r.pointer_gen); };
-    words.push_back(u64{desc.kind} | u64{desc.rtv_count} << 8 | u64{desc.vertex_count} << 16 | u64{desc.index.format} << 24 | u64{desc.index.type} << 40 |
-                    u64{desc.args_offset & 3} << 48);
-    ref(desc.index.view), ref(desc.args), ref(desc.vs), ref(desc.ps);
-    words.push_back(desc.fetch), words.push_back(desc.input_layout), words.push_back(reinterpret_cast<u64>(desc.fixed));
-    for (u32 i = 0; i < static_cast<u32>(desc.vertex_count) && i < desc.vertex.size(); ++i) {
-        ref(desc.vertex[i].buffer);
-        words.push_back(u64{desc.vertex[i].slot}), words.push_back(u64{desc.vertex[i].offset} << 32 | desc.vertex[i].stride);
-    }
-    for (const ObjectRef& r : desc.rtv) {
-        ref(r);
-    }
-    ref(desc.dsv);
-    if (desc.slot_set) { // (the shared set's identity; its objects were copied when it was first resolved)
-        words.push_back(reinterpret_cast<u64>(desc.slot_set.get())), words.push_back(desc.slot_set->hash);
-    } else {
-        for (const SlotBinding& b : SlotsOf(desc)) {
-            words.push_back(u64{b.stage} | u64{b.kind} << 8 | u64{b.slot} << 16 | u64{static_cast<u8>(b.cb.kind)} << 24);
-            ref(b.kind == 3 ? b.cb.buffer : b.object);
-        }
-    }
-    if (const auto it = unit.draws.find(words); it != unit.draws.end()) {
-        ++unit.draw_hits;
-        c_port_draw_hits.fetch_add(1, std::memory_order_relaxed);
-        desc.port = it->second;
-        c_port_resolved.fetch_add(1, std::memory_order_relaxed);
-        return true;
-    }
-    ++unit.draw_misses;
-    // the checks of a new description with the unit's memo (each distinct object validated once, shader bits, fetch gate and variant key once)
+    const auto now = [] { return UnitTimer::NowSteadyNs(); };
+    u64 t0 = now();
+    // the checks and the variant: CheckDescNative with the unit's memo (each distinct object validated once), then the per-thread variant cache keyed by
+    // the description's words (shaders, fetch, layout, fixed state, targets, shader resource classes): the graphics mutex only on a miss
     if (!unit.memo) {
         auto m = std::make_shared<UnitMemo>();
         m->epoch = 1;
@@ -6622,15 +6655,18 @@ bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
             t_unit_memo = prev;
         }
     } memo_swap{static_cast<UnitMemo*>(unit.memo.get())};
-    Variant* v = nullptr;
-    u64 key = 0;
-    {
-        std::scoped_lock lock{mutex};
-        NoteNativeLock();
-        if (!CanDrawNativeLocked(desc, v, key, why)) { // (the description's checks, freshness and the variant, once, here)
-            return refuse(why);
-        }
+    const NativeSlot* slot = NativeLookup(desc, why);
+    if (slot == nullptr) {
+        Core::C8::Bench::Add(BP::ResolveVariant, now() - t0);
+        return refuse(why);
     }
+    Variant* const v = slot->plain;
+    const u64 key = slot->key;
+    if (v->record) {
+        return refuse(NativeWhy::RecordStage);
+    }
+    u64 t1 = now();
+    Core::C8::Bench::Add(BP::ResolveVariant, t1 - t0);
     // r3g9: a flat stage's user data layout is built here, once, from the description (as BindStage would build it at every bind)
     std::array<std::shared_ptr<const Core::NativeDraw::UserLayout>, 2> flat{};
     for (const Stage* st : {&v->vs, &v->ps}) {
@@ -6648,35 +6684,31 @@ bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
         flat[st->index & 1] = std::move(layout);
         c_port_flat_resolved.fetch_add(1, std::memory_order_relaxed);
     }
+    u64 t2 = now();
     bool ok = true;
-    const auto copy = [&](u64 object) -> const PortObject* {
+    const auto copy = [&](u64 object, PortKind kind) -> const PortObject* {
         object = GuardedObject(object);
         if (object == 0) {
             return nullptr;
         }
-        if (const auto it = unit.index.find(object); it != unit.index.end()) {
-            return it->second;
+        if (const auto it = unit.index.find(object); it != unit.index.end() && (kind != PortKind::Layout || it->second->words.size() >= PortLayoutMin)) {
+            return it->second.get();
         }
-        if (!IsHeapPointer(object + PortWindow - 1)) {
+        std::shared_ptr<const PortObject> o = PortObjectFor(object, kind);
+        if (!o) {
             ok = false;
             return nullptr;
         }
-        Core::C8::Reads::Note(object, Core::C8::Reads::Reader::GraphicsRaw); // (one copy: the publication's read)
-        PortObject& o = unit.objects.emplace_back();
-        o.object = object;
-        std::memcpy(o.words.data(), reinterpret_cast<const void*>(object), PortWindow);
-        std::memcpy(&o.id, o.words.data() + 0x10, 8);
-        o.gen = Core::Vkb::ObjectPointerGen(object);
-        unit.index.emplace(object, &o);
-        c_port_objects.fetch_add(1, std::memory_order_relaxed);
-        return &o;
+        const PortObject* raw = o.get();
+        unit.index[object] = std::move(o);
+        return raw;
     };
     const auto view = [&](u64 object) { // a view: its resource or buffer (+ 0x30) too
-        if (const PortObject* o = copy(object); o != nullptr) {
+        if (const PortObject* o = copy(object, PortKind::View); o != nullptr) {
             u64 behind = 0;
             std::memcpy(&behind, o->words.data() + 0x30, 8);
             if (GuardedObject(behind) != 0) {
-                copy(behind);
+                copy(behind, PortKind::Buffer);
             }
         }
     };
@@ -6684,43 +6716,56 @@ bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
         view(desc.rtv[cb].object);
     }
     view(desc.dsv.object);
-    copy(desc.vs.object), copy(desc.ps.object), copy(desc.fetch), copy(desc.input_layout); // r3g10: the late describe's identity words
-    copy(desc.index.view.object);
-    copy(desc.args.object);
+    copy(desc.fetch, PortKind::Fetch), copy(desc.input_layout, PortKind::Layout); // (the canonical record's flat identity words)
+    copy(desc.index.view.object, PortKind::Buffer);
+    copy(desc.args.object, PortKind::Buffer);
     for (u32 i = 0; i < static_cast<u32>(desc.vertex_count) && i < desc.vertex.size(); ++i) {
-        copy(desc.vertex[i].buffer.object);
+        copy(desc.vertex[i].buffer.object, PortKind::Buffer);
     }
     for (const SlotBinding& b : SlotsOf(desc)) {
         if (b.kind == 1) {
             view(b.object.object);
         } else if (b.kind == 2) {
-            copy(b.object.object);
+            copy(b.object.object, PortKind::Sampler);
         } else if (b.kind == 3 && b.cb.kind == ConstRange::Kind::Engine) {
-            copy(b.cb.buffer.object);
+            copy(b.cb.buffer.object, PortKind::Buffer);
         }
     }
+    u64 t3 = now();
+    Core::C8::Bench::Add(BP::ResolveCopy, t3 - t2);
     if (!ok) {
         return refuse(NativeWhy::Unsupported);
     }
     auto pd = std::make_shared<PortDraw>();
     pd->unit = unit_, pd->variant = v, pd->key = key, pd->flat = std::move(flat);
-    if (!v->attributes.empty()) { // the input elements, as DecodeFromDesc decodes them (the layout and vertex buffer objects read here, once)
-        std::array<Core::NativeDraw::VertexSlot, 2> table{};
+    if (!v->attributes.empty()) { // the input elements, as DecodeFromDesc decodes them: once per (variant, layout, vertex table) in the unit
+        thread_local std::vector<u64> ek;
+        ek.assign({reinterpret_cast<u64>(v), desc.input_layout, desc.vertex_count});
         for (u32 i = 0; i < static_cast<u32>(desc.vertex_count); ++i) {
-            table[i] = {.slot = desc.vertex[i].slot, .buffer = GuardedObject(desc.vertex[i].buffer.object), .offset = desc.vertex[i].offset, .stride = desc.vertex[i].stride};
+            ek.push_back(desc.vertex[i].buffer.object), ek.push_back(u64{desc.vertex[i].slot} << 48 | u64{desc.vertex[i].stride} << 32 | desc.vertex[i].offset);
         }
-        const u64 layout = GuardedObject(desc.input_layout);
-        for (u32 i = 0; i < v->attributes.size(); ++i) {
-            Core::NativeDraw::VertexElement e{};
-            if (!(v->attributes[i].cls == Source::Class::Slot && layout != 0 && Nd::VertexElementFrom(layout, v->attributes[i].slot, table.data(), desc.vertex_count, e))) {
-                return refuse(NativeWhy::SlotMissing);
+        if (const auto it = unit.elements.find(ek); it != unit.elements.end()) {
+            pd->elements = it->second;
+            c_port_elements_hits.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            std::array<Core::NativeDraw::VertexSlot, 2> table{};
+            for (u32 i = 0; i < static_cast<u32>(desc.vertex_count); ++i) {
+                table[i] = {.slot = desc.vertex[i].slot, .buffer = GuardedObject(desc.vertex[i].buffer.object), .offset = desc.vertex[i].offset, .stride = desc.vertex[i].stride};
             }
-            pd->elements.push_back(e);
+            const u64 layout = GuardedObject(desc.input_layout);
+            for (u32 i = 0; i < v->attributes.size(); ++i) {
+                Core::NativeDraw::VertexElement e{};
+                if (!(v->attributes[i].cls == Source::Class::Slot && layout != 0 && Nd::VertexElementFrom(layout, v->attributes[i].slot, table.data(), desc.vertex_count, e))) {
+                    return refuse(NativeWhy::SlotMissing);
+                }
+                pd->elements.push_back(e);
+            }
+            unit.elements.emplace(ek, pd->elements);
         }
     }
-    unit.draws.emplace(words, pd);
     desc.port = std::move(pd);
     c_port_resolved.fetch_add(1, std::memory_order_relaxed);
+    Core::C8::Bench::Add(BP::ResolveRest, (t2 - t1) + (now() - t3));
     return true;
 }
 u64 ConstBlockHash(std::span<const u8> bytes) { // (OwnedSlice's hash: changing it changes nothing bound, only which blocks dedupe)

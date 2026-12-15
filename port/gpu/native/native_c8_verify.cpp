@@ -99,20 +99,23 @@ Role RoleOf(u64 frame) {
     }
     return Role::None;
 }
-/// The downstream sample number d = frame / every picks the control: d % 8 == 1 ClearOne, 2 ClearZero, 3 WrongMatrix, 4 Shift, 5 RemoveCaster; 0, 6, 7 none
+/// The downstream sample number d = frame / every picks the control: d % 4 == 3 RepeatNative; else d % 8 == 1 ClearOne, 2 ClearZero, 4 Shift, 5 RemoveCaster,
+/// 6 WrongMatrix (light mask only; else none), 0 none
 /// r3g10: 6 RepeatNative: R also runs over the native slot (an A/A run: R and N see the same inputs, so any difference is the dual run's own
 /// nondeterminism: ordering, a racing kernel, an input that moved between the runs; must stay exact)
 enum class Control : u8 { None, ClearOne, ClearZero, WrongMatrix, Shift, RemoveCaster, RepeatNative, Count };
 constexpr const char* ControlNames[] = {"none", "clear_one", "clear_zero", "wrong_matrix", "shift", "remove_caster", "repeat_native"};
 static_assert(std::size(ControlNames) == static_cast<size_t>(Control::Count));
 Control ControlOf(u64 frame) {
+    if ((frame / Cfg().every) % 4 == 3) {
+        return Control::RepeatNative; // r3g11: every 4th sample, at a fixed phase (the A/A determinism check is always sampled)
+    }
     switch ((frame / Cfg().every) % 8) {
     case 1: return Control::ClearOne;
     case 2: return Control::ClearZero;
-    case 3: return Cfg().consumer == Consumer::LightMask ? Control::WrongMatrix : Control::Shift; // r3g10: only the light mask has the matrix control
+    case 6: return Cfg().consumer == Consumer::LightMask ? Control::WrongMatrix : Control::None; // r3g10/11: only the light mask has the matrix control
     case 4: return Control::Shift;
     case 5: return Control::RemoveCaster;
-    case 6: return Control::RepeatNative;
     default: return Control::None;
     }
 }
@@ -143,6 +146,7 @@ struct Record {
     std::string heatmap;
     const char* not_eligible{}; ///< (P, r3p8) why this plane is not evidence (null: eligible)
     const char* probe{"none"};  ///< (P, r3p8) the clear control's one-texel self-check: none, ok, mismatch, pending, lost
+    std::string diff; ///< r3g11: where R and N differ (box, per layer / slice, the S0 relation), for the investigation of uncontrolled differences
 };
 struct Sample {
     u64 frame{}, seq{};
@@ -287,15 +291,29 @@ void Tolerant(const O::PlaneView& v) {
     if (!rec.exact) {
         heat.assign(u64{v.width} * v.height, 0);
     }
+    // r3g11: where the differences are: their box, per layer (a 3D target: per slice), and against S0 (R kept S0 while N changed it, the other way round,
+    // or both changed it differently)
+    u32 bx0 = ~0u, by0 = ~0u, bx1 = 0, by1 = 0;
+    std::map<u32, u64> by_layer;
+    u64 r_is_s0 = 0, n_is_s0 = 0, both_moved = 0;
+    const u64 plane_texels = std::max<u64>(u64{v.width} * v.height, 1);
     for (u64 i = 0; i < count; ++i) {
         const u8* r = v.ref + i * v.texel;
         const u8* n = v.native + i * v.texel;
-        rec.changed_vs_before += std::memcmp(r, v.before + i * v.texel, v.texel) != 0 ? 1 : 0;
+        const bool r_moved = std::memcmp(r, v.before + i * v.texel, v.texel) != 0;
+        rec.changed_vs_before += r_moved ? 1 : 0;
         if (std::memcmp(r, n, v.texel) == 0) {
             ++hist[0];
             continue;
         }
         ++rec.differing;
+        {
+            const u32 layer = static_cast<u32>(i / plane_texels), x = static_cast<u32>(i % v.width), y = static_cast<u32>((i / v.width) % v.height);
+            bx0 = std::min(bx0, x), by0 = std::min(by0, y), bx1 = std::max(bx1, x), by1 = std::max(by1, y);
+            ++by_layer[layer];
+            const bool n_moved = std::memcmp(n, v.before + i * v.texel, v.texel) != 0;
+            r_is_s0 += !r_moved ? 1 : 0, n_is_s0 += !n_moved ? 1 : 0, both_moved += r_moved && n_moved ? 1 : 0;
+        }
         float d = 1.0f; // (undecoded formats: any byte difference counts as a full difference)
         if (decodable) {
             std::array<float, 4> a{}, b{};
@@ -317,6 +335,17 @@ void Tolerant(const O::PlaneView& v) {
         }
     }
     rec.mean_abs = count != 0 ? static_cast<float>(sum / static_cast<double>(count)) : 0.0f;
+    if (rec.differing != 0) {
+        std::string layers;
+        u32 shown = 0;
+        for (const auto& [layer, n] : by_layer) {
+            if (shown++ < 16) {
+                layers += fmt::format("{}{}:{}", layers.empty() ? "" : ",", layer, n);
+            }
+        }
+        rec.diff = fmt::format("{} differing, box ({},{})..({},{}) of {}x{}x{}, by layer [{}{}], R==S0 {} N==S0 {} both moved {}, max {:.4f}", rec.differing, bx0, by0,
+                               bx1, by1, v.width, v.height, v.layers, layers, by_layer.size() > 16 ? ",..." : "", r_is_s0, n_is_s0, both_moved, rec.max_abs);
+    }
     const float max_allowed = v.stencil ? 0.0f : cfg.max_abs;
     const double frac_allowed = v.stencil ? 0.0 : cfg.fraction;
     rec.pass = rec.exact || (decodable && rec.max_abs <= max_allowed && static_cast<double>(rec.over) <= frac_allowed * static_cast<double>(count));
@@ -333,7 +362,7 @@ void Tolerant(const O::PlaneView& v) {
         s.checks.push_back({{"tag", rec.tag}, {"frame", rec.frame}, {"seq", rec.seq}, {"plane", rec.plane}, {"mask_plane", rec.mask},
                             {"control", ControlNames[static_cast<size_t>(it->second.control)]}, {"outcome", outcome}, {"eligible", rec.eligible},
                             {"footprint", rec.changed_vs_before}, {"not_eligible", rec.not_eligible != nullptr ? rec.not_eligible : ""},
-                            {"exact", rec.exact}, {"pass", rec.pass}, {"probe", rec.probe},
+                            {"exact", rec.exact}, {"pass", rec.pass}, {"probe", rec.probe}, {"diff", rec.diff},
                             {"fill", it->second.fill == nullptr ? "n/a" : it->second.fill->load() == static_cast<u8>(Fill::Taken) ? "taken"
                                                                          : it->second.fill->load() == static_cast<u8>(Fill::Skipped) ? "skipped" : "pending"}});
         while (s.checks.size() > 96) {
@@ -356,7 +385,8 @@ void Tolerant(const O::PlaneView& v) {
         }
     }
     // a reservation the worker never filled: the R run saw the native slot (Put copied nothing): not a check
-    if (it->second.fill != nullptr && it->second.fill->load(std::memory_order_acquire) != static_cast<u8>(Fill::Taken)) {
+    if (it->second.control != Control::RepeatNative && it->second.fill != nullptr &&
+        it->second.fill->load(std::memory_order_acquire) != static_cast<u8>(Fill::Taken)) {
         it->second.aborted = true, it->second.why = "legacy_not_taken";
     } else if (it->second.control != Control::RepeatNative && it->second.legacy != 0 && O::SnapshotPutRanUntaken(it->second.legacy)) {
         // r3g10: taken on the CPU, but the consumer's Put was recorded first: R ran over whatever the slot held (not the legacy contents): not a check
@@ -649,7 +679,7 @@ void ConsumerDownstream(Consumer consumer, u32 index, u64 atlas_srv_view_id, std
                 ++s.skipped["reservation_not_this_frame"];
                 return;
             }
-            if (slot.fill->load(std::memory_order_acquire) == static_cast<u8>(Fill::Skipped)) {
+            if (slot.control != Control::RepeatNative && slot.fill->load(std::memory_order_acquire) == static_cast<u8>(Fill::Skipped)) { // (r3g11: A/A needs no legacy)
                 ++s.skipped["legacy_skipped"];
                 slot.consumed = true;
                 O::SnapshotDrop(slot.handle);
