@@ -385,22 +385,6 @@ uint64_t runtime_memory_gpu_refused(uint64_t *gpu_bytes) {
     if (gpu_bytes) *gpu_bytes=__atomic_load_n(&gpu_part_bytes,__ATOMIC_RELAXED);
     return __atomic_load_n(&gpu_refused,__ATOMIC_RELAXED);
 }
-/* Memory the game memory file holds (its allocated pages, each counted once; pages swapped out
- * included) and the file's size, in bytes; -1 when there is none (before the first map, on Windows, or when the whole pool is GPU
- * memory). The process RSS counts a page once per mapping, and game memory is mapped twice (at the
- * game's address and in the host view), so RSS shows up to twice this (issue: long Linux play). */
-int64_t runtime_memory_pool_ram(uint64_t *file_bytes) {
-#ifndef _WIN32
-    const int fd=__atomic_load_n(&pool_fd,__ATOMIC_RELAXED);
-    struct stat st;
-    if (fd>=0 && !(pool_is_gpu && gpu_part_count && gpu_parts[0].fd==fd) && !fstat(fd,&st)) {
-        if (file_bytes) *file_bytes=(uint64_t)st.st_size;
-        return (int64_t)st.st_blocks*512;
-    }
-#endif
-    (void)file_bytes;
-    return -1;
-}
 /* The GPU pool's mappings cannot be executable (the driver refuses it; the game's code is not in the pool):
  * execute is dropped and counted. */
 static int pool_prot(int prot) {
@@ -522,14 +506,14 @@ static void host_discard(uint64_t phys, uint64_t size) {
 }
 #endif
 /* Memory the game memory file holds (its allocated pages, each counted once; pages swapped out
- * included) and the file's size, in bytes; -1 when there is none (before the first map, or on Windows). The process RSS counts a page
- * once per mapping, and game memory is mapped twice (at the game's address and in the host view),
- * so RSS shows up to twice this (issue: long Linux play). */
+ * included) and the file's size, in bytes; -1 when there is none (before the first map, on Windows, or when the whole pool is GPU
+ * memory). The process RSS counts a page once per mapping, and game memory is mapped twice (at the
+ * game's address and in the host view), so RSS shows up to twice this (issue: long Linux play). */
 int64_t runtime_memory_pool_ram(uint64_t *file_bytes) {
 #ifndef _WIN32
     const int fd=__atomic_load_n(&pool_fd,__ATOMIC_RELAXED);
     struct stat st;
-    if (fd>=0 && !fstat(fd,&st)) {
+    if (fd>=0 && !(pool_is_gpu && gpu_part_count && gpu_parts[0].fd==fd) && !fstat(fd,&st)) {
         if (file_bytes) *file_bytes=(uint64_t)st.st_size;
         return (int64_t)st.st_blocks*512;
     }
