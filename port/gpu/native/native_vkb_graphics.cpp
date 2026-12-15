@@ -171,6 +171,7 @@ struct Variant {
 std::mutex mutex;
 std::unordered_map<u64, std::unique_ptr<Variant>> variants;
 std::unordered_map<u64, std::unique_ptr<Variant>> record_variants; ///< R2: the record-mode twin of a variant (same key)
+std::atomic<u64> c_record_twins_made{0}; ///< C8d (P-A5): record_variants entries made (a native cache entry without a twin is looked up again when it moves)
 std::unordered_map<u64, std::unique_ptr<Variant>> row_variants;    ///< G1: the draw-row twin of a record variant (same key)
 std::unique_ptr<VkbShader::Pools> pools;
 VkbShader::Profile profile{};
@@ -1368,6 +1369,13 @@ std::array<std::atomic<u64>, static_cast<size_t>(NativeWhy::Count)> c_native_ref
 constexpr std::array<const char*, static_cast<size_t>(NativeWhy::Count)> NativeWhyNames{
     "not_ready", "kind", "no_fixed", "variant_missing", "flat_stage", "record_stage", "attributes", "slot_missing", "unsupported", "hand_over", "object_stale", "fetch_missing"};
 Stream::Slice RowSlice(u64 size);
+Stream::Slice OwnedSlice(std::span<const u8> bytes);
+bool NativeRow(const Decoded& d, const Stage& st, u32* row, boost::container::small_vector<Stream::Use, 64>& uses, u64 serial);
+/// C8d (P-A5): a serial no batch has (FastRow pushes every hazard under it): the row of a native draw that opens a batch through Submit (per thread, as the tables)
+inline u64 NativeRowSerial() {
+    thread_local u64 serial = 1ull << 63;
+    return ++serial;
+}
 /// C8c: why Submit (or a BindStage it called) dropped a draw: written at each failing exit (failure paths only), read by DrawNative for native.submit_failed_by.
 /// Every exit keeps its own skip counter as before.
 enum class SubmitWhy : u8 {
@@ -1651,8 +1659,13 @@ bool BindStage(const Decoded& d, Stage& st, vk::CommandBuffer cmd, VkbShader::Pu
         if (const std::span<const u8> owned = i < so.owned.size() ? so.owned[i] : std::span<const u8>{}; !owned.empty()) {
             // C8b: a native draw's own constant bytes: copied now into this thread's host ring chunk (pinned by the job enqueued next, D24); no guest read, no use
             const u64 size = static_cast<u64>(owned.size());
-            const Stream::Slice slice = RowSlice(size);
-            std::memcpy(slice.data, owned.data(), owned.size());
+            Stream::Slice slice{};
+            if (NativeLeanOn()) { // C8d (P-A5): one ring copy per distinct block
+                slice = OwnedSlice(owned);
+            } else {
+                slice = RowSlice(size);
+                std::memcpy(slice.data, owned.data(), owned.size());
+            }
             push.buf_offsets[buffer_index] = 0;
             b.buffers.push_back({slice.buffer, slice.offset, size});
             b.guest.resize(b.buffers.size());
@@ -1858,6 +1871,66 @@ Stream::Slice RowSlice(u64 size) {
     Stream::Slice out{chunk.buffer, chunk.offset + used, static_cast<u8*>(chunk.data) + used};
     used += size;
     return out;
+}
+
+/// C8d (P-A5): a native draw's owned constant block in the host ring, written once per distinct block. A per-thread table by the bytes' hash, with a shadow
+/// copy compared in full (the ring is not read back), gives the slice of an earlier identical block while the ring has not moved on since it was written: its
+/// sections are pinned again for the current owner, as RowSlice pins a slice of a chunk taken earlier (D24). Otherwise a new slice is copied and remembered.
+/// The table is forgotten when the ring generation changes (every slice taken before is out) or the shadow copy passes 1 MiB.
+struct OwnedBlock {
+    u64 hash{};
+    u64 generation{~0ull};
+    Stream::Slice slice{};
+    u32 size{}, shadow{};
+};
+struct OwnedBlocks {
+    std::array<OwnedBlock, 256> blocks{};
+    std::vector<u8> shadow;
+    u64 generation{~0ull};
+};
+thread_local OwnedBlocks* t_owned_blocks = nullptr;
+std::atomic<u64> c_owned_reused{0}, c_owned_written{0}, c_owned_bytes_written{0}, c_owned_bytes_reused{0};
+Stream::Slice OwnedSlice(std::span<const u8> bytes) {
+    if (t_owned_blocks == nullptr) {
+        t_owned_blocks = new OwnedBlocks;
+    }
+    OwnedBlocks& t = *t_owned_blocks;
+    const u64 generation = Stream::HostRingGeneration();
+    if (t.generation != generation || t.shadow.size() > (1u << 20)) {
+        t.blocks.fill(OwnedBlock{});
+        t.shadow.clear();
+        t.generation = generation;
+    }
+    const u32 size = static_cast<u32>(bytes.size());
+    u64 h = 0xcbf29ce484222325ull ^ size;
+    u32 i = 0;
+    for (; i + 8 <= size; i += 8) {
+        u64 w;
+        std::memcpy(&w, bytes.data() + i, 8);
+        h = (h ^ w) * 0x100000001b3ull;
+    }
+    for (; i < size; ++i) {
+        h = (h ^ bytes[i]) * 0x100000001b3ull;
+    }
+    h ^= h >> 29;
+    OwnedBlock& e = t.blocks[(h * 0x9e3779b97f4a7c15ull) >> 56];
+    if (e.hash == h && e.size == size && e.generation == generation && std::memcmp(t.shadow.data() + e.shadow, bytes.data(), size) == 0 &&
+        Stream::PinRing(e.slice.offset, size, e.generation)) {
+        c_owned_reused.fetch_add(1, std::memory_order_relaxed);
+        c_owned_bytes_reused.fetch_add(size, std::memory_order_relaxed);
+        return e.slice;
+    }
+    const Stream::Slice slice = RowSlice(size);
+    std::memcpy(slice.data, bytes.data(), size);
+    c_owned_written.fetch_add(1, std::memory_order_relaxed);
+    c_owned_bytes_written.fetch_add(size, std::memory_order_relaxed);
+    if (Stream::HostRingGeneration() == generation) { // (a slice from a chunk taken at another generation is not remembered)
+        e = {h, generation, slice, size, static_cast<u32>(t.shadow.size())};
+        t.shadow.insert(t.shadow.end(), bytes.begin(), bytes.end());
+    } else {
+        e = OwnedBlock{};
+    }
+    return slice;
 }
 
 /// R3: a record-mode stage's entries of the draw's row (slots, a read-only guest buffer's byte offset and size, image and sampler slots), in the order the recompiler's
@@ -2873,7 +2946,12 @@ bool Submit(const Decoded& d, Variant& v, const VkbVulkan::FixedState& fixed) {
         // R3: the draw's row in the host ring (the row table); the shaders read every resource through it
         const Stream::Slice slice = RowSlice(std::max<u32>(v.row_dwords, 1) * 4);
         u32* row = reinterpret_cast<u32*>(slice.data);
-        if (d.ctx == 0 || (v.has_ps && !BuildRow(d.ctx, v.ps, row, uses)) || !BuildRow(d.ctx, v.vs, row, uses)) { // (a native draw never has a record-mode variant)
+        // C8d (P-A5): a native draw has a record-mode variant only through the native lean row: its row from the decoded objects (every hazard pushed)
+        const u64 native_serial = d.ctx == 0 ? NativeRowSerial() : 0;
+        const bool built = d.ctx != 0 ? (!v.has_ps || BuildRow(d.ctx, v.ps, row, uses)) && BuildRow(d.ctx, v.vs, row, uses)
+                                      : d.native != nullptr && NativeLeanOn() && (!v.has_ps || NativeRow(d, v.ps, row, uses, native_serial)) &&
+                                            NativeRow(d, v.vs, row, uses, native_serial);
+        if (!built) {
             c_rec_row_fail.fetch_add(1, std::memory_order_relaxed);
             t_row_failed = true; // the caller draws it the plain way
             return SubmitFail(SubmitWhy::RecordRow);
@@ -3854,7 +3932,11 @@ void FastPublish(FastTables& f) {
         c_fast_ring.fetch_add(std::exchange(f.ring, 0), std::memory_order_relaxed);
     }
 }
-bool FastRow(u64 ctx, const Stage& st, u32* row, boost::container::small_vector<Stream::Use, 64>& uses, u64 serial) {
+/// C8d (P-A5): `Native`: the objects come from a native draw's decoded stage (`so`, per Source in the stage's order, as DecodeFromDesc fills it) instead of the
+/// context's slots, and an owned constant block goes through OwnedSlice; everything else is the same code (the context instantiation is FastRow as before).
+template <bool Native>
+bool FastRowT(u64 ctx, const StageObjects* so, const Stage& st, u32* row, boost::container::small_vector<Stream::Use, 64>& uses, u64 serial) {
+    (void)ctx, (void)so; // (each instantiation reads one of them)
     using BT = VkbShader::BufferType;
     FastTables& f = Fast();
     const auto& info = *st.info;
@@ -3875,7 +3957,20 @@ bool FastRow(u64 ctx, const Stage& st, u32* row, boost::container::small_vector<
         if (desc.buffer_type != BT::Guest || src.cls != Source::Class::Slot || (src.kind != 1 && src.kind != 3)) {
             return false;
         }
-        const u64 object = SlotObject(ctx, st.index, src.kind, src.slot);
+        u64 object = 0;
+        if constexpr (Native) {
+            if (const std::span<const u8> owned = i < so->owned.size() ? so->owned[i] : std::span<const u8>{}; !owned.empty()) { // C8d: the draw's own bytes
+                const Stream::Slice slice = OwnedSlice(owned);
+                row[at++] = Core::Vkb::Indexed::BufferSlot(slice.buffer);
+                row[at++] = static_cast<u32>(slice.offset);
+                row[at++] = static_cast<u32>(owned.size());
+                uses.push_back(Stream::BufferUse(slice.buffer, slice.offset, owned.size(), false));
+                continue;
+            }
+            object = i < so->buffers.size() ? so->buffers[i] : 0;
+        } else {
+            object = SlotObject(ctx, st.index, src.kind, src.slot);
+        }
         if (object == 0) {
             return false;
         }
@@ -4024,7 +4119,12 @@ bool FastRow(u64 ctx, const Stage& st, u32* row, boost::container::small_vector<
     }
     for (u32 i = 0; i < st.images.size(); ++i) {
         const Source& src = st.images[i];
-        const u64 object = src.cls == Source::Class::Slot && src.kind == 1 ? SlotObject(ctx, st.index, 1, src.slot) : 0;
+        u64 object = 0;
+        if constexpr (Native) {
+            object = src.cls == Source::Class::Slot && src.kind == 1 && i < so->images.size() ? so->images[i] : 0;
+        } else {
+            object = src.cls == Source::Class::Slot && src.kind == 1 ? SlotObject(ctx, st.index, 1, src.slot) : 0;
+        }
         if (object == 0) {
             return false;
         }
@@ -4067,7 +4167,12 @@ bool FastRow(u64 ctx, const Stage& st, u32* row, boost::container::small_vector<
             continue;
         }
         const Source& src = st.samplers[i];
-        const u64 object = src.cls == Source::Class::Slot && src.kind == 2 ? SlotObject(ctx, st.index, 2, src.slot) : 0;
+        u64 object = 0;
+        if constexpr (Native) {
+            object = src.cls == Source::Class::Slot && src.kind == 2 && i < so->samplers.size() ? so->samplers[i] : 0;
+        } else {
+            object = src.cls == Source::Class::Slot && src.kind == 2 ? SlotObject(ctx, st.index, 2, src.slot) : 0;
+        }
         if (object == 0) {
             return false;
         }
@@ -4089,6 +4194,12 @@ bool FastRow(u64 ctx, const Stage& st, u32* row, boost::container::small_vector<
         row[at++] = e.slot;
     }
     return true;
+}
+bool FastRow(u64 ctx, const Stage& st, u32* row, boost::container::small_vector<Stream::Use, 64>& uses, u64 serial) {
+    return FastRowT<false>(ctx, nullptr, st, row, uses, serial);
+}
+bool NativeRow(const Decoded& d, const Stage& st, u32* row, boost::container::small_vector<Stream::Use, 64>& uses, u64 serial) {
+    return FastRowT<true>(0, &d.stage[st.index & 1], st, row, uses, serial);
 }
 /// G1: the index buffer of a cascade draw from the table by the index buffer's id (its device or in-place window from its start; the range of this draw on top)
 bool FastIndex(u64 view, u64 index_range, Core::Vkb::BufferWindow& w, boost::container::small_vector<Stream::Use, 64>& uses, u64 serial) {
@@ -4324,6 +4435,100 @@ bool LeanAppend(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kin
         t_batch->depth_format = v.depth_format; // G2 verify
     }
     c_lean.fetch_add(1, std::memory_order_relaxed);
+    BatchCutIfFull();
+    return true;
+}
+/// C8d (P-A5): LeanAppend for a native draw (the record-mode twin `v`, the description decoded against it): the same tests in the same order, the same BatchDraw.
+/// What LeanAppend reads from the context comes from the description: the batch match (BatchMatches' words: the depth view, the slot-0 target word, the
+/// target hash, as Submit's JoinBatch keyed the batch for the draw that opened it), the row objects (NativeRow: FastRow's tables; owned blocks by OwnedSlice), the
+/// index view, format and type, the argument buffer, the instance count and the base vertex. False: nothing was appended (the caller opens a batch through
+/// Submit, or takes the current path).
+std::atomic<u64> c_native_lean{0}, c_native_lean_refused{0};
+bool NativeLeanAppend(const Decoded& n, Variant& v, const VkbVulkan::FixedState& fixed) {
+    const u32 kind = n.kind;
+    const u64 a1 = n.a1, a2 = n.a2, a3 = n.a3;
+    Core::TestDelay::XtickTag(v.ps.info != nullptr ? v.ps.info->pgm_hash : 0); // stage 2 cross-tick probe
+    if (Core::TestDelay::TwinCensusOn()) [[unlikely]] { // stage 2 census per pass
+        Core::TestDelay::TwinPass(n.dsv, n.rtv0);
+    }
+    static const bool aa_lean = [] { const char* e = std::getenv("TLG_VKB_AA_LEAN"); return e == nullptr || e[0] != '0'; }();
+    const bool aa = Core::Vkb::Aa::On();
+    const bool batch_matches = t_batch && !t_batch->draws.empty() && t_batch->engine_dsv == n.dsv && t_batch->engine_rtv0 == n.rtv0 && t_batch->engine_dsv != 0 &&
+                               (!RecordAll() || t_batch->engine_rtvs == n.rtv_hash);
+    if (!batch_matches || (v.key.num_color_attachments != 0 && !RecordAll()) || (kind != 0 && kind != 2)) {
+        return false;
+    }
+    if (aa && (!aa_lean || (v.has_ps && v.ps.info && v.ps.info->pgm_hash == Core::Vkb::Aa::MotionPassPs) || (v.vs.info && v.vs.info->pgm_hash == Core::Vkb::Aa::SmaaVs))) {
+        return false;
+    }
+    if (v.has_ps && v.ps.info && v.ps.info->pgm_hash == Core::Vkb::Aa::UpscalePs && Core::Vkb::Aa::UpscaleSession()) [[unlikely]] {
+        return false;
+    }
+    if (v.color_formats[0] == vk::Format::eB10G11R11UfloatPack32 && Core::Vkb::Aa::HdrUiDraw(fixed.viewports[0].width, fixed.clip_disabled)) [[unlikely]] {
+        return false;
+    }
+    if (v.vs.info && v.vs.info->pgm_hash == Core::Vkb::Aa::SmaaVs && Core::Vkb::Aa::SmaaRowOffSwitch()) {
+        return false;
+    }
+    const u64 serial = t_batch->serial;
+    BatchDraw d{};
+    d.pipeline = v.pipeline->Handle();
+    d.pipeline_row = v.row_twin != nullptr ? v.row_twin->pipeline->Handle() : vk::Pipeline{};
+    d.layout = v.pipeline->GetLayout();
+    d.fixed = &fixed;
+    d.masks = v.key.write_masks;
+    d.push.xoffset = fixed.transform.x_offset;
+    d.push.xscale = fixed.transform.x_scale;
+    d.push.yoffset = fixed.transform.y_offset;
+    d.push.yscale = fixed.transform.y_scale;
+    d.ps_hash = v.has_ps && v.ps.info ? v.ps.info->pgm_hash : 0ull;
+    d.color_format0 = static_cast<u32>(v.color_formats[0]);
+    d.instances = std::max(n.instances, 1u);
+    boost::container::small_vector<Stream::Use, 64> uses;
+    const Stream::Slice slice = RowSlice(std::max<u32>(v.row_dwords, 1) * 4);
+    u32* row = reinterpret_cast<u32*>(slice.data);
+    t_row_look = Core::Vkb::Aa::LookFor(v.key.mrt_mask); // issue 42 (merge): as the plain path's samplers
+    if ((v.has_ps && !NativeRow(n, v.ps, row, uses, serial)) || !NativeRow(n, v.vs, row, uses, serial)) {
+        c_fast_refused.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    FastPublish(Fast());
+    d.push.row_base = static_cast<u32>(slice.offset / 4);
+    const u64 view = n.index_view;
+    const u32 type = n.index_type;
+    if (view == 0 || n.index_format != 0x39 || type > 1) {
+        return false;
+    }
+    const u64 index_bytes = type == 1 ? 4 : 2;
+    const u64 index_range = kind == 0 ? (a2 + a1) * index_bytes : static_cast<u64>(Rd<u32>(view, 0x68)) * index_bytes;
+    Core::Vkb::BufferWindow w;
+    if (index_range == 0 || !FastIndex(view, index_range, w, uses, serial) || (w.offset % index_bytes) != 0) {
+        return false;
+    }
+    d.index_buffer = w.buffer, d.index_offset = w.offset, d.index_size = w.device ? 0 : index_range;
+    d.index_type = type == 1 ? vk::IndexType::eUint32 : vk::IndexType::eUint16;
+    if (kind == 2) {
+        Core::Vkb::BufferWindow aw;
+        if (a1 == 0 || !IsHeapPointer(a1) || !Core::Vkb::BufferOfObject(a1, static_cast<u32>(a2), 20, aw) || (aw.offset & 3) != 0) {
+            return false;
+        }
+        d.args_buffer = aw.buffer, d.args_offset = aw.offset;
+        uses.push_back(Stream::BufferUse(aw.buffer, aw.offset, 20, false));
+    } else {
+        d.count = static_cast<u32>(a1), d.first = static_cast<u32>(a2), d.vertex_offset = static_cast<s32>(VulkanFirstVertex(n, v, static_cast<u32>(a3)));
+    }
+    if (!t_batch || t_batch->serial != serial) { // a job went into the stream while the row was made (it flushed the batch)
+        return false;
+    }
+    if (aa) [[unlikely]] {
+        d.jittered = AaDrawJitter(n, v, fixed, kind, a1, a2, a3, d.instances, d.jitter);
+    }
+    t_batch->uses.insert(t_batch->uses.end(), uses.begin(), uses.end());
+    t_batch->draws.push_back(d);
+    if (t_batch->depth_format == vk::Format::eUndefined) {
+        t_batch->depth_format = v.depth_format;
+    }
+    c_native_lean.fetch_add(1, std::memory_order_relaxed);
     BatchCutIfFull();
     return true;
 }
@@ -5247,6 +5452,7 @@ void DrawImplBody(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
         if (rfresh) {
             rit->second = std::make_unique<Variant>();
             Compile(ctx, vs, ps, fetch, *fixed, *rit->second, kind == 2, true);
+            c_record_twins_made.fetch_add(1, std::memory_order_relaxed); // C8d (P-A5): a native cache entry with no twin looks again
         }
         if (rit->second->ok && kind == 0 && Core::Vkb::Indirect::On() && !rit->second->row_twin_tried) { // G1: the draw-row twin, for indirect groups
             rit->second->row_twin_tried = true;
@@ -5331,8 +5537,9 @@ bool Fresh(const ObjectRef& r, StaleRef what) {
     c_native_stale[static_cast<size_t>(what)][static_cast<size_t>(how)].fetch_add(1, std::memory_order_relaxed);
     return false;
 }
-/// What DrawNative checks before it decodes (graphics mutex held): no side effect. `out`: the variant; `key`: its key.
-bool CanDrawNativeLocked(const DrawDesc& in, Variant*& out, u64& key, NativeWhy& why) {
+/// The description's own checks (no variant; no lock needed: engine objects and the pointer generations only). C8d (P-A5): run per draw by the native lean
+/// lookup too, so its answers stay CanDrawNativeLocked's.
+bool CheckDescNative(const DrawDesc& in, NativeWhy& why) {
     const auto refuse = [&](NativeWhy w) {
         why = w;
         return false;
@@ -5372,6 +5579,17 @@ bool CanDrawNativeLocked(const DrawDesc& in, Variant*& out, u64& key, NativeWhy&
     const u64 vs = in.vs.object, ps = in.ps.object;
     if (vs == 0 || !IsHeapPointer(vs) || Rd<u64>(vs, 0x120) == 0 || (ps != 0 && (!IsHeapPointer(ps) || Rd<u64>(ps, 0x120) == 0)) || Rd<u64>(vs, 0x420) != 0) {
         return refuse(NativeWhy::Unsupported);
+    }
+    return true;
+}
+/// What DrawNative checks before it decodes (graphics mutex held): no side effect. `out`: the variant; `key`: its key.
+bool CanDrawNativeLocked(const DrawDesc& in, Variant*& out, u64& key, NativeWhy& why) {
+    const auto refuse = [&](NativeWhy w) {
+        why = w;
+        return false;
+    };
+    if (!CheckDescNative(in, why)) {
+        return false;
     }
     key = VariantKeyFrom(in);
     const auto it = variants.find(key);
@@ -5413,6 +5631,104 @@ struct ForgetNative {
         d.srv.clear();
     }
 };
+
+/// C8d (P-A5): CanDrawNativeLocked's variant answer per thread, keyed by the description words the variant key and the variant checks read (CheckDescNative
+/// still runs per draw): the shaders, the fetch object, the input layout, the interned fixed state, the kind, the depth view, the targets, and every shader
+/// resource view slot of the description (a superset of the slots the masks name). Each reference word mixes its id and pointer generation, so an object
+/// replaced at the same pointer misses. A hit is an answer the locked check gave for the same words (variants are never removed); a miss takes the graphics
+/// mutex once. An entry with no record-mode twin is looked up again when a twin has been made since. TLG_C8_NATIVE_LEAN_VERIFY=1: every hit is checked
+/// against the locked answer (graphics report native.lean.cache_verify_diff, must stay 0).
+struct NativeSlot {
+    u64 hash{};
+    std::array<u64, 12> words{};
+    u64 key{};
+    Variant* plain{};
+    Variant* twin{};
+    u64 twins_made{};
+};
+struct NativeSlots {
+    std::array<NativeSlot, 1024> slots{};
+};
+thread_local NativeSlots* t_native_slots = nullptr;
+std::atomic<u64> c_native_cache_hits{0}, c_native_cache_misses{0}, c_native_cache_verify{0}, c_native_cache_verify_diff{0};
+bool NativeLeanVerify() {
+    static const bool on = [] { const char* e = std::getenv("TLG_C8_NATIVE_LEAN_VERIFY"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+inline u64 RefWord(const ObjectRef& r) {
+    return (r.id * 0x9e3779b97f4a7c15ull) ^ r.pointer_gen;
+}
+void NativeWords(const DrawDesc& in, std::array<u64, 12>& w) {
+    w[0] = in.vs.object, w[1] = RefWord(in.vs), w[2] = in.ps.object, w[3] = RefWord(in.ps);
+    w[4] = in.fetch, w[5] = in.input_layout, w[6] = reinterpret_cast<u64>(in.fixed);
+    w[7] = u64{in.kind} | u64{in.rtv_count} << 8;
+    w[8] = in.dsv.object, w[9] = RefWord(in.dsv);
+    u64 t = 0xcbf29ce484222325ull;
+    for (const ObjectRef& r : in.rtv) {
+        t = (t ^ r.object) * 0x100000001b3ull;
+        t = (t ^ RefWord(r)) * 0x100000001b3ull;
+    }
+    w[10] = t;
+    u64 v = 0x84222325ull;
+    for (const SlotBinding& b : in.slots) {
+        if (b.kind == 1) {
+            v = (v ^ (u64{b.stage} << 16 | b.slot) ^ (b.object.object << 20)) * 0x100000001b3ull;
+            v = (v ^ RefWord(b.object)) * 0x100000001b3ull;
+        }
+    }
+    w[11] = v;
+}
+/// (graphics mutex held) the record-mode twin of a variant key, compiled (null: none)
+Variant* RecordTwinLocked(u64 key) {
+    const auto r = record_variants.find(key);
+    return r != record_variants.end() && r->second && r->second->ok ? r->second.get() : nullptr;
+}
+/// The slot of an accepted description (its plain variant, key and twin); null: refused (`why` set, as CanDrawNativeLocked sets it)
+const NativeSlot* NativeLookup(const DrawDesc& in, NativeWhy& why) {
+    if (!CheckDescNative(in, why)) {
+        return nullptr;
+    }
+    std::array<u64, 12> words;
+    NativeWords(in, words);
+    u64 h = 0xcbf29ce484222325ull;
+    for (const u64 w : words) {
+        h = (h ^ w) * 0x100000001b3ull;
+    }
+    if (t_native_slots == nullptr) {
+        t_native_slots = new NativeSlots;
+    }
+    NativeSlot& s = t_native_slots->slots[static_cast<u32>(h >> 54) & 1023];
+    const u64 made = c_record_twins_made.load(std::memory_order_relaxed);
+    if (s.plain != nullptr && s.hash == h && s.words == words && (s.twin != nullptr || s.twins_made == made)) {
+        c_native_cache_hits.fetch_add(1, std::memory_order_relaxed);
+        if (NativeLeanVerify()) [[unlikely]] {
+            std::scoped_lock lock{mutex};
+            Variant* v = nullptr;
+            u64 key = 0;
+            NativeWhy w = NativeWhy::Unsupported;
+            const bool ok = CanDrawNativeLocked(in, v, key, w);
+            c_native_cache_verify.fetch_add(1, std::memory_order_relaxed);
+            if (!ok || v != s.plain || key != s.key || RecordTwinLocked(key) != s.twin) {
+                c_native_cache_verify_diff.fetch_add(1, std::memory_order_relaxed);
+                static std::atomic<u32> logged{0};
+                if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+                    LOG_WARNING(Render_Vulkan, "native lean cache differs: locked {} ({}) key {:#x} / cached key {:#x} (vs id {} ps id {})", ok ? "accepted" : "refused",
+                                NativeWhyNames[static_cast<size_t>(w)], key, s.key, in.vs.id, in.ps.id);
+                }
+            }
+        }
+        return &s;
+    }
+    c_native_cache_misses.fetch_add(1, std::memory_order_relaxed);
+    std::scoped_lock lock{mutex};
+    Variant* v = nullptr;
+    u64 key = 0;
+    if (!CanDrawNativeLocked(in, v, key, why)) {
+        return nullptr;
+    }
+    s.hash = h, s.words = words, s.key = key, s.plain = v, s.twin = RecordTwinLocked(key), s.twins_made = made;
+    return &s;
+}
 } // namespace
 
 namespace {
@@ -5433,13 +5749,75 @@ void NoteSubmitFailed(const DrawDesc& desc, u64 key, Site site) {
                 SubmitWhyNames[static_cast<size_t>(why)], desc.kind, desc.count, key, site.family, Common::GetCurrentThreadName(), Stream::SinkOpenSerial() != 0,
                 desc.vs.id, desc.ps.id, desc.dsv.id, desc.rtv_count, desc.index.view.id, desc.args.id, desc.args_offset);
 }
+
+std::atomic<u64> c_native_lean_opened{0}, c_native_lean_not_eligible{0}, c_native_lean_no_twin{0}, c_native_lean_decode{0}, c_native_lean_row_fallback{0};
+/// C8d (P-A5): a native draw as a lean row. Taken where a captured draw would take its record-mode twin (a record pass, an indexed or indirect draw, no
+/// reference sink on this thread, the G1 row tables on), when the variant has a twin: appended to the open batch of its targets without the graphics mutex,
+/// or, for the first draw of a batch (or one LeanAppend's tests refuse), issued through Submit with the twin under the mutex, which opens the batch as a
+/// captured record-mode draw does. True: taken (appended, issued, or dropped by Submit as the current path drops it, counted the same way). False: nothing
+/// was enqueued; the current path runs (a refusal, no twin, a decode the twin refuses, or a row that cannot be built: drawn the plain way, as Record does).
+bool DrawNativeLean(const DrawDesc& desc, Site site) {
+    if (!(t_depth_pass || RecordAll()) || !RecordOn() || !Core::Vkb::Indexed::On() || (desc.kind != 0 && desc.kind != 2) || t_reference_sink != nullptr ||
+        !FastRowOn() || FastRowVerify()) {
+        c_native_lean_not_eligible.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    NativeWhy why = NativeWhy::Unsupported;
+    const NativeSlot* s = NativeLookup(desc, why);
+    if (s == nullptr) {
+        return false; // (the current path refuses it again and counts the reason)
+    }
+    if (s->twin == nullptr) {
+        c_native_lean_no_twin.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    Variant& twin = *s->twin;
+    const ForgetNative forget{t_decoded};
+    if (!DecodeFromDesc(desc, twin, t_decoded, why)) {
+        c_native_lean_decode.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    if (NativeLeanAppend(t_decoded, twin, *desc.fixed)) {
+        c_native_engine_constants.fetch_add(t_decoded.engine_cbs, std::memory_order_relaxed);
+        c_native_draws.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    c_native_lean_refused.fetch_add(1, std::memory_order_relaxed);
+    std::scoped_lock lock{mutex}; // (as the current path's Submit; once per batch)
+    t_submit_why = SubmitWhy::None;
+    t_row_failed = false;
+    const bool ok = Submit(t_decoded, twin, *desc.fixed);
+    if (!ok && t_row_failed) { // nothing was enqueued (ring slices may be pinned): drawn the plain way
+        t_row_failed = false;
+        c_native_lean_row_fallback.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    c_native_engine_constants.fetch_add(t_decoded.engine_cbs, std::memory_order_relaxed);
+    if (!ok) {
+        c_native_submit_failed.fetch_add(1, std::memory_order_relaxed);
+        NoteSubmitFailed(desc, s->key, site);
+        t_last_drop = t_submit_why;
+        return true;
+    }
+    c_native_lean_opened.fetch_add(1, std::memory_order_relaxed);
+    c_native_draws.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
 } // namespace
+
+bool NativeLeanOn() {
+    static const bool on = [] { const char* e = std::getenv("TLG_C8_NATIVE_LEAN"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
 
 bool DrawNative(const DrawDesc& desc, Site site) {
     t_last_drop = SubmitWhy::None;
     const Core::Vkb::QueueScope queue_scope{Core::Vkb::GraphicsQueue}; // issue 74: the device context's queue, as TakeDraw sets it
     const u64 base = Core::NativeDraw::ImageBase();
     Core::Vkb::WorkCensus::Note("draw_native", base != 0 && site.ghidra != 0 ? base + site.ghidra - 0x1000000 : 0); // (its own name: "draw_inline" stays 0 for a migrated draw)
+    if (NativeLeanOn() && DrawNativeLean(desc, site)) { // C8d (P-A5)
+        return true;
+    }
     std::scoped_lock lock{mutex}; // as the captured path: Submit may touch variant-shared stage state
     const ForgetNative forget{t_decoded}; // (on every exit: no span into desc.constants outlives this call)
     Variant* v = nullptr;
@@ -5463,6 +5841,16 @@ bool DrawNative(const DrawDesc& desc, Site site) {
 }
 
 bool CanDrawNative(const DrawDesc& desc, NativeWhy* why) {
+    if (NativeLeanOn()) { // C8d (P-A5): the variant from the per-thread cache (the graphics mutex only on a miss); the same answer
+        NativeWhy w = NativeWhy::Unsupported;
+        const ForgetNative forget{t_probe};
+        const NativeSlot* s = NativeLookup(desc, w);
+        const bool ok = s != nullptr && DecodeFromDesc(desc, *s->plain, t_probe, w);
+        if (!ok && why != nullptr) {
+            *why = w;
+        }
+        return ok;
+    }
     std::scoped_lock lock{mutex};
     Variant* v = nullptr;
     u64 key = 0;
@@ -5556,7 +5944,20 @@ nlohmann::json NativeReport() {
             {"stageable_bindings", c_native_stageable.load()},
             {"engine_constants", c_native_engine_constants.load()},
             {"owned_bytes", c_native_owned_bytes.load()},
-            {"reference_records", c_native_reference_records.load()}};
+            {"reference_records", c_native_reference_records.load()},
+            {"lean",
+             {{"on", NativeLeanOn()},
+              {"appended", c_native_lean.load()},
+              {"opened", c_native_lean_opened.load()},
+              {"append_refused", c_native_lean_refused.load()},
+              {"not_eligible", c_native_lean_not_eligible.load()},
+              {"no_twin", c_native_lean_no_twin.load()},
+              {"decode_refused", c_native_lean_decode.load()},
+              {"row_fallback", c_native_lean_row_fallback.load()},
+              {"cache_hits_misses", {c_native_cache_hits.load(), c_native_cache_misses.load()}},
+              {"cache_verify_diff", {c_native_cache_verify.load(), c_native_cache_verify_diff.load()}},
+              {"owned_blocks_written_reused", {c_owned_written.load(), c_owned_reused.load()}},
+              {"owned_bytes_written_reused", {c_owned_bytes_written.load(), c_owned_bytes_reused.load()}}}}};
 }
 
 nlohmann::json TargetCensusReport() {

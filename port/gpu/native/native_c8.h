@@ -34,7 +34,9 @@ enum class RunMode : u8 { Off = 0, Verify = 1, Pilot = 2, Outcheck = 3 };
 /// by name only (TLG_C8_PASSES=spot / light_mask, or all): unset TLG_C8_PASSES keeps the C8b set (decal).
 /// C8d: GBuffer = the main G-buffer list on the P1 workers (one instance per chunk: PassIdentity.pass_index = chunk; coverage kind = chunk | (colour targets
 /// - 4) << 2), opt-in by name (TLG_C8_PASSES=gbuffer).
-enum class Pass : u8 { Decal = 0, Spot = 1, LightMask = 2, GBuffer = 3, Count };
+/// C8e: ZPass = the render thread's Z views of the depth loop (view 0 and the cascades 5 / 6 / 7; coverage kind = the view type), opt-in by name
+/// (TLG_C8_PASSES=zpass).
+enum class Pass : u8 { Decal = 0, Spot = 1, LightMask = 2, GBuffer = 3, ZPass = 4, Count };
 
 /// The launch mode (TLG_C8_MODE, read once). Any thread.
 RunMode Mode();
@@ -87,7 +89,23 @@ enum class LegacyScope : u8 { NativeInstance, Fallback, Reference, Count };
 /// C8c (spot): GroupPublish = ParPublishGroups per published group batch (render thread, pass order); AtlasClear 0x024860c0, ViewConstants 0x01c90e20,
 /// DecompressDepth 0x0247c680: A4h's calls around the pass (once per pass); FrameRing also counts ParSend's worker ring arena per pass.
 /// C8d ViewLookup: a texture view looked up on the render thread at the hand-over for a worker instance (the G-buffer's PS SRV 60, once per pass)
-enum class AdapterKind : u8 { FindVariant, DefaultLookup, FrameRing, UpdateSubresource, GroupPublish, AtlasClear, ViewConstants, DecompressDepth, ViewLookup, Count };
+/// C8e (zpass): the engine leaf functions the render thread's Z pass state setup (Generate) still calls on a native instance: ResourceSet = FUN_01c92f30 (the
+/// resource set bind; TLG_GEN_NATIVE_LEAF < 4 or a buffer of another shape), GroupBind = FUN_01ee4e50 (the instance group bind; TLG_GEN_NATIVE_LEAF < 5 or
+/// another shape); per call. The native leaf versions count FrameRing (their ring block) instead.
+enum class AdapterKind : u8 {
+    FindVariant,
+    DefaultLookup,
+    FrameRing,
+    UpdateSubresource,
+    GroupPublish,
+    AtlasClear,
+    ViewConstants,
+    DecompressDepth,
+    ViewLookup,
+    ResourceSet,
+    GroupBind,
+    Count
+};
 
 void Count(Pass pass, Counter counter, u64 n = 1);
 [[nodiscard]] u64 Get(Pass pass, Counter counter);

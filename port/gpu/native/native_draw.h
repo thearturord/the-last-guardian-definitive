@@ -216,6 +216,19 @@ struct UserLayout {
 };
 /// `stage` as the engine numbers it (5 compute); `inputs_offset`: where the usage table starts in the Gnm block (0x28 vertex / compute, 0x3c pixel)
 void BuildUserLayout(u64 ctx, u32 stage, u64 shader, u32 inputs_offset, bool tags, UserLayout& out);
+/// C8f: where the layout builder finds the objects of the slot tables when there is no device context (a native dispatch's description). `slot` answers the
+/// raw word of slot `s` of the table of `kind` (UserLayout tag kinds: 1 shader resource view, 2 sampler, 3 constant buffer, 4 unordered access view), 0 for a
+/// slot it does not name; the builder applies the same object guards as for a context word. BuildUserLayout itself reads the context through the same template.
+struct SlotReader {
+    u64 (*slot)(const void* self, u32 kind, u32 s){};
+    const void* self{};
+};
+/// C8f: BuildUserLayout's layout from `reader` instead of a context. The stage-0 inputs (fetch shader, vertex buffer table) and the global table (type 26) need a
+/// context: they are marked in `unsupported_types` (compute shaders have neither stage-0 input; no game shader uses type 26, note 8).
+void BuildUserLayoutFrom(const SlotReader& reader, u32 stage, u64 shader, u32 inputs_offset, bool tags, UserLayout& out);
+/// C8f: the slots of a table input `type` (19 resources, 21 samplers, 22 constant buffers, 25 unordered access views) the engine's own masks in the shader's stage
+/// block name (the slots the layout builder's tables hold for the shader; bit s of word s / 64)
+[[nodiscard]] std::array<u64, 2> UsedSlotsOf(u64 shader, u32 type);
 /// The same for the async compute context `jcc` (JsComputeContext): its shader's offset table (`cs_obj + 0x130`) places every slot's descriptor in a user data register or in the
 /// staging table (`jcc + 0x138`), as MakeAscRecord does; the table pointers, the global table, the counter range and the immediate go into their registers.
 /// `unsupported_types` bit 31: a layout the builder does not know.

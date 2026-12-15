@@ -10,6 +10,8 @@
 #include "native/native_vkb_shader_recipe.h"
 #include "native/native_vkb_shader_store.h"
 #include "native/native_device.h"
+#include "native/native_c8.h"
+#include "native/native_vkb_work_census.h"
 
 #include "native/shadps4/video_core/renderer_vulkan/vk_common.h"
 
@@ -25,6 +27,7 @@
 #include <mutex>
 #include <map>
 #include <set>
+#include <span>
 #include <unordered_set>
 #include <unordered_map>
 #include <vector>
@@ -309,26 +312,27 @@ u64 NowNs() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-/// The variant of the bound compute shader: the shader's id and the class of every object in the slots its usage table names
-u64 VariantKey(u64 ctx, u64 shader) {
+/// The variant of the bound compute shader: the shader's id and the class of every object in the slots its usage table names. C8f: over a source of the slot
+/// words (`src.Srv(slot)`, `src.Uav(slot)`): the context's tables (the same reads in the same order as before) or a description's named objects.
+template <typename Src>
+u64 VariantKeyCore(const Src& src, u64 shader) {
     u64 h = Mix(0x7c, Rd<u64>(shader, 0x10));
     const u64 gnm = Rd<u64>(shader, 0x120);
     const u32 count = Rd<u8>(gnm, 3);
-    constexpr u32 Stage = 5;
     for (u32 i = 0; i < count && i < 40; ++i) {
         const u64 e = gnm + 0x28 + i * 4;
         const u32 type = Rd<u8>(e, 0);
         const u32 slot = Rd<u8>(e, 1);
         switch (type) {
-        case 0: h = Mix(h, ObjectClass(Rd<u64>(ctx, 0x580 + Stage * 0x400 + slot * 8))); break;
-        case 4: h = Mix(h, ObjectClass(Rd<u64>(ctx, 0x2098 + slot * 8))); break;
+        case 0: h = Mix(h, ObjectClass(src.Srv(slot))); break;
+        case 4: h = Mix(h, ObjectClass(src.Uav(slot))); break;
         case 19:
             // note 67: only the slots the shader's used-slot mask names (shader + 0xf0 / + 0xf8, as the engine's PrepareDispatch walks them); the other slots can hold
             // stale or non-pointer values (a crash read 0x100000001 from an unused slot)
             for (u32 half = 0; half < 2; ++half) {
                 for (u64 bits = Rd<u64>(shader, 0xf0 + half * 8); bits != 0; bits &= bits - 1) {
                     const u32 s = half * 64 + static_cast<u32>(std::countr_zero(bits));
-                    if (const u64 o = Rd<u64>(ctx, 0x580 + Stage * 0x400 + s * 8); o != 0) {
+                    if (const u64 o = src.Srv(s); o != 0) {
                         h = Mix(Mix(h, s), ObjectClass(o));
                     }
                 }
@@ -337,7 +341,7 @@ u64 VariantKey(u64 ctx, u64 shader) {
         case 25:
             for (u32 bits = Rd<u32>(shader, 0x100) & 0xff; bits != 0; bits &= bits - 1) { // note 67: the shader's UAV mask (shader + 0x100)
                 const u32 s = static_cast<u32>(std::countr_zero(bits));
-                if (const u64 o = Rd<u64>(ctx, 0x2098 + s * 8); o != 0) {
+                if (const u64 o = src.Uav(s); o != 0) {
                     h = Mix(Mix(h, s), ObjectClass(o));
                 }
             }
@@ -347,10 +351,28 @@ u64 VariantKey(u64 ctx, u64 shader) {
             break;
         }
     }
+    return h;
+}
+/// The key's slot words from the device context
+struct CtxKeySlots {
+    u64 ctx;
+    u64 Srv(u32 slot) const {
+        return Rd<u64>(ctx, 0x580 + 5 * 0x400 + slot * 8);
+    }
+    u64 Uav(u32 slot) const {
+        return Rd<u64>(ctx, 0x2098 + slot * 8);
+    }
+};
+bool FullComputeKey() {
+    static const bool full = [] { const char* e = std::getenv("TLG_VKB_FULL_COMPUTE_KEY"); return e != nullptr && e[0] == '1'; }();
+    return full;
+}
+u64 VariantKey(u64 ctx, u64 shader) {
+    u64 h = VariantKeyCore(CtxKeySlots{ctx}, shader);
+    constexpr u32 Stage = 5;
     // Tint hunt kill experiment (2026-11-16, TLG_VKB_FULL_COMPUTE_KEY=1): the key also takes every descriptor word the compile reads (each used resource slot's
     // T# / V# without its address, every sampler slot's S#), so a module is never reused with descriptors it was not specialized with.
-    static const bool full = [] { const char* e = std::getenv("TLG_VKB_FULL_COMPUTE_KEY"); return e != nullptr && e[0] == '1'; }();
-    if (full) {
+    if (FullComputeKey()) {
         for (u32 half = 0; half < 2; ++half) {
             for (u64 bits = Rd<u64>(shader, 0xf0 + half * 8); bits != 0; bits &= bits - 1) {
                 const u32 s = half * 64 + static_cast<u32>(std::countr_zero(bits));
@@ -906,7 +928,41 @@ void LanternDrawReadImpl(u64 address, u64 size, u64 vs_hash, u64 ps_hash, u32 st
         ++lantern_readers[fmt::format("draw vs {:#x} ps {:#x} s{} slot {} reads {:#x}+{:#x} (state {:#x})", vs_hash, ps_hash, stage, slot, address, size, lantern_hit_base)];
     }
 }
-void Record(u64 ctx, u64 shader, Variant& v, u32 x, u32 y, u32 z, u64 indirect_address) {
+/// C8f: a dispatch's inputs as Submit reads them. A captured dispatch carries only its context, shader and groups: Submit reads every slot object, the flat user
+/// data and the GDS words from the context at the points the old Record body read them (the same reads in the same order). A native dispatch carries the
+/// objects decoded from its description (per Source of the variant), its owned constant bytes, its counter starts and its flat user data.
+struct Decoded {
+    u64 ctx{};              ///< a captured dispatch's device context; 0: native
+    u64 shader{};
+    bool async{};
+    u32 x{}, y{}, z{};
+    u64 indirect_address{}; ///< 0: direct
+    boost::container::small_vector<u64, 16> buffers, images, samplers; ///< native: per Source, the engine object (0: not a slot)
+    boost::container::small_vector<std::span<const u8>, 16> owned;     ///< native: per buffer Source, owned constant bytes (empty: none)
+    boost::container::small_vector<std::pair<u64, u32>, 4> gds_inits; ///< native: (GDS offset, start value)
+    u32 gds_base{};                                                    ///< native: the description's counter base
+    const Core::NativeDraw::UserLayout* flat{};                        ///< native: the flat user data built from the description (null: none)
+    const DispatchDesc* native{};                                      ///< native: the description (spans and lookups point into it)
+    u32 engine_cbs{};
+    void Reset() {
+        ctx = shader = 0, async = false, x = y = z = 0, indirect_address = 0;
+        buffers.clear(), images.clear(), samplers.clear(), owned.clear(), gds_inits.clear();
+        gds_base = 0, flat = nullptr, native = nullptr, engine_cbs = 0;
+    }
+};
+thread_local Decoded t_decoded, t_probe;
+thread_local Core::C8::PassRecord* t_reference_sink = nullptr;
+std::atomic<u64> c_native_dispatches{0}, c_native_submit_failed{0}, c_native_owned_bytes{0}, c_native_engine_constants{0}, c_native_flat_built{0},
+    c_native_reference_records{0};
+/// The engine object of Source `src` (entry `index` of the decoded list `list`): from the context as the old body read it, or the decoded one
+inline u64 ObjectOf(const Decoded& d, const Variant& v, const boost::container::small_vector<u64, 16>& list, u32 index, const Source& src) {
+    return d.ctx != 0 ? SlotObject(d.ctx, src.kind, src.slot, v.async) : index < list.size() ? list[index] : 0;
+}
+/// C8f: the old body of Record: resolves and enqueues the dispatch (captured or native). False: dropped (each reason counted as before).
+bool Submit(const Decoded& d, Variant& v) {
+    const u64 ctx = d.ctx, shader = d.shader;
+    u32 x = d.x, y = d.y, z = d.z;
+    const u64 indirect_address = d.indirect_address;
     Core::TestDelay::XtickTag(v.info != nullptr ? v.info->pgm_hash : shader); // stage 2 cross-tick probe: reads below belong to this program
     if (v.grid_x != 0 && indirect_address == 0 && x == 1 && y == 1 && z == 1) {
         x = v.grid_x;
@@ -921,7 +977,7 @@ void Record(u64 ctx, u64 shader, Variant& v, u32 x, u32 y, u32 z, u64 indirect_a
     }
     if (v.multi_binding) {
         c_skip_multi_binding.fetch_add(1, std::memory_order_relaxed);
-        return;
+        return false;
     }
     const u64 t0 = DispatchTimesOn() ? NowNs() : 0; // note 60: no clock reads per dispatch with the timers off
     const u64 alignment = instance->StorageMinAlignment();
@@ -1006,7 +1062,22 @@ void Record(u64 ctx, u64 shader, Variant& v, u32 x, u32 y, u32 z, u64 indirect_a
     };
     // R7 (note 56): a slot's buffer by its engine object (constant buffer: where the engine renamed it; buffer view and buffer UAV: their buffer, whole, from offset 0)
     const auto bind_object = [&](u32 index, const Source& src) {
-        const u64 object = SlotObject(ctx, src.kind, src.slot, v.async);
+        if (const std::span<const u8> own = index < d.owned.size() ? d.owned[index] : std::span<const u8>{}; !own.empty()) {
+            // C8f: a native dispatch's own constant bytes, copied now into the host ring (pinned by the job enqueued next, D24); no guest read, no use. guest_of
+            // points at the caller's bytes, so the lantern footprint and the write windows read the same words as for a captured dispatch (here, synchronously).
+            const Stream::Slice slice = Stream::HostRing(own.size(), alignment);
+            std::memcpy(slice.data, own.data(), own.size());
+            if (index < guest_of.size()) {
+                guest_of[index] = {reinterpret_cast<u64>(own.data()), own.size()};
+            }
+            push.buf_offsets[index] = 0;
+            buffer_infos.push_back({slice.buffer, slice.offset, own.size()});
+            stageable.resize(buffer_infos.size());
+            stageable.back() = 0;
+            c_native_owned_bytes.fetch_add(own.size(), std::memory_order_relaxed);
+            return true;
+        }
+        const u64 object = ObjectOf(d, v, d.buffers, index, src);
         if (object == 0) {
             return false;
         }
@@ -1059,8 +1130,15 @@ void Record(u64 ctx, u64 shader, Variant& v, u32 x, u32 y, u32 z, u64 indirect_a
                 break;
             case VkbShader::BufferType::Flatbuf: {
                 // RESIDUAL (stated in the plan's notes): the flat user data is the shader's own table walk over descriptor words, rebuilt from the engine objects per dispatch
-                BuildLayout(ctx, shader, v.async, false, v.live);
-                v.info->user_data = std::span<const u32>{v.live.sgpr.data(), v.live.sgpr.size()};
+                // (C8f: a native dispatch's was built from its description by DecodeFromDesc)
+                const Core::NativeDraw::UserLayout* layout = &v.live;
+                if (ctx != 0) {
+                    BuildLayout(ctx, shader, v.async, false, v.live);
+                } else if ((layout = d.flat) == nullptr) {
+                    c_skip_special.fetch_add(1, std::memory_order_relaxed);
+                    return false;
+                }
+                v.info->user_data = std::span<const u32>{layout->sgpr.data(), layout->sgpr.size()};
                 v.info->RefreshFlatBuf();
                 const u64 bytes = std::max<u64>(v.info->flattened_ud_buf.size() * sizeof(u32), 16);
                 const Stream::Slice slice = Stream::HostRing(bytes, alignment);
@@ -1076,7 +1154,7 @@ void Record(u64 ctx, u64 shader, Variant& v, u32 x, u32 y, u32 z, u64 indirect_a
                 const u64 bytes = static_cast<u64>(v.program.SharedMemSize()) * groups;
                 if (bytes == 0 || bytes > (8ull << 20)) {
                     c_skip_shared_memory.fetch_add(1, std::memory_order_relaxed);
-                    return;
+                    return false;
                 }
                 const Stream::Slice slice = Stream::HostRing(bytes, alignment);
                 std::memset(slice.data, 0, bytes);
@@ -1086,12 +1164,12 @@ void Record(u64 ctx, u64 shader, Variant& v, u32 x, u32 y, u32 z, u64 indirect_a
             }
             default:
                 c_skip_special.fetch_add(1, std::memory_order_relaxed);
-                return;
+                return false;
             }
         }
         if (!ok) {
             c_skip_buffer.fetch_add(1, std::memory_order_relaxed);
-            return;
+            return false;
         }
     }
     if (LanternCensusOn() && v.info) {
@@ -1153,12 +1231,12 @@ void Record(u64 ctx, u64 shader, Variant& v, u32 x, u32 y, u32 z, u64 indirect_a
     // images: our view of the engine view in the slot (its image in the general layout)
     for (u32 i = 0; i < v.images.size(); ++i) {
         const Source& src = v.images[i];
-        const u64 object = src.cls == Source::Class::Slot ? SlotObject(ctx, src.kind, src.slot, v.async) : 0;
+        const u64 object = src.cls == Source::Class::Slot ? ObjectOf(d, v, d.images, i, src) : 0;
         vk::ImageView view{};
         vk::Image image{};
         if (object == 0 || !Core::Vkb::ViewForCompute(Rd<u64>(object, 0x10), v.image_types[i], cmd, view, &image)) {
             c_skip_image.fetch_add(1, std::memory_order_relaxed);
-            return;
+            return false;
         }
         image_infos.push_back({{}, view, vk::ImageLayout::eGeneral});
         uses.push_back(Stream::ImageUse(image, v.info->images[i].is_written));
@@ -1168,13 +1246,13 @@ void Record(u64 ctx, u64 shader, Variant& v, u32 x, u32 y, u32 z, u64 indirect_a
     const Core::Vkb::Aa::SamplerLook look = Core::Vkb::Aa::LookFor(0); // issue 42: compute gets the anisotropy setting, never the scene bias (their rule)
     for (u32 si = 0; si < v.samplers.size(); ++si) {
         const Source& src = v.samplers[si];
-        const u64 object = src.cls == Source::Class::Slot ? SlotObject(ctx, src.kind, src.slot, v.async) : 0;
+        const u64 object = src.cls == Source::Class::Slot ? ObjectOf(d, v, d.samplers, si, src) : 0;
         const bool compare = si < v.info->samplers.size() && v.info->samplers[si].is_depth;
         const Core::Vkb::Aa::SamplerLook own = Core::Vkb::Aa::ForSampler(look, compare);
         const vk::Sampler sampler = object != 0 ? Core::Vkb::SamplerFor(object, compare, own.bias_q, own.aniso) : vk::Sampler{};
         if (!sampler) {
             c_skip_sampler.fetch_add(1, std::memory_order_relaxed);
-            return;
+            return false;
         }
         sampler_infos.push_back({sampler, {}, vk::ImageLayout::eUndefined});
     }
@@ -1184,7 +1262,7 @@ void Record(u64 ctx, u64 shader, Variant& v, u32 x, u32 y, u32 z, u64 indirect_a
         Core::Vkb::BufferWindow w;
         if (!Core::Vkb::FindBuffer(indirect_address, 12, w) || (w.offset & 3) != 0) {
             c_skip_indirect_args.fetch_add(1, std::memory_order_relaxed);
-            return;
+            return false;
         }
         args_buffer = w.buffer, args_offset = w.offset;
         uses.push_back(Stream::BufferUse(w.buffer, w.offset, 12, false));
@@ -1196,7 +1274,10 @@ void Record(u64 ctx, u64 shader, Variant& v, u32 x, u32 y, u32 z, u64 indirect_a
     // append / consume counters that start at a value: our GDS gets it in front of the dispatch (the engine's DMA packet on the console). Both contexts do it:
     // the async one (PrepareDispatch 0246f8e0: GDS base ctx + 0x22f8, UAVs + 0x2118, initial counts + 0x2158, cleared to -1 once written) and the device context
     // (api-contract.md W7, FUN_0247dad0: GDS base ctx + 0x130b8, UAVs + 0x2098, initial counts + 0x20d8, written before every dispatch until the UAVs are set again)
-    {
+    if (ctx == 0) { // C8f: a native dispatch's counter starts, filtered by DecodeFromDesc as below
+        gds_inits.assign(d.gds_inits.begin(), d.gds_inits.end());
+        c_gds_inits.fetch_add(gds_inits.size(), std::memory_order_relaxed);
+    } else {
         const u64 shader_obj = shader;
         const u32 counter_base = Rd<u32>(ctx, v.async ? 0x22f8 : 0x130b8);
         const u64 uavs = v.async ? 0x2118 : 0x2098, inits = v.async ? 0x2158 : 0x20d8;
@@ -1215,7 +1296,7 @@ void Record(u64 ctx, u64 shader, Variant& v, u32 x, u32 y, u32 z, u64 indirect_a
         }
     }
     // api-contract.md W7 census (debug): device dispatches with a counter UAV
-    if (!v.async && Core::Vkb::ContractCensusOn()) {
+    if (ctx != 0 && !v.async && Core::Vkb::ContractCensusOn()) {
         for (u32 index = 0; index < 8; ++index) {
             const u64 view = Rd<u64>(ctx, 0x2098 + index * 8);
             if (view != 0 && IsHeapPointer(view) && Rd<u32>(view, 0x44) == 1 && (Rd<u8>(view, 0x50) & 2) != 0) {
@@ -1225,7 +1306,7 @@ void Record(u64 ctx, u64 shader, Variant& v, u32 x, u32 y, u32 z, u64 indirect_a
         }
     }
     static std::unordered_map<u64, bool> logged_shaders; // a developer dump (Vkb::DevLog): what each new shader binds; the shaders are counted at their first variant
-    if (const u64 sid = Rd<u64>(shader, 0x10); DevLog::On() && !logged_shaders[sid]) {
+    if (const u64 sid = Rd<u64>(shader, 0x10); DevLog::On() && ctx != 0 && !logged_shaders[sid]) {
         logged_shaders[sid] = true;
         std::string text;
         for (u32 i = 0; i < v.buffers.size(); ++i) {
@@ -1255,7 +1336,7 @@ void Record(u64 ctx, u64 shader, Variant& v, u32 x, u32 y, u32 z, u64 indirect_a
         static const u64 dump_at = [] { const char* e = std::getenv("TLG_VKB_IMAGE_DUMP_AT"); return e != nullptr ? std::strtoull(e, nullptr, 10) : 2600ull; }();
         static const u64 dump_nth = [] { const char* e = std::getenv("TLG_VKB_IMAGE_DUMP_NTH"); return e != nullptr ? std::strtoull(e, nullptr, 10) : 0ull; }();
         static std::atomic<u64> seen{0};
-        if (dump_cs != 0 && v.info && v.info->pgm_hash == dump_cs && Core::Vkb::GraphicsSubmits() >= dump_at && seen.fetch_add(1) == dump_nth) {
+        if (ctx != 0 && dump_cs != 0 && v.info && v.info->pgm_hash == dump_cs && Core::Vkb::GraphicsSubmits() >= dump_at && seen.fetch_add(1) == dump_nth) {
             for (u32 i = 0; i < v.images.size(); ++i) {
                 const Source& src = v.images[i];
                 const u64 object = src.cls == Source::Class::Slot ? SlotObject(ctx, src.kind, src.slot, v.async) : 0;
@@ -1279,7 +1360,9 @@ void Record(u64 ctx, u64 shader, Variant& v, u32 x, u32 y, u32 z, u64 indirect_a
         }
     }
     const bool dump_buffers = !dump_views.empty(); // the TLG_VKB_IMAGE_DUMP_CS dump only (the frame dump takes images alone)
-    FrameDumpDispatch(ctx, v, dump_views);
+    if (ctx != 0) { // (C8f: the frame dump names a captured dispatch's slot objects)
+        FrameDumpDispatch(ctx, v, dump_views);
+    }
     if (v.info->pgm_hash == Core::Vkb::Aa::CombineCs) [[unlikely]] {
         Core::Vkb::Aa::FollowMenu(); // live AA switching: the in-game Anti-aliasing choice, read in game order
     }
@@ -1382,6 +1465,433 @@ void Record(u64 ctx, u64 shader, Variant& v, u32 x, u32 y, u32 z, u64 indirect_a
     if (DispatchTimesOn()) {
         c_record_ns.fetch_add(NowNs() - t0, std::memory_order_relaxed);
     }
+    return true;
+}
+/// C8f verify: the captured dispatch's canonical record
+void ReferenceRecord(const Decoded& d, const Variant& v, Core::C8::PassRecord& sink);
+/// A dispatch of the device context (mutex held): decoded (its context, shader and groups), noted for the reference sink in verify, then submitted
+void Record(u64 ctx, u64 shader, Variant& v, u32 x, u32 y, u32 z, u64 indirect_address) {
+    Decoded& d = t_decoded;
+    d.Reset();
+    d.ctx = ctx, d.shader = shader, d.async = v.async, d.x = x, d.y = y, d.z = z, d.indirect_address = indirect_address;
+    if (t_reference_sink != nullptr && !v.async) [[unlikely]] {
+        ReferenceRecord(d, v, *t_reference_sink);
+    }
+    (void)Submit(d, v);
+}
+
+// ---- C8f: the typed compute entry (native plan/c8/c8f-dispatch-native-contract.md, sections 2 and 3) ----------------------------------------------------
+/// The description's binding of a slot (null: not named); `slots` is sorted by (kind, slot)
+const SlotRef* FindRef(const DispatchDesc& in, u32 kind, u32 slot) {
+    const auto it = std::lower_bound(in.slots.begin(), in.slots.end(), std::pair<u32, u32>{kind, slot},
+                                     [](const SlotRef& s, const std::pair<u32, u32>& k) { return std::pair<u32, u32>{s.kind, s.slot} < k; });
+    return it != in.slots.end() && it->kind == kind && it->slot == slot ? &*it : nullptr;
+}
+u64 GuardedObject(u64 object) {
+    return object != 0 && IsHeapPointer(object) && (object & 7) == 0 ? object : 0;
+}
+/// The engine object a description names in a slot (a constant buffer: its `buffer`, for an owned range too); 0: not named
+u64 DescObject(const DispatchDesc& in, u32 kind, u32 slot) {
+    const SlotRef* s = FindRef(in, kind, slot);
+    return s == nullptr ? 0 : kind == 3 ? s->cb.buffer.object : s->object.object;
+}
+/// The variant key's slot words from a description (VariantKeyCore: the same value as for a context holding the same objects)
+struct DescKeySlots {
+    const DispatchDesc& in;
+    u64 Srv(u32 slot) const {
+        return DescObject(in, 1, slot);
+    }
+    u64 Uav(u32 slot) const {
+        return DescObject(in, 4, slot);
+    }
+};
+/// The flat stage's slots, in usage-table order: every slot of the direct inputs and every slot the engine's masks name for the table inputs (the slots the
+/// shader reads through the tables the layout builder fills)
+template <typename Fn>
+void ForEachFlatSlot(u64 shader, Fn&& fn) {
+    const u64 gnm = Rd<u64>(shader, 0x120);
+    const u32 count = Rd<u8>(gnm, 3);
+    for (u32 i = 0; i < count && i < 40; ++i) {
+        const u64 e = gnm + 0x28 + i * 4;
+        const u32 type = Rd<u8>(e, 0);
+        const u32 slot = Rd<u8>(e, 1);
+        switch (type) {
+        case 0: fn(1u, slot); break;
+        case 1: fn(2u, slot); break;
+        case 2: fn(3u, slot); break;
+        case 4: fn(4u, slot); break;
+        case 19:
+        case 21:
+        case 22:
+        case 25: {
+            const u32 limit = type == 19 ? 128u : type == 25 ? 8u : 16u;
+            const u32 kind = type == 19 ? 1u : type == 21 ? 2u : type == 22 ? 3u : 4u;
+            const std::array<u64, 2> used = Core::NativeDraw::UsedSlotsOf(shader, type);
+            for (u32 s = 0; s < limit; ++s) {
+                if (((used[s >> 6] >> (s & 63)) & 1) != 0) {
+                    fn(kind, s);
+                }
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
+}
+/// The usage table holds only inputs the layout builder places without a device context (18 and 23 are stage-0 inputs, 26 the global table)
+bool FlatTypesKnown(u64 shader) {
+    const u64 gnm = Rd<u64>(shader, 0x120);
+    const u32 count = Rd<u8>(gnm, 3);
+    for (u32 i = 0; i < count && i < 40; ++i) {
+        switch (Rd<u8>(gnm + 0x28 + i * 4, 0)) {
+        case 0: case 1: case 2: case 4: case 19: case 21: case 22: case 25: case 27: break;
+        default: return false;
+        }
+    }
+    return true;
+}
+/// The object of a flat slot as the layout builder's guards see it: a captured dispatch's context slot (SlotObject's limits and guards), or the description's
+u64 FlatObject(const Decoded& d, u32 kind, u32 slot) {
+    if (d.ctx != 0) {
+        return SlotObject(d.ctx, kind, slot, false);
+    }
+    const u32 limit = kind == 1 ? 128u : kind == 4 ? 8u : 16u;
+    return d.native != nullptr && slot < limit ? GuardedObject(DescObject(*d.native, kind, slot)) : 0;
+}
+/// Package 4 (L1) for compute: the object named is still the one the producer took (its pointer's generation, and its id when given)
+bool Fresh(const ObjectRef& r) {
+    if (r.object == 0) {
+        return true;
+    }
+    const bool heap = IsHeapPointer(r.object);
+    return Core::Vkb::ObjectPointerGen(r.object) == r.pointer_gen && (r.id == 0 || (heap && Rd<u64>(r.object, 0x10) == r.id));
+}
+/// The description's slot reader for BuildUserLayoutFrom (the raw object of a named slot; 0 when not named)
+u64 DescSlotWord(const void* self, u32 kind, u32 slot) {
+    return DescObject(*static_cast<const DispatchDesc*>(self), kind, slot);
+}
+thread_local Core::NativeDraw::UserLayout t_native_flat; ///< the flat user data of the native dispatch being submitted (its tables are what the sgpr point at)
+std::array<std::atomic<u64>, static_cast<size_t>(NativeWhy::Count)> c_native_refused{};
+constexpr std::array<const char*, static_cast<size_t>(NativeWhy::Count)> NativeWhyNames{
+    "not_ready", "no_shader", "variant_missing", "slot_missing", "flat_unresolved", "unsupported", "hand_over", "object_stale", "queue_mismatch", "zero_groups"};
+/// What DispatchNative checks before it decodes (mutex held): no side effect. `out`: the variant; `key`: its key.
+bool CanDispatchNativeLocked(const DispatchDesc& in, Variant*& out, u64& key, NativeWhy& why) {
+    const auto refuse = [&](NativeWhy w) {
+        why = w;
+        return false;
+    };
+    if (instance == nullptr) {
+        return refuse(NativeWhy::NotReady);
+    }
+    if (in.queue != DispatchDesc::Queue::Graphics) {
+        return refuse(NativeWhy::QueueMismatch); // (v1: the async context's layout is context-bound, contract section 2.3)
+    }
+    const u64 cs = in.cs.object;
+    if (cs == 0 || !IsHeapPointer(cs) || Rd<u64>(cs, 0x120) == 0) {
+        return refuse(NativeWhy::NoShader);
+    }
+    if (in.args.object == 0 && (in.x == 0 || in.y == 0 || in.z == 0)) {
+        return refuse(NativeWhy::ZeroGroups);
+    }
+    bool fresh = Fresh(in.cs) && Fresh(in.args);
+    for (const SlotRef& s : in.slots) {
+        fresh = fresh && Fresh(s.kind == 3 ? s.cb.buffer : s.object);
+    }
+    if (!fresh) {
+        return refuse(NativeWhy::ObjectStale);
+    }
+    if (FullComputeKey()) {
+        return refuse(NativeWhy::Unsupported); // (the debug key reads descriptor words of every slot)
+    }
+    key = VariantKeyCore(DescKeySlots{in}, cs);
+    const auto it = variants.find(key);
+    if (it == variants.end() || !it->second || !it->second->ok) { // no Compile here: it reads a device context (the legacy run compiles it)
+        return refuse(NativeWhy::VariantMissing);
+    }
+    Variant& v = *it->second;
+    if (v.async || v.multi_binding) {
+        return refuse(NativeWhy::Unsupported);
+    }
+    if (v.info && v.info->pgm_hash == Core::Vkb::Aa::CombineCs) {
+        return refuse(NativeWhy::HandOver); // (the AA and frame generation hand-over)
+    }
+    out = &v;
+    return true;
+}
+/// The description decoded against variant `v` (mutex held): per Source its object or owned bytes, the counter starts (Record's filter), the indirect argument
+/// address (TagDispatchIndirect's), and with `build_flat` the flat user data. False: a Source cannot be bound from it (`why` set); nothing was resolved.
+bool DecodeFromDesc(const DispatchDesc& in, const Variant& v, bool build_flat, Decoded& d, NativeWhy& why) {
+    const auto refuse = [&](NativeWhy w) {
+        why = w;
+        return false;
+    };
+    d.Reset();
+    d.native = &in;
+    d.shader = in.cs.object;
+    d.gds_base = in.gds_base;
+    if (in.args.object != 0) {
+        const u64 buffer = GuardedObject(in.args.object);
+        const u64 args = buffer != 0 ? (static_cast<u64>(Rd<u32>(buffer, 0x30)) & 0xfffffff8ull) | (static_cast<u64>(Rd<u32>(buffer, 0x34)) & 0xff) << 32 : 0;
+        if (args == 0) {
+            return refuse(NativeWhy::SlotMissing);
+        }
+        d.indirect_address = args + in.args_offset;
+    } else {
+        d.x = in.x, d.y = in.y, d.z = in.z;
+    }
+    for (const Source& src : v.buffers) {
+        u64 object = 0;
+        std::span<const u8> owned{};
+        if (src.cls == Source::Class::Slot) {
+            const SlotRef* s = FindRef(in, src.kind, src.slot);
+            if (s == nullptr) {
+                return refuse(NativeWhy::SlotMissing);
+            }
+            if (src.kind == 3) {
+                object = GuardedObject(s->cb.buffer.object);
+                if (s->cb.kind == ConstRange::Kind::Owned) {
+                    if (s->cb.size == 0 || static_cast<u64>(s->cb.offset) + s->cb.size > in.constants.size()) {
+                        return refuse(NativeWhy::Unsupported);
+                    }
+                    owned = std::span<const u8>{in.constants.data() + s->cb.offset, s->cb.size};
+                } else if (s->cb.kind == ConstRange::Kind::Engine && object != 0) {
+                    ++d.engine_cbs; // (still the engine's renamed memory)
+                } else {
+                    return refuse(NativeWhy::SlotMissing);
+                }
+            } else if ((object = GuardedObject(s->object.object)) == 0) {
+                return refuse(NativeWhy::SlotMissing);
+            }
+        } else if (src.cls != Source::Class::ProgramConstant && src.cls != Source::Class::Special) {
+            return refuse(NativeWhy::Unsupported); // (unmapped: a captured dispatch is skipped for it)
+        }
+        d.buffers.push_back(object);
+        d.owned.push_back(owned);
+    }
+    for (const Source& src : v.images) {
+        const SlotRef* s = src.cls == Source::Class::Slot ? FindRef(in, src.kind, src.slot) : nullptr;
+        const u64 object = s != nullptr ? GuardedObject(s->object.object) : 0;
+        if (object == 0) {
+            return refuse(src.cls == Source::Class::Slot ? NativeWhy::SlotMissing : NativeWhy::Unsupported);
+        }
+        d.images.push_back(object);
+    }
+    for (const Source& src : v.samplers) {
+        const SlotRef* s = src.cls == Source::Class::Slot ? FindRef(in, src.kind, src.slot) : nullptr;
+        const u64 object = s != nullptr ? GuardedObject(s->object.object) : 0;
+        if (object == 0) {
+            return refuse(src.cls == Source::Class::Slot ? NativeWhy::SlotMissing : NativeWhy::Unsupported);
+        }
+        d.samplers.push_back(object);
+    }
+    // the counters that start at a value: Record's filter (the shader's UAV mask, a buffer view with a counter, inside the 64 KiB GDS)
+    for (u32 mask = Rd<u32>(d.shader, 0x100), index = 0; mask != 0 && index < 8; mask >>= 1, ++index) {
+        const SlotRef* s = (mask & 1) != 0 ? FindRef(in, 4, index) : nullptr;
+        const u64 view = s != nullptr ? GuardedObject(s->object.object) : 0;
+        if (view == 0 || Rd<u32>(view, 0x44) != 1 || (Rd<u8>(view, 0x50) & 2) == 0) {
+            continue;
+        }
+        if (s->initial_count != 0xffffffffu && in.gds_base + index * 4ull + 4 <= (64u << 10)) {
+            d.gds_inits.push_back({in.gds_base + index * 4ull, s->initial_count});
+        }
+    }
+    if (v.has_flat) {
+        bool named = FlatTypesKnown(d.shader);
+        ForEachFlatSlot(d.shader, [&](u32 kind, u32 slot) { named = named && DescObject(in, kind, slot) != 0; });
+        if (!named) {
+            return refuse(NativeWhy::FlatUnresolved); // (a slot the tables hold that the description does not name, or an input that needs a context)
+        }
+        if (build_flat) {
+            const Core::NativeDraw::SlotReader reader{&DescSlotWord, &in};
+            Core::NativeDraw::BuildUserLayoutFrom(reader, 5, d.shader, 0x28, false, t_native_flat);
+            if (t_native_flat.unsupported_types != 0) {
+                return refuse(NativeWhy::FlatUnresolved);
+            }
+            d.flat = &t_native_flat;
+            c_native_flat_built.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    return true;
+}
+/// A decoded native dispatch forgets its description on every exit (no span into the caller's constants outlives the call)
+struct ForgetNative {
+    Decoded& d;
+    ~ForgetNative() {
+        d.native = nullptr, d.flat = nullptr;
+        d.owned.clear();
+    }
+};
+/// The C8 record's dispatch arguments: groups (x, y; z in `groups_z`) or, indirect, none (the arguments' address is a binding). `groups_z` and `kind` exist
+/// once native_c8.h has the dispatch form of DrawArgs (contract section 3); until then z and the kind are in the state words only.
+template <typename A>
+void SetDispatchArgs(A& a, bool indirect, u32 x, u32 y, u32 z) {
+    a.vertices = indirect ? 0u : x;
+    a.instances = indirect ? 0u : y;
+    a.first = 0;
+    if constexpr (requires { a.groups_z; a.kind; }) {
+        a.groups_z = indirect ? 0u : z;
+        a.kind = static_cast<decltype(a.kind)>(indirect ? 2 : 1);
+    }
+}
+/// C8f: the canonical record of a decoded dispatch (contract section 3), built before anything is resolved; it reads engine objects and constant bytes only.
+/// Both sides read the same things: a captured dispatch's slots through SlotObject (the context), a native one's from the description. Content only.
+thread_local std::vector<u8> t_canonical_bytes;
+void Canonical(const Decoded& d, const Variant& v, u64 variant_key, Core::C8::DrawRecord& r) {
+    using Core::C8::BindKind;
+    const bool indirect = d.indirect_address != 0;
+    // the counter starts: Record's filter over the context, or the decoded ones
+    boost::container::small_vector<std::pair<u64, u32>, 8> gds;
+    u32 gds_base = d.gds_base;
+    if (d.ctx != 0) {
+        gds_base = Rd<u32>(d.ctx, 0x130b8);
+        for (u32 mask = Rd<u32>(d.shader, 0x100), index = 0; mask != 0 && index < 8; mask >>= 1, ++index) {
+            const u64 view = (mask & 1) != 0 ? Rd<u64>(d.ctx, 0x2098 + index * 8) : 0;
+            if (view == 0 || !IsHeapPointer(view) || Rd<u32>(view, 0x44) != 1 || (Rd<u8>(view, 0x50) & 2) == 0) {
+                continue;
+            }
+            if (const u32 init = Rd<u32>(d.ctx, 0x20d8 + index * 4); init != 0xffffffffu && gds_base + index * 4ull + 4 <= (64u << 10)) {
+                gds.push_back({gds_base + index * 4ull, init});
+            }
+        }
+    } else {
+        gds.assign(d.gds_inits.begin(), d.gds_inits.end());
+    }
+    r.vs = v.info ? v.info->pgm_hash : 0ull;
+    r.ps = 0;
+    std::array<u32, 24> w{};
+    w[0] = 0x10u | (indirect ? 1u : 0u);
+    w[1] = indirect ? 0u : d.x, w[2] = indirect ? 0u : d.y, w[3] = indirect ? 0u : d.z; // (the game's groups, before the wide-loop patches)
+    w[4] = d.async ? 1u : 0u;
+    w[5] = gds.empty() ? 0u : gds_base;
+    w[6] = static_cast<u32>(variant_key), w[7] = static_cast<u32>(variant_key >> 32);
+    for (u32 k = 0; k < gds.size() && k < 8; ++k) {
+        w[8 + k * 2] = static_cast<u32>(gds[k].first), w[9 + k * 2] = gds[k].second;
+    }
+    r.SetState(w.data(), static_cast<u32>(w.size()));
+    r.state_hash = Core::C8::Hash64(w.data(), sizeof(w));
+    r.binding_count = 0;
+    r.overflow = false;
+    const auto id_of = [](u64 object) -> u64 { return object != 0 ? Rd<u64>(object, 0x10) : 0; };
+    const auto gen_of = [](u64 object) -> u64 { return object != 0 ? Core::Vkb::ObjectPointerGen(object) : 0; };
+    const auto add = [&](u32 slot, BindKind kind, u64 handle, u64 generation, u64 offset, u64 size) {
+        (void)r.AddBinding(Core::C8::Binding{static_cast<u16>(slot), static_cast<u8>(kind), handle, generation, offset, size});
+    };
+    std::vector<u8>& bytes = t_canonical_bytes;
+    bytes.clear();
+    boost::container::small_vector<u64, 8> range_ids; ///< per constant range: the engine object's id (MixRangeIdentity)
+    for (u32 i = 0; i < v.buffers.size(); ++i) {
+        const Source& src = v.buffers[i];
+        const bool written = v.info && i < v.info->buffers.size() && v.info->buffers[i].is_written;
+        if (src.cls == Source::Class::ProgramConstant) {
+            add(0x900, BindKind::Other, src.address, 0, 0, src.size);
+            continue;
+        }
+        if (src.cls == Source::Class::Special) {
+            const auto type = v.info && i < v.info->buffers.size() ? v.info->buffers[i].buffer_type : VkbShader::BufferType::Guest;
+            if (type == VkbShader::BufferType::GdsBuffer) {
+                add(0x700, BindKind::Other, 0, 0, 0, 64u << 10);
+            } else if (type == VkbShader::BufferType::Flatbuf) { // pointer-free: the identity of every slot the tables hold for the shader, in usage order
+                u64 h = 0xcbf29ce484222325ull;
+                u32 n = 0;
+                ForEachFlatSlot(d.shader, [&](u32 kind, u32 slot) {
+                    const u64 id = id_of(FlatObject(d, kind, slot));
+                    h = (h ^ (u64{kind} << 8 | slot)) * 0x100000001b3ull;
+                    h = (h ^ id) * 0x100000001b3ull;
+                    ++n;
+                });
+                add(0x800, BindKind::Other, h, 0, 0, n);
+            } // (shared memory: derived from the groups, not recorded)
+            continue;
+        }
+        if (src.cls != Source::Class::Slot) {
+            continue;
+        }
+        const u64 object = ObjectOf(d, v, d.buffers, i, src);
+        if (src.kind == 3) {
+            const std::span<const u8> owned = i < d.owned.size() ? d.owned[i] : std::span<const u8>{};
+            const u8* data = nullptr;
+            u32 size = 0;
+            if (!owned.empty()) {
+                data = owned.data(), size = static_cast<u32>(owned.size());
+            } else if (object != 0) { // where the engine renamed it (Submit's address and size)
+                const u64 address = static_cast<u64>(Rd<u32>(object, 0x60)) | static_cast<u64>(Rd<u32>(object, 0x64) & 0xffu) << 32;
+                const u32 n = Rd<u32>(object, 0x180);
+                if (address != 0 && n != 0 && n <= 65536) {
+                    data = reinterpret_cast<const u8*>(address), size = n;
+                }
+            }
+            add(3u << 8 | src.slot, BindKind::UniformBuffer, 0, 0, 0, size);
+            const size_t at = bytes.size();
+            bytes.resize(at + sizeof(u32) + size);
+            std::memcpy(bytes.data() + at, &size, sizeof(u32));
+            if (size != 0) {
+                std::memcpy(bytes.data() + at + sizeof(u32), data, size);
+            }
+            range_ids.push_back(id_of(object));
+            continue;
+        }
+        u64 offset = 0, size = 0;
+        const bool view = object != 0 && ((src.kind == 1 && (Rd<u32>(object, 0x44) == 1 || Rd<u32>(object, 0x44) == 0xb)) || (src.kind == 4 && Rd<u32>(object, 0x44) == 1));
+        if (view) { // the view's range of its buffer (Submit's bind_object)
+            const u64 buffer = Rd<u64>(object, 0x30);
+            const u64 buffer_bytes = buffer != 0 ? Rd<u32>(buffer, 0x180) : 0;
+            size = buffer_bytes;
+            Core::Vkb::ViewRange(object, src.kind == 1, buffer, buffer_bytes, offset, size);
+        }
+        add(u32{src.kind} << 8 | src.slot, BindKind::StorageBuffer, id_of(object), gen_of(object), offset | (written ? 1ull << 63 : 0), size);
+    }
+    for (u32 i = 0; i < v.images.size(); ++i) {
+        const Source& src = v.images[i];
+        const u64 object = src.cls == Source::Class::Slot ? ObjectOf(d, v, d.images, i, src) : 0;
+        const bool written = v.info && i < v.info->images.size() && v.info->images[i].is_written;
+        add(u32{src.kind} << 8 | src.slot, BindKind::Texture, id_of(object), gen_of(object), written ? 1 : 0, 0);
+    }
+    for (u32 i = 0; i < v.samplers.size(); ++i) {
+        const Source& src = v.samplers[i];
+        const u64 object = src.cls == Source::Class::Slot ? ObjectOf(d, v, d.samplers, i, src) : 0;
+        const bool compare = v.info && i < v.info->samplers.size() && v.info->samplers[i].is_depth;
+        add(2u << 8 | src.slot, BindKind::Sampler, id_of(object), gen_of(object), compare ? 1 : 0, 0);
+    }
+    if (indirect) {
+        add(0xa00, BindKind::Other, d.indirect_address, 0, 0, 12);
+    }
+    r.SetConstants(bytes.data(), static_cast<u32>(bytes.size()));
+    for (u32 k = 0; k < range_ids.size(); ++k) {
+        (void)r.MixRangeIdentity(k, range_ids[k]); // (a different engine object is a difference even with equal bytes; owned ranges name it in ConstRange::buffer)
+    }
+    SetDispatchArgs(r.args, indirect, d.x, d.y, d.z);
+}
+void ReferenceRecord(const Decoded& d, const Variant& v, Core::C8::PassRecord& sink) {
+    Canonical(d, v, VariantKey(d.ctx, d.shader), sink.AddDraw());
+    c_native_reference_records.fetch_add(1, std::memory_order_relaxed);
+}
+/// The debug kill switches of Dispatch (TLG_VKB_TEST_SKIP_HASHES, TestDelay::SkipDispatch, TLG_VKB_NO_RECORD), in that order. True: the dispatch is not recorded.
+bool DebugSkip(const Variant& v, u32 x, u32 y, u32 z, bool indirect) {
+    static const bool no_record = [] { const char* e = std::getenv("TLG_VKB_NO_RECORD"); return e != nullptr && *e == '1'; }(); // kill experiment: compile only (V3a)
+    // note 71 bound only: TLG_VKB_TEST_SKIP_HASHES=hex,... skips the device-context dispatches of those shaders (the async ones: TLG_VKB_TEST_SKIP_ASYNC_HASHES); the picture is wrong
+    static const std::vector<u64> skip_device = [] {
+        std::vector<u64> out;
+        if (const char* e = std::getenv("TLG_VKB_TEST_SKIP_HASHES")) {
+            for (const char* p = e; *p != 0;) {
+                char* end = nullptr;
+                const u64 h = std::strtoull(p, &end, 16);
+                if (end == p) {
+                    break;
+                }
+                out.push_back(h);
+                p = *end == ',' ? end + 1 : end;
+            }
+        }
+        return out;
+    }();
+    if (!skip_device.empty() && v.info && std::find(skip_device.begin(), skip_device.end(), v.info->pgm_hash) != skip_device.end()) {
+        return true;
+    }
+    if (Core::TestDelay::SkipDispatch(u64{x} * y * z, indirect, v.info ? v.info->pgm_hash : 0)) { // K3 kill experiment only (off unless set)
+        return true;
+    }
+    return no_record;
 }
 
 } // namespace
@@ -1422,30 +1932,7 @@ void Dispatch(u64 ctx, u32 x, u32 y, u32 z, u64 indirect_address) {
     if (Core::FrameWalk::DebuggerMode() && it->second->info) [[unlikely]] { // note 89: the shaders of the scene for the freeze
         Core::Vkb::ShaderDump::NoteDispatch(it->second->info->pgm_hash, it->second->async);
     }
-    static const bool no_record = [] { const char* e = std::getenv("TLG_VKB_NO_RECORD"); return e != nullptr && *e == '1'; }(); // kill experiment: compile only (V3a)
-    // note 71 bound only: TLG_VKB_TEST_SKIP_HASHES=hex,... skips the device-context dispatches of those shaders (the async ones: TLG_VKB_TEST_SKIP_ASYNC_HASHES); the picture is wrong
-    static const std::vector<u64> skip_device = [] {
-        std::vector<u64> out;
-        if (const char* e = std::getenv("TLG_VKB_TEST_SKIP_HASHES")) {
-            for (const char* p = e; *p != 0;) {
-                char* end = nullptr;
-                const u64 h = std::strtoull(p, &end, 16);
-                if (end == p) {
-                    break;
-                }
-                out.push_back(h);
-                p = *end == ',' ? end + 1 : end;
-            }
-        }
-        return out;
-    }();
-    if (!skip_device.empty() && it->second->info && std::find(skip_device.begin(), skip_device.end(), it->second->info->pgm_hash) != skip_device.end()) {
-        return;
-    }
-    if (Core::TestDelay::SkipDispatch(u64{x} * y * z, indirect_address != 0, it->second->info ? it->second->info->pgm_hash : 0)) { // K3 kill experiment only (off unless set)
-        return;
-    }
-    if (!no_record) {
+    if (!DebugSkip(*it->second, x, y, z, indirect_address != 0)) { // (the skip list, the K3 skip, TLG_VKB_NO_RECORD: in that order)
         Record(ctx, shader, *it->second, x, y, z, indirect_address);
     }
 }
@@ -1590,6 +2077,23 @@ u64 VariantsWithAWindow() {
     return n;
 }
 
+namespace {
+/// C8f: the typed entry's counters (compute report "native")
+nlohmann::json NativeReport() {
+    nlohmann::json refused = nlohmann::json::object();
+    for (u32 i = 0; i < NativeWhyNames.size(); ++i) {
+        refused[NativeWhyNames[i]] = c_native_refused[i].load();
+    }
+    return {{"dispatches", c_native_dispatches.load()},
+            {"refused", refused},
+            {"submit_failed", c_native_submit_failed.load()},
+            {"owned_bytes", c_native_owned_bytes.load()},
+            {"engine_constants", c_native_engine_constants.load()},
+            {"flat_built", c_native_flat_built.load()},
+            {"reference_records", c_native_reference_records.load()}};
+}
+} // namespace
+
 nlohmann::json Report() {
     const u64 compiled = c_compiled.load(), dispatches = c_dispatches.load();
     u64 shaders = 0, most = 0;
@@ -1630,7 +2134,63 @@ nlohmann::json Report() {
                          {"image", c_skip_image.load()}, {"image_view_type", c_skip_image_type.load()}, {"sampler", c_skip_sampler.load()},
                          {"indirect_arguments", c_skip_indirect_args.load()}, {"shared_memory", c_skip_shared_memory.load()}, {"other_special", c_skip_special.load()}}},
             {"stream", Stream::Report()},
-            {"gpu_time", GpuTimeReport()}};
+            {"gpu_time", GpuTimeReport()},
+            {"native", NativeReport()}};
+}
+
+bool DispatchNative(const DispatchDesc& desc, Site site) {
+    const Core::Vkb::QueueScope queue_scope{Core::Vkb::GraphicsQueue}; // issue 74: the device context's queue, as TakeDispatchImpl sets it
+    const u64 base = Core::NativeDraw::ImageBase();
+    Core::Vkb::WorkCensus::Note("dispatch_native", base != 0 && site.ghidra != 0 ? base + site.ghidra - 0x1000000 : 0); // ("dispatch" stays the bypass count)
+    std::scoped_lock lock{mutex};
+    const ForgetNative forget{t_decoded}; // (on every exit: no span into desc.constants outlives this call)
+    Variant* v = nullptr;
+    u64 key = 0;
+    NativeWhy why = NativeWhy::NotReady;
+    if (!Ready() || !CanDispatchNativeLocked(desc, v, key, why) || !DecodeFromDesc(desc, *v, true, t_decoded, why)) {
+        c_native_refused[std::min<size_t>(static_cast<size_t>(why), c_native_refused.size() - 1)].fetch_add(1, std::memory_order_relaxed);
+        return false; // nothing was resolved, allocated or enqueued
+    }
+    c_native_engine_constants.fetch_add(t_decoded.engine_cbs, std::memory_order_relaxed);
+    if (DebugSkip(*v, t_decoded.x, t_decoded.y, t_decoded.z, t_decoded.indirect_address != 0)) {
+        return true; // (a kill experiment: skipped as a captured dispatch would be)
+    }
+    if (!Submit(t_decoded, *v)) {
+        c_native_submit_failed.fetch_add(1, std::memory_order_relaxed); // (dropped as a captured dispatch would be; the caller must not issue it again)
+        return true;
+    }
+    c_native_dispatches.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+bool CanDispatchNative(const DispatchDesc& desc, NativeWhy* why) {
+    std::scoped_lock lock{mutex};
+    Variant* v = nullptr;
+    u64 key = 0;
+    NativeWhy w = NativeWhy::Unsupported;
+    const ForgetNative forget{t_probe};
+    const bool ok = CanDispatchNativeLocked(desc, v, key, w) && DecodeFromDesc(desc, *v, false, t_probe, w);
+    if (!ok && why != nullptr) {
+        *why = w;
+    }
+    return ok;
+}
+bool DescribeNative(const DispatchDesc& desc, Core::C8::DrawRecord& out) {
+    std::scoped_lock lock{mutex};
+    Variant* v = nullptr;
+    u64 key = 0;
+    NativeWhy why = NativeWhy::Unsupported;
+    const ForgetNative forget{t_probe};
+    if (!CanDispatchNativeLocked(desc, v, key, why) || !DecodeFromDesc(desc, *v, false, t_probe, why)) {
+        return false;
+    }
+    Canonical(t_probe, *v, key, out);
+    return true;
+}
+void SetReferenceSink(Core::C8::PassRecord* sink) {
+    t_reference_sink = sink;
+}
+u64 NativeSubmitFailed() {
+    return c_native_submit_failed.load(std::memory_order_relaxed);
 }
 
 bool LanternCensusActive() {

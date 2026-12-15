@@ -103,6 +103,12 @@ enum class NativeWhy : u32 { NotReady, Kind, NoFixed, VariantMissing, FlatStage,
 [[nodiscard]] bool DrawNative(const DrawDesc& desc, Site site);
 /// What DrawNative checks before it does anything, with no side effect (a whole pass is checked before its first draw)
 [[nodiscard]] bool CanDrawNative(const DrawDesc& desc, NativeWhy* why = nullptr);
+/// C8d (P-A5, TLG_C8_NATIVE_LEAN=1, default off): the native lean row. CanDrawNative and DrawNative find the variant through a per-thread cache keyed by the
+/// description's words (the graphics mutex only on a miss). In a record pass (a cascade or worker z pass, or every pass with TLG_VKB_RECORD_ALL on), an
+/// indexed or indirect draw whose variant has a record-mode twin appends a row to the open batch of its targets, as a lean captured draw does; the first draw
+/// of a batch opens it through Submit with the twin. Owned constant blocks are written into the host ring once per distinct block. Any other draw, and a
+/// draw whose row cannot be built, takes the current path. DescribeNative is not changed.
+[[nodiscard]] bool NativeLeanOn();
 /// C8c verify: the candidate's canonical record (no side effect); false: refused
 bool DescribeNative(const DrawDesc& desc, Core::C8::DrawRecord& out);
 /// C8b: native draws whose Submit failed after DrawNative accepted them (DrawNative still returns true: the work may be half built). A pass compares it before and after.

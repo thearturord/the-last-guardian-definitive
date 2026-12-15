@@ -1714,8 +1714,9 @@ u64 UserDataClock() {
 
 // Descriptors of the objects bound in the context's tables (api stage 0 = vertex, 1 = pixel).
 /// Writes up to `max_dwords` of the descriptor of shader resource slot `slot`; returns the descriptor size in dwords.
-u32 ResourceDescriptor(u64 ctx, u32 stage, u32 slot, u32* out, u32 max_dwords) {
-    const u64 view = Obj(Rd<u64>(ctx, Ctx::ShaderResourceTable(stage) + slot * 8));
+/// C8f: the same for the raw slot word `raw` (Obj applied here, as before): the context wrapper below and a description's slot reader share it
+u32 ResourceDescriptorOf(u64 raw, u32 stage, u32* out, u32 max_dwords) {
+    const u64 view = Obj(raw);
     u32 size = 0;
     if (view) {
         const u32 kind = Rd<u32>(view, 0x44);
@@ -1737,9 +1738,13 @@ u32 ResourceDescriptor(u64 ctx, u32 stage, u32 slot, u32* out, u32 max_dwords) {
     return size;
 }
 
-/// Unordered access view `slot` of the compute stage (V# for buffers, T# for textures).
-u32 UavDescriptor(u64 ctx, u32 slot, u32* out, u32 max_dwords) {
-    const u64 view = slot < 8 ? Rd<u64>(ctx, 0x2098 + slot * 8) : 0;
+u32 ResourceDescriptor(u64 ctx, u32 stage, u32 slot, u32* out, u32 max_dwords) {
+    return ResourceDescriptorOf(Rd<u64>(ctx, Ctx::ShaderResourceTable(stage) + slot * 8), stage, out, max_dwords);
+}
+
+/// Unordered access view `slot` of the compute stage (V# for buffers, T# for textures). C8f: `UavDescriptorOf` takes the slot's raw word (no Obj guard, as
+/// before; the context wrapper keeps the `slot < 8` test before its read).
+u32 UavDescriptorOf(u64 view, u32* out, u32 max_dwords) {
     u32 size = 0;
     if (view) {
         const bool buffer = Rd<u32>(view, 0x44) == 1;
@@ -1758,23 +1763,32 @@ u32 UavDescriptor(u64 ctx, u32 slot, u32* out, u32 max_dwords) {
     }
     return size;
 }
+u32 UavDescriptor(u64 ctx, u32 slot, u32* out, u32 max_dwords) {
+    return UavDescriptorOf(slot < 8 ? Rd<u64>(ctx, 0x2098 + slot * 8) : 0, out, max_dwords);
+}
 
-void ConstBufferDescriptor(u64 ctx, u32 stage, u32 slot, u32* out) {
-    const u64 buffer = Obj(Rd<u64>(ctx, Ctx::ConstantBufferTable(stage) + slot * 8));
+void ConstBufferDescriptorOf(u64 raw, u32 stage, u32* out) {
+    const u64 buffer = Obj(raw);
     for (u32 i = 0; i < 4; ++i) {
         out[i] = buffer ? Rd<u32>(buffer, 0x60 + i * 4) : 0;
     }
     NoteDescriptor(stage, buffer ? 1 : 0, out);
     SetLastDescriptorObject(buffer);
 }
+void ConstBufferDescriptor(u64 ctx, u32 stage, u32 slot, u32* out) {
+    ConstBufferDescriptorOf(Rd<u64>(ctx, Ctx::ConstantBufferTable(stage) + slot * 8), stage, out);
+}
 
-void SamplerDescriptor(u64 ctx, u32 stage, u32 slot, u32* out) {
-    const u64 sampler = Obj(Rd<u64>(ctx, Ctx::SamplerTable(stage) + slot * 8));
+void SamplerDescriptorOf(u64 raw, u32 stage, u32* out) {
+    const u64 sampler = Obj(raw);
     for (u32 i = 0; i < 4; ++i) {
         out[i] = sampler ? Rd<u32>(sampler, 0x64 + i * 4) : 0;
     }
     NoteDescriptor(stage, sampler ? 3 : 0, out);
     SetLastDescriptorObject(sampler, true);
+}
+void SamplerDescriptor(u64 ctx, u32 stage, u32 slot, u32* out) {
+    SamplerDescriptorOf(Rd<u64>(ctx, Ctx::SamplerTable(stage) + slot * 8), stage, out);
 }
 
 /// Which dwords of the tables behind user data pointers a shader reads: the scalar loads (`s_load_*`) from the SGPR
@@ -2274,7 +2288,24 @@ void SynthesizeUserData(u64 ctx, u32 stage, u64 shader_block, u64 gnm, u64 input
 
 /// V3a (see UserLayout in native_draw.h): the user data the usage table describes, placed as SynthesizeUserData places it (registers, tables behind pointers, the extended user data),
 /// with the engine objects' own descriptor words, or with a tag per slot. Compile time only.
-void BuildUserLayoutImpl(u64 ctx, u32 stage, u64 shader, u32 inputs_offset, bool tags, UserLayout& out) {
+/// C8f: the slot reader of the layout builder. `CtxLayoutReader` is the context's words, read as BuildUserLayout always read them (one table word per descriptor,
+/// the UAV slot tested against 8 before its read); a description's reader answers the slots it names (native_vkb_compute.cpp). Only a context reader has the
+/// stage-0 inputs (the fetch shader, the vertex buffer table) and the global table (ctx + 0x12f30); without one those input types are unsupported.
+struct CtxLayoutReader {
+    static constexpr bool HasContext = true;
+    u64 ctx;
+    u32 stage;
+    u64 Slot(u32 kind, u32 s) const {
+        switch (kind) {
+        case 1: return Rd<u64>(ctx, Ctx::ShaderResourceTable(stage) + s * 8);
+        case 2: return Rd<u64>(ctx, Ctx::SamplerTable(stage) + s * 8);
+        case 3: return Rd<u64>(ctx, Ctx::ConstantBufferTable(stage) + s * 8);
+        default: return s < 8 ? Rd<u64>(ctx, 0x2098 + s * 8) : 0;
+        }
+    }
+};
+template <class R>
+void BuildUserLayoutWith(const R& r, u32 stage, u64 shader, u32 inputs_offset, bool tags, UserLayout& out) {
     out = {};
     const u64 gnm = shader ? Rd<u64>(shader, 0x120) : 0;
     if (gnm == 0) {
@@ -2332,21 +2363,21 @@ void BuildUserLayoutImpl(u64 ctx, u32 stage, u64 shader, u32 inputs_offset, bool
         switch (type) {
         case 0: {
             const u32 size = (flags & 1) ? 8 : 4;
-            tags ? tag(1, slot, words.data(), size) : (void)ResourceDescriptor(ctx, stage, slot, words.data(), size);
+            tags ? tag(1, slot, words.data(), size) : (void)ResourceDescriptorOf(r.Slot(1, slot), stage, words.data(), size);
             put(start, words.data(), size);
             break;
         }
         case 1:
-            tags ? tag(2, slot, words.data(), 4) : SamplerDescriptor(ctx, stage, slot, words.data());
+            tags ? tag(2, slot, words.data(), 4) : SamplerDescriptorOf(r.Slot(2, slot), stage, words.data());
             put(start, words.data(), 4);
             break;
         case 2:
-            tags ? tag(3, slot, words.data(), 4) : ConstBufferDescriptor(ctx, stage, slot, words.data());
+            tags ? tag(3, slot, words.data(), 4) : ConstBufferDescriptorOf(r.Slot(3, slot), stage, words.data());
             put(start, words.data(), 4);
             break;
         case 4: {
             const u32 size = (flags & 1) ? 8 : 4;
-            tags ? tag(4, slot, words.data(), size) : (void)UavDescriptor(ctx, slot, words.data(), size);
+            tags ? tag(4, slot, words.data(), size) : (void)UavDescriptorOf(r.Slot(4, slot), words.data(), size);
             put(start, words.data(), size);
             break;
         }
@@ -2354,68 +2385,85 @@ void BuildUserLayoutImpl(u64 ctx, u32 stage, u64 shader, u32 inputs_offset, bool
             eud_ptr = static_cast<s32>(start);
             break;
         case 18: { // the fetch shader (its code, never tagged: the translator reads it)
-            const u64 vs = Rd<u64>(ctx, Ctx::VertexShader);
-            const u64 fetch = stage == 0 && vs != 0 ? FetchObjectOf(ctx, vs) : 0;
-            const u64 address = fetch != 0 ? Rd<u64>(fetch, 0x30) : 0;
-            if (address == 0) {
+            if constexpr (!R::HasContext) {
                 out.unsupported_types |= 1u << 18;
+            } else {
+                const u64 ctx = r.ctx;
+                const u64 vs = Rd<u64>(ctx, Ctx::VertexShader);
+                const u64 fetch = stage == 0 && vs != 0 ? FetchObjectOf(ctx, vs) : 0;
+                const u64 address = fetch != 0 ? Rd<u64>(fetch, 0x30) : 0;
+                if (address == 0) {
+                    out.unsupported_types |= 1u << 18;
+                    break;
+                }
+                const u32 pointer_words[2] = {static_cast<u32>(address), static_cast<u32>(address >> 32)};
+                put(start, pointer_words, 2);
                 break;
             }
-            const u32 pointer_words[2] = {static_cast<u32>(address), static_cast<u32>(address >> 32)};
-            put(start, pointer_words, 2);
             break;
         }
         case 26: { // the engine's global internal resource table (no shader of the game uses it, note 8)
-            const u64 table = Rd<u64>(ctx, 0x12f30);
-            const u32 pointer_words[2] = {static_cast<u32>(table), static_cast<u32>(table >> 32)};
-            put(start, pointer_words, 2);
+            if constexpr (!R::HasContext) {
+                out.unsupported_types |= 1u << 26;
+            } else {
+                const u64 table = Rd<u64>(r.ctx, 0x12f30);
+                const u32 pointer_words[2] = {static_cast<u32>(table), static_cast<u32>(table >> 32)};
+                put(start, pointer_words, 2);
+                break;
+            }
             break;
         }
         case 23: { // the vertex buffer table: one V# per element of the input layout (as the engine builds it), or a tag per element
-            const u64 layout = stage == 0 ? Rd<u64>(ctx, Ctx::InputLayout) : 0;
-            const u32 elements = layout ? Rd<u32>(layout, Layout::ElementCount) : 0;
-            if (layout == 0 || elements == 0 || elements > 32) {
+            if constexpr (!R::HasContext) {
                 out.unsupported_types |= 1u << 23;
+            } else {
+                const u64 ctx = r.ctx;
+                const u64 layout = stage == 0 ? Rd<u64>(ctx, Ctx::InputLayout) : 0;
+                const u32 elements = layout ? Rd<u32>(layout, Layout::ElementCount) : 0;
+                if (layout == 0 || elements == 0 || elements > 32) {
+                    out.unsupported_types |= 1u << 23;
+                    break;
+                }
+                auto& table = *out.tables.emplace_back(std::make_unique<std::vector<u32>>(elements * 4, 0u));
+                const VAddr image = image_base.load(std::memory_order_relaxed);
+                const u64 format_table = image + 0x6b035a0 - 0x1000000;
+                const u64 empty_descriptor = image + 0x25380a0 - 0x1000000;
+                for (u32 el = 0; el < elements; ++el) {
+                    u32* v = table.data() + el * 4;
+                    if (tags) {
+                        tag(5, el, v, 4);
+                        continue;
+                    }
+                    const u64 element = layout + Layout::Elements + el * Layout::ElementStride;
+                    const u32 vertex_slot = Rd<u32>(element, 8);
+                    const u64 buffer = vertex_slot < 32 ? Rd<u64>(ctx, Ctx::VertexBufferSlots + vertex_slot * 8) : 0;
+                    if (buffer == 0) {
+                        for (u32 k = 0; k < 4; ++k) {
+                            v[k] = Rd<u32>(empty_descriptor, k * 4);
+                        }
+                        continue;
+                    }
+                    const u32 stride = Rd<u32>(ctx, Ctx::VertexStrides + vertex_slot * 4);
+                    const u64 address = u64(Rd<u32>(ctx, Ctx::VertexOffsets + vertex_slot * 4)) + Rd<u32>(element, 12) + Rd<u64>(buffer, 0x30);
+                    const u32 format = Rd<u32>(format_table, Rd<u32>(element, 4) * 4);
+                    u32 extra = 0;
+                    if ((format & 0x800) < 0x800 && ((format & 0xff) - 1) < 0xe) {
+                        const u32 shifted = (format & 0xf) << 15;
+                        if ((format & 0xf00) == 0x700) {
+                            extra = shifted;
+                        }
+                        if ((format & 0xfe) != 6) {
+                            extra = shifted;
+                        }
+                    }
+                    v[0] = static_cast<u32>(address);
+                    v[1] = (stride & 0x3fff) << 16 | static_cast<u32>(address >> 32) & 0xfff;
+                    v[2] = stride != 0 ? Rd<u32>(buffer, 0x180) / stride : 0;
+                    v[3] = (format >> 12 & 0xfff) | extra | (format & 0x700) << 4 | 0x20000000;
+                }
+                put_pointer(start, table.data());
                 break;
             }
-            auto& table = *out.tables.emplace_back(std::make_unique<std::vector<u32>>(elements * 4, 0u));
-            const VAddr image = image_base.load(std::memory_order_relaxed);
-            const u64 format_table = image + 0x6b035a0 - 0x1000000;
-            const u64 empty_descriptor = image + 0x25380a0 - 0x1000000;
-            for (u32 el = 0; el < elements; ++el) {
-                u32* v = table.data() + el * 4;
-                if (tags) {
-                    tag(5, el, v, 4);
-                    continue;
-                }
-                const u64 element = layout + Layout::Elements + el * Layout::ElementStride;
-                const u32 vertex_slot = Rd<u32>(element, 8);
-                const u64 buffer = vertex_slot < 32 ? Rd<u64>(ctx, Ctx::VertexBufferSlots + vertex_slot * 8) : 0;
-                if (buffer == 0) {
-                    for (u32 k = 0; k < 4; ++k) {
-                        v[k] = Rd<u32>(empty_descriptor, k * 4);
-                    }
-                    continue;
-                }
-                const u32 stride = Rd<u32>(ctx, Ctx::VertexStrides + vertex_slot * 4);
-                const u64 address = u64(Rd<u32>(ctx, Ctx::VertexOffsets + vertex_slot * 4)) + Rd<u32>(element, 12) + Rd<u64>(buffer, 0x30);
-                const u32 format = Rd<u32>(format_table, Rd<u32>(element, 4) * 4);
-                u32 extra = 0;
-                if ((format & 0x800) < 0x800 && ((format & 0xff) - 1) < 0xe) {
-                    const u32 shifted = (format & 0xf) << 15;
-                    if ((format & 0xf00) == 0x700) {
-                        extra = shifted;
-                    }
-                    if ((format & 0xfe) != 6) {
-                        extra = shifted;
-                    }
-                }
-                v[0] = static_cast<u32>(address);
-                v[1] = (stride & 0x3fff) << 16 | static_cast<u32>(address >> 32) & 0xfff;
-                v[2] = stride != 0 ? Rd<u32>(buffer, 0x180) / stride : 0;
-                v[3] = (format >> 12 & 0xfff) | extra | (format & 0x700) << 4 | 0x20000000;
-            }
-            put_pointer(start, table.data());
             break;
         }
         case 19:
@@ -2438,13 +2486,13 @@ void BuildUserLayoutImpl(u64 ctx, u32 stage, u64 shader, u32 inputs_offset, bool
                 if (tags) {
                     tag(kind, s, w, entry);
                 } else if (type == 19) {
-                    (void)ResourceDescriptor(ctx, stage, s, w, 8);
+                    (void)ResourceDescriptorOf(r.Slot(1, s), stage, w, 8);
                 } else if (type == 25) {
-                    (void)UavDescriptor(ctx, s, w, 8);
+                    (void)UavDescriptorOf(r.Slot(4, s), w, 8);
                 } else if (type == 22) {
-                    ConstBufferDescriptor(ctx, stage, s, w);
+                    ConstBufferDescriptorOf(r.Slot(3, s), stage, w);
                 } else {
-                    SamplerDescriptor(ctx, stage, s, w);
+                    SamplerDescriptorOf(r.Slot(2, s), stage, w);
                 }
             }
             put_pointer(start, table.data());
@@ -2461,6 +2509,18 @@ void BuildUserLayoutImpl(u64 ctx, u32 stage, u64 shader, u32 inputs_offset, bool
         put_pointer(static_cast<u32>(eud_ptr), table.data());
     }
 }
+
+void BuildUserLayoutImpl(u64 ctx, u32 stage, u64 shader, u32 inputs_offset, bool tags, UserLayout& out) {
+    BuildUserLayoutWith(CtxLayoutReader{ctx, stage}, stage, shader, inputs_offset, tags, out);
+}
+/// C8f: BuildUserLayoutFrom's reader (the description's slots through the caller's function; no context)
+struct FnLayoutReader {
+    static constexpr bool HasContext = false;
+    const SlotReader& r;
+    u64 Slot(u32 kind, u32 s) const {
+        return r.slot(r.self, kind, s);
+    }
+};
 
 /// V3a part 2 (see BuildAsyncLayout in native_draw.h): the async context's user data, placed as MakeAscRecord places it, with the engine objects' descriptors or a tag per slot.
 void BuildAsyncLayoutImpl(u64 jcc, bool tags, UserLayout& out) {
@@ -15277,6 +15337,12 @@ void IssueInlineAutoDraw(u64 ctx, u32 count, u64 site_ghidra) {
 
 void BuildUserLayout(u64 ctx, u32 stage, u64 shader, u32 inputs_offset, bool tags, UserLayout& out) {
     BuildUserLayoutImpl(ctx, stage, shader, inputs_offset, tags, out);
+}
+void BuildUserLayoutFrom(const SlotReader& reader, u32 stage, u64 shader, u32 inputs_offset, bool tags, UserLayout& out) {
+    BuildUserLayoutWith(FnLayoutReader{reader}, stage, shader, inputs_offset, tags, out);
+}
+std::array<u64, 2> UsedSlotsOf(u64 shader, u32 type) {
+    return EngineUsedSlots(shader + 0x30, type);
 }
 void BuildAsyncLayout(u64 jcc, bool tags, UserLayout& out) {
     BuildAsyncLayoutImpl(jcc, tags, out);

@@ -410,6 +410,14 @@ struct Target {
     void* c8_interleave{nullptr}; // C8c verify: the candidate's draws up to this step are described right after this reference draw (C8SpotInterleave)
     void (*c8_interleave_fn)(void*, u32){nullptr}; // C8d: the family's interleave (null: C8SpotInterleave)
     void (*c8_pre_draw_fn)(void*, u32){nullptr};   // C8d: called before the reference draw of step c8_step (right after its BindMaterial; null: none)
+    // C8e (zpass, render thread; null otherwise): the family's draw hook, called by IssueDraw of a non-worker run with phase 0 before the draw (true: the hook
+    // took it, nothing else is done for it) and phase 1 after the legacy draw (verify); `c8_z` its state. `c8_model_rs`: the dry decision run binds the
+    // resource set as the native leaf does (TLG_GEN_NATIVE_LEAF >= 4's ResourceSetStep), so that its context holds what the live run's draws will read.
+    // The engine leaf calls a live run made, and the native leaf binds (the family's adapters)
+    void* c8_z{nullptr};
+    bool (*c8_z_fn)(void*, Target&, u32 phase, u32 kind, u64 count, u64 first, u64 a3){nullptr};
+    bool c8_model_rs{false};
+    u32 engine_rs{0}, engine_group{0}, native_rs{0}, native_group{0};
 
     template <class T>
     T Get(u32 offset) const {
@@ -981,6 +989,9 @@ void IssueDraw(Target& t, u32 kind, u64 count, u64 first, u64 a3 = 0) {
         }
         return;
     }
+    if (t.c8_z_fn != nullptr && t.c8_z_fn(t.c8_z, t, 0, kind, count, first, a3)) {
+        return; // (C8e: the Z pass family took the draw)
+    }
     if (t.live && CensusOn()) {
         CountReuse(t);
     }
@@ -1009,6 +1020,9 @@ void IssueDraw(Target& t, u32 kind, u64 count, u64 first, u64 a3 = 0) {
             m.gb_n = t.gb_n;
             t.gb_buffer = 0;
         }
+    }
+    if (t.c8_z_fn != nullptr) {
+        (void)t.c8_z_fn(t.c8_z, t, 1, kind, count, first, a3); // (C8e verify: after the reference draw)
     }
 }
 
@@ -1053,6 +1067,7 @@ void Generate(Target& t, const Plan& plan) {
             if (Timed(CallId::GroupBind, [&] { return GroupBindNative(t, level); })) {
                 // done natively (the context words below the engine's function would have written, and the uploader)
             } else if (t.live) {
+                ++t.engine_group; // (C8e: an adapter of a native Z instance)
                 Timed(CallId::GroupBind, [&] { reinterpret_cast<GuestGroupBind>(Global(FunctionGroupBind))(level.inner, level.group_object, plan.view_type); });
             } else {
                 t.Set<u64>(0x70, level.g70);
@@ -1782,8 +1797,11 @@ void WriteRename(u64 object, u64 address, u32 size, u32 stamp) {
 }
 void ResourceSetStep(Target& t, u64 rd, u64 material, u64 special, bool shadow_ok) {
     const u64 rd2910 = rd + 0x2910;
-    const auto engine = [&] { reinterpret_cast<GuestBind>(Global(FunctionBindResources))(rd2910, reinterpret_cast<u64>(t.base), material, special); };
-    const bool native = (NativeResourceSetOn() || t.worker) && special == 0;
+    const auto engine = [&] {
+        ++t.engine_rs; // (C8e: an adapter of a native Z instance)
+        reinterpret_cast<GuestBind>(Global(FunctionBindResources))(rd2910, reinterpret_cast<u64>(t.base), material, special);
+    };
+    const bool native = (NativeResourceSetOn() || t.worker || (t.c8_model_rs && !t.live)) && special == 0;
     if (!native) {
         if (special != 0 && NativeResourceSetOn()) {
             RsStats().engine_special.fetch_add(1, std::memory_order_relaxed);
@@ -1904,6 +1922,7 @@ void ResourceSetStep(Target& t, u64 rd, u64 material, u64 special, bool shadow_o
         W<u32>(buffer + 0x68, (size + 0xfu) >> 4);
         const s64 version = reinterpret_cast<std::atomic<s64>*>(holder + 0x302a0)->fetch_add(1);
         W<s64>(buffer + 0x160, version);
+        ++t.native_rs;
     } else {
         t.rs_pending = true;
         t.rs_n = n;
@@ -1973,6 +1992,7 @@ bool GroupBindNative(Target& t, const BatchLevel& level) {
             W<u32>(buffer + 0x68, (size + 0xfu) >> 4);
             W<s64>(buffer + 0x160, reinterpret_cast<std::atomic<s64>*>(holder + 0x302a0)->fetch_add(1));
             W<u8>(uploader + 0x28, R<u8>(uploader + 0x28) ^ 1);
+            ++t.native_group;
         } else {
             t.gb_buffer = buffer;
             t.gb_src = staged;
@@ -6304,6 +6324,781 @@ nlohmann::json C8GbufReport() {
                           }()}}}};
 }
 
+// ------------------------------------------------------------------------------------------------------------------------------- C8e: the render thread's Z views
+// C8e (TLG_C8_PASSES=zpass with TLG_C8_MODE=verify|outcheck|pilot; default off): the depth loop's views the render thread generates itself (HandlePass, not
+// handed to a P1 worker): view 0 and the cascades 5 / 6 / 7. Identity {ZPass, seq, view type, 0}; coverage kind = the view type.
+// The context these views leave flows into the legacy passes after them, so their state setup stays Generate's own, live and unchanged (the prologue, the
+// batch words, the instance group and resource set binds, the materials, the shader pair and its reference counts, the raster state, the variant stores,
+// the device counters, the epilogue): the end state is the legacy one by construction. Only the draws change hands: IssueDraw calls the family's hook
+// (Target::c8_z_fn) with the context exactly as the legacy draw would read it.
+//   description  C8ZDesc: one DrawDesc from a context image at the draw: the slot words (the G-buffer's C8EmitSlots; every constant buffer the engine's,
+//                bound as the context names it at that moment: the material's, the resource set's and the instance group's included), the fixed state
+//                (FixedStateFrom of the context's words, as the spot producer), the shader pair, the index view, the targets.
+//   decision     before the live run: Generate dry over a copy of the context (the resource set as the native leaf binds it, texture lookups by the worker
+//                rule: no engine call), each draw described from the copy; pilot: then CanDrawNative on each. Any refusal: the whole view stays legacy
+//                (fallback by reason), before anything was done.
+//   pilot        once per view the targets' flags and stamp (TargetSideEffects: idempotent, as A7's begin); the live Generate; at each draw its
+//                description from the live context, DrawNative, then what the legacy draw path leaves in the context (DrawContextEffects: the instance
+//                word, the first-vertex word and shadows, the draw counters + 0x30 / + 0x38, the last-use stamps). A draw the backend refuses at the
+//                draw goes the legacy way, and so does every later draw of the view (before the first native draw: the whole view's fallback; after it a
+//                legacy tail, counted on the leak gate). A Submit failure other than an image the backend does not know yet (LastNativeDrop Image: the
+//                captured path skips that draw too) switches the family off; the rest of the view is legacy.
+//   verify       the live Generate with the legacy draws and the reference sink. At each draw, before it: the candidate's description from the live
+//                context (the material constant buffer as BindMaterial just bound it), and the candidate's draw path over a copy of the context
+//                (DrawContextEffects, stamps noted). After it: DescribeNative (the reference may have made the variant), the reference's record when the
+//                sink took one, and the boundary: the copy against the live context (bytes 0 .. 0x13100) and the stamps the candidate would write
+//                against the objects' stamps now. Paired by step: one candidate per issued draw.
+//   outcheck     a sampled verify instance: the depth stencil view (and any colour target) saved before the reference; after it R, the targets back, the
+//                candidate's descriptions drawn, N. The constant buffers the pass renames per step (the resource set's, the instance groups') are frozen
+//                into owned bytes at the draw (verify compares the engine-bound form).
+// Declined (the legacy Generate runs the view; fallback reasons): family_disabled, live_off, special_entry (a batch with the vertex modifier entry: the engine
+// binds it with its special stage, the backend draws vertex plus pixel pipelines only), empty_view, visibility_fault, decision_fault, lookup_pending (a
+// texture the engine has not made yet: the legacy run makes it), the description's refusals (special_stage, input_layout, base_vertex, fixed_state_null), and
+// in pilot CanDrawNative's (vkb_*). Not under the family: generator_view_off (the generator does not take the view: the engine's loop) and
+// generator_declined (the plan was declined: the engine's loop, and learning).
+// Not compared: the targets' flags and stamps (idempotent; A7's rule), the shader reference counts and the device counters (Generate's own code on both
+// sides), the engine leaf calls (adapters: resource_set FUN_01c92f30, group_bind FUN_01ee4e50; the native leaves count frame_ring).
+
+constexpr u32 C8ZCtxBytes = 0x13100; // (the context words the backend reads end at + 0x130e8)
+
+bool C8ZView(u32 view) {
+    return view == 0 || view == 5 || view == 6 || view == 7;
+}
+
+struct C8ZDraw {
+    Core::Vkb::Graphics::DrawDesc desc;
+    u32 step{};
+    bool built{false};
+};
+struct C8ZFixed {
+    std::array<u64, 6> in{}; // raster, pixel shader, blend, depth stencil, depth stencil view, topology
+    const VkbVulkan::FixedState* fixed{};
+    std::array<u64, 24> key{};
+};
+/// One run of the family over a view (thread-local, capacities reused): the dry decision (role 0), the pilot (1) or the verify reference (2)
+struct C8ZRun {
+    u32 role{0};
+    u32 view{0};
+    std::vector<C8ZDraw> draws; // decision and verify: one per draw, in order; pilot: [0] only
+    u32 count{0};
+    std::vector<C8ZFixed> fixed;
+    const char* why{nullptr};
+    // pilot
+    bool native_off{false}, failed{false};
+    u32 emitted{0}, legacy{0}, image_skips{0};
+    const char* drop_name{nullptr};
+    // verify
+    Core::C8::PassRecord* ref{nullptr};
+    Core::C8::PassRecord ref_out, cand_out;
+    size_t records_before{0};
+    std::vector<u8> scratch;
+    std::vector<u64> stamped;
+    bool described_all{true}, unresolved{false};
+    u32 captured{0}, boundary_differs{0}, stamp_differs{0};
+    bool freeze{false};
+    std::vector<u64> renamed;
+    u32 frozen{0};
+    void Reset(u32 r, u32 v) {
+        role = r, view = v, count = 0, why = nullptr;
+        fixed.clear();
+        native_off = failed = false;
+        emitted = legacy = image_skips = 0;
+        drop_name = nullptr;
+        ref = nullptr;
+        ref_out = {}, cand_out = {};
+        records_before = 0;
+        stamped.clear();
+        described_all = true, unresolved = false;
+        captured = boundary_differs = stamp_differs = 0;
+        freeze = false;
+        renamed.clear();
+        frozen = 0;
+    }
+};
+thread_local C8ZRun t_c8_z_dry, t_c8_z_live;
+
+struct C8ZState {
+    std::atomic<u64> seq{0};
+    std::atomic<bool> disabled{false};
+    std::array<std::atomic<u64>, 16> view_attempts{}, view_native{}, view_draws{}, view_native_draws{};
+    std::atomic<u64> decision_runs{0}, decision_faults{0}, decision_lookup_pending{0}, decision_steps_differ{0};
+    std::array<std::array<std::atomic<u64>, static_cast<size_t>(Core::Vkb::Graphics::NativeWhy::Count)>, 16> refusals{}; // decision CanDrawNative refusals, by view
+    std::atomic<u64> native_passes{0}, native_draws{0}, image_skips{0}, submit_failed{0}, refused_at_draw{0}, tail_passes{0}, tail_draws{0};
+    std::atomic<u64> ref_issued{0}, ref_captured{0}, verify_described{0}, verify_describe_refused{0}, verify_variant_missing{0}, verify_unresolved_draws{0};
+    std::atomic<u64> verify_not_built{0}, boundary_draws{0}, boundary_differs{0}, stamp_differs{0};
+    std::atomic<u64> adapter_engine_rs{0}, adapter_engine_group{0}, native_rs{0}, native_group{0};
+    std::atomic<u64> oc_seen{0}, oc_sampled{0}, oc_native_passes{0}, oc_native_draws{0}, oc_aborted{0}, oc_frozen_cbs{0};
+    std::mutex mutex;
+    std::map<u32, u64> diff_offsets;     // the first differing context offset of a boundary difference -> draws (at most 64 offsets)
+    std::map<std::string, u64> drops;    // pilot: Submit failures by LastNativeDropName
+};
+C8ZState& C8Z() {
+    static C8ZState state;
+    return state;
+}
+
+/// One draw of a Z view as an explicit description, from the context image at `c` (the live context or a copy) at the draw. Reads engine objects (the dry
+/// decision's caller guards). Null: described; else the reason it cannot be.
+const char* C8ZDesc(u64 c, u32 kind, u64 count, u64 first, u64 a3, C8ZRun& run, Core::Vkb::Graphics::DrawDesc& dd) {
+    namespace G = Core::Vkb::Graphics;
+    if (R<u64>(c + 0x4680) != 0 || R<u64>(c + 0x4688) != 0 || R<u32>(c + 0x130c8) == 0x200) {
+        return "special_stage"; // (the backend draws vertex plus pixel pipelines only)
+    }
+    const u64 vs = R<u64>(c + 0x4698), ps = R<u64>(c + 0x4690);
+    if (vs == 0 || R<u64>(vs + 0x420) != 0) {
+        return "special_stage"; // (a vertex shader variant: the backend's special path)
+    }
+    if (R<u64>(c + 0x68) != 0) {
+        return "input_layout"; // (Generate's prologue clears it: a Z view draws without vertex input)
+    }
+    if (a3 != 0) {
+        return "base_vertex";
+    }
+    const u64 raster = R<u64>(c + 0x46c8), blend = R<u64>(c + 0x46f0), depth_stencil = R<u64>(c + 0x46e0), dsv = R<u64>(c + 0x44d0);
+    const u32 topology = R<u32>(c + 0x4480);
+    const std::array<u64, 6> in = {raster, ps, blend, depth_stencil, dsv, topology};
+    const C8ZFixed* fixed = nullptr;
+    for (const C8ZFixed& f : run.fixed) {
+        if (f.in == in) {
+            fixed = &f;
+            break;
+        }
+    }
+    if (fixed == nullptr) {
+        // the fixed inputs as the spot producer reads them (the target-7 flag, the stencil reference, the blend factors and the viewport: the pass writes none of them)
+        Core::NativeDraw::FixedInputs fi;
+        fi.blend = blend, fi.raster = raster, fi.depth_stencil = depth_stencil;
+        fi.dsv = dsv, fi.ps = ps;
+        fi.topology = topology;
+        fi.target7 = R<u64>(c + 0x130e0) != 0;
+        fi.stencil_ref = R<u8>(c + 0x46e8);
+        for (u32 i = 0; i < 4; ++i) {
+            fi.blend_factor[i] = R<u32>(c + 0x46f8 + i * 4);
+        }
+        for (u32 i = 0; i < 6; ++i) {
+            fi.viewport[i] = R<u32>(c + 0x44ec + i * 4);
+        }
+        C8ZFixed f{.in = in};
+        f.fixed = Core::NativeDraw::FixedStateFrom(fi, &f.key);
+        if (f.fixed == nullptr) {
+            return "fixed_state_null";
+        }
+        run.fixed.push_back(f);
+        fixed = &run.fixed.back();
+    }
+    dd.Clear();
+    if (kind == 0) {
+        dd.kind = 0;
+        dd.count = static_cast<u32>(count);
+        dd.first = static_cast<u32>(first);
+        dd.base_vertex = 0;
+        dd.instances = 1; // (the captured draw sets the instance word to 1 first: R5)
+    } else {
+        dd.kind = 2;
+        dd.args = C8Ref(count);
+        dd.args_offset = static_cast<u32>(first);
+        dd.instances = R<u32>(c + 0x4724); // (Submit reads it into the job; the canonical record ignores it)
+    }
+    dd.index = {.view = C8Ref(R<u64>(c + 0x58)), .format = R<u32>(c + 0x60), .type = R<u32>(c + 0x64)};
+    dd.vs = C8Ref(vs);
+    dd.ps = C8Ref(ps);
+    dd.fetch = 0, dd.input_layout = 0, dd.vertex_count = 0;
+    dd.fixed = fixed->fixed;
+    dd.fixed_key = fixed->key;
+    dd.rtv_count = std::min<u32>(R<u32>(c + 0x4484), 7);
+    for (u32 i = 0; i < 7; ++i) {
+        dd.rtv[i] = i < dd.rtv_count ? C8Ref(R<u64>(c + 0x4488 + i * 8)) : G::ObjectRef{};
+    }
+    dd.rtv[7] = C8Ref(R<u64>(c + 0x130e0));
+    dd.dsv = C8Ref(dsv);
+    thread_local std::array<u8, 0xd80> words;
+    std::memcpy(words.data(), reinterpret_cast<const void*>(c), words.size());
+    std::array<u64, 32> sampler{};
+    for (u32 s = 0; s < 2; ++s) {
+        for (u32 i = 0; i < 16; ++i) {
+            sampler[s * 16 + i] = R<u64>(c + 0x1d80 + s * 0x80 + i * 8);
+        }
+    }
+    C8EmitSlots(words, sampler, false, 0, false, 0, 0, [](u64 object) { return C8Ref(object); }, dd);
+    return nullptr;
+}
+
+/// Outcheck: the constant buffers this view renames per step (named in `run.renamed`) as owned bytes, read where the engine bound them now (the draw's moment)
+void C8ZFreeze(C8ZRun& run, Core::Vkb::Graphics::DrawDesc& dd) {
+    namespace G = Core::Vkb::Graphics;
+    for (G::SlotBinding& b : dd.slots) {
+        if (b.kind != 3 || b.cb.kind != G::ConstRange::Kind::Engine ||
+            std::find(run.renamed.begin(), run.renamed.end(), b.cb.buffer.object) == run.renamed.end()) {
+            continue;
+        }
+        const u64 o = b.cb.buffer.object;
+        const u32 size = R<u32>(o + 0x180);
+        const u64 address = u64{R<u32>(o + 0x60)} | (u64{R<u32>(o + 0x64) & 0xfffu} << 32);
+        if (size == 0 || size > 0x10000 || address == 0) {
+            continue;
+        }
+        const u32 at = (static_cast<u32>(dd.constants.size()) + 255u) & ~255u;
+        dd.constants.resize(at + size);
+        std::memcpy(dd.constants.data() + at, reinterpret_cast<const void*>(address), size);
+        b.cb = G::ConstRange{.kind = G::ConstRange::Kind::Owned, .offset = at, .size = size};
+        ++run.frozen;
+    }
+}
+
+/// Target::c8_z_fn: the family's part of IssueDraw (see the section's head)
+bool C8ZHook(void* state, Target& t, u32 phase, u32 kind, u64 count, u64 first, u64 a3) {
+    namespace G = Core::Vkb::Graphics;
+    namespace CC = Core::C8;
+    C8ZRun& run = *static_cast<C8ZRun*>(state);
+    const u64 c = reinterpret_cast<u64>(t.base);
+    const u32 effect_kind = kind == 0 ? 0u : 2u; // (the captured path's kinds: 0 indexed, 2 indirect)
+    if (run.role == 0) {
+        // the dry decision: describe only (CanDrawNative runs after the guarded run)
+        if (phase == 0 && run.why == nullptr) {
+            if (run.count == run.draws.size()) {
+                run.draws.emplace_back();
+            }
+            C8ZDraw& d = run.draws[run.count];
+            run.why = C8ZDesc(c, kind, count, first, a3, run, d.desc);
+            d.step = t.c8_step;
+            d.built = run.why == nullptr;
+            run.count += d.built ? 1 : 0;
+        }
+        return true; // (no mark, nothing issued)
+    }
+    if (run.role == 1) {
+        if (phase != 0) {
+            return false;
+        }
+        if (run.native_off) {
+            ++run.legacy;
+            return false; // (the legacy draw)
+        }
+        if (run.draws.empty()) {
+            run.draws.emplace_back();
+        }
+        G::DrawDesc& dd = run.draws[0].desc;
+        const char* why = C8ZDesc(c, kind, count, first, a3, run, dd);
+        bool drawn = false;
+        if (why == nullptr) {
+            const G::Site site{.ghidra = kind == 0 ? t.indexed_site : t.indirect_site, .family = static_cast<u8>(CC::Pass::ZPass)};
+            drawn = G::DrawNative(dd, site);
+            if (!drawn) {
+                G::NativeWhy w{};
+                why = G::CanDrawNative(dd, &w) ? "vkb_refused_at_draw" : C8WhyName(w);
+            }
+        }
+        if (!drawn) {
+            run.native_off = true;
+            run.why = run.why != nullptr ? run.why : why;
+            ++run.legacy;
+            return false; // (this draw and the rest of the view the legacy way)
+        }
+        ++run.emitted;
+        if (const G::NativeDrop drop = G::LastNativeDrop(); drop == G::NativeDrop::Image) {
+            ++run.image_skips; // (the captured path skips the same draw: c_skip_image)
+        } else if (drop != G::NativeDrop::None) {
+            run.failed = true;
+            run.native_off = true;
+            run.drop_name = G::LastNativeDropName();
+        }
+        NativeDraw::DrawContextEffects(c, effect_kind, count, first, a3, true); // (what the legacy draw path leaves: ExecSideEffects)
+        return true;
+    }
+    // verify
+    if (phase == 0) {
+        if (run.count == run.draws.size()) {
+            run.draws.emplace_back();
+        }
+        C8ZDraw& d = run.draws[run.count];
+        d.step = t.c8_step;
+        const char* why = C8ZDesc(c, kind, count, first, a3, run, d.desc);
+        d.built = why == nullptr;
+        std::memcpy(run.scratch.data(), t.base, C8ZCtxBytes);
+        run.stamped.clear();
+        NativeDraw::DrawContextEffects(reinterpret_cast<u64>(run.scratch.data()), effect_kind, count, first, a3, false, &run.stamped);
+        run.records_before = run.ref->draws.size();
+        return false; // (the reference draws)
+    }
+    C8ZState& z = C8Z();
+    C8ZDraw& d = run.draws[run.count];
+    const u32 i = run.count++;
+    const bool captured = run.ref->draws.size() != run.records_before;
+    run.captured += captured ? 1 : 0;
+    const auto put = [](CC::PassRecord& out, const CC::DrawRecord& src) {
+        CC::DrawRecord& r = out.draws.emplace_back(src);
+        r.epoch = out.id.epoch;
+        r.frame = out.id.frame;
+        r.view = out.id.view;
+        r.pass_index = out.id.pass_index;
+        r.ordinal = static_cast<u32>(out.draws.size() - 1);
+    };
+    thread_local CC::DrawRecord described;
+    bool have = false, placeholder = false;
+    if (!d.built) {
+        run.described_all = false;
+        z.verify_not_built.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        described = CC::DrawRecord{};
+        have = G::DescribeNative(d.desc, described);
+        (have ? z.verify_described : z.verify_describe_refused).fetch_add(1, std::memory_order_relaxed);
+        if (!have) {
+            run.described_all = false;
+            G::NativeWhy w{};
+            if (!G::CanDrawNative(d.desc, &w) && w == G::NativeWhy::VariantMissing && captured) {
+                // the reference made its variant just now and the candidate's key still has none: the candidate's key differs (a mismatch, not unresolved)
+                described = CC::DrawRecord{};
+                const std::array<u32, 8> words = {d.desc.kind, d.desc.count, d.desc.first, 0u, d.desc.instances, d.desc.rtv_count, 0xffffffffu, 0xffffffffu};
+                described.SetState(words.data(), static_cast<u32>(words.size()));
+                described.args = {d.desc.count, d.desc.instances, d.desc.first};
+                placeholder = true;
+                z.verify_variant_missing.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+    if (captured && (have || placeholder)) {
+        put(run.ref_out, run.ref->draws[run.records_before]);
+        put(run.cand_out, described);
+    } else {
+        run.unresolved = true; // (a draw the sink did not take, or a candidate the backend would not describe)
+        z.verify_unresolved_draws.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (run.freeze && d.built) {
+        C8ZFreeze(run, d.desc);
+    }
+    // the boundary of this draw: the candidate's draw path over the copy against the legacy draw's context, every byte; the stamps
+    z.boundary_draws.fetch_add(1, std::memory_order_relaxed);
+    const u8* live = t.base;
+    const u8* cand = run.scratch.data();
+    u32 cand_word = 0, ref_word = 0;
+    if (std::memcmp(live, cand, C8ZCtxBytes) != 0) {
+        u32 at = 0;
+        while (at + 4 <= C8ZCtxBytes && std::memcmp(live + at, cand + at, 4) == 0) {
+            at += 4;
+        }
+        std::memcpy(&cand_word, cand + at, 4);
+        std::memcpy(&ref_word, live + at, 4);
+        cand_word ^= 0x80000000u | at; // (the entry names the offset: both sides carry it, their words differ)
+        ref_word ^= 0x80000000u | at;
+        ++run.boundary_differs;
+        z.boundary_differs.fetch_add(1, std::memory_order_relaxed);
+        std::scoped_lock lock{z.mutex};
+        if (z.diff_offsets.size() < 64 || z.diff_offsets.contains(at)) {
+            ++z.diff_offsets[at];
+        }
+    }
+    const u32 tag = C8TagSpecial | 0x3a0000u | (i & 0xffffu);
+    run.cand_out.effects.push_back(C8Effect(tag, &cand_word, 4));
+    run.ref_out.effects.push_back(C8Effect(tag, &ref_word, 4));
+    u32 stamp;
+    std::memcpy(&stamp, cand + 0x47ac, 4);
+    thread_local std::vector<u64> cand_stamps, ref_stamps; // (object, stamp) flat
+    cand_stamps.clear(), ref_stamps.clear();
+    for (const u64 object : run.stamped) {
+        cand_stamps.insert(cand_stamps.end(), {object, u64{stamp}});
+        ref_stamps.insert(ref_stamps.end(), {object, u64{R<u32>(object + 0x2c)}});
+    }
+    if (cand_stamps != ref_stamps) {
+        ++run.stamp_differs;
+        z.stamp_differs.fetch_add(1, std::memory_order_relaxed);
+    }
+    const u32 stamp_tag = C8TagSpecial | 0x3b0000u | (i & 0xffffu);
+    run.cand_out.effects.push_back(C8Effect(stamp_tag, cand_stamps.data(), static_cast<u32>(cand_stamps.size() * 8)));
+    run.ref_out.effects.push_back(C8Effect(stamp_tag, ref_stamps.data(), static_cast<u32>(ref_stamps.size() * 8)));
+    return false;
+}
+
+/// Outcheck, before the reference of a sampled verify instance: the view's depth stencil view (and its colour targets, if any) saved. Null: not checked.
+Core::Vkb::Stream::Outcheck::Check* C8ZOutcheckBegin(u64 ctx, const Core::C8::PassIdentity& id, bool& control) {
+    namespace O = Core::Vkb::Stream::Outcheck;
+    C8ZState& z = C8Z();
+    const C8OutcheckConfig& cfg = C8OC();
+    const u64 seen = z.oc_seen.fetch_add(1, std::memory_order_relaxed);
+    if (seen >= 8 && seen % cfg.every != 0) {
+        return nullptr;
+    }
+    std::array<O::Target, 9> targets{};
+    u32 n = 0;
+    const auto add = [&](u64 object, bool depth) {
+        if (object == 0) {
+            return;
+        }
+        const u64 view_id = R<u64>(object + 0x10);
+        for (u32 i = 0; i < n; ++i) {
+            if (targets[i].view_id == view_id) {
+                return;
+            }
+        }
+        targets[n++] = {.view_id = view_id, .depth = depth};
+    };
+    const u32 rtv_count = std::min<u32>(R<u32>(ctx + 0x4484), 7);
+    for (u32 i = 0; i < rtv_count; ++i) {
+        add(R<u64>(ctx + 0x4488 + i * 8), false);
+    }
+    add(R<u64>(ctx + 0x130e0), false);
+    add(R<u64>(ctx + 0x44d0), true); // (a Z view writes its depth target)
+    if (n == 0) {
+        O::Skip("no_targets");
+        return nullptr;
+    }
+    const u64 k = z.oc_sampled.fetch_add(1, std::memory_order_relaxed);
+    control = cfg.control && (cfg.every_control || k % 4 == 3);
+    const O::Meta meta{.frame = Core::DebugServer::PresentCount(), .view = id.view, .seq = id.frame, .control = control};
+    const char* why = nullptr;
+    return O::Begin(std::span<const O::Target>{targets.data(), n}, meta, why);
+}
+
+/// Outcheck, after the reference: R, the saved targets back, the candidate's draws (as described at each draw, the renamed buffers frozen), N. Controls as
+/// C8OutcheckNative. An image drop is the captured path's skip (the check goes on); any other refusal or drop aborts the check.
+void C8ZOutcheckNative(C8ZRun& run, Core::Vkb::Stream::Outcheck::Check* check, bool control) {
+    namespace G = Core::Vkb::Graphics;
+    namespace O = Core::Vkb::Stream::Outcheck;
+    C8ZState& z = C8Z();
+    O::Reference(check);
+    for (u32 i = 0; i < run.count; ++i) {
+        if (!run.draws[i].built) {
+            z.oc_aborted.fetch_add(1, std::memory_order_relaxed);
+            O::Abort(check, "not_described");
+            return;
+        }
+    }
+    const char kind = C8OC().control_kind;
+    std::vector<u8>* flip = run.count != 0 && !run.draws[0].desc.constants.empty() ? &run.draws[0].desc.constants : nullptr;
+    const bool flipped = control && kind == '1' && flip != nullptr;
+    const u32 skip_from = control && kind == '2' ? 0u : control && kind == '3' ? run.count / 2 : ~0u;
+    const u32 skip_to = control && kind == '2' ? run.count : control && kind == '3' ? run.count / 2 + 1 : 0u;
+    if (flipped) {
+        (*flip)[0] ^= 0x01;
+    }
+    u32 emitted = 0;
+    bool failed = false;
+    for (u32 i = 0; i < run.count; ++i) {
+        if (i >= skip_from && i < skip_to) {
+            continue;
+        }
+        const G::DrawDesc& dd = run.draws[i].desc;
+        const G::Site site{.ghidra = dd.kind == 0 ? 0x01c76433ull : 0x01c7640full, .family = static_cast<u8>(Core::C8::Pass::ZPass)};
+        if (!G::DrawNative(dd, site)) {
+            failed = true;
+            break;
+        }
+        ++emitted;
+        if (const G::NativeDrop drop = G::LastNativeDrop(); drop != G::NativeDrop::None && drop != G::NativeDrop::Image) {
+            failed = true;
+            break;
+        }
+    }
+    if (flipped) {
+        (*flip)[0] ^= 0x01;
+    }
+    z.oc_native_draws.fetch_add(emitted, std::memory_order_relaxed);
+    z.oc_frozen_cbs.fetch_add(run.frozen, std::memory_order_relaxed);
+    if (failed) {
+        z.oc_aborted.fetch_add(1, std::memory_order_relaxed);
+        O::Abort(check, emitted == 0 && skip_from != 0 ? "native_refused_at_draw" : "native_failed");
+        return;
+    }
+    z.oc_native_passes.fetch_add(1, std::memory_order_relaxed);
+    O::Finish(check);
+}
+
+/// A render thread Z view the family does not take (the paths HandlePass runs it on are the legacy ones), with its reason
+void C8ZDecline(u32 view, const char* why, u64 draws, bool engine_loop) {
+    namespace CC = Core::C8;
+    CC::Count(CC::Pass::ZPass, CC::Counter::ViewsAttempted);
+    C8Z().view_attempts[view & 15].fetch_add(1, std::memory_order_relaxed);
+    C8Z().view_draws[view & 15].fetch_add(draws, std::memory_order_relaxed);
+    CC::Fallback(CC::Pass::ZPass, why);
+    CC::NoteCoverage(CC::Pass::ZPass, view & 15, draws, false, 0);
+    if (engine_loop) {
+        CC::NoteLegacy(CC::Pass::ZPass, CC::LegacyKind::EngineLoop, 1, CC::LegacyScope::Fallback);
+    }
+}
+
+/// C8e: the render thread Z view `plan` (Ok, view 0 / 5 / 6 / 7) under the family. True: the view ran here, Generate included (the generator's counters are
+/// the caller's); false: a fallback before anything was done (counted; the caller runs Generate as usual).
+bool C8ZPass(const Plan& plan) {
+    namespace CC = Core::C8;
+    namespace G = Core::Vkb::Graphics;
+    C8ZState& z = C8Z();
+    const u32 view = plan.view_type;
+    const u32 slot = view & 15;
+    const u64 planned = plan.steps.size();
+    const auto decline = [&](const char* why) {
+        C8ZDecline(view, why, planned, false);
+        return false;
+    };
+    if (z.disabled.load(std::memory_order_relaxed)) {
+        return decline("family_disabled");
+    }
+    if (!CC::Live()) {
+        return decline("live_off");
+    }
+    if (std::any_of(plan.batches.begin(), plan.batches.end(), [](const BatchLevel& b) { return b.special != 0; })) {
+        return decline("special_entry");
+    }
+    if (plan.steps.empty()) {
+        return decline(CC::Reason::EmptyView);
+    }
+    // the visibility cache's answers, read once for the decision and the live run (H7)
+    thread_local std::vector<u8> culled;
+    {
+        struct A {
+            const Plan* plan;
+            std::vector<u8>* culled;
+        } a{&plan, &culled};
+        if (!NativeDraw::GuardedCall([](void* p) { auto* a = static_cast<A*>(p); C8SpotVisibility(*a->plan, *a->culled); }, &a)) {
+            return decline("visibility_fault");
+        }
+    }
+    const u64 ctx = plan.ctx;
+    // the decision: Generate dry over a copy of the context
+    thread_local std::vector<u8> copy;
+    copy.resize(C8ZCtxBytes);
+    std::memcpy(copy.data(), reinterpret_cast<const void*>(ctx), C8ZCtxBytes);
+    C8ZRun& dry = t_c8_z_dry;
+    dry.Reset(0, view);
+    z.decision_runs.fetch_add(1, std::memory_order_relaxed);
+    {
+        struct A {
+            const Plan* plan;
+            C8ZRun* run;
+            u8* base;
+            const std::vector<u8>* culled;
+        } a{&plan, &dry, copy.data(), &culled};
+        const bool was_worker = t_par_worker;
+        t_par_worker = true; // (HandleLookup's worker rule: a texture the engine has made, else 0 and noted; no engine call)
+        t_par_lookup_failed = false;
+        const bool ok = NativeDraw::GuardedCall(
+            [](void* p) {
+                auto* a = static_cast<A*>(p);
+                Target t;
+                t.live = false;
+                t.base = a->base;
+                t.use_culled = a->culled;
+                t.c8_z = a->run;
+                t.c8_z_fn = &C8ZHook;
+                t.c8_model_rs = true;
+                Generate(t, *a->plan);
+            },
+            &a);
+        const bool lookup_failed = t_par_lookup_failed;
+        t_par_worker = was_worker;
+        t_par_lookup_failed = false;
+        if (!ok) {
+            z.decision_faults.fetch_add(1, std::memory_order_relaxed);
+            return decline("decision_fault");
+        }
+        if (lookup_failed) {
+            z.decision_lookup_pending.fetch_add(1, std::memory_order_relaxed);
+            return decline("lookup_pending");
+        }
+    }
+    if (dry.why != nullptr) {
+        return decline(dry.why);
+    }
+    if (dry.count == 0) {
+        return decline(CC::Reason::EmptyView); // (every primitive culled)
+    }
+    const bool pilot = CC::PilotOn(CC::Pass::ZPass);
+    if (pilot) {
+        for (u32 i = 0; i < dry.count; ++i) {
+            G::NativeWhy w{};
+            if (!G::CanDrawNative(dry.draws[i].desc, &w)) {
+                z.refusals[slot][static_cast<u32>(w)].fetch_add(1, std::memory_order_relaxed);
+                return decline(C8WhyName(w));
+            }
+        }
+        // Pilot
+        C8ZRun& run = t_c8_z_live;
+        run.Reset(1, view);
+        {
+            std::array<u64, 7> rtv{};
+            const u32 rtv_count = std::min<u32>(R<u32>(ctx + 0x4484), 7);
+            for (u32 i = 0; i < rtv_count; ++i) {
+                rtv[i] = R<u64>(ctx + 0x4488 + i * 8);
+            }
+            NativeDraw::TargetSideEffects(rtv_count, rtv.data(), R<u64>(ctx + 0x44d0), R<u32>(ctx + 0x47ac));
+        }
+        const u64 captured_before = Core::NativeDraw::ThreadCapturedDraws();
+        Target live;
+        live.live = true;
+        live.base = reinterpret_cast<u8*>(ctx);
+        live.use_culled = &culled;
+        live.c8_z = &run;
+        live.c8_z_fn = &C8ZHook;
+        Timed(CallId::PassDepth, [&] { Generate(live, plan); });
+        const u64 captured = Core::NativeDraw::ThreadCapturedDraws() - captured_before; // (the legacy draws this run let through)
+        z.view_draws[slot].fetch_add(planned, std::memory_order_relaxed);
+        CC::Count(CC::Pass::ZPass, CC::Counter::ViewsAttempted);
+        z.view_attempts[slot].fetch_add(1, std::memory_order_relaxed);
+        if (run.emitted == 0) {
+            // refused at its first draw: the whole view went the legacy way (Generate's state writes are the legacy run's own)
+            z.refused_at_draw.fetch_add(1, std::memory_order_relaxed);
+            CC::Fallback(CC::Pass::ZPass, run.why != nullptr ? run.why : "vkb_refused_at_draw");
+            CC::NoteCoverage(CC::Pass::ZPass, slot, planned, false, 0);
+            if (captured != 0) {
+                CC::NoteLegacy(CC::Pass::ZPass, CC::LegacyKind::Recapture, captured, CC::LegacyScope::Fallback);
+            }
+            return true;
+        }
+        if (captured != 0) {
+            CC::NoteLegacy(CC::Pass::ZPass, CC::LegacyKind::Recapture, captured, CC::LegacyScope::NativeInstance); // (a legacy tail, or a leak)
+        }
+        if (run.legacy != 0) {
+            z.tail_passes.fetch_add(1, std::memory_order_relaxed);
+            z.tail_draws.fetch_add(run.legacy, std::memory_order_relaxed);
+        }
+        CC::NoteAdapter(CC::Pass::ZPass, CC::AdapterKind::ResourceSet, live.engine_rs);
+        CC::NoteAdapter(CC::Pass::ZPass, CC::AdapterKind::GroupBind, live.engine_group);
+        CC::NoteAdapter(CC::Pass::ZPass, CC::AdapterKind::FrameRing, live.native_rs + live.native_group);
+        z.adapter_engine_rs.fetch_add(live.engine_rs, std::memory_order_relaxed);
+        z.adapter_engine_group.fetch_add(live.engine_group, std::memory_order_relaxed);
+        z.native_rs.fetch_add(live.native_rs, std::memory_order_relaxed);
+        z.native_group.fetch_add(live.native_group, std::memory_order_relaxed);
+        z.native_draws.fetch_add(run.emitted, std::memory_order_relaxed);
+        z.image_skips.fetch_add(run.image_skips, std::memory_order_relaxed);
+        z.view_native_draws[slot].fetch_add(run.emitted, std::memory_order_relaxed);
+        CC::Count(CC::Pass::ZPass, CC::Counter::ViewsEligible);
+        CC::Count(CC::Pass::ZPass, CC::Counter::DrawsNative, run.emitted);
+        if (run.failed) {
+            z.submit_failed.fetch_add(1, std::memory_order_relaxed);
+            z.disabled.store(true, std::memory_order_relaxed);
+            std::scoped_lock lock{z.mutex};
+            ++z.drops[run.drop_name != nullptr ? run.drop_name : "other"];
+        } else if (run.legacy == 0) {
+            z.native_passes.fetch_add(1, std::memory_order_relaxed);
+            z.view_native[slot].fetch_add(1, std::memory_order_relaxed);
+            CC::Count(CC::Pass::ZPass, CC::Counter::ViewsExecutedNative);
+        }
+        CC::NoteCoverage(CC::Pass::ZPass, slot, planned, true, run.emitted);
+        return true;
+    }
+    // Verify (the decision's CanDrawNative answers are diagnostics here: the reference may make a variant the candidate lacks)
+    for (u32 i = 0; i < dry.count; ++i) {
+        G::NativeWhy w{};
+        if (!G::CanDrawNative(dry.draws[i].desc, &w)) {
+            z.refusals[slot][static_cast<u32>(w)].fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    const CC::PassIdentity id{.pass = CC::Pass::ZPass, .image = 0, .epoch = 0, .frame = z.seq.fetch_add(1, std::memory_order_relaxed), .view = view, .pass_index = 0};
+    CC::PassRecord ref;
+    ref.id = id;
+    C8ZRun& run = t_c8_z_live;
+    run.Reset(2, view);
+    run.ref = &ref;
+    run.ref_out.id = id;
+    run.cand_out.id = id;
+    run.scratch.resize(C8ZCtxBytes);
+    bool oc_control = false;
+    Core::Vkb::Stream::Outcheck::Check* const oc = CC::OutcheckOn(CC::Pass::ZPass) ? C8ZOutcheckBegin(ctx, id, oc_control) : nullptr;
+    if (oc != nullptr) {
+        run.freeze = true;
+        run.renamed.push_back(R<u64>(plan.render_device + 0x2910 + 0xef0)); // the resource set's buffer (UpdateSubresource per step)
+        for (const BatchLevel& level : plan.batches) {
+            if (level.group && level.g340 != 0) {
+                run.renamed.push_back(level.g340); // an instance group's buffer (per batch)
+            }
+        }
+    }
+    Target live;
+    live.live = true;
+    live.base = reinterpret_cast<u8*>(ctx);
+    live.use_culled = &culled;
+    live.c8_z = &run;
+    live.c8_z_fn = &C8ZHook;
+    {
+        struct SinkScope {
+            explicit SinkScope(CC::PassRecord* r) { G::SetReferenceSink(r); }
+            ~SinkScope() { G::SetReferenceSink(nullptr); }
+        } sink_scope{&ref};
+        Timed(CallId::PassDepth, [&] { Generate(live, plan); });
+    }
+    if (oc != nullptr) {
+        C8ZOutcheckNative(run, oc, oc_control);
+    }
+    z.view_draws[slot].fetch_add(planned, std::memory_order_relaxed);
+    CC::Count(CC::Pass::ZPass, CC::Counter::ViewsAttempted);
+    z.view_attempts[slot].fetch_add(1, std::memory_order_relaxed);
+    // the decision predicted the steps the live run drew (diagnostic: the pilot decides with it)
+    bool same_steps = dry.count == run.count;
+    for (u32 i = 0; same_steps && i < run.count; ++i) {
+        same_steps = dry.draws[i].step == run.draws[i].step;
+    }
+    if (!same_steps) {
+        z.decision_steps_differ.fetch_add(1, std::memory_order_relaxed);
+    }
+    z.ref_issued.fetch_add(run.count, std::memory_order_relaxed);
+    z.ref_captured.fetch_add(run.captured, std::memory_order_relaxed);
+    CC::Count(CC::Pass::ZPass, CC::Counter::DrawsReference, run.count);
+    if (run.captured != ref.draws.size()) {
+        run.unresolved = true; // (records the hook did not see issued: not expected)
+    }
+    run.ref_out.unresolved = run.unresolved;
+    run.cand_out.unresolved = run.unresolved;
+    const bool described_all = run.described_all;
+    const u32 count = run.count;
+    CC::Submit(CC::Side::Reference, std::move(run.ref_out));
+    CC::Submit(CC::Side::Candidate, std::move(run.cand_out));
+    if (described_all) {
+        CC::Count(CC::Pass::ZPass, CC::Counter::ViewsEligible);
+        CC::Count(CC::Pass::ZPass, CC::Counter::DrawsNative, count);
+        z.view_native[slot].fetch_add(1, std::memory_order_relaxed);
+        z.view_native_draws[slot].fetch_add(count, std::memory_order_relaxed);
+        CC::NoteCoverage(CC::Pass::ZPass, slot, planned, true, count);
+    } else {
+        CC::Fallback(CC::Pass::ZPass, "vkb_describe_refused"); // (the reference ran: it was the fallback)
+        CC::NoteCoverage(CC::Pass::ZPass, slot, planned, false, 0);
+    }
+    return true;
+}
+
+nlohmann::json C8ZReport() {
+    C8ZState& z = C8Z();
+    const auto v = [](const std::atomic<u64>& a) { return a.load(std::memory_order_relaxed); };
+    nlohmann::json views = nlohmann::json::object();
+    for (u32 k = 0; k < 16; ++k) {
+        if (v(z.view_attempts[k]) == 0) {
+            continue;
+        }
+        nlohmann::json refusals = nlohmann::json::object();
+        for (u32 w = 0; w < z.refusals[k].size(); ++w) {
+            if (const u64 n = v(z.refusals[k][w]); n != 0) {
+                refusals[C8WhyName(static_cast<Core::Vkb::Graphics::NativeWhy>(w))] = n;
+            }
+        }
+        views[std::to_string(k)] = {{"attempted", v(z.view_attempts[k])}, {"native", v(z.view_native[k])}, {"draws_planned", v(z.view_draws[k])},
+                                    {"draws_native", v(z.view_native_draws[k])}, {"decision_refusals", refusals}};
+    }
+    nlohmann::json offsets = nlohmann::json::object(), drops = nlohmann::json::object();
+    {
+        std::scoped_lock lock{z.mutex};
+        for (const auto& [at, n] : z.diff_offsets) {
+            offsets[fmt::format("{:#x}", at)] = n;
+        }
+        for (const auto& [name, n] : z.drops) {
+            drops[name] = n;
+        }
+    }
+    return {{"disabled_by_submit_failure", z.disabled.load(std::memory_order_relaxed)},
+            {"views", views},
+            {"decision", {{"runs", v(z.decision_runs)}, {"faults", v(z.decision_faults)}, {"lookup_pending", v(z.decision_lookup_pending)},
+                          {"steps_differ_from_live", v(z.decision_steps_differ)}}},
+            {"pilot", {{"passes_native", v(z.native_passes)}, {"draws_native", v(z.native_draws)}, {"image_skips", v(z.image_skips)},
+                       {"submit_failed", v(z.submit_failed)}, {"submit_failed_by", drops}, {"refused_at_first_draw", v(z.refused_at_draw)},
+                       {"legacy_tail_passes", v(z.tail_passes)}, {"legacy_tail_draws", v(z.tail_draws)}}},
+            {"adapters", {{"engine_resource_set", v(z.adapter_engine_rs)}, {"engine_group_bind", v(z.adapter_engine_group)}, {"native_resource_set", v(z.native_rs)},
+                          {"native_group_bind", v(z.native_group)}}},
+            {"verify", {{"reference_draws_issued", v(z.ref_issued)}, {"reference_draws_captured", v(z.ref_captured)},
+                        {"candidate_draws_described", v(z.verify_described)}, {"candidate_draws_refused", v(z.verify_describe_refused)},
+                        {"candidate_draws_not_built", v(z.verify_not_built)}, {"candidate_variant_missing_as_mismatch", v(z.verify_variant_missing)},
+                        {"draws_unresolved", v(z.verify_unresolved_draws)}, {"boundary_draws", v(z.boundary_draws)},
+                        {"boundary_context_differs", v(z.boundary_differs)}, {"boundary_first_differing_offsets", offsets},
+                        {"boundary_stamps_differ", v(z.stamp_differs)}}},
+            {"outcheck", {{"passes_seen", v(z.oc_seen)}, {"sampled", v(z.oc_sampled)}, {"native_passes", v(z.oc_native_passes)},
+                          {"native_draws", v(z.oc_native_draws)}, {"aborted", v(z.oc_aborted)}, {"frozen_constant_buffers", v(z.oc_frozen_cbs)}}}};
+}
+
 // ------------------------------------------------------------------------------------------------------------------------------- the skinning loop (B3)
 // FUN_01c93730(skin system S, scene F, async flag): for every skinned object of the scene (the list at F + 0x29e00) one skinning dispatch (CS_Skinning, 24 variants), then, for the objects
 // with the normal flag, three more (CS_FixVertexNormal: clear, calculate, normalize). It talks to the device context only through virtual calls that are table writes
@@ -9764,6 +10559,9 @@ bool HandlePass(u64 render_device, u64 desc, u64 original_loop) {
         view = header.view;
         handled_view = view < cfg.views.size() && cfg.views[view];
         if (!handled_view) {
+            if (Core::C8::PassOn(Core::C8::Pass::ZPass) && C8ZView(view)) {
+                C8ZDecline(view, "generator_view_off", 0, true); // (C8e: the engine's loop runs it)
+            }
             return false;
         }
         CacheArgs cache_args{&s, render_device};
@@ -9804,11 +10602,15 @@ bool HandlePass(u64 render_device, u64 desc, u64 original_loop) {
             ++stats->eligible;
         }
     }
+    // C8e (TLG_C8_PASSES=zpass): the render thread's Z views 0 / 5 / 6 / 7 under the family (C8ZPass: false is a fallback before anything was done)
+    const bool c8z = Core::C8::PassOn(Core::C8::Pass::ZPass) && C8ZView(plan.view_type);
     if (plan.Ok()) {
-        Target live;
-        live.live = true;
-        live.base = reinterpret_cast<u8*>(plan.ctx);
-        Timed(CallId::PassDepth, [&] { Generate(live, plan); });
+        if (!c8z || !C8ZPass(plan)) {
+            Target live;
+            live.live = true;
+            live.base = reinterpret_cast<u8*>(plan.ctx);
+            Timed(CallId::PassDepth, [&] { Generate(live, plan); });
+        }
         std::scoped_lock lock{s.mutex};
         ++stats->generated;
         stats->generated_batches += plan.batches.size();
@@ -9816,6 +10618,9 @@ bool HandlePass(u64 render_device, u64 desc, u64 original_loop) {
         stats->group_batches += plan.group_batches;
         stats->group_batches_skipped += plan.group_batches_skipped;
         return true;
+    }
+    if (c8z) {
+        C8ZDecline(plan.view_type, "generator_declined", plan.steps.size(), true); // (the engine's loop runs it, and the generator learns from it)
     }
     reinterpret_cast<Loop>(original_loop)(render_device, desc);
     // learn what the loop chose
@@ -10389,6 +11194,7 @@ nlohmann::json Report() {
     out["site_generators"] = NativeSiteGen::Report(); // B7 (core/native_site_gen.cpp)
     out["c8"] = Core::C8::Report(); // C8 native front end (native_c8.cpp)
     out["c8"]["decal_producer"] = C8DecalReport(); // C8b: the native decal producer's own counters, adapters included
+    out["c8"]["zpass_producer"] = C8ZReport(); // C8e: the render thread's Z views (by view: decision refusals, pilot, verify boundary, outcheck)
     out["c8"]["gbuffer_producer"] = C8GbufReport(); // C8d: the G-buffer view's (per chunk: census, verify refusals; pilot image skips)
     out["c8"]["spot_producer"] = C8SpotReport();   // C8c: the spot shadow view's (per view: stage 0 draws, census, verify refusals)
     nlohmann::json views_on = nlohmann::json::array();

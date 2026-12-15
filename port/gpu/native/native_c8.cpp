@@ -37,14 +37,14 @@ constexpr u32 LastMismatches = 4;
 constexpr u64 ControlsEvery = 256;
 constexpr size_t NotFound = static_cast<size_t>(-1);
 
-constexpr const char* PassNames[] = {"decal", "spot", "light_mask", "gbuffer"};
+constexpr const char* PassNames[] = {"decal", "spot", "light_mask", "gbuffer", "zpass"};
 constexpr const char* CounterNames[] = {"views_attempted", "views_eligible",  "views_fallback", "views_executed_native", "views_verified",  "views_mismatched",
                                         "views_unresolved", "draws_native",    "draws_reference", "controls_run",        "controls_caught", "controls_not_applicable"};
 constexpr const char* LegacyNames[] = {"ctx_write",      "update_subresource", "find_variant", "set_index_buffer", "inline_draw_hook",
                                        "recapture",      "handle_lookup",      "forward_prologue", "engine_loop"};
 constexpr const char* ScopeNames[] = {"native_instance", "fallback", "reference"};
 constexpr const char* AdapterNames[] = {"find_variant", "default_lookup", "frame_ring", "update_subresource", "group_publish", "atlas_clear", "view_constants",
-                                        "decompress_depth", "view_lookup"};
+                                        "decompress_depth", "view_lookup", "resource_set", "group_bind"};
 constexpr const char* ControlNames[] = {"drop_draw", "stale_generation", "swap_draws", "flip_const_byte", "wrong_binding_offset", "flip_effect"};
 constexpr const char* KindNames[] = {"none", "identity", "field", "reorder", "missing", "extra", "side_effect", "unresolved"};
 static_assert(std::size(PassNames) == PassCount);
@@ -1202,7 +1202,7 @@ void RegisterEndpoint() {
     static std::once_flag once;
     std::call_once(once, [] {
         Core::DebugServer::Register("/c8",
-                                    "C8 native front end (TLG_C8_MODE=off|verify|pilot|outcheck, TLG_C8_PASSES=decal|spot|light_mask|gbuffer|all): mode, coverage counters, fallbacks by reason, original "
+                                    "C8 native front end (TLG_C8_MODE=off|verify|pilot|outcheck, TLG_C8_PASSES=decal|spot|light_mask|gbuffer|zpass|all): mode, coverage counters, fallbacks by reason, original "
                                     "calls reached, the last first mismatches, negative controls; ?selftest=1 runs the controls on a synthetic record",
                                     [](const Core::DebugServer::Params& params) -> nlohmann::json {
                                         const auto it = params.find("selftest");
