@@ -48,6 +48,7 @@
 #include "native/native_c8_view.h"
 #include "native/native_c8_graph.h"
 #include "native/native_c8_verify.h"
+#include "native/native_vkb.h" // r3p11: QueueScope (the AO downstream check)
 #include "native/native_job_gen.h"
 #include "native/native_render_frame.h"
 #include "native/native_pass_loops.h"
@@ -12299,27 +12300,31 @@ void C8SkUpdate(C8SkRun& run, u64 resource, const u8* source, u32 available) {
     run.bytes.insert(run.bytes.end(), source, source + need);
     run.updated[resource] = {at, need};
 }
-/// The description of the dispatch about to be made, from the async context's words at `base` (the context itself, or a dry run's copy)
-void C8SkDescribe(C8SkRun& run, const u8* base, u32 x, Core::Vkb::Compute::DispatchDesc& d) {
+/// (r3p11) The description of an async dispatch from the async context's words at `base` (the context itself, or a dry run's copy): the shader (`cs`: given
+/// explicitly, else the context's 0x1d10), the layout words, the staging dwords, SRV 0x1d18[32], samplers 0x2178[16], UAV 0x2118[8] with their counts, and CB
+/// 0x21f8[16] through `cb` (null: each as the engine's buffer, Kind::Engine). Returns the staging dwords copied. Shared by the skinning family (C8SkDescribe)
+/// and the AO downstream check (C8AoDownstream).
+using C8AsyncCbFn = void (*)(void* self, const Core::Vkb::Graphics::ObjectRef& r, u32 slot, Core::Vkb::Compute::DispatchDesc& d);
+u32 C8AsyncDescribeWords(const u8* base, u64 cs, u32 x, u32 y, u32 queue, Core::Vkb::Compute::DispatchDesc& d, C8AsyncCbFn cb, void* self,
+                         u64* inherited_counts = nullptr) {
     namespace CP = Core::Vkb::Compute;
     namespace CG = Core::Vkb::Graphics;
-    C8SkState& st = *run.state;
     const auto word = [&](u32 address) { u64 v = 0; std::memcpy(&v, base + address, 8); return v; };
     const auto word32 = [&](u32 address) { u32 v = 0; std::memcpy(&v, base + address, 4); return v; };
     d.Clear();
     d.queue = CP::DispatchDesc::Queue::Async;
-    d.async_queue = run.queue;
-    d.x = x, d.y = 1, d.z = 1;
-    d.cs = C8IcRef(word(0x1d10));
+    d.async_queue = queue;
+    d.x = x, d.y = y, d.z = 1;
+    d.cs = C8IcRef(cs != 0 ? cs : word(0x1d10));
     d.gds_base = word32(0x22f8);
     d.counter_range = word32(0x1940);
     d.immediate = word32(0x1944);
     d.global_table = word(0x118);
+    u32 staging = 0;
     if (d.cs.object != 0 && IsHeapPointer(R<u64>(d.cs.object + 0x120))) {
-        const u32 dwords = std::min<u32>(R<u16>(d.cs.object + 0x130), 0x600);
-        d.staging.resize(dwords);
-        std::memcpy(d.staging.data(), base + 0x138, dwords * sizeof(u32));
-        st.staging_dwords.fetch_add(dwords, std::memory_order_relaxed);
+        staging = std::min<u32>(R<u16>(d.cs.object + 0x130), 0x600);
+        d.staging.resize(staging);
+        std::memcpy(d.staging.data(), base + 0x138, staging * sizeof(u32));
     }
     for (u32 s = 0; s < 32; ++s) {
         if (const CG::ObjectRef r = C8IcRef(word(0x1d18 + s * 8)); r.object != 0) {
@@ -12336,23 +12341,45 @@ void C8SkDescribe(C8SkRun& run, const u8* base, u32 x, Core::Vkb::Compute::Dispa
         if (r.object == 0) {
             continue;
         }
-        if (const auto it = run.updated.find(r.object); it != run.updated.end()) {
-            const u32 at = static_cast<u32>(d.constants.size());
-            d.constants.insert(d.constants.end(), run.bytes.begin() + it->second.first, run.bytes.begin() + it->second.first + it->second.second);
-            d.slots.push_back({.kind = 3, .slot = static_cast<u8>(s), .cb = {.kind = CG::ConstRange::Kind::Owned, .offset = at, .size = it->second.second, .buffer = r}});
-            st.owned_blocks.fetch_add(1, std::memory_order_relaxed);
+        if (cb != nullptr) {
+            cb(self, r, s, d);
         } else {
             d.slots.push_back({.kind = 3, .slot = static_cast<u8>(s), .cb = {.kind = CG::ConstRange::Kind::Engine, .buffer = r}});
-            st.engine_blocks.fetch_add(1, std::memory_order_relaxed);
         }
     }
     for (u32 s = 0; s < 8; ++s) {
         if (const CG::ObjectRef r = C8IcRef(word(0x2118 + s * 8)); r.object != 0) {
             const u32 count = word32(0x2158 + s * 4);
             d.slots.push_back({.kind = 4, .slot = static_cast<u8>(s), .object = r, .initial_count = count});
-            st.inherited_counts.fetch_add(count != ~0u ? 1 : 0, std::memory_order_relaxed);
+            if (inherited_counts != nullptr && count != ~0u) {
+                ++*inherited_counts;
+            }
         }
     }
+    return staging;
+}
+/// The description of the dispatch about to be made, from the async context's words at `base` (the context itself, or a dry run's copy)
+void C8SkDescribe(C8SkRun& run, const u8* base, u32 x, Core::Vkb::Compute::DispatchDesc& d) {
+    namespace CG = Core::Vkb::Graphics;
+    C8SkState& st = *run.state;
+    u64 counts = 0;
+    const u32 staging = C8AsyncDescribeWords(
+        base, 0, x, 1, run.queue, d,
+        [](void* self, const CG::ObjectRef& r, u32 s, Core::Vkb::Compute::DispatchDesc& d) {
+            C8SkRun& run = *static_cast<C8SkRun*>(self);
+            if (const auto it = run.updated.find(r.object); it != run.updated.end()) {
+                const u32 at = static_cast<u32>(d.constants.size());
+                d.constants.insert(d.constants.end(), run.bytes.begin() + it->second.first, run.bytes.begin() + it->second.first + it->second.second);
+                d.slots.push_back({.kind = 3, .slot = static_cast<u8>(s), .cb = {.kind = CG::ConstRange::Kind::Owned, .offset = at, .size = it->second.second, .buffer = r}});
+                run.state->owned_blocks.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                d.slots.push_back({.kind = 3, .slot = static_cast<u8>(s), .cb = {.kind = CG::ConstRange::Kind::Engine, .buffer = r}});
+                run.state->engine_blocks.fetch_add(1, std::memory_order_relaxed);
+            }
+        },
+        &run, &counts);
+    st.staging_dwords.fetch_add(staging, std::memory_order_relaxed);
+    st.inherited_counts.fetch_add(counts, std::memory_order_relaxed);
 }
 /// Whether the async context records its dispatches now (TagAsc dispatches only while jcc + 0x1c7c is set; its side effects are made either way)
 bool C8SkRecording(const C8SkRun& run) {
@@ -14503,10 +14530,13 @@ void SpotViewNegatives(const Core::C8::View::SpotViewInput& in, const Core::C8::
     SpotViewState& sv = SVS();
     // the baseline: the unmutated input through the same path must compare equal, else a "caught" would prove nothing
     Core::C8::PassRecord base; // (r3p9: kept: a mutation whose described records equal these changed nothing a draw reads)
+    // (r3p11) the baseline and every mutation from a copy with owned blocks: a mutation changes `bytes`, which a shared block would not see
+    CV::SpotViewInput owned_in = in;
+    CV::DropShared(owned_in);
     {
         thread_local CV::ViewPlan base_plan;
         base.id = ref.id;
-        if (CV::BuildSpotPlan(in, base_plan).ok) {
+        if (CV::BuildSpotPlan(owned_in, base_plan).ok) {
             for (const CV::PlannedDraw& pd : base_plan.draws) {
                 (void)Core::Vkb::Graphics::DescribeNative(pd.desc, base.AddDraw());
             }
@@ -14518,7 +14548,7 @@ void SpotViewNegatives(const Core::C8::View::SpotViewInput& in, const Core::C8::
         sv.neg_baseline_equal.fetch_add(1, std::memory_order_relaxed);
     }
     for (u32 kind = 0; kind < std::size(SpotNegNames); ++kind) {
-        CV::SpotViewInput m = in; // (a private copy: the published input is never touched)
+        CV::SpotViewInput m = owned_in; // (a private copy: the published input is never touched)
         bool applied = false;
         const char* na_why = "no_target";
         switch (kind) {
@@ -14826,6 +14856,34 @@ u32 SpotViewLargestCaster(const Core::C8::View::SpotViewInput& in, const Core::C
     return best;
 }
 /// Prepares control `kind` on the task (false: not applicable, `why`)
+/// (r3p11) A description's shared constant blocks as owned ranges of its own bytes (each block once, 256-aligned: the layout the plan made before shared
+/// blocks), for a control that changes the bytes of one draw only
+void SpotViewOwnShared(Core::Vkb::Graphics::DrawDesc& d) {
+    namespace G = Core::Vkb::Graphics;
+    std::vector<std::pair<const G::ConstBlock*, u32>> placed;
+    for (G::SlotBinding& sb : d.slots) {
+        if (sb.kind != 3 || sb.cb.kind != G::ConstRange::Kind::Shared || sb.cb.block == nullptr) {
+            continue;
+        }
+        const G::ConstBlock* blk = sb.cb.block.get();
+        u32 offset = ~0u;
+        for (const auto& [p, o] : placed) {
+            if (p == blk) {
+                offset = o;
+            }
+        }
+        if (offset == ~0u) {
+            offset = (static_cast<u32>(d.constants.size()) + 255u) & ~255u;
+            d.constants.resize(offset);
+            d.constants.insert(d.constants.end(), blk->bytes.begin(), blk->bytes.end());
+            placed.push_back({blk, offset});
+        }
+        sb.cb.kind = G::ConstRange::Kind::Owned;
+        sb.cb.offset = offset;
+        sb.cb.size = static_cast<u32>(blk->bytes.size());
+        sb.cb.block.reset();
+    }
+}
 /// (r3p9) TLG_C8_OC_MATRIX_SLOT=<n>: the matrix control scales the vertex-stage CB at slot n instead of the per-view constants object (~0: unset)
 u32 SpotOcMatrixSlot() {
     static const u32 n = [] { const char* e = std::getenv("TLG_C8_OC_MATRIX_SLOT"); return e != nullptr && *e != 0 ? static_cast<u32>(std::strtoul(e, nullptr, 10)) : ~0u; }();
@@ -14864,6 +14922,7 @@ bool SpotViewPrepareControl(ParTask& task, SpotOcKind kind, const char*& why) {
         std::map<std::string, u64> census; // (r3p9) which constant the depth draws bind where (once per application)
         for (const CV::PlannedDraw& pd : plan.draws) {
             G::DrawDesc d = pd.desc;
+            SpotViewOwnShared(d); // (r3p11: a control changes bytes: the shared blocks become this draw's own copy first, one per block)
             const CV::SpotCaster& c = in.casters[pd.caster];
             std::vector<u32> scaled; // (r3p10) the owned blocks of this draw already perturbed (by offset)
             // binding k of the caster is d.slots[k] (the builder pushes one slot per binding, in order)
@@ -17317,6 +17376,43 @@ nlohmann::json Report() {
     out["verify_words_that_moved_by_view_kind_offset"] = s.raced_words;
     out["verify_difference_samples"] = s.samples;
     return out;
+}
+
+/// (r3p11, G's r3g7 patch: native plan/c8/c8v-verify.md) The S15 shadowed AO dispatch as a downstream consumer of the S1 slot: described from the async
+/// context as it holds it right before the engine's dispatch (its shader given explicitly), checked, then the dual run (Verify::ConsumerDownstream) inside
+/// the async queue's scope, ahead of the real dispatch in stream order. Render thread (AmbientOcclusion).
+void C8AoDownstream(u64 async_ctx, u64 cs, u32 x, u32 y, u64 uav_view, u64 atlas_view, u64 history_srv_view) {
+    namespace CP = Core::Vkb::Compute;
+    namespace CVf = Core::C8::Verify;
+    namespace O = Core::Vkb::Stream::Outcheck;
+    static constexpr const char* refused[] = {"ao_refused_not_ready", "ao_refused_no_shader", "ao_refused_variant_missing", "ao_refused_slot_missing",
+                                              "ao_refused_flat_unresolved", "ao_refused_unsupported", "ao_refused_hand_over", "ao_refused_object_stale",
+                                              "ao_refused_queue_mismatch", "ao_refused_zero_groups"};
+    static_assert(std::size(refused) == static_cast<size_t>(CP::NativeWhy::Count));
+    if (async_ctx == 0 || cs == 0 || uav_view == 0 || atlas_view == 0) {
+        CVf::NoteSkipped("ao_missing_input");
+        return;
+    }
+    const u32 queue = NativeDraw::AsyncContextQueue(async_ctx);
+    thread_local CP::DispatchDesc desc;
+    (void)C8AsyncDescribeWords(reinterpret_cast<const u8*>(async_ctx), cs, x, y, queue, desc, nullptr, nullptr);
+    const Core::Vkb::QueueScope scope{queue}; // (the real dispatch's scope: the puts, R, N and the restores go with the async queue's work)
+    CP::NativeWhy why{};
+    if (!CP::CanDispatchNative(desc, &why)) {
+        CVf::NoteSkipped(static_cast<size_t>(why) < std::size(refused) ? refused[static_cast<size_t>(why)] : "ao_refused_other");
+        return;
+    }
+    // the UAV's view id; TLG_C8_AO_TARGET=srv: the history texture's SRV view of the same image (if the outcheck cannot save a UAV view)
+    static const bool srv_target = [] { const char* e = std::getenv("TLG_C8_AO_TARGET"); return e != nullptr && std::strcmp(e, "srv") == 0; }();
+    const u64 target_view = srv_target && history_srv_view != 0 ? history_srv_view : uav_view;
+    const O::Target targets[1] = {{.view_id = R<u64>(target_view + 0x10), .depth = false}};
+    CVf::ConsumerDownstream(
+        CVf::Consumer::Ao, 0, R<u64>(atlas_view + 0x10), targets,
+        [](void* d, bool) {
+            const Core::Vkb::Graphics::Site site{.ghidra = 0x01c63c52, .family = static_cast<u8>(Core::C8::Pass::Count)}; // (S15 AO: no C8 family)
+            return CP::DispatchNativeEx(*static_cast<CP::DispatchDesc*>(d), site).Issued();
+        },
+        &desc, /*matrix_control*/ false);
 }
 
 } // namespace Core::NativeZPassGen

@@ -127,6 +127,10 @@ struct BufferBytes {
     std::vector<u8> bytes;
     u64 owner{};         ///< material: the light buffer object (the store's key; identity only)
     u64 epoch{};         ///< material: the epoch of the selected version
+    /// (r3p11) the same bytes as one immutable shared block (Graphics::MakeConstBlock at publication: its hash taken once there); the plan's draws bind it as
+    /// ConstRange::Kind::Shared (no per-draw copy). Null: TLG_C8_VIEW_SHARED=0, or a private copy whose bytes were changed (DropShared): the draws copy
+    /// `bytes` as Owned ranges.
+    std::shared_ptr<const G::ConstBlock> shared;
 };
 inline constexpr u32 NoBlock = ~0u;
 /// One slot binding of a caster: kind 1 view, 2 sampler, 3 constant buffer (block: index into SpotViewInput::constants, NoBlock: empty slot)
@@ -203,6 +207,8 @@ struct SpotViewInput {
     u64 view_cb_object{0}; ///< (r3p8) the per-view constants buffer object at publication (rd+0x2910+0x2b0; identity only: the outcheck's matrix control)
 };
 [[nodiscard]] u64 InputHash(const SpotViewInput& in);
+/// (r3p11) A private copy's blocks back to owned bytes (before its `bytes` are changed: a test mutation, a control)
+void DropShared(SpotViewInput& in);
 
 // ------------------------------------------------------------------------------------------------------------------------------ publication (deliverable 2)
 /// The scan of the pass (the integrator's adapter from the generator's Plan, made at publication on the render thread). Field meanings as BatchLevel / Step.

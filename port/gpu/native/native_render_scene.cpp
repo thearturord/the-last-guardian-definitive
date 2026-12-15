@@ -298,6 +298,7 @@
 #include "native/native_vkb_stream.h"
 #include "native/shadps4/core/guest_heap.h"
 #include "native/native_zpass_gen.h" // C8j: the Post family (C8PostBegin / C8PostDraw / C8PostEnd)
+#include "native/native_c8_verify.h"  // r3p11: the AO downstream consumer (G's r3g7)
 #include "tlg_settings.h"
 
 namespace Core::NativeRenderScene {
@@ -4492,6 +4493,14 @@ u64 PS4_SYSV_ABI AmbientOcclusion(GuestHooks::MidContext* c) {
             u32 shader = 0x13;
             if ((shadowed >> 32) == 0 && static_cast<u32>(shadowed) - 1 < 4) {
                 shader = static_cast<u32>(shadowed) + 0xe;
+            }
+            if (Core::C8::Verify::DownstreamOn() && Core::C8::Verify::WantConsumer(Core::C8::Verify::Consumer::Ao, 0)) [[unlikely]] {
+                // (r3p11, G's r3g7) the S15 shadowed AO as a downstream consumer of the S1 slot: the dispatch as the async context holds it now (SRVs 0..11
+                // from sp + 0x860, UAV 0 = the history, CB 12 updated), its shader given explicitly; the dual run goes ahead of the real dispatch
+                const u64 size = R<u64>(h);
+                Core::NativeZPassGen::C8AoDownstream(async_ctx, R<u64>(globals + 0x1008 + 0x10ull * shader), (static_cast<u32>(size) + 7) >> 3,
+                                                     (static_cast<u32>(size >> 32) + 7) >> 3, R<u64>(history(R<u32>(h + 0x14)) + 0x50), R<u64>(rd + 0x4188),
+                                                     R<u64>(history(R<u32>(h + 0x14)) + 0x48));
             }
             dispatch(R<u64>(globals + 0x1008 + 0x10ull * shader));
             set_uav(0);

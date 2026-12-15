@@ -46,6 +46,8 @@ struct Counters {
     // (r3p10) sub-phase time (ns, cumulative). Publication: PubPhase; build: BuildPhase. CB slots left out because the stage's shader does not read them.
     std::array<std::atomic<u64>, 8> pub_ns{}, build_ns{};
     std::atomic<u64> cb_slots_unread_skipped{0}, cb_slots_bound{0}, cb_mask_unknown{0};
+    // (r3p11) shared blocks made at publication; build / publication templates (the previous caster's bindings reused)
+    std::atomic<u64> shared_blocks{0}, build_template_draws{0}, build_template_bindings_remade{0}, publish_template_casters{0};
     std::array<std::atomic<u64>, static_cast<size_t>(AdmitWhy::Count)> admit{};
 };
 Counters& C() {
@@ -337,10 +339,19 @@ struct Hasher {
     }
 };
 
+/// TLG_C8_VIEW_SHARED=0: the plan copies every block into each draw (Owned, as before r3p11); default: one shared block per published block
+bool SharedOn() {
+    static const bool on = [] { const char* e = std::getenv("TLG_C8_VIEW_SHARED"); return e == nullptr || e[0] != '0'; }();
+    return on;
+}
 std::shared_ptr<const SpotViewInput> Seal(std::unique_ptr<SpotViewInput> in, bool fingerprint = true) {
     u64 bytes = 0;
-    for (const BufferBytes& b : in->constants) {
+    for (BufferBytes& b : in->constants) {
         bytes += b.bytes.size();
+        if (SharedOn() && !b.bytes.empty()) {
+            b.shared = G::MakeConstBlock(b.bytes); // (r3p11: once per published block; the draws refer to it)
+            C().shared_blocks.fetch_add(1, std::memory_order_relaxed);
+        }
     }
     in->bytes_hash = fingerprint ? InputHash(*in) : 0; // (r3p9: only where a later check compares it: the delayed-worker sample, verify, outcheck)
     Counters& c = C();
@@ -414,6 +425,12 @@ struct Publisher {
     };
     std::unordered_map<u64, ShaderMasks> masks; // (r3p9) per shader object: its SRV / sampler masks, read once per publication
     std::array<u64, PubCount> pub_ns{};         // (r3p10) this publication's sub-phase time
+    // (r3p11) the previous caster's binding inputs and result (the publication's binding template)
+    bool tpl_valid{false}, tpl_alpha{false};
+    u64 tpl_vs{}, tpl_ps{};
+    std::array<std::array<u32, 16>, 2> tpl_cb_block{};
+    std::array<u8, 0x900> tpl_words{};
+    std::vector<Binding> tpl_bindings;
     u32 last_rs_block{NoBlock};                 // (r3p9) the newest resource-set block (a step with the same bytes reuses it)
     const ShaderMasks& MasksOf(u64 shader) {
         const auto [it, inserted] = masks.try_emplace(shader);
@@ -902,8 +919,18 @@ bool Publisher::Run() {
             std::memcpy(&index_type, words.data() + 0x64, 4);
             c.index = {.view = R(word(0x58)), .format = index_format, .type = index_type};
             c.bindings.reserve(64);
+            // (r3p11) the previous caster's bindings as a template: the bindings are a function of the two shaders, the explicit CB blocks and the word
+            // image's CB (0x280..0x380) and SRV (0x580..0xd80) words (the samplers are fixed for the publication; CopyCb and R are memoized)
+            bool reused = false;
+            if (tpl_valid && tpl_vs == vs && tpl_ps == ps && tpl_cb_block == cb_block && std::memcmp(tpl_words.data(), words.data() + 0x280, 0x100) == 0 &&
+                std::memcmp(tpl_words.data() + 0x100, words.data() + 0x580, 0x800) == 0) {
+                c.bindings = tpl_bindings;
+                c.alpha_test = tpl_alpha;
+                reused = true;
+                C().publish_template_casters.fetch_add(1, std::memory_order_relaxed);
+            }
             // ---- bindings, sorted by (stage, kind, slot), as the typed entry wants them
-            for (u8 st = 0; st < 2; ++st) {
+            for (u8 st = 0; st < 2 && !reused; ++st) {
                 const u64 shader = st == 0 ? vs : ps;
                 const ShaderMasks& sm = MasksOf(shader);
                 const std::array<u64, 2> srv_mask = sm.srv;
@@ -946,6 +973,11 @@ bool Publisher::Run() {
                     }
                     c.bindings.push_back(b);
                 }
+            }
+            if (!reused) {
+                tpl_valid = true, tpl_vs = vs, tpl_ps = ps, tpl_cb_block = cb_block, tpl_bindings = c.bindings, tpl_alpha = c.alpha_test;
+                std::memcpy(tpl_words.data(), words.data() + 0x280, 0x100);
+                std::memcpy(tpl_words.data() + 0x100, words.data() + 0x580, 0x800);
             }
             lap(PubBindings);
             in.effects.triangles += triangles;
@@ -1162,6 +1194,12 @@ u64 InputHash(const SpotViewInput& in) {
     return h.h;
 }
 
+void DropShared(SpotViewInput& in) {
+    for (BufferBytes& b : in.constants) {
+        b.shared.reset();
+    }
+}
+
 // ------------------------------------------------------------------------------------------------------------------------------------- the plan
 BuildResult BuildSpotPlan(const SpotViewInput& in, ViewPlan& out) {
     Counters& cnt = C();
@@ -1230,6 +1268,7 @@ BuildResult BuildSpotPlan(const SpotViewInput& in, ViewPlan& out) {
         }
     };
     u64 constant_bytes = 0;
+    u64 cnt_templ = 0, cnt_templ_diff = 0; // (r3p11) draws made from the previous draw's slots; the bindings that differed there
     std::array<u64, BuildCount> bt{}; // (r3p10) sub-phase time of this build
     u64 tb = NowNs();
     for (u32 i = 0; i < in.casters.size(); ++i) {
@@ -1267,14 +1306,33 @@ BuildResult BuildSpotPlan(const SpotViewInput& in, ViewPlan& out) {
             tb = now;
         }
         u64 copy_ns = 0;
+        // (r3p11) the previous caster's bindings as a template: with every constant block shared (no offset into this draw's own bytes), a binding equal to
+        // the previous caster's at the same position gives the same slot and declared the same access already (same key, same stage): only the
+        // differing ones are made. Equal records: the slots are the ones the full path makes.
+        const SpotCaster* prev = i != 0 ? &in.casters[i - 1] : nullptr;
+        const auto all_shared = [&](const SpotCaster& x) {
+            for (const Binding& b : x.bindings) {
+                if (b.kind == 3 && b.block != NoBlock && (b.block >= in.constants.size() || in.constants[b.block].shared == nullptr)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        const bool templ = prev != nullptr && prev->bindings.size() == c.bindings.size() && all_shared(c) && all_shared(*prev) &&
+                           out.draws[i - 1].desc.slots.size() == c.bindings.size();
+        if (templ) {
+            d.slots = out.draws[i - 1].desc.slots;
+            ++cnt_templ;
+        }
         // owned constant blocks of this draw, 256-aligned, each block once (r3p9: the size first, then one allocation; the blocks appended)
         std::array<std::pair<u32, u32>, 40> placed{};
         u32 placed_count = 0;
-        {
+        if (!templ) {
             u32 total = 0, n = 0;
             std::array<u32, 40> seen{};
             for (const Binding& b : c.bindings) {
-                if (b.kind != 3 || b.block == NoBlock || b.block >= in.constants.size() || std::find(seen.begin(), seen.begin() + n, b.block) != seen.begin() + n) {
+                if (b.kind != 3 || b.block == NoBlock || b.block >= in.constants.size() || in.constants[b.block].shared != nullptr ||
+                    std::find(seen.begin(), seen.begin() + n, b.block) != seen.begin() + n) {
                     continue;
                 }
                 if (n == seen.size()) {
@@ -1284,40 +1342,59 @@ BuildResult BuildSpotPlan(const SpotViewInput& in, ViewPlan& out) {
                 total = ((total + 255u) & ~255u) + static_cast<u32>(in.constants[b.block].bytes.size());
             }
             d.constants.reserve(total);
+            d.slots.reserve(c.bindings.size());
         }
-        d.slots.reserve(c.bindings.size());
-        for (const Binding& b : c.bindings) {
+        for (u32 k = 0; k < c.bindings.size(); ++k) {
+            const Binding& b = c.bindings[k];
+            if (templ) {
+                const Binding& p = prev->bindings[k];
+                if (p.stage == b.stage && p.kind == b.kind && p.slot == b.slot && p.object.object == b.object.object && p.object.id == b.object.id &&
+                    p.object.pointer_gen == b.object.pointer_gen && p.block == b.block && p.producer == b.producer) {
+                    continue; // (slot k as the previous draw's; its access already declared)
+                }
+                ++cnt_templ_diff;
+            }
             G::SlotBinding sb{.stage = b.stage, .kind = b.kind, .slot = b.slot};
             if (b.kind == 3) {
                 if (b.block != NoBlock) {
                     if (b.block >= in.constants.size() || in.constants[b.block].bytes.empty()) {
                         return fail("caster_block");
                     }
-                    u32 offset = ~0u;
-                    for (u32 k = 0; k < placed_count; ++k) {
-                        if (placed[k].first == b.block) {
-                            offset = placed[k].second;
-                            break;
-                        }
-                    }
-                    const std::vector<u8>& bytes = in.constants[b.block].bytes;
-                    if (offset == ~0u) {
-                        if (placed_count == placed.size()) {
-                            return fail("caster_blocks_overflow");
-                        }
-                        offset = (static_cast<u32>(d.constants.size()) + 255u) & ~255u;
-                        const u64 c0 = NowNs();
-                        d.constants.resize(offset); // (the alignment gap: zero, as before)
-                        d.constants.insert(d.constants.end(), bytes.begin(), bytes.end());
-                        copy_ns += NowNs() - c0;
-                        placed[placed_count++] = {b.block, offset};
+                    const BufferBytes& blk = in.constants[b.block];
+                    const std::vector<u8>& bytes = blk.bytes;
+                    if (blk.shared != nullptr) {
+                        // (r3p11) the published block itself: nothing copied into the draw (the backend binds it through its dedupe with the block's hash)
                         add({.resource_id = OwnedResourceId(in.slot, in.version.seq, b.block), .offset = 0, .size = bytes.size(),
                              .stage = StageOwned | (b.stage == 0 ? StageVertex : StagePixel), .producer = Producer::Owned});
+                        sb.cb.kind = G::ConstRange::Kind::Shared;
+                        sb.cb.block = blk.shared;
+                        sb.cb.buffer = b.object;
+                    } else {
+                        u32 offset = ~0u;
+                        for (u32 q = 0; q < placed_count; ++q) {
+                            if (placed[q].first == b.block) {
+                                offset = placed[q].second;
+                                break;
+                            }
+                        }
+                        if (offset == ~0u) {
+                            if (placed_count == placed.size()) {
+                                return fail("caster_blocks_overflow");
+                            }
+                            offset = (static_cast<u32>(d.constants.size()) + 255u) & ~255u;
+                            const u64 c0 = NowNs();
+                            d.constants.resize(offset); // (the alignment gap: zero, as before)
+                            d.constants.insert(d.constants.end(), bytes.begin(), bytes.end());
+                            copy_ns += NowNs() - c0;
+                            placed[placed_count++] = {b.block, offset};
+                            add({.resource_id = OwnedResourceId(in.slot, in.version.seq, b.block), .offset = 0, .size = bytes.size(),
+                                 .stage = StageOwned | (b.stage == 0 ? StageVertex : StagePixel), .producer = Producer::Owned});
+                        }
+                        sb.cb.kind = G::ConstRange::Kind::Owned;
+                        sb.cb.offset = offset;
+                        sb.cb.size = static_cast<u32>(bytes.size());
+                        sb.cb.buffer = b.object;
                     }
-                    sb.cb.kind = G::ConstRange::Kind::Owned;
-                    sb.cb.offset = offset;
-                    sb.cb.size = static_cast<u32>(bytes.size());
-                    sb.cb.buffer = b.object;
                 }
             } else {
                 sb.object = b.object;
@@ -1325,7 +1402,11 @@ BuildResult BuildSpotPlan(const SpotViewInput& in, ViewPlan& out) {
                     read(b.object, b.stage == 0 ? StageVertex : StagePixel, b.producer);
                 }
             }
-            d.slots.push_back(sb);
+            if (templ) {
+                d.slots[k] = std::move(sb);
+            } else {
+                d.slots.push_back(std::move(sb));
+            }
         }
         constant_bytes += d.constants.size();
         read(c.index.view, StageIndex, Producer::Load);
@@ -1365,6 +1446,8 @@ BuildResult BuildSpotPlan(const SpotViewInput& in, ViewPlan& out) {
     cnt.plan_accesses_raw.fetch_add(raw_accesses, std::memory_order_relaxed);
     cnt.plan_accesses.fetch_add(acc.size(), std::memory_order_relaxed);
     cnt.plan_constant_bytes.fetch_add(constant_bytes, std::memory_order_relaxed);
+    cnt.build_template_draws.fetch_add(cnt_templ, std::memory_order_relaxed);
+    cnt.build_template_bindings_remade.fetch_add(cnt_templ_diff, std::memory_order_relaxed);
     return {true, nullptr, static_cast<u32>(in.casters.size())};
 }
 
@@ -1383,6 +1466,7 @@ u64 PlanHash(const ViewPlan& p) {
         h.Ref(d.dsv);
         for (const G::SlotBinding& s : d.slots) {
             h.Add(s.stage), h.Add(s.kind), h.Add(s.slot), h.Ref(s.object), h.Add(s.cb.kind), h.Add(s.cb.offset), h.Add(s.cb.size), h.Ref(s.cb.buffer);
+            h.Add(s.cb.block != nullptr ? s.cb.block->hash : u64{0}); // (r3p11: a shared block by its content hash, taken once)
         }
         h.Bytes(d.constants);
     }
@@ -1485,6 +1569,8 @@ nlohmann::json Report() {
                    }
                    return j;
                }()},
+              {"shared", {{"on", SharedOn()}, {"blocks", v(c.shared_blocks)}, {"build_template_draws", v(c.build_template_draws)},
+                          {"build_template_bindings_remade", v(c.build_template_bindings_remade)}, {"publish_template_casters", v(c.publish_template_casters)}}},
               {"cb_slots", {{"mask_on", CbMaskOn()}, {"bound", v(c.cb_slots_bound)}, {"unread_skipped", v(c.cb_slots_unread_skipped)},
                             {"shader_mask_empty_kept_all", v(c.cb_mask_unknown)}}}}},
             {"producer_guest_reads", v(c.guest_read_violations)},
@@ -1744,8 +1830,15 @@ nlohmann::json SelfTest() {
             return PlanHash(q);
         };
         bool ok = false;
+        // (r3p11) a changed block's shared copy made again from its new bytes (as a publication of those bytes would make it)
+        const auto reshare = [](BufferBytes& b) {
+            if (b.shared != nullptr) {
+                b.shared = G::MakeConstBlock(b.bytes);
+            }
+        };
         auto wrong_const = std::make_unique<SpotViewInput>(*base);
         wrong_const->constants[2].bytes[5] ^= 1;
+        reshare(wrong_const->constants[2]);
         check(t, "wrong_constant_changes_plan", hash_of(*wrong_const, ok) != h && ok);
         auto reordered = std::make_unique<SpotViewInput>(*base);
         std::swap(reordered->casters[0], reordered->casters[2]);
@@ -1769,6 +1862,7 @@ nlohmann::json SelfTest() {
             auto version = std::make_unique<SpotViewInput>(*base);
             if (found) {
                 version->constants[2].bytes = other; // (source, object, id, ring index, version, epoch untouched: only the version's bytes differ)
+                reshare(version->constants[2]);
             }
             check(t, "other_stored_version_found", found && other == b);
             check(t, "wrong_version_changes_plan", found && hash_of(*version, ok) != h && ok);
