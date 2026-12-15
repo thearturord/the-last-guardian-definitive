@@ -514,7 +514,7 @@ std::atomic<u64> s18a_frames{0}, s18a_applied{0};
 std::atomic<u64> s18b_frames{0}, s18b_depth_flag{0}, s18b_shadow_mask{0}, s18b_boxes{0}, s18b_forward{0};
 std::atomic<u64> s19_frames{0}, s19_callbacks{0}, s19_gpu_jobs{0};
 std::atomic<u64> s20_frames{0}, s20_forward{0}, s20_resolve{0};
-std::atomic<u64> s21_frames{0}, s21_bit3{0}, s21_bit4{0}, s21_fullscreen{0}, s21_cuts{0};
+std::atomic<u64> s21_frames{0}, s21_bit3{0}, s21_bit4{0}, s21_fullscreen{0}, s21_cuts{0}, s21_engine_path{0};
 std::atomic<u64> s22_frames{0}, s22_pixel{0}, s22_compute{0}, s22_cleared{0}, s22_resized{0};
 std::atomic<u64> s23_frames{0}, s23_filters{0};
 std::atomic<u64> s24_frames{0}, s24_modes[6]{}, s24_pro{0}, s24_smaa{0}, s24_temporal{0};
@@ -3286,6 +3286,7 @@ bool ItemCensusOn() {
 }
 struct ItemCensusRow {
     u64 calls{0}, captured_draws{0}, ctx_words_changed{0}, ctx_first_offset{~0ull};
+    u32 flags_or{0}; // (item sites: the OR of the item's + 0x238 flags seen; C8o diagnostic: which of the S13 / S19 / S21 loops the class is in)
 };
 struct ItemStats {
     std::mutex mutex;
@@ -3428,6 +3429,9 @@ void ItemCensus(const char* site, u64 object, u64 slot, bool graphics_ctx, F&& c
     }
     ItemCensusRow& row = st.census[key];
     ++row.calls;
+    if (graphics_ctx) {
+        row.flags_or |= R<u32>(object + 0x238);
+    }
     row.captured_draws += captured;
     row.ctx_words_changed += changed;
     row.ctx_first_offset = std::min(row.ctx_first_offset, first);
@@ -3457,6 +3461,7 @@ nlohmann::json ItemReport() {
         std::scoped_lock lock{st.mutex};
         for (const auto& [key, row] : st.census) {
             census[key] = {{"calls", row.calls}, {"captured_draws", row.captured_draws}, {"ctx_words_changed", row.ctx_words_changed},
+                           {"item_flags_or", fmt::format("{:#x}", row.flags_or)},
                            {"ctx_first_offset", row.ctx_first_offset == ~0ull ? std::string{"none"} : fmt::format("{:#x}", row.ctx_first_offset)}};
         }
         for (const auto& [at, n] : st.verify_offsets) {
@@ -3856,6 +3861,308 @@ u64 PS4_SYSV_ABI ParticleSimTail(GuestHooks::MidContext* c) {
     }
     ParticleTail(sim, rd, family);
     return Global(ParticleTailResume);
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------- C8o-b: the electricity tail
+// C8o-b (native plan/c8/c8o-item-callbacks-contract.md, addendum). The S19 item ElectricityEffectManager (vtable 0x026d9ab0) + 0x58 = 0x018acc10 keeps its
+// CPU part (the beam polylines with rand() / sin / pow, the ribbon quads into the shared dynamic vertex buffer E + 0x2c0, the draw records E + 0x2d8) as engine
+// code. Its GPU tail, read off the binary (0x018ae46c .. 0x018ae90a; at 0x018ae473: rax = the render device, r12 = E, [rbp - 0x2d0] -> the target set T):
+//   the targets: the six views ctx + 0x4488 .. 0x44a8 and 0x44d0 each get + 1 on their reference count (+ 8, 64 bit); the old slot 1 is counted and dropped
+//   (the engine's quirk, kept); count 5, slots 0 / 2 / 3 / 4 kept, slot 1 = [T] + 0x68, 0x44b0 .. 0x44c7 = 0, 0x44c8 = 1, depth kept, 0x44d8 = 1;
+//   VS rd + 0x758 / PS rd + 0xb98 (swapped with references, dirty 1 / 2); the vertex buffer's holder (E + 0x2c0 -> + 0x38; made on first use: operator new
+//   0x28, 0x01c80b60, vtable 0x026e6e48, + 0x20 = 0, 0x01c45ba0 (holder, vb), stored, 0x01c45fb0 (holder, ctx, vb, 0)) updated 0x01c45fb0 (holder, ctx, vb, 0);
+//   VB 0 = holder + 0x20 -> + 0x48 -> + 0x38 -> + 0x20 (stride + 0x40, offset 0), index ctx + 0x58 = (+ 0x50 -> + 0x38) -> + 0x20 or 0 with 0x60 = 0x39;
+//   topology 4; input layout rd + 0x3d70; blend E + 0x2f0 (factors 0x025195b0, mask -1); CB 12 of both stages = E + 0x270. Per record {first, count,
+//   material m} (E + 0x2d8, count E + 0x2e0, 16 bytes each): E + 0x240 = {r, g, b, a} = bytes m + 0x66 / 0x65 / 0x64 / 0x67 as floats times {c m[0x68]
+//   (three lanes), c} (c = [0x024ef7f0]), E + 0x250 = [0x024ef7f4] * m[0xe0], + 0x254 .. 0x25f = 0, + 0x260 = m + 0x110 (16 bytes);
+//   UpdateSubresource(E + 0x270 <- E + 0x240); ctx + 0x980 = the view of m + 0x120 (or E + 0x2c8) by 0x01c59060; DrawAuto(ctx, count, first).
+// Then the engine's own end: ctx + 0x360 = 0, ctx + 0x980 .. 0xd7f zeroed, the stack check (0x018ae90a, r12 = ctx).
+//   TLG_C8_ITEM_PORT=1       the mid hook at 0x018ae473 makes the tail in port code (the draws through the C8 Post family, effect C8PostElectricity; the
+//                            holder calls, the constant updates and the texture lookups are the engine's: counted adapters), continues at 0x018ae90a.
+//   TLG_C8_ITEM_PORT=verify  the engine's tail runs (the reference): at 0x018ae473 the context and the six views' reference counts are saved (and, with the
+//                            Post family in verify mode, the graphics reference sink set); at 0x018ae911 (before the engine's end) the port's tail is
+//                            made over the saved copy (per draw the image at the draw; its constant block computed), and compared: the copy against the
+//                            live context (0x13100 bytes), the last block against E + 0x240 .. 0x26f, the views' reference count deltas against the
+//                            port's (+ 1 per slot, the quirk); with the Post family in verify mode the engine's draws (the sink) against the port's
+//                            descriptions per draw (identity view 4 | 0x100), the compares as boundary entries.
+namespace {
+constexpr u64 ElecVtable = 0x026d9ab0, ElecTailResume = 0x018ae90a, ElecDrawSite = 0x018ae8f9, ElecHolderVtable = 0x026e6e48;
+constexpr u64 ElecOperatorNew = 0x024bd918, ElecHolderCtor = 0x01c80b60, ElecHolderInit = 0x01c45ba0, ElecHolderUpdate = 0x01c45fb0;
+constexpr u64 ElecBlendFactors = 0x025195b0, ElecColourMask = 0x025195c0, ElecColourScale = 0x024ef7f0, ElecSizeScale = 0x024ef7f4;
+constexpr std::array<u32, 6> ElecTargetSlots = {0x4488, 0x4490, 0x4498, 0x44a0, 0x44a8, 0x44d0};
+struct ElecStats {
+    std::atomic<u64> port_tails{0}, port_draws{0}, holders_made{0}, other_shape{0};
+    std::atomic<u64> verify_tails{0}, verify_draws{0}, verify_ctx_differs{0}, verify_block_differs{0}, verify_refs_differ{0}, verify_first_offset{~0ull};
+};
+ElecStats& Elec() {
+    static ElecStats stats;
+    return stats;
+}
+/// The constant block E + 0x240 .. 0x26f of one record's material (the engine's float operations, lane by lane)
+void ElecBlock(u64 m, std::array<u8, 0x30>& out) {
+    const float c = R<float>(Global(ElecColourScale));
+    const float v = c * R<float>(m + 0x68);
+    const u32 word = R<u32>(m + 0x64);
+    const std::array<u32, 4> lanes = {u32{R<u8>(m + 0x66)} & R<u32>(Global(ElecColourMask)), u32{R<u8>(m + 0x65)} & R<u32>(Global(ElecColourMask) + 4),
+                                      word & R<u32>(Global(ElecColourMask) + 8), (word >> 24) & R<u32>(Global(ElecColourMask) + 12)};
+    const std::array<float, 4> scale = {v, v, v, c};
+    for (u32 i = 0; i < 4; ++i) {
+        const float x = scale[i] * static_cast<float>(static_cast<s32>(lanes[i]));
+        std::memcpy(out.data() + i * 4, &x, 4);
+    }
+    const float size = R<float>(Global(ElecSizeScale)) * R<float>(m + 0xe0);
+    std::memcpy(out.data() + 0x10, &size, 4);
+    std::memset(out.data() + 0x14, 0, 0xc);
+    std::memcpy(out.data() + 0x20, reinterpret_cast<const void*>(m + 0x110), 0x10);
+}
+/// The tail's first context writes, into the image `ctx` (live: the views' + 1 and the shader swaps with references; a copy: the words only): the targets
+/// and the shaders (before the engine's holder calls)
+void ElecTargets(u64 ctx, u64 rd, u64 slot1, bool live) {
+    std::array<u64, 6> views{};
+    for (u32 i = 0; i < 6; ++i) {
+        views[i] = R<u64>(ctx + ElecTargetSlots[i]);
+        if (live && views[i] != 0) {
+            std::atomic_ref<u64>(*reinterpret_cast<u64*>(views[i] + 8)).fetch_add(1); // (the engine's + 1; slot 1's is never given back)
+        }
+    }
+    W<u32>(ctx + 0x4484, 5);
+    W<u64>(ctx + 0x4488, views[0]);
+    W<u64>(ctx + 0x4490, slot1);
+    W<u64>(ctx + 0x4498, views[2]);
+    W<u64>(ctx + 0x44a0, views[3]);
+    W<u64>(ctx + 0x44a8, views[4]);
+    std::memset(reinterpret_cast<void*>(ctx + 0x44b0), 0, 0x18);
+    W<u8>(ctx + 0x44c8, 1);
+    W<u64>(ctx + 0x44d0, views[5]);
+    W<u8>(ctx + 0x44d8, 1);
+    const u64 vs = R<u64>(rd + 0x758), ps = R<u64>(rd + 0xb98);
+    if (live) {
+        SetShader(ctx, 0x4698, vs, 1);
+        SetShader(ctx, 0x4690, ps, 2);
+    } else {
+        if (R<u64>(ctx + 0x4698) != vs) {
+            W<u64>(ctx + 0x4698, vs);
+            W<u8>(ctx + 0x46a0, R<u8>(ctx + 0x46a0) | 1);
+        }
+        if (R<u64>(ctx + 0x4690) != ps) {
+            W<u64>(ctx + 0x4690, ps);
+            W<u8>(ctx + 0x46a0, R<u8>(ctx + 0x46a0) | 2);
+        }
+    }
+}
+/// The rest of the tail's writes before its draws (after the holder calls): the vertex and index buffers, topology, input layout, blend, CB 12
+void ElecSlots(u64 ctx, u64 rd, u64 e, u64 holder) {
+    const u64 a = R<u64>(holder + 0x20);
+    const u64 vb = R<u64>(R<u64>(a + 0x48) + 0x38);
+    const u64 ib_view = R<u64>(a + 0x50);
+    const u64 ib = ib_view != 0 ? R<u64>(ib_view + 0x38) : 0;
+    W<u64>(ctx + 0x70, R<u64>(vb + 0x20));
+    W<u32>(ctx + 0x170, R<u32>(vb + 0x40));
+    W<u32>(ctx + 0x1f0, 0);
+    W<u64>(ctx + 0x58, ib != 0 ? R<u64>(ib + 0x20) : 0);
+    W<u64>(ctx + 0x60, 0x39);
+    if (R<u32>(ctx + 0x4480) != 4) {
+        W<u32>(ctx + 0x4480, 4);
+        W<u8>(ctx + 0x447c, R<u8>(ctx + 0x447c) | 1);
+    }
+    W<u64>(ctx + 0x68, R<u64>(rd + 0x3d70));
+    W<u64>(ctx + 0x46f0, R<u64>(e + 0x2f0));
+    std::memcpy(reinterpret_cast<void*>(ctx + 0x46f8), reinterpret_cast<const void*>(Global(ElecBlendFactors)), 0x10);
+    W<u32>(ctx + 0x4708, 0xffffffffu);
+    W<u8>(ctx + 0x470c, 1);
+    const u64 cb = R<u64>(e + 0x270);
+    W<u64>(ctx + 0x2e0, cb);
+    W<u64>(ctx + 0x360, cb);
+}
+/// TLG_C8_ITEM_PORT=1: the tail in port code
+void ElectricityPort(u64 e, u64 rd, u64 slot1) {
+    namespace Z = Core::NativeZPassGen;
+    ElecStats& st = Elec();
+    const u64 ctx = R<u64>(rd + 0x2d8);
+    const bool c8 = Z::C8PostBegin(Z::C8PostElectricity);
+    ElecTargets(ctx, rd, slot1, true);
+    // the holder (the engine's calls; first use: made and updated twice, as the engine does)
+    const u64 vb_object = R<u64>(e + 0x2c0);
+    u64 holder = R<u64>(vb_object + 0x38);
+    u32 updates = 1;
+    if (holder == 0) {
+        holder = reinterpret_cast<u64(PS4_SYSV_ABI*)(u64)>(Global(ElecOperatorNew))(0x28);
+        reinterpret_cast<void(PS4_SYSV_ABI*)(u64)>(Global(ElecHolderCtor))(holder);
+        W<u64>(holder, Global(ElecHolderVtable));
+        W<u64>(holder + 0x20, 0);
+        reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64)>(Global(ElecHolderInit))(holder, vb_object);
+        W<u64>(vb_object + 0x38, holder);
+        reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u32)>(Global(ElecHolderUpdate))(holder, R<u64>(rd + 0x2d8), vb_object, 0);
+        st.holders_made.fetch_add(1, std::memory_order_relaxed);
+        updates = 2;
+    }
+    reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u32)>(Global(ElecHolderUpdate))(holder, ctx, R<u64>(e + 0x2c0), 0);
+    ElecSlots(ctx, rd, e, holder);
+    const u32 n = R<u32>(e + 0x2e0);
+    const u64 records = R<u64>(e + 0x2d8);
+    std::array<u8, 0x30> block{};
+    for (u32 i = 0; i < n; ++i) {
+        const u64 word = R<u64>(records + 16ull * i);
+        const u64 m = R<u64>(records + 16ull * i + 8);
+        ElecBlock(m, block);
+        std::memcpy(reinterpret_cast<void*>(e + 0x240), block.data(), block.size());
+        UpdateBuffer(ctx, R<u64>(e + 0x270), e + 0x240);
+        const u64 texture = R<u64>(m + 0x120) != 0 ? R<u64>(m + 0x120) : R<u64>(e + 0x2c8);
+        W<u64>(ctx + 0x980, GpuView(rd, texture));
+        Z::C8PostDraw(ctx, static_cast<u32>(word >> 32), static_cast<u32>(word), ElecDrawSite, Global(DrawVertices));
+    }
+    if (c8) {
+        Z::C8PostAdapter(1, n + updates); // (the per-draw constant updates and the vertex buffer's dynamic update: the engine's)
+        Z::C8PostAdapter(3, n);           // (the texture lookups)
+    }
+    Z::C8PostEnd();
+    st.port_tails.fetch_add(1, std::memory_order_relaxed);
+    st.port_draws.fetch_add(n, std::memory_order_relaxed);
+}
+/// TLG_C8_ITEM_PORT=verify: the state saved at the tail's start (0x018ae473), used at its end (0x018ae911)
+struct ElecVerify {
+    bool active{false}, records{false};
+    u64 e{}, rd{}, ctx{}, slot1{};
+    std::vector<u8> before;
+    std::array<u64, 6> views{};
+    std::array<u64, 6> counts{};
+    Core::C8::PassRecord ref;
+};
+thread_local ElecVerify t_elec;
+void ElectricityVerifyBegin(u64 e, u64 rd, u64 slot1) {
+    ElecVerify& v = t_elec;
+    v.active = true;
+    v.e = e, v.rd = rd, v.ctx = R<u64>(rd + 0x2d8), v.slot1 = slot1;
+    v.before.assign(reinterpret_cast<const u8*>(v.ctx), reinterpret_cast<const u8*>(v.ctx) + ItemCtxBytes);
+    for (u32 i = 0; i < 6; ++i) {
+        v.views[i] = R<u64>(v.ctx + ElecTargetSlots[i]);
+        v.counts[i] = v.views[i] != 0 ? R<u64>(v.views[i] + 8) : 0;
+    }
+    v.ref = Core::C8::PassRecord{};
+    v.records = Core::NativeZPassGen::C8ItemVerifyRecordsOn();
+    if (v.records) {
+        CG::SetReferenceSink(&v.ref); // (the engine's draws of this tail; taken off at its end)
+    }
+}
+void ElectricityVerifyEnd() {
+    namespace Z = Core::NativeZPassGen;
+    ElecVerify& v = t_elec;
+    v.active = false;
+    if (v.records) {
+        CG::SetReferenceSink(nullptr);
+    }
+    ElecStats& st = Elec();
+    st.verify_tails.fetch_add(1, std::memory_order_relaxed);
+    const u64 e = v.e, rd = v.rd, ctx = v.ctx;
+    // the port's tail over the saved context (the holder as the engine left it: made and updated)
+    thread_local std::vector<u8> cand;
+    thread_local std::vector<std::vector<u8>> images;
+    thread_local std::vector<std::array<u8, 0x100>> cbs;
+    cand = v.before;
+    const u64 c = reinterpret_cast<u64>(cand.data());
+    const u64 holder = R<u64>(R<u64>(e + 0x2c0) + 0x38);
+    ElecTargets(c, rd, v.slot1, false);
+    ElecSlots(c, rd, e, holder);
+    const u32 n = R<u32>(e + 0x2e0);
+    const u64 records = R<u64>(e + 0x2d8);
+    const u64 cb_object = R<u64>(e + 0x270);
+    const u32 cb_size = std::min<u32>(cb_object != 0 ? R<u32>(cb_object + 0x180) : 0, 0x100);
+    images.resize(std::max<size_t>(images.size(), n));
+    cbs.resize(std::max<size_t>(cbs.size(), n));
+    std::vector<Z::C8ItemDraw> draws;
+    draws.reserve(n);
+    std::array<u8, 0x30> block{};
+    for (u32 i = 0; i < n; ++i) {
+        const u64 word = R<u64>(records + 16ull * i);
+        const u64 m = R<u64>(records + 16ull * i + 8);
+        ElecBlock(m, block);
+        // the bytes the engine's UpdateSubresource took for this draw: the block, then E's own words after it (constant during the tail)
+        std::memcpy(cbs[i].data(), reinterpret_cast<const void*>(e + 0x240), cb_size);
+        std::memcpy(cbs[i].data(), block.data(), std::min<u32>(cb_size, 0x30));
+        const u64 texture = R<u64>(m + 0x120) != 0 ? R<u64>(m + 0x120) : R<u64>(e + 0x2c8);
+        // (the engine's lookup made it already: its answer read without a second call, which would run a pending update again; else the lookup)
+        const u64 made = texture != 0 && R<s32>(texture + 0x20) == 0 ? R<u64>(texture + 0x38) : 0;
+        W<u64>(c + 0x980, made != 0 ? R<u64>(made + 0x48) : GpuView(rd, texture));
+        images[i] = cand;
+        const u32 count = static_cast<u32>(word >> 32), first = static_cast<u32>(word);
+        draws.push_back({.at_draw = images[i].data(), .count = count, .first = first, .cb_object = cb_object, .cb_bytes = cbs[i].data(), .cb_size = cb_size});
+        NativeDraw::DrawContextEffects(c, 1, count, first, 0, false); // (what the captured auto draw leaves)
+    }
+    st.verify_draws.fetch_add(n, std::memory_order_relaxed);
+    // the compares (before the engine's end: ctx + 0x360 and the SRV range are still as the loop left them)
+    u32 ctx_word = 0, block_word = 0, refs_word = 0;
+    const u8* live = reinterpret_cast<const u8*>(ctx);
+    if (std::memcmp(live, cand.data(), ItemCtxBytes) != 0) {
+        u32 at = 0;
+        while (at + 4 <= ItemCtxBytes && std::memcmp(live + at, cand.data() + at, 4) == 0) {
+            at += 4;
+        }
+        ctx_word = 0x80000000u | at;
+        st.verify_ctx_differs.fetch_add(1, std::memory_order_relaxed);
+        u64 first = st.verify_first_offset.load(std::memory_order_relaxed);
+        while (at < first && !st.verify_first_offset.compare_exchange_weak(first, at)) {
+        }
+    }
+    if (n != 0 && std::memcmp(reinterpret_cast<const void*>(e + 0x240), block.data(), block.size()) != 0) {
+        block_word = 1;
+        st.verify_block_differs.fetch_add(1, std::memory_order_relaxed);
+    }
+    for (u32 i = 0; i < 6; ++i) { // the quirk: + 1 per slot that held a view (a view in two slots: + 2)
+        if (v.views[i] == 0) {
+            continue;
+        }
+        u64 expected = v.counts[i];
+        for (u32 k = 0; k < 6; ++k) {
+            expected += v.views[k] == v.views[i] ? 1 : 0;
+        }
+        if (R<u64>(v.views[i] + 8) != expected) {
+            refs_word |= 1u << i;
+        }
+    }
+    if (refs_word != 0) {
+        st.verify_refs_differ.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (v.records) {
+        const u32 zero = 0;
+        const u32 words[3][3] = {{0, ctx_word, zero}, {1, block_word, zero}, {2, refs_word, zero}};
+        Z::C8ItemVerifyDraws(Z::C8PostElectricity, v.ref, draws.data(), static_cast<u32>(draws.size()), words, 3);
+    }
+}
+nlohmann::json ElectricityReport() {
+    ElecStats& st = Elec();
+    const u64 first = st.verify_first_offset.load();
+    return {{"port", {{"tails", st.port_tails.load()}, {"draws", st.port_draws.load()}, {"holders_made", st.holders_made.load()}, {"other_shape", st.other_shape.load()}}},
+            {"verify", {{"tails", st.verify_tails.load()}, {"draws", st.verify_draws.load()}, {"ctx_differs", st.verify_ctx_differs.load()},
+                        {"first_offset", first == ~0ull ? std::string{"none"} : fmt::format("{:#x}", first)},
+                        {"last_block_differs", st.verify_block_differs.load()}, {"view_refcounts_differ", st.verify_refs_differ.load()}}}};
+}
+} // namespace
+
+u64 PS4_SYSV_ABI ElectricityTail(GuestHooks::MidContext* c) {
+    const int mode = ItemPortMode();
+    if (mode == 0 || !Core::Vkb::On()) {
+        return 0; // (the engine's tail: the displaced instruction runs)
+    }
+    const u64 e = c->r12, rd = c->rax;
+    if (rd != R<u64>(Global(RenderDeviceGlobal)) || GhidraOf(R<u64>(e)) != ElecVtable || R<u64>(e + 0x2c0) == 0) {
+        Elec().other_shape.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    const u64 slot1 = R<u64>(R<u64>(R<u64>(c->rbp - 0x2d0)) + 0x68);
+    if (mode == 2) {
+        ElectricityVerifyBegin(e, rd, slot1);
+        return 0; // (the engine's tail is the reference; ElectricityTailEnd compares)
+    }
+    ElectricityPort(e, rd, slot1);
+    c->r12 = R<u64>(rd + 0x2d8); // (the engine's end reads the context from r12)
+    return Global(ElecTailResume);
+}
+
+u64 PS4_SYSV_ABI ElectricityTailEnd(GuestHooks::MidContext*) {
+    if (t_elec.active) {
+        ElectricityVerifyEnd();
+    }
+    return 0;
 }
 
 u64 PS4_SYSV_ABI LightCull(GuestHooks::MidContext* c) {
@@ -4989,6 +5296,7 @@ u64 PS4_SYSV_ABI LateCallbacks(GuestHooks::MidContext* c) {
     const u64 rd = c->r13, view = c->rcx, sp = c->rsp, e = c->r12;
     const u64 out = R<u64>(sp + 0x3b0);
     if (R<u32>(out + 0x80) >= 9 && R<u32>(view + 0x438) != 0) {
+        s21_engine_path.fetch_add(1, std::memory_order_relaxed); // (C8o diagnostic: the engine's own S21 loop calls the items, unseen by the census)
         return 0; // the engine's assert path
     }
     const auto items = [&](u8 bit, u32 kind) {
@@ -6235,12 +6543,13 @@ nlohmann::json Report() {
             {"s23_post_filters", {{"frames", s23_frames.load()}, {"filters", s23_filters.load()}}},
             {"s22_bent_normals", {{"frames", s22_frames.load()}, {"pixel", s22_pixel.load()}, {"compute", s22_compute.load()}, {"cleared", s22_cleared.load()},
                                   {"resized", s22_resized.load()}}},
-            {"s21_late_callbacks", {{"frames", s21_frames.load()}, {"bit3", s21_bit3.load()}, {"bit4", s21_bit4.load()}, {"fullscreen", s21_fullscreen.load()},
+            {"s21_late_callbacks", {{"frames", s21_frames.load()}, {"bit3", s21_bit3.load()}, {"bit4", s21_bit4.load()}, {"fullscreen", s21_fullscreen.load()}, {"engine_path", s21_engine_path.load()},
                                     {"cuts", s21_cuts.load()}}},
             {"s20_temporal", {{"frames", s20_frames.load()}, {"forward", s20_forward.load()}, {"resolve", s20_resolve.load()}}},
             {"s19_transparents", {{"frames", s19_frames.load()}, {"callbacks", s19_callbacks.load()}, {"gpu_jobs", s19_gpu_jobs.load()}}},
             {"c8o_item_callbacks", ItemReport()},
             {"c8p_particle_sim_tail", ParticleTailReport()},
+            {"c8o_electricity_tail", ElectricityReport()},
             {"s18b_late_decals", {{"frames", s18b_frames.load()}, {"depth_flag", s18b_depth_flag.load()}, {"shadow_mask", s18b_shadow_mask.load()}, {"boxes", s18b_boxes.load()},
                                   {"forward", s18b_forward.load()}}},
             {"s18a_fog_apply", {{"frames", s18a_frames.load()}, {"applied", s18a_applied.load()}}},

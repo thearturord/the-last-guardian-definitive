@@ -15,6 +15,10 @@
 #include <nlohmann/json_fwd.hpp>
 #include "common/types.h"
 
+namespace Core::C8 {
+struct PassRecord;
+}
+
 namespace Core::NativeZPassGen {
 
 [[nodiscard]] bool Enabled();
@@ -64,7 +68,9 @@ void C8ViewConstants(u64 block, u64 ctx, u64 view, u32 previous, float lod, u32 
 void C8SpotViewConstants(u64 block, u64 ctx, u64 view, u32 previous, float lod);
 /// C8o: C8PostParticles = the port of the particle item's draw 0x01cf2140 (S19 / S21 item callbacks; a point list with an input layout and vertex buffer 0);
 /// adapter kind 3 = the engine's texture lookup RenderDev_GetGpuTexture. (Integration: HdrOutput and Particles were both 2 in their worktrees; Particles is 3.)
-enum C8PostEffect : u32 { C8PostTemporal = 0, C8PostSmaa = 1, C8PostHdrOutput = 2, C8PostParticles = 3 };
+/// C8o-b: C8PostElectricity = the port of the electricity manager's GPU tail (0x018acc10 from 0x018ae473: one auto draw per beam emitter, vertex buffer
+/// 0 through the input layout, a renamed constant buffer per draw).
+enum C8PostEffect : u32 { C8PostTemporal = 0, C8PostSmaa = 1, C8PostHdrOutput = 2, C8PostParticles = 3, C8PostElectricity = 4 };
 bool C8PostBegin(u32 effect);
 void C8PostDraw(u64 ctx, u32 count, u32 first, u64 site_ghidra, u64 draw_function);
 void C8PostEnd();
@@ -74,5 +80,20 @@ void C8PostAdapter(u32 kind, u64 n = 1);
 /// With the Post family in verify / outcheck mode the pair (the engine draw's record, the description of `at_draw`) is submitted under Pass::Post with
 /// identity view = effect | 0x100; otherwise only `engine` runs. Render thread.
 void C8ItemVerifyAutoDraw(u32 effect, const u8* at_draw, u32 count, u64 site_ghidra, void (*engine)(void*), void* arg);
+/// C8o-b: the item verify of a ported multi-draw tail. `ref`: what the compute / graphics reference sink took while the engine's own tail ran (its draws,
+/// in order). Per candidate draw: the port's context image at it (0x13100 bytes), its auto draw (count, first), and the constant buffer the tail renames per
+/// draw (`cb_object`), described as owned bytes (`cb_bytes`, `cb_size`: what the engine's UpdateSubresource uploaded for that draw). `words`: extra boundary
+/// entries {tag, reference word, candidate word} (the context and object-word compares the caller made). Submitted under Pass::Post with view = effect |
+/// 0x100 when the Post family is in verify / outcheck mode; otherwise nothing is submitted. Render thread.
+struct C8ItemDraw {
+    const u8* at_draw{};
+    u32 count{}, first{};
+    u64 cb_object{};
+    const u8* cb_bytes{};
+    u32 cb_size{};
+};
+void C8ItemVerifyDraws(u32 effect, const Core::C8::PassRecord& ref, const C8ItemDraw* draws, u32 draw_count, const u32 (*words)[3], u32 word_count);
+/// True when C8ItemVerifyDraws submits (the Post family in verify / outcheck mode, live): the caller sets the reference sink only then
+[[nodiscard]] bool C8ItemVerifyRecordsOn();
 
 } // namespace Core::NativeZPassGen

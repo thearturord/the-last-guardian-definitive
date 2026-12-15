@@ -13640,6 +13640,12 @@ u64 FindHandler(const std::string& name) {
     if (name == "particle_sim_tail") { // C8p (native plan/c8/c8p-particle-sim-tail-contract.md)
         return reinterpret_cast<u64>(&NativeRenderScene::ParticleSimTail);
     }
+    if (name == "electricity_tail") { // C8o-b (native plan/c8/c8o-item-callbacks-contract.md)
+        return reinterpret_cast<u64>(&NativeRenderScene::ElectricityTail);
+    }
+    if (name == "electricity_tail_end") { // C8o-b
+        return reinterpret_cast<u64>(&NativeRenderScene::ElectricityTailEnd);
+    }
     if (name == "render_scene_s21") { // A6b (engine ownership plan)
         return reinterpret_cast<u64>(&NativeRenderScene::LateCallbacks);
     }

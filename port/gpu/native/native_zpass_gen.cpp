@@ -8873,7 +8873,7 @@ bool C8PostBeginImpl(u32 effect) {
     run.Reset(in.verify ? 2 : 1, effect);
     run.family = CC::Pass::Post;
     run.stats = &z;
-    run.vertex_input = effect == C8PostParticles; // (C8o: the particle draw reads vertex buffer 0 through its input layout)
+    run.vertex_input = effect == C8PostParticles || effect == C8PostElectricity; // (C8o: these draws read vertex buffer 0 through the input layout)
     run.per_draw_legacy = true;
     in.effect = effect;
     in.on = true;
@@ -9142,6 +9142,85 @@ void C8ItemVerifyAutoDrawImpl(u32 effect, const u8* at_draw, u32 count, u64 site
     CC::Submit(CC::Side::Reference, std::move(ref_out));
     CC::Submit(CC::Side::Candidate, std::move(cand_out));
 }
+bool C8ItemVerifyRecordsOnImpl() {
+    namespace CC = Core::C8;
+    return CC::VerifyOn(CC::Pass::Post) && !CC::PilotOn(CC::Pass::Post) && CC::Live();
+}
+void C8ItemVerifyDrawsImpl(u32 effect, const Core::C8::PassRecord& ref, const C8ItemDraw* draws, u32 draw_count, const u32 (*words)[3], u32 word_count) {
+    namespace CC = Core::C8;
+    namespace G = Core::Vkb::Graphics;
+    if (!C8ItemVerifyRecordsOnImpl()) {
+        return;
+    }
+    C8ZState& z = C8PZ();
+    C8ItemVerifyStats& v = C8ItemV();
+    v.instances.fetch_add(1, std::memory_order_relaxed);
+    const CC::PassIdentity id{.pass = CC::Pass::Post, .image = 0, .epoch = 0, .frame = z.seq.fetch_add(1, std::memory_order_relaxed), .view = effect | 0x100u,
+                              .pass_index = 0};
+    CC::Count(CC::Pass::Post, CC::Counter::ViewsAttempted);
+    CC::Count(CC::Pass::Post, CC::Counter::DrawsReference, ref.draws.size());
+    CC::PassRecord ref_out, cand_out;
+    ref_out.id = id;
+    cand_out.id = id;
+    const auto put = [](CC::PassRecord& out, const CC::DrawRecord& src) {
+        CC::DrawRecord& r = out.draws.emplace_back(src);
+        r.epoch = out.id.epoch;
+        r.frame = out.id.frame;
+        r.view = out.id.view;
+        r.pass_index = out.id.pass_index;
+        r.ordinal = static_cast<u32>(out.draws.size() - 1);
+    };
+    bool unresolved = ref.draws.size() != draw_count;
+    if (unresolved) {
+        v.reference_not_one.fetch_add(1, std::memory_order_relaxed); // (here: the reference's draw count is not the candidate's)
+    }
+    thread_local C8ZRun run;
+    thread_local G::DrawDesc dd;
+    thread_local CC::DrawRecord described;
+    for (u32 i = 0; i < draw_count; ++i) {
+        const C8ItemDraw& d = draws[i];
+        run.Reset(0, effect);
+        run.family = CC::Pass::Post;
+        run.stats = &z;
+        run.vertex_input = true;
+        const char* why = C8ZDesc(reinterpret_cast<u64>(d.at_draw), 3, d.count, d.first, 0, run, dd);
+        if (why == nullptr && d.cb_object != 0 && d.cb_bytes != nullptr && d.cb_size != 0) {
+            for (G::SlotBinding& b : dd.slots) { // the per-draw renamed constant buffer as the bytes it was given for this draw
+                if (b.kind == 3 && b.cb.kind == G::ConstRange::Kind::Engine && b.cb.buffer.object == d.cb_object) {
+                    const u32 at = (static_cast<u32>(dd.constants.size()) + 255u) & ~255u;
+                    dd.constants.resize(at + d.cb_size);
+                    std::memcpy(dd.constants.data() + at, d.cb_bytes, d.cb_size);
+                    b.cb = G::ConstRange{.kind = G::ConstRange::Kind::Owned, .offset = at, .size = d.cb_size, .buffer = b.cb.buffer};
+                }
+            }
+        }
+        described = CC::DrawRecord{};
+        const bool have = why == nullptr && G::DescribeNative(dd, described);
+        if (!have) {
+            v.describe_refused.fetch_add(1, std::memory_order_relaxed);
+            std::scoped_lock lock{v.mutex};
+            ++v.refused_by[why != nullptr ? why : "describe_native"];
+        }
+        if (have && i < ref.draws.size()) {
+            put(ref_out, ref.draws[i]);
+            put(cand_out, described);
+        } else {
+            unresolved = true;
+        }
+    }
+    for (u32 k = 0; k < word_count; ++k) {
+        const u32 tag = 0x40000000u | 0x3f0000u | (words[k][0] & 0xffffu);
+        ref_out.effects.push_back(C8Effect(tag, &words[k][1], 4));
+        cand_out.effects.push_back(C8Effect(tag, &words[k][2], 4));
+    }
+    if (!unresolved) {
+        v.paired.fetch_add(1, std::memory_order_relaxed);
+    }
+    ref_out.unresolved = cand_out.unresolved = unresolved;
+    CC::Submit(CC::Side::Reference, std::move(ref_out));
+    CC::Submit(CC::Side::Candidate, std::move(cand_out));
+}
+
 nlohmann::json C8ItemVerifyReport() {
     C8ItemVerifyStats& v = C8ItemV();
     nlohmann::json by = nlohmann::json::object();
@@ -12844,6 +12923,12 @@ void C8PostAdapter(u32 kind, u64 n) {
 }
 void C8ItemVerifyAutoDraw(u32 effect, const u8* at_draw, u32 count, u64 site_ghidra, void (*engine)(void*), void* arg) {
     C8ItemVerifyAutoDrawImpl(effect, at_draw, count, site_ghidra, engine, arg);
+}
+void C8ItemVerifyDraws(u32 effect, const Core::C8::PassRecord& ref, const C8ItemDraw* draws, u32 draw_count, const u32 (*words)[3], u32 word_count) {
+    C8ItemVerifyDrawsImpl(effect, ref, draws, draw_count, words, word_count);
+}
+bool C8ItemVerifyRecordsOn() {
+    return C8ItemVerifyRecordsOnImpl();
 }
 
 bool Enabled() {

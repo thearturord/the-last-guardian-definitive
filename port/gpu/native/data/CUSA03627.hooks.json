@@ -2444,6 +2444,20 @@
       "expect": "4d8bb76003000048"
     },
     {
+      "name": "ElectricityTail",
+      "ghidra": "0x18ae473",
+      "mode": "mid",
+      "handler": "electricity_tail",
+      "expect": "4c8bb8d802000049"
+    },
+    {
+      "name": "ElectricityTailEnd",
+      "ghidra": "0x18ae911",
+      "mode": "mid",
+      "handler": "electricity_tail_end",
+      "expect": "49c7842460030000"
+    },
+    {
       "name": "RenderSceneS19Transparents",
       "ghidra": "0x1c6674b",
       "mode": "mid",
