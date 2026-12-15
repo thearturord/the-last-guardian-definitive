@@ -6659,32 +6659,54 @@ constexpr u64 ReuseShardCap = 4096; ///< entries per shard (16 shards)
 std::atomic<u64> c_reuse_hits{0}, c_reuse_misses{0}, c_reuse_inserted{0}, c_reuse_full{0}, c_reuse_evicted{0}, c_reuse_invalid_mutable{0},
     c_reuse_invalid_gen{0}, c_reuse_retire_all{0}, c_reuse_mutable_reads{0};
 std::array<std::atomic<u64>, 4> c_reuse_ticks{}; ///< identity, lookup, validate, insert (TSC ticks)
+/// r3m3: the category of each identity word (miss attribution)
+constexpr const char* ReuseCategory[] = {"structure", "shader", "target", "index", "args", "vertex_buffer", "texture_view", "sampler", "engine_cb", "slot_layout"};
+thread_local std::vector<u8> t_reuse_cat;
+std::array<std::atomic<u64>, 10> c_reuse_miss_by{};          ///< misses whose last same-shape identity differs first in this category
+std::array<std::atomic<u64>, 10> c_reuse_miss_object_same{}; ///< of those: the same object pointer with another id / generation
+std::atomic<u64> c_reuse_miss_new_shape{0};
 void ReuseIdentity(const DrawDesc& d, std::vector<u64>& w) {
     w.clear();
-    const auto ref = [&](const ObjectRef& r) { w.push_back(r.object), w.push_back(r.id ^ (u64{r.pointer_gen} << 48)); };
-    w.push_back(u64{d.kind} | u64{d.rtv_count} << 8 | u64{d.vertex_count} << 16 | u64{d.index.format} << 24 | u64{d.index.type} << 40 |
-                u64{d.args_offset & 3} << 48);
+    t_reuse_cat.clear();
+    u8 cat = 0;
+    const auto push = [&](u64 x) {
+        w.push_back(x);
+        t_reuse_cat.push_back(cat);
+    };
+    const auto ref = [&](const ObjectRef& r) { push(r.object), push(r.id ^ (u64{r.pointer_gen} << 48)); };
+    push(u64{d.kind} | u64{d.rtv_count} << 8 | u64{d.vertex_count} << 16 | u64{d.index.format} << 24 | u64{d.index.type} << 40 | u64{d.args_offset & 3} << 48);
+    cat = 1;
+    // (m3sh: identifying shaders by id alone did not reduce their misses: the same pointer comes back with another id, a recreated object; kept strict)
     ref(d.vs), ref(d.ps);
-    w.push_back(d.fetch), w.push_back(d.input_layout), w.push_back(reinterpret_cast<u64>(d.fixed));
+    push(d.fetch), push(d.input_layout), push(reinterpret_cast<u64>(d.fixed));
+    cat = 2;
     for (u32 cb = 0; cb < 8; ++cb) {
         if (cb < d.rtv_count || cb == 7) {
             ref(d.rtv[cb]);
         }
     }
-    ref(d.dsv), ref(d.index.view), ref(d.args);
+    ref(d.dsv);
+    cat = 3;
+    ref(d.index.view);
+    cat = 4;
+    ref(d.args);
+    cat = 5;
     for (u32 i = 0; i < static_cast<u32>(d.vertex_count) && i < d.vertex.size(); ++i) {
         ref(d.vertex[i].buffer);
-        w.push_back(u64{d.vertex[i].slot} << 56 | u64{d.vertex[i].stride} << 32 | d.vertex[i].offset);
+        push(u64{d.vertex[i].slot} << 56 | u64{d.vertex[i].stride} << 32 | d.vertex[i].offset);
     }
     for (const SlotBinding& b : SlotsOf(d)) {
-        w.push_back(u64{b.stage} << 16 | u64{b.kind} << 8 | b.slot);
+        cat = 9;
+        push(u64{b.stage} << 16 | u64{b.kind} << 8 | b.slot);
         if (b.kind == 1 || b.kind == 2) {
+            cat = b.kind == 1 ? 6 : 7;
             ref(b.object);
         } else if (b.kind == 3) {
-            w.push_back(static_cast<u64>(b.cb.kind));
+            push(static_cast<u64>(b.cb.kind));
             if (b.cb.kind == ConstRange::Kind::Engine) {
+                cat = 8;
                 ref(b.cb.buffer);
-                w.push_back(u64{b.cb.offset} << 32 | b.cb.size);
+                push(u64{b.cb.offset} << 32 | b.cb.size);
             }
         }
     }
@@ -6714,6 +6736,16 @@ nlohmann::json PortReuseReport() {
             {"object_refs_held", objects}, {"evicted", v(c_reuse_evicted)}, {"not_inserted_full", v(c_reuse_full)},
             {"invalidated_mutable_words", v(c_reuse_invalid_mutable)}, {"invalidated_generation", v(c_reuse_invalid_gen)},
             {"retire_all", v(c_reuse_retire_all)}, {"mutable_word_reads", v(c_reuse_mutable_reads)},
+            {"miss_first_difference", [] {
+                 nlohmann::json j = nlohmann::json::object();
+                 for (size_t c = 0; c < c_reuse_miss_by.size(); ++c) {
+                     if (c_reuse_miss_by[c].load() != 0) {
+                         j[ReuseCategory[c]] = {{"misses", c_reuse_miss_by[c].load()}, {"same_pointer_other_id_or_generation", c_reuse_miss_object_same[c].load()}};
+                     }
+                 }
+                 j["new_shape"] = c_reuse_miss_new_shape.load();
+                 return j;
+             }()},
             {"ms_identity", static_cast<double>(v(c_reuse_ticks[0])) * TscNsPerTick() / 1e6}, {"ms_lookup", static_cast<double>(v(c_reuse_ticks[1])) * TscNsPerTick() / 1e6},
             {"ms_validate", static_cast<double>(v(c_reuse_ticks[2])) * TscNsPerTick() / 1e6}, {"ms_insert", static_cast<double>(v(c_reuse_ticks[3])) * TscNsPerTick() / 1e6}};
 }
@@ -6946,6 +6978,35 @@ bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
             return true;
         }
         c_reuse_misses.fetch_add(1, std::memory_order_relaxed);
+        { // miss attribution: the last identity of the same shape (word count and categories) and the category of the first word that differs
+            u64 shape = 0xcbf29ce484222325ull ^ rid.size();
+            for (const u8 c : t_reuse_cat) {
+                shape = (shape ^ c) * 0x100000001b3ull;
+            }
+            shape ^= rid.empty() ? 0 : rid[0]; // (with the structural word)
+            static std::mutex sm;
+            static std::unordered_map<u64, std::vector<u64>> last;
+            std::scoped_lock lock{sm};
+            auto [it, made] = last.try_emplace(shape);
+            if (made || it->second.size() != rid.size()) {
+                c_reuse_miss_new_shape.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                for (size_t i = 0; i < rid.size(); ++i) {
+                    if (it->second[i] != rid[i]) {
+                        const u8 c = t_reuse_cat[i];
+                        c_reuse_miss_by[c].fetch_add(1, std::memory_order_relaxed);
+                        if (i > 0 && t_reuse_cat[i - 1] == c && it->second[i - 1] == rid[i - 1]) { // (the pointer equal, its id / generation word not)
+                            c_reuse_miss_object_same[c].fetch_add(1, std::memory_order_relaxed);
+                        }
+                        break;
+                    }
+                }
+            }
+            it->second = rid;
+            if (last.size() > 65536) {
+                last.clear();
+            }
+        }
     }
     // the checks and the variant: CheckDescNative with the unit's memo (each distinct object validated once), then the per-thread variant cache keyed by
     // the description's words (shaders, fetch, layout, fixed state, targets, shader resource classes): the graphics mutex only on a miss
