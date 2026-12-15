@@ -158,14 +158,10 @@ std::array<CallCensus, static_cast<u32>(CallId::Count)>& Census() {
     static std::array<CallCensus, static_cast<u32>(CallId::Count)> census;
     return census;
 }
-u64 Ticks() {
-#ifdef _WIN32
+u64 Ticks() { // C8 probe P1: Linux too (native_linux.h: the steady clock in ns, frequency 10^9), was 0 on Linux
     LARGE_INTEGER value;
     QueryPerformanceCounter(&value);
     return static_cast<u64>(value.QuadPart);
-#else
-    return 0;
-#endif
 }
 template <class F>
 auto Timed(CallId id, F&& body) {

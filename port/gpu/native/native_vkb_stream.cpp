@@ -12,6 +12,7 @@
 #include "native/native_test_delay.h"
 #include "native/native_vkb.h"
 
+#include <ctime>
 #include <tuple>
 #include <map>
 #include <algorithm>
@@ -343,7 +344,10 @@ u64 TraceThreadCycles() {
     QueryThreadCycleTime(GetCurrentThread(), &c);
     return c;
 #else
-    return 0;
+    // C8 probe P2: the thread's CPU time (ns) in TSC cycles, the unit the trace converts with TraceCyclesPerNs (was 0 on Linux)
+    timespec t{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return static_cast<u64>((static_cast<double>(t.tv_sec) * 1e9 + static_cast<double>(t.tv_nsec)) * TraceCyclesPerNs());
 #endif
 }
 void TraceDone(Splice* sp) {
