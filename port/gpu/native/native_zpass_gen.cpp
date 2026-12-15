@@ -9056,8 +9056,8 @@ void C8PostDrawImpl(u64 ctx, u32 count, u32 first, u64 site_ghidra, u64 draw_fun
         } else if (!d.built) {
             z.oc_aborted.fetch_add(1, std::memory_order_relaxed);
             O::Abort(oc, "not_described");
-        } else if (oc_control && kind == '2') {
-            O::Finish(oc); // (the drop control: no native draw)
+        } else if (oc_control && (kind == '2' || kind == '3')) {
+            O::Finish(oc); // (the drop control: no native draw; rev3: for a one-draw check "drop the middle draw" drops that draw)
         } else if (![&] {
                        const G::Site site{.ghidra = site_ghidra, .family = static_cast<u8>(CC::Pass::Post)};
                        G::DrawDesc& dd = run.draws[run.count - 1].desc;
