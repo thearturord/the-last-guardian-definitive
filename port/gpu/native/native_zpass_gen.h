@@ -57,6 +57,11 @@ nlohmann::json Report();
 /// legacy draw function `draw_function` when the family does not take the draw); C8PostEnd after the effect. C8PostAdapter: an engine call the effect still
 /// makes (0 the shader variant cache 0x01c8ffd0, 1 UpdateSubresource, 2 a render target clear). Render thread; one effect at a time.
 /// C8n: C8PostHdrOutput, the HDR output pass after S28 (only with TLG_C8_S25=1; its draw is a hand-over draw: outcheck leaves it to verify).
+/// C8 native leaves (TLG_C8_NATIVE_LEAVES=1; native plan/c8/c8q-view-constants-leaf.md): RenderDev_UpdateViewConstants 0x01c90e20 (block, ctx, view, previous,
+/// lod) for the family `family` (a Core::C8::Pass value): its pilot makes it in port code (the engine's instructions translated, bit-exact), verify checks the
+/// engine's call against it; otherwise (leaves off, the family off, not live) the engine's call as before. C8SpotViewConstants: for the spot family (A4h).
+void C8ViewConstants(u64 block, u64 ctx, u64 view, u32 previous, float lod, u32 family);
+void C8SpotViewConstants(u64 block, u64 ctx, u64 view, u32 previous, float lod);
 /// C8o: C8PostParticles = the port of the particle item's draw 0x01cf2140 (S19 / S21 item callbacks; a point list with an input layout and vertex buffer 0);
 /// adapter kind 3 = the engine's texture lookup RenderDev_GetGpuTexture. (Integration: HdrOutput and Particles were both 2 in their worktrees; Particles is 3.)
 enum C8PostEffect : u32 { C8PostTemporal = 0, C8PostSmaa = 1, C8PostHdrOutput = 2, C8PostParticles = 3 };

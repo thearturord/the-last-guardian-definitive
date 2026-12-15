@@ -124,6 +124,7 @@
 #include "native/native_vkb.h"
 #include "native/native_vkb_objects.h"
 #include "native/native_vkb_work_census.h"
+#include "native/native_zpass_gen.h"
 
 namespace Core::NativeRenderFrame {
 namespace {
@@ -1077,7 +1078,7 @@ u64 PS4_SYSV_ABI ShadowAtlas(GuestHooks::MidContext* c) {
                         native_leaves |= 2; // (the decompress after the pass: decided now, so the hand-over can count it)
                     }
                     if (R<u32>(view + 0x480) != 0) {
-                        reinterpret_cast<ViewConstantsFn>(Global(ViewConstants))(rd + 0x2910, R<u64>(rd + 0x2d8), view, 0, R<float>(data + 4));
+                        Core::NativeZPassGen::C8SpotViewConstants(rd + 0x2910, R<u64>(rd + 0x2d8), view, 0, R<float>(data + 4)); // (C8 native leaves; else the engine's 0x01c90e20)
                         const u64 pass = sp + 0x240;
                         W<u64>(pass + 0x00, view + 0x478);
                         W<u32>(pass + 0x08, slot + 1);

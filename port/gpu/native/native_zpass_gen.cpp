@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <optional>
 #include <array>
+#include <bit>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -5729,6 +5730,9 @@ void C8SpotOutcheckNative(C8SpotPass& pass, Core::Vkb::Stream::Outcheck::Check* 
     O::Finish(check);
 }
 
+} // namespace
+nlohmann::json C8ViewConstantsReport();
+namespace {
 nlohmann::json C8SpotReport() {
     C8SpotState& c = C8S();
     const auto v = [](const std::atomic<u64>& a) { return a.load(std::memory_order_relaxed); };
@@ -5786,7 +5790,8 @@ nlohmann::json C8SpotReport() {
             {"material_cb_reread", v(c.material_cb_reread)},
             {"views_by_kind", kinds},
             {"by_view", views},
-            {"outcheck", {{"verify_instances_seen", v(c.oc_seen)}, {"sampled", v(c.oc_sampled)}, {"native_passes", v(c.oc_native_passes)}, {"native_draws", v(c.oc_native_draws)}}}};
+            {"outcheck", {{"verify_instances_seen", v(c.oc_seen)}, {"sampled", v(c.oc_sampled)}, {"native_passes", v(c.oc_native_passes)}, {"native_draws", v(c.oc_native_draws)}}},
+            {"native_leaf_view_constants", C8ViewConstantsReport()}};
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------- C8d: the G-buffer view
@@ -10684,6 +10689,9 @@ struct C8IcRun {
     std::vector<std::pair<u64, u32>> writes;
     bool described_all{true}, unresolved{false};
     u32 captured{0}, issued{0}, puts{0}, updates{0};
+    // C8 native leaves (TLG_C8_NATIVE_LEAVES=1): the pass's UpdateSubresource calls made natively / still by the engine (pilot), table words written / found
+    // already holding the value (pilot: the native leaf skips the write)
+    u32 leaf_updates{0}, engine_updates{0}, leaf_puts{0}, leaf_puts_same{0};
     // outcheck (C8h2): the targets and meta planned from the dry run; the check begins at the pass's first dispatch (after the generator's CPU work before it:
     // the holder and ring updates and the systems' uploads, which write buffers the dispatches read), so that the restored pre-state is the one both compared
     // passes start from
@@ -10709,6 +10717,7 @@ struct C8IcRun {
         writes.clear();
         described_all = true, unresolved = false;
         captured = issued = puts = updates = 0;
+        leaf_updates = engine_updates = leaf_puts = leaf_puts_same = 0;
         oc_targets.clear();
         oc_meta = {};
         oc = nullptr;
@@ -10724,6 +10733,10 @@ struct C8IcState {
     std::atomic<u64> ref_issued{0}, ref_captured{0}, described{0}, describe_refused{0}, variant_missing{0}, unresolved{0};
     std::atomic<u64> boundary_dispatches{0}, boundary_differs{0}, object_words_differ{0};
     std::atomic<u64> adapter_puts{0}, adapter_updates{0}, owned_blocks{0}, engine_blocks{0}, inherited_counts{0};
+    // C8 native leaves (TLG_C8_NATIVE_LEAVES=1): pilot: native updates / engine updates left (another resource shape) / native table words (of which the
+    // value was already there); verify: leaf compares, context differences, device differences, not modelled (the engine's only)
+    std::atomic<u64> leaf_updates{0}, leaf_engine_updates{0}, leaf_puts{0}, leaf_puts_same{0};
+    std::atomic<u64> leaf_compared{0}, leaf_ctx_differs{0}, leaf_device_differs{0}, leaf_not_modelled{0};
     std::atomic<u64> oc_seen{0}, oc_sampled{0}, oc_native_passes{0}, oc_aa_passes{0}, oc_aborted{0}, oc_gds_targets{0};
     std::atomic<u64> oc_begun{0}, oc_targets{0}, oc_target_bytes{0}, oc_targets_max{0}, oc_target_bytes_max{0}, oc_controls{0}; // checks begun: targets and bytes compared
     std::atomic<u64> oc_not_begun{0}, oc_aa_final_native{0}, oc_aa_final_failed{0}, oc_multiset_targets{0};
@@ -10771,6 +10784,206 @@ void C8IcUpdate(C8IcRun& run, u64 resource, const u8* source, u32 size) {
     run.bytes.insert(run.bytes.end(), source, source + need);
     run.updated[resource] = {at, need};
 }
+// ------------------------------------------------------------------------------------------------------------------------------- C8 native leaves: instancing
+// TLG_C8_NATIVE_LEAVES=1 with TLG_C8_PASSES=instancing. The generator's UpdateSubresource of a dynamic constant buffer (resource + 0x124 == 1, + 0x188 bit 2;
+// the context's virtual + 0xd0 is JsDeviceContext_UpdateSubresource 0x02480f90, whose buffer branch is: + 0x2c = ctx + 0x47ac, a frame ring block of + 0x180
+// bytes (AllocFrameGarlic 0x02476350, align 0x10), the source copied, the descriptor words + 0x60 / 0x64 / 0x68 / 0x6c, a new version + 0x160) made natively
+// (WriteRename, as W3's resource set leaf); another shape, or another virtual, calls the engine (a counted adapter). The port hook of 0x02480f90 does nothing
+// for this shape (the engine's function runs), so nothing it announces is skipped. Verify: before the engine's call the expected bytes (the source) and a
+// copy of the context; after it the context (every byte of 0 .. 0x13100: the leaf writes none) and the buffer (C8LeafBufferDiff); a difference enters the
+// instance's records (tag 0x3d << 16 | leaf ordinal: reference the code, candidate 0), so the instance is a mismatch.
+constexpr u64 C8IcDeviceUpdate = 0x02480f90; // JsDeviceContext_UpdateSubresource
+bool C8IcLeafModelled(u64 ctx, u64 resource) {
+    return resource != 0 && IsHeapPointer(resource) && R<s32>(resource + 0x124) == 1 && (R<u8>(resource + 0x188) & 4) != 0 && R<u32>(resource + 0x180) != 0 &&
+           R<u64>(R<u64>(ctx) + 0xd0) == Global(C8IcDeviceUpdate);
+}
+/// The native leaf: what the engine's buffer branch writes (resource modelled: C8IcLeafModelled)
+void C8IcLeafUpdate(u64 ctx, u64 resource, u64 source) {
+    const u32 size = R<u32>(resource + 0x180);
+    const u64 holder = R<u64>(Global(GlobalDeviceHolder));
+    const u64 block = reinterpret_cast<u64(PS4_SYSV_ABI*)(u64, u64, u64)>(Global(FunctionAllocFrameGarlic))(R<u64>(holder + 0x10238), size, 0x10);
+    std::memcpy(reinterpret_cast<void*>(block), reinterpret_cast<const void*>(source), size);
+    WriteRename(resource, block, size, R<u32>(ctx + 0x47ac));
+}
+/// Verify: the engine's update (`engine`) checked against the native leaf's expected effects; 0 equal (or not modelled), else the difference code
+template <class Engine>
+u32 C8IcLeafVerifyUpdate(u64 ctx, u64 resource, u64 source, Engine&& engine) {
+    C8IcState& z = C8Ic();
+    if (!C8IcLeafModelled(ctx, resource)) {
+        z.leaf_not_modelled.fetch_add(1, std::memory_order_relaxed);
+        engine();
+        return 0;
+    }
+    const u32 size = R<u32>(resource + 0x180);
+    thread_local std::vector<u8> expected, copy;
+    expected.assign(reinterpret_cast<const u8*>(source), reinterpret_cast<const u8*>(source) + size);
+    copy.assign(reinterpret_cast<const u8*>(ctx), reinterpret_cast<const u8*>(ctx) + C8LeafCtxBytes);
+    const s64 version_before = R<s64>(resource + 0x160);
+    const u32 stamp = R<u32>(ctx + 0x47ac);
+    engine();
+    z.leaf_compared.fetch_add(1, std::memory_order_relaxed);
+    u32 code = C8LeafCtxDiff(reinterpret_cast<const u8*>(ctx), copy.data());
+    if (code != 0) {
+        z.leaf_ctx_differs.fetch_add(1, std::memory_order_relaxed);
+        C8LeafDiffer("ic_update", "ctx", code & 0x7fffffffu);
+        return code;
+    }
+    if (const u32 dev = C8LeafBufferDiff(resource, size, version_before, stamp, expected.data()); dev != 0) {
+        z.leaf_device_differs.fetch_add(1, std::memory_order_relaxed);
+        C8LeafDiffer("ic_update", "device", dev);
+        return 0x40000000u | dev;
+    }
+    return 0;
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------- C8 native leaves: ViewConstants
+// TLG_C8_NATIVE_LEAVES=1 (native plan/c8/c8q-view-constants-leaf.md): RenderDev_UpdateViewConstants 0x01c90e20 (block, ctx, view, previous, lod) as port code:
+// the body is an instruction-level translation of the engine's (native_view_constants_body.inc, generated from out/eboot.elf), so its floats are the engine's
+// bit for bit (one IEEE single operation per instruction in its operand order, no contraction: the build has no FMA target and the operations are
+// contract-off); its last call, UpdateSubresource(ctx, block + 0x2b0, 0, 0, block), is the instancing leaf's native rename when the buffer has that shape
+// (C8IcLeafModelled), else the engine's virtual (a counted adapter). Verify: the body over a copy of the block (the buffer update dry: its bytes kept), then
+// the engine's call; compared: the block's 0x2b0 bytes, the context (0 .. 0x13100), the buffer (C8LeafBufferDiff against the dry bytes).
+struct C8VcStats {
+    std::atomic<u64> native{0}, native_engine_update{0}, engine{0}, compared{0}, block_differs{0}, ctx_differs{0}, device_differs{0}, not_modelled{0};
+};
+C8VcStats& C8Vc() {
+    static C8VcStats stats;
+    return stats;
+}
+using C8VcUpdate = void (*)(void* user, u64 ctx, u64 buffer, u64 block);
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
+void C8VcBody(u64 block, u64 ctx, u64 view, u32 previous, float lod, C8VcUpdate update_fn, void* user) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    using V8 = std::array<u32, 8>;
+    std::array<V8, 16> y{};
+    alignas(32) std::array<u8, 0x180> stack{};
+    u64 rax = 0, rcx = previous, rdx = view, rbx = 0, rsi = ctx, rdi = block, rbp = 0, r8 = 0, r9 = 0, r10 = 0, r11 = 0, r12 = 0, r13 = 0, r14 = 0, r15 = 0;
+    u64 rsp = reinterpret_cast<u64>(stack.data());
+    bool zf = false, cf = false;
+    y[0][0] = std::bit_cast<u32>(lod);
+    const auto G = [](u64 ghidra) { return Global(ghidra); };
+    const auto F = [](u32 bits) { return std::bit_cast<float>(bits); };
+    const auto ld32 = [](u64 a) { u32 v; std::memcpy(&v, reinterpret_cast<const void*>(a), 4); return v; };
+    const auto ld64 = [](u64 a) { u64 v; std::memcpy(&v, reinterpret_cast<const void*>(a), 8); return v; };
+    const auto st32 = [](u64 a, u64 v) { const u32 x = static_cast<u32>(v); std::memcpy(reinterpret_cast<void*>(a), &x, 4); };
+    const auto st64 = [](u64 a, u64 v) { std::memcpy(reinterpret_cast<void*>(a), &v, 8); };
+    const auto ld = [](V8& t, u64 a, int lanes) { std::memcpy(t.data(), reinterpret_cast<const void*>(a), 4ull * lanes); };
+    const auto st = [](const V8& t, u64 a, int lanes) { std::memcpy(reinterpret_cast<void*>(a), t.data(), 4ull * lanes); };
+    const auto fop = [](u32 a, u32 b, char op) -> u32 {
+        volatile float x = std::bit_cast<float>(a), z = std::bit_cast<float>(b); // (volatile: each operation alone, never fused or reordered)
+        float r;
+        switch (op) {
+        case '*': r = x * z; break;
+        case '+': r = x + z; break;
+        case '-': r = x - z; break;
+        default: r = x / z; break;
+        }
+        return std::bit_cast<u32>(r);
+    };
+    const auto flt = [](u32 a, u32 b) { return std::bit_cast<float>(a) < std::bit_cast<float>(b); };
+    const auto update = [&](u64 c, u64 buffer, u64 source) { update_fn(user, c, buffer, source); };
+    (void)rbx, (void)rbp, (void)r12, (void)r13, (void)r14, (void)r15, (void)F;
+#include "native_view_constants_body.inc"
+}
+/// The engine's ViewConstants (the reference, and the fallback)
+void C8VcEngine(u64 block, u64 ctx, u64 view, u32 previous, float lod) {
+    reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u32, float)>(Global(0x01c90e20))(block, ctx, view, previous, lod);
+}
+} // namespace
+
+/// C8 native leaves: see C8VcBody. `family` (a Core::C8::Pass value): the leaf runs only with TLG_C8_NATIVE_LEAVES=1, the family on and Live(): its pilot
+/// makes the native leaf (an engine update left is noted as the family's ViewConstants adapter), verify / outcheck the engine's call checked against it.
+/// Otherwise the engine's call, as before.
+void C8ViewConstants(u64 block, u64 ctx, u64 view, u32 previous, float lod, u32 family) {
+    namespace CC = Core::C8;
+    const CC::Pass pass = static_cast<CC::Pass>(family);
+    C8VcStats& st = C8Vc();
+    if (!C8NativeLeavesOn() || !CC::PassOn(pass) || !CC::Live()) {
+        C8VcEngine(block, ctx, view, previous, lod);
+        return;
+    }
+    if (CC::PilotOn(pass)) {
+        struct U {
+            bool engine{false};
+        } u;
+        C8VcBody(block, ctx, view, previous & 0xff, lod,
+                 [](void* user, u64 c, u64 buffer, u64 source) {
+                     if (C8IcLeafModelled(c, buffer)) {
+                         C8IcLeafUpdate(c, buffer, source);
+                     } else {
+                         static_cast<U*>(user)->engine = true;
+                         reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u32, u64, u64, u32, u32)>(R<u64>(R<u64>(c) + 0xd0))(c, buffer, 0, 0, source, 0, 0);
+                     }
+                 },
+                 &u);
+        st.native.fetch_add(1, std::memory_order_relaxed);
+        if (u.engine) {
+            st.native_engine_update.fetch_add(1, std::memory_order_relaxed);
+            CC::NoteAdapter(pass, CC::AdapterKind::ViewConstants);
+        }
+        return;
+    }
+    // verify: the leaf over a copy of the block (the update dry), then the engine's call, compared
+    const u64 buffer = R<u64>(block + 0x2b0);
+    if (!C8IcLeafModelled(ctx, buffer)) {
+        st.not_modelled.fetch_add(1, std::memory_order_relaxed);
+        st.engine.fetch_add(1, std::memory_order_relaxed);
+        C8VcEngine(block, ctx, view, previous, lod);
+        return;
+    }
+    const u32 size = R<u32>(buffer + 0x180);
+    const u32 span = std::max<u32>(0x2b8, size);
+    thread_local std::vector<u8> copy, ctx_copy, expected;
+    copy.assign(reinterpret_cast<const u8*>(block), reinterpret_cast<const u8*>(block) + span);
+    struct D {
+        std::vector<u8>* expected;
+        u32 size;
+        bool called{false};
+    } d{&expected, size};
+    C8VcBody(reinterpret_cast<u64>(copy.data()), ctx, view, previous & 0xff, lod,
+             [](void* user, u64, u64, u64 source) {
+                 D& dd = *static_cast<D*>(user);
+                 dd.expected->assign(reinterpret_cast<const u8*>(source), reinterpret_cast<const u8*>(source) + dd.size);
+                 dd.called = true;
+             },
+             &d);
+    ctx_copy.assign(reinterpret_cast<const u8*>(ctx), reinterpret_cast<const u8*>(ctx) + C8LeafCtxBytes);
+    const s64 version_before = R<s64>(buffer + 0x160);
+    const u32 stamp = R<u32>(ctx + 0x47ac);
+    C8VcEngine(block, ctx, view, previous, lod);
+    st.engine.fetch_add(1, std::memory_order_relaxed);
+    st.compared.fetch_add(1, std::memory_order_relaxed);
+    if (std::memcmp(reinterpret_cast<const void*>(block), copy.data(), 0x2b0) != 0) {
+        u32 at = 0;
+        while (at + 4 <= 0x2b0 && std::memcmp(reinterpret_cast<const u8*>(block) + at, copy.data() + at, 4) == 0) {
+            at += 4;
+        }
+        st.block_differs.fetch_add(1, std::memory_order_relaxed);
+        C8LeafDiffer("view_constants", "block", at);
+    } else if (const u32 code = C8LeafCtxDiff(reinterpret_cast<const u8*>(ctx), ctx_copy.data()); code != 0) {
+        st.ctx_differs.fetch_add(1, std::memory_order_relaxed);
+        C8LeafDiffer("view_constants", "ctx", code & 0x7fffffffu);
+    } else if (const u32 dev = !d.called ? 8u : C8LeafBufferDiff(buffer, size, version_before, stamp, expected.data()); dev != 0) {
+        st.device_differs.fetch_add(1, std::memory_order_relaxed);
+        C8LeafDiffer("view_constants", "device", dev);
+    }
+}
+void C8SpotViewConstants(u64 block, u64 ctx, u64 view, u32 previous, float lod) {
+    C8ViewConstants(block, ctx, view, previous, lod, static_cast<u32>(Core::C8::Pass::Spot));
+}
+nlohmann::json C8ViewConstantsReport() {
+    const C8VcStats& st = C8Vc();
+    const auto v = [](const std::atomic<u64>& a) { return a.load(std::memory_order_relaxed); };
+    return {{"on", C8NativeLeavesOn()}, {"native", v(st.native)}, {"native_engine_update", v(st.native_engine_update)}, {"engine", v(st.engine)},
+            {"verify_compared", v(st.compared)}, {"verify_block_differs", v(st.block_differs)}, {"verify_ctx_differs", v(st.ctx_differs)},
+            {"verify_device_differs", v(st.device_differs)}, {"verify_not_modelled", v(st.not_modelled)}};
+}
+namespace {
+
 /// The description of the dispatch about to be made, from the shadow
 void C8IcDescribe(C8IcRun& run, u32 x, u32 y, u32 z, Core::Vkb::Compute::DispatchDesc& d) {
     namespace CP = Core::Vkb::Compute;
@@ -10984,6 +11197,16 @@ void GenerateInst(Target& t, const InstPlan& p, C8IcRun* c8) {
     };
     // a table entry with the engine word it was read from, so the verify run can tell a word the engine's other threads replaced between the two reads
     const auto put = [&](u32 address, const Src& src) {
+        if (c8 != nullptr && live && c8->role == 1 && C8NativeLeavesOn()) { // (C8 native leaves: the pilot's table word; the value already there is not written again)
+            ++c8->leaf_puts;
+            if (t.Get<u64>(address) == src.value) {
+                ++c8->leaf_puts_same;
+            } else {
+                t.Put(address, &src.value, 8);
+            }
+            C8IcPut(*c8, address, src.value);
+            return;
+        }
         t.direct_object = src.owner;
         t.direct_offset = src.offset;
         t.Put(address, &src.value, 8);
@@ -11058,6 +11281,22 @@ void GenerateInst(Target& t, const InstPlan& p, C8IcRun* c8) {
     const auto update_live = [&](u64 resource, u64 source) {
         if (c8 != nullptr) { // (C8h: the bytes this update sends, the resource's size from `source`, as the engine copies them)
             C8IcUpdate(*c8, resource, reinterpret_cast<const u8*>(source), R<u32>(resource + 0x180));
+        }
+        if (c8 != nullptr && live && C8NativeLeavesOn() && c8->role == 1 && C8IcLeafModelled(ctx, resource)) {
+            C8IcLeafUpdate(ctx, resource, source); // (C8 native leaves: the pilot's update made natively)
+            ++c8->leaf_updates;
+            return;
+        }
+        if (c8 != nullptr && live && C8NativeLeavesOn() && c8->role == 2) { // (C8 native leaves, verify: the engine's update against the leaf)
+            const u32 ordinal = c8->leaf_updates++;
+            const u32 code = C8IcLeafVerifyUpdate(ctx, resource, source, [&] { vcall(0xd0, resource, 0, 0, source, 0); });
+            const u32 zero = 0, tag = 0x3d0000u | (ordinal & 0xffffu);
+            c8->ref_out.effects.push_back(C8IcEffect(tag, &code, 4));
+            c8->cand_out.effects.push_back(C8IcEffect(tag, &zero, 4));
+            return;
+        }
+        if (c8 != nullptr) {
+            ++c8->engine_updates;
         }
         vcall(0xd0, resource, 0, 0, source, 0);
     };
@@ -11574,10 +11813,19 @@ void C8Instancing(Target& live, const InstPlan& plan) {
             CC::NoteCoverage(CC::Pass::Instancing, 0, static_cast<u64>(live.draws), false, 0);
             return;
         }
-        CC::NoteAdapter(CC::Pass::Instancing, CC::AdapterKind::CtxSetter, run.puts);
-        CC::NoteAdapter(CC::Pass::Instancing, CC::AdapterKind::UpdateSubresource, run.updates);
-        z.adapter_puts.fetch_add(run.puts, std::memory_order_relaxed);
-        z.adapter_updates.fetch_add(run.updates, std::memory_order_relaxed);
+        if (C8NativeLeavesOn()) { // (C8 native leaves: the table words are the port's own writes; only the engine's updates left stay adapters)
+            CC::NoteAdapter(CC::Pass::Instancing, CC::AdapterKind::UpdateSubresource, run.engine_updates);
+            z.adapter_updates.fetch_add(run.engine_updates, std::memory_order_relaxed);
+            z.leaf_updates.fetch_add(run.leaf_updates, std::memory_order_relaxed);
+            z.leaf_engine_updates.fetch_add(run.engine_updates, std::memory_order_relaxed);
+            z.leaf_puts.fetch_add(run.leaf_puts, std::memory_order_relaxed);
+            z.leaf_puts_same.fetch_add(run.leaf_puts_same, std::memory_order_relaxed);
+        } else {
+            CC::NoteAdapter(CC::Pass::Instancing, CC::AdapterKind::CtxSetter, run.puts);
+            CC::NoteAdapter(CC::Pass::Instancing, CC::AdapterKind::UpdateSubresource, run.updates);
+            z.adapter_puts.fetch_add(run.puts, std::memory_order_relaxed);
+            z.adapter_updates.fetch_add(run.updates, std::memory_order_relaxed);
+        }
         z.native_dispatches.fetch_add(run.emitted, std::memory_order_relaxed);
         if (run.legacy != 0) {
             z.tail_passes.fetch_add(1, std::memory_order_relaxed);
@@ -11733,6 +11981,10 @@ nlohmann::json C8InstancingReport() {
                        {"refused_at_first_dispatch", v(z.refused_at_first)}, {"legacy_tail_passes", v(z.tail_passes)}, {"legacy_tail_dispatches", v(z.tail_dispatches)}}},
             {"descriptions", {{"owned_blocks", v(z.owned_blocks)}, {"engine_blocks", v(z.engine_blocks)}, {"inherited_counts", v(z.inherited_counts)}}},
             {"adapters", {{"table_words", v(z.adapter_puts)}, {"update_subresource", v(z.adapter_updates)}}},
+            {"native_leaves", {{"on", C8NativeLeavesOn()}, {"updates_native", v(z.leaf_updates)}, {"updates_engine", v(z.leaf_engine_updates)},
+                               {"table_words", v(z.leaf_puts)}, {"table_words_unchanged", v(z.leaf_puts_same)}, {"verify_compared", v(z.leaf_compared)},
+                               {"verify_ctx_differs", v(z.leaf_ctx_differs)}, {"verify_device_differs", v(z.leaf_device_differs)},
+                               {"verify_not_modelled", v(z.leaf_not_modelled)}}},
             {"verify", {{"reference_dispatches_issued", v(z.ref_issued)}, {"reference_dispatches_captured", v(z.ref_captured)}, {"described", v(z.described)},
                         {"describe_refused", v(z.describe_refused)}, {"variant_missing", v(z.variant_missing)}, {"unresolved", v(z.unresolved)},
                         {"boundary_dispatches", v(z.boundary_dispatches)}, {"boundary_differs", v(z.boundary_differs)},
@@ -14415,7 +14667,9 @@ bool ParKick(u64 rd, u64 desc, u32 view) {
             if ((leaves & 1) == 0) {
                 CC::NoteAdapter(CC::Pass::Spot, CC::AdapterKind::AtlasClear);
             }
-            CC::NoteAdapter(CC::Pass::Spot, CC::AdapterKind::ViewConstants);
+            if (!(C8NativeLeavesOn() && CC::PilotOn(CC::Pass::Spot))) { // (C8 native leaves: the pilot's view constants leaf notes an engine update it leaves itself)
+                CC::NoteAdapter(CC::Pass::Spot, CC::AdapterKind::ViewConstants);
+            }
             if ((leaves & 2) == 0) {
                 CC::NoteAdapter(CC::Pass::Spot, CC::AdapterKind::DecompressDepth);
             }
