@@ -135,6 +135,9 @@ struct Entry {
     u64 fd{};             ///< RenderFrameData at the reservation (the light mask must be in the same rendered frame)
     std::shared_ptr<std::atomic<u8>> fill; ///< Fill (null: the earlier flow, where the snapshot was taken before the entry existed)
     u32 rx{}, ry{}, rw{}, rh{}; ///< r3g13: the slot's viewport in the atlas (rw 0: unknown: the whole image)
+    bool pre_done{}, end_done{}; ///< main r3m1: the worker made the direct snapshot
+    u64 pre{};            ///< main r3m1: the slot before the unit's draws (after the outcheck's Begin)
+    u64 native_end{};     ///< main r3m1: the slot right after the native run (the worker fills it after the outcheck's N; 0: none)
 };
 struct Record {
     u64 tag{}, frame{}, seq{};
@@ -148,6 +151,8 @@ struct Record {
     const char* not_eligible{}; ///< (P, r3p8) why this plane is not evidence (null: eligible)
     const char* probe{"none"};  ///< (P, r3p8) the clear control's one-texel self-check: none, ok, mismatch, pending, lost
     std::string diff; ///< r3g11: where R and N differ (box, per layer / slice, the S0 relation), for the investigation of uncontrolled differences
+    std::string pre_vs_legacy, pre_vs_end;
+    std::string end_vs_ao, legacy_vs_end; ///< main r3m1: native-end snapshot against the slot at consumer time / against the legacy snapshot
     std::string slot_diff; ///< r3g12: where the inputs differ: the legacy slot against the native slot (texels, box, caster in one only / both drew)
 };
 struct Sample {
@@ -160,11 +165,17 @@ struct Sample {
     std::shared_ptr<std::atomic<u8>> fill; ///< the reservation's fill state (null: taken before)
     u64 legacy{};      ///< r3g10: the legacy snapshot's handle (its Put may have run before its Take in stream order)
     u64 slot_diff{};   ///< r3g12: the legacy slot against the native slot (O::SnapshotDiff; 0: none)
+    u64 pre_vs_legacy{}, pre_vs_end{};
+    u64 end_vs_ao{}, legacy_vs_end{}; ///< main r3m1: diffs of the native-end snapshot (0: none)
     u32 rx{}, ry{}, rw{}, rh{}; ///< r3g13: the slot's rectangle the dual run changed (rw 0: the whole image)
     u64 probe{};       ///< (P, r3p8) the one-texel probe of the slot after the clear control (0: none)
     u32 probe_expect{}; ///< its expected bits (the clear value)
 };
 /// Per control, over the mask plane of each sample: checks, eligible (footprint), caught raw (any byte differs), caught over tolerance (fail), exact
+/// main r3m1: the unit-level comparison (legacy snapshot against the native end) per control
+struct UnitStats {
+    u64 equal{}, differ{};
+};
 struct ControlStats {
     u64 checks{}, eligible{}, caught_raw{}, caught_tol{}, exact{}, footprint_sum{};
 };
@@ -178,7 +189,8 @@ struct State {
     std::map<u64, Sample> samples; ///< by tag, until its planes were compared (bounded)
     u64 next_tag{1}, next_token{1};
     std::map<std::string, u64> skipped;
-    std::map<std::string, u64> slot_diffs; ///< r3g12: the legacy / native slot comparison of each check, by class
+    std::map<std::string, u64> slot_diffs;
+    std::array<UnitStats, 16> unit_level{}; ///< r3g12: the legacy / native slot comparison of each check, by class
     std::array<u64, 8> histogram{}; ///< largest channel difference: 0, <=1/1024, <=1/255, <=2/255, <=4/255, <=16/255, <=64/255, more
     u64 planes{}, planes_exact{}, planes_pass{}, planes_fail{}, texels{}, differing{}, over{}, heatmaps{};
     float max_abs{};
@@ -367,7 +379,7 @@ void Tolerant(const O::PlaneView& v) {
         s.checks.push_back({{"tag", rec.tag}, {"frame", rec.frame}, {"seq", rec.seq}, {"plane", rec.plane}, {"mask_plane", rec.mask},
                             {"control", ControlNames[static_cast<size_t>(it->second.control)]}, {"outcome", outcome}, {"eligible", rec.eligible},
                             {"footprint", rec.changed_vs_before}, {"not_eligible", rec.not_eligible != nullptr ? rec.not_eligible : ""},
-                            {"exact", rec.exact}, {"pass", rec.pass}, {"probe", rec.probe}, {"diff", rec.diff}, {"slot_diff", rec.slot_diff},
+                            {"exact", rec.exact}, {"pass", rec.pass}, {"probe", rec.probe}, {"diff", rec.diff}, {"slot_diff", rec.slot_diff}, {"end_vs_ao", rec.end_vs_ao}, {"legacy_vs_end", rec.legacy_vs_end}, {"pre_vs_legacy", rec.pre_vs_legacy}, {"pre_vs_end", rec.pre_vs_end},
                             {"slot_rect", it->second.rw != 0 ? fmt::format("({},{}) {}x{}", it->second.rx, it->second.ry, it->second.rw, it->second.rh) : std::string{"whole image"}},
                             {"fill", it->second.fill == nullptr ? "n/a" : it->second.fill->load() == static_cast<u8>(Fill::Taken) ? "taken"
                                                                          : it->second.fill->load() == static_cast<u8>(Fill::Skipped) ? "skipped" : "pending"}});
@@ -396,6 +408,33 @@ void Tolerant(const O::PlaneView& v) {
         case O::ProbeState::Lost: rec.slot_diff = "lost"; break;
         }
     }
+    // main r3m1: the native-end snapshot's diffs (a = native end)
+    const auto end_diff = [&](u64& h, std::string& out, const char* key) {
+        if (!rec.mask || h == 0) {
+            return;
+        }
+        O::SnapDiff sd;
+        switch (O::SnapshotDiffResult(h, sd)) {
+        case O::ProbeState::Ready:
+            h = 0;
+            out = sd.a_untaken ? std::string{"native end not taken"}
+                  : sd.differing == 0 ? std::string{"equal"}
+                  : fmt::format("{} differ, box ({},{})..({},{}), end clear / other drawn {}, end drawn / other clear {}, both {}, max {:.5f}", sd.differing, sd.x0, sd.y0,
+                                sd.x1, sd.y1, sd.a_clear_b_drawn, sd.b_clear_a_drawn, sd.both_drawn, sd.max_abs);
+            ++s.slot_diffs[fmt::format("{}:{}", key, sd.a_untaken ? "not_taken" : sd.differing == 0 ? "equal" : "differ")];
+            if (std::string_view{key} == "legacy_vs_end" && !sd.a_untaken) {
+                UnitStats& u = s.unit_level[static_cast<size_t>(it->second.control)];
+                ++(sd.differing == 0 ? u.equal : u.differ);
+            }
+            break;
+        case O::ProbeState::Pending: out = "pending"; break;
+        case O::ProbeState::Lost: out = "lost"; break;
+        }
+    };
+    end_diff(it->second.end_vs_ao, rec.end_vs_ao, "end_vs_ao");
+    end_diff(it->second.legacy_vs_end, rec.legacy_vs_end, "legacy_vs_end");
+    end_diff(it->second.pre_vs_legacy, rec.pre_vs_legacy, "pre_vs_legacy");
+    end_diff(it->second.pre_vs_end, rec.pre_vs_end, "pre_vs_end");
     // the clear control's self-check: the probe taken after the clear, before the N draws (GPU done by now: the compare runs after the check's N copy)
     if (rec.mask && it->second.probe != 0) {
         u32 bits = 0;
@@ -469,11 +508,27 @@ void Skip(const char* why) {
 /// (s.m held) a slot's entry is replaced: its snapshot goes unless the light mask took it
 void ReplaceEntry(State& s, u32 slot, Entry&& e) {
     Entry& old = s.slots[slot];
+    if (old.native_end != 0 && !old.consumed) {
+        O::SnapshotDrop(old.native_end);
+    }
+    if (old.pre != 0 && !old.consumed) {
+        O::SnapshotDrop(old.pre);
+    }
     if (old.handle != 0 && !old.consumed) {
         O::SnapshotDrop(old.handle);
         ++s.skipped["snapshot_not_consumed"];
     }
     old = std::move(e);
+}
+} // namespace
+
+namespace {
+/// main r3m1: reserved snapshots (SnapshotTakeInto) were shown to hold the slot as it was before the unit's draws (m6ao: pre == legacy == native end on
+/// every check; m7ao with direct snapshots: pre != native end, pre == legacy). Downstream checks therefore take direct snapshots on the worker, and the
+/// consumer waits (bounded; verify frames only) for them. TLG_C8_VERIFY_DIRECT_SNAP=0: the reserved flow.
+bool DirectSnap() {
+    static const bool v = [] { const char* e = std::getenv("TLG_C8_VERIFY_DIRECT_SNAP"); return e == nullptr || e[0] != '0'; }();
+    return v;
 }
 } // namespace
 
@@ -536,6 +591,11 @@ SpotDecision KickDecide(u32 slot, u64 seq, u64 dsv_view_id, u32 rx, u32 ry, u32 
         e.rx = rx, e.ry = ry, e.rw = rw, e.rh = rh;
     }
     e.fill = std::make_shared<std::atomic<u8>>(static_cast<u8>(Fill::Pending));
+    if (control != Control::RepeatNative) { // main r3m1: the native slot right after the unit: the unit-level comparison against the legacy snapshot
+        const char* nwhy = nullptr;
+        e.native_end = O::SnapshotReserve(dsv_view_id, true, nwhy);
+        e.pre = O::SnapshotReserve(dsv_view_id, true, nwhy);
+    }
     ReplaceEntry(s, slot, std::move(e));
     return d;
 }
@@ -559,11 +619,81 @@ void LegacySlotDoneFor(const SpotDecision& d, u64 dsv_view_id) {
         return;
     }
     const char* why = nullptr;
-    const bool ok = O::SnapshotTakeInto(handle, dsv_view_id, true, 0, why); // (this worker's placeholder: ahead of the light mask in stream order)
+    if (DirectSnap()) { // main r3m1: a direct snapshot, in stream order here
+        const u64 h = O::SnapshotTake(dsv_view_id, true, Core::Vkb::CurrentQueue(), why);
+        std::scoped_lock lock{s.m};
+        bool placed = false;
+        for (auto& [slot, e] : s.slots) {
+            if (e.token == d.token && !e.consumed) {
+                O::SnapshotDrop(e.handle);
+                e.handle = h, placed = true;
+            }
+        }
+        if (!placed && h != 0) {
+            O::SnapshotDrop(h);
+        }
+        fill->store(static_cast<u8>(h != 0 && placed ? Fill::Taken : Fill::Skipped), std::memory_order_release);
+        if (h == 0) {
+            ++s.skipped[why != nullptr ? why : "direct_take_refused"];
+        }
+        s.cv.notify_all();
+        return;
+    }
+    // main r3m1: the worker's current queue, as the outcheck's own copies (Meta.queue); a forced queue 0 was released at another queue's submit, out of
+    // stream order with the worker's draws
+    const bool ok = O::SnapshotTakeInto(handle, dsv_view_id, true, Core::Vkb::CurrentQueue(), why); // (this worker's placeholder: ahead of the light mask in stream order)
     fill->store(static_cast<u8>(ok ? Fill::Taken : Fill::Skipped), std::memory_order_release);
     if (!ok) {
         Skip(why != nullptr ? why : "take_into_refused");
     }
+}
+namespace {
+void TakeFor(const SpotDecision& d, u64 dsv_view_id, bool pre) {
+    if (d.token == 0) {
+        return;
+    }
+    State& s = S();
+    u64 handle = 0;
+    {
+        std::scoped_lock lock{s.m};
+        for (auto& [slot, e] : s.slots) {
+            if (e.token == d.token) {
+                handle = pre ? e.pre : e.native_end;
+            }
+        }
+    }
+    if (handle == 0) {
+        return;
+    }
+    const char* why = nullptr;
+    if (DirectSnap()) { // main r3m1 diagnosis: a direct snapshot made here (stream order = this call), replacing the reservation
+        const u64 h = O::SnapshotTake(dsv_view_id, true, Core::Vkb::CurrentQueue(), why);
+        std::scoped_lock lock{s.m};
+        for (auto& [slot, e] : s.slots) {
+            if (e.token == d.token) {
+                u64& field = pre ? e.pre : e.native_end;
+                O::SnapshotDrop(field);
+                field = h;
+                (pre ? e.pre_done : e.end_done) = true;
+                s.cv.notify_all();
+                return;
+            }
+        }
+        if (h != 0) {
+            O::SnapshotDrop(h);
+        }
+        return;
+    }
+    if (!O::SnapshotTakeInto(handle, dsv_view_id, true, Core::Vkb::CurrentQueue(), why)) {
+        Skip(why != nullptr ? fmt::format("native_end_{}", why).c_str() : "native_end_refused");
+    }
+}
+} // namespace
+void NativeSlotDoneFor(const SpotDecision& d, u64 dsv_view_id) {
+    TakeFor(d, dsv_view_id, false);
+}
+void PreSlotFor(const SpotDecision& d, u64 dsv_view_id) {
+    TakeFor(d, dsv_view_id, true);
 }
 void LegacySlotSkippedFor(const SpotDecision& d, const char* why) {
     if (d.token == 0) {
@@ -576,6 +706,7 @@ void LegacySlotSkippedFor(const SpotDecision& d, const char* why) {
             e.fill->store(static_cast<u8>(Fill::Skipped), std::memory_order_release);
         }
     }
+    s.cv.notify_all();
     ++s.skipped[why != nullptr ? why : "spot_outcheck_skipped"];
 }
 void FinalSampleTakenFor(const SpotDecision& d) {
@@ -707,6 +838,24 @@ void ConsumerDownstream(Consumer consumer, u32 index, u64 atlas_srv_view_id, std
     {
         std::unique_lock lock{s.m};
         Entry& slot = s.slots[index];
+        if (slot.fill != nullptr && DirectSnap() && !slot.consumed) { // main r3m1: wait (bounded) for the worker's direct snapshots
+            const auto t0 = std::chrono::steady_clock::now();
+            const u64 token = slot.token;
+            const bool done = s.cv.wait_for(lock, std::chrono::microseconds(std::max<u64>(cfg.wait_us, 50000)), [&] {
+                const Entry& x = s.slots[index];
+                if (x.token != token) {
+                    return true;
+                }
+                const u8 f8 = x.fill->load(std::memory_order_acquire);
+                return f8 == static_cast<u8>(Fill::Skipped) || (f8 == static_cast<u8>(Fill::Taken) && (x.native_end == 0 || x.end_done));
+            });
+            const u64 us = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+            ++s.waits, s.wait_us_total += us, s.wait_us_max = std::max(s.wait_us_max, us);
+            if (!done || s.slots[index].token != token) {
+                ++s.skipped[done ? "direct_entry_replaced" : "direct_wait_timeout"];
+                return;
+            }
+        }
         if (slot.fill != nullptr) { // the preferred flow: reserved at ParKick, no wait
             if (slot.consumed || slot.handle == 0 || slot.fd != Core::NativeRenderFrame::RenderFrameData() || f > slot.frame + 1) {
                 ++s.skipped["reservation_not_this_frame"];
@@ -716,6 +865,12 @@ void ConsumerDownstream(Consumer consumer, u32 index, u64 atlas_srv_view_id, std
                 ++s.skipped["legacy_skipped"];
                 slot.consumed = true;
                 O::SnapshotDrop(slot.handle);
+                if (slot.native_end != 0) {
+                    O::SnapshotDrop(slot.native_end);
+                }
+                if (slot.pre != 0) {
+                    O::SnapshotDrop(slot.pre);
+                }
                 return;
             }
         } else {
@@ -745,12 +900,26 @@ void ConsumerDownstream(Consumer consumer, u32 index, u64 atlas_srv_view_id, std
             ++s.skipped[fmt::format("wrong_matrix_unsupported_{}", ConsumerName(consumer))];
             now.consumed = true;
             O::SnapshotDrop(now.handle);
+            if (now.native_end != 0) {
+                O::SnapshotDrop(now.native_end);
+            }
+            if (now.pre != 0) {
+                O::SnapshotDrop(now.pre);
+            }
             return;
         }
         now.consumed = true;
         e = now;
     }
-    const auto drop_legacy = [&] { O::SnapshotDrop(e.handle); };
+    const auto drop_legacy = [&] {
+        O::SnapshotDrop(e.handle);
+        if (e.native_end != 0) {
+            O::SnapshotDrop(e.native_end);
+        }
+        if (e.pre != 0) {
+            O::SnapshotDrop(e.pre);
+        }
+    };
     if (!O::SnapshotSameImage(e.handle, atlas_srv_view_id, false) && !O::SnapshotSameImage(e.handle, atlas_srv_view_id, true)) {
         Skip("atlas_image_differs"); // (the consumer samples another image than the slot the S1 view drew)
         drop_legacy();
@@ -771,11 +940,27 @@ void ConsumerDownstream(Consumer consumer, u32 index, u64 atlas_srv_view_id, std
             Skip(dwhy != nullptr ? dwhy : "slot_diff_refused");
         }
     }
+    u64 end_vs_ao = 0, legacy_vs_end = 0, pre_vs_legacy = 0, pre_vs_end = 0;
+    // main r3m1 (m1ao: native end == legacy 14/14, while the slot at consumer time differs from both: another writer touches the atlas image after the
+    // unit). The legacy/native comparison is therefore made at the unit (legacy snapshot against the native end), and R's input is the slot as the
+    // consumer really sees it (native_save, which holds the later writes); N then differs from R only by the control.
+    const bool unit_level = e.native_end != 0 && e.control != Control::RepeatNative;
+    if (unit_level) {
+        const char* dwhy = nullptr;
+        legacy_vs_end = O::SnapshotDiffRect(e.native_end, e.handle, e.rx, e.ry, e.rw, e.rh, queue, dwhy);
+        if (e.control == Control::None) {
+            end_vs_ao = O::SnapshotDiffRect(e.native_end, native_save, e.rx, e.ry, e.rw, e.rh, queue, dwhy);
+        }
+        if (e.pre != 0) {
+            pre_vs_legacy = O::SnapshotDiffRect(e.pre, e.handle, e.rx, e.ry, e.rw, e.rh, queue, dwhy);
+            pre_vs_end = O::SnapshotDiffRect(e.pre, e.native_end, e.rx, e.ry, e.rw, e.rh, queue, dwhy);
+        }
+    }
     u64 tag = 0;
     {
         std::scoped_lock lock{s.m};
         tag = s.next_tag++;
-        s.samples[tag] = Sample{.frame = f, .seq = e.seq, .slot = index, .control = e.control, .fill = e.fill, .legacy = e.handle, .slot_diff = slot_diff,
+        s.samples[tag] = Sample{.frame = f, .seq = e.seq, .slot = index, .control = e.control, .fill = e.fill, .legacy = e.handle, .slot_diff = slot_diff, .end_vs_ao = end_vs_ao, .legacy_vs_end = legacy_vs_end, .pre_vs_legacy = pre_vs_legacy, .pre_vs_end = pre_vs_end,
                                 .rx = e.rx, .ry = e.ry, .rw = e.rw, .rh = e.rh};
         while (s.samples.size() > 64) {
             s.samples.erase(s.samples.begin());
@@ -801,7 +986,7 @@ void ConsumerDownstream(Consumer consumer, u32 index, u64 atlas_srv_view_id, std
     };
     // R: the consumer over the legacy slot (RepeatNative: over the native slot too)
     // (r3g13: only the slot's rectangle: everything else of the atlas stays the native snapshot's, the same for R and N)
-    if (!O::SnapshotPutRect(e.control == Control::RepeatNative ? native_save : e.handle, e.dsv_view_id, true, 0, 0, e.rx, e.ry, e.rw, e.rh, queue, why)) {
+    if (!O::SnapshotPutRect(e.control == Control::RepeatNative || unit_level ? native_save : e.handle, e.dsv_view_id, true, 0, 0, e.rx, e.ry, e.rw, e.rh, queue, why)) {
         fail("put_legacy_refused");
     } else if (!draw(ctx, false)) {
         fail("draw_failed_reference");
@@ -880,7 +1065,19 @@ nlohmann::json Report() {
     const ControlStats& one = s.by_control[static_cast<size_t>(Control::ClearOne)];
     const ControlStats& zero = s.by_control[static_cast<size_t>(Control::ClearZero)];
     const bool clear_ok = sensitive(Control::ClearOne) || sensitive(Control::ClearZero);
-    const bool ready = clear_ok && sensitive(Control::WrongMatrix) && sensitive(Control::Shift);
+    // main r3m1: a consumer without a matrix control (AO): the unit-level comparison carries the legacy/native evidence (uncontrolled: all equal, >= 5;
+    // RemoveCaster: caught in >= 80 %), the consumer's sensitivity to the slot comes from Shift and a clear
+    const bool matrix = cfg.consumer == Consumer::LightMask;
+    const UnitStats& u_none = s.unit_level[static_cast<size_t>(Control::None)];
+    const UnitStats& u_rm = s.unit_level[static_cast<size_t>(Control::RemoveCaster)];
+    const bool unit_ok = u_none.equal >= 5 && u_none.differ == 0 && u_rm.equal + u_rm.differ >= 5 && rate(u_rm.differ, u_rm.equal + u_rm.differ) >= 0.8;
+    const bool ready = matrix ? clear_ok && sensitive(Control::WrongMatrix) && sensitive(Control::Shift) : clear_ok && sensitive(Control::Shift) && unit_ok;
+    nlohmann::json unit_level = nlohmann::json::object();
+    for (size_t i = 0; i < s.unit_level.size() && i < std::size(ControlNames); ++i) {
+        if (s.unit_level[i].equal + s.unit_level[i].differ != 0) {
+            unit_level[ControlNames[i]] = {{"equal", s.unit_level[i].equal}, {"differ", s.unit_level[i].differ}};
+        }
+    }
     const ControlStats& none = s.by_control[0];
     u64 aborted = 0;
     for (const auto& [tag, smp] : s.samples) {
@@ -897,7 +1094,9 @@ nlohmann::json Report() {
             {"downstream",
              {{"evidence",
                {{"evidence_ready", ready},
-                {"rule", "WrongMatrix and Shift caught (over tolerance) in >= 80 % of >= 5 eligible checks, and ClearOne or ClearZero likewise"},
+                {"rule", matrix ? "WrongMatrix and Shift caught (over tolerance) in >= 80 % of >= 5 eligible checks, and ClearOne or ClearZero likewise"
+                                : "unit level (legacy snapshot vs native end): uncontrolled all equal (>= 5) and RemoveCaster caught >= 80 %; consumer: Shift and ClearOne or ClearZero caught >= 80 % of >= 5 eligible"},
+                {"unit_level", unit_level},
                 {"no_control_eligible", none.eligible}, {"no_control_eligible_exact", none.exact}, {"no_control_eligible_fail", none.caught_tol},
                 {"clear_one_rate", rate(one.caught_tol, one.eligible)}, {"clear_zero_rate", rate(zero.caught_tol, zero.eligible)}}},
               {"sensitivity", controls},

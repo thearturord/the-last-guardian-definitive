@@ -7546,6 +7546,10 @@ void PutSnapJob(std::unique_ptr<SnapJob> job, u32 queue) {
     const Core::Vkb::QueueScope scope{queue}; // issue 74: the pass's queue
     job->work = Work::Other;
     job->no_prerecord = true;
+    if (Core::Vkb::Coord::DeclareOn()) { // main r3m1: what it touches, as the outcheck's copies declare theirs (pending work on these images goes first)
+        const vk::Image from = job->take ? job->src.image : job->src.shadow_image, to = job->take ? job->dst.shadow_image : job->dst.image;
+        job->declared = std::make_unique<std::vector<Use>>(std::vector<Use>{ImageUse(from, false), ImageUse(to, true)});
+    }
     Enqueue(std::move(job));
 }
 } // namespace

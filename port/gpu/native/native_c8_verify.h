@@ -65,6 +65,10 @@ struct SpotDecision {
 void LegacySlotDoneFor(const SpotDecision& d, u64 dsv_view_id);
 /// Worker: the instance's outcheck did not happen (Begin refused, the legacy run faulted). Call it before the placeholder closes.
 void LegacySlotSkippedFor(const SpotDecision& d, const char* why);
+/// main r3m1: the native slot right after the unit's N (the worker, after the outcheck's Finish), for the AO diagnosis
+void NativeSlotDoneFor(const SpotDecision& d, u64 dsv_view_id);
+/// main r3m1: the slot before the unit's draws (diagnosis of what the snapshots capture)
+void PreSlotFor(const SpotDecision& d, u64 dsv_view_id);
 /// Worker, after Outcheck::Finish of a final-image sample
 void FinalSampleTakenFor(const SpotDecision& d);
 
