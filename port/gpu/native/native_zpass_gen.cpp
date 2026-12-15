@@ -13916,7 +13916,13 @@ struct SpotViewState {
     std::atomic<u64> verify_ref_draws{0}, verify_cand_draws{0}, verify_set_equal{0}, verify_set_differs{0}, verify_only_ref{0}, verify_only_cand{0};
     std::atomic<u64> diff_structure{0}, diff_material_n1{0}, diff_material_other{0}, diff_per_object{0}, diff_group{0}, diff_resource_set{0}, diff_inherited{0};
     std::atomic<u64> culled_size_mismatch{0};
-    std::atomic<u64> diff_describe_refused{0}; ///< (r3p10) paired draws whose candidate DescribeNative refused (not ready yet): not a plan difference
+    std::atomic<u64> diff_describe_refused{0};
+    std::atomic<u64> verify_equal_accepted_deviation{0};
+    // (r3p16) material N+1 ranges by publication-boundary class (N1Class), samples; draws classified (b) / (c); the seal check
+    std::array<std::atomic<u64>, 8> n1_by_class{};
+    std::atomic<u64> n1_samples_a{0}, diff_material_n1_boundary{0}, diff_material_n1_unclear{0};
+    std::deque<nlohmann::json> n1_samples;
+    std::atomic<u64> seal_units{0}, seal_blocks{0}, seal_mismatch{0}, seal_late_units{0}, seal_late_mismatch{0}; ///< views whose only differences are the owner-accepted material N+1 version (not mismatched) ///< (r3p10) paired draws whose candidate DescribeNative refused (not ready yet): not a plan difference
     // verify pairing by plan step (the reference's issued steps from Generate's observer): unpaired draws by reason, and the material version census
     std::atomic<u64> paired_draws{0}, pairing_failed{0};
     std::atomic<u64> extra_cand_legacy_draw_refused{0}, extra_cand_legacy_not_issued{0}, extra_cand_visibility_live{0}, extra_ref_plan_missing{0};
@@ -14389,6 +14395,11 @@ void SpotViewDelayRun() {
         // stale: a newer unit of the slot committed meanwhile (or the load changed): recording this one now must be refused
         const CV::AdmitWhy admit = CV::Admit(*d.input);
         (admit != CV::AdmitWhy::Ok ? sv.delay_refused_stale : sv.delay_admitted_still_current).fetch_add(1, std::memory_order_relaxed);
+        {
+            u32 checked = 0; // (r3p16) the seal check N flips after the commit (the late record reads the same blocks)
+            sv.seal_late_mismatch.fetch_add(CV::SealCheck(*d.input, checked), std::memory_order_relaxed);
+            sv.seal_late_units.fetch_add(1, std::memory_order_relaxed);
+        }
         if (d.plan != nullptr && d.at_commit != nullptr) {
             SpotViewLateRecord(*d.plan, *d.at_commit);
         }
@@ -14448,6 +14459,14 @@ bool SpotViewPilot(ParTask& task, u32 index) {
                 sv.assigned_other.fetch_add(1, std::memory_order_relaxed); // (only where routing is impossible: TLG_VKB_PAR_INLINE)
             } else {
                 sv.recorded_on_chosen.fetch_add(1, std::memory_order_relaxed);
+            }
+            // (r3p16) the seal check, 1 unit in 16: every shared block of the input re-hashed right before the record (host memory only)
+            if (sv.seal_units.load(std::memory_order_relaxed) <= sv.declared.load(std::memory_order_relaxed) / 16) {
+                u32 checked = 0;
+                const u32 bad = CV::SealCheck(*task.view_input, checked);
+                sv.seal_units.fetch_add(1, std::memory_order_relaxed);
+                sv.seal_blocks.fetch_add(checked, std::memory_order_relaxed);
+                sv.seal_mismatch.fetch_add(bad, std::memory_order_relaxed);
             }
             r = Gr::Record(t, w);
             recorded = true;
@@ -14523,6 +14542,8 @@ const char* SpotViewClassify(const Core::C8::View::SpotViewInput& in, const Core
     const bool same = Core::C8::SameContent(a, b);
     const bool structure = !same && !SpotViewSameStructure(a, b);
     bool material_only = true, all_n1 = true, any = false;
+    CV::N1Class worst = CV::N1Class::None; // (r3p16) the publication-boundary class of the N+1 ranges: Boundary > Unclear > NextSceneDraw > AfterPublication
+    const auto rank = [](CV::N1Class x) { return x == CV::N1Class::Boundary ? 4 : x == CV::N1Class::Unclear ? 3 : x == CV::N1Class::NextSceneDraw ? 2 : x == CV::N1Class::AfterPublication ? 1 : 0; };
     const char* other = nullptr;
     bool counted = false;
     u32 k = 0;
@@ -14542,7 +14563,29 @@ const char* SpotViewClassify(const Core::C8::View::SpotViewInput& in, const Core
                 for (const CV::Binding& bb : c.bindings) {
                     if (bb.kind == 3 && bb.slot == slot && bb.block != CV::NoBlock) {
                         const CV::BufferBytes& blk = in.constants[bb.block];
-                        n1 = CV::NewerMaterialMatches(blk.owner, slot - 2, blk.epoch, a.range_hash[range]);
+                        const CV::N1Info info = CV::ClassifyNewerMaterial(in, blk, slot - 2, a.range_hash[range]);
+                        n1 = info.version_seq != 0; // (a stored newer version matches the reference's bytes)
+                        if (n1) {
+                            const CV::N1Class cls = info.cls == CV::N1Class::Unclear ? CV::N1Class::Unclear : info.cls;
+                            if (rank(cls) > rank(worst)) {
+                                worst = cls;
+                            }
+                            sv.n1_by_class[static_cast<size_t>(cls) & 7].fetch_add(1, std::memory_order_relaxed);
+                            if (cls == CV::N1Class::Boundary || cls == CV::N1Class::Unclear || sv.n1_samples_a.fetch_add(1, std::memory_order_relaxed) < 8) {
+                                std::scoped_lock lock{sv.mutex};
+                                auto& dq = sv.n1_samples;
+                                dq.push_back({{"class", CV::N1ClassName(cls)}, {"frame", in.version.frame}, {"seq", in.version.seq},
+                                              {"material_epoch", in.version.material_epoch}, {"light", fmt::format("{:#x}", blk.owner)}, {"group", slot - 2},
+                                              {"published_version_seq", blk.version}, {"newer_version_seq", info.version_seq},
+                                              {"newer_version_epoch", info.version_epoch}, {"store_seq_at_publication", blk.store_seq_at_publication},
+                                              {"scene_draw_begins_at_stamp", in.scene_draws_begun_at_stamp}, {"begins_at_fill", info.begun_at_fill},
+                                              {"ends_at_fill", info.ends_at_fill}, {"fill_on_scene_draw_thread", info.scene_thread},
+                                              {"fill_site", "LightWrites fill hook (native_draw.cpp NoteMaterialConstants)"}});
+                                while (dq.size() > 48) {
+                                    dq.pop_front();
+                                }
+                            }
+                        }
                         break;
                     }
                 }
@@ -14567,7 +14610,17 @@ const char* SpotViewClassify(const Core::C8::View::SpotViewInput& in, const Core
     if (same) {
         return nullptr;
     }
-    return structure || !any ? "structure" : material_only ? (all_n1 ? "material_n1" : "material_other") : other;
+    if (structure || !any) {
+        return "structure";
+    }
+    if (!material_only) {
+        return other;
+    }
+    if (!all_n1) {
+        return "material_other";
+    }
+    // (r3p16, owner directive) only class (a) is the accepted deviation; (b) a boundary to fix and (c) unclear stay mismatches
+    return worst == CV::N1Class::Boundary ? "material_n1_boundary" : worst == CV::N1Class::Unclear ? "material_n1_unclear" : "material_n1";
 }
 
 /// (review M2) TLG_C8_VIEW_NEGATIVES=1 (verify mode): on every 8th view whose verify was fully equal, private copies of its published input are mutated, planned,
@@ -14785,10 +14838,12 @@ void SpotViewVerifyDone(const ParTask& task, Core::C8::PassRecord& ref, bool ref
         sv.pairing_failed.fetch_add(1, std::memory_order_relaxed);
     }
     nlohmann::json classes = nlohmann::json::object(), unpaired = nlohmann::json::array();
-    bool mismatched = false;
+    bool mismatched = false, accepted = false;
     const auto note = [&](const char* cls) {
         classes[cls] = classes.value(cls, 0) + 1;
         std::atomic<u64>& counter = std::strcmp(cls, "material_n1") == 0      ? sv.diff_material_n1
+                                    : std::strcmp(cls, "material_n1_boundary") == 0 ? sv.diff_material_n1_boundary
+                                    : std::strcmp(cls, "material_n1_unclear") == 0  ? sv.diff_material_n1_unclear
                                     : std::strcmp(cls, "material_other") == 0 ? sv.diff_material_other
                                     : std::strcmp(cls, "per_object") == 0     ? sv.diff_per_object
                                     : std::strcmp(cls, "group") == 0          ? sv.diff_group
@@ -14836,7 +14891,13 @@ void SpotViewVerifyDone(const ParTask& task, Core::C8::PassRecord& ref, bool ref
                 continue;
             }
             if (const char* cls = SpotViewClassify(in, in.casters[plan.draws[i].caster], ref.draws[r->second], cand.draws[i]); cls != nullptr) {
-                mismatched = true;
+                // owner decision (15 Dec 2026): "Keep the frame's own published material version." A draw whose only difference is the legacy reference
+                // binding the next frame's material version is an accepted deviation: counted raw (material_n1_version), not a mismatch
+                if (std::strcmp(cls, "material_n1") == 0) {
+                    accepted = true;
+                } else {
+                    mismatched = true;
+                }
                 note(cls);
                 if (vnote != nullptr) {
                     if (std::strcmp(cls, "material_n1") == 0) {
@@ -14867,7 +14928,7 @@ void SpotViewVerifyDone(const ParTask& task, Core::C8::PassRecord& ref, bool ref
         }
         mismatched = static_cast<bool>(first);
     }
-    (mismatched ? sv.verify_mismatched : sv.verify_equal).fetch_add(1, std::memory_order_relaxed);
+    (mismatched ? sv.verify_mismatched : accepted ? sv.verify_equal_accepted_deviation : sv.verify_equal).fetch_add(1, std::memory_order_relaxed);
     if (vnote != nullptr) {
         vnote->done = pairing_ok;
     }
@@ -15195,7 +15256,8 @@ void SpotViewOutcheckNative(const ParTask& task, Core::Vkb::Stream::Outcheck::Ch
                                    {"removed_draw", removed == ~0u ? -1 : static_cast<s64>(removed)}, {"drop_all", drop_all}, {"swap", swap},
                                    {"keep_legacy", task.view_oc_keep_legacy}, {"emitted", emitted}, {"verify_paired", vnote.done},
                                    {"verify_material_n1", vnote.material_n1}, {"verify_material_n1_alpha_tested", vnote.material_n1_alpha},
-                                   {"verify_other_diffs", vnote.other_diffs}});
+                                   {"accepted_deviation", {{"material_n1_version", vnote.material_n1}}}, // (owner decision 15 Dec 2026: not a failure)
+                                   {"verify_other_diffs", vnote.other_diffs}, {"verify_failures", vnote.other_diffs}});
         while (sv.oc_instances.size() > 256) {
             sv.oc_instances.pop_front();
         }
@@ -15278,9 +15340,31 @@ nlohmann::json SpotViewReport() {
                         {"reference_only_draws_plan_missing", v(sv.extra_ref_plan_missing)},
                         {"material_version_census", {{"draws_checked", v(sv.material_draws_checked)}, {"same_as_plan", v(sv.material_same)},
                                                      {"reference_bound_newer_version", v(sv.material_ref_newer)}, {"reference_other", v(sv.material_ref_other)}}},
+                        // owner decision (15 Dec 2026), quoted: "Keep the frame's own published material version." material_n1_version stays a raw difference
+                        // and is classified as an accepted deviation: such views count in equal_with_accepted_deviation, not in mismatched
+                        {"equal_with_accepted_deviation", v(sv.verify_equal_accepted_deviation)},
+                        {"accepted_deviation", {{"material_n1_version", v(sv.diff_material_n1)},
+                                                {"owner_decision", "Keep the frame's own published material version."},
+                                                {"only_class", "a (the newer version was filled after the publication, or inside a later SceneDraw)"}}},
+                        {"material_n1_publication_boundary",
+                         [&] {
+                             nlohmann::json j = nlohmann::json::object();
+                             for (u32 i = 1; i < static_cast<u32>(Core::C8::View::N1Class::Count); ++i) {
+                                 j[Core::C8::View::N1ClassName(static_cast<Core::C8::View::N1Class>(i))] = v(sv.n1_by_class[i]);
+                             }
+                             j["draws_b_boundary_mismatch"] = v(sv.diff_material_n1_boundary);
+                             j["draws_c_unclear_mismatch"] = v(sv.diff_material_n1_unclear);
+                             std::scoped_lock lock{sv.mutex};
+                             j["samples"] = sv.n1_samples;
+                             j["store"] = Core::C8::View::MaterialBoundaryReport();
+                             return j;
+                         }()},
+                        {"seal_check", {{"units", v(sv.seal_units)}, {"blocks", v(sv.seal_blocks)}, {"mismatch_must_be_0", v(sv.seal_mismatch)},
+                                        {"late_units", v(sv.seal_late_units)}, {"late_mismatch_must_be_0", v(sv.seal_late_mismatch)}}},
                         {"raw_differences", {{"material_n1_version", v(sv.diff_material_n1)}, {"material_other", v(sv.diff_material_other)},
                                              {"per_object", v(sv.diff_per_object)}, {"group", v(sv.diff_group)}, {"resource_set", v(sv.diff_resource_set)},
                                              {"inherited", v(sv.diff_inherited)}, {"structure", v(sv.diff_structure)},
+                                             {"material_n1_b_boundary", v(sv.diff_material_n1_boundary)}, {"material_n1_c_unclear", v(sv.diff_material_n1_unclear)},
                                              {"candidate_not_describable_yet", v(sv.diff_describe_refused)}}},
                         {"samples", samples}}},
             {"outcheck_instances", [&] { std::scoped_lock lock{sv.mutex}; return nlohmann::json(std::vector<nlohmann::json>(sv.oc_instances.begin(), sv.oc_instances.end())); }()},

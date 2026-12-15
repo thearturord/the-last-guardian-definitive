@@ -127,6 +127,7 @@ struct BufferBytes {
     std::vector<u8> bytes;
     u64 owner{};         ///< material: the light buffer object (the store's key; identity only)
     u64 epoch{};         ///< material: the epoch of the selected version
+    u64 store_seq_at_publication{}; ///< material (r3p16): the store's fill sequence when the publication began (a newer version above it was filled later)
     /// (r3p11) the same bytes as one immutable shared block (Graphics::MakeConstBlock at publication: its hash taken once there); the plan's draws bind it as
     /// ConstRange::Kind::Shared (no per-draw copy). Null: TLG_C8_VIEW_SHARED=0, or a private copy whose bytes were changed (DropShared): the draws copy
     /// `bytes` as Owned ranges.
@@ -207,6 +208,7 @@ struct SpotViewInput {
     SideEffects effects{};
     u32 unproven{0};
     u64 bytes_hash{0}; ///< Hash of the published content (InputHash) taken at publication; 0 when PublishPoint::fingerprint was false
+    u64 scene_draws_begun_at_stamp{0}; ///< (r3p16) SceneDraw begins counted when this frame's SceneDraw ended (its material epoch stamp)
     u64 view_cb_object{0}; ///< (r3p8) the per-view constants buffer object at publication (rd+0x2910+0x2b0; identity only: the outcheck's matrix control)
 };
 [[nodiscard]] u64 InputHash(const SpotViewInput& in);
@@ -265,6 +267,27 @@ void NoteSceneDrawEnd(u64 fd);
 /// Verify classification: is `range_hash` (Core::C8 canonical range hash: Hash64 over [u32 size][bytes]) the bytes of a version of (light, group) filled
 /// in a later epoch than `epoch` (the published one)? True: the reference bound a newer material version (the legacy N+1 race), not a wrong candidate.
 [[nodiscard]] bool NewerMaterialMatches(u64 light, u32 group, u64 epoch, u64 range_hash);
+/// (r3p16, the publication boundary audit; owner directive 15 Dec 2026) The class of a reference binding a newer material version than the frame's:
+///   AfterPublication (a): the newer version was filled after this unit's publication: the legacy reference saw it only because it reads the live ring later.
+///   NextSceneDraw (a): filled before the publication but inside a later SceneDraw: the next frame's update.
+///   Boundary (b): filled before the publication, between the frame's SceneDraw end and the next SceneDraw begin: possibly the frame's own update our stamp
+///                 left out (a boundary to fix, never by a live-ring read).
+///   Unclear (c): no stored newer version matches the reference's bytes.
+enum class N1Class : u8 { None, AfterPublication, NextSceneDraw, Boundary, Unclear, Count };
+struct N1Info {
+    N1Class cls{N1Class::None};
+    u64 version_seq{}, version_epoch{}, fill_ns{}, fill_thread{}, begun_at_fill{}, ends_at_fill{};
+    bool scene_thread{false};
+};
+struct BufferBytes;
+struct SpotViewInput;
+[[nodiscard]] N1Info ClassifyNewerMaterial(const SpotViewInput& in, const BufferBytes& blk, u32 group, u64 range_hash);
+[[nodiscard]] const char* N1ClassName(N1Class c);
+/// (r3p16) fills by position (inside / between SceneDraws, thread, before / after the stamped frame's kick) and the fills-per-epoch histogram per block
+[[nodiscard]] nlohmann::json MaterialBoundaryReport();
+/// (r3p16) The seal check: every shared block re-hashed (Graphics::ConstBlockHash) against the hash taken when it was sealed, and its bytes against the
+/// published copy. Returns the blocks that differ (must be 0); `checked` gets the blocks looked at.
+[[nodiscard]] u32 SealCheck(const SpotViewInput& in, u32& checked);
 /// (P, r3p8) Bytes of another stored version of (light, group) than the frame of `epoch` selects: `newer` the newest filled after it (the legacy N+1
 /// binding: the outcheck's material control), else any stored version with different bytes (the verify negatives). False: none.
 [[nodiscard]] bool OtherMaterialBytes(u64 light, u32 group, u64 epoch, bool newer, std::vector<u8>& out);

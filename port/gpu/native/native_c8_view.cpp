@@ -52,6 +52,10 @@ struct Counters {
     std::atomic<u64> build_add_ticks{0}, publish_ref_ticks{0}, publish_slot_words_reused{0}, publish_slot_words_resolved{0};
     // (r3p14) binding classes published; slot sets made / reused by the build (per unit)
     std::atomic<u64> binding_classes{0}, slot_sets_made{0}, slot_sets_reused{0};
+    // (r3p16) publication bindings by loop (TSC ticks; the CB loop includes CopyCb), the reference table's hits / misses and the misses' Ref cost; build
+    // bindings sub-parts (TSC): the template copy, the compare-and-skip, the remade bindings without their access merge, the per-unit interned path
+    std::atomic<u64> pub_ref_hits{0}, pub_ref_misses{0}, pub_ref_new_ticks{0}, pub_srv_ticks{0}, pub_sampler_ticks{0}, pub_cb_ticks{0};
+    std::atomic<u64> build_copy_ticks{0}, build_shared_check_ticks{0}, build_loop_ticks{0}, build_intern_hits{0}, build_intern_misses{0};
     std::array<std::atomic<u64>, static_cast<size_t>(AdmitWhy::Count)> admit{};
 };
 Counters& C() {
@@ -79,6 +83,11 @@ bool CbMaskOn() {
 /// for 146,623 draws: lists are unique per draw; build bindings 2.14 s against 0.90 s); every draw keeps its own slot list and no class is computed.
 bool SlotSetOn() {
     static const bool on = [] { const char* e = std::getenv("TLG_C8_VIEW_SLOTSET"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+/// TLG_C8_VIEW_INTERN=1 (r3p16, default off): the build interns bindings per unit (see BuildSpotPlan)
+bool InternOn() {
+    static const bool on = [] { const char* e = std::getenv("TLG_C8_VIEW_INTERN"); return e != nullptr && e[0] == '1'; }();
     return on;
 }
 bool SameBinding(const Binding& p, const Binding& b) {
@@ -140,7 +149,12 @@ struct MatVersion {
     // and of the PS list (+0x4e0 / +0x4e8, at most 72)
     std::vector<u8> views;
     bool second{false}; ///< +0x444 after the fill (the secondary group exists)
+    // (r3p16, the publication boundary audit) where the fill landed: steady ns, its thread, the SceneDraw begins and ends counted at that moment, and whether
+    // the frame of the epoch before it (the newest stamped frame) had already been published (its S1 kick)
+    u64 fill_ns{}, fill_thread{}, begun_at_fill{}, ends_at_fill{};
+    bool after_kick_of_prev{false};
 };
+
 class MaterialStore {
 public:
     static constexpr u32 Keep = 4;
@@ -148,13 +162,29 @@ public:
     enum class Sel : u8 { Found, Missing, Evicted };
 
     void Note(u64 light, u32 group, u32 ring_index, u64 buffer_object, u64 buffer_id, const void* bytes, u32 size, std::vector<u8>* views = nullptr,
-              bool second = false) {
+              bool second = false, u64 begun = 0) {
         if (size == 0 || size > MaxBytes || bytes == nullptr || group > 1) {
             rejected_.fetch_add(1, std::memory_order_relaxed);
             return;
         }
+        const u64 now = NowNs();
+        const u64 thread = ThreadTag();
         std::scoped_lock lock{m_};
         Ring& r = map_[light | group];
+        // (r3p16) fills per epoch per block: the previous epoch's count goes to the histogram when this block's first fill of a new epoch arrives
+        if (r.count_epoch != epoch_) {
+            if (r.fills_in_epoch != 0) {
+                ++fills_per_epoch_[std::min<u64>(r.fills_in_epoch, fills_per_epoch_.size() - 1)];
+            }
+            r.count_epoch = epoch_, r.fills_in_epoch = 0;
+        }
+        ++r.fills_in_epoch;
+        // where the fill lands: inside a SceneDraw (begun > ends) or between one's end and the next one's begin; on the SceneDraw thread or another; before
+        // or after the S1 kick of the newest stamped frame (epoch_ - 1)
+        const bool in_scene = begun > ends_;
+        const bool on_scene_thread = thread == scene_thread_;
+        const bool after_kick = last_pub_epoch_.load(std::memory_order_acquire) + 1 >= epoch_;
+        ++fill_where_[(in_scene ? 4 : 0) | (on_scene_thread ? 2 : 0) | (after_kick ? 1 : 0)];
         MatVersion& v = r.v[r.head];
         if (r.count == Keep) {
             r.evicted_max_epoch = std::max(r.evicted_max_epoch, v.epoch);
@@ -166,6 +196,7 @@ public:
         v.epoch = epoch_, v.seq = ++seq_, v.ring_index = ring_index, v.buffer_object = buffer_object, v.buffer_id = buffer_id;
         v.bytes.assign(static_cast<const u8*>(bytes), static_cast<const u8*>(bytes) + size);
         v.second = second;
+        v.fill_ns = now, v.fill_thread = thread, v.begun_at_fill = begun, v.ends_at_fill = ends_, v.after_kick_of_prev = after_kick;
         if (views != nullptr) {
             v.views.swap(*views);
         } else {
@@ -178,6 +209,7 @@ public:
     /// The end of SceneDraw for `fd`: fills made so far belong to its frame; later ones to the next frame
     void SceneDrawEnd(u64 fd, u64 begun = 0) {
         std::scoped_lock lock{m_};
+        ++ends_;
         frames_[frame_head_] = {fd, epoch_, begun};
         frame_head_ = (frame_head_ + 1) % frames_.size();
         ++epoch_;
@@ -285,6 +317,72 @@ public:
         std::scoped_lock lock{m_};
         return epoch_;
     }
+    /// (r3p16) the fill sequence now (a publication records it: a version with a higher sequence was filled after that publication)
+    u64 SeqNow() {
+        std::scoped_lock lock{m_};
+        return seq_;
+    }
+    void SceneDrawBegin() {
+        std::scoped_lock lock{m_};
+        scene_thread_ = ThreadTag();
+    }
+    void NotePublished(u64 epoch) {
+        u64 cur = last_pub_epoch_.load(std::memory_order_relaxed);
+        while (epoch > cur && !last_pub_epoch_.compare_exchange_weak(cur, epoch)) {
+        }
+    }
+    /// (r3p16) The publication-boundary class of a reference binding a newer version than the frame's (epoch `epoch`, published when the store's sequence
+    /// was `pub_seq`, its SceneDraw having seen `frame_begun` begins): the newer stored version whose described range hash matches `range_hash` decides.
+    ///   AfterPublication: filled after the unit was published (the legacy reference only saw it because it read the live ring later): class (a).
+    ///   NextSceneDraw: filled before the publication, but inside a later SceneDraw (its begins > the frame's): the next frame's update: class (a).
+    ///   Boundary: filled before the publication and outside any later SceneDraw (between the frame's SceneDraw end and the next begin): it may be the
+    ///             frame's own late update that the stamp left out: class (b).
+    ///   Unclear: no stored newer version matches (evicted, or the difference is not a version): class (c).
+    N1Info ClassifyNewer(u64 light, u32 group, u64 epoch, u64 range_hash, u64 pub_seq, u64 frame_begun) {
+        std::scoped_lock lock{m_};
+        N1Info out{.cls = N1Class::Unclear};
+        const auto it = map_.find(light | group);
+        if (it == map_.end()) {
+            return out;
+        }
+        const MatVersion* match = nullptr;
+        for (u32 i = 0; i < it->second.count; ++i) {
+            const MatVersion& v = it->second.v[i];
+            if (v.epoch <= epoch) {
+                continue;
+            }
+            std::vector<u8> sized(4 + v.bytes.size());
+            const u32 n = static_cast<u32>(v.bytes.size());
+            std::memcpy(sized.data(), &n, 4);
+            std::memcpy(sized.data() + 4, v.bytes.data(), n);
+            if (Core::C8::Hash64(sized.data(), sized.size()) == range_hash && (match == nullptr || v.seq < match->seq)) {
+                match = &v;
+            }
+        }
+        if (match == nullptr) {
+            return out;
+        }
+        out.version_seq = match->seq, out.version_epoch = match->epoch, out.fill_ns = match->fill_ns, out.fill_thread = match->fill_thread;
+        out.begun_at_fill = match->begun_at_fill, out.ends_at_fill = match->ends_at_fill, out.scene_thread = match->fill_thread == scene_thread_;
+        out.cls = pub_seq != 0 && match->seq > pub_seq       ? N1Class::AfterPublication
+                  : match->begun_at_fill > frame_begun        ? N1Class::NextSceneDraw
+                  : pub_seq != 0                              ? N1Class::Boundary
+                                                              : N1Class::Unclear;
+        return out;
+    }
+    nlohmann::json BoundaryReport() {
+        std::scoped_lock lock{m_};
+        nlohmann::json where = nlohmann::json::object();
+        for (u32 i = 0; i < 8; ++i) {
+            where[fmt::format("{}:{}:{}", (i & 4) != 0 ? "inside_scene_draw" : "between_scene_draws", (i & 2) != 0 ? "scene_draw_thread" : "other_thread",
+                              (i & 1) != 0 ? "after_kick_of_stamped_frame" : "before_kick_of_stamped_frame")] = fill_where_[i];
+        }
+        nlohmann::json per_epoch = nlohmann::json::object();
+        for (u32 i = 1; i < fills_per_epoch_.size(); ++i) {
+            per_epoch[i + 1 == fills_per_epoch_.size() ? fmt::format("{}+", i) : fmt::format("{}", i)] = fills_per_epoch_[i];
+        }
+        return {{"fills_by_position", where}, {"fills_per_epoch_per_block_histogram", per_epoch}, {"scene_draw_ends", ends_}};
+    }
     void Cancel() {
         std::scoped_lock lock{m_};
         map_.clear();
@@ -299,7 +397,15 @@ public:
     }
 
 private:
+    static u64 ThreadTag() {
+        return static_cast<u64>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+    }
+    std::array<u64, 8> fill_where_{};
+    std::array<u64, 6> fills_per_epoch_{};
+    u64 ends_{0}, scene_thread_{0};
+    std::atomic<u64> last_pub_epoch_{0};
     struct Ring {
+        u64 count_epoch{0}, fills_in_epoch{0};
         std::array<MatVersion, Keep> v{};
         u32 head{0}, count{0};
         bool evicted{false};
@@ -452,9 +558,30 @@ struct Publisher {
     const PublishPoint& at;
     SpotViewInput& in;
     u64 material_epoch{};
+    u64 pub_store_seq{}; ///< (r3p16) the material store's fill sequence when this publication began
     PublishWhy why{PublishWhy::Ok};
     std::unordered_map<u64, u32> cb_memo;                  // engine CB object -> block (bytes at its V# at publication)
-    std::unordered_map<u64, G::ObjectRef> refs;
+    struct RefSlot {
+        u32 stamp{};
+        u64 object{};
+        G::ObjectRef ref{};
+    };
+    struct RefTable {
+        std::vector<RefSlot> slots = std::vector<RefSlot>(4096);
+        u32 stamp{0};
+        size_t used{0};
+    };
+    static RefTable& Refs() {
+        thread_local RefTable t;
+        return t;
+    }
+    static size_t RefHash(u64 object) {
+        const u64 h = (object >> 4) * 0x9e3779b97f4a7c15ull;
+        return static_cast<size_t>(h ^ (h >> 29));
+    }
+    bool refs_stamped{false};
+    u64 ref_hits{0}, ref_misses{0}, ref_new_ticks{0};
+    u64 srv_loop_ticks{0}, sampler_loop_ticks{0}, cb_loop_ticks{0};
     struct ShaderMasks {
         std::array<u64, 2> srv{};
         u64 sampler{};
@@ -500,11 +627,45 @@ struct Publisher {
         if (object == 0) {
             return {};
         }
-        if (const auto it = refs.find(object); it != refs.end()) {
-            return it->second;
+        // (r3p16) an open-addressed table per thread (stamped per publication) in place of std::unordered_map: no node allocation per object
+        RefTable& t = Refs();
+        if (!refs_stamped) {
+            refs_stamped = true;
+            if (++t.stamp == 0) {
+                std::fill(t.slots.begin(), t.slots.end(), RefSlot{});
+                t.stamp = 1;
+            }
+            t.used = 0;
         }
+        if ((t.used + 1) * 2 > t.slots.size()) {
+            std::vector<RefSlot> old;
+            old.swap(t.slots);
+            t.slots.assign(old.size() * 2, RefSlot{});
+            for (const RefSlot& o : old) {
+                if (o.stamp == t.stamp) {
+                    size_t i = RefHash(o.object) & (t.slots.size() - 1);
+                    while (t.slots[i].stamp == t.stamp) {
+                        i = (i + 1) & (t.slots.size() - 1);
+                    }
+                    t.slots[i] = o;
+                }
+            }
+        }
+        const size_t mask = t.slots.size() - 1;
+        size_t i = RefHash(object) & mask;
+        while (t.slots[i].stamp == t.stamp) {
+            if (t.slots[i].object == object) {
+                ++ref_hits;
+                return t.slots[i].ref;
+            }
+            i = (i + 1) & mask;
+        }
+        const u64 t0 = __builtin_ia32_rdtsc();
         const G::ObjectRef r = Ref(object);
-        refs.emplace(object, r);
+        ref_new_ticks += __builtin_ia32_rdtsc() - t0;
+        ++ref_misses;
+        t.slots[i] = {t.stamp, object, r};
+        ++t.used;
         return r;
     }
     u32 AddBlock(ConstSource source, u64 object, std::vector<u8>&& bytes, u32 ring_index = ~0u, u64 version = 0, u64 id = 0) {
@@ -622,6 +783,7 @@ struct Publisher {
                                      v.buffer_id);
             in.constants[blocks[group]].owner = light;
             in.constants[blocks[group]].epoch = v.epoch;
+            in.constants[blocks[group]].store_seq_at_publication = pub_store_seq; // (r3p16: a version filled later has a higher sequence)
             objects[group] = v.buffer_object;
             C().material_selected.fetch_add(1, std::memory_order_relaxed);
         }
@@ -979,6 +1141,12 @@ bool Publisher::Run() {
                 const ShaderMasks& sm = MasksOf(shader);
                 const std::array<u64, 2> srv_mask = sm.srv;
                 const u64 sampler_mask = sm.sampler;
+                u64 tl = __builtin_ia32_rdtsc();
+                const auto lap_t = [&](u64& acc_ticks) {
+                    const u64 now = __builtin_ia32_rdtsc();
+                    acc_ticks += now - tl;
+                    tl = now;
+                };
                 for (u32 i = 0; i < 128; ++i) {
                     const u64 object = word(0x580 + st * 0x400 + i * 8);
                     const bool named = ((srv_mask[i >> 6] >> (i & 63)) & 1) != 0;
@@ -990,12 +1158,14 @@ bool Publisher::Run() {
                         c.alpha_test = c.alpha_test || (st == 1 && named);
                     }
                 }
+                lap_t(srv_loop_ticks);
                 for (u32 i = 0; i < 16; ++i) {
                     const u64 object = sampler[st * 16 + i];
                     if (object != 0 || ((sampler_mask >> i) & 1) != 0) {
                         c.bindings.push_back({.stage = st, .kind = 2, .slot = static_cast<u8>(i), .object = SlotRef(256 + st * 16 + i, object)});
                     }
                 }
+                lap_t(sampler_loop_ticks);
                 const bool masked = CbMaskOn() && sm.cb != 0;
                 cb_unknown += CbMaskOn() && sm.cb == 0 ? 1 : 0;
                 for (u32 i = 0; i < 16; ++i) {
@@ -1017,6 +1187,7 @@ bool Publisher::Run() {
                     }
                     c.bindings.push_back(b);
                 }
+                lap_t(cb_loop_ticks);
             }
             C().cb_slots_bound.fetch_add(cb_bound, std::memory_order_relaxed);
             C().cb_slots_unread_skipped.fetch_add(cb_unread, std::memory_order_relaxed);
@@ -1113,7 +1284,9 @@ std::shared_ptr<const SpotViewInput> PublishSpot(const PublishPoint& at, Publish
         SlotLedger& l = Ledger();
         in->version = {.load_epoch = l.load_epoch.load(std::memory_order_acquire), .frame = at.frame, .seq = 0, .material_epoch = epoch};
         in->view = at.view, in->slot = at.slot;
-        Publisher p{.at = at, .in = *in, .material_epoch = epoch};
+        in->scene_draws_begun_at_stamp = begun; // (r3p16: the SceneDraw begins counted when this frame's SceneDraw ended)
+        Publisher p{.at = at, .in = *in, .material_epoch = epoch, .pub_store_seq = Store().SeqNow()};
+        Store().NotePublished(epoch); // (r3p16: fills from now on land after this frame's kick)
         PublishArgs a{&p, false};
         const u64 run0 = NowNs();
         const bool guarded = Core::NativeDraw::GuardedCall([](void* v) { auto* a = static_cast<PublishArgs*>(v); a->ok = a->p->Run(); }, &a);
@@ -1123,6 +1296,10 @@ std::shared_ptr<const SpotViewInput> PublishSpot(const PublishPoint& at, Publish
             const u64 run = NowNs() - run0;
             u64 steps = 0;
             c.publish_slot_words_reused.fetch_add(p.slot_reused, std::memory_order_relaxed);
+            c.pub_ref_hits.fetch_add(p.ref_hits, std::memory_order_relaxed), c.pub_ref_misses.fetch_add(p.ref_misses, std::memory_order_relaxed);
+            c.pub_ref_new_ticks.fetch_add(p.ref_new_ticks, std::memory_order_relaxed);
+            c.pub_srv_ticks.fetch_add(p.srv_loop_ticks, std::memory_order_relaxed), c.pub_sampler_ticks.fetch_add(p.sampler_loop_ticks, std::memory_order_relaxed);
+            c.pub_cb_ticks.fetch_add(p.cb_loop_ticks, std::memory_order_relaxed);
             c.binding_classes.fetch_add(p.binding_classes, std::memory_order_relaxed);
             c.publish_slot_words_resolved.fetch_add(p.slot_resolved, std::memory_order_relaxed);
             c.publish_ref_ticks.fetch_add(p.ref_ticks, std::memory_order_relaxed);
@@ -1192,11 +1369,13 @@ void NoteMaterialConstants(u64 light_object, u32 group, u32 ring_index, u64 buff
             }
         }
     }
-    Store().Note(light_object, group, ring_index, buffer_object, GR<u64>(buffer_object + 0x10), bytes, size, group == 0 ? &views : nullptr, second);
+    Store().Note(light_object, group, ring_index, buffer_object, GR<u64>(buffer_object + 0x10), bytes, size, group == 0 ? &views : nullptr, second,
+                 Ledger().scene_draws_begun.load(std::memory_order_acquire));
 }
 void NoteSceneDrawBegin(u64) {
     if (On()) {
         Ledger().scene_draws_begun.fetch_add(1, std::memory_order_acq_rel);
+        Store().SceneDrawBegin();
     }
 }
 void NoteSceneDrawEnd(u64 fd) {
@@ -1209,6 +1388,31 @@ bool OtherMaterialBytes(u64 light, u32 group, u64 epoch, bool newer, std::vector
 }
 bool NewerMaterialMatches(u64 light, u32 group, u64 epoch, u64 range_hash) {
     return Store().NewerMatches(light, group, epoch, range_hash);
+}
+N1Info ClassifyNewerMaterial(const SpotViewInput& in, const BufferBytes& blk, u32 group, u64 range_hash) {
+    return Store().ClassifyNewer(blk.owner, group, blk.epoch, range_hash, blk.store_seq_at_publication, in.scene_draws_begun_at_stamp);
+}
+const char* N1ClassName(N1Class c) {
+    static constexpr const char* names[] = {"none", "a_after_publication", "a_next_scene_draw", "b_boundary", "c_unclear"};
+    return static_cast<size_t>(c) < std::size(names) ? names[static_cast<size_t>(c)] : "?";
+}
+u32 SealCheck(const SpotViewInput& in, u32& checked) {
+    u32 bad = 0;
+    checked = 0;
+    for (const BufferBytes& b : in.constants) {
+        if (b.shared == nullptr) {
+            continue;
+        }
+        ++checked;
+        const u64 h = G::ConstBlockHash(b.shared->bytes);
+        if (h != b.shared->hash || b.shared->bytes.size() != b.bytes.size() || G::ConstBlockHash(b.bytes) != h) {
+            ++bad;
+        }
+    }
+    return bad;
+}
+nlohmann::json MaterialBoundaryReport() {
+    return Store().BoundaryReport();
 }
 void CancelLoad() {
     Ledger().load_epoch.fetch_add(1, std::memory_order_acq_rel);
@@ -1366,6 +1570,50 @@ BuildResult BuildSpotPlan(const SpotViewInput& in, ViewPlan& out) {
     u64 constant_bytes = 0;
     u64 cnt_templ = 0, cnt_templ_diff = 0; // (r3p11) draws made from the previous draw's slots; the bindings that differed there
     u64 sets_made = 0, sets_reused = 0;    // (r3p14)
+    u64 t_shared_check = 0, t_copy = 0, t_loop = 0, t_intern_hits = 0, t_intern_misses = 0; // (r3p16, TSC)
+    bool prev_all_shared = false;
+    // (r3p16) the per-unit binding interning table (TLG_C8_VIEW_INTERN=1): binding -> its slot (open-addressed, stamped per build)
+    struct InternSlot {
+        u32 stamp{}, index{};
+    };
+    thread_local std::vector<InternSlot> intern_table(4096);
+    thread_local std::vector<Binding> intern_keys;
+    thread_local std::vector<G::SlotBinding> intern_slots;
+    thread_local u32 intern_stamp = 0;
+    if (++intern_stamp == 0) {
+        std::fill(intern_table.begin(), intern_table.end(), InternSlot{});
+        intern_stamp = 1;
+    }
+    intern_keys.clear(), intern_slots.clear();
+    const auto intern_hash = [](const Binding& b) {
+        u64 h = (u64{b.stage} | u64{b.kind} << 8 | u64{b.slot} << 16 | u64{static_cast<u8>(b.producer)} << 24 | u64{b.block} << 32) * 0x9e3779b97f4a7c15ull;
+        h = (h ^ b.object.object) * 0x9e3779b97f4a7c15ull;
+        h = (h ^ b.object.id ^ (u64{b.object.pointer_gen} << 40)) * 0x9e3779b97f4a7c15ull;
+        return static_cast<size_t>(h ^ (h >> 31));
+    };
+    const auto intern_slot_of = [&](const Binding& b) {
+        const size_t mask = intern_table.size() - 1;
+        size_t i = intern_hash(b) & mask;
+        while (intern_table[i].stamp == intern_stamp && !SameBinding(intern_keys[intern_table[i].index], b)) {
+            i = (i + 1) & mask;
+        }
+        return i;
+    };
+    const auto Interned = [&](const Binding& b) -> u32 {
+        const size_t i = intern_slot_of(b);
+        return intern_table[i].stamp == intern_stamp ? intern_table[i].index : ~0u;
+    };
+    const auto Intern = [&](const Binding& b, const G::SlotBinding& sb) {
+        if ((intern_keys.size() + 1) * 2 > intern_table.size()) {
+            intern_table.assign(intern_table.size() * 2, InternSlot{});
+            for (u32 j = 0; j < intern_keys.size(); ++j) {
+                intern_table[intern_slot_of(intern_keys[j])] = {intern_stamp, j};
+            }
+        }
+        intern_table[intern_slot_of(b)] = {intern_stamp, static_cast<u32>(intern_keys.size())};
+        intern_keys.push_back(b);
+        intern_slots.push_back(sb);
+    };
     thread_local std::vector<std::shared_ptr<const G::SlotSet>> sets;
     sets.assign(in.casters.size(), nullptr);
     std::array<u64, BuildCount> bt{}; // (r3p10) sub-phase time of this build
@@ -1409,6 +1657,12 @@ BuildResult BuildSpotPlan(const SpotViewInput& in, ViewPlan& out) {
         // the previous caster's at the same position gives the same slot and declared the same access already (same key, same stage): only the
         // differing ones are made. Equal records: the slots are the ones the full path makes.
         const SpotCaster* prev = i != 0 ? &in.casters[i - 1] : nullptr;
+        u64 tt = __builtin_ia32_rdtsc();
+        const auto lap_t = [&](u64& acc_ticks) {
+            const u64 now = __builtin_ia32_rdtsc();
+            acc_ticks += now - tt;
+            tt = now;
+        };
         const auto all_shared = [&](const SpotCaster& x) {
             for (const Binding& b : x.bindings) {
                 if (b.kind == 3 && b.block != NoBlock && (b.block >= in.constants.size() || in.constants[b.block].shared == nullptr)) {
@@ -1419,17 +1673,56 @@ BuildResult BuildSpotPlan(const SpotViewInput& in, ViewPlan& out) {
         };
         // (r3p14) a binding class with every block shared: one slot set per class per unit; a later draw of the class takes the set (its accesses were
         // declared by the first: the same keys, the same stages) and makes no slot
-        const bool set_path = SlotSetOn() && c.twin < sets.size() && all_shared(c);
+        // (r3p16) once per caster (it was evaluated up to three times a draw); the previous caster's answer is kept
+        const bool c_shared = all_shared(c);
+        const bool prev_shared = prev_all_shared;
+        prev_all_shared = c_shared;
+        lap_t(t_shared_check);
+        const bool set_path = SlotSetOn() && c.twin < sets.size() && c_shared;
         if (set_path && sets[c.twin] != nullptr) {
             d.slot_set = sets[c.twin];
             ++sets_reused;
         }
         const bool set_reused = d.slot_set != nullptr;
-        const bool templ = !set_path && prev != nullptr && prev->bindings.size() == c.bindings.size() && all_shared(c) && all_shared(*prev) &&
+        // (r3p16) TLG_C8_VIEW_INTERN=1 (default off; an experiment): every binding of an all-shared caster is interned per unit (its slot made and its
+        // access declared once); the draw's slot list is built by copying the interned slots
+        const bool intern = InternOn() && c_shared;
+        const bool templ = !set_path && !intern && prev != nullptr && prev->bindings.size() == c.bindings.size() && c_shared && prev_shared &&
                            out.draws[i - 1].desc.slots.size() == c.bindings.size();
         if (templ) {
             d.slots = out.draws[i - 1].desc.slots;
             ++cnt_templ;
+        }
+        lap_t(t_copy);
+        if (intern) {
+            d.slots.reserve(c.bindings.size());
+            for (const Binding& b : c.bindings) {
+                const u32 idx = Interned(b);
+                if (idx != ~0u) {
+                    ++t_intern_hits;
+                    d.slots.push_back(intern_slots[idx]);
+                    continue;
+                }
+                ++t_intern_misses;
+                G::SlotBinding sb{.stage = b.stage, .kind = b.kind, .slot = b.slot};
+                if (b.kind == 3) {
+                    if (b.block != NoBlock) {
+                        const BufferBytes& blk = in.constants[b.block];
+                        add({.resource_id = OwnedResourceId(in.slot, in.version.seq, b.block), .offset = 0, .size = blk.bytes.size(),
+                             .stage = StageOwned | (b.stage == 0 ? StageVertex : StagePixel), .producer = Producer::Owned});
+                        sb.cb.kind = G::ConstRange::Kind::Shared;
+                        sb.cb.block = blk.shared;
+                        sb.cb.buffer = b.object;
+                    }
+                } else {
+                    sb.object = b.object;
+                    if (b.kind == 1) {
+                        read(b.object, b.stage == 0 ? StageVertex : StagePixel, b.producer);
+                    }
+                }
+                Intern(b, sb);
+                d.slots.push_back(std::move(sb));
+            }
         }
         // owned constant blocks of this draw, 256-aligned, each block once (r3p9: the size first, then one allocation; the blocks appended)
         std::array<std::pair<u32, u32>, 40> placed{};
@@ -1451,7 +1744,7 @@ BuildResult BuildSpotPlan(const SpotViewInput& in, ViewPlan& out) {
             d.constants.reserve(total);
             d.slots.reserve(c.bindings.size());
         }
-        for (u32 k = 0; k < c.bindings.size() && !set_reused; ++k) {
+        for (u32 k = 0; k < c.bindings.size() && !set_reused && !intern; ++k) {
             const Binding& b = c.bindings[k];
             if (templ) {
                 const Binding& p = prev->bindings[k];
@@ -1515,6 +1808,7 @@ BuildResult BuildSpotPlan(const SpotViewInput& in, ViewPlan& out) {
                 d.slots.push_back(std::move(sb));
             }
         }
+        lap_t(t_loop);
         if (set_path && !set_reused) {
             d.slot_set = G::MakeSlotSet(std::move(d.slots)); // (the bindings are already in (stage, kind, slot) order: its sort keeps binding k at k)
             d.slots.clear();
@@ -1562,6 +1856,10 @@ BuildResult BuildSpotPlan(const SpotViewInput& in, ViewPlan& out) {
     cnt.build_template_draws.fetch_add(cnt_templ, std::memory_order_relaxed);
     cnt.build_add_ticks.fetch_add(add_ticks, std::memory_order_relaxed);
     cnt.slot_sets_made.fetch_add(sets_made, std::memory_order_relaxed);
+    cnt.build_copy_ticks.fetch_add(t_copy, std::memory_order_relaxed), cnt.build_shared_check_ticks.fetch_add(t_shared_check, std::memory_order_relaxed);
+    cnt.build_loop_ticks.fetch_add(t_loop, std::memory_order_relaxed);
+    cnt.build_intern_hits.fetch_add(t_intern_hits, std::memory_order_relaxed), cnt.build_intern_misses.fetch_add(t_intern_misses, std::memory_order_relaxed);
+    intern_slots.clear(); // (the draws hold their copies; release the shared blocks)
     cnt.slot_sets_reused.fetch_add(sets_reused, std::memory_order_relaxed);
     sets.clear(); // (the draws hold their sets)
     cnt.build_template_bindings_remade.fetch_add(cnt_templ_diff, std::memory_order_relaxed);
@@ -1690,6 +1988,12 @@ nlohmann::json Report() {
                           {"build_template_bindings_remade", v(c.build_template_bindings_remade)}, {"publish_template_casters_retired", v(c.publish_template_casters)},
                           {"build_add_tsc_ticks", v(c.build_add_ticks)}, {"publish_resolve_tsc_ticks", v(c.publish_ref_ticks)},
                           {"publish_slot_words_reused", v(c.publish_slot_words_reused)},
+                          {"tsc", {{"publish_srv_loop", v(c.pub_srv_ticks)}, {"publish_sampler_loop", v(c.pub_sampler_ticks)},
+                                   {"publish_cb_loop_with_copy", v(c.pub_cb_ticks)}, {"publish_ref_new", v(c.pub_ref_new_ticks)},
+                                   {"publish_ref_hits", v(c.pub_ref_hits)}, {"publish_ref_misses", v(c.pub_ref_misses)},
+                                   {"build_template_copy", v(c.build_copy_ticks)}, {"build_shared_check", v(c.build_shared_check_ticks)},
+                                   {"build_bindings_loop_incl_add", v(c.build_loop_ticks)}, {"build_intern_hits", v(c.build_intern_hits)},
+                                   {"build_intern_misses", v(c.build_intern_misses)}}},
                           {"slotset", {{"on", SlotSetOn()}, {"binding_classes", v(c.binding_classes)}, {"made", v(c.slot_sets_made)}, {"reused", v(c.slot_sets_reused)}}}, {"publish_slot_words_resolved", v(c.publish_slot_words_resolved)}}},
               {"cb_slots", {{"mask_on", CbMaskOn()}, {"bound", v(c.cb_slots_bound)}, {"unread_skipped", v(c.cb_slots_unread_skipped)},
                             {"shader_mask_empty_kept_all", v(c.cb_mask_unknown)}}}}},
