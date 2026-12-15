@@ -418,6 +418,7 @@ struct Target {
     void* c8_z{nullptr};
     bool (*c8_z_fn)(void*, Target&, u32 phase, u32 kind, u64 count, u64 first, u64 a3){nullptr};
     bool c8_model_rs{false};
+    bool c8_unmodelled{false}; // C8g: the dry decision run met a leaf it cannot model (a resource set through a special entry, or a buffer of another shape)
     u32 engine_rs{0}, engine_group{0}, native_rs{0}, native_group{0};
     // C8g (forward, render thread; null otherwise): the variant search of GenerateForward through the family (its port cache; FUN_01c822c0 on a miss, and
     // always in verify, as the reference); the engine leaf calls a run made (prologue, special entry token)
@@ -1819,11 +1820,13 @@ void ResourceSetStep(Target& t, u64 rd, u64 material, u64 special, bool shadow_o
         }
         if (t.live) {
             engine();
+        } else if (t.c8_model_rs) {
+            t.c8_unmodelled = true; // (C8g: the engine's bind with a special entry: the dry copy does not get its words)
         }
         return;
     }
-    if (!t.live && !shadow_ok) {
-        return;
+    if (!t.live && !shadow_ok && !t.c8_model_rs) { // (C8g: the dry decision models every step's bind, also in a pass with a special entry: the shadow verify's
+        return;                                     // rule is not the decision's; without it, every step of such a pass kept the copy's stale tables)
     }
     if (!(R<s32>(material + 0x1bc) != 0 || R<u64>(material + 0x48) != 0)) {
         RsStats().native.fetch_add(1, std::memory_order_relaxed); // the engine's function does nothing for this material
@@ -1839,6 +1842,8 @@ void ResourceSetStep(Target& t, u64 rd, u64 material, u64 special, bool shadow_o
         }
         if (t.live) {
             engine();
+        } else if (t.c8_model_rs) {
+            t.c8_unmodelled = true; // (C8g: the engine's bind of a buffer of another shape: not modelled)
         }
         return;
     }
@@ -6509,6 +6514,7 @@ struct C8ZRun {
     Core::C8::Pass family{Core::C8::Pass::ZPass};
     C8ZState* stats{nullptr};
     bool vertex_input{false};
+    bool per_draw_legacy{false}; // C8g pilot: a draw the backend refuses after the first native one goes legacy alone (the later draws stay native)
     u64 oc_site_indexed{0x01c76433}, oc_site_indirect{0x01c7640f};
     u32 view{0};
     std::vector<C8ZDraw> draws; // decision and verify: one per draw, in order; pilot: [0] only
@@ -6734,10 +6740,11 @@ bool C8ZHook(void* state, Target& t, u32 phase, u32 kind, u64 count, u64 first, 
             }
         }
         if (!drawn) {
-            run.native_off = true;
+            run.native_off = run.emitted == 0 || !run.per_draw_legacy;
             run.why = run.why != nullptr ? run.why : why;
             ++run.legacy;
-            return false; // (this draw and the rest of the view the legacy way)
+            return false; // (this draw and the rest of the view the legacy way; C8g per_draw_legacy after a native draw: this draw only, its legacy
+                          // draw makes the variant the backend lacked)
         }
         ++run.emitted;
         if (const G::NativeDrop drop = G::LastNativeDrop(); drop == G::NativeDrop::Image) {
@@ -7283,6 +7290,7 @@ struct C8FState {
     std::atomic<u64> missing_refusals{0};
     std::map<std::string, u64> decision_desc_differs; // (mutex) first differing field -> draws
     std::atomic<u64> decision_desc_compared{0};
+    std::atomic<u64> decision_deferred{0}, decision_unmodelled{0}; // pilot lists whose decision refusal was left to the live draws; dry runs with an unmodelled leaf
 };
 /// C8i diagnostic: the variant-relevant inputs of a description, hashed (the backend's key is internal; equal inputs give the same key)
 u64 C8FDescKey(const Core::Vkb::Graphics::DrawDesc& dd) {
@@ -7421,6 +7429,7 @@ void C8FSetup(C8ZRun& run) {
     run.family = Core::C8::Pass::Forward;
     run.stats = &C8FZ();
     run.vertex_input = true;
+    run.per_draw_legacy = true;
     run.oc_site_indexed = run.oc_site_indirect = ForwardIndexedSite;
 }
 void C8FTarget(Target& t, C8ZRun& run, const u32* role) {
@@ -7463,6 +7472,7 @@ bool C8FPass(const FPlan& plan) {
     C8ZRun& dry = t_c8_f_dry;
     dry.Reset(0, mode);
     C8FSetup(dry);
+    bool dry_unmodelled = false;
     z.decision_runs.fetch_add(1, std::memory_order_relaxed);
     {
         static const u32 role_decision = 0;
@@ -7470,7 +7480,8 @@ bool C8FPass(const FPlan& plan) {
             const FPlan* plan;
             C8ZRun* run;
             u8* base;
-        } a{&plan, &dry, copy.data()};
+            bool unmodelled;
+        } a{&plan, &dry, copy.data(), false};
         const bool was_worker = t_par_worker;
         t_par_worker = true; // (HandleLookup's worker rule: no engine call)
         t_par_lookup_failed = false;
@@ -7483,8 +7494,10 @@ bool C8FPass(const FPlan& plan) {
                 t.c8_model_rs = true;
                 C8FTarget(t, *a->run, &role_decision);
                 GenerateForward(t, *a->plan);
+                a->unmodelled = t.c8_unmodelled;
             },
             &a);
+        dry_unmodelled = a.unmodelled;
         const bool lookup_failed = t_par_lookup_failed;
         t_par_worker = was_worker;
         t_par_lookup_failed = false;
@@ -7495,6 +7508,9 @@ bool C8FPass(const FPlan& plan) {
         if (lookup_failed) {
             z.decision_lookup_pending.fetch_add(1, std::memory_order_relaxed);
             return decline("lookup_pending");
+        }
+        if (dry_unmodelled) {
+            f.decision_unmodelled.fetch_add(1, std::memory_order_relaxed);
         }
     }
     if (dry.why != nullptr) {
@@ -7525,6 +7541,12 @@ bool C8FPass(const FPlan& plan) {
                     if (f.missing_keys.size() < 4096 || f.missing_keys.contains(key)) {
                         ++f.missing_keys[key];
                     }
+                }
+                // the decision is a hint (C8g): a missing variant (the live draw's legacy twin makes it), or any refusal of a dry run that could not model a
+                // leaf, is decided at the live draws instead (the first draw refused: the whole list legacy; a later one: that draw legacy)
+                if (w == G::NativeWhy::VariantMissing || dry_unmodelled) {
+                    f.decision_deferred.fetch_add(1, std::memory_order_relaxed);
+                    break;
                 }
                 return decline(C8WhyName(w));
             }
@@ -7691,7 +7713,8 @@ nlohmann::json C8FReport() {
             most = std::max(most, n);
         }
         out["variant_missing_diagnostic"] = {{"pilot_refusals", v(f.missing_refusals)}, {"distinct_keys", f.missing_keys.size()}, {"keys_refused_again", repeated},
-                                             {"most_refusals_of_one_key", most}, {"verify_decision_vs_live_compared", v(f.decision_desc_compared)},
+                                             {"most_refusals_of_one_key", most}, {"pilot_decisions_deferred_to_live", v(f.decision_deferred)},
+                                             {"decision_runs_unmodelled", v(f.decision_unmodelled)}, {"verify_decision_vs_live_compared", v(f.decision_desc_compared)},
                                              {"verify_decision_vs_live_differs_by_field", f.decision_desc_differs}};
     }
     out["adapters"]["engine_forward_prologue"] = v(f.engine_prologue);
