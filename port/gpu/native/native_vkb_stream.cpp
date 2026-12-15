@@ -7322,6 +7322,12 @@ Check* Begin(std::span<const Target> targets, const Meta& meta, const char*& why
         s.control_run.fetch_add(1, std::memory_order_relaxed);
     }
     Check* out = c.release();
+    if (static std::atomic<u32> logged{0}; (out->meta.view & 0x60000u) == 0x60000u && logged.fetch_add(1) < 6) { // main r3m1 diagnosis
+        for (const Saved& t : out->targets) {
+            LOG_WARNING(Render_Vulkan, "c8diag outcheck begin view {:#x} image {:#x} layer {} layers {} {}x{} fmt {} queue {}", t.view_id,
+                     reinterpret_cast<u64>(static_cast<VkImage>(t.image)), t.layer, t.layers, t.width, t.height, vk::to_string(t.format), out->meta.queue);
+        }
+    }
     Put(*out, Step::Save);
     return out;
 }
@@ -7565,6 +7571,10 @@ u64 SnapshotTake(u64 view_id, bool depth, u32 queue, const char*& why) {
     if (!Describe(Target{.view_id = view_id, .depth = depth}, t, why) || t.is_buffer) {
         c_snap_refused.fetch_add(1, std::memory_order_relaxed);
         return 0;
+    }
+    if (static std::atomic<u32> logged{0}; t.view_id != 0 && logged.fetch_add(1) < 6) { // main r3m1 diagnosis
+        LOG_WARNING(Render_Vulkan, "c8diag snapshot take view {:#x} image {:#x} layer {} layers {} {}x{} fmt {} queue {}", t.view_id,
+                 reinterpret_cast<u64>(static_cast<VkImage>(t.image)), t.layer, t.layers, t.width, t.height, vk::to_string(t.format), queue);
     }
     auto job = std::make_unique<SnapJob>();
     u64 handle = 0;

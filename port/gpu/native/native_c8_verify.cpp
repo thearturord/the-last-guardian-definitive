@@ -526,6 +526,12 @@ namespace {
 /// main r3m1: reserved snapshots (SnapshotTakeInto) were shown to hold the slot as it was before the unit's draws (m6ao: pre == legacy == native end on
 /// every check; m7ao with direct snapshots: pre != native end, pre == legacy). Downstream checks therefore take direct snapshots on the worker, and the
 /// consumer waits (bounded; verify frames only) for them. TLG_C8_VERIFY_DIRECT_SNAP=0: the reserved flow.
+/// main r3m1: the worker's queue for its snapshot jobs: its scope's, else graphics (0), as the outcheck's Meta.queue on the worker (m11ao: the worker's
+/// scope is NoQueue where the snapshots are taken, while its outcheck copies carry queue 0)
+u32 WorkerQueue() {
+    const u8 q = Core::Vkb::CurrentQueue();
+    return q == Core::Vkb::NoQueue || q == Core::Vkb::UnknownQueue ? 0u : q;
+}
 bool DirectSnap() {
     static const bool v = [] { const char* e = std::getenv("TLG_C8_VERIFY_DIRECT_SNAP"); return e == nullptr || e[0] != '0'; }();
     return v;
@@ -620,7 +626,7 @@ void LegacySlotDoneFor(const SpotDecision& d, u64 dsv_view_id) {
     }
     const char* why = nullptr;
     if (DirectSnap()) { // main r3m1: a direct snapshot, in stream order here
-        const u64 h = O::SnapshotTake(dsv_view_id, true, Core::Vkb::CurrentQueue(), why);
+        const u64 h = O::SnapshotTake(dsv_view_id, true, WorkerQueue(), why);
         std::scoped_lock lock{s.m};
         bool placed = false;
         for (auto& [slot, e] : s.slots) {
@@ -641,7 +647,7 @@ void LegacySlotDoneFor(const SpotDecision& d, u64 dsv_view_id) {
     }
     // main r3m1: the worker's current queue, as the outcheck's own copies (Meta.queue); a forced queue 0 was released at another queue's submit, out of
     // stream order with the worker's draws
-    const bool ok = O::SnapshotTakeInto(handle, dsv_view_id, true, Core::Vkb::CurrentQueue(), why); // (this worker's placeholder: ahead of the light mask in stream order)
+    const bool ok = O::SnapshotTakeInto(handle, dsv_view_id, true, WorkerQueue(), why); // (this worker's placeholder: ahead of the light mask in stream order)
     fill->store(static_cast<u8>(ok ? Fill::Taken : Fill::Skipped), std::memory_order_release);
     if (!ok) {
         Skip(why != nullptr ? why : "take_into_refused");
@@ -667,7 +673,7 @@ void TakeFor(const SpotDecision& d, u64 dsv_view_id, bool pre) {
     }
     const char* why = nullptr;
     if (DirectSnap()) { // main r3m1 diagnosis: a direct snapshot made here (stream order = this call), replacing the reservation
-        const u64 h = O::SnapshotTake(dsv_view_id, true, Core::Vkb::CurrentQueue(), why);
+        const u64 h = O::SnapshotTake(dsv_view_id, true, WorkerQueue(), why);
         std::scoped_lock lock{s.m};
         for (auto& [slot, e] : s.slots) {
             if (e.token == d.token) {
@@ -684,7 +690,7 @@ void TakeFor(const SpotDecision& d, u64 dsv_view_id, bool pre) {
         }
         return;
     }
-    if (!O::SnapshotTakeInto(handle, dsv_view_id, true, Core::Vkb::CurrentQueue(), why)) {
+    if (!O::SnapshotTakeInto(handle, dsv_view_id, true, WorkerQueue(), why)) {
         Skip(why != nullptr ? fmt::format("native_end_{}", why).c_str() : "native_end_refused");
     }
 }
