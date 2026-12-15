@@ -477,7 +477,7 @@ public:
         if (!declared(d.dsv.id, d.fixed != nullptr && G::WritesDepthStencil(*d.fixed))) {
             return miss("dsv", d.dsv.id);
         }
-        for (const G::SlotBinding& s : d.slots) {
+        for (const G::SlotBinding& s : G::SlotsOf(d)) {
             if (s.kind == 1 && !declared(s.object.id, false)) {
                 return miss("srv", s.object.id);
             }

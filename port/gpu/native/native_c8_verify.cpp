@@ -25,6 +25,7 @@
 #include "native/native_debug_server.h"
 #include "native/native_render_frame.h"
 #include "native/native_vkb_objects.h" // r3g6: the atlas reader census
+#include "native/native_vkb.h"         // r3g10: CurrentQueue
 
 namespace Core::C8::Verify {
 namespace {
@@ -99,16 +100,19 @@ Role RoleOf(u64 frame) {
     return Role::None;
 }
 /// The downstream sample number d = frame / every picks the control: d % 8 == 1 ClearOne, 2 ClearZero, 3 WrongMatrix, 4 Shift, 5 RemoveCaster; 0, 6, 7 none
-enum class Control : u8 { None, ClearOne, ClearZero, WrongMatrix, Shift, RemoveCaster, Count };
-constexpr const char* ControlNames[] = {"none", "clear_one", "clear_zero", "wrong_matrix", "shift", "remove_caster"};
+/// r3g10: 6 RepeatNative: R also runs over the native slot (an A/A run: R and N see the same inputs, so any difference is the dual run's own
+/// nondeterminism: ordering, a racing kernel, an input that moved between the runs; must stay exact)
+enum class Control : u8 { None, ClearOne, ClearZero, WrongMatrix, Shift, RemoveCaster, RepeatNative, Count };
+constexpr const char* ControlNames[] = {"none", "clear_one", "clear_zero", "wrong_matrix", "shift", "remove_caster", "repeat_native"};
 static_assert(std::size(ControlNames) == static_cast<size_t>(Control::Count));
 Control ControlOf(u64 frame) {
     switch ((frame / Cfg().every) % 8) {
     case 1: return Control::ClearOne;
     case 2: return Control::ClearZero;
-    case 3: return Control::WrongMatrix;
+    case 3: return Cfg().consumer == Consumer::LightMask ? Control::WrongMatrix : Control::Shift; // r3g10: only the light mask has the matrix control
     case 4: return Control::Shift;
     case 5: return Control::RemoveCaster;
+    case 6: return Control::RepeatNative;
     default: return Control::None;
     }
 }
@@ -148,6 +152,7 @@ struct Sample {
     const char* why{};
     u32 planes{}, planes_failed{};
     std::shared_ptr<std::atomic<u8>> fill; ///< the reservation's fill state (null: taken before)
+    u64 legacy{};      ///< r3g10: the legacy snapshot's handle (its Put may have run before its Take in stream order)
     u64 probe{};       ///< (P, r3p8) the one-texel probe of the slot after the clear control (0: none)
     u32 probe_expect{}; ///< its expected bits (the clear value)
 };
@@ -353,6 +358,9 @@ void Tolerant(const O::PlaneView& v) {
     // a reservation the worker never filled: the R run saw the native slot (Put copied nothing): not a check
     if (it->second.fill != nullptr && it->second.fill->load(std::memory_order_acquire) != static_cast<u8>(Fill::Taken)) {
         it->second.aborted = true, it->second.why = "legacy_not_taken";
+    } else if (it->second.control != Control::RepeatNative && it->second.legacy != 0 && O::SnapshotPutRanUntaken(it->second.legacy)) {
+        // r3g10: taken on the CPU, but the consumer's Put was recorded first: R ran over whatever the slot held (not the legacy contents): not a check
+        it->second.aborted = true, it->second.why = "legacy_put_before_take";
     }
     if (it->second.aborted) {
         ++s.skipped[it->second.why != nullptr ? fmt::format("compare_ignored_{}", it->second.why) : std::string{"compare_ignored"}];
@@ -622,6 +630,11 @@ void LightMaskDownstream(u32 index, u64 atlas_srv_view_id, std::span<const O::Ta
 void ConsumerDownstream(Consumer consumer, u32 index, u64 atlas_srv_view_id, std::span<const O::Target> targets, DrawFn draw, void* ctx, bool matrix_control) {
     RegisterEndpoint();
     const Config& cfg = Cfg();
+    // r3g10: every copy of the dual run (the slot saves and puts, the clear, the probe, the outcheck's saves and compares) goes on the consumer's queue: the
+    // caller's QueueScope (the AO hook: its async queue). On another queue than the consumer's work they were released at the other queue's submit, out of
+    // stream order with the R / N dispatches (the uncontrolled AO differences).
+    const u8 scope_queue = Core::Vkb::CurrentQueue();
+    const u32 queue = scope_queue == Core::Vkb::NoQueue || scope_queue == Core::Vkb::UnknownQueue ? 0u : scope_queue;
     if (consumer != cfg.consumer) {
         return; // (another consumer holds this frame's reservation)
     }
@@ -681,7 +694,7 @@ void ConsumerDownstream(Consumer consumer, u32 index, u64 atlas_srv_view_id, std
         return;
     }
     const char* why = nullptr;
-    const u64 native_save = O::SnapshotTake(e.dsv_view_id, true, 0, why); // the native slot contents (the frame's), to put back
+    const u64 native_save = O::SnapshotTake(e.dsv_view_id, true, queue, why); // the native slot contents (the frame's), to put back
     if (native_save == 0) {
         Skip(why != nullptr ? why : "native_save_refused");
         drop_legacy();
@@ -691,13 +704,13 @@ void ConsumerDownstream(Consumer consumer, u32 index, u64 atlas_srv_view_id, std
     {
         std::scoped_lock lock{s.m};
         tag = s.next_tag++;
-        s.samples[tag] = Sample{.frame = f, .seq = e.seq, .slot = index, .control = e.control, .fill = e.fill};
+        s.samples[tag] = Sample{.frame = f, .seq = e.seq, .slot = index, .control = e.control, .fill = e.fill, .legacy = e.handle};
         while (s.samples.size() > 64) {
             s.samples.erase(s.samples.begin());
         }
     }
-    const O::Meta meta{.frame = f, .view = 0x30000u | index, .seq = e.seq, .control = e.control != Control::None, .tolerant = &Tolerant, .tag = tag,
-                       .restore_after = true};
+    const O::Meta meta{.frame = f, .view = 0x30000u | index, .seq = e.seq, .control = e.control != Control::None, .queue = queue, .tolerant = &Tolerant,
+                       .tag = tag, .restore_after = true};
     O::Check* const check = O::Begin(targets, meta, why);
     if (check == nullptr) {
         Skip(why != nullptr ? why : "begin_refused");
@@ -714,8 +727,8 @@ void ConsumerDownstream(Consumer consumer, u32 index, u64 atlas_srv_view_id, std
         }
         ++s.skipped[reason];
     };
-    // R: the consumer over the legacy slot
-    if (!O::SnapshotPut(e.handle, e.dsv_view_id, true, 0, 0, 0, why)) {
+    // R: the consumer over the legacy slot (RepeatNative: over the native slot too)
+    if (!O::SnapshotPut(e.control == Control::RepeatNative ? native_save : e.handle, e.dsv_view_id, true, 0, 0, queue, why)) {
         fail("put_legacy_refused");
     } else if (!draw(ctx, false)) {
         fail("draw_failed_reference");
@@ -724,17 +737,17 @@ void ConsumerDownstream(Consumer consumer, u32 index, u64 atlas_srv_view_id, std
     // N: the consumer over the native slot; a control changes the slot or the lookup on purpose (N only)
     const s32 shift = e.control == Control::Shift ? cfg.shift : 0;
     bool restore = shift != 0;
-    if (!O::SnapshotPut(native_save, e.dsv_view_id, true, shift, 0, 0, why)) {
+    if (!O::SnapshotPut(native_save, e.dsv_view_id, true, shift, 0, queue, why)) {
         fail("put_native_refused");
     }
     if (ok && (e.control == Control::ClearOne || e.control == Control::ClearZero)) {
         restore = true;
         const float value = e.control == Control::ClearOne ? 1.0f : 0.0f;
-        if (!O::ImageClearDepth(e.dsv_view_id, value, 0, why)) {
+        if (!O::ImageClearDepth(e.dsv_view_id, value, queue, why)) {
             fail("clear_refused");
         } else {
             // (P, r3p8) self-check: one texel of the slot image right after the clear (stream order: before the N draws); the compare reads it back
-            const u64 probe = O::ImageProbeTexel(e.dsv_view_id, 32768, 32768, 0, why);
+            const u64 probe = O::ImageProbeTexel(e.dsv_view_id, 32768, 32768, queue, why);
             std::scoped_lock lock{s.m};
             if (auto it = s.samples.find(tag); it != s.samples.end()) {
                 it->second.probe = probe;
@@ -749,7 +762,7 @@ void ConsumerDownstream(Consumer consumer, u32 index, u64 atlas_srv_view_id, std
         fail("draw_failed_native");
     }
     O::Finish(check); // (N; the targets get S0 back: the real call runs on unchanged targets)
-    if (restore && !O::SnapshotPut(native_save, e.dsv_view_id, true, 0, 0, 0, why)) {
+    if (restore && !O::SnapshotPut(native_save, e.dsv_view_id, true, 0, 0, queue, why)) {
         LOG_ERROR(Render_Vulkan, "c8 verify: the native slot could not be put back after the {} control ({})", ControlNames[static_cast<size_t>(e.control)],
                   why != nullptr ? why : "?");
         fail("restore_after_control_refused");

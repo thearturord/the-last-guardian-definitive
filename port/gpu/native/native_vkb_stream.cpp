@@ -7446,6 +7446,7 @@ std::map<u64, Snap> snaps;  ///< (O().mutex)
 u64 next_snap = 1;          ///< (O().mutex)
 /// r3g9: reservations freed before their Take was made (the consumer used and dropped them first: its Put copied nothing), so a late Take can say so
 std::deque<u64> freed_untaken; ///< (O().mutex) bounded
+std::deque<u64> put_untaken;   ///< r3g10 (O().mutex) bounded: snapshots a Put ran from before their Take
 std::atomic<u64> c_snap_taken{0}, c_snap_put{0}, c_snap_refused{0}, c_snap_freed{0}, c_snap_unrecorded{0}, c_snap_reserved{0}, c_snap_put_untaken{0},
     c_snap_cleared{0};
 /// Frees dropped snapshots whose GPU work is done (O().mutex held)
@@ -7482,6 +7483,10 @@ struct SnapJob final : Job {
             const auto it = snaps.find(handle);
             if (it == snaps.end() || !it->second.taken) {
                 c_snap_put_untaken.fetch_add(1, std::memory_order_relaxed);
+                put_untaken.push_back(handle); // r3g10: this Put ran before its Take in stream order (the consumer saw no legacy contents)
+                if (put_untaken.size() > 256) {
+                    put_untaken.pop_front();
+                }
                 if (it != snaps.end()) {
                     --it->second.pending;
                 }
@@ -7599,6 +7604,11 @@ u64 SnapshotReserve(u64 view_id, bool depth, const char*& why) {
     NoteHighWater(s);
     c_snap_reserved.fetch_add(1, std::memory_order_relaxed);
     return handle;
+}
+bool SnapshotPutRanUntaken(u64 handle) {
+    State& s = O();
+    std::scoped_lock lock{s.mutex};
+    return std::find(put_untaken.begin(), put_untaken.end(), handle) != put_untaken.end();
 }
 bool SnapshotTakeInto(u64 handle, u64 view_id, bool depth, u32 queue, const char*& why) {
     State& s = O();

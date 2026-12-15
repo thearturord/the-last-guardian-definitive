@@ -43,6 +43,7 @@
 #include "common/thread.h"
 #include "tlg_settings.h"
 #include <deque>
+#include <map>
 #include <filesystem>
 #include "common/path_util.h"
 #include "native/native_vkb.h"
@@ -120,7 +121,7 @@ using Util::Mix;
 // r3g5 H1: every engine-object read of this file goes through Rd (and the few raw reads note themselves): counted when the thread is inside the C8 guard
 // (View::NoGuestReadScope: the unit's producer, or a tagged job's Prepare / Run), one thread-local test otherwise
 // r3g8 port handles: while a native draw with a PortDraw records on this thread (PortScope), Rd serves the words of the objects its resolver copied
-constexpr u32 PortWindow = 0x1c0; ///< bytes copied per engine object (every field the record path reads: views to + 0x84, resources and buffers to + 0x1a4)
+constexpr u32 PortWindow = 0x440; ///< bytes copied per engine object (views to + 0x84, resources and buffers to + 0x1a4; r3g10: shaders to + 0x428, input layouts to + 0x434)
 thread_local const PortDraw* t_port = nullptr;
 std::atomic<u64> c_port_miss{0}; ///< Rd of an object or offset the draw's resolver did not copy (then read from the engine, counted by Reads)
 const u8* PortWords(u64 object);
@@ -285,11 +286,18 @@ struct Variant {
 // r3g8 port handles (see PortResolver in the header)
 struct PortObject {
     u64 object{}, id{};
+    u32 gen{}; ///< r3g10: ObjectPointerGen when copied (the canonical record's generation of a port draw: as at publication)
     std::array<u8, PortWindow> words{};
 };
+struct PortDraw;
 struct PortUnit {
     std::deque<PortObject> objects;                       ///< (stable addresses) the copies, in the order taken
     std::unordered_map<u64, const PortObject*> index;     ///< by engine object pointer
+    // r3g10: the resolver's memo (a UnitMemo: freshness, shader bits, fetch gate, variant key, across the unit's descriptions) and the port draws by
+    // description words (every word the checks, the variant, the elements and the flat layouts depend on): an equal description reuses its PortDraw
+    std::shared_ptr<void> memo;
+    std::map<std::vector<u64>, std::shared_ptr<const PortDraw>> draws;
+    u64 draw_hits{}, draw_misses{};
 };
 struct PortDraw {
     std::shared_ptr<const PortUnit> unit;
@@ -300,9 +308,17 @@ struct PortDraw {
     /// read then); BindStage's flat walk reads it instead of building st.live
     std::array<std::shared_ptr<const Core::NativeDraw::UserLayout>, 2> flat;
 };
-std::atomic<u64> c_port_flat_resolved{0}, c_port_flat_bound{0};
+std::atomic<u64> c_port_flat_resolved{0}, c_port_flat_bound{0}, c_port_draw_hits{0};
 namespace {
 thread_local const PortObject* t_port_last = nullptr;
+const PortObject* PortFind(u64 object) {
+    if (t_port == nullptr || object == 0) {
+        return nullptr;
+    }
+    const auto& index = t_port->unit->index;
+    const auto it = index.find(object);
+    return it != index.end() ? it->second : nullptr;
+}
 const u8* PortWords(u64 object) {
     if (t_port == nullptr || object == 0) {
         return nullptr;
@@ -2661,9 +2677,10 @@ u64 GuardedObject(u64 object) {
 const SlotBinding* FindSlot(const DrawDesc& in, u32 stage, u32 kind, u32 slot) {
     using Key = std::tuple<u32, u32, u32>;
     const Key key{stage, kind, slot};
-    const auto it = std::lower_bound(in.slots.begin(), in.slots.end(), key,
+    const std::vector<SlotBinding>& slots = SlotsOf(in); // r3g10
+    const auto it = std::lower_bound(slots.begin(), slots.end(), key,
                                      [](const SlotBinding& s, const Key& k) { return Key{s.stage, s.kind, s.slot} < k; });
-    return it != in.slots.end() && it->stage == stage && it->kind == kind && it->slot == slot ? &*it : nullptr;
+    return it != slots.end() && it->stage == stage && it->kind == kind && it->slot == slot ? &*it : nullptr;
 }
 /// C8b: TargetViews' array of a description (slots past the count empty; slot 7: the target-7 object)
 std::array<u64, 8> ViewsOf(const DrawDesc& in) {
@@ -2990,7 +3007,7 @@ bool DecodeFromDesc(const DrawDesc& in, const Variant& v, Decoded& d, NativeWhy&
             return false;
         }
     }
-    for (const SlotBinding& s : in.slots) { // the AA jitter: the pixel stage's shader resource slots, by slot
+    for (const SlotBinding& s : SlotsOf(in)) { // the AA jitter: the pixel stage's shader resource slots, by slot
         if (s.stage == 1 && s.kind == 1) {
             d.srv.push_back({s.slot, GuardedObject(s.object.object)});
         }
@@ -3027,7 +3044,15 @@ void Canonical(const Decoded& d, const Variant& v, const VkbVulkan::FixedState& 
     r.binding_count = 0;
     r.overflow = false;
     const auto id_of = [](u64 object) -> u64 { return object != 0 ? Rd<u64>(object, 0x10) : 0; };
-    const auto gen_of = [](u64 object) -> u64 { return object != 0 ? Core::Vkb::ObjectPointerGen(object) : 0; };
+    const auto gen_of = [](u64 object) -> u64 { // r3g10: a port draw's generations as copied at publication (not the live table)
+        if (object == 0) {
+            return 0;
+        }
+        if (const PortObject* o = PortFind(object); o != nullptr) {
+            return o->gen;
+        }
+        return Core::Vkb::ObjectPointerGen(object);
+    };
     const auto add = [&](u32 slot, BindKind kind, u64 handle, u64 generation, u64 offset, u64 size) {
         (void)r.AddBinding(Core::C8::Binding{static_cast<u16>(slot), static_cast<u8>(kind), handle, generation, offset, size}); // (past MaxBindings: overflow)
     };
@@ -6006,10 +6031,14 @@ u64 VariantKeyFrom(const DrawDesc& in) {
         ref(r);
     }
     ref(in.dsv);
-    for (const SlotBinding& b : in.slots) {
-        if (b.kind == 1) {
-            w.push_back(u64{b.stage} << 16 | b.slot);
-            ref(b.object);
+    if (in.slot_set) { // r3g10: a shared slot set is immutable: its identity stands for its words
+        w.push_back(reinterpret_cast<u64>(in.slot_set.get())), w.push_back(in.slot_set->hash);
+    } else {
+        for (const SlotBinding& b : SlotsOf(in)) {
+            if (b.kind == 1) {
+                w.push_back(u64{b.stage} << 16 | b.slot);
+                ref(b.object);
+            }
         }
     }
     u64 h = 0xcbf29ce484222325ull;
@@ -6144,7 +6173,7 @@ bool CheckDescNative(const DrawDesc& in, NativeWhy& why) {
     for (u32 cb = 0; fresh && cb < 8; ++cb) {
         fresh = (cb < 7 && cb >= in.rtv_count) || Fresh(in.rtv[cb], StaleRef::Rtv);
     }
-    for (const SlotBinding& s : in.slots) {
+    for (const SlotBinding& s : SlotsOf(in)) {
         fresh = fresh && (s.kind == 3 ? s.cb.kind != ConstRange::Kind::Engine || Fresh(s.cb.buffer, StaleRef::Cb)
                                       : Fresh(s.object, s.kind == 2 ? StaleRef::Sampler : StaleRef::Srv));
     }
@@ -6263,7 +6292,7 @@ void NativeWords(const DrawDesc& in, std::array<u64, 12>& w) {
     w[10] = t;
     // the shader resource views by class only (VariantKeyCore reads ObjectClassMemo of each one; a texture of the same class keeps the variant), by slot
     u64 v = 0x84222325ull;
-    for (const SlotBinding& b : in.slots) {
+    for (const SlotBinding& b : SlotsOf(in)) {
         if (b.kind == 1) {
             v = (v ^ (u64{b.stage} << 16 | b.slot)) * 0x100000001b3ull;
             v = (v ^ ObjectClassMemo(b.object.object)) * 0x100000001b3ull;
@@ -6488,7 +6517,7 @@ nlohmann::json PortReport() {
     return {{"on", PortHandlesOn()}, {"resolved", c_port_resolved.load(std::memory_order_relaxed)}, {"objects_copied", c_port_objects.load(std::memory_order_relaxed)},
             {"draws", c_port_draws.load(std::memory_order_relaxed)}, {"word_misses", c_port_miss.load(std::memory_order_relaxed)},
             {"variant_gone", c_port_variant_gone.load(std::memory_order_relaxed)}, {"refused_at_resolve", refused},
-            {"flat_stages_resolved", c_port_flat_resolved.load(std::memory_order_relaxed)}, {"flat_stages_bound", c_port_flat_bound.load(std::memory_order_relaxed)}};
+            {"draw_cache_hits", c_port_draw_hits.load(std::memory_order_relaxed)}, {"flat_stages_resolved", c_port_flat_resolved.load(std::memory_order_relaxed)}, {"flat_stages_bound", c_port_flat_bound.load(std::memory_order_relaxed)}};
 }
 nlohmann::json NativePathReport() {
     nlohmann::json all = nlohmann::json::object(), worker = nlohmann::json::object();
@@ -6504,6 +6533,23 @@ nlohmann::json NativePathReport() {
             {"submit_failed", c_native_submit_failed.load(std::memory_order_relaxed)}, {"unit_memo", memo},
             {"shared_blocks", {{"decoded", c_shared_blocks_bound.load(std::memory_order_relaxed)}, {"hash_known_binds", c_owned_hash_known.load(std::memory_order_relaxed)}}},
             {"port", PortReport()}};
+}
+std::shared_ptr<const SlotSet> MakeSlotSet(std::vector<SlotBinding> slots) {
+    std::stable_sort(slots.begin(), slots.end(), [](const SlotBinding& a, const SlotBinding& b) {
+        return std::tie(a.stage, a.kind, a.slot) < std::tie(b.stage, b.kind, b.slot);
+    });
+    auto set = std::make_shared<SlotSet>();
+    u64 h = 0xcbf29ce484222325ull;
+    const auto mix = [&](u64 w) { h = (h ^ w) * 0x100000001b3ull; };
+    for (const SlotBinding& b : slots) {
+        mix(u64{b.stage} | u64{b.kind} << 8 | u64{b.slot} << 16 | u64{static_cast<u8>(b.cb.kind)} << 24);
+        mix(b.object.object), mix(b.object.id), mix(b.object.pointer_gen);
+        mix(b.cb.offset | u64{b.cb.size} << 32), mix(b.cb.buffer.object), mix(b.cb.buffer.id), mix(b.cb.buffer.pointer_gen);
+        mix(reinterpret_cast<u64>(b.cb.block.get()));
+    }
+    set->slots = std::move(slots);
+    set->hash = h;
+    return set;
 }
 bool PortHandlesOn() {
     static const bool on = [] { const char* e = std::getenv("TLG_C8_PORT_HANDLES"); return e != nullptr && e[0] == '1'; }();
@@ -6528,6 +6574,54 @@ bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
     if (!PortHandlesOn()) {
         return refuse(NativeWhy::Unsupported);
     }
+    PortUnit& unit = *unit_;
+    // r3g10: an equal description (every word its checks, variant, elements and flat layouts depend on) reuses the unit's PortDraw: no check, no read
+    thread_local std::vector<u64> words;
+    words.clear();
+    const auto ref = [&](const ObjectRef& r) { words.push_back(r.object), words.push_back(r.id), words.push_back(r.pointer_gen); };
+    words.push_back(u64{desc.kind} | u64{desc.rtv_count} << 8 | u64{desc.vertex_count} << 16 | u64{desc.index.format} << 24 | u64{desc.index.type} << 40 |
+                    u64{desc.args_offset & 3} << 48);
+    ref(desc.index.view), ref(desc.args), ref(desc.vs), ref(desc.ps);
+    words.push_back(desc.fetch), words.push_back(desc.input_layout), words.push_back(reinterpret_cast<u64>(desc.fixed));
+    for (u32 i = 0; i < static_cast<u32>(desc.vertex_count) && i < desc.vertex.size(); ++i) {
+        ref(desc.vertex[i].buffer);
+        words.push_back(u64{desc.vertex[i].slot}), words.push_back(u64{desc.vertex[i].offset} << 32 | desc.vertex[i].stride);
+    }
+    for (const ObjectRef& r : desc.rtv) {
+        ref(r);
+    }
+    ref(desc.dsv);
+    if (desc.slot_set) { // (the shared set's identity; its objects were copied when it was first resolved)
+        words.push_back(reinterpret_cast<u64>(desc.slot_set.get())), words.push_back(desc.slot_set->hash);
+    } else {
+        for (const SlotBinding& b : SlotsOf(desc)) {
+            words.push_back(u64{b.stage} | u64{b.kind} << 8 | u64{b.slot} << 16 | u64{static_cast<u8>(b.cb.kind)} << 24);
+            ref(b.kind == 3 ? b.cb.buffer : b.object);
+        }
+    }
+    if (const auto it = unit.draws.find(words); it != unit.draws.end()) {
+        ++unit.draw_hits;
+        c_port_draw_hits.fetch_add(1, std::memory_order_relaxed);
+        desc.port = it->second;
+        c_port_resolved.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    ++unit.draw_misses;
+    // the checks of a new description with the unit's memo (each distinct object validated once, shader bits, fetch gate and variant key once)
+    if (!unit.memo) {
+        auto m = std::make_shared<UnitMemo>();
+        m->epoch = 1;
+        unit.memo = m;
+    }
+    struct MemoSwap {
+        UnitMemo* prev;
+        explicit MemoSwap(UnitMemo* m) : prev(t_unit_memo) {
+            t_unit_memo = m;
+        }
+        ~MemoSwap() {
+            t_unit_memo = prev;
+        }
+    } memo_swap{static_cast<UnitMemo*>(unit.memo.get())};
     Variant* v = nullptr;
     u64 key = 0;
     {
@@ -6554,7 +6648,6 @@ bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
         flat[st->index & 1] = std::move(layout);
         c_port_flat_resolved.fetch_add(1, std::memory_order_relaxed);
     }
-    PortUnit& unit = *unit_;
     bool ok = true;
     const auto copy = [&](u64 object) -> const PortObject* {
         object = GuardedObject(object);
@@ -6573,6 +6666,7 @@ bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
         o.object = object;
         std::memcpy(o.words.data(), reinterpret_cast<const void*>(object), PortWindow);
         std::memcpy(&o.id, o.words.data() + 0x10, 8);
+        o.gen = Core::Vkb::ObjectPointerGen(object);
         unit.index.emplace(object, &o);
         c_port_objects.fetch_add(1, std::memory_order_relaxed);
         return &o;
@@ -6590,12 +6684,13 @@ bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
         view(desc.rtv[cb].object);
     }
     view(desc.dsv.object);
+    copy(desc.vs.object), copy(desc.ps.object), copy(desc.fetch), copy(desc.input_layout); // r3g10: the late describe's identity words
     copy(desc.index.view.object);
     copy(desc.args.object);
     for (u32 i = 0; i < static_cast<u32>(desc.vertex_count) && i < desc.vertex.size(); ++i) {
         copy(desc.vertex[i].buffer.object);
     }
-    for (const SlotBinding& b : desc.slots) {
+    for (const SlotBinding& b : SlotsOf(desc)) {
         if (b.kind == 1) {
             view(b.object.object);
         } else if (b.kind == 2) {
@@ -6623,6 +6718,7 @@ bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
             pd->elements.push_back(e);
         }
     }
+    unit.draws.emplace(words, pd);
     desc.port = std::move(pd);
     c_port_resolved.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -6926,7 +7022,16 @@ bool DescribeNative(const DrawDesc& desc, Core::C8::DrawRecord& out) {
     u64 key = 0;
     NativeWhy why = NativeWhy::Unsupported;
     const ForgetNative forget{t_probe}; // (the spans point into the caller's description: cleared on every exit)
-    if (!CanDrawNativeLocked(desc, v, key, why) || !DecodeFromDesc(desc, *v, t_probe, why)) {
+    // r3g10: a port draw is described from its publication: its variant and key, and every object word and generation from the port copies (a late
+    // describe then gives the record the engine path gave at publication, whatever the engine objects hold now)
+    const PortDraw* const port = PortHandlesOn() ? desc.port.get() : nullptr;
+    const PortScope port_scope{port};
+    if (port != nullptr) {
+        v = const_cast<Variant*>(static_cast<const Variant*>(port->variant)), key = port->key;
+        if (v == nullptr || !v->ok || v->record || !DecodeFromDesc(desc, *v, t_probe, why)) {
+            return false;
+        }
+    } else if (!CanDrawNativeLocked(desc, v, key, why) || !DecodeFromDesc(desc, *v, t_probe, why)) {
         return false;
     }
     Canonical(t_probe, *v, *desc.fixed, key, desc.fixed_key, out); // section 10 order; owned bytes from the description

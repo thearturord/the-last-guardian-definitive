@@ -606,6 +606,8 @@ void Skip(const char* why);
 /// Put: the snapshot into `view_id`'s image (same format, extent and layers, else false), shifted by (dx, dy) texels (a control: the uncovered strip keeps what the
 /// image held). Both aspects of a depth-stencil image.
 [[nodiscard]] bool SnapshotPut(u64 handle, u64 view_id, bool depth, s32 dx, s32 dy, u32 queue, const char*& why);
+/// r3g10: a Put of this snapshot ran (on the GPU timeline's recording) before its Take was made: it copied nothing (the reader saw what the image held)
+[[nodiscard]] bool SnapshotPutRanUntaken(u64 handle);
 /// The snapshot was taken from the image `view_id` resolves to now (same Vulkan image, mip and first layer)
 [[nodiscard]] bool SnapshotSameImage(u64 handle, u64 view_id, bool depth);
 void SnapshotDrop(u64 handle);

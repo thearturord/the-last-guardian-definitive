@@ -82,6 +82,13 @@ struct VertexBinding {
     ObjectRef buffer{};
     u32 stride{}, offset{};
 };
+/// C8 rev3 r3g10: an immutable binding list shared by the draws that bind the same slots (MakeSlotSet sorts it and hashes it once). A DrawDesc with
+/// `slot_set` set has an empty `slots`; every reader goes through SlotsOf. Records are those of the same list held in `slots`.
+struct SlotSet {
+    std::vector<SlotBinding> slots; ///< sorted by (stage, kind, slot)
+    u64 hash{};                     ///< over every field the backend reads (objects, ids, generations, constant ranges and block pointers)
+};
+[[nodiscard]] std::shared_ptr<const SlotSet> MakeSlotSet(std::vector<SlotBinding> slots);
 struct PortDraw; ///< r3g8: a description's port handles (PortResolver; opaque)
 struct PortUnit;
 struct DrawDesc {
@@ -100,7 +107,8 @@ struct DrawDesc {
     u32 rtv_count{};
     std::array<ObjectRef, 8> rtv{}; ///< slot 7: the target-7 object
     ObjectRef dsv{};
-    std::vector<SlotBinding> slots; ///< sorted by (stage, kind, slot): every slot the stages read and every SRV slot their masks name
+    std::vector<SlotBinding> slots; ///< sorted by (stage, kind, slot): every slot the stages read and every SRV slot their masks name (empty with slot_set)
+    std::shared_ptr<const SlotSet> slot_set; ///< r3g10: set: the shared list in place of `slots` (read through SlotsOf)
     std::vector<u8> constants;
     /// r3g8 (TLG_C8_PORT_HANDLES=1): set by PortResolver::Resolve at publication. When present (and the switch on) the record path uses it instead of the engine
     /// objects: the variant, the input elements and port-owned copies of every referenced object's words; no engine-object read, no pointer-generation check.
@@ -114,6 +122,10 @@ struct DrawDesc {
         slots = std::move(keep_slots), constants = std::move(keep_constants);
     }
 };
+/// r3g10: the description's binding list (the shared slot set when there is one)
+[[nodiscard]] inline const std::vector<SlotBinding>& SlotsOf(const DrawDesc& d) {
+    return d.slot_set ? d.slot_set->slots : d.slots;
+}
 /// Refusal reasons of DrawNative / CanDrawNative (graphics report "native.refused")
 /// C8d (P-A7) FetchMissing: an input layout with no fetch shader for the vertex shader yet (the captured path's fetch gate: the engine makes it at a captured draw),
 /// or a fetch object other than the one the vertex shader has now (Core::NativeDraw::FetchObjectFor)
