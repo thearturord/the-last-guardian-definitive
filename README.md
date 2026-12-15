@@ -12,6 +12,14 @@
 
 <p align="center"><i>A fan project, by fans, for fans.</i></p>
 
+### Bazzite iGPU experiment
+
+After building this branch, run `./run_bazzite_igpu.sh` to try both settings together.
+`TLG_JOB_BLOCKED_SLEEP=1` lets idle workers sleep while one watches blocked jobs.
+`TLG_SR2_EDGE=1` orders Trico's attachment queries after the game resets their table.
+Use `./run_tlg.sh` without these environment variables for the original defaults.
+The performance benefit can vary with CPU wake latency and the power budget shared by the CPU and GPU.
+
 An unofficial Windows and Linux PC port of The Last Guardian (PS4). The game code runs natively on
 your CPU. The graphics still go through a translation layer based on the shadPS4 emulator. It adds
 DLSS and FSR, frame generation, ultrawide support, an optional texture pack, an in-game graphics menu
