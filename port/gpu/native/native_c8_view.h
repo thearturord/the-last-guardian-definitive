@@ -199,7 +199,7 @@ struct SpotViewInput {
     std::vector<ExternalOp> external;
     SideEffects effects{};
     u32 unproven{0};
-    u64 bytes_hash{0}; ///< Hash of the published content (InputHash) taken at publication
+    u64 bytes_hash{0}; ///< Hash of the published content (InputHash) taken at publication; 0 when PublishPoint::fingerprint was false
     u64 view_cb_object{0}; ///< (r3p8) the per-view constants buffer object at publication (rd+0x2910+0x2b0; identity only: the outcheck's matrix control)
 };
 [[nodiscard]] u64 InputHash(const SpotViewInput& in);
@@ -235,6 +235,7 @@ struct PublishPoint {
     u32 view_type{};
     std::span<const ScanBatch> batches;
     std::span<const ScanStep> steps;
+    bool fingerprint{true}; ///< (r3p9) take SpotViewInput::bytes_hash (InputHash over every copied byte); false: 0 (no later check reads it)
 };
 enum class PublishWhy : u8 {
     Ok, Off, NoFrameEpoch, FrameState, LoadCancelled, SpecialStage, Unlearned, ResourceSet, Group, MaterialMissing, MaterialEvicted, MaterialIdentity,

@@ -39,6 +39,9 @@ struct Counters {
     std::array<std::atomic<u64>, 8> const_by_source{};
     std::atomic<u64> const_last_address{0}, const_last_size{0};
     std::atomic<u64> builds{0}, build_failed{0}, built_draws{0};
+    // (r3p9) publication / build cost: resource-set blocks made and reused (same bytes as the previous one), group CBs copied from the cached source instead of
+    // the frame ring, the plan's accesses before and after the merge, the plan's owned constant bytes
+    std::atomic<u64> rs_blocks{0}, rs_reused{0}, const_cached_instead_of_frame_ring{0}, plan_accesses_raw{0}, plan_accesses{0}, plan_constant_bytes{0};
     std::array<std::atomic<u64>, static_cast<size_t>(AdmitWhy::Count)> admit{};
 };
 Counters& C() {
@@ -291,10 +294,19 @@ struct Hasher {
     void Add(const T& v) {
         h = Core::C8::Hash64(&v, sizeof(T), h);
     }
+    /// (r3p9) bulk bytes 8 at a time (the byte-wise FNV of Hash64 cost ~4 cycles a byte: the publication's and the plan's constant bytes dominated)
     void Bytes(const std::vector<u8>& b) {
         Add(b.size());
-        if (!b.empty()) {
-            h = Core::C8::Hash64(b.data(), b.size(), h);
+        const u8* p = b.data();
+        size_t n = b.size();
+        for (; n >= 8; p += 8, n -= 8) {
+            u64 w;
+            std::memcpy(&w, p, 8);
+            h = (h ^ w) * 0x9e3779b97f4a7c15ull;
+            h ^= h >> 29;
+        }
+        for (; n != 0; ++p, --n) {
+            h = (h ^ *p) * 0x100000001b3ull;
         }
     }
     void Ref(const G::ObjectRef& r) {
@@ -305,12 +317,12 @@ struct Hasher {
     }
 };
 
-std::shared_ptr<const SpotViewInput> Seal(std::unique_ptr<SpotViewInput> in) {
+std::shared_ptr<const SpotViewInput> Seal(std::unique_ptr<SpotViewInput> in, bool fingerprint = true) {
     u64 bytes = 0;
     for (const BufferBytes& b : in->constants) {
         bytes += b.bytes.size();
     }
-    in->bytes_hash = InputHash(*in);
+    in->bytes_hash = fingerprint ? InputHash(*in) : 0; // (r3p9: only where a later check compares it: the delayed-worker sample, verify, outcheck)
     Counters& c = C();
     const u64 live = c.live_inputs.fetch_add(1, std::memory_order_relaxed) + 1;
     c.live_bytes.fetch_add(bytes, std::memory_order_relaxed);
@@ -375,6 +387,20 @@ struct Publisher {
     PublishWhy why{PublishWhy::Ok};
     std::unordered_map<u64, u32> cb_memo;                  // engine CB object -> block (bytes at its V# at publication)
     std::unordered_map<u64, G::ObjectRef> refs;
+    struct ShaderMasks {
+        std::array<u64, 2> srv{};
+        u64 sampler{};
+    };
+    std::unordered_map<u64, ShaderMasks> masks; // (r3p9) per shader object: its SRV / sampler masks, read once per publication
+    u32 last_rs_block{NoBlock};                 // (r3p9) the newest resource-set block (a step with the same bytes reuses it)
+    const ShaderMasks& MasksOf(u64 shader) {
+        const auto [it, inserted] = masks.try_emplace(shader);
+        if (inserted) {
+            it->second.srv = Core::NativeDraw::UsedSlotsOf(shader, 19);
+            it->second.sampler = Core::NativeDraw::UsedSlotsOf(shader, 21)[0];
+        }
+        return it->second;
+    }
 
     bool Fail(PublishWhy w) {
         why = w;
@@ -398,8 +424,10 @@ struct Publisher {
         in.constants.push_back(std::move(b));
         return static_cast<u32>(in.constants.size() - 1);
     }
-    /// The bytes an engine constant buffer object presents to the GPU now: [V# base (+0x60, +0x64 low byte), + size (+0x180))
-    u32 CopyCb(u64 object, ConstSource source) {
+    /// The bytes an engine constant buffer object presents to the GPU now: [V# base (+0x60, +0x64 low byte), + size (+0x180)). `cached`: guest memory that
+    /// holds the same bytes now (the group's staged double buffer ParPublishGroups copied the frame-ring block from on this thread): read instead of the
+    /// frame ring (device memory, uncached for the CPU)
+    u32 CopyCb(u64 object, ConstSource source, u64 cached = 0) {
         if (const auto it = cb_memo.find(object); it != cb_memo.end()) {
             return it->second;
         }
@@ -443,7 +471,13 @@ struct Publisher {
             C().pass_object_vsharp_differs.fetch_add(1, std::memory_order_relaxed); // (the writer 0x01e03e40 targets + 0x30; the draw reads the V#)
         }
         std::vector<u8> bytes(size);
-        GCopy(bytes.data(), address, size);
+        u64 from = address;
+        if (cached != 0 && Core::Vkb::ConstantHostRange(address, size) == Core::Vkb::HostRange::FrameRing &&
+            Core::Vkb::ConstantHostRange(cached, size) == Core::Vkb::HostRange::GuestMemory) {
+            from = cached;
+            c.const_cached_instead_of_frame_ring.fetch_add(1, std::memory_order_relaxed);
+        }
+        GCopy(bytes.data(), from, size);
         const u32 block = AddBlock(source, object, std::move(bytes));
         cb_memo.emplace(object, block);
         return block;
@@ -607,7 +641,8 @@ bool Publisher::Run() {
             put64(0x1f0, 0);
             if (uploader != 0) {
                 // the group CB as ParPublishGroups published it for this frame (the render-order point the engine's own group bind occupies)
-                const u32 block = CopyCb(level.g340, ConstSource::Group);
+                // (r3p9) its bytes are the uploader's node value ParPublishGroups made the block from (guest memory) when the block is in the frame ring
+                const u32 block = CopyCb(level.g340, ConstSource::Group, GR<u64>(GR<u64>(uploader)));
                 if (block == NoBlock) {
                     return false;
                 }
@@ -707,7 +742,15 @@ bool Publisher::Run() {
                             std::memcpy(stage.data(), matrices.data(), n * 16);
                         }
                         const u32 size = GR<u32>(rs_buffer + 0x180);
-                        const u32 block = AddBlock(ConstSource::ResourceSet, rs_buffer, std::vector<u8>(stage.begin(), stage.begin() + size));
+                        // (r3p9) one block per distinct content: a step whose staging bytes equal the newest block's reuses it (the draws bind the same bytes)
+                        u32 block = last_rs_block;
+                        if (block == NoBlock || in.constants[block].bytes.size() != size || std::memcmp(in.constants[block].bytes.data(), stage.data(), size) != 0) {
+                            block = AddBlock(ConstSource::ResourceSet, rs_buffer, std::vector<u8>(stage.begin(), stage.begin() + size));
+                            last_rs_block = block;
+                            C().rs_blocks.fetch_add(1, std::memory_order_relaxed);
+                        } else {
+                            C().rs_reused.fetch_add(1, std::memory_order_relaxed);
+                        }
                         cb_block[0][12] = cb_block[1][12] = block;
                         put64(0x2e0, rs_buffer);
                         put64(0x360, rs_buffer);
@@ -822,11 +865,13 @@ bool Publisher::Run() {
             std::memcpy(&index_format, words.data() + 0x60, 4);
             std::memcpy(&index_type, words.data() + 0x64, 4);
             c.index = {.view = R(word(0x58)), .format = index_format, .type = index_type};
+            c.bindings.reserve(64);
             // ---- bindings, sorted by (stage, kind, slot), as the typed entry wants them
             for (u8 st = 0; st < 2; ++st) {
                 const u64 shader = st == 0 ? vs : ps;
-                const std::array<u64, 2> srv_mask = Core::NativeDraw::UsedSlotsOf(shader, 19);
-                const u64 sampler_mask = Core::NativeDraw::UsedSlotsOf(shader, 21)[0];
+                const ShaderMasks& sm = MasksOf(shader);
+                const std::array<u64, 2> srv_mask = sm.srv;
+                const u64 sampler_mask = sm.sampler;
                 for (u32 i = 0; i < 128; ++i) {
                     const u64 object = word(0x580 + st * 0x400 + i * 8);
                     const bool named = ((srv_mask[i >> 6] >> (i & 63)) & 1) != 0;
@@ -956,7 +1001,7 @@ std::shared_ptr<const SpotViewInput> PublishSpot(const PublishPoint& at, Publish
                 bytes += b.bytes.size();
             }
             c.published_bytes.fetch_add(bytes, std::memory_order_relaxed);
-            result = Seal(std::move(in));
+            result = Seal(std::move(in), at.fingerprint);
         }
     }
     C().publish[static_cast<size_t>(why)].fetch_add(1, std::memory_order_relaxed);
@@ -1082,15 +1127,49 @@ BuildResult BuildSpotPlan(const SpotViewInput& in, ViewPlan& out) {
     if (out.draws.size() > in.casters.size()) {
         out.draws.resize(in.casters.size());
     }
+    out.draws.reserve(in.casters.size());
     while (out.draws.size() < in.casters.size()) {
         out.draws.emplace_back();
     }
     std::vector<Access>& acc = out.accesses;
-    const auto read = [&](const G::ObjectRef& r, u32 stage, Producer producer, u64 offset = 0, u64 size = ~0ull) {
-        if (r.object != 0) {
-            acc.push_back({.resource_id = r.id, .generation = r.pointer_gen, .object = r.object, .offset = offset, .size = size, .stage = stage, .producer = producer});
+    acc.reserve(256);
+    // (r3p9) one declaration per (resource, generation, range, rectangle, direction, order), merged as it is added: the first one keeps its object and
+    // producer, later ones add their stages (what the former sort-then-merge over every per-draw read gave, without a per-draw entry: ~30 reads a caster)
+    struct AccKey {
+        u64 id, gen, offset, size;
+        u32 x, y, w, h;
+        s32 order;
+        bool write;
+        bool operator==(const AccKey&) const = default;
+    };
+    struct AccKeyHash {
+        size_t operator()(const AccKey& k) const {
+            u64 h = k.id * 0x9e3779b97f4a7c15ull ^ (k.gen + 0x632be59bd9b4e019ull);
+            h = (h ^ k.offset) * 0x9e3779b97f4a7c15ull ^ k.size;
+            h = (h ^ (u64{k.x} << 32 | k.y)) * 0x9e3779b97f4a7c15ull ^ (u64{k.w} << 32 | k.h);
+            h = (h ^ static_cast<u32>(k.order) ^ (k.write ? 1ull << 40 : 0)) * 0x9e3779b97f4a7c15ull;
+            return static_cast<size_t>(h ^ (h >> 31));
         }
     };
+    thread_local std::unordered_map<AccKey, u32, AccKeyHash> acc_index;
+    acc_index.clear();
+    u64 raw_accesses = 0;
+    const auto add = [&](const Access& a) {
+        ++raw_accesses;
+        const AccKey k{a.resource_id, a.generation, a.offset, a.size, a.rect.x, a.rect.y, a.rect.w, a.rect.h, a.order, a.write};
+        const auto [it, inserted] = acc_index.try_emplace(k, static_cast<u32>(acc.size()));
+        if (inserted) {
+            acc.push_back(a);
+        } else {
+            acc[it->second].stage |= a.stage;
+        }
+    };
+    const auto read = [&](const G::ObjectRef& r, u32 stage, Producer producer, u64 offset = 0, u64 size = ~0ull) {
+        if (r.object != 0) {
+            add({.resource_id = r.id, .generation = r.pointer_gen, .object = r.object, .offset = offset, .size = size, .stage = stage, .producer = producer});
+        }
+    };
+    u64 constant_bytes = 0;
     for (u32 i = 0; i < in.casters.size(); ++i) {
         const SpotCaster& c = in.casters[i];
         if (c.kind != 0 && c.kind != 2) {
@@ -1120,9 +1199,25 @@ BuildResult BuildSpotPlan(const SpotViewInput& in, ViewPlan& out) {
         }
         d.rtv[7] = in.target7;
         d.dsv = in.dsv;
-        // owned constant blocks of this draw, 256-aligned, each block once
+        // owned constant blocks of this draw, 256-aligned, each block once (r3p9: the size first, then one allocation; the blocks appended)
         std::array<std::pair<u32, u32>, 40> placed{};
         u32 placed_count = 0;
+        {
+            u32 total = 0, n = 0;
+            std::array<u32, 40> seen{};
+            for (const Binding& b : c.bindings) {
+                if (b.kind != 3 || b.block == NoBlock || b.block >= in.constants.size() || std::find(seen.begin(), seen.begin() + n, b.block) != seen.begin() + n) {
+                    continue;
+                }
+                if (n == seen.size()) {
+                    break; // (the placement below reports the overflow)
+                }
+                seen[n++] = b.block;
+                total = ((total + 255u) & ~255u) + static_cast<u32>(in.constants[b.block].bytes.size());
+            }
+            d.constants.reserve(total);
+        }
+        d.slots.reserve(c.bindings.size());
         for (const Binding& b : c.bindings) {
             G::SlotBinding sb{.stage = b.stage, .kind = b.kind, .slot = b.slot};
             if (b.kind == 3) {
@@ -1143,11 +1238,11 @@ BuildResult BuildSpotPlan(const SpotViewInput& in, ViewPlan& out) {
                             return fail("caster_blocks_overflow");
                         }
                         offset = (static_cast<u32>(d.constants.size()) + 255u) & ~255u;
-                        d.constants.resize(offset + bytes.size());
-                        std::memcpy(d.constants.data() + offset, bytes.data(), bytes.size());
+                        d.constants.resize(offset); // (the alignment gap: zero, as before)
+                        d.constants.insert(d.constants.end(), bytes.begin(), bytes.end());
                         placed[placed_count++] = {b.block, offset};
-                        acc.push_back({.resource_id = OwnedResourceId(in.slot, in.version.seq, b.block), .offset = 0, .size = bytes.size(),
-                                       .stage = StageOwned | (b.stage == 0 ? StageVertex : StagePixel), .producer = Producer::Owned});
+                        add({.resource_id = OwnedResourceId(in.slot, in.version.seq, b.block), .offset = 0, .size = bytes.size(),
+                             .stage = StageOwned | (b.stage == 0 ? StageVertex : StagePixel), .producer = Producer::Owned});
                     }
                     sb.cb.kind = G::ConstRange::Kind::Owned;
                     sb.cb.offset = offset;
@@ -1162,22 +1257,23 @@ BuildResult BuildSpotPlan(const SpotViewInput& in, ViewPlan& out) {
             }
             d.slots.push_back(sb);
         }
+        constant_bytes += d.constants.size();
         read(c.index.view, StageIndex, Producer::Load);
         if (c.kind == 2) {
             read(c.args.ref, StageIndirect, c.args.producer, c.args_offset, 20);
         }
     }
-    acc.push_back({.resource_id = in.dsv.id, .generation = in.dsv.pointer_gen, .object = in.dsv.object, .rect = in.atlas_rect, .write = true,
-                   .stage = StageDepth, .producer = Producer::AtlasExternal});
+    add({.resource_id = in.dsv.id, .generation = in.dsv.pointer_gen, .object = in.dsv.object, .rect = in.atlas_rect, .write = true, .stage = StageDepth,
+         .producer = Producer::AtlasExternal});
     for (const ExternalOp& e : in.external) {
-        acc.push_back({.resource_id = e.resource.id, .generation = e.resource.pointer_gen, .object = e.resource.object, .rect = e.rect,
-                       .write = e.kind != ExternalKind::LightingRead, .stage = StageExternal, .producer = Producer::AtlasExternal, .order = e.order});
+        add({.resource_id = e.resource.id, .generation = e.resource.pointer_gen, .object = e.resource.object, .rect = e.rect,
+             .write = e.kind != ExternalKind::LightingRead, .stage = StageExternal, .producer = Producer::AtlasExternal, .order = e.order});
     }
     // one declaration per (resource, generation, range, rectangle, direction, order); stages merged
     const auto key = [](const Access& a) {
         return std::tie(a.resource_id, a.generation, a.offset, a.size, a.rect.x, a.rect.y, a.rect.w, a.rect.h, a.write, a.order);
     };
-    std::stable_sort(acc.begin(), acc.end(), [&](const Access& a, const Access& b) { return key(a) < key(b); });
+    std::stable_sort(acc.begin(), acc.end(), [&](const Access& a, const Access& b) { return key(a) < key(b); }); // (keys are unique now: the same order)
     u32 w = 0;
     for (u32 r = 0; r < acc.size(); ++r) {
         if (w != 0 && key(acc[w - 1]) == key(acc[r])) {
@@ -1188,6 +1284,9 @@ BuildResult BuildSpotPlan(const SpotViewInput& in, ViewPlan& out) {
     }
     acc.resize(w);
     cnt.built_draws.fetch_add(in.casters.size(), std::memory_order_relaxed);
+    cnt.plan_accesses_raw.fetch_add(raw_accesses, std::memory_order_relaxed);
+    cnt.plan_accesses.fetch_add(acc.size(), std::memory_order_relaxed);
+    cnt.plan_constant_bytes.fetch_add(constant_bytes, std::memory_order_relaxed);
     return {true, nullptr, static_cast<u32>(in.casters.size())};
 }
 
@@ -1290,6 +1389,10 @@ nlohmann::json Report() {
             {"builds", v(c.builds)},
             {"build_failed", v(c.build_failed)},
             {"built_draws", v(c.built_draws)},
+            {"cost",
+             {{"resource_set_blocks", v(c.rs_blocks)}, {"resource_set_reused", v(c.rs_reused)},
+              {"group_cb_from_cached_source_not_frame_ring", v(c.const_cached_instead_of_frame_ring)}, {"plan_accesses_before_merge", v(c.plan_accesses_raw)},
+              {"plan_accesses", v(c.plan_accesses)}, {"plan_constant_bytes", v(c.plan_constant_bytes)}}},
             {"producer_guest_reads", v(c.guest_read_violations)},
             {"admit", {{"ok", v(c.admit[0])}, {"stale_load", v(c.admit[1])}, {"slot_reused", v(c.admit[2])}}},
             {"load_epoch", LoadEpoch()},
