@@ -178,6 +178,7 @@ struct Sample {
 /// main r3m1: the unit-level comparison (legacy snapshot against the native end) per control
 struct UnitStats {
     u64 equal{}, differ{};
+    u64 stream_changed{}, stream_changed_differ{}; ///< milestone 2: where the stream outcheck itself saw R != N (the control applied with an effect), and of those, captures differing
 };
 struct ControlStats {
     u64 checks{}, eligible{}, caught_raw{}, caught_tol{}, exact{}, footprint_sum{};
@@ -435,6 +436,7 @@ void Tolerant(const O::PlaneView& v) {
                   : fmt::format("{} differ, box ({},{})..({},{}), end clear / other drawn {}, end drawn / other clear {}, both {}, max {:.5f}", sd.differing, sd.x0, sd.y0,
                                 sd.x1, sd.y1, sd.a_clear_b_drawn, sd.b_clear_a_drawn, sd.both_drawn, sd.max_abs);
             ++s.slot_diffs[fmt::format("{}:{}", key, sd.a_untaken ? "not_taken" : sd.differing == 0 ? "equal" : "differ")];
+            bool stream_changed = false;
             bool capture_ok = false; // main r3.1: the captures equal the stream outcheck's own R / N readbacks (hash join)
             const bool filled = it->second.fill == nullptr || it->second.fill->load(std::memory_order_acquire) == static_cast<u8>(Fill::Taken);
             if (!filled) {
@@ -445,6 +447,7 @@ void Tolerant(const O::PlaneView& v) {
                 if (O::OutcheckPlaneHashes(0x60000u | it->second.slot, it->second.seq, hr, hn)) {
                     const bool l_r = sd.hash_b == hr, e_n = sd.hash_a == hn;
                     capture_ok = l_r && e_n;
+                    stream_changed = hr != hn;
                     ++s.slot_diffs[fmt::format("join:L{}R,end{}N", l_r ? "==" : "!=", e_n ? "==" : "!=")];
                     out += fmt::format(" [join: L{}R end{}N; R{}N]", l_r ? "==" : "!=", e_n ? "==" : "!=", hr == hn ? "==" : "!=");
                 } else {
@@ -459,6 +462,10 @@ void Tolerant(const O::PlaneView& v) {
             if (std::string_view{key} == "legacy_vs_end" && !sd.a_untaken && filled && capture_ok) { // (only captures equal to the stream's own R / N)
                 UnitStats& u = s.unit_level[static_cast<size_t>(it->second.control)];
                 ++(sd.differing == 0 ? u.equal : u.differ);
+                if (stream_changed) {
+                    ++u.stream_changed;
+                    u.stream_changed_differ += sd.differing != 0 ? 1 : 0;
+                }
                 if (it->second.control == Control::RemoveCaster && sd.differing != 0) {
                     s.rc_box = {sd.x0, sd.y0, sd.x1, sd.y1}; // (where the removal changed the slot: the next RemoveCaster probe clears this region)
                 }
@@ -1057,7 +1064,8 @@ void ConsumerDownstream(Consumer consumer, u32 index, u64 atlas_srv_view_id, std
         return;
     }
     u64 slot_diff = 0;
-    if (e.control == Control::None) { // r3g12: an uncontrolled check: its inputs compared (legacy slot against native slot)
+    if (e.control == Control::None || e.control == Control::RemoveCaster) { // r3g12: its inputs compared (legacy slot against the slot at consumer time)
+        // (milestone 2: also RemoveCaster, to show the consumer's two runs really received different slots)
         const char* dwhy = nullptr;
         slot_diff = O::SnapshotDiffRect(e.handle, native_save, e.rx, e.ry, e.rw, e.rh, queue, dwhy);
         if (slot_diff == 0) {
@@ -1072,7 +1080,7 @@ void ConsumerDownstream(Consumer consumer, u32 index, u64 atlas_srv_view_id, std
     if (unit_level) {
         const char* dwhy = nullptr;
         legacy_vs_end = O::SnapshotDiffRect(e.native_end, e.handle, e.rx, e.ry, e.rw, e.rh, queue, dwhy);
-        if (e.control == Control::None) {
+        if (e.control == Control::None || e.control == Control::RemoveCaster) {
             end_vs_ao = O::SnapshotDiffRect(e.native_end, native_save, e.rx, e.ry, e.rw, e.rh, queue, dwhy);
         }
         if (e.pre != 0 && e.control != Control::ClearZero) { // (ClearZero: the slot is used for the isolated clear-diff test)
@@ -1251,6 +1259,8 @@ nlohmann::json Report() {
     const UnitStats& u_none = s.unit_level[static_cast<size_t>(Control::None)];
     const UnitStats& u_rm = s.unit_level[static_cast<size_t>(Control::RemoveCaster)];
     const bool unit_ok = u_none.equal >= 5 && u_none.differ == 0 && u_rm.equal + u_rm.differ >= 5 && rate(u_rm.differ, u_rm.equal + u_rm.differ) >= 0.8;
+    // milestone 2: RemoveCaster counted where the stream outcheck itself saw the removal change the slot (R != N): same thresholds
+    const bool unit_ok_gated = u_none.equal >= 5 && u_none.differ == 0 && u_rm.stream_changed >= 5 && rate(u_rm.stream_changed_differ, u_rm.stream_changed) >= 0.8;
     const bool ready = matrix ? clear_ok && sensitive(Control::WrongMatrix) && sensitive(Control::Shift) : clear_ok && sensitive(Control::Shift) && unit_ok;
     // milestone 2: the same rule with Shift counted only where the same-frame probe shows the slot reaches the consumer (raw rule above kept and reported)
     // milestone 2: Shift / RemoveCaster at the consumer, gated by the same-frame influence probe (thresholds unchanged: >= 5 applicable, >= 80 % caught)
@@ -1286,7 +1296,8 @@ nlohmann::json Report() {
     nlohmann::json unit_level = nlohmann::json::object();
     for (size_t i = 0; i < s.unit_level.size() && i < std::size(ControlNames); ++i) {
         if (s.unit_level[i].equal + s.unit_level[i].differ != 0) {
-            unit_level[ControlNames[i]] = {{"equal", s.unit_level[i].equal}, {"differ", s.unit_level[i].differ}};
+            unit_level[ControlNames[i]] = {{"equal", s.unit_level[i].equal}, {"differ", s.unit_level[i].differ}, {"stream_changed", s.unit_level[i].stream_changed},
+                                           {"stream_changed_and_captures_differ", s.unit_level[i].stream_changed_differ}};
         }
     }
     const ControlStats& none = s.by_control[0];
@@ -1308,7 +1319,7 @@ nlohmann::json Report() {
                 {"rule", matrix ? "WrongMatrix and Shift caught (over tolerance) in >= 80 % of >= 5 eligible checks, and ClearOne or ClearZero likewise"
                                 : "unit level (legacy snapshot vs native end): uncontrolled all equal (>= 5) and RemoveCaster caught >= 80 %; consumer: Shift and ClearOne or ClearZero caught >= 80 % of >= 5 eligible"},
                 {"unit_level", unit_level}, {"gated_by_influence_probe", gated},
-                {"evidence_ready_gated", matrix ? false : clear_ok && gated_ok(Control::Shift) && unit_ok},
+                {"evidence_ready_gated", matrix ? false : clear_ok && gated_ok(Control::Shift) && unit_ok_gated},
                 {"no_control_eligible", none.eligible}, {"no_control_eligible_exact", none.exact}, {"no_control_eligible_fail", none.caught_tol},
                 {"clear_one_rate", rate(one.caught_tol, one.eligible)}, {"clear_zero_rate", rate(zero.caught_tol, zero.eligible)}}},
               {"sensitivity", controls},
