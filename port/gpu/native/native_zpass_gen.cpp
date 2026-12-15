@@ -9162,6 +9162,13 @@ struct C8IcRun {
     std::vector<std::pair<u64, u32>> writes;
     bool described_all{true}, unresolved{false};
     u32 captured{0}, issued{0}, puts{0}, updates{0};
+    // outcheck (C8h2): the targets and meta planned from the dry run; the check begins at the pass's first dispatch (after the generator's CPU work before it:
+    // the holder and ring updates and the systems' uploads, which write buffers the dispatches read), so that the restored pre-state is the one both compared
+    // passes start from
+    std::vector<Core::Vkb::Stream::Outcheck::Target> oc_targets;
+    Core::Vkb::Stream::Outcheck::Meta oc_meta{};
+    Core::Vkb::Stream::Outcheck::Check* oc{nullptr};
+    bool oc_planned{false}, oc_started{false};
     void Reset(u32 r, u64 c) {
         role = r, ctx = c;
         shadow.assign(reinterpret_cast<const u8*>(c), reinterpret_cast<const u8*>(c) + C8IcShadowBytes);
@@ -9180,6 +9187,10 @@ struct C8IcRun {
         writes.clear();
         described_all = true, unresolved = false;
         captured = issued = puts = updates = 0;
+        oc_targets.clear();
+        oc_meta = {};
+        oc = nullptr;
+        oc_planned = oc_started = false;
     }
 };
 thread_local C8IcRun t_c8_ic;
@@ -9193,6 +9204,11 @@ struct C8IcState {
     std::atomic<u64> adapter_puts{0}, adapter_updates{0}, owned_blocks{0}, engine_blocks{0}, inherited_counts{0};
     std::atomic<u64> oc_seen{0}, oc_sampled{0}, oc_native_passes{0}, oc_aa_passes{0}, oc_aborted{0}, oc_gds_targets{0};
     std::atomic<u64> oc_begun{0}, oc_targets{0}, oc_target_bytes{0}, oc_targets_max{0}, oc_target_bytes_max{0}, oc_controls{0}; // checks begun: targets and bytes compared
+    std::atomic<u64> oc_not_begun{0}, oc_aa_final_native{0}, oc_aa_final_failed{0}, oc_multiset_targets{0};
+    struct LabelStats {
+        u64 targets{}, bytes{}, min_bytes{~0ull}, max_bytes{}, multiset{};
+    };
+    std::map<u32, LabelStats> by_label; // (mutex) the targets of begun checks by label (loop << 4 | UAV slot)
     std::array<std::atomic<u64>, static_cast<size_t>(Core::Vkb::Compute::NativeWhy::Count)> refusals{};
     std::mutex mutex;
     std::map<u32, u64> diff_offsets; // the first differing context offset of a boundary difference -> dispatches (at most 64 offsets)
@@ -9277,10 +9293,33 @@ void C8IcDescribe(C8IcRun& run, u32 x, u32 y, u32 z, Core::Vkb::Compute::Dispatc
     }
 }
 /// The family's part of a dispatch of the generator (before it). True: taken (natively, or recorded only by a dry run): the legacy dispatch is not made.
+void C8IcOutcheckStart(C8IcRun& run);
 bool C8IcDispatch(C8IcRun& run, u32 x, u32 y, u32 z, u64 site) {
     namespace CP = Core::Vkb::Compute;
     namespace CG = Core::Vkb::Graphics;
     namespace CC = Core::C8;
+    if ((run.role == 2 || run.role == 4) && run.oc_planned && !run.oc_started) {
+        C8IcOutcheckStart(run); // (the pass's first dispatch: the pre-state saved here)
+    }
+    if (run.role == 4) { // the A/A's first native pass: the live generator's dispatches natively (as the pilot), the descriptions kept for the second
+        C8IcDescribe(run, x, y, z, run.descs.emplace_back());
+        run.groups.push_back({x, y, z}), run.sites.push_back(site);
+        if (run.native_off) {
+            ++run.legacy;
+            return false;
+        }
+        NativeDraw::FlushPendingMaps();
+        const u64 failed_before = CP::NativeSubmitFailed();
+        if (!CP::DispatchNative(run.descs.back(), CG::Site{.ghidra = site, .family = static_cast<u8>(CC::Pass::Instancing)}) ||
+            CP::NativeSubmitFailed() != failed_before) {
+            run.native_off = true;
+            ++run.legacy;
+            return CP::NativeSubmitFailed() != failed_before; // (dropped while resolved: not issued again; refused: this one and the rest legacy)
+        }
+        ++run.emitted;
+        NativeDraw::DispatchContextEffects(run.ctx, x, y, z, false, true);
+        return true;
+    }
     if (run.role == 3) {
         C8IcDescribe(run, x, y, z, run.descs.emplace_back());
         run.groups.push_back({x, y, z}), run.sites.push_back(site);
@@ -9796,7 +9835,50 @@ const C8IcOutcheckConfig& C8IcOC() {
 }
 
 /// Outcheck, before the reference: the dry run's descriptions, the targets from them, saved. Null: not checked (counted).
-Core::Vkb::Stream::Outcheck::Check* C8IcOutcheckBegin(const InstPlan& plan, C8IcRun& dry, const Core::C8::PassIdentity& id, bool& control, bool& aa) {
+/// The loop of a dispatch site (1 .. 5; 0: unknown)
+u32 C8IcLoopOf(u64 site) {
+    return site == InstSite1 ? 1u : site == InstSite2 ? 2u : site == InstSite3 ? 3u : site == InstSite4 ? 4u : site == InstSite5 ? 5u : 0u;
+}
+/// TLG_C8_IC_MULTISET="label:spec,...": the targets of `label` (loop << 4 | UAV slot, as reported; decimal or 0x hex) compared as sorted multisets, set from
+/// the A/A's differences (only where it shows order dependence): spec `*` the whole target as one multiset, `N` aligned segments of N dwords, `a+b` exact but
+/// for dwords [a, a + b) compared as one multiset. Every other target exact.
+struct C8IcMs {
+    u32 label{}, segment{}, first{}, count{};
+    bool whole{};
+};
+const std::vector<C8IcMs>& C8IcMultiset() {
+    static const std::vector<C8IcMs> list = [] {
+        std::vector<C8IcMs> out;
+        const char* e = std::getenv("TLG_C8_IC_MULTISET");
+        for (const char* p = e; p != nullptr && *p != 0;) {
+            char* end = nullptr;
+            const unsigned long label = std::strtoul(p, &end, 0);
+            if (end == p || *end != ':') {
+                break;
+            }
+            C8IcMs m{.label = static_cast<u32>(label)};
+            if (end[1] == '*') {
+                m.whole = true;
+                end += 2;
+            } else {
+                const unsigned long a = std::strtoul(end + 1, &end, 10);
+                if (*end == '+') {
+                    m.first = static_cast<u32>(a);
+                    m.count = static_cast<u32>(std::strtoul(end + 1, &end, 10));
+                } else {
+                    m.segment = static_cast<u32>(a);
+                }
+            }
+            out.push_back(m);
+            p = *end == ',' ? end + 1 : end;
+        }
+        return out;
+    }();
+    return list;
+}
+/// Outcheck, before the pass: the dry run's descriptions, the targets from them (labelled loop << 4 | UAV slot by their first binding), into `run`. False:
+/// not checked (counted). The check itself begins at the pass's first dispatch (C8IcOutcheckStart).
+bool C8IcOutcheckPlan(const InstPlan& plan, C8IcRun& dry, C8IcRun& run, const Core::C8::PassIdentity& id, bool& control, bool& aa) {
     namespace O = Core::Vkb::Stream::Outcheck;
     namespace CP = Core::Vkb::Compute;
     namespace CC = Core::C8;
@@ -9804,7 +9886,7 @@ Core::Vkb::Stream::Outcheck::Check* C8IcOutcheckBegin(const InstPlan& plan, C8Ic
     const C8IcOutcheckConfig& cfg = C8IcOC();
     const u64 seen = z.oc_seen.fetch_add(1, std::memory_order_relaxed);
     if (seen >= 8 && seen % cfg.every != 0) {
-        return nullptr;
+        return false;
     }
     aa = cfg.aa;
     // the dry run: the generator over a private copy of the context (no engine-visible write, no dispatch), the descriptions recorded
@@ -9814,34 +9896,37 @@ Core::Vkb::Stream::Outcheck::Check* C8IcOutcheckBegin(const InstPlan& plan, C8Ic
     t.live = false;
     t.base = copy.data();
     GenerateInst(t, plan, &dry);
-    if (dry.descs.empty() || (aa && dry.short_update)) {
-        O::Skip(dry.descs.empty() ? "no_dispatches" : "dry_update_short");
-        return nullptr;
+    if (dry.descs.empty()) {
+        O::Skip("no_dispatches");
+        return false;
     }
-    std::vector<O::Target> targets;
+    std::vector<O::Target>& targets = run.oc_targets;
+    targets.clear();
     bool gds = false, images = false;
-    for (const CP::DispatchDesc& d : dry.descs) {
+    for (size_t di = 0; di < dry.descs.size(); ++di) {
+        const CP::DispatchDesc& d = dry.descs[di];
         CP::NativeWhy w{};
         if (!CP::CanDispatchNative(d, &w)) {
             O::Skip(C8IcWhy(w));
-            return nullptr;
+            return false;
         }
         thread_local CC::DrawRecord rec;
         rec = CC::DrawRecord{};
         if (!CP::DescribeNative(d, rec)) {
             O::Skip("describe_refused");
-            return nullptr;
+            return false;
         }
         for (u32 b = 0; b < rec.binding_count && b < rec.bindings.size(); ++b) {
             gds |= rec.bindings[b].slot == 0x700 && rec.bindings[b].kind == static_cast<u8>(CC::BindKind::Other);
         }
+        const u32 loop = C8IcLoopOf(dry.sites[di]);
         for (const CP::SlotRef& s : d.slots) {
             if (s.kind != 4) {
                 continue;
             }
             const u64 view = s.object.object;
             O::Target target{};
-            target.label = s.slot;
+            target.label = loop << 4 | s.slot;
             if (R<u32>(view + 0x44) == 1) { // a buffer view: its range of its buffer
                 const u64 buffer = R<u64>(view + 0x30);
                 const u64 bytes = buffer != 0 ? R<u32>(buffer + 0x180) : 0;
@@ -9849,9 +9934,17 @@ Core::Vkb::Stream::Outcheck::Check* C8IcOutcheckBegin(const InstPlan& plan, C8Ic
                 Core::Vkb::ViewRange(view, false, buffer, bytes, offset, size);
                 if (buffer == 0 || size == 0) {
                     O::Skip("uav_buffer_unknown");
-                    return nullptr;
+                    return false;
                 }
                 target.buffer = buffer, target.offset = offset, target.size = size & ~u64{3};
+                for (const C8IcMs& m : C8IcMultiset()) {
+                    if (m.label == target.label) {
+                        const u32 dwords = static_cast<u32>(target.size / 4);
+                        target.multiset_dwords = m.whole ? 0 : m.segment;
+                        target.multiset_first = m.whole ? 0 : std::min(m.first, dwords);
+                        target.multiset_count = m.whole ? dwords : std::min(m.count, dwords - target.multiset_first);
+                    }
+                }
             } else {
                 target.view_id = R<u64>(view + 0x10);
                 images = true;
@@ -9866,42 +9959,63 @@ Core::Vkb::Stream::Outcheck::Check* C8IcOutcheckBegin(const InstPlan& plan, C8Ic
     }
     if (gds && !aa) {
         if (dry.gds_base + 32 <= (64u << 10)) {
-            targets.push_back(O::Target{.offset = dry.gds_base, .size = 32, .gds = true}); // (the counters of UAV slots 0 .. 7: gds_base + 4 slot)
+            targets.push_back(O::Target{.offset = dry.gds_base, .size = 32, .gds = true, .label = 0xf00}); // (the counters of UAV slots 0 .. 7: gds_base + 4 slot)
             z.oc_gds_targets.fetch_add(1, std::memory_order_relaxed);
         }
     }
-    const u64 image_targets = static_cast<u64>(std::count_if(targets.begin(), targets.end(), [](const O::Target& t) { return t.view_id != 0; }));
+    const u64 image_targets = static_cast<u64>(std::count_if(targets.begin(), targets.end(), [](const O::Target& k) { return k.view_id != 0; }));
     if (targets.empty() || targets.size() > C8IcMaxTargets || image_targets > C8IcMaxImageTargets) {
         O::Skip(targets.empty() ? "no_targets" : image_targets > C8IcMaxImageTargets ? "too_many_image_targets" : "too_many_targets");
-        return nullptr;
+        return false;
     }
     if (aa && (gds || images)) {
         O::Skip("aa_needs_buffer_targets"); // (the A/A puts the pre-state back with Meta::poison, which takes engine buffers only)
-        return nullptr;
+        return false;
     }
     const u64 k = z.oc_sampled.fetch_add(1, std::memory_order_relaxed);
-    control = cfg.control && (cfg.every_control || k % 4 == 3);
-    const O::Meta meta{.frame = Core::DebugServer::PresentCount(), .view = aa ? C8IcViewAA : C8IcView, .seq = id.frame, .control = control, .poison = aa};
+    control = !aa && cfg.control && (cfg.every_control || k % 4 == 3);
+    run.oc_meta = O::Meta{.frame = Core::DebugServer::PresentCount(), .view = aa ? C8IcViewAA : C8IcView, .seq = id.frame, .control = control, .poison = aa};
+    run.oc_planned = true;
+    return true;
+}
+/// Outcheck at the pass's first dispatch: this thread's pending Maps taken first (as the dispatch's TakeDispatch would), then the targets saved
+void C8IcOutcheckStart(C8IcRun& run) {
+    namespace O = Core::Vkb::Stream::Outcheck;
+    C8IcState& z = C8Ic();
+    run.oc_started = true;
+    NativeDraw::FlushPendingMaps();
     const char* why = nullptr;
-    O::Check* const check = O::Begin(std::span<const O::Target>{targets.data(), targets.size()}, meta, why);
-    if (check != nullptr) { // the targets this check compares (all of them: each is saved, restored and compared)
-        u64 bytes = 0;
-        for (const O::Target& t : targets) {
-            bytes += t.size;
-        }
-        const auto raise = [](std::atomic<u64>& m, u64 value) {
-            u64 cur = m.load(std::memory_order_relaxed);
-            while (value > cur && !m.compare_exchange_weak(cur, value, std::memory_order_relaxed)) {
-            }
-        };
-        z.oc_begun.fetch_add(1, std::memory_order_relaxed);
-        z.oc_targets.fetch_add(targets.size(), std::memory_order_relaxed);
-        z.oc_target_bytes.fetch_add(bytes, std::memory_order_relaxed);
-        raise(z.oc_targets_max, targets.size());
-        raise(z.oc_target_bytes_max, bytes);
-        z.oc_controls.fetch_add(control ? 1 : 0, std::memory_order_relaxed);
+    run.oc = O::Begin(std::span<const O::Target>{run.oc_targets.data(), run.oc_targets.size()}, run.oc_meta, why);
+    if (run.oc == nullptr) {
+        z.oc_not_begun.fetch_add(1, std::memory_order_relaxed);
+        return;
     }
-    return check;
+    u64 bytes = 0;
+    {
+        std::scoped_lock lock{z.mutex};
+        for (const O::Target& t : run.oc_targets) {
+            bytes += t.size;
+            auto& l = z.by_label[t.label];
+            ++l.targets;
+            l.bytes += t.size;
+            l.min_bytes = std::min<u64>(l.min_bytes, t.size);
+            l.max_bytes = std::max<u64>(l.max_bytes, t.size);
+            const bool ms = t.multiset_dwords != 0 || t.multiset_count != 0;
+            l.multiset += ms ? 1 : 0;
+            z.oc_multiset_targets.fetch_add(ms ? 1 : 0, std::memory_order_relaxed);
+        }
+    }
+    const auto raise = [](std::atomic<u64>& m, u64 value) {
+        u64 cur = m.load(std::memory_order_relaxed);
+        while (value > cur && !m.compare_exchange_weak(cur, value, std::memory_order_relaxed)) {
+        }
+    };
+    z.oc_begun.fetch_add(1, std::memory_order_relaxed);
+    z.oc_targets.fetch_add(run.oc_targets.size(), std::memory_order_relaxed);
+    z.oc_target_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    raise(z.oc_targets_max, run.oc_targets.size());
+    raise(z.oc_target_bytes_max, bytes);
+    z.oc_controls.fetch_add(run.oc_meta.control ? 1 : 0, std::memory_order_relaxed);
 }
 
 /// The pass under the family (plan.Ok()). Always completes the pass: natively, or legacy with a fallback reason.
@@ -9959,27 +10073,38 @@ void C8Instancing(Target& live, const InstPlan& plan) {
     const CC::PassIdentity id{.pass = CC::Pass::Instancing, .image = 0, .epoch = 0, .frame = z.seq.fetch_add(1, std::memory_order_relaxed), .view = 0, .pass_index = 0};
     bool oc_control = false, oc_aa = false;
     thread_local C8IcRun dry;
-    O::Check* oc = CC::OutcheckOn(CC::Pass::Instancing) ? C8IcOutcheckBegin(plan, dry, id, oc_control, oc_aa) : nullptr;
-    if (oc != nullptr && oc_aa) { // the A/A control: the dry run's descriptions twice from the same pre-state, then the pre-state back (Meta::poison)
-        u32 emitted = 0;
-        if (!C8IcReplay(dry.descs, dry.sites, emitted)) {
-            z.oc_aborted.fetch_add(1, std::memory_order_relaxed);
-            O::Abort(oc, "native_failed"); // (Abort puts the pre-state back: the live run below makes the frame's output)
-        } else {
-            O::Reference(oc);
-            if (!C8IcReplay(dry.descs, dry.sites, emitted)) {
+    run.Reset(2, plan.ctx);
+    const bool oc_planned = CC::OutcheckOn(CC::Pass::Instancing) && C8IcOutcheckPlan(plan, dry, run, id, oc_control, oc_aa);
+    if (oc_planned && oc_aa) {
+        // the A/A control, from the true pre-state at the pass's first dispatch: the live generator with its dispatches native (N1, the reference side), the
+        // pre-state back, the same descriptions again (N2), the pre-state back (Meta::poison), and the descriptions once more for the frame's output
+        run.role = 4;
+        GenerateInst(live, plan, &run);
+        O::Check* const oc = run.oc;
+        if (oc != nullptr) {
+            u32 emitted = 0;
+            if (run.legacy != 0) {
                 z.oc_aborted.fetch_add(1, std::memory_order_relaxed);
-                O::Abort(oc, "native_failed");
+                O::Abort(oc, "native_refused_at_dispatch"); // (R back: the first pass's output, partly legacy, is the frame's)
             } else {
-                z.oc_aa_passes.fetch_add(1, std::memory_order_relaxed);
-                O::Finish(oc);
+                O::Reference(oc);
+                if (!C8IcReplay(run.descs, run.sites, emitted)) {
+                    z.oc_aborted.fetch_add(1, std::memory_order_relaxed);
+                    O::Abort(oc, "native_failed"); // (R back: the first native pass's output)
+                } else {
+                    z.oc_aa_passes.fetch_add(1, std::memory_order_relaxed);
+                    O::Finish(oc); // (the pre-state back: Meta::poison)
+                    const bool final_ok = C8IcReplay(run.descs, run.sites, emitted);
+                    (final_ok ? z.oc_aa_final_native : z.oc_aa_final_failed).fetch_add(1, std::memory_order_relaxed);
+                }
             }
         }
-        oc = nullptr;
+        CC::Fallback(CC::Pass::Instancing, "outcheck_aa"); // (an A/A pass: not a verify instance)
+        CC::NoteCoverage(CC::Pass::Instancing, 0, static_cast<u64>(live.draws), false, 0);
+        return;
     }
     CC::PassRecord ref;
     ref.id = id;
-    run.Reset(2, plan.ctx);
     run.ref = &ref;
     run.ref_out.id = id;
     run.cand_out.id = id;
@@ -9991,7 +10116,7 @@ void C8Instancing(Target& live, const InstPlan& plan) {
         } sink_scope{&ref};
         GenerateInst(live, plan, &run);
     }
-    if (oc != nullptr) {
+    if (O::Check* const oc = run.oc; oc != nullptr) {
         O::Reference(oc);
         std::vector<u8>* flip = nullptr;
         // the positive controls: '1' the first owned byte of the first dispatch with owned bytes flipped; '2' no native dispatch (N is the restored pre-state:
@@ -10060,6 +10185,14 @@ void C8Instancing(Target& live, const InstPlan& plan) {
 nlohmann::json C8InstancingReport() {
     C8IcState& z = C8Ic();
     const auto v = [](const std::atomic<u64>& a) { return a.load(std::memory_order_relaxed); };
+    nlohmann::json by_label = nlohmann::json::object(); // label (loop << 4 | UAV slot) -> the targets of begun checks
+    {
+        std::scoped_lock lock{z.mutex};
+        for (const auto& [label, l] : z.by_label) {
+            by_label[fmt::format("{:#x}", label)] = {{"loop", label >> 4}, {"uav_slot", label & 15}, {"targets", l.targets}, {"bytes", l.bytes},
+                                                     {"min_bytes", l.targets != 0 ? l.min_bytes : 0}, {"max_bytes", l.max_bytes}, {"multiset", l.multiset}};
+        }
+    }
     nlohmann::json offsets = nlohmann::json::object();
     {
         std::scoped_lock lock{z.mutex};
@@ -10082,7 +10215,9 @@ nlohmann::json C8InstancingReport() {
                           {"targets_per_check_mean", v(z.oc_begun) != 0 ? static_cast<double>(v(z.oc_targets)) / static_cast<double>(v(z.oc_begun)) : 0.0},
                           {"targets_per_check_max", v(z.oc_targets_max)},
                           {"target_bytes_per_check_mean", v(z.oc_begun) != 0 ? static_cast<double>(v(z.oc_target_bytes)) / static_cast<double>(v(z.oc_begun)) : 0.0},
-                          {"target_bytes_per_check_max", v(z.oc_target_bytes_max)}}}};
+                          {"target_bytes_per_check_max", v(z.oc_target_bytes_max)}, {"not_begun", v(z.oc_not_begun)},
+                          {"aa_final_native", v(z.oc_aa_final_native)}, {"aa_final_failed", v(z.oc_aa_final_failed)},
+                          {"multiset_targets", v(z.oc_multiset_targets)}, {"targets_by_label", by_label}}}};
 }
 
 struct IConfig {
