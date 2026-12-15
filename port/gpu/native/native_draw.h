@@ -256,6 +256,14 @@ struct VertexElement {
     u32 num_format{};
 };
 bool VertexElementOf(u64 ctx, u32 element, VertexElement& out);
+/// C8c (P-A6): the same answer from an explicit vertex buffer table instead of the context's: input layout object `layout`, and per vertex slot the buffer
+/// object, its byte offset and stride (`slots[i]` for slot `slots[i].slot`; a slot not listed has no buffer). No context read.
+struct VertexSlot {
+    u32 slot{};
+    u64 buffer{};
+    u32 offset{}, stride{};
+};
+bool VertexElementFrom(u64 layout, u32 element, const VertexSlot* slots, u32 slot_count, VertexElement& out);
 /// Census of the draws the generators issue (`TLG_GEN_CENSUS=1`): kind 0 indexed, 1 indirect; calls, ticks in the tag, ticks in the engine draw function, draws the tag took over.
 void TagCensusRead(std::array<u64, 5>& ticks, u64& calls);
 void UserDataCensusRead(u64& scan_ticks, u64& fill_ticks, u64& tables, u64& slots);

@@ -2355,7 +2355,18 @@ bool DecodeFromDesc(const DrawDesc& in, const Variant& v, Decoded& d, NativeWhy&
     };
     d.Reset();
     d.native = &in;
-    d.kind = in.kind, d.a1 = in.count, d.a2 = in.first, d.a3 = 0;
+    d.kind = in.kind;
+    if (in.kind == 2) {
+        d.a1 = GuardedObject(in.args.object), d.a2 = in.args_offset, d.a3 = 0; // (Submit, kind 2: a1 the argument buffer object, a2 the offset)
+    } else {
+        d.a1 = in.count, d.a2 = in.first, d.a3 = in.kind == 0 ? static_cast<u64>(static_cast<u32>(in.base_vertex)) : 0;
+    }
+    if (in.kind == 0 || in.kind == 2) {
+        d.index_view = GuardedObject(in.index.view.object), d.index_format = in.index.format, d.index_type = in.index.type;
+        if (d.index_view == 0 || (in.kind == 2 && d.a1 == 0)) {
+            return refuse(NativeWhy::SlotMissing);
+        }
+    }
     d.instances = std::max(in.instances, 1u);
     d.vs = in.vs.object, d.ps = in.ps.object;
     d.rtv_count = in.rtv_count;
@@ -2437,6 +2448,22 @@ bool DecodeFromDesc(const DrawDesc& in, const Variant& v, Decoded& d, NativeWhy&
             so.samplers.push_back(object);
         }
     }
+    if (!v.attributes.empty()) { // C8c (P-A6): each fetch attribute's element as VertexElementOf would read it, from the description's table
+        std::array<Core::NativeDraw::VertexSlot, 2> table{};
+        for (u32 i = 0; i < static_cast<u32>(in.vertex_count); ++i) {
+            table[i] = {.slot = in.vertex[i].slot, .buffer = GuardedObject(in.vertex[i].buffer.object), .offset = in.vertex[i].offset, .stride = in.vertex[i].stride};
+        }
+        const u64 layout = GuardedObject(in.input_layout);
+        for (u32 i = 0; i < v.attributes.size(); ++i) {
+            Core::NativeDraw::VertexElement e{};
+            const bool found = v.attributes[i].cls == Source::Class::Slot && layout != 0 &&
+                               Core::NativeDraw::VertexElementFrom(layout, v.attributes[i].slot, table.data(), in.vertex_count, e);
+            if (!found) {
+                return refuse(NativeWhy::SlotMissing); // (a captured draw is skipped for it)
+            }
+            d.vertex.push_back({true, e});
+        }
+    }
     for (const SlotBinding& s : in.slots) { // the AA jitter: the pixel stage's shader resource slots, by slot
         if (s.stage == 1 && s.kind == 1) {
             d.srv.push_back({s.slot, GuardedObject(s.object.object)});
@@ -2454,11 +2481,12 @@ void Canonical(const Decoded& d, const Variant& v, const VkbVulkan::FixedState& 
     r.vs = v.vs.info ? v.vs.info->pgm_hash : 0ull;
     r.ps = v.has_ps && v.ps.info ? v.ps.info->pgm_hash : 0ull;
     std::array<u32, 56> w{};
+    const bool indirect = d.kind == 2; // C8c: a1 is the argument buffer object (named by id below, not by pointer); the instance count is in the arguments
     w[0] = d.kind;
-    w[1] = static_cast<u32>(d.a1);
+    w[1] = indirect ? 0u : static_cast<u32>(d.a1);
     w[2] = static_cast<u32>(d.a2);
     w[3] = static_cast<u32>(d.a3);
-    w[4] = d.instances;
+    w[4] = indirect ? 0u : d.instances;
     w[5] = d.rtv_count;
     w[6] = static_cast<u32>(variant_key);
     w[7] = static_cast<u32>(variant_key >> 32);
@@ -2486,6 +2514,17 @@ void Canonical(const Decoded& d, const Variant& v, const VkbVulkan::FixedState& 
     }
     if (d.dsv != 0) {
         add(0, BindKind::DepthTarget, id_of(d.dsv), gen_of(d.dsv), 0, 0);
+    }
+    if (d.kind == 0 || d.kind == 2) { // C8c: the index view (offset: format << 8 | type), the indirect arguments (their offset, 20 bytes)
+        add(0, BindKind::IndexBuffer, id_of(d.index_view), gen_of(d.index_view), static_cast<u64>(d.index_format) << 8 | d.index_type, 0);
+    }
+    if (indirect) {
+        add(0, BindKind::Other, id_of(d.a1), gen_of(d.a1), static_cast<u32>(d.a2), 20);
+    }
+    for (u32 i = 0; i < d.vertex.size(); ++i) { // C8c (P-A6): each fetch attribute's element (size: stride << 32 | data format << 8 | number format)
+        const auto& [found, e] = d.vertex[i];
+        add(i, BindKind::VertexBuffer, found ? id_of(e.buffer) : 0, found ? gen_of(e.buffer) : 0, found ? e.start : 0,
+            found ? (static_cast<u64>(e.stride) << 32 | static_cast<u64>(e.data_format) << 8 | e.num_format) : 0);
     }
     std::vector<u8>& bytes = t_canonical_bytes;
     bytes.clear();
@@ -2546,7 +2585,7 @@ void Canonical(const Decoded& d, const Variant& v, const VkbVulkan::FixedState& 
         }
     }
     r.SetConstants(bytes.data(), static_cast<u32>(bytes.size()));
-    r.args = Core::C8::DrawArgs{static_cast<u32>(d.a1), d.instances, static_cast<u32>(d.a2)};
+    r.args = indirect ? Core::C8::DrawArgs{0, 0, static_cast<u32>(d.a2)} : Core::C8::DrawArgs{static_cast<u32>(d.a1), d.instances, static_cast<u32>(d.a2)};
 }
 /// C8c verify: the captured draw's canonical record into `sink` (its fixed key words and variant key computed again from the context: pure reads, the same
 /// interned state). False: nothing appended.
@@ -2560,6 +2599,22 @@ bool ReferenceRecord(u64 ctx, const Decoded& d, const Variant& v, const VkbVulka
     Canonical(d, v, fixed, variant_key, key, sink.AddDraw());
     c_native_reference_records.fetch_add(1, std::memory_order_relaxed);
     return true;
+}
+
+/// C8c (P-A2): the reference record of a captured draw. A record-mode twin is canonicalized through the plain variant of the same key (the variant a native
+/// draw uses: equal Source lists on both sides), decoded again for it into its own Decoded (the twin's decode stays the one Submit reads). The graphics mutex
+/// is held (Record's callers). Without a plain variant the twin itself is used (its Source lists may differ: a mismatch, never a false match).
+thread_local Decoded t_reference_decoded;
+bool ReferenceRecordOf(u64 ctx, const Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u64 a1, u64 a2, u64 a3, Core::C8::PassRecord& sink) {
+    if (v.record) {
+        const u64 vs = Rd<u64>(ctx, CtxVertexShader), ps = Rd<u64>(ctx, CtxPixelShader);
+        const auto it = variants.find(VariantKey(ctx, vs, ps, Core::NativeDraw::FetchObjectOf(ctx, vs), &fixed, kind == 2));
+        if (it != variants.end() && it->second && it->second->ok && !it->second->record) {
+            DecodeFromContext(ctx, *it->second, kind, a1, a2, a3, true, t_reference_decoded);
+            return ReferenceRecord(ctx, t_reference_decoded, *it->second, fixed, sink);
+        }
+    }
+    return ReferenceRecord(ctx, t_decoded, v, fixed, sink);
 }
 
 /// C8b: the old body of Record: resolves, publishes and enqueues the decoded draw (captured or native). It reads the device context only in the debug tools
@@ -3182,7 +3237,10 @@ bool Submit(const Decoded& d, Variant& v, const VkbVulkan::FixedState& fixed) {
 void Record(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u64 a1, u64 a2, u64 a3) {
     Core::C8::PassRecord* const sink = t_reference_sink;
     DecodeFromContext(ctx, v, kind, a1, a2, a3, !v.record || sink != nullptr, t_decoded);
-    const bool noted = sink != nullptr && ReferenceRecord(ctx, t_decoded, v, fixed, *sink);
+    bool noted = false;
+    if (sink != nullptr) [[unlikely]] {
+        noted = ReferenceRecordOf(ctx, v, fixed, kind, a1, a2, a3, *sink);
+    }
     (void)Submit(t_decoded, v, fixed);
     if (noted && v.record && t_row_failed) { // R3: the row could not be built: the caller records the same draw again the plain way (and notes it then)
         sink->draws.pop_back();
@@ -4999,7 +5057,9 @@ void DrawImplBody(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
     // the variant key read (state objects and their ids, shaders, input layout, targets, viewport, blend factor, stencil reference, topology, the objects in the
     // shader slots the stages use); a hit is the slow path's answer by construction (TLG_VKB_R7_VERIFY=1 checks it)
     t_pipe_pending = false;
-    if ((t_depth_pass || RecordAll()) && RecordOn() && (kind == 0 || kind == 2) && BatchMatches(ctx) && Ready()) {
+    // C8c (G6): with a reference sink on this thread the lean slot is passed by, so that Record notes the draw (the twin still records it: the reference keeps
+    // its GPU path). The sink test sits after the cheap tests, so a thread with no sink only adds one thread-local read to a lean candidate.
+    if ((t_depth_pass || RecordAll()) && RecordOn() && (kind == 0 || kind == 2) && t_reference_sink == nullptr && BatchMatches(ctx) && Ready()) {
         static const bool lean_times = [] { const char* e = std::getenv("TLG_VKB_LEAN_TIMES"); return e != nullptr && e[0] == '1'; }();
         const u64 lt0 = lean_times ? NowNs() : 0;
         struct LeanTimer {
@@ -5178,7 +5238,7 @@ struct DescKeySource {
     }
 };
 u64 VariantKeyFrom(const DrawDesc& in) {
-    return VariantKeyCore(DescKeySource{in}, in.vs.object, in.ps.object, in.fetch, in.fixed, false);
+    return VariantKeyCore(DescKeySource{in}, in.vs.object, in.ps.object, in.fetch, in.fixed, in.kind == 2); // (C8c G5: as VariantKey(ctx, ..., kind == 2))
 }
 /// Package 4 (L1): the object named is still the one the producer took (its pointer's generation, and its id when given)
 bool Fresh(const ObjectRef& r) {
@@ -5199,13 +5259,20 @@ bool CanDrawNativeLocked(const DrawDesc& in, Variant*& out, u64& key, NativeWhy&
     if (instance == nullptr) { // (Ready() made the device's objects: no variant exists before it)
         return refuse(NativeWhy::NotReady);
     }
-    if (in.kind != 1 || in.input_layout != 0 || in.fetch != 0) { // C8b: auto draws with no vertex input only
+    // C8c: auto, indexed and indirect draws; the indexed kinds with an index view in the one format a captured draw takes, the indirect one with its
+    // argument buffer; vertex input only with an input layout and at most two vertex buffer slots
+    const bool indexed = in.kind == 0 || in.kind == 2;
+    if (in.kind > 2 || (indexed && (in.index.view.object == 0 || in.index.format != 0x39 || in.index.type > 1)) || (in.kind == 2 && (in.args.object == 0 || (in.args_offset & 3) != 0)) ||
+        static_cast<size_t>(in.vertex_count) > in.vertex.size() || (in.input_layout == 0 && in.vertex_count != 0)) {
         return refuse(NativeWhy::Kind);
     }
     if (in.fixed == nullptr) {
         return refuse(NativeWhy::NoFixed);
     }
-    bool fresh = Fresh(in.vs) && Fresh(in.ps) && Fresh(in.dsv);
+    bool fresh = Fresh(in.vs) && Fresh(in.ps) && Fresh(in.dsv) && Fresh(in.index.view) && Fresh(in.args);
+    for (u32 i = 0; fresh && i < static_cast<u32>(in.vertex_count); ++i) {
+        fresh = Fresh(in.vertex[i].buffer);
+    }
     for (u32 cb = 0; fresh && cb < 8; ++cb) {
         fresh = (cb < 7 && cb >= in.rtv_count) || Fresh(in.rtv[cb]);
     }
@@ -5236,7 +5303,7 @@ bool CanDrawNativeLocked(const DrawDesc& in, Variant*& out, u64& key, NativeWhy&
     if (flat(v.vs) || (v.has_ps && flat(v.ps))) { // L5: rebuilt from the context per draw
         return refuse(NativeWhy::FlatStage);
     }
-    if (!v.attributes.empty()) {
+    if (!v.attributes.empty() && in.input_layout == 0) { // (C8c P-A6: the attributes are decoded from the description's input layout and vertex slots)
         return refuse(NativeWhy::Attributes);
     }
     const u64 ps_hash = v.has_ps && v.ps.info ? v.ps.info->pgm_hash : 0ull;

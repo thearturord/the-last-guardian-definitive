@@ -4,7 +4,8 @@
 //
 //   TLG_C8_MODE=off|verify|pilot   read once at the first call (default off). verify: the reference path runs and draws as today, the candidate only builds
 //                                  its record; both records go to the sink and are compared. pilot: the candidate executes; no comparison.
-//   TLG_C8_PASSES=decal[,..]       the pass families the mode applies to (comma list; "all" = every family). Unset = every family.
+//   TLG_C8_PASSES=decal[,..]       the pass families the mode applies to (comma list: decal, spot, light_mask; "all" = every family). Unset = decal
+//                                  (the C8b set; the C8c families are opt-in by name).
 //
 // Endpoint /c8 (registered at the first mode read when the mode is not off; ?selftest=1 runs the negative controls on a synthetic record). The same report
 // is meant for the /zpassgen key "c8".
@@ -29,7 +30,9 @@ namespace Core::C8 {
 /// Outcheck: verify, plus on sampled instances the native pass drawn after the original into the same targets and both outputs compared bit for bit
 /// (TLG_C8_OUTCHECK_EVERY, TLG_C8_OUTCHECK_CONTROL, TLG_C8_OUTCHECK_MB; the copies and the compare: native_vkb_stream.h Outcheck).
 enum class RunMode : u8 { Off = 0, Verify = 1, Pilot = 2, Outcheck = 3 };
-enum class Pass : u8 { Decal = 0, Count };
+/// C8c: Spot = the spot shadow atlas Z pass (views 1 / 2 on the P1 workers), LightMask = the shadowed spot-light mask (render thread). The C8c families are selected
+/// by name only (TLG_C8_PASSES=spot / light_mask, or all): unset TLG_C8_PASSES keeps the C8b set (decal).
+enum class Pass : u8 { Decal = 0, Spot = 1, LightMask = 2, Count };
 
 /// The launch mode (TLG_C8_MODE, read once). Any thread.
 RunMode Mode();
@@ -79,7 +82,9 @@ enum class LegacyKind : u8 {
 /// instance that went back to the original path (counted by reason as well). Reference: the verify reference run (the original path by design).
 enum class LegacyScope : u8 { NativeInstance, Fallback, Reference, Count };
 /// The original calls a native instance still makes on purpose (temporary adapters), counted apart from the leak gate.
-enum class AdapterKind : u8 { FindVariant, DefaultLookup, FrameRing, UpdateSubresource, Count };
+/// C8c (spot): GroupPublish = ParPublishGroups per published group batch (render thread, pass order); AtlasClear 0x024860c0, ViewConstants 0x01c90e20,
+/// DecompressDepth 0x0247c680: A4h's calls around the pass (once per pass); FrameRing also counts ParSend's worker ring arena per pass.
+enum class AdapterKind : u8 { FindVariant, DefaultLookup, FrameRing, UpdateSubresource, GroupPublish, AtlasClear, ViewConstants, DecompressDepth, Count };
 
 void Count(Pass pass, Counter counter, u64 n = 1);
 [[nodiscard]] u64 Get(Pass pass, Counter counter);
@@ -248,11 +253,12 @@ SelfTestResult RunControls(const PassRecord& record, bool count);
 bool SelfTest(const PassRecord* real = nullptr);
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------
-// Sink (verify mode). Thread safe. A pair is compared on the thread that completes it. At most 8 instances wait for their other side; a ninth evicts the
+// Sink (verify mode). Thread safe: any thread (the render thread, the P1 workers) submits; the two sides of an instance pair by PassIdentity only, whichever
+// threads they come from. A pair is compared on the thread that completes it. At most MaxOutstanding instances wait for their other side; one more evicts the
 // oldest (counted). On the first verified-equal pair and every 256th after it, the controls run on a copy of the reference record.
 
 enum class Side : u8 { Reference = 0, Candidate = 1 };
-inline constexpr u32 MaxOutstanding = 8;
+inline constexpr u32 MaxOutstanding = 16; // C8c: 8 -> 16 (two spot workers and the render thread's families at once)
 
 /// No effect unless the mode is verify (or outcheck).
 void Submit(Side side, PassRecord&& record);

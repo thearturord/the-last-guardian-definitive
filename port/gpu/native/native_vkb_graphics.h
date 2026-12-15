@@ -54,11 +54,29 @@ struct SlotBinding {
     ObjectRef object{}; ///< kinds 1 and 2
     ConstRange cb{};    ///< kind 3
 };
+/// C8c: the index buffer of an indexed or indirect draw: the engine's index view object (ctx + 0x58), its format (ctx + 0x60) and type (ctx + 0x64)
+struct IndexBinding {
+    ObjectRef view{};
+    u32 format{}; ///< 0x39 (R16_UINT) is the only one taken, as for a captured draw
+    u32 type{};   ///< 0: 16 bit, 1: 32 bit
+};
+/// C8c (P-A6): one vertex buffer slot of a draw with vertex input (ctx + 0x70 / + 0x170 / + 0x1f0 for that slot)
+struct VertexBinding {
+    u8 slot{};
+    ObjectRef buffer{};
+    u32 stride{}, offset{};
+};
 struct DrawDesc {
-    u32 kind{1}; ///< C8b: 1 (auto) only
-    u32 count{}, first{}, instances{1};
+    u32 kind{1}; ///< 0 indexed (count, first, base_vertex), 1 auto (count, first), 2 indirect (its arguments at args + args_offset); 0 and 2 need `index`
+    u32 count{}, first{}, instances{1}; ///< (kind 2: the arguments hold count, first and instances; these are not used)
+    s32 base_vertex{};    ///< kind 0: the engine's third draw argument
+    IndexBinding index{}; ///< kinds 0 and 2
+    ObjectRef args{};     ///< kind 2: the argument buffer object (20 bytes: VkDrawIndexedIndirectCommand)
+    u32 args_offset{};    ///< kind 2: their byte offset in it (4-aligned)
     ObjectRef vs{}, ps{};
-    u64 fetch{}, input_layout{};
+    u64 fetch{}, input_layout{};               ///< vertex input: the fetch object (FetchObjectOf's answer) and the input layout object; both 0 without
+    std::array<VertexBinding, 2> vertex{};     ///< with input_layout: the vertex buffer slots its elements name
+    u8 vertex_count{};
     const VkbVulkan::FixedState* fixed{}; ///< interned (Core::NativeDraw::FixedStateFrom)
     std::array<u64, 24> fixed_key{};      ///< its key words (FixedStateFrom's `key`)
     u32 rtv_count{};

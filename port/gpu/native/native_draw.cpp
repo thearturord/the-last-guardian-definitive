@@ -7011,6 +7011,7 @@ bool TakeDrawWorker(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
     }
     draws.fetch_add(1, std::memory_order_relaxed);
     worker_draws.fetch_add(1, std::memory_order_relaxed);
+    ++t_captured_draws; // C8c (G8): a worker's captured draws count too (the leak gate of a native pass on a worker; lean and slow paths alike)
     const Core::Vkb::QueueScope queue_scope{Core::Vkb::GraphicsQueue}; // issue 74: a pass of the device context, made on another thread
     Core::Vkb::Graphics::Draw(ctx, kind, a1, a2, a3);
     ExecSideEffects(ctx, kind, a1, a2, a3);
@@ -15284,14 +15285,17 @@ u64 ThreadCapturedDraws() {
 void FlushPendingMaps() {
     TakePendingDynamicMap();
 }
-bool VertexElementOf(u64 ctx, u32 element_index, VertexElement& out) {
-    const u64 layout = Rd<u64>(ctx, Ctx::InputLayout);
+namespace {
+/// VertexElementOf's computation over a source of the vertex buffer table: `src.Buffer(slot)`, `src.Offset(slot)`, `src.Stride(slot)`, read in the order the
+/// context version always read them
+template <typename Src>
+bool VertexElementCore(u64 layout, u32 element_index, const Src& src, VertexElement& out) {
     if (layout == 0 || element_index >= Rd<u32>(layout, Layout::ElementCount) || element_index >= 32) {
         return false;
     }
     const u64 element = layout + Layout::Elements + element_index * Layout::ElementStride;
     const u32 vertex_slot = Rd<u32>(element, 8);
-    const u64 buffer = vertex_slot < 32 ? Rd<u64>(ctx, Ctx::VertexBufferSlots + vertex_slot * 8) : 0;
+    const u64 buffer = vertex_slot < 32 ? src.Buffer(vertex_slot) : 0;
     if (buffer == 0 || !IsHeapPointer(buffer)) {
         return false;
     }
@@ -15306,16 +15310,59 @@ bool VertexElementOf(u64 ctx, u32 element_index, VertexElement& out) {
         }
     }
     const u32 word3 = (format >> 12 & 0xfff) | extra | (format & 0x700) << 4 | 0x20000000;
-    const u64 start = u64(Rd<u32>(ctx, Ctx::VertexOffsets + vertex_slot * 4)) + Rd<u32>(element, 12);
+    const u64 start = u64(src.Offset(vertex_slot)) + Rd<u32>(element, 12);
     const u64 width = Rd<u32>(buffer, 0x180);
     out.buffer = buffer;
     out.start = start;
     out.address = Rd<u64>(buffer, 0x30) + start;
     out.bytes = width > start ? width - start : 0;
-    out.stride = Rd<u32>(ctx, Ctx::VertexStrides + vertex_slot * 4);
+    out.stride = src.Stride(vertex_slot);
     out.num_format = (word3 >> 12) & 7;
     out.data_format = (word3 >> 15) & 0xf;
     return true;
+}
+struct CtxVertexSource {
+    u64 ctx;
+    u64 Buffer(u32 slot) const {
+        return Rd<u64>(ctx, Ctx::VertexBufferSlots + slot * 8);
+    }
+    u32 Offset(u32 slot) const {
+        return Rd<u32>(ctx, Ctx::VertexOffsets + slot * 4);
+    }
+    u32 Stride(u32 slot) const {
+        return Rd<u32>(ctx, Ctx::VertexStrides + slot * 4);
+    }
+};
+struct TableVertexSource {
+    const VertexSlot* slots;
+    u32 count;
+    const VertexSlot* Find(u32 slot) const {
+        for (u32 i = 0; i < count; ++i) {
+            if (slots[i].slot == slot) {
+                return &slots[i];
+            }
+        }
+        return nullptr;
+    }
+    u64 Buffer(u32 slot) const {
+        const VertexSlot* s = Find(slot);
+        return s != nullptr ? s->buffer : 0;
+    }
+    u32 Offset(u32 slot) const {
+        const VertexSlot* s = Find(slot);
+        return s != nullptr ? s->offset : 0;
+    }
+    u32 Stride(u32 slot) const {
+        const VertexSlot* s = Find(slot);
+        return s != nullptr ? s->stride : 0;
+    }
+};
+} // namespace
+bool VertexElementOf(u64 ctx, u32 element_index, VertexElement& out) {
+    return VertexElementCore(Rd<u64>(ctx, Ctx::InputLayout), element_index, CtxVertexSource{ctx}, out);
+}
+bool VertexElementFrom(u64 layout, u32 element_index, const VertexSlot* slots, u32 slot_count, VertexElement& out) {
+    return VertexElementCore(layout, element_index, TableVertexSource{slots, slot_count}, out);
 }
 
 u64 FetchObjectOf(u64 ctx, u64 vs) {

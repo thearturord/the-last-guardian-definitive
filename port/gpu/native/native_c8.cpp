@@ -13,6 +13,7 @@
 #include <iterator>
 #include <mutex>
 #include <optional>
+#include <thread>
 #include <string>
 #include <utility>
 #include <nlohmann/json.hpp>
@@ -36,13 +37,14 @@ constexpr u32 LastMismatches = 4;
 constexpr u64 ControlsEvery = 256;
 constexpr size_t NotFound = static_cast<size_t>(-1);
 
-constexpr const char* PassNames[] = {"decal"};
+constexpr const char* PassNames[] = {"decal", "spot", "light_mask"};
 constexpr const char* CounterNames[] = {"views_attempted", "views_eligible",  "views_fallback", "views_executed_native", "views_verified",  "views_mismatched",
                                         "views_unresolved", "draws_native",    "draws_reference", "controls_run",        "controls_caught", "controls_not_applicable"};
 constexpr const char* LegacyNames[] = {"ctx_write",      "update_subresource", "find_variant", "set_index_buffer", "inline_draw_hook",
                                        "recapture",      "handle_lookup",      "forward_prologue", "engine_loop"};
 constexpr const char* ScopeNames[] = {"native_instance", "fallback", "reference"};
-constexpr const char* AdapterNames[] = {"find_variant", "default_lookup", "frame_ring", "update_subresource"};
+constexpr const char* AdapterNames[] = {"find_variant", "default_lookup", "frame_ring", "update_subresource", "group_publish", "atlas_clear", "view_constants",
+                                        "decompress_depth"};
 constexpr const char* ControlNames[] = {"drop_draw", "stale_generation", "swap_draws", "flip_const_byte", "wrong_binding_offset", "flip_effect"};
 constexpr const char* KindNames[] = {"none", "identity", "field", "reorder", "missing", "extra", "side_effect", "unresolved"};
 static_assert(std::size(PassNames) == PassCount);
@@ -97,7 +99,7 @@ Config Load() {
     constexpr u32 all = (1u << PassCount) - 1;
     const char* p = std::getenv("TLG_C8_PASSES");
     if (p == nullptr) {
-        c.pass_mask = all;
+        c.pass_mask = 1u << static_cast<u32>(Pass::Decal); // (C8b's set: the C8c families only by name, so that a C8b run is unchanged)
         return c;
     }
     c.passes_set = true;
@@ -1250,7 +1252,7 @@ bool RunSelfTests() {
             orphan.id.frame = 1000 + i;
             SubmitImpl(Side::Reference, std::move(orphan));
         }
-        check(s.evicted_waiting_cand.load() - dropped0 == 2, "sink: cap of 8 outstanding");
+        check(s.evicted_waiting_cand.load() - dropped0 == 2, "sink: cap of MaxOutstanding outstanding");
         for (u32 i = 0; i < MaxOutstanding + 2; ++i) {
             PassIdentity id = base.id;
             id.frame = 1000 + i;
@@ -1262,6 +1264,23 @@ bool RunSelfTests() {
             empty = empty && !slot.used;
         }
         check(empty, "sink: abandon clears the waiting instances");
+    }
+
+    // C8c: the two sides of a spot instance from two threads (a P1 worker submits both today; the pairing must not depend on it), and two instances that
+    // differ only in the view (atlas slot) stay apart.
+    {
+        const u64 verified0 = Get(Pass::Spot, Counter::ViewsVerified);
+        PassRecord spot = MakeSyntheticRecord(Pass::Spot, 4);
+        spot.id = PassIdentity{Pass::Spot, 0, 0, 7, 1, 0};
+        PassRecord other = spot;
+        other.id.view = 2;
+        std::thread ta{[r = spot]() mutable { SubmitImpl(Side::Reference, std::move(r)); }};
+        std::thread tb{[r = other]() mutable { SubmitImpl(Side::Reference, std::move(r)); }};
+        ta.join(), tb.join();
+        std::thread tc{[r = spot]() mutable { SubmitImpl(Side::Candidate, std::move(r)); }};
+        std::thread td{[r = other]() mutable { SubmitImpl(Side::Candidate, std::move(r)); }};
+        tc.join(), td.join();
+        check(Get(Pass::Spot, Counter::ViewsVerified) - verified0 == 2, "sink: spot pairs across threads, by view");
     }
 
     const nlohmann::json report = Report();
