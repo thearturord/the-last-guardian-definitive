@@ -13379,6 +13379,7 @@ struct ParTask {
     u64 view_epoch_at_kick{0};                            ///< the material epoch at the kick (the delayed builder measures the producer's advance)
     u32 target_worker{~0u};                               ///< the par worker the C8 graph chose for it (~0: any worker takes it)
     u64 view_published_ns{0};                             ///< (r3p9) when its input was published (the graph's trace; Declare runs on the worker now)
+    u64 ao_edge{0};                                       ///< (r3p14) slot 0's AO edge ticket (AoEdgeKick): done when the worker closed the splice
     // C8v (native plan/c8/c8v-verify.md): the downstream / final-image verification's decisions for this unit's outcheck, made at its Begin on the worker
     Core::C8::Verify::SpotControl view_oc_vctl{Core::C8::Verify::SpotControl::None};
     bool view_oc_keep_legacy{false};
@@ -13981,6 +13982,9 @@ u8 SpotViewMode(u32 view) {
     return 2;
 }
 
+u64 AoEdgeKick(bool native);
+void AoEdgeDone(u64 ticket);
+nlohmann::json AoEdgeReport();
 u32 SpotViewDelayFlips();
 u64 SpotViewDelayEvery();
 void SpotViewDelayRun();
@@ -14913,6 +14917,10 @@ u32 SpotViewLargestCaster(const Core::C8::View::SpotViewInput& in, const Core::C
 void SpotViewOwnShared(Core::Vkb::Graphics::DrawDesc& d) {
     namespace G = Core::Vkb::Graphics;
     std::vector<std::pair<const G::ConstBlock*, u32>> placed;
+    if (d.slot_set != nullptr) { // (r3p14) the shared slot set becomes this draw's own list first (binding k stays at k: the set keeps the builder's order)
+        d.slots = d.slot_set->slots;
+        d.slot_set.reset();
+    }
     for (G::SlotBinding& sb : d.slots) {
         if (sb.kind != 3 || sb.cb.kind != G::ConstRange::Kind::Shared || sb.cb.block == nullptr) {
             continue;
@@ -15256,6 +15264,7 @@ nlohmann::json SpotViewReport() {
                                {"last_uav", {{"vk_image_type", v(sv.ao_uav_type)}, {"layers", v(sv.ao_uav_layers)}, {"levels", v(sv.ao_uav_levels)},
                                              {"depth", v(sv.ao_uav_depth)}}},
                                {"last_srv", {{"vk_image_type", v(sv.ao_srv_type)}, {"layers", v(sv.ao_srv_layers)}, {"levels", v(sv.ao_srv_levels)}}}}},
+            {"ao_edge", AoEdgeReport()},
             {"group_publish", {{"groups_published_engine_frame_ring", c_par_group_publish.load()}, {"groups_published_guest_ring", c_par_group_guest.load()},
                                {"guest_ring", Core::Vkb::GuestRing::Report()}}},
             {"verify", {{"views", v(sv.verify_views)}, {"equal", v(sv.verify_equal)}, {"mismatched", v(sv.verify_mismatched)},
@@ -15627,6 +15636,7 @@ void ParWorkerMain(u32 index) {
         Core::Vkb::Stream::SinkTo(nullptr);
         Core::Vkb::Stream::PassTraceWorkerEnd(task.splice);
         Core::Vkb::Stream::CloseSplice(task.splice);
+        AoEdgeDone(task.ao_edge); // (r3p14: the AO's edge: this slot-0 task's work is in the stream now)
         g_par_busy[index & 15].store(0, std::memory_order_relaxed);
         ps.busy[task.slot].store(false, std::memory_order_release);
         const u64 worked = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -15908,8 +15918,52 @@ u64 ParListFor(u32 slot, bool desc) {
     return c.live_list != 0 ? reinterpret_cast<u64>(c.list.data()) : 0;
 }
 /// The shared tail of a hand-over: the counters of the worker's earlier passes, its ring block, the placeholder, the task
+// ------------------------------------------------------------------------------------------------- (r3p14) the S15 AO's edge on slot 0's unit
+/// G (r3g10): the S15 shadowed AO (async queue, site 0x01c63c52) sometimes ran before the slot-0 unit was recorded (consumer first), so the real AO read the
+/// slot before this frame's shadow depth reached the stream. Every slot-0 task (the S1 unit, or the legacy worker run of that view) takes a ticket at the hand-over;
+/// the worker marks it done once its splice is closed (the unit committed, or its fallback recorded). The AO hook waits for the newest ticket before its
+/// dispatch (bounded: TLG_C8_AO_EDGE_US, default 20000; TLG_C8_AO_EDGE=0: counts only). With TLG_C8_SPOT_VIEW=1 only.
+struct AoEdge {
+    std::mutex m;
+    std::condition_variable cv;
+    u64 kicked{0};
+    std::array<u64, 64> done{};
+    std::atomic<u64> tickets{0}, tickets_native{0}, calls{0}, none_pending{0}, already_done{0}, waited{0}, wait_us{0}, wait_us_max{0}, timeouts{0}, would_wait{0};
+};
+AoEdge& AOE() {
+    static AoEdge e;
+    return e;
+}
+u64 AoEdgeKick(bool native) {
+    AoEdge& e = AOE();
+    std::scoped_lock lock{e.m};
+    e.tickets.fetch_add(1, std::memory_order_relaxed);
+    e.tickets_native.fetch_add(native ? 1 : 0, std::memory_order_relaxed);
+    return ++e.kicked;
+}
+void AoEdgeDone(u64 ticket) {
+    if (ticket == 0) {
+        return;
+    }
+    AoEdge& e = AOE();
+    {
+        std::scoped_lock lock{e.m};
+        e.done[ticket & 63] = ticket;
+    }
+    e.cv.notify_all();
+}
+nlohmann::json AoEdgeReport() {
+    AoEdge& e = AOE();
+    const auto v = [](const std::atomic<u64>& a) { return a.load(std::memory_order_relaxed); };
+    return {{"tickets", v(e.tickets)}, {"tickets_native_unit", v(e.tickets_native)}, {"ao_calls", v(e.calls)}, {"none_pending", v(e.none_pending)},
+            {"already_done", v(e.already_done)}, {"waited", v(e.waited)}, {"wait_us_total", v(e.wait_us)}, {"wait_us_max", v(e.wait_us_max)},
+            {"timeouts", v(e.timeouts)}, {"would_wait_edge_off", v(e.would_wait)}};
+}
 void ParSend(ParTask task) {
     ParState& ps = PS();
+    if (task.kind == 0 && task.view == 1 && Core::C8::View::On()) {
+        task.ao_edge = AoEdgeKick(task.view_mode == 2); // (r3p14: slot 0's task; the AO waits for it)
+    }
     task.aa = Core::Vkb::Aa::TakeFrameState();
     const u64 rd = task.rd;
     if (const s64 d = ps.pend_draws.exchange(0, std::memory_order_relaxed); d != 0) {
@@ -15936,6 +15990,7 @@ void ParSend(ParTask task) {
         t_par_worker = true;
         Core::Vkb::Graphics::SetDepthPass(task.kind == 0);
         ParWork(task, 3);
+        AoEdgeDone(task.ao_edge); // (r3p14: inline: done on this thread before the AO)
         static const bool copy_back = [] { const char* e = std::getenv("TLG_VKB_PAR_COPYBACK"); return e != nullptr && e[0] == '1'; }();
         if (copy_back) { // debug: the context words the pass loop writes (0 .. 0xd80) as the worker's copy left them (is the end state the difference?)
             std::memcpy(reinterpret_cast<void*>(R<u64>(task.rd + 0x2d8)), ps.snapshots[task.slot].data(), 0xd80);
@@ -17459,6 +17514,43 @@ nlohmann::json Report() {
     out["verify_words_that_moved_by_view_kind_offset"] = s.raced_words;
     out["verify_difference_samples"] = s.samples;
     return out;
+}
+
+/// (r3p14) The AO hook, before the S15 shadowed dispatch: wait (bounded) until the newest slot-0 task handed over is in the stream (see AoEdge)
+void C8AoEdgeWait() {
+    if (!Core::C8::View::On()) {
+        return;
+    }
+    AoEdge& e = AOE();
+    e.calls.fetch_add(1, std::memory_order_relaxed);
+    static const bool on = [] { const char* v = std::getenv("TLG_C8_AO_EDGE"); return v == nullptr || v[0] != '0'; }();
+    static const u64 limit_us = [] { const char* v = std::getenv("TLG_C8_AO_EDGE_US"); return v != nullptr ? std::strtoull(v, nullptr, 10) : 20000ull; }();
+    std::unique_lock lock{e.m};
+    const u64 want = e.kicked;
+    if (want == 0) {
+        e.none_pending.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const auto done = [&] { return e.done[want & 63] == want; };
+    if (done()) {
+        e.already_done.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (!on) {
+        e.would_wait.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = e.cv.wait_for(lock, std::chrono::microseconds(limit_us), done);
+    const u64 us = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+    e.waited.fetch_add(1, std::memory_order_relaxed);
+    e.wait_us.fetch_add(us, std::memory_order_relaxed);
+    u64 m = e.wait_us_max.load(std::memory_order_relaxed);
+    while (us > m && !e.wait_us_max.compare_exchange_weak(m, us)) {
+    }
+    if (!ok) {
+        e.timeouts.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 /// (r3p11, G's r3g7 patch: native plan/c8/c8v-verify.md) The S15 shadowed AO dispatch as a downstream consumer of the S1 slot: described from the async

@@ -50,6 +50,8 @@ struct Counters {
     std::atomic<u64> shared_blocks{0}, build_template_draws{0}, build_template_bindings_remade{0}, publish_template_casters{0};
     // (r3p12) TSC ticks inside the build's access merge (add) and the publication's object resolution (R); publication slot words reused unchanged
     std::atomic<u64> build_add_ticks{0}, publish_ref_ticks{0}, publish_slot_words_reused{0}, publish_slot_words_resolved{0};
+    // (r3p14) binding classes published; slot sets made / reused by the build (per unit)
+    std::atomic<u64> binding_classes{0}, slot_sets_made{0}, slot_sets_reused{0};
     std::array<std::atomic<u64>, static_cast<size_t>(AdmitWhy::Count)> admit{};
 };
 Counters& C() {
@@ -71,6 +73,38 @@ inline u64 NowNs() {
 bool CbMaskOn() {
     static const bool on = [] { const char* e = std::getenv("TLG_C8_VIEW_CB_MASK"); return e == nullptr || e[0] != '0'; }();
     return on;
+}
+
+/// TLG_C8_VIEW_SLOTSET=0: every draw keeps its own slot list (as before r3p14); default: one shared slot set (Graphics::MakeSlotSet) per binding class
+bool SlotSetOn() {
+    static const bool on = [] { const char* e = std::getenv("TLG_C8_VIEW_SLOTSET"); return e == nullptr || e[0] != '0'; }();
+    return on;
+}
+bool SameBinding(const Binding& p, const Binding& b) {
+    return p.stage == b.stage && p.kind == b.kind && p.slot == b.slot && p.object.object == b.object.object && p.object.id == b.object.id &&
+           p.object.pointer_gen == b.object.pointer_gen && p.block == b.block && p.producer == b.producer;
+}
+bool SameBindings(const std::vector<Binding>& a, const std::vector<Binding>& b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (!SameBinding(a[i], b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+u64 BindingsHash(const std::vector<Binding>& v) {
+    u64 h = 0x9e3779b97f4a7c15ull ^ v.size();
+    for (const Binding& b : v) {
+        const u64 w0 = u64{b.stage} | u64{b.kind} << 8 | u64{b.slot} << 16 | u64{static_cast<u8>(b.producer)} << 24 | u64{b.block} << 32;
+        for (const u64 w : {w0, b.object.object, b.object.id ^ (u64{b.object.pointer_gen} << 40)}) {
+            h = (h ^ w) * 0x9e3779b97f4a7c15ull;
+            h ^= h >> 29;
+        }
+    }
+    return h;
 }
 
 // ----------------------------------------------------------------------------------------------------- guest reads at publication (instrumented)
@@ -427,6 +461,8 @@ struct Publisher {
     };
     std::unordered_map<u64, ShaderMasks> masks; // (r3p9) per shader object: its SRV / sampler masks, read once per publication
     std::array<u64, PubCount> pub_ns{};         // (r3p10) this publication's sub-phase time
+    std::unordered_map<u64, std::vector<u32>> twin_map; // (r3p14) binding list hash -> the first casters of their classes
+    u64 binding_classes{0};
     // (r3p12) per binding slot (SRV 2 x 128, samplers 2 x 16, CBs 2 x 16): the word last resolved there and its reference
     std::array<u64, 320> slot_word{};
     std::array<G::ObjectRef, 320> slot_ref{};
@@ -990,6 +1026,22 @@ bool Publisher::Run() {
             for (const u64 object : {vs, ps, blend, raster_object, depth_stencil}) {
                 stamp_once(object);
             }
+            {
+                // (r3p14) the binding class: one per distinct binding list in this publication (hash, then exact compare)
+                const u64 bh = BindingsHash(c.bindings);
+                std::vector<u32>& cands = twin_map[bh];
+                for (const u32 j : cands) {
+                    if (SameBindings(in.casters[j].bindings, c.bindings)) {
+                        c.twin = j;
+                        break;
+                    }
+                }
+                if (c.twin == ~0u) {
+                    c.twin = static_cast<u32>(in.casters.size());
+                    cands.push_back(c.twin);
+                    ++binding_classes;
+                }
+            }
             in.casters.push_back(std::move(c));
         }
         if (level.group) {
@@ -1009,6 +1061,9 @@ bool Publisher::Run() {
     in.external.push_back({.kind = ExternalKind::DepthDecompress, .resource = in.dsv, .rect = {}, .order = 1, .site = 0x0247c680});
     if (const u64 lighting_view = GR<u64>(rd + 0x4188 + 8ull * (at.slot & 3)); lighting_view != 0) {
         in.external.push_back({.kind = ExternalKind::LightingRead, .resource = R(lighting_view), .rect = in.atlas_rect, .order = 2, .site = 0x01c6ed40});
+        // (r3p14) the S15 shadowed AO samples the same view (rd+0x4188 for slot 0) on the async queue: a declared read after the unit (enforced by the AO
+        // edge at its hook: the newest slot-0 task is in the stream before the AO dispatch)
+        in.external.push_back({.kind = ExternalKind::AoRead, .resource = R(lighting_view), .rect = in.atlas_rect, .order = 3, .site = 0x01c63c52});
     }
     return true;
 }
@@ -1066,6 +1121,7 @@ std::shared_ptr<const SpotViewInput> PublishSpot(const PublishPoint& at, Publish
             const u64 run = NowNs() - run0;
             u64 steps = 0;
             c.publish_slot_words_reused.fetch_add(p.slot_reused, std::memory_order_relaxed);
+            c.binding_classes.fetch_add(p.binding_classes, std::memory_order_relaxed);
             c.publish_slot_words_resolved.fetch_add(p.slot_resolved, std::memory_order_relaxed);
             c.publish_ref_ticks.fetch_add(p.ref_ticks, std::memory_order_relaxed);
             for (u32 ph = PubResourceSet; ph <= PubBindings; ++ph) {
@@ -1307,6 +1363,9 @@ BuildResult BuildSpotPlan(const SpotViewInput& in, ViewPlan& out) {
     };
     u64 constant_bytes = 0;
     u64 cnt_templ = 0, cnt_templ_diff = 0; // (r3p11) draws made from the previous draw's slots; the bindings that differed there
+    u64 sets_made = 0, sets_reused = 0;    // (r3p14)
+    thread_local std::vector<std::shared_ptr<const G::SlotSet>> sets;
+    sets.assign(in.casters.size(), nullptr);
     std::array<u64, BuildCount> bt{}; // (r3p10) sub-phase time of this build
     u64 tb = NowNs();
     for (u32 i = 0; i < in.casters.size(); ++i) {
@@ -1356,7 +1415,15 @@ BuildResult BuildSpotPlan(const SpotViewInput& in, ViewPlan& out) {
             }
             return true;
         };
-        const bool templ = prev != nullptr && prev->bindings.size() == c.bindings.size() && all_shared(c) && all_shared(*prev) &&
+        // (r3p14) a binding class with every block shared: one slot set per class per unit; a later draw of the class takes the set (its accesses were
+        // declared by the first: the same keys, the same stages) and makes no slot
+        const bool set_path = SlotSetOn() && c.twin < sets.size() && all_shared(c);
+        if (set_path && sets[c.twin] != nullptr) {
+            d.slot_set = sets[c.twin];
+            ++sets_reused;
+        }
+        const bool set_reused = d.slot_set != nullptr;
+        const bool templ = !set_path && prev != nullptr && prev->bindings.size() == c.bindings.size() && all_shared(c) && all_shared(*prev) &&
                            out.draws[i - 1].desc.slots.size() == c.bindings.size();
         if (templ) {
             d.slots = out.draws[i - 1].desc.slots;
@@ -1382,7 +1449,7 @@ BuildResult BuildSpotPlan(const SpotViewInput& in, ViewPlan& out) {
             d.constants.reserve(total);
             d.slots.reserve(c.bindings.size());
         }
-        for (u32 k = 0; k < c.bindings.size(); ++k) {
+        for (u32 k = 0; k < c.bindings.size() && !set_reused; ++k) {
             const Binding& b = c.bindings[k];
             if (templ) {
                 const Binding& p = prev->bindings[k];
@@ -1446,6 +1513,12 @@ BuildResult BuildSpotPlan(const SpotViewInput& in, ViewPlan& out) {
                 d.slots.push_back(std::move(sb));
             }
         }
+        if (set_path && !set_reused) {
+            d.slot_set = G::MakeSlotSet(std::move(d.slots)); // (the bindings are already in (stage, kind, slot) order: its sort keeps binding k at k)
+            d.slots.clear();
+            sets[c.twin] = d.slot_set;
+            ++sets_made;
+        }
         constant_bytes += d.constants.size();
         read(c.index.view, StageIndex, Producer::Load);
         if (c.kind == 2) {
@@ -1460,7 +1533,7 @@ BuildResult BuildSpotPlan(const SpotViewInput& in, ViewPlan& out) {
          .producer = Producer::AtlasExternal});
     for (const ExternalOp& e : in.external) {
         add({.resource_id = e.resource.id, .generation = e.resource.pointer_gen, .object = e.resource.object, .rect = e.rect,
-             .write = e.kind != ExternalKind::LightingRead, .stage = StageExternal, .producer = Producer::AtlasExternal, .order = e.order});
+             .write = e.kind != ExternalKind::LightingRead && e.kind != ExternalKind::AoRead, .stage = StageExternal, .producer = Producer::AtlasExternal, .order = e.order});
     }
     // one declaration per (resource, generation, range, rectangle, direction, order); stages merged
     const auto key = [](const Access& a) {
@@ -1486,6 +1559,9 @@ BuildResult BuildSpotPlan(const SpotViewInput& in, ViewPlan& out) {
     cnt.plan_constant_bytes.fetch_add(constant_bytes, std::memory_order_relaxed);
     cnt.build_template_draws.fetch_add(cnt_templ, std::memory_order_relaxed);
     cnt.build_add_ticks.fetch_add(add_ticks, std::memory_order_relaxed);
+    cnt.slot_sets_made.fetch_add(sets_made, std::memory_order_relaxed);
+    cnt.slot_sets_reused.fetch_add(sets_reused, std::memory_order_relaxed);
+    sets.clear(); // (the draws hold their sets)
     cnt.build_template_bindings_remade.fetch_add(cnt_templ_diff, std::memory_order_relaxed);
     return {true, nullptr, static_cast<u32>(in.casters.size())};
 }
@@ -1503,7 +1579,7 @@ u64 PlanHash(const ViewPlan& p) {
             h.Ref(r);
         }
         h.Ref(d.dsv);
-        for (const G::SlotBinding& s : d.slots) {
+        for (const G::SlotBinding& s : G::SlotsOf(d)) {
             h.Add(s.stage), h.Add(s.kind), h.Add(s.slot), h.Ref(s.object), h.Add(s.cb.kind), h.Add(s.cb.offset), h.Add(s.cb.size), h.Ref(s.cb.buffer);
             h.Add(s.cb.block != nullptr ? s.cb.block->hash : u64{0}); // (r3p11: a shared block by its content hash, taken once)
         }
@@ -1525,7 +1601,7 @@ u32 StaleRefs(const ViewPlan& plan, u32 (*current)(u64 object)) {
     for (const PlannedDraw& pd : plan.draws) {
         const G::DrawDesc& d = pd.desc;
         check(d.vs), check(d.ps), check(d.index.view), check(d.args);
-        for (const G::SlotBinding& s : d.slots) {
+        for (const G::SlotBinding& s : G::SlotsOf(d)) {
             check(s.kind == 3 ? G::ObjectRef{} : s.object);
         }
     }
@@ -1611,7 +1687,8 @@ nlohmann::json Report() {
               {"shared", {{"on", SharedOn()}, {"blocks", v(c.shared_blocks)}, {"build_template_draws", v(c.build_template_draws)},
                           {"build_template_bindings_remade", v(c.build_template_bindings_remade)}, {"publish_template_casters_retired", v(c.publish_template_casters)},
                           {"build_add_tsc_ticks", v(c.build_add_ticks)}, {"publish_resolve_tsc_ticks", v(c.publish_ref_ticks)},
-                          {"publish_slot_words_reused", v(c.publish_slot_words_reused)}, {"publish_slot_words_resolved", v(c.publish_slot_words_resolved)}}},
+                          {"publish_slot_words_reused", v(c.publish_slot_words_reused)},
+                          {"slotset", {{"on", SlotSetOn()}, {"binding_classes", v(c.binding_classes)}, {"made", v(c.slot_sets_made)}, {"reused", v(c.slot_sets_reused)}}}, {"publish_slot_words_resolved", v(c.publish_slot_words_resolved)}}},
               {"cb_slots", {{"mask_on", CbMaskOn()}, {"bound", v(c.cb_slots_bound)}, {"unread_skipped", v(c.cb_slots_unread_skipped)},
                             {"shader_mask_empty_kept_all", v(c.cb_mask_unknown)}}}}},
             {"producer_guest_reads", v(c.guest_read_violations)},

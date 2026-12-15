@@ -161,9 +161,12 @@ struct SpotCaster {
     std::vector<Binding> bindings; ///< sorted by (stage, kind, slot)
     u64 material_id{}; ///< the light buffer object's ring buffer id (diagnostics)
     bool alpha_test{false}; ///< the pixel shader samples (a cutout caster: any PS SRV slot named by its masks)
+    /// (r3p14) the binding class: the index of the first caster of this input with an equal `bindings` list (its own index when it is the first; ~0: none
+    /// known, e.g. a private copy whose bindings were changed). The plan makes one shared slot set per class (TLG_C8_VIEW_SLOTSET).
+    u32 twin{~0u};
 };
 /// Shared atlas operations outside the unit, with exact order (negative: before the first draw, positive: after the last)
-enum class ExternalKind : u8 { AtlasClear, DepthDecompress, LightingRead };
+enum class ExternalKind : u8 { AtlasClear, DepthDecompress, LightingRead, AoRead }; ///< AoRead (r3p14): S15's shadowed AO (async), after the unit
 struct ExternalOp {
     ExternalKind kind{};
     G::ObjectRef resource{};

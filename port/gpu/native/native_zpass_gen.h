@@ -96,6 +96,9 @@ void C8ItemVerifyDraws(u32 effect, const Core::C8::PassRecord& ref, const C8Item
 /// (r3p11, G's r3g7) The S15 shadowed AO dispatch as a downstream consumer of the S1 atlas slot (TLG_C8_VERIFY=downstream TLG_C8_VERIFY_CONSUMER=ao):
 /// `cs` the shader about to be dispatched, (x, y) its groups, `uav_view` the history UAV view it writes, `atlas_view` slot 0's atlas SRV view,
 /// `history_srv_view` the same image's SRV view (TLG_C8_AO_TARGET=srv). Called right before the engine's dispatch, render thread.
+/// (r3p14) Before the S15 shadowed AO dispatch: wait (bounded) until the newest slot-0 task (the S1 unit or its legacy run) is in the stream (consumer
+/// order edge, G's r3g10 finding). TLG_C8_SPOT_VIEW=1 only; TLG_C8_AO_EDGE=0 counts only. Report: /zpassgen c8.spot_view.ao_edge.
+void C8AoEdgeWait();
 void C8AoDownstream(u64 async_ctx, u64 cs, u32 x, u32 y, u64 uav_view, u64 atlas_view, u64 history_srv_view);
 /// True when C8ItemVerifyDraws submits (the Post family in verify / outcheck mode, live): the caller sets the reference sink only then
 [[nodiscard]] bool C8ItemVerifyRecordsOn();
