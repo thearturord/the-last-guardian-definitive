@@ -3000,6 +3000,7 @@ thread_local C8DecalPass t_c8_decal;
 struct C8VariantEntry {
     u64 id{};
     u32 gen{};
+    u64 selection{}; ///< C8DecalSelection when cached: the material words the engine's variant search keys on
     u64 variant{}, vs{}, ps{};
     u32 vs_gen{}, ps_gen{};
 };
@@ -3045,17 +3046,26 @@ Core::Vkb::Graphics::ObjectRef C8Ref(u64 object) {
     return {.object = object, .id = R<u64>(object + 0x10), .pointer_gen = Core::Vkb::ObjectPointerGen(object)};
 }
 
+/// The material words RenderDev_GetShaderVariant (01c822c0, KB line pass) derives the variant identity from: class (vtable), blend mode + 0x15c, flag + 0x158,
+/// shader id + 0x164, template + 0x48, and its per-material cached variant + 0x1d0. Verify found the same object selecting another pixel shader over time (320x180
+/// ver180, 63 views): an entry holds only while these words are unchanged.
+u64 C8DecalSelection(u64 d) {
+    const std::array<u64, 6> w = {R<u64>(d), R<u32>(d + 0x15c), R<u32>(d + 0x158), R<u32>(d + 0x164), R<u64>(d + 0x48), R<u64>(d + 0x1d0)};
+    return Core::C8::Hash64(w.data(), sizeof(w));
+}
+
 /// The decal object's shader pair from the port's cache (keyed by the object, its id at + 0x10 and its pointer generation; an entry also holds while both shaders' pointer
 /// generations are unchanged). A miss asks the engine's variant cache once (FUN_01c822c0, the counted adapter). 0: no variant (the loop leaves the primitive out; not cached).
 u64 C8DecalVariant(u64 rd, u64 d, u64& vs, u64& ps) {
     C8DecalState& c = C8D();
     const u64 id = R<u64>(d + 0x10);
     const u32 gen = Core::Vkb::ObjectPointerGen(d);
+    const u64 selection = C8DecalSelection(d);
     {
         std::scoped_lock lock{c.mutex};
         if (const auto it = c.variants.find(d); it != c.variants.end()) {
             const C8VariantEntry& e = it->second;
-            if (e.id == id && e.gen == gen && Core::Vkb::ObjectPointerGen(e.vs) == e.vs_gen && Core::Vkb::ObjectPointerGen(e.ps) == e.ps_gen) {
+            if (e.id == id && e.gen == gen && e.selection == selection && Core::Vkb::ObjectPointerGen(e.vs) == e.vs_gen && Core::Vkb::ObjectPointerGen(e.ps) == e.ps_gen) {
                 vs = e.vs, ps = e.ps;
                 c.cache_hits.fetch_add(1, std::memory_order_relaxed);
                 return e.variant;
@@ -3079,7 +3089,7 @@ u64 C8DecalVariant(u64 rd, u64 d, u64& vs, u64& ps) {
         c.variants.clear(); // (bounded: effect objects come and go with the stage)
         c.cache_resets.fetch_add(1, std::memory_order_relaxed);
     }
-    c.variants[d] = {id, gen, variant, vs, ps, Core::Vkb::ObjectPointerGen(vs), Core::Vkb::ObjectPointerGen(ps)};
+    c.variants[d] = {id, gen, C8DecalSelection(d), variant, vs, ps, Core::Vkb::ObjectPointerGen(vs), Core::Vkb::ObjectPointerGen(ps)};
     return variant;
 }
 
