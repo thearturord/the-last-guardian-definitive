@@ -2822,7 +2822,7 @@ int main(int argc, char **argv) {
     install_height_pull_fix(segments, ns);
     install_physics_carry(segments, ns);
     if (gpu_enabled) tlggpu_set_game_sema_signal(runtime_sema_signal); /* VKB: a backend wait keeps the game's job scheduler awake (issue 78) */
-    if (gpu_enabled) { void (*m)(uint64_t *,int)=NULL; volatile uint64_t *spin=NULL; runtime_sema_test_hooks(&m,&spin); tlggpu_set_sema_test(m,spin); } /* K4 test only */
+    if (gpu_enabled) { void (*m)(uint64_t *,int)=NULL; volatile uint64_t *spin=NULL; runtime_sema_test_hooks(&m,&spin); tlggpu_set_sema_test(m,spin); volatile uint64_t *rc=NULL; runtime_sema_reject_hooks(&rc); tlggpu_set_sema_reject(rc); } /* K4 test only */
     if (gpu_enabled) tlggpu_install_hooks((uintptr_t)image, size); /* VKB: the engine-to-Vulkan backend's hooks (TLG_VKB=1 only) */
     runtime_pad_set_image((uintptr_t)image, size); /* VKB: TLG_AUTO_START */
     if (gpu_enabled) install_pc_door(segments, ns); /* both renderers (tabnul PR 33-36 for the new engine) */

@@ -58,9 +58,45 @@ enum { M_SIGNALS, M_SIGNAL_CYCLES, M_WAKES, M_BLOCKS, M_BLOCK_CYCLES, M_WAKE_LAT
  * call site. Appended to the K4 meters (sema_meters index M_COUNT on). Diagnostic only: it changes no wait. */
 enum { HK_KINDS=4, K_SEMA_BLOCKS=0, K_SEMA_BLOCK_CYC, K_HK_BLOCKS, K_HK_BLOCK_CYC, K_HK_WAKE_CYC, K_HK_NOWAIT, K_HK_SIGNALS, K_HK_SIGNAL_WOKE,
        K_MUTEX_CONT, K_MUTEX_CYC, K_YIELDS, K_YIELD_CYC, K_COUNT, YIELD_SITES=8 };
-static uint64_t meters[M_COUNT+HK_KINDS*K_COUNT+YIELD_SITES*3];
-static void meter(int i,uint64_t v) { __atomic_add_fetch(&meters[i],v,__ATOMIC_RELAXED); }
-static void sema_meters(uint64_t *out,int n) { for (int i=0;i<n && i<(int)(sizeof(meters)/sizeof(meters[0]));++i) out[i]=__atomic_load_n(&meters[i],__ATOMIC_RELAXED); }
+#define METERS_N (M_COUNT+HK_KINDS*K_COUNT+YIELD_SITES*3)
+static uint64_t meters[METERS_N];
+/* C7 M2/O3d (TEST, off: TLG_STATS_PERTHREAD=1, live /test_delay?stats_perthread=0/1, shared with the worker counters): the always-on semaphore meters
+ * and the mutex/condvar/semaphore statistics go to a cache-line aligned slot of the calling thread instead of process-wide counters (sums reported;
+ * both modes add to the same totals). A thread past the last slot keeps the shared counters. */
+#define RT_PT_SLOTS 128
+typedef struct { uint64_t m[METERS_N]; uint64_t c[RT_PT_COUNT]; } __attribute__((aligned(64))) PtSlot;
+static PtSlot pt_slots[RT_PT_SLOTS];
+static unsigned pt_next;
+static volatile uint64_t reject_ctl[4];
+static PtSlot *pt_mine(void) {
+    static _Thread_local PtSlot *mine;
+    static _Thread_local int tried;
+    if (!tried) { tried=1; unsigned i=__atomic_fetch_add(&pt_next,1,__ATOMIC_RELAXED); mine=i<RT_PT_SLOTS ? &pt_slots[i] : NULL; }
+    return mine;
+}
+static inline PtSlot *pt_on(void) { return __atomic_load_n(&reject_ctl[3],__ATOMIC_RELAXED) ? pt_mine() : NULL; }
+static void meter(int i,uint64_t v) {
+    PtSlot *p=pt_on();
+    if (p) { __atomic_store_n(&p->m[i],__atomic_load_n(&p->m[i],__ATOMIC_RELAXED)+v,__ATOMIC_RELAXED); return; } /* single writer */
+    __atomic_add_fetch(&meters[i],v,__ATOMIC_RELAXED);
+}
+void runtime_pt_add(int idx,size_t *shared,int atomic) {
+    PtSlot *p=pt_on();
+    if (p) { __atomic_store_n(&p->c[idx],__atomic_load_n(&p->c[idx],__ATOMIC_RELAXED)+1,__ATOMIC_RELAXED); return; }
+    if (atomic) __atomic_add_fetch(shared,1,__ATOMIC_RELAXED); else ++*shared;
+}
+size_t runtime_pt_total(int idx) {
+    size_t t=0;
+    for (int i=0;i<RT_PT_SLOTS;++i) t+=__atomic_load_n(&pt_slots[i].c[idx],__ATOMIC_RELAXED);
+    return t;
+}
+static void sema_meters(uint64_t *out,int n) {
+    for (int i=0;i<n && i<METERS_N;++i) {
+        uint64_t v=__atomic_load_n(&meters[i],__ATOMIC_RELAXED);
+        for (int k=0;k<RT_PT_SLOTS;++k) v+=__atomic_load_n(&pt_slots[k].m[i],__ATOMIC_RELAXED);
+        out[i]=v;
+    }
+}
 int runtime_havok_probe_on(void) {
     static int on=-1;
     int v=__atomic_load_n(&on,__ATOMIC_RELAXED);
@@ -193,7 +229,7 @@ static int32_t wait_count_fast(uint32_t id,int32_t need,uint32_t *timeout,int bl
     int32_t result=0;
     if (s->deleted) result=ERR(3);
     else if (need<=0 || need>s->maximum) result=ERR(22);
-    else if (s->count>=need) { s->count-=need; __atomic_add_fetch(&acquired,1,__ATOMIC_RELAXED); if (block && s->hk && runtime_havok_probe_on()) runtime_kind_meter(K_HK_NOWAIT,1); }
+    else if (s->count>=need) { s->count-=need; runtime_pt_add(RT_PT_SEM_ACQUIRED,&acquired,1); if (block && s->hk && runtime_havok_probe_on()) runtime_kind_meter(K_HK_NOWAIT,1); }
     else if (!block) result=ERR(16);
     else if (timeout && !*timeout) { result=ERR(60); __atomic_add_fetch(&timed_out,1,__ATOMIC_RELAXED); }
     else {
@@ -231,7 +267,7 @@ static int32_t wait_count_fast(uint32_t id,int32_t need,uint32_t *timeout,int bl
         }
         runtime_wait_end();
         result=w.result;
-        if (!result) __atomic_add_fetch(&acquired,1,__ATOMIC_RELAXED);
+        if (!result) runtime_pt_add(RT_PT_SEM_ACQUIRED,&acquired,1);
         if (timeout) {
             uint64_t now=now_ns();
             *timeout=result ? 0 : (uint32_t)(now>=deadline ? 0 : (deadline-now)/1000);
@@ -318,18 +354,37 @@ static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block,u
 }
 static ABI int32_t sem_wait(uint32_t id,int32_t need,uint32_t *timeout) { return wait_count(id,need,timeout,1,RUNTIME_GUEST_FRAME()); }
 static ABI int32_t sem_poll(uint32_t id,int32_t need) { return wait_count(id,need,NULL,0,0); }
+/* C7c.1 O3c (TEST, off: TLG_SEMA_REJECT_FAST=1, live /test_delay?sema_reject=0/1): a signal that cannot fit (count > maximum - count) is refused before the
+ * semaphore's lock is taken. The engine's workers signal the manager semaphore (maximum 1) between jobs; most of those find it full. The refusal is the
+ * same error the locked path returns; it is decided on a count read without the lock, i.e. at the moment of that read instead of at the lock. A deleted
+ * semaphore or a fitting signal takes the locked path as before. ctl: [0] on, [1] fast refusals, [2] refusals on the locked path (both modes), [3] per-thread statistics (M2/O3d). */
+static void reject_init(void) {
+    static int done;
+    if (__atomic_exchange_n(&done,1,__ATOMIC_ACQ_REL)) return;
+    const char *e=getenv("TLG_SEMA_REJECT_FAST");
+    if (e && *e=='1') __atomic_store_n(&reject_ctl[0],1,__ATOMIC_RELAXED);
+    e=getenv("TLG_STATS_PERTHREAD");
+    if (e && *e=='1') __atomic_store_n(&reject_ctl[3],1,__ATOMIC_RELAXED);
+}
+void runtime_sema_reject_hooks(volatile uint64_t **ctl) { reject_init(); *ctl=reject_ctl; }
 static int32_t signal_fast(uint32_t id,int32_t count) {
     const uint64_t t0=__rdtsc();
     Sema *s=lookup_fast(id);
     if (!s) return ERR(3);
+    if (__atomic_load_n(&reject_ctl[0],__ATOMIC_RELAXED) && count>0 && !__atomic_load_n(&s->deleted,__ATOMIC_RELAXED)
+        && count>__atomic_load_n(&s->maximum,__ATOMIC_RELAXED)-__atomic_load_n(&s->count,__ATOMIC_ACQUIRE)) {
+        __atomic_add_fetch(&reject_ctl[1],1,__ATOMIC_RELAXED);
+        meter(M_SIGNALS,1); meter(M_SIGNAL_CYCLES,__rdtsc()-t0);
+        return ERR(22);
+    }
     OS_PROF(p_lock,"os.sem_lock_own (the semaphore's own lock, TLG_SEMA_FAST)");
     pthread_mutex_lock(&s->mu);
     tlggpu_prof_leave(p_lock);
     int32_t result=0;
     if (s->deleted) result=ERR(3);
-    else if (count<=0 || count>s->maximum-s->count) result=ERR(22);
+    else if (count<=0 || count>s->maximum-s->count) { result=ERR(22); __atomic_add_fetch(&reject_ctl[2],1,__ATOMIC_RELAXED); }
     else {
-        s->count+=count; __atomic_add_fetch(&signaled,1,__ATOMIC_RELAXED);
+        s->count+=count; runtime_pt_add(RT_PT_SEM_SIGNALED,&signaled,1);
         Waiter **p=&s->first;
         int woke=0;
         while (*p) {
@@ -460,7 +515,7 @@ uintptr_t runtime_sema_resolve(const char *name) {
 void runtime_sema_report(void) {
     pthread_mutex_lock(&lock);
     printf("Runtime: semaphores created=%zu, deleted=%zu, acquired=%zu, signals=%zu, timeouts=%zu\n",
-           created,deleted,acquired,signaled,timed_out);
+           created,deleted,acquired+runtime_pt_total(RT_PT_SEM_ACQUIRED),signaled+runtime_pt_total(RT_PT_SEM_SIGNALED),timed_out);
     pthread_mutex_unlock(&lock);
 }
 

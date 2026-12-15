@@ -229,6 +229,7 @@ void SlotPop() {
 
 // K4: the game's kernel semaphores (src/runtime_sema.c): meters in TSC cycles and the spin-before-sleep setting, handed over at boot
 void (*sema_meters_fn)(u64*, int) = nullptr;
+volatile u64* sema_reject_ctl = nullptr; ///< C7c.1 O3c (runtime_sema.c): [0] on, [1] fast refusals, [2] locked refusals
 volatile u64* sema_spin_cycles = nullptr;
 std::atomic<u64> sema_spin_us{0};
 double TscPerUs() {
@@ -251,6 +252,10 @@ void SetSemaSpin(u64 us) {
 nlohmann::json SemaJson() {
     nlohmann::json j;
     j["spin_us"] = sema_spin_us.load();
+    if (sema_reject_ctl != nullptr) {
+        j["reject_fast"] = {{"on", __atomic_load_n(&sema_reject_ctl[0], __ATOMIC_RELAXED) != 0}, {"fast", __atomic_load_n(&sema_reject_ctl[1], __ATOMIC_RELAXED)},
+                            {"locked", __atomic_load_n(&sema_reject_ctl[2], __ATOMIC_RELAXED)}, {"stats_perthread", __atomic_load_n(&sema_reject_ctl[3], __ATOMIC_RELAXED) != 0}};
+    }
     if (sema_meters_fn == nullptr) {
         j["meters"] = "not connected";
         return j;
@@ -571,6 +576,9 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     }
     set("k7_cap_us", k7_cap_us);
     set("k7_offset_us", k7_offset_us);
+    if (const auto it = p.find("sema_reject"); it != p.end() && sema_reject_ctl != nullptr) { // C7c.1 O3c: refuse full-semaphore signals before the lock
+        __atomic_store_n(&sema_reject_ctl[0], it->second == "1" ? 1 : 0, __ATOMIC_RELAXED);
+    }
     if (const auto it = p.find("sema_spin"); it != p.end()) {
         SetSemaSpin(std::strtoull(it->second.c_str(), nullptr, 10));
     }
@@ -672,6 +680,18 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     }
     if (const auto it = p.find("sr2_edge"); it != p.end()) {
         NativeSystems::SetSr2Edge(it->second == "1", false);
+    }
+    if (const auto it = p.find("ring_peek"); it != p.end()) {
+        NativeFrame::SetRingPeek(it->second == "1");
+    }
+    if (const auto it = p.find("nap_yield"); it != p.end()) {
+        NativeFrame::SetNapYield(it->second == "1");
+    }
+    if (const auto it = p.find("stats_perthread"); it != p.end()) {
+        NativeFrame::SetStatsPerThread(it->second == "1");
+        if (sema_reject_ctl != nullptr) { // the runtime's mutex/condvar/semaphore statistics too (C7 M2/O3d)
+            __atomic_store_n(&sema_reject_ctl[3], it->second == "1" ? 1 : 0, __ATOMIC_RELAXED);
+        }
     }
     if (const auto it = p.find("job_sleep"); it != p.end()) {
         NativeFrame::SetJobSleep(it->second == "1", false);
@@ -1644,6 +1664,9 @@ void AtTaskEnd(u32 id) {
 
 } // namespace Core::TestDelay
 
+extern "C" void tlggpu_set_sema_reject(volatile u64* ctl) {
+    Core::TestDelay::sema_reject_ctl = ctl;
+}
 extern "C" void tlggpu_set_sema_test(void (*meters)(u64* out, int n), volatile u64* spin_cycles) {
     Core::TestDelay::sema_meters_fn = meters;
     Core::TestDelay::sema_spin_cycles = spin_cycles;

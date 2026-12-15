@@ -17,6 +17,9 @@ u64 MainFrameCount();
 void SetQueryWake(bool enabled, bool reset);
 /// C7c: blocked-job sleep (one watcher re-picks parked jobs, the others sleep) live; reset: back to TLG_JOB_BLOCKED_SLEEP
 void SetJobSleep(bool enabled, bool reset);
+void SetRingPeek(bool enabled);       ///< C7c O1 (TLG_JOB_RING_PEEK)
+void SetStatsPerThread(bool enabled); ///< C7 M1 (TLG_STATS_PERTHREAD)
+void SetNapYield(bool enabled);       ///< C7c O2 (TLG_NAP_YIELD)
 void NotifyQueryLabel(u64 address);
 
 /// A16a, the task graph run (ghidra 0x01e4b3d0, rdi = the task manager, esi / edx = two flags passed to every task's run): every node reset (state + 0x80,
