@@ -86,7 +86,8 @@ enum class LegacyScope : u8 { NativeInstance, Fallback, Reference, Count };
 /// The original calls a native instance still makes on purpose (temporary adapters), counted apart from the leak gate.
 /// C8c (spot): GroupPublish = ParPublishGroups per published group batch (render thread, pass order); AtlasClear 0x024860c0, ViewConstants 0x01c90e20,
 /// DecompressDepth 0x0247c680: A4h's calls around the pass (once per pass); FrameRing also counts ParSend's worker ring arena per pass.
-enum class AdapterKind : u8 { FindVariant, DefaultLookup, FrameRing, UpdateSubresource, GroupPublish, AtlasClear, ViewConstants, DecompressDepth, Count };
+/// C8d ViewLookup: a texture view looked up on the render thread at the hand-over for a worker instance (the G-buffer's PS SRV 60, once per pass)
+enum class AdapterKind : u8 { FindVariant, DefaultLookup, FrameRing, UpdateSubresource, GroupPublish, AtlasClear, ViewConstants, DecompressDepth, ViewLookup, Count };
 
 void Count(Pass pass, Counter counter, u64 n = 1);
 [[nodiscard]] u64 Get(Pass pass, Counter counter);
@@ -123,6 +124,8 @@ inline constexpr char BuildError[] = "build_error";
 inline constexpr u32 MaxStateWords = 32;
 inline constexpr u32 MaxBindings = 64; // C8b: a decal pixel stage alone names 5 per-draw views plus the pass table (c8b-vkb-typed-entry.md section 10)
 inline constexpr u32 ConstHeadBytes = 0x200;
+/// C8d: the constant ranges a record keeps a hash of each (a canonical record's constants are [u32 size][size bytes] per UniformBuffer binding, in binding order)
+inline constexpr u32 MaxConstRanges = 32;
 
 /// FNV-1a 64. Both sides must hash with this so that the hashes compare.
 [[nodiscard]] u64 Hash64(const void* data, size_t size, u64 seed = 0xcbf29ce484222325ull);
@@ -174,6 +177,11 @@ struct DrawRecord {
     u64 const_hash = 0;      // over all constant bytes
     u32 const_size = 0;
     std::array<u8, ConstHeadBytes> const_head{}; // the first bytes, kept for the diff
+    // C8d: the constants read as ranges ([u32 size][bytes] each, exactly covering them; range_count 0 when they do not parse so). With ranges, const_hash is the
+    // hash of the range hashes (every byte still covered); a range is located on a hash difference, and verify can take one range's bytes from the other side
+    u8 range_count = 0;
+    std::array<u32, MaxConstRanges> range_at{};   // the range's offset in the constants (its size word)
+    std::array<u64, MaxConstRanges> range_hash{}; // over its size word and bytes
     DrawArgs args;
     bool overflow = false;   // a binding was dropped: the draw cannot be verified
 
@@ -181,6 +189,9 @@ struct DrawRecord {
     void SetState(const u32* words, u32 count);
     /// Hashes `size` bytes and keeps the first ConstHeadBytes.
     void SetConstants(const void* data, u32 size);
+    /// C8d verify: range `r` (its hash and its bytes in the head) taken from `from`, as one capture of an engine-owned range both sides name by the same object
+    /// (the caller checks the identity). False: not done (no ranges, a different layout or size word) or nothing changed.
+    bool AdoptRange(const DrawRecord& from, u32 r);
     /// False (and `overflow` set) past MaxBindings.
     bool AddBinding(const Binding& binding);
 };
@@ -222,6 +233,7 @@ struct Mismatch {
     u16 bind_slot = 0;
     u8 bind_kind = 0;
     u32 range_offset = 0, range_size = 0;
+    bool range_only = false; // C8d: constants.hash located to a range (the first whose hash differs; `index` is the range's offset in the constants)
     explicit operator bool() const {
         return kind != MismatchKind::None;
     }

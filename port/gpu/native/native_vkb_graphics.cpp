@@ -2513,7 +2513,8 @@ void Canonical(const Decoded& d, const Variant& v, const VkbVulkan::FixedState& 
     w[0] = d.kind;
     w[1] = indirect ? 0u : static_cast<u32>(d.a1);
     w[2] = static_cast<u32>(d.a2);
-    w[3] = static_cast<u32>(d.a3);
+    w[3] = d.kind == 0 ? static_cast<u32>(d.a3) : 0u; // C8c: only an indexed draw has a third argument (its base vertex); a captured auto draw's a3 is whatever
+                                                       // the caller's register held (DrawAuto takes two), which Submit never reads for kind 1
     w[4] = indirect ? 0u : d.instances;
     w[5] = d.rtv_count;
     w[6] = static_cast<u32>(variant_key);

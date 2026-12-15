@@ -6215,6 +6215,12 @@ struct State {
     bool worker{};
     std::atomic<u64> begun{0}, checked{0}, equal{0}, different{0}, control_run{0}, control_caught{0}, control_missed{0};
     std::atomic<u64> equal_changed{0}, equal_unchanged{0}, changed_texels{0}, s0_bytes{0}; ///< equal checks by whether the original pass changed a texel (R != S0)
+    /// C8d: controls by whether the original pass changed a texel: a missed control on a check whose original changed texels is a real miss (the copies or
+    /// the native draws misordered); on one that changed nothing the drop-all control cannot be caught (not applicable)
+    std::atomic<u64> control_missed_changed{0}, control_missed_unchanged{0};
+    /// C8d: the results by Meta::view (the G-buffer's diagnostic key, C8GbufOutcheckKey; other families their view): equal_changed, equal_unchanged,
+    /// different, control_caught, control_missed_changed, control_missed_unchanged (mutex)
+    std::map<u64, std::array<u64, 6>> by_view;
     std::atomic<u64> bytes_copied{0}, bytes_compared{0}, shadows_made{0}, shadows_retired{0}, compare_us{0};
 };
 State& O() {
@@ -6468,7 +6474,7 @@ void Compare(Check& c) {
     }
     // An equal check proves something only where the original pass changed its targets: the texels where R differs from S0 (the targets before it)
     u64 changed = 0;
-    if (same && !c.meta.control) {
+    if (same || c.meta.control) { // (C8d: a control too: a miss proves something only where the original changed texels)
         for (const Saved& t : c.targets) {
             for (u32 k = 0; k < t.plane_count; ++k) {
                 const Plane& p = t.planes[k];
@@ -6487,8 +6493,16 @@ void Compare(Check& c) {
     }
     s.bytes_compared.fetch_add(compared, std::memory_order_relaxed);
     s.checked.fetch_add(1, std::memory_order_relaxed);
+    {
+        const u32 slot = c.meta.control ? (!same ? 3u : changed != 0 ? 4u : 5u) : (!same ? 2u : changed != 0 ? 0u : 1u);
+        std::scoped_lock lock{s.mutex};
+        ++s.by_view[c.meta.view][slot];
+    }
     if (c.meta.control) { // a positive control: never a real difference (caught iff N != R)
         (same ? s.control_missed : s.control_caught).fetch_add(1, std::memory_order_relaxed);
+        if (same) {
+            (changed != 0 ? s.control_missed_changed : s.control_missed_unchanged).fetch_add(1, std::memory_order_relaxed);
+        }
     } else {
         (same ? s.equal : s.different).fetch_add(1, std::memory_order_relaxed);
         if (same) {
@@ -6842,7 +6856,16 @@ nlohmann::json Report() {
             {"different", v(s.different)},
             {"different_texels_by_format", s.diff_texels},
             {"first_differences", first},
-            {"controls", {{"run", v(s.control_run)}, {"caught", v(s.control_caught)}, {"missed", v(s.control_missed)}}},
+            {"controls", {{"run", v(s.control_run)}, {"caught", v(s.control_caught)}, {"missed", v(s.control_missed)},
+                          {"missed_original_changed", v(s.control_missed_changed)}, {"missed_original_unchanged", v(s.control_missed_unchanged)}}},
+            {"by_view", [&] {
+                 nlohmann::json j = nlohmann::json::object();
+                 for (const auto& [view, n] : s.by_view) {
+                     j[std::to_string(view)] = {{"equal_changed", n[0]}, {"equal_unchanged", n[1]}, {"different", n[2]}, {"control_caught", n[3]},
+                                                {"control_missed_original_changed", n[4]}, {"control_missed_original_unchanged", n[5]}};
+                 }
+                 return j;
+             }()},
             {"skipped_by_reason", s.skipped},
             {"dropped_by_reason", s.dropped},
             {"bytes_copied", v(s.bytes_copied)},

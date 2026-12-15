@@ -44,7 +44,7 @@ constexpr const char* LegacyNames[] = {"ctx_write",      "update_subresource", "
                                        "recapture",      "handle_lookup",      "forward_prologue", "engine_loop"};
 constexpr const char* ScopeNames[] = {"native_instance", "fallback", "reference"};
 constexpr const char* AdapterNames[] = {"find_variant", "default_lookup", "frame_ring", "update_subresource", "group_publish", "atlas_clear", "view_constants",
-                                        "decompress_depth"};
+                                        "decompress_depth", "view_lookup"};
 constexpr const char* ControlNames[] = {"drop_draw", "stale_generation", "swap_draws", "flip_const_byte", "wrong_binding_offset", "flip_effect"};
 constexpr const char* KindNames[] = {"none", "identity", "field", "reorder", "missing", "extra", "side_effect", "unresolved"};
 static_assert(std::size(PassNames) == PassCount);
@@ -270,6 +270,16 @@ bool FieldDiff(const DrawRecord& a, const DrawRecord& b, Diff& d) {
         }
     }
     if (a.const_hash != b.const_hash) {
+        if (a.range_count != 0 && a.range_count == b.range_count) { // C8d: the first range whose hash differs (its offset: Locate names it)
+            for (u32 r = 0; r < a.range_count; ++r) {
+                if (a.range_at[r] != b.range_at[r]) {
+                    break;
+                }
+                if (a.range_hash[r] != b.range_hash[r]) {
+                    return set("constants.hash", a.range_at[r] + 4, a.const_hash, b.const_hash);
+                }
+            }
+        }
         return set("constants.hash", 0, a.const_hash, b.const_hash);
     }
     if (a.args.vertices != b.args.vertices) {
@@ -621,6 +631,56 @@ void DrawRecord::SetConstants(const void* data, u32 size) {
     if (n != 0) {
         std::memcpy(const_head.data(), data, n);
     }
+    // C8d: the ranges, when the bytes are exactly a sequence of [u32 size][bytes]
+    range_count = 0;
+    const u8* p = static_cast<const u8*>(data);
+    u32 at = 0, count = 0;
+    std::array<u32, MaxConstRanges> ats{};
+    std::array<u64, MaxConstRanges> hashes{};
+    while (p != nullptr && at < size && count < MaxConstRanges && size - at >= 4) {
+        u32 len;
+        std::memcpy(&len, p + at, 4);
+        if (len > size - at - 4) {
+            break;
+        }
+        ats[count] = at;
+        hashes[count] = Hash64(p + at, 4 + len);
+        ++count;
+        at += 4 + len;
+    }
+    if (p != nullptr && size != 0 && at == size) {
+        range_count = static_cast<u8>(count);
+        range_at = ats;
+        range_hash = hashes;
+        const_hash = Hash64(range_hash.data(), count * sizeof(u64)); // (with the size: every byte covered once, through its range)
+    }
+}
+
+bool DrawRecord::AdoptRange(const DrawRecord& from, u32 r) {
+    if (r >= range_count || range_count != from.range_count || range_at[r] != from.range_at[r] || const_size != from.const_size) {
+        return false;
+    }
+    const u32 at = range_at[r];
+    const u32 end = r + 1 < range_count ? range_at[r + 1] : const_size;
+    if (end - at < 4) {
+        return false;
+    }
+    if (at < ConstHeadBytes) {
+        const u32 word_end = std::min<u32>(at + 4, ConstHeadBytes);
+        if (std::memcmp(const_head.data() + at, from.const_head.data() + at, word_end - at) != 0) {
+            return false; // (a different size word: not the same range)
+        }
+    }
+    if (range_hash[r] == from.range_hash[r]) {
+        return false;
+    }
+    range_hash[r] = from.range_hash[r];
+    if (at < ConstHeadBytes) {
+        const u32 head_end = std::min<u32>(end, ConstHeadBytes);
+        std::memcpy(const_head.data() + at, from.const_head.data() + at, head_end - at);
+    }
+    const_hash = Hash64(range_hash.data(), range_count * sizeof(u64));
+    return true;
 }
 
 bool DrawRecord::AddBinding(const Binding& binding) {
@@ -660,7 +720,8 @@ static void Locate(const DrawRecord& a, Mismatch& m) {
         m.located = true, m.bind_slot = b.slot, m.bind_kind = b.kind, m.range_size = static_cast<u32>(b.size);
         return;
     }
-    if (std::strcmp(m.field, "constants.byte") != 0) {
+    const bool range_only = std::strcmp(m.field, "constants.hash") == 0;
+    if (std::strcmp(m.field, "constants.byte") != 0 && !(range_only && m.index != 0)) {
         return;
     }
     u64 at = 0;
@@ -673,6 +734,7 @@ static void Locate(const DrawRecord& a, Mismatch& m) {
         if (m.index < end) {
             m.located = true, m.bind_slot = b.slot, m.bind_kind = b.kind, m.range_size = static_cast<u32>(b.size);
             m.range_offset = m.index < at + 4 ? ~0u : static_cast<u32>(m.index - at - 4);
+            m.range_only = range_only;
             return;
         }
         at = end;
@@ -805,6 +867,8 @@ nlohmann::json ToJson(const Mismatch& m) {
                    {"range_size", m.range_size}};
         if (std::strcmp(m.field, "constants.byte") == 0) {
             j["at"]["offset"] = m.range_offset == ~0u ? nlohmann::json("size_word") : nlohmann::json(m.range_offset);
+        } else if (m.range_only) {
+            j["at"]["offset"] = "range_hash"; // (past the kept head: the range is known, not the byte)
         }
     }
     return j;
