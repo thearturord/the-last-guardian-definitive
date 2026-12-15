@@ -166,6 +166,7 @@ struct Sample {
     std::shared_ptr<std::atomic<u8>> fill; ///< the reservation's fill state (null: taken before)
     u64 legacy{};      ///< r3g10: the legacy snapshot's handle (its Put may have run before its Take in stream order)
     u64 slot_diff{};   ///< r3g12: the legacy slot against the native slot (O::SnapshotDiff; 0: none)
+    u64 probe_for{}; ///< milestone 2: this sample is the same-frame slot-influence probe (ClearOne over the native slot) of sample `probe_for`
     u8 capture{}; ///< main r3.1: 0 unknown, 1 validated (L == R and end == N by hash), 2 not validated
     u64 pre_vs_legacy{}, pre_vs_end{};
     u64 end_vs_ao{}, legacy_vs_end{}; ///< main r3m1: diffs of the native-end snapshot (0: none)
@@ -192,7 +193,17 @@ struct State {
     u64 next_tag{1}, next_token{1};
     std::map<std::string, u64> skipped;
     std::map<std::string, u64> slot_diffs;
-    std::array<UnitStats, 16> unit_level{}; ///< r3g12: the legacy / native slot comparison of each check, by class
+    std::array<UnitStats, 16> unit_level{};
+    /// milestone 2: per controlled sample (Shift / RemoveCaster) its consumer outcome and its same-frame influence probe
+    struct Gate {
+        Control control{};
+        int caught{-1};  ///< -1 unknown, 0 within tolerance, 1 caught (over tolerance)
+        int eligible{-1};
+        int influence{-1}; ///< -1 unknown, 0 the probe (slot cleared to far) left the consumer within tolerance, 1 it did not
+    };
+    std::map<u64, Gate> gates;
+    std::array<u32, 4> rc_box{}; ///< milestone 2: the last validated RemoveCaster capture difference box (x0, y0, x1, y1; x1 0: none)
+    u64 rc_box_probes{}, rc_whole_probes{}; ///< r3g12: the legacy / native slot comparison of each check, by class
     std::array<u64, 8> histogram{}; ///< largest channel difference: 0, <=1/1024, <=1/255, <=2/255, <=4/255, <=16/255, <=64/255, more
     u64 planes{}, planes_exact{}, planes_pass{}, planes_fail{}, texels{}, differing{}, over{}, heatmaps{};
     float max_abs{};
@@ -448,6 +459,9 @@ void Tolerant(const O::PlaneView& v) {
             if (std::string_view{key} == "legacy_vs_end" && !sd.a_untaken && filled && capture_ok) { // (only captures equal to the stream's own R / N)
                 UnitStats& u = s.unit_level[static_cast<size_t>(it->second.control)];
                 ++(sd.differing == 0 ? u.equal : u.differ);
+                if (it->second.control == Control::RemoveCaster && sd.differing != 0) {
+                    s.rc_box = {sd.x0, sd.y0, sd.x1, sd.y1}; // (where the removal changed the slot: the next RemoveCaster probe clears this region)
+                }
             }
             break;
         }
@@ -483,7 +497,7 @@ void Tolerant(const O::PlaneView& v) {
         it->second.aborted = true, it->second.why = "legacy_put_before_take";
     }
     // main r3.1 (review): a consumer comparison counts only on a stream-validated capture (RepeatNative needs none); unknown is not validated
-    if (rec.mask && !it->second.aborted && it->second.control != Control::RepeatNative && it->second.capture != 1) {
+    if (rec.mask && !it->second.aborted && it->second.control != Control::RepeatNative && it->second.probe_for == 0 && it->second.capture != 1) {
         it->second.aborted = true, it->second.why = it->second.capture == 2 ? "capture_not_validated" : "capture_validation_unknown";
     }
     if (it->second.aborted) {
@@ -506,6 +520,21 @@ void Tolerant(const O::PlaneView& v) {
     s.max_abs = std::max(s.max_abs, rec.max_abs);
     for (size_t i = 0; i < hist.size(); ++i) {
         s.histogram[i] += hist[i];
+    }
+    if (rec.mask && it->second.probe_for != 0) { // milestone 2: a probe: only its parent's applicability, not a control statistic
+        State::Gate& g = s.gates[it->second.probe_for];
+        g.influence = rec.pass ? 0 : 1;
+        ++s.slot_diffs[rec.pass ? "probe:slot_invisible" : "probe:slot_influences"];
+        ++it->second.planes;
+        s.last.push_back(std::move(rec));
+        while (s.last.size() > 24) {
+            s.last.pop_front();
+        }
+        return;
+    }
+    if (rec.mask && (it->second.control == Control::Shift || it->second.control == Control::RemoveCaster)) {
+        State::Gate& g = s.gates[rec.tag];
+        g.control = it->second.control, g.caught = rec.pass ? 0 : 1, g.eligible = rec.eligible ? 1 : 0;
     }
     if (rec.mask) { // the evidence is the consumer's own output: eligibility and the controls' catch rates
         const u64 fp = rec.changed_vs_before;
@@ -1139,6 +1168,48 @@ void ConsumerDownstream(Consumer consumer, u32 index, u64 atlas_srv_view_id, std
                   why != nullptr ? why : "?");
         fail("restore_after_control_refused");
     }
+    // milestone 2: the same-frame slot-influence probe of a Shift / RemoveCaster sample: R2 = the consumer over the native slot, N2 = the same with the slot
+    // rectangle cleared to far (every caster removed). Within tolerance: the slot does not visibly reach this consumer in this frame, so neither control can
+    // be seen here (reported apart, never dropped); over tolerance: the control's outcome counts. Independent of the capture (native slot on both sides).
+    if (ok && (e.control == Control::Shift || e.control == Control::RemoveCaster) && e.rw != 0) {
+        u64 ptag = 0;
+        {
+            std::scoped_lock lock{s.m};
+            ptag = s.next_tag++;
+            s.samples[ptag] = Sample{.frame = f, .seq = e.seq, .slot = index, .control = Control::ClearOne, .probe_for = tag, .rx = e.rx, .ry = e.ry, .rw = e.rw, .rh = e.rh};
+            while (s.samples.size() > 64) {
+                s.samples.erase(s.samples.begin());
+            }
+        }
+        const O::Meta pmeta{.frame = f, .view = 0x30000u | index, .seq = e.seq, .control = true, .queue = queue, .tolerant = &Tolerant, .tag = ptag,
+                            .restore_after = true};
+        if (O::Check* const probe = O::Begin(targets, pmeta, why); probe != nullptr) {
+            bool pok = draw(ctx, false); // (R2: the slot as it is, the native one)
+            O::Reference(probe);
+            u32 px = e.rx, py = e.ry, pw = e.rw, ph = e.rh;
+            {
+                std::scoped_lock lock{s.m};
+                if (e.control == Control::RemoveCaster && s.rc_box[2] > s.rc_box[0]) { // regional: only the removal's region, cleared to far (its maximal effect)
+                    px = s.rc_box[0], py = s.rc_box[1], pw = s.rc_box[2] - s.rc_box[0] + 1, ph = s.rc_box[3] - s.rc_box[1] + 1;
+                    ++s.rc_box_probes;
+                } else if (e.control == Control::RemoveCaster) {
+                    ++s.rc_whole_probes;
+                }
+            }
+            pok = pok && O::ImageFillDepthRect(e.dsv_view_id, 1.0f, px, py, pw, ph, queue, why) && draw(ctx, false);
+            O::Finish(probe);
+            if (!O::SnapshotPut(native_save, e.dsv_view_id, true, 0, 0, queue, why)) {
+                fail("restore_after_probe_refused");
+            }
+            if (!pok) {
+                std::scoped_lock lock{s.m};
+                ++s.skipped["probe_failed"];
+            }
+        } else {
+            std::scoped_lock lock{s.m};
+            ++s.skipped["probe_begin_refused"];
+        }
+    }
     O::SnapshotDrop(native_save);
     drop_legacy();
 }
@@ -1181,6 +1252,37 @@ nlohmann::json Report() {
     const UnitStats& u_rm = s.unit_level[static_cast<size_t>(Control::RemoveCaster)];
     const bool unit_ok = u_none.equal >= 5 && u_none.differ == 0 && u_rm.equal + u_rm.differ >= 5 && rate(u_rm.differ, u_rm.equal + u_rm.differ) >= 0.8;
     const bool ready = matrix ? clear_ok && sensitive(Control::WrongMatrix) && sensitive(Control::Shift) : clear_ok && sensitive(Control::Shift) && unit_ok;
+    // milestone 2: the same rule with Shift counted only where the same-frame probe shows the slot reaches the consumer (raw rule above kept and reported)
+    // milestone 2: Shift / RemoveCaster at the consumer, gated by the same-frame influence probe (thresholds unchanged: >= 5 applicable, >= 80 % caught)
+    nlohmann::json gated = nlohmann::json::object();
+    std::array<std::array<u64, 4>, 16> gc{}; // applicable, caught, slot_invisible, unknown
+    for (const auto& [tag, g] : s.gates) {
+        if (g.caught < 0 || g.eligible != 1) {
+            continue;
+        }
+        auto& c = gc[static_cast<size_t>(g.control)];
+        if (g.influence == 1) {
+            ++c[0];
+            c[1] += g.caught == 1 ? 1 : 0;
+        } else if (g.influence == 0) {
+            ++c[2];
+            // (the invisible ones' own outcome stays in the raw sensitivity numbers)
+        } else {
+            ++c[3];
+        }
+    }
+    for (Control k : {Control::Shift, Control::RemoveCaster}) {
+        const auto& c = gc[static_cast<size_t>(k)];
+        gated[ControlNames[static_cast<size_t>(k)]] = {{"applicable", c[0]}, {"caught", c[1]}, {"rate", rate(c[1], c[0])}, {"slot_invisible", c[2]}, {"probe_unknown", c[3]}};
+        if (k == Control::RemoveCaster) {
+            gated[ControlNames[static_cast<size_t>(k)]]["probes_regional"] = s.rc_box_probes;
+            gated[ControlNames[static_cast<size_t>(k)]]["probes_whole_slot"] = s.rc_whole_probes;
+        }
+    }
+    const auto gated_ok = [&](Control k) {
+        const auto& c = gc[static_cast<size_t>(k)];
+        return c[0] >= 5 && rate(c[1], c[0]) >= 0.8;
+    };
     nlohmann::json unit_level = nlohmann::json::object();
     for (size_t i = 0; i < s.unit_level.size() && i < std::size(ControlNames); ++i) {
         if (s.unit_level[i].equal + s.unit_level[i].differ != 0) {
@@ -1205,7 +1307,8 @@ nlohmann::json Report() {
                {{"evidence_ready", ready},
                 {"rule", matrix ? "WrongMatrix and Shift caught (over tolerance) in >= 80 % of >= 5 eligible checks, and ClearOne or ClearZero likewise"
                                 : "unit level (legacy snapshot vs native end): uncontrolled all equal (>= 5) and RemoveCaster caught >= 80 %; consumer: Shift and ClearOne or ClearZero caught >= 80 % of >= 5 eligible"},
-                {"unit_level", unit_level},
+                {"unit_level", unit_level}, {"gated_by_influence_probe", gated},
+                {"evidence_ready_gated", matrix ? false : clear_ok && gated_ok(Control::Shift) && unit_ok},
                 {"no_control_eligible", none.eligible}, {"no_control_eligible_exact", none.exact}, {"no_control_eligible_fail", none.caught_tol},
                 {"clear_one_rate", rate(one.caught_tol, one.eligible)}, {"clear_zero_rate", rate(zero.caught_tol, zero.eligible)}}},
               {"sensitivity", controls},
