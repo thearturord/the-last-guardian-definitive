@@ -1385,11 +1385,13 @@ inline u64 NativeRowSerial() {
 /// Every exit keeps its own skip counter as before.
 enum class SubmitWhy : u8 {
     None, SkipPs, LateDepth, LateNoAttachment, Target, Depth, NoAttachment, RecordRow, BindUav, BindFlatNative, BindSpecial, BindProgramConstant, BindCbMissing,
-    BindCbWindow, BindBufferView, BindImageLate, BindImage, BindSampler, Vertex, IndexAlign, Index, Indirect, Count
+    BindCbWindow, BindBufferView, BindImageLate, BindImage, BindSampler, Vertex, IndexAlign, Index, Indirect,
+    Injected, ///< C8 rev. 3: the TLG_C8_INJECT_DROP test hook (DrawNativeEx; nothing was resolved or enqueued)
+    Count
 };
 constexpr const char* SubmitWhyNames[] = {"none", "skip_ps", "late_depth", "late_no_attachment", "target", "depth", "no_attachment", "record_row", "bind_uav",
                                           "bind_flat_native", "bind_special", "bind_program_constant", "bind_cb_missing", "bind_cb_window", "bind_buffer_view",
-                                          "bind_image_late", "bind_image", "bind_sampler", "vertex", "index_align", "index", "indirect"};
+                                          "bind_image_late", "bind_image", "bind_sampler", "vertex", "index_align", "index", "indirect", "injected"};
 static_assert(std::size(SubmitWhyNames) == static_cast<size_t>(SubmitWhy::Count));
 thread_local SubmitWhy t_submit_why = SubmitWhy::None;
 /// C8d stage 0 census (SetCensusTag): per tag, the captured draws and the variants they use (graphics report native.census)
@@ -6140,17 +6142,94 @@ struct NativeDrawScope {
 };
 } // namespace
 
-bool DrawNative(const DrawDesc& desc, Site site) {
+namespace {
+/// C8 rev. 3: this draw's native key (DrawResult::job_key): a per-thread serial under a thread slot (no shared write per draw)
+u64 NextNativeKey() {
+    static std::atomic<u64> slots{0};
+    thread_local const u64 slot = (slots.fetch_add(1, std::memory_order_relaxed) + 1) & 0xffff;
+    thread_local u64 serial = 0;
+    return (slot << 48) | (++serial & 0xffffffffffffull);
+}
+/// C8 rev. 3 test hook (SetInjectDrop / TLG_C8_INJECT_DROP=<thread name part>[:<every>]): per thread, every Nth native draw is dropped after its checks
+std::atomic<u64> c_native_injected{0};
+thread_local u32 t_inject_every = 0, t_inject_count = 0;
+thread_local s8 t_inject_env = -1; ///< -1: TLG_C8_INJECT_DROP not looked at on this thread yet
+bool InjectDropNow() {
+    if (t_inject_env < 0) [[unlikely]] {
+        t_inject_env = 0;
+        if (const char* e = std::getenv("TLG_C8_INJECT_DROP"); e != nullptr && e[0] != '\0') {
+            const std::string spec{e};
+            const size_t colon = spec.find(':');
+            const std::string name = spec.substr(0, colon);
+            const u32 every = colon == std::string::npos ? 1u : static_cast<u32>(std::max(1l, std::strtol(spec.c_str() + colon + 1, nullptr, 10)));
+            if (!name.empty() && Common::GetCurrentThreadName().find(name) != std::string::npos && t_inject_every == 0) {
+                t_inject_every = every;
+                t_inject_env = 1;
+                LOG_WARNING(Render_Vulkan, "vkb native: TLG_C8_INJECT_DROP armed on thread '{}' (every {} draws)", Common::GetCurrentThreadName(), every);
+            }
+        }
+    }
+    if (t_inject_every == 0) [[likely]] {
+        return false;
+    }
+    if (++t_inject_count < t_inject_every) {
+        return false;
+    }
+    t_inject_count = 0;
+    return true;
+}
+} // namespace
+
+void SetInjectDrop(u32 every) {
+    t_inject_env = 0; // (the programmatic setting wins over the environment on this thread)
+    t_inject_every = every, t_inject_count = 0;
+}
+u64 NativeInjectedDrops() {
+    return c_native_injected.load(std::memory_order_relaxed);
+}
+const char* DropName(u8 code) {
+    return code < static_cast<u8>(SubmitWhy::Count) ? SubmitWhyNames[code] : "?";
+}
+
+DrawResult DrawNativeExImpl(const DrawDesc& desc, const Site& site) {
     t_last_drop = SubmitWhy::None;
+    DrawResult r{};
+    // the outcome of an issued draw from this thread's own drop record (set only at the drop, on this thread: no shared counter is compared)
+    const auto issued = [&r] {
+        r.job_key = NextNativeKey();
+        if (t_last_drop == SubmitWhy::None) {
+            r.outcome = DrawOutcome::Recorded;
+        } else {
+            r.outcome = DrawOutcome::Dropped;
+            r.drop_code = static_cast<u8>(t_last_drop);
+            r.drop = LastNativeDrop();
+            r.injected = t_last_drop == SubmitWhy::Injected;
+        }
+        return r;
+    };
+    if (InjectDropNow()) [[unlikely]] { // the test hook: the checks run as for a real draw; then a drop with nothing resolved or enqueued
+        NativeWhy w = NativeWhy::Unsupported;
+        if (!CanDrawNative(desc, &w)) {
+            c_native_refused[std::min<size_t>(static_cast<size_t>(w), c_native_refused.size() - 1)].fetch_add(1, std::memory_order_relaxed);
+            r.why = w;
+            return r;
+        }
+        t_submit_why = SubmitWhy::Injected;
+        c_native_submit_failed.fetch_add(1, std::memory_order_relaxed);
+        c_native_injected.fetch_add(1, std::memory_order_relaxed);
+        NoteSubmitFailed(desc, 0, site);
+        t_last_drop = SubmitWhy::Injected;
+        return issued();
+    }
     const Core::Vkb::QueueScope queue_scope{Core::Vkb::GraphicsQueue}; // issue 74: the device context's queue, as TakeDraw sets it
     const u64 base = Core::NativeDraw::ImageBase();
     Core::Vkb::WorkCensus::Note("draw_native", base != 0 && site.ghidra != 0 ? base + site.ghidra - 0x1000000 : 0); // (its own name: "draw_inline" stays 0 for a migrated draw)
     const NativeDrawScope draw_scope;
     if (NativeLeanOn() && DrawNativeLean(desc, site)) { // C8d (P-A5)
-        return true;
+        return issued();
     }
     if (NativeLeanRtOn() && DrawNativeRt(desc, site)) { // W2
-        return true;
+        return issued();
     }
     std::scoped_lock lock{mutex}; // as the captured path: Submit may touch variant-shared stage state
     NoteNativeLock();
@@ -6160,7 +6239,8 @@ bool DrawNative(const DrawDesc& desc, Site site) {
     NativeWhy why = NativeWhy::Unsupported;
     if (!CanDrawNativeLocked(desc, v, key, why) || !DecodeFromDesc(desc, *v, t_decoded, why)) {
         c_native_refused[std::min<size_t>(static_cast<size_t>(why), c_native_refused.size() - 1)].fetch_add(1, std::memory_order_relaxed);
-        return false; // nothing was resolved, allocated or enqueued
+        r.why = why;
+        return r; // nothing was resolved, allocated or enqueued
     }
     c_native_engine_constants.fetch_add(t_decoded.engine_cbs, std::memory_order_relaxed);
     t_submit_why = SubmitWhy::None;
@@ -6169,11 +6249,14 @@ bool DrawNative(const DrawDesc& desc, Site site) {
         c_native_submit_failed.fetch_add(1, std::memory_order_relaxed);
         NoteSubmitFailed(desc, key, site);
         t_last_drop = t_submit_why;
-        return true;
+        return issued();
     }
     c_native_draws.fetch_add(1, std::memory_order_relaxed);
     NotePath(NativePath::Plain);
-    return true;
+    return issued();
+}
+bool DrawNative(const DrawDesc& desc, Site site) {
+    return DrawNativeEx(desc, site).Issued();
 }
 
 bool CanDrawNative(const DrawDesc& desc, NativeWhy* why) {
@@ -6293,6 +6376,7 @@ nlohmann::json NativeReport() {
             {"census", census},
             {"refused", refused},
             {"submit_failed", c_native_submit_failed.load()},
+            {"injected_drops", c_native_injected.load()},
             {"submit_failed_by", failed_by},
             {"stale_by", stale},
             {"stageable_bindings", c_native_stageable.load()},
@@ -6526,4 +6610,18 @@ bool RecordEligibleStage(const VkbShader::Info& info, u32* why) {
     return true;
 }
 
+} // namespace Core::Vkb::Graphics
+
+namespace Core::Vkb::Graphics {
+namespace {
+thread_local DrawResult t_last_draw_result{};
+}
+/// rev3 attribution: the result of this thread's latest DrawNativeEx / DrawNative (per thread; no process-wide delta).
+DrawResult DrawNativeEx(const DrawDesc& desc, const Site& site) {
+    t_last_draw_result = DrawNativeExImpl(desc, site);
+    return t_last_draw_result;
+}
+DrawResult LastDrawResult() {
+    return t_last_draw_result;
+}
 } // namespace Core::Vkb::Graphics

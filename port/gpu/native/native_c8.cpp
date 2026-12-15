@@ -2,6 +2,9 @@
 // C8 mode selector, coverage counters and differential checker: see native_c8.h. Off unless TLG_C8_MODE is set.
 // Standalone check: g++ -std=c++20 -DC8_STANDALONE_TEST -I<port>/gpu -I<port>/gpu/shadps4 -I<nlohmann include> native_c8.cpp && ./a.out
 
+#ifndef C8_STANDALONE_TEST
+#include "native/native_c8_graph.h" // (rev3: the /c8_graph endpoint)
+#endif
 #include "native/native_c8.h"
 
 #include <algorithm>
@@ -1252,6 +1255,15 @@ void RegisterEndpoint() {
                                             SelfTest(nullptr);
                                         }
                                         return Report();
+                                    });
+        Core::DebugServer::Register("/c8_graph", "C8 rev3 graph units (TLG_C8_SPOT_VIEW=1): readiness, assignment, recording, retirement trace; ?selftest=1 runs the offline cases",
+                                    [](const Core::DebugServer::Params& params) -> nlohmann::json {
+                                        nlohmann::json out = Core::C8::Graph::Report();
+                                        const auto it = params.find("selftest");
+                                        if (it != params.end() && it->second == "1") {
+                                            out["selftest"] = Core::C8::Graph::SelfTest();
+                                        }
+                                        return out;
                                     });
     });
 }

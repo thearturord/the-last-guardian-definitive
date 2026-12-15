@@ -1268,7 +1268,6 @@ LmResult C8LightMaskPilot(const LmCall& a, u64 ctx, const C8LightMask& lm, const
     const u64 captured_before = Core::NativeDraw::ThreadCapturedDraws(); // capture-hook leak gate
     C8LightMaskBegin(ctx, lm);
     const G::Site site{.ghidra = LightMaskSite, .family = static_cast<u8>(Core::C8::Pass::LightMask)};
-    const u64 submit_failed_before = G::NativeSubmitFailed();
     bool failed = false;
     for (u32 i = 0; i < lm.count; ++i) {
         if (!G::DrawNative(lm.draws[i], site)) {
@@ -1281,7 +1280,7 @@ LmResult C8LightMaskPilot(const LmCall& a, u64 ctx, const C8LightMask& lm, const
             break;
         }
         ++emitted;
-        if (G::NativeSubmitFailed() != submit_failed_before) { // accepted, then dropped while resolved (graphics.native.submit_failed_by has the reason)
+        if (G::LastDrawResult().outcome == G::DrawOutcome::Dropped) { // accepted, then dropped while resolved (graphics.native.submit_failed_by has the reason)
             failed = true;
             break;
         }
@@ -1384,14 +1383,13 @@ void C8LmOutcheckNative(C8LightMask& lm, Core::Vkb::Stream::Outcheck::Check* che
         flip[0] ^= 0x01;
     }
     const G::Site site{.ghidra = LightMaskSite, .family = static_cast<u8>(Core::C8::Pass::LightMask)};
-    const u64 submit_failed_before = G::NativeSubmitFailed();
     u32 emitted = 0;
     bool failed = false;
     for (u32 i = 0; i < lm.count; ++i) {
         if (i >= skip_from && i < skip_to) {
             continue;
         }
-        if (!G::DrawNative(lm.draws[i], site) || G::NativeSubmitFailed() != submit_failed_before) {
+        if (!G::DrawNative(lm.draws[i], site) || G::LastDrawResult().outcome == G::DrawOutcome::Dropped) {
             failed = true;
             break;
         }

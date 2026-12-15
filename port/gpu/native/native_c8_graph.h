@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// C8 revision 3 (native plan/c8-native-render-frontend.md §2, native plan/c8/c8t-rev3-interfaces.md §3, owner G): graph-controlled recording of one
+// planned unit (milestone S1: a spotlight atlas view). Default off: TLG_C8_SPOT_VIEW=1.
+//
+//   Declare  the unit's ordered steps (draws, plus optional non-draw ops such as the slot clear) and every access it makes, before any recording. Edges come
+//            from the accesses: same resource and generation, overlapping range (buffer bytes) or rectangle (image sub-rectangles: atlas slots do not
+//            serialize on the whole image), at least one side writing. The existing tracker's verdict (Coord::Footprint + Coord::DependsOn, images whole)
+//            is computed beside it for every pair, so the edges the rectangles remove are counted (c8b §9 census) and any edge only the native side sees
+//            is flagged. A stale load epoch, an older or repeated version of the same view/slot, a missing input or a stale generation is refused.
+//   Ready    every earlier unit it depends on has committed its work into the stream (stream order is GPU order on the graphics queue) and every
+//            external prerequisite (Signal) has happened. A prerequisite that failed or was cancelled cancels its dependents before they start.
+//   Assign   the worker is chosen when the unit becomes ready, before recording (least loaded, then lowest id); Record on another worker is refused.
+//   Record   preflight of the whole unit with no side effect (CanDrawNative for each draw, each op's check, generations, declared-access audit), then the
+//            steps in order through DrawNativeEx. A failure before anything was recorded: FailedClean, the caller runs its fallback once. A failure
+//            after a partial commit: Partial; the unit is never replayed, its tail is not issued and is reported (tail_omitted), the path is blocked
+//            (later Declares are refused so their fallback is chosen before they start) until Unblock().
+//   Retire   a committed unit's input (the shared_ptr) and its staged descriptions are released only once the GPU passed the fence of the game submit
+//            that carried its work: the fence is the stream's LastValue() sampled once the flip count is FenceFlips past the commit (issue 74 releases
+//            graphics work at the game's SubmitAndFlip), then CompletedValue() >= fence. The stream's own D24 ring pins are never touched.
+//
+// Existing submission guards stay (issue 74 queue scope inside DrawNativeEx, SR2, same-frame queries, D24). The graph only logs where native readiness
+// would have released the work earlier than the game's submit did (rev. 3 §5 comparison: would_release_early).
+#pragma once
+
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+#include <nlohmann/json_fwd.hpp>
+#include "common/types.h"
+#include "native/native_vkb_graphics.h"
+
+namespace Core::C8::Graph {
+
+/// TLG_C8_SPOT_VIEW=1 (default off)
+[[nodiscard]] bool On();
+
+struct Rect {
+    u32 x{}, y{}, w{}, h{}; ///< w or h 0: no rectangle (the whole resource, or a byte range)
+};
+/// One declared read or write of the unit (mirrors Core::C8::View::Access). For a resource a DrawDesc names (targets, views, buffers, the index view,
+/// indirect arguments, an engine constant buffer) resource_id is its ObjectRef::id (the engine id, + 0x10): the preflight audit matches on it.
+struct Access {
+    u64 resource_id{};
+    u64 generation{};
+    u64 offset{}, size{}; ///< buffers: [offset, offset + size); size 0 or ~0: to the end
+    Rect rect{};          ///< images: the sub-rectangle (mips and layers are not modelled: one per resource id)
+    bool write{};
+    u32 stage{};
+};
+struct Version {
+    u64 load_epoch{}, frame{}, seq{};
+};
+/// A non-draw step of the unit (the slot's clear or load, depth finalization): `check` has no side effect and runs in the preflight; `run` is irreversible
+struct Op {
+    const char* name{"op"};
+    std::function<bool(std::string& why)> check;
+    std::function<Vkb::Graphics::DrawResult()> run;
+};
+struct Unit {
+    Version version{};
+    u32 view{}, slot{};
+    std::vector<Op> pre;                          ///< before the draws (in order)
+    std::vector<Vkb::Graphics::DrawDesc> draws;   ///< in the order the view requires
+    std::vector<Vkb::Graphics::Site> sites;       ///< one per draw, or one for all (empty: Site{})
+    std::vector<Op> post;                         ///< after the draws
+    std::vector<Access> accesses;                 ///< every read and write of the whole unit
+    std::vector<u64> waits;                       ///< external prerequisites (shared atlas ops), by the key their producer Signals
+    u64 published_ns{};                           ///< when its input was published (trace)
+    bool hold{};                                  ///< true: kept after commit until Retire (a later reader of the input); false: retired at commit
+};
+struct Ticket {
+    u64 id{};
+    explicit operator bool() const {
+        return id != 0;
+    }
+};
+using WorkerId = u32;
+constexpr WorkerId NoWorker = ~0u;
+
+enum class Refusal : u8 { None, Off, Blocked, NoInput, StaleEpoch, StaleVersion, StaleGeneration, Empty, Capacity, Count };
+[[nodiscard]] const char* RefusalName(Refusal r);
+/// Declares a unit; Ticket{} when refused (`why`). The input is kept alive until retirement.
+Ticket Declare(std::shared_ptr<const void> input, Unit&& unit, Refusal* why = nullptr);
+/// P's types (native_c8_view.h: SpotViewInput, ViewPlan with version / view / slot / draws[i].desc / accesses[i] {resource_id, generation, offset, size,
+/// rect {x, y, w, h}, write, stage}) without a header dependency. atlas_load / depth_store are not draws: give them as `pre` / `post` ops.
+template <class Input, class Plan>
+Ticket DeclareView(std::shared_ptr<const Input> input, Plan&& plan, Vkb::Graphics::Site site, std::vector<Op> pre = {}, std::vector<Op> post = {},
+                   std::vector<u64> waits = {}, u64 published_ns = 0, Refusal* why = nullptr) {
+    Unit u;
+    u.version = Version{plan.version.load_epoch, plan.version.frame, plan.version.seq};
+    u.view = plan.view, u.slot = plan.slot;
+    u.pre = std::move(pre), u.post = std::move(post), u.waits = std::move(waits), u.published_ns = published_ns;
+    u.draws.reserve(plan.draws.size());
+    for (auto& d : plan.draws) {
+        u.draws.push_back(std::move(d.desc));
+    }
+    u.sites.push_back(site);
+    u.accesses.reserve(plan.accesses.size());
+    for (const auto& a : plan.accesses) {
+        u.accesses.push_back(Access{a.resource_id, a.generation, a.offset, a.size, Rect{a.rect.x, a.rect.y, a.rect.w, a.rect.h}, a.write, a.stage});
+    }
+    return Declare(std::static_pointer_cast<const void>(std::move(input)), std::move(u), why);
+}
+
+/// Its prerequisites are met (no side effect beyond assigning a worker and cancelling it when a prerequisite failed)
+[[nodiscard]] bool Ready(Ticket t);
+/// The worker chosen for it (chosen now if it is ready and has none); NoWorker: not ready or finished
+WorkerId Assign(Ticket t);
+/// The oldest ready unit assigned (or assignable) to `w`; Ticket{} when none
+Ticket Next(WorkerId w);
+
+enum class RecordStatus : u8 { NotReady, WrongWorker, Cancelled, Refused, FailedClean, Partial, Committed, Count };
+[[nodiscard]] const char* StatusName(RecordStatus s);
+struct RecordResult {
+    RecordStatus status{RecordStatus::NotReady};
+    u32 steps{};     ///< ops + draws of the unit
+    u32 recorded{};  ///< steps whose outcome was Recorded
+    u32 failed_at{}; ///< the failing step (valid for FailedClean / Partial / Refused)
+    u32 tail_omitted{};
+    Vkb::Graphics::DrawResult failure{}; ///< the failing step's result
+    std::string reason;
+    bool fallback{};  ///< the caller runs its fallback for the whole unit, once (nothing of the unit reached the stream)
+    [[nodiscard]] bool Success() const {
+        return status == RecordStatus::Committed;
+    }
+};
+/// Preflight, record, then commit or fail closed (see the file comment). Only the assigned worker may record it; a unit is recorded at most once.
+RecordResult Record(Ticket t, WorkerId w);
+
+/// An external prerequisite happened (in stream order, on the thread that enqueued it)
+void Signal(u64 key);
+/// The owner is done with a `hold` unit (or gives up an unstarted one: cancelled). Released once its GPU work completed.
+void Retire(Ticket t);
+/// Releases what the GPU finished; returns how many units were released. Called by Declare / Record / Retire too.
+u32 Poll();
+/// An unstarted unit is cancelled (its fallback runs); a recording one is cancelled only before its first step
+void Cancel(Ticket t);
+/// Reload: units of other load epochs that have not started are cancelled; later declarations must carry this epoch (0: not checked)
+void SetLoadEpoch(u64 epoch);
+/// Resize: every unstarted unit is cancelled (its plan names the old targets)
+void OnResize();
+/// Teardown: every unstarted unit is cancelled, everything the GPU finished released; returns the units still held (call again after the device idles)
+u32 Teardown();
+/// The path is blocked after a partial commit (fail closed) until this
+void Unblock();
+[[nodiscard]] bool Blocked();
+
+/// Test seams (the self-test's fakes; null members: the real backend)
+struct Backend {
+    bool (*can_draw)(const Vkb::Graphics::DrawDesc&, Vkb::Graphics::NativeWhy*){};
+    Vkb::Graphics::DrawResult (*draw)(const Vkb::Graphics::DrawDesc&, const Vkb::Graphics::Site&){};
+    u64 (*frame)(){};      ///< Coord::CurrentFrame (flips)
+    u64 (*last_value)(){}; ///< Stream::LastValue
+    u64 (*completed)(){};  ///< Stream::CompletedValue
+    bool (*generation_current)(const Access&){}; ///< null: generations are not checked against a live table
+};
+/// Fault injection (TLG_C8_INJECT_FAIL=first|middle|last): 0 off, 1 the first draw, 2 the middle draw (n / 2), 3 the last draw fails as a drop
+void SetInjectFail(u32 where);
+/// The generation check for the live backend (main: the engine object table); null: not checked
+void SetGenerationCheck(bool (*current)(const Access&));
+void SetWorkers(u32 n);
+
+/// /coord-style report: counters, the edge census, the rev. 3 §5 release comparison and the last units' traces
+[[nodiscard]] nlohmann::json Report();
+/// The per-ticket trace block (publication -> declaration -> readiness -> assignment -> first recording -> commit -> submit -> retirement), text
+[[nodiscard]] std::string TraceBlock();
+/// /c8_graph_selftest: an isolated instance with fake draws and a fake clock (readiness, sub-rectangles, worker choice, injection first / middle / last,
+/// two workers where one fails, retirement after GPU completion, cancellation, reload, resize, teardown, bounds). Text report; first line PASS or FAIL.
+[[nodiscard]] std::string SelfTest();
+
+} // namespace Core::C8::Graph

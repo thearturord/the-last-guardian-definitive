@@ -2063,7 +2063,6 @@ bool C8S7Draw(C8S7Run& run, u64 ps, u64 blend) {
         std::array<u64, 8> views = run.rtv;
         Core::NativeDraw::TargetSideEffects(run.targets, views.data(), run.dsv, R<u32>(run.ctx + 0x47ac));
     }
-    const u64 failed_before = CG::NativeSubmitFailed();
     if (!CG::DrawNative(d, CG::Site{.ghidra = DeferredDecalsEnd, .family = static_cast<u8>(CC::Pass::DeferredDecal)})) {
         CG::NativeWhy w{};
         (void)CG::CanDrawNative(d, &w);
@@ -2073,7 +2072,7 @@ bool C8S7Draw(C8S7Run& run, u64 ps, u64 blend) {
         run.descs.pop_back();
         return false;
     }
-    z.submit_failed.fetch_add(CG::NativeSubmitFailed() != failed_before ? 1 : 0, std::memory_order_relaxed);
+    z.submit_failed.fetch_add(CG::LastDrawResult().outcome == CG::DrawOutcome::Dropped ? 1 : 0, std::memory_order_relaxed);
     Core::NativeDraw::DrawContextEffects(run.ctx, 1, 0x24, run.first, 0, true);
     z.native_draws.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -2194,10 +2193,9 @@ void C8S7End(C8S7Run& run, u32 decals) {
         bool ok = true;
         u32 emitted = 0;
         if (!run.oc_control && run.described_all) { // (the positive control: the replay left out)
-            const u64 failed_before = CG::NativeSubmitFailed();
             for (const CG::DrawDesc& d : run.descs) {
                 if (!CG::DrawNative(d, CG::Site{.ghidra = DeferredDecalsEnd, .family = static_cast<u8>(CC::Pass::DeferredDecal)}) ||
-                    CG::NativeSubmitFailed() != failed_before) {
+                    CG::LastDrawResult().outcome == CG::DrawOutcome::Dropped) {
                     ok = false;
                     break;
                 }

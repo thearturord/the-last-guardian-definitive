@@ -40,6 +40,7 @@
 #include "native/native_linux.h" // Linux side of the Windows calls (empty on Windows)
 #include <fmt/format.h>
 #include <nlohmann/json.hpp>
+#include "common/thread.h"
 #include "common/logging/log.h"
 #include "native/native_draw.h"
 #include "native/native_log.h"
@@ -4307,7 +4308,6 @@ C8PilotResult C8DecalPilot(const DPlan& plan, const C8DecalPass& pass, const cha
     C8DecalBegin(plan);
     const G::Site site{.ghidra = DecalDrawSite, .family = static_cast<u8>(Core::C8::Pass::Decal)};
     bool failed = false;
-    const u64 submit_failed_before = G::NativeSubmitFailed();
     for (u32 i = 0; i < pass.count; ++i) {
         if (!G::DrawNative(pass.draws[i].desc, site)) {
             if (emitted == 0) {
@@ -4320,7 +4320,7 @@ C8PilotResult C8DecalPilot(const DPlan& plan, const C8DecalPass& pass, const cha
             break;
         }
         ++emitted;
-        if (G::NativeSubmitFailed() != submit_failed_before) { // accepted but not submitted (the backend dropped it): the pass failed; nothing is re-issued
+        if (G::LastDrawResult().outcome == G::DrawOutcome::Dropped) { // accepted but not submitted (the backend dropped it): the pass failed; nothing is re-issued
             failed = true;
             break;
         }
@@ -4446,7 +4446,6 @@ void C8OutcheckNative(C8DecalPass& pass, Core::Vkb::Stream::Outcheck::Check* che
         flip[0] ^= 0x01;
     }
     const G::Site site{.ghidra = DecalDrawSite, .family = static_cast<u8>(Core::C8::Pass::Decal)};
-    const u64 submit_failed_before = G::NativeSubmitFailed();
     u32 emitted = 0;
     bool failed = false;
     for (u32 i = 0; i < pass.count; ++i) {
@@ -4458,7 +4457,7 @@ void C8OutcheckNative(C8DecalPass& pass, Core::Vkb::Stream::Outcheck::Check* che
             break;
         }
         ++emitted;
-        if (G::NativeSubmitFailed() != submit_failed_before) {
+        if (G::LastDrawResult().outcome == G::DrawOutcome::Dropped) {
             failed = true;
             break;
         }
@@ -5189,7 +5188,6 @@ C8PilotResult C8SpotPilot(C8SpotPass& pass, const char*& why, u32& emitted, s64&
     }
     const u64 captured_before = Core::NativeDraw::ThreadCapturedDraws(); // the leak gate (advances in TakeDrawWorker too)
     bool failed = false;
-    const u64 submit_failed_before = G::NativeSubmitFailed();
     for (u32 i = 0; i < pass.count; ++i) {
         G::DrawDesc& dd = pass.draws[i].desc;
         if (C8RereadMaterialCb(pass.draws[i])) { // C8d: the material's buffer as at the legacy draw (its BindMaterial reads it right before)
@@ -5216,7 +5214,7 @@ C8PilotResult C8SpotPilot(C8SpotPass& pass, const char*& why, u32& emitted, s64&
         }
         ++emitted;
         emitted_triangles += pass.draws[i].triangles;
-        if (G::NativeSubmitFailed() != submit_failed_before) {
+        if (G::LastDrawResult().outcome == G::DrawOutcome::Dropped) {
             failed = true;
             break;
         }
@@ -5776,7 +5774,6 @@ void C8SpotOutcheckNative(C8SpotPass& pass, Core::Vkb::Stream::Outcheck::Check* 
     if (flip != nullptr) {
         (*flip)[0] ^= 0x01;
     }
-    const u64 submit_failed_before = G::NativeSubmitFailed();
     u32 emitted = 0;
     bool failed = false;
     for (u32 i = 0; i < pass.count; ++i) {
@@ -5795,7 +5792,7 @@ void C8SpotOutcheckNative(C8SpotPass& pass, Core::Vkb::Stream::Outcheck::Check* 
             break;
         }
         ++emitted;
-        if (G::NativeSubmitFailed() != submit_failed_before) {
+        if (G::LastDrawResult().outcome == G::DrawOutcome::Dropped) {
             failed = true;
             break;
         }
@@ -14023,6 +14020,7 @@ void ParWorkerMain(u32 index) {
 #ifdef _WIN32
     SetThreadDescription(GetCurrentThread(), index == 0 ? L"vkb:Pass1" : index == 1 ? L"vkb:Pass2" : index == 2 ? L"vkb:Pass3" : L"vkb:Pass4");
 #endif
+    Common::SetCurrentThreadName(index == 0 ? "vkb:Pass1" : index == 1 ? "vkb:Pass2" : index == 2 ? "vkb:Pass3" : "vkb:Pass4"); // (rev3: per-worker attribution tests)
     ParState& ps = PS();
     t_par_worker = true;
     for (;;) {

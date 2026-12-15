@@ -108,7 +108,7 @@ enum class NativeWhy : u32 {
 };
 /// The draw is issued through the same resolution, publication and recording as a captured one (graphics queue). False: nothing was done (refused, counted
 /// by reason). True with the report's native.submit_failed advanced: the draw was dropped while it was resolved, as a captured draw would be; the caller must
-/// not issue it again.
+/// not issue it again. (C8 rev. 3: a wrapper of DrawNativeEx, `Issued()`.)
 [[nodiscard]] bool DrawNative(const DrawDesc& desc, Site site);
 /// What DrawNative checks before it does anything, with no side effect (a whole pass is checked before its first draw)
 [[nodiscard]] bool CanDrawNative(const DrawDesc& desc, NativeWhy* why = nullptr);
@@ -129,7 +129,8 @@ enum class NativeWhy : u32 {
 [[nodiscard]] bool NativeLeanRtOn();
 /// C8c verify: the candidate's canonical record (no side effect); false: refused
 bool DescribeNative(const DrawDesc& desc, Core::C8::DrawRecord& out);
-/// C8b: native draws whose Submit failed after DrawNative accepted them (DrawNative still returns true: the work may be half built). A pass compares it before and after.
+/// C8b: native draws whose Submit failed after DrawNative accepted them (DrawNative still returns true: the work may be half built). A diagnostic total
+/// only: a per-draw decision uses DrawNativeEx (another thread's drop moves this counter too).
 [[nodiscard]] u64 NativeSubmitFailed();
 /// C8d (P-A8): why the last DrawNative on this thread had its Submit fail; None when it did not (or nothing was submitted). Image: an image or texture view the
 /// backend does not know yet (submit_failed_by bind_image / bind_image_late), which the captured path also skips draw by draw (c_skip_image): a producer may count
@@ -138,6 +139,36 @@ enum class NativeDrop : u8 { None, Image, Other };
 [[nodiscard]] NativeDrop LastNativeDrop();
 /// C8d: the Submit exit behind LastNativeDrop (a graphics.native.submit_failed_by name; "none" when it did not fail). Static storage.
 [[nodiscard]] const char* LastNativeDropName();
+/// C8 rev. 3 (native plan/c8/c8t-rev3-interfaces.md §1): the explicit outcome of one native draw, decided on the calling thread at the point of the drop.
+/// Replaces the producers' NativeSubmitFailed() before/after delta (a process-wide counter another worker can move). Outcomes:
+///   Rejected  refused before anything was resolved, allocated or enqueued (`why` says why); the caller may take its legacy path for it
+///   Accepted  passed the checks but not issued (never returned by DrawNativeEx: the C8 graph's preflight reports a staged, uncommitted draw with it)
+///   Dropped   accepted, then dropped while it was resolved (Submit or a BindStage it called; ring slices may be pinned): the caller must not issue it again
+///   Recorded  its job (or lean row) is in the stream on this thread's behalf; GPU completion is observed later through the C8 graph's ticket fence
+enum class DrawOutcome : u8 { Rejected, Accepted, Dropped, Recorded };
+struct DrawResult {
+    DrawOutcome outcome{DrawOutcome::Rejected};
+    NativeWhy why{NativeWhy::Count}; ///< Rejected: the refusal reason (Count otherwise)
+    /// Recorded / Dropped: this draw's native key ((thread slot << 48) | per-thread serial; never 0). It is not the stream's Coord::JobKey: the stream gives
+    /// its jobs coord_frame / coord_index after the hand-over (native_vkb_stream.cpp). 0: nothing was issued.
+    u64 job_key{};
+    NativeDrop drop{NativeDrop::None}; ///< Dropped: Image (the captured path skips the same draw) or Other
+    u8 drop_code{};                    ///< Dropped: the Submit exit (DropName)
+    bool injected{};                   ///< Dropped by the TLG_C8_INJECT_DROP test hook (nothing was resolved or enqueued)
+    [[nodiscard]] bool Issued() const { ///< DrawNative's answer: true unless refused
+        return outcome == DrawOutcome::Dropped || outcome == DrawOutcome::Recorded;
+    }
+};
+[[nodiscard]] DrawResult DrawNativeEx(const DrawDesc& desc, const Site& site);
+[[nodiscard]] DrawResult LastDrawResult(); ///< rev3: this thread's latest DrawNativeEx / DrawNative result (replaces the NativeSubmitFailed() delta)
+DrawResult DrawNativeExImpl(const DrawDesc& desc, const Site& site);
+/// A drop code's name (graphics.native.submit_failed_by); static storage
+[[nodiscard]] const char* DropName(u8 code);
+/// Test hook (C8 rev. 3 attribution): every `every`-th DrawNativeEx on THIS thread is dropped after its checks pass (0: off). Nothing is resolved or
+/// enqueued for it; it counts as a Submit failure (submit_failed, submit_failed_by.injected, native.injected_drops). Env TLG_C8_INJECT_DROP=<name>[:<every>]
+/// arms it on every thread whose name contains <name> (default every 1), so two workers can run where only one fails.
+void SetInjectDrop(u32 every);
+[[nodiscard]] u64 NativeInjectedDrops();
 /// C8d stage 0 census: while `tag` (1 .. 15; 0 off) is set on this thread, every captured draw is counted under it with the variant it uses (graphics report
 /// native.census.<tag>: draws by kind, lean, variants with a flat stage, with attributes, with attributes and no input layout, with no pixel shader, record-mode,
 /// layout without a fetch shader, distinct variants). The G-buffer producer tags view 15.
