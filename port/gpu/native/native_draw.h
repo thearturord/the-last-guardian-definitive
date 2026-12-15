@@ -242,6 +242,28 @@ inline constexpr u64 LayoutElementCount = 0x430, LayoutElements = 0x38, LayoutEl
 /// staging table (`jcc + 0x138`), as MakeAscRecord does; the table pointers, the global table, the counter range and the immediate go into their registers.
 /// `unsupported_types` bit 31: a layout the builder does not know.
 void BuildAsyncLayout(u64 jcc, bool tags, UserLayout& out);
+/// C8 async: what BuildAsyncLayout reads of the async context, explicit: the bound shader (+ 0x1d10), the staging table (+ 0x138; `staging_dwords` at least
+/// the shader's table size), the counter range (+ 0x1940), the counter base (+ 0x22f8), the immediate (+ 0x1944), the global table (+ 0x118), and the slot
+/// tables through `slot(self, kind, slot)` (kinds 1 resource + 0x1d18, 2 sampler + 0x2178, 3 constant buffer + 0x21f8, 4 unordered access + 0x2118)
+struct AsyncLayoutInputs {
+    u64 shader{};
+    const u32* staging{};
+    u32 staging_dwords{};
+    u32 counter_range{}, gds_base{}, immediate{};
+    u64 global_table{};
+    u64 (*slot)(const void* self, u32 kind, u32 slot){};
+    const void* self{};
+};
+/// C8 async: BuildAsyncLayout from explicit inputs (the same words from the same computation)
+void BuildAsyncLayoutFrom(const AsyncLayoutInputs& in, bool tags, UserLayout& out);
+/// C8 async (issue 74): the game queue of the async compute context `jcc` as TagAsc opens its queue scope (its Gnm virtual queue id at + 0x1c88, 1..64;
+/// UnknownQueue when it cannot be read; NoQueue with TLG_VKB_RELEASE_AT_SUBMIT=0)
+[[nodiscard]] u32 AsyncContextQueue(u64 jcc);
+/// C8 async: what a captured dispatch of the async context leaves in `jcc` and the engine's objects besides the dispatch (TagAsc's AscSideEffects: the last-use
+/// stamps of the shader, its constant buffers, views and their resources, the constant buffer cache + 0x2278, a buffer view's two rewritten fields, a counter
+/// UAV's initial count + 0x2158 back to ~0, its view + 0x84 and the counter range + 0x1940; then + 0x34 += 1, + 0x3c += x y z). `jcc` may be a private copy.
+/// `write_objects` false: the engine objects' words are not written (a dry run); `object_writes`, when given, gets every (address, u32 value) written, in order.
+void AsyncContextEffects(u64 jcc, u32 x, u32 y, u32 z, bool write_objects, std::vector<std::pair<u64, u32>>* object_writes = nullptr);
 /// V4: the fixed-function state of the draw the device context `ctx` is about to make, from its blend, rasterizer and depth-stencil objects, topology and viewport (cached per state;
 /// null when one is missing or holds a value Vulkan has no equivalent for)
 [[nodiscard]] const VkbVulkan::FixedState* FixedStateOf(u64 ctx);

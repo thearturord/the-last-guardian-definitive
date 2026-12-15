@@ -2548,23 +2548,31 @@ struct FnLayoutReader {
     }
 };
 
+/// C8 async: the slot tables of the async context (BuildAsyncLayout's reader)
+u64 AsyncCtxSlot(const void* self, u32 kind, u32 slot) {
+    const u64 jcc = *static_cast<const u64*>(self);
+    const u64 table = kind == 1 ? 0x1d18 : kind == 2 ? 0x2178 : kind == 3 ? 0x21f8 : 0x2118;
+    return Rd<u64>(jcc, table + slot * 8);
+}
 /// V3a part 2 (see BuildAsyncLayout in native_draw.h): the async context's user data, placed as MakeAscRecord places it, with the engine objects' descriptors or a tag per slot.
-void BuildAsyncLayoutImpl(u64 jcc, bool tags, UserLayout& out) {
+/// C8 async: over explicit inputs (AsyncLayoutInputs): the context's own words, or a description's copy of them.
+void BuildAsyncLayoutImpl(const AsyncLayoutInputs& in, bool tags, UserLayout& out) {
     out = {};
     const auto valid = [](u64 pointer) { return IsHeapPointer(pointer) && (pointer & 7) == 0; };
-    const u64 cs_obj = Rd<u64>(jcc, 0x1d10);
+    const u64 cs_obj = in.shader;
     if (!valid(cs_obj) || !valid(Rd<u64>(cs_obj, 0x120))) {
         out.unsupported_types |= 1u << 31;
         return;
     }
     const u64 offs = cs_obj + 0x130;
     const u32 table_dwords = Rd<u16>(offs, 0);
-    if (table_dwords > 0x600) {
+    if (table_dwords > 0x600 || table_dwords > in.staging_dwords) {
         out.unsupported_types |= 1u << 31;
         return;
     }
+    const auto slot_of = [&](u32 kind, u32 index) { return in.slot(in.self, kind, index); };
     auto& table = *out.tables.emplace_back(std::make_unique<std::vector<u32>>(std::max(table_dwords, 4u), 0u));
-    std::memcpy(table.data(), reinterpret_cast<const void*>(jcc + 0x138), table_dwords * sizeof(u32));
+    std::memcpy(table.data(), in.staging, table_dwords * sizeof(u32));
     bool ok = true;
     const auto place = [&](u16 offset, const u32* source, u32 dwords) {
         if (offset == 0xffff) {
@@ -2596,7 +2604,7 @@ void BuildAsyncLayoutImpl(u64 jcc, bool tags, UserLayout& out) {
     };
     for (u32 mask = Rd<u32>(cs_obj, 0xe4), index = 0; mask != 0 && ok; mask >>= 1, ++index) { // samplers
         if ((mask & 1) != 0) {
-            const u64 sampler = Rd<u64>(jcc, 0x2178 + index * 8);
+            const u64 sampler = slot_of(2, index);
             if (!valid(sampler)) {
                 ok = false;
                 break;
@@ -2607,7 +2615,7 @@ void BuildAsyncLayoutImpl(u64 jcc, bool tags, UserLayout& out) {
     }
     for (u32 mask = Rd<u32>(cs_obj, 0xe0), index = 0; mask != 0 && ok; mask >>= 1, ++index) { // constant buffers
         if ((mask & 1) != 0) {
-            const u64 buffer = Rd<u64>(jcc, 0x21f8 + index * 8);
+            const u64 buffer = slot_of(3, index);
             if (!valid(buffer)) {
                 ok = false;
                 break;
@@ -2618,7 +2626,7 @@ void BuildAsyncLayoutImpl(u64 jcc, bool tags, UserLayout& out) {
     }
     for (u32 mask = Rd<u32>(cs_obj, 0xf0), index = 0; mask != 0 && ok; mask >>= 1, ++index) { // shader resource views
         if ((mask & 1) != 0) {
-            const u64 view = Rd<u64>(jcc, 0x1d18 + index * 8);
+            const u64 view = slot_of(1, index);
             if (!valid(view)) {
                 ok = false;
                 break;
@@ -2638,10 +2646,10 @@ void BuildAsyncLayoutImpl(u64 jcc, bool tags, UserLayout& out) {
             place(Rd<u16>(offs, 0x22 + index * 2), words.data(), buffer ? 4 : 8);
         }
     }
-    u32 counter_range = Rd<u32>(jcc, 0x1940);
+    u32 counter_range = in.counter_range;
     for (u32 mask = Rd<u32>(cs_obj, 0x100), index = 0; mask != 0 && ok; mask >>= 1, ++index) { // unordered access views
         if ((mask & 1) != 0) {
-            const u64 view = Rd<u64>(jcc, 0x2118 + index * 8);
+            const u64 view = slot_of(4, index);
             if (!valid(view)) {
                 ok = false;
                 break;
@@ -2650,7 +2658,7 @@ void BuildAsyncLayoutImpl(u64 jcc, bool tags, UserLayout& out) {
             tags ? tag(4, index, buffer ? 4 : 8) : read(view + (buffer ? 0x74 : 0x54), buffer ? 4 : 8);
             place(Rd<u16>(offs, 0x122 + index * 2), words.data(), buffer ? 4 : 8);
             if (buffer && (Rd<u8>(view, 0x50) & 2) != 0 && Rd<u8>(offs, 0xd) != 0xff) {
-                counter_range = Rd<u32>(jcc, 0x22f8) << 16 | 0x10;
+                counter_range = in.gds_base << 16 | 0x10;
             }
         }
     }
@@ -2671,12 +2679,12 @@ void BuildAsyncLayoutImpl(u64 jcc, bool tags, UserLayout& out) {
     for (u32 k = 0; k < 4; ++k) {
         pointer(Rd<u8>(offs, 8 + k), table_address + Rd<u16>(offs, table_offsets[k]) * 4ull);
     }
-    pointer(Rd<u8>(offs, 0xc), Rd<u64>(jcc, 0x118)); // the global table
+    pointer(Rd<u8>(offs, 0xc), in.global_table); // the global table
     if (const u32 start = Rd<u8>(offs, 0xd); start != 0xff) {
         start < 16 ? (void)(out.sgpr[start] = counter_range) : (void)(ok = false);
     }
     if (const u32 start = Rd<u8>(offs, 0xe); start != 0xff) {
-        start < 16 ? (void)(out.sgpr[start] = Rd<u32>(jcc, 0x1944)) : (void)(ok = false);
+        start < 16 ? (void)(out.sgpr[start] = in.immediate) : (void)(ok = false);
     }
     if (!ok) {
         out.unsupported_types |= 1u << 31;
@@ -11224,27 +11232,29 @@ bool ExecEligibleAsc(u64 seq, u64 caller) {
 /// What the game's PrepareDispatch of the compute context and the constant update engine flush leave in the engine's
 /// objects besides command packets: last-use stamps, the two fields of a buffer view the engine rewrites, the append /
 /// consume counter range and the constant buffer cache.
-void AscSideEffects(u64 jcc, u64 x, u64 y, u64 z) {
+/// C8 async: the context's words are written into `jcc` (a private copy in a dry run); every engine object's word goes through `object_write(address, value)`.
+template <typename W>
+void AscSideEffectsCore(u64 jcc, u64 x, u64 y, u64 z, W&& object_write) {
     const u64 cs_obj = Rd<u64>(jcc, 0x1d10);
     const u64 offs = cs_obj + 0x130;
     const u32 stamp = Rd<u32>(jcc, 0x22fc);
-    Wr<u32>(cs_obj, 0x2c, stamp);
+    object_write(cs_obj + 0x2c, stamp);
     for (u32 mask = Rd<u32>(cs_obj, 0xe0), index = 0; mask != 0; mask >>= 1, ++index) {
         if ((mask & 1) != 0) {
             const u64 buffer = Rd<u64>(jcc, 0x21f8 + index * 8);
             Wr<u64>(jcc, 0x2278 + index * 8, Rd<u64>(buffer, 0x160));
-            Wr<u32>(buffer, 0x2c, stamp);
+            object_write(buffer + 0x2c, stamp);
         }
     }
     for (u32 mask = Rd<u32>(cs_obj, 0xf0), index = 0; mask != 0; mask >>= 1, ++index) {
         if ((mask & 1) != 0) {
             const u64 view = Rd<u64>(jcc, 0x1d18 + index * 8);
             if (const u32 kind = Rd<u32>(view, 0x44); kind == 0xb || kind == 1) {
-                Wr<u32>(view, 0x84, (Rd<u32>(view, 0x84) & 0xc7ffffffu) | 0x18000000u);
-                Wr<u32>(view, 0x7c, (Rd<u32>(view, 0x7c) & 0xffff0fffu) | 0xb000u);
+                object_write(view + 0x84, (Rd<u32>(view, 0x84) & 0xc7ffffffu) | 0x18000000u);
+                object_write(view + 0x7c, (Rd<u32>(view, 0x7c) & 0xffff0fffu) | 0xb000u);
             }
-            Wr<u32>(view, 0x2c, stamp);
-            Wr<u32>(Rd<u64>(view, 0x30), 0x2c, stamp);
+            object_write(view + 0x2c, stamp);
+            object_write(Rd<u64>(view, 0x30) + 0x2c, stamp);
         }
     }
     for (u32 mask = Rd<u32>(cs_obj, 0x100), index = 0; mask != 0; mask >>= 1, ++index) {
@@ -11252,16 +11262,19 @@ void AscSideEffects(u64 jcc, u64 x, u64 y, u64 z) {
             const u64 view = Rd<u64>(jcc, 0x2118 + index * 8);
             if (Rd<u32>(view, 0x44) == 1 && (Rd<u8>(view, 0x50) & 2) != 0) {
                 Wr<u32>(jcc, 0x2158 + index * 4, 0xffffffffu);
-                Wr<u32>(view, 0x84, index);
+                object_write(view + 0x84, index);
                 if (Rd<u8>(offs, 0xd) != 0xff) {
                     Wr<u32>(jcc, 0x1940, Rd<u32>(jcc, 0x22f8) << 16 | 0x10);
                 }
             }
-            Wr<u32>(Rd<u64>(view, 0x30), 0x2c, stamp);
+            object_write(Rd<u64>(view, 0x30) + 0x2c, stamp);
         }
     }
     Wr<u32>(jcc, 0x34, Rd<u32>(jcc, 0x34) + 1);
     Wr<u32>(jcc, 0x3c, Rd<u32>(jcc, 0x3c) + static_cast<u32>(x) * static_cast<u32>(y) * static_cast<u32>(z));
+}
+void AscSideEffects(u64 jcc, u64 x, u64 y, u64 z) {
+    AscSideEffectsCore(jcc, x, y, z, [](u64 address, u32 value) { Wr<u32>(address, 0, value); });
 }
 
 /// Dispatch of the async compute context: PrepareDispatch, the constant update engine flush and the dispatch packet.
@@ -15376,7 +15389,32 @@ std::array<u64, 2> UsedSlotsOf(u64 shader, u32 type) {
     return EngineUsedSlots(shader + 0x30, type);
 }
 void BuildAsyncLayout(u64 jcc, bool tags, UserLayout& out) {
-    BuildAsyncLayoutImpl(jcc, tags, out);
+    const AsyncLayoutInputs in{.shader = Rd<u64>(jcc, 0x1d10),
+                               .staging = reinterpret_cast<const u32*>(jcc + 0x138),
+                               .staging_dwords = 0x600,
+                               .counter_range = Rd<u32>(jcc, 0x1940),
+                               .gds_base = Rd<u32>(jcc, 0x22f8),
+                               .immediate = Rd<u32>(jcc, 0x1944),
+                               .global_table = Rd<u64>(jcc, 0x118),
+                               .slot = &AsyncCtxSlot,
+                               .self = &jcc};
+    BuildAsyncLayoutImpl(in, tags, out);
+}
+void BuildAsyncLayoutFrom(const AsyncLayoutInputs& in, bool tags, UserLayout& out) {
+    BuildAsyncLayoutImpl(in, tags, out);
+}
+u32 AsyncContextQueue(u64 jcc) {
+    return AsyncQueueOf(jcc);
+}
+void AsyncContextEffects(u64 jcc, u32 x, u32 y, u32 z, bool write_objects, std::vector<std::pair<u64, u32>>* object_writes) {
+    AscSideEffectsCore(jcc, x, y, z, [&](u64 address, u32 value) {
+        if (object_writes != nullptr) {
+            object_writes->push_back({address, value});
+        }
+        if (write_objects) {
+            Wr<u32>(address, 0, value);
+        }
+    });
 }
 const VkbVulkan::FixedState* FixedStateOf(u64 ctx) {
     return Fixed::Build(ctx, ResolveDevice());

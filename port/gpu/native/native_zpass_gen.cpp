@@ -9448,7 +9448,16 @@ void SkinInverse(u64 node, float* out) {
     out[15] = r * d7;
 }
 
-void GenerateSkin(Target& t, const SkinPlan& p) {
+/// C8 async: the skinning family's run (defined with the family, after the instancing family); GenerateSkin tells it every table write, constant buffer
+/// update, context wait and dispatch of the pass
+struct C8SkRun;
+void C8SkNote(C8SkRun& run, u32 what);
+void C8SkUpdate(C8SkRun& run, u64 resource, const u8* source, u32 available);
+bool C8SkDispatch(C8SkRun& run, const Target& t, u32 x, u64 site);
+void C8SkAfter(C8SkRun& run);
+
+/// `c8` (C8 async, the async context's pass only; null: the generator alone): the skinning family's run
+void GenerateSkin(Target& t, const SkinPlan& p, C8SkRun* c8 = nullptr) {
     const u64 device = p.device, scene = p.scene, S_live = p.system;
     const u64 ctx = p.ctx;
     // the system object: live, the loop's own; verify, a private copy of the first 0x400 bytes (its staging area is written by the loop)
@@ -9480,6 +9489,9 @@ void GenerateSkin(Target& t, const SkinPlan& p) {
     const std::array<u64, 3> cb_array{R<u64>(S_live + 0x1d0), R<u64>(S_live + 0x230), R<u64>(S_live + 0x340)};
     const u32 set_shader_offset = p.async ? 0x1d10 : 0x4670, cb_table = p.async ? 0x21f8 : 0x500, srv_table = p.async ? 0x1d18 : 0x1980, uav_table = p.async ? 0x2118 : 0x2098;
     const auto update_subresource = [&](u64 buffer, u32 source_offset, u32 bytes) {
+        if (c8 != nullptr) { // (the bytes the update sends: the resource's size from the source; a dry run's source is its 0x400-byte copy)
+            C8SkUpdate(*c8, buffer, sb + source_offset, t.live ? ~0u : static_cast<u32>(shadow_system.size()) - source_offset);
+        }
         if (t.live) {
             Timed(CallId::SkinUpdate, [&] {
                 reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u64, u64)>(R<u64>(R<u64>(ctx) + 0xd0))(ctx, buffer, 0, 0, S_live + source_offset, 0, 0);
@@ -9492,8 +9504,16 @@ void GenerateSkin(Target& t, const SkinPlan& p) {
     };
     const auto dispatch = [&](u32 x, bool fenced, u64 site) {
         if (t.live) {
-            Timed(CallId::DrawIssue, [&] { NativeDraw::IssueDispatch(ctx, x, 1, 1, fenced, site, p.async); });
+            if (c8 == nullptr || !C8SkDispatch(*c8, t, x, site)) { // C8 async: taken natively, or the legacy dispatch (the verify's reference)
+                Timed(CallId::DrawIssue, [&] { NativeDraw::IssueDispatch(ctx, x, 1, 1, fenced, site, p.async); });
+                if (c8 != nullptr) {
+                    C8SkAfter(*c8);
+                }
+            }
         } else {
+            if (c8 != nullptr) {
+                (void)C8SkDispatch(*c8, t, x, site); // (a dry run: described only)
+            }
             t.marks.push_back({t.arena.size(), p.async ? 4u : 3u, x, 1, 1, t.Get<u64>(set_shader_offset), 0});
             t.marks.back().blocks = std::move(t.blocks);
             t.blocks.clear();
@@ -9504,13 +9524,28 @@ void GenerateSkin(Target& t, const SkinPlan& p) {
     };
     const auto flush_wait = [&] {
         if (t.live) {
+            if (c8 != nullptr) {
+                C8SkNote(*c8, 1);
+            }
             reinterpret_cast<void(PS4_SYSV_ABI*)(u64)>(R<u64>(R<u64>(ctx) + 0x78))(ctx);
         }
     };
-    const auto set_cb = [&](u32 start, u32 count, const u64* values) { t.Put(cb_table + start * 8, values, count * 8); };
-    const auto set_srv = [&](u32 start, u32 count, const u64* values) { t.Put(srv_table + start * 8, values, count * 8); };
+    const auto note_put = [&] {
+        if (c8 != nullptr) {
+            C8SkNote(*c8, 0);
+        }
+    };
+    const auto set_cb = [&](u32 start, u32 count, const u64* values) {
+        t.Put(cb_table + start * 8, values, count * 8);
+        note_put();
+    };
+    const auto set_srv = [&](u32 start, u32 count, const u64* values) {
+        t.Put(srv_table + start * 8, values, count * 8);
+        note_put();
+    };
     const auto set_uav = [&](u32 start, u32 count, const u64* values) {
         t.Put(uav_table + start * 8, values, count * 8);
+        note_put();
         if (p.async && t.live) {
             for (u32 i = 0; i < count; ++i) {
                 if (values[i] != 0) {
@@ -9519,7 +9554,10 @@ void GenerateSkin(Target& t, const SkinPlan& p) {
             }
         }
     };
-    const auto set_shader = [&](u64 shader) { t.Set<u64>(set_shader_offset, shader); };
+    const auto set_shader = [&](u64 shader) {
+        t.Set<u64>(set_shader_offset, shader);
+        note_put();
+    };
     // pass 2: one dispatch per object
     u32 matrix_offset = 0;
     const float one_e5 = R<float>(Global(0x024f15dc));
@@ -11202,35 +11240,47 @@ struct C8IcMs {
     u32 label{}, segment{}, first{}, count{};
     bool whole{};
 };
-const std::vector<C8IcMs>& C8IcMultiset() {
-    static const std::vector<C8IcMs> list = [] {
-        std::vector<C8IcMs> out;
-        const char* e = std::getenv("TLG_C8_IC_MULTISET");
-        for (const char* p = e; p != nullptr && *p != 0;) {
-            char* end = nullptr;
-            const unsigned long label = std::strtoul(p, &end, 0);
-            if (end == p || *end != ':') {
-                break;
-            }
-            C8IcMs m{.label = static_cast<u32>(label)};
-            if (end[1] == '*') {
-                m.whole = true;
-                end += 2;
-            } else {
-                const unsigned long a = std::strtoul(end + 1, &end, 10);
-                if (*end == '+') {
-                    m.first = static_cast<u32>(a);
-                    m.count = static_cast<u32>(std::strtoul(end + 1, &end, 10));
-                } else {
-                    m.segment = static_cast<u32>(a);
-                }
-            }
-            out.push_back(m);
-            p = *end == ',' ? end + 1 : end;
+/// The list of a multiset switch (`e`: its value; null: none)
+std::vector<C8IcMs> C8ParseMultiset(const char* e) {
+    std::vector<C8IcMs> out;
+    for (const char* p = e; p != nullptr && *p != 0;) {
+        char* end = nullptr;
+        const unsigned long label = std::strtoul(p, &end, 0);
+        if (end == p || *end != ':') {
+            break;
         }
-        return out;
-    }();
+        C8IcMs m{.label = static_cast<u32>(label)};
+        if (end[1] == '*') {
+            m.whole = true;
+            end += 2;
+        } else {
+            const unsigned long a = std::strtoul(end + 1, &end, 10);
+            if (*end == '+') {
+                m.first = static_cast<u32>(a);
+                m.count = static_cast<u32>(std::strtoul(end + 1, &end, 10));
+            } else {
+                m.segment = static_cast<u32>(a);
+            }
+        }
+        out.push_back(m);
+        p = *end == ',' ? end + 1 : end;
+    }
+    return out;
+}
+const std::vector<C8IcMs>& C8IcMultiset() {
+    static const std::vector<C8IcMs> list = C8ParseMultiset(std::getenv("TLG_C8_IC_MULTISET"));
     return list;
+}
+/// A buffer target's multiset ranges from a list (the entry of its label; none: exact)
+void C8ApplyMultiset(const std::vector<C8IcMs>& list, Core::Vkb::Stream::Outcheck::Target& target) {
+    for (const C8IcMs& m : list) {
+        if (m.label == target.label) {
+            const u32 dwords = static_cast<u32>(target.size / 4);
+            target.multiset_dwords = m.whole ? 0 : m.segment;
+            target.multiset_first = m.whole ? 0 : std::min(m.first, dwords);
+            target.multiset_count = m.whole ? dwords : std::min(m.count, dwords - target.multiset_first);
+        }
+    }
 }
 /// Outcheck, before the pass: the dry run's descriptions, the targets from them (labelled loop << 4 | UAV slot by their first binding), into `run`. False:
 /// not checked (counted). The check itself begins at the pass's first dispatch (C8IcOutcheckStart).
@@ -11293,14 +11343,7 @@ bool C8IcOutcheckPlan(const InstPlan& plan, C8IcRun& dry, C8IcRun& run, const Co
                     return false;
                 }
                 target.buffer = buffer, target.offset = offset, target.size = size & ~u64{3};
-                for (const C8IcMs& m : C8IcMultiset()) {
-                    if (m.label == target.label) {
-                        const u32 dwords = static_cast<u32>(target.size / 4);
-                        target.multiset_dwords = m.whole ? 0 : m.segment;
-                        target.multiset_first = m.whole ? 0 : std::min(m.first, dwords);
-                        target.multiset_count = m.whole ? dwords : std::min(m.count, dwords - target.multiset_first);
-                    }
-                }
+                C8ApplyMultiset(C8IcMultiset(), target);
             } else {
                 target.view_id = R<u64>(view + 0x10);
                 images = true;
@@ -11574,6 +11617,689 @@ nlohmann::json C8InstancingReport() {
                           {"target_bytes_per_check_max", v(z.oc_target_bytes_max)}, {"not_begun", v(z.oc_not_begun)},
                           {"aa_final_native", v(z.oc_aa_final_native)}, {"aa_final_failed", v(z.oc_aa_final_failed)},
                           {"multiset_targets", v(z.oc_multiset_targets)}, {"targets_by_label", by_label}}}};
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------- C8 async: the skinning family
+// The skinning loop's pass on the async compute context (GenerateSkin with SkinPlan::async; B3) under TLG_C8_PASSES=skin. The first family on the async queue:
+// its dispatches go through Compute::DispatchNative with DispatchDesc::Queue::Async (native plan/c8/c8-async-skin-contract.md).
+//   description  per dispatch, from the async context `jcc` as the generator left it at that dispatch (a dry run: its private copy): the shader + 0x1d10, the
+//                four slot tables (resources + 0x1d18, 32; samplers + 0x2178; constant buffers + 0x21f8; unordered access views + 0x2118, with the counter starts
+//                + 0x2158), the counter base + 0x22f8, the words the async layout reads (the staging table + 0x138 for the shader's table size, the counter
+//                range + 0x1940, the immediate + 0x1944, the global table + 0x118) and the game queue (AsyncContextQueue: + 0x1c88, issue 74). A constant
+//                buffer the pass updated is bound as owned bytes (the snapshot the update sent: the resource's size from the source, at the update); the
+//                others as the engine's.
+//   pilot        GenerateSkin runs live (its table words, ring copies, UpdateSubresource and the context wait are the engine-visible work of the pass: the
+//                counted adapters ctx_setter, update_subresource, context_wait) and each dispatch is replaced: DispatchNative (only while jcc + 0x1c7c is set,
+//                as TagAsc dispatches), then AsyncContextEffects (TagAsc's AscSideEffects). A refusal: that dispatch and the rest of the pass legacy (at the
+//                first: the pass's fallback; later: the leak gate). A Submit failure switches the family off.
+//   verify       GenerateSkin runs live with the async reference sink; per dispatch, before it: the description and the candidate's effects over a copy of
+//                the context; after it: DescribeNative, the reference's record and the boundary (the copy against the context, bytes 0 .. 0x2300; the noted
+//                object words against the objects now). Paired in dispatch order.
+//   outcheck     a sampled verify instance, as the instancing family's (C8IcOutcheckPlan): a dry run gives the descriptions and the targets (the buffers behind
+//                every UAV the pass binds, labelled by UAV slot; texture UAVs by view; the GDS counter range when a dispatch binds the GDS); the check begins
+//                at the pass's first dispatch (after the bone matrices went into the ring); every copy is made on the pass's async queue (Meta::queue), so it
+//                is released with the pass's dispatches in stream order. TLG_C8_OUTCHECK_CONTROL=aa first (the A/A control: skinning may append or
+//                accumulate in an order the GPU picks); TLG_C8_SKIN_MULTISET="slot:spec,..." as TLG_C8_IC_MULTISET, by UAV slot.
+constexpr u32 C8SkCtxBytes = 0x2300; // (the async context's words the backend and TagAsc read and write end at + 0x22ff)
+constexpr u64 C8SkView = 0x5c00, C8SkViewAA = 0x5caa; // outcheck Meta.view keys
+constexpr u32 C8SkMaxTargets = 512, C8SkMaxImageTargets = 16;
+
+/// One run of the family over the pass (thread-local): role 1 pilot, 2 verify reference, 3 dry run (descriptions only), 4 the A/A's first native pass
+struct C8SkRun {
+    u32 role{0};
+    u64 ctx{0};   // the async context (jcc)
+    u32 queue{0}; // its game queue (issue 74)
+    std::unordered_map<u64, std::pair<u32, u32>> updated; // constant buffer object -> (offset, size) of its last update's bytes in `bytes`
+    std::vector<u8> bytes;
+    std::vector<Core::Vkb::Compute::DispatchDesc> descs; // per dispatch, in order (verify, dry run, A/A)
+    std::vector<u64> sites;
+    std::vector<std::array<u32, 3>> groups;
+    // pilot
+    bool native_off{false}, failed{false};
+    u32 emitted{0}, legacy{0}, idle{0}; // idle: dispatches the context did not record (jcc + 0x1c7c clear: effects only, as TagAsc)
+    const char* why{nullptr};
+    u32 puts{0}, updates{0}, waits{0};
+    // verify
+    Core::C8::PassRecord* ref{nullptr};
+    Core::C8::PassRecord ref_out, cand_out;
+    size_t records_before{0};
+    std::vector<u8> scratch;
+    std::vector<std::pair<u64, u32>> writes;
+    bool described_all{true}, unresolved{false};
+    u32 captured{0}, issued{0};
+    // outcheck
+    std::vector<Core::Vkb::Stream::Outcheck::Target> oc_targets;
+    Core::Vkb::Stream::Outcheck::Meta oc_meta{};
+    Core::Vkb::Stream::Outcheck::Check* oc{nullptr};
+    bool oc_planned{false}, oc_started{false};
+    void Reset(u32 r, u64 c) {
+        role = r, ctx = c;
+        queue = NativeDraw::AsyncContextQueue(c);
+        updated.clear(), bytes.clear(), descs.clear(), sites.clear(), groups.clear();
+        native_off = failed = false;
+        emitted = legacy = idle = 0;
+        why = nullptr;
+        puts = updates = waits = 0;
+        ref = nullptr;
+        ref_out = {}, cand_out = {};
+        records_before = 0;
+        writes.clear();
+        described_all = true, unresolved = false;
+        captured = issued = 0;
+        oc_targets.clear();
+        oc_meta = {};
+        oc = nullptr;
+        oc_planned = oc_started = false;
+    }
+};
+thread_local C8SkRun t_c8_sk;
+
+struct C8SkState {
+    std::atomic<u64> seq{0};
+    std::atomic<bool> disabled{false};
+    std::atomic<u64> passes{0}, not_async{0}, native_passes{0}, native_dispatches{0}, idle_dispatches{0}, submit_failed{0}, refused_at_first{0}, tail_passes{0},
+        tail_dispatches{0};
+    std::atomic<u64> ref_issued{0}, ref_captured{0}, described{0}, describe_refused{0}, variant_missing{0}, unresolved{0};
+    std::atomic<u64> boundary_dispatches{0}, boundary_differs{0}, object_words_differ{0};
+    std::atomic<u64> adapter_puts{0}, adapter_updates{0}, adapter_waits{0}, owned_blocks{0}, engine_blocks{0}, short_updates{0}, inherited_counts{0},
+        staging_dwords{0};
+    std::atomic<u64> oc_seen{0}, oc_sampled{0}, oc_native_passes{0}, oc_aa_passes{0}, oc_aborted{0}, oc_gds_targets{0};
+    std::atomic<u64> oc_begun{0}, oc_targets{0}, oc_target_bytes{0}, oc_targets_max{0}, oc_target_bytes_max{0}, oc_controls{0};
+    std::atomic<u64> oc_not_begun{0}, oc_aa_final_native{0}, oc_aa_final_failed{0}, oc_multiset_targets{0};
+    std::map<u32, u64> queues; // (mutex) the game queues the passes ran on -> passes
+    std::map<u32, u64> diff_offsets; // (mutex) the first differing context offset of a boundary difference -> dispatches (at most 64 offsets)
+    std::map<std::string, u64> refusals; // (mutex) the pilot's first refusal of a pass -> passes
+    std::mutex mutex;
+};
+C8SkState& C8Sk() {
+    static C8SkState state;
+    return state;
+}
+const std::vector<C8IcMs>& C8SkMultiset() {
+    static const std::vector<C8IcMs> list = C8ParseMultiset(std::getenv("TLG_C8_SKIN_MULTISET"));
+    return list;
+}
+void C8SkNote(C8SkRun& run, u32 what) {
+    ++(what == 0 ? run.puts : run.waits);
+}
+/// The pass updated constant buffer `resource` from `source` (`available` bytes readable there: a dry run's copy is 0x400 bytes)
+void C8SkUpdate(C8SkRun& run, u64 resource, const u8* source, u32 available) {
+    ++run.updates;
+    const u32 need = R<u32>(resource + 0x180);
+    if (need == 0 || need > available) {
+        run.updated.erase(resource); // (bound as the engine's: the snapshot would be incomplete)
+        C8Sk().short_updates.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const u32 at = static_cast<u32>(run.bytes.size());
+    run.bytes.insert(run.bytes.end(), source, source + need);
+    run.updated[resource] = {at, need};
+}
+/// The description of the dispatch about to be made, from the async context's words at `base` (the context itself, or a dry run's copy)
+void C8SkDescribe(C8SkRun& run, const u8* base, u32 x, Core::Vkb::Compute::DispatchDesc& d) {
+    namespace CP = Core::Vkb::Compute;
+    namespace CG = Core::Vkb::Graphics;
+    C8SkState& st = C8Sk();
+    const auto word = [&](u32 address) { u64 v = 0; std::memcpy(&v, base + address, 8); return v; };
+    const auto word32 = [&](u32 address) { u32 v = 0; std::memcpy(&v, base + address, 4); return v; };
+    d.Clear();
+    d.queue = CP::DispatchDesc::Queue::Async;
+    d.async_queue = run.queue;
+    d.x = x, d.y = 1, d.z = 1;
+    d.cs = C8IcRef(word(0x1d10));
+    d.gds_base = word32(0x22f8);
+    d.counter_range = word32(0x1940);
+    d.immediate = word32(0x1944);
+    d.global_table = word(0x118);
+    if (d.cs.object != 0 && IsHeapPointer(R<u64>(d.cs.object + 0x120))) {
+        const u32 dwords = std::min<u32>(R<u16>(d.cs.object + 0x130), 0x600);
+        d.staging.resize(dwords);
+        std::memcpy(d.staging.data(), base + 0x138, dwords * sizeof(u32));
+        st.staging_dwords.fetch_add(dwords, std::memory_order_relaxed);
+    }
+    for (u32 s = 0; s < 32; ++s) {
+        if (const CG::ObjectRef r = C8IcRef(word(0x1d18 + s * 8)); r.object != 0) {
+            d.slots.push_back({.kind = 1, .slot = static_cast<u8>(s), .object = r});
+        }
+    }
+    for (u32 s = 0; s < 16; ++s) {
+        if (const CG::ObjectRef r = C8IcRef(word(0x2178 + s * 8)); r.object != 0) {
+            d.slots.push_back({.kind = 2, .slot = static_cast<u8>(s), .object = r});
+        }
+    }
+    for (u32 s = 0; s < 16; ++s) {
+        const CG::ObjectRef r = C8IcRef(word(0x21f8 + s * 8));
+        if (r.object == 0) {
+            continue;
+        }
+        if (const auto it = run.updated.find(r.object); it != run.updated.end()) {
+            const u32 at = static_cast<u32>(d.constants.size());
+            d.constants.insert(d.constants.end(), run.bytes.begin() + it->second.first, run.bytes.begin() + it->second.first + it->second.second);
+            d.slots.push_back({.kind = 3, .slot = static_cast<u8>(s), .cb = {.kind = CG::ConstRange::Kind::Owned, .offset = at, .size = it->second.second, .buffer = r}});
+            st.owned_blocks.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            d.slots.push_back({.kind = 3, .slot = static_cast<u8>(s), .cb = {.kind = CG::ConstRange::Kind::Engine, .buffer = r}});
+            st.engine_blocks.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    for (u32 s = 0; s < 8; ++s) {
+        if (const CG::ObjectRef r = C8IcRef(word(0x2118 + s * 8)); r.object != 0) {
+            const u32 count = word32(0x2158 + s * 4);
+            d.slots.push_back({.kind = 4, .slot = static_cast<u8>(s), .object = r, .initial_count = count});
+            st.inherited_counts.fetch_add(count != ~0u ? 1 : 0, std::memory_order_relaxed);
+        }
+    }
+}
+/// Whether the async context records its dispatches now (TagAsc dispatches only while jcc + 0x1c7c is set; its side effects are made either way)
+bool C8SkRecording(const C8SkRun& run) {
+    return R<u8>(run.ctx + 0x1c7c) != 0;
+}
+void C8SkOutcheckStart(C8SkRun& run);
+/// The family's part of a dispatch of the generator (before it). True: taken (natively, or recorded only by a dry run): the legacy dispatch is not made.
+bool C8SkDispatch(C8SkRun& run, const Target& t, u32 x, u64 site) {
+    namespace CP = Core::Vkb::Compute;
+    namespace CG = Core::Vkb::Graphics;
+    namespace CC = Core::C8;
+    if ((run.role == 2 || run.role == 4) && run.oc_planned && !run.oc_started) {
+        C8SkOutcheckStart(run); // (the pass's first dispatch: the pre-state saved here)
+    }
+    const auto native = [&](const CP::DispatchDesc& desc) -> bool { // (pilot and A/A: the dispatch natively, then TagAsc's side effects)
+        if (!C8SkRecording(run)) {
+            ++run.idle;
+            NativeDraw::AsyncContextEffects(run.ctx, x, 1, 1, true);
+            return true;
+        }
+        const u64 failed_before = CP::NativeSubmitFailed();
+        if (!CP::DispatchNative(desc, CG::Site{.ghidra = site, .family = static_cast<u8>(CC::Pass::Skin)})) {
+            CP::NativeWhy w{};
+            run.why = run.why != nullptr ? run.why : CP::CanDispatchNative(desc, &w) ? "vkb_refused_at_dispatch" : C8IcWhy(w);
+            run.native_off = true;
+            ++run.legacy;
+            return false; // (this dispatch and the rest of the pass legacy)
+        }
+        ++run.emitted;
+        if (CP::NativeSubmitFailed() != failed_before) {
+            run.failed = true;
+            run.native_off = true;
+        }
+        NativeDraw::AsyncContextEffects(run.ctx, x, 1, 1, true);
+        return true;
+    };
+    if (run.role == 4) {
+        C8SkDescribe(run, t.base, x, run.descs.emplace_back());
+        run.sites.push_back(site), run.groups.push_back({x, 1, 1});
+        if (run.native_off) {
+            ++run.legacy;
+            return false;
+        }
+        return native(run.descs.back());
+    }
+    if (run.role == 3) {
+        C8SkDescribe(run, t.base, x, run.descs.emplace_back());
+        run.sites.push_back(site), run.groups.push_back({x, 1, 1});
+        NativeDraw::AsyncContextEffects(reinterpret_cast<u64>(t.base), x, 1, 1, false); // (the copy as the next dispatch sees it: counter starts, range, counters)
+        return true;
+    }
+    if (run.role == 1) {
+        if (run.native_off) {
+            ++run.legacy;
+            return false;
+        }
+        thread_local CP::DispatchDesc desc;
+        C8SkDescribe(run, t.base, x, desc);
+        return native(desc);
+    }
+    if (run.role == 2) {
+        C8SkDescribe(run, t.base, x, run.descs.emplace_back());
+        run.sites.push_back(site), run.groups.push_back({x, 1, 1});
+        std::memcpy(run.scratch.data(), reinterpret_cast<const void*>(run.ctx), C8SkCtxBytes);
+        run.writes.clear();
+        NativeDraw::AsyncContextEffects(reinterpret_cast<u64>(run.scratch.data()), x, 1, 1, false, &run.writes);
+        run.records_before = run.ref->draws.size();
+    }
+    return false;
+}
+/// Verify, after the reference's dispatch: the pair and the boundary entries
+void C8SkAfter(C8SkRun& run) {
+    namespace CP = Core::Vkb::Compute;
+    namespace CC = Core::C8;
+    if (run.role != 2) {
+        return;
+    }
+    C8SkState& z = C8Sk();
+    const u32 i = run.issued++;
+    const bool captured = run.ref->draws.size() != run.records_before;
+    run.captured += captured ? 1 : 0;
+    const auto put = [](CC::PassRecord& out, const CC::DrawRecord& src) {
+        CC::DrawRecord& r = out.draws.emplace_back(src);
+        r.epoch = out.id.epoch;
+        r.frame = out.id.frame;
+        r.view = out.id.view;
+        r.pass_index = out.id.pass_index;
+        r.ordinal = static_cast<u32>(out.draws.size() - 1);
+    };
+    thread_local CC::DrawRecord described;
+    described = CC::DrawRecord{};
+    const CP::DispatchDesc& d = run.descs.back();
+    bool have = CP::DescribeNative(d, described), placeholder = false; // (after the reference: it compiled the variant if the module had none)
+    (have ? z.described : z.describe_refused).fetch_add(1, std::memory_order_relaxed);
+    if (!have) {
+        run.described_all = false;
+        CP::NativeWhy w{};
+        if (!CP::CanDispatchNative(d, &w) && w == CP::NativeWhy::VariantMissing && captured) {
+            described = CC::DrawRecord{}; // the reference's variant exists now and the candidate's key finds none: the keys differ (a mismatch)
+            const std::array<u32, 8> words = {0x10u, d.x, d.y, d.z, 1u, 0u, 0xffffffffu, 0xffffffffu};
+            described.SetState(words.data(), static_cast<u32>(words.size()));
+            described.args = {d.x, d.y, 0, d.z, CC::ArgsKind::Dispatch};
+            placeholder = true;
+            z.variant_missing.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    if (captured && (have || placeholder)) {
+        put(run.ref_out, run.ref->draws[run.records_before]);
+        put(run.cand_out, described);
+    } else {
+        run.unresolved = true;
+        z.unresolved.fetch_add(1, std::memory_order_relaxed);
+    }
+    z.boundary_dispatches.fetch_add(1, std::memory_order_relaxed);
+    const u8* live = reinterpret_cast<const u8*>(run.ctx);
+    const u8* cand = run.scratch.data();
+    u32 cand_word = 0, ref_word = 0;
+    if (std::memcmp(live, cand, C8SkCtxBytes) != 0) {
+        u32 at = 0;
+        while (at + 4 <= C8SkCtxBytes && std::memcmp(live + at, cand + at, 4) == 0) {
+            at += 4;
+        }
+        std::memcpy(&cand_word, cand + at, 4);
+        std::memcpy(&ref_word, live + at, 4);
+        cand_word ^= 0x80000000u | at;
+        ref_word ^= 0x80000000u | at;
+        z.boundary_differs.fetch_add(1, std::memory_order_relaxed);
+        std::scoped_lock lock{z.mutex};
+        if (z.diff_offsets.size() < 64 || z.diff_offsets.contains(at)) {
+            ++z.diff_offsets[at];
+        }
+    }
+    const u32 tag = 0x40000000u | 0x3e0000u | (i & 0xffffu);
+    run.cand_out.effects.push_back(C8IcEffect(tag, &cand_word, 4));
+    run.ref_out.effects.push_back(C8IcEffect(tag, &ref_word, 4));
+    thread_local std::vector<u64> cand_words, ref_words;
+    cand_words.clear(), ref_words.clear();
+    for (const auto& [address, value] : run.writes) {
+        cand_words.insert(cand_words.end(), {address, u64{value}});
+        ref_words.insert(ref_words.end(), {address, u64{R<u32>(address)}});
+    }
+    if (cand_words != ref_words) {
+        z.object_words_differ.fetch_add(1, std::memory_order_relaxed);
+    }
+    const u32 object_tag = 0x40000000u | 0x3f0000u | (i & 0xffffu);
+    run.cand_out.effects.push_back(C8IcEffect(object_tag, cand_words.data(), static_cast<u32>(cand_words.size() * 8)));
+    run.ref_out.effects.push_back(C8IcEffect(object_tag, ref_words.data(), static_cast<u32>(ref_words.size() * 8)));
+}
+/// The descriptions natively, in order (outcheck replays: no side effects, the live run made them). False: one was refused or dropped.
+bool C8SkReplay(const C8SkRun& run, u32& emitted) {
+    namespace CP = Core::Vkb::Compute;
+    namespace CG = Core::Vkb::Graphics;
+    const u64 failed_before = CP::NativeSubmitFailed();
+    emitted = 0;
+    for (size_t i = 0; i < run.descs.size(); ++i) {
+        if (!CP::DispatchNative(run.descs[i], CG::Site{.ghidra = run.sites[i], .family = static_cast<u8>(Core::C8::Pass::Skin)}) ||
+            CP::NativeSubmitFailed() != failed_before) {
+            return false;
+        }
+        ++emitted;
+    }
+    return true;
+}
+/// Outcheck, before the pass: the dry run's descriptions, the targets from them (labelled by UAV slot), into `run`. False: not checked (counted). The check
+/// itself begins at the pass's first dispatch (C8SkOutcheckStart).
+bool C8SkOutcheckPlan(const SkinPlan& plan, C8SkRun& dry, C8SkRun& run, const Core::C8::PassIdentity& id, bool& control, bool& aa) {
+    namespace O = Core::Vkb::Stream::Outcheck;
+    namespace CP = Core::Vkb::Compute;
+    namespace CC = Core::C8;
+    C8SkState& z = C8Sk();
+    const C8IcOutcheckConfig& cfg = C8IcOC();
+    const u64 seen = z.oc_seen.fetch_add(1, std::memory_order_relaxed);
+    if (seen >= 8 && seen % cfg.every != 0) {
+        return false;
+    }
+    aa = cfg.aa;
+    if (!C8SkRecording(run)) {
+        O::Skip("async_context_not_recording");
+        return false;
+    }
+    // the dry run: the generator over a private copy of the context (no engine-visible write, no dispatch), the descriptions recorded
+    std::vector<u8> copy(reinterpret_cast<const u8*>(plan.ctx), reinterpret_cast<const u8*>(plan.ctx) + C8SkCtxBytes);
+    dry.Reset(3, plan.ctx);
+    Target t;
+    t.live = false;
+    t.base = copy.data();
+    GenerateSkin(t, plan, &dry);
+    if (dry.descs.empty()) {
+        O::Skip("no_dispatches");
+        return false;
+    }
+    std::vector<O::Target>& targets = run.oc_targets;
+    targets.clear();
+    bool gds = false, images = false;
+    for (const CP::DispatchDesc& d : dry.descs) {
+        CP::NativeWhy w{};
+        if (!CP::CanDispatchNative(d, &w)) {
+            O::Skip(C8IcWhy(w));
+            return false;
+        }
+        thread_local CC::DrawRecord rec;
+        rec = CC::DrawRecord{};
+        if (!CP::DescribeNative(d, rec)) {
+            O::Skip("describe_refused");
+            return false;
+        }
+        for (u32 b = 0; b < rec.binding_count && b < rec.bindings.size(); ++b) {
+            gds |= rec.bindings[b].slot == 0x700 && rec.bindings[b].kind == static_cast<u8>(CC::BindKind::Other);
+        }
+        for (const CP::SlotRef& s : d.slots) {
+            if (s.kind != 4) {
+                continue;
+            }
+            const u64 view = s.object.object;
+            O::Target target{};
+            target.label = s.slot;
+            if (R<u32>(view + 0x44) == 1) { // a buffer view: its range of its buffer
+                const u64 buffer = R<u64>(view + 0x30);
+                const u64 bytes = buffer != 0 ? R<u32>(buffer + 0x180) : 0;
+                u64 offset = 0, size = bytes;
+                Core::Vkb::ViewRange(view, false, buffer, bytes, offset, size);
+                if (buffer == 0 || size == 0) {
+                    O::Skip("uav_buffer_unknown");
+                    return false;
+                }
+                target.buffer = buffer, target.offset = offset, target.size = size & ~u64{3};
+                C8ApplyMultiset(C8SkMultiset(), target);
+            } else {
+                target.view_id = R<u64>(view + 0x10);
+                images = true;
+            }
+            const bool known = std::any_of(targets.begin(), targets.end(), [&](const O::Target& k) {
+                return k.view_id == target.view_id && k.buffer == target.buffer && k.offset == target.offset && k.size == target.size;
+            });
+            if (!known) {
+                targets.push_back(target);
+            }
+        }
+    }
+    if (gds && !aa && dry.descs.front().gds_base + 32 <= (64u << 10)) {
+        targets.push_back(O::Target{.offset = dry.descs.front().gds_base, .size = 32, .gds = true, .label = 0xf00}); // (the counters of UAV slots 0 .. 7)
+        z.oc_gds_targets.fetch_add(1, std::memory_order_relaxed);
+    }
+    const u64 image_targets = static_cast<u64>(std::count_if(targets.begin(), targets.end(), [](const O::Target& k) { return k.view_id != 0; }));
+    if (targets.empty() || targets.size() > C8SkMaxTargets || image_targets > C8SkMaxImageTargets) {
+        O::Skip(targets.empty() ? "no_targets" : image_targets > C8SkMaxImageTargets ? "too_many_image_targets" : "too_many_targets");
+        return false;
+    }
+    if (aa && (gds || images)) {
+        O::Skip("aa_needs_buffer_targets"); // (the A/A puts the pre-state back with Meta::poison, which takes engine buffers only)
+        return false;
+    }
+    const u64 k = z.oc_sampled.fetch_add(1, std::memory_order_relaxed);
+    control = !aa && cfg.control && (cfg.every_control || k % 4 == 3);
+    run.oc_meta = O::Meta{.frame = Core::DebugServer::PresentCount(), .view = aa ? C8SkViewAA : C8SkView, .seq = id.frame, .control = control, .poison = aa};
+    run.oc_meta.queue = run.queue; // issue 74: the copies on the pass's async queue (released with its dispatches, in stream order)
+    run.oc_planned = true;
+    return true;
+}
+/// Outcheck at the pass's first dispatch: the targets saved (the async context takes no pending Map before a dispatch)
+void C8SkOutcheckStart(C8SkRun& run) {
+    namespace O = Core::Vkb::Stream::Outcheck;
+    C8SkState& z = C8Sk();
+    run.oc_started = true;
+    const char* why = nullptr;
+    run.oc = O::Begin(std::span<const O::Target>{run.oc_targets.data(), run.oc_targets.size()}, run.oc_meta, why);
+    if (run.oc == nullptr) {
+        z.oc_not_begun.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    u64 bytes = 0;
+    u64 multiset = 0;
+    for (const O::Target& t : run.oc_targets) {
+        bytes += t.size;
+        multiset += t.multiset_dwords != 0 || t.multiset_count != 0 ? 1 : 0;
+    }
+    const auto raise = [](std::atomic<u64>& m, u64 value) {
+        u64 cur = m.load(std::memory_order_relaxed);
+        while (value > cur && !m.compare_exchange_weak(cur, value, std::memory_order_relaxed)) {
+        }
+    };
+    z.oc_begun.fetch_add(1, std::memory_order_relaxed);
+    z.oc_targets.fetch_add(run.oc_targets.size(), std::memory_order_relaxed);
+    z.oc_target_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    z.oc_multiset_targets.fetch_add(multiset, std::memory_order_relaxed);
+    raise(z.oc_targets_max, run.oc_targets.size());
+    raise(z.oc_target_bytes_max, bytes);
+    z.oc_controls.fetch_add(run.oc_meta.control ? 1 : 0, std::memory_order_relaxed);
+}
+
+/// The skinning pass under the family (plan.Ok()). Always completes the pass: natively, or legacy with a fallback reason.
+void C8Skin(Target& live, const SkinPlan& plan) {
+    namespace CP = Core::Vkb::Compute;
+    namespace CC = Core::C8;
+    namespace O = Core::Vkb::Stream::Outcheck;
+    C8SkState& z = C8Sk();
+    z.passes.fetch_add(1, std::memory_order_relaxed);
+    CC::Count(CC::Pass::Skin, CC::Counter::ViewsAttempted);
+    const auto legacy = [&](const char* why) {
+        CC::Fallback(CC::Pass::Skin, why);
+        GenerateSkin(live, plan);
+        CC::NoteCoverage(CC::Pass::Skin, 0, static_cast<u64>(live.draws), false, 0);
+    };
+    if (!plan.async) {
+        z.not_async.fetch_add(1, std::memory_order_relaxed);
+        return legacy("device_context_pass"); // (the family takes the async context's pass only)
+    }
+    if (z.disabled.load(std::memory_order_relaxed)) {
+        return legacy("family_disabled");
+    }
+    if (!CC::Live()) {
+        return legacy("live_off");
+    }
+    C8SkRun& run = t_c8_sk;
+    if (CC::PilotOn(CC::Pass::Skin)) {
+        run.Reset(1, plan.ctx);
+        {
+            std::scoped_lock lock{z.mutex};
+            ++z.queues[run.queue];
+        }
+        GenerateSkin(live, plan, &run);
+        if (run.emitted == 0 && run.idle == 0) {
+            z.refused_at_first.fetch_add(1, std::memory_order_relaxed);
+            {
+                std::scoped_lock lock{z.mutex};
+                ++z.refusals[run.why != nullptr ? run.why : "no_dispatches"];
+            }
+            CC::Fallback(CC::Pass::Skin, run.why != nullptr ? run.why : "no_dispatches");
+            CC::NoteCoverage(CC::Pass::Skin, 0, static_cast<u64>(live.draws), false, 0);
+            return;
+        }
+        CC::NoteAdapter(CC::Pass::Skin, CC::AdapterKind::CtxSetter, run.puts);
+        CC::NoteAdapter(CC::Pass::Skin, CC::AdapterKind::UpdateSubresource, run.updates);
+        CC::NoteAdapter(CC::Pass::Skin, CC::AdapterKind::ContextWait, run.waits);
+        z.adapter_puts.fetch_add(run.puts, std::memory_order_relaxed);
+        z.adapter_updates.fetch_add(run.updates, std::memory_order_relaxed);
+        z.adapter_waits.fetch_add(run.waits, std::memory_order_relaxed);
+        z.native_dispatches.fetch_add(run.emitted, std::memory_order_relaxed);
+        z.idle_dispatches.fetch_add(run.idle, std::memory_order_relaxed);
+        if (run.legacy != 0) {
+            z.tail_passes.fetch_add(1, std::memory_order_relaxed);
+            z.tail_dispatches.fetch_add(run.legacy, std::memory_order_relaxed);
+            CC::NoteLegacy(CC::Pass::Skin, CC::LegacyKind::Recapture, run.legacy, CC::LegacyScope::NativeInstance); // (the leak gate)
+        }
+        CC::Count(CC::Pass::Skin, CC::Counter::ViewsEligible);
+        CC::Count(CC::Pass::Skin, CC::Counter::DrawsNative, run.emitted);
+        if (run.failed) {
+            z.submit_failed.fetch_add(1, std::memory_order_relaxed);
+            z.disabled.store(true, std::memory_order_relaxed);
+        } else if (run.legacy == 0) {
+            z.native_passes.fetch_add(1, std::memory_order_relaxed);
+            CC::Count(CC::Pass::Skin, CC::Counter::ViewsExecutedNative);
+        }
+        CC::NoteCoverage(CC::Pass::Skin, 0, static_cast<u64>(live.draws), true, run.emitted);
+        return;
+    }
+    // Verify (outcheck included)
+    const CC::PassIdentity id{.pass = CC::Pass::Skin, .image = 0, .epoch = 0, .frame = z.seq.fetch_add(1, std::memory_order_relaxed), .view = 0, .pass_index = 0};
+    bool oc_control = false, oc_aa = false;
+    thread_local C8SkRun dry;
+    run.Reset(2, plan.ctx);
+    {
+        std::scoped_lock lock{z.mutex};
+        ++z.queues[run.queue];
+    }
+    const bool oc_planned = CC::OutcheckOn(CC::Pass::Skin) && C8SkOutcheckPlan(plan, dry, run, id, oc_control, oc_aa);
+    if (oc_planned && oc_aa) {
+        // the A/A control, from the true pre-state at the pass's first dispatch: the live generator with its dispatches native (N1, the reference side), the
+        // pre-state back, the same descriptions again (N2), the pre-state back (Meta::poison), and the descriptions once more for the frame's output
+        run.role = 4;
+        GenerateSkin(live, plan, &run);
+        O::Check* const oc = run.oc;
+        if (oc != nullptr) {
+            u32 emitted = 0;
+            if (run.legacy != 0 || run.idle != 0) {
+                z.oc_aborted.fetch_add(1, std::memory_order_relaxed);
+                O::Abort(oc, run.legacy != 0 ? "native_refused_at_dispatch" : "async_context_not_recording"); // (R back: the first pass's output is the frame's)
+            } else {
+                O::Reference(oc);
+                if (!C8SkReplay(run, emitted)) {
+                    z.oc_aborted.fetch_add(1, std::memory_order_relaxed);
+                    O::Abort(oc, "native_failed"); // (R back: the first native pass's output)
+                } else {
+                    z.oc_aa_passes.fetch_add(1, std::memory_order_relaxed);
+                    O::Finish(oc); // (the pre-state back: Meta::poison)
+                    const bool final_ok = C8SkReplay(run, emitted);
+                    (final_ok ? z.oc_aa_final_native : z.oc_aa_final_failed).fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
+        CC::Fallback(CC::Pass::Skin, "outcheck_aa"); // (an A/A pass: not a verify instance)
+        CC::NoteCoverage(CC::Pass::Skin, 0, static_cast<u64>(live.draws), false, 0);
+        return;
+    }
+    CC::PassRecord ref;
+    ref.id = id;
+    run.ref = &ref;
+    run.ref_out.id = id;
+    run.cand_out.id = id;
+    run.scratch.resize(C8SkCtxBytes);
+    {
+        struct SinkScope {
+            explicit SinkScope(CC::PassRecord* r) { CP::SetReferenceSink(r, true); } // (the async context's captured dispatches)
+            ~SinkScope() { CP::SetReferenceSink(nullptr); }
+        } sink_scope{&ref};
+        GenerateSkin(live, plan, &run);
+    }
+    if (O::Check* const oc = run.oc; oc != nullptr) {
+        O::Reference(oc);
+        std::vector<u8>* flip = nullptr;
+        // the positive controls: '1' the first owned byte of the first dispatch with owned bytes flipped; '2' no native dispatch (every target the pass
+        // writes differs); '3' the middle dispatch left out
+        const char kind = oc_control ? C8IcOC().control_kind : '0';
+        if (kind == '1') {
+            for (CP::DispatchDesc& d : run.descs) {
+                if (!d.constants.empty()) {
+                    flip = &d.constants;
+                    break;
+                }
+            }
+        }
+        if (flip != nullptr) {
+            (*flip)[0] ^= 0x01;
+        }
+        u32 emitted = 0;
+        bool ok = true;
+        if (kind == '2') {
+            ok = true; // (nothing issued)
+        } else if (kind == '3' && run.descs.size() > 1) {
+            const size_t middle = run.descs.size() / 2;
+            const CP::DispatchDesc dropped = std::move(run.descs[middle]);
+            const u64 dropped_site = run.sites[middle];
+            run.descs.erase(run.descs.begin() + static_cast<std::ptrdiff_t>(middle));
+            run.sites.erase(run.sites.begin() + static_cast<std::ptrdiff_t>(middle));
+            ok = C8SkReplay(run, emitted);
+            run.descs.insert(run.descs.begin() + static_cast<std::ptrdiff_t>(middle), dropped);
+            run.sites.insert(run.sites.begin() + static_cast<std::ptrdiff_t>(middle), dropped_site);
+        } else {
+            ok = C8SkReplay(run, emitted);
+        }
+        if (flip != nullptr) {
+            (*flip)[0] ^= 0x01;
+        }
+        if (!ok) {
+            z.oc_aborted.fetch_add(1, std::memory_order_relaxed);
+            O::Abort(oc, emitted == 0 ? "native_refused_at_dispatch" : "native_failed");
+        } else {
+            z.oc_native_passes.fetch_add(1, std::memory_order_relaxed);
+            O::Finish(oc);
+        }
+    }
+    z.ref_issued.fetch_add(run.issued, std::memory_order_relaxed);
+    z.ref_captured.fetch_add(run.captured, std::memory_order_relaxed);
+    CC::Count(CC::Pass::Skin, CC::Counter::DrawsReference, run.issued);
+    if (run.captured != ref.draws.size() || run.issued != run.descs.size()) {
+        run.unresolved = true; // (records the hook did not see issued, or a dispatch it did not see: not expected)
+    }
+    run.ref_out.unresolved = run.unresolved;
+    run.cand_out.unresolved = run.unresolved;
+    const bool described_all = run.described_all;
+    const u32 issued = run.issued;
+    CC::Submit(CC::Side::Reference, std::move(run.ref_out));
+    CC::Submit(CC::Side::Candidate, std::move(run.cand_out));
+    if (described_all) {
+        CC::Count(CC::Pass::Skin, CC::Counter::ViewsEligible);
+        CC::Count(CC::Pass::Skin, CC::Counter::DrawsNative, issued);
+        CC::NoteCoverage(CC::Pass::Skin, 0, issued, true, issued);
+    } else {
+        CC::Fallback(CC::Pass::Skin, "vkb_describe_refused"); // (the reference ran: it was the fallback)
+        CC::NoteCoverage(CC::Pass::Skin, 0, issued, false, 0);
+    }
+}
+
+nlohmann::json C8SkinReport() {
+    C8SkState& z = C8Sk();
+    const auto v = [](const std::atomic<u64>& a) { return a.load(std::memory_order_relaxed); };
+    nlohmann::json offsets = nlohmann::json::object(), queues = nlohmann::json::object(), refusals = nlohmann::json::object();
+    {
+        std::scoped_lock lock{z.mutex};
+        for (const auto& [at, n] : z.diff_offsets) {
+            offsets[fmt::format("{:#x}", at)] = n;
+        }
+        for (const auto& [q, n] : z.queues) {
+            queues[std::to_string(q)] = n;
+        }
+        for (const auto& [why, n] : z.refusals) {
+            refusals[why] = n;
+        }
+    }
+    return {{"disabled_by_submit_failure", z.disabled.load(std::memory_order_relaxed)},
+            {"passes", v(z.passes)},
+            {"device_context_passes", v(z.not_async)},
+            {"queues", queues},
+            {"pilot", {{"passes_native", v(z.native_passes)}, {"dispatches_native", v(z.native_dispatches)}, {"dispatches_not_recording", v(z.idle_dispatches)},
+                       {"submit_failed", v(z.submit_failed)}, {"refused_at_first_dispatch", v(z.refused_at_first)}, {"first_refusals", refusals},
+                       {"legacy_tail_passes", v(z.tail_passes)}, {"legacy_tail_dispatches", v(z.tail_dispatches)}}},
+            {"descriptions", {{"owned_blocks", v(z.owned_blocks)}, {"engine_blocks", v(z.engine_blocks)}, {"short_updates", v(z.short_updates)},
+                              {"inherited_counts", v(z.inherited_counts)}, {"staging_dwords", v(z.staging_dwords)}}},
+            {"adapters", {{"table_words", v(z.adapter_puts)}, {"update_subresource", v(z.adapter_updates)}, {"context_wait", v(z.adapter_waits)}}},
+            {"verify", {{"reference_dispatches_issued", v(z.ref_issued)}, {"reference_dispatches_captured", v(z.ref_captured)}, {"described", v(z.described)},
+                        {"describe_refused", v(z.describe_refused)}, {"variant_missing", v(z.variant_missing)}, {"unresolved", v(z.unresolved)},
+                        {"boundary_dispatches", v(z.boundary_dispatches)}, {"boundary_differs", v(z.boundary_differs)},
+                        {"object_words_differ", v(z.object_words_differ)}, {"boundary_diff_offsets", offsets}}},
+            {"outcheck", {{"seen", v(z.oc_seen)}, {"sampled", v(z.oc_sampled)}, {"native_passes", v(z.oc_native_passes)}, {"aa_passes", v(z.oc_aa_passes)},
+                          {"aborted", v(z.oc_aborted)}, {"gds_targets", v(z.oc_gds_targets)}, {"begun", v(z.oc_begun)}, {"controls", v(z.oc_controls)},
+                          {"targets_per_check_mean", v(z.oc_begun) != 0 ? static_cast<double>(v(z.oc_targets)) / static_cast<double>(v(z.oc_begun)) : 0.0},
+                          {"targets_per_check_max", v(z.oc_targets_max)},
+                          {"target_bytes_per_check_mean", v(z.oc_begun) != 0 ? static_cast<double>(v(z.oc_target_bytes)) / static_cast<double>(v(z.oc_begun)) : 0.0},
+                          {"target_bytes_per_check_max", v(z.oc_target_bytes_max)}, {"not_begun", v(z.oc_not_begun)},
+                          {"aa_final_native", v(z.oc_aa_final_native)}, {"aa_final_failed", v(z.oc_aa_final_failed)},
+                          {"multiset_targets", v(z.oc_multiset_targets)}}}};
 }
 
 struct IConfig {
@@ -13937,7 +14663,13 @@ bool HandleSkin(u64 system, u64 scene, u64 async_flag, u64 original_loop) {
         Target live;
         live.live = true;
         live.base = reinterpret_cast<u8*>(plan.ctx);
-        Timed(CallId::PassSkin, [&] { GenerateSkin(live, plan); });
+        Timed(CallId::PassSkin, [&] {
+            if (Core::C8::PassOn(Core::C8::Pass::Skin)) { // C8 async (TLG_C8_PASSES=skin)
+                C8Skin(live, plan);
+            } else {
+                GenerateSkin(live, plan);
+            }
+        });
         std::scoped_lock lock{s.mutex};
         ++ss.v.generated;
         ss.v.generated_batches += plan.nodes.size();
@@ -14094,6 +14826,7 @@ nlohmann::json Report() {
     out["render_frame"] = NativeRenderFrame::Report(); // A4 (native_render_frame.cpp)
     out["pass_loops"] = NativePassLoops::Report(); // A5b (native_pass_loops.cpp)
     out["c8_instancing"] = C8InstancingReport(); // C8h
+    out["c8_skin"] = C8SkinReport(); // C8 async
     out["scene_prepare"] = NativeScenePrepare::Report(); // A1b / A1c (native_scene_prepare.cpp)
     out["physics"] = NativePhysics::Report(); // A15 (native_physics.cpp)
     out["physics_delay"] = NativePhysicsDelay::Report(); // A15 delayed tasks (native_physics_delay.cpp)

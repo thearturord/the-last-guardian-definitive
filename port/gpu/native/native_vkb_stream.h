@@ -479,7 +479,7 @@ void StampDraw(u64 id, u64 vs, u64 ps, u32 count, u32 instances);
 /// C8b output proof (TLG_C8_MODE=outcheck): the targets of one pass instance are saved into shadow images of ours (S0) before the original pass, copied after it
 /// into a host buffer (R) and restored from S0; after the native pass they are copied again (N). R and N are compared on a worker thread once the GPU has passed
 /// the last copy (never on the engine's thread); the targets keep N. Every copy is a job of the frame stream, made where it is called (in the order of the passes'
-/// draws), on the graphics queue (issue 74), with its uses declared (C5c) and its barriers from Hazard. Engine's thread; a check is used by one thread only.
+/// draws), on the pass's queue (issue 74: Meta::queue, the graphics queue unless an async family sets it), with its uses declared (C5c) and its barriers from Hazard. Engine's thread; a check is used by one thread only.
 namespace Outcheck {
 struct Target {
     u64 view_id{}; ///< the engine view (+ 0x10)
@@ -515,6 +515,10 @@ struct Meta {
     /// differs, whatever the pre-state held.
     bool poison{};
     u32 poison_value{0xdeadbeefu};
+    /// C8 async: the game queue the check's copies belong to (issue 74): the queue of the pass's dispatches, so that its held copies are released with them, in
+    /// stream order (0 graphics; 1..64 an async compute queue, as AsyncQueueOf reads it). A copy on another queue than the pass's would be released at the other
+    /// queue's submit, out of order with the pass.
+    u32 queue{0};
 };
 struct Check;
 /// Resolves `targets` and saves them (S0). Null: skipped, `why` set (static storage, counted).

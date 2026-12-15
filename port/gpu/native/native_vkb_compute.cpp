@@ -402,20 +402,35 @@ u64 VariantKey(u64 ctx, u64 shader) {
     return h;
 }
 
-/// The variant of the shader bound at the async context: the shader's id and the class of every view its masks name
-u64 AsyncVariantKey(u64 jcc, u64 shader) {
+/// The variant of the shader bound at the async context: the shader's id and the class of every view its masks name. C8 async: over a source of the slot
+/// words (the async context's tables, or a description's named objects).
+template <typename Src>
+u64 AsyncVariantKeyCore(const Src& src, u64 shader) {
     u64 h = Mix(0xa5c, Rd<u64>(shader, 0x10));
     for (u32 mask = Rd<u32>(shader, 0xf0), index = 0; mask != 0; mask >>= 1, ++index) {
         if ((mask & 1) != 0) {
-            h = Mix(Mix(h, index), ObjectClass(Rd<u64>(jcc, 0x1d18 + index * 8)));
+            h = Mix(Mix(h, index), ObjectClass(src.Srv(index)));
         }
     }
     for (u32 mask = Rd<u32>(shader, 0x100), index = 0; mask != 0; mask >>= 1, ++index) {
         if ((mask & 1) != 0) {
-            h = Mix(Mix(h, 0x100 + index), ObjectClass(Rd<u64>(jcc, 0x2118 + index * 8)));
+            h = Mix(Mix(h, 0x100 + index), ObjectClass(src.Uav(index)));
         }
     }
     return h;
+}
+/// The key's slot words from the async context
+struct AsyncKeySlots {
+    u64 jcc;
+    u64 Srv(u32 slot) const {
+        return Rd<u64>(jcc, 0x1d18 + slot * 8);
+    }
+    u64 Uav(u32 slot) const {
+        return Rd<u64>(jcc, 0x2118 + slot * 8);
+    }
+};
+u64 AsyncVariantKey(u64 jcc, u64 shader) {
+    return AsyncVariantKeyCore(AsyncKeySlots{jcc}, shader);
 }
 
 bool Ready() {
@@ -952,8 +967,9 @@ struct Decoded {
 };
 thread_local Decoded t_decoded, t_probe;
 thread_local Core::C8::PassRecord* t_reference_sink = nullptr;
+thread_local bool t_reference_async = false; ///< the sink takes the async context's captured dispatches (else the device context's)
 std::atomic<u64> c_native_dispatches{0}, c_native_submit_failed{0}, c_native_owned_bytes{0}, c_native_engine_constants{0}, c_native_flat_built{0},
-    c_native_reference_records{0};
+    c_native_reference_records{0}, c_native_async_dispatches{0};
 /// The engine object of Source `src` (entry `index` of the decoded list `list`): from the context as the old body read it, or the decoded one
 inline u64 ObjectOf(const Decoded& d, const Variant& v, const boost::container::small_vector<u64, 16>& list, u32 index, const Source& src) {
     return d.ctx != 0 ? SlotObject(d.ctx, src.kind, src.slot, v.async) : index < list.size() ? list[index] : 0;
@@ -1474,7 +1490,7 @@ void Record(u64 ctx, u64 shader, Variant& v, u32 x, u32 y, u32 z, u64 indirect_a
     Decoded& d = t_decoded;
     d.Reset();
     d.ctx = ctx, d.shader = shader, d.async = v.async, d.x = x, d.y = y, d.z = z, d.indirect_address = indirect_address;
-    if (t_reference_sink != nullptr && !v.async) [[unlikely]] {
+    if (t_reference_sink != nullptr && v.async == t_reference_async) [[unlikely]] {
         ReferenceRecord(d, v, *t_reference_sink);
     }
     (void)Submit(d, v);
@@ -1559,6 +1575,56 @@ u64 FlatObject(const Decoded& d, u32 kind, u32 slot) {
     const u32 limit = kind == 1 ? 128u : kind == 4 ? 8u : 16u;
     return d.native != nullptr && slot < limit ? GuardedObject(DescObject(*d.native, kind, slot)) : 0;
 }
+/// C8 async: the slots of the async layout, in BuildAsyncLayout's order: the shader's sampler mask (+ 0xe4), constant buffer mask (+ 0xe0), resource mask
+/// (+ 0xf0) and unordered access mask (+ 0x100)
+template <typename Fn>
+void ForEachAsyncSlot(u64 shader, Fn&& fn) {
+    static constexpr std::array<std::pair<u32, u32>, 4> masks{{{0xe4, 2}, {0xe0, 3}, {0xf0, 1}, {0x100, 4}}};
+    for (const auto& [offset, kind] : masks) {
+        for (u32 mask = Rd<u32>(shader, offset), index = 0; mask != 0; mask >>= 1, ++index) {
+            if ((mask & 1) != 0) {
+                fn(kind, index);
+            }
+        }
+    }
+}
+/// C8 async: the staging table the async layout copies (the shader's table size; a description's copy, or the context's at + 0x138). `dwords`: how many
+/// words are there (a description's copy may be shorter: refused by DecodeFromDesc).
+const u32* AsyncStaging(const Decoded& d, u32& dwords) {
+    dwords = std::min<u32>(Rd<u16>(d.shader + 0x130, 0), 0x600);
+    if (d.ctx != 0) {
+        return reinterpret_cast<const u32*>(d.ctx + 0x138);
+    }
+    if (d.native == nullptr) {
+        dwords = 0;
+        return nullptr;
+    }
+    dwords = std::min<u32>(dwords, static_cast<u32>(d.native->staging.size()));
+    return d.native->staging.data();
+}
+/// C8 async: the canonical identity of the async layout (pointer-free but for the global table's value): every masked slot's object id, in layout order
+/// (`n` of them), the staging table's words, the counter range, the immediate and the global table, from the context or from the description
+u64 AsyncFlatIdentity(const Decoded& d, u32& n) {
+    u64 h = 0xcbf29ce484222325ull;
+    const auto mix = [&](u64 value) { h = (h ^ value) * 0x100000001b3ull; };
+    n = 0;
+    ForEachAsyncSlot(d.shader, [&](u32 kind, u32 slot) {
+        const u64 object = d.ctx != 0 ? SlotObject(d.ctx, kind, slot, true) : d.native != nullptr ? GuardedObject(DescObject(*d.native, kind, slot)) : 0;
+        mix(u64{kind} << 8 | slot);
+        mix(object != 0 ? Rd<u64>(object, 0x10) : 0);
+        ++n;
+    });
+    u32 dwords = 0;
+    const u32* staging = AsyncStaging(d, dwords);
+    mix(dwords);
+    mix(staging != nullptr && dwords != 0 ? Core::C8::Hash64(staging, dwords * sizeof(u32)) : 0);
+    if (d.ctx != 0) {
+        mix(Rd<u32>(d.ctx, 0x1940)), mix(Rd<u32>(d.ctx, 0x1944)), mix(Rd<u64>(d.ctx, 0x118));
+    } else if (d.native != nullptr) {
+        mix(d.native->counter_range), mix(d.native->immediate), mix(d.native->global_table);
+    }
+    return h;
+}
 /// Package 4 (L1) for compute: the object named is still the one the producer took (its pointer's generation, and its id when given)
 bool Fresh(const ObjectRef& r) {
     if (r.object == 0) {
@@ -1584,8 +1650,9 @@ bool CanDispatchNativeLocked(const DispatchDesc& in, Variant*& out, u64& key, Na
     if (instance == nullptr) {
         return refuse(NativeWhy::NotReady);
     }
-    if (in.queue != DispatchDesc::Queue::Graphics) {
-        return refuse(NativeWhy::QueueMismatch); // (v1: the async context's layout is context-bound, contract section 2.3)
+    const bool async = in.queue == DispatchDesc::Queue::Async;
+    if (async && in.args.object != 0) {
+        return refuse(NativeWhy::Unsupported); // (the async context has no indirect dispatch here)
     }
     const u64 cs = in.cs.object;
     if (cs == 0 || !IsHeapPointer(cs) || Rd<u64>(cs, 0x120) == 0) {
@@ -1601,16 +1668,19 @@ bool CanDispatchNativeLocked(const DispatchDesc& in, Variant*& out, u64& key, Na
     if (!fresh) {
         return refuse(NativeWhy::ObjectStale);
     }
-    if (FullComputeKey()) {
+    if (!async && FullComputeKey()) {
         return refuse(NativeWhy::Unsupported); // (the debug key reads descriptor words of every slot)
     }
-    key = VariantKeyCore(DescKeySlots{in}, cs);
+    key = async ? AsyncVariantKeyCore(DescKeySlots{in}, cs) : VariantKeyCore(DescKeySlots{in}, cs);
     const auto it = variants.find(key);
     if (it == variants.end() || !it->second || !it->second->ok) { // no Compile here: it reads a device context (the legacy run compiles it)
         return refuse(NativeWhy::VariantMissing);
     }
     Variant& v = *it->second;
-    if (v.async || v.multi_binding) {
+    if (v.async != async) {
+        return refuse(NativeWhy::QueueMismatch); // (the key of one context's variant found the other's)
+    }
+    if (v.multi_binding) {
         return refuse(NativeWhy::Unsupported);
     }
     if (v.info && v.info->pgm_hash == Core::Vkb::Aa::CombineCs) {
@@ -1629,6 +1699,7 @@ bool DecodeFromDesc(const DispatchDesc& in, const Variant& v, bool build_flat, D
     d.Reset();
     d.native = &in;
     d.shader = in.cs.object;
+    d.async = v.async;
     d.gds_base = in.gds_base;
     if (in.args.object != 0) {
         const u64 buffer = GuardedObject(in.args.object);
@@ -1696,7 +1767,30 @@ bool DecodeFromDesc(const DispatchDesc& in, const Variant& v, bool build_flat, D
             d.gds_inits.push_back({in.gds_base + index * 4ull, s->initial_count});
         }
     }
-    if (v.has_flat) {
+    if (v.has_flat && v.async) { // C8 async: every slot of the shader's masks named, the staging table at least the shader's size
+        bool named = static_cast<u32>(in.staging.size()) >= std::min<u32>(Rd<u16>(d.shader + 0x130, 0), 0x600);
+        ForEachAsyncSlot(d.shader, [&](u32 kind, u32 slot) { named = named && GuardedObject(DescObject(in, kind, slot)) != 0; });
+        if (!named) {
+            return refuse(NativeWhy::FlatUnresolved);
+        }
+        if (build_flat) {
+            const Core::NativeDraw::AsyncLayoutInputs inputs{.shader = d.shader,
+                                                             .staging = in.staging.data(),
+                                                             .staging_dwords = static_cast<u32>(in.staging.size()),
+                                                             .counter_range = in.counter_range,
+                                                             .gds_base = in.gds_base,
+                                                             .immediate = in.immediate,
+                                                             .global_table = in.global_table,
+                                                             .slot = &DescSlotWord,
+                                                             .self = &in};
+            Core::NativeDraw::BuildAsyncLayoutFrom(inputs, false, t_native_flat);
+            if (t_native_flat.unsupported_types != 0) {
+                return refuse(NativeWhy::FlatUnresolved);
+            }
+            d.flat = &t_native_flat;
+            c_native_flat_built.fetch_add(1, std::memory_order_relaxed);
+        }
+    } else if (v.has_flat) {
         bool named = FlatTypesKnown(d.shader);
         ForEachFlatSlot(d.shader, [&](u32 kind, u32 slot) { named = named && DescObject(in, kind, slot) != 0; });
         if (!named) {
@@ -1744,14 +1838,15 @@ void Canonical(const Decoded& d, const Variant& v, u64 variant_key, Core::C8::Dr
     // the counter starts: Record's filter over the context, or the decoded ones
     boost::container::small_vector<std::pair<u64, u32>, 8> gds;
     u32 gds_base = d.gds_base;
-    if (d.ctx != 0) {
-        gds_base = Rd<u32>(d.ctx, 0x130b8);
+    if (d.ctx != 0) { // (the async context: base + 0x22f8, views + 0x2118, starts + 0x2158, as Submit reads them)
+        gds_base = Rd<u32>(d.ctx, d.async ? 0x22f8 : 0x130b8);
+        const u64 uavs = d.async ? 0x2118 : 0x2098, inits = d.async ? 0x2158 : 0x20d8;
         for (u32 mask = Rd<u32>(d.shader, 0x100), index = 0; mask != 0 && index < 8; mask >>= 1, ++index) {
-            const u64 view = (mask & 1) != 0 ? Rd<u64>(d.ctx, 0x2098 + index * 8) : 0;
+            const u64 view = (mask & 1) != 0 ? Rd<u64>(d.ctx, uavs + index * 8) : 0;
             if (view == 0 || !IsHeapPointer(view) || Rd<u32>(view, 0x44) != 1 || (Rd<u8>(view, 0x50) & 2) == 0) {
                 continue;
             }
-            if (const u32 init = Rd<u32>(d.ctx, 0x20d8 + index * 4); init != 0xffffffffu && gds_base + index * 4ull + 4 <= (64u << 10)) {
+            if (const u32 init = Rd<u32>(d.ctx, inits + index * 4); init != 0xffffffffu && gds_base + index * 4ull + 4 <= (64u << 10)) {
                 gds.push_back({gds_base + index * 4ull, init});
             }
         }
@@ -1792,6 +1887,10 @@ void Canonical(const Decoded& d, const Variant& v, u64 variant_key, Core::C8::Dr
             const auto type = v.info && i < v.info->buffers.size() ? v.info->buffers[i].buffer_type : VkbShader::BufferType::Guest;
             if (type == VkbShader::BufferType::GdsBuffer) {
                 add(0x700, BindKind::Other, 0, 0, 0, 64u << 10);
+            } else if (type == VkbShader::BufferType::Flatbuf && d.async) {
+                u32 n = 0;
+                const u64 h = AsyncFlatIdentity(d, n);
+                add(0x800, BindKind::Other, h, 0, 0, n);
             } else if (type == VkbShader::BufferType::Flatbuf) { // pointer-free: the identity of every slot the tables hold for the shader, in usage order
                 u64 h = 0xcbf29ce484222325ull;
                 u32 n = 0;
@@ -1864,7 +1963,7 @@ void Canonical(const Decoded& d, const Variant& v, u64 variant_key, Core::C8::Dr
     SetDispatchArgs(r.args, indirect, d.x, d.y, d.z);
 }
 void ReferenceRecord(const Decoded& d, const Variant& v, Core::C8::PassRecord& sink) {
-    Canonical(d, v, VariantKey(d.ctx, d.shader), sink.AddDraw());
+    Canonical(d, v, v.async ? AsyncVariantKey(d.ctx, d.shader) : VariantKey(d.ctx, d.shader), sink.AddDraw());
     c_native_reference_records.fetch_add(1, std::memory_order_relaxed);
 }
 /// The debug kill switches of Dispatch (TLG_VKB_TEST_SKIP_HASHES, TestDelay::SkipDispatch, TLG_VKB_NO_RECORD), in that order. True: the dispatch is not recorded.
@@ -1893,6 +1992,34 @@ bool DebugSkip(const Variant& v, u32 x, u32 y, u32 z, bool indirect) {
         return true;
     }
     return no_record;
+}
+/// note 34 bound only (TLG_VKB_NO_ASYNC_DISPATCH=1): no dispatch of the async context is recorded
+bool NoAsyncDispatch() {
+    static const bool no_async = [] { const char* e = std::getenv("TLG_VKB_NO_ASYNC_DISPATCH"); return e != nullptr && e[0] == '1'; }();
+    return no_async;
+}
+/// The debug kill switches of DispatchAsync after its variant (TLG_VKB_TEST_SKIP_ASYNC_HASHES, TestDelay::SkipDispatch), in that order. True: not recorded.
+bool DebugSkipAsync(const Variant& v, u32 x, u32 y, u32 z) {
+    // note 39 bound only: TLG_VKB_TEST_SKIP_ASYNC_HASHES=hex,hex,... skips the async dispatches of those shaders (the picture is wrong)
+    static const std::vector<u64> skip_hashes = [] {
+        std::vector<u64> out;
+        if (const char* e = std::getenv("TLG_VKB_TEST_SKIP_ASYNC_HASHES")) {
+            for (const char* p = e; *p != 0;) {
+                char* end = nullptr;
+                const u64 h = std::strtoull(p, &end, 16);
+                if (end == p) {
+                    break;
+                }
+                out.push_back(h);
+                p = *end == ',' ? end + 1 : end;
+            }
+        }
+        return out;
+    }();
+    if (!skip_hashes.empty() && v.info && std::find(skip_hashes.begin(), skip_hashes.end(), v.info->pgm_hash) != skip_hashes.end()) {
+        return true;
+    }
+    return Core::TestDelay::SkipDispatch(u64{x} * y * z, false, v.info ? v.info->pgm_hash : 0); // K3 kill experiment only (off unless set)
 }
 
 } // namespace
@@ -1940,8 +2067,7 @@ void Dispatch(u64 ctx, u32 x, u32 y, u32 z, u64 indirect_address) {
 
 void DispatchAsync(u64 jcc, u32 x, u32 y, u32 z) {
     c_async_dispatches.fetch_add(1, std::memory_order_relaxed);
-    static const bool no_async = [] { const char* e = std::getenv("TLG_VKB_NO_ASYNC_DISPATCH"); return e != nullptr && e[0] == '1'; }(); // note 34 bound only: what overlap could hide
-    if (no_async) {
+    if (NoAsyncDispatch()) { // note 34 bound only: what overlap could hide
         return;
     }
     const u64 shader = Rd<u64>(jcc, 0x1d10);
@@ -1975,26 +2101,7 @@ void DispatchAsync(u64 jcc, u32 x, u32 y, u32 z) {
     if (Core::FrameWalk::DebuggerMode() && it->second->info) [[unlikely]] { // note 89: the shaders of the scene for the freeze
         Core::Vkb::ShaderDump::NoteDispatch(it->second->info->pgm_hash, it->second->async);
     }
-    // note 39 bound only: TLG_VKB_TEST_SKIP_ASYNC_HASHES=hex,hex,... skips the async dispatches of those shaders (the picture is wrong)
-    static const std::vector<u64> skip_hashes = [] {
-        std::vector<u64> out;
-        if (const char* e = std::getenv("TLG_VKB_TEST_SKIP_ASYNC_HASHES")) {
-            for (const char* p = e; *p != 0;) {
-                char* end = nullptr;
-                const u64 h = std::strtoull(p, &end, 16);
-                if (end == p) {
-                    break;
-                }
-                out.push_back(h);
-                p = *end == ',' ? end + 1 : end;
-            }
-        }
-        return out;
-    }();
-    if (!skip_hashes.empty() && it->second->info && std::find(skip_hashes.begin(), skip_hashes.end(), it->second->info->pgm_hash) != skip_hashes.end()) {
-        return;
-    }
-    if (Core::TestDelay::SkipDispatch(u64{x} * y * z, false, it->second->info ? it->second->info->pgm_hash : 0)) { // K3 kill experiment only (off unless set)
+    if (DebugSkipAsync(*it->second, x, y, z)) { // (the async skip list, the K3 skip: in that order)
         return;
     }
     Record(jcc, shader, *it->second, x, y, z, 0);
@@ -2086,6 +2193,7 @@ nlohmann::json NativeReport() {
         refused[NativeWhyNames[i]] = c_native_refused[i].load();
     }
     return {{"dispatches", c_native_dispatches.load()},
+            {"async_dispatches", c_native_async_dispatches.load()},
             {"refused", refused},
             {"submit_failed", c_native_submit_failed.load()},
             {"owned_bytes", c_native_owned_bytes.load()},
@@ -2140,7 +2248,13 @@ nlohmann::json Report() {
 }
 
 bool DispatchNative(const DispatchDesc& desc, Site site) {
-    const Core::Vkb::QueueScope queue_scope{Core::Vkb::GraphicsQueue}; // issue 74: the device context's queue, as TakeDispatchImpl sets it
+    const bool async = desc.queue == DispatchDesc::Queue::Async;
+    // issue 74: the device context's queue, as TakeDispatchImpl sets it; an async dispatch's game queue, as TagAsc sets it (its jobs are held until that
+    // queue's submit, in stream order, as the captured dispatch's)
+    const Core::Vkb::QueueScope queue_scope{async ? desc.async_queue : Core::Vkb::GraphicsQueue};
+    if (async && NoAsyncDispatch()) {
+        return true; // (a kill experiment: skipped as a captured async dispatch would be)
+    }
     const u64 base = Core::NativeDraw::ImageBase();
     Core::Vkb::WorkCensus::Note("dispatch_native", base != 0 && site.ghidra != 0 ? base + site.ghidra - 0x1000000 : 0); // ("dispatch" stays the bypass count)
     std::scoped_lock lock{mutex};
@@ -2153,7 +2267,7 @@ bool DispatchNative(const DispatchDesc& desc, Site site) {
         return false; // nothing was resolved, allocated or enqueued
     }
     c_native_engine_constants.fetch_add(t_decoded.engine_cbs, std::memory_order_relaxed);
-    if (DebugSkip(*v, t_decoded.x, t_decoded.y, t_decoded.z, t_decoded.indirect_address != 0)) {
+    if (async ? DebugSkipAsync(*v, t_decoded.x, t_decoded.y, t_decoded.z) : DebugSkip(*v, t_decoded.x, t_decoded.y, t_decoded.z, t_decoded.indirect_address != 0)) {
         return true; // (a kill experiment: skipped as a captured dispatch would be)
     }
     if (!Submit(t_decoded, *v)) {
@@ -2161,6 +2275,7 @@ bool DispatchNative(const DispatchDesc& desc, Site site) {
         return true;
     }
     c_native_dispatches.fetch_add(1, std::memory_order_relaxed);
+    c_native_async_dispatches.fetch_add(async ? 1 : 0, std::memory_order_relaxed);
     return true;
 }
 bool CanDispatchNative(const DispatchDesc& desc, NativeWhy* why) {
@@ -2187,8 +2302,9 @@ bool DescribeNative(const DispatchDesc& desc, Core::C8::DrawRecord& out) {
     Canonical(t_probe, *v, key, out);
     return true;
 }
-void SetReferenceSink(Core::C8::PassRecord* sink) {
+void SetReferenceSink(Core::C8::PassRecord* sink, bool async) {
     t_reference_sink = sink;
+    t_reference_async = sink != nullptr && async;
 }
 u64 NativeSubmitFailed() {
     return c_native_submit_failed.load(std::memory_order_relaxed);

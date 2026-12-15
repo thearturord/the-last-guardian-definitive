@@ -6502,7 +6502,7 @@ struct CopyJob final : Job {
 };
 
 void Put(Check& c, Step step) {
-    const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue}; // issue 74: the device context's queue (the job takes it where it is made)
+    const Core::Vkb::QueueScope queue{c.meta.queue}; // issue 74: the pass's queue (the job takes it where it is made): the device context's, or an async family's
     auto job = std::make_unique<CopyJob>(&c, step);
     job->work = Work::Other;
     job->no_prerecord = step == Step::Finish || step == Step::Abort; // C3: its recording reads the exact timeline value

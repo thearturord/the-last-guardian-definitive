@@ -37,7 +37,7 @@ constexpr u32 LastMismatches = 4;
 constexpr u64 ControlsEvery = 256;
 constexpr size_t NotFound = static_cast<size_t>(-1);
 
-constexpr const char* PassNames[] = {"decal", "spot", "light_mask", "gbuffer", "zpass", "tile_cull", "forward", "instancing", "post", "deferred_decal", "gbuffer_mode1"};
+constexpr const char* PassNames[] = {"decal", "spot", "light_mask", "gbuffer", "zpass", "tile_cull", "forward", "instancing", "post", "deferred_decal", "gbuffer_mode1", "skin", "wet"};
 constexpr const char* CounterNames[] = {"views_attempted", "views_eligible",  "views_fallback", "views_executed_native", "views_verified",  "views_mismatched",
                                         "views_unresolved", "draws_native",    "draws_reference", "controls_run",        "controls_caught", "controls_not_applicable"};
 constexpr const char* LegacyNames[] = {"ctx_write",      "update_subresource", "find_variant", "set_index_buffer", "inline_draw_hook",
@@ -45,7 +45,7 @@ constexpr const char* LegacyNames[] = {"ctx_write",      "update_subresource", "
 constexpr const char* ScopeNames[] = {"native_instance", "fallback", "reference"};
 constexpr const char* AdapterNames[] = {"find_variant", "default_lookup", "frame_ring", "update_subresource", "group_publish", "atlas_clear", "view_constants",
                                         "decompress_depth", "view_lookup", "resource_set", "group_bind", "ctx_setter",
-                                        "forward_prologue", "special_token", "variant_cache", "clear_rtv", "texture_lookup"};
+                                        "forward_prologue", "special_token", "variant_cache", "clear_rtv", "texture_lookup", "context_wait"};
 constexpr const char* ControlNames[] = {"drop_draw", "stale_generation", "swap_draws", "flip_const_byte", "wrong_binding_offset", "flip_effect"};
 constexpr const char* KindNames[] = {"none", "identity", "field", "reorder", "missing", "extra", "side_effect", "unresolved"};
 static_assert(std::size(PassNames) == PassCount);
@@ -103,7 +103,7 @@ Config Load() {
     constexpr u32 all = ((1u << PassCount) - 1) & ~(1u << static_cast<u32>(Pass::TileCull)) & ~(1u << static_cast<u32>(Pass::Forward)) &
                         ~(1u << static_cast<u32>(Pass::Instancing)) & ~(1u << static_cast<u32>(Pass::Post)) & // (C8j: post too)
                         ~(1u << static_cast<u32>(Pass::DeferredDecal)) & // (C8k: the deferred decals too)
-                        ~(1u << static_cast<u32>(Pass::GBufferMode1)); // (C8l: S6's mode 1 list too)
+                        ~(1u << static_cast<u32>(Pass::GBufferMode1)) & ~(1u << static_cast<u32>(Pass::Skin)) & ~(1u << static_cast<u32>(Pass::Wet)); // (C8l mode 1, C8 async families)
     const char* p = std::getenv("TLG_C8_PASSES");
     if (p == nullptr) {
         c.pass_mask = 1u << static_cast<u32>(Pass::Decal); // (C8b's set: the C8c families only by name, so that a C8b run is unchanged)
