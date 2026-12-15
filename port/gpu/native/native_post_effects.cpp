@@ -549,7 +549,6 @@ bool C8TcDispatch(C8TcRun& run, u32 i) {
             return false;
         }
         Core::NativeDraw::FlushPendingMaps(); // (TakeDispatch takes this thread's pending Map before each dispatch)
-        const u64 failed_before = CP::NativeSubmitFailed();
         if (!CP::DispatchNative(run.desc[i], CG::Site{.ghidra = C8TcSite, .family = static_cast<u8>(CC::Pass::TileCull)})) {
             CP::NativeWhy w{};
             run.why = run.why != nullptr ? run.why : CP::CanDispatchNative(run.desc[i], &w) ? "vkb_refused_at_dispatch" : C8TcWhy(w);
@@ -558,7 +557,7 @@ bool C8TcDispatch(C8TcRun& run, u32 i) {
             return false; // (this dispatch and the rest of the pass legacy)
         }
         ++run.emitted;
-        if (CP::NativeSubmitFailed() != failed_before) {
+        if ((CP::LastDispatchResult().outcome == Core::Vkb::Graphics::DrawOutcome::Dropped)) {
             run.failed = true; // (dropped while resolved, as a captured dispatch would be: not issued again; the rest legacy)
             run.native_off = true;
         }
@@ -885,12 +884,11 @@ void C8TcOutcheckNative(C8TcRun& run, Core::Vkb::Stream::Outcheck::Check* check,
             return;
         }
         if (native) {
-            const u64 failed_before = CP::NativeSubmitFailed();
             bool ok = true;
             for (u32 i = 0; i < 3 && ok; ++i) {
                 Core::NativeDraw::FlushPendingMaps();
                 ok = CP::DispatchNative(run.desc[i], CG::Site{.ghidra = C8TcSite, .family = static_cast<u8>(CC::Pass::TileCull)}) &&
-                     CP::NativeSubmitFailed() == failed_before;
+                     !(CP::LastDispatchResult().outcome == Core::Vkb::Graphics::DrawOutcome::Dropped);
             }
             if (ok) {
                 z.oc_final_native.fetch_add(1, std::memory_order_relaxed);
@@ -917,14 +915,13 @@ void C8TcOutcheckNative(C8TcRun& run, Core::Vkb::Stream::Outcheck::Check* check,
     }
     bool failed = false;
     u32 emitted = 0;
-    const u64 failed_before = CP::NativeSubmitFailed();
     for (u32 i = 0; i < 3; ++i) {
         if (i >= skip_from && i < skip_to) {
             continue;
         }
         Core::NativeDraw::FlushPendingMaps();
         if (!CP::DispatchNative(run.desc[i], CG::Site{.ghidra = C8TcSite, .family = static_cast<u8>(CC::Pass::TileCull)}) ||
-            CP::NativeSubmitFailed() != failed_before) {
+            (CP::LastDispatchResult().outcome == Core::Vkb::Graphics::DrawOutcome::Dropped)) {
             failed = true;
             break;
         }

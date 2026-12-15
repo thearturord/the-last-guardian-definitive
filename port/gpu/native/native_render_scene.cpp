@@ -3671,11 +3671,10 @@ void ParticleTail(u64 sim, u64 rd, bool family) {
                 CC::Fallback(CC::Pass::Particles, PsWhy(w));
             } else {
                 Core::NativeDraw::FlushPendingMaps();
-                const u64 failed_before = CP::NativeSubmitFailed();
                 done = CP::DispatchNative(d, CG::Site{.ghidra = ParticleTailSite, .family = static_cast<u8>(CC::Pass::Particles)});
                 if (!done) {
                     CC::Fallback(CC::Pass::Particles, CP::CanDispatchNative(d, &w) ? "vkb_refused_at_dispatch" : PsWhy(w));
-                } else if (CP::NativeSubmitFailed() != failed_before) {
+                } else if ((CP::LastDispatchResult().outcome == Core::Vkb::Graphics::DrawOutcome::Dropped)) {
                     z.submit_failed.fetch_add(1, std::memory_order_relaxed);
                     z.disabled.store(true, std::memory_order_relaxed); // (dropped while resolved, as a captured dispatch would be)
                 }
@@ -3721,9 +3720,8 @@ void ParticleTail(u64 sim, u64 rd, bool family) {
                     O::Finish(oc);
                 } else {
                     Core::NativeDraw::FlushPendingMaps();
-                    const u64 failed_before = CP::NativeSubmitFailed();
                     if (CP::DispatchNative(d, CG::Site{.ghidra = ParticleTailSite, .family = static_cast<u8>(CC::Pass::Particles)}) &&
-                        CP::NativeSubmitFailed() == failed_before) {
+                        !(CP::LastDispatchResult().outcome == Core::Vkb::Graphics::DrawOutcome::Dropped)) {
                         z.oc_native.fetch_add(1, std::memory_order_relaxed);
                         O::Finish(oc);
                     } else {
