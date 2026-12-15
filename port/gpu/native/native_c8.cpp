@@ -43,7 +43,7 @@ constexpr const char* LegacyNames[] = {"ctx_write",      "update_subresource", "
                                        "recapture",      "handle_lookup",      "forward_prologue", "engine_loop"};
 constexpr const char* ScopeNames[] = {"native_instance", "fallback", "reference"};
 constexpr const char* AdapterNames[] = {"find_variant", "default_lookup", "frame_ring", "update_subresource"};
-constexpr const char* ControlNames[] = {"drop_draw", "stale_generation", "swap_draws", "flip_const_byte", "wrong_binding_offset"};
+constexpr const char* ControlNames[] = {"drop_draw", "stale_generation", "swap_draws", "flip_const_byte", "wrong_binding_offset", "flip_effect"};
 constexpr const char* KindNames[] = {"none", "identity", "field", "reorder", "missing", "extra", "side_effect", "unresolved"};
 static_assert(std::size(PassNames) == PassCount);
 static_assert(std::size(CounterNames) == CounterCount);
@@ -167,6 +167,7 @@ struct State {
     std::atomic<u64> submitted_ref{0}, submitted_cand{0}, ignored{0}, compared{0}, duplicates{0}, abandoned{0};
     std::atomic<u64> evicted_waiting_ref{0}, evicted_waiting_cand{0}; // dropped at the cap: which side never came
     std::atomic<u64> verified_pairs{0};
+    std::atomic<u64> effects_compared{0}; // boundary entries in verified-or-compared reference records
     std::atomic<u64> verified_empty{0}; // equal because both sides issued no draw: not evidence, never a control sample
 
     std::mutex result_mutex; // guards the fields below
@@ -317,6 +318,7 @@ constexpr Expect Expected[] = {
     {MismatchKind::Reorder, nullptr},             // swap_draws
     {MismatchKind::Field, "constants."},          // flip_const_byte
     {MismatchKind::Field, "binding.offset"},      // wrong_binding_offset
+    {MismatchKind::SideEffect, "effects."},       // flip_effect (the pass boundary)
 };
 static_assert(std::size(Expected) == ControlCount);
 
@@ -352,6 +354,7 @@ void CompareAndNote(const PassRecord& ref, const PassRecord& cand) {
     const Pass pass = ref.id.pass;
     s.compared.fetch_add(1, std::memory_order_relaxed);
     const Mismatch m = Compare(ref, cand);
+    s.effects_compared.fetch_add(ref.effects.size(), std::memory_order_relaxed);
     if (m.kind == MismatchKind::None && ref.draws.empty() && cand.draws.empty()) {
         // Equal because neither side drew (the effects, if any, were equal too): not evidence, and never a control sample (a control on it would run nothing)
         s.verified_empty.fetch_add(1, std::memory_order_relaxed);
@@ -791,6 +794,12 @@ PassRecord Perturb(PassRecord copy, Control control, bool* applied) {
             }
         }
         break;
+    case Control::FlipEffect:
+        if (!copy.effects.empty()) {
+            copy.effects[copy.effects.size() / 2].value ^= 1; // one boundary entry (a context word, counter delta or block hash) off by one bit
+            done = true;
+        }
+        break;
     case Control::WrongBindingOffset:
         for (DrawRecord& draw : d) {
             if (draw.binding_count != 0) {
@@ -1012,6 +1021,7 @@ nlohmann::json Report() {
                    {"ignored_not_verify", s.ignored.load(std::memory_order_relaxed)},
                    {"compared", s.compared.load(std::memory_order_relaxed)},
                    {"verified_empty", s.verified_empty.load(std::memory_order_relaxed)},
+                   {"effects_compared", s.effects_compared.load(std::memory_order_relaxed)},
                    {"duplicate_side", s.duplicates.load(std::memory_order_relaxed)},
                    {"abandoned", s.abandoned.load(std::memory_order_relaxed)},
                    {"dropped_waiting_reference", s.evicted_waiting_ref.load(std::memory_order_relaxed)},

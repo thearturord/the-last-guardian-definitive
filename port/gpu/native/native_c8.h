@@ -213,7 +213,7 @@ const char* KindName(MismatchKind kind);
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------
 // Negative controls (on copies only).
 
-enum class Control : u8 { DropDraw, StaleGeneration, SwapDraws, FlipConstByte, WrongBindingOffset, Count };
+enum class Control : u8 { DropDraw, StaleGeneration, SwapDraws, FlipConstByte, WrongBindingOffset, FlipEffect, Count };
 const char* ControlName(Control control);
 
 /// The copy with one mutation, ordinals renumbered by position. `applied` is false when the record has nothing to mutate for that control.
