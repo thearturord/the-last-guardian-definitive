@@ -269,6 +269,8 @@
 #pragma clang fp contract(off)
 #include <algorithm>
 #include <cmath>
+#include <map>
+#include <mutex>
 #include <span>
 #include <string>
 #include <vector>
@@ -1842,6 +1844,10 @@ struct C8S7State {
     std::atomic<u64> adapter_binds{0}, adapter_updates{0}, owned_blocks{0};
     std::atomic<u64> oc_seen{0}, oc_begun{0}, oc_native{0}, oc_aborted{0}, oc_controls{0};
     std::array<std::atomic<u64>, static_cast<size_t>(CG::NativeWhy::Count)> refusals{};
+    std::array<std::atomic<u64>, static_cast<size_t>(CG::NativeWhy::Count)> describe_refusals{}; // verify: why DescribeNative refused a decal
+    std::atomic<u64> describe_fixed_null{0}, not_submitted{0};
+    std::mutex mutex;
+    std::map<u32, u64> diff_offsets; // (mutex) the first differing context offset of a boundary difference -> draws (at most 64 offsets)
 };
 C8S7State& C8S7() {
     static C8S7State state;
@@ -2078,8 +2084,18 @@ void C8S7After(C8S7Run& run) {
     };
     thread_local CC::DrawRecord described;
     described = CC::DrawRecord{};
-    const bool have = run.desc_ok.size() == run.issued && run.desc_ok.back() != 0 && CG::DescribeNative(run.descs.back(), described);
+    const bool made = run.desc_ok.size() == run.issued && run.desc_ok.back() != 0;
+    const bool have = made && CG::DescribeNative(run.descs.back(), described);
     (have ? z.described : z.describe_refused).fetch_add(1, std::memory_order_relaxed);
+    if (!have) { // the reason, counted (a description without a fixed state apart)
+        if (!made) {
+            z.describe_fixed_null.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            CG::NativeWhy w = CG::NativeWhy::Unsupported;
+            (void)CG::CanDrawNative(run.descs.back(), &w);
+            z.describe_refusals[std::min<size_t>(static_cast<size_t>(w), z.describe_refusals.size() - 1)].fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     run.described_all = run.described_all && have;
     if (captured && have) {
         put(run.ref_out, run.ref.draws[run.records_before]);
@@ -2101,6 +2117,10 @@ void C8S7After(C8S7Run& run) {
         std::memcpy(&ref_word, live + at, 4);
         cand_word ^= 0x80000000u | at, ref_word ^= 0x80000000u | at;
         z.boundary_differs.fetch_add(1, std::memory_order_relaxed);
+        std::scoped_lock lock{z.mutex};
+        if (z.diff_offsets.size() < 64 || z.diff_offsets.contains(at)) {
+            ++z.diff_offsets[at];
+        }
     }
     const u32 tag = 0x40000000u | 0x370000u | (i & 0xffffu);
     run.cand_out.effects.push_back({CC::Effect::Other, (u64{tag} << 32) | cand_word});
@@ -2193,8 +2213,12 @@ void C8S7End(C8S7Run& run, u32 decals) {
     run.cand_out.unresolved = run.unresolved;
     const bool described_all = run.described_all;
     const u32 issued = run.issued;
-    CC::Submit(CC::Side::Reference, std::move(run.ref_out));
-    CC::Submit(CC::Side::Candidate, std::move(run.cand_out));
+    if (described_all) { // (a refused description: the instance is the fallback; its records are not compared, so its boundary entries are not either)
+        CC::Submit(CC::Side::Reference, std::move(run.ref_out));
+        CC::Submit(CC::Side::Candidate, std::move(run.cand_out));
+    } else {
+        z.not_submitted.fetch_add(1, std::memory_order_relaxed);
+    }
     if (described_all) {
         CC::Count(CC::Pass::DeferredDecal, CC::Counter::ViewsEligible);
         CC::Count(CC::Pass::DeferredDecal, CC::Counter::DrawsNative, issued);
@@ -2208,10 +2232,22 @@ void C8S7End(C8S7Run& run, u32 decals) {
 nlohmann::json C8S7Report() {
     C8S7State& z = C8S7();
     const auto v = [](const std::atomic<u64>& a) { return a.load(std::memory_order_relaxed); };
-    nlohmann::json refusals = nlohmann::json::object();
+    nlohmann::json refusals = nlohmann::json::object(), describe_refusals = nlohmann::json::object(), offsets = nlohmann::json::object();
     for (u32 w = 0; w < z.refusals.size(); ++w) {
         if (const u64 n = v(z.refusals[w]); n != 0) {
             refusals[C8S7Why(static_cast<CG::NativeWhy>(w))] = n;
+        }
+        if (const u64 n = v(z.describe_refusals[w]); n != 0) {
+            describe_refusals[C8S7Why(static_cast<CG::NativeWhy>(w))] = n;
+        }
+    }
+    if (const u64 n = v(z.describe_fixed_null); n != 0) {
+        describe_refusals["fixed_state_null"] = n;
+    }
+    {
+        std::scoped_lock lock{z.mutex};
+        for (const auto& [at, n] : z.diff_offsets) {
+            offsets[fmt::format("{:#x}", at)] = n;
         }
     }
     return {{"passes", v(z.passes)}, {"decals", v(z.decals)}, {"native_draws", v(z.native_draws)}, {"legacy_draws", v(z.legacy_draws)},
@@ -2219,7 +2255,8 @@ nlohmann::json C8S7Report() {
             {"adapters", {{"texture_bind", v(z.adapter_binds)}, {"update_subresource", v(z.adapter_updates)}}}, {"owned_blocks", v(z.owned_blocks)},
             {"verify", {{"reference_draws", v(z.ref_draws)}, {"reference_captured", v(z.ref_captured)}, {"described", v(z.described)},
                         {"describe_refused", v(z.describe_refused)}, {"unresolved", v(z.unresolved)}, {"boundary_draws", v(z.boundary_draws)},
-                        {"boundary_differs", v(z.boundary_differs)}}},
+                        {"boundary_differs", v(z.boundary_differs)}, {"boundary_diff_offsets", offsets}, {"describe_refusals", describe_refusals},
+                        {"instances_not_compared", v(z.not_submitted)}}},
             {"outcheck", {{"seen", v(z.oc_seen)}, {"begun", v(z.oc_begun)}, {"native", v(z.oc_native)}, {"aborted", v(z.oc_aborted)}, {"controls", v(z.oc_controls)}}}};
 }
 } // namespace

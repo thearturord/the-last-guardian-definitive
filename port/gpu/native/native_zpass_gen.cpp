@@ -6569,6 +6569,11 @@ struct C8ZState {
     std::mutex mutex;
     std::map<u32, u64> diff_offsets;     // the first differing context offset of a boundary difference -> draws (at most 64 offsets)
     std::map<std::string, u64> drops;    // pilot: Submit failures by LastNativeDropName
+    // verify: why DescribeNative refused a built candidate draw (CanDrawNative's answer after it; "describe_only": CanDrawNative accepts it), by view, and
+    // how many of those the reference sink did not get either (the legacy draw was not captured: dropped or not taken by the backend); the first samples
+    std::array<std::array<std::atomic<u64>, static_cast<size_t>(Core::Vkb::Graphics::NativeWhy::Count) + 1>, 16> describe_refusals{};
+    std::array<std::atomic<u64>, 16> describe_refused_uncaptured{};
+    std::vector<nlohmann::json> describe_samples; // (mutex) at most 8
 };
 C8ZState& C8Z() {
     static C8ZState state;
@@ -6804,7 +6809,25 @@ bool C8ZHook(void* state, Target& t, u32 phase, u32 kind, u64 count, u64 first, 
         if (!have) {
             run.described_all = false;
             G::NativeWhy w{};
-            if (!G::CanDrawNative(d.desc, &w) && w == G::NativeWhy::VariantMissing && captured) {
+            const bool can = G::CanDrawNative(d.desc, &w);
+            { // (diagnostic: the refusal by reason; the reference's capture; a few samples of the description's shape)
+                const u32 reason = can ? static_cast<u32>(G::NativeWhy::Count) : std::min<u32>(static_cast<u32>(w), static_cast<u32>(G::NativeWhy::Count));
+                z.describe_refusals[run.view & 15][reason].fetch_add(1, std::memory_order_relaxed);
+                z.describe_refused_uncaptured[run.view & 15].fetch_add(captured ? 0 : 1, std::memory_order_relaxed);
+                std::scoped_lock lock{z.mutex};
+                if (z.describe_samples.size() < 8) {
+                    u32 srv = 0, samplers = 0, cbs = 0;
+                    for (const G::SlotBinding& b : d.desc.slots) {
+                        srv += b.kind == 1 ? 1 : 0, samplers += b.kind == 2 ? 1 : 0, cbs += b.kind == 3 && b.cb.kind != G::ConstRange::Kind::None ? 1 : 0;
+                    }
+                    z.describe_samples.push_back({{"view", run.view}, {"step", d.step}, {"why", can ? "describe_only" : C8WhyName(w)}, {"reference_captured", captured},
+                                                  {"kind", d.desc.kind}, {"count", d.desc.count}, {"rtv_count", d.desc.rtv_count},
+                                                  {"target7", d.desc.rtv[7].object != 0}, {"dsv", d.desc.dsv.object != 0}, {"topology", R<u32>(c + 0x4480)},
+                                                  {"vs", Hex64(d.desc.vs.object)}, {"ps", Hex64(d.desc.ps.object)}, {"input_layout", d.desc.input_layout != 0},
+                                                  {"srv_entries", srv}, {"sampler_entries", samplers}, {"cb_bound", cbs}});
+                }
+            }
+            if (!can && w == G::NativeWhy::VariantMissing && captured) {
                 // the reference made its variant just now and the candidate's key still has none: the candidate's key differs (a mismatch, not unresolved)
                 described = CC::DrawRecord{};
                 const std::array<u32, 8> words = {d.desc.kind, d.desc.count, d.desc.first, 0u, d.desc.instances, d.desc.rtv_count, 0xffffffffu, 0xffffffffu};
@@ -7224,12 +7247,20 @@ nlohmann::json C8ZReportOf(C8ZState& z) { // (C8g: the forward family's counters
                 refusals[C8WhyName(static_cast<Core::Vkb::Graphics::NativeWhy>(w))] = n;
             }
         }
+        nlohmann::json describe = nlohmann::json::object();
+        for (u32 w = 0; w < z.describe_refusals[k].size(); ++w) {
+            if (const u64 n = v(z.describe_refusals[k][w]); n != 0) {
+                describe[w < static_cast<u32>(Core::Vkb::Graphics::NativeWhy::Count) ? C8WhyName(static_cast<Core::Vkb::Graphics::NativeWhy>(w)) : "describe_only"] = n;
+            }
+        }
         views[std::to_string(k)] = {{"attempted", v(z.view_attempts[k])}, {"native", v(z.view_native[k])}, {"draws_planned", v(z.view_draws[k])},
-                                    {"draws_native", v(z.view_native_draws[k])}, {"decision_refusals", refusals}};
+                                    {"draws_native", v(z.view_native_draws[k])}, {"decision_refusals", refusals}, {"verify_describe_refusals", describe},
+                                    {"verify_describe_refused_uncaptured", v(z.describe_refused_uncaptured[k])}};
     }
-    nlohmann::json offsets = nlohmann::json::object(), drops = nlohmann::json::object();
+    nlohmann::json offsets = nlohmann::json::object(), drops = nlohmann::json::object(), describe_samples = nlohmann::json::array();
     {
         std::scoped_lock lock{z.mutex};
+        describe_samples = nlohmann::json(z.describe_samples);
         for (const auto& [at, n] : z.diff_offsets) {
             offsets[fmt::format("{:#x}", at)] = n;
         }
@@ -7239,6 +7270,7 @@ nlohmann::json C8ZReportOf(C8ZState& z) { // (C8g: the forward family's counters
     }
     return {{"disabled_by_submit_failure", z.disabled.load(std::memory_order_relaxed)},
             {"views", views},
+            {"verify_describe_refusal_samples", describe_samples},
             {"decision", {{"runs", v(z.decision_runs)}, {"faults", v(z.decision_faults)}, {"lookup_pending", v(z.decision_lookup_pending)},
                           {"steps_differ_from_live", v(z.decision_steps_differ)}}},
             {"pilot", {{"passes_native", v(z.native_passes)}, {"draws_native", v(z.native_draws)}, {"image_skips", v(z.image_skips)},
