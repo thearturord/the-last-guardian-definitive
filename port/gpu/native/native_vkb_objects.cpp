@@ -239,6 +239,7 @@ struct Image {
     u64 pack_key{}; ///< texture packs (native_vkb_texture_pack.h): the key of its top level while a pack is installed, else 0
     u32 contents_serial{}; ///< button icons, texture packs: moves at every new top level, so a key hashed from older contents is not stored over a newer one
     bool mutable_format{true}; ///< R5 test TLG_VKB_TARGETS_FIXED=1: false for color render targets made without MUTABLE_FORMAT (views in its own format only)
+    u32 samples{1};            ///< C8b outcheck (ViewImageFor): the sample count it was made with
 };
 /// R5 bound test (TLG_VKB_TARGETS_FIXED=1, wrong picture where a target is read in another format): color render targets (not UAVs) are made without MUTABLE_FORMAT /
 /// EXTENDED_USAGE, which can keep the driver from compressing them
@@ -495,6 +496,7 @@ Image* MakeImage(const Object& texture) {
     if (img.type == vk::ImageType::e3D && !img.is_depth) {
         flags |= vk::ImageCreateFlagBits::e2DArrayCompatible;
     }
+    img.samples = samples;
     const vk::ImageCreateInfo ci{
         .flags = flags,
         .imageType = img.type,
@@ -4193,6 +4195,40 @@ bool AttachmentFor(u64 view_id, vk::Format format, vk::CommandBuffer cmd, Attach
     const u32 mip = view.range.baseMipLevel;
     out = {handle, {std::max(img.width >> mip, 1u), std::max(img.height >> mip, 1u)}, view.range.layerCount == VK_REMAINING_ARRAY_LAYERS ? img.layers : view.range.layerCount,
            img.is_depth && HasStencil(img.format), img.image};
+    return true;
+}
+
+bool ViewImageFor(u64 view_id, ViewImage& out) {
+    std::scoped_lock lock{mutex};
+    const auto v = views.find(view_id);
+    if (v == views.end()) {
+        return false;
+    }
+    const auto i = images.find(v->second.texture_id);
+    if (i == images.end() || i->second.deleted) {
+        return false;
+    }
+    const View& view = v->second;
+    const Image& img = i->second;
+    vk::ImageSubresourceRange range = view.range;
+    if (range.levelCount == VK_REMAINING_MIP_LEVELS) {
+        range.levelCount = img.mips > range.baseMipLevel ? img.mips - range.baseMipLevel : 0;
+    }
+    if (range.layerCount == VK_REMAINING_ARRAY_LAYERS) {
+        range.layerCount = img.layers > range.baseArrayLayer ? img.layers - range.baseArrayLayer : 0;
+    }
+    const u32 mip = range.baseMipLevel;
+    out = {.image = img.image,
+           .format = img.format,
+           .type = img.type,
+           .range = range,
+           .width = std::max(img.width >> mip, 1u),
+           .height = std::max(img.height >> mip, 1u),
+           .depth = std::max(img.depth >> mip, 1u),
+           .samples = img.samples,
+           .is_depth = img.is_depth,
+           .has_stencil = img.is_depth && HasStencil(img.format),
+           .texture_id = view.texture_id};
     return true;
 }
 

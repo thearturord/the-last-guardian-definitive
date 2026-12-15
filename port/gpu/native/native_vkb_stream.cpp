@@ -6107,6 +6107,709 @@ void RegisterCoordSelfTest() {
     Core::DebugServer::Register("/coord_selftest", "COORD-1212-bazzite: synthetic jobs through C4 parts, C5a issue-ahead / conflict, C5b compute route (bytes checked)", SelfTest);
 }
 
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------
+// C8b output proof (TLG_C8_MODE=outcheck): the target copies of a checked pass instance and the deferred compare (native_vkb_stream.h: Outcheck).
+// Memory: shadow images (S0) are kept in a pool of at most 16, one per engine view at a time, replaced when the view's identity, format or extent changes; a
+// readback buffer (R and N) is made per check and freed after its compare. Both count against TLG_C8_OUTCHECK_MB (default 256); the high-water mark is reported.
+// A shadow image stays with its check until that check was compared (the GPU passed every copy that reads or writes it), so no two checks share one in flight.
+namespace Outcheck {
+namespace {
+constexpr u32 PoolMax = 16;
+constexpr u32 PendingMax = 4; ///< checks between Begin and their compare
+constexpr u32 FirstDiffs = 8;
+
+u64 BudgetBytes() {
+    static const u64 bytes = [] {
+        const char* e = std::getenv("TLG_C8_OUTCHECK_MB");
+        const u64 mb = e != nullptr && e[0] != 0 ? std::strtoull(e, nullptr, 10) : 256ull;
+        return std::clamp<u64>(mb, 16, 4096) << 20;
+    }();
+    return bytes;
+}
+
+/// The bytes per texel of a colour format a copy takes as is (0: not one; compressed and planar formats are not render targets)
+u32 ColorTexel(vk::Format f) {
+    using F = vk::Format;
+    switch (f) {
+    case F::eR8Unorm: case F::eR8Snorm: case F::eR8Uint: case F::eR8Sint: case F::eR8Srgb: return 1;
+    case F::eR8G8Unorm: case F::eR8G8Snorm: case F::eR8G8Uint: case F::eR8G8Sint: case F::eR16Unorm: case F::eR16Snorm: case F::eR16Uint: case F::eR16Sint:
+    case F::eR16Sfloat: case F::eB5G6R5UnormPack16: case F::eR5G6B5UnormPack16: case F::eA1R5G5B5UnormPack16: case F::eB5G5R5A1UnormPack16: case F::eR4G4B4A4UnormPack16:
+    case F::eB4G4R4A4UnormPack16: return 2;
+    case F::eR8G8B8A8Unorm: case F::eR8G8B8A8Snorm: case F::eR8G8B8A8Uint: case F::eR8G8B8A8Sint: case F::eR8G8B8A8Srgb: case F::eB8G8R8A8Unorm: case F::eB8G8R8A8Srgb:
+    case F::eA2B10G10R10UnormPack32: case F::eA2R10G10B10UnormPack32: case F::eA2B10G10R10UintPack32: case F::eB10G11R11UfloatPack32: case F::eE5B9G9R9UfloatPack32:
+    case F::eR16G16Unorm: case F::eR16G16Snorm: case F::eR16G16Uint: case F::eR16G16Sint: case F::eR16G16Sfloat: case F::eR32Uint: case F::eR32Sint: case F::eR32Sfloat:
+    case F::eA8B8G8R8UnormPack32: case F::eA8B8G8R8SrgbPack32: return 4;
+    case F::eR16G16B16A16Unorm: case F::eR16G16B16A16Snorm: case F::eR16G16B16A16Uint: case F::eR16G16B16A16Sint: case F::eR16G16B16A16Sfloat: case F::eR32G32Uint:
+    case F::eR32G32Sint: case F::eR32G32Sfloat: return 8;
+    case F::eR32G32B32A32Uint: case F::eR32G32B32A32Sint: case F::eR32G32B32A32Sfloat: return 16;
+    default: return 0;
+    }
+}
+
+/// One aspect of a target in the readback buffer: R at `offset`, N at `offset` + the check's `half`
+struct Plane {
+    vk::ImageAspectFlagBits aspect{};
+    u32 texel{};
+    u64 offset{};
+    u64 bytes{};
+};
+struct Saved {
+    u64 view_id{};
+    vk::Image image{}; ///< the engine's
+    vk::Format format{};
+    vk::ImageAspectFlags aspect{};
+    u32 mip{}, layer{}, layers{}, width{}, height{};
+    u32 shadow{}; ///< its pool entry
+    vk::Image shadow_image{}; ///< (the entry's image: it stays while the entry is busy)
+    bool fresh{};             ///< the shadow image's layout is still undefined: the save moves it to the general layout first
+    std::array<Plane, 2> planes{};
+    u32 plane_count{};
+};
+struct Shadow {
+    vk::Image image{};
+    VmaAllocation allocation{};
+    u64 view_id{};
+    vk::Format format{};
+    u32 width{}, height{}, layers{};
+    u64 bytes{};
+    u64 last_use{};
+    bool busy{};
+    bool fresh{true}; ///< no save moved it to the general layout yet
+};
+struct Diff {
+    Meta meta;
+    u64 view_id{};
+    vk::Format format{};
+    bool stencil{};
+    u32 width{}, height{}, layer{}, x{}, y{};
+    u32 texel{};
+    std::array<u8, 16> ref{}, native{};
+};
+enum class Step : u8 { Save, Reference, Finish, Abort };
+} // namespace
+
+struct Check {
+    Meta meta;
+    std::vector<Saved> targets;
+    VkBuffer buffer{};
+    VmaAllocation allocation{};
+    void* mapped{};
+    u64 half{};        ///< N at + half
+    u64 bytes{};       ///< the readback buffer's size
+    u64 value{};       ///< the timeline value of its last copy (set where that copy is recorded)
+    bool aborted{};
+    const char* why{}; ///< aborted: the reason
+};
+
+namespace {
+struct State {
+    std::mutex mutex; ///< everything below but the atomics
+    std::vector<Shadow> pool;
+    u64 shadow_bytes{}, readback_bytes{}, high_water{};
+    u32 in_flight{};
+    u64 use_clock{};
+    std::map<std::string, u64> skipped, dropped, diff_texels;
+    std::vector<Diff> first;
+    std::deque<Check*> queue; ///< handed to the compare thread (their last copy recorded)
+    std::condition_variable cv;
+    bool worker{};
+    std::atomic<u64> begun{0}, checked{0}, equal{0}, different{0}, control_run{0}, control_caught{0}, control_missed{0};
+    std::atomic<u64> bytes_copied{0}, bytes_compared{0}, shadows_made{0}, shadows_retired{0}, compare_us{0};
+};
+State& O() {
+    static State s;
+    return s;
+}
+void NoteHighWater(State& s) { // (s.mutex held)
+    s.high_water = std::max(s.high_water, s.shadow_bytes + s.readback_bytes);
+}
+
+std::vector<Use> UsesOf(const Check& c, Step step) {
+    std::vector<Use> uses;
+    const auto buffer = [&](const Plane& p, bool n, bool write) { uses.push_back(BufferUse(vk::Buffer{c.buffer}, p.offset + (n ? c.half : 0), p.bytes, write)); };
+    for (const Saved& t : c.targets) {
+        const vk::Image shadow = t.shadow_image;
+        switch (step) {
+        case Step::Save:
+            uses.push_back(ImageUse(t.image, false));
+            uses.push_back(ImageUse(shadow, true));
+            break;
+        case Step::Reference:
+            uses.push_back(ImageUse(t.image, true)); // (read into R, then written from S0)
+            uses.push_back(ImageUse(shadow, false));
+            for (u32 i = 0; i < t.plane_count; ++i) {
+                buffer(t.planes[i], false, true);
+            }
+            break;
+        case Step::Finish:
+            uses.push_back(ImageUse(t.image, false));
+            for (u32 i = 0; i < t.plane_count; ++i) {
+                buffer(t.planes[i], true, true);
+            }
+            break;
+        case Step::Abort:
+            uses.push_back(ImageUse(t.image, true));
+            for (u32 i = 0; i < t.plane_count; ++i) {
+                buffer(t.planes[i], false, false);
+            }
+            break;
+        }
+    }
+    return uses;
+}
+
+vk::ImageCopy WholeCopy(const Saved& t, bool to_shadow) {
+    const vk::ImageSubresourceLayers engine{t.aspect, t.mip, t.layer, t.layers}, ours{t.aspect, 0, 0, t.layers};
+    return {.srcSubresource = to_shadow ? engine : ours, .srcOffset = {0, 0, 0}, .dstSubresource = to_shadow ? ours : engine, .dstOffset = {0, 0, 0},
+            .extent = {t.width, t.height, 1}};
+}
+vk::BufferImageCopy PlaneCopy(const Saved& t, const Plane& p, u64 base) {
+    return {.bufferOffset = base + p.offset, .bufferRowLength = 0, .bufferImageHeight = 0, .imageSubresource = {p.aspect, t.mip, t.layer, t.layers},
+            .imageOffset = {0, 0, 0}, .imageExtent = {t.width, t.height, 1}};
+}
+void HostBarrier(vk::CommandBuffer cmd) { // the copies into the readback buffer, for the host's read after the timeline wait
+    const vk::MemoryBarrier2 barrier{.srcStageMask = vk::PipelineStageFlagBits2::eTransfer, .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                                     .dstStageMask = vk::PipelineStageFlagBits2::eHost, .dstAccessMask = vk::AccessFlagBits2::eHostRead};
+    cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
+}
+void Handoff(Check* c);
+
+/// The recording of one step (recording thread, the stream's lock held, outside a pass). Hazard before each group of commands: the barriers the stream needs.
+void RecordStep(vk::CommandBuffer cmd, Check& c, Step step) {
+    State& s = O();
+    const vk::Buffer buffer{c.buffer};
+    u64 bytes = 0;
+    for (size_t i = 0; i < c.targets.size(); ++i) {
+        const Saved& t = c.targets[i];
+        u64 target_bytes = 0;
+        for (u32 k = 0; k < t.plane_count; ++k) {
+            target_bytes += t.planes[k].bytes;
+        }
+        switch (step) {
+        case Step::Save:
+            Hazard(cmd, {ImageUse(t.image, false), ImageUse(t.shadow_image, true)});
+            if (t.fresh) {
+                const vk::ImageMemoryBarrier2 to_general{.srcStageMask = vk::PipelineStageFlagBits2::eNone,
+                                                         .srcAccessMask = vk::AccessFlagBits2::eNone,
+                                                         .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                                                         .dstAccessMask = vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eTransferRead,
+                                                         .oldLayout = vk::ImageLayout::eUndefined,
+                                                         .newLayout = vk::ImageLayout::eGeneral,
+                                                         .image = t.shadow_image,
+                                                         .subresourceRange = {t.aspect, 0, 1, 0, t.layers}};
+                cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_general});
+            }
+            cmd.copyImage(t.image, vk::ImageLayout::eGeneral, t.shadow_image, vk::ImageLayout::eGeneral, WholeCopy(t, true));
+            bytes += target_bytes;
+            break;
+        case Step::Reference: {
+            std::array<Use, 3> to_r{ImageUse(t.image, false)};
+            u32 n = 1;
+            for (u32 k = 0; k < t.plane_count; ++k) {
+                to_r[n++] = BufferUse(buffer, t.planes[k].offset, t.planes[k].bytes, true);
+            }
+            Hazard(cmd, std::span<const Use>{to_r.data(), n});
+            for (u32 k = 0; k < t.plane_count; ++k) {
+                cmd.copyImageToBuffer(t.image, vk::ImageLayout::eGeneral, buffer, PlaneCopy(t, t.planes[k], 0));
+            }
+            Hazard(cmd, {ImageUse(t.shadow_image, false), ImageUse(t.image, true)});
+            cmd.copyImage(t.shadow_image, vk::ImageLayout::eGeneral, t.image, vk::ImageLayout::eGeneral, WholeCopy(t, false));
+            bytes += 2 * target_bytes;
+            break;
+        }
+        case Step::Finish: {
+            std::array<Use, 3> to_n{ImageUse(t.image, false)};
+            u32 n = 1;
+            for (u32 k = 0; k < t.plane_count; ++k) {
+                to_n[n++] = BufferUse(buffer, c.half + t.planes[k].offset, t.planes[k].bytes, true);
+            }
+            Hazard(cmd, std::span<const Use>{to_n.data(), n});
+            for (u32 k = 0; k < t.plane_count; ++k) {
+                cmd.copyImageToBuffer(t.image, vk::ImageLayout::eGeneral, buffer, PlaneCopy(t, t.planes[k], c.half));
+            }
+            bytes += target_bytes;
+            break;
+        }
+        case Step::Abort: {
+            std::array<Use, 3> from_r{ImageUse(t.image, true)};
+            u32 n = 1;
+            for (u32 k = 0; k < t.plane_count; ++k) {
+                from_r[n++] = BufferUse(buffer, t.planes[k].offset, t.planes[k].bytes, false);
+            }
+            Hazard(cmd, std::span<const Use>{from_r.data(), n});
+            for (u32 k = 0; k < t.plane_count; ++k) {
+                cmd.copyBufferToImage(buffer, t.image, vk::ImageLayout::eGeneral, PlaneCopy(t, t.planes[k], 0));
+            }
+            bytes += target_bytes;
+            break;
+        }
+        }
+    }
+    if (step == Step::Reference || step == Step::Finish) {
+        HostBarrier(cmd);
+    }
+    s.bytes_copied.fetch_add(bytes, std::memory_order_relaxed);
+    if (step == Step::Finish || step == Step::Abort) {
+        c.value = RecordingValue(); // (the job is never recorded ahead: the exact value)
+        Handoff(&c);
+    }
+}
+
+struct CopyJob final : Job {
+    CopyJob(Check* c, Step s) : check(c), step(s) {}
+    void Run(vk::CommandBuffer cmd) override {
+        ran = true;
+        RecordStep(cmd, *check, step);
+    }
+    ~CopyJob() override {
+        if (!ran && (step == Step::Finish || step == Step::Abort)) {
+            // never recorded (the stream went away): the check's memory is left as it is (its earlier copies may still be in flight); counted
+            State& s = O();
+            std::scoped_lock lock{s.mutex};
+            ++s.dropped["last_copy_not_recorded"];
+        }
+    }
+    Check* check;
+    Step step;
+    bool ran{false};
+};
+
+void Put(Check& c, Step step) {
+    const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue}; // issue 74: the device context's queue (the job takes it where it is made)
+    auto job = std::make_unique<CopyJob>(&c, step);
+    job->work = Work::Other;
+    job->no_prerecord = step == Step::Finish || step == Step::Abort; // C3: its recording reads the exact timeline value
+    if (Core::Vkb::Coord::DeclareOn()) { // C5c: everything its recording touches
+        job->declared = std::make_unique<std::vector<Use>>(UsesOf(c, step));
+    }
+    Enqueue(std::move(job));
+}
+
+/// The end of a check (compare thread, or Begin on a failure before any copy): its readback buffer goes, its shadow images are free again
+void Release(Check* c) {
+    State& s = O();
+    if (c->buffer != VK_NULL_HANDLE) {
+        vmaDestroyBuffer(instance->GetAllocator(), c->buffer, c->allocation);
+    }
+    std::scoped_lock lock{s.mutex};
+    s.readback_bytes -= c->bytes;
+    for (const Saved& t : c->targets) {
+        s.pool[t.shadow].busy = false;
+    }
+    --s.in_flight;
+    delete c;
+}
+
+std::string HexBytes(const u8* p, u32 n) {
+    std::string out;
+    for (u32 i = 0; i < n; ++i) {
+        out += fmt::format("{:02x}", p[i]);
+    }
+    return out;
+}
+
+/// R against N, exact (no tolerance): per plane the texels that differ and the first of them (layer, row, column order)
+void Compare(Check& c) {
+    State& s = O();
+    const auto t0 = std::chrono::steady_clock::now();
+    vmaInvalidateAllocation(instance->GetAllocator(), c.allocation, 0, VK_WHOLE_SIZE);
+    const u8* base = static_cast<const u8*>(c.mapped);
+    bool same = true;
+    std::vector<std::pair<std::string, u64>> texels;
+    Diff first{};
+    bool have_first = false;
+    u64 compared = 0;
+    for (const Saved& t : c.targets) {
+        for (u32 k = 0; k < t.plane_count; ++k) {
+            const Plane& p = t.planes[k];
+            const u8* r = base + p.offset;
+            const u8* n = base + c.half + p.offset;
+            compared += p.bytes;
+            if (std::memcmp(r, n, p.bytes) == 0) {
+                continue;
+            }
+            same = false;
+            u64 differing = 0;
+            const u64 count = p.bytes / p.texel;
+            for (u64 i = 0; i < count; ++i) {
+                if (std::memcmp(r + i * p.texel, n + i * p.texel, p.texel) == 0) {
+                    continue;
+                }
+                if (differing++ == 0 && !have_first) {
+                    const u64 per_layer = u64{t.width} * t.height;
+                    Diff d{.meta = c.meta, .view_id = t.view_id, .format = t.format, .stencil = p.aspect == vk::ImageAspectFlagBits::eStencil, .width = t.width,
+                           .height = t.height, .layer = static_cast<u32>(i / per_layer), .x = static_cast<u32>(i % per_layer % t.width),
+                           .y = static_cast<u32>(i % per_layer / t.width), .texel = std::min<u32>(p.texel, 16)};
+                    std::memcpy(d.ref.data(), r + i * p.texel, d.texel);
+                    std::memcpy(d.native.data(), n + i * p.texel, d.texel);
+                    first = d;
+                    have_first = true;
+                }
+            }
+            texels.emplace_back(vk::to_string(t.format) + (p.aspect == vk::ImageAspectFlagBits::eStencil ? ".stencil" : ""), differing);
+        }
+    }
+    s.bytes_compared.fetch_add(compared, std::memory_order_relaxed);
+    s.checked.fetch_add(1, std::memory_order_relaxed);
+    if (c.meta.control) { // a positive control: never a real difference
+        (same ? s.control_missed : s.control_caught).fetch_add(1, std::memory_order_relaxed);
+    } else {
+        (same ? s.equal : s.different).fetch_add(1, std::memory_order_relaxed);
+        if (!same) {
+            std::scoped_lock lock{s.mutex};
+            for (const auto& [format, n] : texels) {
+                s.diff_texels[format] += n;
+            }
+            if (have_first && s.first.size() < FirstDiffs) {
+                s.first.push_back(first);
+            }
+        }
+    }
+    s.compare_us.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()),
+                           std::memory_order_relaxed);
+}
+
+/// The compare thread: waits for each check's last copy on the GPU (in hand-over order), then compares (or, aborted, only frees)
+void CompareLoop() {
+    Common::SetCurrentThreadName("vkb:Outcheck");
+    State& s = O();
+    for (;;) {
+        Check* c = nullptr;
+        {
+            std::unique_lock lock{s.mutex};
+            s.cv.wait(lock, [&] { return !s.queue.empty(); });
+            c = s.queue.front();
+            s.queue.pop_front();
+        }
+        Wait(c->value);
+        if (c->aborted) {
+            std::scoped_lock lock{s.mutex};
+            ++s.dropped[c->why != nullptr ? c->why : "aborted"];
+        } else {
+            Compare(*c);
+        }
+        Release(c);
+    }
+}
+void Handoff(Check* c) {
+    State& s = O();
+    {
+        std::scoped_lock lock{s.mutex};
+        if (!s.worker) {
+            s.worker = true;
+            std::thread(CompareLoop).detach();
+        }
+        s.queue.push_back(c);
+    }
+    s.cv.notify_one();
+}
+
+/// A shadow image for `t` (s.mutex held): the free entry of the same view, format and extent; else a new one (a free entry of the same view that no longer
+/// fits goes first, then, at the pool's size, the least recently used free entry). Over the budget (with `readback_more` the check's readback buffer), the least
+/// recently used free entries go. `fresh`: its layout is still undefined (a new image, or one whose first save was never made). ~0u: none (`why`).
+u32 ShadowFor(State& s, const Saved& t, u64 readback_more, bool& fresh, const char*& why) {
+    u64 shadow_bytes = 0;
+    for (u32 k = 0; k < t.plane_count; ++k) {
+        shadow_bytes += t.planes[k].bytes;
+    }
+    u32 same_view = ~0u, oldest = ~0u;
+    for (u32 i = 0; i < s.pool.size(); ++i) {
+        Shadow& e = s.pool[i];
+        if (e.busy || !e.image) {
+            continue;
+        }
+        if (e.view_id == t.view_id && e.format == t.format && e.width == t.width && e.height == t.height && e.layers == t.layers) {
+            e.busy = true;
+            e.last_use = ++s.use_clock;
+            fresh = e.fresh;
+            return i;
+        }
+        if (e.view_id == t.view_id) {
+            same_view = i;
+        }
+        if (oldest == ~0u || e.last_use < s.pool[oldest].last_use) {
+            oldest = i;
+        }
+    }
+    const auto retire = [&](u32 i) {
+        Shadow& e = s.pool[i];
+        Core::Vkb::RetireImage(e.image, e.allocation); // (free: its last check was compared, so the GPU is done with it)
+        s.shadow_bytes -= e.bytes;
+        e = Shadow{};
+        s.shadows_retired.fetch_add(1, std::memory_order_relaxed);
+    };
+    if (same_view != ~0u) { // the view's identity or extent changed
+        retire(same_view);
+    }
+    u32 slot = ~0u;
+    for (u32 i = 0; i < s.pool.size() && slot == ~0u; ++i) {
+        slot = !s.pool[i].image && !s.pool[i].busy ? i : ~0u;
+    }
+    if (slot == ~0u && s.pool.size() < PoolMax) {
+        slot = static_cast<u32>(s.pool.size());
+        s.pool.emplace_back();
+    }
+    if (slot == ~0u && oldest != ~0u && oldest != same_view) {
+        retire(oldest);
+        slot = oldest;
+    }
+    if (slot == ~0u) {
+        why = "shadow_pool_full";
+        return ~0u;
+    }
+    while (s.shadow_bytes + shadow_bytes + s.readback_bytes + readback_more > BudgetBytes()) { // the budget: the least recently used free entries go
+        u32 victim = ~0u;
+        for (u32 i = 0; i < s.pool.size(); ++i) {
+            const Shadow& e = s.pool[i];
+            if (e.image && !e.busy && (victim == ~0u || e.last_use < s.pool[victim].last_use)) {
+                victim = i;
+            }
+        }
+        if (victim == ~0u) {
+            why = "memory_budget";
+            return ~0u;
+        }
+        retire(victim);
+    }
+    const vk::ImageCreateInfo ci{.imageType = vk::ImageType::e2D,
+                                 .format = t.format,
+                                 .extent = {t.width, t.height, 1},
+                                 .mipLevels = 1,
+                                 .arrayLayers = t.layers,
+                                 .samples = vk::SampleCountFlagBits::e1,
+                                 .tiling = vk::ImageTiling::eOptimal,
+                                 .usage = vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst,
+                                 .sharingMode = vk::SharingMode::eExclusive,
+                                 .initialLayout = vk::ImageLayout::eUndefined};
+    const VkImageCreateInfo ci_raw = static_cast<VkImageCreateInfo>(ci);
+    const VmaAllocationCreateInfo alloc{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+    VkImage raw{};
+    VmaAllocation allocation{};
+    VmaAllocationInfo info{};
+    if (vmaCreateImage(instance->GetAllocator(), &ci_raw, &alloc, &raw, &allocation, &info) != VK_SUCCESS) {
+        why = "shadow_image_failed";
+        return ~0u;
+    }
+    Shadow& e = s.pool[slot];
+    e = {.image = vk::Image{raw}, .allocation = allocation, .view_id = t.view_id, .format = t.format, .width = t.width, .height = t.height, .layers = t.layers,
+         .bytes = info.size, .last_use = ++s.use_clock, .busy = true, .fresh = true};
+    s.shadow_bytes += info.size;
+    s.shadows_made.fetch_add(1, std::memory_order_relaxed);
+    // to the general layout in the save's own recording (its declared write), not as a pending transition: that would go with whichever job this thread
+    // enqueues next (an open draw batch is flushed in front of the save). The notes PendTransition makes are made here.
+    Core::Vkb::Coord::NoteImage(reinterpret_cast<u64>(static_cast<VkImage>(e.image)), static_cast<u32>(t.aspect));
+    Core::Vkb::Coord::NoteImageLayout(reinterpret_cast<u64>(static_cast<VkImage>(e.image)), static_cast<u32>(vk::ImageLayout::eGeneral));
+    fresh = true;
+    return slot;
+}
+
+/// The copy description of one target (no side effects). False: `why`.
+bool Describe(const Target& in, Saved& t, const char*& why) {
+    Core::Vkb::ViewImage vi;
+    if (!Core::Vkb::ViewImageFor(in.view_id, vi)) {
+        why = "view_unknown";
+        return false;
+    }
+    if (vi.samples != 1) {
+        why = "target_msaa";
+        return false;
+    }
+    if (vi.type != vk::ImageType::e2D) {
+        why = "target_not_2d";
+        return false;
+    }
+    if (vi.range.levelCount != 1 || vi.range.layerCount == 0) {
+        why = "view_range";
+        return false;
+    }
+    if (vi.is_depth != in.depth) {
+        why = "view_kind";
+        return false;
+    }
+    t.view_id = in.view_id;
+    t.image = vi.image;
+    t.format = vi.format;
+    t.mip = vi.range.baseMipLevel, t.layer = vi.range.baseArrayLayer, t.layers = vi.range.layerCount;
+    t.width = vi.width, t.height = vi.height;
+    t.plane_count = 0;
+    if (!vi.is_depth) {
+        const u32 texel = ColorTexel(vi.format);
+        if (texel == 0) {
+            why = "format_uncopyable";
+            return false;
+        }
+        t.aspect = vk::ImageAspectFlagBits::eColor;
+        t.planes[t.plane_count++] = {.aspect = vk::ImageAspectFlagBits::eColor, .texel = texel};
+        return true;
+    }
+    u32 depth = 0;
+    switch (vi.format) {
+    case vk::Format::eD16Unorm: depth = 2; break;
+    case vk::Format::eD32Sfloat: case vk::Format::eD32SfloatS8Uint: depth = 4; break;
+    default: why = "format_uncopyable"; return false;
+    }
+    t.aspect = vk::ImageAspectFlagBits::eDepth;
+    t.planes[t.plane_count++] = {.aspect = vk::ImageAspectFlagBits::eDepth, .texel = depth};
+    if (vi.has_stencil) {
+        t.aspect |= vk::ImageAspectFlagBits::eStencil;
+        t.planes[t.plane_count++] = {.aspect = vk::ImageAspectFlagBits::eStencil, .texel = 1};
+    }
+    return true;
+}
+} // namespace
+
+Check* Begin(std::span<const Target> targets, const Meta& meta, const char*& why) {
+    State& s = O();
+    const auto skip = [&](const char* reason) -> Check* {
+        why = reason;
+        Skip(reason);
+        return nullptr;
+    };
+    if (instance == nullptr || !Ready()) {
+        return skip("stream_not_ready");
+    }
+    if (targets.empty()) {
+        return skip("no_targets");
+    }
+    auto c = std::make_unique<Check>();
+    c->meta = meta;
+    u64 at = 0;
+    for (const Target& in : targets) {
+        Saved t;
+        const char* reason = nullptr;
+        if (!Describe(in, t, reason)) {
+            return skip(reason);
+        }
+        for (u32 k = 0; k < t.plane_count; ++k) {
+            Plane& p = t.planes[k];
+            p.bytes = u64{t.width} * t.height * t.layers * p.texel;
+            p.offset = at;
+            at += (p.bytes + 255) & ~255ull; // (buffer offsets of depth / stencil copies: a multiple of 4; of colour: of the texel size)
+        }
+        c->targets.push_back(t);
+    }
+    c->half = at;
+    c->bytes = 2 * at;
+    const VkBufferCreateInfo bci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = c->bytes,
+                                 .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+    std::unique_lock lock{s.mutex};
+    if (s.in_flight >= PendingMax) {
+        lock.unlock();
+        return skip("checks_in_flight");
+    }
+    u32 taken = 0;
+    for (; taken < c->targets.size(); ++taken) {
+        const char* reason = nullptr;
+        bool fresh = false;
+        const u32 slot = ShadowFor(s, c->targets[taken], c->bytes, fresh, reason);
+        if (slot == ~0u) {
+            for (u32 i = 0; i < taken; ++i) {
+                s.pool[c->targets[i].shadow].busy = false;
+            }
+            lock.unlock();
+            return skip(reason);
+        }
+        c->targets[taken].shadow = slot;
+        c->targets[taken].shadow_image = s.pool[slot].image;
+        c->targets[taken].fresh = fresh;
+    }
+    s.readback_bytes += c->bytes;
+    ++s.in_flight;
+    NoteHighWater(s);
+    lock.unlock();
+    VmaAllocationCreateInfo alloc{};
+    alloc.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+    alloc.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    VmaAllocationInfo info{};
+    if (vmaCreateBuffer(instance->GetAllocator(), &bci, &alloc, &c->buffer, &c->allocation, &info) != VK_SUCCESS || info.pMappedData == nullptr) {
+        if (c->buffer != VK_NULL_HANDLE) {
+            vmaDestroyBuffer(instance->GetAllocator(), c->buffer, c->allocation);
+        }
+        c->buffer = VK_NULL_HANDLE;
+        Release(c.release()); // (no copy was made: nothing is in flight)
+        return skip("readback_buffer_failed");
+    }
+    c->mapped = info.pMappedData;
+    {
+        std::scoped_lock relock{s.mutex};
+        for (const Saved& t : c->targets) {
+            s.pool[t.shadow].fresh = false; // (the save below moves a fresh one to the general layout first)
+        }
+    }
+    s.begun.fetch_add(1, std::memory_order_relaxed);
+    if (meta.control) {
+        s.control_run.fetch_add(1, std::memory_order_relaxed);
+    }
+    Check* out = c.release();
+    Put(*out, Step::Save);
+    return out;
+}
+
+void Reference(Check* check) {
+    Put(*check, Step::Reference);
+}
+
+void Finish(Check* check) {
+    Put(*check, Step::Finish);
+}
+
+void Abort(Check* check, const char* why) {
+    check->aborted = true;
+    check->why = why;
+    Put(*check, Step::Abort);
+}
+
+void Skip(const char* why) {
+    State& s = O();
+    std::scoped_lock lock{s.mutex};
+    ++s.skipped[why != nullptr ? why : "unknown"];
+}
+
+nlohmann::json Report() {
+    State& s = O();
+    const auto v = [](const std::atomic<u64>& a) { return a.load(std::memory_order_relaxed); };
+    std::scoped_lock lock{s.mutex};
+    nlohmann::json first = nlohmann::json::array();
+    for (const Diff& d : s.first) {
+        first.push_back({{"frame", d.meta.frame},
+                         {"view", d.meta.view},
+                         {"instance", d.meta.seq},
+                         {"target_view_id", d.view_id},
+                         {"format", vk::to_string(d.format) + (d.stencil ? ".stencil" : "")},
+                         {"extent", fmt::format("{}x{}", d.width, d.height)},
+                         {"layer", d.layer},
+                         {"x", d.x},
+                         {"y", d.y},
+                         {"ref", HexBytes(d.ref.data(), d.texel)},
+                         {"native", HexBytes(d.native.data(), d.texel)}});
+    }
+    u32 shadows = 0;
+    for (const Shadow& e : s.pool) {
+        shadows += e.image ? 1 : 0;
+    }
+    const u64 dropped_total = [&] {
+        u64 n = 0;
+        for (const auto& [why, count] : s.dropped) {
+            n += count;
+        }
+        return n;
+    }();
+    return {{"instances", {{"begun", v(s.begun)}, {"checked", v(s.checked)}, {"pending", s.in_flight}, {"dropped", dropped_total}}},
+            {"equal", v(s.equal)},
+            {"different", v(s.different)},
+            {"different_texels_by_format", s.diff_texels},
+            {"first_differences", first},
+            {"controls", {{"run", v(s.control_run)}, {"caught", v(s.control_caught)}, {"missed", v(s.control_missed)}}},
+            {"skipped_by_reason", s.skipped},
+            {"dropped_by_reason", s.dropped},
+            {"bytes_copied", v(s.bytes_copied)},
+            {"bytes_compared", v(s.bytes_compared)},
+            {"compare_us", v(s.compare_us)},
+            {"memory", {{"shadow_images", shadows}, {"shadow_bytes", s.shadow_bytes}, {"readback_bytes", s.readback_bytes}, {"high_water_bytes", s.high_water},
+                        {"budget_bytes", BudgetBytes()}, {"shadows_made", v(s.shadows_made)}, {"shadows_retired", v(s.shadows_retired)}}}};
+}
+} // namespace Outcheck
+
 } // namespace Core::Vkb::Stream
 
 namespace Core::Vkb {

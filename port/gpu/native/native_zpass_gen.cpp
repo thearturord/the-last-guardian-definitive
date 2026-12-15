@@ -3019,6 +3019,7 @@ struct C8DecalState {
     std::atomic<u64> ref_issued{0}, ref_captured{0}, verify_described{0}, verify_describe_refused{0}, verify_unresolved_draws{0}, verify_variant_missing{0};
     std::atomic<u64> adapter_find_variant{0}, adapter_default_lookup{0}, adapter_frame_ring{0}, adapter_frame_ring_null{0}, adapter_update_subresource{0};
     std::array<std::atomic<u64>, 16> kind_views{}, kind_native{};
+    std::atomic<u64> oc_seen{0}, oc_sampled{0}, oc_native_passes{0}, oc_native_draws{0}; // outcheck: verify instances seen, sampled, native passes drawn after the original
 };
 C8DecalState& C8D() {
     static C8DecalState state;
@@ -3735,6 +3736,129 @@ C8PilotResult C8DecalPilot(const DPlan& plan, const C8DecalPass& pass, const cha
     return C8PilotResult::Executed;
 }
 
+/// Outcheck (TLG_C8_MODE=outcheck): which verify instances are checked (the first 8, then 1 in TLG_C8_OUTCHECK_EVERY, default 32) and whether every 4th checked one is
+/// a positive control (TLG_C8_OUTCHECK_CONTROL=1).
+struct C8OutcheckConfig {
+    u64 every{32};
+    bool control{false};
+    char control_kind{'1'}; ///< 1: flip the first draw's owned constant byte 0; 2: issue no native draw (N = the saved targets: caught iff the pass changes a pixel); 3: leave out the middle draw
+};
+const C8OutcheckConfig& C8OC() {
+    static const C8OutcheckConfig cfg = [] {
+        C8OutcheckConfig c;
+        if (const char* e = std::getenv("TLG_C8_OUTCHECK_EVERY"); e != nullptr && e[0] != 0) {
+            c.every = std::max<u64>(std::strtoull(e, nullptr, 10), 1);
+        }
+        const char* k = std::getenv("TLG_C8_OUTCHECK_CONTROL");
+        c.control = k != nullptr && (k[0] == '1' || k[0] == '2' || k[0] == '3');
+        c.control_kind = c.control ? k[0] : '1';
+        Core::C8::SetOutcheckReport(&Core::Vkb::Stream::Outcheck::Report);
+        return c;
+    }();
+    return cfg;
+}
+
+/// Outcheck, before the original pass of a sampled verify instance: the native pass must be possible as a whole (it replaces the original's output); its targets
+/// (each distinct colour view the draws name, and the depth stencil view when a draw's fixed state may write it) are saved. Null: not checked (counted by reason).
+Core::Vkb::Stream::Outcheck::Check* C8OutcheckBegin(const C8DecalPass& pass, const Core::C8::PassIdentity& id, bool& control) {
+    namespace G = Core::Vkb::Graphics;
+    namespace O = Core::Vkb::Stream::Outcheck;
+    C8DecalState& c = C8D();
+    const C8OutcheckConfig& cfg = C8OC();
+    const u64 seen = c.oc_seen.fetch_add(1, std::memory_order_relaxed);
+    if (seen >= 8 && seen % cfg.every != 0) {
+        return nullptr;
+    }
+    if (pass.count == 0) {
+        O::Skip("no_native_draws");
+        return nullptr;
+    }
+    for (u32 i = 0; i < pass.count; ++i) {
+        G::NativeWhy w{};
+        if (!G::CanDrawNative(pass.draws[i].desc, &w)) {
+            O::Skip(C8WhyName(w)); // (before the reference: a variant it has not made yet shows as vkb_variant_missing)
+            return nullptr;
+        }
+    }
+    std::array<O::Target, 9> targets{};
+    u32 n = 0;
+    const auto add = [&](const G::ObjectRef& r, bool depth) {
+        if (r.object == 0) {
+            return;
+        }
+        const u64 view_id = r.id != 0 ? r.id : R<u64>(r.object + 0x10);
+        for (u32 i = 0; i < n; ++i) {
+            if (targets[i].view_id == view_id) {
+                return;
+            }
+        }
+        targets[n++] = {.view_id = view_id, .depth = depth};
+    };
+    bool depth_written = false;
+    for (u32 i = 0; i < pass.count; ++i) {
+        const G::DrawDesc& dd = pass.draws[i].desc;
+        for (u32 cb = 0; cb < 8 && n < 8; ++cb) {
+            if (cb < dd.rtv_count || cb == 7) {
+                add(dd.rtv[cb], false);
+            }
+        }
+        depth_written = depth_written || (dd.fixed != nullptr && G::WritesDepthStencil(*dd.fixed));
+    }
+    if (depth_written) {
+        add(pass.draws[0].desc.dsv, true); // (every draw of the pass has the pass's depth stencil view)
+    }
+    const u64 k = c.oc_sampled.fetch_add(1, std::memory_order_relaxed);
+    control = cfg.control && k % 4 == 3;
+    const O::Meta meta{.frame = Core::DebugServer::PresentCount(), .view = id.view, .seq = id.frame, .control = control};
+    const char* why = nullptr;
+    return O::Begin(std::span<const O::Target>{targets.data(), n}, meta, why);
+}
+
+/// Outcheck, after the original pass: its output to R and the saved targets back; then the native pass (DrawNative per draw; no C8DecalBegin / C8DecalEnd, the
+/// original already applied the context boundary, and DrawNative writes no context word); then its output to N. A control flips the first draw's owned constant
+/// byte 0 (as the checker's FlipConstByte) for its DrawNative only. A native draw refused or dropped: the targets get R back and the check is dropped.
+void C8OutcheckNative(C8DecalPass& pass, Core::Vkb::Stream::Outcheck::Check* check, bool control) {
+    namespace G = Core::Vkb::Graphics;
+    namespace O = Core::Vkb::Stream::Outcheck;
+    O::Reference(check);
+    std::vector<u8>& flip = pass.draws[0].desc.constants;
+    const char kind = C8OC().control_kind;
+    const bool flipped = control && kind == '1' && !flip.empty();
+    const u32 skip_from = control && kind == '2' ? 0u : control && kind == '3' ? pass.count / 2 : ~0u; // control: the draws left out
+    const u32 skip_to = control && kind == '2' ? pass.count : control && kind == '3' ? pass.count / 2 + 1 : 0u;
+    if (flipped) {
+        flip[0] ^= 0x01;
+    }
+    const G::Site site{.ghidra = DecalDrawSite, .family = static_cast<u8>(Core::C8::Pass::Decal)};
+    const u64 submit_failed_before = G::NativeSubmitFailed();
+    u32 emitted = 0;
+    bool failed = false;
+    for (u32 i = 0; i < pass.count; ++i) {
+        if (i >= skip_from && i < skip_to) {
+            continue;
+        }
+        if (!G::DrawNative(pass.draws[i].desc, site)) {
+            failed = true;
+            break;
+        }
+        ++emitted;
+        if (G::NativeSubmitFailed() != submit_failed_before) {
+            failed = true;
+            break;
+        }
+    }
+    if (flipped) {
+        flip[0] ^= 0x01; // (DrawNative copied the bytes: the description is the verify candidate's again)
+    }
+    C8D().oc_native_draws.fetch_add(emitted, std::memory_order_relaxed);
+    if (failed) {
+        O::Abort(check, emitted == 0 && skip_from != 0 ? "native_refused_at_draw" : "native_failed");
+        return;
+    }
+    C8D().oc_native_passes.fetch_add(1, std::memory_order_relaxed);
+    O::Finish(check);
+}
+
 /// Verify: the reference pass's records (from the backend's sink) and the candidate's (DescribeNative now, after the reference made any variant the backend lacked),
 /// paired by primitive, plus both sides' boundary entries (`ref_effects`, `cand_effects`). Then both go to the checker.
 ///  - A reference draw the sink did not get drops the pair: unresolved (never a match).
@@ -3847,7 +3971,8 @@ nlohmann::json C8DecalReport() {
                         {"draws_unresolved", v(c.verify_unresolved_draws)}}},
             {"adapters", {{"find_variant", v(c.adapter_find_variant)}, {"default_lookup", v(c.adapter_default_lookup)}, {"frame_ring", v(c.adapter_frame_ring)},
                           {"frame_ring_null", v(c.adapter_frame_ring_null)}, {"update_subresource", v(c.adapter_update_subresource)}}},
-            {"views_by_kind", kinds}};
+            {"views_by_kind", kinds},
+            {"outcheck", {{"verify_instances_seen", v(c.oc_seen)}, {"sampled", v(c.oc_sampled)}, {"native_passes", v(c.oc_native_passes)}, {"native_draws", v(c.oc_native_draws)}}}};
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------- the skinning loop (B3)
@@ -7164,6 +7289,9 @@ bool HandleDecal(u64 render_device, u64 view, u64 a3, u64 a4, u64 desc, u32 flag
             observer.sink = &ref;
             plan.c8_scope = static_cast<s32>(Core::C8::LegacyScope::Reference);
             plan.observer = &observer;
+            // Outcheck: a sampled instance's targets are saved before the reference draws (the same frame, the same targets; native_vkb_stream.h Outcheck)
+            bool oc_control = false;
+            Core::Vkb::Stream::Outcheck::Check* const oc = Core::C8::OutcheckOn(Core::C8::Pass::Decal) ? C8OutcheckBegin(pass, id, oc_control) : nullptr;
             thread_local std::vector<u8> before; // the context before the reference (the dry run's target)
             constexpr size_t CopyBytes = 0x13100; // (the context words the backend reads end at + 0x130e8, as the P2 snapshot copies; the boundary's highest is + 0x13088)
             before.resize(CopyBytes);
@@ -7180,6 +7308,9 @@ bool HandleDecal(u64 render_device, u64 view, u64 a3, u64 a4, u64 desc, u32 flag
                 Timed(CallId::PassDecal, [&] { GenerateDecal(live, plan); });
             }
             plan.observer = nullptr;
+            if (oc != nullptr) {
+                C8OutcheckNative(pass, oc, oc_control); // (the targets keep the native output; the candidate's descriptions are unchanged for the compare below)
+            }
             // The boundary entries. Candidate: C8DecalEnd dry over the copy (as if every described draw were issued). Reference: what the loop left.
             std::vector<Core::C8::SideEffect> ref_effects, cand_effects;
             {

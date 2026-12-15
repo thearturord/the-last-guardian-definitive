@@ -88,6 +88,8 @@ Config Load() {
             c.mode = RunMode::Verify;
         } else if (v == "pilot") {
             c.mode = RunMode::Pilot;
+        } else if (v == "outcheck") {
+            c.mode = RunMode::Outcheck;
         } else if (!(v.empty() || v == "off" || v == "0")) {
             c.mode_invalid = true; // an unknown word keeps the mode off
         }
@@ -455,6 +457,8 @@ const char* ModeName(RunMode mode) {
         return "verify";
     case RunMode::Pilot:
         return "pilot";
+    case RunMode::Outcheck:
+        return "outcheck";
     default:
         return "off";
     }
@@ -465,10 +469,19 @@ bool PassOn(Pass pass) {
     return Mode() != RunMode::Off && i < PassCount && (Cfg().pass_mask & (1u << i)) != 0;
 }
 bool VerifyOn(Pass pass) {
-    return Mode() == RunMode::Verify && PassOn(pass);
+    return (Mode() == RunMode::Verify || Mode() == RunMode::Outcheck) && PassOn(pass);
 }
 bool PilotOn(Pass pass) {
     return Mode() == RunMode::Pilot && PassOn(pass);
+}
+bool OutcheckOn(Pass pass) {
+    return Mode() == RunMode::Outcheck && PassOn(pass);
+}
+namespace {
+std::atomic<nlohmann::json (*)()> g_outcheck_report{nullptr};
+} // namespace
+void SetOutcheckReport(nlohmann::json (*report)()) {
+    g_outcheck_report.store(report, std::memory_order_release);
 }
 const char* PassName(Pass pass) {
     const size_t i = static_cast<size_t>(pass);
@@ -900,7 +913,7 @@ bool SelfTest(const PassRecord* real) {
 // Sink.
 
 void Submit(Side side, PassRecord&& record) {
-    if (Mode() != RunMode::Verify) {
+    if (Mode() != RunMode::Verify && Mode() != RunMode::Outcheck) {
         S().ignored.fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -1054,6 +1067,8 @@ nlohmann::json Report() {
         st["real"] = nullptr;
     }
     out["self_test"] = st;
+    const auto outcheck = g_outcheck_report.load(std::memory_order_acquire);
+    out["outcheck"] = outcheck != nullptr ? outcheck() : nlohmann::json(nullptr);
     // A launch whose real-record controls were not all caught has no valid verify result.
     out["controls_valid"] = controls_valid && s.self_tests_ok;
     return out;
@@ -1064,7 +1079,7 @@ void RegisterEndpoint() {
     static std::once_flag once;
     std::call_once(once, [] {
         Core::DebugServer::Register("/c8",
-                                    "C8 native front end (TLG_C8_MODE=off|verify|pilot, TLG_C8_PASSES=decal): mode, coverage counters, fallbacks by reason, original "
+                                    "C8 native front end (TLG_C8_MODE=off|verify|pilot|outcheck, TLG_C8_PASSES=decal): mode, coverage counters, fallbacks by reason, original "
                                     "calls reached, the last first mismatches, negative controls; ?selftest=1 runs the controls on a synthetic record",
                                     [](const Core::DebugServer::Params& params) -> nlohmann::json {
                                         const auto it = params.find("selftest");

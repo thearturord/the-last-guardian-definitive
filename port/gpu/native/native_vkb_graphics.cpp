@@ -5304,6 +5304,10 @@ u64 NativeStageableBindings() {
 u64 NativeSubmitFailed() {
     return c_native_submit_failed.load(std::memory_order_relaxed);
 }
+bool WritesDepthStencil(const VkbVulkan::FixedState& fixed) {
+    return fixed.depth_write || fixed.depth_clear || fixed.stencil_clear ||
+           (fixed.stencil_test && (fixed.stencil_write_mask[0] | fixed.stencil_write_mask[1]) != 0);
+}
 bool DescribeNative(const DrawDesc& desc, Core::C8::DrawRecord& out) {
     std::scoped_lock lock{mutex};
     Variant* v = nullptr;

@@ -476,4 +476,33 @@ u32 NoteCapturedDraw(nlohmann::json row, std::span<const vk::DescriptorBufferInf
 /// note 91: debugger mode: a timestamp right after a draw (recording lock held), for the per-draw GPU times of gpu_passes.json and the capture
 void StampDraw(u64 id, u64 vs, u64 ps, u32 count, u32 instances);
 
+/// C8b output proof (TLG_C8_MODE=outcheck): the targets of one pass instance are saved into shadow images of ours (S0) before the original pass, copied after it
+/// into a host buffer (R) and restored from S0; after the native pass they are copied again (N). R and N are compared on a worker thread once the GPU has passed
+/// the last copy (never on the engine's thread); the targets keep N. Every copy is a job of the frame stream, made where it is called (in the order of the passes'
+/// draws), on the graphics queue (issue 74), with its uses declared (C5c) and its barriers from Hazard. Engine's thread; a check is used by one thread only.
+namespace Outcheck {
+struct Target {
+    u64 view_id{}; ///< the engine view (+ 0x10)
+    bool depth{};  ///< a depth stencil view (both aspects are copied when the image has stencil)
+};
+struct Meta {
+    u64 frame{};     ///< presents so far
+    u64 view{};      ///< the pass instance's view (list kind)
+    u64 seq{};       ///< the instance's number in its family
+    bool control{};  ///< a positive control: the native pass was changed on purpose (a difference is expected and counted apart)
+};
+struct Check;
+/// Resolves `targets` and saves them (S0). Null: skipped, `why` set (static storage, counted).
+[[nodiscard]] Check* Begin(std::span<const Target> targets, const Meta& meta, const char*& why);
+/// After the original pass: the targets to R, then S0 back into them.
+void Reference(Check* check);
+/// After the native pass: the targets to N; the check goes to the compare (it is not used by the caller after this).
+void Finish(Check* check);
+/// The native pass failed after Reference: the targets get R back (the original pass's output); the check is dropped (`why`, counted).
+void Abort(Check* check, const char* why);
+/// A sampled instance skipped before Begin (`why` static storage, counted)
+void Skip(const char* why);
+[[nodiscard]] nlohmann::json Report();
+} // namespace Outcheck
+
 } // namespace Core::Vkb::Stream

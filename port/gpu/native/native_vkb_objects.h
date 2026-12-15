@@ -61,6 +61,19 @@ struct Attachment {
     vk::Image image{}; ///< V4d: for the barriers
 };
 bool AttachmentFor(u64 view_id, vk::Format format, vk::CommandBuffer cmd, Attachment& out);
+/// C8b outcheck: the image under engine view `view_id` and the subresources the view covers (its range, mip and layer counts resolved); the size of the view's
+/// first mip; the image's own format, type and sample count. False: no such view, or its image was deleted. No side effects.
+struct ViewImage {
+    vk::Image image{};
+    vk::Format format{};
+    vk::ImageType type{};
+    vk::ImageSubresourceRange range{};
+    u32 width{}, height{}, depth{};
+    u32 samples{1};
+    bool is_depth{}, has_stencil{};
+    u64 texture_id{};
+};
+bool ViewImageFor(u64 view_id, ViewImage& out);
 /// note 46 / issue 82: moves whenever a view or an image goes or an image's layout is set back; while it stays, an AttachmentFor answer for the same view id and format stays
 [[nodiscard]] u64 ViewEpoch();
 /// Button icons (native_vkb_xbox_pad.h): moves when the view a lookup gives for the same view id changes although the view stays (the Xbox swap switched on

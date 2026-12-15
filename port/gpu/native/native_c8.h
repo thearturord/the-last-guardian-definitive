@@ -26,7 +26,9 @@ namespace Core::C8 {
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------
 // Mode selector.
 
-enum class RunMode : u8 { Off = 0, Verify = 1, Pilot = 2 };
+/// Outcheck: verify, plus on sampled instances the native pass drawn after the original into the same targets and both outputs compared bit for bit
+/// (TLG_C8_OUTCHECK_EVERY, TLG_C8_OUTCHECK_CONTROL, TLG_C8_OUTCHECK_MB; the copies and the compare: native_vkb_stream.h Outcheck).
+enum class RunMode : u8 { Off = 0, Verify = 1, Pilot = 2, Outcheck = 3 };
 enum class Pass : u8 { Decal = 0, Count };
 
 /// The launch mode (TLG_C8_MODE, read once). Any thread.
@@ -34,9 +36,13 @@ RunMode Mode();
 const char* ModeName(RunMode mode);
 /// True when the mode is not off and `pass` is selected by TLG_C8_PASSES.
 bool PassOn(Pass pass);
-/// PassOn and the mode is verify, or pilot.
+/// PassOn and the mode is verify (outcheck included), or pilot.
 bool VerifyOn(Pass pass);
 bool PilotOn(Pass pass);
+/// PassOn and the mode is outcheck
+bool OutcheckOn(Pass pass);
+/// The output proof's report (the "outcheck" block of Report; the backend provides it, so this file keeps no dependency on it). Null: none.
+void SetOutcheckReport(nlohmann::json (*report)());
 const char* PassName(Pass pass);
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -245,7 +251,7 @@ bool SelfTest(const PassRecord* real = nullptr);
 enum class Side : u8 { Reference = 0, Candidate = 1 };
 inline constexpr u32 MaxOutstanding = 8;
 
-/// No effect unless the mode is verify.
+/// No effect unless the mode is verify (or outcheck).
 void Submit(Side side, PassRecord&& record);
 /// The instance will not get its other side (for example the candidate fell back): drop what waits for it.
 void Abandon(const PassIdentity& id);
