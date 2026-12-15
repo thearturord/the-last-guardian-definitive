@@ -13888,6 +13888,7 @@ struct SpotViewState {
     std::atomic<u64> verify_ref_draws{0}, verify_cand_draws{0}, verify_set_equal{0}, verify_set_differs{0}, verify_only_ref{0}, verify_only_cand{0};
     std::atomic<u64> diff_structure{0}, diff_material_n1{0}, diff_material_other{0}, diff_per_object{0}, diff_group{0}, diff_resource_set{0}, diff_inherited{0};
     std::atomic<u64> culled_size_mismatch{0};
+    std::atomic<u64> diff_describe_refused{0}; ///< (r3p10) paired draws whose candidate DescribeNative refused (not ready yet): not a plan difference
     // verify pairing by plan step (the reference's issued steps from Generate's observer): unpaired draws by reason, and the material version census
     std::atomic<u64> paired_draws{0}, pairing_failed{0};
     std::atomic<u64> extra_cand_legacy_draw_refused{0}, extra_cand_legacy_not_issued{0}, extra_cand_visibility_live{0}, extra_ref_plan_missing{0};
@@ -14643,11 +14644,20 @@ void SpotViewVerifyDone(const ParTask& task, Core::C8::PassRecord& ref, bool ref
     const CV::ViewPlan& plan = *task.view_plan;
     Core::C8::PassRecord cand;
     cand.id = ref.id;
-    for (const CV::PlannedDraw& pd : plan.draws) {
+    // (r3p10) a draw the backend cannot describe yet (its record stays empty: vs 0) is its own class, with the backend's reason, not "structure"
+    std::vector<u8> cand_refused(plan.draws.size(), 0);
+    nlohmann::json refused_json = nlohmann::json::array();
+    for (u32 i = 0; i < plan.draws.size(); ++i) {
         Core::C8::DrawRecord& rec = cand.AddDraw();
-        if (!G::DescribeNative(pd.desc, rec)) {
+        if (!G::DescribeNative(plan.draws[i].desc, rec)) {
             sv.verify_describe_refused.fetch_add(1, std::memory_order_relaxed);
             cand.unresolved = true;
+            cand_refused[i] = 1;
+            G::NativeWhy w{};
+            (void)G::CanDrawNative(plan.draws[i].desc, &w);
+            if (refused_json.size() < 8) {
+                refused_json.push_back({{"cand_ordinal", i}, {"why", C8WhyName(w)}});
+            }
         }
     }
     sv.verify_ref_draws.fetch_add(ref.draws.size(), std::memory_order_relaxed);
@@ -14733,6 +14743,12 @@ void SpotViewVerifyDone(const ParTask& task, Core::C8::PassRecord& ref, bool ref
                 continue;
             }
             sv.paired_draws.fetch_add(1, std::memory_order_relaxed);
+            if (cand_refused[i] != 0) {
+                mismatched = true;
+                classes["describe_refused"] = classes.value("describe_refused", 0) + 1;
+                sv.diff_describe_refused.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
             if (const char* cls = SpotViewClassify(in, in.casters[plan.draws[i].caster], ref.draws[r->second], cand.draws[i]); cls != nullptr) {
                 mismatched = true;
                 note(cls);
@@ -14781,7 +14797,7 @@ void SpotViewVerifyDone(const ParTask& task, Core::C8::PassRecord& ref, bool ref
                               {"legacy", {{"refused", legacy.refused}, {"rs_fail", legacy.rs_fail}, {"group_fail", legacy.group_fail},
                                           {"unlearned", legacy.unlearned}, {"worker_steps", legacy.worker_steps}, {"published_steps",
                                           task.view_culled != nullptr ? task.view_culled->size() : 0}, {"shared_culled", legacy.shared_culled}}},
-                              {"unproven", in.unproven}});
+                              {"unproven", in.unproven}, {"describe_refused", refused_json}});
         while (sv.samples.size() > 32) {
             sv.samples.pop_front();
         }
@@ -14844,10 +14860,12 @@ bool SpotViewPrepareControl(ParTask& task, SpotOcKind kind, const char*& why) {
         draws->reserve(plan.draws.size());
         u32 changed = 0;
         const u32 matrix_slot = SpotOcMatrixSlot();
+        u32 changed_view_cb = 0, changed_object = 0;
         std::map<std::string, u64> census; // (r3p9) which constant the depth draws bind where (once per application)
         for (const CV::PlannedDraw& pd : plan.draws) {
             G::DrawDesc d = pd.desc;
             const CV::SpotCaster& c = in.casters[pd.caster];
+            std::vector<u32> scaled; // (r3p10) the owned blocks of this draw already perturbed (by offset)
             // binding k of the caster is d.slots[k] (the builder pushes one slot per binding, in order)
             for (size_t k = 0; k < c.bindings.size() && k < d.slots.size(); ++k) {
                 const CV::Binding& b = c.bindings[k];
@@ -14861,18 +14879,36 @@ bool SpotViewPrepareControl(ParTask& task, SpotOcKind kind, const char*& why) {
                 if (kind == SpotOcKind::ViewMatrix) {
                     census.emplace(fmt::format("{}:{}:{}{}", b.stage == 0 ? "vs" : "ps", b.slot, static_cast<u32>(blk.source), is_view_cb ? ":view_cb" : ""), 1);
                 }
-                const bool target = matrix_slot == ~0u ? is_view_cb : (b.stage == 0 && b.slot == matrix_slot);
-                if (kind == SpotOcKind::ViewMatrix && target && sb.cb.size >= 0xd0) {
-                    // (r3p9) a uniform scale of a whole projective matrix cancels in the perspective divide (x, y, z and w scale together): round 5's
-                    // x1.02 over 0x10..0xd0 changed only rounding (caught 24/41). Only the first float of each 16-byte row is scaled now: whichever the
-                    // storage order, that scales one axis (input x or output x), which the divide does not cancel.
-                    for (u32 off = 0x10; off + 4 <= 0xd0; off += 16) {
+                // (r3p10) t1oc: the view CB control was caught 22/44, and exactly 22 of the 44 checked views had instanced (group) draws. The census shows
+                // every draw binds the per-view CB at VS/PS 0 and its per-object CB (PassObject) at VS/PS 1: an instanced draw takes its transform from
+                // the view CB (the instance matrices are in the group), a plain draw from its per-object constants. Both are perturbed now (each owned
+                // block once per draw: VS and PS bind the same bytes). TLG_C8_OC_MATRIX_SLOT=<n> still selects one vertex-stage slot instead.
+                u32 lo = 0, hi = 0;
+                if (matrix_slot != ~0u) {
+                    if (b.stage == 0 && b.slot == matrix_slot) {
+                        lo = 0, hi = std::min<u32>(sb.cb.size, 0xd0);
+                    }
+                } else if (is_view_cb && sb.cb.size >= 0xd0) {
+                    lo = 0x10, hi = 0xd0;
+                } else if (blk.source == CV::ConstSource::PassObject) {
+                    lo = 0, hi = std::min<u32>(sb.cb.size, 0xc0);
+                }
+                if (kind == SpotOcKind::ViewMatrix && hi > lo && std::find(scaled.begin(), scaled.end(), sb.cb.offset) == scaled.end()) {
+                    scaled.push_back(sb.cb.offset);
+                    // a uniform scale of a whole projective matrix cancels in the perspective divide (r3p9): only the first float of each 16-byte row is
+                    // scaled, which scales one axis (input x or output x) whichever the storage order
+                    for (u32 off = lo; off + 4 <= hi; off += 16) {
                         float f;
                         std::memcpy(&f, bytes + off, 4);
                         f *= 1.02f;
                         std::memcpy(bytes + off, &f, 4);
                     }
                     ++changed;
+                    if (is_view_cb) {
+                        ++changed_view_cb;
+                    } else if (blk.source == CV::ConstSource::PassObject) {
+                        ++changed_object;
+                    }
                 } else if (kind == SpotOcKind::MaterialN1 && c.alpha_test && (blk.source == CV::ConstSource::Material || blk.source == CV::ConstSource::MaterialSecond)) {
                     std::vector<u8> newer;
                     if (CV::OtherMaterialBytes(blk.owner, blk.source == CV::ConstSource::Material ? 0 : 1, blk.epoch, true, newer) && newer.size() == sb.cb.size &&
@@ -14883,6 +14919,10 @@ bool SpotViewPrepareControl(ParTask& task, SpotOcKind kind, const char*& why) {
                 }
             }
             draws->push_back(std::move(d));
+        }
+        if (kind == SpotOcKind::ViewMatrix) {
+            census.emplace("perturbed_blocks:view_cb", changed_view_cb);
+            census.emplace("perturbed_blocks:per_object", changed_object);
         }
         if (!census.empty()) {
             std::scoped_lock lock{SVS().mutex};
@@ -15104,7 +15144,8 @@ nlohmann::json SpotViewReport() {
                                                      {"reference_bound_newer_version", v(sv.material_ref_newer)}, {"reference_other", v(sv.material_ref_other)}}},
                         {"raw_differences", {{"material_n1_version", v(sv.diff_material_n1)}, {"material_other", v(sv.diff_material_other)},
                                              {"per_object", v(sv.diff_per_object)}, {"group", v(sv.diff_group)}, {"resource_set", v(sv.diff_resource_set)},
-                                             {"inherited", v(sv.diff_inherited)}, {"structure", v(sv.diff_structure)}}},
+                                             {"inherited", v(sv.diff_inherited)}, {"structure", v(sv.diff_structure)},
+                                             {"candidate_not_describable_yet", v(sv.diff_describe_refused)}}},
                         {"samples", samples}}},
             {"outcheck_instances", [&] { std::scoped_lock lock{sv.mutex}; return nlohmann::json(std::vector<nlohmann::json>(sv.oc_instances.begin(), sv.oc_instances.end())); }()},
             {"coverage", // (review M1: quote coverage from committed / checked, never from published)
@@ -15151,7 +15192,8 @@ nlohmann::json SpotViewBenchSection() {
             {"guest_reads", v(sv.builder_guest_reads) + v(sv.recorder_guest_reads)},
             // (r3p9) the plan's build and declaration moved to the worker: their cost there (the bench phases kick_build / kick_declare stay 0)
             {"worker", {{"builds", v(sv.worker_builds)}, {"build_ns", v(sv.worker_build_ns)}, {"declare_ns", v(sv.worker_declare_ns)},
-                        {"requeued_to_chosen", v(sv.requeued_to_chosen)}, {"declared_and_kept", v(sv.declare_self_preferred)}}}};
+                        {"requeued_to_chosen", v(sv.requeued_to_chosen)}, {"declared_and_kept", v(sv.declare_self_preferred)}}},
+            {"cost", Core::C8::View::Report()["cost"]}}; // (r3p10: publication / build sub-phases, CB slots kept and skipped)
 }
 
 void ParWork(ParTask& task, u32 index) {

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -42,11 +43,30 @@ struct Counters {
     // (r3p9) publication / build cost: resource-set blocks made and reused (same bytes as the previous one), group CBs copied from the cached source instead of
     // the frame ring, the plan's accesses before and after the merge, the plan's owned constant bytes
     std::atomic<u64> rs_blocks{0}, rs_reused{0}, const_cached_instead_of_frame_ring{0}, plan_accesses_raw{0}, plan_accesses{0}, plan_constant_bytes{0};
+    // (r3p10) sub-phase time (ns, cumulative). Publication: PubPhase; build: BuildPhase. CB slots left out because the stage's shader does not read them.
+    std::array<std::atomic<u64>, 8> pub_ns{}, build_ns{};
+    std::atomic<u64> cb_slots_unread_skipped{0}, cb_slots_bound{0}, cb_mask_unknown{0};
     std::array<std::atomic<u64>, static_cast<size_t>(AdmitWhy::Count)> admit{};
 };
 Counters& C() {
     static Counters c;
     return c;
+}
+
+// ------------------------------------------------------------------------------------------------------------------ (r3p10) sub-phase timers
+enum PubPhase : u32 { PubSetup, PubResourceSet, PubMaterial, PubFixed, PubBindings, PubCbCopy, PubSeal, PubCount };
+constexpr const char* PubPhaseNames[] = {"setup_and_batches", "resource_set", "material", "fixed_state", "bindings", "cb_copy_inclusive", "seal_hash"};
+enum BuildPhase : u32 { BuildDesc, BuildConstants, BuildBindings, BuildAccessesFinal, BuildCount };
+constexpr const char* BuildPhaseNames[] = {"desc_fields", "constant_copies", "bindings_and_reads_exclusive", "accesses_merge_sort"};
+inline u64 NowNs() {
+    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+/// TLG_C8_VIEW_CB_MASK=0: every CB slot the context binds is published and planned (as before r3p10); default: only the slots the stage's shader reads (the
+/// engine's own constant-buffer mask, shader block +0xb0: the slots its constant update engine fills; the others hold stale packet memory on the PS4, so the
+/// shader cannot depend on them). A shader with an empty mask keeps every bound slot.
+bool CbMaskOn() {
+    static const bool on = [] { const char* e = std::getenv("TLG_C8_VIEW_CB_MASK"); return e == nullptr || e[0] != '0'; }();
+    return on;
 }
 
 // ----------------------------------------------------------------------------------------------------- guest reads at publication (instrumented)
@@ -390,14 +410,17 @@ struct Publisher {
     struct ShaderMasks {
         std::array<u64, 2> srv{};
         u64 sampler{};
+        u64 cb{}; ///< (r3p10) the engine's CB slot mask (UsedSlotsOf type 22)
     };
     std::unordered_map<u64, ShaderMasks> masks; // (r3p9) per shader object: its SRV / sampler masks, read once per publication
+    std::array<u64, PubCount> pub_ns{};         // (r3p10) this publication's sub-phase time
     u32 last_rs_block{NoBlock};                 // (r3p9) the newest resource-set block (a step with the same bytes reuses it)
     const ShaderMasks& MasksOf(u64 shader) {
         const auto [it, inserted] = masks.try_emplace(shader);
         if (inserted) {
             it->second.srv = Core::NativeDraw::UsedSlotsOf(shader, 19);
             it->second.sampler = Core::NativeDraw::UsedSlotsOf(shader, 21)[0];
+            it->second.cb = Core::NativeDraw::UsedSlotsOf(shader, 22)[0];
         }
         return it->second;
     }
@@ -431,6 +454,10 @@ struct Publisher {
         if (const auto it = cb_memo.find(object); it != cb_memo.end()) {
             return it->second;
         }
+        struct Timer {
+            u64 t0 = NowNs();
+            ~Timer() { C().pub_ns[PubCbCopy].fetch_add(NowNs() - t0, std::memory_order_relaxed); }
+        } timer;
         const u64 address = static_cast<u64>(GR<u32>(object + 0x60)) | static_cast<u64>(GR<u32>(object + 0x64) & 0xffu) << 32;
         const u32 size = GR<u32>(object + 0x180);
         // the V# base resolved by the same ranges the draw uses (R3a frame ring in device memory, C8 guest ring, guest memory); each refusal by condition
@@ -677,6 +704,12 @@ bool Publisher::Run() {
             }
             const u64 material = step.material;
             bool step_failed = false;
+            u64 tp = NowNs();
+            const auto lap = [&](PubPhase ph) {
+                const u64 now = NowNs();
+                pub_ns[ph] += now - tp;
+                tp = now;
+            };
             // ---- resource set (FUN_01c92f30's effect): textures into PS SRV 24-31 / VS SRV 56-63, matrices into the staging block, the block as CB 12
             if (step.flag != 0 && !level.bvar54 && (GR<s32>(material + 0x1bc) != 0 || GR<u64>(material + 0x48) != 0)) {
                 if (rs_buffer == 0 || GR<s32>(rs_buffer + 0x124) != 1 || (GR<u8>(rs_buffer + 0x188) & 4) == 0 || GR<u32>(rs_buffer + 0x180) < 112 ||
@@ -757,6 +790,7 @@ bool Publisher::Run() {
                     }
                 }
             }
+            lap(PubResourceSet);
             // ---- material views and constants (views under the reader lock; constant bytes from the version store)
             u64 light = 0;
             std::array<u8, 0x48> live_views{};
@@ -823,6 +857,7 @@ bool Publisher::Run() {
                 return Fail(PublishWhy::SpecialStage);
             }
             const s32 triangles = GR<s32>(step.record + 0x14);
+            lap(PubMaterial);
             // ---- fixed state of (raster, pixel shader), interned once per view
             u32 fixed_index = static_cast<u32>(in.fixed.size());
             for (u32 i = 0; i < in.fixed.size(); ++i) {
@@ -844,6 +879,7 @@ bool Publisher::Run() {
                 }
                 in.fixed.push_back(e);
             }
+            lap(PubFixed);
             SpotCaster c;
             c.step = s, c.batch = bi, c.triangles = triangles, c.fixed = fixed_index;
             c.vs = R(vs), c.ps = R(ps);
@@ -889,8 +925,16 @@ bool Publisher::Run() {
                         c.bindings.push_back({.stage = st, .kind = 2, .slot = static_cast<u8>(i), .object = R(object)});
                     }
                 }
+                const bool masked = CbMaskOn() && sm.cb != 0;
+                C().cb_mask_unknown.fetch_add(CbMaskOn() && sm.cb == 0 ? 1 : 0, std::memory_order_relaxed);
                 for (u32 i = 0; i < 16; ++i) {
                     const u64 object = word(0x280 + st * 0x80 + i * 8);
+                    if (masked && ((sm.cb >> i) & 1) == 0) {
+                        // (r3p10) the shader does not read this slot: no binding, no copy (the backend binds only the slots the stage reads)
+                        C().cb_slots_unread_skipped.fetch_add(object != 0 || cb_block[st][i] != NoBlock ? 1 : 0, std::memory_order_relaxed);
+                        continue;
+                    }
+                    C().cb_slots_bound.fetch_add(1, std::memory_order_relaxed);
                     Binding b{.stage = st, .kind = 3, .slot = static_cast<u8>(i), .object = R(object), .producer = Producer::Owned};
                     if (cb_block[st][i] != NoBlock) {
                         b.block = cb_block[st][i];
@@ -903,6 +947,7 @@ bool Publisher::Run() {
                     c.bindings.push_back(b);
                 }
             }
+            lap(PubBindings);
             in.effects.triangles += triangles;
             ++in.effects.draws;
             for (const u64 object : {vs, ps, blend, raster_object, depth_stencil}) {
@@ -976,7 +1021,20 @@ std::shared_ptr<const SpotViewInput> PublishSpot(const PublishPoint& at, Publish
         in->view = at.view, in->slot = at.slot;
         Publisher p{.at = at, .in = *in, .material_epoch = epoch};
         PublishArgs a{&p, false};
-        if (!Core::NativeDraw::GuardedCall([](void* v) { auto* a = static_cast<PublishArgs*>(v); a->ok = a->p->Run(); }, &a)) {
+        const u64 run0 = NowNs();
+        const bool guarded = Core::NativeDraw::GuardedCall([](void* v) { auto* a = static_cast<PublishArgs*>(v); a->ok = a->p->Run(); }, &a);
+        {
+            // (r3p10) sub-phases: the step sections measured inside Run; the rest of Run (frame words, staging, batches) is setup
+            Counters& c = C();
+            const u64 run = NowNs() - run0;
+            u64 steps = 0;
+            for (u32 ph = PubResourceSet; ph <= PubBindings; ++ph) {
+                c.pub_ns[ph].fetch_add(p.pub_ns[ph], std::memory_order_relaxed);
+                steps += p.pub_ns[ph];
+            }
+            c.pub_ns[PubSetup].fetch_add(run > steps ? run - steps : 0, std::memory_order_relaxed);
+        }
+        if (!guarded) {
             why = PublishWhy::Fault;
         } else if (!a.ok) {
             why = p.why != PublishWhy::Ok ? p.why : PublishWhy::Fault;
@@ -1001,7 +1059,9 @@ std::shared_ptr<const SpotViewInput> PublishSpot(const PublishPoint& at, Publish
                 bytes += b.bytes.size();
             }
             c.published_bytes.fetch_add(bytes, std::memory_order_relaxed);
+            const u64 seal0 = NowNs();
             result = Seal(std::move(in), at.fingerprint);
+            c.pub_ns[PubSeal].fetch_add(NowNs() - seal0, std::memory_order_relaxed);
         }
     }
     C().publish[static_cast<size_t>(why)].fetch_add(1, std::memory_order_relaxed);
@@ -1170,6 +1230,8 @@ BuildResult BuildSpotPlan(const SpotViewInput& in, ViewPlan& out) {
         }
     };
     u64 constant_bytes = 0;
+    std::array<u64, BuildCount> bt{}; // (r3p10) sub-phase time of this build
+    u64 tb = NowNs();
     for (u32 i = 0; i < in.casters.size(); ++i) {
         const SpotCaster& c = in.casters[i];
         if (c.kind != 0 && c.kind != 2) {
@@ -1199,6 +1261,12 @@ BuildResult BuildSpotPlan(const SpotViewInput& in, ViewPlan& out) {
         }
         d.rtv[7] = in.target7;
         d.dsv = in.dsv;
+        {
+            const u64 now = NowNs();
+            bt[BuildDesc] += now - tb;
+            tb = now;
+        }
+        u64 copy_ns = 0;
         // owned constant blocks of this draw, 256-aligned, each block once (r3p9: the size first, then one allocation; the blocks appended)
         std::array<std::pair<u32, u32>, 40> placed{};
         u32 placed_count = 0;
@@ -1238,8 +1306,10 @@ BuildResult BuildSpotPlan(const SpotViewInput& in, ViewPlan& out) {
                             return fail("caster_blocks_overflow");
                         }
                         offset = (static_cast<u32>(d.constants.size()) + 255u) & ~255u;
+                        const u64 c0 = NowNs();
                         d.constants.resize(offset); // (the alignment gap: zero, as before)
                         d.constants.insert(d.constants.end(), bytes.begin(), bytes.end());
+                        copy_ns += NowNs() - c0;
                         placed[placed_count++] = {b.block, offset};
                         add({.resource_id = OwnedResourceId(in.slot, in.version.seq, b.block), .offset = 0, .size = bytes.size(),
                              .stage = StageOwned | (b.stage == 0 ? StageVertex : StagePixel), .producer = Producer::Owned});
@@ -1262,6 +1332,10 @@ BuildResult BuildSpotPlan(const SpotViewInput& in, ViewPlan& out) {
         if (c.kind == 2) {
             read(c.args.ref, StageIndirect, c.args.producer, c.args_offset, 20);
         }
+        const u64 now = NowNs();
+        bt[BuildConstants] += copy_ns;
+        bt[BuildBindings] += now - tb > copy_ns ? now - tb - copy_ns : 0;
+        tb = now;
     }
     add({.resource_id = in.dsv.id, .generation = in.dsv.pointer_gen, .object = in.dsv.object, .rect = in.atlas_rect, .write = true, .stage = StageDepth,
          .producer = Producer::AtlasExternal});
@@ -1283,6 +1357,10 @@ BuildResult BuildSpotPlan(const SpotViewInput& in, ViewPlan& out) {
         acc[w++] = acc[r];
     }
     acc.resize(w);
+    bt[BuildAccessesFinal] += NowNs() - tb;
+    for (u32 ph = 0; ph < BuildCount; ++ph) {
+        cnt.build_ns[ph].fetch_add(bt[ph], std::memory_order_relaxed);
+    }
     cnt.built_draws.fetch_add(in.casters.size(), std::memory_order_relaxed);
     cnt.plan_accesses_raw.fetch_add(raw_accesses, std::memory_order_relaxed);
     cnt.plan_accesses.fetch_add(acc.size(), std::memory_order_relaxed);
@@ -1392,7 +1470,23 @@ nlohmann::json Report() {
             {"cost",
              {{"resource_set_blocks", v(c.rs_blocks)}, {"resource_set_reused", v(c.rs_reused)},
               {"group_cb_from_cached_source_not_frame_ring", v(c.const_cached_instead_of_frame_ring)}, {"plan_accesses_before_merge", v(c.plan_accesses_raw)},
-              {"plan_accesses", v(c.plan_accesses)}, {"plan_constant_bytes", v(c.plan_constant_bytes)}}},
+              {"plan_accesses", v(c.plan_accesses)}, {"plan_constant_bytes", v(c.plan_constant_bytes)},
+              {"publish_ns", [&] {
+                   nlohmann::json j = nlohmann::json::object();
+                   for (u32 i = 0; i < PubCount; ++i) {
+                       j[PubPhaseNames[i]] = v(c.pub_ns[i]);
+                   }
+                   return j;
+               }()},
+              {"build_ns", [&] {
+                   nlohmann::json j = nlohmann::json::object();
+                   for (u32 i = 0; i < BuildCount; ++i) {
+                       j[BuildPhaseNames[i]] = v(c.build_ns[i]);
+                   }
+                   return j;
+               }()},
+              {"cb_slots", {{"mask_on", CbMaskOn()}, {"bound", v(c.cb_slots_bound)}, {"unread_skipped", v(c.cb_slots_unread_skipped)},
+                            {"shader_mask_empty_kept_all", v(c.cb_mask_unknown)}}}}},
             {"producer_guest_reads", v(c.guest_read_violations)},
             {"admit", {{"ok", v(c.admit[0])}, {"stale_load", v(c.admit[1])}, {"slot_reused", v(c.admit[2])}}},
             {"load_epoch", LoadEpoch()},
