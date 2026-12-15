@@ -195,6 +195,9 @@ std::array<std::atomic<u64>, static_cast<size_t>(EngineCall::Count)> engine_call
 void NoteEngineCallSkipped(EngineCall call) {
     engine_calls_skipped[static_cast<size_t>(call)].fetch_add(1, std::memory_order_relaxed);
 }
+u64 EngineCallSkippedCount(EngineCall call) {
+    return engine_calls_skipped[static_cast<size_t>(call)].load(std::memory_order_relaxed);
+}
 nlohmann::json EngineCallsSkipped() {
     static constexpr const char* names[] = {"clear_rtv", "clear_dsv", "copy_texture", "target_eliminate", "clear_quad", "htile_clear", "fast_clear_eliminate"};
     nlohmann::json j = nlohmann::json::object();

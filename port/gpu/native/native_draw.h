@@ -573,5 +573,8 @@ bool GraphicsLabelFence(u64 address);
 /// rewinds to where the one before started once its GPU work is done (else the tick's frame ring fills: VolatileGarlic out of memory). 0 / no-op before the first allocation.
 [[nodiscard]] u32 FrameAllocMark();
 void FrameAllocRewind(u32 mark);
+/// True when every call of the engine's frame allocator (JsDevice_AllocFrameGarlic, through its hook) takes the allocator lock (the light / slot / skin rings: on by
+/// default): it may then be called off the render thread
+[[nodiscard]] bool FrameAllocIsLocked();
 
 } // namespace Core::NativeDraw

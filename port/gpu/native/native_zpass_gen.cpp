@@ -14,6 +14,7 @@
 // declines a pass that has a key it has not learned or that two variants answered for. Nothing the loop does is guessed: a pass the generator does not model is run by the loop.
 
 #include <algorithm>
+#include <optional>
 #include <array>
 #include <atomic>
 #include <cstdlib>
@@ -12825,6 +12826,7 @@ struct ParTask {
     Core::Vkb::Stream::Splice* splice{};
     u8* arena{};
     u64 arena_size{};
+    u64 arena_lazy{0}; ///< C8 owned arena (TLG_C8_OWNED_ARENA=1): a pilot instance's arena bytes, allocated on the worker only if its legacy run is needed
     u64 xtick_gen{0};
     u32 twin_image{~0u}; ///< decoupling stage 2 census: the image that handed this pass over (the worker may still run when the next image starts)
     Core::Vkb::Aa::FrameState aa{}; ///< the frame's AA jitter state at the hand-over: the render thread moves on to the next frame's while the worker draws
@@ -12907,6 +12909,28 @@ bool Learnable(const char* reason) {
 u32 ParWorkers() { // TLG_VKB_PAR_WORKERS (1 to 4, default 2 since 2026-11-21: shadows alone gained nothing from 2, 121.0 vs 124.3; with the G-buffer passes 2 is the played set)
     static const u32 n = [] { const char* e = std::getenv("TLG_VKB_PAR_WORKERS"); return e != nullptr ? std::clamp<u32>(static_cast<u32>(std::atoi(e)), 1, 4) : 2u; }();
     return n;
+}
+/// C8 owned arena (TLG_C8_OWNED_ARENA=1, default off): a native (pilot) spot or G-buffer instance takes no worker arena from the engine's frame ring at the
+/// hand-over: its constants are owned bytes (CB 12, the group's data: the description's ConstRanges, written once into the port's host ring by OwnedSlice /
+/// RowSlice with their D24 pins) and nothing of the native run writes the arena. A pilot that refuses before its first draw runs the legacy pass, which needs
+/// the arena: it is taken then, on the worker, from the same allocator (JsDevice_AllocFrameGarlic through its hook, under the frame allocator lock:
+/// FrameAllocLocked, the light / slot / skin rings' rule for allocations off the render thread), with the size the hand-over would have taken.
+bool C8OwnedArenaOn() {
+    static const bool on = [] { const char* e = std::getenv("TLG_C8_OWNED_ARENA"); return e != nullptr && e[0] == '1'; }();
+    return on && NativeDraw::FrameAllocIsLocked();
+}
+std::atomic<u64> c_owned_arena_skipped{0}, c_owned_arena_lazy{0}, c_owned_arena_lazy_failed{0};
+/// (worker) the arena of an instance whose hand-over left it out, before its legacy run
+void ParArenaLazy(ParTask& task) {
+    if (task.arena != nullptr || task.arena_lazy == 0) {
+        return;
+    }
+    const u64 bytes = std::exchange(task.arena_lazy, 0);
+    const u64 holder = R<u64>(Global(GlobalDeviceHolder));
+    task.arena = reinterpret_cast<u8*>(reinterpret_cast<u64(PS4_SYSV_ABI*)(u64, u64, u64)>(Global(FunctionAllocFrameGarlic))(R<u64>(holder + 0x10238), bytes, 0x100));
+    task.arena_size = task.arena != nullptr ? bytes : 0;
+    (task.arena != nullptr ? c_owned_arena_lazy : c_owned_arena_lazy_failed).fetch_add(1, std::memory_order_relaxed);
+    Core::C8::NoteAdapter(task.kind == 1 ? Core::C8::Pass::GBuffer : Core::C8::Pass::Spot, Core::C8::AdapterKind::FrameRing); // (a fallback instance's)
 }
 void ParTarget(Target& t, const ParTask& task, u32 index) {
     ParState& ps = PS();
@@ -13217,6 +13241,7 @@ void ParWorkG(ParTask& task, u32 index) {
         u64 rd;
         const u8* rs_object;
     } args{};
+    ParArenaLazy(task); // (C8 owned arena: a native instance's legacy run)
     ParTarget(args.t, task, index);
     args.t.moved_check = task.moved.get();
     args.plan = &plan;
@@ -13415,6 +13440,7 @@ void ParWork(ParTask& task, u32 index) {
         const u8* rs_object;
     } args{};
     Target& t = args.t;
+    ParArenaLazy(task); // (C8 owned arena: a native instance's legacy run)
     ParTarget(t, task, index);
     args.plan = &plan;
     args.rd = rd;
@@ -13552,7 +13578,7 @@ void ParPublish() {
     nlohmann::json out = {{"calls", ps.calls.load()}, {"passes", ps.passes.load()}, {"no_slot", ps.no_slot.load()}, {"copy_faults", ps.copy_faults.load()},
                           {"scan_faults", ps.scan_faults.load()}, {"worker_faults", ps.worker_faults.load()}, {"learn_frames", ps.learn_frames.load()}, {"g_held", ps.g_held.load()}, {"g_learn_asked", ps.g_learn_asked.load()},{"list_checked", ps.list_checked.load()}, {"cbs_frozen", ps.cbs_frozen.load()}, {"list_changed", ps.list_changed.load()},
                           {"views_off", ps.views_off.load()}, {"steps", ps.steps.load()}, {"drawn", ps.drawn.load()}, {"refused", ps.refused.load()},
-                          {"unlearned", ps.unlearned.load()}, {"rs_fail", ps.rs_fail.load()}, {"group_fail", ps.group_fail.load()}, {"arena_short", ps.arena_short.load()},
+                          {"unlearned", ps.unlearned.load()}, {"rs_fail", ps.rs_fail.load()}, {"group_fail", ps.group_fail.load()}, {"arena_short", ps.arena_short.load()}, {"c8_owned_arena_skipped_lazy_failed", {C8OwnedArenaOn(), c_owned_arena_skipped.load(), c_owned_arena_lazy.load(), c_owned_arena_lazy_failed.load()}},
                           {"worker_ms", static_cast<double>(ps.worker_ns.load()) / 1e6}, {"reasons", reasons},
                           {"groups_published", c_par_group_publish.load()}, {"moved_checked", ps.moved_checked.load()}, {"moved_cb", ps.moved_cb.load()}, {"moved_vb", ps.moved_vb.load()}, {"draw", NativeDraw::WorkerDrawStats()}};
     {
@@ -13816,9 +13842,16 @@ void ParSend(ParTask task) {
         W<s32>(rd + 0x14, R<s32>(rd + 0x14) + static_cast<s32>(tr));
     }
     const u64 bytes = std::clamp<u64>(ps.need[task.view].load(std::memory_order_relaxed) * 2, ParArenaMin, ParArenaMax);
-    const u64 holder = R<u64>(Global(GlobalDeviceHolder));
-    task.arena = reinterpret_cast<u8*>(reinterpret_cast<u64(PS4_SYSV_ABI*)(u64, u64, u64)>(Global(FunctionAllocFrameGarlic))(R<u64>(holder + 0x10238), bytes, 0x100));
-    task.arena_size = task.arena != nullptr ? bytes : 0;
+    if (task.c8_mode == 2 && C8OwnedArenaOn()) { // C8 owned arena: none for a native instance (taken on the worker if it falls back)
+        task.arena = nullptr;
+        task.arena_size = 0;
+        task.arena_lazy = bytes;
+        c_owned_arena_skipped.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        const u64 holder = R<u64>(Global(GlobalDeviceHolder));
+        task.arena = reinterpret_cast<u8*>(reinterpret_cast<u64(PS4_SYSV_ABI*)(u64, u64, u64)>(Global(FunctionAllocFrameGarlic))(R<u64>(holder + 0x10238), bytes, 0x100));
+        task.arena_size = task.arena != nullptr ? bytes : 0;
+    }
     // debug (TLG_VKB_PAR_INLINE=1): the worker's code runs here, on the engine's thread, without a placeholder (the worker's inputs without another thread)
     static const bool inline_run = [] { const char* e = std::getenv("TLG_VKB_PAR_INLINE"); return e != nullptr && e[0] == '1'; }();
     if (inline_run) {
@@ -14123,7 +14156,16 @@ bool ParKickG(u64 rd, u64 mode, u64 list, u64 args, u64 flags, u64 query_mode) {
             },
             &walk);
     }
+    // C8 native leaves (TLG_C8_NATIVE_LEAVES=1, G-buffer family on): PS SRV 60's view lookup (FUN_01c59060) answered natively where the render data exists and
+    // has no pending update (pilot), or the engine's answer compared with the native one (verify; W3's lookup counters); else the engine's (counted adapter)
+    bool b60_engine = true;
     {
+        namespace CC = Core::C8;
+        const bool leaves = c8 && C8NativeLeavesOn() && CC::Live();
+        std::optional<C8LookupScope> lookups; // (only with the leaves on: off, the lookup mode of the thread is not touched)
+        if (leaves) {
+            lookups.emplace(CC::PilotOn(CC::Pass::GBuffer), CC::VerifyOn(CC::Pass::GBuffer));
+        }
         struct B60 {
             u64 args, value;
         } b60{args, 0};
@@ -14135,6 +14177,7 @@ bool ParKickG(u64 rd, u64 mode, u64 list, u64 args, u64 flags, u64 query_mode) {
             },
             &b60);
         task.v_b60 = b60.value;
+        b60_engine = !lookups.has_value() || !t_c8_native_lookup || t_c8_lookup_native == 0;
     }
     task.rd = rd;
     task.kind = 1;
@@ -14176,11 +14219,15 @@ bool ParKickG(u64 rd, u64 mode, u64 list, u64 args, u64 flags, u64 query_mode) {
             }
             // the original calls this pass still makes on the render thread (adapters, per pass): the group publish (per published group batch), ParSend's ring
             // arena, the PS SRV 60 lookup
-            CC::NoteAdapter(CC::Pass::GBuffer, CC::AdapterKind::FrameRing);
+            if (!(c8_mode == 2 && C8OwnedArenaOn())) { // (C8 owned arena: a native instance takes none; a fallback's is counted on the worker)
+                CC::NoteAdapter(CC::Pass::GBuffer, CC::AdapterKind::FrameRing);
+            }
             if (published != 0) {
                 CC::NoteAdapter(CC::Pass::GBuffer, CC::AdapterKind::GroupPublish, published);
             }
-            CC::NoteAdapter(CC::Pass::GBuffer, CC::AdapterKind::ViewLookup); // (PS SRV 60's view, looked up once per pass on this thread, carried in the task)
+            if (b60_engine) {
+                CC::NoteAdapter(CC::Pass::GBuffer, CC::AdapterKind::ViewLookup); // (PS SRV 60's view, looked up once per pass on this thread, carried in the task)
+            }
         }
     }
     for (u32 c = 0; c < chunks; ++c) { // in order: each chunk's splice placeholder opens after the one before
@@ -14292,10 +14339,18 @@ bool ParKick(u64 rd, u64 desc, u32 view) {
                           .pass_index = 0};
             // the original calls this instance still makes on the render thread (adapters, per pass): A4h's clear, view constants and depth decompress around
             // the hook, the group publish (per published group batch), ParSend's worker ring arena
-            CC::NoteAdapter(CC::Pass::Spot, CC::AdapterKind::AtlasClear);
+            // (C8 native leaves, TLG_C8_NATIVE_LEAVES=1: A4h made the clear itself and leaves the decompress out; NativeRenderFrame::SpotNativeLeaves)
+            const u32 leaves = Core::NativeRenderFrame::SpotNativeLeaves();
+            if ((leaves & 1) == 0) {
+                CC::NoteAdapter(CC::Pass::Spot, CC::AdapterKind::AtlasClear);
+            }
             CC::NoteAdapter(CC::Pass::Spot, CC::AdapterKind::ViewConstants);
-            CC::NoteAdapter(CC::Pass::Spot, CC::AdapterKind::DecompressDepth);
-            CC::NoteAdapter(CC::Pass::Spot, CC::AdapterKind::FrameRing);
+            if ((leaves & 2) == 0) {
+                CC::NoteAdapter(CC::Pass::Spot, CC::AdapterKind::DecompressDepth);
+            }
+            if (!(task.c8_mode == 2 && C8OwnedArenaOn())) { // (C8 owned arena: a native instance takes none; a fallback's is counted on the worker)
+                CC::NoteAdapter(CC::Pass::Spot, CC::AdapterKind::FrameRing);
+            }
             if (published != 0) {
                 CC::NoteAdapter(CC::Pass::Spot, CC::AdapterKind::GroupPublish, published);
             }

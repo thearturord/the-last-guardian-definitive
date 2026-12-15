@@ -102,11 +102,14 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 #include <fmt/format.h>
 #include <nlohmann/json.hpp>
 
 #include "common/logging/log.h"
+#include "native/native_c8.h"
 #include "native/native_c_path.h"
+#include "native/native_device.h"
 #include "native/native_draw.h"
 #include "native/native_guest.h"
 #include "native/native_hooks.h"
@@ -119,6 +122,7 @@
 #include "native/native_presenter.h"
 #include "native/native_vkb_stream.h"
 #include "native/native_vkb.h"
+#include "native/native_vkb_objects.h"
 #include "native/native_vkb_work_census.h"
 
 namespace Core::NativeRenderFrame {
@@ -186,6 +190,47 @@ using ClearDepthFn = void(PS4_SYSV_ABI*)(u64, u64, u32, u32, float);
 using ViewConstantsFn = void(PS4_SYSV_ABI*)(u64, u64, u64, u32, float);
 using UpdateSubresourceFn = void(PS4_SYSV_ABI*)(u64, u64, u32, u64, u64, u32, u32);
 using DrawAutoFn = void(PS4_SYSV_ABI*)(u64, u32, u32);
+// C8 native leaves for the spot family (TLG_C8_NATIVE_LEAVES=1; A4h, render thread). The atlas clear: under the backend with the engine's PS4 work skipped
+// (Vkb::SkipEnginePs4), the engine's ClearDepthStencilView does exactly our Vulkan depth clear (the B11 mid hook at its + 6: NoteView of an unknown view, the clear
+// on the graphics queue, then the engine body is skipped); the leaf makes that clear itself. The depth decompress: under the same skip the engine's call is
+// skipped by its hook (measure_target_eliminate); the leaf does not call it. Pilot (spot in pilot): the leaves replace the calls; a clear the backend refuses
+// calls the engine as before. Verify / outcheck (spot): the engine calls run (the reference) and each is checked to have been only the skipped call: the
+// skip counter moved and the context's 0x13100 bytes did not change.
+thread_local u32 t_spot_native_leaves = 0;
+std::atomic<u64> leaf_clear_native{0}, leaf_clear_engine{0}, leaf_decompress_native{0}, leaf_clear_compared{0}, leaf_clear_differs{0},
+    leaf_decompress_compared{0}, leaf_decompress_differs{0};
+bool C8LeavesSwitch() {
+    static const bool on = [] { const char* e = std::getenv("TLG_C8_NATIVE_LEAVES"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+/// 0 none, 1 pilot (leaves replace the calls), 2 verify (the engine calls checked)
+u32 SpotLeafMode() {
+    namespace CC = Core::C8;
+    if (!C8LeavesSwitch() || !Core::Vkb::SkipEnginePs4() || !CC::Live()) {
+        return 0;
+    }
+    return CC::PilotOn(CC::Pass::Spot) ? 1 : CC::VerifyOn(CC::Pass::Spot) ? 2 : 0;
+}
+constexpr size_t LeafCtxBytes = 0x13100;
+/// verify: the engine call `call` ran as only the skipped call (true: the same as the native leaf)
+template <class Fn>
+bool LeafVerifyCall(u64 ctx, Core::Vkb::EngineCall skipped, Fn&& call) {
+    thread_local std::vector<u8> before;
+    before.resize(LeafCtxBytes);
+    std::memcpy(before.data(), reinterpret_cast<const void*>(ctx), LeafCtxBytes);
+    const u64 n0 = Core::Vkb::EngineCallSkippedCount(skipped);
+    call();
+    return Core::Vkb::EngineCallSkippedCount(skipped) != n0 && std::memcmp(before.data(), reinterpret_cast<const void*>(ctx), LeafCtxBytes) == 0;
+}
+/// pilot: the atlas clear as the B11 hook makes it (true: done; false: the backend refused it, the caller calls the engine)
+bool NativeAtlasClear(u64 dsv, float depth) {
+    const u64 id = R<u64>(dsv + 0x10);
+    if (Core::Vkb::ViewFormat(id) == vk::Format::eUndefined) {
+        Core::NativeDevice::NoteView(Core::NativeDevice::Kind::DepthStencilView, dsv, dsv + 0x40);
+    }
+    const Core::Vkb::QueueScope queue_scope{Core::Vkb::GraphicsQueue}; // issue 74, as the hook
+    return Core::Vkb::ClearDepthStencil(id, 1, depth, 0);
+}
 std::atomic<u64> exposure_frames{0}, exposure_map_failed{0}, exposure_no_entity{0};
 std::atomic<u32> exposure_last{0};
 constexpr u64 DefaultEnvTexture = 0x01c58e50, EntityTable = 0x02716248, EnvClassId = 0x0691f0a8, ExposureScale = 0x024f1504, ExposureLimit = 0x024f1508;
@@ -1011,7 +1056,26 @@ u64 PS4_SYSV_ABI ShadowAtlas(GuestHooks::MidContext* c) {
                     W<u8>(ctx + 0x44c8, 1);
                     W<u64>(ctx + 0x44d0, dsv);
                     W<u8>(ctx + 0x44d8, 1);
-                    reinterpret_cast<ClearDepthFn>(Global(ClearDepthStencil))(R<u64>(rd + 0x2d8), dsv, 1, 0, one);
+                    const u32 leaf_mode = SpotLeafMode();
+                    u32 native_leaves = 0;
+                    if (leaf_mode == 1 && NativeAtlasClear(dsv, one)) {
+                        native_leaves |= 1;
+                        leaf_clear_native.fetch_add(1, std::memory_order_relaxed);
+                    } else if (leaf_mode == 2) {
+                        const u64 c_ctx = R<u64>(rd + 0x2d8);
+                        const bool same = LeafVerifyCall(c_ctx, Core::Vkb::EngineCall::ClearDsv,
+                                                         [&] { reinterpret_cast<ClearDepthFn>(Global(ClearDepthStencil))(c_ctx, dsv, 1, 0, one); });
+                        leaf_clear_compared.fetch_add(1, std::memory_order_relaxed);
+                        leaf_clear_differs.fetch_add(same ? 0 : 1, std::memory_order_relaxed);
+                    } else {
+                        if (leaf_mode == 1) {
+                            leaf_clear_engine.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        reinterpret_cast<ClearDepthFn>(Global(ClearDepthStencil))(R<u64>(rd + 0x2d8), dsv, 1, 0, one);
+                    }
+                    if (leaf_mode == 1) {
+                        native_leaves |= 2; // (the decompress after the pass: decided now, so the hand-over can count it)
+                    }
                     if (R<u32>(view + 0x480) != 0) {
                         reinterpret_cast<ViewConstantsFn>(Global(ViewConstants))(rd + 0x2910, R<u64>(rd + 0x2d8), view, 0, R<float>(data + 4));
                         const u64 pass = sp + 0x240;
@@ -1027,11 +1091,23 @@ u64 PS4_SYSV_ABI ShadowAtlas(GuestHooks::MidContext* c) {
                         W<u32>(pass + 0x20, 3);
                         W<u64>(pass + 0x28, view);
                         if ((Core::TestDelay::SkipShadows() & 2) == 0) { // shadow bound (test only): the spot atlas z-pass not drawn
+                            t_spot_native_leaves = native_leaves;
                             reinterpret_cast<Call2>(Global(DrawZPass))(rd, pass);
+                            t_spot_native_leaves = 0;
                         }
                         atlas_zpasses.fetch_add(1, std::memory_order_relaxed);
                     }
-                    reinterpret_cast<Call2>(Global(DecompressDepth))(R<u64>(rd + 0x2d8), R<u64>(dsv + 0x30));
+                    if ((native_leaves & 2) != 0) {
+                        leaf_decompress_native.fetch_add(1, std::memory_order_relaxed); // (the engine's call would be skipped by its hook)
+                    } else if (leaf_mode == 2) {
+                        const u64 c_ctx = R<u64>(rd + 0x2d8);
+                        const bool same = LeafVerifyCall(c_ctx, Core::Vkb::EngineCall::TargetEliminate,
+                                                         [&] { reinterpret_cast<Call2>(Global(DecompressDepth))(c_ctx, R<u64>(dsv + 0x30)); });
+                        leaf_decompress_compared.fetch_add(1, std::memory_order_relaxed);
+                        leaf_decompress_differs.fetch_add(same ? 0 : 1, std::memory_order_relaxed);
+                    } else {
+                        reinterpret_cast<Call2>(Global(DecompressDepth))(R<u64>(rd + 0x2d8), R<u64>(dsv + 0x30));
+                    }
                 }
                 if ((data_flags & 0x400) != 0) {
                     mask |= 1u << slot;
@@ -1546,6 +1622,10 @@ u64 PS4_SYSV_ABI MotionHistory(GuestHooks::MidContext* c) {
     return Global(MotionHistoryEnd);
 }
 
+u32 SpotNativeLeaves() {
+    return t_spot_native_leaves;
+}
+
 nlohmann::json Report() {
     return {{"legacy", LegacyOn()},
             {"a4a_light_records", {{"frames", light_frames.load()}, {"records", light_records.load()}, {"map_failed", light_map_failed.load()}}},
@@ -1555,6 +1635,10 @@ nlohmann::json Report() {
             {"a4j_env_ping_pong", {{"frames", env_frames.load()}}},
             {"a4i_compute_list", {{"frames", list_frames.load()}, {"entries", list_entries.load()}, {"engine_frames", list_engine_frames.load()},
                                   {"missing_texture", list_missing_texture.load()}}},
+            {"a4h_c8_native_leaves", {{"clear_native_engine", {leaf_clear_native.load(), leaf_clear_engine.load()}},
+                                      {"decompress_native", leaf_decompress_native.load()},
+                                      {"verify_clear_compared_differs", {leaf_clear_compared.load(), leaf_clear_differs.load()}},
+                                      {"verify_decompress_compared_differs", {leaf_decompress_compared.load(), leaf_decompress_differs.load()}}}},
             {"a4h_shadow_atlas", {{"frames", atlas_frames.load()}, {"new_views", atlas_new_views.load()}, {"cached_views", atlas_cached_views.load()},
                                   {"z_passes", atlas_zpasses.load()}, {"border_quads", atlas_border_quads.load()}, {"atlas_full", atlas_full.load()}}},
             {"a4g_auto_exposure", {{"frames", exposure_frames.load()}, {"map_failed", exposure_map_failed.load()}, {"no_entity", exposure_no_entity.load()},

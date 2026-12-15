@@ -15573,6 +15573,9 @@ bool GraphicsLabelFence(u64 address) {
 u32 FrameAllocMark() {
     return FrameAllocMarkImpl();
 }
+bool FrameAllocIsLocked() {
+    return FrameAllocLocked();
+}
 void FrameAllocRewind(u32 mark) {
     FrameAllocRewindImpl(mark);
 }

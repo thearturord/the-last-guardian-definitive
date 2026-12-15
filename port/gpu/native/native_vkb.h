@@ -26,6 +26,8 @@ namespace Core::Vkb {
 [[nodiscard]] bool SkipEnginePs4();
 enum class EngineCall : u32 { ClearRtv, ClearDsv, CopyTexture, TargetEliminate, ClearQuad, HtileClear, FastClearEliminate, Count };
 void NoteEngineCallSkipped(EngineCall call);
+/// The calls of `call` skipped so far (any thread; C8 native leaves verify: the A4h clear / decompress was the engine call skipped, nothing more)
+[[nodiscard]] u64 EngineCallSkippedCount(EngineCall call);
 [[nodiscard]] nlohmann::json EngineCallsSkipped();
 
 /// Developer dumps (issue 36, log cause C): one-time notes and value dumps that print state for the developer at warning or error level (the scene slot groups'

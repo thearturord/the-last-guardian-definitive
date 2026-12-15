@@ -28,6 +28,10 @@ u64 PS4_SYSV_ABI AutoExposure(GuestHooks::MidContext* context);
 
 /// The spot shadow atlas (A4h): mid hook at 0x01c584e6, continues at 0x01c58df1 (the RenderScene call).
 u64 PS4_SYSV_ABI ShadowAtlas(GuestHooks::MidContext* context);
+/// C8 native leaves (TLG_C8_NATIVE_LEAVES=1 with the spot family in pilot): the A4h leaves the spot view whose Z pass runs now took natively (render thread, set
+/// around RenderDev_DrawZPass): bit 0 the atlas clear (our Vulkan depth clear, without the engine's ClearDepthStencilView), bit 1 the depth decompress (not
+/// called: the engine's call is skipped under the backend). The spot family's hand-over counts the adapters it still made from it.
+[[nodiscard]] u32 SpotNativeLeaves();
 /// Decoupling prototype (/test_delay?extra_frames=N, TLG_EXTRA_FRAMES): mid hook at the top of ps4render_ThreadMain's loop (0x01c54551, after SubmitAndFlip): while
 /// no new frame request is posted, up to N extra frames of the tick just flipped (RenderScene again, into the next back buffer) are submitted and presented.
 u64 PS4_SYSV_ABI ExtraFrames(GuestHooks::MidContext* context);
