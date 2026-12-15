@@ -166,6 +166,7 @@ struct Sample {
     std::shared_ptr<std::atomic<u8>> fill; ///< the reservation's fill state (null: taken before)
     u64 legacy{};      ///< r3g10: the legacy snapshot's handle (its Put may have run before its Take in stream order)
     u64 slot_diff{};   ///< r3g12: the legacy slot against the native slot (O::SnapshotDiff; 0: none)
+    u8 capture{}; ///< main r3.1: 0 unknown, 1 validated (L == R and end == N by hash), 2 not validated
     u64 pre_vs_legacy{}, pre_vs_end{};
     u64 end_vs_ao{}, legacy_vs_end{}; ///< main r3m1: diffs of the native-end snapshot (0: none)
     u32 rx{}, ry{}, rw{}, rh{}; ///< r3g13: the slot's rectangle the dual run changed (rw 0: the whole image)
@@ -442,6 +443,7 @@ void Tolerant(const O::PlaneView& v) {
                 if (!capture_ok) {
                     ++s.slot_diffs["unit_level:excluded_capture_not_validated"];
                 }
+                it->second.capture = capture_ok ? 1 : 2;
             }
             if (std::string_view{key} == "legacy_vs_end" && !sd.a_untaken && filled && capture_ok) { // (only captures equal to the stream's own R / N)
                 UnitStats& u = s.unit_level[static_cast<size_t>(it->second.control)];
@@ -479,6 +481,10 @@ void Tolerant(const O::PlaneView& v) {
     } else if (it->second.control != Control::RepeatNative && it->second.legacy != 0 && O::SnapshotPutRanUntaken(it->second.legacy)) {
         // r3g10: taken on the CPU, but the consumer's Put was recorded first: R ran over whatever the slot held (not the legacy contents): not a check
         it->second.aborted = true, it->second.why = "legacy_put_before_take";
+    }
+    // main r3.1 (review): a consumer comparison counts only on a stream-validated capture (RepeatNative needs none); unknown is not validated
+    if (rec.mask && !it->second.aborted && it->second.control != Control::RepeatNative && it->second.capture != 1) {
+        it->second.aborted = true, it->second.why = it->second.capture == 2 ? "capture_not_validated" : "capture_validation_unknown";
     }
     if (it->second.aborted) {
         ++s.skipped[it->second.why != nullptr ? fmt::format("compare_ignored_{}", it->second.why) : std::string{"compare_ignored"}];
@@ -1075,7 +1081,9 @@ void ConsumerDownstream(Consumer consumer, u32 index, u64 atlas_srv_view_id, std
     };
     // R: the consumer over the legacy slot (RepeatNative: over the native slot too)
     // (r3g13: only the slot's rectangle: everything else of the atlas stays the native snapshot's, the same for R and N)
-    if (!O::SnapshotPutRect(e.control == Control::RepeatNative || unit_level ? native_save : e.handle, e.dsv_view_id, true, 0, 0, e.rx, e.ry, e.rw, e.rh, queue, why)) {
+    // main r3.1 (review): R's input is the validated legacy capture L inside the slot rectangle, independent of the native side (the rest of the image is the
+    // slot at consumer time, which equals the native end: end_vs_ao 16/16 in r31h); only RepeatNative runs both over the native slot
+    if (!O::SnapshotPutRect(e.control == Control::RepeatNative ? native_save : e.handle, e.dsv_view_id, true, 0, 0, e.rx, e.ry, e.rw, e.rh, queue, why)) {
         fail("put_legacy_refused");
     } else if (!draw(ctx, false)) {
         fail("draw_failed_reference");

@@ -6484,9 +6484,15 @@ struct Check {
     std::array<u64, 2> attach_handle{};
     std::array<vk::Image, 2> attach_image{};
     std::array<bool, 2> attach_fresh{};
-    std::array<bool, 2> attach_done{}; ///< its copy was recorded (an aborted check never fills the Finish one)
+    std::array<bool, 2> attach_done{}; ///< its copy was recorded (an aborted check never fills the Finish one) (Reference: O().mutex)
+    // main r3.1 (r31h: 24 Reference attaches "unfilled" in early frames): the Reference copy job is prerecordable and the Finish one is not, so the Finish job
+    // can be recorded on the CPU before the Reference job (GPU order is unchanged). The L release then waits for the Reference recording. (O().mutex)
+    bool reference_put{};    ///< its Reference step was enqueued (Put)
+    bool release_deferred{}; ///< Finish / Abort recorded first: L is released when the Reference job records
+    u64 release_value{};
 };
 void ReleaseAttached(Check& c, u64 value); // (defined with the snapshots)
+void ReferenceAttachRecorded(Check& c);    // (defined with the snapshots)
 
 namespace {
 struct State {
@@ -6621,7 +6627,11 @@ void RecordStep(vk::CommandBuffer cmd, Check& c, Step step) {
             c.attach_fresh[which] = false;
         }
         cmd.copyImage(t.image, vk::ImageLayout::eGeneral, to, vk::ImageLayout::eGeneral, WholeCopy(t, true));
-        c.attach_done[which] = true;
+        if (which == 0) {
+            ReferenceAttachRecorded(c); // (under the outcheck mutex: the Finish job may record on another thread)
+        } else {
+            c.attach_done[1] = true;
+        }
     };
 
     for (size_t i = 0; i < c.targets.size(); ++i) {
@@ -6801,6 +6811,11 @@ struct CopyJob final : Job {
 };
 
 void Put(Check& c, Step step) {
+    if (step == Step::Reference) {
+        State& s0 = O();
+        std::scoped_lock lock{s0.mutex};
+        c.reference_put = true; // main r3.1
+    }
     const Core::Vkb::QueueScope queue{c.meta.queue}; // issue 74: the pass's queue (the job takes it where it is made): the device context's, or an async family's
     auto job = std::make_unique<CopyJob>(&c, step);
     job->work = Work::Other;
@@ -7518,12 +7533,18 @@ u64 next_snap = 1;          ///< (O().mutex)
 } // namespace
 std::atomic<u64> c_attach_unfilled{0};
 std::array<std::atomic<u64>, 2> c_attach_unfilled_by{}; ///< 0: Reference (L), 1: Finish (native end)
-std::atomic<u64> c_attach_ref_before{0}; ///< a Reference step recorded while its check had no L attached yet
+std::atomic<u64> c_attach_ref_before{0};
+std::atomic<u64> c_attach_deferred{0}, c_attach_late_recorded{0}; ///< main r3.1: L releases deferred to a Reference job recorded after Finish; done ///< a Reference step recorded while its check had no L attached yet
 void ReleaseAttached(Check& c, u64 value) {
     State& s = O();
     std::scoped_lock lock{s.mutex};
     for (u32 w = 0; w < 2; ++w) {
         if (c.attach_handle[w] == 0) {
+            continue;
+        }
+        if (w == 0 && !c.attach_done[0] && c.reference_put) { // main r3.1: the Reference job is still to be recorded (prerecordable): release it then
+            c.release_deferred = true, c.release_value = value;
+            c_attach_deferred.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
         if (auto it = snaps.find(c.attach_handle[w]); it != snaps.end()) {
@@ -7537,6 +7558,21 @@ void ReleaseAttached(Check& c, u64 value) {
         }
         c.attach_handle[w] = 0, c.attach_image[w] = vk::Image{};
     }
+}
+void ReferenceAttachRecorded(Check& c) {
+    State& s = O();
+    std::scoped_lock lock{s.mutex};
+    c.attach_done[0] = true;
+    if (!c.release_deferred) {
+        return;
+    }
+    if (auto it = snaps.find(c.attach_handle[0]); it != snaps.end()) { // (the Finish value bounds it: the Reference copy runs before Finish on the GPU)
+        it->second.last_value = std::max(it->second.last_value, c.release_value);
+        --it->second.pending;
+    }
+    c.release_deferred = false;
+    c.attach_handle[0] = 0, c.attach_image[0] = vk::Image{};
+    c_attach_late_recorded.fetch_add(1, std::memory_order_relaxed);
 }
 bool AttachSnapshot(Check* c, bool at_finish, u64 handle, const char*& why) {
     State& s = O();
@@ -8224,7 +8260,7 @@ nlohmann::json SnapshotReport() {
     FreeSnaps(s);
     return {{"taken", c_snap_taken.load()}, {"put", c_snap_put.load()}, {"refused", c_snap_refused.load()}, {"freed", c_snap_freed.load()},
             {"reserved", c_snap_reserved.load()}, {"put_untaken", c_snap_put_untaken.load()}, {"depth_clears", c_snap_cleared.load()},
-            {"live", snaps.size()}, {"jobs_not_recorded", c_snap_unrecorded.load()}, {"probes", c_probe_made.load()}, {"probes_refused", c_probe_refused.load()}, {"attach_unfilled", c_attach_unfilled.load()}, {"attach_unfilled_reference", c_attach_unfilled_by[0].load()}, {"attach_unfilled_finish", c_attach_unfilled_by[1].load()}};
+            {"live", snaps.size()}, {"jobs_not_recorded", c_snap_unrecorded.load()}, {"probes", c_probe_made.load()}, {"probes_refused", c_probe_refused.load()}, {"attach_unfilled", c_attach_unfilled.load()}, {"attach_unfilled_reference", c_attach_unfilled_by[0].load()}, {"attach_unfilled_finish", c_attach_unfilled_by[1].load()}, {"attach_release_deferred", c_attach_deferred.load()}, {"attach_reference_recorded_after_finish", c_attach_late_recorded.load()}};
 }
 
 } // namespace Outcheck
