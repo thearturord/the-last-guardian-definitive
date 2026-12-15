@@ -614,6 +614,13 @@ void SnapshotDrop(u64 handle);
 [[nodiscard]] bool SnapshotTakeInto(u64 handle, u64 view_id, bool depth, u32 queue, const char*& why);
 /// The depth aspect of `view_id`'s image cleared to `depth` (a verification control; a stream job on `queue`)
 [[nodiscard]] bool ImageClearDepth(u64 view_id, float depth, u32 queue, const char*& why);
+/// (P, r3p8) A one-texel probe of an engine depth view's image: a stream job (here, on `queue`) copies one texel of its depth plane into a host buffer;
+/// (fx, fy): its position as fractions of the extent in 1/65536 (32768, 32768: the centre).
+/// The verification's self-check that a Put / clear reached the image the consumer reads. 0: refused (`why`).
+[[nodiscard]] u64 ImageProbeTexel(u64 view_id, u32 fx, u32 fy, u32 queue, const char*& why);
+enum class ProbeState : u8 { Pending, Ready, Lost };
+/// The probe's 32 bits once the GPU passed its copy (Ready); Lost: the slot was reused (more than 256 probes in flight) or the handle is unknown
+[[nodiscard]] ProbeState ImageProbeResult(u64 handle, u32& bits);
 [[nodiscard]] nlohmann::json SnapshotReport();
 } // namespace Outcheck
 

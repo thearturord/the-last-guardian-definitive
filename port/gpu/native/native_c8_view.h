@@ -200,6 +200,7 @@ struct SpotViewInput {
     SideEffects effects{};
     u32 unproven{0};
     u64 bytes_hash{0}; ///< Hash of the published content (InputHash) taken at publication
+    u64 view_cb_object{0}; ///< (r3p8) the per-view constants buffer object at publication (rd+0x2910+0x2b0; identity only: the outcheck's matrix control)
 };
 [[nodiscard]] u64 InputHash(const SpotViewInput& in);
 
@@ -254,6 +255,9 @@ void NoteSceneDrawEnd(u64 fd);
 /// Verify classification: is `range_hash` (Core::C8 canonical range hash: Hash64 over [u32 size][bytes]) the bytes of a version of (light, group) filled
 /// in a later epoch than `epoch` (the published one)? True: the reference bound a newer material version (the legacy N+1 race), not a wrong candidate.
 [[nodiscard]] bool NewerMaterialMatches(u64 light, u32 group, u64 epoch, u64 range_hash);
+/// (P, r3p8) Bytes of another stored version of (light, group) than the frame of `epoch` selects: `newer` the newest filled after it (the legacy N+1
+/// binding: the outcheck's material control), else any stored version with different bytes (the verify negatives). False: none.
+[[nodiscard]] bool OtherMaterialBytes(u64 light, u32 group, u64 epoch, bool newer, std::vector<u8>& out);
 /// Stage load / reload / teardown: every published input and stored version of the old load becomes stale
 void CancelLoad();
 [[nodiscard]] u64 LoadEpoch();

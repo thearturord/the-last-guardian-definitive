@@ -7567,8 +7567,11 @@ bool SnapshotTakeInto(u64 handle, u64 view_id, bool depth, u32 queue, const char
     {
         std::scoped_lock lock{s.mutex};
         const auto it = snaps.find(handle);
-        if (it == snaps.end() || it->second.dropped || it->second.taken) {
-            why = "reservation_unknown";
+        // (P, r3p8) a reservation the consumer already used and dropped is still filled while its entry lives: the light mask runs on the render thread
+        // and can reach its Put and drop on the CPU before the worker reaches this (sv7ds: reservation_unknown 62, legacy_not_taken 186); the Put job sits
+        // later in stream order than this Take, so filling it now still serves that Put. Only a freed entry (gone from `snaps`) or a second fill is refused.
+        if (it == snaps.end() || it->second.taken) {
+            why = it == snaps.end() ? "reservation_freed" : "reservation_taken_twice";
             c_snap_refused.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
@@ -7661,13 +7664,101 @@ void SnapshotDrop(u64 handle) {
     }
     FreeSnaps(s);
 }
+// ------------------------------------------------------------------------------------------------ (P, r3p8) one-texel probes of an engine image
+namespace {
+constexpr u32 ProbeSlots = 256;
+struct ProbeRing {
+    VkBuffer buffer{VK_NULL_HANDLE};
+    VmaAllocation allocation{};
+    const u8* mapped{};
+    std::array<u64, ProbeSlots> value{};  ///< the timeline value of the slot's copy (0: not recorded yet)
+    std::array<u64, ProbeSlots> handle{}; ///< the probe handle that owns the slot
+    u64 next{1};
+} probes; ///< (O().mutex)
+std::atomic<u64> c_probe_made{0}, c_probe_refused{0};
+struct ProbeJob final : Job {
+    Saved t;
+    u32 x{}, y{}, slot{};
+    u64 handle{};
+    void Run(vk::CommandBuffer cmd) override {
+        Hazard(cmd, {ImageUse(t.image, false)});
+        const vk::BufferImageCopy region{.bufferOffset = u64{slot} * 16, .bufferRowLength = 0, .bufferImageHeight = 0,
+                                         .imageSubresource = {vk::ImageAspectFlagBits::eDepth, t.mip, t.layer, 1},
+                                         .imageOffset = {static_cast<s32>(x), static_cast<s32>(y), 0}, .imageExtent = {1, 1, 1}};
+        cmd.copyImageToBuffer(t.image, vk::ImageLayout::eGeneral, vk::Buffer{probes.buffer}, region);
+        HostBarrier(cmd);
+        const u64 value = RecordingValue();
+        State& s = O();
+        std::scoped_lock lock{s.mutex};
+        if (probes.handle[slot] == handle) {
+            probes.value[slot] = value;
+        }
+    }
+};
+} // namespace
+u64 ImageProbeTexel(u64 view_id, u32 fx, u32 fy, u32 queue, const char*& why) {
+    State& s = O();
+    if (instance == nullptr || !Ready()) {
+        why = "stream_not_ready";
+        c_probe_refused.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    Saved t;
+    if (!Describe(Target{.view_id = view_id, .depth = true}, t, why) || t.is_buffer) {
+        c_probe_refused.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    auto job = std::make_unique<ProbeJob>();
+    {
+        std::scoped_lock lock{s.mutex};
+        if (probes.buffer == VK_NULL_HANDLE) {
+            const VkBufferCreateInfo bci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = ProbeSlots * 16, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+            VmaAllocationCreateInfo alloc{};
+            alloc.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+            alloc.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+            VmaAllocationInfo info{};
+            if (vmaCreateBuffer(instance->GetAllocator(), &bci, &alloc, &probes.buffer, &probes.allocation, &info) != VK_SUCCESS || info.pMappedData == nullptr) {
+                probes.buffer = VK_NULL_HANDLE;
+                why = "probe_buffer_failed";
+                c_probe_refused.fetch_add(1, std::memory_order_relaxed);
+                return 0;
+            }
+            probes.mapped = static_cast<const u8*>(info.pMappedData);
+        }
+        const u64 handle = probes.next++;
+        const u32 slot = static_cast<u32>(handle % ProbeSlots);
+        probes.handle[slot] = handle, probes.value[slot] = 0;
+        const u32 x = static_cast<u32>((u64{std::min<u32>(fx, 0xffff)} * t.width) >> 16), y = static_cast<u32>((u64{std::min<u32>(fy, 0xffff)} * t.height) >> 16);
+        job->t = t, job->x = std::min(x, t.width - 1), job->y = std::min(y, t.height - 1), job->slot = slot, job->handle = handle;
+    }
+    const u64 handle = job->handle;
+    const Core::Vkb::QueueScope scope{queue};
+    job->work = Work::Other;
+    job->no_prerecord = true;
+    Enqueue(std::move(job));
+    c_probe_made.fetch_add(1, std::memory_order_relaxed);
+    return handle;
+}
+ProbeState ImageProbeResult(u64 handle, u32& bits) {
+    State& s = O();
+    std::scoped_lock lock{s.mutex};
+    const u32 slot = static_cast<u32>(handle % ProbeSlots);
+    if (handle == 0 || probes.handle[slot] != handle) {
+        return ProbeState::Lost;
+    }
+    if (probes.value[slot] == 0 || CompletedValue() < probes.value[slot]) {
+        return ProbeState::Pending;
+    }
+    std::memcpy(&bits, probes.mapped + u64{slot} * 16, 4);
+    return ProbeState::Ready;
+}
 nlohmann::json SnapshotReport() {
     State& s = O();
     std::scoped_lock lock{s.mutex};
     FreeSnaps(s);
     return {{"taken", c_snap_taken.load()}, {"put", c_snap_put.load()}, {"refused", c_snap_refused.load()}, {"freed", c_snap_freed.load()},
             {"reserved", c_snap_reserved.load()}, {"put_untaken", c_snap_put_untaken.load()}, {"depth_clears", c_snap_cleared.load()},
-            {"live", snaps.size()}, {"jobs_not_recorded", c_snap_unrecorded.load()}};
+            {"live", snaps.size()}, {"jobs_not_recorded", c_snap_unrecorded.load()}, {"probes", c_probe_made.load()}, {"probes_refused", c_probe_refused.load()}};
 }
 
 } // namespace Outcheck

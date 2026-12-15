@@ -4377,6 +4377,8 @@ struct C8OutcheckConfig {
     /// C8 rev3 (spot view outcheck, TLG_C8_OUTCHECK_CONTROL=swap): the swap-slot control: every fourth sampled check draws the plan into the OTHER atlas
     /// slot's depth view (drawn before that slot's own clear in A4h order), so the checked slot keeps its saved pre-state: caught iff the pass changes a texel
     bool swap{false};
+    /// (r3p8, review H3) TLG_C8_OUTCHECK_CONTROL=material: the S1 view's N+1 material control (the alpha-tested casters bind the newer stored version)
+    bool material{false};
 };
 constexpr u64 C8OutcheckAAView = 0x10000; // (an A/A check's Meta.view: the family's key | this)
 const C8OutcheckConfig& C8OC() {
@@ -4391,6 +4393,7 @@ const C8OutcheckConfig& C8OC() {
         c.every_control = c.control && k[0] == '4';
         c.aa = k != nullptr && std::strcmp(k, "aa") == 0;
         c.swap = k != nullptr && std::strcmp(k, "swap") == 0;
+        c.material = k != nullptr && std::strcmp(k, "material") == 0;
         Core::C8::SetOutcheckReport(&Core::Vkb::Stream::Outcheck::Report);
         return c;
     }();
@@ -13353,6 +13356,10 @@ struct ParTask {
     bool view_oc_keep_legacy{false};
     bool view_oc_verify_frame{false}; ///< the check was forced by a C8v downstream / final-image frame (Meta.view carries 0x40000 then)
     Core::C8::Verify::SpotDecision view_verify{}; ///< C8v (revision after sv4ds): decided at the kick (want, control, keep_legacy, the snapshot reservation)
+    u8 view_oc_kind{0};                                                    ///< (r3p8) the slot outcheck's control kind (SpotOcKind), decided at its Begin
+    s32 view_oc_removed{-1};                                               ///< (r3p8) RemoveCaster: the planned draw left out
+    std::shared_ptr<std::vector<Core::Vkb::Graphics::DrawDesc>> view_oc_draws; ///< (r3p8) ViewMatrix / MaterialN1: the changed copy of the plan's draws
+    std::shared_ptr<Core::C8::View::ViewPlan> view_late_plan;             ///< (r3p8, H2) a sampled pilot unit's plan, kept for the late shadow recording
 };
 struct ParState {
     std::mutex m;
@@ -13890,9 +13897,22 @@ struct SpotViewState {
     std::atomic<u64> assigned_at_kick{0}, requeued_to_chosen{0}, recorded_on_chosen{0};
     std::array<std::atomic<u64>, 4> assigned_to{}, recorded_by{}; ///< the spread: units the graph assigned to / committed on each par worker
     std::atomic<u64> oc_seen{0}, oc_sampled{0}, oc_controls{0}, oc_swap{0}, oc_native_draws{0}, oc_finished{0}, oc_aborted{0};
+    // (r3p8, review H3) the S1 slot outcheck's controls by kind (SpotOcKind): applied (Meta.control set, the native unit changed) or not applicable (the check
+    // then runs as a normal check, counted here with its reason)
+    std::array<std::atomic<u64>, 8> oc_kind_applied{}, oc_kind_not_applicable{};
+    // (r3p8, review M1 / M6) coverage from what ran, and partial units
+    std::atomic<u64> published_nonempty{0}, checked_views{0}, partial_effects_applied{0};
+    // (r3p8, review H2) the late shadow recording of kept units: canonical records and staged outcomes N presents after the commit
+    std::atomic<u64> late_units{0}, late_records_equal{0}, late_records_differ{0}, late_stage_unavailable{0}, late_stage_recorded{0}, late_stage_rejected{0},
+        late_stage_dropped{0}, late_stage_jobs_discarded{0};
+    // (r3p8, review M2) in-game mutation negatives through verify's DescribeNative / Compare path (TLG_C8_VIEW_NEGATIVES=1)
+    std::array<std::atomic<u64>, 8> neg_caught{}, neg_missed{}, neg_not_applicable{};
+    std::atomic<u64> neg_views{0}, neg_baseline_equal{0}, neg_baseline_differs{0};
     std::mutex mutex;
     std::deque<nlohmann::json> samples; ///< the last raw first-mismatches (verify)
     std::deque<nlohmann::json> oc_instances; ///< the last slot outchecks with their control decisions and the same view's verify findings
+    std::map<std::string, u64> oc_not_applicable_why; ///< (r3p8) why a control did not apply
+    std::map<std::string, u64> late_diff_fields, late_rejected_why; ///< (r3p8, H2) the late records' first differing field; the late stage's refusals
 };
 SpotViewState& SVS() {
     static SpotViewState s;
@@ -14044,6 +14064,7 @@ bool SpotViewKick(ParTask& task, u64 rd, u64 desc, u64 ctx, u32 view, u8 mode) {
         sv.empty.fetch_add(1, std::memory_order_relaxed); // (nothing to draw: the legacy run is as cheap; not a native unit)
         return false;
     }
+    sv.published_nonempty.fetch_add(1, std::memory_order_relaxed); // (review M1: coverage is quoted from declared / committed / checked, not from this)
     task.view_mode = mode;
     task.view_input = input;
     task.view_culled = culled;
@@ -14059,6 +14080,9 @@ bool SpotViewKick(ParTask& task, u64 rd, u64 desc, u64 ctx, u32 view, u8 mode) {
         task.view_kick_present = Core::DebugServer::PresentCount();
         task.view_epoch_at_kick = CV::MaterialEpochNow();
         task.view_delay = SpotViewDelayFlips() != 0 && (sv.declared.load(std::memory_order_relaxed) % SpotViewDelayEvery()) == 0;
+        if (task.view_delay) {
+            task.view_late_plan = std::make_shared<CV::ViewPlan>(*vplan); // (review H2: the plan itself, for the late shadow recording; DeclareView moves vplan)
+        }
         Gr::Refusal refusal{};
         Gr::Ticket t;
         {
@@ -14106,11 +14130,22 @@ bool SpotViewKick(ParTask& task, u64 rd, u64 desc, u64 ctx, u32 view, u8 mode) {
 }
 
 /// The E1-E3 effects of a committed unit (the legacy path's engine-visible leftovers), once, at the boundary (outside the producer's guard)
-void SpotViewEffects(const Core::C8::View::SpotViewInput& in) {
+/// `prefix`: the draws of the unit that reached the stream (all: ~0u). A partial unit (review M6) gets E1 for its committed prefix; E2 (last-use stamps) and E3
+/// (the variant stores) are applied whole: a stamp on an object of the omitted tail only delays its reuse, and a variant store writes the value the engine's
+/// own loop would have written.
+void SpotViewEffects(const Core::C8::View::SpotViewInput& in, u32 prefix = ~0u) {
     ParState& ps = PS();
-    ps.pend_draws.fetch_add(in.effects.draws, std::memory_order_relaxed);
-    ps.pend_triangles.fetch_add(in.effects.triangles, std::memory_order_relaxed);
-    ps.drawn.fetch_add(in.effects.draws, std::memory_order_relaxed);
+    u32 draws = in.effects.draws;
+    s64 triangles = in.effects.triangles;
+    if (prefix < in.casters.size()) {
+        draws = prefix, triangles = 0;
+        for (u32 i = 0; i < prefix; ++i) {
+            triangles += in.casters[i].triangles;
+        }
+    }
+    ps.pend_draws.fetch_add(draws, std::memory_order_relaxed);
+    ps.pend_triangles.fetch_add(triangles, std::memory_order_relaxed);
+    ps.drawn.fetch_add(draws, std::memory_order_relaxed);
     const Core::C8::View::SideEffects* e = &in.effects;
     (void)NativeDraw::GuardedCall(
         [](void* p) {
@@ -14126,8 +14161,8 @@ void SpotViewEffects(const Core::C8::View::SpotViewInput& in) {
         },
         const_cast<Core::C8::View::SideEffects*>(e));
     C8S().view_tasks[1].fetch_add(1, std::memory_order_relaxed);
-    C8S().view_draws[1].fetch_add(in.effects.draws, std::memory_order_relaxed);
-    C8S().view_triangles[1].fetch_add(static_cast<u64>(in.effects.triangles), std::memory_order_relaxed);
+    C8S().view_draws[1].fetch_add(draws, std::memory_order_relaxed);
+    C8S().view_triangles[1].fetch_add(static_cast<u64>(triangles), std::memory_order_relaxed);
 }
 
 /// TLG_C8_VIEW_DELAY_FLIPS=N (default 0: off): the delayed-worker test without holding the stream. A sampled pilot unit (1 in TLG_C8_VIEW_DELAY_EVERY, default
@@ -14146,6 +14181,8 @@ u64 SpotViewDelayEvery() {
 struct SpotViewDelayed {
     std::shared_ptr<const Core::C8::View::SpotViewInput> input;
     u64 plan_hash{}, kick_present{}, epoch_at_kick{};
+    std::shared_ptr<Core::C8::View::ViewPlan> plan;                ///< (H2) the unit's plan
+    std::shared_ptr<std::vector<Core::C8::DrawRecord>> at_commit; ///< (H2) its draws' canonical records taken right after the commit
 };
 struct SpotViewDelayQueue {
     std::mutex m;
@@ -14159,11 +14196,60 @@ SpotViewDelayQueue& SVDQ() {
 void SpotViewDelayKeep(const ParTask& task, u64 epoch_at_kick) {
     SpotViewDelayQueue& q = SVDQ();
     std::scoped_lock lock{q.m};
-    if (q.pending.size() >= 64) {
+    if (q.pending.size() >= 16) {
         SVS().delay_dropped.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    q.pending.push_back({task.view_input, task.view_plan_hash, task.view_kick_present, epoch_at_kick});
+    SpotViewDelayed d{task.view_input, task.view_plan_hash, task.view_kick_present, epoch_at_kick, task.view_late_plan, nullptr};
+    if (d.plan != nullptr) { // (H2) the canonical records of the committed unit's draws, as the backend resolves them now (resolved handles, generations, bytes)
+        d.at_commit = std::make_shared<std::vector<Core::C8::DrawRecord>>(d.plan->draws.size());
+        for (size_t i = 0; i < d.plan->draws.size(); ++i) {
+            (void)Core::Vkb::Graphics::DescribeNative(d.plan->draws[i].desc, (*d.at_commit)[i]);
+        }
+    }
+    q.pending.push_back(std::move(d));
+}
+/// (review H2) The late shadow recording of a kept unit, N presents after its commit, while the producers advanced: (1) its draws' canonical records again
+/// (DescribeNative: the backend's live resolution of every named object, its generation and the bytes it binds), compared with those taken at the commit, by
+/// field; a difference at the same generation is a live read the publication missed. (2) the unit recorded again into a private stage (StageBegin, its
+/// DrawNativeEx steps, StageDiscard): the outcomes say whether the recorder can still record it from the kept input; nothing reaches the stream.
+void SpotViewLateRecord(Core::C8::View::ViewPlan& plan, const std::vector<Core::C8::DrawRecord>& at_commit) {
+    namespace G = Core::Vkb::Graphics;
+    SpotViewState& sv = SVS();
+    sv.late_units.fetch_add(1, std::memory_order_relaxed);
+    Core::C8::PassRecord a, b;
+    for (size_t i = 0; i < plan.draws.size() && i < at_commit.size(); ++i) {
+        Core::C8::DrawRecord now;
+        (void)G::DescribeNative(plan.draws[i].desc, now);
+        if (Core::C8::SameContent(at_commit[i], now)) {
+            sv.late_records_equal.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        sv.late_records_differ.fetch_add(1, std::memory_order_relaxed);
+        a.draws.assign(1, at_commit[i]), b.draws.assign(1, now);
+        a.draws[0].ordinal = b.draws[0].ordinal = 0;
+        a.draws[0].frame = b.draws[0].frame, a.draws[0].view = b.draws[0].view, a.draws[0].epoch = b.draws[0].epoch, a.draws[0].pass_index = b.draws[0].pass_index;
+        const Core::C8::Mismatch m = Core::C8::Compare(a, b);
+        std::scoped_lock lock{sv.mutex};
+        sv.late_diff_fields[m ? m.field : "content"] += 1;
+    }
+    Core::Vkb::Graphics::FlushBatch(); // (the render thread's open batch goes to the stream first: the stage holds only this unit's jobs)
+    if (!Core::Vkb::Stream::StageBegin()) {
+        sv.late_stage_unavailable.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const G::Site site{.ghidra = SpotIndexedSite, .family = static_cast<u8>(Core::C8::Pass::Spot)};
+    for (const auto& pd : plan.draws) {
+        const G::DrawResult r = G::DrawNativeEx(pd.desc, site);
+        (r.outcome == G::DrawOutcome::Recorded ? sv.late_stage_recorded : r.outcome == G::DrawOutcome::Dropped ? sv.late_stage_dropped : sv.late_stage_rejected)
+            .fetch_add(1, std::memory_order_relaxed);
+        if (r.outcome == G::DrawOutcome::Rejected) {
+            std::scoped_lock lock{sv.mutex};
+            sv.late_rejected_why[C8WhyName(r.why)] += 1;
+        }
+    }
+    Core::Vkb::Graphics::FlushBatch(); // (into the stage)
+    sv.late_stage_jobs_discarded.fetch_add(Core::Vkb::Stream::StageDiscard(), std::memory_order_relaxed);
 }
 /// The delayed builder: every kept input N presents old or older is rebuilt and checked (render thread, at the kick)
 void SpotViewDelayRun() {
@@ -14202,6 +14288,9 @@ void SpotViewDelayRun() {
         // stale: a newer unit of the slot committed meanwhile (or the load changed): recording this one now must be refused
         const CV::AdmitWhy admit = CV::Admit(*d.input);
         (admit != CV::AdmitWhy::Ok ? sv.delay_refused_stale : sv.delay_admitted_still_current).fetch_add(1, std::memory_order_relaxed);
+        if (d.plan != nullptr && d.at_commit != nullptr) {
+            SpotViewLateRecord(*d.plan, *d.at_commit);
+        }
     }
 }
 thread_local bool t_par_worker_main = false;        ///< this thread is a par worker's main loop (a task can be routed to another worker from here)
@@ -14264,6 +14353,8 @@ bool SpotViewPilot(ParTask& task, u32 index) {
     }
     if (r.status == Gr::RecordStatus::Partial) {
         sv.partial_tail_omitted.fetch_add(r.tail_omitted, std::memory_order_relaxed); // (fail closed: the graph blocked the path; no replay)
+        SpotViewEffects(*task.view_input, r.recorded); // (review M6: the committed prefix's effects; never the legacy run)
+        sv.partial_effects_applied.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
     sv.fallback_legacy.fetch_add(1, std::memory_order_relaxed); // FailedClean, Refused, Cancelled, NotReady: nothing reached the stream
@@ -14359,6 +14450,97 @@ const char* SpotViewClassify(const Core::C8::View::SpotViewInput& in, const Core
     return structure || !any ? "structure" : material_only ? (all_n1 ? "material_n1" : "material_other") : other;
 }
 
+/// (review M2) TLG_C8_VIEW_NEGATIVES=1 (verify mode): on every 8th view whose verify was fully equal, private copies of its published input are mutated, planned,
+/// described and compared with the same reference records through the real comparator (Core::C8::Compare). Each mutation must produce a raw mismatch.
+constexpr const char* SpotNegNames[] = {"wrong_constant", "reorder", "missing_caster", "wrong_range", "wrong_version"};
+bool SpotViewNegativesOn() {
+    static const bool on = [] { const char* e = std::getenv("TLG_C8_VIEW_NEGATIVES"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+void SpotViewNegatives(const Core::C8::View::SpotViewInput& in, const Core::C8::PassRecord& ref) {
+    namespace CV = Core::C8::View;
+    SpotViewState& sv = SVS();
+    // the baseline: the unmutated input through the same path must compare equal, else a "caught" would prove nothing
+    {
+        thread_local CV::ViewPlan base_plan;
+        Core::C8::PassRecord base;
+        base.id = ref.id;
+        if (CV::BuildSpotPlan(in, base_plan).ok) {
+            for (const CV::PlannedDraw& pd : base_plan.draws) {
+                (void)Core::Vkb::Graphics::DescribeNative(pd.desc, base.AddDraw());
+            }
+        }
+        if (Core::C8::Compare(ref, base)) {
+            sv.neg_baseline_differs.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        sv.neg_baseline_equal.fetch_add(1, std::memory_order_relaxed);
+    }
+    for (u32 kind = 0; kind < std::size(SpotNegNames); ++kind) {
+        CV::SpotViewInput m = in; // (a private copy: the published input is never touched)
+        bool applied = false;
+        switch (kind) {
+        case 0:
+            for (CV::BufferBytes& b : m.constants) {
+                if (b.source == CV::ConstSource::PassObject && b.bytes.size() > 0x24) {
+                    b.bytes[0x20] ^= 0x01; // (a world-matrix byte of one object)
+                    applied = true;
+                    break;
+                }
+            }
+            break;
+        case 1:
+            for (size_t i = 1; i < m.casters.size() && !applied; ++i) {
+                if (m.casters[i].first != m.casters[0].first || m.casters[i].count != m.casters[0].count || m.casters[i].vs.id != m.casters[0].vs.id) {
+                    std::swap(m.casters[0], m.casters[i]);
+                    applied = true;
+                }
+            }
+            break;
+        case 2:
+            if (!m.casters.empty()) {
+                m.casters.pop_back();
+                applied = true;
+            }
+            break;
+        case 3:
+            for (CV::SpotCaster& c : m.casters) {
+                if (c.kind == 2) {
+                    c.args_offset += 0x18;
+                    applied = true;
+                    break;
+                }
+            }
+            break;
+        case 4:
+            for (CV::BufferBytes& b : m.constants) {
+                std::vector<u8> other;
+                if (b.source == CV::ConstSource::Material && CV::OtherMaterialBytes(b.owner, 0, b.epoch, false, other) && other.size() == b.bytes.size()) {
+                    b.bytes = std::move(other); // (another stored version of the same light: identity fields unchanged)
+                    applied = true;
+                    break;
+                }
+            }
+            break;
+        }
+        if (!applied) {
+            sv.neg_not_applicable[kind].fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        thread_local CV::ViewPlan plan;
+        if (!CV::BuildSpotPlan(m, plan).ok) {
+            sv.neg_not_applicable[kind].fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        Core::C8::PassRecord cand;
+        cand.id = ref.id;
+        for (const CV::PlannedDraw& pd : plan.draws) {
+            (void)Core::Vkb::Graphics::DescribeNative(pd.desc, cand.AddDraw());
+        }
+        (Core::C8::Compare(ref, cand) ? sv.neg_caught : sv.neg_missed)[kind].fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 /// Verify (and outcheck), after the legacy run: the plan's draws described and compared raw with the reference's records. Records are paired by plan step
 /// (both scans walk the same list copy; the reference's steps come from Generate's observer), so one dropped draw does not shift every later pair; the
 /// unpaired draws on either side are reported with the reason the legacy run gave. The positional first mismatch is kept as well (raw, unaltered).
@@ -14419,6 +14601,9 @@ void SpotViewVerifyDone(const ParTask& task, Core::C8::PassRecord& ref, bool ref
             issued_of_step[step] = recorded != 0 ? 1 : 2;
         }
         pairing_ok = k == ref.draws.size();
+        if (pairing_ok) {
+            sv.checked_views.fetch_add(1, std::memory_order_relaxed); // (review M1: a view counts as checked only when every draw was paired)
+        }
     }
     if (!pairing_ok) {
         sv.pairing_failed.fetch_add(1, std::memory_order_relaxed);
@@ -14504,6 +14689,10 @@ void SpotViewVerifyDone(const ParTask& task, Core::C8::PassRecord& ref, bool ref
     if (vnote != nullptr) {
         vnote->done = pairing_ok;
     }
+    if (SpotViewNegativesOn() && pairing_ok && !mismatched && only_ref.empty() && only_cand.empty() &&
+        sv.neg_views.fetch_add(1, std::memory_order_relaxed) % 8 == 0) {
+        SpotViewNegatives(in, ref);
+    }
     if (mismatched || !only_ref.empty() || !only_cand.empty()) {
         std::scoped_lock lock{sv.mutex};
         sv.samples.push_back({{"seq", in.version.seq}, {"frame", in.version.frame}, {"material_epoch", in.version.material_epoch}, {"ref_draws", ref.draws.size()},
@@ -14516,6 +14705,102 @@ void SpotViewVerifyDone(const ParTask& task, Core::C8::PassRecord& ref, bool ref
         while (sv.samples.size() > 32) {
             sv.samples.pop_front();
         }
+    }
+}
+
+/// (r3p8, review H3) The S1 slot outcheck's controls. Each changes the native unit in a way the slot must show, and each reports whether it applied:
+///   DropAll      (TLG_C8_OUTCHECK_CONTROL=2 / 4)  no native draw (coarse: an empty slot)
+///   RemoveCaster (=3; and C8v's verify-frame control)  the caster with the most triangles left out (indirect casters included: SpotCaster::triangles)
+///   ViewMatrix   (=1)  the per-view constants (the buffer UpdateViewConstants uploads, rd+0x2910+0x2b0) perturbed in every draw that binds them: the first
+///                      0xc0 bytes after +0x10 (its view / projection / view-projection rows) scaled by 1.02
+///   MaterialN1   (=material)  the alpha-tested casters bind the newest stored material version filled after the frame's (the legacy N+1 binding)
+/// The swap control is retired for this view (it drew into the other slot, which the check does not compare: no information over DropAll).
+enum class SpotOcKind : u8 { None, DropAll, RemoveCaster, ViewMatrix, MaterialN1, Swap, Count };
+constexpr const char* SpotOcKindNames[] = {"none", "drop_all", "remove_caster", "view_matrix", "material_n1", "swap_retired"};
+/// The planned draw whose caster has the most triangles (~0u: none with triangles)
+u32 SpotViewLargestCaster(const Core::C8::View::SpotViewInput& in, const Core::C8::View::ViewPlan& plan) {
+    u32 best = ~0u;
+    s32 best_tris = 0;
+    for (u32 i = 0; i < plan.draws.size(); ++i) {
+        const s32 tris = in.casters[plan.draws[i].caster].triangles;
+        if (tris > best_tris) {
+            best = i, best_tris = tris;
+        }
+    }
+    return best;
+}
+/// Prepares control `kind` on the task (false: not applicable, `why`)
+bool SpotViewPrepareControl(ParTask& task, SpotOcKind kind, const char*& why) {
+    namespace CV = Core::C8::View;
+    namespace G = Core::Vkb::Graphics;
+    const CV::SpotViewInput& in = *task.view_input;
+    const CV::ViewPlan& plan = *task.view_plan;
+    task.view_oc_removed = -1;
+    task.view_oc_draws.reset();
+    switch (kind) {
+    case SpotOcKind::DropAll:
+        if (plan.draws.empty()) {
+            why = "no_draws";
+            return false;
+        }
+        return true;
+    case SpotOcKind::RemoveCaster: {
+        const u32 i = SpotViewLargestCaster(in, plan);
+        if (i == ~0u) {
+            why = "no_caster_with_triangles";
+            return false;
+        }
+        task.view_oc_removed = static_cast<s32>(i);
+        return true;
+    }
+    case SpotOcKind::ViewMatrix:
+    case SpotOcKind::MaterialN1: {
+        auto draws = std::make_shared<std::vector<G::DrawDesc>>();
+        draws->reserve(plan.draws.size());
+        u32 changed = 0;
+        for (const CV::PlannedDraw& pd : plan.draws) {
+            G::DrawDesc d = pd.desc;
+            const CV::SpotCaster& c = in.casters[pd.caster];
+            // binding k of the caster is d.slots[k] (the builder pushes one slot per binding, in order)
+            for (size_t k = 0; k < c.bindings.size() && k < d.slots.size(); ++k) {
+                const CV::Binding& b = c.bindings[k];
+                G::SlotBinding& sb = d.slots[k];
+                if (b.kind != 3 || b.block == CV::NoBlock || sb.cb.kind != G::ConstRange::Kind::Owned || u64{sb.cb.offset} + sb.cb.size > d.constants.size()) {
+                    continue;
+                }
+                const CV::BufferBytes& blk = in.constants[b.block];
+                u8* bytes = d.constants.data() + sb.cb.offset;
+                if (kind == SpotOcKind::ViewMatrix && in.view_cb_object != 0 && blk.engine_object == in.view_cb_object && sb.cb.size >= 0xd0) {
+                    for (u32 off = 0x10; off + 4 <= 0xd0; off += 4) {
+                        float f;
+                        std::memcpy(&f, bytes + off, 4);
+                        f *= 1.02f;
+                        std::memcpy(bytes + off, &f, 4);
+                    }
+                    ++changed;
+                } else if (kind == SpotOcKind::MaterialN1 && c.alpha_test && (blk.source == CV::ConstSource::Material || blk.source == CV::ConstSource::MaterialSecond)) {
+                    std::vector<u8> newer;
+                    if (CV::OtherMaterialBytes(blk.owner, blk.source == CV::ConstSource::Material ? 0 : 1, blk.epoch, true, newer) && newer.size() == sb.cb.size &&
+                        newer != blk.bytes) {
+                        std::memcpy(bytes, newer.data(), newer.size());
+                        ++changed;
+                    }
+                }
+            }
+            draws->push_back(std::move(d));
+        }
+        if (changed == 0) {
+            why = kind == SpotOcKind::ViewMatrix ? (in.view_cb_object == 0 ? "view_cb_unknown" : "no_draw_binds_view_cb") : "no_alpha_tested_caster_with_newer_version";
+            return false;
+        }
+        task.view_oc_draws = std::move(draws);
+        return true;
+    }
+    case SpotOcKind::Swap:
+        why = "swap_retired";
+        return false;
+    default:
+        return false;
     }
 }
 
@@ -14556,12 +14841,33 @@ Core::Vkb::Stream::Outcheck::Check* SpotViewOutcheckBegin(ParTask& task, bool& c
     }
     const std::array<O::Target, 1> targets = {O::Target{.view_id = plan.dsv.id, .depth = true}};
     const u64 k = sv.oc_sampled.fetch_add(1, std::memory_order_relaxed);
-    control = (cfg.control || cfg.swap) && k % 4 == 3;
-    // C8v: a verify frame decides its own control (no other control on it) and whether the frame keeps the legacy slot (final-image pairs)
+    // the control of this check (r3p8, review H3): every 4th sampled check with TLG_C8_OUTCHECK_CONTROL; a C8v verify frame decides its own instead
+    SpotOcKind kind = SpotOcKind::None;
+    if ((cfg.control || cfg.swap || cfg.material) && k % 4 == 3) {
+        kind = cfg.swap ? SpotOcKind::Swap : cfg.material ? SpotOcKind::MaterialN1 : cfg.control_kind == '2' ? SpotOcKind::DropAll
+               : cfg.control_kind == '3' ? SpotOcKind::RemoveCaster : cfg.control_kind == '1' ? SpotOcKind::ViewMatrix : SpotOcKind::None;
+    }
     const CVf::SpotControl vctl = vd.control;
     if (vwant) {
-        control = vctl != CVf::SpotControl::None;
+        kind = vctl == CVf::SpotControl::RemoveCaster ? SpotOcKind::RemoveCaster : SpotOcKind::None;
         task.view_oc_vctl = vctl;
+    }
+    control = false;
+    task.view_oc_kind = 0;
+    if (kind != SpotOcKind::None) {
+        const char* na = nullptr;
+        if (SpotViewPrepareControl(task, kind, na)) {
+            control = true; // (every control that changes the native unit sets Meta.control)
+            task.view_oc_kind = static_cast<u8>(kind);
+            sv.oc_kind_applied[static_cast<size_t>(kind)].fetch_add(1, std::memory_order_relaxed);
+        } else {
+            sv.oc_kind_not_applicable[static_cast<size_t>(kind)].fetch_add(1, std::memory_order_relaxed); // (the check runs as a normal one)
+            std::scoped_lock lock{sv.mutex};
+            sv.oc_not_applicable_why[na != nullptr ? na : "unknown"] += 1;
+            if (vwant) {
+                task.view_oc_vctl = CVf::SpotControl::None;
+            }
+        }
     }
     task.view_oc_verify_frame = vwant;
     // (r3p6) a check forced by a C8v frame is reported under its own view key (0x20000 | 0x40000 | slot), apart from the regular sampled checks, so a
@@ -14585,18 +14891,13 @@ void SpotViewOutcheckNative(const ParTask& task, Core::Vkb::Stream::Outcheck::Ch
     // C8v: the legacy output of the slot, snapshotted for the downstream check, before Reference puts the saved state back
     CVf::LegacySlotDoneFor(task.view_verify, task.view_plan->dsv.id); // (fills the kick's reservation in this worker's placeholder)
     O::Reference(check);
-    const C8OutcheckConfig& cfg = C8OC();
-    const bool vctl_on = task.view_oc_vctl != CVf::SpotControl::None; // (a verify frame's control replaces the drop / swap controls)
-    const bool drop_all = control && !vctl_on && !cfg.swap && cfg.control_kind == '2';
-    const bool swap = control && !vctl_on && cfg.swap && task.view_swap_dsv.object != 0;
-    thread_local std::vector<u32> counts;
-    counts.clear();
-    for (const auto& pd : task.view_plan->draws) {
-        counts.push_back(pd.desc.count);
-    }
-    const u32 removed = task.view_oc_vctl == CVf::SpotControl::RemoveCaster ? CVf::CasterToRemove(counts) : ~0u;
+    const SpotOcKind kind = control ? static_cast<SpotOcKind>(task.view_oc_kind) : SpotOcKind::None;
+    const bool drop_all = kind == SpotOcKind::DropAll;
+    const bool swap = false; // (retired: review H3)
+    const u32 removed = kind == SpotOcKind::RemoveCaster && task.view_oc_removed >= 0 ? static_cast<u32>(task.view_oc_removed) : ~0u;
+    const std::vector<Core::Vkb::Graphics::DrawDesc>* changed =
+        (kind == SpotOcKind::ViewMatrix || kind == SpotOcKind::MaterialN1) && task.view_oc_draws != nullptr ? task.view_oc_draws.get() : nullptr;
     sv.oc_controls.fetch_add(control ? 1 : 0, std::memory_order_relaxed);
-    sv.oc_swap.fetch_add(swap ? 1 : 0, std::memory_order_relaxed);
     const G::Site site{.ghidra = SpotIndexedSite, .family = static_cast<u8>(Core::C8::Pass::Spot)};
     u32 emitted = 0;
     bool failed = false;
@@ -14606,17 +14907,9 @@ void SpotViewOutcheckNative(const ParTask& task, Core::Vkb::Stream::Outcheck::Ch
             break;
         }
         if (i == removed) {
-            continue; // (C8v RemoveCaster control)
+            continue; // (RemoveCaster control)
         }
-        G::DrawResult r;
-        if (swap) {
-            thread_local G::DrawDesc moved;
-            moved = pd.desc;
-            moved.dsv = task.view_swap_dsv;
-            r = G::DrawNativeEx(moved, site);
-        } else {
-            r = G::DrawNativeEx(pd.desc, site);
-        }
+        const G::DrawResult r = G::DrawNativeEx(changed != nullptr && i < changed->size() ? (*changed)[i] : pd.desc, site);
         if (r.outcome != G::DrawOutcome::Recorded) {
             failed = true;
             break;
@@ -14636,6 +14929,7 @@ void SpotViewOutcheckNative(const ParTask& task, Core::Vkb::Stream::Outcheck::Ch
     {
         std::scoped_lock lock{sv.mutex};
         sv.oc_instances.push_back({{"instance", task.view_plan->version.seq}, {"meta_control", control}, {"verify_frame", task.view_oc_verify_frame},
+                                   {"control_kind", SpotOcKindNames[static_cast<size_t>(kind)]},
                                    {"verify_control", task.view_oc_vctl == CVf::SpotControl::RemoveCaster ? "remove_caster" : "none"},
                                    {"removed_draw", removed == ~0u ? -1 : static_cast<s64>(removed)}, {"drop_all", drop_all}, {"swap", swap},
                                    {"keep_legacy", task.view_oc_keep_legacy}, {"emitted", emitted}, {"verify_paired", vnote.done},
@@ -14688,6 +14982,13 @@ nlohmann::json SpotViewReport() {
                                            {"input_hash_equal", v(sv.delay_input_equal)}, {"input_hash_differs_must_be_0", v(sv.delay_input_differs)},
                                            {"stale_refused", v(sv.delay_refused_stale)}, {"admitted_still_current", v(sv.delay_admitted_still_current)},
                                            {"units_epoch_advanced", v(sv.delay_units_epoch_advanced)}, {"queue_full_dropped", v(sv.delay_dropped)},
+                                           {"late_shadow_recording",
+                                            {{"units", v(sv.late_units)}, {"records_equal", v(sv.late_records_equal)}, {"records_differ", v(sv.late_records_differ)},
+                                             {"differ_by_field", [&] { std::scoped_lock lock{sv.mutex}; return nlohmann::json(sv.late_diff_fields); }()},
+                                             {"stage_unavailable", v(sv.late_stage_unavailable)}, {"stage_recorded", v(sv.late_stage_recorded)},
+                                             {"stage_rejected", v(sv.late_stage_rejected)}, {"stage_dropped", v(sv.late_stage_dropped)},
+                                             {"stage_rejected_why", [&] { std::scoped_lock lock{sv.mutex}; return nlohmann::json(sv.late_rejected_why); }()},
+                                             {"stage_jobs_discarded", v(sv.late_stage_jobs_discarded)}}},
                                            {"pending", [] { std::scoped_lock lock{SVDQ().m}; return SVDQ().pending.size(); }()}}}}},
             {"verify", {{"views", v(sv.verify_views)}, {"equal", v(sv.verify_equal)}, {"mismatched", v(sv.verify_mismatched)},
                         {"reference_faulted", v(sv.verify_reference_faulted)}, {"describe_refused", v(sv.verify_describe_refused)},
@@ -14704,6 +15005,28 @@ nlohmann::json SpotViewReport() {
                                              {"inherited", v(sv.diff_inherited)}, {"structure", v(sv.diff_structure)}}},
                         {"samples", samples}}},
             {"outcheck_instances", [&] { std::scoped_lock lock{sv.mutex}; return nlohmann::json(std::vector<nlohmann::json>(sv.oc_instances.begin(), sv.oc_instances.end())); }()},
+            {"coverage", // (review M1: quote coverage from committed / checked, never from published)
+             {{"published_nonempty", v(sv.published_nonempty)}, {"declared", v(sv.declared)},
+              {"committed", v(sv.record[static_cast<size_t>(Gr::RecordStatus::Committed)])}, {"checked_verify_paired", v(sv.checked_views)},
+              {"checked_outcheck_finished", v(sv.oc_finished)}, {"partial_effects_applied", v(sv.partial_effects_applied)},
+              {"reference", "the port's legacy generator (Generate) under the reference sink, not the original game loop"}}},
+            {"verify_negatives", [&] { // (review M2: TLG_C8_VIEW_NEGATIVES=1; each mutation must be caught by the real comparator)
+                 nlohmann::json j = {{"on", SpotViewNegativesOn()}, {"baseline_equal", v(sv.neg_baseline_equal)},
+                                     {"baseline_differs_skipped", v(sv.neg_baseline_differs)}};
+                 for (size_t i = 0; i < std::size(SpotNegNames); ++i) {
+                     j[SpotNegNames[i]] = {{"caught", v(sv.neg_caught[i])}, {"missed_must_be_0", v(sv.neg_missed[i])}, {"not_applicable", v(sv.neg_not_applicable[i])}};
+                 }
+                 return j;
+             }()},
+            {"outcheck_controls", [&] {
+                 nlohmann::json j = nlohmann::json::object();
+                 for (size_t i = 1; i < static_cast<size_t>(SpotOcKind::Count); ++i) {
+                     j[SpotOcKindNames[i]] = {{"applied", v(sv.oc_kind_applied[i])}, {"not_applicable", v(sv.oc_kind_not_applicable[i])}};
+                 }
+                 std::scoped_lock lock{sv.mutex};
+                 j["not_applicable_why"] = sv.oc_not_applicable_why;
+                 return j;
+             }()},
             {"outcheck", {{"seen", v(sv.oc_seen)}, {"sampled", v(sv.oc_sampled)}, {"controls", v(sv.oc_controls)}, {"swap_controls", v(sv.oc_swap)},
                           {"native_draws", v(sv.oc_native_draws)}, {"finished", v(sv.oc_finished)}, {"aborted", v(sv.oc_aborted)}}},
             {"view", Core::C8::View::Report()}};
@@ -15840,6 +16163,7 @@ bool ParKick(u64 rd, u64 desc, u32 view) {
         task.view_kick_present = view_task.view_kick_present;
         task.view_delay = view_task.view_delay;
         task.view_epoch_at_kick = view_task.view_epoch_at_kick;
+        task.view_late_plan = std::move(view_task.view_late_plan);
         task.target_worker = view_task.target_worker;
         task.view_oc_vctl = view_task.view_oc_vctl;
         task.view_oc_keep_legacy = view_task.view_oc_keep_legacy;

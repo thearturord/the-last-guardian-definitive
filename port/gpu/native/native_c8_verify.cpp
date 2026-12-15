@@ -126,6 +126,8 @@ struct Record {
     u64 texels{}, differing{}, over{}, changed_vs_before{};
     float max_abs{}, mean_abs{};
     std::string heatmap;
+    const char* not_eligible{}; ///< (P, r3p8) why this plane is not evidence (null: eligible)
+    const char* probe{"none"};  ///< (P, r3p8) the clear control's one-texel self-check: none, ok, mismatch, pending, lost
 };
 struct Sample {
     u64 frame{}, seq{};
@@ -135,6 +137,8 @@ struct Sample {
     const char* why{};
     u32 planes{}, planes_failed{};
     std::shared_ptr<std::atomic<u8>> fill; ///< the reservation's fill state (null: taken before)
+    u64 probe{};       ///< (P, r3p8) the one-texel probe of the slot after the clear control (0: none)
+    u32 probe_expect{}; ///< its expected bits (the clear value)
 };
 /// Per control, over the mask plane of each sample: checks, eligible (footprint), caught raw (any byte differs), caught over tolerance (fail), exact
 struct ControlStats {
@@ -143,6 +147,9 @@ struct ControlStats {
 struct State {
     std::mutex m;
     std::condition_variable cv;
+    // (P, r3p8) the clear control's self-check: did the clear reach the slot image (probe), and did the consumer's output then change
+    u64 probe_ok{}, probe_mismatch{}, probe_pending{}, probe_lost{}, clear_reached_mask_exact{}, clear_reached_mask_changed{};
+    std::deque<nlohmann::json> checks; ///< (P, r3p8) per check: its outcome, eligibility, footprint, control and the reason when not counted
     std::map<u32, Entry> slots; ///< by slot: the newest legacy snapshot or reservation
     std::map<u64, Sample> samples; ///< by tag, until its planes were compared (bounded)
     u64 next_tag{1}, next_token{1};
@@ -298,11 +305,39 @@ void Tolerant(const O::PlaneView& v) {
     const double frac_allowed = v.stencil ? 0.0 : cfg.fraction;
     rec.pass = rec.exact || (decodable && rec.max_abs <= max_allowed && static_cast<double>(rec.over) <= frac_allowed * static_cast<double>(count));
     rec.eligible = rec.mask && rec.changed_vs_before >= cfg.min_footprint;
+    rec.not_eligible = rec.eligible ? nullptr : !rec.mask ? "not_mask_plane (volume depth / stencil: raw only)" : rec.changed_vs_before == 0 ? "footprint_zero"
+                                                                                                                                       : "footprint_below_min";
     std::scoped_lock lock{s.m};
     auto it = s.samples.find(rec.tag);
     if (it == s.samples.end()) {
         ++s.skipped["sample_unknown_at_compare"];
         return;
+    }
+    const auto log_check = [&](const char* outcome) {
+        s.checks.push_back({{"tag", rec.tag}, {"frame", rec.frame}, {"seq", rec.seq}, {"plane", rec.plane}, {"mask_plane", rec.mask},
+                            {"control", ControlNames[static_cast<size_t>(it->second.control)]}, {"outcome", outcome}, {"eligible", rec.eligible},
+                            {"footprint", rec.changed_vs_before}, {"not_eligible", rec.not_eligible != nullptr ? rec.not_eligible : ""},
+                            {"exact", rec.exact}, {"pass", rec.pass}, {"probe", rec.probe},
+                            {"fill", it->second.fill == nullptr ? "n/a" : it->second.fill->load() == static_cast<u8>(Fill::Taken) ? "taken"
+                                                                         : it->second.fill->load() == static_cast<u8>(Fill::Skipped) ? "skipped" : "pending"}});
+        while (s.checks.size() > 96) {
+            s.checks.pop_front();
+        }
+    };
+    // the clear control's self-check: the probe taken after the clear, before the N draws (GPU done by now: the compare runs after the check's N copy)
+    if (rec.mask && it->second.probe != 0) {
+        u32 bits = 0;
+        switch (O::ImageProbeResult(it->second.probe, bits)) {
+        case O::ProbeState::Ready:
+            rec.probe = bits == it->second.probe_expect ? "ok" : "mismatch";
+            ++(bits == it->second.probe_expect ? s.probe_ok : s.probe_mismatch);
+            if (bits == it->second.probe_expect) {
+                ++(rec.exact ? s.clear_reached_mask_exact : s.clear_reached_mask_changed); // (exact here: the consumer did not read what was cleared)
+            }
+            break;
+        case O::ProbeState::Pending: rec.probe = "pending"; ++s.probe_pending; break;
+        case O::ProbeState::Lost: rec.probe = "lost"; ++s.probe_lost; break;
+        }
     }
     // a reservation the worker never filled: the R run saw the native slot (Put copied nothing): not a check
     if (it->second.fill != nullptr && it->second.fill->load(std::memory_order_acquire) != static_cast<u8>(Fill::Taken)) {
@@ -310,8 +345,10 @@ void Tolerant(const O::PlaneView& v) {
     }
     if (it->second.aborted) {
         ++s.skipped[it->second.why != nullptr ? fmt::format("compare_ignored_{}", it->second.why) : std::string{"compare_ignored"}];
+        log_check(it->second.why != nullptr ? it->second.why : "ignored");
         return;
     }
+    log_check(rec.eligible ? (rec.pass ? "eligible_pass" : "eligible_fail") : "not_eligible");
     rec.control = it->second.control;
     if (!rec.pass && s.heatmaps < 16 && !heat.empty()) {
         rec.heatmap = fmt::format("{}/heat_f{}_s{}_{}_{}.pgm", cfg.dir, rec.frame, rec.seq, ControlNames[static_cast<size_t>(rec.control)],
@@ -657,8 +694,20 @@ void LightMaskDownstream(u32 index, u64 atlas_srv_view_id, std::span<const O::Ta
     }
     if (ok && (e.control == Control::ClearOne || e.control == Control::ClearZero)) {
         restore = true;
-        if (!O::ImageClearDepth(e.dsv_view_id, e.control == Control::ClearOne ? 1.0f : 0.0f, 0, why)) {
+        const float value = e.control == Control::ClearOne ? 1.0f : 0.0f;
+        if (!O::ImageClearDepth(e.dsv_view_id, value, 0, why)) {
             fail("clear_refused");
+        } else {
+            // (P, r3p8) self-check: one texel of the slot image right after the clear (stream order: before the N draws); the compare reads it back
+            const u64 probe = O::ImageProbeTexel(e.dsv_view_id, 32768, 32768, 0, why);
+            std::scoped_lock lock{s.m};
+            if (auto it = s.samples.find(tag); it != s.samples.end()) {
+                it->second.probe = probe;
+                std::memcpy(&it->second.probe_expect, &value, 4);
+            }
+            if (probe == 0) {
+                ++s.skipped[why != nullptr ? fmt::format("probe_refused_{}", why) : std::string{"probe_refused"}];
+            }
         }
     }
     if (ok && !draw(ctx, e.control == Control::WrongMatrix)) {
@@ -687,6 +736,7 @@ nlohmann::json Report() {
         last.push_back({{"frame", r.frame}, {"seq", r.seq}, {"slot", r.slot}, {"control", ControlNames[static_cast<size_t>(r.control)]}, {"plane", r.plane},
                         {"mask_plane", r.mask}, {"eligible", r.eligible}, {"exact", r.exact}, {"pass", r.pass}, {"texels", r.texels}, {"differing", r.differing},
                         {"over_threshold", r.over}, {"max_abs", r.max_abs}, {"mean_abs", r.mean_abs}, {"consumer_changed_texels", r.changed_vs_before},
+                        {"not_eligible", r.not_eligible != nullptr ? r.not_eligible : ""}, {"probe", r.probe},
                         {"heatmap", r.heatmap}});
     }
     nlohmann::json controls = nlohmann::json::object();
@@ -732,6 +782,10 @@ nlohmann::json Report() {
                                                            {"le_2_255", s.histogram[3]}, {"le_4_255", s.histogram[4]}, {"le_16_255", s.histogram[5]},
                                                            {"le_64_255", s.histogram[6]}, {"gt_64_255", s.histogram[7]}}}}},
               {"aborted_recent", aborted}, {"skipped", s.skipped}, {"heatmaps", s.heatmaps},
+              {"clear_self_check", {{"probe_ok", s.probe_ok}, {"probe_mismatch_clear_did_not_reach_image", s.probe_mismatch}, {"probe_pending", s.probe_pending},
+                                    {"probe_lost", s.probe_lost}, {"clear_reached_but_mask_exact", s.clear_reached_mask_exact},
+                                    {"clear_reached_and_mask_changed", s.clear_reached_mask_changed}}},
+              {"checks", nlohmann::json(std::vector<nlohmann::json>(s.checks.begin(), s.checks.end()))},
               {"snapshot_wait_earlier_flow", {{"waits", s.waits}, {"mean_us", s.waits ? s.wait_us_total / s.waits : 0}, {"max_us", s.wait_us_max}}},
               {"last", last}}},
             {"final", {{"counts", s.final_counts}, {"manifest", manifest},

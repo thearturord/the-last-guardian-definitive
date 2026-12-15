@@ -170,6 +170,34 @@ public:
         ++sel_found_;
         return Sel::Found;
     }
+    /// (P, r3p8) bytes of another stored version of (light, group) than the one the frame of `epoch` selects: `newer` true: the newest version filled after
+    /// `epoch` (the legacy N+1 binding); false: any stored version whose bytes differ from the selected one. False: none stored.
+    bool OtherBytes(u64 light, u32 group, u64 epoch, bool newer, std::vector<u8>& out) {
+        std::scoped_lock lock{m_};
+        const auto it = map_.find(light | group);
+        if (it == map_.end()) {
+            return false;
+        }
+        const Ring& r = it->second;
+        const MatVersion* sel = nullptr;
+        for (u32 i = 0; i < r.count; ++i) {
+            if (r.v[i].epoch <= epoch && (sel == nullptr || r.v[i].seq > sel->seq)) {
+                sel = &r.v[i];
+            }
+        }
+        const MatVersion* pick = nullptr;
+        for (u32 i = 0; i < r.count; ++i) {
+            const MatVersion& v = r.v[i];
+            if (newer ? (v.epoch > epoch && (pick == nullptr || v.seq > pick->seq)) : (sel != nullptr && v.bytes != sel->bytes)) {
+                pick = &v;
+            }
+        }
+        if (pick == nullptr || (sel != nullptr && pick->bytes == sel->bytes)) {
+            return false;
+        }
+        out = pick->bytes;
+        return true;
+    }
     bool NewerMatches(u64 light, u32 group, u64 epoch, u64 range_hash) {
         std::scoped_lock lock{m_};
         const auto it = map_.find(light | group);
@@ -541,6 +569,7 @@ bool Publisher::Run() {
         }
     }
     in.effects.stamp = sw32(0x47ac);
+    in.view_cb_object = GR<u64>(rd + 0x2910 + 0x2b0); // (identity only: the per-view constants buffer UpdateViewConstants uploads; the outcheck's matrix control)
     u64 raster_object = sw(0x46c8);
     bool raster_flag = false;
     u32 instance_word = sw32(0x4724);
@@ -971,6 +1000,9 @@ void NoteSceneDrawEnd(u64 fd) {
     if (On()) {
         Store().SceneDrawEnd(fd, Ledger().scene_draws_begun.load(std::memory_order_acquire));
     }
+}
+bool OtherMaterialBytes(u64 light, u32 group, u64 epoch, bool newer, std::vector<u8>& out) {
+    return Store().OtherBytes(light, group, epoch, newer, out);
 }
 bool NewerMaterialMatches(u64 light, u32 group, u64 epoch, u64 range_hash) {
     return Store().NewerMatches(light, group, epoch, range_hash);
@@ -1527,9 +1559,23 @@ nlohmann::json SelfTest() {
         auto range = std::make_unique<SpotViewInput>(*base);
         range->casters[1].args_offset += 0x18;
         check(t, "wrong_range_changes_plan", hash_of(*range, ok) != h && ok);
-        auto version = std::make_unique<SpotViewInput>(*base);
-        version->version.material_epoch += 1;
-        check(t, "wrong_version_changes_plan", hash_of(*version, ok) != h && ok);
+        // (r3p8, review M2) the wrong version: the bytes of ANOTHER stored version of the same light (from a private store), every identity field equal
+        {
+            MaterialStore store;
+            const std::vector<u8> a = Pattern(0x11), b = Pattern(0x77);
+            store.Note(0xa00000, 0, 1, 0xa10000, 7, a.data(), static_cast<u32>(a.size()));
+            store.SceneDrawEnd(0xd000);
+            store.Note(0xa00000, 0, 2, 0xa10100, 8, b.data(), static_cast<u32>(b.size()));
+            u64 e = 0;
+            std::vector<u8> other;
+            const bool found = store.FrameEpoch(0xd000, e) && store.OtherBytes(0xa00000, 0, e, true, other);
+            auto version = std::make_unique<SpotViewInput>(*base);
+            if (found) {
+                version->constants[2].bytes = other; // (source, object, id, ring index, version, epoch untouched: only the version's bytes differ)
+            }
+            check(t, "other_stored_version_found", found && other == b);
+            check(t, "wrong_version_changes_plan", found && hash_of(*version, ok) != h && ok);
+        }
         auto bad_block = std::make_unique<SpotViewInput>(*base);
         bad_block->casters[0].bindings.back().block = 99;
         check(t, "bad_block_refused", (static_cast<void>(hash_of(*bad_block, ok)), !ok));
