@@ -3247,6 +3247,229 @@ void AsyncLabelFor(u64 async_ctx) {
 }
 } // namespace
 
+// ------------------------------------------------------------------------------------------------------------------------------- C8o: the item callbacks
+// C8o (native plan/c8/c8o-item-callbacks-contract.md). The view's custom render items (view + 0x430, count + 0x438; flags + 0x238) get their virtual + 0x50
+// (item, view) in S13 (bit 0) and + 0x58 (item, kind, E, view) in S19 (bit 2, kind 4) and S21 (bit 3 kind 8, bit 4 kind 0x10); S19 also runs the engine core's
+// GPU jobs (+ 0xf8 -> + 0x138 list, state + 0x74 == 2: virtual + 0x30 (entry, async context, FrameData)).
+// The item class read from the binary: vtable 0x026e8910 (14 slots, the next vtable's offset-to-top / RTTI zeros at 0x026e8970): + 0x50 = 0x01cf0490
+// (Sim_DbufRbufWbufEbufCompute: the GPU particle simulation, one compute dispatch) and + 0x58 = 0x01cf2140 (Sim_DrawParticles: one point-list DrawAuto; the
+// kind argument is not read).
+//   TLG_C8_ITEM_CENSUS=1   per call site and (vtable, virtual): calls, captured legacy draws, context words changed (first offset); GPU jobs by (vtable,
+//                          virtual) and state. Report "c8o_item_callbacks".
+//   TLG_C8_ITEM_PORT=1     0x01cf2140 is the port's (ParticlesState + the draw through the C8 Post family, effect C8PostParticles); other classes: engine.
+//   TLG_C8_ITEM_PORT=verify the engine's 0x01cf2140 runs (the reference); before it the port's state over a copy of the context. After: the copy (with the
+//                          draw's context effects and the SRV clear) against the live context, every byte of 0x13100; with TLG_C8_PASSES=post in verify
+//                          mode, the engine draw's record (reference sink) against the port's description at its draw (identity view = 2 | 0x100).
+// Not ported: + 0x50 (0x01cf0490, ~7 KB: CPU particle init with rand(), four engine buffers created on first use, ~300 lines of AVX float constants on
+// which Ghidra's float lanes are wrong; no behaviour-confirmed lift) and the GPU jobs (class not identified statically; async context).
+namespace {
+constexpr u64 ItemParticleVtable = 0x026e8910, ItemParticleDraw = 0x01cf2140, ItemParticleDrawSite = 0x01cf22d2, ItemParticleBlendFactors = 0x02525270;
+constexpr u64 RenderDeviceGlobal = 0x0689eed8;
+constexpr u32 ItemCtxBytes = 0x13100;
+u64 GhidraOf(u64 runtime) {
+    return runtime - NativeDraw::ImageBase() + 0x1000000;
+}
+int ItemPortMode() { // 0 off, 1 port, 2 verify
+    static const int mode = [] {
+        const char* e = std::getenv("TLG_C8_ITEM_PORT");
+        if (e == nullptr || e[0] == 0 || e[0] == '0') {
+            return 0;
+        }
+        return std::string{e} == "verify" ? 2 : 1;
+    }();
+    return mode;
+}
+bool ItemCensusOn() {
+    static const bool on = [] { const char* e = std::getenv("TLG_C8_ITEM_CENSUS"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+struct ItemCensusRow {
+    u64 calls{0}, captured_draws{0}, ctx_words_changed{0}, ctx_first_offset{~0ull};
+};
+struct ItemStats {
+    std::mutex mutex;
+    std::map<std::string, ItemCensusRow> census; // "<site>:<vtable>:<virtual>" (GPU jobs: "s19_gpu_job:<vtable>:<virtual>")
+    std::atomic<u64> port_draws{0}, port_empty{0}, other_class{0};
+    std::atomic<u64> verify_calls{0}, verify_ctx_differs{0}, verify_first_offset{~0ull};
+    std::map<u32, u64> verify_offsets; // (mutex) first differing offset -> calls (at most 32)
+};
+ItemStats& Items() {
+    static ItemStats stats;
+    return stats;
+}
+/// 0x01cf2140's context writes (read off the binary) up to its draw, into the context image `ctx` (live: the shader slots' reference counts as the engine
+/// swaps them; a copy: the pointers and the dirty bits only). Returns the draw's vertex count (0: the function returns without touching the context).
+u32 ParticlesState(u64 ctx, u64 rd, u64 sim, bool live) {
+    const u64 buffer = R<u64>(sim + 0x250);
+    const u32 count = R<u32>(buffer + 0x48);
+    if (count == 0) {
+        return 0;
+    }
+    W<u64>(ctx + 0x70, R<u64>(R<u64>(R<u64>(sim + 0x360)) + 0x20)); // VB 0 = the render buffer (holder [0] + 0x20), stride the element size, offset 0
+    W<u32>(ctx + 0x170, R<u32>(buffer + 0x44));
+    W<u32>(ctx + 0x1f0, 0);
+    if (R<u32>(ctx + 0x4480) != 2) { // point list
+        W<u32>(ctx + 0x4480, 2);
+        W<u8>(ctx + 0x447c, R<u8>(ctx + 0x447c) | 1);
+    }
+    W<u64>(ctx + 0x46f0, R<u64>(rd + 0x3cb0));
+    std::memcpy(reinterpret_cast<void*>(ctx + 0x46f8), reinterpret_cast<const void*>(Global(ItemParticleBlendFactors)), 0x10);
+    W<u32>(ctx + 0x4708, 0xffffffffu);
+    W<u8>(ctx + 0x470c, 1);
+    W<u64>(ctx + 0x68, R<u64>(rd + 0x3d70)); // input layout
+    W<u64>(ctx + 0x980, GpuView(rd, R<u64>(sim + 0x268))); // PS SRV 0 (the engine's RenderDev_GetGpuTexture)
+    const u64 vs = R<u64>(rd + 0x768), ps = R<u64>(rd + 0xba8);
+    if (live) {
+        SetShader(ctx, 0x4698, vs, 1);
+        SetShader(ctx, 0x4690, ps, 2);
+    } else {
+        if (R<u64>(ctx + 0x4698) != vs) {
+            W<u64>(ctx + 0x4698, vs);
+            W<u8>(ctx + 0x46a0, R<u8>(ctx + 0x46a0) | 1);
+        }
+        if (R<u64>(ctx + 0x4690) != ps) {
+            W<u64>(ctx + 0x4690, ps);
+            W<u8>(ctx + 0x46a0, R<u8>(ctx + 0x46a0) | 2);
+        }
+    }
+    return count;
+}
+/// The port of 0x01cf2140 (TLG_C8_ITEM_PORT=1)
+void ParticlesPort(u64 sim) {
+    namespace Z = Core::NativeZPassGen;
+    const u64 rd = R<u64>(Global(RenderDeviceGlobal));
+    const u64 ctx = R<u64>(rd + 0x2d8);
+    if (R<u32>(R<u64>(sim + 0x250) + 0x48) == 0) {
+        Items().port_empty.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const bool c8 = Z::C8PostBegin(Z::C8PostParticles); // (the draw below through the Post family when it is selected)
+    const u32 count = ParticlesState(ctx, rd, sim, true);
+    if (c8) {
+        Z::C8PostAdapter(3); // (the texture lookup RenderDev_GetGpuTexture)
+    }
+    Z::C8PostDraw(ctx, count, 0, ItemParticleDrawSite, Global(DrawVertices));
+    Z::C8PostEnd();
+    W<u64>(ctx + 0x980, 0);
+    Items().port_draws.fetch_add(1, std::memory_order_relaxed);
+}
+/// TLG_C8_ITEM_PORT=verify: the engine's 0x01cf2140 is the reference, the port's state over a copy is compared with it
+void ParticlesVerify(u64 item, u32 kind, u64 e, u64 view) {
+    ItemStats& st = Items();
+    const u64 rd = R<u64>(Global(RenderDeviceGlobal));
+    const u64 ctx = R<u64>(rd + 0x2d8);
+    thread_local std::vector<u8> cand, at_draw;
+    cand.assign(reinterpret_cast<const u8*>(ctx), reinterpret_cast<const u8*>(ctx) + ItemCtxBytes);
+    const u32 count = ParticlesState(reinterpret_cast<u64>(cand.data()), rd, item, false);
+    struct A {
+        u64 item, e, view;
+        u32 kind;
+    } a{item, e, view, kind};
+    const auto engine = [](void* p) {
+        const A& a = *static_cast<const A*>(p);
+        reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u32, u64, u64)>(Virtual(a.item, 0x58))(a.item, a.kind, a.e, a.view);
+    };
+    if (count != 0) {
+        at_draw = cand;
+        NativeDraw::DrawContextEffects(reinterpret_cast<u64>(cand.data()), 1, count, 0, 0, false); // (what the captured auto draw leaves)
+        W<u64>(reinterpret_cast<u64>(cand.data()) + 0x980, 0);
+        Core::NativeZPassGen::C8ItemVerifyAutoDraw(Core::NativeZPassGen::C8PostParticles, at_draw.data(), count, ItemParticleDrawSite, engine, &a);
+    } else {
+        engine(&a);
+    }
+    st.verify_calls.fetch_add(1, std::memory_order_relaxed);
+    const u8* live = reinterpret_cast<const u8*>(ctx);
+    if (std::memcmp(live, cand.data(), ItemCtxBytes) != 0) {
+        u32 at = 0;
+        while (at + 4 <= ItemCtxBytes && std::memcmp(live + at, cand.data() + at, 4) == 0) {
+            at += 4;
+        }
+        st.verify_ctx_differs.fetch_add(1, std::memory_order_relaxed);
+        u64 first = st.verify_first_offset.load(std::memory_order_relaxed);
+        while (at < first && !st.verify_first_offset.compare_exchange_weak(first, at)) {
+        }
+        std::scoped_lock lock{st.mutex};
+        if (st.verify_offsets.size() < 32 || st.verify_offsets.contains(at)) {
+            ++st.verify_offsets[at];
+        }
+    }
+}
+/// The census around one item or job call (TLG_C8_ITEM_CENSUS=1): `call` runs it
+template <class F>
+void ItemCensus(const char* site, u64 object, u64 slot, bool graphics_ctx, F&& call) {
+    if (!ItemCensusOn()) {
+        call();
+        return;
+    }
+    thread_local std::vector<u8> before;
+    const u64 ctx = graphics_ctx ? R<u64>(R<u64>(Global(RenderDeviceGlobal)) + 0x2d8) : 0;
+    if (ctx != 0) {
+        before.assign(reinterpret_cast<const u8*>(ctx), reinterpret_cast<const u8*>(ctx) + ItemCtxBytes);
+    }
+    const u64 captured_before = NativeDraw::ThreadCapturedDraws();
+    call();
+    const u64 captured = NativeDraw::ThreadCapturedDraws() - captured_before;
+    u64 changed = 0, first = ~0ull;
+    if (ctx != 0) {
+        const u8* now = reinterpret_cast<const u8*>(ctx);
+        for (u32 at = 0; at + 4 <= ItemCtxBytes; at += 4) {
+            if (std::memcmp(now + at, before.data() + at, 4) != 0) {
+                ++changed;
+                first = std::min<u64>(first, at);
+            }
+        }
+    }
+    const std::string key = fmt::format("{}:{:08x}:{:08x}", site, GhidraOf(R<u64>(object)), GhidraOf(Virtual(object, slot)));
+    ItemStats& st = Items();
+    std::scoped_lock lock{st.mutex};
+    if (st.census.size() >= 256 && !st.census.contains(key)) {
+        return;
+    }
+    ItemCensusRow& row = st.census[key];
+    ++row.calls;
+    row.captured_draws += captured;
+    row.ctx_words_changed += changed;
+    row.ctx_first_offset = std::min(row.ctx_first_offset, first);
+}
+/// An item's virtual + 0x58 (S19 / S21): the port's for the particle class when TLG_C8_ITEM_PORT is set, else the engine's
+void ItemDraw58(const char* site, u64 item, u32 kind, u64 e, u64 view) {
+    ItemCensus(site, item, 0x58, true, [&] {
+        const int mode = ItemPortMode();
+        if (mode != 0 && GhidraOf(R<u64>(item)) == ItemParticleVtable && GhidraOf(Virtual(item, 0x58)) == ItemParticleDraw) {
+            if (mode == 1) {
+                ParticlesPort(item);
+            } else {
+                ParticlesVerify(item, kind, e, view);
+            }
+            return;
+        }
+        if (mode != 0) {
+            Items().other_class.fetch_add(1, std::memory_order_relaxed);
+        }
+        reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u32, u64, u64)>(Virtual(item, 0x58))(item, kind, e, view);
+    });
+}
+nlohmann::json ItemReport() {
+    ItemStats& st = Items();
+    nlohmann::json census = nlohmann::json::object(), offsets = nlohmann::json::object();
+    {
+        std::scoped_lock lock{st.mutex};
+        for (const auto& [key, row] : st.census) {
+            census[key] = {{"calls", row.calls}, {"captured_draws", row.captured_draws}, {"ctx_words_changed", row.ctx_words_changed},
+                           {"ctx_first_offset", row.ctx_first_offset == ~0ull ? std::string{"none"} : fmt::format("{:#x}", row.ctx_first_offset)}};
+        }
+        for (const auto& [at, n] : st.verify_offsets) {
+            offsets[fmt::format("{:#x}", at)] = n;
+        }
+    }
+    const u64 first = st.verify_first_offset.load();
+    return {{"census_on", ItemCensusOn()}, {"port_mode", ItemPortMode()}, {"census", census},
+            {"particles_port", {{"draws", st.port_draws.load()}, {"empty", st.port_empty.load()}, {"other_class_engine", st.other_class.load()}}},
+            {"particles_verify", {{"calls", st.verify_calls.load()}, {"ctx_differs", st.verify_ctx_differs.load()},
+                                  {"first_offset", first == ~0ull ? std::string{"none"} : fmt::format("{:#x}", first)}, {"first_offsets", offsets}}}};
+}
+} // namespace
+
 u64 PS4_SYSV_ABI LightCull(GuestHooks::MidContext* c) {
     SkyEnd(c); // S12's verify end sits at this address
     if (LegacyOn("LightCull") || !Core::Vkb::On()) {
@@ -3304,7 +3527,7 @@ u64 PS4_SYSV_ABI LightCull(GuestHooks::MidContext* c) {
     for (u32 i = 0; i < R<u32>(view + 0x438); ++i) {
         const u64 item = R<u64>(R<u64>(view + 0x430) + 8ull * i);
         if ((R<u8>(item + 0x238) & 1) != 0) {
-            reinterpret_cast<Call2>(Virtual(item, 0x50))(item, view);
+            ItemCensus("s13_item_50", item, 0x50, true, [&] { reinterpret_cast<Call2>(Virtual(item, 0x50))(item, view); });
             s13_callbacks.fetch_add(1, std::memory_order_relaxed);
         }
     }
@@ -4224,7 +4447,7 @@ u64 PS4_SYSV_ABI Transparents(GuestHooks::MidContext* c) {
             const u64 item = R<u64>(R<u64>(view + 0x430) + 8ull * static_cast<s32>(i));
             if ((R<u8>(item + 0x238) & 4) != 0) {
                 // The engine's loop passes the view as the fourth argument; effect items read it.
-                reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u32, u64, u64)>(Virtual(item, 0x58))(item, 4, env_texture, view);
+                ItemDraw58("s19_item_58", item, 4, env_texture, view); // (C8o: the engine's virtual, or the port's for the particle class)
                 s19_callbacks.fetch_add(1, std::memory_order_relaxed);
             }
         }
@@ -4240,7 +4463,8 @@ u64 PS4_SYSV_ABI Transparents(GuestHooks::MidContext* c) {
         for (u32 i = 0; i < count; ++i) {
             const u64 entry = R<u64>(R<u64>(jobs + 0x138) + 8ull * i);
             if (R<u32>(entry + 0x74) == 2) {
-                reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64)>(Virtual(entry, 0x30))(entry, async_ctx, R<u64>(sp + 0xc8));
+                ItemCensus("s19_gpu_job_30", entry, 0x30, false,
+                           [&] { reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64)>(Virtual(entry, 0x30))(entry, async_ctx, R<u64>(sp + 0xc8)); });
                 s19_gpu_jobs.fetch_add(1, std::memory_order_relaxed);
             }
         }
@@ -4384,7 +4608,7 @@ u64 PS4_SYSV_ABI LateCallbacks(GuestHooks::MidContext* c) {
             const u64 item = R<u64>(R<u64>(view + 0x430) + 8ull * static_cast<s32>(i));
             if ((R<u8>(item + 0x238) & bit) != 0) {
                 // The view is the fourth argument, as in the engine's loop (see Transparents).
-                reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u32, u64, u64)>(Virtual(item, 0x58))(item, kind, e, view);
+                ItemDraw58(kind == 8 ? "s21_item_58_bit3" : "s21_item_58_bit4", item, kind, e, view); // (C8o)
                 (kind == 8 ? s21_bit3 : s21_bit4).fetch_add(1, std::memory_order_relaxed);
             }
         }
@@ -5627,6 +5851,7 @@ nlohmann::json Report() {
                                     {"cuts", s21_cuts.load()}}},
             {"s20_temporal", {{"frames", s20_frames.load()}, {"forward", s20_forward.load()}, {"resolve", s20_resolve.load()}}},
             {"s19_transparents", {{"frames", s19_frames.load()}, {"callbacks", s19_callbacks.load()}, {"gpu_jobs", s19_gpu_jobs.load()}}},
+            {"c8o_item_callbacks", ItemReport()},
             {"s18b_late_decals", {{"frames", s18b_frames.load()}, {"depth_flag", s18b_depth_flag.load()}, {"shadow_mask", s18b_shadow_mask.load()}, {"boxes", s18b_boxes.load()},
                                   {"forward", s18b_forward.load()}}},
             {"s18a_fog_apply", {{"frames", s18a_frames.load()}, {"applied", s18a_applied.load()}}},

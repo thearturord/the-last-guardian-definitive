@@ -57,10 +57,17 @@ nlohmann::json Report();
 /// legacy draw function `draw_function` when the family does not take the draw); C8PostEnd after the effect. C8PostAdapter: an engine call the effect still
 /// makes (0 the shader variant cache 0x01c8ffd0, 1 UpdateSubresource, 2 a render target clear). Render thread; one effect at a time.
 /// C8n: C8PostHdrOutput, the HDR output pass after S28 (only with TLG_C8_S25=1; its draw is a hand-over draw: outcheck leaves it to verify).
-enum C8PostEffect : u32 { C8PostTemporal = 0, C8PostSmaa = 1, C8PostHdrOutput = 2 };
+/// C8o: C8PostParticles = the port of the particle item's draw 0x01cf2140 (S19 / S21 item callbacks; a point list with an input layout and vertex buffer 0);
+/// adapter kind 3 = the engine's texture lookup RenderDev_GetGpuTexture. (Integration: HdrOutput and Particles were both 2 in their worktrees; Particles is 3.)
+enum C8PostEffect : u32 { C8PostTemporal = 0, C8PostSmaa = 1, C8PostHdrOutput = 2, C8PostParticles = 3 };
 bool C8PostBegin(u32 effect);
 void C8PostDraw(u64 ctx, u32 count, u32 first, u64 site_ghidra, u64 draw_function);
 void C8PostEnd();
 void C8PostAdapter(u32 kind, u64 n = 1);
+/// C8o (native plan/c8/c8o-item-callbacks-contract.md): the item verify of a ported auto draw. `engine(arg)` runs the engine's item callback on the live
+/// context (the reference; its draw is taken by the reference sink); `at_draw` is the port's context image (0x13100 bytes) at its draw of `count` vertices.
+/// With the Post family in verify / outcheck mode the pair (the engine draw's record, the description of `at_draw`) is submitted under Pass::Post with
+/// identity view = effect | 0x100; otherwise only `engine` runs. Render thread.
+void C8ItemVerifyAutoDraw(u32 effect, const u8* at_draw, u32 count, u64 site_ghidra, void (*engine)(void*), void* arg);
 
 } // namespace Core::NativeZPassGen

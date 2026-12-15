@@ -8796,7 +8796,7 @@ bool C8PostBeginImpl(u32 effect) {
     run.Reset(in.verify ? 2 : 1, effect);
     run.family = CC::Pass::Post;
     run.stats = &z;
-    run.vertex_input = false;
+    run.vertex_input = effect == C8PostParticles; // (C8o: the particle draw reads vertex buffer 0 through its input layout)
     run.per_draw_legacy = true;
     in.effect = effect;
     in.on = true;
@@ -8818,7 +8818,8 @@ void C8PostAdapterImpl(u32 kind, u64 n) {
     if (!t_c8_post.on || n == 0) {
         return;
     }
-    static constexpr CC::AdapterKind kinds[] = {CC::AdapterKind::VariantCache, CC::AdapterKind::UpdateSubresource, CC::AdapterKind::ClearRtv};
+    static constexpr CC::AdapterKind kinds[] = {CC::AdapterKind::VariantCache, CC::AdapterKind::UpdateSubresource, CC::AdapterKind::ClearRtv,
+                                                CC::AdapterKind::TextureLookup}; // (C8o: 3, the particle draw's texture lookup)
     if (kind < std::size(kinds)) {
         CC::NoteAdapter(CC::Pass::Post, kinds[kind], n);
     }
@@ -8989,6 +8990,92 @@ void C8PostEndImpl() {
         CC::Fallback(CC::Pass::Post, count == 0 ? CC::Reason::EmptyView : "vkb_describe_refused");
         CC::NoteCoverage(CC::Pass::Post, slot, count, false, 0);
     }
+}
+
+// C8o: the item verify of a ported auto draw (native_zpass_gen.h C8ItemVerifyAutoDraw)
+struct C8ItemVerifyStats {
+    std::atomic<u64> instances{0}, paired{0}, describe_refused{0}, reference_not_one{0};
+    std::mutex mutex;
+    std::map<std::string, u64> refused_by; // why the port's image was not described
+};
+C8ItemVerifyStats& C8ItemV() {
+    static C8ItemVerifyStats stats;
+    return stats;
+}
+void C8ItemVerifyAutoDrawImpl(u32 effect, const u8* at_draw, u32 count, u64 site_ghidra, void (*engine)(void*), void* arg) {
+    namespace CC = Core::C8;
+    namespace G = Core::Vkb::Graphics;
+    if (!CC::VerifyOn(CC::Pass::Post) || CC::PilotOn(CC::Pass::Post) || !CC::Live()) {
+        engine(arg);
+        return;
+    }
+    C8ZState& z = C8PZ();
+    C8ItemVerifyStats& v = C8ItemV();
+    const u32 view = effect | 0x100u;
+    const CC::PassIdentity id{.pass = CC::Pass::Post, .image = 0, .epoch = 0, .frame = z.seq.fetch_add(1, std::memory_order_relaxed), .view = view, .pass_index = 0};
+    CC::PassRecord ref;
+    ref.id = id;
+    {
+        struct SinkScope {
+            explicit SinkScope(CC::PassRecord* r) { G::SetReferenceSink(r); }
+            ~SinkScope() { G::SetReferenceSink(nullptr); }
+        } sink_scope{&ref};
+        engine(arg); // (the reference; its draw makes what the description needs first: the fetch shader of the layout)
+    }
+    v.instances.fetch_add(1, std::memory_order_relaxed);
+    CC::Count(CC::Pass::Post, CC::Counter::ViewsAttempted);
+    thread_local C8ZRun run;
+    run.Reset(0, effect);
+    run.family = CC::Pass::Post;
+    run.stats = &z;
+    run.vertex_input = true;
+    thread_local G::DrawDesc dd;
+    const char* why = C8ZDesc(reinterpret_cast<u64>(at_draw), 3, count, 0, 0, run, dd);
+    thread_local CC::DrawRecord described;
+    described = CC::DrawRecord{};
+    const bool have = why == nullptr && G::DescribeNative(dd, described);
+    if (!have) {
+        v.describe_refused.fetch_add(1, std::memory_order_relaxed);
+        std::scoped_lock lock{v.mutex};
+        ++v.refused_by[why != nullptr ? why : "describe_native"];
+    }
+    CC::PassRecord ref_out, cand_out;
+    ref_out.id = id;
+    cand_out.id = id;
+    const auto put = [](CC::PassRecord& out, const CC::DrawRecord& src) {
+        CC::DrawRecord& r = out.draws.emplace_back(src);
+        r.epoch = out.id.epoch;
+        r.frame = out.id.frame;
+        r.view = out.id.view;
+        r.pass_index = out.id.pass_index;
+        r.ordinal = static_cast<u32>(out.draws.size() - 1);
+    };
+    if (ref.draws.size() != 1) {
+        v.reference_not_one.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (have && ref.draws.size() == 1) {
+        put(ref_out, ref.draws[0]);
+        put(cand_out, described);
+        v.paired.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        ref_out.unresolved = cand_out.unresolved = true;
+    }
+    (void)site_ghidra; // (the records carry no site: the reference's is the engine's own call 0x01cf22cd)
+    CC::Count(CC::Pass::Post, CC::Counter::DrawsReference, ref.draws.size());
+    CC::Submit(CC::Side::Reference, std::move(ref_out));
+    CC::Submit(CC::Side::Candidate, std::move(cand_out));
+}
+nlohmann::json C8ItemVerifyReport() {
+    C8ItemVerifyStats& v = C8ItemV();
+    nlohmann::json by = nlohmann::json::object();
+    {
+        std::scoped_lock lock{v.mutex};
+        for (const auto& [k, n] : v.refused_by) {
+            by[k] = n;
+        }
+    }
+    return {{"instances", v.instances.load()}, {"paired", v.paired.load()}, {"describe_refused", v.describe_refused.load()},
+            {"describe_refused_by", by}, {"reference_draws_not_one", v.reference_not_one.load()}};
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------- the skinning loop (B3)
@@ -11530,6 +11617,9 @@ void C8PostEnd() {
 void C8PostAdapter(u32 kind, u64 n) {
     C8PostAdapterImpl(kind, n);
 }
+void C8ItemVerifyAutoDraw(u32 effect, const u8* at_draw, u32 count, u64 site_ghidra, void (*engine)(void*), void* arg) {
+    C8ItemVerifyAutoDrawImpl(effect, at_draw, count, site_ghidra, engine, arg);
+}
 
 bool Enabled() {
     return Cfg().on;
@@ -14029,6 +14119,7 @@ nlohmann::json Report() {
     out["c8"]["zpass_producer"] = C8ZReport();
     out["c8"]["forward_producer"] = C8FReport();
     out["c8"]["gbuffer_mode1_producer"] = C8M1Report(); // C8l (W4): S6's mode 1 list (generator counters under "generator")
+    out["c8"]["item_verify_records"] = C8ItemVerifyReport(); // C8o: the particle item draw's port against the engine's (records under Pass::Post, view 0x102)
     out["c8"]["post_producer"] = C8ZReportOf(C8PZ()); // C8j: the port's post draws (S20 temporal, S24 SMAA), by effect // C8g: the forward lists (the Z family's counters, plus the variant cache)
     out["c8"]["outcheck_draw_notes"] = C8OcNotesReport(); // C8d: per sampled worker check, the redraws whose inputs may have moved since the reference // C8e: the render thread's Z views (by view: decision refusals, pilot, verify boundary, outcheck)
     out["c8"]["gbuffer_producer"] = C8GbufReport(); // C8d: the G-buffer view's (per chunk: census, verify refusals; pilot image skips)
