@@ -4494,7 +4494,7 @@ u64 PS4_SYSV_ABI AmbientOcclusion(GuestHooks::MidContext* c) {
             if ((shadowed >> 32) == 0 && static_cast<u32>(shadowed) - 1 < 4) {
                 shader = static_cast<u32>(shadowed) + 0xe;
             }
-            Core::NativeZPassGen::C8AoEdgeWait(); // (r3p14) the AO reads slot 0: this frame's slot-0 unit goes to the stream first
+            Core::NativeZPassGen::C8AoEdge(async_ctx, false); // (r3p15) the AO reads slot 0: its order after this frame's slot-0 unit (census / GPU edge)
             if (Core::C8::Verify::DownstreamOn() && Core::C8::Verify::WantConsumer(Core::C8::Verify::Consumer::Ao, 0)) [[unlikely]] {
                 // (r3p11, G's r3g7) the S15 shadowed AO as a downstream consumer of the S1 slot: the dispatch as the async context holds it now (SRVs 0..11
                 // from sp + 0x860, UAV 0 = the history, CB 12 updated), its shader given explicitly; the dual run goes ahead of the real dispatch
@@ -4504,6 +4504,7 @@ u64 PS4_SYSV_ABI AmbientOcclusion(GuestHooks::MidContext* c) {
                                                      R<u64>(history(R<u32>(h + 0x14)) + 0x48));
             }
             dispatch(R<u64>(globals + 0x1008 + 0x10ull * shader));
+            Core::NativeZPassGen::C8AoEdge(async_ctx, true);
             set_uav(0);
             W<u64>(sp + 0x860, 0);
             reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u32, u32, u64)>(Virtual(async_ctx, 0x40))(async_ctx, 0, 1, sp + 0x860);

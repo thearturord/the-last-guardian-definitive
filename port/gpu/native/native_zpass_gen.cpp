@@ -15635,8 +15635,12 @@ void ParWorkerMain(u32 index) {
         Core::Vkb::Graphics::SetDepthPass(false);
         Core::Vkb::Stream::SinkTo(nullptr);
         Core::Vkb::Stream::PassTraceWorkerEnd(task.splice);
+        if (task.ao_edge != 0) {
+            Core::Vkb::Stream::SinkTo(task.splice);
+            AoEdgeDone(task.ao_edge); // (r3p15: the placeholder's last job: the value the unit's work goes out with)
+            Core::Vkb::Stream::SinkTo(nullptr);
+        }
         Core::Vkb::Stream::CloseSplice(task.splice);
-        AoEdgeDone(task.ao_edge); // (r3p14: the AO's edge: this slot-0 task's work is in the stream now)
         g_par_busy[index & 15].store(0, std::memory_order_relaxed);
         ps.busy[task.slot].store(false, std::memory_order_release);
         const u64 worked = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -15918,46 +15922,117 @@ u64 ParListFor(u32 slot, bool desc) {
     return c.live_list != 0 ? reinterpret_cast<u64>(c.list.data()) : 0;
 }
 /// The shared tail of a hand-over: the counters of the worker's earlier passes, its ring block, the placeholder, the task
-// ------------------------------------------------------------------------------------------------- (r3p14) the S15 AO's edge on slot 0's unit
-/// G (r3g10): the S15 shadowed AO (async queue, site 0x01c63c52) sometimes ran before the slot-0 unit was recorded (consumer first), so the real AO read the
-/// slot before this frame's shadow depth reached the stream. Every slot-0 task (the S1 unit, or the legacy worker run of that view) takes a ticket at the hand-over;
-/// the worker marks it done once its splice is closed (the unit committed, or its fallback recorded). The AO hook waits for the newest ticket before its
-/// dispatch (bounded: TLG_C8_AO_EDGE_US, default 20000; TLG_C8_AO_EDGE=0: counts only). With TLG_C8_SPOT_VIEW=1 only.
+// ------------------------------------------------------------------------------------------------- (r3p14, r3p15) the S15 AO's order after slot 0's unit
+/// G (r3g10): the S15 shadowed AO (async queue, site 0x01c63c52) sometimes read slot 0 before this frame's unit. r3p14 waited on the CPU for the worker; r3p15
+/// removes that wait: the stream position is always unit-first (ParSend puts the placeholder into the stream on the render thread before S15 makes the AO
+/// dispatch, and the resolver stops at a placeholder until it is closed), so a CPU wait cannot change anything the GPU sees. What can reorder them is issue 74:
+/// held work goes to the GPU at its own queue's game submit, so the AO's async work (released at the async submit) can reach the single Vulkan queue before the
+/// graphics work that holds the unit (released at the game's graphics submit). Census per slot-0 ticket: the placeholder's stream serial and the timeline value
+/// its last job went out with; the AO's stream serial and the values of markers right before and after its dispatch. TLG_C8_AO_GPU_EDGE=1 (default off): a GPU
+/// dependency through the stream's own label marks: a graphics signal right after the placeholder, an async-queue wait for it right before the AO dispatch, so
+/// the AO's held work stays held until the graphics work up to the unit is released (issue 74's wait rule). Report: /zpassgen c8.spot_view.ao_edge.
+struct AoOrderEntry {
+    u64 ticket{}, unit_serial{}, ao_serial{};
+    std::atomic<u64> unit_value{0}, ao_before{0}, ao_after{0};
+    bool ao_seen{false}, evaluated{false};
+};
 struct AoEdge {
     std::mutex m;
-    std::condition_variable cv;
     u64 kicked{0};
-    std::array<u64, 64> done{};
-    std::atomic<u64> tickets{0}, tickets_native{0}, calls{0}, none_pending{0}, already_done{0}, waited{0}, wait_us{0}, wait_us_max{0}, timeouts{0}, would_wait{0};
+    std::array<AoOrderEntry, 64> ring{};
+    std::atomic<u64> tickets{0}, tickets_native{0}, calls{0}, none_pending{0}, gpu_edges{0};
+    std::atomic<u64> ao_after_unit_in_stream{0}, ao_before_unit_in_stream{0}, unit_not_in_stream_yet{0};
+    std::atomic<u64> gpu_unit_first{0}, gpu_same_submission{0}, gpu_ao_overtook_unit{0}, gpu_ambiguous{0}, gpu_unresolved{0};
 };
 AoEdge& AOE() {
     static AoEdge e;
     return e;
+}
+bool AoGpuEdgeOn() {
+    static const bool on = [] { const char* v = std::getenv("TLG_C8_AO_GPU_EDGE"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
+/// A port-owned label for the stream's marks (never a guest address: 0xc8a0 in bits 32..47; the stream keys the dword pair)
+u64 AoEdgeLabel(u64 ticket) {
+    return (0xc8a0ull << 32) | ((ticket & 0x3fffffffull) << 2);
 }
 u64 AoEdgeKick(bool native) {
     AoEdge& e = AOE();
     std::scoped_lock lock{e.m};
     e.tickets.fetch_add(1, std::memory_order_relaxed);
     e.tickets_native.fetch_add(native ? 1 : 0, std::memory_order_relaxed);
-    return ++e.kicked;
+    const u64 t = ++e.kicked;
+    AoOrderEntry& x = e.ring[t & 63];
+    x.ticket = t, x.unit_serial = 0, x.ao_serial = 0, x.ao_seen = false, x.evaluated = false;
+    x.unit_value.store(0), x.ao_before.store(0), x.ao_after.store(0);
+    return t;
 }
-void AoEdgeDone(u64 ticket) {
+/// ParSend, right after the placeholder went into the stream (render thread)
+void AoEdgePlaced(u64 ticket, u64 open_serial) {
     if (ticket == 0) {
         return;
     }
     AoEdge& e = AOE();
     {
         std::scoped_lock lock{e.m};
-        e.done[ticket & 63] = ticket;
+        if (e.ring[ticket & 63].ticket == ticket) {
+            e.ring[ticket & 63].unit_serial = open_serial;
+        }
     }
-    e.cv.notify_all();
+    if (AoGpuEdgeOn()) {
+        const Core::Vkb::QueueScope scope{Core::Vkb::GraphicsQueue};
+        Core::Vkb::Stream::NoteSignal(Core::Vkb::GraphicsQueue, AoEdgeLabel(ticket)); // (after the placeholder: after every job of the unit)
+    }
+}
+/// A marker job: the timeline value its submission goes out with (a ticket while held, resolved later)
+void AoEdgeMarker(u32 queue, u64 ticket, int which) {
+    const Core::Vkb::QueueScope scope{queue};
+    Core::Vkb::Stream::Defer(Core::Vkb::Stream::Work::Other, [ticket, which](vk::CommandBuffer) {
+        AoOrderEntry& x = AOE().ring[ticket & 63];
+        if (x.ticket == ticket) {
+            (which == 0 ? x.unit_value : which == 1 ? x.ao_before : x.ao_after).store(Core::Vkb::Stream::RecordingValueOrTicket(), std::memory_order_release);
+        }
+    });
+}
+/// The worker, as the last job of a slot-0 placeholder (before CloseSplice)
+void AoEdgeDone(u64 ticket) {
+    if (ticket != 0) {
+        AoEdgeMarker(Core::Vkb::GraphicsQueue, ticket, 0);
+    }
+}
+/// Classify the AO / unit pairs whose values are known (lock held)
+void AoEdgeEvaluate(AoEdge& e) {
+    for (AoOrderEntry& x : e.ring) {
+        if (x.ticket == 0 || !x.ao_seen || x.evaluated || x.ticket + 8 > e.kicked) {
+            continue;
+        }
+        x.evaluated = true;
+        const u64 u = Core::Vkb::Stream::ResolveValue(x.unit_value.load(std::memory_order_acquire));
+        const u64 b = Core::Vkb::Stream::ResolveValue(x.ao_before.load(std::memory_order_acquire));
+        const u64 a = Core::Vkb::Stream::ResolveValue(x.ao_after.load(std::memory_order_acquire));
+        const auto known = [](u64 v) { return v != 0 && v != ~0ull && v < (1ull << 62); };
+        if (!known(u) || !known(b) || !known(a)) {
+            e.gpu_unresolved.fetch_add(1, std::memory_order_relaxed);
+        } else if (a < u) {
+            e.gpu_ao_overtook_unit.fetch_add(1, std::memory_order_relaxed); // (the AO's submission went to the queue before the unit's)
+        } else if (b > u) {
+            e.gpu_unit_first.fetch_add(1, std::memory_order_relaxed);
+        } else if (b == u && a == u) {
+            e.gpu_same_submission.fetch_add(1, std::memory_order_relaxed); // (one submission: stream order, unit first)
+        } else {
+            e.gpu_ambiguous.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
 }
 nlohmann::json AoEdgeReport() {
     AoEdge& e = AOE();
     const auto v = [](const std::atomic<u64>& a) { return a.load(std::memory_order_relaxed); };
     return {{"tickets", v(e.tickets)}, {"tickets_native_unit", v(e.tickets_native)}, {"ao_calls", v(e.calls)}, {"none_pending", v(e.none_pending)},
-            {"already_done", v(e.already_done)}, {"waited", v(e.waited)}, {"wait_us_total", v(e.wait_us)}, {"wait_us_max", v(e.wait_us_max)},
-            {"timeouts", v(e.timeouts)}, {"would_wait_edge_off", v(e.would_wait)}};
+            {"ao_after_unit_in_stream", v(e.ao_after_unit_in_stream)}, {"ao_before_unit_in_stream", v(e.ao_before_unit_in_stream)},
+            {"unit_not_in_stream_yet", v(e.unit_not_in_stream_yet)},
+            {"gpu_order", {{"unit_first", v(e.gpu_unit_first)}, {"same_submission", v(e.gpu_same_submission)},
+                           {"ao_overtook_unit", v(e.gpu_ao_overtook_unit)}, {"ambiguous", v(e.gpu_ambiguous)}, {"unresolved", v(e.gpu_unresolved)}}},
+            {"gpu_edge", {{"on", AoGpuEdgeOn()}, {"waits_placed", v(e.gpu_edges)}}}};
 }
 void ParSend(ParTask task) {
     ParState& ps = PS();
@@ -15990,7 +16065,7 @@ void ParSend(ParTask task) {
         t_par_worker = true;
         Core::Vkb::Graphics::SetDepthPass(task.kind == 0);
         ParWork(task, 3);
-        AoEdgeDone(task.ao_edge); // (r3p14: inline: done on this thread before the AO)
+        AoEdgeDone(task.ao_edge); // (r3p15: inline: its marker, on this thread before the AO)
         static const bool copy_back = [] { const char* e = std::getenv("TLG_VKB_PAR_COPYBACK"); return e != nullptr && e[0] == '1'; }();
         if (copy_back) { // debug: the context words the pass loop writes (0 .. 0xd80) as the worker's copy left them (is the end state the difference?)
             std::memcpy(reinterpret_cast<void*>(R<u64>(task.rd + 0x2d8)), ps.snapshots[task.slot].data(), 0xd80);
@@ -16003,6 +16078,7 @@ void ParSend(ParTask task) {
         return;
     }
     task.splice = Core::Vkb::Stream::OpenSplice();
+    AoEdgePlaced(task.ao_edge, task.splice->open_serial); // (r3p15: the slot-0 placeholder's stream position)
     task.splice->label = task.kind == 1 ? 15u : (task.view & 15u); // census: the wait by pass
     task.twin_image = Core::TestDelay::TwinImageNow();
     task.xtick_gen = Core::TestDelay::XtickGenNow();
@@ -17516,41 +17592,41 @@ nlohmann::json Report() {
     return out;
 }
 
-/// (r3p14) The AO hook, before the S15 shadowed dispatch: wait (bounded) until the newest slot-0 task handed over is in the stream (see AoEdge)
-void C8AoEdgeWait() {
+/// (r3p15) The AO hook around the S15 shadowed dispatch (render thread): `after` false right before it, true right after. No CPU wait (see AoEdge).
+void C8AoEdge(u64 async_ctx, bool after) {
     if (!Core::C8::View::On()) {
         return;
     }
     AoEdge& e = AOE();
-    e.calls.fetch_add(1, std::memory_order_relaxed);
-    static const bool on = [] { const char* v = std::getenv("TLG_C8_AO_EDGE"); return v == nullptr || v[0] != '0'; }();
-    static const u64 limit_us = [] { const char* v = std::getenv("TLG_C8_AO_EDGE_US"); return v != nullptr ? std::strtoull(v, nullptr, 10) : 20000ull; }();
-    std::unique_lock lock{e.m};
-    const u64 want = e.kicked;
-    if (want == 0) {
-        e.none_pending.fetch_add(1, std::memory_order_relaxed);
-        return;
+    const u32 queue = NativeDraw::AsyncContextQueue(async_ctx);
+    u64 want = 0;
+    {
+        std::scoped_lock lock{e.m};
+        want = e.kicked;
+        if (!after) {
+            e.calls.fetch_add(1, std::memory_order_relaxed);
+            AoEdgeEvaluate(e);
+        }
+        if (want == 0 || e.ring[want & 63].ticket != want) {
+            if (!after) {
+                e.none_pending.fetch_add(1, std::memory_order_relaxed);
+            }
+            return;
+        }
+        AoOrderEntry& x = e.ring[want & 63];
+        if (!after) {
+            x.ao_serial = Core::Vkb::Stream::OrderSerial();
+            x.ao_seen = true;
+            (x.unit_serial == 0 ? e.unit_not_in_stream_yet : x.ao_serial > x.unit_serial ? e.ao_after_unit_in_stream : e.ao_before_unit_in_stream)
+                .fetch_add(1, std::memory_order_relaxed);
+        }
     }
-    const auto done = [&] { return e.done[want & 63] == want; };
-    if (done()) {
-        e.already_done.fetch_add(1, std::memory_order_relaxed);
-        return;
+    if (!after && AoGpuEdgeOn()) {
+        const Core::Vkb::QueueScope scope{queue};
+        Core::Vkb::Stream::NoteWait(queue, AoEdgeLabel(want)); // (the AO's held work waits for the graphics signal after the unit's placeholder)
+        e.gpu_edges.fetch_add(1, std::memory_order_relaxed);
     }
-    if (!on) {
-        e.would_wait.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
-    const auto t0 = std::chrono::steady_clock::now();
-    const bool ok = e.cv.wait_for(lock, std::chrono::microseconds(limit_us), done);
-    const u64 us = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
-    e.waited.fetch_add(1, std::memory_order_relaxed);
-    e.wait_us.fetch_add(us, std::memory_order_relaxed);
-    u64 m = e.wait_us_max.load(std::memory_order_relaxed);
-    while (us > m && !e.wait_us_max.compare_exchange_weak(m, us)) {
-    }
-    if (!ok) {
-        e.timeouts.fetch_add(1, std::memory_order_relaxed);
-    }
+    AoEdgeMarker(queue, want, after ? 2 : 1);
 }
 
 /// (r3p11, G's r3g7 patch: native plan/c8/c8v-verify.md) The S15 shadowed AO dispatch as a downstream consumer of the S1 slot: described from the async

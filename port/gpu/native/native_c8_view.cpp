@@ -75,9 +75,10 @@ bool CbMaskOn() {
     return on;
 }
 
-/// TLG_C8_VIEW_SLOTSET=0: every draw keeps its own slot list (as before r3p14); default: one shared slot set (Graphics::MakeSlotSet) per binding class
+/// TLG_C8_VIEW_SLOTSET=1: one shared slot set (Graphics::MakeSlotSet) per binding class. Default 0 (r3p15): rejected after the r3p14 run (146,287 classes
+/// for 146,623 draws: lists are unique per draw; build bindings 2.14 s against 0.90 s); every draw keeps its own slot list and no class is computed.
 bool SlotSetOn() {
-    static const bool on = [] { const char* e = std::getenv("TLG_C8_VIEW_SLOTSET"); return e == nullptr || e[0] != '0'; }();
+    static const bool on = [] { const char* e = std::getenv("TLG_C8_VIEW_SLOTSET"); return e != nullptr && e[0] == '1'; }();
     return on;
 }
 bool SameBinding(const Binding& p, const Binding& b) {
@@ -1026,8 +1027,9 @@ bool Publisher::Run() {
             for (const u64 object : {vs, ps, blend, raster_object, depth_stencil}) {
                 stamp_once(object);
             }
-            {
-                // (r3p14) the binding class: one per distinct binding list in this publication (hash, then exact compare)
+            if (SlotSetOn()) {
+                // (r3p14) the binding class: one per distinct binding list in this publication (hash, then exact compare). Outside the step timers: this was
+                // the r3p14 rise of setup_and_batches (0.23 -> 0.42 s); off with the slot sets (r3p15)
                 const u64 bh = BindingsHash(c.bindings);
                 std::vector<u32>& cands = twin_map[bh];
                 for (const u32 j : cands) {
