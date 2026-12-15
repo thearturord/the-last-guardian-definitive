@@ -52,4 +52,14 @@ bool HandleInst(u64 holder, u64 scene, u64 original_loop);
 
 nlohmann::json Report();
 
+/// C8j (TLG_C8_PASSES=post): a post effect of the port (native_render_scene.cpp) under the C8 Post family. C8PostBegin(effect) before the effect's state
+/// setup (false: the family is off for it; C8PostDraw then draws as before); C8PostDraw instead of the engine's DrawVertices(ctx, count, first) (the
+/// legacy draw function `draw_function` when the family does not take the draw); C8PostEnd after the effect. C8PostAdapter: an engine call the effect still
+/// makes (0 the shader variant cache 0x01c8ffd0, 1 UpdateSubresource, 2 a render target clear). Render thread; one effect at a time.
+enum C8PostEffect : u32 { C8PostTemporal = 0, C8PostSmaa = 1 };
+bool C8PostBegin(u32 effect);
+void C8PostDraw(u64 ctx, u32 count, u32 first, u64 site_ghidra, u64 draw_function);
+void C8PostEnd();
+void C8PostAdapter(u32 kind, u64 n = 1);
+
 } // namespace Core::NativeZPassGen

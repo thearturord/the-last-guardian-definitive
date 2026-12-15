@@ -39,7 +39,11 @@ enum class RunMode : u8 { Off = 0, Verify = 1, Pilot = 2, Outcheck = 3 };
 /// C8f: TileCull = the tile light cull's three compute dispatches (S13, A10a; render thread; DispatchNative), opt-in by name (TLG_C8_PASSES=tile_cull).
 /// C8g: Forward = the forward lists (DrawForwardPass: S16 / S18b / S20; render thread; coverage kind = the pass mode), opt-in by name (TLG_C8_PASSES=forward).
 /// C8h: Instancing = the GPU instancing pass's compute dispatches (B4 GenerateInst; DispatchNative), opt-in by name (TLG_C8_PASSES=instancing), not in `all`.
-enum class Pass : u8 { Decal = 0, Spot = 1, LightMask = 2, GBuffer = 3, ZPass = 4, TileCull = 5, Forward = 6, Instancing = 7, Count };
+/// C8j: Post = the port's fullscreen post draws (S20 temporal resolve, S24 SMAA; render thread; one instance per effect call; coverage kind = the effect),
+/// opt-in by name (TLG_C8_PASSES=post), not in `all`.
+/// C8k: DeferredDecal = S7's projected decals (DeferredDecals, render thread; one unit cube per decal into the G-buffer; The Nest only), opt-in by name
+/// (TLG_C8_PASSES=deferred_decal), not in `all`.
+enum class Pass : u8 { Decal = 0, Spot = 1, LightMask = 2, GBuffer = 3, ZPass = 4, TileCull = 5, Forward = 6, Instancing = 7, Post = 8, DeferredDecal = 9, Count };
 
 /// The launch mode (TLG_C8_MODE, read once). Any thread.
 RunMode Mode();
@@ -110,6 +114,8 @@ enum class AdapterKind : u8 {
     CtxSetter, ///< C8f: an engine context setter replayed at a native compute pass's end (the tile cull's SetCsUavs / SetCsResources / SetCsShader / SetCsConstants)
     ForwardPrologue, ///< C8g: FUN_01c710f0, the forward pass constants and user tables (TLG_GEN_NATIVE_LEAF < 2), per pass
     SpecialToken,    ///< C8g: a forward batch's special entry's virtual + 0x48 (the vertex modifier handle) when the port's answer is not available, per primitive
+    VariantCache,    ///< C8j: the engine's shader variant cache 0x01c8ffd0 (S18a, S20), per call
+    ClearRtv,        ///< C8j: the engine's render target clear inside a post effect (SMAA), per call
     Count
 };
 

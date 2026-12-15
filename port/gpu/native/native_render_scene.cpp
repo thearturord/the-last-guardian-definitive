@@ -269,6 +269,7 @@
 #pragma clang fp contract(off)
 #include <algorithm>
 #include <cmath>
+#include <span>
 #include <string>
 #include <vector>
 #include <array>
@@ -287,6 +288,13 @@
 #include "native/native_test_delay.h"
 #include "native/native_vkb.h"
 #include "native/native_vkb_fg_camera.h"
+#include "native/native_c8.h"
+#include "native/native_debug_server.h"
+#include "native/native_vkb_graphics.h"
+#include "native/native_vkb_objects.h"
+#include "native/native_vkb_stream.h"
+#include "native/shadps4/core/guest_heap.h"
+#include "native/native_zpass_gen.h" // C8j: the Post family (C8PostBegin / C8PostDraw / C8PostEnd)
 #include "tlg_settings.h"
 
 namespace Core::NativeRenderScene {
@@ -401,6 +409,9 @@ std::atomic<u64> s3_frames{0}, s3_lights{0}, s3_second{0}, s3_projectors{0}, s3_
 std::atomic<u32> s3_first_differ_offset{0xffffffffu};
 constexpr u64 LightRecordsEnd = 0x01c5ba65;
 std::atomic<u64> s5_frames{0}, s5_async_posts{0}, s5_waits{0}, s5_zpasses{0}, s5_gbuffer{0};
+// C8k census: the six-target secondary G-buffer lists (view + 0x6d0 / + 0x6e8; The Nest): frames with them, lists with entries, entries (the count words + 0x6d8 /
+// + 0x6f0), by list
+std::atomic<u64> s5_second_frames{0}, s5_second_lists[2]{}, s5_second_entries[2]{};
 constexpr u64 GBufferFirstEnd = 0x01c5dbf5, PostFilterDriver = 0x01c6ccb0, ClearRtv = 0x02483380, ProOn = 0x01c6e1e0, ProOff = 0x01c6e670,
               DrawGBufferPrimitives = 0x01c76710;
 std::atomic<u64> s6_frames{0}, s6_scene_lists{0}, s6_zpasses{0};
@@ -1667,6 +1678,12 @@ u64 PS4_SYSV_ABI GBufferFirst(GuestHooks::MidContext* c) {
         LabelWait(label);
     }
     if (R<u32>(view + 0x6d8) != 0 || R<u32>(view + 0x6f0) != 0) {
+        s5_second_frames.fetch_add(1, std::memory_order_relaxed);
+        for (u32 k = 0; k < 2; ++k) {
+            const u32 n = R<u32>(view + (k == 0 ? 0x6d8 : 0x6f0));
+            s5_second_lists[k].fetch_add(n != 0 ? 1 : 0, std::memory_order_relaxed);
+            s5_second_entries[k].fetch_add(n, std::memory_order_relaxed);
+        }
         Clear(rd, R<u64>(env2 + 0x50), sp + 0x860);
         const auto targets = [&](u64 sixth) {
             const u64 ctx = R<u64>(rd + 0x2d8);
@@ -1784,6 +1801,429 @@ void SetShader(u64 ctx, u64 slot, u64 shader, u8 dirty_bit) {
 }
 } // namespace
 
+// ------------------------------------------------------------------------------------------------------------------------------- C8k: S7 under the C8 front end
+// C8k (native plan/c8/c8k-s7-decals-contract.md; TLG_C8_PASSES=deferred_decal with TLG_C8_MODE=verify|outcheck|pilot; default off, not in `all`): each decal's
+// 36-vertex cube as an explicit description (Core::Vkb::Graphics::DrawDesc), issued with DrawNative. The pass's own context writes stay (it is port code: the
+// context it leaves is the legacy one by construction); the engine's texture bind (0x01c92b60) and the constant update stay as counted adapters.
+//   description  from the pass's inputs: the default env targets (at most 8) and the previous env depth, the cube vertex buffer (render device + 0x3ff8,
+//                stride 16) with input layout + 0x3d68 and its fetch shader, VS + 0x7e8, the decal's PS and blend, rasterizer + 0x3bf8, depth-stencil
+//                + 0x3c48 ref 0x20, topology 4; viewport, blend factors and target 7 as the context holds them. Slots: the context's tables as the pass
+//                starts, then the pass's writes (pixel SRV 21 = the current env depth view) and per decal the texture bind as its plain stores (pixel SRVs
+//                0 .. 8, 10 .. 18 and 55 + its list, vertex SRVs 66 + its list, constant buffers 2 / 3 of both stages; under the bind set's reader lock).
+//                A constant buffer slot holding render device + 0x3640 (the decal block) is owned bytes: render device + 0x3510 as the update sends it.
+//   pilot        before the first draw the pending Maps (the cube) taken and the targets' first-use effects; each draw DrawNative, then the captured
+//                draw's context effects (DrawContextEffects). A refusal: that decal's legacy draw (the leak gate counts it).
+//   verify       the pass runs legacy with the graphics reference sink; per decal the description before the draw, DescribeNative and the reference's record
+//                after it, and the boundary (a copy of the context with the candidate's effects against the context after the legacy draw).
+//   outcheck     a sampled verify instance: the colour targets and the depth stencil view saved before the first draw, R after the pass, the descriptions
+//                replayed natively, N. TLG_C8_OUTCHECK_CONTROL=2: the native replay left out (every written texel differs).
+namespace {
+namespace CG = Core::Vkb::Graphics;
+namespace CC = Core::C8;
+constexpr u32 C8S7CtxBytes = 0x13100;
+constexpr u64 C8S7View = 0x7e00;
+CG::ObjectRef C8S7Ref(u64 object) {
+    if (object == 0 || !IsHeapPointer(object) || (object & 7) != 0) {
+        return {};
+    }
+    return {.object = object, .id = R<u64>(object + 0x10), .pointer_gen = Core::Vkb::ObjectPointerGen(object)};
+}
+const char* C8S7Why(CG::NativeWhy why) {
+    static constexpr const char* names[] = {"vkb_not_ready",  "vkb_kind",        "vkb_no_fixed",    "vkb_variant_missing", "vkb_flat_stage",
+                                            "vkb_record_stage", "vkb_attributes", "vkb_slot_missing", "vkb_unsupported",   "vkb_hand_over",
+                                            "vkb_object_stale", "vkb_fetch_missing", "vkb_flat_slot_missing", "vkb_flat_input"};
+    const u32 i = static_cast<u32>(why);
+    return i < std::size(names) ? names[i] : "vkb_refused";
+}
+struct C8S7State {
+    std::atomic<u64> seq{0};
+    std::atomic<u64> passes{0}, decals{0}, native_draws{0}, legacy_draws{0}, submit_failed{0}, fixed_null{0};
+    std::atomic<u64> ref_draws{0}, ref_captured{0}, described{0}, describe_refused{0}, unresolved{0}, boundary_draws{0}, boundary_differs{0};
+    std::atomic<u64> adapter_binds{0}, adapter_updates{0}, owned_blocks{0};
+    std::atomic<u64> oc_seen{0}, oc_begun{0}, oc_native{0}, oc_aborted{0}, oc_controls{0};
+    std::array<std::atomic<u64>, static_cast<size_t>(CG::NativeWhy::Count)> refusals{};
+};
+C8S7State& C8S7() {
+    static C8S7State state;
+    return state;
+}
+/// One run of the family over the pass (render thread): role 1 pilot, 2 verify reference
+struct C8S7Run {
+    u32 role{0};
+    u64 ctx{0}, rd{0};
+    std::array<std::array<u64, 128>, 2> srv{};
+    std::array<std::array<u64, 16>, 2> sampler{}, cbs{};
+    std::array<u64, 8> rtv{};
+    u32 targets{0}, first{0}, instances{1};
+    u64 dsv{0}, target7{0}, vs{0}, layout{0}, fetch{0}, vb{0}, cbo{0};
+    std::array<u32, 6> viewport{};
+    std::array<u32, 4> factors{};
+    bool effects_done{false};
+    std::vector<CG::DrawDesc> descs;
+    std::vector<u8> desc_ok; // verify: per issued decal, whether its description was made (its fixed state)
+    // verify / outcheck
+    CC::PassRecord ref, ref_out, cand_out;
+    size_t records_before{0};
+    std::vector<u8> scratch;
+    u32 captured{0}, issued{0};
+    bool unresolved{false}, described_all{true};
+    Core::Vkb::Stream::Outcheck::Check* oc{nullptr};
+    bool oc_control{false};
+};
+thread_local C8S7Run t_c8_s7;
+
+/// The pass's inputs, after its own context writes and before the first decal (the tables: the context as the pass found them, plus the pass's SRV 21)
+void C8S7Begin(C8S7Run& run, u32 role, u64 rd, u64 env, u32 targets, u32 first) {
+    run.role = role, run.rd = rd, run.ctx = R<u64>(rd + 0x2d8);
+    const u64 ctx = run.ctx;
+    for (u32 s = 0; s < 2; ++s) {
+        for (u32 i = 0; i < 128; ++i) {
+            run.srv[s][i] = R<u64>(ctx + 0x580 + s * 0x400 + i * 8);
+        }
+        for (u32 i = 0; i < 16; ++i) {
+            run.sampler[s][i] = R<u64>(ctx + 0x1d80 + s * 0x80 + i * 8);
+            run.cbs[s][i] = R<u64>(ctx + 0x280 + s * 0x80 + i * 8);
+        }
+    }
+    run.srv[1][21] = R<u64>(R<u64>(R<u64>(rd + 0x3b0) + 0x50) + 0x48); // (the pass's write: ctx + 0xa28, the current env depth view)
+    run.targets = targets, run.first = first;
+    run.rtv = {};
+    for (u32 i = 0; i < targets && i < 8; ++i) {
+        run.rtv[i] = R<u64>(env + 0x50 + 8ull * i);
+    }
+    run.dsv = R<u64>(R<u64>(rd + 0x3a8) + 0x30);
+    run.target7 = R<u64>(ctx + 0x130e0);
+    run.vs = R<u64>(rd + 0x7e8);
+    run.layout = R<u64>(rd + 0x3d68);
+    run.fetch = Core::NativeDraw::FetchObjectFor(run.layout, run.vs);
+    run.vb = R<u64>(rd + 0x3ff8);
+    run.cbo = R<u64>(rd + 0x3640);
+    run.instances = std::max<u32>(R<u32>(ctx + 0x4724), 1);
+    for (u32 i = 0; i < 6; ++i) {
+        run.viewport[i] = R<u32>(ctx + 0x44ec + 4 * i);
+    }
+    for (u32 i = 0; i < 4; ++i) {
+        run.factors[i] = R<u32>(Global(ShadowBlendFactors) + 4 * i); // (SetBlend's factors)
+    }
+    run.effects_done = false;
+    run.descs.clear();
+    run.desc_ok.clear();
+    if (role == 2) {
+        run.scratch.resize(C8S7CtxBytes);
+    }
+    run.ref = {}, run.ref_out = {}, run.cand_out = {};
+    run.records_before = 0;
+    run.captured = run.issued = 0;
+    run.unresolved = false, run.described_all = true;
+    run.oc = nullptr, run.oc_control = false;
+}
+/// The texture bind of decal object `object` (0x01c92b60) as its plain stores into the run's tables, under the bind set's reader lock (FUN_0120d030)
+void C8S7Bind(C8S7Run& run, u64 object) {
+    auto* lock = reinterpret_cast<std::atomic<u32>*>(object + 0x1e0);
+    for (;;) {
+        u32 expected = lock->load(std::memory_order_relaxed) & 0xffff;
+        if (lock->compare_exchange_strong(expected, expected + 1, std::memory_order_acquire)) {
+            break;
+        }
+        std::this_thread::yield();
+    }
+    const u64 set = R<u64>(object + 0x38);
+    for (u32 i = 0; i < 9; ++i) {
+        run.srv[1][i] = R<u64>(set + 0x450 + 8ull * i);
+    }
+    if (R<u32>(set + 0x444) != 0) {
+        for (u32 i = 0; i < 9; ++i) {
+            run.srv[1][10 + i] = R<u64>(set + 0x498 + 8ull * i);
+        }
+    }
+    if (const u64 views = R<u64>(set + 0x4f0); views != 0) {
+        for (u32 i = 0; i < R<u32>(set + 0x4f8) && 66 + i < 128; ++i) {
+            run.srv[0][66 + i] = R<u64>(views + 8ull * i);
+        }
+    }
+    if (const u64 views = R<u64>(set + 0x4e0); views != 0) {
+        for (u32 i = 0; i < R<u32>(set + 0x4e8) && 55 + i < 128; ++i) {
+            run.srv[1][55 + i] = R<u64>(views + 8ull * i);
+        }
+    }
+    const u64 index_word = R<u64>(set + 0x440);
+    const u64 index = (index_word & 0xffffffffull) * 0xb0;
+    const u64 slot = R<u64>(set + 0xc0 + index);
+    run.cbs[0][2] = slot, run.cbs[1][2] = slot;
+    if ((index_word >> 32) != 0) {
+        const u64 second = R<u64>(set + 0x2d0 + index);
+        run.cbs[0][3] = second, run.cbs[1][3] = second;
+    }
+    lock->fetch_sub(1, std::memory_order_release);
+}
+/// The description of the decal about to be drawn (its pixel shader and blend object). False: its fixed state could not be made.
+bool C8S7Describe(C8S7Run& run, u64 ps, u64 blend, CG::DrawDesc& d) {
+    d.Clear();
+    d.kind = 1;
+    d.count = 0x24;
+    d.first = run.first;
+    d.instances = run.instances;
+    d.vs = C8S7Ref(run.vs);
+    d.ps = C8S7Ref(ps);
+    d.input_layout = run.layout;
+    d.fetch = run.fetch;
+    d.vertex[0] = {.slot = 0, .buffer = C8S7Ref(run.vb), .stride = 0x10, .offset = 0};
+    d.vertex_count = 1;
+    Core::NativeDraw::FixedInputs in;
+    in.blend = blend;
+    in.raster = R<u64>(run.rd + 0x3bf8);
+    in.depth_stencil = R<u64>(run.rd + 0x3c48);
+    in.dsv = run.dsv;
+    in.ps = ps;
+    in.topology = 4;
+    in.target7 = run.target7 != 0;
+    in.stencil_ref = 0x20;
+    in.blend_factor = run.factors;
+    in.viewport = run.viewport;
+    d.fixed = Core::NativeDraw::FixedStateFrom(in, &d.fixed_key);
+    if (d.fixed == nullptr) {
+        C8S7().fixed_null.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    d.rtv_count = run.targets;
+    for (u32 i = 0; i < run.targets && i < 7; ++i) {
+        d.rtv[i] = C8S7Ref(run.rtv[i]);
+    }
+    d.rtv[7] = C8S7Ref(run.target7);
+    d.dsv = C8S7Ref(run.dsv);
+    const u32 owned = run.cbo != 0 ? std::min<u32>(R<u32>(run.cbo + 0x180), 0x10000) : 0;
+    for (u8 s = 0; s < 2; ++s) {
+        for (u32 i = 0; i < 128; ++i) {
+            if (const CG::ObjectRef r = C8S7Ref(run.srv[s][i]); r.object != 0) {
+                d.slots.push_back({.stage = s, .kind = 1, .slot = static_cast<u8>(i), .object = r});
+            }
+        }
+        for (u32 i = 0; i < 16; ++i) {
+            if (const CG::ObjectRef r = C8S7Ref(run.sampler[s][i]); r.object != 0) {
+                d.slots.push_back({.stage = s, .kind = 2, .slot = static_cast<u8>(i), .object = r});
+            }
+        }
+        for (u32 i = 0; i < 16; ++i) {
+            const CG::ObjectRef r = C8S7Ref(run.cbs[s][i]);
+            if (r.object == 0) {
+                continue;
+            }
+            CG::SlotBinding b{.stage = s, .kind = 3, .slot = static_cast<u8>(i)};
+            b.cb.buffer = r;
+            if (r.object == run.cbo && owned != 0) { // the decal block: the bytes the update sends (render device + 0x3510, the resource's size)
+                if (d.constants.empty()) {
+                    d.constants.assign(reinterpret_cast<const u8*>(run.rd + 0x3510), reinterpret_cast<const u8*>(run.rd + 0x3510) + owned);
+                    C8S7().owned_blocks.fetch_add(1, std::memory_order_relaxed);
+                }
+                b.cb.kind = CG::ConstRange::Kind::Owned, b.cb.offset = 0, b.cb.size = owned;
+            } else {
+                b.cb.kind = CG::ConstRange::Kind::Engine;
+            }
+            d.slots.push_back(b);
+        }
+    }
+    return true;
+}
+/// The decal's draw (after its texture bind and constant update). True: taken natively (the legacy draw is not made).
+bool C8S7Draw(C8S7Run& run, u64 ps, u64 blend) {
+    C8S7State& z = C8S7();
+    CG::DrawDesc& d = run.descs.emplace_back();
+    const bool described = C8S7Describe(run, ps, blend, d);
+    if (run.role == 2) {
+        run.desc_ok.push_back(described ? 1 : 0);
+        std::memcpy(run.scratch.data(), reinterpret_cast<const void*>(run.ctx), C8S7CtxBytes);
+        Core::NativeDraw::DrawContextEffects(reinterpret_cast<u64>(run.scratch.data()), 1, 0x24, run.first, 0, false);
+        run.records_before = run.ref.draws.size();
+        return false;
+    }
+    if (!described) {
+        run.descs.pop_back();
+        z.legacy_draws.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    if (!run.effects_done) { // (before the first native draw: what the legacy first draw takes: the pending Maps, the targets' first-use effects)
+        run.effects_done = true;
+        Core::NativeDraw::FlushPendingMaps();
+        std::array<u64, 8> views = run.rtv;
+        Core::NativeDraw::TargetSideEffects(run.targets, views.data(), run.dsv, R<u32>(run.ctx + 0x47ac));
+    }
+    const u64 failed_before = CG::NativeSubmitFailed();
+    if (!CG::DrawNative(d, CG::Site{.ghidra = DeferredDecalsEnd, .family = static_cast<u8>(CC::Pass::DeferredDecal)})) {
+        CG::NativeWhy w{};
+        (void)CG::CanDrawNative(d, &w);
+        z.refusals[std::min<size_t>(static_cast<size_t>(w), z.refusals.size() - 1)].fetch_add(1, std::memory_order_relaxed);
+        z.legacy_draws.fetch_add(1, std::memory_order_relaxed);
+        CC::NoteLegacy(CC::Pass::DeferredDecal, CC::LegacyKind::Recapture, 1, CC::LegacyScope::NativeInstance); // (the leak gate)
+        run.descs.pop_back();
+        return false;
+    }
+    z.submit_failed.fetch_add(CG::NativeSubmitFailed() != failed_before ? 1 : 0, std::memory_order_relaxed);
+    Core::NativeDraw::DrawContextEffects(run.ctx, 1, 0x24, run.first, 0, true);
+    z.native_draws.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+/// Verify, after the decal's legacy draw: the pair and the boundary entry
+void C8S7After(C8S7Run& run) {
+    if (run.role != 2) {
+        return;
+    }
+    C8S7State& z = C8S7();
+    const u32 i = run.issued++;
+    const bool captured = run.ref.draws.size() != run.records_before;
+    run.captured += captured ? 1 : 0;
+    const auto put = [](CC::PassRecord& out, const CC::DrawRecord& src) {
+        CC::DrawRecord& r = out.draws.emplace_back(src);
+        r.epoch = out.id.epoch, r.frame = out.id.frame, r.view = out.id.view, r.pass_index = out.id.pass_index;
+        r.ordinal = static_cast<u32>(out.draws.size() - 1);
+    };
+    thread_local CC::DrawRecord described;
+    described = CC::DrawRecord{};
+    const bool have = run.desc_ok.size() == run.issued && run.desc_ok.back() != 0 && CG::DescribeNative(run.descs.back(), described);
+    (have ? z.described : z.describe_refused).fetch_add(1, std::memory_order_relaxed);
+    run.described_all = run.described_all && have;
+    if (captured && have) {
+        put(run.ref_out, run.ref.draws[run.records_before]);
+        put(run.cand_out, described);
+    } else {
+        run.unresolved = true;
+        z.unresolved.fetch_add(1, std::memory_order_relaxed);
+    }
+    z.boundary_draws.fetch_add(1, std::memory_order_relaxed);
+    const u8* live = reinterpret_cast<const u8*>(run.ctx);
+    const u8* cand = run.scratch.data();
+    u32 cand_word = 0, ref_word = 0;
+    if (std::memcmp(live, cand, C8S7CtxBytes) != 0) {
+        u32 at = 0;
+        while (at + 4 <= C8S7CtxBytes && std::memcmp(live + at, cand + at, 4) == 0) {
+            at += 4;
+        }
+        std::memcpy(&cand_word, cand + at, 4);
+        std::memcpy(&ref_word, live + at, 4);
+        cand_word ^= 0x80000000u | at, ref_word ^= 0x80000000u | at;
+        z.boundary_differs.fetch_add(1, std::memory_order_relaxed);
+    }
+    const u32 tag = 0x40000000u | 0x370000u | (i & 0xffffu);
+    run.cand_out.effects.push_back({CC::Effect::Other, (u64{tag} << 32) | cand_word});
+    run.ref_out.effects.push_back({CC::Effect::Other, (u64{tag} << 32) | ref_word});
+}
+/// Outcheck, before the first decal's draw: its colour targets and depth stencil view saved
+void C8S7OutcheckBegin(C8S7Run& run, const CC::PassIdentity& id) {
+    namespace O = Core::Vkb::Stream::Outcheck;
+    C8S7State& z = C8S7();
+    const u64 seen = z.oc_seen.fetch_add(1, std::memory_order_relaxed);
+    static const u64 every = [] { const char* e = std::getenv("TLG_C8_OUTCHECK_EVERY"); return e != nullptr && e[0] != 0 ? std::max<u64>(std::strtoull(e, nullptr, 10), 1) : 8ull; }();
+    if (seen >= 8 && seen % every != 0) {
+        return;
+    }
+    static const bool control_on = [] { const char* e = std::getenv("TLG_C8_OUTCHECK_CONTROL"); return e != nullptr && e[0] == '2'; }();
+    Core::C8::SetOutcheckReport(&O::Report);
+    std::array<O::Target, 9> targets{};
+    u32 n = 0;
+    for (u32 i = 0; i < run.targets && i < 8; ++i) {
+        if (run.rtv[i] != 0) {
+            targets[n++] = O::Target{.view_id = R<u64>(run.rtv[i] + 0x10)};
+        }
+    }
+    if (run.dsv != 0) {
+        targets[n++] = O::Target{.view_id = R<u64>(run.dsv + 0x10), .depth = true};
+    }
+    run.oc_control = control_on && z.oc_begun.load(std::memory_order_relaxed) % 4 == 3;
+    const O::Meta meta{.frame = Core::DebugServer::PresentCount(), .view = C8S7View, .seq = id.frame, .control = run.oc_control};
+    const char* why = nullptr;
+    run.oc = O::Begin(std::span<const O::Target>{targets.data(), n}, meta, why);
+    if (run.oc != nullptr) {
+        z.oc_begun.fetch_add(1, std::memory_order_relaxed);
+        z.oc_controls.fetch_add(run.oc_control ? 1 : 0, std::memory_order_relaxed);
+    }
+}
+/// After the pass: the outcheck's native replay, the verify records submitted, the counts
+void C8S7End(C8S7Run& run, u32 decals) {
+    namespace O = Core::Vkb::Stream::Outcheck;
+    C8S7State& z = C8S7();
+    z.decals.fetch_add(decals, std::memory_order_relaxed);
+    if (run.role == 1) {
+        const u64 native = run.descs.size();
+        CC::NoteAdapter(CC::Pass::DeferredDecal, CC::AdapterKind::CtxSetter, decals);
+        CC::NoteAdapter(CC::Pass::DeferredDecal, CC::AdapterKind::UpdateSubresource, decals);
+        z.adapter_binds.fetch_add(decals, std::memory_order_relaxed);
+        z.adapter_updates.fetch_add(decals, std::memory_order_relaxed);
+        if (native != 0) {
+            CC::Count(CC::Pass::DeferredDecal, CC::Counter::ViewsEligible);
+            CC::Count(CC::Pass::DeferredDecal, CC::Counter::DrawsNative, native);
+            if (native == decals) {
+                CC::Count(CC::Pass::DeferredDecal, CC::Counter::ViewsExecutedNative);
+            }
+        } else {
+            CC::Fallback(CC::Pass::DeferredDecal, "vkb_refused_at_draw");
+        }
+        CC::NoteCoverage(CC::Pass::DeferredDecal, 0, decals, native != 0, native);
+        return;
+    }
+    if (run.oc != nullptr) {
+        O::Reference(run.oc);
+        bool ok = true;
+        u32 emitted = 0;
+        if (!run.oc_control && run.described_all) { // (the positive control: the replay left out)
+            const u64 failed_before = CG::NativeSubmitFailed();
+            for (const CG::DrawDesc& d : run.descs) {
+                if (!CG::DrawNative(d, CG::Site{.ghidra = DeferredDecalsEnd, .family = static_cast<u8>(CC::Pass::DeferredDecal)}) ||
+                    CG::NativeSubmitFailed() != failed_before) {
+                    ok = false;
+                    break;
+                }
+                ++emitted;
+            }
+        }
+        if (!ok || !run.described_all) {
+            z.oc_aborted.fetch_add(1, std::memory_order_relaxed);
+            O::Abort(run.oc, emitted == 0 ? "native_refused_at_draw" : "native_failed");
+        } else {
+            z.oc_native.fetch_add(1, std::memory_order_relaxed);
+            O::Finish(run.oc);
+        }
+        run.oc = nullptr;
+    }
+    z.ref_draws.fetch_add(run.issued, std::memory_order_relaxed);
+    z.ref_captured.fetch_add(run.captured, std::memory_order_relaxed);
+    CC::Count(CC::Pass::DeferredDecal, CC::Counter::DrawsReference, run.issued);
+    if (run.captured != run.ref.draws.size()) {
+        run.unresolved = true;
+    }
+    run.ref_out.unresolved = run.unresolved;
+    run.cand_out.unresolved = run.unresolved;
+    const bool described_all = run.described_all;
+    const u32 issued = run.issued;
+    CC::Submit(CC::Side::Reference, std::move(run.ref_out));
+    CC::Submit(CC::Side::Candidate, std::move(run.cand_out));
+    if (described_all) {
+        CC::Count(CC::Pass::DeferredDecal, CC::Counter::ViewsEligible);
+        CC::Count(CC::Pass::DeferredDecal, CC::Counter::DrawsNative, issued);
+    } else {
+        CC::Fallback(CC::Pass::DeferredDecal, "vkb_describe_refused");
+    }
+    CC::NoteCoverage(CC::Pass::DeferredDecal, 0, decals, described_all, described_all ? issued : 0);
+}
+
+/// C8k: the family's report (/render_scene s7_deferred_decals.c8)
+nlohmann::json C8S7Report() {
+    C8S7State& z = C8S7();
+    const auto v = [](const std::atomic<u64>& a) { return a.load(std::memory_order_relaxed); };
+    nlohmann::json refusals = nlohmann::json::object();
+    for (u32 w = 0; w < z.refusals.size(); ++w) {
+        if (const u64 n = v(z.refusals[w]); n != 0) {
+            refusals[C8S7Why(static_cast<CG::NativeWhy>(w))] = n;
+        }
+    }
+    return {{"passes", v(z.passes)}, {"decals", v(z.decals)}, {"native_draws", v(z.native_draws)}, {"legacy_draws", v(z.legacy_draws)},
+            {"submit_failed", v(z.submit_failed)}, {"fixed_state_null", v(z.fixed_null)}, {"refusals", refusals},
+            {"adapters", {{"texture_bind", v(z.adapter_binds)}, {"update_subresource", v(z.adapter_updates)}}}, {"owned_blocks", v(z.owned_blocks)},
+            {"verify", {{"reference_draws", v(z.ref_draws)}, {"reference_captured", v(z.ref_captured)}, {"described", v(z.described)},
+                        {"describe_refused", v(z.describe_refused)}, {"unresolved", v(z.unresolved)}, {"boundary_draws", v(z.boundary_draws)},
+                        {"boundary_differs", v(z.boundary_differs)}}},
+            {"outcheck", {{"seen", v(z.oc_seen)}, {"begun", v(z.oc_begun)}, {"native", v(z.oc_native)}, {"aborted", v(z.oc_aborted)}, {"controls", v(z.oc_controls)}}}};
+}
+} // namespace
+
 u64 PS4_SYSV_ABI DeferredDecals(GuestHooks::MidContext* c) {
     if (LegacyOn("DeferredDecals")) {
         return 0;
@@ -1837,6 +2277,30 @@ u64 PS4_SYSV_ABI DeferredDecals(GuestHooks::MidContext* c) {
             W<u8>(ctx + 0x447c, R<u8>(ctx + 0x447c) | 1);
         }
         SetShader(ctx, 0x4698, R<u64>(rd + 0x7e8), 1);
+        // C8k (TLG_C8_PASSES=deferred_decal): the family's run over this pass
+        C8S7Run* c8 = nullptr;
+        u32 c8_drawn = 0;
+        if (CC::PassOn(CC::Pass::DeferredDecal)) {
+            C8S7().passes.fetch_add(1, std::memory_order_relaxed);
+            CC::Count(CC::Pass::DeferredDecal, CC::Counter::ViewsAttempted);
+            if (!CC::Live()) {
+                CC::Fallback(CC::Pass::DeferredDecal, "live_off");
+                CC::NoteCoverage(CC::Pass::DeferredDecal, 0, decals, false, 0);
+            } else {
+                c8 = &t_c8_s7;
+                C8S7Begin(*c8, CC::PilotOn(CC::Pass::DeferredDecal) ? 1 : 2, rd, env, targets, first);
+                if (c8->role == 2) {
+                    const CC::PassIdentity id{.pass = CC::Pass::DeferredDecal, .image = 0, .epoch = 0,
+                                              .frame = C8S7().seq.fetch_add(1, std::memory_order_relaxed), .view = 0, .pass_index = 0};
+                    c8->ref.id = id, c8->ref_out.id = id, c8->cand_out.id = id;
+                    CG::SetReferenceSink(&c8->ref);
+                    if (CC::OutcheckOn(CC::Pass::DeferredDecal)) {
+                        NativeDraw::FlushPendingMaps(); // (the cube's Map: taken before the targets are saved, as the first draw would take it)
+                        C8S7OutcheckBegin(*c8, id);
+                    }
+                }
+            }
+        }
         u32 blend = 0xffffffffu, pixel = 0xffffffffu;
         for (u32 i = 0; i < R<u32>(view + 0x6a8); ++i) {
             const u64 decal = R<u64>(R<u64>(view + 0x6a0) + 8ull * i);
@@ -1866,10 +2330,25 @@ u64 PS4_SYSV_ABI DeferredDecals(GuestHooks::MidContext* c) {
             const u64 dc = R<u64>(rd + 0x2d8);
             reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u32, u64, u64, u32, u32)>(R<u64>(R<u64>(dc) + 0xd0))(dc, R<u64>(rd + 0x3640), 0, 0, rd + 0x3510, 0, 0);
             reinterpret_cast<Call2>(Global(DecalTextures))(R<u64>(rd + 0x2d8), object);
-            reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u32, u32)>(Global(DrawVertices))(R<u64>(rd + 0x2d8), 0x24, first);
+            if (c8 != nullptr) {
+                C8S7Bind(*c8, object); // (the bind's stores, for the description; the engine's bind above stays: a counted adapter)
+                ++c8_drawn;
+            }
+            if (c8 == nullptr || !C8S7Draw(*c8, R<u64>(rd + 16ull * pixel + 0x8e8), R<u64>(rd + 0x3ca8 + 8ull * blend))) {
+                reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u32, u32)>(Global(DrawVertices))(R<u64>(rd + 0x2d8), 0x24, first);
+                if (c8 != nullptr) {
+                    C8S7After(*c8);
+                }
+            }
             s7_decals.fetch_add(1, std::memory_order_relaxed);
         }
         std::memset(reinterpret_cast<void*>(R<u64>(rd + 0x2d8) + 0x980), 0, 0x400);
+        if (c8 != nullptr) {
+            if (c8->role == 2) {
+                CG::SetReferenceSink(nullptr);
+            }
+            C8S7End(*c8, c8_drawn);
+        }
     }
     c->r9 = view;
     c->r13 = rd;
@@ -3825,8 +4304,13 @@ u64 PS4_SYSV_ABI TemporalResolve(GuestHooks::MidContext* c) {
             W<u32>(sp + 0x86c, 1);
             key = sp + 0x860;
         }
+        const bool c8 = Core::NativeZPassGen::C8PostBegin(Core::NativeZPassGen::C8PostTemporal); // (C8j: the draw below through the Post family)
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u32, u64)>(Global(0x01c8ffd0))(rd + 0x3e8, R<u64>(rd + 0x2d8), 2, key);
-        reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u32, u32)>(Global(DrawVertices))(R<u64>(rd + 0x2d8), 3, 0);
+        if (c8) {
+            Core::NativeZPassGen::C8PostAdapter(0); // (the engine's variant cache)
+        }
+        Core::NativeZPassGen::C8PostDraw(R<u64>(rd + 0x2d8), 3, 0, 0x01c6723c, Global(DrawVertices));
+        Core::NativeZPassGen::C8PostEnd();
         std::memset(reinterpret_cast<void*>(R<u64>(rd + 0x2d8) + 0x980), 0, 0x70);
         W<u32>(R<u64>(e + 0x48) + 0x1580, R<u32>(R<u64>(e + 0x48) + 0x1580) ^ 1);
         s20_resolve.fetch_add(1, std::memory_order_relaxed);
@@ -4083,6 +4567,7 @@ u64 PS4_SYSV_ABI PostFilters(GuestHooks::MidContext* c) {
 namespace {
 void Smaa(u64 rd, u64 sp, u64 e, u64 target, u64 source) {
     const u64 g = R<u64>(rd + 0x2d8);
+    const bool c8 = Core::NativeZPassGen::C8PostBegin(Core::NativeZPassGen::C8PostSmaa); // (C8j: the draws below through the Post family)
     const u64 s = R<u64>(e + 0x48);
     const u64 settings = R<u64>(sp + 0xc0);
     const u64 current = R<u64>(rd + 0x3b0);
@@ -4121,6 +4606,9 @@ void Smaa(u64 rd, u64 sp, u64 e, u64 target, u64 source) {
     using ClearFn = void(PS4_SYSV_ABI*)(u64, u64, u64);
     reinterpret_cast<ClearFn>(Global(ClearRtv))(g, R<u64>(edges(k) + 0x60), sp + 0x860);
     reinterpret_cast<ClearFn>(Global(ClearRtv))(g, weights_target, sp + 0x860);
+    if (c8) {
+        Core::NativeZPassGen::C8PostAdapter(2, 2); // (the engine's render target clears)
+    }
     std::memset(reinterpret_cast<void*>(g + 0x4484), 0, 0x44);
     W<u8>(g + 0x44c8, 1);
     W<u64>(g + 0x44d0, 0);
@@ -4155,6 +4643,9 @@ void Smaa(u64 rd, u64 sp, u64 e, u64 target, u64 source) {
         W<float>(s + 0xcc, h);
     }
     UpdateBuffer(g, cb, s + 0xb0);
+    if (c8) {
+        Core::NativeZPassGen::C8PostAdapter(1); // (the constants' UpdateSubresource)
+    }
     W<u64>(g + 0x310, cb);
     W<u64>(g + 0x290, cb);
     const auto bind = [&](u64 view) {
@@ -4166,7 +4657,7 @@ void Smaa(u64 rd, u64 sp, u64 e, u64 target, u64 source) {
         W<u8>(g + 0x44d8, 1);
     };
     const auto table = [&](u64 base) { return R<u32>(Global(base) + 4ull * q); };
-    const auto draw = [&] { reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u32, u32)>(Global(DrawVertices))(g, 3, 0); };
+    const auto draw = [&] { Core::NativeZPassGen::C8PostDraw(g, 3, 0, 0x01c69359, Global(DrawVertices)); }; // (C8j; the family off: DrawVertices as before)
     // edges
     bind(R<u64>(edges(k) + 0x60));
     SetShader(g, 0x4698, R<u64>(rd + 0x888), 1);
@@ -4225,6 +4716,7 @@ void Smaa(u64 rd, u64 sp, u64 e, u64 target, u64 source) {
     W<s32>(s + 0xa0, 1 - R<s32>(s + 0xa0));
     W<u64>(g + 0x290, R<u64>(rd + 0x2db0));
     W<u64>(g + 0x310, R<u64>(rd + 0x2db0));
+    Core::NativeZPassGen::C8PostEnd();
 }
 } // namespace
 
@@ -4980,10 +5472,12 @@ nlohmann::json Report() {
             {"s8_cascade_constants", {{"frames", s8_frames.load()}, {"verify_frames", s8v_frames.load()}, {"verify_words", s8v_words.load()}, {"verify_exact", s8v_exact.load()},
                                       {"verify_close_1e5", s8v_close.load()}, {"verify_differ", s8v_differ.load()}, {"max_relative_error", s8v_max_error_e9.load() * 1e-9}}},
             {"s7_deferred_decals", {{"frames", s7_frames.load()}, {"decals", s7_decals.load()}, {"frames_with_decals", s7_frames_with.load()},
-                                    {"without_textures", s7_no_textures.load()}}},
+                                    {"without_textures", s7_no_textures.load()}, {"c8", C8S7Report()}}},
             {"s6_gbuffer_second", {{"frames", s6_frames.load()}, {"scene_lists", s6_scene_lists.load()}, {"z_passes", s6_zpasses.load()}}},
             {"s5_gbuffer_first", {{"frames", s5_frames.load()}, {"async_posts", s5_async_posts.load()}, {"label_waits", s5_waits.load()}, {"z_passes", s5_zpasses.load()},
-                                  {"gbuffer_lists", s5_gbuffer.load()}}},
+                                  {"gbuffer_lists", s5_gbuffer.load()},
+                                  {"secondary_six_targets", {{"frames", s5_second_frames.load()}, {"lists_6d0_6e8", {s5_second_lists[0].load(), s5_second_lists[1].load()}},
+                                                             {"entries_6d0_6e8", {s5_second_entries[0].load(), s5_second_entries[1].load()}}}}}},
             {"s4_verify", {{"frames", s4v_frames.load()}, {"checked", s4v_checked.load()}, {"differ", s4v_differ.load()}, {"first_part", s4v_first_part.load()}, {"index_reset_outside", s4v_index_reset.load()},
                            {"part_differ", [] { nlohmann::json a = nlohmann::json::array(); for (auto& x : s4v_part_differ) a.push_back(x.load()); return a; }()}}},
             {"s4_scene_records", {{"frames", s4_frames.load()}, {"probes", s4_probes.load()}, {"items", s4_items.load()}, {"decals", s4_decals.load()},

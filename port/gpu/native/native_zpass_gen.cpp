@@ -6636,13 +6636,20 @@ const char* C8ZDesc(u64 c, u32 kind, u64 count, u64 first, u64 a3, C8ZRun& run, 
         dd.first = static_cast<u32>(first);
         dd.base_vertex = static_cast<s32>(static_cast<u32>(a3)); // (0 for the Z views: refused above otherwise)
         dd.instances = 1; // (the captured draw sets the instance word to 1 first: R5)
+    } else if (kind == 3) { // C8j: an auto draw (DrawVertices: count, first), no index
+        dd.kind = 1;
+        dd.count = static_cast<u32>(count);
+        dd.first = static_cast<u32>(first);
+        dd.instances = 1;
     } else {
         dd.kind = 2;
         dd.args = C8Ref(count);
         dd.args_offset = static_cast<u32>(first);
         dd.instances = R<u32>(c + 0x4724); // (Submit reads it into the job; the canonical record ignores it)
     }
-    dd.index = {.view = C8Ref(R<u64>(c + 0x58)), .format = R<u32>(c + 0x60), .type = R<u32>(c + 0x64)};
+    if (kind != 3) {
+        dd.index = {.view = C8Ref(R<u64>(c + 0x58)), .format = R<u32>(c + 0x60), .type = R<u32>(c + 0x64)};
+    }
     dd.vs = C8Ref(vs);
     dd.ps = C8Ref(ps);
     dd.fetch = fetch, dd.input_layout = layout, dd.vertex_count = 0;
@@ -6702,7 +6709,7 @@ bool C8ZHook(void* state, Target& t, u32 phase, u32 kind, u64 count, u64 first, 
     namespace CC = Core::C8;
     C8ZRun& run = *static_cast<C8ZRun*>(state);
     const u64 c = reinterpret_cast<u64>(t.base);
-    const u32 effect_kind = kind == 0 ? 0u : 2u; // (the captured path's kinds: 0 indexed, 2 indirect)
+    const u32 effect_kind = kind == 0 ? 0u : kind == 3 ? 1u : 2u; // (the captured path's kinds: 0 indexed, 1 auto (C8j: hook kind 3), 2 indirect)
     if (run.role == 0) {
         // the dry decision: describe only (CanDrawNative runs after the guarded run)
         if (phase == 0 && run.why == nullptr) {
@@ -7720,6 +7727,233 @@ nlohmann::json C8FReport() {
     out["adapters"]["engine_forward_prologue"] = v(f.engine_prologue);
     out["adapters"]["engine_special_token"] = v(f.engine_special);
     return out;
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------- C8j: the fullscreen post draws
+// C8j (native plan/c8/c8j-post-contract.md; TLG_C8_PASSES=post with TLG_C8_MODE=verify|outcheck|pilot; default off, not in `all`): the port's own post effects
+// (native_render_scene.cpp: S20 TemporalResolve, S24 Smaa) call C8PostBegin / C8PostDraw / C8PostEnd around their DrawVertices calls. Their state setup stays
+// the port's (context words, its SetShader with reference counts, the engine's variant cache 0x01c8ffd0, UpdateSubresource of the SMAA constants, the render
+// target clears: counted adapters), so the context the later passes find is the legacy one by construction; each auto draw changes hands through the Z
+// family's hook (C8ZHook with hook kind 3: an auto draw). Identity {Post, seq, effect, 0}, ordinals in draw order; coverage kind = the effect.
+//   pilot     per draw: C8ZDesc from the live context, DrawNative, DrawContextEffects (kind 1). The first draw refused: the whole instance legacy (nothing
+//             native yet); a later one: that draw legacy (per_draw_legacy).
+//   verify    per draw: the hook's in-step description, the legacy DrawVertices with the reference sink, DescribeNative after it, the boundary (the copy with
+//             the candidate's draw effects against the live context, every byte; stamps). Records submitted at C8PostEnd.
+//   outcheck  per draw (a sampled draw of a verify instance): its colour targets saved before the reference draw; after it R, S0 back, the native draw (A/A:
+//             the legacy DrawVertices again), N; reported under Meta.view = the effect (| C8OutcheckAAView for A/A). The draw is redrawn before the
+//             effect's next state change, so both read the same inputs: for S20 the history it reads (V9 + 0x14c0 [index]) is not the one it writes
+//             (+ 0x14d0 [index ^ 1]) and the index flips only after the draw; for SMAA T2x the previous frame's edges (S + 0x90 [index]) are read, this
+//             frame's (k) written, and S + 0xa0 flips at the end. The frame keeps one history: the redraw's output (N) is what stays in the targets.
+
+struct C8PostInstance {
+    bool on{false}, verify{false};
+    u32 effect{0};
+    Core::C8::PassIdentity id{};
+    Core::C8::PassRecord ref;
+    u64 captured_before{0};
+};
+thread_local C8PostInstance t_c8_post;
+thread_local C8ZRun t_c8_post_run;
+C8ZState& C8PZ() {
+    static C8ZState state;
+    return state;
+}
+
+bool C8PostBeginImpl(u32 effect) {
+    namespace CC = Core::C8;
+    C8PostInstance& in = t_c8_post;
+    in.on = false;
+    if (!CC::PassOn(CC::Pass::Post)) {
+        return false;
+    }
+    C8ZState& z = C8PZ();
+    const u32 slot = effect & 15;
+    CC::Count(CC::Pass::Post, CC::Counter::ViewsAttempted);
+    z.view_attempts[slot].fetch_add(1, std::memory_order_relaxed);
+    const char* why = z.disabled.load(std::memory_order_relaxed) ? "family_disabled" : !CC::Live() ? "live_off" : nullptr;
+    if (why != nullptr) {
+        CC::Fallback(CC::Pass::Post, why);
+        CC::NoteCoverage(CC::Pass::Post, slot, 0, false, 0);
+        return false;
+    }
+    C8ZRun& run = t_c8_post_run;
+    in.verify = !CC::PilotOn(CC::Pass::Post);
+    run.Reset(in.verify ? 2 : 1, effect);
+    run.family = CC::Pass::Post;
+    run.stats = &z;
+    run.vertex_input = false;
+    run.per_draw_legacy = true;
+    in.effect = effect;
+    in.on = true;
+    in.captured_before = Core::NativeDraw::ThreadCapturedDraws();
+    if (in.verify) {
+        in.id = {.pass = CC::Pass::Post, .image = 0, .epoch = 0, .frame = z.seq.fetch_add(1, std::memory_order_relaxed), .view = effect, .pass_index = 0};
+        in.ref = CC::PassRecord{};
+        in.ref.id = in.id;
+        run.ref = &in.ref;
+        run.ref_out.id = in.id;
+        run.cand_out.id = in.id;
+        run.scratch.resize(C8ZCtxBytes);
+    }
+    return true;
+}
+
+void C8PostAdapterImpl(u32 kind, u64 n) {
+    namespace CC = Core::C8;
+    if (!t_c8_post.on || n == 0) {
+        return;
+    }
+    static constexpr CC::AdapterKind kinds[] = {CC::AdapterKind::VariantCache, CC::AdapterKind::UpdateSubresource, CC::AdapterKind::ClearRtv};
+    if (kind < std::size(kinds)) {
+        CC::NoteAdapter(CC::Pass::Post, kinds[kind], n);
+    }
+}
+
+void C8PostDrawImpl(u64 ctx, u32 count, u32 first, u64 site_ghidra, u64 draw_function) {
+    namespace CC = Core::C8;
+    namespace G = Core::Vkb::Graphics;
+    using DrawFn = void(PS4_SYSV_ABI*)(u64, u32, u32);
+    const auto legacy = [&] { reinterpret_cast<DrawFn>(draw_function)(ctx, count, first); };
+    C8PostInstance& in = t_c8_post;
+    if (!in.on) {
+        legacy();
+        return;
+    }
+    C8ZRun& run = t_c8_post_run;
+    C8ZState& z = C8PZ();
+    Target t;
+    t.live = true;
+    t.base = reinterpret_cast<u8*>(ctx);
+    t.indexed_site = t.indirect_site = site_ghidra;
+    t.c8_step = run.role == 2 ? run.count : run.emitted + run.legacy;
+    if (!in.verify) {
+        if (!run.native_off) { // the targets' flags and stamp, as the captured path's first draw with these targets leaves them (idempotent; A7's begin)
+            std::array<u64, 7> rtv{};
+            const u32 rtv_count = std::min<u32>(R<u32>(ctx + 0x4484), 7);
+            for (u32 i = 0; i < rtv_count; ++i) {
+                rtv[i] = R<u64>(ctx + 0x4488 + i * 8);
+            }
+            NativeDraw::TargetSideEffects(rtv_count, rtv.data(), R<u64>(ctx + 0x44d0), R<u32>(ctx + 0x47ac));
+        }
+        if (!C8ZHook(&run, t, 0, 3, count, first, 0)) {
+            legacy(); // (refused: the legacy draw)
+        }
+        return;
+    }
+    // verify: the outcheck of this draw is decided before the reference draw (its targets are the ones bound now)
+    bool oc_control = false;
+    const bool aa = C8OC().aa;
+    Core::Vkb::Stream::Outcheck::Check* oc = nullptr;
+    if (CC::OutcheckOn(CC::Pass::Post)) {
+        CC::PassIdentity oc_id = in.id;
+        oc_id.view = in.effect | (aa ? C8OutcheckAAView : 0);
+        oc = C8ZOutcheckBegin(ctx, oc_id, oc_control, z);
+    }
+    (void)C8ZHook(&run, t, 0, 3, count, first, 0); // (the candidate's description and draw effects over a copy)
+    {
+        struct SinkScope {
+            explicit SinkScope(CC::PassRecord* r) { G::SetReferenceSink(r); }
+            ~SinkScope() { G::SetReferenceSink(nullptr); }
+        } sink_scope{&in.ref};
+        legacy();
+    }
+    (void)C8ZHook(&run, t, 1, 3, count, first, 0); // (DescribeNative, the pair, the boundary)
+    if (oc != nullptr) {
+        namespace O = Core::Vkb::Stream::Outcheck;
+        O::Reference(oc);
+        const C8ZDraw& d = run.draws[run.count - 1];
+        const char kind = C8OC().control_kind;
+        if (aa) {
+            legacy(); // (the A/A control: the legacy draw again; its context draw counters count twice)
+            O::Finish(oc);
+        } else if (!d.built) {
+            z.oc_aborted.fetch_add(1, std::memory_order_relaxed);
+            O::Abort(oc, "not_described");
+        } else if (oc_control && kind == '2') {
+            O::Finish(oc); // (the drop control: no native draw)
+        } else if (!G::DrawNative(d.desc, G::Site{.ghidra = site_ghidra, .family = static_cast<u8>(CC::Pass::Post)}) ||
+                   G::LastNativeDrop() == G::NativeDrop::Other) {
+            z.oc_aborted.fetch_add(1, std::memory_order_relaxed);
+            O::Abort(oc, "native_failed");
+        } else {
+            z.oc_native_draws.fetch_add(1, std::memory_order_relaxed);
+            z.oc_native_passes.fetch_add(1, std::memory_order_relaxed);
+            O::Finish(oc);
+        }
+    }
+}
+
+void C8PostEndImpl() {
+    namespace CC = Core::C8;
+    C8PostInstance& in = t_c8_post;
+    if (!in.on) {
+        return;
+    }
+    in.on = false;
+    C8ZRun& run = t_c8_post_run;
+    C8ZState& z = C8PZ();
+    const u32 slot = in.effect & 15;
+    const u64 captured = Core::NativeDraw::ThreadCapturedDraws() - in.captured_before;
+    if (!in.verify) {
+        const u32 draws = run.emitted + run.legacy;
+        z.view_draws[slot].fetch_add(draws, std::memory_order_relaxed);
+        if (run.emitted == 0) {
+            z.refused_at_draw.fetch_add(draws != 0 ? 1 : 0, std::memory_order_relaxed);
+            CC::Fallback(CC::Pass::Post, run.why != nullptr ? run.why : draws == 0 ? CC::Reason::EmptyView : "vkb_refused_at_draw");
+            CC::NoteCoverage(CC::Pass::Post, slot, draws, false, 0);
+            if (captured != 0) {
+                CC::NoteLegacy(CC::Pass::Post, CC::LegacyKind::Recapture, captured, CC::LegacyScope::Fallback);
+            }
+            return;
+        }
+        if (captured != 0) {
+            CC::NoteLegacy(CC::Pass::Post, CC::LegacyKind::Recapture, captured, CC::LegacyScope::NativeInstance); // (a draw left legacy, or a leak)
+        }
+        if (run.legacy != 0) {
+            z.tail_passes.fetch_add(1, std::memory_order_relaxed);
+            z.tail_draws.fetch_add(run.legacy, std::memory_order_relaxed);
+        }
+        z.native_draws.fetch_add(run.emitted, std::memory_order_relaxed);
+        z.image_skips.fetch_add(run.image_skips, std::memory_order_relaxed);
+        z.view_native_draws[slot].fetch_add(run.emitted, std::memory_order_relaxed);
+        CC::Count(CC::Pass::Post, CC::Counter::ViewsEligible);
+        CC::Count(CC::Pass::Post, CC::Counter::DrawsNative, run.emitted);
+        if (run.failed) {
+            z.submit_failed.fetch_add(1, std::memory_order_relaxed);
+            z.disabled.store(true, std::memory_order_relaxed);
+            std::scoped_lock lock{z.mutex};
+            ++z.drops[run.drop_name != nullptr ? run.drop_name : "other"];
+        } else if (run.legacy == 0) {
+            z.native_passes.fetch_add(1, std::memory_order_relaxed);
+            z.view_native[slot].fetch_add(1, std::memory_order_relaxed);
+            CC::Count(CC::Pass::Post, CC::Counter::ViewsExecutedNative);
+        }
+        CC::NoteCoverage(CC::Pass::Post, slot, draws, true, run.emitted);
+        return;
+    }
+    z.view_draws[slot].fetch_add(run.count, std::memory_order_relaxed);
+    z.ref_issued.fetch_add(run.count, std::memory_order_relaxed);
+    z.ref_captured.fetch_add(run.captured, std::memory_order_relaxed);
+    CC::Count(CC::Pass::Post, CC::Counter::DrawsReference, run.count);
+    if (run.captured != in.ref.draws.size()) {
+        run.unresolved = true;
+    }
+    run.ref_out.unresolved = run.unresolved;
+    run.cand_out.unresolved = run.unresolved;
+    const bool described_all = run.described_all && run.count != 0;
+    const u32 count = run.count;
+    CC::Submit(CC::Side::Reference, std::move(run.ref_out));
+    CC::Submit(CC::Side::Candidate, std::move(run.cand_out));
+    if (described_all) {
+        CC::Count(CC::Pass::Post, CC::Counter::ViewsEligible);
+        CC::Count(CC::Pass::Post, CC::Counter::DrawsNative, count);
+        z.view_native[slot].fetch_add(1, std::memory_order_relaxed);
+        z.view_native_draws[slot].fetch_add(count, std::memory_order_relaxed);
+        CC::NoteCoverage(CC::Pass::Post, slot, count, true, count);
+    } else {
+        CC::Fallback(CC::Pass::Post, count == 0 ? CC::Reason::EmptyView : "vkb_describe_refused");
+        CC::NoteCoverage(CC::Pass::Post, slot, count, false, 0);
+    }
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------- the skinning loop (B3)
@@ -10248,6 +10482,20 @@ IStats& IS() {
 
 } // namespace
 
+// C8j: the Post family's entries for the port's post effects (native_zpass_gen.h)
+bool C8PostBegin(u32 effect) {
+    return C8PostBeginImpl(effect);
+}
+void C8PostDraw(u64 ctx, u32 count, u32 first, u64 site_ghidra, u64 draw_function) {
+    C8PostDrawImpl(ctx, count, first, site_ghidra, draw_function);
+}
+void C8PostEnd() {
+    C8PostEndImpl();
+}
+void C8PostAdapter(u32 kind, u64 n) {
+    C8PostAdapterImpl(kind, n);
+}
+
 bool Enabled() {
     return Cfg().on;
 }
@@ -12719,7 +12967,8 @@ nlohmann::json Report() {
     out["c8"]["decal_producer"] = C8DecalReport(); // C8b: the native decal producer's own counters, adapters included
     out["c8"]["tile_cull_producer"] = Core::NativePostEffects::C8TileCullReport(); // C8f: the tile light cull (native_post_effects.cpp)
     out["c8"]["zpass_producer"] = C8ZReport();
-    out["c8"]["forward_producer"] = C8FReport(); // C8g: the forward lists (the Z family's counters, plus the variant cache)
+    out["c8"]["forward_producer"] = C8FReport();
+    out["c8"]["post_producer"] = C8ZReportOf(C8PZ()); // C8j: the port's post draws (S20 temporal, S24 SMAA), by effect // C8g: the forward lists (the Z family's counters, plus the variant cache)
     out["c8"]["outcheck_draw_notes"] = C8OcNotesReport(); // C8d: per sampled worker check, the redraws whose inputs may have moved since the reference // C8e: the render thread's Z views (by view: decision refusals, pilot, verify boundary, outcheck)
     out["c8"]["gbuffer_producer"] = C8GbufReport(); // C8d: the G-buffer view's (per chunk: census, verify refusals; pilot image skips)
     out["c8"]["spot_producer"] = C8SpotReport();   // C8c: the spot shadow view's (per view: stage 0 draws, census, verify refusals)
