@@ -608,6 +608,8 @@ void Skip(const char* why);
 [[nodiscard]] bool AttachSnapshot(Check* c, bool at_finish, u64 handle, const char*& why);
 /// main r3.1: the S1 slot check's R and N depth-plane hashes by (Meta.view, Meta.seq), once compared (false: not yet / evicted)
 [[nodiscard]] bool OutcheckPlaneHashes(u32 view, u64 seq, u64& r, u64& n);
+/// r3m3: the same check's S0 depth-plane hash (the target before the pass, after its clear)
+[[nodiscard]] bool OutcheckS0Hash(u32 view, u64 seq, u64& s0);
 /// Put: the snapshot into `view_id`'s image (same format, extent and layers, else false), shifted by (dx, dy) texels (a control: the uncovered strip keeps what the
 /// image held). Both aspects of a depth-stencil image.
 [[nodiscard]] bool SnapshotPut(u64 handle, u64 view_id, bool depth, s32 dx, s32 dy, u32 queue, const char*& why);

@@ -342,6 +342,7 @@ struct PortUnit {
     std::unordered_map<u64, std::vector<VariantEntry>> variants;
     std::unordered_map<u64, u64> classes; ///< r3g13: a shader resource object's class (ObjectClassMemo: what of it the variant depends on), once per unit
     std::deque<PortDraw> draws; ///< r3g14: the unit's PortDraws (arena: desc.port aliases the unit's own shared_ptr, no allocation per draw)
+    std::vector<std::shared_ptr<const void>> keep; ///< r3m3: the reused cross-frame entries this unit's draws point into (their elements, layouts)
     u64 resolved{}, variant_hits{}; ///< (flushed to the process counters when the resolver goes)
 };
 struct PortDraw {
@@ -363,13 +364,18 @@ const PortObject* PortFind(u64 object) {
     if (const PortObject* last = t_port_last; last != nullptr && last->object == object) {
         return last;
     }
-    const auto& index = t_port->unit->index;
-    const auto it = index.find(object);
-    if (it == index.end()) {
-        return nullptr;
+    // r3m3: the unit's flat reference table (every object the unit resolved or reused; their lifetime is held by `index` or by the reused entries)
+    const auto& refs = t_port->unit->refs;
+    const size_t mask = refs.size() - 1;
+    for (size_t at = ((object >> 4) * 0x9e3779b97f4a7c15ull >> 40) & mask;; at = (at + 1) & mask) {
+        if (refs[at].first == object) {
+            t_port_last = refs[at].second;
+            return t_port_last;
+        }
+        if (refs[at].first == 0) {
+            return nullptr;
+        }
     }
-    t_port_last = it->second.get();
-    return t_port_last;
 }
 const u8* PortWords(u64 object) {
     const PortObject* o = PortFind(object);
@@ -6570,6 +6576,7 @@ nlohmann::json ResolveTscReport() {
     return {{"units", units}, {"draws", draws}, {"ns_per_tick", npt}, {"by_part", per},
             {"note", "fresh = the whole reference walk (probe, process cache, recheck and copy are inside it and also listed apart)"}};
 }
+nlohmann::json PortReuseReport();
 nlohmann::json PortReport() {
     nlohmann::json refused = nlohmann::json::object();
     for (size_t i = 0; i < c_port_refused.size(); ++i) {
@@ -6582,7 +6589,7 @@ nlohmann::json PortReport() {
             {"variant_gone", c_port_variant_gone.load(std::memory_order_relaxed)}, {"refused_at_resolve", refused},
             {"object_cache_hits", c_port_cache_hits.load(std::memory_order_relaxed)}, {"object_recopied", c_port_cache_recopied.load(std::memory_order_relaxed)},
             {"elements_hits", c_port_elements_hits.load(std::memory_order_relaxed)}, {"resolve_tsc", ResolveTscReport()}, {"variant_hits", c_port_variant_hits.load(std::memory_order_relaxed)},
-            {"variant_misses", c_port_variant_misses.load(std::memory_order_relaxed)}, {"sampler_gen_only_accepted", c_port_sampler_gen_only.load(std::memory_order_relaxed)}, {"flat_stages_resolved", c_port_flat_resolved.load(std::memory_order_relaxed)}, {"flat_stages_bound", c_port_flat_bound.load(std::memory_order_relaxed)}};
+            {"variant_misses", c_port_variant_misses.load(std::memory_order_relaxed)}, {"sampler_gen_only_accepted", c_port_sampler_gen_only.load(std::memory_order_relaxed)}, {"flat_stages_resolved", c_port_flat_resolved.load(std::memory_order_relaxed)}, {"flat_stages_bound", c_port_flat_bound.load(std::memory_order_relaxed)}, {"reuse", PortReuseReport()}};
 }
 nlohmann::json NativePathReport() {
     nlohmann::json all = nlohmann::json::object(), worker = nlohmann::json::object();
@@ -6619,6 +6626,96 @@ std::shared_ptr<const SlotSet> MakeSlotSet(std::vector<SlotBinding> slots) {
 bool PortHandlesOn() {
     static const bool on = [] { const char* e = std::getenv("TLG_C8_PORT_HANDLES"); return e != nullptr && e[0] == '1'; }();
     return on;
+}
+// ------------------------------------------------------------------------------------------------ r3m3: the cross-frame resolved-draw cache
+// (TLG_C8_PORT_REUSE=1, with TLG_C8_PORT_HANDLES=1; default off). A description's identity is taken from the description alone (no engine read): every
+// object reference's pointer, id and pointer generation, the structural fields, the slot list. Constants are not part of it (each frame binds its own
+// published blocks). A hit reuses the variant, the input elements, the flat layouts and the port copies; each distinct object is revalidated once per unit:
+// its generation against the port's table, and for buffers and views their mutable words (V# address, rename sequence: the only engine reads left).
+// Invalidation: a changed object, a recreated or reused allocation (another id / generation) is another identity (a miss); a failed revalidation drops the
+// entry. Retirement: entries unused for 300 frames go when a shard is full; level loads and resizes retire everything (PortReuseRetireAll).
+bool PortReuseOn() {
+    static const bool on = [] { const char* e = std::getenv("TLG_C8_PORT_REUSE"); return e != nullptr && e[0] == '1'; }();
+    return on && PortHandlesOn();
+}
+struct CachedDraw {
+    std::vector<u64> identity;
+    const void* variant{};
+    u64 key{};
+    std::array<std::shared_ptr<const Core::NativeDraw::UserLayout>, 2> flat;
+    bool has_elements{};
+    std::vector<Core::NativeDraw::VertexElement> elements;
+    std::vector<std::shared_ptr<const PortObject>> objects; ///< every object the record path reads for this draw (PortFind)
+    std::vector<u8> kinds;                                  ///< their PortKind (buffers and views carry mutable words)
+    mutable std::atomic<u64> last_frame{0};
+};
+struct ReuseShard {
+    std::mutex m;
+    std::unordered_map<u64, std::vector<std::shared_ptr<const CachedDraw>>> map;
+    u64 entries{}, objects{};
+};
+std::array<ReuseShard, 16> g_reuse;
+constexpr u64 ReuseShardCap = 4096; ///< entries per shard (16 shards)
+std::atomic<u64> c_reuse_hits{0}, c_reuse_misses{0}, c_reuse_inserted{0}, c_reuse_full{0}, c_reuse_evicted{0}, c_reuse_invalid_mutable{0},
+    c_reuse_invalid_gen{0}, c_reuse_retire_all{0}, c_reuse_mutable_reads{0};
+std::array<std::atomic<u64>, 4> c_reuse_ticks{}; ///< identity, lookup, validate, insert (TSC ticks)
+void ReuseIdentity(const DrawDesc& d, std::vector<u64>& w) {
+    w.clear();
+    const auto ref = [&](const ObjectRef& r) { w.push_back(r.object), w.push_back(r.id ^ (u64{r.pointer_gen} << 48)); };
+    w.push_back(u64{d.kind} | u64{d.rtv_count} << 8 | u64{d.vertex_count} << 16 | u64{d.index.format} << 24 | u64{d.index.type} << 40 |
+                u64{d.args_offset & 3} << 48);
+    ref(d.vs), ref(d.ps);
+    w.push_back(d.fetch), w.push_back(d.input_layout), w.push_back(reinterpret_cast<u64>(d.fixed));
+    for (u32 cb = 0; cb < 8; ++cb) {
+        if (cb < d.rtv_count || cb == 7) {
+            ref(d.rtv[cb]);
+        }
+    }
+    ref(d.dsv), ref(d.index.view), ref(d.args);
+    for (u32 i = 0; i < static_cast<u32>(d.vertex_count) && i < d.vertex.size(); ++i) {
+        ref(d.vertex[i].buffer);
+        w.push_back(u64{d.vertex[i].slot} << 56 | u64{d.vertex[i].stride} << 32 | d.vertex[i].offset);
+    }
+    for (const SlotBinding& b : SlotsOf(d)) {
+        w.push_back(u64{b.stage} << 16 | u64{b.kind} << 8 | b.slot);
+        if (b.kind == 1 || b.kind == 2) {
+            ref(b.object);
+        } else if (b.kind == 3) {
+            w.push_back(static_cast<u64>(b.cb.kind));
+            if (b.cb.kind == ConstRange::Kind::Engine) {
+                ref(b.cb.buffer);
+                w.push_back(u64{b.cb.offset} << 32 | b.cb.size);
+            }
+        }
+    }
+}
+u64 ReuseHash(const std::vector<u64>& w) {
+    u64 h = 0xcbf29ce484222325ull;
+    for (const u64 x : w) {
+        h = (h ^ x) * 0x100000001b3ull;
+    }
+    return h ^ (h >> 31);
+}
+void PortReuseRetireAll() {
+    for (ReuseShard& sh : g_reuse) {
+        std::scoped_lock lock{sh.m};
+        sh.map.clear(), sh.entries = 0, sh.objects = 0;
+    }
+    c_reuse_retire_all.fetch_add(1, std::memory_order_relaxed);
+}
+nlohmann::json PortReuseReport() {
+    u64 entries = 0, objects = 0;
+    for (ReuseShard& sh : g_reuse) {
+        std::scoped_lock lock{sh.m};
+        entries += sh.entries, objects += sh.objects;
+    }
+    const auto v = [](const std::atomic<u64>& a) { return a.load(std::memory_order_relaxed); };
+    return {{"on", PortReuseOn()}, {"hits", v(c_reuse_hits)}, {"misses", v(c_reuse_misses)}, {"inserted", v(c_reuse_inserted)}, {"entries", entries},
+            {"object_refs_held", objects}, {"evicted", v(c_reuse_evicted)}, {"not_inserted_full", v(c_reuse_full)},
+            {"invalidated_mutable_words", v(c_reuse_invalid_mutable)}, {"invalidated_generation", v(c_reuse_invalid_gen)},
+            {"retire_all", v(c_reuse_retire_all)}, {"mutable_word_reads", v(c_reuse_mutable_reads)},
+            {"ms_identity", static_cast<double>(v(c_reuse_ticks[0])) * TscNsPerTick() / 1e6}, {"ms_lookup", static_cast<double>(v(c_reuse_ticks[1])) * TscNsPerTick() / 1e6},
+            {"ms_validate", static_cast<double>(v(c_reuse_ticks[2])) * TscNsPerTick() / 1e6}, {"ms_insert", static_cast<double>(v(c_reuse_ticks[3])) * TscNsPerTick() / 1e6}};
 }
 PortResolver::PortResolver() : unit_(std::make_shared<PortUnit>()) {}
 PortResolver::~PortResolver() { // r3g14: this unit's counters and this thread's sub-counters, once
@@ -6741,6 +6838,115 @@ bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
     PortUnit& unit = *unit_;
     u64 t0 = Tsc();
     ++t_rt_draws;
+    // r3m3: the unit's flat reference table (object -> copy), also used by the cross-frame hit path below
+    const auto unit_ref = [&unit](u64 object) -> std::pair<u64, const PortObject*>& {
+        const size_t mask = unit.refs.size() - 1;
+        for (size_t at = ((object >> 4) * 0x9e3779b97f4a7c15ull >> 40) & mask;; at = (at + 1) & mask) {
+            if (unit.refs[at].first == object || unit.refs[at].first == 0) {
+                return unit.refs[at];
+            }
+        }
+    };
+    const auto unit_insert = [&](const std::shared_ptr<const PortObject>& o) {
+        auto& slot = unit_ref(o->object);
+        if (slot.first == o->object) {
+            return;
+        }
+        slot = {o->object, o.get()}; // (no `index` entry: the reused entry, kept by the unit, holds the copy)
+        if (++unit.ref_count * 2 > unit.refs.size()) {
+            std::vector<std::pair<u64, const PortObject*>> old(unit.refs.size() * 2);
+            old.swap(unit.refs);
+            for (const auto& [k, p] : old) {
+                if (k != 0) {
+                    unit_ref(k) = {k, p};
+                }
+            }
+        }
+    };
+    thread_local std::vector<u64> rid;
+    thread_local std::vector<std::pair<u64, u8>> touched; ///< (the miss path: every object this draw's record path reads, for the cache entry)
+    touched.clear();
+    u64 rhash = 0;
+    if (PortReuseOn()) {
+        u64 ta = Tsc();
+        ReuseIdentity(desc, rid);
+        rhash = ReuseHash(rid);
+        c_reuse_ticks[0].fetch_add(Tsc() - ta, std::memory_order_relaxed);
+        ta = Tsc();
+        std::shared_ptr<const CachedDraw> hit;
+        {
+            ReuseShard& sh = g_reuse[rhash & 15];
+            std::scoped_lock lock{sh.m};
+            if (const auto it = sh.map.find(rhash); it != sh.map.end()) {
+                for (const auto& e : it->second) {
+                    if (e->identity == rid) {
+                        hit = e;
+                        break;
+                    }
+                }
+            }
+        }
+        c_reuse_ticks[1].fetch_add(Tsc() - ta, std::memory_order_relaxed);
+        ta = Tsc();
+        bool valid = hit != nullptr;
+        if (valid) { // revalidate each distinct object once per unit: the port's generation table; a buffer's / view's mutable words (engine reads)
+            for (size_t i = 0; i < hit->objects.size() && valid; ++i) {
+                const PortObject& o = *hit->objects[i];
+                if (unit_ref(o.object).first == o.object) {
+                    continue; // (this unit validated it already)
+                }
+                if (Core::Vkb::ObjectPointerGen(o.object) != o.gen) {
+                    valid = false;
+                    c_reuse_invalid_gen.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                }
+                const PortKind k = static_cast<PortKind>(hit->kinds[i]);
+                if (k == PortKind::Buffer || k == PortKind::View) {
+                    const u64 a = k == PortKind::Buffer ? 0x60 : 0x74, r = k == PortKind::Buffer ? 0x160 : 0x7c;
+                    u64 address = 0, rename = 0;
+                    Core::C8::Reads::Note(o.object + a, Core::C8::Reads::Reader::GraphicsRaw);
+                    std::memcpy(&address, reinterpret_cast<const void*>(o.object + a), 8);
+                    std::memcpy(&rename, reinterpret_cast<const void*>(o.object + r), 8);
+                    c_reuse_mutable_reads.fetch_add(1, std::memory_order_relaxed);
+                    if (address != o.address || rename != o.rename) {
+                        valid = false;
+                        c_reuse_invalid_mutable.fetch_add(1, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+                unit_insert(hit->objects[i]);
+            }
+            if (!valid) {
+                unit.keep.push_back(hit); // (objects it validated before the failure are in the unit's table: their copies stay alive with it)
+                ReuseShard& sh = g_reuse[rhash & 15];
+                std::scoped_lock lock{sh.m};
+                if (const auto it = sh.map.find(rhash); it != sh.map.end()) {
+                    auto& v = it->second;
+                    for (size_t j = 0; j < v.size(); ++j) {
+                        if (v[j] == hit) {
+                            sh.objects -= v[j]->objects.size(), --sh.entries;
+                            v.erase(v.begin() + static_cast<std::ptrdiff_t>(j));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        c_reuse_ticks[2].fetch_add(Tsc() - ta, std::memory_order_relaxed);
+        if (valid) {
+            hit->last_frame.store(Core::DebugServer::PresentCount(), std::memory_order_relaxed);
+            PortDraw& pdr = unit.draws.emplace_back();
+            pdr.unit = &unit, pdr.variant = hit->variant, pdr.key = hit->key, pdr.flat = hit->flat;
+            pdr.elements = hit->has_elements ? &hit->elements : nullptr;
+            unit.keep.push_back(hit);
+            desc.port = std::shared_ptr<const PortDraw>(unit_, &pdr);
+            ++unit.resolved;
+            c_reuse_hits.fetch_add(1, std::memory_order_relaxed);
+            RtAdd(RT::Fresh, Tsc() - t0);
+            return true;
+        }
+        c_reuse_misses.fetch_add(1, std::memory_order_relaxed);
+    }
     // the checks and the variant: CheckDescNative with the unit's memo (each distinct object validated once), then the per-thread variant cache keyed by
     // the description's words (shaders, fetch, layout, fixed state, targets, shader resource classes): the graphics mutex only on a miss
     // r3g12: the variant per unit by the description's words (no read); on a miss the checks and NativeLookup with the unit memo, freshness left to the
@@ -6863,6 +7069,7 @@ bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
         auto& slot = find_ref(object);
         RtAdd(RT::Probe, Tsc() - tp);
         if (slot.first == object && (kind != PortKind::Layout || slot.second->words.size() >= PortLayoutMin)) {
+            touched.emplace_back(object, static_cast<u8>(kind));
             return slot.second; // (this unit resolved it already: no lookup, no read)
         }
         std::shared_ptr<const PortObject> o = PortObjectFor(object, kind);
@@ -6871,6 +7078,7 @@ bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
             return nullptr;
         }
         const PortObject* raw = o.get();
+        touched.emplace_back(object, static_cast<u8>(kind));
         const bool fresh_slot = slot.first == 0;
         slot = {object, raw};
         unit.index[object] = std::move(o);
@@ -6975,6 +7183,55 @@ bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
     }
     desc.port = std::shared_ptr<const PortDraw>(unit_, pd);
     ++unit.resolved;
+    const u64 t_ins = Tsc();
+    struct InsTimer {
+        u64 t;
+        ~InsTimer() { c_reuse_ticks[3].fetch_add(Tsc() - t, std::memory_order_relaxed); }
+    } ins_timer{t_ins};
+    if (rhash != 0) { // r3m3: the entry for later frames (an object resolved under another kind keeps the first kind it was copied as)
+        auto e = std::make_shared<CachedDraw>();
+        e->identity = rid, e->variant = v, e->key = key, e->flat = pd->flat;
+        if (pd->elements != nullptr) {
+            e->has_elements = true, e->elements = *pd->elements;
+        }
+        thread_local std::vector<u64> seen;
+        seen.clear();
+        for (const auto& [object, kind] : touched) {
+            if (std::find(seen.begin(), seen.end(), object) != seen.end()) {
+                continue;
+            }
+            seen.push_back(object);
+            if (const auto it = unit.index.find(object); it != unit.index.end()) {
+                e->objects.push_back(it->second), e->kinds.push_back(kind);
+            }
+        }
+        e->last_frame.store(Core::DebugServer::PresentCount(), std::memory_order_relaxed);
+        ReuseShard& sh = g_reuse[rhash & 15];
+        std::scoped_lock lock{sh.m};
+        if (sh.entries >= ReuseShardCap) { // retirement: entries not used for 300 frames
+            const u64 now = Core::DebugServer::PresentCount();
+            for (auto it = sh.map.begin(); it != sh.map.end();) {
+                auto& vec = it->second;
+                for (size_t j = 0; j < vec.size();) {
+                    if (vec[j]->last_frame.load(std::memory_order_relaxed) + 300 < now) {
+                        sh.objects -= vec[j]->objects.size(), --sh.entries;
+                        vec.erase(vec.begin() + static_cast<std::ptrdiff_t>(j));
+                        c_reuse_evicted.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        ++j;
+                    }
+                }
+                it = vec.empty() ? sh.map.erase(it) : std::next(it);
+            }
+        }
+        if (sh.entries < ReuseShardCap) {
+            sh.objects += e->objects.size(), ++sh.entries;
+            sh.map[rhash].push_back(std::move(e));
+            c_reuse_inserted.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            c_reuse_full.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     const u64 t5 = Tsc();
     RtAdd(RT::Elements, t5 - t4);
     RtAdd(RT::Overhead, 2 * (Tsc() - t5)); // (about one rdtsc pair per counter: the timers' own cost, estimated)

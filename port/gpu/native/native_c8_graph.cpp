@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // C8 revision 3 · graph-controlled recording of one planned unit (see native_c8_graph.h)
+#include "native/native_vkb_graphics.h"
 #include "native/native_c8_graph.h"
 
 #include <algorithm>
@@ -1127,9 +1128,11 @@ void Cancel(Ticket t) {
 }
 void SetLoadEpoch(u64 epoch) {
     Global().SetLoadEpoch(epoch);
+    Core::Vkb::Graphics::PortReuseRetireAll(); // r3m3: a level load retires the cross-frame resolved draws
 }
 void OnResize() {
     Global().OnResize();
+    Core::Vkb::Graphics::PortReuseRetireAll(); // r3m3: so does a resize (the targets are recreated)
 }
 u32 Teardown() {
     return Global().Teardown();

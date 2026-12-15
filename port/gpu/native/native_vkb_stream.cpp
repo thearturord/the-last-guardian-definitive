@@ -6857,6 +6857,7 @@ std::string HexBytes(const u8* p, u32 n) {
 // main r3.1: content hashes of each check's first image plane (R, N) by (view, seq), for the capture acceptance join with snapshot diffs
 std::mutex g_rn_mutex;
 std::map<std::pair<u32, u64>, std::pair<u64, u64>> g_rn_hash; ///< (g_rn_mutex) bounded
+std::map<std::pair<u32, u64>, u64> g_s0_hash; ///< r3m3: S0 (the slot before the pass: after its clear) by (view, seq) (g_rn_mutex) bounded
 u64 Hash64(const u8* p, u64 bytes) {
     u64 h = 1469598103934665603ull;
     const u64 words = bytes / 8;
@@ -6869,6 +6870,15 @@ u64 Hash64(const u8* p, u64 bytes) {
         h = (h ^ p[i]) * 1099511628211ull;
     }
     return h;
+}
+bool OutcheckS0Hash(u32 view, u64 seq, u64& s0) {
+    std::scoped_lock lock{g_rn_mutex};
+    const auto it = g_s0_hash.find({view, seq});
+    if (it == g_s0_hash.end()) {
+        return false;
+    }
+    s0 = it->second;
+    return true;
 }
 bool OutcheckPlaneHashes(u32 view, u64 seq, u64& r, u64& n) {
     std::scoped_lock lock{g_rn_mutex};
@@ -6897,6 +6907,10 @@ void Compare(Check& c) {
         g_rn_hash[{c.meta.view, c.meta.seq}] = {hr, hn};
         while (g_rn_hash.size() > 512) {
             g_rn_hash.erase(g_rn_hash.begin());
+        }
+        g_s0_hash[{c.meta.view, c.meta.seq}] = Hash64(base + 2 * c.half + p.offset, p.bytes);
+        while (g_s0_hash.size() > 512) {
+            g_s0_hash.erase(g_s0_hash.begin());
         }
     }
     for (const Saved& t : c.targets) {

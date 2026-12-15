@@ -13353,6 +13353,8 @@ struct SpotPendingClear {
 thread_local SpotPendingClear t_spot_clear;
 struct OwnClearStats {
     std::atomic<u64> armed{0}, handed_to_task{0}, render_thread{0}, render_thread_refused{0}, lost{0}, worker{0}, worker_refused{0};
+    std::mutex m;
+    std::map<u64, bool> checked; ///< r3m3: slot-outcheck instance (plan seq) -> whether the slot task made the clear (else the original engine clear)
 };
 OwnClearStats& OCS() {
     static OwnClearStats s;
@@ -15273,6 +15275,13 @@ Core::Vkb::Stream::Outcheck::Check* SpotViewOutcheckBegin(ParTask& task, bool& c
     task.view_oc_keep_legacy = meta.keep_reference;
     const char* why = nullptr;
     O::Check* check = O::Begin(std::span<const O::Target>{targets.data(), targets.size()}, meta, why);
+    if (check != nullptr) { // r3m3: which clear preceded this check's S0
+        std::scoped_lock lock{OCS().m};
+        OCS().checked[plan.version.seq] = task.own_clear;
+        while (OCS().checked.size() > 256) {
+            OCS().checked.erase(OCS().checked.begin());
+        }
+    }
     if (check != nullptr && vwant && !CVf::AttachToCheck(vd, check)) {
         CVf::PreSlotFor(vd, plan.dsv.id); // main r3m1: the slot before any draw of the unit (the snapshot capture only)
     }
@@ -15349,7 +15358,35 @@ nlohmann::json SpotViewReport() {
     namespace Gr = Core::C8::Graph;
     SpotViewState& sv = SVS();
     const auto v = [](const std::atomic<u64>& a) { return a.load(std::memory_order_relaxed); };
-    const nlohmann::json own_clear = {{"armed", v(OCS().armed)}, {"handed_to_task", v(OCS().handed_to_task)}, {"worker_cleared", v(OCS().worker)},
+    nlohmann::json clear_check = nlohmann::json::object();
+    {
+        std::map<u64, u64> own_h, eng_h; // hash -> count
+        u64 missing = 0;
+        std::scoped_lock lock{OCS().m};
+        for (const auto& [seq, own] : OCS().checked) {
+            u64 h = 0;
+            bool found = false;
+            for (const u32 view : {0x20000u, 0x60000u}) { // (the slot check's key: regular, or a verify frame's)
+                found = found || Core::Vkb::Stream::Outcheck::OutcheckS0Hash(view, seq, h);
+            }
+            if (!found) {
+                ++missing;
+                continue;
+            }
+            ++(own ? own_h : eng_h)[h];
+        }
+        u64 own_n = 0, eng_n = 0;
+        for (const auto& [h, n] : own_h) {
+            own_n += n;
+        }
+        for (const auto& [h, n] : eng_h) {
+            eng_n += n;
+        }
+        clear_check = {{"own_clear_checks", own_n}, {"own_clear_distinct_s0", own_h.size()}, {"engine_clear_checks", eng_n},
+                       {"engine_clear_distinct_s0", eng_h.size()}, {"s0_identical_single_value", own_h.size() == 1 && eng_h.size() == 1 && own_h.begin()->first == eng_h.begin()->first},
+                       {"s0_not_found", missing}};
+    }
+    const nlohmann::json own_clear = {{"clear_validation", clear_check}, {"armed", v(OCS().armed)}, {"handed_to_task", v(OCS().handed_to_task)}, {"worker_cleared", v(OCS().worker)},
                                       {"worker_refused_must_be_0", v(OCS().worker_refused)}, {"render_thread_cleared", v(OCS().render_thread)},
                                       {"render_thread_refused_must_be_0", v(OCS().render_thread_refused)}, {"lost_must_be_0", v(OCS().lost)}};
     nlohmann::json declare_refused = nlohmann::json::object(), record = nlohmann::json::object();
@@ -16795,8 +16832,13 @@ bool ParKick(u64 rd, u64 desc, u32 view) {
 } // namespace
 
 bool SpotClearOwnable() {
-    static const bool sw = [] { const char* e = std::getenv("TLG_C8_VIEW_OWN_CLEAR"); return e != nullptr && e[0] == '1'; }();
-    return sw && Cfg().on && Core::C8::View::On() && Core::Vkb::SkipEnginePs4();
+    // 1: the slot task owns the clear; 2 (r3m3, validation): every other slot-0 pass, the original engine clear on the others (compared by S0)
+    static const int sw = [] { const char* e = std::getenv("TLG_C8_VIEW_OWN_CLEAR"); return e == nullptr ? 0 : e[0] == '1' ? 1 : e[0] == '2' ? 2 : 0; }();
+    if (sw == 0 || !Cfg().on || !Core::C8::View::On() || !Core::Vkb::SkipEnginePs4()) {
+        return false;
+    }
+    static std::atomic<u64> alternate{0};
+    return sw == 1 || (alternate.fetch_add(1, std::memory_order_relaxed) & 1) == 0;
 }
 void ArmSpotClear(u64 view_id, float depth) {
     t_spot_clear = {.pending = true, .view_id = view_id, .depth = depth};

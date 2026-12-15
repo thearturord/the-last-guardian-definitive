@@ -173,6 +173,8 @@ enum class NativeWhy : u32 {
 /// stage (its layout is built from the shader object at the bind), a draw CanDrawNativeLocked refuses at publication, an object whose copy window leaves the
 /// heap. Report: NativePathReport().port. One resolver per unit (or per rendered frame): the copies are taken when Resolve runs.
 [[nodiscard]] bool PortHandlesOn();
+/// r3m3: drop every cross-frame resolved-draw entry (level load, resize); TLG_C8_PORT_REUSE=1 only
+void PortReuseRetireAll();
 class PortResolver {
 public:
     PortResolver();
