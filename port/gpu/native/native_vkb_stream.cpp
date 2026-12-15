@@ -6158,6 +6158,7 @@ struct Saved {
     // C8f (F6): a buffer target (no image, no shadow image: its S1 copy is in the check's readback buffer at + 3 x half + the plane's offset)
     bool is_buffer{};
     u32 multiset{}; ///< C8f: Target::multiset_dwords
+    u32 ms_first{}, ms_count{}; ///< C8f: Target::multiset_first / multiset_count
     vk::Buffer buf{};
     u64 buf_offset{};
     vk::Image image{}; ///< the engine's
@@ -6271,10 +6272,10 @@ std::vector<Use> UsesOf(const Check& c, Step step) {
             const Plane& p = t.planes[0];
             const auto target = [&](bool write) { uses.push_back(BufferUse(t.buf, t.buf_offset, p.bytes, write)); };
             switch (step) {
-            case Step::Save: target(false), buffer(p, 3, true), buffer(p, 2, true); break;
+            case Step::Save: target(c.meta.poison), buffer(p, 3, true), buffer(p, 2, true); break;
             case Step::Reference: target(true), buffer(p, 0, true), buffer(p, 3, false); break;
-            case Step::Finish: target(false), buffer(p, 1, true); break;
-            case Step::Abort: target(true), buffer(p, 0, false); break;
+            case Step::Finish: target(c.meta.poison), buffer(p, 1, true), buffer(p, 3, false); break;
+            case Step::Abort: target(true), buffer(p, 0, false), buffer(p, 3, false); break;
             }
             continue;
         }
@@ -6348,7 +6349,13 @@ void RecordStep(vk::CommandBuffer cmd, Check& c, Step step) {
             case Step::Save:
                 Hazard(cmd, {BufferUse(t.buf, t.buf_offset, p.bytes, false), BufferUse(buffer, region(3), p.bytes, true), BufferUse(buffer, region(2), p.bytes, true)});
                 copy(t.buf, t.buf_offset, buffer, region(3));
-                copy(t.buf, t.buf_offset, buffer, region(2));
+                if (c.meta.poison) { // C8f: S0 (the classification's baseline) and the target: the poison
+                    cmd.fillBuffer(buffer, region(2), p.bytes, c.meta.poison_value);
+                    Hazard(cmd, {BufferUse(t.buf, t.buf_offset, p.bytes, true)});
+                    cmd.fillBuffer(t.buf, t.buf_offset, p.bytes, c.meta.poison_value);
+                } else {
+                    copy(t.buf, t.buf_offset, buffer, region(2));
+                }
                 s.s0_bytes.fetch_add(p.bytes, std::memory_order_relaxed);
                 bytes += 2 * p.bytes;
                 break;
@@ -6356,17 +6363,26 @@ void RecordStep(vk::CommandBuffer cmd, Check& c, Step step) {
                 Hazard(cmd, {BufferUse(t.buf, t.buf_offset, p.bytes, false), BufferUse(buffer, region(0), p.bytes, true)});
                 copy(t.buf, t.buf_offset, buffer, region(0));
                 Hazard(cmd, {BufferUse(buffer, region(3), p.bytes, false), BufferUse(t.buf, t.buf_offset, p.bytes, true)});
-                copy(buffer, region(3), t.buf, t.buf_offset);
+                if (c.meta.poison) {
+                    cmd.fillBuffer(t.buf, t.buf_offset, p.bytes, c.meta.poison_value); // (C8f: the native pass starts from the poison too)
+                } else {
+                    copy(buffer, region(3), t.buf, t.buf_offset);
+                }
                 bytes += 2 * p.bytes;
                 break;
             case Step::Finish:
                 Hazard(cmd, {BufferUse(t.buf, t.buf_offset, p.bytes, false), BufferUse(buffer, region(1), p.bytes, true)});
                 copy(t.buf, t.buf_offset, buffer, region(1));
                 bytes += p.bytes;
+                if (c.meta.poison) { // C8f: the true pre-state back (the caller runs the pass again from it)
+                    Hazard(cmd, {BufferUse(buffer, region(3), p.bytes, false), BufferUse(t.buf, t.buf_offset, p.bytes, true)});
+                    copy(buffer, region(3), t.buf, t.buf_offset);
+                    bytes += p.bytes;
+                }
                 break;
             case Step::Abort:
-                Hazard(cmd, {BufferUse(buffer, region(0), p.bytes, false), BufferUse(t.buf, t.buf_offset, p.bytes, true)});
-                copy(buffer, region(0), t.buf, t.buf_offset);
+                Hazard(cmd, {BufferUse(buffer, region(c.meta.poison ? 3 : 0), p.bytes, false), BufferUse(t.buf, t.buf_offset, p.bytes, true)});
+                copy(buffer, region(c.meta.poison ? 3 : 0), t.buf, t.buf_offset); // (C8f poison: R is the poisoned run's: the pre-state back instead)
                 bytes += p.bytes;
                 break;
             }
@@ -6547,7 +6563,18 @@ void Compare(Check& c) {
                     std::scoped_lock lock{s.mutex};
                     ++s.buffer_segments[segment];
                 }
-                if (t.multiset != 0 && SegmentsSameMultiset(rw, nw, count, t.multiset)) {
+                if (t.ms_count != 0) { // C8f: exact outside the list range, one multiset inside it
+                    const u64 a = std::min<u64>(t.ms_first, count), b = std::min<u64>(u64{t.ms_first} + t.ms_count, count);
+                    if (std::memcmp(rw, nw, a * 4) == 0 && std::memcmp(rw + b, nw + b, (count - b) * 4) == 0) {
+                        std::vector<u32> x(rw + a, rw + b), y(nw + a, nw + b);
+                        std::sort(x.begin(), x.end());
+                        std::sort(y.begin(), y.end());
+                        if (x == y) {
+                            s.multiset_equal_planes.fetch_add(1, std::memory_order_relaxed);
+                            continue; // (equal under the target's compare)
+                        }
+                    }
+                } else if (t.multiset != 0 && SegmentsSameMultiset(rw, nw, count, t.multiset)) {
                     s.multiset_equal_planes.fetch_add(1, std::memory_order_relaxed);
                     continue; // (equal under the target's compare)
                 }
@@ -6801,6 +6828,7 @@ bool Describe(const Target& in, Saved& t, const char*& why) {
         }
         t.is_buffer = true;
         t.multiset = in.multiset_dwords;
+        t.ms_first = in.multiset_first, t.ms_count = in.multiset_count;
         t.view_id = in.buffer;
         t.buf = w.buffer;
         t.buf_offset = w.offset;
@@ -6875,6 +6903,9 @@ Check* Begin(std::span<const Target> targets, const Meta& meta, const char*& why
     }
     if (targets.empty()) {
         return skip("no_targets");
+    }
+    if (meta.poison && std::any_of(targets.begin(), targets.end(), [](const Target& t) { return t.buffer == 0 || t.gds; })) {
+        return skip("poison_target_kind"); // (C8f: poison is defined for engine buffer targets only: never an image, never a GDS counter range)
     }
     auto c = std::make_unique<Check>();
     c->meta = meta;

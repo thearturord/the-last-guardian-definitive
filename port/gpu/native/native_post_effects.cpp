@@ -441,7 +441,7 @@ struct C8TcState {
     // the A/A question (c8f tcaa): per dispatch, the reference records that bind the GDS stand-in (an append counter there is state the six buffer targets do
     // not hold) and that carry GDS initial counts (state word 5: the counter base, only with inits)
     std::array<std::atomic<u64>, 3> ref_gds_bound{}, ref_gds_inits{};
-    std::atomic<u64> oc_gds_targets{0}, oc_multiset_targets{0}, oc_describe_refused{0};
+    std::atomic<u64> oc_gds_targets{0}, oc_multiset_targets{0}, oc_describe_refused{0}, oc_final_native{0}, oc_final_legacy{0};
     nlohmann::json oc_last_targets = nlohmann::json::array(); // (mutex) the last check's targets: UAV index (0 .. 5: + 0x70, 0x98, 0x80, 0x20, 0x48, 0x50) or gds
     std::mutex mutex;
     std::map<u32, u64> diff_offsets; // the first differing context offset of a boundary difference -> dispatches (at most 64 offsets)
@@ -455,6 +455,8 @@ struct C8TcOutcheckConfig {
     u64 every{32};
     bool control{false}, aa{false}, every_control{false};
     char control_kind{'1'};
+    bool poison{true};             ///< TLG_C8_OUTCHECK_POISON (default on for the tile cull; 0 off; 1 0xdeadbeef; another number: that dword)
+    u32 poison_value{0xdeadbeefu};
 };
 const C8TcOutcheckConfig& C8TcOC() {
     static const C8TcOutcheckConfig cfg = [] {
@@ -467,6 +469,11 @@ const C8TcOutcheckConfig& C8TcOC() {
         c.control = !c.aa && !k.empty() && (k[0] == '1' || k[0] == '2' || k[0] == '3' || k[0] == '4');
         c.control_kind = c.control ? (k[0] == '4' ? '2' : k[0]) : '1';
         c.every_control = c.control && k[0] == '4';
+        if (const char* e = std::getenv("TLG_C8_OUTCHECK_POISON"); e != nullptr && e[0] != 0) {
+            const unsigned long long v = std::strtoull(e, nullptr, 0);
+            c.poison = v != 0;
+            c.poison_value = v > 1 ? static_cast<u32>(v) : 0xdeadbeefu;
+        }
         CC::SetOutcheckReport(&Core::Vkb::Stream::Outcheck::Report);
         return c;
     }();
@@ -746,8 +753,12 @@ Core::Vkb::Stream::Outcheck::Check* C8TcOutcheckBegin(C8TcRun& run, u64 cull, co
     }
     // TLG_C8_TC_MULTISET="i:dwords,...": UAV target i (0 .. 5) compared in aligned segments of `dwords`, each as a sorted multiset (the tile lists' append
     // order), set from the A/A run's buffer diagnostics; every other target exact
-    static const std::array<u32, 6> multiset = [] {
-        std::array<u32, 6> m{};
+    // "i:first+count": exact but for dwords [first, first + count), one multiset (the identified append list: 1:5376+5376); "i:dwords": aligned segments
+    struct Ms {
+        u32 segment{}, first{}, count{};
+    };
+    static const std::array<Ms, 6> multiset = [] {
+        std::array<Ms, 6> m{};
         const char* e = std::getenv("TLG_C8_TC_MULTISET");
         for (const char* p = e; p != nullptr && *p != 0;) {
             char* end = nullptr;
@@ -755,9 +766,13 @@ Core::Vkb::Stream::Outcheck::Check* C8TcOutcheckBegin(C8TcRun& run, u64 cull, co
             if (end == p || *end != ':') {
                 break;
             }
-            const unsigned long dwords = std::strtoul(end + 1, &end, 10);
+            const unsigned long a = std::strtoul(end + 1, &end, 10);
+            unsigned long b = 0;
+            if (*end == '+') {
+                b = std::strtoul(end + 1, &end, 10);
+            }
             if (index < 6) {
-                m[index] = static_cast<u32>(dwords);
+                m[index] = b != 0 ? Ms{0, static_cast<u32>(a), static_cast<u32>(b)} : Ms{static_cast<u32>(a), 0, 0};
             }
             p = *end == ',' ? end + 1 : end;
         }
@@ -774,7 +789,8 @@ Core::Vkb::Stream::Outcheck::Check* C8TcOutcheckBegin(C8TcRun& run, u64 cull, co
             continue;
         }
         O::Target t{};
-        t.multiset_dwords = multiset[index];
+        t.multiset_dwords = multiset[index].segment;
+        t.multiset_first = multiset[index].first, t.multiset_count = multiset[index].count;
         if (R<u32>(view + 0x44) == 1) { // a buffer view: its range of its buffer
             const u64 buffer = R<u64>(view + 0x30);
             const u64 bytes = buffer != 0 ? R<u32>(buffer + 0x180) : 0;
@@ -795,8 +811,8 @@ Core::Vkb::Stream::Outcheck::Check* C8TcOutcheckBegin(C8TcRun& run, u64 cull, co
         if (!seen_before) {
             targets[n++] = t;
             described.push_back({{"uav", index}, {"buffer", t.buffer}, {"offset", t.offset}, {"size", t.size}, {"view_id", t.view_id},
-                                 {"multiset_dwords", t.multiset_dwords}});
-            z.oc_multiset_targets.fetch_add(t.multiset_dwords != 0 ? 1 : 0, std::memory_order_relaxed);
+                                 {"multiset_dwords", t.multiset_dwords}, {"multiset_first", t.multiset_first}, {"multiset_count", t.multiset_count}});
+            z.oc_multiset_targets.fetch_add(t.multiset_dwords != 0 || t.multiset_count != 0 ? 1 : 0, std::memory_order_relaxed);
         }
     }
     if (gds) {
@@ -813,7 +829,8 @@ Core::Vkb::Stream::Outcheck::Check* C8TcOutcheckBegin(C8TcRun& run, u64 cull, co
     }
     const u64 k = z.oc_sampled.fetch_add(1, std::memory_order_relaxed);
     control = cfg.control && (cfg.every_control || k % 4 == 3);
-    const O::Meta meta{.frame = Core::DebugServer::PresentCount(), .view = aa ? C8TcViewAA : C8TcView, .seq = id.frame, .control = control};
+    const O::Meta meta{.frame = Core::DebugServer::PresentCount(), .view = aa ? C8TcViewAA : C8TcView, .seq = id.frame, .control = control,
+                       .poison = cfg.poison, .poison_value = cfg.poison_value};
     const char* why = nullptr;
     return O::Begin(std::span<const O::Target>{targets.data(), n}, meta, why);
 }
@@ -823,10 +840,35 @@ void C8TcOutcheckNative(C8TcRun& run, Core::Vkb::Stream::Outcheck::Check* check,
     namespace O = Core::Vkb::Stream::Outcheck;
     C8TcState& z = C8Tc();
     O::Reference(check);
+    const bool poison = C8TcOC().poison;
+    // Poisoned checks (Meta::poison): Finish / Abort put the true pre-state back; the frame's output is then made once more from it: the native dispatches
+    // (proven equal by this check unless it reports a difference) or, after a native failure and for A/A, the legacy dispatches (their context counters
+    // + 0x34 / + 0x3c count once more; the rest of the context the same)
+    const auto final_pass = [&](bool native) {
+        if (!poison) {
+            return;
+        }
+        if (native) {
+            const u64 failed_before = CP::NativeSubmitFailed();
+            bool ok = true;
+            for (u32 i = 0; i < 3 && ok; ++i) {
+                Core::NativeDraw::FlushPendingMaps();
+                ok = CP::DispatchNative(run.desc[i], CG::Site{.ghidra = C8TcSite, .family = static_cast<u8>(CC::Pass::TileCull)}) &&
+                     CP::NativeSubmitFailed() == failed_before;
+            }
+            if (ok) {
+                z.oc_final_native.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+        }
+        TileCullDispatches(cull, ctx_object, in0, in1, in2, nullptr); // (the whole pass again: the clear first, so a partial native run is overwritten)
+        z.oc_final_legacy.fetch_add(1, std::memory_order_relaxed);
+    };
     if (aa) {
         TileCullDispatches(cull, ctx_object, in0, in1, in2, nullptr); // (the A/A control: a second legacy pass; its context counters + 0x34 / + 0x3c count twice)
         z.oc_aa_passes.fetch_add(1, std::memory_order_relaxed);
         O::Finish(check);
+        final_pass(false);
         return;
     }
     const char kind = C8TcOC().control_kind;
@@ -858,10 +900,12 @@ void C8TcOutcheckNative(C8TcRun& run, Core::Vkb::Stream::Outcheck::Check* check,
     if (failed) {
         z.oc_aborted.fetch_add(1, std::memory_order_relaxed);
         O::Abort(check, emitted == 0 && skip_from != 0 ? "native_refused_at_dispatch" : "native_failed");
+        final_pass(false);
         return;
     }
     z.oc_native_passes.fetch_add(1, std::memory_order_relaxed);
     O::Finish(check);
+    final_pass(true);
 }
 
 /// The pass under the family (the cull constants written by the caller). Always completes the pass: natively, or legacy with a fallback reason.
@@ -1005,6 +1049,7 @@ nlohmann::json C8TileCullReport() {
             {"outcheck", {{"passes_seen", v(z.oc_seen)}, {"sampled", v(z.oc_sampled)}, {"native_passes", v(z.oc_native_passes)},
                           {"aa_control_passes", v(z.oc_aa_passes)}, {"aborted", v(z.oc_aborted)}, {"gds_targets", v(z.oc_gds_targets)},
                           {"multiset_targets", v(z.oc_multiset_targets)}, {"describe_refused", v(z.oc_describe_refused)},
+                          {"poison", C8TcOC().poison}, {"final_pass_native", v(z.oc_final_native)}, {"final_pass_legacy", v(z.oc_final_legacy)},
                           {"last_targets", [&] {
                               std::scoped_lock lock{z.mutex};
                               return z.oc_last_targets;

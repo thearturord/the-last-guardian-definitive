@@ -494,12 +494,22 @@ struct Target {
     /// C8f: a buffer target compared in aligned segments of this many dwords, each as a sorted multiset (0: exact). For lists a pass appends to with atomics
     /// (their order is not deterministic); the report's buffer diagnostics name the segment size at which a difference is a permutation only.
     u32 multiset_dwords{};
+    /// C8f: a buffer target compared exactly but for the dwords [multiset_first, multiset_first + multiset_count), compared as one sorted multiset (an
+    /// unordered append list inside the range); takes precedence over multiset_dwords. 0: none.
+    u32 multiset_first{}, multiset_count{};
 };
 struct Meta {
     u64 frame{};     ///< presents so far
     u64 view{};      ///< the pass instance's view (list kind)
     u64 seq{};       ///< the instance's number in its family
     bool control{};  ///< a positive control: the native pass was changed on purpose (a difference is expected and counted apart)
+    /// C8f: poisoned pre-state (engine buffer targets only; Begin refuses image and GDS targets with it). After the save (S1) every target is filled with `poison_value`
+    /// (and so is the S0 region: the "changed" classification then counts the dwords the original wrote), the original pass runs from it; Reference fills
+    /// the targets with it again (not S1) before the native pass; Finish (after N) and Abort put S1 back: the caller then runs the pass once more from the
+    /// true pre-state (its output is the frame's). Both compared passes start from the same poison, so a dword one side writes and the other does not
+    /// differs, whatever the pre-state held.
+    bool poison{};
+    u32 poison_value{0xdeadbeefu};
 };
 struct Check;
 /// Resolves `targets` and saves them (S0). Null: skipped, `why` set (static storage, counted).
