@@ -33,11 +33,13 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include <nlohmann/json_fwd.hpp>
 #include "common/types.h"
 #include "native/native_vkb_graphics.h"
+#include "native/native_c8_view.h"
 
 namespace Core::C8::Graph {
 
@@ -154,6 +156,15 @@ void SetLoadEpoch(u64 epoch);
 void OnResize();
 /// Teardown: every unstarted unit is cancelled, everything the GPU finished released; returns the units still held (call again after the device idles)
 u32 Teardown();
+/// r3g5 H4 callers: OnResize at the engine's main target re-creation (native_render_frame.cpp ViewScan, the resolution setting changed; before the targets
+/// are released), Teardown at the orderly exit (shim/tlggpu.cpp tlggpu_flush_cache: window close, the quit fallback, LoadExec after a quit). Both only
+/// with TLG_C8_SPOT_VIEW=1.
+/// Test hook (/c8_resize, registered with /c8_bench): `?engine=1` (default) asks the view scan to re-create the main targets once at the current resolution
+/// (the engine's own ReleaseTargets + CreateMainTargets, as a resolution change does; OnResize first); `?engine=0` only calls OnResize now.
+void RequestResize(bool engine);
+/// (the view scan, render thread) an engine resize request is taken once
+[[nodiscard]] bool TakeResizeRequest();
+[[nodiscard]] u64 ResizeRequests();
 /// The path is blocked after a partial commit (fail closed) until this
 void Unblock();
 [[nodiscard]] bool Blocked();
@@ -198,6 +209,65 @@ void SetWorkerLoad(u32 (*load)(WorkerId));
 [[nodiscard]] std::string SelfTest();
 
 } // namespace Core::C8::Graph
+
+/// r3g5 H1: the backend's own engine-object reads on the native record path, counted under the existing guard (View::NoGuestReadScope / NoteGuestRead).
+/// Producer: the thread inside the guard (the unit's builder / recorder: CheckDescNative, CanDrawNativeLocked, NativeLookup, DrawNativeExImpl ->
+/// DecodeFromDesc / Submit, DescribeNative and the object helpers they call). Jobs: a job enqueued inside the guard is tagged (Stream::Job::c8_guard);
+/// its Prepare (resolver) and Run (resolver or recording thread) open a non-global counting scope there. Every read also goes through
+/// View::NoteGuestRead (the per-thread count; the producer's reach the process counter, the jobs' do not). Outside a scope a note is one thread-local
+/// test. `Reader` *Call entries count calls into readers that are not instrumented inside (native_draw.cpp, the shader translator): each is >= 1 read.
+namespace Core::C8::Reads {
+enum class Site : u8 { Other, CheckDesc, CanDraw, Lookup, DrawEx, Decode, Variant, Submit, Bind, Row, Lean, Describe, JobPrepare, JobRun, Count };
+enum class Reader : u8 {
+    GraphicsRd,      ///< native_vkb_graphics.cpp Rd<T>: context, shader, view, resource, buffer, layout, blend/raster/depth objects
+    GraphicsRaw,     ///< raw guest pointers in native_vkb_graphics.cpp (the vertex fetch table word, the constant data window)
+    ObjectsBuffer,   ///< native_vkb_objects.cpp BufferOfObject: the buffer object's id, memory and bytes
+    ObjectsVsharp,   ///< native_vkb_objects.cpp ViewRange: the view's and the buffer's V# words (engine-written descriptor words)
+    ObjectsSampler,  ///< native_vkb_objects.cpp SamplerFor / SamplerForLookup: the sampler object's id and fields
+    DrawHelperCall,  ///< a call into a native_draw.cpp reader (FetchObjectOf/For, FixedStateOf, BuildUserLayout(From), VertexElementOf/From, UsedSlotsOf)
+    ObjectClassCall, ///< a call to Util::ObjectClass (the bound object's class words, variant key)
+    ShaderCodeCall,  ///< a shader program's code read for translation (variant creation)
+    Count
+};
+enum class Role : u8 { Producer, JobPrepare, JobRun, Count };
+struct ThreadState {
+    Site site{Site::Other};
+    Role role{Role::Producer};
+};
+inline thread_local ThreadState t_read{};
+void NoteSlow(u64 address, Reader reader);
+inline void Note(u64 address, Reader reader) {
+    if (View::GuestReadsForbidden()) [[unlikely]] {
+        NoteSlow(address, reader);
+    }
+}
+/// The native path function the reads below it belong to (restored at scope end)
+struct SiteScope {
+    explicit SiteScope(Site s) : prev(t_read.site) {
+        t_read.site = s;
+    }
+    ~SiteScope() {
+        t_read.site = prev;
+    }
+    SiteScope(const SiteScope&) = delete;
+    SiteScope& operator=(const SiteScope&) = delete;
+    Site prev;
+};
+/// A tagged job's Prepare / Run: a counting scope that does not reach the producer counter (no-op for an untagged job)
+class JobScope {
+public:
+    JobScope(bool tagged, Role role);
+    ~JobScope();
+    JobScope(const JobScope&) = delete;
+    JobScope& operator=(const JobScope&) = delete;
+
+private:
+    std::optional<View::NoGuestReadScope> guard_;
+    ThreadState prev_{};
+};
+void NoteJobTagged();
+[[nodiscard]] nlohmann::json Report();
+} // namespace Core::C8::Reads
 
 /// C8 rev. 3 §4 benchmark block (/c8_bench): what actually ran on the measured path, read once per window outside the timing (cumulative; the harness takes
 /// before/after differences). Always on (a few steady-clock reads per unit); no switch of its own.

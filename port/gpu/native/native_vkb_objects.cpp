@@ -11,6 +11,7 @@
 #include "native/native_desc.h"
 #include "native/native_tsharp_watch.h"
 #include "native/native_vkb_util.h"
+#include "native/native_c8_graph.h" // r3g5 H1: Reads (guest reads under the C8 guard)
 
 #include "native/shadps4/video_core/renderer_vulkan/vk_common.h"
 #include "native/shadps4/video_core/host_shaders/fill_pattern_comp.h"
@@ -2543,6 +2544,9 @@ bool BufferOfObject(u64 buffer, u64 offset, u64 size, BufferWindow& out) {
     if (!device_ready || buffer == 0 || size == 0) {
         return false;
     }
+    Core::C8::Reads::Note(buffer + 0x10, Core::C8::Reads::Reader::ObjectsBuffer); // r3g5 H1: id (+0x10), memory (+0x30), bytes (+0x180)
+    Core::C8::Reads::Note(buffer + 0x30, Core::C8::Reads::Reader::ObjectsBuffer);
+    Core::C8::Reads::Note(buffer + 0x180, Core::C8::Reads::Reader::ObjectsBuffer);
     return BufferOfObjectFields(buffer, Util::Rd<u64>(buffer, 0x10), Util::Rd<u64>(buffer, 0x30), Util::Rd<u32>(buffer, 0x180), offset, size, out);
 }
 bool BufferOfObjectFields(u64 buffer, u64 id, u64 memory, u64 bytes, u64 offset, u64 size, BufferWindow& out) {
@@ -2590,6 +2594,9 @@ bool BufferOfObjectFields(u64 buffer, u64 id, u64 memory, u64 bytes, u64 offset,
             c_r7_window_differs.fetch_add(1, std::memory_order_relaxed);
             static std::atomic<u32> logged{0};
             if (logged.fetch_add(1, std::memory_order_relaxed) < 24) {
+                Core::C8::Reads::Note(buffer + 0x184, Core::C8::Reads::Reader::ObjectsBuffer); // r3g5 H1: usage, bind, misc (the log below)
+                Core::C8::Reads::Note(buffer + 0x188, Core::C8::Reads::Reader::ObjectsBuffer);
+                Core::C8::Reads::Note(buffer + 0x190, Core::C8::Reads::Reader::ObjectsBuffer);
                 LOG_WARNING(Render_Vulkan, "vkb R7 window check: object {:#x} id {} memory {:#x} bytes {} usage {} bind {:#x} misc {:#x}: +{} {} B cached {:x}+{} dev {} / fresh ok {} {:x}+{} dev {}", buffer, id, memory, m.bytes,
                             Util::Rd<u32>(buffer, 0x184), Util::Rd<u32>(buffer, 0x188), Util::Rd<u32>(buffer, 0x190), offset, size, reinterpret_cast<u64>(static_cast<VkBuffer>(m.window.buffer)),
                             m.window.offset + offset, m.window.device, fresh_ok, reinterpret_cast<u64>(static_cast<VkBuffer>(fresh.buffer)), fresh.offset, fresh.device);
@@ -3651,7 +3658,8 @@ vk::SamplerAddressMode AddressOf(u32 d3d) {
 }
 
 template <typename T>
-T RdObj(u64 base, u64 offset) {
+T RdObj(u64 base, u64 offset) { // (the sampler object's id and fields)
+    Core::C8::Reads::Note(base + offset, Core::C8::Reads::Reader::ObjectsSampler); // r3g5 H1
     T value;
     std::memcpy(&value, reinterpret_cast<const void*>(base + offset), sizeof(T));
     return value;
@@ -4954,6 +4962,11 @@ bool ViewRange(u64 view, bool srv, u64 buffer, u64 bytes, u64& offset, u64& size
     if (view == 0 || buffer == 0 || bytes == 0) {
         return false;
     }
+    for (u64 w = 0; w < 3; ++w) { // r3g5 H1: the view's V# words 0..2, the buffer's 0..1 (one note per word)
+        Core::C8::Reads::Note(view + (srv ? 0x78 : 0x74) + 4 * w, Core::C8::Reads::Reader::ObjectsVsharp);
+    }
+    Core::C8::Reads::Note(buffer + 0x60, Core::C8::Reads::Reader::ObjectsVsharp);
+    Core::C8::Reads::Note(buffer + 0x64, Core::C8::Reads::Reader::ObjectsVsharp);
     const u32* v = reinterpret_cast<const u32*>(view + (srv ? 0x78 : 0x74));
     const u64 base = static_cast<u64>(v[0]) | static_cast<u64>(v[1] & 0xfffu) << 32; // base: 44 bits
     const u32 stride = (v[1] >> 16) & 0x3fffu;

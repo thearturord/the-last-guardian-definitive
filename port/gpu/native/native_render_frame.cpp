@@ -109,6 +109,7 @@
 
 #include "common/logging/log.h"
 #include "native/native_c8.h"
+#include "native/native_c8_graph.h" // C8 rev3 r3g5 H4: Graph::OnResize at the main target re-creation
 #include "native/native_c_path.h"
 #include "native/native_device.h"
 #include "native/native_draw.h"
@@ -861,7 +862,11 @@ u64 PS4_SYSV_ABI ViewScan(GuestHooks::MidContext* c) {
     W<u32>(Global(ParityBit), parity & 1);
     W<u32>(R<u64>(rd + 0x2d8) + 0x130d8, parity & 1);
     const u32 resolution = R<u32>(R<u64>(R<u64>(R<u64>(Global(EngineCore)) + 0x48) + 0x130) + 0x44);
-    if (R<u32>(rd + 0x4118) != resolution) {
+    const bool forced = Core::C8::Graph::TakeResizeRequest(); // r3g5 H4 test hook (/c8_resize?engine=1): as a change to the same resolution
+    if (R<u32>(rd + 0x4118) != resolution || forced) {
+        if (Core::C8::Graph::On()) { // C8 rev3: unstarted units name the old targets: cancelled (their fallback runs) before the engine releases them
+            Core::C8::Graph::OnResize();
+        }
         W<u32>(rd + 0x4118, resolution);
         reinterpret_cast<Call0>(Global(ReleaseTargets))(rd);
         reinterpret_cast<Call0>(Global(CreateMainTargets))(rd);

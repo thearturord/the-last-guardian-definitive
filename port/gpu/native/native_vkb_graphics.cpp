@@ -80,6 +80,7 @@
 #include "native/native_g0_census.h"
 #include "native/native_vkb_indirect.h"
 #include "native/native_c8.h"
+#include "native/native_c8_graph.h" // r3g5 H1: Reads (guest reads on the native record path)
 #include "native/native_vkb_work_census.h"
 
 
@@ -115,8 +116,63 @@ namespace Core::Vkb::Graphics {
 namespace {
 
 using Util::Mix;
-using Util::ObjectClass;
-using Util::Rd;
+
+// r3g5 H1: every engine-object read of this file goes through Rd (and the few raw reads note themselves): counted when the thread is inside the C8 guard
+// (View::NoGuestReadScope: the unit's producer, or a tagged job's Prepare / Run), one thread-local test otherwise
+template <typename T>
+T Rd(u64 base, u64 offset) {
+    Core::C8::Reads::Note(base + offset, Core::C8::Reads::Reader::GraphicsRd);
+    return Util::Rd<T>(base, offset);
+}
+inline u64 ObjectClass(u64 object) {
+    if (object != 0 && IsHeapPointer(object)) { // (Util::ObjectClass dereferences only engine objects)
+        Core::C8::Reads::Note(object, Core::C8::Reads::Reader::ObjectClassCall);
+    }
+    return Util::ObjectClass(object);
+}
+using ReadSite = Core::C8::Reads::SiteScope;
+using RS = Core::C8::Reads::Site;
+/// r3g5 H1: the native_draw.cpp readers, one note per call that names an object (they read engine objects inside, not instrumented there)
+namespace Nd {
+inline void N(u64 object) {
+    if (object != 0) {
+        Core::C8::Reads::Note(object, Core::C8::Reads::Reader::DrawHelperCall);
+    }
+}
+inline u64 FetchObjectOf(u64 ctx, u64 vs) {
+    N(ctx);
+    return Core::NativeDraw::FetchObjectOf(ctx, vs);
+}
+inline u64 FetchObjectFor(u64 input_layout, u64 vs) {
+    N(input_layout != 0 ? input_layout : vs);
+    return Core::NativeDraw::FetchObjectFor(input_layout, vs);
+}
+template <typename... A>
+inline const VkbVulkan::FixedState* FixedStateOf(u64 ctx, A... a) {
+    N(ctx);
+    return Core::NativeDraw::FixedStateOf(ctx, a...);
+}
+inline void BuildUserLayout(u64 ctx, u32 stage, u64 shader, u32 inputs_offset, bool tags, Core::NativeDraw::UserLayout& out) {
+    N(shader);
+    Core::NativeDraw::BuildUserLayout(ctx, stage, shader, inputs_offset, tags, out);
+}
+inline void BuildUserLayoutFrom(const Core::NativeDraw::SlotReader& reader, u32 stage, u64 shader, u32 inputs_offset, bool tags, Core::NativeDraw::UserLayout& out) {
+    N(shader);
+    Core::NativeDraw::BuildUserLayoutFrom(reader, stage, shader, inputs_offset, tags, out);
+}
+inline bool VertexElementOf(u64 ctx, u32 element, Core::NativeDraw::VertexElement& out) {
+    N(ctx);
+    return Core::NativeDraw::VertexElementOf(ctx, element, out);
+}
+inline bool VertexElementFrom(u64 layout, u32 element, const Core::NativeDraw::VertexSlot* slots, u32 slot_count, Core::NativeDraw::VertexElement& out) {
+    N(layout);
+    return Core::NativeDraw::VertexElementFrom(layout, element, slots, slot_count, out);
+}
+inline std::array<u64, 2> UsedSlotsOf(u64 shader, u32 type) {
+    N(shader);
+    return Core::NativeDraw::UsedSlotsOf(shader, type);
+}
+} // namespace Nd
 using Util::Source;
 using Util::SourceOf;
 using VkbShader::HwStage;
@@ -700,7 +756,7 @@ bool CompileStage(u64 ctx, u64 shader, u32 stage, u64 code_address, Stage& out, 
     const HwStage hw = stage == 0 ? HwStage::Vertex : HwStage::Fragment;
     const SwStage sw = stage == 0 ? SwStage::Vertex : SwStage::Fragment;
     const u32 inputs_offset = stage == 0 ? 0x28 : 0x3c;
-    Core::NativeDraw::BuildUserLayout(ctx, stage, shader, inputs_offset, false, out.layout);
+    Nd::BuildUserLayout(ctx, stage, shader, inputs_offset, false, out.layout);
     if (out.layout.unsupported_types != 0) {
         c_unsupported_layout_bits.fetch_or(out.layout.unsupported_types, std::memory_order_relaxed);
         c_fail[FailLayout].fetch_add(1, std::memory_order_relaxed);
@@ -710,6 +766,7 @@ bool CompileStage(u64 ctx, u64 shader, u32 stage, u64 code_address, Stage& out, 
         c_fail[FailNoCode].fetch_add(1, std::memory_order_relaxed);
         return false;
     }
+    Core::C8::Reads::Note(code_address, Core::C8::Reads::Reader::ShaderCodeCall); // r3g5 H1: the program's code (header search, translation)
     const u32* code = reinterpret_cast<const u32*>(code_address);
     const auto& binary = VkbAmdGpu::SearchBinaryInfo(code);
     const VkbShader::ShaderParams params{
@@ -843,7 +900,7 @@ bool CompileStage(u64 ctx, u64 shader, u32 stage, u64 code_address, Stage& out, 
     Core::Vkb::ShaderDump::Keep(stage == 0 ? Core::Vkb::ShaderDump::Stage::Vertex : Core::Vkb::ShaderDump::Stage::Pixel, out.info->pgm_hash, spv, params.code); // note 89
     // the slot map: the same layout with a tag per slot, flattened by the shader's own table walker
     Core::NativeDraw::UserLayout tagged;
-    Core::NativeDraw::BuildUserLayout(ctx, stage, shader, inputs_offset, true, tagged);
+    Nd::BuildUserLayout(ctx, stage, shader, inputs_offset, true, tagged);
     const std::span<const u32> real = out.info->user_data;
     out.info->user_data = std::span<const u32>{tagged.sgpr.data(), tagged.sgpr.size()};
     out.info->RefreshFlatBuf();
@@ -914,6 +971,7 @@ u64 HdrOutputPs() {
     return rd != 0 ? Core::NativeGuest::R<u64>(rd + 0xff8) : 0;
 }
 void Compile(u64 ctx, u64 vs, u64 ps, u64 fetch_object, const VkbVulkan::FixedState& fixed, Variant& v, bool indirect, bool record = false, bool draw_row = false) {
+    const ReadSite read_site{RS::Variant}; // r3g5 H1
     v.record = record;
     v.draw_row = draw_row;
     v.hdr_out = ps != 0 && ps == HdrOutputPs();
@@ -1080,7 +1138,7 @@ void Compile(u64 ctx, u64 vs, u64 ps, u64 fetch_object, const VkbVulkan::FixedSt
         }
         v.has_fetch = true;
         Core::NativeDraw::UserLayout tagged;
-        Core::NativeDraw::BuildUserLayout(ctx, 0, vs, 0x28, true, tagged);
+        Nd::BuildUserLayout(ctx, 0, vs, 0x28, true, tagged);
         for (const auto& attribute : v.fetch.attributes) {
             Source s;
             const u32 pointer_lo = attribute.sgpr_base < 16 ? tagged.sgpr[attribute.sgpr_base] : 0;
@@ -1540,6 +1598,7 @@ vk::Sampler ConstantSamplerFor(const Stage& st, u32 i, bool is_depth, Core::Vkb:
 thread_local std::vector<std::pair<u32, VkImage>>* t_image_map = nullptr;
 bool BindStage(const Decoded& d, Stage& st, vk::CommandBuffer cmd, VkbShader::PushData& push, u32& buffer_index, Bound& b, Ranges& ranges,
                boost::container::small_vector<Stream::Use, 64>& uses, LateList* late_list, LateImages* late_images = nullptr, Core::Vkb::Aa::SamplerLook look = {}) {
+    const ReadSite read_site{RS::Bind}; // r3g5 H1
     const StageObjects& so = d.stage[st.index & 1]; // C8b: the slot objects, decoded before (SlotObject at the capture, or the DrawDesc's slots)
     if (StageCensusOn()) {
         for (u32 k = 0; k < 3; ++k) {
@@ -1732,7 +1791,7 @@ bool BindStage(const Decoded& d, Stage& st, vk::CommandBuffer cmd, VkbShader::Pu
                 // RESIDUAL (as for compute): the flat user data is rebuilt from the engine objects per draw (C8i: a native draw's from its description, by the
                 // same builder; the graphics mutex is held, as for st.live of a captured draw)
                 if (d.ctx != 0) {
-                    Core::NativeDraw::BuildUserLayout(d.ctx, st.index, st.shader, st.index == 0 ? 0x28 : 0x3c, false, st.live);
+                    Nd::BuildUserLayout(d.ctx, st.index, st.shader, st.index == 0 ? 0x28 : 0x3c, false, st.live);
                 } else if (d.native == nullptr || !BuildFlatFromDesc(*d.native, st, st.live)) {
                     c_skip_special.fetch_add(1, std::memory_order_relaxed);
                     return SubmitFail(SubmitWhy::BindFlatNative);
@@ -2262,7 +2321,7 @@ void DcCensus(u64 ctx, const Variant& v, const VkbVulkan::FixedState* fixed, u32
     }
     for (u32 i = 0; i < v.attributes.size(); ++i) {
         Core::NativeDraw::VertexElement e;
-        if (v.attributes[i].cls == Source::Class::Slot && Core::NativeDraw::VertexElementOf(ctx, v.attributes[i].slot, e)) {
+        if (v.attributes[i].cls == Source::Class::Slot && Nd::VertexElementOf(ctx, v.attributes[i].slot, e)) {
             draw = DcMix(DcMix(DcMix(DcMix(draw, e.buffer), e.start), e.stride), e.bytes);
         }
     }
@@ -2469,7 +2528,7 @@ void DecodeFromContext(u64 ctx, const Variant& v, u32 kind, u64 a1, u64 a2, u64 
     }
     for (u32 i = 0; i < v.attributes.size(); ++i) {
         Core::NativeDraw::VertexElement e{};
-        const bool found = v.attributes[i].cls == Source::Class::Slot && Core::NativeDraw::VertexElementOf(ctx, v.attributes[i].slot, e);
+        const bool found = v.attributes[i].cls == Source::Class::Slot && Nd::VertexElementOf(ctx, v.attributes[i].slot, e);
         d.vertex.push_back({found, e});
     }
 }
@@ -2526,7 +2585,7 @@ void ForEachFlatInput(const Stage& st, Fn&& fn) {
         case 25: {
             const u32 limit = type == 19 ? 128u : type == 25 ? 8u : 16u;
             const u32 kind = type == 19 ? 1u : type == 21 ? 2u : type == 22 ? 3u : 4u;
-            const std::array<u64, 2> used = Core::NativeDraw::UsedSlotsOf(shader, type);
+            const std::array<u64, 2> used = Nd::UsedSlotsOf(shader, type);
             for (u32 s = 0; s < limit; ++s) {
                 if (((used[s >> 6] >> (s & 63)) & 1) != 0) {
                     fn(type, kind, s);
@@ -2617,7 +2676,7 @@ bool BuildFlatFromDesc(const DrawDesc& in, const Stage& st, Core::NativeDraw::Us
     const FlatReaderSelf self{&in, st.index};
     Core::NativeDraw::SlotReader reader{};
     reader.slot = &FlatSlotWord, reader.fetch = &FlatFetch, reader.input_layout = &FlatInputLayout, reader.vertex = &FlatVertex, reader.self = &self;
-    Core::NativeDraw::BuildUserLayoutFrom(reader, st.index, st.shader, st.index == 0 ? 0x28 : 0x3c, false, out);
+    Nd::BuildUserLayoutFrom(reader, st.index, st.shader, st.index == 0 ? 0x28 : 0x3c, false, out);
     return out.unsupported_types == 0;
 }
 /// C8i: the canonical identity of a flat stage's user data, pointer-free: per input of its usage table, in order, the slot's object id (a direct input or a
@@ -2643,7 +2702,7 @@ u64 FlatIdentity(const Decoded& d, const Stage& st) {
             return;
         }
         if (type == 18) {
-            const u64 fetch = ctx != 0 ? (st.index == 0 && Rd<u64>(ctx, CtxVertexShader) != 0 ? Core::NativeDraw::FetchObjectOf(ctx, Rd<u64>(ctx, CtxVertexShader)) : 0)
+            const u64 fetch = ctx != 0 ? (st.index == 0 && Rd<u64>(ctx, CtxVertexShader) != 0 ? Nd::FetchObjectOf(ctx, Rd<u64>(ctx, CtxVertexShader)) : 0)
                                        : in != nullptr && st.index == 0 ? in->fetch : 0;
             mix(fetch != 0 ? Rd<u64>(fetch, 0x30) : 0);
             return;
@@ -2676,6 +2735,7 @@ u64 FlatIdentity(const Decoded& d, const Stage& st) {
 /// C8b: the same state from an explicit description (reads no context). False: a Source cannot be bound from it (`why` set). The constant spans point into
 /// `in.constants`: `in` must outlive the use of `d`.
 bool DecodeFromDesc(const DrawDesc& in, const Variant& v, Decoded& d, NativeWhy& why) {
+    const ReadSite read_site{RS::Decode}; // r3g5 H1
     const auto refuse = [&](NativeWhy w) {
         why = w;
         return false;
@@ -2784,7 +2844,7 @@ bool DecodeFromDesc(const DrawDesc& in, const Variant& v, Decoded& d, NativeWhy&
         for (u32 i = 0; i < v.attributes.size(); ++i) {
             Core::NativeDraw::VertexElement e{};
             const bool found = v.attributes[i].cls == Source::Class::Slot && layout != 0 &&
-                               Core::NativeDraw::VertexElementFrom(layout, v.attributes[i].slot, table.data(), in.vertex_count, e);
+                               Nd::VertexElementFrom(layout, v.attributes[i].slot, table.data(), in.vertex_count, e);
             if (!found) {
                 return refuse(NativeWhy::SlotMissing); // (a captured draw is skipped for it)
             }
@@ -2888,6 +2948,7 @@ void Canonical(const Decoded& d, const Variant& v, const VkbVulkan::FixedState& 
                     const u64 address = static_cast<u64>(Rd<u32>(object, 0x60)) | static_cast<u64>(Rd<u32>(object, 0x64) & 0xffu) << 32;
                     const u32 n = Rd<u32>(object, 0x180);
                     if (address != 0 && n != 0 && n <= 65536) {
+                        Core::C8::Reads::Note(address, Core::C8::Reads::Reader::GraphicsRaw); // r3g5 H1: the engine's constant bytes (one note per window)
                         data = reinterpret_cast<const u8*>(address), size = n;
                     }
                 }
@@ -2929,8 +2990,8 @@ void Canonical(const Decoded& d, const Variant& v, const VkbVulkan::FixedState& 
 /// interned state). False: nothing appended.
 bool ReferenceRecord(u64 ctx, const Decoded& d, const Variant& v, const VkbVulkan::FixedState& fixed, Core::C8::PassRecord& sink) {
     std::array<u64, 24> key{};
-    const VkbVulkan::FixedState* again = Core::NativeDraw::FixedStateOf(ctx, &key);
-    const u64 variant_key = VariantKey(ctx, d.vs, d.ps, Core::NativeDraw::FetchObjectOf(ctx, d.vs), &fixed, d.kind == 2);
+    const VkbVulkan::FixedState* again = Nd::FixedStateOf(ctx, &key);
+    const u64 variant_key = VariantKey(ctx, d.vs, d.ps, Nd::FetchObjectOf(ctx, d.vs), &fixed, d.kind == 2);
     if (again != &fixed) {
         sink.unresolved = true; // (cannot happen while the context is unchanged since the draw's own lookup)
     }
@@ -2946,7 +3007,7 @@ thread_local Decoded t_reference_decoded;
 bool ReferenceRecordOf(u64 ctx, const Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u64 a1, u64 a2, u64 a3, Core::C8::PassRecord& sink) {
     if (v.record) {
         const u64 vs = Rd<u64>(ctx, CtxVertexShader), ps = Rd<u64>(ctx, CtxPixelShader);
-        const auto it = variants.find(VariantKey(ctx, vs, ps, Core::NativeDraw::FetchObjectOf(ctx, vs), &fixed, kind == 2));
+        const auto it = variants.find(VariantKey(ctx, vs, ps, Nd::FetchObjectOf(ctx, vs), &fixed, kind == 2));
         if (it != variants.end() && it->second && it->second->ok && !it->second->record) {
             DecodeFromContext(ctx, *it->second, kind, a1, a2, a3, true, t_reference_decoded);
             return ReferenceRecord(ctx, t_reference_decoded, *it->second, fixed, sink);
@@ -2958,6 +3019,7 @@ bool ReferenceRecordOf(u64 ctx, const Variant& v, const VkbVulkan::FixedState& f
 /// C8b: the old body of Record: resolves, publishes and enqueues the decoded draw (captured or native). It reads the device context only in the debug tools
 /// (`d.ctx` set) and for a record-mode variant's rows. False: the draw was dropped (each reason counted as before); every early return of the old body is here.
 bool Submit(const Decoded& d, Variant& v, const VkbVulkan::FixedState& fixed) {
+    const ReadSite read_site{RS::Submit}; // r3g5 H1
     const u32 kind = d.kind;
     const u64 a1 = d.a1, a2 = d.a2, a3 = d.a3;
     Core::TestDelay::XtickTag(v.ps.info != nullptr ? v.ps.info->pgm_hash : 0); // stage 2 cross-tick probe
@@ -4172,6 +4234,7 @@ void FastPublish(FastTables& f) {
 /// context's slots, and an owned constant block goes through OwnedSlice; everything else is the same code (the context instantiation is FastRow as before).
 template <bool Native>
 bool FastRowT(u64 ctx, const StageObjects* so, const Stage& st, u32* row, boost::container::small_vector<Stream::Use, 64>& uses, u64 serial) {
+    const ReadSite read_site{RS::Row}; // r3g5 H1
     (void)ctx, (void)so; // (each instantiation reads one of them)
     using BT = VkbShader::BufferType;
     FastTables& f = Fast();
@@ -4435,6 +4498,7 @@ bool FastRow(u64 ctx, const Stage& st, u32* row, boost::container::small_vector<
     return FastRowT<false>(ctx, nullptr, st, row, uses, serial);
 }
 bool NativeRow(const Decoded& d, const Stage& st, u32* row, boost::container::small_vector<Stream::Use, 64>& uses, u64 serial) {
+    const ReadSite read_site{RS::Row}; // r3g5 H1
     return FastRowT<true>(0, &d.stage[st.index & 1], st, row, uses, serial);
 }
 /// G1: the index buffer of a cascade draw from the table by the index buffer's id (its device or in-place window from its start; the range of this draw on top)
@@ -4681,6 +4745,7 @@ bool LeanAppend(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kin
 /// Submit, or takes the current path).
 std::atomic<u64> c_native_lean{0}, c_native_lean_refused{0};
 bool NativeLeanAppend(const Decoded& n, Variant& v, const VkbVulkan::FixedState& fixed) {
+    const ReadSite read_site{RS::Lean}; // r3g5 H1
     const u32 kind = n.kind;
     const u64 a1 = n.a1, a2 = n.a2, a3 = n.a3;
     Core::TestDelay::XtickTag(v.ps.info != nullptr ? v.ps.info->pgm_hash : 0); // stage 2 cross-tick probe
@@ -5404,11 +5469,11 @@ void RawOnly(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
         ++r.at; // (a local counter: no shared atomic on the hot path)
     } else {
         c_raw_misses.fetch_add(1, std::memory_order_relaxed);
-        const VkbVulkan::FixedState* fixed = Core::NativeDraw::FixedStateOf(ctx);
+        const VkbVulkan::FixedState* fixed = Nd::FixedStateOf(ctx);
         if (fixed == nullptr) {
             return;
         }
-        const u64 fetch = Core::NativeDraw::FetchObjectOf(ctx, vs);
+        const u64 fetch = Nd::FetchObjectOf(ctx, vs);
         const u64 key = VariantKey(ctx, vs, ps, fetch, fixed, kind == 2);
         std::scoped_lock lock{mutex};
         if (!Ready()) {
@@ -5526,7 +5591,7 @@ void DrawImplBody(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
     if (t_census_tag != 0) [[unlikely]] { // C8d stage 0 census
         CensusCount(CensusKey::Draws);
         CensusCount(kind == 0 ? CensusKey::Indexed : kind == 2 ? CensusKey::Indirect : CensusKey::Auto);
-        if (Rd<u64>(ctx, 0x68) != 0 && Core::NativeDraw::FetchObjectOf(ctx, vs) == 0) {
+        if (Rd<u64>(ctx, 0x68) != 0 && Nd::FetchObjectOf(ctx, vs) == 0) {
             CensusCount(CensusKey::LayoutNoFetch);
         }
     }
@@ -5563,8 +5628,8 @@ void DrawImplBody(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
             Variant& cv = *static_cast<Variant*>(slot.v);
             static const bool verify = [] { const char* e = std::getenv("TLG_VKB_R7_VERIFY"); return e != nullptr && e[0] == '1'; }();
             if (verify) {
-                const VkbVulkan::FixedState* f = Core::NativeDraw::FixedStateOf(ctx);
-                const u64 k = f != nullptr ? VariantKey(ctx, vs, ps, Core::NativeDraw::FetchObjectOf(ctx, vs), f, kind == 2) : 0;
+                const VkbVulkan::FixedState* f = Nd::FixedStateOf(ctx);
+                const u64 k = f != nullptr ? VariantKey(ctx, vs, ps, Nd::FetchObjectOf(ctx, vs), f, kind == 2) : 0;
                 std::scoped_lock lock{mutex};
                 const auto r = record_variants.find(k);
                 c_pipe_verify.fetch_add(1, std::memory_order_relaxed);
@@ -5585,7 +5650,7 @@ void DrawImplBody(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
         }
     }
     const u64 fs0 = TimesOn() ? NowNs() : 0;
-    const VkbVulkan::FixedState* fixed = Core::NativeDraw::FixedStateOf(ctx);
+    const VkbVulkan::FixedState* fixed = Nd::FixedStateOf(ctx);
     if (TimesOn()) {
         c_fixed_ns.fetch_add(NowNs() - fs0, std::memory_order_relaxed);
     }
@@ -5593,15 +5658,15 @@ void DrawImplBody(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
         c_no_fixed.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    const u64 fetch = Core::NativeDraw::FetchObjectOf(ctx, vs);
+    const u64 fetch = Nd::FetchObjectOf(ctx, vs);
     const u64 k0 = TimesOn() ? NowNs() : 0;
     const u64 key = VariantKey(ctx, vs, ps, fetch, fixed, kind == 2);
     // O2 bound (debug, TLG_VKB_O2_TWICE=1): the fixed state and the variant key computed a second time and thrown away: the fps drop is their cost (L-KEY's ceiling,
     // note 96), measured without timers and without a wrong pipeline
     static const bool o2_twice = [] { const char* e = std::getenv("TLG_VKB_O2_TWICE"); return e != nullptr && e[0] == '1'; }();
     if (o2_twice) {
-        const VkbVulkan::FixedState* again = Core::NativeDraw::FixedStateOf(ctx);
-        volatile u64 sink = again != nullptr ? VariantKey(ctx, vs, ps, Core::NativeDraw::FetchObjectOf(ctx, vs), again, kind == 2) : 0;
+        const VkbVulkan::FixedState* again = Nd::FixedStateOf(ctx);
+        volatile u64 sink = again != nullptr ? VariantKey(ctx, vs, ps, Nd::FetchObjectOf(ctx, vs), again, kind == 2) : 0;
         (void)sink;
     }
     if (TimesOn()) {
@@ -5776,6 +5841,7 @@ bool Fresh(const ObjectRef& r, StaleRef what) {
 /// The description's own checks (no variant; no lock needed: engine objects and the pointer generations only). C8d (P-A5): run per draw by the native lean
 /// lookup too, so its answers stay CanDrawNativeLocked's.
 bool CheckDescNative(const DrawDesc& in, NativeWhy& why) {
+    const ReadSite read_site{RS::CheckDesc}; // r3g5 H1
     const auto refuse = [&](NativeWhy w) {
         why = w;
         return false;
@@ -5790,7 +5856,7 @@ bool CheckDescNative(const DrawDesc& in, NativeWhy& why) {
         static_cast<size_t>(in.vertex_count) > in.vertex.size() || (in.input_layout == 0 && in.vertex_count != 0)) {
         return refuse(NativeWhy::Kind);
     }
-    if (in.input_layout != 0 && (in.fetch == 0 || in.fetch != Core::NativeDraw::FetchObjectFor(in.input_layout, in.vs.object))) {
+    if (in.input_layout != 0 && (in.fetch == 0 || in.fetch != Nd::FetchObjectFor(in.input_layout, in.vs.object))) {
         return refuse(NativeWhy::FetchMissing); // C8d (P-A7): TakeDrawWorker's fetch gate; a stale fetch object would key another variant
     }
     if (in.fixed == nullptr) {
@@ -5820,6 +5886,7 @@ bool CheckDescNative(const DrawDesc& in, NativeWhy& why) {
 }
 /// What DrawNative checks before it decodes (graphics mutex held): no side effect. `out`: the variant; `key`: its key.
 bool CanDrawNativeLocked(const DrawDesc& in, Variant*& out, u64& key, NativeWhy& why) {
+    const ReadSite read_site{RS::CanDraw}; // r3g5 H1
     const auto refuse = [&](NativeWhy w) {
         why = w;
         return false;
@@ -5936,6 +6003,7 @@ Variant* RecordTwinLocked(u64 key) {
 }
 /// The slot of an accepted description (its plain variant, key and twin); null: refused (`why` set, as CanDrawNativeLocked sets it)
 const NativeSlot* NativeLookup(const DrawDesc& in, NativeWhy& why) {
+    const ReadSite read_site{RS::Lookup}; // r3g5 H1
     if (!CheckDescNative(in, why)) {
         return nullptr;
     }
@@ -6219,6 +6287,7 @@ const char* DropName(u8 code) {
 }
 
 DrawResult DrawNativeExImpl(const DrawDesc& desc, const Site& site) {
+    const ReadSite read_site{RS::DrawEx}; // r3g5 H1
     t_last_drop = SubmitWhy::None;
     DrawResult r{};
     // the outcome of an issued draw from this thread's own drop record (set only at the drop, on this thread: no shared counter is compared)
@@ -6287,6 +6356,7 @@ bool DrawNative(const DrawDesc& desc, Site site) {
 }
 
 bool CanDrawNative(const DrawDesc& desc, NativeWhy* why) {
+    const ReadSite read_site{RS::CanDraw}; // r3g5 H1
     if (NativeLeanOn() || NativeLeanRtOn()) { // C8d (P-A5): the variant from the per-thread cache (the graphics mutex only on a miss); the same answer
         NativeWhy w = NativeWhy::Unsupported;
         const ForgetNative forget{t_probe};
@@ -6345,6 +6415,7 @@ bool WritesDepthStencil(const VkbVulkan::FixedState& fixed) {
            (fixed.stencil_test && (fixed.stencil_write_mask[0] | fixed.stencil_write_mask[1]) != 0);
 }
 bool DescribeNative(const DrawDesc& desc, Core::C8::DrawRecord& out) {
+    const ReadSite read_site{RS::Describe}; // r3g5 H1
     std::scoped_lock lock{mutex};
     NoteNativeLock();
     Variant* v = nullptr;

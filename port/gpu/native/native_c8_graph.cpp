@@ -230,6 +230,8 @@ public:
     // drop classes (per failed unit) and staging
     u64 fail_tolerated_load{}, fail_tolerated_steady{}, fail_injected{}, fail_real{}, fail_rejected_late{}, staged_commits{}, staged_discards{},
         discarded_jobs{}, unstaged{}, stage_split{};
+    // r3g5 H4: the resize / teardown calls the backend made (OnResize at the engine's main target re-creation, Teardown at the orderly exit)
+    u64 resizes{}, resize_cancelled{}, teardowns{}, teardown_cancelled{}, teardown_held{};
     // fence probe (rev. 3 §2 retirement margin)
     std::array<u64, 8> lag_known_flips{}, lag_complete_flips{}; ///< flips from the commit until the actual value was known / completed (7: 7 or more)
     u64 probes{}, probes_resolved{}, probes_lost{}, fence_short{}, fence_slack_sum{}, complete_ns_sum{}, complete_ns_max{};
@@ -747,14 +749,16 @@ public:
             CancelLocked(*r, "cancelled");
         }
     }
-    void CancelWhere(bool (*pred)(const Rec&, u64), u64 arg, const char* reason) {
+    u64 CancelWhere(bool (*pred)(const Rec&, u64), u64 arg, const char* reason) {
         std::scoped_lock lock{m};
+        const u64 before = cancelled;
         for (auto& [id, r] : recs) {
             if (pred(*r, arg)) {
                 r->cancel.store(true, std::memory_order_release);
                 CancelLocked(*r, reason);
             }
         }
+        return cancelled - before; // (cascades included)
     }
     void SetLoadEpoch(u64 e) {
         {
@@ -767,11 +771,15 @@ public:
         Poll();
     }
     void OnResize() {
-        CancelWhere([](const Rec&, u64) { return true; }, 0, "resize");
+        const u64 n = CancelWhere([](const Rec&, u64) { return true; }, 0, "resize");
+        {
+            std::scoped_lock lock{m};
+            ++resizes, resize_cancelled += n;
+        }
         Poll();
     }
     u32 Teardown() {
-        CancelWhere([](const Rec&, u64) { return true; }, 0, "teardown");
+        const u64 n = CancelWhere([](const Rec&, u64) { return true; }, 0, "teardown");
         {
             std::scoped_lock lock{m};
             for (auto& [id, r] : recs) {
@@ -780,6 +788,7 @@ public:
         }
         Poll();
         std::scoped_lock lock{m};
+        ++teardowns, teardown_cancelled += n, teardown_held = recs.size();
         return static_cast<u32>(recs.size());
     }
 
@@ -905,6 +914,8 @@ public:
         j["released"] = released;
         j["cancelled"] = cancelled;
         j["cascade_cancels"] = cascade_cancels;
+        j["resize"] = {{"calls", resizes}, {"cancelled", resize_cancelled}, {"requests", ResizeRequests()}};
+        j["teardown"] = {{"calls", teardowns}, {"cancelled", teardown_cancelled}, {"held_after", teardown_held}};
         j["wrong_worker"] = wrong_worker;
         j["undeclared_uses"] = undeclared_uses.load();
         j["tail_omitted"] = tail_omitted;
@@ -1081,7 +1092,27 @@ void SetWorkers(u32 n) {
     Global().workers = std::clamp(n, 1u, 16u);
 }
 nlohmann::json Report() {
-    return Global().Report();
+    nlohmann::json j = Global().Report();
+    j["guest_reads"] = Reads::Report(); // r3g5 H1
+    return j;
+}
+namespace {
+std::atomic<u32> g_resize_engine{0};
+std::atomic<u64> g_resize_requests{0};
+} // namespace
+void RequestResize(bool engine) {
+    g_resize_requests.fetch_add(1, std::memory_order_relaxed);
+    if (engine) {
+        g_resize_engine.store(1, std::memory_order_release); // (the view scan calls OnResize, then re-creates the targets)
+    } else {
+        OnResize();
+    }
+}
+bool TakeResizeRequest() {
+    return g_resize_engine.load(std::memory_order_relaxed) != 0 && g_resize_engine.exchange(0, std::memory_order_acq_rel) != 0;
+}
+u64 ResizeRequests() {
+    return g_resize_requests.load(std::memory_order_relaxed);
 }
 std::string TraceBlock() {
     return Global().TraceBlock();
@@ -1502,6 +1533,7 @@ nlohmann::json Report() {
     j["units"] = {{"declared", g.value("declared", 0)}, {"record", g.value("record", nlohmann::json::object())}, {"refused", g.value("refused", nlohmann::json::object())},
                   {"cancelled", g.value("cancelled", 0)}, {"blocked", g.value("blocked", false)}, {"staging", g.value("staging", nlohmann::json::object())}};
     j["native_paths"] = Vkb::Graphics::NativePathReport(); // which native path the draws took, worker threads (vkb:Pass*) apart
+    j["guest_reads"] = Reads::Report();                       // r3g5 H1: the backend's engine-object reads under the guard (producer and tagged jobs)
     std::vector<std::pair<const char*, nlohmann::json (*)()>> copy;
     {
         std::scoped_lock lock{sections_mutex};
@@ -1519,6 +1551,93 @@ void RegisterEndpoint() {
                                     "C8 rev3 benchmark block (cumulative; read once per window outside the timing): ParKick phase costs, worker preflight / record / "
                                     "commit, graph units and fallbacks, native draw paths by thread kind, sections other modules add",
                                     [](const Core::DebugServer::Params&) -> nlohmann::json { return Report(); });
+        Core::DebugServer::Register("/c8_resize",
+                                    "C8 rev3 r3g5 H4 test hook (TLG_C8_SPOT_VIEW=1): ?engine=1 (default) the next view scan re-creates the main targets at the current "
+                                    "resolution (OnResize, then the engine's ReleaseTargets + CreateMainTargets, as a resolution change); ?engine=0 calls Graph::OnResize now",
+                                    [](const Core::DebugServer::Params& params) -> nlohmann::json {
+                                        if (!Graph::On()) {
+                                            return {{"error", "TLG_C8_SPOT_VIEW is off"}};
+                                        }
+                                        const auto it = params.find("engine");
+                                        const bool engine = it == params.end() || it->second != "0";
+                                        Graph::RequestResize(engine);
+                                        const nlohmann::json g = Graph::Report();
+                                        return {{"requested", engine ? "engine" : "graph"}, {"resize", g.value("resize", nlohmann::json::object())}};
+                                    });
     });
 }
 } // namespace Core::C8::Bench
+
+namespace Core::C8::Reads {
+namespace {
+constexpr const char* SiteNames[] = {"other", "check_desc", "can_draw", "lookup", "draw_ex", "decode", "variant", "submit", "bind", "row", "lean", "describe",
+                                     "job_prepare", "job_run"};
+constexpr const char* ReaderNames[] = {"graphics_rd", "graphics_raw", "objects_buffer", "objects_vsharp", "objects_sampler", "draw_helper_call", "object_class_call",
+                                       "shader_code_call"};
+constexpr const char* RoleNames[] = {"producer", "job_prepare", "job_run"};
+constexpr size_t NSite = static_cast<size_t>(Site::Count), NReader = static_cast<size_t>(Reader::Count), NRole = static_cast<size_t>(Role::Count);
+static_assert(std::size(SiteNames) == NSite && std::size(ReaderNames) == NReader && std::size(RoleNames) == NRole);
+std::array<std::atomic<u64>, NRole * NSite * NReader> counts{};
+std::array<std::atomic<u64>, NRole> scopes{}, scopes_with_reads{}, first_address{};
+std::atomic<u64> tagged{0};
+} // namespace
+void NoteSlow(u64 address, Reader reader) {
+    const ThreadState s = t_read;
+    const size_t role = std::min(static_cast<size_t>(s.role), NRole - 1), site = std::min(static_cast<size_t>(s.site), NSite - 1);
+    View::NoteGuestRead(address, SiteNames[site]); // the existing per-thread count (and, for the producer's global scope, the process counter)
+    counts[(role * NSite + site) * NReader + std::min(static_cast<size_t>(reader), NReader - 1)].fetch_add(1, std::memory_order_relaxed);
+    u64 zero = 0;
+    (void)first_address[role].compare_exchange_strong(zero, address, std::memory_order_relaxed);
+}
+JobScope::JobScope(bool is_tagged, Role role) {
+    if (!is_tagged) [[likely]] {
+        return;
+    }
+    prev_ = t_read;
+    guard_.emplace(false); // (not global: the producer counter keeps its meaning; this thread's own count rises)
+    t_read.role = role;
+    t_read.site = role == Role::JobPrepare ? Site::JobPrepare : Site::JobRun;
+}
+JobScope::~JobScope() {
+    if (!guard_) [[likely]] {
+        return;
+    }
+    const size_t role = std::min(static_cast<size_t>(t_read.role), NRole - 1);
+    scopes[role].fetch_add(1, std::memory_order_relaxed);
+    scopes_with_reads[role].fetch_add(guard_->Reads() != 0 ? 1 : 0, std::memory_order_relaxed);
+    guard_.reset();
+    t_read = prev_;
+}
+void NoteJobTagged() {
+    tagged.fetch_add(1, std::memory_order_relaxed);
+}
+nlohmann::json Report() {
+    nlohmann::json j;
+    j["tagged_jobs"] = tagged.load(std::memory_order_relaxed);
+    nlohmann::json by_role = nlohmann::json::object();
+    for (size_t r = 0; r < NRole; ++r) {
+        u64 total = 0;
+        nlohmann::json sites = nlohmann::json::object();
+        for (size_t si = 0; si < NSite; ++si) {
+            nlohmann::json readers = nlohmann::json::object();
+            for (size_t rd = 0; rd < NReader; ++rd) {
+                if (const u64 n = counts[(r * NSite + si) * NReader + rd].load(std::memory_order_relaxed); n != 0) {
+                    readers[ReaderNames[rd]] = n;
+                    total += n;
+                }
+            }
+            if (!readers.empty()) {
+                sites[SiteNames[si]] = readers;
+            }
+        }
+        by_role[RoleNames[r]] = {{"reads", total}, {"by_site", sites}, {"first_address", fmt::format("{:#x}", first_address[r].load(std::memory_order_relaxed))}};
+        if (r != static_cast<size_t>(Role::Producer)) {
+            by_role[RoleNames[r]]["scopes"] = scopes[r].load(std::memory_order_relaxed);
+            by_role[RoleNames[r]]["scopes_with_reads"] = scopes_with_reads[r].load(std::memory_order_relaxed);
+        }
+    }
+    j["by_role"] = by_role;
+    j["note"] = "*_call: calls into readers not instrumented inside (>= 1 read each); producer reads also reach /c8_view producer_guest_reads";
+    return j;
+}
+} // namespace Core::C8::Reads

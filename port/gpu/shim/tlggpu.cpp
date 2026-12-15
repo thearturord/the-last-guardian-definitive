@@ -38,6 +38,7 @@
 #include "native/native_renderdoc.h" // VKB: TLG_RENDERDOC
 #include "native/native_hooks.h" // VKB
 #include "native/native_debug_server.h" // VKB
+#include "native/native_c8_graph.h" // VKB: C8 rev3 r3g5 H4 (Graph::Teardown at the orderly exit)
 #include "native/native_dev_keys.h" // VKB
 #include "native/shadps4/core/guest_heap.h" // VKB
 #include "native/shadps4/core/libraries/gnmdriver/gnmdriver.h" // VKB
@@ -282,6 +283,13 @@ bool TlgHdrStartup() {
 }
 
 extern "C" void tlggpu_flush_cache(void) {
+    if (Core::C8::Graph::On()) { // C8 rev3 r3g5 H4: every exit path comes here once (window close, the quit fallback, LoadExec after a quit)
+        static std::atomic<bool> torn_down{false};
+        if (!torn_down.exchange(true)) {
+            const u32 held = Core::C8::Graph::Teardown(); // unstarted units cancelled, GPU-finished ones released
+            std::printf("C8: graph teardown at exit, %u unit(s) still held (GPU work not completed)\n", held);
+        }
+    }
     Vulkan::ShaderRecipe::ReportBuilds(); // TLG_SHADER_PREBUILD / TLG_SHADER_BUILD_STATS
     const char* env = std::getenv("TLG_CACHE_FLUSH_ON_EXIT");
     static const bool enabled = !(env && env[0] == '0');

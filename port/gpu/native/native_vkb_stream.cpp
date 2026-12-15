@@ -44,6 +44,7 @@
 #include "native/native_coord.h"
 #include "native/native_coord_frame.h"
 #include "native/native_coord_late.h"
+#include "native/native_c8_graph.h" // r3g5 H1: Reads::JobScope
 
 #include <vk_mem_alloc.h>
 #ifdef _WIN32
@@ -2588,6 +2589,7 @@ std::atomic<u64> c_held_at_split{0};
 size_t HeldCount();
 void RunJobBody(Job& job, bool lock_held);
 void RunJob(Job& job, bool lock_held) {
+    const Core::C8::Reads::JobScope reads{job.c8_guard, Core::C8::Reads::Role::JobRun}; // r3g5 H1 (no-op for an untagged job)
     struct InRun { // C6a (D24): what the ring hands out now is the recording's; the job's own ring data goes with it
         explicit InRun(Job& j) {
             ++t_in_run;
@@ -4008,6 +4010,7 @@ void ResolveBody(std::unique_ptr<Job> job) {
     }
     if (!job->locked && job->transitions.empty()) {
         FlushBatch(); // (an unlocked job may wait for the GPU: what is resolved goes to its recording thread first)
+        const Core::C8::Reads::JobScope reads{job->c8_guard, Core::C8::Reads::Role::JobRun};
         job->Run(vk::CommandBuffer{});
         return;
     }
@@ -4018,11 +4021,15 @@ void ResolveBody(std::unique_ptr<Job> job) {
         AddToSubmission(std::move(t));
         c_r4a_transition_jobs.fetch_add(1, std::memory_order_relaxed);
         FlushBatch();
+        const Core::C8::Reads::JobScope reads{job->c8_guard, Core::C8::Reads::Role::JobRun};
         job->Run(vk::CommandBuffer{});
         return;
     }
     t_preparing = job.get();
-    job->Prepare();
+    {
+        const Core::C8::Reads::JobScope reads{job->c8_guard, Core::C8::Reads::Role::JobPrepare};
+        job->Prepare();
+    }
     t_preparing = nullptr;
     if (Hold(job, [](std::unique_ptr<Job> j) {
             if (!j->locked && j->transitions.empty()) {
@@ -4114,12 +4121,18 @@ void RunnerThread(u32 index) {
                             t.transitions.swap(inner->transitions);
                             RunJob(t);
                         }
-                        inner->Run(vk::CommandBuffer{});
+                        {
+                            const Core::C8::Reads::JobScope reads{inner->c8_guard, Core::C8::Reads::Role::JobRun};
+                            inner->Run(vk::CommandBuffer{});
+                        }
                         c_ahead_unlocked.fetch_add(1, std::memory_order_relaxed);
                         continue;
                     }
                     t_preparing = inner.get();
-                    inner->Prepare();
+                    {
+                        const Core::C8::Reads::JobScope reads{inner->c8_guard, Core::C8::Reads::Role::JobPrepare};
+                        inner->Prepare();
+                    }
                     t_preparing = nullptr;
                     RunJob(*inner);
                 }
@@ -4525,6 +4538,10 @@ void TagQueue(Job& job) {
 } // namespace
 void EnqueueImpl(std::unique_ptr<Job> job) {
     MergePins(job->ring_pins, t_pending_pins); // C6a (D24): ring data made for it (a texture upload) is its own until it is recorded
+    if (Core::C8::View::GuestReadsForbidden()) [[unlikely]] { // C8 rev3 r3g5 H1: made inside a guarded unit: its resolver / recording side is counted too
+        job->c8_guard = true;
+        Core::C8::Reads::NoteJobTagged();
+    }
     if (Core::G0Census::On() && job->g0_class == 0xff) [[unlikely]] {
         job->g0_class = Core::G0Census::Current(); // G0 census: the class of the draw being captured on this thread
     }

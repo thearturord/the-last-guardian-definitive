@@ -122,6 +122,7 @@ struct Job {
     u32 coord_id{0};   ///< COORD-1212 trace (armed /coord_trace): the job's id (0: not traced)
     bool no_prerecord{false}; ///< COORD-1212 C3: never recorded ahead of its release (its recording reads the submission's timeline value: readbacks, AA, dumps)
     bool token{false};        ///< COORD-1212 C3: a held job's stand-in whose real job is recorded ahead (resolver internal)
+    bool c8_guard{false};     ///< C8 rev3 r3g5 H1: enqueued inside a guarded unit (View::NoGuestReadScope): its Prepare / Run count guest reads (Reads::JobScope)
     u32 coord_frame{0};       ///< COORD-1212-bazzite C4: the frame (flips so far) it was made in; with queue, its batch and coord_index its stable identity
     u32 coord_index{0};       ///< C4: its place in its batch (a pre-recorded segment)
     /// COORD-1212-bazzite C5a: the uses its producer published before it is recorded (null: not declared; observed while recording only). image: begin/end ~0.
