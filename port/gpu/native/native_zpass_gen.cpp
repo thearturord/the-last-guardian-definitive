@@ -13352,6 +13352,7 @@ struct ParTask {
     Core::C8::Verify::SpotControl view_oc_vctl{Core::C8::Verify::SpotControl::None};
     bool view_oc_keep_legacy{false};
     bool view_oc_verify_frame{false}; ///< the check was forced by a C8v downstream / final-image frame (Meta.view carries 0x40000 then)
+    Core::C8::Verify::SpotDecision view_verify{}; ///< C8v (revision after sv4ds): decided at the kick (want, control, keep_legacy, the snapshot reservation)
 };
 struct ParState {
     std::mutex m;
@@ -13922,12 +13923,15 @@ u8 SpotViewMode(u32 view) {
 u32 SpotViewDelayFlips();
 u64 SpotViewDelayEvery();
 void SpotViewDelayRun();
+nlohmann::json SpotViewBenchSection();
 /// ParKick, after ParPublishGroups and before the context's end-state writes: scan, publish, plan, declare. False: the existing path takes the view.
 bool SpotViewKick(ParTask& task, u64 rd, u64 desc, u64 ctx, u32 view, u8 mode) {
     namespace CV = Core::C8::View;
     namespace Gr = Core::C8::Graph;
     SpotViewState& sv = SVS();
     sv.kicks.fetch_add(1, std::memory_order_relaxed);
+    static std::once_flag bench_section;
+    std::call_once(bench_section, [] { Core::C8::Bench::AddSection("spot_view", &SpotViewBenchSection); });
     SpotViewDelayRun(); // (the delayed-worker test's rebuilds that are due)
     float scale = 0.0f;
     u32 cache_bits = 0;
@@ -13943,6 +13947,7 @@ bool SpotViewKick(ParTask& task, u64 rd, u64 desc, u64 ctx, u32 view, u8 mode) {
     const u64 rd_snap = reinterpret_cast<u64>(ps.rd_snapshots[task.slot].data());
     ScanArgs scan_args{&plan, rd_snap, ParListFor(task.slot, true), &s.table, true};
     {
+        const Core::C8::Bench::Scope bench{Core::C8::Bench::Phase::KickScan}; // (c8w-bench.md: the scan adapter's render-thread cost)
         std::scoped_lock lock{s.mutex};
         CacheArgs cache_args{&s, rd_snap};
         (void)NativeDraw::GuardedCall([](void* p) { CheckCacheImpl(*static_cast<CacheArgs*>(p)); }, &cache_args);
@@ -14010,7 +14015,11 @@ bool SpotViewKick(ParTask& task, u64 rd, u64 desc, u64 ctx, u32 view, u8 mode) {
     const CV::PublishPoint at{.ctx = ctx, .rd = rd, .fd = fd, .object_list = oa.list, .view = view, .slot = (view - 1) & 3u,
                               .frame = Core::DebugServer::PresentCount(), .view_type = plan.view_type, .batches = batches, .steps = steps};
     CV::PublishWhy why{};
-    std::shared_ptr<const CV::SpotViewInput> input = CV::PublishSpot(at, &why);
+    std::shared_ptr<const CV::SpotViewInput> input;
+    {
+        const Core::C8::Bench::Scope bench{Core::C8::Bench::Phase::KickPublish};
+        input = CV::PublishSpot(at, &why);
+    }
     if (input == nullptr) {
         sv.refused_publish.fetch_add(1, std::memory_order_relaxed); // (by reason: /c8_view publish)
         return false;
@@ -14022,6 +14031,7 @@ bool SpotViewKick(ParTask& task, u64 rd, u64 desc, u64 ctx, u32 view, u8 mode) {
     auto vplan = std::make_shared<CV::ViewPlan>();
     CV::BuildResult built;
     {
+        const Core::C8::Bench::Scope bench{Core::C8::Bench::Phase::KickBuild};
         CV::NoGuestReadScope guard;
         built = CV::BuildSpotPlan(*input, *vplan);
         sv.builder_guest_reads.fetch_add(guard.Reads(), std::memory_order_relaxed);
@@ -14050,7 +14060,11 @@ bool SpotViewKick(ParTask& task, u64 rd, u64 desc, u64 ctx, u32 view, u8 mode) {
         task.view_epoch_at_kick = CV::MaterialEpochNow();
         task.view_delay = SpotViewDelayFlips() != 0 && (sv.declared.load(std::memory_order_relaxed) % SpotViewDelayEvery()) == 0;
         Gr::Refusal refusal{};
-        const Gr::Ticket t = Gr::DeclareView(input, std::move(*vplan), site, {}, {}, {}, published_ns, &refusal);
+        Gr::Ticket t;
+        {
+            const Core::C8::Bench::Scope bench{Core::C8::Bench::Phase::KickDeclare};
+            t = Gr::DeclareView(input, std::move(*vplan), site, {}, {}, {}, published_ns, &refusal);
+        }
         if (!t) {
             sv.declare_refused[static_cast<size_t>(refusal)].fetch_add(1, std::memory_order_relaxed);
             task.view_mode = 0, task.view_input.reset(), task.view_culled.reset();
@@ -14069,6 +14083,9 @@ bool SpotViewKick(ParTask& task, u64 rd, u64 desc, u64 ctx, u32 view, u8 mode) {
     } else {
         task.view_plan = vplan;
         if (mode == 3) {
+            // C8v (revision after sv4ds): want / control / keep_legacy decided here, and on a downstream frame the legacy snapshot reserved, so the light
+            // mask later in this frame needs no wait (outcheck mode only: no other mode makes both the legacy and the native slot)
+            task.view_verify = Core::C8::Verify::KickDecide(vplan->slot, vplan->version.seq, vplan->dsv.id);
             struct SwapArgs {
                 u64 rd, other;
                 u32 slot;
@@ -14511,9 +14528,11 @@ Core::Vkb::Stream::Outcheck::Check* SpotViewOutcheckBegin(ParTask& task, bool& c
     const C8OutcheckConfig& cfg = C8OC();
     task.view_oc_vctl = CVf::SpotControl::None;
     task.view_oc_keep_legacy = false;
+    const CVf::SpotDecision& vd = task.view_verify; // (decided at the kick: KickDecide)
     const u64 seen = sv.oc_seen.fetch_add(1, std::memory_order_relaxed);
     const u32 slot = task.view_plan->slot;
-    const bool vwant = CVf::WantSlot(slot); // (C8v: downstream / final-image frames force the sampling)
+    const bool vwant = vd.want; // (C8v: downstream / final-image frames force the sampling; decided at the kick)
+    (void)slot;
     if (!vwant && seen >= 8 && seen % cfg.every != 0) {
         return nullptr;
     }
@@ -14523,7 +14542,7 @@ Core::Vkb::Stream::Outcheck::Check* SpotViewOutcheckBegin(ParTask& task, bool& c
         if (!G::CanDrawNative(pd.desc, &w)) {
             O::Skip(C8WhyName(w));
             if (vwant) {
-                CVf::LegacySlotSkipped(slot, C8WhyName(w));
+                CVf::LegacySlotSkippedFor(vd, C8WhyName(w));
             }
             return nullptr;
         }
@@ -14531,7 +14550,7 @@ Core::Vkb::Stream::Outcheck::Check* SpotViewOutcheckBegin(ParTask& task, bool& c
     if (plan.dsv.object == 0) {
         O::Skip("no_depth_target");
         if (vwant) {
-            CVf::LegacySlotSkipped(slot, "no_depth_target");
+            CVf::LegacySlotSkippedFor(vd, "no_depth_target");
         }
         return nullptr;
     }
@@ -14539,7 +14558,7 @@ Core::Vkb::Stream::Outcheck::Check* SpotViewOutcheckBegin(ParTask& task, bool& c
     const u64 k = sv.oc_sampled.fetch_add(1, std::memory_order_relaxed);
     control = (cfg.control || cfg.swap) && k % 4 == 3;
     // C8v: a verify frame decides its own control (no other control on it) and whether the frame keeps the legacy slot (final-image pairs)
-    const CVf::SpotControl vctl = CVf::SpotControlFor(slot);
+    const CVf::SpotControl vctl = vd.control;
     if (vwant) {
         control = vctl != CVf::SpotControl::None;
         task.view_oc_vctl = vctl;
@@ -14548,12 +14567,12 @@ Core::Vkb::Stream::Outcheck::Check* SpotViewOutcheckBegin(ParTask& task, bool& c
     // (r3p6) a check forced by a C8v frame is reported under its own view key (0x20000 | 0x40000 | slot), apart from the regular sampled checks, so a
     // difference that only appears with TLG_C8_VERIFY on is attributable to those frames; every control applied to the slot sets Meta.control
     O::Meta meta{.frame = Core::DebugServer::PresentCount(), .view = 0x20000u | (vwant ? 0x40000u : 0u) | plan.slot, .seq = plan.version.seq, .control = control};
-    meta.keep_reference = CVf::FinalKeepLegacy(slot);
+    meta.keep_reference = vd.keep_legacy;
     task.view_oc_keep_legacy = meta.keep_reference;
     const char* why = nullptr;
     O::Check* check = O::Begin(std::span<const O::Target>{targets.data(), targets.size()}, meta, why);
     if (check == nullptr && vwant) {
-        CVf::LegacySlotSkipped(slot, why != nullptr ? why : "begin_refused");
+        CVf::LegacySlotSkippedFor(vd, why != nullptr ? why : "begin_refused");
     }
     return check;
 }
@@ -14564,7 +14583,7 @@ void SpotViewOutcheckNative(const ParTask& task, Core::Vkb::Stream::Outcheck::Ch
     namespace CVf = Core::C8::Verify;
     SpotViewState& sv = SVS();
     // C8v: the legacy output of the slot, snapshotted for the downstream check, before Reference puts the saved state back
-    CVf::LegacySlotDone(task.view_plan->slot, task.view_plan->dsv.id, task.view_plan->version.seq, task.view_oc_vctl);
+    CVf::LegacySlotDoneFor(task.view_verify, task.view_plan->dsv.id); // (fills the kick's reservation in this worker's placeholder)
     O::Reference(check);
     const C8OutcheckConfig& cfg = C8OC();
     const bool vctl_on = task.view_oc_vctl != CVf::SpotControl::None; // (a verify frame's control replaces the drop / swap controls)
@@ -14627,7 +14646,7 @@ void SpotViewOutcheckNative(const ParTask& task, Core::Vkb::Stream::Outcheck::Ch
         }
     }
     O::Finish(check);
-    CVf::FinalSampleTaken(task.view_plan->slot, task.view_oc_keep_legacy);
+    CVf::FinalSampleTakenFor(task.view_verify);
 }
 
 nlohmann::json SpotViewReport() {
@@ -14688,6 +14707,19 @@ nlohmann::json SpotViewReport() {
             {"outcheck", {{"seen", v(sv.oc_seen)}, {"sampled", v(sv.oc_sampled)}, {"controls", v(sv.oc_controls)}, {"swap_controls", v(sv.oc_swap)},
                           {"native_draws", v(sv.oc_native_draws)}, {"finished", v(sv.oc_finished)}, {"aborted", v(sv.oc_aborted)}}},
             {"view", Core::C8::View::Report()}};
+}
+
+/// /c8_bench "spot_view" (c8w-bench.md): the S1 view's counters the paired benchmark needs, compact (cumulative; the harness takes differences)
+nlohmann::json SpotViewBenchSection() {
+    namespace Gr = Core::C8::Graph;
+    SpotViewState& sv = SVS();
+    const auto v = [](const std::atomic<u64>& a) { return a.load(std::memory_order_relaxed); };
+    return {{"kicks", v(sv.kicks)}, {"published", v(sv.published)}, {"declared", v(sv.declared)},
+            {"committed", v(sv.record[static_cast<size_t>(Gr::RecordStatus::Committed)])}, {"committed_draws", v(sv.committed_draws)},
+            {"fallbacks", {{"cached_or_border", v(sv.cached_or_border)}, {"scan_declined", v(sv.scan_declined)}, {"no_frame_data", v(sv.no_frame_data)},
+                           {"refused_publish", v(sv.refused_publish)}, {"empty", v(sv.empty)}, {"build_failed", v(sv.build_failed)},
+                           {"admit_refused", v(sv.admit_refused)}, {"not_ready", v(sv.not_ready)}, {"fallback_legacy", v(sv.fallback_legacy)}}},
+            {"guest_reads", v(sv.builder_guest_reads) + v(sv.recorder_guest_reads)}};
 }
 
 void ParWork(ParTask& task, u32 index) {
@@ -14875,7 +14907,7 @@ void ParWork(ParTask& task, u32 index) {
         SpotViewVerifyDone(task, view_ref, reference_faulted, view_legacy, &vnote);
         if (view_oc != nullptr) {
             if (reference_faulted) {
-                Core::C8::Verify::LegacySlotSkipped(task.view_plan->slot, "reference_faulted");
+                Core::C8::Verify::LegacySlotSkippedFor(task.view_verify, "reference_faulted");
                 Core::Vkb::Stream::Outcheck::Abort(view_oc, "reference_faulted");
             } else {
                 SpotViewOutcheckNative(task, view_oc, view_oc_control, vnote);
@@ -15811,6 +15843,7 @@ bool ParKick(u64 rd, u64 desc, u32 view) {
         task.target_worker = view_task.target_worker;
         task.view_oc_vctl = view_task.view_oc_vctl;
         task.view_oc_keep_legacy = view_task.view_oc_keep_legacy;
+        task.view_verify = view_task.view_verify;
     }
     ParSend(task);
     return true;
