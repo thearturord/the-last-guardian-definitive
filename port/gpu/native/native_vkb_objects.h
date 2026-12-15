@@ -236,6 +236,12 @@ struct Block {
 } // namespace GuestRing
 /// R2b (note 64): a buffer range in the frame ring, by arithmetic (resolved at the capture: ring windows are never resolved later)
 bool BufferInRing(u64 address, u64 size, BufferWindow& out);
+/// C8 rev3 (spot view publication, read-only, no pin, no counter): where the CPU reads [address, address + size) of an engine constant buffer's current data
+/// (its V# base), by the same ranges the draw resolves it with. FrameRing: R3a's frame ring in device memory (placed mapping: the guest address is the host
+/// address); GuestRing: the C8 guest ring; GuestMemory: guest or own-arena memory (the draw copies it at the draw); Straddle: crosses a ring's end; None:
+/// none of these (not readable as guest data).
+enum class HostRange : u8 { FrameRing, GuestRing, GuestMemory, Straddle, None };
+[[nodiscard]] HostRange ConstantHostRange(u64 address, u64 size);
 void NoteConstantCopied();
 /// note 56 bisect (TLG_VKB_R7_NO_CB_COPY=1): constant buffers outside the frame ring bound in place again, not copied at the draw
 inline bool R7NoCopy() { static const bool on = [] { const char* e = std::getenv("TLG_VKB_R7_NO_CB_COPY"); return e != nullptr && e[0] == '1'; }(); return on; }

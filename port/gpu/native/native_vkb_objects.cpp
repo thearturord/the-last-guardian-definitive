@@ -2513,6 +2513,25 @@ bool ConstantInRing(u64 address, u64 size, BufferWindow& out) {
     }
     return false;
 }
+HostRange ConstantHostRange(u64 address, u64 size) {
+    const u64 end = address + std::max<u64>(size, 1);
+    const auto in = [&](u64 base, u64 limit) -> int { // 1 inside, 0 outside, -1 straddles the end
+        if (base == 0 || address < base || address >= limit) {
+            return 0;
+        }
+        return end <= limit ? 1 : -1;
+    };
+    if (const int r = in(vram_ring_base.load(std::memory_order_acquire), vram_ring_end.load(std::memory_order_relaxed)); r != 0) {
+        return r > 0 ? HostRange::FrameRing : HostRange::Straddle;
+    }
+    if (const int r = in(guest_ring_base.load(std::memory_order_acquire), guest_ring_end.load(std::memory_order_relaxed)); r != 0) {
+        return r > 0 ? HostRange::GuestRing : HostRange::Straddle;
+    }
+    if ((IsGuestAddress(address) && IsGuestAddress(end - 1)) || IsOwnArena(address, end - address)) {
+        return HostRange::GuestMemory;
+    }
+    return HostRange::None;
+}
 bool BufferInRing(u64 address, u64 size, BufferWindow& out) {
     if (InVramRing(address, size, out)) {
         c_r7_ring_buffers.fetch_add(1, std::memory_order_relaxed);

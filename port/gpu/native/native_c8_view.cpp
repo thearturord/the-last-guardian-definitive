@@ -31,6 +31,11 @@ struct Counters {
     std::atomic<u64> published_casters{0}, published_bytes{0}, published_empty{0}, unproven_views{0};
     std::atomic<u64> live_inputs{0}, live_bytes{0}, peak_live_inputs{0};
     std::atomic<u64> pass_object_vsharp_differs{0}, material_selected{0};
+    // CopyCb: where the bytes were read (0 frame ring, 1 guest ring, 2 guest memory) and each refusal by condition (and by ConstSource)
+    std::array<std::atomic<u64>, 3> const_from{};
+    std::atomic<u64> const_address_zero{0}, const_size_zero{0}, const_size_too_big{0}, const_straddle{0}, const_unresolvable{0};
+    std::array<std::atomic<u64>, 8> const_by_source{};
+    std::atomic<u64> const_last_address{0}, const_last_size{0};
     std::atomic<u64> builds{0}, build_failed{0}, built_draws{0};
     std::array<std::atomic<u64>, static_cast<size_t>(AdmitWhy::Count)> admit{};
 };
@@ -329,9 +334,39 @@ struct Publisher {
         }
         const u64 address = static_cast<u64>(GR<u32>(object + 0x60)) | static_cast<u64>(GR<u32>(object + 0x64) & 0xffu) << 32;
         const u32 size = GR<u32>(object + 0x180);
-        if (address == 0 || size == 0 || size > 65536 || !IsGuestAddress(address)) {
+        // the V# base resolved by the same ranges the draw uses (R3a frame ring in device memory, C8 guest ring, guest memory); each refusal by condition
+        Counters& c = C();
+        const auto refuse = [&](std::atomic<u64>& counter) {
+            counter.fetch_add(1, std::memory_order_relaxed);
+            c.const_by_source[static_cast<size_t>(source) & 7].fetch_add(1, std::memory_order_relaxed);
+            c.const_last_address.store(address, std::memory_order_relaxed);
+            c.const_last_size.store(size, std::memory_order_relaxed);
             why = PublishWhy::ConstSize;
             return NoBlock;
+        };
+        if (address == 0) {
+            return refuse(c.const_address_zero);
+        }
+        if (size == 0) {
+            return refuse(c.const_size_zero);
+        }
+        if (size > 65536) {
+            return refuse(c.const_size_too_big);
+        }
+        switch (Core::Vkb::ConstantHostRange(address, size)) {
+        case Core::Vkb::HostRange::FrameRing:
+            c.const_from[0].fetch_add(1, std::memory_order_relaxed);
+            break;
+        case Core::Vkb::HostRange::GuestRing:
+            c.const_from[1].fetch_add(1, std::memory_order_relaxed);
+            break;
+        case Core::Vkb::HostRange::GuestMemory:
+            c.const_from[2].fetch_add(1, std::memory_order_relaxed);
+            break;
+        case Core::Vkb::HostRange::Straddle:
+            return refuse(c.const_straddle);
+        case Core::Vkb::HostRange::None:
+            return refuse(c.const_unresolvable);
         }
         if (source == ConstSource::PassObject && GR<u64>(object + 0x30) != address) {
             C().pass_object_vsharp_differs.fetch_add(1, std::memory_order_relaxed); // (the writer 0x01e03e40 targets + 0x30; the draw reads the V#)
@@ -1106,6 +1141,12 @@ nlohmann::json Report() {
             {"live_bytes", v(c.live_bytes)},
             {"peak_live_inputs", v(c.peak_live_inputs)},
             {"pass_object_vsharp_differs", v(c.pass_object_vsharp_differs)},
+            {"const_copy",
+             {{"from_frame_ring", v(c.const_from[0])}, {"from_guest_ring", v(c.const_from[1])}, {"from_guest_memory", v(c.const_from[2])},
+              {"refused", {{"address_zero", v(c.const_address_zero)}, {"size_zero", v(c.const_size_zero)}, {"size_too_big", v(c.const_size_too_big)},
+                           {"straddles_ring_end", v(c.const_straddle)}, {"not_resolvable", v(c.const_unresolvable)}}},
+              {"refused_by_source", {{"inherited", v(c.const_by_source[0])}, {"pass_object", v(c.const_by_source[1])}, {"group", v(c.const_by_source[5])}}},
+              {"last_refused_address", v(c.const_last_address)}, {"last_refused_size", v(c.const_last_size)}}},
             {"material_selected", v(c.material_selected)},
             {"builds", v(c.builds)},
             {"build_failed", v(c.build_failed)},
