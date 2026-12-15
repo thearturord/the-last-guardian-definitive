@@ -119,10 +119,50 @@ using Util::Mix;
 
 // r3g5 H1: every engine-object read of this file goes through Rd (and the few raw reads note themselves): counted when the thread is inside the C8 guard
 // (View::NoGuestReadScope: the unit's producer, or a tagged job's Prepare / Run), one thread-local test otherwise
+// r3g8 port handles: while a native draw with a PortDraw records on this thread (PortScope), Rd serves the words of the objects its resolver copied
+constexpr u32 PortWindow = 0x1c0; ///< bytes copied per engine object (every field the record path reads: views to + 0x84, resources and buffers to + 0x1a4)
+thread_local const PortDraw* t_port = nullptr;
+std::atomic<u64> c_port_miss{0}; ///< Rd of an object or offset the draw's resolver did not copy (then read from the engine, counted by Reads)
+const u8* PortWords(u64 object);
 template <typename T>
 T Rd(u64 base, u64 offset) {
+    if (t_port != nullptr) [[unlikely]] {
+        if (const u8* w = PortWords(base); w != nullptr && offset + sizeof(T) <= PortWindow) {
+            T value;
+            std::memcpy(&value, w + offset, sizeof(T));
+            return value;
+        }
+        c_port_miss.fetch_add(1, std::memory_order_relaxed);
+    }
     Core::C8::Reads::Note(base + offset, Core::C8::Reads::Reader::GraphicsRd);
     return Util::Rd<T>(base, offset);
+}
+/// r3g8: the object helpers of native_vkb_objects given the port copies (no engine read) while a port draw records; the engine objects otherwise
+bool BufferOfObjectP(u64 buffer, u64 offset, u64 size, Core::Vkb::BufferWindow& w) {
+    if (t_port != nullptr && buffer != 0 && PortWords(buffer) != nullptr) {
+        return Core::Vkb::BufferOfObjectFields(buffer, Rd<u64>(buffer, 0x10), Rd<u64>(buffer, 0x30), Rd<u32>(buffer, 0x180), offset, size, w);
+    }
+    return Core::Vkb::BufferOfObject(buffer, offset, size, w);
+}
+bool ViewRangeP(u64 view, bool srv, u64 buffer, u64 bytes, u64& offset, u64& size) {
+    if (t_port != nullptr) {
+        const u8* wv = view != 0 ? PortWords(view) : nullptr;
+        const u8* wb = buffer != 0 ? PortWords(buffer) : nullptr;
+        if (wv != nullptr && wb != nullptr) {
+            const Core::Vkb::CopyReadScope copies;
+            return Core::Vkb::ViewRange(reinterpret_cast<u64>(wv), srv, reinterpret_cast<u64>(wb), bytes, offset, size);
+        }
+    }
+    return Core::Vkb::ViewRange(view, srv, buffer, bytes, offset, size);
+}
+vk::Sampler SamplerForP(u64 object, bool compare, s32 bias_q, u32 aniso) {
+    if (t_port != nullptr && object != 0) {
+        if (const u8* w = PortWords(object); w != nullptr) {
+            const Core::Vkb::CopyReadScope copies; // (the sampler's id + 0x10 and fields + 0x30 .. + 0x64 from the copy; samplers are memoized by id)
+            return Core::Vkb::SamplerFor(reinterpret_cast<u64>(w), compare, bias_q, aniso);
+        }
+    }
+    return Core::Vkb::SamplerFor(object, compare, bias_q, aniso);
 }
 inline u64 ObjectClass(u64 object) {
     if (object != 0 && IsHeapPointer(object)) { // (Util::ObjectClass dereferences only engine objects)
@@ -241,6 +281,56 @@ struct Variant {
     u32 row_dwords{};  ///< R2: the entries of a draw's row
     bool hdr_out{};    ///< the engine's HDR output pass (its pixel shader is render device + 0xff8): the upscale point with HDR on (Aa::RunUpscaleHdr)
 };
+} // namespace
+// r3g8 port handles (see PortResolver in the header)
+struct PortObject {
+    u64 object{}, id{};
+    std::array<u8, PortWindow> words{};
+};
+struct PortUnit {
+    std::deque<PortObject> objects;                       ///< (stable addresses) the copies, in the order taken
+    std::unordered_map<u64, const PortObject*> index;     ///< by engine object pointer
+};
+struct PortDraw {
+    std::shared_ptr<const PortUnit> unit;
+    const void* variant{};                                ///< the plain Variant (never destroyed)
+    u64 key{};
+    std::vector<Core::NativeDraw::VertexElement> elements; ///< per fetch attribute, as DecodeFromDesc decodes it
+};
+namespace {
+thread_local const PortObject* t_port_last = nullptr;
+const u8* PortWords(u64 object) {
+    if (t_port == nullptr || object == 0) {
+        return nullptr;
+    }
+    if (const PortObject* last = t_port_last; last != nullptr && last->object == object) {
+        return last->words.data();
+    }
+    const auto& index = t_port->unit->index;
+    const auto it = index.find(object);
+    if (it == index.end()) {
+        return nullptr;
+    }
+    t_port_last = it->second;
+    return it->second->words.data();
+}
+/// The port draw of the native draw recording on this thread (restored at scope end)
+struct PortScope {
+    explicit PortScope(const PortDraw* p) : prev(t_port) {
+        t_port = p;
+        t_port_last = nullptr;
+    }
+    ~PortScope() {
+        t_port = prev;
+        t_port_last = nullptr;
+    }
+    PortScope(const PortScope&) = delete;
+    PortScope& operator=(const PortScope&) = delete;
+    const PortDraw* prev;
+};
+std::atomic<u64> c_port_resolved{0}, c_port_objects{0}, c_port_draws{0}, c_port_variant_gone{0};
+std::array<std::atomic<u64>, static_cast<size_t>(NativeWhy::Count)> c_port_refused{};
+
 
 std::mutex mutex;
 std::unordered_map<u64, std::unique_ptr<Variant>> variants;
@@ -1793,14 +1883,14 @@ bool BindStage(const Decoded& d, Stage& st, vk::CommandBuffer cmd, VkbShader::Pu
                 const u64 buffer = Rd<u64>(object, 0x30);
                 const u64 bytes = buffer != 0 ? Rd<u32>(buffer, 0x180) : 0;
                 u64 offset = 0, size = bytes; // api-contract.md V4 / review A6: the view's own range of its buffer
-                Core::Vkb::ViewRange(object, true, buffer, bytes, offset, size);
+                ViewRangeP(object, true, buffer, bytes, offset, size);
                 Core::Vkb::BufferWindow w;
                 if (late != nullptr && bytes != 0) { // R2b: the frame ring now (arithmetic), any other buffer by the recording thread
                     const u64 memory = Rd<u64>(buffer, 0x30);
                     ok = Core::Vkb::BufferInRing(memory + offset, size, w) ? bind_window(memory + offset, size, w)
                                                                           : defer(buffer, Rd<u64>(buffer, 0x10), memory, bytes, offset, size);
                 } else {
-                    ok = bytes != 0 && Core::Vkb::BufferOfObject(buffer, offset, size, w) && bind_window(Rd<u64>(buffer, 0x30) + offset, size, w);
+                    ok = bytes != 0 && BufferOfObjectP(buffer, offset, size, w) && bind_window(Rd<u64>(buffer, 0x30) + offset, size, w);
                 }
             }
         } else if (src.cls == Source::Class::Slot) {
@@ -1902,7 +1992,7 @@ bool BindStage(const Decoded& d, Stage& st, vk::CommandBuffer cmd, VkbShader::Pu
         const bool is_depth = i < info.samplers.size() && info.samplers[i].is_depth;
         const Core::Vkb::Aa::SamplerLook own = Core::Vkb::Aa::ForSampler(look, is_depth);
         const vk::Sampler sampler = st.constant_samplers[i] ? ConstantSamplerFor(st, i, is_depth, own)
-                                    : object != 0              ? Core::Vkb::SamplerFor(object, is_depth, own.bias_q, own.aniso)
+                                    : object != 0              ? SamplerForP(object, is_depth, own.bias_q, own.aniso)
                                                                : vk::Sampler{};
         if (!sampler) {
             c_skip_sampler.fetch_add(1, std::memory_order_relaxed);
@@ -2179,10 +2269,10 @@ bool BuildRow(u64 ctx, const Stage& st, u32* row, boost::container::small_vector
                 const u64 bytes = buffer != 0 ? Rd<u32>(buffer, 0x180) : 0;
                 u64 offset = 0;
                 size = bytes;
-                Core::Vkb::ViewRange(object, true, buffer, bytes, offset, size);
+                ViewRangeP(object, true, buffer, bytes, offset, size);
                 const u64 memory = buffer != 0 ? Rd<u64>(buffer, 0x30) : 0;
                 address = memory + offset;
-                ok = bytes != 0 && (Core::Vkb::BufferInRing(address, size, w) || (Core::Vkb::BufferOfObject(buffer, offset, size, w) && w.device));
+                ok = bytes != 0 && (Core::Vkb::BufferInRing(address, size, w) || (BufferOfObjectP(buffer, offset, size, w) && w.device));
                 if (ok) {
                     Core::TestDelay::TwinRead(w.device ? 6 : 5, address, size); // stage 2 census: buffer view (ring / device copy of guest memory)
                 }
@@ -2230,7 +2320,7 @@ bool BuildRow(u64 ctx, const Stage& st, u32* row, boost::container::small_vector
         const u64 object = src.cls == Source::Class::Slot && src.kind == 2 ? SlotObject(ctx, st.index, 2, src.slot) : 0;
         const bool is_depth = i < info.samplers.size() && info.samplers[i].is_depth;
         const Core::Vkb::Aa::SamplerLook own = Core::Vkb::Aa::ForSampler(t_row_look, is_depth);
-        const vk::Sampler sampler = st.constant_samplers[i] ? ConstantSamplerFor(st, i, is_depth, own) : object != 0 ? Core::Vkb::SamplerFor(object, is_depth, own.bias_q, own.aniso) : vk::Sampler{};
+        const vk::Sampler sampler = st.constant_samplers[i] ? ConstantSamplerFor(st, i, is_depth, own) : object != 0 ? SamplerForP(object, is_depth, own.bias_q, own.aniso) : vk::Sampler{};
         if (!sampler) {
             return false;
         }
@@ -2866,10 +2956,12 @@ bool DecodeFromDesc(const DrawDesc& in, const Variant& v, Decoded& d, NativeWhy&
             table[i] = {.slot = in.vertex[i].slot, .buffer = GuardedObject(in.vertex[i].buffer.object), .offset = in.vertex[i].offset, .stride = in.vertex[i].stride};
         }
         const u64 layout = GuardedObject(in.input_layout);
+        const PortDraw* port = t_port != nullptr && t_port == in.port.get() ? t_port : nullptr; // r3g8: the elements decoded at publication
         for (u32 i = 0; i < v.attributes.size(); ++i) {
             Core::NativeDraw::VertexElement e{};
-            const bool found = v.attributes[i].cls == Source::Class::Slot && layout != 0 &&
-                               Nd::VertexElementFrom(layout, v.attributes[i].slot, table.data(), in.vertex_count, e);
+            const bool found = port != nullptr ? i < port->elements.size() && (e = port->elements[i], true)
+                                               : v.attributes[i].cls == Source::Class::Slot && layout != 0 &&
+                                                     Nd::VertexElementFrom(layout, v.attributes[i].slot, table.data(), in.vertex_count, e);
             if (!found) {
                 return refuse(NativeWhy::SlotMissing); // (a captured draw is skipped for it)
             }
@@ -2991,7 +3083,7 @@ void Canonical(const Decoded& d, const Variant& v, const VkbVulkan::FixedState& 
                 const u64 buffer = Rd<u64>(object, 0x30);
                 const u64 buffer_bytes = buffer != 0 ? Rd<u32>(buffer, 0x180) : 0;
                 size = buffer_bytes;
-                Core::Vkb::ViewRange(object, true, buffer, buffer_bytes, offset, size);
+                ViewRangeP(object, true, buffer, buffer_bytes, offset, size);
             }
             add(base | src.slot, BindKind::StorageBuffer, id_of(object), gen_of(object), offset, size);
         }
@@ -3333,7 +3425,7 @@ bool Submit(const Decoded& d, Variant& v, const VkbVulkan::FixedState& fixed) {
                 vertex_late = true;
             }
         } else if (!have || e.bytes <= attribute.inst_offset ||
-            !Core::Vkb::BufferOfObject(e.buffer, e.start + attribute.inst_offset, e.bytes - attribute.inst_offset, w)) { // R7: by the slot's buffer object
+            !BufferOfObjectP(e.buffer, e.start + attribute.inst_offset, e.bytes - attribute.inst_offset, w)) { // R7: by the slot's buffer object
             c_skip_vertex.fetch_add(1, std::memory_order_relaxed);
             return SubmitFail(SubmitWhy::Vertex);
         }
@@ -3392,7 +3484,7 @@ bool Submit(const Decoded& d, Variant& v, const VkbVulkan::FixedState& fixed) {
         }
         if (!index_late) {
         // R7 (note 56): the index buffer object's own memory from its start (census: always so)
-        const bool found = late != nullptr ? static_cast<bool>(w.buffer) : view != 0 && Core::Vkb::BufferOfObject(view, 0, index_range, w);
+        const bool found = late != nullptr ? static_cast<bool>(w.buffer) : view != 0 && BufferOfObjectP(view, 0, index_range, w);
         if (address == 0 || index_range == 0 || d.index_format != 0x39 || type > 1 || !found || (w.offset % index_bytes) != 0) {
             c_skip_index.fetch_add(1, std::memory_order_relaxed);
             return SubmitFail(SubmitWhy::Index);
@@ -3415,7 +3507,7 @@ bool Submit(const Decoded& d, Variant& v, const VkbVulkan::FixedState& fixed) {
         if (late != nullptr && packed != 0) { // R2b: by the recording thread
             late->push_back({.object = a1, .id = Rd<u64>(a1, 0x10), .memory = Rd<u64>(a1, 0x30), .bytes = Rd<u32>(a1, 0x180), .offset = static_cast<u32>(a2), .size = 20,
                              .what = LateBuffer::Args});
-        } else if (packed == 0 || !Core::Vkb::BufferOfObject(a1, static_cast<u32>(a2), 20, w) || (w.offset & 3) != 0) {
+        } else if (packed == 0 || !BufferOfObjectP(a1, static_cast<u32>(a2), 20, w) || (w.offset & 3) != 0) {
             c_skip_indirect.fetch_add(1, std::memory_order_relaxed);
             return SubmitFail(SubmitWhy::Indirect);
         }
@@ -4407,7 +4499,7 @@ bool FastRowT(u64 ctx, const StageObjects* so, const Stage& st, u32* row, boost:
             }
             const u64 bytes = buffer != 0 ? Rd<u32>(buffer, 0x180) : 0;
             u64 offset = 0, size = bytes;
-            Core::Vkb::ViewRange(object, true, buffer, bytes, offset, size);
+            ViewRangeP(object, true, buffer, bytes, offset, size);
             Core::Vkb::BufferWindow w;
             if (bytes == 0) {
                 return false;
@@ -4424,7 +4516,7 @@ bool FastRowT(u64 ctx, const StageObjects* so, const Stage& st, u32* row, boost:
                 uses.push_back(Stream::BufferUse(w.buffer, w.offset, size, false));
                 continue;
             }
-            if (!Core::Vkb::BufferOfObject(buffer, offset, size, w) || !w.device || !w.buffer || (w.offset & 3) != 0) {
+            if (!BufferOfObjectP(buffer, offset, size, w) || !w.device || !w.buffer || (w.offset & 3) != 0) {
                 return false;
             }
             const u32 slot = Core::Vkb::Indexed::BufferSlot(w.buffer);
@@ -4509,7 +4601,7 @@ bool FastRowT(u64 ctx, const StageObjects* so, const Stage& st, u32* row, boost:
             ++f.hits;
         } else {
             ++f.misses;
-            const vk::Sampler sampler = Core::Vkb::SamplerFor(object, depth != 0, own.bias_q, own.aniso);
+            const vk::Sampler sampler = SamplerForP(object, depth != 0, own.bias_q, own.aniso);
             const u32 slot = sampler ? Core::Vkb::Indexed::SamplerSlot(sampler) : 0;
             if (slot == 0) {
                 return false;
@@ -4555,7 +4647,7 @@ bool FastIndex(u64 view, u64 index_range, Core::Vkb::BufferWindow& w, boost::con
             return true;
         }
         Core::Vkb::BufferWindow whole;
-        if (!Core::Vkb::BufferOfObject(view, 0, index_range, whole) || !whole.buffer) {
+        if (!BufferOfObjectP(view, 0, index_range, whole) || !whole.buffer) {
             return false;
         }
         if (!whole.device) { // in place: its device copy may come at a later bind (R3d): not kept
@@ -4718,7 +4810,7 @@ bool LeanAppend(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kin
             return false;
         }
     } else {
-        if (index_range == 0 || !Core::Vkb::BufferOfObject(view, 0, index_range, w) || (w.offset % index_bytes) != 0) {
+        if (index_range == 0 || !BufferOfObjectP(view, 0, index_range, w) || (w.offset % index_bytes) != 0) {
             return false;
         }
         if (FastRowOn()) { // G1 verify: the index buffer too
@@ -4739,7 +4831,7 @@ bool LeanAppend(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kin
     d.index_type = type == 1 ? vk::IndexType::eUint32 : vk::IndexType::eUint16;
     if (kind == 2) {
         Core::Vkb::BufferWindow aw;
-        if (a1 == 0 || !IsHeapPointer(a1) || !Core::Vkb::BufferOfObject(a1, static_cast<u32>(a2), 20, aw) || (aw.offset & 3) != 0) {
+        if (a1 == 0 || !IsHeapPointer(a1) || !BufferOfObjectP(a1, static_cast<u32>(a2), 20, aw) || (aw.offset & 3) != 0) {
             return false;
         }
         d.args_buffer = aw.buffer, d.args_offset = aw.offset;
@@ -4836,7 +4928,7 @@ bool NativeLeanAppend(const Decoded& n, Variant& v, const VkbVulkan::FixedState&
     d.index_type = type == 1 ? vk::IndexType::eUint32 : vk::IndexType::eUint16;
     if (kind == 2) {
         Core::Vkb::BufferWindow aw;
-        if (a1 == 0 || !IsHeapPointer(a1) || !Core::Vkb::BufferOfObject(a1, static_cast<u32>(a2), 20, aw) || (aw.offset & 3) != 0) {
+        if (a1 == 0 || !IsHeapPointer(a1) || !BufferOfObjectP(a1, static_cast<u32>(a2), 20, aw) || (aw.offset & 3) != 0) {
             return false;
         }
         d.args_buffer = aw.buffer, d.args_offset = aw.offset;
@@ -5762,7 +5854,7 @@ void DrawImplBody(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
                 const u64 buffer = Rd<u64>(object, 0x30);
                 const u64 bytes = buffer != 0 ? Rd<u32>(buffer, 0x180) : 0;
                 u64 offset = 0, size = bytes;
-                Core::Vkb::ViewRange(object, true, buffer, bytes, offset, size);
+                ViewRangeP(object, true, buffer, bytes, offset, size);
                 if (bytes != 0) {
                     Core::Vkb::Compute::LanternDrawRead(Rd<u64>(buffer, 0x30) + offset, size, lv.vs.info ? lv.vs.info->pgm_hash : 0, lv.has_ps && lv.ps.info ? lv.ps.info->pgm_hash : 0, st->index, src.slot);
                 }
@@ -6369,6 +6461,17 @@ bool DrawNativeRt(const DrawDesc& desc, Site site) {
 }
 } // namespace
 
+nlohmann::json PortReport() {
+    nlohmann::json refused = nlohmann::json::object();
+    for (size_t i = 0; i < c_port_refused.size(); ++i) {
+        if (const u64 n = c_port_refused[i].load(std::memory_order_relaxed); n != 0) {
+            refused[NativeWhyNames[i]] = n;
+        }
+    }
+    return {{"on", PortHandlesOn()}, {"resolved", c_port_resolved.load(std::memory_order_relaxed)}, {"objects_copied", c_port_objects.load(std::memory_order_relaxed)},
+            {"draws", c_port_draws.load(std::memory_order_relaxed)}, {"word_misses", c_port_miss.load(std::memory_order_relaxed)},
+            {"variant_gone", c_port_variant_gone.load(std::memory_order_relaxed)}, {"refused_at_resolve", refused}};
+}
 nlohmann::json NativePathReport() {
     nlohmann::json all = nlohmann::json::object(), worker = nlohmann::json::object();
     for (size_t i = 0; i < c_native_path.size(); ++i) {
@@ -6381,7 +6484,116 @@ nlohmann::json NativePathReport() {
     }
     return {{"all_threads", all}, {"par_workers", worker}, {"lean", NativeLeanOn()}, {"lean_rt", NativeLeanRtOn()},
             {"submit_failed", c_native_submit_failed.load(std::memory_order_relaxed)}, {"unit_memo", memo},
-            {"shared_blocks", {{"decoded", c_shared_blocks_bound.load(std::memory_order_relaxed)}, {"hash_known_binds", c_owned_hash_known.load(std::memory_order_relaxed)}}}};
+            {"shared_blocks", {{"decoded", c_shared_blocks_bound.load(std::memory_order_relaxed)}, {"hash_known_binds", c_owned_hash_known.load(std::memory_order_relaxed)}}},
+            {"port", PortReport()}};
+}
+bool PortHandlesOn() {
+    static const bool on = [] { const char* e = std::getenv("TLG_C8_PORT_HANDLES"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+PortResolver::PortResolver() : unit_(std::make_shared<PortUnit>()) {}
+PortResolver::~PortResolver() = default;
+u32 PortResolver::Objects() const {
+    return static_cast<u32>(unit_->objects.size());
+}
+bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
+    const ReadSite read_site{RS::Resolve};
+    desc.port.reset();
+    NativeWhy why = NativeWhy::Unsupported;
+    const auto refuse = [&](NativeWhy w) {
+        c_port_refused[std::min<size_t>(static_cast<size_t>(w), c_port_refused.size() - 1)].fetch_add(1, std::memory_order_relaxed);
+        if (why_out != nullptr) {
+            *why_out = w;
+        }
+        return false;
+    };
+    if (!PortHandlesOn()) {
+        return refuse(NativeWhy::Unsupported);
+    }
+    Variant* v = nullptr;
+    u64 key = 0;
+    {
+        std::scoped_lock lock{mutex};
+        NoteNativeLock();
+        if (!CanDrawNativeLocked(desc, v, key, why)) { // (the description's checks, freshness and the variant, once, here)
+            return refuse(why);
+        }
+    }
+    if (FlatStage(v->vs) || (v->has_ps && FlatStage(v->ps))) {
+        return refuse(NativeWhy::FlatStage); // (its layout is built from the shader object at the bind: the current path)
+    }
+    PortUnit& unit = *unit_;
+    bool ok = true;
+    const auto copy = [&](u64 object) -> const PortObject* {
+        object = GuardedObject(object);
+        if (object == 0) {
+            return nullptr;
+        }
+        if (const auto it = unit.index.find(object); it != unit.index.end()) {
+            return it->second;
+        }
+        if (!IsHeapPointer(object + PortWindow - 1)) {
+            ok = false;
+            return nullptr;
+        }
+        Core::C8::Reads::Note(object, Core::C8::Reads::Reader::GraphicsRaw); // (one copy: the publication's read)
+        PortObject& o = unit.objects.emplace_back();
+        o.object = object;
+        std::memcpy(o.words.data(), reinterpret_cast<const void*>(object), PortWindow);
+        std::memcpy(&o.id, o.words.data() + 0x10, 8);
+        unit.index.emplace(object, &o);
+        c_port_objects.fetch_add(1, std::memory_order_relaxed);
+        return &o;
+    };
+    const auto view = [&](u64 object) { // a view: its resource or buffer (+ 0x30) too
+        if (const PortObject* o = copy(object); o != nullptr) {
+            u64 behind = 0;
+            std::memcpy(&behind, o->words.data() + 0x30, 8);
+            if (GuardedObject(behind) != 0) {
+                copy(behind);
+            }
+        }
+    };
+    for (u32 cb = 0; cb < 8; ++cb) {
+        view(desc.rtv[cb].object);
+    }
+    view(desc.dsv.object);
+    copy(desc.index.view.object);
+    copy(desc.args.object);
+    for (u32 i = 0; i < static_cast<u32>(desc.vertex_count) && i < desc.vertex.size(); ++i) {
+        copy(desc.vertex[i].buffer.object);
+    }
+    for (const SlotBinding& b : desc.slots) {
+        if (b.kind == 1) {
+            view(b.object.object);
+        } else if (b.kind == 2) {
+            copy(b.object.object);
+        } else if (b.kind == 3 && b.cb.kind == ConstRange::Kind::Engine) {
+            copy(b.cb.buffer.object);
+        }
+    }
+    if (!ok) {
+        return refuse(NativeWhy::Unsupported);
+    }
+    auto pd = std::make_shared<PortDraw>();
+    pd->unit = unit_, pd->variant = v, pd->key = key;
+    if (!v->attributes.empty()) { // the input elements, as DecodeFromDesc decodes them (the layout and vertex buffer objects read here, once)
+        std::array<Core::NativeDraw::VertexSlot, 2> table{};
+        for (u32 i = 0; i < static_cast<u32>(desc.vertex_count); ++i) {
+            table[i] = {.slot = desc.vertex[i].slot, .buffer = GuardedObject(desc.vertex[i].buffer.object), .offset = desc.vertex[i].offset, .stride = desc.vertex[i].stride};
+        }
+        const u64 layout = GuardedObject(desc.input_layout);
+        for (u32 i = 0; i < v->attributes.size(); ++i) {
+            Core::NativeDraw::VertexElement e{};
+            if (!(v->attributes[i].cls == Source::Class::Slot && layout != 0 && Nd::VertexElementFrom(layout, v->attributes[i].slot, table.data(), desc.vertex_count, e))) {
+                return refuse(NativeWhy::SlotMissing);
+            }
+            pd->elements.push_back(e);
+        }
+    }
+    desc.port = std::move(pd);
+    c_port_resolved.fetch_add(1, std::memory_order_relaxed);
+    return true;
 }
 u64 ConstBlockHash(std::span<const u8> bytes) { // (OwnedSlice's hash: changing it changes nothing bound, only which blocks dedupe)
     const u32 size = static_cast<u32>(bytes.size());
@@ -6538,12 +6750,14 @@ DrawResult DrawNativeExImpl(const DrawDesc& desc, const Site& site) {
     const u64 base = Core::NativeDraw::ImageBase();
     Core::Vkb::WorkCensus::Note("draw_native", base != 0 && site.ghidra != 0 ? base + site.ghidra - 0x1000000 : 0); // (its own name: "draw_inline" stays 0 for a migrated draw)
     const NativeDrawScope draw_scope;
-    if (NativeLeanOn() && DrawNativeLean(desc, site)) { // C8d (P-A5)
+    const PortDraw* const port = PortHandlesOn() ? desc.port.get() : nullptr; // r3g8: the publication's handles (the plain path; no engine-object read)
+    if (port == nullptr && NativeLeanOn() && DrawNativeLean(desc, site)) { // C8d (P-A5)
         return issued();
     }
-    if (NativeLeanRtOn() && DrawNativeRt(desc, site)) { // W2
+    if (port == nullptr && NativeLeanRtOn() && DrawNativeRt(desc, site)) { // W2
         return issued();
     }
+    const PortScope port_scope{port};
     std::unique_lock lock{mutex, std::defer_lock}; // as the captured path: Submit may touch variant-shared stage state
     {
         const UnitTimer timer{BP::DrawLock}; // r3g7
@@ -6557,7 +6771,17 @@ DrawResult DrawNativeExImpl(const DrawDesc& desc, const Site& site) {
     bool can = false, decoded = false;
     {
         const UnitTimer timer{BP::DrawLookup};
-        can = CanDrawNativeLocked(desc, v, key, why);
+        if (port != nullptr) { // r3g8: resolved at publication (CanDrawNativeLocked accepted it then; variants are never destroyed)
+            v = const_cast<Variant*>(static_cast<const Variant*>(port->variant)), key = port->key;
+            can = v != nullptr && v->ok && !v->record;
+            if (!can) {
+                why = NativeWhy::VariantMissing;
+                c_port_variant_gone.fetch_add(1, std::memory_order_relaxed);
+            }
+            c_port_draws.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            can = CanDrawNativeLocked(desc, v, key, why);
+        }
     }
     if (can) {
         const UnitTimer timer{BP::DrawDecode};
@@ -6592,6 +6816,19 @@ bool DrawNative(const DrawDesc& desc, Site site) {
 
 bool CanDrawNative(const DrawDesc& desc, NativeWhy* why) {
     const ReadSite read_site{RS::CanDraw}; // r3g5 H1
+    if (const PortDraw* port = PortHandlesOn() ? desc.port.get() : nullptr; port != nullptr) { // r3g8: the publication's handles
+        std::scoped_lock lock{mutex};
+        NoteNativeLock();
+        const PortScope port_scope{port};
+        const ForgetNative forget{t_probe};
+        const Variant* v = static_cast<const Variant*>(port->variant);
+        NativeWhy w = NativeWhy::VariantMissing;
+        const bool ok = v != nullptr && v->ok && !v->record && DecodeFromDesc(desc, *v, t_probe, w);
+        if (!ok && why != nullptr) {
+            *why = w;
+        }
+        return ok;
+    }
     if (NativeLeanOn() || NativeLeanRtOn()) { // C8d (P-A5): the variant from the per-thread cache (the graphics mutex only on a miss); the same answer
         NativeWhy w = NativeWhy::Unsupported;
         const ForgetNative forget{t_probe};

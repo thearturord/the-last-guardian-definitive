@@ -42,6 +42,15 @@ void ObjectsTick();
 /// once, when Vulkan allows it: a cube as a 2D array, a 2D view as a one-layer array, and back); its image is moved to the general layout (the barrier recorded into `cmd`) when
 /// it is not there yet. False: no such view, or the type cannot be had (counted).
 bool ViewForCompute(u64 view_id, vk::ImageViewType want, vk::CommandBuffer cmd, vk::ImageView& out, vk::Image* image = nullptr);
+/// C8 rev3 r3g8 (port handles): while alive on this thread, the object pointers given to SamplerFor / ViewRange / BufferOfObject are port-owned copies of
+/// engine objects (Graphics' PortUnit windows): their reads are not engine reads (not counted by Reads)
+struct CopyReadScope {
+    CopyReadScope();
+    ~CopyReadScope();
+    CopyReadScope(const CopyReadScope&) = delete;
+    CopyReadScope& operator=(const CopyReadScope&) = delete;
+    bool prev;
+};
 /// C8 rev3 r3g6 atlas reader census (debug; armed by native_c8_verify on downstream frames): which bindings resolve a view of a watched image through
 /// ViewForCompute (every graphics and compute shader resource of the backend goes through it). `WatchImageOfView`: the image of engine view `view_id`
 /// (+ 0x10) is watched under `label` (static storage) until `frames` presents passed. A reader is keyed by the tag its binder set on this thread

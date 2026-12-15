@@ -217,7 +217,7 @@ void SetWorkerLoad(u32 (*load)(WorkerId));
 /// View::NoteGuestRead (the per-thread count; the producer's reach the process counter, the jobs' do not). Outside a scope a note is one thread-local
 /// test. `Reader` *Call entries count calls into readers that are not instrumented inside (native_draw.cpp, the shader translator): each is >= 1 read.
 namespace Core::C8::Reads {
-enum class Site : u8 { Other, CheckDesc, CanDraw, Lookup, DrawEx, Decode, Variant, Submit, Bind, Row, Lean, Describe, JobPrepare, JobRun, Count };
+enum class Site : u8 { Other, CheckDesc, CanDraw, Lookup, DrawEx, Decode, Variant, Submit, Bind, Row, Lean, Describe, JobPrepare, JobRun, Resolve, Count };
 enum class Reader : u8 {
     GraphicsRd,      ///< native_vkb_graphics.cpp Rd<T>: context, shader, view, resource, buffer, layout, blend/raster/depth objects
     GraphicsRaw,     ///< raw guest pointers in native_vkb_graphics.cpp (the vertex fetch table word, the constant data window)

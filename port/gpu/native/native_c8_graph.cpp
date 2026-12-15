@@ -1621,7 +1621,7 @@ void RegisterEndpoint() {
 namespace Core::C8::Reads {
 namespace {
 constexpr const char* SiteNames[] = {"other", "check_desc", "can_draw", "lookup", "draw_ex", "decode", "variant", "submit", "bind", "row", "lean", "describe",
-                                     "job_prepare", "job_run"};
+                                     "job_prepare", "job_run", "resolve"};
 constexpr const char* ReaderNames[] = {"graphics_rd", "graphics_raw", "objects_buffer", "objects_vsharp", "objects_sampler", "draw_helper_call", "object_class_call",
                                        "shader_code_call"};
 constexpr const char* RoleNames[] = {"producer", "job_prepare", "job_run"};

@@ -82,6 +82,8 @@ struct VertexBinding {
     ObjectRef buffer{};
     u32 stride{}, offset{};
 };
+struct PortDraw; ///< r3g8: a description's port handles (PortResolver; opaque)
+struct PortUnit;
 struct DrawDesc {
     u32 kind{1}; ///< 0 indexed (count, first, base_vertex), 1 auto (count, first), 2 indirect (its arguments at args + args_offset); 0 and 2 need `index`
     u32 count{}, first{}, instances{1}; ///< (kind 2: the arguments hold count, first and instances; these are not used)
@@ -100,6 +102,9 @@ struct DrawDesc {
     ObjectRef dsv{};
     std::vector<SlotBinding> slots; ///< sorted by (stage, kind, slot): every slot the stages read and every SRV slot their masks name
     std::vector<u8> constants;
+    /// r3g8 (TLG_C8_PORT_HANDLES=1): set by PortResolver::Resolve at publication. When present (and the switch on) the record path uses it instead of the engine
+    /// objects: the variant, the input elements and port-owned copies of every referenced object's words; no engine-object read, no pointer-generation check.
+    std::shared_ptr<const PortDraw> port;
     /// Back to the defaults; the two vectors keep their capacity (one DrawDesc per producer thread)
     void Clear() {
         std::vector<SlotBinding> keep_slots = std::move(slots);
@@ -146,6 +151,29 @@ enum class NativeWhy : u32 {
 /// C8 rev. 3 §4 (/c8_bench): native draws by path (lean_append, lean_open_*, rt_free, rt_locked, plain), all threads and par workers (vkb:Pass*) apart; whether
 /// the lean and the RT rows are on (cumulative)
 [[nodiscard]] nlohmann::json NativePathReport();
+/// C8 rev3 r3g8: port handles (TLG_C8_PORT_HANDLES=1, read once; default off). At publication a unit's resolver turns each description's engine references
+/// into what the port owns: the variant (pipeline and modules, never destroyed), the decoded vertex input elements, and a port-owned copy of the words of every
+/// referenced engine object (targets, depth, index, arguments, vertex buffers, shader resource views and the resource or buffer behind each view, samplers,
+/// engine constant buffers): each distinct object copied once per resolver (memoized). The record path (DrawNativeEx, CanDrawNative, DecodeFromDesc, Submit,
+/// BindStage, NativeRow) then reads only those copies: the Vulkan objects are found by the port's own tables (views and attachments by engine view id, buffers
+/// by id / memory / size as the late buffers are, samplers by id), so a late record stays valid while the port objects live; a view or image the port no longer
+/// has is the usual tolerated drop. No engine pointer generation is checked at record. Refused (the description keeps the current path): a variant with a flat
+/// stage (its layout is built from the shader object at the bind), a draw CanDrawNativeLocked refuses at publication, an object whose copy window leaves the
+/// heap. Report: NativePathReport().port. One resolver per unit (or per rendered frame): the copies are taken when Resolve runs.
+[[nodiscard]] bool PortHandlesOn();
+class PortResolver {
+public:
+    PortResolver();
+    ~PortResolver();
+    PortResolver(const PortResolver&) = delete;
+    PortResolver& operator=(const PortResolver&) = delete;
+    /// Sets desc.port (false: not resolved, desc.port empty, `why` set; the draw then takes the current path). Takes the graphics mutex once. Its engine
+    /// reads are the publication's (inside a NoGuestReadScope they are counted under Reads site "resolve", not the record path's).
+    bool Resolve(DrawDesc& desc, NativeWhy* why = nullptr);
+    [[nodiscard]] u32 Objects() const; ///< distinct engine objects copied so far
+private:
+    std::shared_ptr<PortUnit> unit_;
+};
 /// C8 rev3 r3g6: one unit's validation window on this thread (the graph opens it around a unit's preflight and record; nestable). Inside it each distinct
 /// object reference is validated once: its id (+0x10, a guest read) is compared at its first use and remembered with the pointer generation it was taken
 /// with; later uses of the same (object, id, generation) only compare the pointer generation (a host table, no guest read), so a deleted or replaced object
