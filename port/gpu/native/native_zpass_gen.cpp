@@ -15254,8 +15254,8 @@ Core::Vkb::Stream::Outcheck::Check* SpotViewOutcheckBegin(ParTask& task, bool& c
     task.view_oc_keep_legacy = meta.keep_reference;
     const char* why = nullptr;
     O::Check* check = O::Begin(std::span<const O::Target>{targets.data(), targets.size()}, meta, why);
-    if (check != nullptr && vwant) {
-        CVf::PreSlotFor(vd, plan.dsv.id); // main r3m1: the slot before any draw of the unit
+    if (check != nullptr && vwant && !CVf::AttachToCheck(vd, check)) {
+        CVf::PreSlotFor(vd, plan.dsv.id); // main r3m1: the slot before any draw of the unit (the snapshot capture only)
     }
     if (check == nullptr && vwant) {
         CVf::LegacySlotSkippedFor(vd, why != nullptr ? why : "begin_refused");
@@ -15299,6 +15299,7 @@ void SpotViewOutcheckNative(const ParTask& task, Core::Vkb::Stream::Outcheck::Ch
     sv.oc_native_draws.fetch_add(emitted, std::memory_order_relaxed);
     if (failed) {
         sv.oc_aborted.fetch_add(1, std::memory_order_relaxed);
+        CVf::LegacySlotSkippedFor(task.view_verify, emitted == 0 ? "native_refused_at_draw" : "native_failed"); // main r3.1: no native end: not a check
         O::Abort(check, emitted == 0 ? "native_refused_at_draw" : "native_failed");
         return;
     }

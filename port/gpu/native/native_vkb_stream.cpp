@@ -6480,7 +6480,13 @@ struct Check {
     u64 value{};       ///< the timeline value of its last copy (set where that copy is recorded)
     bool aborted{};
     const char* why{}; ///< aborted: the reason
+    // main r3.1: reserved snapshots this check's own copy jobs fill (0: the Reference step, after R; 1: the Finish step, after N), target 0 only
+    std::array<u64, 2> attach_handle{};
+    std::array<vk::Image, 2> attach_image{};
+    std::array<bool, 2> attach_fresh{};
+    std::array<bool, 2> attach_done{}; ///< its copy was recorded (an aborted check never fills the Finish one)
 };
+void ReleaseAttached(Check& c, u64 value); // (defined with the snapshots)
 
 namespace {
 struct State {
@@ -6599,6 +6605,25 @@ void RecordStep(vk::CommandBuffer cmd, Check& c, Step step) {
     State& s = O();
     const vk::Buffer buffer{c.buffer};
     u64 bytes = 0;
+    const auto attached = [&](u32 which, const Saved& t, size_t i) { // main r3.1: the slot into an attached snapshot, inside this verified copy job
+        if (i != 0 || !c.attach_image[which]) {
+            return;
+        }
+        const vk::Image to = c.attach_image[which];
+        Hazard(cmd, {ImageUse(t.image, false), ImageUse(to, true)});
+        if (c.attach_fresh[which]) {
+            const vk::ImageMemoryBarrier2 to_general{.srcStageMask = vk::PipelineStageFlagBits2::eNone, .srcAccessMask = vk::AccessFlagBits2::eNone,
+                                                     .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                                                     .dstAccessMask = vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eTransferRead,
+                                                     .oldLayout = vk::ImageLayout::eUndefined, .newLayout = vk::ImageLayout::eGeneral, .image = to,
+                                                     .subresourceRange = {t.aspect, 0, 1, 0, t.layers}};
+            cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_general});
+            c.attach_fresh[which] = false;
+        }
+        cmd.copyImage(t.image, vk::ImageLayout::eGeneral, to, vk::ImageLayout::eGeneral, WholeCopy(t, true));
+        c.attach_done[which] = true;
+    };
+
     for (size_t i = 0; i < c.targets.size(); ++i) {
         const Saved& t = c.targets[i];
         u64 target_bytes = 0;
@@ -6694,6 +6719,7 @@ void RecordStep(vk::CommandBuffer cmd, Check& c, Step step) {
             for (u32 k = 0; k < t.plane_count; ++k) {
                 cmd.copyImageToBuffer(t.image, vk::ImageLayout::eGeneral, buffer, PlaneCopy(t, t.planes[k], 0));
             }
+            attached(0, t, i); // (R, before S0 goes back)
             Hazard(cmd, {ImageUse(t.shadow_image, false), ImageUse(t.image, true)});
             cmd.copyImage(t.shadow_image, vk::ImageLayout::eGeneral, t.image, vk::ImageLayout::eGeneral, WholeCopy(t, false));
             bytes += 2 * target_bytes;
@@ -6709,6 +6735,7 @@ void RecordStep(vk::CommandBuffer cmd, Check& c, Step step) {
             for (u32 k = 0; k < t.plane_count; ++k) {
                 cmd.copyImageToBuffer(t.image, vk::ImageLayout::eGeneral, buffer, PlaneCopy(t, t.planes[k], c.half));
             }
+            attached(1, t, i); // (N, before any restore)
             bytes += target_bytes;
             if (c.meta.restore_after) { // C8 rev. 3: a pure side run: S0 back (the real pass runs after it)
                 Hazard(cmd, {ImageUse(t.shadow_image, false), ImageUse(t.image, true)});
@@ -6749,6 +6776,7 @@ void RecordStep(vk::CommandBuffer cmd, Check& c, Step step) {
     s.bytes_copied.fetch_add(bytes, std::memory_order_relaxed);
     if (step == Step::Finish || step == Step::Abort) {
         c.value = RecordingValue(); // (the job is never recorded ahead: the exact value)
+        ReleaseAttached(c, c.value); // main r3.1 (before the handoff: the compare thread may free the check)
         Handoff(&c);
     }
 }
@@ -6810,6 +6838,33 @@ std::string HexBytes(const u8* p, u32 n) {
 
 /// R against N, exact (no tolerance): per plane the texels that differ and the first of them (layer, row, column order). An equal check is then
 /// equal_changed (R != S0: the original pass changed texels, the native pass made the same ones) or equal_unchanged (N == R == S0: nothing to prove).
+} // namespace
+// main r3.1: content hashes of each check's first image plane (R, N) by (view, seq), for the capture acceptance join with snapshot diffs
+std::mutex g_rn_mutex;
+std::map<std::pair<u32, u64>, std::pair<u64, u64>> g_rn_hash; ///< (g_rn_mutex) bounded
+u64 Hash64(const u8* p, u64 bytes) {
+    u64 h = 1469598103934665603ull;
+    const u64 words = bytes / 8;
+    for (u64 i = 0; i < words; ++i) {
+        u64 w;
+        std::memcpy(&w, p + i * 8, 8);
+        h = (h ^ w) * 1099511628211ull;
+    }
+    for (u64 i = words * 8; i < bytes; ++i) {
+        h = (h ^ p[i]) * 1099511628211ull;
+    }
+    return h;
+}
+bool OutcheckPlaneHashes(u32 view, u64 seq, u64& r, u64& n) {
+    std::scoped_lock lock{g_rn_mutex};
+    const auto it = g_rn_hash.find({view, seq});
+    if (it == g_rn_hash.end()) {
+        return false;
+    }
+    r = it->second.first, n = it->second.second;
+    return true;
+}
+namespace {
 void Compare(Check& c) {
     State& s = O();
     const auto t0 = std::chrono::steady_clock::now();
@@ -6820,6 +6875,15 @@ void Compare(Check& c) {
     Diff first{};
     bool have_first = false;
     u64 compared = 0;
+    if (!c.targets.empty() && !c.targets[0].is_buffer && c.targets[0].plane_count != 0 && (c.meta.view & 0x20000u) != 0) { // main r3.1 (the S1 slot checks)
+        const Plane& p = c.targets[0].planes[0];
+        const u64 hr = Hash64(base + p.offset, p.bytes), hn = Hash64(base + c.half + p.offset, p.bytes);
+        std::scoped_lock lock{g_rn_mutex};
+        g_rn_hash[{c.meta.view, c.meta.seq}] = {hr, hn};
+        while (g_rn_hash.size() > 512) {
+            g_rn_hash.erase(g_rn_hash.begin());
+        }
+    }
     for (const Saved& t : c.targets) {
         for (u32 k = 0; k < t.plane_count; ++k) {
             const Plane& p = t.planes[k];
@@ -7451,6 +7515,55 @@ struct Snap {
 };
 std::map<u64, Snap> snaps;  ///< (O().mutex)
 u64 next_snap = 1;          ///< (O().mutex)
+} // namespace
+std::atomic<u64> c_attach_unfilled{0};
+std::array<std::atomic<u64>, 2> c_attach_unfilled_by{}; ///< 0: Reference (L), 1: Finish (native end)
+std::atomic<u64> c_attach_ref_before{0}; ///< a Reference step recorded while its check had no L attached yet
+void ReleaseAttached(Check& c, u64 value) {
+    State& s = O();
+    std::scoped_lock lock{s.mutex};
+    for (u32 w = 0; w < 2; ++w) {
+        if (c.attach_handle[w] == 0) {
+            continue;
+        }
+        if (auto it = snaps.find(c.attach_handle[w]); it != snaps.end()) {
+            it->second.last_value = std::max(it->second.last_value, value);
+            --it->second.pending;
+            if (!c.attach_done[w]) {
+                it->second.taken = false; // (never filled: an aborted check; a diff or put of it reports untaken)
+                c_attach_unfilled.fetch_add(1, std::memory_order_relaxed);
+                c_attach_unfilled_by[w].fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        c.attach_handle[w] = 0, c.attach_image[w] = vk::Image{};
+    }
+}
+bool AttachSnapshot(Check* c, bool at_finish, u64 handle, const char*& why) {
+    State& s = O();
+    if (c == nullptr || c->targets.empty() || c->targets[0].is_buffer) {
+        why = "attach_no_image_target";
+        return false;
+    }
+    const u32 w = at_finish ? 1u : 0u;
+    std::scoped_lock lock{s.mutex};
+    const auto it = snaps.find(handle);
+    if (it == snaps.end() || it->second.taken || c->attach_handle[w] != 0) {
+        why = it == snaps.end() ? "attach_unknown" : it->second.taken ? "attach_taken_twice" : "attach_slot_busy";
+        return false;
+    }
+    const Saved& t = c->targets[0];
+    const Saved& e = it->second.t;
+    if (e.image != t.image || e.format != t.format || e.width != t.width || e.height != t.height || e.layers != t.layers) {
+        why = "attach_shape_differs";
+        return false;
+    }
+    it->second.taken = true;
+    ++it->second.pending;
+    c->attach_handle[w] = handle, c->attach_image[w] = e.shadow_image, c->attach_fresh[w] = it->second.fresh;
+    it->second.fresh = false;
+    return true;
+}
+namespace {
 /// r3g9: reservations freed before their Take was made (the consumer used and dropped them first: its Put copied nothing), so a late Take can say so
 std::deque<u64> freed_untaken; ///< (O().mutex) bounded
 std::deque<u64> put_untaken;   ///< r3g10 (O().mutex) bounded: snapshots a Put ran from before their Take
@@ -7551,7 +7664,8 @@ struct SnapJob final : Job {
 void PutSnapJob(std::unique_ptr<SnapJob> job, u32 queue) {
     const Core::Vkb::QueueScope scope{queue}; // issue 74: the pass's queue
     job->work = Work::Other;
-    job->no_prerecord = true;
+    static const bool prerec = [] { const char* e = std::getenv("TLG_C8_SNAP_PRERECORD"); return e != nullptr && e[0] == '1'; }();
+    job->no_prerecord = !(prerec && job->take); // main r3m1 diagnosis: a take prerecordable like the outcheck's Save / Reference copies
     if (Core::Vkb::Coord::DeclareOn()) { // main r3m1: what it touches, as the outcheck's copies declare theirs (pending work on these images goes first)
         const vk::Image from = job->take ? job->src.image : job->src.shadow_image, to = job->take ? job->dst.shadow_image : job->dst.image;
         job->declared = std::make_unique<std::vector<Use>>(std::vector<Use>{ImageUse(from, false), ImageUse(to, true)});
@@ -8070,6 +8184,7 @@ ProbeState SnapshotDiffResult(u64 id, SnapDiff& out) {
         diffs.erase(it);
     }
     out = SnapDiff{.a_untaken = e.a_untaken, .width = e.width, .height = e.height, .layers = e.layers, .texels = u64{e.width} * e.height * e.layers};
+    out.hash_a = Hash64(e.mapped, e.bytes), out.hash_b = Hash64(e.mapped + e.bytes, e.bytes); // main r3.1
     if (e.rw != 0) {
         out.texels = u64{e.rw} * e.rh * e.layers;
     }
@@ -8109,7 +8224,7 @@ nlohmann::json SnapshotReport() {
     FreeSnaps(s);
     return {{"taken", c_snap_taken.load()}, {"put", c_snap_put.load()}, {"refused", c_snap_refused.load()}, {"freed", c_snap_freed.load()},
             {"reserved", c_snap_reserved.load()}, {"put_untaken", c_snap_put_untaken.load()}, {"depth_clears", c_snap_cleared.load()},
-            {"live", snaps.size()}, {"jobs_not_recorded", c_snap_unrecorded.load()}, {"probes", c_probe_made.load()}, {"probes_refused", c_probe_refused.load()}};
+            {"live", snaps.size()}, {"jobs_not_recorded", c_snap_unrecorded.load()}, {"probes", c_probe_made.load()}, {"probes_refused", c_probe_refused.load()}, {"attach_unfilled", c_attach_unfilled.load()}, {"attach_unfilled_reference", c_attach_unfilled_by[0].load()}, {"attach_unfilled_finish", c_attach_unfilled_by[1].load()}};
 }
 
 } // namespace Outcheck

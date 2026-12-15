@@ -135,6 +135,7 @@ struct Entry {
     u64 fd{};             ///< RenderFrameData at the reservation (the light mask must be in the same rendered frame)
     std::shared_ptr<std::atomic<u8>> fill; ///< Fill (null: the earlier flow, where the snapshot was taken before the entry existed)
     u32 rx{}, ry{}, rw{}, rh{}; ///< r3g13: the slot's viewport in the atlas (rw 0: unknown: the whole image)
+    bool attached{};      ///< main r3.1: L and the native end are filled by the slot outcheck's own copy jobs (AttachToCheck)
     bool pre_done{}, end_done{}; ///< main r3m1: the worker made the direct snapshot
     u64 pre{};            ///< main r3m1: the slot before the unit's draws (after the outcheck's Begin)
     u64 native_end{};     ///< main r3m1: the slot right after the native run (the worker fills it after the outcheck's N; 0: none)
@@ -415,18 +416,39 @@ void Tolerant(const O::PlaneView& v) {
         }
         O::SnapDiff sd;
         switch (O::SnapshotDiffResult(h, sd)) {
-        case O::ProbeState::Ready:
+        case O::ProbeState::Ready: {
             h = 0;
             out = sd.a_untaken ? std::string{"native end not taken"}
                   : sd.differing == 0 ? std::string{"equal"}
                   : fmt::format("{} differ, box ({},{})..({},{}), end clear / other drawn {}, end drawn / other clear {}, both {}, max {:.5f}", sd.differing, sd.x0, sd.y0,
                                 sd.x1, sd.y1, sd.a_clear_b_drawn, sd.b_clear_a_drawn, sd.both_drawn, sd.max_abs);
             ++s.slot_diffs[fmt::format("{}:{}", key, sd.a_untaken ? "not_taken" : sd.differing == 0 ? "equal" : "differ")];
-            if (std::string_view{key} == "legacy_vs_end" && !sd.a_untaken) {
+            bool capture_ok = false; // main r3.1: the captures equal the stream outcheck's own R / N readbacks (hash join)
+            const bool filled = it->second.fill == nullptr || it->second.fill->load(std::memory_order_acquire) == static_cast<u8>(Fill::Taken);
+            if (!filled) {
+                ++s.slot_diffs[fmt::format("{}:excluded_not_filled", key)];
+            }
+            if (std::string_view{key} == "legacy_vs_end") { // main r3.1 acceptance join: the captures against the stream outcheck's own R / N readbacks
+                u64 hr = 0, hn = 0;
+                if (O::OutcheckPlaneHashes(0x60000u | it->second.slot, it->second.seq, hr, hn)) {
+                    const bool l_r = sd.hash_b == hr, e_n = sd.hash_a == hn;
+                    capture_ok = l_r && e_n;
+                    ++s.slot_diffs[fmt::format("join:L{}R,end{}N", l_r ? "==" : "!=", e_n ? "==" : "!=")];
+                    out += fmt::format(" [join: L{}R end{}N; R{}N]", l_r ? "==" : "!=", e_n ? "==" : "!=", hr == hn ? "==" : "!=");
+                } else {
+                    ++s.slot_diffs["join:rn_missing"];
+                    out += " [join: no stream R/N]";
+                }
+                if (!capture_ok) {
+                    ++s.slot_diffs["unit_level:excluded_capture_not_validated"];
+                }
+            }
+            if (std::string_view{key} == "legacy_vs_end" && !sd.a_untaken && filled && capture_ok) { // (only captures equal to the stream's own R / N)
                 UnitStats& u = s.unit_level[static_cast<size_t>(it->second.control)];
                 ++(sd.differing == 0 ? u.equal : u.differ);
             }
             break;
+        }
         case O::ProbeState::Pending: out = "pending"; break;
         case O::ProbeState::Lost: out = "lost"; break;
         }
@@ -532,6 +554,12 @@ u32 WorkerQueue() {
     const u8 q = Core::Vkb::CurrentQueue();
     return q == Core::Vkb::NoQueue || q == Core::Vkb::UnknownQueue ? 0u : q;
 }
+/// main r3.1: L (legacy) and the native end are filled by the slot outcheck's own verified copy jobs (Reference / Finish). Default on;
+/// TLG_C8_VERIFY_CAPTURE=snapshot: the separate snapshot jobs (round 14: they did not see the unit's draws)
+bool AttachCapture() {
+    static const bool v = [] { const char* e = std::getenv("TLG_C8_VERIFY_CAPTURE"); return e == nullptr || std::string_view{e} != "snapshot"; }();
+    return v;
+}
 bool DirectSnap() {
     static const bool v = [] { const char* e = std::getenv("TLG_C8_VERIFY_DIRECT_SNAP"); return e == nullptr || e[0] != '0'; }();
     return v;
@@ -605,9 +633,61 @@ SpotDecision KickDecide(u32 slot, u64 seq, u64 dsv_view_id, u32 rx, u32 ry, u32 
     ReplaceEntry(s, slot, std::move(e));
     return d;
 }
+bool AttachToCheck(const SpotDecision& d, O::Check* check) {
+    if (d.token == 0 || check == nullptr || !AttachCapture()) {
+        return false;
+    }
+    State& s = S();
+    std::scoped_lock lock{s.m};
+    for (auto& [slot, e] : s.slots) {
+        if (e.token != d.token) {
+            continue;
+        }
+        if (e.consumed || e.handle == 0) {
+            ++s.skipped[e.consumed ? "attach_after_consumer" : "attach_no_reservation"];
+            return false;
+        }
+        const char* why = nullptr;
+        if (!O::AttachSnapshot(check, false, e.handle, why)) {
+            ++s.skipped[fmt::format("attach_legacy_{}", why != nullptr ? why : "?")];
+            return false;
+        }
+        if (e.native_end != 0 && !O::AttachSnapshot(check, true, e.native_end, why)) {
+            ++s.skipped[fmt::format("attach_native_{}", why != nullptr ? why : "?")];
+            O::SnapshotDrop(e.native_end);
+            e.native_end = 0;
+        }
+        if (e.pre != 0) { // (the verified copies have no pre-draw attach point here: S0 is the check's own)
+            O::SnapshotDrop(e.pre);
+            e.pre = 0;
+        }
+        e.attached = true, e.end_done = true;
+        e.fill->store(static_cast<u8>(Fill::Taken), std::memory_order_release); // (filled by the Reference copy, in the unit's stream position)
+        s.cv.notify_all();
+        return true;
+    }
+    return false;
+}
 void LegacySlotDoneFor(const SpotDecision& d, u64 dsv_view_id) {
     if (d.token == 0) {
         return;
+    }
+    {
+        State& s0 = S();
+        std::scoped_lock lock{s0.m};
+        for (auto& [slot, e] : s0.slots) {
+            if (e.token == d.token && e.attached) {
+                return; // main r3.1: the outcheck's Reference copy fills it
+            }
+            if (e.token == d.token && AttachCapture()) { // main r3.1: not attached: no fallback to the separate snapshots (round 14: invalid)
+                if (e.fill != nullptr) {
+                    e.fill->store(static_cast<u8>(Fill::Skipped), std::memory_order_release);
+                }
+                ++s0.skipped["attach_missed"];
+                s0.cv.notify_all();
+                return;
+            }
+        }
     }
     State& s = S();
     u64 handle = 0;
@@ -664,6 +744,9 @@ void TakeFor(const SpotDecision& d, u64 dsv_view_id, bool pre) {
         std::scoped_lock lock{s.m};
         for (auto& [slot, e] : s.slots) {
             if (e.token == d.token) {
+                if (e.attached || AttachCapture()) {
+                    return; // main r3.1: filled by the outcheck's Finish copy (native end); no pre and no separate snapshot with attach
+                }
                 handle = pre ? e.pre : e.native_end;
             }
         }
@@ -957,7 +1040,7 @@ void ConsumerDownstream(Consumer consumer, u32 index, u64 atlas_srv_view_id, std
         if (e.control == Control::None) {
             end_vs_ao = O::SnapshotDiffRect(e.native_end, native_save, e.rx, e.ry, e.rw, e.rh, queue, dwhy);
         }
-        if (e.pre != 0) {
+        if (e.pre != 0 && e.control != Control::ClearZero) { // (ClearZero: the slot is used for the isolated clear-diff test)
             pre_vs_legacy = O::SnapshotDiffRect(e.pre, e.handle, e.rx, e.ry, e.rw, e.rh, queue, dwhy);
             pre_vs_end = O::SnapshotDiffRect(e.pre, e.native_end, e.rx, e.ry, e.rw, e.rh, queue, dwhy);
         }
@@ -1024,6 +1107,18 @@ void ConsumerDownstream(Consumer consumer, u32 index, u64 atlas_srv_view_id, std
             }
             if (probe == 0) {
                 ++s.skipped[why != nullptr ? fmt::format("probe_refused_{}", why) : std::string{"probe_refused"}];
+            }
+        }
+        if (cleared && e.control == Control::ClearZero) { // main r3.1 isolated test: one thread, one queue, a known change (the clear) must show in a diff
+            const char* cwhy = nullptr;
+            const u64 after = O::SnapshotTake(e.dsv_view_id, true, queue, cwhy);
+            if (after != 0) {
+                const u64 dd = O::SnapshotDiffRect(after, native_save, e.rx, e.ry, e.rw, e.rh, queue, cwhy);
+                O::SnapshotDrop(after);
+                std::scoped_lock lock{s.m};
+                if (auto it = s.samples.find(tag); it != s.samples.end()) {
+                    it->second.pre_vs_end = dd; // (reported as pre_vs_end on this ClearZero check: after-clear against the native slot)
+                }
             }
         }
     }

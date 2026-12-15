@@ -603,6 +603,11 @@ void Skip(const char* why);
 /// last job that used it. Engine's thread or a worker; a handle is used by one thread at a time.
 /// Take: the view's image now (in stream order) -> handle (0: refused, `why`)
 [[nodiscard]] u64 SnapshotTake(u64 view_id, bool depth, u32 queue, const char*& why);
+/// main r3.1: a reserved snapshot filled by the check's own verified copy job, from its first (image) target: at the Reference step (R, the original
+/// pass's output) or at the Finish step (N, the native output), in that job's stream position. False (why): refused; the reservation stays untaken.
+[[nodiscard]] bool AttachSnapshot(Check* c, bool at_finish, u64 handle, const char*& why);
+/// main r3.1: the S1 slot check's R and N depth-plane hashes by (Meta.view, Meta.seq), once compared (false: not yet / evicted)
+[[nodiscard]] bool OutcheckPlaneHashes(u32 view, u64 seq, u64& r, u64& n);
 /// Put: the snapshot into `view_id`'s image (same format, extent and layers, else false), shifted by (dx, dy) texels (a control: the uncovered strip keeps what the
 /// image held). Both aspects of a depth-stencil image.
 [[nodiscard]] bool SnapshotPut(u64 handle, u64 view_id, bool depth, s32 dx, s32 dy, u32 queue, const char*& why);
@@ -633,6 +638,7 @@ enum class ProbeState : u8 { Pending, Ready, Lost };
 /// r3g12: the two snapshots' contents compared on the host (the S1 slot as the legacy and the native runs left it): copied into a readback buffer by a
 /// job in stream order (after both Takes; `queue` the caller's), read once the GPU passed it. Depth planes only (D16 / D32). At most 8 outstanding.
 struct SnapDiff {
+    u64 hash_a{}, hash_b{}; ///< main r3.1: content hashes of the two images' depth (the stream outcheck's R / N readbacks hash the same way)
     bool a_untaken{};                ///< `a`'s Take had not run when the copy ran (its contents are not the legacy slot's)
     u32 width{}, height{}, layers{};
     u64 texels{}, differing{};

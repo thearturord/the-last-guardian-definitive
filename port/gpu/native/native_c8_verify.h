@@ -67,6 +67,8 @@ void LegacySlotDoneFor(const SpotDecision& d, u64 dsv_view_id);
 void LegacySlotSkippedFor(const SpotDecision& d, const char* why);
 /// main r3m1: the native slot right after the unit's N (the worker, after the outcheck's Finish), for the AO diagnosis
 void NativeSlotDoneFor(const SpotDecision& d, u64 dsv_view_id);
+/// main r3.1: L and the native end filled by the slot outcheck's own Reference / Finish copy jobs (right after its Begin). False: not attached
+bool AttachToCheck(const SpotDecision& d, Core::Vkb::Stream::Outcheck::Check* check);
 /// main r3m1: the slot before the unit's draws (diagnosis of what the snapshots capture)
 void PreSlotFor(const SpotDecision& d, u64 dsv_view_id);
 /// Worker, after Outcheck::Finish of a final-image sample
