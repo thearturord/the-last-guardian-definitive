@@ -130,6 +130,18 @@ enum class NativeWhy : u32 {
 /// C8 rev. 3 §4 (/c8_bench): native draws by path (lean_append, lean_open_*, rt_free, rt_locked, plain), all threads and par workers (vkb:Pass*) apart; whether
 /// the lean and the RT rows are on (cumulative)
 [[nodiscard]] nlohmann::json NativePathReport();
+/// C8 rev3 r3g6: one unit's validation window on this thread (the graph opens it around a unit's preflight and record; nestable). Inside it each distinct
+/// object reference is validated once: its id (+0x10, a guest read) is compared at its first use and remembered with the pointer generation it was taken
+/// with; later uses of the same (object, id, generation) only compare the pointer generation (a host table, no guest read), so a deleted or replaced object
+/// is still refused per draw. The shader checks (vs/ps + 0x120, vs + 0x420), the fetch gate (FetchObjectFor) and the variant key (VariantKeyFrom, keyed by
+/// the description's object, id and generation words) are remembered the same way. Outside a window nothing changes. TLG_C8_UNIT_MEMO=0: off (A/B).
+/// Report: NativePathReport().unit_memo (hits / misses by kind).
+struct UnitValidation {
+    UnitValidation();
+    ~UnitValidation();
+    UnitValidation(const UnitValidation&) = delete;
+    UnitValidation& operator=(const UnitValidation&) = delete;
+};
 /// C8c verify: the candidate's canonical record (no side effect); false: refused
 bool DescribeNative(const DrawDesc& desc, Core::C8::DrawRecord& out);
 /// C8b: native draws whose Submit failed after DrawNative accepted them (DrawNative still returns true: the work may be half built). A diagnostic total

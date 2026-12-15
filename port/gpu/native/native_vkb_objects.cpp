@@ -38,6 +38,8 @@
 #include <windows.h>
 #endif
 #include <map>
+#include <tuple>
+#include <cstring>
 #include <string>
 #include <mutex>
 #include <set>
@@ -3111,7 +3113,120 @@ void MoveCensusBind(vk::Image image, u64 view_id) {
     }
 }
 bool ViewForComputeChecked(u64 view_id, vk::ImageViewType want, vk::CommandBuffer cmd, vk::ImageView& out, vk::Image* image);
+bool ViewForCompute2(u64 view_id, vk::ImageViewType want, vk::CommandBuffer cmd, vk::ImageView& out, vk::Image* image);
+namespace {
+// r3g6 atlas reader census
+std::atomic<bool> g_watch_on{false};
+std::mutex watch_mutex;
+struct AtlasWatch {
+    VkImage image{};
+    const char* label{};
+    u64 until_frame{};
+};
+std::vector<AtlasWatch> atlas_watched; ///< (watch_mutex)
+struct ReaderStats {
+    u64 binds{}, frames{}, last_frame{~0ull};
+};
+std::map<std::tuple<std::string, u64, u32>, ReaderStats> readers; ///< (watch_mutex) by (label, tag, queue)
+thread_local u64 t_reader_tag = 0;
+void NoteWatched(u64 view_id, vk::Image found) {
+    VkImage img = static_cast<VkImage>(found);
+    if (img == VK_NULL_HANDLE) {
+        std::scoped_lock lock{mutex};
+        if (const auto v = views.find(view_id); v != views.end()) {
+            if (const auto i = images.find(v->second.texture_id); i != images.end()) {
+                img = static_cast<VkImage>(i->second.image);
+            }
+        }
+    }
+    if (img == VK_NULL_HANDLE) {
+        return;
+    }
+    const u64 frame = Core::Vkb::Coord::CurrentFrame();
+    std::scoped_lock lock{watch_mutex};
+    bool any = false;
+    for (const AtlasWatch& w : atlas_watched) {
+        if (frame > w.until_frame) {
+            continue;
+        }
+        any = true;
+        if (w.image == img) {
+            ReaderStats& r = readers[{w.label, t_reader_tag, static_cast<u32>(Core::Vkb::CurrentQueue())}];
+            ++r.binds;
+            if (r.last_frame != frame) {
+                ++r.frames, r.last_frame = frame;
+            }
+        }
+    }
+    if (!any) {
+        g_watch_on.store(false, std::memory_order_relaxed);
+    }
+}
+} // namespace
+void WatchImageOfView(u64 view_id, const char* label, u32 frames) {
+    VkImage img = VK_NULL_HANDLE;
+    {
+        std::scoped_lock lock{mutex};
+        if (const auto v = views.find(view_id); v != views.end()) {
+            if (const auto i = images.find(v->second.texture_id); i != images.end()) {
+                img = static_cast<VkImage>(i->second.image);
+            }
+        }
+    }
+    if (img == VK_NULL_HANDLE) {
+        return;
+    }
+    const u64 until = Core::Vkb::Coord::CurrentFrame() + frames;
+    std::scoped_lock lock{watch_mutex};
+    bool found = false;
+    for (AtlasWatch& w : atlas_watched) {
+        if (w.image == img && std::strcmp(w.label, label) == 0) {
+            w.until_frame = std::max(w.until_frame, until), found = true;
+        }
+    }
+    if (!found) {
+        if (atlas_watched.size() >= 8) {
+            atlas_watched.erase(atlas_watched.begin());
+        }
+        atlas_watched.push_back({img, label, until});
+    }
+    g_watch_on.store(true, std::memory_order_relaxed);
+}
+void SetReaderTag(u64 tag) {
+    t_reader_tag = tag;
+}
+ReaderTagScope::ReaderTagScope(u64 tag) : prev(t_reader_tag) {
+    t_reader_tag = tag;
+}
+ReaderTagScope::~ReaderTagScope() {
+    t_reader_tag = prev;
+}
+nlohmann::json WatchReport() {
+    std::scoped_lock lock{watch_mutex};
+    nlohmann::json w = nlohmann::json::array(), r = nlohmann::json::array();
+    for (const AtlasWatch& x : atlas_watched) {
+        w.push_back({{"label", x.label}, {"image", fmt::format("{:#x}", reinterpret_cast<u64>(x.image))}, {"until_frame", x.until_frame}});
+    }
+    for (const auto& [key, st] : readers) {
+        const auto& [label, tag, queue] = key;
+        r.push_back({{"label", label}, {"tag", fmt::format("{:#x}", tag)}, {"queue", queue}, {"binds", st.binds}, {"frames", st.frames}, {"last_frame", st.last_frame}});
+    }
+    return {{"on", g_watch_on.load(std::memory_order_relaxed)}, {"frame", Core::Vkb::Coord::CurrentFrame()}, {"atlas_watched", w}, {"readers", r},
+            {"tag", "graphics: the binding stage's program hash, bit 63 set for the pixel stage; 0: untagged (compute)"}};
+}
+
 bool ViewForCompute(u64 view_id, vk::ImageViewType want, vk::CommandBuffer cmd, vk::ImageView& out, vk::Image* image) {
+    if (g_watch_on.load(std::memory_order_relaxed)) [[unlikely]] { // r3g6 atlas reader census
+        vk::Image local{};
+        const bool ok = ViewForCompute2(view_id, want, cmd, out, image != nullptr ? image : &local);
+        if (ok) {
+            NoteWatched(view_id, image != nullptr ? *image : local);
+        }
+        return ok;
+    }
+    return ViewForCompute2(view_id, want, cmd, out, image);
+}
+bool ViewForCompute2(u64 view_id, vk::ImageViewType want, vk::CommandBuffer cmd, vk::ImageView& out, vk::Image* image) {
     if (!MoveCensusOn()) {
         return ViewForComputeChecked(view_id, want, cmd, out, image);
     }

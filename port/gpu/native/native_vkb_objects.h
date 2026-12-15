@@ -42,6 +42,18 @@ void ObjectsTick();
 /// once, when Vulkan allows it: a cube as a 2D array, a 2D view as a one-layer array, and back); its image is moved to the general layout (the barrier recorded into `cmd`) when
 /// it is not there yet. False: no such view, or the type cannot be had (counted).
 bool ViewForCompute(u64 view_id, vk::ImageViewType want, vk::CommandBuffer cmd, vk::ImageView& out, vk::Image* image = nullptr);
+/// C8 rev3 r3g6 atlas reader census (debug; armed by native_c8_verify on downstream frames): which bindings resolve a view of a watched image through
+/// ViewForCompute (every graphics and compute shader resource of the backend goes through it). `WatchImageOfView`: the image of engine view `view_id`
+/// (+ 0x10) is watched under `label` (static storage) until `frames` presents passed. A reader is keyed by the tag its binder set on this thread
+/// (graphics BindStage / FastRow: the stage's program hash, bit 63 set for the pixel stage; 0: untagged, the compute paths) and the game queue (CurrentQueue).
+void WatchImageOfView(u64 view_id, const char* label, u32 frames = 600);
+void SetReaderTag(u64 tag);
+struct ReaderTagScope {
+    explicit ReaderTagScope(u64 tag);
+    ~ReaderTagScope();
+    u64 prev;
+};
+[[nodiscard]] nlohmann::json WatchReport();
 /// The view type an image binding of a recompiled module declares, for its T#'s host view type (`GetHostViewType`): the type `ViewForCompute` is asked for. Draws and
 /// dispatches both use it. A 1D image is declared as 2D (note 41); a cube as a 2D array of all its faces (spirv_emit_context.cpp ImageType: the module computes the layer,
 /// slice x 6 + face, itself). `TLG_VKB_CUBE_AS_ARRAY=0` (issue 34; the old way) asks for a cube view instead, which `ViewForCompute` cuts to the first cube of the range.

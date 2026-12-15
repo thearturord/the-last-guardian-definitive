@@ -91,6 +91,17 @@ using DrawFn = bool (*)(void* ctx, bool wrong_matrix);
 /// counted). `targets`: the consumer's outputs (the mask, the depth-stencil it writes).
 void LightMaskDownstream(u32 index, u64 atlas_srv_view_id, std::span<const Core::Vkb::Stream::Outcheck::Target> targets, DrawFn draw, void* ctx);
 
+/// r3g6: the dual run at another consumer of the S1 slot (TLG_C8_VERIFY_CONSUMER selects one per launch; the light mask is the default). `draw` issues the
+/// consumer's work natively (draws or dispatches) into the current targets; `matrix_control`: the consumer can apply the WrongMatrix control when asked
+/// (false: a WrongMatrix frame is skipped, counted). The rest is LightMaskDownstream's flow, the clear self-check included. Atlas reader census
+/// (TLG_C8_VERIFY=readers, on with downstream): /c8_verify atlas_readers lists the bindings that resolve the slot image (graphics by program hash, compute
+/// untagged, by queue), the frame of the S1 view and the next.
+enum class Consumer : u8 { LightMask, Ao, Decal, Forward, Fur, Count };
+[[nodiscard]] const char* ConsumerName(Consumer c);
+[[nodiscard]] bool WantConsumer(Consumer c, u32 index);
+void ConsumerDownstream(Consumer consumer, u32 index, u64 atlas_srv_view_id, std::span<const Core::Vkb::Stream::Outcheck::Target> targets, DrawFn draw, void* ctx,
+                        bool matrix_control);
+
 /// The consumer side could not set up a dual run (counted under `why`, static storage)
 void NoteSkipped(const char* why);
 

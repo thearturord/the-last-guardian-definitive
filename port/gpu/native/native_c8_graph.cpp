@@ -586,6 +586,12 @@ public:
             return finish(St::Cancelled, RecordStatus::Cancelled);
         }
         const u64 t_pre = NowNs();
+        // r3g6: one validation window on this thread for the unit's preflight and record: each distinct object's id is read once, later uses compare
+        // the pointer generation only (still per draw), the shader checks, fetch gate and variant key are computed once per distinct description
+        std::optional<G::UnitValidation> unit_validation;
+        if (live) {
+            unit_validation.emplace();
+        }
         bool pre_ok = !(live && epoch != 0 && u.version.load_epoch != epoch);
         if (!pre_ok) {
             why = "stale_epoch";

@@ -1599,6 +1599,7 @@ thread_local std::vector<std::pair<u32, VkImage>>* t_image_map = nullptr;
 bool BindStage(const Decoded& d, Stage& st, vk::CommandBuffer cmd, VkbShader::PushData& push, u32& buffer_index, Bound& b, Ranges& ranges,
                boost::container::small_vector<Stream::Use, 64>& uses, LateList* late_list, LateImages* late_images = nullptr, Core::Vkb::Aa::SamplerLook look = {}) {
     const ReadSite read_site{RS::Bind}; // r3g5 H1
+    const Core::Vkb::ReaderTagScope reader_tag{st.info ? (st.info->pgm_hash & ~(1ull << 63)) | u64{st.index & 1} << 63 : 0}; // r3g6 atlas reader census
     const StageObjects& so = d.stage[st.index & 1]; // C8b: the slot objects, decoded before (SlotObject at the capture, or the DrawDesc's slots)
     if (StageCensusOn()) {
         for (u32 k = 0; k < 3; ++k) {
@@ -4235,6 +4236,7 @@ void FastPublish(FastTables& f) {
 template <bool Native>
 bool FastRowT(u64 ctx, const StageObjects* so, const Stage& st, u32* row, boost::container::small_vector<Stream::Use, 64>& uses, u64 serial) {
     const ReadSite read_site{RS::Row}; // r3g5 H1
+    const Core::Vkb::ReaderTagScope reader_tag{st.info ? (st.info->pgm_hash & ~(1ull << 63)) | u64{st.index & 1} << 63 : 0}; // r3g6 atlas reader census
     (void)ctx, (void)so; // (each instantiation reads one of them)
     using BT = VkbShader::BufferType;
     FastTables& f = Fast();
@@ -5795,6 +5797,44 @@ void DrawImplBody(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
 // ---- C8b: the typed entry (native plan/c8/c8b-vkb-typed-entry.md, section 5) -------------------------------------------------------------------------------
 namespace {
 /// The variant key's words from a description (VariantKeyCore: the same value VariantKeyFast gives for a context holding the same objects)
+/// C8 rev3 r3g6 (UnitValidation): what one unit's window remembers on this thread. Entries carry the window's epoch (a new window forgets them all).
+enum class MemoKind : u8 { Fresh, Shader, Fetch, Key, Count };
+constexpr const char* MemoKindNames[] = {"fresh", "shader", "fetch", "key"};
+std::array<std::atomic<u64>, static_cast<size_t>(MemoKind::Count)> c_memo_hit{}, c_memo_miss{};
+std::atomic<u64> c_memo_units{0}, c_memo_key_evict{0};
+bool UnitMemoOn() {
+    static const bool on = [] { const char* e = std::getenv("TLG_C8_UNIT_MEMO"); return e == nullptr || e[0] != '0'; }();
+    return on;
+}
+struct UnitMemo {
+    u32 depth{};
+    u64 epoch{};
+    struct Obj {
+        u64 object{}, id{}, epoch{};
+        u32 gen{};
+        u8 flags{}; ///< 1 id validated; 2 shader bits known; 4 +0x120 != 0; 8 +0x420 != 0
+    };
+    std::array<Obj, 1024> objs{};
+    struct Fetch {
+        u64 layout{}, vs{}, fetch{}, epoch{};
+        u32 layout_gen{}, vs_gen{};
+    };
+    std::array<Fetch, 64> fetch{};
+    struct Key {
+        u64 hash{}, key{}, epoch{};
+        std::vector<u64> words;
+    };
+    std::array<Key, 256> keys{};
+    Obj* Find(u64 object) {
+        Obj& e = objs[((object >> 4) ^ (object >> 14)) & (objs.size() - 1)];
+        return &e;
+    }
+};
+thread_local std::unique_ptr<UnitMemo> t_unit_memo_store;
+thread_local UnitMemo* t_unit_memo = nullptr; ///< non-null inside a window
+inline void MemoCount(MemoKind k, bool hit) {
+    (hit ? c_memo_hit : c_memo_miss)[static_cast<size_t>(k)].fetch_add(1, std::memory_order_relaxed);
+}
 struct DescKeySource {
     const DrawDesc& in;
     u64 InputLayout() const {
@@ -5811,8 +5851,49 @@ struct DescKeySource {
         return s != nullptr ? s->object.object : 0;
     }
 };
-u64 VariantKeyFrom(const DrawDesc& in) {
+u64 VariantKeyFromRead(const DrawDesc& in) {
     return VariantKeyCore(DescKeySource{in}, in.vs.object, in.ps.object, in.fetch, in.fixed, in.kind == 2); // (C8c G5: as VariantKey(ctx, ..., kind == 2))
+}
+inline u64 KeyRefWord(const ObjectRef& r) { // (RefWord, defined with the lean cache below)
+    return r.id != 0 ? r.id * 0x9e3779b97f4a7c15ull : u64{r.pointer_gen} | 1ull << 63;
+}
+/// r3g6: inside a unit window the key of the same description words (every object the key reads, by pointer, id and generation; the interned fixed state;
+/// the kind) is computed once. Called after CheckDescNative accepted the description (every reference fresh), so equal words name the same objects.
+u64 VariantKeyFrom(const DrawDesc& in) {
+    UnitMemo* const memo = t_unit_memo;
+    if (memo == nullptr) {
+        return VariantKeyFromRead(in);
+    }
+    thread_local std::vector<u64> w;
+    w.clear();
+    const auto ref = [&](const ObjectRef& r) { w.push_back(r.object), w.push_back(KeyRefWord(r)); };
+    ref(in.vs), ref(in.ps);
+    w.push_back(in.fetch), w.push_back(in.input_layout), w.push_back(reinterpret_cast<u64>(in.fixed)), w.push_back(in.kind == 2 ? 1 : 0);
+    for (const ObjectRef& r : in.rtv) {
+        ref(r);
+    }
+    ref(in.dsv);
+    for (const SlotBinding& b : in.slots) {
+        if (b.kind == 1) {
+            w.push_back(u64{b.stage} << 16 | b.slot);
+            ref(b.object);
+        }
+    }
+    u64 h = 0xcbf29ce484222325ull;
+    for (const u64 x : w) {
+        h = (h ^ x) * 0x100000001b3ull;
+    }
+    UnitMemo::Key& k = memo->keys[(h >> 56) & (memo->keys.size() - 1)];
+    if (k.epoch == memo->epoch && k.hash == h && k.words == w) {
+        MemoCount(MemoKind::Key, true);
+        return k.key;
+    }
+    MemoCount(MemoKind::Key, false);
+    if (k.epoch == memo->epoch) {
+        c_memo_key_evict.fetch_add(1, std::memory_order_relaxed);
+    }
+    k.hash = h, k.epoch = memo->epoch, k.words = w, k.key = VariantKeyFromRead(in);
+    return k.key;
 }
 /// Package 4 (L1): the object named is still the one the producer took (its pointer's generation, and its id when given)
 /// C8c: which reference of a description was stale, and how (native.stale_by). ObjectPointerGen is a hashed table (65,536 slots) bumped by every engine object
@@ -5824,19 +5905,79 @@ constexpr const char* StaleRefNames[] = {"vs", "ps", "dsv", "rtv", "index", "arg
 constexpr const char* StaleHowNames[] = {"gen_only", "gen_and_id", "id_only", "not_heap"};
 static_assert(std::size(StaleRefNames) == static_cast<size_t>(StaleRef::Count) && std::size(StaleHowNames) == static_cast<size_t>(StaleHow::Count));
 std::array<std::array<std::atomic<u64>, static_cast<size_t>(StaleHow::Count)>, static_cast<size_t>(StaleRef::Count)> c_native_stale{};
+
+
 bool Fresh(const ObjectRef& r, StaleRef what) {
     if (r.object == 0) {
         return true;
     }
     const bool gen_same = Core::Vkb::ObjectPointerGen(r.object) == r.pointer_gen;
+    UnitMemo* const memo = t_unit_memo;
+    UnitMemo::Obj* e = nullptr;
+    if (memo != nullptr && gen_same) { // r3g6: validated earlier in this unit with the same id and generation, and the generation still holds: no read
+        e = memo->Find(r.object);
+        if (e->epoch == memo->epoch && e->object == r.object && e->id == r.id && e->gen == r.pointer_gen && (e->flags & 1) != 0) {
+            MemoCount(MemoKind::Fresh, true);
+            return true;
+        }
+        MemoCount(MemoKind::Fresh, false);
+    }
     const bool heap = IsHeapPointer(r.object); // (the id is read only from a heap object)
     const bool id_same = r.id == 0 || (heap && Rd<u64>(r.object, 0x10) == r.id);
     if (gen_same && id_same) {
+        if (e != nullptr) {
+            if (!(e->epoch == memo->epoch && e->object == r.object && e->id == r.id && e->gen == r.pointer_gen)) {
+                *e = {r.object, r.id, memo->epoch, r.pointer_gen, 0};
+            }
+            e->flags |= 1;
+        }
         return true;
     }
     const StaleHow how = r.id != 0 && !heap ? StaleHow::NotHeap : !gen_same && id_same ? StaleHow::GenOnly : !gen_same ? StaleHow::GenAndId : StaleHow::IdOnly;
     c_native_stale[static_cast<size_t>(what)][static_cast<size_t>(how)].fetch_add(1, std::memory_order_relaxed);
     return false;
+}
+/// r3g6: a fresh shader object's words the checks below read (+0x120 its Gnm block, +0x420 a vertex shader variant), once per unit window (the object was
+/// just validated by Fresh with this id and generation; a shader object's words do not change for its life)
+u8 ShaderBits(const ObjectRef& r) {
+    UnitMemo* const memo = t_unit_memo;
+    if (memo != nullptr) {
+        UnitMemo::Obj* e = memo->Find(r.object);
+        if (e->epoch == memo->epoch && e->object == r.object && e->id == r.id && e->gen == r.pointer_gen && (e->flags & 2) != 0) {
+            MemoCount(MemoKind::Shader, true);
+            return e->flags;
+        }
+        MemoCount(MemoKind::Shader, false);
+        const u8 bits = static_cast<u8>(2 | (Rd<u64>(r.object, 0x120) != 0 ? 4 : 0) | (Rd<u64>(r.object, 0x420) != 0 ? 8 : 0));
+        if (!(e->epoch == memo->epoch && e->object == r.object && e->id == r.id && e->gen == r.pointer_gen)) {
+            *e = {r.object, r.id, memo->epoch, r.pointer_gen, 0};
+        }
+        e->flags |= bits;
+        return e->flags;
+    }
+    return 0;
+}
+bool ShaderBlock(const ObjectRef& r) {
+    return t_unit_memo != nullptr ? (ShaderBits(r) & 4) != 0 : Rd<u64>(r.object, 0x120) != 0;
+}
+bool ShaderVariant(const ObjectRef& r) {
+    return t_unit_memo != nullptr ? (ShaderBits(r) & 8) != 0 : Rd<u64>(r.object, 0x420) != 0;
+}
+/// r3g6: FetchObjectFor once per unit window for the same layout and vertex shader (both pointer generations unchanged)
+u64 FetchFor(u64 layout, u64 vs) {
+    UnitMemo* const memo = t_unit_memo;
+    if (memo == nullptr) {
+        return Nd::FetchObjectFor(layout, vs);
+    }
+    const u32 lg = Core::Vkb::ObjectPointerGen(layout), vg = Core::Vkb::ObjectPointerGen(vs);
+    UnitMemo::Fetch& f = memo->fetch[((layout >> 4) ^ (vs >> 4) ^ (vs >> 12)) & (memo->fetch.size() - 1)];
+    if (f.epoch == memo->epoch && f.layout == layout && f.vs == vs && f.layout_gen == lg && f.vs_gen == vg) {
+        MemoCount(MemoKind::Fetch, true);
+        return f.fetch;
+    }
+    MemoCount(MemoKind::Fetch, false);
+    f = {layout, vs, Nd::FetchObjectFor(layout, vs), memo->epoch, lg, vg};
+    return f.fetch;
 }
 /// The description's own checks (no variant; no lock needed: engine objects and the pointer generations only). C8d (P-A5): run per draw by the native lean
 /// lookup too, so its answers stay CanDrawNativeLocked's.
@@ -5856,7 +5997,7 @@ bool CheckDescNative(const DrawDesc& in, NativeWhy& why) {
         static_cast<size_t>(in.vertex_count) > in.vertex.size() || (in.input_layout == 0 && in.vertex_count != 0)) {
         return refuse(NativeWhy::Kind);
     }
-    if (in.input_layout != 0 && (in.fetch == 0 || in.fetch != Nd::FetchObjectFor(in.input_layout, in.vs.object))) {
+    if (in.input_layout != 0 && (in.fetch == 0 || in.fetch != FetchFor(in.input_layout, in.vs.object))) {
         return refuse(NativeWhy::FetchMissing); // C8d (P-A7): TakeDrawWorker's fetch gate; a stale fetch object would key another variant
     }
     if (in.fixed == nullptr) {
@@ -5879,7 +6020,7 @@ bool CheckDescNative(const DrawDesc& in, NativeWhy& why) {
     }
     // the captured path's checks (DrawImplBody): a vertex shader with its Gnm block, no vertex shader variant, a pixel shader with its block or none
     const u64 vs = in.vs.object, ps = in.ps.object;
-    if (vs == 0 || !IsHeapPointer(vs) || Rd<u64>(vs, 0x120) == 0 || (ps != 0 && (!IsHeapPointer(ps) || Rd<u64>(ps, 0x120) == 0)) || Rd<u64>(vs, 0x420) != 0) {
+    if (vs == 0 || !IsHeapPointer(vs) || !ShaderBlock(in.vs) || (ps != 0 && (!IsHeapPointer(ps) || !ShaderBlock(in.ps))) || ShaderVariant(in.vs)) {
         return refuse(NativeWhy::Unsupported);
     }
     return true;
@@ -6209,8 +6350,34 @@ nlohmann::json NativePathReport() {
         all[NativePathNames[i]] = c_native_path[i].load(std::memory_order_relaxed);
         worker[NativePathNames[i]] = c_native_path_worker[i].load(std::memory_order_relaxed);
     }
+    nlohmann::json memo = {{"on", UnitMemoOn()}, {"units", c_memo_units.load(std::memory_order_relaxed)}, {"key_evict", c_memo_key_evict.load(std::memory_order_relaxed)}};
+    for (size_t i = 0; i < std::size(MemoKindNames); ++i) {
+        memo[MemoKindNames[i]] = {{"hit", c_memo_hit[i].load(std::memory_order_relaxed)}, {"miss", c_memo_miss[i].load(std::memory_order_relaxed)}};
+    }
     return {{"all_threads", all}, {"par_workers", worker}, {"lean", NativeLeanOn()}, {"lean_rt", NativeLeanRtOn()},
-            {"submit_failed", c_native_submit_failed.load(std::memory_order_relaxed)}};
+            {"submit_failed", c_native_submit_failed.load(std::memory_order_relaxed)}, {"unit_memo", memo}};
+}
+UnitValidation::UnitValidation() {
+    if (!UnitMemoOn()) {
+        return;
+    }
+    if (!t_unit_memo_store) {
+        t_unit_memo_store = std::make_unique<UnitMemo>();
+    }
+    UnitMemo& m = *t_unit_memo_store;
+    if (m.depth++ == 0) {
+        ++m.epoch; // (every entry of an earlier window is forgotten)
+        t_unit_memo = &m;
+        c_memo_units.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+UnitValidation::~UnitValidation() {
+    if (!UnitMemoOn() || !t_unit_memo_store) {
+        return;
+    }
+    if (--t_unit_memo_store->depth == 0) {
+        t_unit_memo = nullptr;
+    }
 }
 bool NativeLeanOn() {
     static const bool on = [] { const char* e = std::getenv("TLG_C8_NATIVE_LEAN"); return e != nullptr && e[0] == '1'; }();

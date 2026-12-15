@@ -24,6 +24,7 @@
 #include "native/native_capture.h"
 #include "native/native_debug_server.h"
 #include "native/native_render_frame.h"
+#include "native/native_vkb_objects.h" // r3g6: the atlas reader census
 
 namespace Core::C8::Verify {
 namespace {
@@ -32,6 +33,8 @@ namespace O = Core::Vkb::Stream::Outcheck;
 // ------------------------------------------------------------------------------------------------ configuration
 struct Config {
     bool downstream{}, final_image{};
+    bool readers{};     ///< r3g6: the atlas reader census on every S1 slot-0 frame (TLG_C8_VERIFY containing "readers"; on with downstream too)
+    Consumer consumer{Consumer::LightMask}; ///< r3g6: the consumer the dual run is made at (TLG_C8_VERIFY_CONSUMER=light_mask|ao|decal|forward|fur)
     u32 every{8};       ///< frames per sample period (TLG_C8_VERIFY_EVERY)
     u32 wait_us{4000};  ///< the earlier per-call API only: the light mask's wait for the slot snapshot of its frame (TLG_C8_VERIFY_WAIT_US)
     float thr{2.0f / 255.0f}, max_abs{8.0f / 255.0f}, fraction{0.001f}; ///< TLG_C8_VERIFY_TOL=thr,max,fraction (normalized units)
@@ -46,6 +49,14 @@ const Config& Cfg() {
         const std::string mode = e != nullptr ? e : "";
         k.downstream = mode.find("downstream") != std::string::npos || mode == "all";
         k.final_image = mode.find("final") != std::string::npos || mode == "all";
+        k.readers = k.downstream || mode.find("readers") != std::string::npos;
+        if (const char* v = std::getenv("TLG_C8_VERIFY_CONSUMER"); v != nullptr) {
+            for (u32 i = 0; i < static_cast<u32>(Consumer::Count); ++i) {
+                if (std::strcmp(v, ConsumerName(static_cast<Consumer>(i))) == 0) {
+                    k.consumer = static_cast<Consumer>(i);
+                }
+            }
+        }
         if (const char* v = std::getenv("TLG_C8_VERIFY_EVERY"); v != nullptr && std::atoi(v) >= 4) {
             k.every = static_cast<u32>(std::atoi(v));
         }
@@ -422,6 +433,10 @@ void RegisterEndpoint() {
 // ------------------------------------------------------------------------------------------------ spot side, preferred flow
 SpotDecision KickDecide(u32 slot, u64 seq, u64 dsv_view_id) {
     SpotDecision d{};
+    if (slot == 0 && Cfg().readers) { // r3g6: which bindings read the slot's image this frame and the next (the consumer search)
+        RegisterEndpoint();
+        Core::Vkb::WatchImageOfView(dsv_view_id, "s1_slot0", 2);
+    }
     if (slot != 0 || (!Cfg().downstream && !Cfg().final_image)) {
         return d;
     }
@@ -580,8 +595,16 @@ void FinalSampleTaken(u32 slot, bool kept_legacy) {
 }
 
 // ------------------------------------------------------------------------------------------------ light mask side
+const char* ConsumerName(Consumer c) {
+    constexpr const char* n[] = {"light_mask", "ao", "decal", "forward", "fur"};
+    static_assert(std::size(n) == static_cast<size_t>(Consumer::Count));
+    return static_cast<size_t>(c) < std::size(n) ? n[static_cast<size_t>(c)] : "?";
+}
 bool WantLightMask(u32 index) {
-    if (index != 0 || !Cfg().downstream) {
+    return WantConsumer(Consumer::LightMask, index);
+}
+bool WantConsumer(Consumer c, u32 index) {
+    if (index != 0 || !Cfg().downstream || c != Cfg().consumer) {
         return false;
     }
     State& s = S();
@@ -594,8 +617,14 @@ bool WantLightMask(u32 index) {
     return RoleOf(Frame()) == Role::Downstream; // (the earlier flow)
 }
 void LightMaskDownstream(u32 index, u64 atlas_srv_view_id, std::span<const O::Target> targets, DrawFn draw, void* ctx) {
+    ConsumerDownstream(Consumer::LightMask, index, atlas_srv_view_id, targets, draw, ctx, true);
+}
+void ConsumerDownstream(Consumer consumer, u32 index, u64 atlas_srv_view_id, std::span<const O::Target> targets, DrawFn draw, void* ctx, bool matrix_control) {
     RegisterEndpoint();
     const Config& cfg = Cfg();
+    if (consumer != cfg.consumer) {
+        return; // (another consumer holds this frame's reservation)
+    }
     State& s = S();
     const u64 f = Frame();
     Entry e;
@@ -636,6 +665,12 @@ void LightMaskDownstream(u32 index, u64 atlas_srv_view_id, std::span<const O::Ta
             }
         }
         Entry& now = s.slots[index];
+        if (now.control == Control::WrongMatrix && !matrix_control) { // r3g6: this consumer has no matrix control: the sample is not taken
+            ++s.skipped[fmt::format("wrong_matrix_unsupported_{}", ConsumerName(consumer))];
+            now.consumed = true;
+            O::SnapshotDrop(now.handle);
+            return;
+        }
         now.consumed = true;
         e = now;
     }
@@ -764,7 +799,8 @@ nlohmann::json Report() {
     for (const auto& m : s.manifest) {
         manifest.push_back(m);
     }
-    return {{"config", {{"downstream", cfg.downstream}, {"final", cfg.final_image}, {"every", cfg.every}, {"shift", cfg.shift},
+    return {{"config", {{"downstream", cfg.downstream}, {"final", cfg.final_image}, {"readers", cfg.readers}, {"consumer", ConsumerName(cfg.consumer)},
+                        {"every", cfg.every}, {"shift", cfg.shift},
                         {"min_footprint", cfg.min_footprint},
                         {"tolerance", {{"threshold", cfg.thr}, {"max_abs", cfg.max_abs}, {"fraction", cfg.fraction}, {"stencil", "exact"}}}, {"dir", cfg.dir}}},
             {"downstream",
@@ -791,6 +827,7 @@ nlohmann::json Report() {
             {"final", {{"counts", s.final_counts}, {"manifest", manifest},
                        {"method", "consecutive frame pairs: test = (native, legacy) slot kept, A/A = (native, native); compare offline with c8r-tools/c8v_final_pairs.py"}}},
             {"snapshots", O::SnapshotReport()},
+            {"atlas_readers", Core::Vkb::WatchReport()}, // r3g6: the bindings that read the S1 slot-0 image (the consumer search)
             {"outcheck_view", "the downstream checks are Outcheck view 0x30000 | slot (raw exact verdicts in /c8 outcheck by_view)"}};
 }
 
