@@ -116,6 +116,7 @@ enum class AdapterKind : u8 {
     SpecialToken,    ///< C8g: a forward batch's special entry's virtual + 0x48 (the vertex modifier handle) when the port's answer is not available, per primitive
     VariantCache,    ///< C8j: the engine's shader variant cache 0x01c8ffd0 (S18a, S20), per call
     ClearRtv,        ///< C8j: the engine's render target clear inside a post effect (SMAA), per call
+    TextureLookup,   ///< C8 native leaves (TLG_C8_NATIVE_LEAVES=1): FUN_01c59060 still called by a native zpass / forward instance (no render data yet, or a pending update)
     Count
 };
 

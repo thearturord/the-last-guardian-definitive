@@ -45,7 +45,7 @@ constexpr const char* LegacyNames[] = {"ctx_write",      "update_subresource", "
 constexpr const char* ScopeNames[] = {"native_instance", "fallback", "reference"};
 constexpr const char* AdapterNames[] = {"find_variant", "default_lookup", "frame_ring", "update_subresource", "group_publish", "atlas_clear", "view_constants",
                                         "decompress_depth", "view_lookup", "resource_set", "group_bind", "ctx_setter",
-                                        "forward_prologue", "special_token", "variant_cache", "clear_rtv"};
+                                        "forward_prologue", "special_token", "variant_cache", "clear_rtv", "texture_lookup"};
 constexpr const char* ControlNames[] = {"drop_draw", "stale_generation", "swap_draws", "flip_const_byte", "wrong_binding_offset", "flip_effect"};
 constexpr const char* KindNames[] = {"none", "identity", "field", "reorder", "missing", "extra", "side_effect", "unresolved"};
 static_assert(std::size(PassNames) == PassCount);

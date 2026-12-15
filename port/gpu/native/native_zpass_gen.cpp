@@ -425,6 +425,15 @@ struct Target {
     u64 (*c8_find_variant)(void* state, u64 rd, u64 material, u32 flags, u32 mesh_word, u32* token){nullptr};
     void* c8_fv{nullptr};
     u32 engine_prologue{0}, engine_special{0};
+    // C8 native leaves (TLG_C8_NATIVE_LEAVES=1; zpass / forward, render thread): `c8_native_leaves` (pilot's live run): the resource set, the group bind and the
+    // forward prologue as the native leaves make them (ResourceSetStep's native branch, GroupBindNative, ForwardPrologueNative) whatever TLG_GEN_NATIVE_LEAF says;
+    // a shape the leaf does not model still calls the engine (counted adapter). `c8_leaf_verify` (verify's live run, the engine leaves are the reference): each
+    // engine leaf call is preceded by its native leaf over a copy of the context, and the context and device effects are compared after it (C8LeafVerify*).
+    bool c8_native_leaves{false};
+    bool c8_leaf_verify{false};
+    u32 c8_leaf_seq{0};
+    u32 native_prologue{0};
+    u8* c8_prologue_out{nullptr}; // (dry ForwardPrologueNative: the 0x340 byte block it built)
 
     template <class T>
     T Get(u32 offset) const {
@@ -1039,6 +1048,7 @@ void ResourceSetStep(Target& t, u64 rd, u64 material, u64 special, bool shadow_o
 bool ParRealBuffers();
 bool GroupBindNative(Target& t, const BatchLevel& level);
 bool GroupBindWorker(Target& t, const BatchLevel& level);
+void C8LeafVerifyGb(Target& t, const BatchLevel& level, u64 view_type);
 
 void Generate(Target& t, const Plan& plan) {
     const u64 rd = plan.render_device;
@@ -1073,6 +1083,9 @@ void Generate(Target& t, const Plan& plan) {
         } else if (level.group) {
             if (Timed(CallId::GroupBind, [&] { return GroupBindNative(t, level); })) {
                 // done natively (the context words below the engine's function would have written, and the uploader)
+            } else if (t.live && t.c8_leaf_verify && !t.worker) {
+                ++t.engine_group; // (C8 native leaves, verify: the native group bind over a copy, then the engine's, compared)
+                Timed(CallId::GroupBind, [&] { C8LeafVerifyGb(t, level, plan.view_type); });
             } else if (t.live) {
                 ++t.engine_group; // (C8e: an adapter of a native Z instance)
                 Timed(CallId::GroupBind, [&] { reinterpret_cast<GuestGroupBind>(Global(FunctionGroupBind))(level.inner, level.group_object, plan.view_type); });
@@ -1285,6 +1298,28 @@ LeafStats& Leaf() {
 /// P2: on a pass worker the lookup takes only a texture the engine has made (RenderDev_GetGpuTexture makes a missing one: engine state of the engine's thread); else it
 /// answers 0 and notes it (the caller leaves the primitive out; the engine's thread makes the texture at its own next use)
 thread_local bool t_par_worker = false, t_par_lookup_failed = false;
+/// C8 native leaves (TLG_C8_NATIVE_LEAVES=1, default off): see Target::c8_native_leaves. Read once.
+bool C8NativeLeavesOn() {
+    static const bool on = [] { const char* e = std::getenv("TLG_C8_NATIVE_LEAVES"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+/// C8 native leaves: the pilot's live run of a zpass / forward instance answers FUN_01c59060 natively for an object whose render data exists and has no
+/// pending update (A3: "once object[7] is set: read it, call the pending-update virtual when (int)object[4] != 0, return the value read"), else the engine's
+/// (counted: t_c8_lookup_engine). The verify run (t_c8_lookup_verify) calls the engine and compares the native answer with it where there is one.
+thread_local bool t_c8_native_lookup = false, t_c8_lookup_verify = false;
+thread_local u32 t_c8_lookup_native = 0, t_c8_lookup_engine = 0;
+struct C8LeafVerifyStats {
+    std::atomic<u64> rs_compared{}, rs_ctx_differs{}, rs_device_differs{}, rs_not_modelled{};
+    std::atomic<u64> gb_compared{}, gb_ctx_differs{}, gb_device_differs{}, gb_not_modelled{};
+    std::atomic<u64> pro_compared{}, pro_ctx_differs{}, pro_block_differs{}, pro_not_modelled{};
+    std::atomic<u64> lookup_compared{}, lookup_differs{}, lookup_engine_only{};
+    std::mutex mutex;
+    std::map<std::string, u64> first_differs; // "<leaf>:<what>" -> calls (at most 64 keys)
+};
+C8LeafVerifyStats& C8LeafV() {
+    static C8LeafVerifyStats stats;
+    return stats;
+}
 u64 HandleLookup(u64 render_device, u64 object) {
     if (t_par_worker) {
         if (object == 0) {
@@ -1296,6 +1331,28 @@ u64 HandleLookup(u64 render_device, u64 object) {
             return 0;
         }
         return texture;
+    }
+    if (t_c8_native_lookup || t_c8_lookup_verify) {
+        const u64 native = object != 0 && R<s32>(object + 0x20) == 0 ? R<u64>(object + 0x38) : 0;
+        if (t_c8_native_lookup) {
+            if (native != 0) {
+                ++t_c8_lookup_native;
+                return native;
+            }
+            ++t_c8_lookup_engine;
+        } else {
+            const u64 engine = reinterpret_cast<u64(PS4_SYSV_ABI*)(u64, u64)>(Global(FunctionHandleLookup))(render_device, object);
+            C8LeafVerifyStats& v = C8LeafV();
+            if (native == 0) {
+                v.lookup_engine_only.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                v.lookup_compared.fetch_add(1, std::memory_order_relaxed);
+                if (native != engine) {
+                    v.lookup_differs.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            return engine;
+        }
     }
     return reinterpret_cast<u64(PS4_SYSV_ABI*)(u64, u64)>(Global(FunctionHandleLookup))(render_device, object);
 }
@@ -1802,13 +1859,18 @@ void WriteRename(u64 object, u64 address, u32 size, u32 stamp) {
     W<u32>(object + 0x68, (size + 0xfu) >> 4);
     W<s64>(object + 0x160, reinterpret_cast<std::atomic<s64>*>(holder + 0x302a0)->fetch_add(1));
 }
+void C8LeafVerifyRs(Target& t, u64 rd, u64 material, u64 special);
 void ResourceSetStep(Target& t, u64 rd, u64 material, u64 special, bool shadow_ok) {
     const u64 rd2910 = rd + 0x2910;
     const auto engine = [&] {
         ++t.engine_rs; // (C8e: an adapter of a native Z instance)
         reinterpret_cast<GuestBind>(Global(FunctionBindResources))(rd2910, reinterpret_cast<u64>(t.base), material, special);
     };
-    const bool native = (NativeResourceSetOn() || t.worker || (t.c8_model_rs && !t.live)) && special == 0;
+    if (t.c8_leaf_verify && t.live && !t.worker && !NativeResourceSetOn()) {
+        C8LeafVerifyRs(t, rd, material, special); // (C8 native leaves, verify: the native leaf over a copy, then the engine's, compared)
+        return;
+    }
+    const bool native = (NativeResourceSetOn() || t.worker || (t.c8_model_rs && !t.live) || t.c8_native_leaves) && special == 0;
     if (!native) {
         if (special != 0 && NativeResourceSetOn()) {
             RsStats().engine_special.fetch_add(1, std::memory_order_relaxed);
@@ -1963,7 +2025,7 @@ GbStatsT& GbStats() {
     return stats;
 }
 bool GroupBindNative(Target& t, const BatchLevel& level) {
-    if (LeafLevel() < 5) {
+    if (LeafLevel() < 5 && !t.c8_native_leaves) {
         return false;
     }
     const u64 uploader = R<u64>(level.group_object + 0xf0);
@@ -2141,11 +2203,226 @@ void ForwardPrologueNative(Target& t, u64 rd, u64 a1, u64 a2, u32 mode) {
     if (t.live) {
         t.Set<u64>(0x13070, reinterpret_cast<u64>(block));
         t.Set<u64>(0x13048, reinterpret_cast<u64>(block));
+        ++t.native_prologue;
+    } else if (t.c8_prologue_out != nullptr) {
+        std::memcpy(t.c8_prologue_out, block, 0x340);
     }
     t.Set<u64>(0xa28, data5);
     t.Set<u64>(0xa30, data6);
     t.Set<u64>(0xbb0, 0);
     t.Set<u64>(0xbb8, R<u64>(rd + 0x87c0));
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------- C8 native leaves: verify
+// TLG_C8_NATIVE_LEAVES=1 with TLG_C8_MODE=verify|outcheck (zpass, forward): the verify run's live Generate / GenerateForward keeps the engine's leaves as the
+// reference; before each one the native leaf runs over a copy of the context (dry: lookups by the worker rule, the ring blocks as expected bytes), and after it:
+//   the context, every byte of the first 0x13100 (the forward prologue's two table pointers taken from the live side: the dry leaf has no ring block),
+//   the device effects: resource set: the matrices at renderDev + 0x3790, CB 12's descriptor words (+0x60 / 0x64 / 0x68 / 0x6c), stamp, a new version, and
+//   its ring block = the block at renderDev + 0x3790; group bind: the uploader's node and toggled index, the buffer's descriptor, stamp, version and its ring
+//   block = the staged data over the uploader's half; forward prologue: its 0x340 byte block (ctx + 0x13070 = + 0x13048).
+// A difference is counted (report "native_leaves" under /c8 zpass and forward) and enters the instance's records as a boundary entry (tag 0x3c, the reference
+// carries the difference code, the candidate 0): the instance is a mismatch. A leaf the native side does not model (a special entry, another buffer shape, a
+// texture not made yet) is counted not_modelled and not compared (the pilot calls the engine for it too, a counted adapter).
+constexpr u32 C8LeafCtxBytes = 0x13100;
+void C8LeafNote(Target& t, u32 leaf, u32 code);
+u32 C8LeafCtxDiff(const u8* live, const u8* cand) {
+    if (std::memcmp(live, cand, C8LeafCtxBytes) == 0) {
+        return 0;
+    }
+    u32 at = 0;
+    while (at + 4 <= C8LeafCtxBytes && std::memcmp(live + at, cand + at, 4) == 0) {
+        at += 4;
+    }
+    return 0x80000000u | at;
+}
+void C8LeafDiffer(const char* leaf, const char* what, u32 at) {
+    C8LeafVerifyStats& v = C8LeafV();
+    const std::string key = fmt::format("{}:{}:{:#x}", leaf, what, at);
+    std::scoped_lock lock{v.mutex};
+    if (v.first_differs.size() < 64 || v.first_differs.contains(key)) {
+        ++v.first_differs[key];
+    }
+}
+/// The device side of a dynamic buffer the leaf renamed (UpdateSubresource's form): 0 as the native leaf writes it, else the first check that failed
+u32 C8LeafBufferDiff(u64 buffer, u32 size, s64 version_before, u32 stamp, const void* expected) {
+    if (buffer == 0) {
+        return 1;
+    }
+    const u64 address = u64{R<u32>(buffer + 0x60)} | (u64{R<u32>(buffer + 0x64) & 0xfffu} << 32);
+    if (R<u32>(buffer + 0x68) != (size + 0xfu) >> 4 || R<u32>(buffer + 0x6c) != 0x20077facu || (R<u32>(buffer + 0x64) & ~0xfffu) != 0x100000u) {
+        return 2; // (the descriptor words)
+    }
+    if (R<u32>(buffer + 0x2c) != stamp) {
+        return 3;
+    }
+    if (R<s64>(buffer + 0x160) == version_before) {
+        return 4; // (no new version)
+    }
+    if (address == 0 || std::memcmp(reinterpret_cast<const void*>(address), expected, size) != 0) {
+        return 5; // (the ring block's bytes)
+    }
+    return 0;
+}
+void C8LeafVerifyRs(Target& t, u64 rd, u64 material, u64 special) {
+    C8LeafVerifyStats& v = C8LeafV();
+    const u64 rd2910 = rd + 0x2910;
+    thread_local std::vector<u8> copy;
+    copy.assign(t.base, t.base + C8LeafCtxBytes);
+    Target d;
+    d.live = false;
+    d.base = copy.data();
+    d.c8_model_rs = true; // (ResourceSetStep's dry native branch; another shape sets c8_unmodelled)
+    const bool was_worker = t_par_worker, was_failed = t_par_lookup_failed;
+    t_par_worker = true;
+    t_par_lookup_failed = false;
+    ResourceSetStep(d, rd, material, special, true);
+    const bool lookup_failed = t_par_lookup_failed;
+    t_par_worker = was_worker;
+    t_par_lookup_failed = was_failed;
+    const u64 buffer = R<u64>(rd2910 + 0xef0);
+    const s64 version_before = buffer != 0 ? R<s64>(buffer + 0x160) : 0;
+    ++t.engine_rs;
+    reinterpret_cast<GuestBind>(Global(FunctionBindResources))(rd2910, reinterpret_cast<u64>(t.base), material, special);
+    if (special != 0 || d.c8_unmodelled || lookup_failed) {
+        v.rs_not_modelled.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    v.rs_compared.fetch_add(1, std::memory_order_relaxed);
+    u32 code = C8LeafCtxDiff(t.base, copy.data());
+    if (code != 0) {
+        v.rs_ctx_differs.fetch_add(1, std::memory_order_relaxed);
+        C8LeafDiffer("resource_set", "ctx", code & 0x7fffffffu);
+    } else if (d.rs_pending) {
+        u32 dev = 0;
+        if (d.rs_n != 0 && std::memcmp(d.rs_bytes.data(), reinterpret_cast<const void*>(rd2910 + 0xe80), d.rs_n * 16) != 0) {
+            dev = 6; // (the matrices block)
+        } else if (R<u64>(rd2910 + 0xef0) != buffer) {
+            dev = 7;
+        } else {
+            dev = C8LeafBufferDiff(buffer, d.rs_size, version_before, t.Get<u32>(0x47ac), reinterpret_cast<const void*>(rd2910 + 0xe80));
+        }
+        if (dev != 0) {
+            code = 0x40000000u | dev;
+            v.rs_device_differs.fetch_add(1, std::memory_order_relaxed);
+            C8LeafDiffer("resource_set", "device", dev);
+        }
+    }
+    C8LeafNote(t, 1, code);
+}
+void C8LeafVerifyGb(Target& t, const BatchLevel& level, u64 view_type) {
+    C8LeafVerifyStats& v = C8LeafV();
+    thread_local std::vector<u8> copy, expected;
+    copy.assign(t.base, t.base + C8LeafCtxBytes);
+    Target d;
+    d.live = false;
+    d.base = copy.data();
+    d.c8_native_leaves = true; // (GroupBindNative whatever TLG_GEN_NATIVE_LEAF says)
+    bool modelled = GroupBindNative(d, level);
+    const u64 uploader = R<u64>(level.group_object + 0xf0);
+    u64 node = 0, buffer = 0, value = 0;
+    s32 index = 0;
+    u32 size = 0;
+    s64 version_before = 0;
+    if (modelled && uploader != 0) {
+        node = R<u64>(uploader);
+        buffer = R<u64>(node + 0x10);
+        index = R<s32>(uploader + 0x28);
+        value = R<u64>(uploader + 0x18 + static_cast<u64>(index & 1) * 8);
+        size = R<u32>(buffer + 0x180);
+        version_before = R<s64>(buffer + 0x160);
+        const u64 staged = R<u64>(uploader + 8);
+        const s32 staged_bytes = R<s32>(uploader + 0x10);
+        if (value == 0 || (staged == 0 && staged_bytes != 0)) {
+            modelled = false;
+        } else {
+            expected.assign(reinterpret_cast<const u8*>(value), reinterpret_cast<const u8*>(value) + size); // (the native leaf: staged -> the half, the half -> the ring)
+            std::memcpy(expected.data(), reinterpret_cast<const void*>(staged), std::min<u32>(size, static_cast<u32>(staged_bytes)));
+        }
+    }
+    reinterpret_cast<GuestGroupBind>(Global(FunctionGroupBind))(level.inner, level.group_object, view_type);
+    if (!modelled) {
+        v.gb_not_modelled.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    v.gb_compared.fetch_add(1, std::memory_order_relaxed);
+    u32 code = C8LeafCtxDiff(t.base, copy.data());
+    if (code != 0) {
+        v.gb_ctx_differs.fetch_add(1, std::memory_order_relaxed);
+        C8LeafDiffer("group_bind", "ctx", code & 0x7fffffffu);
+    } else if (uploader != 0) {
+        u32 dev = 0;
+        if (R<u64>(node) != value) {
+            dev = 6; // (the node's value)
+        } else if (R<s32>(uploader + 0x28) != (index ^ 1)) {
+            dev = 7; // (the double buffer index)
+        } else if (R<u64>(node + 0x10) != buffer) {
+            dev = 8;
+        } else {
+            dev = C8LeafBufferDiff(buffer, size, version_before, t.Get<u32>(0x47ac), expected.data());
+        }
+        if (dev != 0) {
+            code = 0x40000000u | dev;
+            v.gb_device_differs.fetch_add(1, std::memory_order_relaxed);
+            C8LeafDiffer("group_bind", "device", dev);
+        }
+    }
+    C8LeafNote(t, 2, code);
+}
+void C8LeafVerifyPrologue(Target& t, u64 rd, u64 a1, u64 a2, u32 mode) {
+    C8LeafVerifyStats& v = C8LeafV();
+    thread_local std::vector<u8> copy;
+    copy.assign(t.base, t.base + C8LeafCtxBytes);
+    std::array<u8, 0x340> block{};
+    Target d;
+    d.live = false;
+    d.base = copy.data();
+    d.c8_prologue_out = block.data();
+    const bool was_worker = t_par_worker, was_failed = t_par_lookup_failed;
+    t_par_worker = true;
+    t_par_lookup_failed = false;
+    ForwardPrologueNative(d, rd, a1, a2, mode);
+    const bool lookup_failed = t_par_lookup_failed;
+    t_par_worker = was_worker;
+    t_par_lookup_failed = was_failed;
+    reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64)>(Global(FunctionForwardPrologue))(rd, a1, a2, mode);
+    if (lookup_failed) {
+        v.pro_not_modelled.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    v.pro_compared.fetch_add(1, std::memory_order_relaxed);
+    const u64 table = t.Get<u64>(0x13070);
+    std::memcpy(copy.data() + 0x13070, t.base + 0x13070, 8); // (the ring block's address: the live side's)
+    std::memcpy(copy.data() + 0x13048, t.base + 0x13048, 8);
+    u32 code = C8LeafCtxDiff(t.base, copy.data());
+    if (code != 0) {
+        v.pro_ctx_differs.fetch_add(1, std::memory_order_relaxed);
+        C8LeafDiffer("forward_prologue", "ctx", code & 0x7fffffffu);
+    } else if (table == 0 || t.Get<u64>(0x13048) != table || std::memcmp(reinterpret_cast<const void*>(table), block.data(), block.size()) != 0) {
+        code = 0x40000000u | (table == 0 || t.Get<u64>(0x13048) != table ? 1u : 5u);
+        v.pro_block_differs.fetch_add(1, std::memory_order_relaxed);
+        C8LeafDiffer("forward_prologue", "block", code & 0xffu);
+    }
+    C8LeafNote(t, 3, code);
+}
+nlohmann::json C8LeafReport() {
+    C8LeafVerifyStats& v = C8LeafV();
+    const auto g = [](const std::atomic<u64>& a) { return a.load(std::memory_order_relaxed); };
+    nlohmann::json first = nlohmann::json::object();
+    {
+        std::scoped_lock lock{v.mutex};
+        for (const auto& [k, n] : v.first_differs) {
+            first[k] = n;
+        }
+    }
+    return {{"switch_TLG_C8_NATIVE_LEAVES", C8NativeLeavesOn()},
+            {"verify_resource_set_FUN_01c92f30", {{"compared", g(v.rs_compared)}, {"ctx_differs", g(v.rs_ctx_differs)}, {"device_differs", g(v.rs_device_differs)},
+                                                   {"not_modelled", g(v.rs_not_modelled)}}},
+            {"verify_group_bind_FUN_01ee4e50", {{"compared", g(v.gb_compared)}, {"ctx_differs", g(v.gb_ctx_differs)}, {"device_differs", g(v.gb_device_differs)},
+                                                 {"not_modelled", g(v.gb_not_modelled)}}},
+            {"verify_forward_prologue_FUN_01c710f0", {{"compared", g(v.pro_compared)}, {"ctx_differs", g(v.pro_ctx_differs)},
+                                                       {"block_differs", g(v.pro_block_differs)}, {"not_modelled", g(v.pro_not_modelled)}}},
+            {"verify_lookup_FUN_01c59060", {{"compared", g(v.lookup_compared)}, {"differs", g(v.lookup_differs)}, {"engine_only", g(v.lookup_engine_only)}}},
+            {"first_differs", first}};
 }
 
 constexpr u64 GlobalModifierGuard = 0x06888938, GlobalModifierHandle = 0x06888940; // DAT_06888938 / DAT_06888940: the function-static VERTEX_MODIFIER handle
@@ -2322,8 +2599,11 @@ void GenerateForward(Target& t, const FPlan& plan) {
         t.Set<u32>(0x4480, 4);
         t.Or8(0x447c, 1);
     }
-    if ((NativePrologueOn() || (t.c8_model_rs && !t.live)) && R<u64>(rd + 0x2d8) == plan.ctx) { // (C8g: the dry decision run models it natively)
+    if ((NativePrologueOn() || (t.c8_model_rs && !t.live) || t.c8_native_leaves) && R<u64>(rd + 0x2d8) == plan.ctx) { // (C8g: the dry decision run models it natively)
         Timed(CallId::ForwardPrologue, [&] { ForwardPrologueNative(t, rd, plan.a1, plan.a2, plan.mode); });
+    } else if (t.live && t.c8_leaf_verify && !t.worker && R<u64>(rd + 0x2d8) == plan.ctx) {
+        ++t.engine_prologue; // (C8 native leaves, verify: the native prologue over a copy, then the engine's, compared)
+        Timed(CallId::ForwardPrologue, [&] { C8LeafVerifyPrologue(t, rd, plan.a1, plan.a2, plan.mode); });
     } else if (t.live) {
         ++t.engine_prologue; // (C8g: an adapter of a native forward instance)
         Timed(CallId::ForwardPrologue, [&] { reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64)>(Global(FunctionForwardPrologue))(rd, plan.a1, plan.a2, plan.mode); });
@@ -6563,6 +6843,35 @@ struct C8ZRun {
 };
 thread_local C8ZRun t_c8_z_dry, t_c8_z_live;
 
+/// C8 native leaves, verify: one leaf comparison into the instance's records (see C8LeafVerifyRs): the reference carries the difference code, the candidate 0
+void C8LeafNote(Target& t, u32 leaf, u32 code) {
+    if (t.c8_z == nullptr) {
+        return;
+    }
+    C8ZRun& run = *static_cast<C8ZRun*>(t.c8_z);
+    if (run.role != 2) {
+        return;
+    }
+    const u32 tag = C8TagSpecial | 0x3c0000u | ((leaf & 0xfu) << 12) | (t.c8_leaf_seq++ & 0xfffu);
+    const u32 cand = 0;
+    run.cand_out.effects.push_back(C8Effect(tag, &cand, 4));
+    run.ref_out.effects.push_back(C8Effect(tag, &code, 4));
+}
+/// C8 native leaves: the lookup mode of a live run (pilot: native answers; verify: compared) for its scope
+struct C8LookupScope {
+    bool was_native, was_verify;
+    C8LookupScope(bool native, bool verify) : was_native(t_c8_native_lookup), was_verify(t_c8_lookup_verify) {
+        t_c8_native_lookup = native;
+        t_c8_lookup_verify = verify;
+        t_c8_lookup_native = 0;
+        t_c8_lookup_engine = 0;
+    }
+    ~C8LookupScope() {
+        t_c8_native_lookup = was_native;
+        t_c8_lookup_verify = was_verify;
+    }
+};
+
 struct C8ZState {
     std::atomic<u64> seq{0};
     std::atomic<bool> disabled{false};
@@ -6573,6 +6882,7 @@ struct C8ZState {
     std::atomic<u64> ref_issued{0}, ref_captured{0}, verify_described{0}, verify_describe_refused{0}, verify_variant_missing{0}, verify_unresolved_draws{0};
     std::atomic<u64> verify_not_built{0}, boundary_draws{0}, boundary_differs{0}, stamp_differs{0};
     std::atomic<u64> adapter_engine_rs{0}, adapter_engine_group{0}, native_rs{0}, native_group{0};
+    std::atomic<u64> adapter_engine_lookup{0}, native_lookup{0}, native_prologue{0}; // (C8 native leaves, pilot)
     std::atomic<u64> oc_seen{0}, oc_sampled{0}, oc_native_passes{0}, oc_native_draws{0}, oc_aborted{0}, oc_frozen_cbs{0};
     std::mutex mutex;
     std::map<u32, u64> diff_offsets;     // the first differing context offset of a boundary difference -> draws (at most 64 offsets)
@@ -7160,7 +7470,13 @@ bool C8ZPass(const Plan& plan) {
         live.use_culled = &culled;
         live.c8_z = &run;
         live.c8_z_fn = &C8ZHook;
-        Timed(CallId::PassDepth, [&] { Generate(live, plan); });
+        live.c8_native_leaves = C8NativeLeavesOn();
+        u32 lookup_engine = 0, lookup_native = 0;
+        {
+            const C8LookupScope lookups{live.c8_native_leaves, false};
+            Timed(CallId::PassDepth, [&] { Generate(live, plan); });
+            lookup_engine = t_c8_lookup_engine, lookup_native = t_c8_lookup_native;
+        }
         const u64 captured = Core::NativeDraw::ThreadCapturedDraws() - captured_before; // (the legacy draws this run let through)
         z.view_draws[slot].fetch_add(planned, std::memory_order_relaxed);
         CC::Count(CC::Pass::ZPass, CC::Counter::ViewsAttempted);
@@ -7185,6 +7501,9 @@ bool C8ZPass(const Plan& plan) {
         CC::NoteAdapter(CC::Pass::ZPass, CC::AdapterKind::ResourceSet, live.engine_rs);
         CC::NoteAdapter(CC::Pass::ZPass, CC::AdapterKind::GroupBind, live.engine_group);
         CC::NoteAdapter(CC::Pass::ZPass, CC::AdapterKind::FrameRing, live.native_rs + live.native_group);
+        CC::NoteAdapter(CC::Pass::ZPass, CC::AdapterKind::TextureLookup, lookup_engine);
+        z.adapter_engine_lookup.fetch_add(lookup_engine, std::memory_order_relaxed);
+        z.native_lookup.fetch_add(lookup_native, std::memory_order_relaxed);
         z.adapter_engine_rs.fetch_add(live.engine_rs, std::memory_order_relaxed);
         z.adapter_engine_group.fetch_add(live.engine_group, std::memory_order_relaxed);
         z.native_rs.fetch_add(live.native_rs, std::memory_order_relaxed);
@@ -7240,11 +7559,13 @@ bool C8ZPass(const Plan& plan) {
     live.use_culled = &culled;
     live.c8_z = &run;
     live.c8_z_fn = &C8ZHook;
+    live.c8_leaf_verify = C8NativeLeavesOn(); // (the engine leaves are the reference; each compared with its native leaf over a copy)
     {
         struct SinkScope {
             explicit SinkScope(CC::PassRecord* r) { G::SetReferenceSink(r); }
             ~SinkScope() { G::SetReferenceSink(nullptr); }
         } sink_scope{&ref};
+        const C8LookupScope lookups{false, live.c8_leaf_verify};
         Timed(CallId::PassDepth, [&] { Generate(live, plan); });
     }
     if (oc != nullptr) {
@@ -7344,7 +7665,9 @@ nlohmann::json C8ZReportOf(C8ZState& z) { // (C8g: the forward family's counters
                        {"submit_failed", v(z.submit_failed)}, {"submit_failed_by", drops}, {"refused_at_first_draw", v(z.refused_at_draw)},
                        {"legacy_tail_passes", v(z.tail_passes)}, {"legacy_tail_draws", v(z.tail_draws)}}},
             {"adapters", {{"engine_resource_set", v(z.adapter_engine_rs)}, {"engine_group_bind", v(z.adapter_engine_group)}, {"native_resource_set", v(z.native_rs)},
-                          {"native_group_bind", v(z.native_group)}}},
+                          {"native_group_bind", v(z.native_group)}, {"engine_texture_lookup", v(z.adapter_engine_lookup)},
+                          {"native_texture_lookup", v(z.native_lookup)}, {"native_forward_prologue", v(z.native_prologue)}}},
+            {"native_leaves", C8LeafReport()},
             {"verify", {{"reference_draws_issued", v(z.ref_issued)}, {"reference_draws_captured", v(z.ref_captured)},
                         {"candidate_draws_described", v(z.verify_described)}, {"candidate_draws_refused", v(z.verify_describe_refused)},
                         {"candidate_draws_not_built", v(z.verify_not_built)}, {"candidate_variant_missing_as_mismatch", v(z.verify_variant_missing)},
@@ -7629,7 +7952,8 @@ bool C8FPass(const FPlan& plan) {
         CC::NoteAdapter(CC::Pass::Forward, CC::AdapterKind::ResourceSet, live.engine_rs);
         CC::NoteAdapter(CC::Pass::Forward, CC::AdapterKind::ForwardPrologue, live.engine_prologue);
         CC::NoteAdapter(CC::Pass::Forward, CC::AdapterKind::SpecialToken, live.engine_special);
-        CC::NoteAdapter(CC::Pass::Forward, CC::AdapterKind::FrameRing, live.native_rs);
+        CC::NoteAdapter(CC::Pass::Forward, CC::AdapterKind::FrameRing, live.native_rs + live.native_prologue);
+        z.native_prologue.fetch_add(live.native_prologue, std::memory_order_relaxed);
         z.adapter_engine_rs.fetch_add(live.engine_rs, std::memory_order_relaxed);
         z.native_rs.fetch_add(live.native_rs, std::memory_order_relaxed);
         f.engine_prologue.fetch_add(live.engine_prologue, std::memory_order_relaxed);
@@ -7674,7 +7998,16 @@ bool C8FPass(const FPlan& plan) {
         live.live = true;
         live.base = reinterpret_cast<u8*>(ctx);
         C8FTarget(live, run, &role_pilot);
-        Timed(CallId::PassForward, [&] { GenerateForward(live, plan); });
+        live.c8_native_leaves = C8NativeLeavesOn();
+        u32 lookup_engine = 0, lookup_native = 0;
+        {
+            const C8LookupScope lookups{live.c8_native_leaves, false};
+            Timed(CallId::PassForward, [&] { GenerateForward(live, plan); });
+            lookup_engine = t_c8_lookup_engine, lookup_native = t_c8_lookup_native;
+        }
+        CC::NoteAdapter(CC::Pass::Forward, CC::AdapterKind::TextureLookup, lookup_engine);
+        z.adapter_engine_lookup.fetch_add(lookup_engine, std::memory_order_relaxed);
+        z.native_lookup.fetch_add(lookup_native, std::memory_order_relaxed);
         const u64 captured = Core::NativeDraw::ThreadCapturedDraws() - captured_before;
         z.view_draws[slot].fetch_add(planned, std::memory_order_relaxed);
         CC::Count(CC::Pass::Forward, CC::Counter::ViewsAttempted);
@@ -7742,11 +8075,13 @@ bool C8FPass(const FPlan& plan) {
     live.live = true;
     live.base = reinterpret_cast<u8*>(ctx);
     C8FTarget(live, run, &role_verify);
+    live.c8_leaf_verify = C8NativeLeavesOn(); // (the engine leaves are the reference; each compared with its native leaf over a copy)
     {
         struct SinkScope {
             explicit SinkScope(CC::PassRecord* r) { G::SetReferenceSink(r); }
             ~SinkScope() { G::SetReferenceSink(nullptr); }
         } sink_scope{&ref};
+        const C8LookupScope lookups{false, live.c8_leaf_verify};
         Timed(CallId::PassForward, [&] { GenerateForward(live, plan); });
     }
     if (oc != nullptr) {
