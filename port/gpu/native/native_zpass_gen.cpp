@@ -13940,6 +13940,12 @@ struct SpotViewState {
     std::atomic<u64> neg_views{0}, neg_baseline_equal{0}, neg_baseline_differs{0};
     // (r3p9) the plan is built and declared on the worker: its cost there (the render thread keeps scan + publish)
     std::atomic<u64> worker_build_ns{0}, worker_builds{0}, worker_declare_ns{0}, declare_self_preferred{0};
+    // (r3p12) G's port handles (TLG_C8_PORT_HANDLES=1): units resolved on the worker, draws resolved / refused (by reason), objects copied, the resolver's reads
+    std::atomic<u64> port_units{0}, port_resolved{0}, port_refused{0}, port_objects{0}, port_resolver_reads{0}, port_resolve_ns{0};
+    std::map<std::string, u64> port_refused_why;
+    // (r3p12) the AO downstream target census (C8AoDownstream): which view was given and why
+    std::atomic<u64> ao_calls{0}, ao_target_uav{0}, ao_target_srv{0}, ao_uav_not_2d{0}, ao_srv_not_2d{0}, ao_uav_unknown{0}, ao_srv_unknown{0}, ao_same_image{0};
+    std::atomic<u64> ao_uav_type{0}, ao_uav_layers{0}, ao_uav_levels{0}, ao_uav_depth{0}, ao_srv_type{0}, ao_srv_layers{0}, ao_srv_levels{0};
     std::mutex mutex;
     std::deque<nlohmann::json> samples; ///< the last raw first-mismatches (verify)
     std::deque<nlohmann::json> oc_instances; ///< the last slot outchecks with their control decisions and the same view's verify findings
@@ -14141,6 +14147,32 @@ std::shared_ptr<Core::C8::View::ViewPlan> SpotViewBuild(const ParTask& task) {
     if (!built.ok || vplan->draws.empty()) {
         sv.build_failed.fetch_add(1, std::memory_order_relaxed);
         return nullptr;
+    }
+    // (r3p12) TLG_C8_PORT_HANDLES=1: G's port handles, once per unit, right after the build (before Declare / the reference run): each draw's variant and
+    // port-owned copies of the objects it names (desc.port; a refused draw keeps the current path). Its engine reads are the resolver's, counted apart.
+    if (Core::Vkb::Graphics::PortHandlesOn()) {
+        const auto r0 = std::chrono::steady_clock::now();
+        Core::Vkb::Graphics::PortResolver resolver;
+        u64 reads = 0;
+        {
+            CV::NoGuestReadScope scope{false};
+            for (CV::PlannedDraw& pd : vplan->draws) {
+                Core::Vkb::Graphics::NativeWhy why{};
+                if (resolver.Resolve(pd.desc, &why)) {
+                    sv.port_resolved.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    sv.port_refused.fetch_add(1, std::memory_order_relaxed);
+                    std::scoped_lock lock{sv.mutex};
+                    sv.port_refused_why[C8WhyName(why)] += 1;
+                }
+            }
+            reads = scope.Reads();
+        }
+        sv.port_units.fetch_add(1, std::memory_order_relaxed);
+        sv.port_objects.fetch_add(resolver.Objects(), std::memory_order_relaxed);
+        sv.port_resolver_reads.fetch_add(reads, std::memory_order_relaxed);
+        sv.port_resolve_ns.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - r0).count()),
+                                     std::memory_order_relaxed);
     }
     return vplan;
 }
@@ -15252,7 +15284,19 @@ nlohmann::json SpotViewBenchSection() {
             // (r3p9) the plan's build and declaration moved to the worker: their cost there (the bench phases kick_build / kick_declare stay 0)
             {"worker", {{"builds", v(sv.worker_builds)}, {"build_ns", v(sv.worker_build_ns)}, {"declare_ns", v(sv.worker_declare_ns)},
                         {"requeued_to_chosen", v(sv.requeued_to_chosen)}, {"declared_and_kept", v(sv.declare_self_preferred)}}},
-            {"cost", Core::C8::View::Report()["cost"]}}; // (r3p10: publication / build sub-phases, CB slots kept and skipped)
+            {"cost", Core::C8::View::Report()["cost"]},
+            {"port_handles", [&] {
+                 std::scoped_lock lock{sv.mutex};
+                 return nlohmann::json{{"on", Core::Vkb::Graphics::PortHandlesOn()}, {"units", v(sv.port_units)}, {"draws_resolved", v(sv.port_resolved)},
+                                       {"draws_refused", v(sv.port_refused)}, {"refused_why", sv.port_refused_why}, {"objects_copied", v(sv.port_objects)},
+                                       {"resolver_guest_reads", v(sv.port_resolver_reads)}, {"resolve_ns", v(sv.port_resolve_ns)}};
+             }()},
+            {"ao_downstream", {{"calls", v(sv.ao_calls)}, {"target_uav", v(sv.ao_target_uav)}, {"target_srv", v(sv.ao_target_srv)},
+                               {"uav_not_2d", v(sv.ao_uav_not_2d)}, {"srv_not_2d", v(sv.ao_srv_not_2d)}, {"uav_unknown", v(sv.ao_uav_unknown)},
+                               {"srv_unknown", v(sv.ao_srv_unknown)}, {"same_image", v(sv.ao_same_image)},
+                               {"last_uav", {{"vk_image_type", v(sv.ao_uav_type)}, {"layers", v(sv.ao_uav_layers)}, {"levels", v(sv.ao_uav_levels)},
+                                             {"depth", v(sv.ao_uav_depth)}}},
+                               {"last_srv", {{"vk_image_type", v(sv.ao_srv_type)}, {"layers", v(sv.ao_srv_layers)}, {"levels", v(sv.ao_srv_levels)}}}}}}; // (r3p10: publication / build sub-phases, CB slots kept and skipped)
 }
 
 void ParWork(ParTask& task, u32 index) {
@@ -17402,10 +17446,37 @@ void C8AoDownstream(u64 async_ctx, u64 cs, u32 x, u32 y, u64 uav_view, u64 atlas
         CVf::NoteSkipped(static_cast<size_t>(why) < std::size(refused) ? refused[static_cast<size_t>(why)] : "ao_refused_other");
         return;
     }
-    // the UAV's view id; TLG_C8_AO_TARGET=srv: the history texture's SRV view of the same image (if the outcheck cannot save a UAV view)
-    static const bool srv_target = [] { const char* e = std::getenv("TLG_C8_AO_TARGET"); return e != nullptr && std::strcmp(e, "srv") == 0; }();
-    const u64 target_view = srv_target && history_srv_view != 0 ? history_srv_view : uav_view;
-    const O::Target targets[1] = {{.view_id = R<u64>(target_view + 0x10), .depth = false}};
+    // (r3p12) the target: the outcheck saves a single-level 2D view (t1: target_not_2d 58 with the UAV). Both views of the history image are looked at;
+    // the UAV unless it is not a single-level 2D view and the SRV of the same image is (TLG_C8_AO_TARGET=srv / uav forces one). Census: spot_view
+    // ao_downstream (the last views' Vulkan image type, layers, levels).
+    SpotViewState& sv = SVS();
+    sv.ao_calls.fetch_add(1, std::memory_order_relaxed);
+    const u64 uav_id = R<u64>(uav_view + 0x10), srv_id = history_srv_view != 0 ? R<u64>(history_srv_view + 0x10) : 0;
+    Core::Vkb::ViewImage vu, vs;
+    const bool uav_known = Core::Vkb::ViewImageFor(uav_id, vu), srv_known = srv_id != 0 && Core::Vkb::ViewImageFor(srv_id, vs);
+    const auto two_d = [](const Core::Vkb::ViewImage& v) { return v.type == vk::ImageType::e2D && v.range.levelCount == 1 && v.samples == 1; };
+    if (uav_known) {
+        sv.ao_uav_type.store(static_cast<u64>(vu.type), std::memory_order_relaxed), sv.ao_uav_layers.store(vu.range.layerCount, std::memory_order_relaxed);
+        sv.ao_uav_levels.store(vu.range.levelCount, std::memory_order_relaxed), sv.ao_uav_depth.store(vu.depth, std::memory_order_relaxed);
+        sv.ao_uav_not_2d.fetch_add(two_d(vu) ? 0 : 1, std::memory_order_relaxed);
+    } else {
+        sv.ao_uav_unknown.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (srv_known) {
+        sv.ao_srv_type.store(static_cast<u64>(vs.type), std::memory_order_relaxed), sv.ao_srv_layers.store(vs.range.layerCount, std::memory_order_relaxed);
+        sv.ao_srv_levels.store(vs.range.levelCount, std::memory_order_relaxed);
+        sv.ao_srv_not_2d.fetch_add(two_d(vs) ? 0 : 1, std::memory_order_relaxed);
+    } else {
+        sv.ao_srv_unknown.fetch_add(1, std::memory_order_relaxed);
+    }
+    sv.ao_same_image.fetch_add(uav_known && srv_known && vu.image == vs.image ? 1 : 0, std::memory_order_relaxed);
+    static const int force = [] {
+        const char* e = std::getenv("TLG_C8_AO_TARGET");
+        return e == nullptr ? 0 : std::strcmp(e, "srv") == 0 ? 1 : std::strcmp(e, "uav") == 0 ? 2 : 0;
+    }();
+    const bool use_srv = force == 1 ? srv_id != 0 : force == 2 ? false : (!(uav_known && two_d(vu)) && srv_known && two_d(vs));
+    (use_srv ? sv.ao_target_srv : sv.ao_target_uav).fetch_add(1, std::memory_order_relaxed);
+    const O::Target targets[1] = {{.view_id = use_srv ? srv_id : uav_id, .depth = false}};
     CVf::ConsumerDownstream(
         CVf::Consumer::Ao, 0, R<u64>(atlas_view + 0x10), targets,
         [](void* d, bool) {

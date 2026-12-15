@@ -48,6 +48,8 @@ struct Counters {
     std::atomic<u64> cb_slots_unread_skipped{0}, cb_slots_bound{0}, cb_mask_unknown{0};
     // (r3p11) shared blocks made at publication; build / publication templates (the previous caster's bindings reused)
     std::atomic<u64> shared_blocks{0}, build_template_draws{0}, build_template_bindings_remade{0}, publish_template_casters{0};
+    // (r3p12) TSC ticks inside the build's access merge (add) and the publication's object resolution (R); publication slot words reused unchanged
+    std::atomic<u64> build_add_ticks{0}, publish_ref_ticks{0}, publish_slot_words_reused{0}, publish_slot_words_resolved{0};
     std::array<std::atomic<u64>, static_cast<size_t>(AdmitWhy::Count)> admit{};
 };
 Counters& C() {
@@ -425,12 +427,23 @@ struct Publisher {
     };
     std::unordered_map<u64, ShaderMasks> masks; // (r3p9) per shader object: its SRV / sampler masks, read once per publication
     std::array<u64, PubCount> pub_ns{};         // (r3p10) this publication's sub-phase time
-    // (r3p11) the previous caster's binding inputs and result (the publication's binding template)
-    bool tpl_valid{false}, tpl_alpha{false};
-    u64 tpl_vs{}, tpl_ps{};
-    std::array<std::array<u32, 16>, 2> tpl_cb_block{};
-    std::array<u8, 0x900> tpl_words{};
-    std::vector<Binding> tpl_bindings;
+    // (r3p12) per binding slot (SRV 2 x 128, samplers 2 x 16, CBs 2 x 16): the word last resolved there and its reference
+    std::array<u64, 320> slot_word{};
+    std::array<G::ObjectRef, 320> slot_ref{};
+    std::array<bool, 320> slot_valid{};
+    u64 slot_reused{0}, slot_resolved{0}, ref_ticks{0};
+    G::ObjectRef SlotRef(u32 slot, u64 object) {
+        if (slot_valid[slot] && slot_word[slot] == object) {
+            ++slot_reused;
+            return slot_ref[slot];
+        }
+        ++slot_resolved;
+        const u64 t0 = __builtin_ia32_rdtsc();
+        const G::ObjectRef r = R(object);
+        ref_ticks += __builtin_ia32_rdtsc() - t0;
+        slot_word[slot] = object, slot_ref[slot] = r, slot_valid[slot] = true;
+        return r;
+    }
     u32 last_rs_block{NoBlock};                 // (r3p9) the newest resource-set block (a step with the same bytes reuses it)
     const ShaderMasks& MasksOf(u64 shader) {
         const auto [it, inserted] = masks.try_emplace(shader);
@@ -919,18 +932,12 @@ bool Publisher::Run() {
             std::memcpy(&index_type, words.data() + 0x64, 4);
             c.index = {.view = R(word(0x58)), .format = index_format, .type = index_type};
             c.bindings.reserve(64);
-            // (r3p11) the previous caster's bindings as a template: the bindings are a function of the two shaders, the explicit CB blocks and the word
-            // image's CB (0x280..0x380) and SRV (0x580..0xd80) words (the samplers are fixed for the publication; CopyCb and R are memoized)
-            bool reused = false;
-            if (tpl_valid && tpl_vs == vs && tpl_ps == ps && tpl_cb_block == cb_block && std::memcmp(tpl_words.data(), words.data() + 0x280, 0x100) == 0 &&
-                std::memcmp(tpl_words.data() + 0x100, words.data() + 0x580, 0x800) == 0) {
-                c.bindings = tpl_bindings;
-                c.alpha_test = tpl_alpha;
-                reused = true;
-                C().publish_template_casters.fetch_add(1, std::memory_order_relaxed);
-            }
+            // (r3p12) the r3p11 caster template is gone: it never matched (r3p11 run: 0), since every caster changes a few slot words (its material's
+            // views at PS 0x980.., its resource set's textures, VS slot 0's vertex data). Instead each slot word keeps its resolved reference while it stays
+            // the same from one caster to the next (SlotRef): only the changed words are resolved again.
+            u64 cb_bound = 0, cb_unread = 0, cb_unknown = 0;
             // ---- bindings, sorted by (stage, kind, slot), as the typed entry wants them
-            for (u8 st = 0; st < 2 && !reused; ++st) {
+            for (u8 st = 0; st < 2; ++st) {
                 const u64 shader = st == 0 ? vs : ps;
                 const ShaderMasks& sm = MasksOf(shader);
                 const std::array<u64, 2> srv_mask = sm.srv;
@@ -941,7 +948,7 @@ bool Publisher::Run() {
                     if (object != 0 || named) {
                         // VS slot 0 (vertex data), 40-55 (mesh table) and 80+ (group table) may be this frame's GPU output (skinning, instancing)
                         const bool frame_gpu = st == 0 && (i == 0 || (i >= 40 && i < 56) || i >= 80);
-                        c.bindings.push_back({.stage = st, .kind = 1, .slot = static_cast<u8>(i), .object = R(object),
+                        c.bindings.push_back({.stage = st, .kind = 1, .slot = static_cast<u8>(i), .object = SlotRef(st * 128 + i, object),
                                               .producer = frame_gpu ? (i >= 80 ? Producer::InstanceCompute : Producer::FrameGpu) : Producer::Load});
                         c.alpha_test = c.alpha_test || (st == 1 && named);
                     }
@@ -949,20 +956,20 @@ bool Publisher::Run() {
                 for (u32 i = 0; i < 16; ++i) {
                     const u64 object = sampler[st * 16 + i];
                     if (object != 0 || ((sampler_mask >> i) & 1) != 0) {
-                        c.bindings.push_back({.stage = st, .kind = 2, .slot = static_cast<u8>(i), .object = R(object)});
+                        c.bindings.push_back({.stage = st, .kind = 2, .slot = static_cast<u8>(i), .object = SlotRef(256 + st * 16 + i, object)});
                     }
                 }
                 const bool masked = CbMaskOn() && sm.cb != 0;
-                C().cb_mask_unknown.fetch_add(CbMaskOn() && sm.cb == 0 ? 1 : 0, std::memory_order_relaxed);
+                cb_unknown += CbMaskOn() && sm.cb == 0 ? 1 : 0;
                 for (u32 i = 0; i < 16; ++i) {
                     const u64 object = word(0x280 + st * 0x80 + i * 8);
                     if (masked && ((sm.cb >> i) & 1) == 0) {
                         // (r3p10) the shader does not read this slot: no binding, no copy (the backend binds only the slots the stage reads)
-                        C().cb_slots_unread_skipped.fetch_add(object != 0 || cb_block[st][i] != NoBlock ? 1 : 0, std::memory_order_relaxed);
+                        cb_unread += object != 0 || cb_block[st][i] != NoBlock ? 1 : 0;
                         continue;
                     }
-                    C().cb_slots_bound.fetch_add(1, std::memory_order_relaxed);
-                    Binding b{.stage = st, .kind = 3, .slot = static_cast<u8>(i), .object = R(object), .producer = Producer::Owned};
+                    ++cb_bound;
+                    Binding b{.stage = st, .kind = 3, .slot = static_cast<u8>(i), .object = SlotRef(288 + st * 16 + i, object), .producer = Producer::Owned};
                     if (cb_block[st][i] != NoBlock) {
                         b.block = cb_block[st][i];
                     } else if (object != 0) {
@@ -974,11 +981,9 @@ bool Publisher::Run() {
                     c.bindings.push_back(b);
                 }
             }
-            if (!reused) {
-                tpl_valid = true, tpl_vs = vs, tpl_ps = ps, tpl_cb_block = cb_block, tpl_bindings = c.bindings, tpl_alpha = c.alpha_test;
-                std::memcpy(tpl_words.data(), words.data() + 0x280, 0x100);
-                std::memcpy(tpl_words.data() + 0x100, words.data() + 0x580, 0x800);
-            }
+            C().cb_slots_bound.fetch_add(cb_bound, std::memory_order_relaxed);
+            C().cb_slots_unread_skipped.fetch_add(cb_unread, std::memory_order_relaxed);
+            C().cb_mask_unknown.fetch_add(cb_unknown, std::memory_order_relaxed);
             lap(PubBindings);
             in.effects.triangles += triangles;
             ++in.effects.draws;
@@ -1060,6 +1065,9 @@ std::shared_ptr<const SpotViewInput> PublishSpot(const PublishPoint& at, Publish
             Counters& c = C();
             const u64 run = NowNs() - run0;
             u64 steps = 0;
+            c.publish_slot_words_reused.fetch_add(p.slot_reused, std::memory_order_relaxed);
+            c.publish_slot_words_resolved.fetch_add(p.slot_resolved, std::memory_order_relaxed);
+            c.publish_ref_ticks.fetch_add(p.ref_ticks, std::memory_order_relaxed);
             for (u32 ph = PubResourceSet; ph <= PubBindings; ++ph) {
                 c.pub_ns[ph].fetch_add(p.pub_ns[ph], std::memory_order_relaxed);
                 steps += p.pub_ns[ph];
@@ -1249,18 +1257,48 @@ BuildResult BuildSpotPlan(const SpotViewInput& in, ViewPlan& out) {
             return static_cast<size_t>(h ^ (h >> 31));
         }
     };
-    thread_local std::unordered_map<AccKey, u32, AccKeyHash> acc_index;
-    acc_index.clear();
-    u64 raw_accesses = 0;
-    const auto add = [&](const Access& a) {
-        ++raw_accesses;
+    // (r3p12) an open-addressed table (linear probing, power-of-two size, a stamp per slot instead of a clear) in place of std::unordered_map: one probe
+    // compares the key with the access it names; no node allocation per new key
+    struct AccSlot {
+        u32 stamp{}, index{};
+    };
+    thread_local std::vector<AccSlot> table(4096);
+    thread_local u32 stamp = 0;
+    if (++stamp == 0) {
+        std::fill(table.begin(), table.end(), AccSlot{});
+        stamp = 1;
+    }
+    const auto same = [](const Access& x, const Access& a) {
+        return x.resource_id == a.resource_id && x.generation == a.generation && x.offset == a.offset && x.size == a.size && x.rect == a.rect &&
+               x.write == a.write && x.order == a.order;
+    };
+    const auto slot_of = [&](const Access& a) {
         const AccKey k{a.resource_id, a.generation, a.offset, a.size, a.rect.x, a.rect.y, a.rect.w, a.rect.h, a.order, a.write};
-        const auto [it, inserted] = acc_index.try_emplace(k, static_cast<u32>(acc.size()));
-        if (inserted) {
+        const size_t mask = table.size() - 1;
+        size_t i = AccKeyHash{}(k) & mask;
+        while (table[i].stamp == stamp && !same(acc[table[i].index], a)) {
+            i = (i + 1) & mask;
+        }
+        return i;
+    };
+    u64 raw_accesses = 0, add_ticks = 0;
+    const auto add = [&](const Access& a) {
+        const u64 t0 = __builtin_ia32_rdtsc();
+        ++raw_accesses;
+        if ((acc.size() + 1) * 2 > table.size()) { // (grow: re-insert this build's entries)
+            table.assign(table.size() * 2, AccSlot{});
+            for (u32 j = 0; j < acc.size(); ++j) {
+                table[slot_of(acc[j])] = {stamp, j};
+            }
+        }
+        const size_t i = slot_of(a);
+        if (table[i].stamp != stamp) {
+            table[i] = {stamp, static_cast<u32>(acc.size())};
             acc.push_back(a);
         } else {
-            acc[it->second].stage |= a.stage;
+            acc[table[i].index].stage |= a.stage;
         }
+        add_ticks += __builtin_ia32_rdtsc() - t0;
     };
     const auto read = [&](const G::ObjectRef& r, u32 stage, Producer producer, u64 offset = 0, u64 size = ~0ull) {
         if (r.object != 0) {
@@ -1447,6 +1485,7 @@ BuildResult BuildSpotPlan(const SpotViewInput& in, ViewPlan& out) {
     cnt.plan_accesses.fetch_add(acc.size(), std::memory_order_relaxed);
     cnt.plan_constant_bytes.fetch_add(constant_bytes, std::memory_order_relaxed);
     cnt.build_template_draws.fetch_add(cnt_templ, std::memory_order_relaxed);
+    cnt.build_add_ticks.fetch_add(add_ticks, std::memory_order_relaxed);
     cnt.build_template_bindings_remade.fetch_add(cnt_templ_diff, std::memory_order_relaxed);
     return {true, nullptr, static_cast<u32>(in.casters.size())};
 }
@@ -1570,7 +1609,9 @@ nlohmann::json Report() {
                    return j;
                }()},
               {"shared", {{"on", SharedOn()}, {"blocks", v(c.shared_blocks)}, {"build_template_draws", v(c.build_template_draws)},
-                          {"build_template_bindings_remade", v(c.build_template_bindings_remade)}, {"publish_template_casters", v(c.publish_template_casters)}}},
+                          {"build_template_bindings_remade", v(c.build_template_bindings_remade)}, {"publish_template_casters_retired", v(c.publish_template_casters)},
+                          {"build_add_tsc_ticks", v(c.build_add_ticks)}, {"publish_resolve_tsc_ticks", v(c.publish_ref_ticks)},
+                          {"publish_slot_words_reused", v(c.publish_slot_words_reused)}, {"publish_slot_words_resolved", v(c.publish_slot_words_resolved)}}},
               {"cb_slots", {{"mask_on", CbMaskOn()}, {"bound", v(c.cb_slots_bound)}, {"unread_skipped", v(c.cb_slots_unread_skipped)},
                             {"shader_mask_empty_kept_all", v(c.cb_mask_unknown)}}}}},
             {"producer_guest_reads", v(c.guest_read_violations)},
