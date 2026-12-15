@@ -13922,6 +13922,7 @@ struct SpotViewState {
     std::array<std::atomic<u64>, 8> n1_by_class{};
     std::atomic<u64> n1_samples_a{0}, diff_material_n1_boundary{0}, diff_material_n1_unclear{0};
     std::deque<nlohmann::json> n1_samples;
+    std::deque<nlohmann::json> diff_views; ///< (r3p16) the last views with differing draws, per draw (/zpassgen c8.spot_view.verify.diff_views)
     std::atomic<u64> seal_units{0}, seal_blocks{0}, seal_mismatch{0}, seal_late_units{0}, seal_late_mismatch{0}; ///< views whose only differences are the owner-accepted material N+1 version (not mismatched) ///< (r3p10) paired draws whose candidate DescribeNative refused (not ready yet): not a plan difference
     // verify pairing by plan step (the reference's issued steps from Generate's observer): unpaired draws by reason, and the material version census
     std::atomic<u64> paired_draws{0}, pairing_failed{0};
@@ -14534,8 +14535,18 @@ struct SpotViewLegacy {
     bool shared_culled{};
 };
 /// Classifies one paired (reference, candidate) draw. Material ranges are counted for the version census whatever the outcome.
+/// (r3p16) What the last SpotViewClassify on this thread found per differing constant range (for the per-view difference log)
+struct SpotDiffRange {
+    u32 stage{}, slot{};
+    Core::C8::View::N1Class n1{Core::C8::View::N1Class::None};
+    bool matched_newer{false};
+    u64 light{}, published_seq{}, newer_seq{}, newer_epoch{}, begun_at_fill{}, ends_at_fill{};
+    bool fill_scene_thread{false};
+};
+thread_local std::vector<SpotDiffRange> t_diff_ranges;
 const char* SpotViewClassify(const Core::C8::View::SpotViewInput& in, const Core::C8::View::SpotCaster& c, const Core::C8::DrawRecord& a,
                              const Core::C8::DrawRecord& b) {
+    t_diff_ranges.clear();
     namespace CV = Core::C8::View;
     using Core::C8::BindKind;
     SpotViewState& sv = SVS();
@@ -14565,6 +14576,10 @@ const char* SpotViewClassify(const Core::C8::View::SpotViewInput& in, const Core
                         const CV::BufferBytes& blk = in.constants[bb.block];
                         const CV::N1Info info = CV::ClassifyNewerMaterial(in, blk, slot - 2, a.range_hash[range]);
                         n1 = info.version_seq != 0; // (a stored newer version matches the reference's bytes)
+                        t_diff_ranges.push_back({.stage = stage, .slot = slot, .n1 = n1 ? info.cls : CV::N1Class::None, .matched_newer = n1, .light = blk.owner,
+                                                 .published_seq = blk.version, .newer_seq = info.version_seq, .newer_epoch = info.version_epoch,
+                                                 .begun_at_fill = info.begun_at_fill, .ends_at_fill = info.ends_at_fill,
+                                                 .fill_scene_thread = info.scene_thread});
                         if (n1) {
                             const CV::N1Class cls = info.cls == CV::N1Class::Unclear ? CV::N1Class::Unclear : info.cls;
                             if (rank(cls) > rank(worst)) {
@@ -14605,6 +14620,7 @@ const char* SpotViewClassify(const Core::C8::View::SpotViewInput& in, const Core
             any = true;
             material_only = false;
             other = slot == 1 ? "per_object" : slot == 12 ? "resource_set" : (stage == 1 && slot == 8) ? "group" : "inherited";
+            t_diff_ranges.push_back({.stage = stage, .slot = slot});
         }
     }
     if (same) {
@@ -14838,6 +14854,7 @@ void SpotViewVerifyDone(const ParTask& task, Core::C8::PassRecord& ref, bool ref
         sv.pairing_failed.fetch_add(1, std::memory_order_relaxed);
     }
     nlohmann::json classes = nlohmann::json::object(), unpaired = nlohmann::json::array();
+    nlohmann::json diff_draws = nlohmann::json::array(); // (r3p16) per differing draw (at most 24 a view)
     bool mismatched = false, accepted = false;
     const auto note = [&](const char* cls) {
         classes[cls] = classes.value(cls, 0) + 1;
@@ -14891,6 +14908,35 @@ void SpotViewVerifyDone(const ParTask& task, Core::C8::PassRecord& ref, bool ref
                 continue;
             }
             if (const char* cls = SpotViewClassify(in, in.casters[plan.draws[i].caster], ref.draws[r->second], cand.draws[i]); cls != nullptr) {
+                // (r3p16) the per-view difference log: which casters differ, why, and for a material difference the block, versions and fill position
+                if (diff_draws.size() < 24) {
+                    const CV::SpotCaster& dc = in.casters[plan.draws[i].caster];
+                    Core::C8::PassRecord pa, pb;
+                    pa.draws.assign(1, ref.draws[r->second]), pb.draws.assign(1, cand.draws[i]);
+                    pa.draws[0].ordinal = pb.draws[0].ordinal = 0;
+                    pb.draws[0].frame = pa.draws[0].frame, pb.draws[0].view = pa.draws[0].view, pb.draws[0].epoch = pa.draws[0].epoch;
+                    pb.draws[0].pass_index = pa.draws[0].pass_index;
+                    const Core::C8::Mismatch m = Core::C8::Compare(pa, pb);
+                    nlohmann::json ranges = nlohmann::json::array();
+                    for (const SpotDiffRange& dr : t_diff_ranges) {
+                        nlohmann::json rj = {{"stage", dr.stage}, {"slot", dr.slot}};
+                        if (dr.slot == 2 || dr.slot == 3) {
+                            rj["material_light"] = fmt::format("{:#x}", dr.light);
+                            rj["published_version_seq"] = dr.published_seq;
+                            rj["reference_matches_newer_version"] = dr.matched_newer;
+                            if (dr.matched_newer) {
+                                rj["n1_class"] = CV::N1ClassName(dr.n1);
+                                rj["newer_version_seq"] = dr.newer_seq, rj["newer_version_epoch"] = dr.newer_epoch;
+                                rj["begins_at_fill"] = dr.begun_at_fill, rj["ends_at_fill"] = dr.ends_at_fill, rj["fill_on_scene_draw_thread"] = dr.fill_scene_thread;
+                            }
+                        }
+                        ranges.push_back(std::move(rj));
+                    }
+                    diff_draws.push_back({{"cand_ordinal", i}, {"step", dc.step}, {"batch", dc.batch}, {"kind", dc.kind}, {"triangles", dc.triangles},
+                                          {"alpha_test", dc.alpha_test}, {"material_id", dc.material_id}, {"class", cls},
+                                          {"first_field", m ? m.field : "content"}, {"ranges", std::move(ranges)},
+                                          {"vs_same", ref.draws[r->second].vs == cand.draws[i].vs}, {"ps_same", ref.draws[r->second].ps == cand.draws[i].ps}});
+                }
                 // owner decision (15 Dec 2026): "Keep the frame's own published material version." A draw whose only difference is the legacy reference
                 // binding the next frame's material version is an accepted deviation: counted raw (material_n1_version), not a mismatch
                 if (std::strcmp(cls, "material_n1") == 0) {
@@ -14929,6 +14975,15 @@ void SpotViewVerifyDone(const ParTask& task, Core::C8::PassRecord& ref, bool ref
         mismatched = static_cast<bool>(first);
     }
     (mismatched ? sv.verify_mismatched : accepted ? sv.verify_equal_accepted_deviation : sv.verify_equal).fetch_add(1, std::memory_order_relaxed);
+    if (!diff_draws.empty() || !unpaired.empty()) { // (r3p16) the difference log, joinable by frame / seq with the outcheck and AO checks
+        std::scoped_lock lock{sv.mutex};
+        sv.diff_views.push_back({{"frame", in.version.frame}, {"seq", in.version.seq}, {"material_epoch", in.version.material_epoch},
+                                 {"verify_frame", task.view_oc_verify_frame}, {"mismatched", mismatched}, {"accepted_only", !mismatched && accepted},
+                                 {"draws", diff_draws}, {"unpaired", unpaired}, {"only_ref", only_ref.size()}, {"only_cand", only_cand.size()}});
+        while (sv.diff_views.size() > 64) {
+            sv.diff_views.pop_front();
+        }
+    }
     if (vnote != nullptr) {
         vnote->done = pairing_ok;
     }
@@ -15359,6 +15414,7 @@ nlohmann::json SpotViewReport() {
                              j["store"] = Core::C8::View::MaterialBoundaryReport();
                              return j;
                          }()},
+                        {"diff_views", [&] { std::scoped_lock lock{sv.mutex}; return nlohmann::json(sv.diff_views); }()},
                         {"seal_check", {{"units", v(sv.seal_units)}, {"blocks", v(sv.seal_blocks)}, {"mismatch_must_be_0", v(sv.seal_mismatch)},
                                         {"late_units", v(sv.seal_late_units)}, {"late_mismatch_must_be_0", v(sv.seal_late_mismatch)}}},
                         {"raw_differences", {{"material_n1_version", v(sv.diff_material_n1)}, {"material_other", v(sv.diff_material_other)},

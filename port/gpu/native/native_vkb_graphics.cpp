@@ -43,6 +43,7 @@
 #include "common/thread.h"
 #include "tlg_settings.h"
 #include <deque>
+#include <immintrin.h>
 #include <map>
 #include <filesystem>
 #include "common/path_util.h"
@@ -177,12 +178,8 @@ inline u64 ObjectClass(u64 object) {
 /// r3g7: inside a C8 unit (UnitValidation open on this thread): the per-stage worker timers below run (Bench draw_* phases)
 thread_local u32 t_in_unit = 0;
 struct UnitTimer {
-    explicit UnitTimer(Core::C8::Bench::Phase p) : phase(p), t0(t_in_unit != 0 ? NowSteadyNs() : 0) {}
-    ~UnitTimer() {
-        if (t0 != 0) {
-            Core::C8::Bench::Add(phase, NowSteadyNs() - t0);
-        }
-    }
+    explicit UnitTimer(Core::C8::Bench::Phase p) : phase(p), t0(t_in_unit != 0 ? __rdtsc() : 0) {} // r3g14: TSC (steady_clock is a slow call under Wine)
+    ~UnitTimer();
     static u64 NowSteadyNs() {
         return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
     }
@@ -192,6 +189,37 @@ struct UnitTimer {
     u64 t0;
 };
 using BP = Core::C8::Bench::Phase;
+/// r3g14: TSC sub-counters of PortResolver::Resolve (a steady_clock read costs far more than rdtsc under Wine); converted to ns at report time from one
+/// calibration (TSC against steady_clock since the first use)
+inline u64 Tsc() {
+    return __rdtsc();
+}
+enum class RT : u8 { VariantKey, VariantMiss, Flat, Probe, Shard, Recheck, Copy, Fresh, Arena, Elements, Overhead, Count };
+constexpr const char* RTNames[] = {"variant_key_and_lookup", "variant_miss_checks", "flat_layouts", "unit_table_probe", "process_cache_lookup",
+                                   "rename_recheck_reads", "object_copy", "freshness_compare", "port_draw_arena", "elements", "timer_overhead"};
+static_assert(std::size(RTNames) == static_cast<size_t>(RT::Count));
+std::array<std::atomic<u64>, static_cast<size_t>(RT::Count)> c_rt_ticks{};
+std::atomic<u64> c_rt_units{0}, c_rt_draws{0};
+thread_local std::array<u64, static_cast<size_t>(RT::Count)> t_rt{}; ///< (this thread's, flushed per unit)
+thread_local u64 t_rt_draws = 0;
+inline void RtAdd(RT k, u64 ticks) {
+    t_rt[static_cast<size_t>(k)] += ticks;
+}
+double TscNsPerTick() {
+    static std::atomic<double> fixed{0.0}; // (fixed once a few seconds of TSC passed: later calls read no clock)
+    if (const double f = fixed.load(std::memory_order_relaxed); f != 0.0) {
+        return f;
+    }
+    static const u64 tsc0 = Tsc();
+    static const auto wall0 = std::chrono::steady_clock::now();
+    const u64 dt = Tsc() - tsc0;
+    const double ns = static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - wall0).count());
+    const double r = dt > 1000000 ? ns / static_cast<double>(dt) : 0.0;
+    if (ns > 3e9 && r != 0.0) {
+        fixed.store(r, std::memory_order_relaxed);
+    }
+    return r;
+}
 using ReadSite = Core::C8::Reads::SiteScope;
 using RS = Core::C8::Reads::Site;
 /// r3g5 H1: the native_draw.cpp readers, one note per call that names an object (they read engine objects inside, not instrumented there)
@@ -313,12 +341,14 @@ struct PortUnit {
     };
     std::unordered_map<u64, std::vector<VariantEntry>> variants;
     std::unordered_map<u64, u64> classes; ///< r3g13: a shader resource object's class (ObjectClassMemo: what of it the variant depends on), once per unit
+    std::deque<PortDraw> draws; ///< r3g14: the unit's PortDraws (arena: desc.port aliases the unit's own shared_ptr, no allocation per draw)
+    u64 resolved{}, variant_hits{}; ///< (flushed to the process counters when the resolver goes)
 };
 struct PortDraw {
-    std::shared_ptr<const PortUnit> unit;
+    const PortUnit* unit{}; ///< r3g14: the unit that owns this draw (desc.port shares the unit's lifetime: the PortDraws live in the unit's arena)
     const void* variant{};                                ///< the plain Variant (never destroyed)
     u64 key{};
-    std::vector<Core::NativeDraw::VertexElement> elements; ///< per fetch attribute, as DecodeFromDesc decodes it
+    const std::vector<Core::NativeDraw::VertexElement>* elements{}; ///< per fetch attribute, as DecodeFromDesc decodes it (the unit's element cache; null: none)
     /// r3g9: per stage (0 vertex, 1 pixel) with flat user data, its layout built at publication by BuildFlatFromDesc (the shader object and the slot objects
     /// read then); BindStage's flat walk reads it instead of building st.live
     std::array<std::shared_ptr<const Core::NativeDraw::UserLayout>, 2> flat;
@@ -3005,7 +3035,7 @@ bool DecodeFromDesc(const DrawDesc& in, const Variant& v, Decoded& d, NativeWhy&
         const u64 layout = GuardedObject(in.input_layout);
         for (u32 i = 0; i < v.attributes.size(); ++i) {
             Core::NativeDraw::VertexElement e{};
-            const bool found = port != nullptr ? i < port->elements.size() && (e = port->elements[i], true)
+            const bool found = port != nullptr ? port->elements != nullptr && i < port->elements->size() && (e = (*port->elements)[i], true)
                                                : v.attributes[i].cls == Source::Class::Slot && layout != 0 &&
                                                      Nd::VertexElementFrom(layout, v.attributes[i].slot, table.data(), in.vertex_count, e);
             if (!found) {
@@ -6524,6 +6554,22 @@ bool DrawNativeRt(const DrawDesc& desc, Site site) {
 }
 } // namespace
 
+UnitTimer::~UnitTimer() {
+    if (t0 != 0) {
+        Core::C8::Bench::Add(phase, static_cast<u64>(static_cast<double>(__rdtsc() - t0) * TscNsPerTick()));
+    }
+}
+nlohmann::json ResolveTscReport() {
+    const double npt = TscNsPerTick();
+    const u64 units = c_rt_units.load(std::memory_order_relaxed), draws = c_rt_draws.load(std::memory_order_relaxed);
+    nlohmann::json per = nlohmann::json::object();
+    for (size_t i = 0; i < c_rt_ticks.size(); ++i) {
+        const double total_ns = static_cast<double>(c_rt_ticks[i].load(std::memory_order_relaxed)) * npt;
+        per[RTNames[i]] = {{"us_per_unit", units ? total_ns / 1000.0 / static_cast<double>(units) : 0.0}, {"ns_per_draw", draws ? total_ns / static_cast<double>(draws) : 0.0}};
+    }
+    return {{"units", units}, {"draws", draws}, {"ns_per_tick", npt}, {"by_part", per},
+            {"note", "fresh = the whole reference walk (probe, process cache, recheck and copy are inside it and also listed apart)"}};
+}
 nlohmann::json PortReport() {
     nlohmann::json refused = nlohmann::json::object();
     for (size_t i = 0; i < c_port_refused.size(); ++i) {
@@ -6535,7 +6581,7 @@ nlohmann::json PortReport() {
             {"draws", c_port_draws.load(std::memory_order_relaxed)}, {"word_misses", c_port_miss.load(std::memory_order_relaxed)},
             {"variant_gone", c_port_variant_gone.load(std::memory_order_relaxed)}, {"refused_at_resolve", refused},
             {"object_cache_hits", c_port_cache_hits.load(std::memory_order_relaxed)}, {"object_recopied", c_port_cache_recopied.load(std::memory_order_relaxed)},
-            {"elements_hits", c_port_elements_hits.load(std::memory_order_relaxed)}, {"variant_hits", c_port_variant_hits.load(std::memory_order_relaxed)},
+            {"elements_hits", c_port_elements_hits.load(std::memory_order_relaxed)}, {"resolve_tsc", ResolveTscReport()}, {"variant_hits", c_port_variant_hits.load(std::memory_order_relaxed)},
             {"variant_misses", c_port_variant_misses.load(std::memory_order_relaxed)}, {"sampler_gen_only_accepted", c_port_sampler_gen_only.load(std::memory_order_relaxed)}, {"flat_stages_resolved", c_port_flat_resolved.load(std::memory_order_relaxed)}, {"flat_stages_bound", c_port_flat_bound.load(std::memory_order_relaxed)}};
 }
 nlohmann::json NativePathReport() {
@@ -6575,7 +6621,25 @@ bool PortHandlesOn() {
     return on;
 }
 PortResolver::PortResolver() : unit_(std::make_shared<PortUnit>()) {}
-PortResolver::~PortResolver() = default;
+PortResolver::~PortResolver() { // r3g14: this unit's counters and this thread's sub-counters, once
+    c_port_resolved.fetch_add(unit_->resolved, std::memory_order_relaxed);
+    c_port_variant_hits.fetch_add(unit_->variant_hits, std::memory_order_relaxed);
+    if (t_rt_draws == 0) {
+        return;
+    }
+    const double npt = TscNsPerTick();
+    const auto ns = [&](RT k) { return static_cast<u64>(static_cast<double>(t_rt[static_cast<size_t>(k)]) * npt); };
+    Core::C8::Bench::Add(BP::ResolveVariant, ns(RT::VariantKey) + ns(RT::VariantMiss));
+    Core::C8::Bench::Add(BP::ResolveCopy, ns(RT::Fresh));
+    Core::C8::Bench::Add(BP::ResolveRest, ns(RT::Flat) + ns(RT::Arena) + ns(RT::Elements));
+    for (size_t i = 0; i < t_rt.size(); ++i) {
+        c_rt_ticks[i].fetch_add(t_rt[i], std::memory_order_relaxed);
+        t_rt[i] = 0;
+    }
+    c_rt_units.fetch_add(1, std::memory_order_relaxed);
+    c_rt_draws.fetch_add(t_rt_draws, std::memory_order_relaxed);
+    t_rt_draws = 0;
+}
 u32 PortResolver::Objects() const {
     return static_cast<u32>(unit_->index.size());
 }
@@ -6596,23 +6660,44 @@ std::shared_ptr<const PortObject> PortObjectFor(u64 object, PortKind kind) {
     // buffer view carries for its buffer)
     const bool buffer = kind == PortKind::Buffer, mutable_words = buffer || kind == PortKind::View;
     u64 rename = 0, address = 0;
+    u64 t = Tsc();
     if (mutable_words) {
         const u64 a = buffer ? 0x60 : 0x74, r = buffer ? 0x160 : 0x7c;
         Core::C8::Reads::Note(object + a, Core::C8::Reads::Reader::GraphicsRaw);
         std::memcpy(&address, reinterpret_cast<const void*>(object + a), 8);
         std::memcpy(&rename, reinterpret_cast<const void*>(object + r), 8);
     }
+    {
+        const u64 t2 = Tsc();
+        RtAdd(RT::Recheck, t2 - t);
+        t = t2;
+    }
+    const auto valid = [&](const PortObject& o) { return o.gen == gen && o.words.size() >= size && (!mutable_words || (o.rename == rename && o.address == address)); };
+    // r3g14: this thread's front cache (direct-mapped): no shard lock when the object was seen on this thread and still holds
+    thread_local std::array<std::shared_ptr<const PortObject>, 8192> front;
+    std::shared_ptr<const PortObject>& f = front[((object >> 4) * 0x9e3779b97f4a7c15ull) >> 51];
+    if (f && f->object == object && valid(*f)) {
+        RtAdd(RT::Shard, Tsc() - t);
+        c_port_cache_hits.fetch_add(1, std::memory_order_relaxed);
+        return f;
+    }
     PortObjShard& shard = g_port_objs[(object >> 4) & 15];
     {
         std::scoped_lock lock{shard.m};
         if (const auto it = shard.map.find(object); it != shard.map.end()) {
-            const PortObject& o = *it->second;
-            if (o.gen == gen && o.words.size() >= size && (!mutable_words || (o.rename == rename && o.address == address))) {
+            if (valid(*it->second)) {
                 c_port_cache_hits.fetch_add(1, std::memory_order_relaxed);
+                f = it->second;
+                RtAdd(RT::Shard, Tsc() - t);
                 return it->second;
             }
             c_port_cache_recopied.fetch_add(1, std::memory_order_relaxed);
         }
+    }
+    {
+        const u64 t2 = Tsc();
+        RtAdd(RT::Shard, t2 - t);
+        t = t2;
     }
     if (kind == PortKind::Layout) { // (its elements: count at + 0x430, 0x20 bytes each from + 0x38)
         u32 count = 0;
@@ -6629,11 +6714,13 @@ std::shared_ptr<const PortObject> PortObjectFor(u64 object, PortKind kind) {
     std::memcpy(o->words.data(), reinterpret_cast<const void*>(object), size);
     std::memcpy(&o->id, o->words.data() + 0x10, 8);
     c_port_objects.fetch_add(1, std::memory_order_relaxed);
+    f = o;
     std::scoped_lock lock{shard.m};
     if (shard.map.size() > (1u << 16)) {
         shard.map.clear(); // (bounded: objects that died stay until here)
     }
     shard.map[object] = o;
+    RtAdd(RT::Copy, Tsc() - t);
     return o;
 }
 } // namespace
@@ -6652,8 +6739,8 @@ bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
         return refuse(NativeWhy::Unsupported);
     }
     PortUnit& unit = *unit_;
-    const auto now = [] { return UnitTimer::NowSteadyNs(); };
-    u64 t0 = now();
+    u64 t0 = Tsc();
+    ++t_rt_draws;
     // the checks and the variant: CheckDescNative with the unit's memo (each distinct object validated once), then the per-thread variant cache keyed by
     // the description's words (shaders, fetch, layout, fixed state, targets, shader resource classes): the graphics mutex only on a miss
     // r3g12: the variant per unit by the description's words (no read); on a miss the checks and NativeLookup with the unit memo, freshness left to the
@@ -6686,6 +6773,7 @@ bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
     for (const u64 x : vw) {
         vh = (vh ^ x) * 0x100000001b3ull;
     }
+    u64 tm = 0; ///< (the miss path's ticks, apart)
     const PortUnit::VariantEntry* ve = nullptr;
     if (const auto it = unit.variants.find(vh); it != unit.variants.end()) {
         for (const auto& e : it->second) {
@@ -6696,6 +6784,7 @@ bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
         }
     }
     if (ve == nullptr) {
+        tm = Tsc();
         c_port_variant_misses.fetch_add(1, std::memory_order_relaxed);
         if (!unit.memo) {
             auto m = std::make_shared<UnitMemo>();
@@ -6724,17 +6813,18 @@ bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
         auto& bucket = unit.variants[vh];
         bucket.push_back(std::move(e));
         ve = &bucket.back();
+        tm = Tsc() - tm;
+        RtAdd(RT::VariantMiss, tm);
     } else {
-        c_port_variant_hits.fetch_add(1, std::memory_order_relaxed);
+        ++unit.variant_hits;
     }
+    u64 t1 = Tsc();
+    RtAdd(RT::VariantKey, t1 - t0 - tm);
     if (ve->refused != NativeWhy::Count) {
-        Core::C8::Bench::Add(BP::ResolveVariant, now() - t0);
         return refuse(ve->refused);
     }
     Variant* const v = const_cast<Variant*>(static_cast<const Variant*>(ve->variant));
     const u64 key = ve->key;
-    u64 t1 = now();
-    Core::C8::Bench::Add(BP::ResolveVariant, t1 - t0);
     // r3g9: a flat stage's user data layout is built here, once, from the description (as BindStage would build it at every bind)
     std::array<std::shared_ptr<const Core::NativeDraw::UserLayout>, 2> flat{};
     for (const Stage* st : {&v->vs, &v->ps}) {
@@ -6752,7 +6842,8 @@ bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
         flat[st->index & 1] = std::move(layout);
         c_port_flat_resolved.fetch_add(1, std::memory_order_relaxed);
     }
-    u64 t2 = now();
+    u64 t2 = Tsc();
+    RtAdd(RT::Flat, t2 - t1);
     bool ok = true;
     NativeWhy stale = NativeWhy::Count;
     const auto find_ref = [&](u64 object) -> std::pair<u64, const PortObject*>& {
@@ -6768,7 +6859,9 @@ bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
         if (object == 0) {
             return nullptr;
         }
+        const u64 tp = Tsc();
         auto& slot = find_ref(object);
+        RtAdd(RT::Probe, Tsc() - tp);
         if (slot.first == object && (kind != PortKind::Layout || slot.second->words.size() >= PortLayoutMin)) {
             return slot.second; // (this unit resolved it already: no lookup, no read)
         }
@@ -6840,16 +6933,19 @@ bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
             checked(b.cb.buffer, PortKind::Buffer);
         }
     }
-    u64 t3 = now();
-    Core::C8::Bench::Add(BP::ResolveCopy, t3 - t2);
+    u64 t3 = Tsc();
+    RtAdd(RT::Fresh, t3 - t2); // (the reference walk and freshness compares; the probe / process cache / recheck / copy ticks inside it are also counted apart)
     if (!ok) {
         return refuse(NativeWhy::Unsupported);
     }
     if (stale != NativeWhy::Count) {
         return refuse(stale);
     }
-    auto pd = std::make_shared<PortDraw>();
-    pd->unit = unit_, pd->variant = v, pd->key = key, pd->flat = std::move(flat);
+    PortDraw& pdr = unit.draws.emplace_back(); // r3g14: the unit's arena (desc.port aliases the unit's shared_ptr: one atomic increment, no allocation)
+    PortDraw* const pd = &pdr;
+    pd->unit = &unit, pd->variant = v, pd->key = key, pd->flat = std::move(flat);
+    u64 t4 = Tsc();
+    RtAdd(RT::Arena, t4 - t3);
     if (!v->attributes.empty()) { // the input elements, as DecodeFromDesc decodes them: once per (variant, layout, vertex table) in the unit
         thread_local std::vector<u64> ek;
         ek.assign({reinterpret_cast<u64>(v), desc.input_layout, desc.vertex_count});
@@ -6857,9 +6953,10 @@ bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
             ek.push_back(desc.vertex[i].buffer.object), ek.push_back(u64{desc.vertex[i].slot} << 48 | u64{desc.vertex[i].stride} << 32 | desc.vertex[i].offset);
         }
         if (const auto it = unit.elements.find(ek); it != unit.elements.end()) {
-            pd->elements = it->second;
+            pd->elements = &it->second;
             c_port_elements_hits.fetch_add(1, std::memory_order_relaxed);
         } else {
+            std::vector<Core::NativeDraw::VertexElement> elements;
             std::array<Core::NativeDraw::VertexSlot, 2> table{};
             for (u32 i = 0; i < static_cast<u32>(desc.vertex_count); ++i) {
                 table[i] = {.slot = desc.vertex[i].slot, .buffer = GuardedObject(desc.vertex[i].buffer.object), .offset = desc.vertex[i].offset, .stride = desc.vertex[i].stride};
@@ -6868,16 +6965,19 @@ bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
             for (u32 i = 0; i < v->attributes.size(); ++i) {
                 Core::NativeDraw::VertexElement e{};
                 if (!(v->attributes[i].cls == Source::Class::Slot && layout != 0 && Nd::VertexElementFrom(layout, v->attributes[i].slot, table.data(), desc.vertex_count, e))) {
+                    unit.draws.pop_back();
                     return refuse(NativeWhy::SlotMissing);
                 }
-                pd->elements.push_back(e);
+                elements.push_back(e);
             }
-            unit.elements.emplace(ek, pd->elements);
+            pd->elements = &unit.elements.emplace(ek, std::move(elements)).first->second;
         }
     }
-    desc.port = std::move(pd);
-    c_port_resolved.fetch_add(1, std::memory_order_relaxed);
-    Core::C8::Bench::Add(BP::ResolveRest, (t2 - t1) + (now() - t3));
+    desc.port = std::shared_ptr<const PortDraw>(unit_, pd);
+    ++unit.resolved;
+    const u64 t5 = Tsc();
+    RtAdd(RT::Elements, t5 - t4);
+    RtAdd(RT::Overhead, 2 * (Tsc() - t5)); // (about one rdtsc pair per counter: the timers' own cost, estimated)
     return true;
 }
 u64 ConstBlockHash(std::span<const u8> bytes) { // (OwnedSlice's hash: changing it changes nothing bound, only which blocks dedupe)
