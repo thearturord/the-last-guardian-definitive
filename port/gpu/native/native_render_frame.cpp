@@ -1159,7 +1159,20 @@ u64 PS4_SYSV_ABI ShadowAtlas(GuestHooks::MidContext* c) {
                     W<u8>(ctx + 0x44d8, 1);
                     const u32 leaf_mode = SpotLeafMode();
                     u32 native_leaves = 0;
-                    if (leaf_mode == 1 && NativeAtlasClear(dsv, one)) {
+                    bool own_clear = false;
+                    if (slot == 0 && Core::NativeZPassGen::SpotClearOwnable()) { // milestone 3: the slot task owns the clear (and there is no decompress)
+                        const u64 id = R<u64>(dsv + 0x10);
+                        if (Core::Vkb::ViewFormat(id) == vk::Format::eUndefined) {
+                            Core::NativeDevice::NoteView(Core::NativeDevice::Kind::DepthStencilView, dsv, dsv + 0x40);
+                        }
+                        if (Core::Vkb::ViewFormat(id) != vk::Format::eUndefined) {
+                            Core::NativeZPassGen::ArmSpotClear(id, one);
+                            own_clear = true;
+                            native_leaves |= 3;
+                        }
+                    }
+                    if (own_clear) {
+                    } else if (leaf_mode == 1 && NativeAtlasClear(dsv, one)) {
                         native_leaves |= 1;
                         leaf_clear_native.fetch_add(1, std::memory_order_relaxed);
                     } else if (leaf_mode == 2) {
@@ -1174,7 +1187,7 @@ u64 PS4_SYSV_ABI ShadowAtlas(GuestHooks::MidContext* c) {
                         }
                         reinterpret_cast<ClearDepthFn>(Global(ClearDepthStencil))(R<u64>(rd + 0x2d8), dsv, 1, 0, one);
                     }
-                    if (leaf_mode == 1) {
+                    if (leaf_mode == 1 || own_clear) {
                         native_leaves |= 2; // (the decompress after the pass: decided now, so the hand-over can count it)
                     }
                     if (R<u32>(view + 0x480) != 0) {
@@ -1196,7 +1209,15 @@ u64 PS4_SYSV_ABI ShadowAtlas(GuestHooks::MidContext* c) {
                             reinterpret_cast<Call2>(Global(DrawZPass))(rd, pass);
                             t_spot_native_leaves = 0;
                         }
+                        if (own_clear) {
+                            (void)Core::NativeZPassGen::DisarmSpotClear(); // (consumed by the hand-over or the inline path; else counted lost)
+                            own_clear = false;
+                        }
                         atlas_zpasses.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if (own_clear) { // (armed but the z-pass was not drawn: nothing consumed it; the clear is still owed to the slot: made here as before)
+                        (void)Core::NativeZPassGen::DisarmSpotClear(false);
+                        reinterpret_cast<ClearDepthFn>(Global(ClearDepthStencil))(R<u64>(rd + 0x2d8), dsv, 1, 0, one);
                     }
                     if ((native_leaves & 2) != 0) {
                         leaf_decompress_native.fetch_add(1, std::memory_order_relaxed); // (the engine's call would be skipped by its hook)

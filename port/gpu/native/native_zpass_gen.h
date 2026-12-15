@@ -24,6 +24,11 @@ namespace Core::NativeZPassGen {
 [[nodiscard]] bool Enabled();
 /// `DrawZPass(render_device, desc)` was entered. Returns true when the pass is done (generated, or run by the loop through `original_loop`, the hook's original entry) and the
 /// hooked function must be skipped, false when nothing was done (the view type is not handled: the engine's loop runs).
+/// milestone 3 (TLG_C8_VIEW_OWN_CLEAR=1, default off): A4h hands slot 0's atlas clear to the slot's task instead of clearing it itself. Ownable: the switch, the
+/// generator on, S1 on and the engine's PS4 work skipped. Arm before the slot's DrawZPass; Disarm after it (true: never consumed, counted as lost).
+bool SpotClearOwnable();
+void ArmSpotClear(u64 view_id, float depth);
+bool DisarmSpotClear(bool count_lost = true);
 bool HandlePass(u64 render_device, u64 desc, u64 original_loop);
 /// note 107 census (debug, TLG_VKB_ZPASS_CENSUS=1): the Z pass about to run, scanned read only; `draws` / `ns` the engine loop's draws and time (counted by the caller)
 [[nodiscard]] bool ZPassCensusOn();

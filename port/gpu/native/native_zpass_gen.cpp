@@ -13344,8 +13344,27 @@ constexpr u32 ParSlots = 8; // (2026-12-02: 4 -> 8, room for the G-buffer chunks
 constexpr size_t ParRdBytes = 0x11000;
 constexpr u32 ParRdMaxList = static_cast<u32>((ParRdBytes - 0x10988) / 0x18) - 1;
 constexpr u64 ParArenaMin = 64 << 10, ParArenaMax = 2 << 20;
+// milestone 3: the slot-0 atlas clear handed from A4h to the slot task (see SpotClearNow / ParKick)
+struct SpotPendingClear {
+    bool pending{false};
+    u64 view_id{};
+    float depth{1.0f};
+};
+thread_local SpotPendingClear t_spot_clear;
+struct OwnClearStats {
+    std::atomic<u64> armed{0}, handed_to_task{0}, render_thread{0}, render_thread_refused{0}, lost{0}, worker{0}, worker_refused{0};
+};
+OwnClearStats& OCS() {
+    static OwnClearStats s;
+    return s;
+}
 struct ParTask {
     u64 rd{}, desc{};
+    // milestone 3 (TLG_C8_VIEW_OWN_CLEAR=1): the slot's atlas clear, handed over by A4h with the task: the worker makes it first, for whichever path then
+    // draws the slot (native unit, legacy fallback, verify / outcheck reference)
+    bool own_clear{false};
+    u64 own_clear_view{};
+    float own_clear_depth{1.0f};
     u32 kind{0}; // 0 a shadow cascade (Z pass), 1 a G-buffer pass
     u64 mode{}, list{}, args{}, flags{}, query_mode{};
     u32 view{}, slot{};
@@ -15330,6 +15349,9 @@ nlohmann::json SpotViewReport() {
     namespace Gr = Core::C8::Graph;
     SpotViewState& sv = SVS();
     const auto v = [](const std::atomic<u64>& a) { return a.load(std::memory_order_relaxed); };
+    const nlohmann::json own_clear = {{"armed", v(OCS().armed)}, {"handed_to_task", v(OCS().handed_to_task)}, {"worker_cleared", v(OCS().worker)},
+                                      {"worker_refused_must_be_0", v(OCS().worker_refused)}, {"render_thread_cleared", v(OCS().render_thread)},
+                                      {"render_thread_refused_must_be_0", v(OCS().render_thread_refused)}, {"lost_must_be_0", v(OCS().lost)}};
     nlohmann::json declare_refused = nlohmann::json::object(), record = nlohmann::json::object();
     for (u32 i = 0; i < sv.declare_refused.size(); ++i) {
         if (v(sv.declare_refused[i]) != 0) {
@@ -15348,7 +15370,7 @@ nlohmann::json SpotViewReport() {
             samples.push_back(j);
         }
     }
-    return {{"on", Core::C8::View::On()},
+    return {{"on", Core::C8::View::On()}, {"own_clear", own_clear},
             {"kick", {{"kicks", v(sv.kicks)}, {"cached_or_border", v(sv.cached_or_border)}, {"scan_declined", v(sv.scan_declined)}, {"no_frame_data", v(sv.no_frame_data)}, {"published", v(sv.published)},
                       {"refused_publish", v(sv.refused_publish)}, {"empty", v(sv.empty)}, {"build_failed", v(sv.build_failed)},
                       {"builder_guest_reads_must_be_0", v(sv.builder_guest_reads)}, {"declared", v(sv.declared)}, {"declare_refused", declare_refused}}},
@@ -15493,6 +15515,11 @@ void ParWork(ParTask& task, u32 index) {
     if (task.kind == 1) {
         ParWorkG(task, index);
         return;
+    }
+    if (task.own_clear) { // milestone 3: the slot's atlas clear, owned by this task: first in its placeholder, before every path that draws the slot
+        const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue};
+        const bool ok = Core::Vkb::ClearDepthStencil(task.own_clear_view, 1, task.own_clear_depth, 0);
+        (ok ? OCS().worker : OCS().worker_refused).fetch_add(1, std::memory_order_relaxed);
     }
     // C8 rev3 (S1 spot view): the pilot records the published plan through the graph; false: the legacy run below takes the whole view (once)
     if (task.view_mode == 2 && task.view_input != nullptr && SpotViewPilot(task, index)) {
@@ -16604,6 +16631,17 @@ bool ParKickG(u64 rd, u64 mode, u64 list, u64 args, u64 flags, u64 query_mode) {
     }
     return true;
 }
+// ------------------------------------------------------------------------------------------------- milestone 3: the slot-0 atlas clear owned by the slot task
+/// The render thread, the pass not handed over: the clear now, in stream order before any inline drawing of the slot
+void SpotClearNow() {
+    if (!t_spot_clear.pending) {
+        return;
+    }
+    t_spot_clear.pending = false;
+    const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue}; // issue 74, as the B11 hook's clear
+    const bool ok = Core::Vkb::ClearDepthStencil(t_spot_clear.view_id, 1, t_spot_clear.depth, 0);
+    (ok ? OCS().render_thread : OCS().render_thread_refused).fetch_add(1, std::memory_order_relaxed);
+}
 /// The engine's thread: hand the pass to the worker. False: nothing done (the caller runs the pass as before).
 bool ParKick(u64 rd, u64 desc, u32 view) {
     ParState& ps = PS();
@@ -16746,14 +16784,38 @@ bool ParKick(u64 rd, u64 desc, u32 view) {
         task.view_oc_keep_legacy = view_task.view_oc_keep_legacy;
         task.view_verify = view_task.view_verify;
     }
+    if (t_spot_clear.pending) { // milestone 3: the clear goes with the task (the worker makes it first, in this placeholder)
+        task.own_clear = true, task.own_clear_view = t_spot_clear.view_id, task.own_clear_depth = t_spot_clear.depth;
+        t_spot_clear.pending = false;
+        OCS().handed_to_task.fetch_add(1, std::memory_order_relaxed);
+    }
     ParSend(task);
     return true;
 }
 } // namespace
 
+bool SpotClearOwnable() {
+    static const bool sw = [] { const char* e = std::getenv("TLG_C8_VIEW_OWN_CLEAR"); return e != nullptr && e[0] == '1'; }();
+    return sw && Cfg().on && Core::C8::View::On() && Core::Vkb::SkipEnginePs4();
+}
+void ArmSpotClear(u64 view_id, float depth) {
+    t_spot_clear = {.pending = true, .view_id = view_id, .depth = depth};
+    OCS().armed.fetch_add(1, std::memory_order_relaxed);
+}
+bool DisarmSpotClear(bool count_lost) {
+    if (!t_spot_clear.pending) {
+        return false;
+    }
+    t_spot_clear.pending = false; // (never consumed: the slot was drawn without it; counted, must stay 0)
+    if (count_lost) {
+        OCS().lost.fetch_add(1, std::memory_order_relaxed);
+    }
+    return true;
+}
 bool HandlePass(u64 render_device, u64 desc, u64 original_loop) {
     const Config& cfg = Cfg();
     if (!cfg.on || original_loop == 0) {
+        SpotClearNow(); // milestone 3 (before the engine's loop draws the slot)
         return false;
     }
     using Loop = void(PS4_SYSV_ABI*)(u64, u64);
@@ -16764,9 +16826,10 @@ bool HandlePass(u64 render_device, u64 desc, u64 original_loop) {
         } va{desc, 0xffffffffu};
         if (NativeDraw::GuardedCall([](void* p) { auto* v = static_cast<ViewArgs*>(p); v->view = static_cast<u32>(R<u64>(v->desc + 8)); }, &va) && (va.view == 1 || va.view == 2) &&
             cfg.views[va.view] && ParKick(render_device, desc, va.view)) {
-            return true;
+            return true; // (a pending slot-0 clear went with the task: ParKick hands it over at its ParSend)
         }
     }
+    SpotClearNow(); // milestone 3: the pass is drawn here or by the engine's loop: the clear first
     State& s = S();
     Plan plan;
     ScanArgs scan_args{&plan, render_device, desc, &s.table};
