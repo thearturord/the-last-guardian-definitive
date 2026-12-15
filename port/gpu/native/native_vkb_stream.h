@@ -532,6 +532,19 @@ struct Target {
     u32 poison_first{}, poison_count{};
     u32 label{}; ///< C8f: the caller's name for the target (reported with its differences; the tile cull: its UAV index)
 };
+/// C8 rev. 3 verification (native_c8_verify): one image plane of a compared check, handed to Meta::tolerant on the compare thread (pointers valid during the call)
+struct Meta;
+struct PlaneView {
+    const Meta* meta{};
+    u64 view_id{};
+    u32 format{};   ///< VkFormat of the plane's image (a depth-stencil image: the depth plane carries it, the stencil plane has `stencil`)
+    bool stencil{}; ///< the stencil plane (one byte per texel)
+    u32 width{}, height{}, layers{}, texel{};
+    const u8* ref{};    ///< R (the reference run's output)
+    const u8* native{}; ///< N
+    const u8* before{}; ///< S0 (the targets before the first run)
+    bool exact_equal{}; ///< R == N bytewise (the check's own exact verdict for this plane)
+};
 struct Meta {
     u64 frame{};     ///< presents so far
     u64 view{};      ///< the pass instance's view (list kind)
@@ -549,6 +562,13 @@ struct Meta {
     /// stream order (0 graphics; 1..64 an async compute queue, as AsyncQueueOf reads it). A copy on another queue than the pass's would be released at the other
     /// queue's submit, out of order with the pass.
     u32 queue{0};
+    /// C8 rev. 3 verification: also hand every image plane to this function after the exact compare (compare thread; raw verdict unchanged)
+    void (*tolerant)(const PlaneView&){};
+    u64 tag{}; ///< the caller's sample id (passed through to `tolerant`)
+    /// C8 rev. 3: Finish copies N and then puts S0 back into the targets (a pure side run: the targets are as before the check; the real pass runs after)
+    bool restore_after{};
+    /// C8 rev. 3: Finish copies N and then puts R back into the targets (the frame keeps the reference run's output, e.g. the legacy slot contents)
+    bool keep_reference{};
 };
 struct Check;
 /// Resolves `targets` and saves them (S0). Null: skipped, `why` set (static storage, counted).
@@ -562,6 +582,19 @@ void Abort(Check* check, const char* why);
 /// A sampled instance skipped before Begin (`why` static storage, counted)
 void Skip(const char* why);
 [[nodiscard]] nlohmann::json Report();
+
+/// C8 rev. 3 verification: private GPU copies of an engine view's image (its mip / layers as Begin resolves a target), from the shadow pool. Every copy is a
+/// job of the frame stream made where it is called (stream order), on `queue` (issue 74). A snapshot is kept until Drop and then until the GPU passed the
+/// last job that used it. Engine's thread or a worker; a handle is used by one thread at a time.
+/// Take: the view's image now (in stream order) -> handle (0: refused, `why`)
+[[nodiscard]] u64 SnapshotTake(u64 view_id, bool depth, u32 queue, const char*& why);
+/// Put: the snapshot into `view_id`'s image (same format, extent and layers, else false), shifted by (dx, dy) texels (a control: the uncovered strip keeps what the
+/// image held). Both aspects of a depth-stencil image.
+[[nodiscard]] bool SnapshotPut(u64 handle, u64 view_id, bool depth, s32 dx, s32 dy, u32 queue, const char*& why);
+/// The snapshot was taken from the image `view_id` resolves to now (same Vulkan image, mip and first layer)
+[[nodiscard]] bool SnapshotSameImage(u64 handle, u64 view_id, bool depth);
+void SnapshotDrop(u64 handle);
+[[nodiscard]] nlohmann::json SnapshotReport();
 } // namespace Outcheck
 
 } // namespace Core::Vkb::Stream

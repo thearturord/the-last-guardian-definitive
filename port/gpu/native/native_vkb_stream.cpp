@@ -6474,9 +6474,15 @@ std::vector<Use> UsesOf(const Check& c, Step step) {
             }
             break;
         case Step::Finish:
-            uses.push_back(ImageUse(t.image, false));
+            uses.push_back(ImageUse(t.image, c.meta.restore_after || c.meta.keep_reference));
             for (u32 i = 0; i < t.plane_count; ++i) {
                 buffer(t.planes[i], 1, true);
+                if (c.meta.keep_reference && !c.meta.restore_after) {
+                    buffer(t.planes[i], 0, false);
+                }
+            }
+            if (c.meta.restore_after) {
+                uses.push_back(ImageUse(shadow, false));
             }
             break;
         case Step::Abort:
@@ -6622,6 +6628,22 @@ void RecordStep(vk::CommandBuffer cmd, Check& c, Step step) {
                 cmd.copyImageToBuffer(t.image, vk::ImageLayout::eGeneral, buffer, PlaneCopy(t, t.planes[k], c.half));
             }
             bytes += target_bytes;
+            if (c.meta.restore_after) { // C8 rev. 3: a pure side run: S0 back (the real pass runs after it)
+                Hazard(cmd, {ImageUse(t.shadow_image, false), ImageUse(t.image, true)});
+                cmd.copyImage(t.shadow_image, vk::ImageLayout::eGeneral, t.image, vk::ImageLayout::eGeneral, WholeCopy(t, false));
+                bytes += target_bytes;
+            } else if (c.meta.keep_reference) { // C8 rev. 3: the frame keeps the reference run's output (R)
+                std::array<Use, 3> from_r{ImageUse(t.image, true)};
+                u32 m = 1;
+                for (u32 k = 0; k < t.plane_count; ++k) {
+                    from_r[m++] = BufferUse(buffer, t.planes[k].offset, t.planes[k].bytes, false);
+                }
+                Hazard(cmd, std::span<const Use>{from_r.data(), m});
+                for (u32 k = 0; k < t.plane_count; ++k) {
+                    cmd.copyBufferToImage(buffer, t.image, vk::ImageLayout::eGeneral, PlaneCopy(t, t.planes[k], 0));
+                }
+                bytes += target_bytes;
+            }
             break;
         }
         case Step::Abort: {
@@ -6830,6 +6852,21 @@ void Compare(Check& c) {
                 for (u64 i = 0; i < count; ++i) {
                     changed += std::memcmp(r + i * p.texel, s0 + i * p.texel, p.texel) != 0 ? 1 : 0;
                 }
+            }
+        }
+    }
+    if (c.meta.tolerant != nullptr) { // C8 rev. 3 verification: every image plane, after the exact verdict (which stays as it is)
+        for (const Saved& t : c.targets) {
+            if (t.is_buffer) {
+                continue;
+            }
+            for (u32 k = 0; k < t.plane_count; ++k) {
+                const Plane& p = t.planes[k];
+                const PlaneView v{.meta = &c.meta, .view_id = t.view_id, .format = static_cast<u32>(t.format), .stencil = p.aspect == vk::ImageAspectFlagBits::eStencil,
+                                  .width = t.width, .height = t.height, .layers = t.layers, .texel = p.texel, .ref = base + p.offset,
+                                  .native = base + c.half + p.offset, .before = base + 2 * c.half + p.offset,
+                                  .exact_equal = std::memcmp(base + p.offset, base + c.half + p.offset, p.bytes) == 0};
+                c.meta.tolerant(v);
             }
         }
     }
@@ -7304,6 +7341,177 @@ nlohmann::json Report() {
             {"memory", {{"shadow_images", shadows}, {"shadow_bytes", s.shadow_bytes}, {"readback_bytes", s.readback_bytes}, {"high_water_bytes", s.high_water},
                         {"budget_bytes", BudgetBytes()}, {"shadows_made", v(s.shadows_made)}, {"shadows_retired", v(s.shadows_retired)}}}};
 }
+// ------------------------------------------------------------------------------------------------ C8 rev. 3 verification: snapshots
+namespace {
+struct Snap {
+    Saved t;               ///< the source as resolved at Take; t.shadow / t.shadow_image: the pool entry holding the copy
+    u64 last_value{};      ///< the timeline value of the last job that used it (recorded where the job is recorded)
+    u32 pending{};         ///< its jobs made and not recorded yet
+    bool dropped{};
+};
+std::map<u64, Snap> snaps;  ///< (O().mutex)
+u64 next_snap = 1;          ///< (O().mutex)
+std::atomic<u64> c_snap_taken{0}, c_snap_put{0}, c_snap_refused{0}, c_snap_freed{0}, c_snap_unrecorded{0};
+/// Frees dropped snapshots whose GPU work is done (O().mutex held)
+void FreeSnaps(State& s) {
+    const u64 done = CompletedValue();
+    for (auto it = snaps.begin(); it != snaps.end();) {
+        if (it->second.dropped && it->second.pending == 0 && it->second.last_value <= done) {
+            s.pool[it->second.t.shadow].busy = false;
+            c_snap_freed.fetch_add(1, std::memory_order_relaxed);
+            it = snaps.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+struct SnapJob final : Job {
+    u64 handle{};
+    bool take{};            ///< take: engine image -> snapshot; else snapshot -> `dst`
+    Saved src, dst;         ///< take: src = the engine's, dst = the snapshot's entry; put: src = the snapshot's, dst = the engine's target
+    bool fresh{};
+    s32 dx{}, dy{};
+    bool ran{};
+    void Run(vk::CommandBuffer cmd) override {
+        ran = true;
+        const vk::Image from = take ? src.image : src.shadow_image, to = take ? dst.shadow_image : dst.image;
+        Hazard(cmd, {ImageUse(from, false), ImageUse(to, true)});
+        if (fresh) {
+            const vk::ImageMemoryBarrier2 to_general{.srcStageMask = vk::PipelineStageFlagBits2::eNone, .srcAccessMask = vk::AccessFlagBits2::eNone,
+                                                     .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                                                     .dstAccessMask = vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eTransferRead,
+                                                     .oldLayout = vk::ImageLayout::eUndefined, .newLayout = vk::ImageLayout::eGeneral, .image = to,
+                                                     .subresourceRange = {src.aspect, 0, 1, 0, src.layers}};
+            cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_general});
+        }
+        const u32 ax = static_cast<u32>(std::abs(dx)), ay = static_cast<u32>(std::abs(dy));
+        if (ax < src.width && ay < src.height) {
+            const vk::ImageSubresourceLayers engine_take{src.aspect, src.mip, src.layer, src.layers}, ours{src.aspect, 0, 0, src.layers},
+                engine_put{dst.aspect, dst.mip, dst.layer, dst.layers};
+            const vk::ImageCopy region{.srcSubresource = take ? engine_take : ours,
+                                       .srcOffset = {dx < 0 ? static_cast<s32>(ax) : 0, dy < 0 ? static_cast<s32>(ay) : 0, 0},
+                                       .dstSubresource = take ? ours : engine_put,
+                                       .dstOffset = {dx > 0 ? dx : 0, dy > 0 ? dy : 0, 0},
+                                       .extent = {src.width - ax, src.height - ay, 1}};
+            cmd.copyImage(from, vk::ImageLayout::eGeneral, to, vk::ImageLayout::eGeneral, region);
+        }
+        const u64 value = RecordingValue(); // (never recorded ahead: the exact value)
+        State& s = O();
+        std::scoped_lock lock{s.mutex};
+        if (auto it = snaps.find(handle); it != snaps.end()) {
+            it->second.last_value = std::max(it->second.last_value, value);
+            --it->second.pending;
+        }
+    }
+    ~SnapJob() override {
+        if (!ran) { // (the stream went away: the entry stays busy; counted)
+            c_snap_unrecorded.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+};
+void PutSnapJob(std::unique_ptr<SnapJob> job, u32 queue) {
+    const Core::Vkb::QueueScope scope{queue}; // issue 74: the pass's queue
+    job->work = Work::Other;
+    job->no_prerecord = true;
+    Enqueue(std::move(job));
+}
+} // namespace
+
+u64 SnapshotTake(u64 view_id, bool depth, u32 queue, const char*& why) {
+    State& s = O();
+    if (instance == nullptr || !Ready()) {
+        why = "stream_not_ready";
+        c_snap_refused.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    Saved t;
+    if (!Describe(Target{.view_id = view_id, .depth = depth}, t, why) || t.is_buffer) {
+        c_snap_refused.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    auto job = std::make_unique<SnapJob>();
+    u64 handle = 0;
+    {
+        std::scoped_lock lock{s.mutex};
+        FreeSnaps(s);
+        bool fresh = false;
+        const u32 slot = ShadowFor(s, t, 0, fresh, why);
+        if (slot == ~0u) {
+            c_snap_refused.fetch_add(1, std::memory_order_relaxed);
+            return 0;
+        }
+        Snap e;
+        e.t = t;
+        e.t.shadow = slot, e.t.shadow_image = s.pool[slot].image;
+        e.pending = 1;
+        s.pool[slot].fresh = false;
+        handle = next_snap++;
+        job->src = t, job->dst = e.t, job->fresh = fresh;
+        snaps.emplace(handle, std::move(e));
+        NoteHighWater(s);
+    }
+    job->handle = handle, job->take = true;
+    PutSnapJob(std::move(job), queue);
+    c_snap_taken.fetch_add(1, std::memory_order_relaxed);
+    return handle;
+}
+bool SnapshotPut(u64 handle, u64 view_id, bool depth, s32 dx, s32 dy, u32 queue, const char*& why) {
+    State& s = O();
+    Saved t;
+    if (!Describe(Target{.view_id = view_id, .depth = depth}, t, why) || t.is_buffer) {
+        c_snap_refused.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    auto job = std::make_unique<SnapJob>();
+    {
+        std::scoped_lock lock{s.mutex};
+        const auto it = snaps.find(handle);
+        if (it == snaps.end() || it->second.dropped) {
+            why = "snapshot_unknown";
+            c_snap_refused.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        const Saved& src = it->second.t;
+        if (src.format != t.format || src.width != t.width || src.height != t.height || src.layers != t.layers || src.aspect != t.aspect) {
+            why = "snapshot_shape_differs";
+            c_snap_refused.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        ++it->second.pending;
+        job->src = src, job->dst = t;
+    }
+    job->handle = handle, job->take = false, job->dx = dx, job->dy = dy;
+    PutSnapJob(std::move(job), queue);
+    c_snap_put.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+bool SnapshotSameImage(u64 handle, u64 view_id, bool depth) {
+    State& s = O();
+    Saved t;
+    const char* why = nullptr;
+    if (!Describe(Target{.view_id = view_id, .depth = depth}, t, why) || t.is_buffer) {
+        return false;
+    }
+    std::scoped_lock lock{s.mutex};
+    const auto it = snaps.find(handle);
+    return it != snaps.end() && it->second.t.image == t.image && it->second.t.mip == t.mip && it->second.t.layer == t.layer;
+}
+void SnapshotDrop(u64 handle) {
+    State& s = O();
+    std::scoped_lock lock{s.mutex};
+    if (const auto it = snaps.find(handle); it != snaps.end()) {
+        it->second.dropped = true;
+    }
+    FreeSnaps(s);
+}
+nlohmann::json SnapshotReport() {
+    State& s = O();
+    std::scoped_lock lock{s.mutex};
+    FreeSnaps(s);
+    return {{"taken", c_snap_taken.load()}, {"put", c_snap_put.load()}, {"refused", c_snap_refused.load()}, {"freed", c_snap_freed.load()},
+            {"live", snaps.size()}, {"jobs_not_recorded", c_snap_unrecorded.load()}};
+}
+
 } // namespace Outcheck
 
 } // namespace Core::Vkb::Stream

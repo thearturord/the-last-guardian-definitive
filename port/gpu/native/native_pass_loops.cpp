@@ -18,6 +18,7 @@
 
 #include "common/logging/log.h"
 #include "native/native_c8.h"
+#include "native/native_c8_verify.h"
 #include "native/native_c_path.h"
 #include "native/native_ctx_trace.h"
 #include "native/native_debug_server.h"
@@ -2034,8 +2035,81 @@ u64 PS4_SYSV_ABI SkyboxCloudHook(u64 rd, u64 w, u64 h, u64 samples, u64, u64, u6
     CounterOf("skybox").runs.fetch_add(1, std::memory_order_relaxed);
     return Handled;
 }
+/// C8 rev. 3 verification (native_c8_verify, TLG_C8_VERIFY=downstream): the call's draws for the downstream dual run; `wrong_matrix`: the control (the shade's
+/// light-space rows + 0x20 .. + 0x3f of its constants scaled by 1.05 / 0.95, put back after)
+bool C8LmDownstreamDraw(void* p, bool wrong_matrix) {
+    C8LightMask& lm = *static_cast<C8LightMask*>(p);
+    std::vector<u8>& cb = lm.draws[lm.count - 1].constants;
+    std::array<u8, 0x20> saved{};
+    const bool perturb = wrong_matrix && cb.size() >= 0x40;
+    if (perturb) {
+        std::memcpy(saved.data(), cb.data() + 0x20, 0x20);
+        for (u32 i = 0; i < 8; ++i) {
+            float v;
+            std::memcpy(&v, cb.data() + 0x20 + 4 * i, 4);
+            v *= i < 4 ? 1.05f : 0.95f;
+            std::memcpy(cb.data() + 0x20 + 4 * i, &v, 4);
+        }
+    }
+    const G::Site site{.ghidra = LightMaskSite, .family = static_cast<u8>(Core::C8::Pass::LightMask)};
+    bool ok = true;
+    for (u32 i = 0; i < lm.count && ok; ++i) {
+        ok = G::DrawNativeEx(lm.draws[i], site).outcome == G::DrawOutcome::Recorded;
+    }
+    if (perturb) {
+        std::memcpy(cb.data() + 0x20, saved.data(), 0x20);
+    }
+    return ok;
+}
+/// Before the real call: describe it (no side effect), check every draw, then the dual run over the legacy and the native slot contents (the targets and the
+/// atlas are put back before the real call runs)
+void C8LmDownstream(const LmCall& a, u64 ctx, u32 index) {
+    namespace O = Core::Vkb::Stream::Outcheck;
+    thread_local C8LightMask lm;
+    const char* why = nullptr;
+    if (!C8LightMaskDescribe(a, ctx, lm, why)) {
+        Core::C8::Verify::NoteSkipped(why != nullptr ? why : "lm_describe_refused");
+        return;
+    }
+    for (u32 i = 0; i < lm.count; ++i) {
+        G::NativeWhy w{};
+        if (!G::CanDrawNative(lm.draws[i], &w)) {
+            Core::C8::Verify::NoteSkipped(LmWhyName(w));
+            return;
+        }
+    }
+    const G::DrawDesc& shade = lm.draws[lm.count - 1];
+    u64 atlas_srv_id = 0;
+    for (const G::SlotBinding& b : shade.slots) {
+        if (b.stage == 1 && b.kind == 1 && b.slot == 1) {
+            atlas_srv_id = b.object.id;
+        }
+    }
+    std::array<O::Target, 2> targets{};
+    u32 n = 0;
+    if (shade.rtv_count >= 1 && shade.rtv[0].id != 0) {
+        targets[n++] = {.view_id = shade.rtv[0].id, .depth = false};
+    }
+    if (shade.dsv.id != 0) {
+        targets[n++] = {.view_id = shade.dsv.id, .depth = true}; // (the mark writes its stencil; both planes compared, the stencil exactly)
+    }
+    if (n == 0 || atlas_srv_id == 0) {
+        Core::C8::Verify::NoteSkipped("lm_targets_unknown");
+        return;
+    }
+    Core::C8::Verify::LightMaskDownstream(index, atlas_srv_id, std::span<const O::Target>{targets.data(), n}, &C8LmDownstreamDraw, &lm);
+}
+
 u64 PS4_SYSV_ABI ShadowedLightMaskHook(u64 rd, u64 view, u64 mask, u64 depth, u64 depth_view, u64 slot, u64, u64 caller_rsp) {
     const u64 from_volume = R<u32>(caller_rsp);
+    if (Core::C8::Verify::DownstreamOn()) [[unlikely]] { // C8 rev. 3 verification: the first consumer of the S1 slot, before the real call
+        const u32 index = R<u32>(rd + 0x41f0 + (slot << 4) + 8);
+        if (Core::C8::Verify::WantLightMask(index)) {
+            const LmCall call{.rd = rd, .view = view, .mask = mask, .depth = depth, .depth_view = depth_view, .slot = static_cast<u32>(slot),
+                              .from_volume = static_cast<u32>(from_volume)};
+            C8LmDownstream(call, Ctx(rd), index);
+        }
+    }
     const auto a5b = [&] {
         return Run("light_mask", "PassShadowedLightMask", Ctx(rd), {rd, view, mask, depth, depth_view, slot, from_volume, 0, 0},
                    [&] { ShadowedLightMask(rd, view, mask, depth, depth_view, static_cast<u32>(slot), static_cast<u32>(from_volume)); });
