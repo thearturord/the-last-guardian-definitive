@@ -7565,7 +7565,7 @@ Core::Vkb::Stream::Outcheck::Check* C8ZOutcheckBegin(u64 ctx, const Core::C8::Pa
         return nullptr;
     }
     const u64 k = z.oc_sampled.fetch_add(1, std::memory_order_relaxed);
-    control = cfg.control && (cfg.every_control || k % 4 == 3);
+    control = cfg.control && (cfg.every_control || k % 5 == 4); // (rev3: period 5, coprime with the 4 post draws per frame, so controls reach every step)
     const O::Meta meta{.frame = Core::DebugServer::PresentCount(), .view = id.view, .seq = id.frame, .control = control};
     const char* why = nullptr;
     return O::Begin(std::span<const O::Target>{targets.data(), n}, meta, why);
@@ -9033,7 +9033,7 @@ void C8PostDrawImpl(u64 ctx, u32 count, u32 first, u64 site_ghidra, u64 draw_fun
             Core::Vkb::Stream::Outcheck::Skip(h > 0 ? "hand_over_draw" : "hand_over_unknown");
         } else {
             CC::PassIdentity oc_id = in.id;
-            oc_id.view = in.effect | (aa ? C8OutcheckAAView : 0);
+            oc_id.view = in.effect | (std::min<u32>(run.count, 15) << 4) | (aa ? C8OutcheckAAView : 0); // (rev3: keyed by effect and draw step, so each SMAA step has its own evidence)
             oc = C8ZOutcheckBegin(ctx, oc_id, oc_control, z);
         }
     }
