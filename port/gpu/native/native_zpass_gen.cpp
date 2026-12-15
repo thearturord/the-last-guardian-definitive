@@ -47,6 +47,7 @@
 #include "native/native_zpass_gen.h"
 #include "native/native_c8_view.h"
 #include "native/native_c8_graph.h"
+#include "native/native_c8_verify.h"
 #include "native/native_job_gen.h"
 #include "native/native_render_frame.h"
 #include "native/native_pass_loops.h"
@@ -3626,6 +3627,7 @@ struct C8DecalState {
     std::atomic<u64> seq{0};
     std::atomic<bool> disabled{false}; // a native draw failed inside a pass: the family stays on the original path until restart
     std::atomic<u64> built{0}, built_draws{0}, native_passes{0}, native_draws{0}, submit_failed{0};
+    std::atomic<u64> partial_passes{0}, partial_rejected{0}, dropped_tolerated{0}, dropped_injected{0}; // rev3 PassTally (c8t-attribution.md)
     std::atomic<u64> cache_hits{0}, cache_misses{0}, cache_resets{0}, variant_null{0};
     std::atomic<u64> ref_issued{0}, ref_captured{0}, verify_described{0}, verify_describe_refused{0}, verify_unresolved_draws{0}, verify_variant_missing{0};
     std::atomic<u64> adapter_find_variant{0}, adapter_default_lookup{0}, adapter_frame_ring{0}, adapter_frame_ring_null{0}, adapter_update_subresource{0};
@@ -4297,6 +4299,28 @@ enum class C8PilotResult : u8 { Refused, Executed, Failed };
 ///  Failed: the backend dropped or refused a draw after the first was issued; the rest are never issued, the end boundary is applied for the whole pass and the
 ///    family is switched off.
 /// `emitted`: the draws the backend took.
+/// rev3 (c8t-attribution.md, producer counter scheme): a pilot pass's per-draw results folded into the family's counters. Complete: a success. Anything else
+/// is partial (never a success, never replayed); a mid-pass rejection counts as partial_rejected, not as a submit failure; only a real drop
+/// (Graphics::PassTally::RealFailure) counts as submit_failed and switches the family off (tolerated and injected drops fail their own pass only).
+template <class State>
+C8PilotResult C8PilotFinish(State& st, const Core::Vkb::Graphics::PassTally& tally) {
+    namespace G = Core::Vkb::Graphics;
+    st.native_draws.fetch_add(tally.recorded, std::memory_order_relaxed);
+    st.partial_rejected.fetch_add(tally.rejected_mid, std::memory_order_relaxed);
+    st.dropped_tolerated.fetch_add(tally.dropped_tolerated, std::memory_order_relaxed);
+    st.dropped_injected.fetch_add(tally.dropped_injected, std::memory_order_relaxed);
+    if (tally.Of() != G::PassTally::Verdict::Complete) {
+        st.partial_passes.fetch_add(1, std::memory_order_relaxed);
+        if (tally.RealFailure()) {
+            st.submit_failed.fetch_add(1, std::memory_order_relaxed);
+            st.disabled.store(true, std::memory_order_relaxed);
+        }
+        return C8PilotResult::Failed;
+    }
+    st.native_passes.fetch_add(1, std::memory_order_relaxed);
+    return C8PilotResult::Executed;
+}
+
 C8PilotResult C8DecalPilot(const DPlan& plan, const C8DecalPass& pass, const char*& why, u32& emitted) {
     namespace G = Core::Vkb::Graphics;
     emitted = 0;
@@ -4310,21 +4334,20 @@ C8PilotResult C8DecalPilot(const DPlan& plan, const C8DecalPass& pass, const cha
     const u64 captured_before = Core::NativeDraw::ThreadCapturedDraws(); // capture-hook leak gate (must not move inside a native pass)
     C8DecalBegin(plan);
     const G::Site site{.ghidra = DecalDrawSite, .family = static_cast<u8>(Core::C8::Pass::Decal)};
-    bool failed = false;
+    G::PassTally tally;
     for (u32 i = 0; i < pass.count; ++i) {
-        if (!G::DrawNative(pass.draws[i].desc, site)) {
-            if (emitted == 0) {
-                // refused before anything was issued (nothing was done): the original path takes the whole pass
-                G::NativeWhy w{};
-                why = G::CanDrawNative(pass.draws[i].desc, &w) ? "vkb_refused_at_draw" : C8WhyName(w);
-                return C8PilotResult::Refused;
-            }
-            failed = true;
-            break;
+        const G::DrawResult res = G::DrawNativeEx(pass.draws[i].desc, site);
+        if (res.outcome == G::DrawOutcome::Rejected && tally.Issued() == 0) {
+            // refused before anything was issued (nothing was done): the original path takes the whole pass
+            why = res.why == G::NativeWhy::Count ? "vkb_refused_at_draw" : C8WhyName(res.why);
+            return C8PilotResult::Refused;
+        }
+        tally.Note(res);
+        if (!res.Issued()) {
+            break; // (a late rejection: partial)
         }
         ++emitted;
-        if (G::LastDrawResult().outcome == G::DrawOutcome::Dropped) { // accepted but not submitted (the backend dropped it): the pass failed; nothing is re-issued
-            failed = true;
+        if (res.outcome == G::DrawOutcome::Dropped) { // accepted, then dropped on THIS thread: the pass failed; nothing is re-issued
             break;
         }
     }
@@ -4337,16 +4360,7 @@ C8PilotResult C8DecalPilot(const DPlan& plan, const C8DecalPass& pass, const cha
         // a draw went through the context capture hook inside the native pass: counted against the bypass gate (legacy_calls_on_native_instances)
         Core::C8::NoteLegacy(Core::C8::Pass::Decal, Core::C8::LegacyKind::Recapture, leaked, Core::C8::LegacyScope::NativeInstance);
     }
-    C8D().native_draws.fetch_add(emitted, std::memory_order_relaxed);
-    if (failed) {
-        C8D().submit_failed.fetch_add(1, std::memory_order_relaxed);
-        if (!G::LastDrawResult().injected) { // (rev3: an injected test drop fails only its own pass, not the family on every worker)
-            C8D().disabled.store(true, std::memory_order_relaxed);
-        }
-        return C8PilotResult::Failed;
-    }
-    C8D().native_passes.fetch_add(1, std::memory_order_relaxed);
-    return C8PilotResult::Executed;
+    return C8PilotFinish(C8D(), tally);
 }
 
 /// Outcheck (TLG_C8_MODE=outcheck): which verify instances are checked (the first 8, then 1 in TLG_C8_OUTCHECK_EVERY, default 32) and whether every 4th checked one is
@@ -4589,6 +4603,8 @@ nlohmann::json C8DecalReport() {
             {"pilot_passes_native", v(c.native_passes)},
             {"pilot_draws_native", v(c.native_draws)},
             {"pilot_submit_failed", v(c.submit_failed)},
+            {"pilot_tally", {{"partial_passes", v(c.partial_passes)}, {"partial_rejected", v(c.partial_rejected)}, {"dropped_tolerated", v(c.dropped_tolerated)},
+                             {"dropped_injected", v(c.dropped_injected)}}},
             {"variant_cache", {{"entries", cached}, {"hits", v(c.cache_hits)}, {"misses", v(c.cache_misses)}, {"resets", v(c.cache_resets)}, {"no_variant", v(c.variant_null)}}},
             {"verify", {{"reference_draws_issued", v(c.ref_issued)}, {"reference_draws_captured", v(c.ref_captured)}, {"candidate_draws_described", v(c.verify_described)},
                         {"candidate_draws_refused", v(c.verify_describe_refused)}, {"candidate_variant_missing_as_mismatch", v(c.verify_variant_missing)},
@@ -4670,6 +4686,7 @@ struct C8SpotState {
     std::atomic<u64> seq{0};
     std::atomic<bool> disabled{false};
     std::atomic<u64> built{0}, built_draws{0}, build_faults{0}, native_passes{0}, native_draws{0}, submit_failed{0}, refused_pilot{0};
+    std::atomic<u64> partial_passes{0}, partial_rejected{0}, dropped_tolerated{0}, dropped_injected{0}; // rev3 PassTally (c8t-attribution.md)
     std::atomic<u64> ref_issued{0}, ref_captured{0}, verify_described{0}, verify_describe_refused{0}, verify_unresolved_draws{0}, verify_variant_missing{0};
     std::atomic<u64> verify_arena_short{0}, verify_generate_faults{0};
     std::array<std::atomic<u64>, 16> kind_views{}, kind_native{};                 // coverage slot (atlas slot | cache bits << 2)
@@ -5196,51 +5213,40 @@ C8PilotResult C8SpotPilot(C8SpotPass& pass, const char*& why, u32& emitted, s64&
         }
     }
     const u64 captured_before = Core::NativeDraw::ThreadCapturedDraws(); // the leak gate (advances in TakeDrawWorker too)
-    bool failed = false;
+    G::PassTally tally;
     for (u32 i = 0; i < pass.count; ++i) {
         G::DrawDesc& dd = pass.draws[i].desc;
         if (C8RereadMaterialCb(pass.draws[i])) { // C8d: the material's buffer as at the legacy draw (its BindMaterial reads it right before)
             C8S().material_cb_reread.fetch_add(1, std::memory_order_relaxed);
         }
         const G::Site site{.ghidra = dd.kind == 0 ? SpotIndexedSite : SpotIndirectSite, .family = static_cast<u8>(Core::C8::Pass::Spot)};
-        bool drawn = G::DrawNative(dd, site);
-        if (!drawn) {
+        G::DrawResult res = G::DrawNativeEx(dd, site);
+        if (res.outcome == G::DrawOutcome::Rejected && res.why == G::NativeWhy::ObjectStale) {
             // a generation bump between the check and this draw (another thread created or deleted an object at a colliding pointer): refreshed once, retried
-            G::NativeWhy w{};
-            if (!G::CanDrawNative(dd, &w) && w == G::NativeWhy::ObjectStale && C8SpotCan(dd, w, 1)) {
-                drawn = G::DrawNative(dd, site);
-                C8S().pilot_retried_draws.fetch_add(drawn ? 1 : 0, std::memory_order_relaxed);
+            G::NativeWhy w = res.why;
+            if (C8SpotCan(dd, w, 1)) {
+                res = G::DrawNativeEx(dd, site);
+                C8S().pilot_retried_draws.fetch_add(res.Issued() ? 1 : 0, std::memory_order_relaxed);
             }
         }
-        if (!drawn) {
-            if (emitted == 0) {
-                G::NativeWhy w{};
-                why = G::CanDrawNative(dd, &w) ? "vkb_refused_at_draw" : C8WhyName(w);
-                return C8PilotResult::Refused;
-            }
-            failed = true;
-            break;
+        if (res.outcome == G::DrawOutcome::Rejected && tally.Issued() == 0) {
+            why = res.why == G::NativeWhy::Count ? "vkb_refused_at_draw" : C8WhyName(res.why);
+            return C8PilotResult::Refused;
+        }
+        tally.Note(res);
+        if (!res.Issued()) {
+            break; // (a late rejection: partial_rejected)
         }
         ++emitted;
         emitted_triangles += pass.draws[i].triangles;
-        if (G::LastDrawResult().outcome == G::DrawOutcome::Dropped) {
-            failed = true;
+        if (res.outcome == G::DrawOutcome::Dropped) {
             break;
         }
     }
     if (const u64 leaked = Core::NativeDraw::ThreadCapturedDraws() - captured_before; leaked != 0) {
         Core::C8::NoteLegacy(Core::C8::Pass::Spot, Core::C8::LegacyKind::Recapture, leaked, Core::C8::LegacyScope::NativeInstance);
     }
-    C8S().native_draws.fetch_add(emitted, std::memory_order_relaxed);
-    if (failed) {
-        C8S().submit_failed.fetch_add(1, std::memory_order_relaxed);
-        if (!G::LastDrawResult().injected) { // (rev3: an injected test drop fails only its own pass, not the family on every worker)
-            C8S().disabled.store(true, std::memory_order_relaxed);
-        }
-        return C8PilotResult::Failed;
-    }
-    C8S().native_passes.fetch_add(1, std::memory_order_relaxed);
-    return C8PilotResult::Executed;
+    return C8PilotFinish(C8S(), tally);
 }
 
 /// Pilot boundary on the engine objects (E2, E3): the snapshot's stamp on each distinct object of the issued draws; the variant behind each primitive record that
@@ -5858,6 +5864,8 @@ nlohmann::json C8SpotReport() {
             {"pilot_passes_native", v(c.native_passes)},
             {"pilot_draws_native", v(c.native_draws)},
             {"pilot_submit_failed", v(c.submit_failed)},
+            {"pilot_tally", {{"partial_passes", v(c.partial_passes)}, {"partial_rejected", v(c.partial_rejected)}, {"dropped_tolerated", v(c.dropped_tolerated)},
+                             {"dropped_injected", v(c.dropped_injected)}}},
             {"pilot_refused_whole_view", v(c.refused_pilot)},
             {"pilot_retried_draws", v(c.pilot_retried_draws)},
             {"stale_refs", [&] {
@@ -5936,6 +5944,7 @@ struct C8GbufState {
     std::atomic<u64> seq{0};
     std::atomic<bool> disabled{false};
     std::atomic<u64> built{0}, built_draws{0}, build_faults{0}, native_passes{0}, native_draws{0}, submit_failed{0}, refused_pilot{0}, image_skips{0};
+    std::atomic<u64> partial_passes{0}, partial_rejected{0}, dropped_tolerated{0}, dropped_injected{0}; // rev3 PassTally (c8t-attribution.md)
     std::atomic<u64> pilot_retried_draws{0};
     std::atomic<u64> ref_issued{0}, ref_captured{0}, ref_gate_refused{0}, verify_described{0}, verify_describe_refused{0}, verify_unresolved_draws{0};
     std::atomic<u64> verify_variant_missing{0}, verify_arena_short{0}, verify_generate_faults{0}, verify_owned_moved{0};
@@ -6746,52 +6755,43 @@ C8PilotResult C8GbufPilot(C8GbufPass& pass, const char*& why, u32& emitted, s64&
         }
     }
     const u64 captured_before = Core::NativeDraw::ThreadCapturedDraws();
-    bool failed = false;
+    G::PassTally tally;
     for (u32 i = 0; i < pass.count; ++i) {
         G::DrawDesc& dd = pass.draws[i].desc;
         if (C8RereadMaterialCb(pass.draws[i])) {
             C8GB().material_cb_reread.fetch_add(1, std::memory_order_relaxed);
         }
         const G::Site site{.ghidra = dd.kind == 0 ? GBufferIndexedSite : GBufferIndirectSite, .family = static_cast<u8>(Core::C8::Pass::GBuffer)};
-        bool drawn = G::DrawNative(dd, site);
-        if (!drawn) {
-            G::NativeWhy w{};
-            if (!G::CanDrawNative(dd, &w) && w == G::NativeWhy::ObjectStale && C8GbufCan(dd, w, 1)) {
-                drawn = G::DrawNative(dd, site);
-                C8GB().pilot_retried_draws.fetch_add(drawn ? 1 : 0, std::memory_order_relaxed);
+        G::DrawResult res = G::DrawNativeEx(dd, site);
+        if (res.outcome == G::DrawOutcome::Rejected && res.why == G::NativeWhy::ObjectStale) {
+            G::NativeWhy w = res.why;
+            if (C8GbufCan(dd, w, 1)) {
+                res = G::DrawNativeEx(dd, site);
+                C8GB().pilot_retried_draws.fetch_add(res.Issued() ? 1 : 0, std::memory_order_relaxed);
             }
         }
-        if (!drawn) {
-            if (emitted == 0) {
-                G::NativeWhy w{};
-                why = G::CanDrawNative(dd, &w) ? "vkb_refused_at_draw" : C8WhyName(w);
-                return C8PilotResult::Refused;
-            }
-            failed = true;
-            break;
+        if (res.outcome == G::DrawOutcome::Rejected && tally.Issued() == 0) {
+            why = res.why == G::NativeWhy::Count ? "vkb_refused_at_draw" : C8WhyName(res.why);
+            return C8PilotResult::Refused;
+        }
+        tally.Note(res);
+        if (!res.Issued()) {
+            break; // (a late rejection: partial_rejected)
         }
         ++emitted; // (a dropped draw counts as the legacy run counts it: t.draws advances for a captured draw the backend skips)
         emitted_triangles += pass.draws[i].triangles;
-        if (const G::NativeDrop drop = G::LastNativeDrop(); drop == G::NativeDrop::Image) {
-            C8GB().image_skips.fetch_add(1, std::memory_order_relaxed); // (the captured path skips the same draw: c_skip_image)
-        } else if (drop != G::NativeDrop::None) {
-            failed = true;
+        if (res.outcome == G::DrawOutcome::Dropped) {
+            if (res.Class() == G::DropClass::Tolerated) {
+                C8GB().image_skips.fetch_add(1, std::memory_order_relaxed); // (the captured path skips the same draw: c_skip_image; the pass goes on)
+                continue;
+            }
             break;
         }
     }
     if (const u64 leaked = Core::NativeDraw::ThreadCapturedDraws() - captured_before; leaked != 0) {
         Core::C8::NoteLegacy(Core::C8::Pass::GBuffer, Core::C8::LegacyKind::Recapture, leaked, Core::C8::LegacyScope::NativeInstance);
     }
-    C8GB().native_draws.fetch_add(emitted, std::memory_order_relaxed);
-    if (failed) {
-        C8GB().submit_failed.fetch_add(1, std::memory_order_relaxed);
-        if (!G::LastDrawResult().injected) { // (rev3: an injected test drop fails only its own pass, not the family on every worker)
-            C8GB().disabled.store(true, std::memory_order_relaxed);
-        }
-        return C8PilotResult::Failed;
-    }
-    C8GB().native_passes.fetch_add(1, std::memory_order_relaxed);
-    return C8PilotResult::Executed;
+    return C8PilotFinish(C8GB(), tally);
 }
 
 /// Pilot boundary (E2): the snapshot's stamp on each distinct object of the emitted draws (VS, PS, blend, raster, depth-stencil). Guarded.
@@ -6985,6 +6985,8 @@ nlohmann::json C8GbufReport() {
             {"pilot_chunks_native", v(c.native_passes)},
             {"pilot_draws_native", v(c.native_draws)},
             {"pilot_submit_failed", v(c.submit_failed)},
+            {"pilot_tally", {{"partial_passes", v(c.partial_passes)}, {"partial_rejected", v(c.partial_rejected)}, {"dropped_tolerated", v(c.dropped_tolerated)},
+                             {"dropped_injected", v(c.dropped_injected)}}},
             {"pilot_image_skips", v(c.image_skips)},
             {"pilot_refused_whole_chunk", v(c.refused_pilot)},
             {"pilot_retried_draws", v(c.pilot_retried_draws)},
@@ -11217,12 +11219,11 @@ bool C8IcDispatch(C8IcRun& run, u32 x, u32 y, u32 z, u64 site) {
             return false;
         }
         NativeDraw::FlushPendingMaps();
-        const u64 failed_before = CP::NativeSubmitFailed();
-        if (!CP::DispatchNative(run.descs.back(), CG::Site{.ghidra = site, .family = static_cast<u8>(CC::Pass::Instancing)}) ||
-            CP::NativeSubmitFailed() != failed_before) {
+        const CP::DispatchResult res = CP::DispatchNativeEx(run.descs.back(), CG::Site{.ghidra = site, .family = static_cast<u8>(CC::Pass::Instancing)}); // (rev3 C1)
+        if (res.outcome != CG::DrawOutcome::Recorded) {
             run.native_off = true;
             ++run.legacy;
-            return CP::NativeSubmitFailed() != failed_before; // (dropped while resolved: not issued again; refused: this one and the rest legacy)
+            return res.outcome == CG::DrawOutcome::Dropped; // (dropped while resolved: not issued again; refused: this one and the rest legacy)
         }
         ++run.emitted;
         NativeDraw::DispatchContextEffects(run.ctx, x, y, z, false, true);
@@ -11241,16 +11242,15 @@ bool C8IcDispatch(C8IcRun& run, u32 x, u32 y, u32 z, u64 site) {
         thread_local CP::DispatchDesc desc;
         C8IcDescribe(run, x, y, z, desc);
         NativeDraw::FlushPendingMaps(); // (TakeDispatch takes this thread's pending Map before each dispatch)
-        const u64 failed_before = CP::NativeSubmitFailed();
-        if (!CP::DispatchNative(desc, CG::Site{.ghidra = site, .family = static_cast<u8>(CC::Pass::Instancing)})) {
-            CP::NativeWhy w{};
-            run.why = run.why != nullptr ? run.why : CP::CanDispatchNative(desc, &w) ? "vkb_refused_at_dispatch" : C8IcWhy(w);
+        const CP::DispatchResult res = CP::DispatchNativeEx(desc, CG::Site{.ghidra = site, .family = static_cast<u8>(CC::Pass::Instancing)}); // (rev3 C2 / C4)
+        if (res.outcome == CG::DrawOutcome::Rejected) {
+            run.why = run.why != nullptr ? run.why : res.why == CP::NativeWhy::Count ? "vkb_refused_at_dispatch" : C8IcWhy(res.why);
             run.native_off = true;
             ++run.legacy;
             return false; // (this dispatch and the rest of the pass legacy)
         }
         ++run.emitted;
-        if (CP::NativeSubmitFailed() != failed_before) {
+        if (res.outcome == CG::DrawOutcome::Dropped) { // (dropped on THIS thread: no other worker's drop can move it)
             run.failed = true;
             run.native_off = true;
         }
@@ -11733,13 +11733,11 @@ void GenerateInst(Target& t, const InstPlan& p, C8IcRun* c8) {
 bool C8IcReplay(const std::vector<Core::Vkb::Compute::DispatchDesc>& descs, const std::vector<u64>& sites, u32& emitted) {
     namespace CP = Core::Vkb::Compute;
     namespace CG = Core::Vkb::Graphics;
-    const u64 failed_before = CP::NativeSubmitFailed();
     emitted = 0;
     for (size_t i = 0; i < descs.size(); ++i) {
         NativeDraw::FlushPendingMaps();
-        if (!CP::DispatchNative(descs[i], CG::Site{.ghidra = sites[i], .family = static_cast<u8>(Core::C8::Pass::Instancing)}) ||
-            CP::NativeSubmitFailed() != failed_before) {
-            return false;
+        if (CP::DispatchNativeEx(descs[i], CG::Site{.ghidra = sites[i], .family = static_cast<u8>(Core::C8::Pass::Instancing)}).outcome != CG::DrawOutcome::Recorded) {
+            return false; // (rev3 C3)
         }
         ++emitted;
     }
@@ -12372,16 +12370,15 @@ bool C8SkDispatch(C8SkRun& run, const Target& t, u32 x, u64 site) {
             NativeDraw::AsyncContextEffects(run.ctx, x, 1, 1, true);
             return true;
         }
-        const u64 failed_before = CP::NativeSubmitFailed();
-        if (!CP::DispatchNative(desc, CG::Site{.ghidra = site, .family = static_cast<u8>(run.pass)})) {
-            CP::NativeWhy w{};
-            run.why = run.why != nullptr ? run.why : CP::CanDispatchNative(desc, &w) ? "vkb_refused_at_dispatch" : C8IcWhy(w);
+        const CP::DispatchResult res = CP::DispatchNativeEx(desc, CG::Site{.ghidra = site, .family = static_cast<u8>(run.pass)}); // (rev3 C2 / C4)
+        if (res.outcome == CG::DrawOutcome::Rejected) {
+            run.why = run.why != nullptr ? run.why : res.why == CP::NativeWhy::Count ? "vkb_refused_at_dispatch" : C8IcWhy(res.why);
             run.native_off = true;
             ++run.legacy;
             return false; // (this dispatch and the rest of the pass legacy)
         }
         ++run.emitted;
-        if (CP::NativeSubmitFailed() != failed_before) {
+        if (res.outcome == CG::DrawOutcome::Dropped) { // (dropped on THIS thread: no other worker's drop can move it)
             run.failed = true;
             run.native_off = true;
         }
@@ -12504,12 +12501,10 @@ void C8SkAfter(C8SkRun& run) {
 bool C8SkReplay(const C8SkRun& run, u32& emitted) {
     namespace CP = Core::Vkb::Compute;
     namespace CG = Core::Vkb::Graphics;
-    const u64 failed_before = CP::NativeSubmitFailed();
     emitted = 0;
     for (size_t i = 0; i < run.descs.size(); ++i) {
-        if (!CP::DispatchNative(run.descs[i], CG::Site{.ghidra = run.sites[i], .family = static_cast<u8>(run.pass)}) ||
-            CP::NativeSubmitFailed() != failed_before) {
-            return false;
+        if (CP::DispatchNativeEx(run.descs[i], CG::Site{.ghidra = run.sites[i], .family = static_cast<u8>(run.pass)}).outcome != CG::DrawOutcome::Recorded) {
+            return false; // (rev3 C5)
         }
         ++emitted;
     }
@@ -13352,6 +13347,9 @@ struct ParTask {
     u64 view_kick_present{0};                             ///< the present count at the kick
     bool view_delay{false};                               ///< this unit is held before its record (TLG_C8_VIEW_DELAY_FLIPS, sampled at the kick)
     u32 target_worker{~0u};                               ///< the par worker the C8 graph chose for it (~0: any worker takes it)
+    // C8v (native plan/c8/c8v-verify.md): the downstream / final-image verification's decisions for this unit's outcheck, made at its Begin on the worker
+    Core::C8::Verify::SpotControl view_oc_vctl{Core::C8::Verify::SpotControl::None};
+    bool view_oc_keep_legacy{false};
 };
 struct ParState {
     std::mutex m;
@@ -14441,13 +14439,18 @@ void SpotViewVerifyDone(const ParTask& task, Core::C8::PassRecord& ref, bool ref
 }
 
 /// Outcheck: the slot's depth view saved before the legacy run (sampled: the first 8, then 1 in TLG_C8_OUTCHECK_EVERY). Null: not checked.
-Core::Vkb::Stream::Outcheck::Check* SpotViewOutcheckBegin(const ParTask& task, bool& control) {
+Core::Vkb::Stream::Outcheck::Check* SpotViewOutcheckBegin(ParTask& task, bool& control) {
     namespace G = Core::Vkb::Graphics;
     namespace O = Core::Vkb::Stream::Outcheck;
+    namespace CVf = Core::C8::Verify;
     SpotViewState& sv = SVS();
     const C8OutcheckConfig& cfg = C8OC();
+    task.view_oc_vctl = CVf::SpotControl::None;
+    task.view_oc_keep_legacy = false;
     const u64 seen = sv.oc_seen.fetch_add(1, std::memory_order_relaxed);
-    if (seen >= 8 && seen % cfg.every != 0) {
+    const u32 slot = task.view_plan->slot;
+    const bool vwant = CVf::WantSlot(slot); // (C8v: downstream / final-image frames force the sampling)
+    if (!vwant && seen >= 8 && seen % cfg.every != 0) {
         return nullptr;
     }
     const Core::C8::View::ViewPlan& plan = *task.view_plan;
@@ -14455,37 +14458,69 @@ Core::Vkb::Stream::Outcheck::Check* SpotViewOutcheckBegin(const ParTask& task, b
         G::NativeWhy w{};
         if (!G::CanDrawNative(pd.desc, &w)) {
             O::Skip(C8WhyName(w));
+            if (vwant) {
+                CVf::LegacySlotSkipped(slot, C8WhyName(w));
+            }
             return nullptr;
         }
     }
     if (plan.dsv.object == 0) {
         O::Skip("no_depth_target");
+        if (vwant) {
+            CVf::LegacySlotSkipped(slot, "no_depth_target");
+        }
         return nullptr;
     }
     const std::array<O::Target, 1> targets = {O::Target{.view_id = plan.dsv.id, .depth = true}};
     const u64 k = sv.oc_sampled.fetch_add(1, std::memory_order_relaxed);
     control = (cfg.control || cfg.swap) && k % 4 == 3;
-    const O::Meta meta{.frame = Core::DebugServer::PresentCount(), .view = 0x20000u | plan.slot, .seq = plan.version.seq, .control = control};
+    // C8v: a verify frame decides its own control (no other control on it) and whether the frame keeps the legacy slot (final-image pairs)
+    const CVf::SpotControl vctl = CVf::SpotControlFor(slot);
+    if (vwant) {
+        control = vctl != CVf::SpotControl::None;
+        task.view_oc_vctl = vctl;
+    }
+    O::Meta meta{.frame = Core::DebugServer::PresentCount(), .view = 0x20000u | plan.slot, .seq = plan.version.seq, .control = control};
+    meta.keep_reference = CVf::FinalKeepLegacy(slot);
+    task.view_oc_keep_legacy = meta.keep_reference;
     const char* why = nullptr;
-    return O::Begin(std::span<const O::Target>{targets.data(), targets.size()}, meta, why);
+    O::Check* check = O::Begin(std::span<const O::Target>{targets.data(), targets.size()}, meta, why);
+    if (check == nullptr && vwant) {
+        CVf::LegacySlotSkipped(slot, why != nullptr ? why : "begin_refused");
+    }
+    return check;
 }
 /// Outcheck, after the legacy run: R, the save back, the plan's draws (DrawNativeEx; a control drops them all or draws them into the other slot), N
 void SpotViewOutcheckNative(const ParTask& task, Core::Vkb::Stream::Outcheck::Check* check, bool control) {
     namespace G = Core::Vkb::Graphics;
     namespace O = Core::Vkb::Stream::Outcheck;
+    namespace CVf = Core::C8::Verify;
     SpotViewState& sv = SVS();
+    // C8v: the legacy output of the slot, snapshotted for the downstream check, before Reference puts the saved state back
+    CVf::LegacySlotDone(task.view_plan->slot, task.view_plan->dsv.id, task.view_plan->version.seq, task.view_oc_vctl);
     O::Reference(check);
     const C8OutcheckConfig& cfg = C8OC();
-    const bool drop_all = control && !cfg.swap && cfg.control_kind == '2';
-    const bool swap = control && cfg.swap && task.view_swap_dsv.object != 0;
+    const bool vctl_on = task.view_oc_vctl != CVf::SpotControl::None; // (a verify frame's control replaces the drop / swap controls)
+    const bool drop_all = control && !vctl_on && !cfg.swap && cfg.control_kind == '2';
+    const bool swap = control && !vctl_on && cfg.swap && task.view_swap_dsv.object != 0;
+    thread_local std::vector<u32> counts;
+    counts.clear();
+    for (const auto& pd : task.view_plan->draws) {
+        counts.push_back(pd.desc.count);
+    }
+    const u32 removed = task.view_oc_vctl == CVf::SpotControl::RemoveCaster ? CVf::CasterToRemove(counts) : ~0u;
     sv.oc_controls.fetch_add(control ? 1 : 0, std::memory_order_relaxed);
     sv.oc_swap.fetch_add(swap ? 1 : 0, std::memory_order_relaxed);
     const G::Site site{.ghidra = SpotIndexedSite, .family = static_cast<u8>(Core::C8::Pass::Spot)};
     u32 emitted = 0;
     bool failed = false;
-    for (const auto& pd : task.view_plan->draws) {
+    for (u32 i = 0; i < task.view_plan->draws.size(); ++i) {
+        const auto& pd = task.view_plan->draws[i];
         if (drop_all) {
             break;
+        }
+        if (i == removed) {
+            continue; // (C8v RemoveCaster control)
         }
         G::DrawResult r;
         if (swap) {
@@ -14510,6 +14545,7 @@ void SpotViewOutcheckNative(const ParTask& task, Core::Vkb::Stream::Outcheck::Ch
     }
     sv.oc_finished.fetch_add(1, std::memory_order_relaxed);
     O::Finish(check);
+    CVf::FinalSampleTaken(task.view_plan->slot, task.view_oc_keep_legacy);
 }
 
 nlohmann::json SpotViewReport() {
@@ -14751,6 +14787,7 @@ void ParWork(ParTask& task, u32 index) {
         SpotViewVerifyDone(task, view_ref, reference_faulted, view_legacy);
         if (view_oc != nullptr) {
             if (reference_faulted) {
+                Core::C8::Verify::LegacySlotSkipped(task.view_plan->slot, "reference_faulted");
                 Core::Vkb::Stream::Outcheck::Abort(view_oc, "reference_faulted");
             } else {
                 SpotViewOutcheckNative(task, view_oc, view_oc_control);
@@ -15667,6 +15704,14 @@ bool ParKick(u64 rd, u64 desc, u32 view) {
         task.view_ticket = view_task.view_ticket;
         task.view_culled = std::move(view_task.view_culled);
         task.view_swap_dsv = view_task.view_swap_dsv;
+        // (r3p5: these were set on view_task by SpotViewKick but never carried over, so the delayed-worker test never fired and the kick-time worker
+        // choice was lost; carry every view field)
+        task.view_plan_hash = view_task.view_plan_hash;
+        task.view_kick_present = view_task.view_kick_present;
+        task.view_delay = view_task.view_delay;
+        task.target_worker = view_task.target_worker;
+        task.view_oc_vctl = view_task.view_oc_vctl;
+        task.view_oc_keep_legacy = view_task.view_oc_keep_legacy;
     }
     ParSend(task);
     return true;
