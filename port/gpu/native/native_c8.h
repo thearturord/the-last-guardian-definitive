@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// C8 native render front end (native plan/c8-native-render-frontend.md, C8b-C8d; checker design in native plan/c8/c8cf-validation.md section 3): the mode
+// selector, the coverage counters and the differential checker. Everything here is off unless TLG_C8_MODE is set.
+//
+//   TLG_C8_MODE=off|verify|pilot   read once at the first call (default off). verify: the reference path runs and draws as today, the candidate only builds
+//                                  its record; both records go to the sink and are compared. pilot: the candidate executes; no comparison.
+//   TLG_C8_PASSES=decal[,..]       the pass families the mode applies to (comma list; "all" = every family). Unset = every family.
+//
+// Endpoint /c8 (registered at the first mode read when the mode is not off; ?selftest=1 runs the negative controls on a synthetic record). The same report
+// is meant for the /zpassgen key "c8".
+//
+// Producers build a whole PassRecord per pass instance and Submit it from their side. A pass instance is matched across the two sides by PassIdentity only,
+// never by an address. Records hold canonical values: program keys, a fixed-state hash with its raw words, resource handles with their generation, and
+// constant bytes. Comparison stops at the first divergence and reports it.
+
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <vector>
+#include <nlohmann/json_fwd.hpp>
+#include "common/types.h"
+
+namespace Core::C8 {
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------
+// Mode selector.
+
+enum class RunMode : u8 { Off = 0, Verify = 1, Pilot = 2 };
+enum class Pass : u8 { Decal = 0, Count };
+
+/// The launch mode (TLG_C8_MODE, read once). Any thread.
+RunMode Mode();
+const char* ModeName(RunMode mode);
+/// True when the mode is not off and `pass` is selected by TLG_C8_PASSES.
+bool PassOn(Pass pass);
+/// PassOn and the mode is verify, or pilot.
+bool VerifyOn(Pass pass);
+bool PilotOn(Pass pass);
+const char* PassName(Pass pass);
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------
+// Counters (relaxed atomics, per pass family).
+
+enum class Counter : u8 {
+    ViewsAttempted,       // pass instances that reached the selector with the family on
+    ViewsEligible,        // instances the candidate accepted (a record was built, or it executed)
+    ViewsFallback,        // instances that went back to the original path; Fallback() counts them with a reason
+    ViewsExecutedNative,  // pilot: instances the candidate executed
+    ViewsVerified,        // verify: compared and equal
+    ViewsMismatched,      // verify: compared and different
+    ViewsUnresolved,      // verify: compared equal, but a record holds a value it could not canonicalize; not counted as verified
+    DrawsNative,          // draws the candidate built (verify) or issued (pilot)
+    DrawsReference,       // draws the reference path made for selected instances
+    ControlsRun,          // negative controls run on real records
+    ControlsCaught,       // of those, detected with the expected kind and field
+    ControlsNotApplicable, // controls a real record had nothing to mutate for (for example no binding)
+    Count
+};
+enum class LegacyKind : u8 { CtxWrite, UpdateSubresource, FindVariant, SetIndexBuffer, InlineDrawHook, Recapture, Count };
+
+void Count(Pass pass, Counter counter, u64 n = 1);
+[[nodiscard]] u64 Get(Pass pass, Counter counter);
+/// An original-path call reached inside a selected instance. In pilot mode these must stay 0 for executed instances.
+void NoteLegacy(Pass pass, LegacyKind kind, u64 n = 1);
+[[nodiscard]] u64 GetLegacy(Pass pass, LegacyKind kind);
+/// One instance fell back to the original path (counts ViewsFallback too). `reason` must have static storage duration: use one of Reason:: or a literal.
+/// The table keeps 16 distinct reasons per family; more go to an overflow counter.
+void Fallback(Pass pass, const char* reason);
+[[nodiscard]] u64 GetFallback(Pass pass, const char* reason);
+
+namespace Reason {
+inline constexpr char EmptyView[] = "empty_view";
+inline constexpr char UnsupportedState[] = "unsupported_state";
+inline constexpr char UnsupportedResource[] = "unsupported_resource";
+inline constexpr char UnstableInput[] = "unstable_input";
+inline constexpr char Transition[] = "transition";
+inline constexpr char RecordOverflow[] = "record_overflow";
+inline constexpr char BuildError[] = "build_error";
+} // namespace Reason
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------
+// Differential records.
+
+inline constexpr u32 MaxStateWords = 32;
+inline constexpr u32 MaxBindings = 16;
+inline constexpr u32 ConstHeadBytes = 0x200;
+
+/// FNV-1a 64. Both sides must hash with this so that the hashes compare.
+[[nodiscard]] u64 Hash64(const void* data, size_t size, u64 seed = 0xcbf29ce484222325ull);
+
+/// The identity of one pass instance: never an address. `epoch` changes at each stage load, `frame` is the tick of the frame data, `image` is 1 for a twin or
+/// extra image, `view` the view (atlas slot or engine view id), `pass_index` the order of the instance among same-family instances of the tick.
+struct PassIdentity {
+    Pass pass = Pass::Decal;
+    u8 image = 0;
+    u32 epoch = 0;
+    u64 frame = 0;
+    u64 view = 0;
+    u32 pass_index = 0;
+    bool operator==(const PassIdentity&) const = default;
+};
+
+enum class BindKind : u8 { None, Texture, Sampler, UniformBuffer, StorageBuffer, VertexBuffer, IndexBuffer, ColorTarget, DepthTarget, Other };
+
+struct Binding {
+    u16 slot = 0;
+    u8 kind = 0;        // BindKind
+    u64 handle = 0;     // canonical handle: engine id, or Vulkan handle
+    u64 generation = 0; // the handle's generation (Coord::Generation, ObjectPointerGen, texture version)
+    u64 offset = 0;
+    u64 size = 0;
+};
+
+struct DrawArgs {
+    u32 vertices = 0;
+    u32 instances = 0;
+    u32 first = 0;
+};
+
+struct DrawRecord {
+    // Identity (stable across the two sides).
+    u32 epoch = 0;
+    u64 frame = 0;
+    u64 view = 0;
+    u32 pass_index = 0;
+    u32 ordinal = 0; // position in the pass
+    // Content.
+    u64 vs = 0, ps = 0;      // program keys
+    u64 state_hash = 0;      // over every fixed-state word, not only the kept ones
+    u32 state_total = 0;     // words hashed
+    u8 state_count = 0;      // words kept in `state`
+    std::array<u32, MaxStateWords> state{};
+    u8 binding_count = 0;
+    std::array<Binding, MaxBindings> bindings{};
+    u64 const_hash = 0;      // over all constant bytes
+    u32 const_size = 0;
+    std::array<u8, ConstHeadBytes> const_head{}; // the first bytes, kept for the diff
+    DrawArgs args;
+    bool overflow = false;   // a binding was dropped: the draw cannot be verified
+
+    /// Hashes `count` words and keeps the first MaxStateWords.
+    void SetState(const u32* words, u32 count);
+    /// Hashes `size` bytes and keeps the first ConstHeadBytes.
+    void SetConstants(const void* data, u32 size);
+    /// False (and `overflow` set) past MaxBindings.
+    bool AddBinding(const Binding& binding);
+};
+
+enum class Effect : u8 { Clear, Barrier, Upload, Copy, QueryBegin, QueryEnd, Readback, Label, Release, Other };
+struct SideEffect {
+    Effect kind = Effect::Other;
+    u64 value = 0;
+    bool operator==(const SideEffect&) const = default;
+};
+
+struct PassRecord {
+    PassIdentity id;
+    std::vector<DrawRecord> draws;
+    std::vector<SideEffect> effects;
+    bool unresolved = false; // a value could not be canonicalized: an equal comparison counts as unresolved, not verified
+
+    /// Appends a draw stamped with the record's identity and the next ordinal.
+    DrawRecord& AddDraw();
+};
+
+enum class MismatchKind : u8 { None, Identity, Field, Reorder, Missing, Extra, SideEffect, Unresolved };
+
+/// The first divergence. `field` is a static string. `index` is the sub-index of the field (state word, binding, constant byte, effect); `ref`/`cand` its
+/// values. For Reorder: `ref` is the reference ordinal and `cand` where that draw sits in the candidate. For a count difference `field` is "draw_count" and
+/// `ref`/`cand` are the counts.
+struct Mismatch {
+    MismatchKind kind = MismatchKind::None;
+    PassIdentity id;
+    u32 ordinal = 0;
+    const char* field = "";
+    u32 index = 0;
+    u64 ref = 0, cand = 0;
+    u32 ref_draws = 0, cand_draws = 0;
+    explicit operator bool() const {
+        return kind != MismatchKind::None;
+    }
+};
+
+[[nodiscard]] Mismatch Compare(const PassRecord& ref, const PassRecord& cand);
+/// Equal content (identity and ordinal ignored).
+[[nodiscard]] bool SameContent(const DrawRecord& a, const DrawRecord& b);
+const char* KindName(MismatchKind kind);
+[[nodiscard]] nlohmann::json ToJson(const Mismatch& m);
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------
+// Negative controls (on copies only).
+
+enum class Control : u8 { DropDraw, StaleGeneration, SwapDraws, FlipConstByte, WrongBindingOffset, Count };
+const char* ControlName(Control control);
+
+/// The copy with one mutation, ordinals renumbered by position. `applied` is false when the record has nothing to mutate for that control.
+[[nodiscard]] PassRecord Perturb(PassRecord copy, Control control, bool* applied = nullptr);
+
+struct ControlResult {
+    bool applied = false;
+    bool detected = false; // any mismatch
+    bool caught = false;   // the expected kind and field
+    Mismatch mismatch;
+};
+struct SelfTestResult {
+    bool ok = false;             // baseline equal and every applied control caught (and, on a synthetic record, every control applied)
+    bool baseline_equal = false; // Compare(record, record) found nothing
+    u32 run = 0, caught = 0, not_applicable = 0;
+    std::array<ControlResult, static_cast<size_t>(Control::Count)> controls{};
+};
+/// The five controls on `record`. With `count` the family's ControlsRun / ControlsCaught / ControlsNotApplicable advance.
+SelfTestResult RunControls(const PassRecord& record, bool count);
+/// A record of `draws` distinct draws with state words, bindings, constants and effects.
+[[nodiscard]] PassRecord MakeSyntheticRecord(Pass pass, u32 draws = 6);
+/// The controls on a synthetic record and, when given, on a copy of `real` (counted). True only if every control is caught. Results go to the report.
+bool SelfTest(const PassRecord* real = nullptr);
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------
+// Sink (verify mode). Thread safe. A pair is compared on the thread that completes it. At most 8 instances wait for their other side; a ninth evicts the
+// oldest (counted). On the first verified-equal pair and every 256th after it, the controls run on a copy of the reference record.
+
+enum class Side : u8 { Reference = 0, Candidate = 1 };
+inline constexpr u32 MaxOutstanding = 8;
+
+/// No effect unless the mode is verify.
+void Submit(Side side, PassRecord&& record);
+/// The instance will not get its other side (for example the candidate fell back): drop what waits for it.
+void Abandon(const PassIdentity& id);
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------
+// Report.
+
+/// Mode, passes, counters, fallbacks, legacy calls, the sink, the last 4 first mismatches and the self-test results.
+[[nodiscard]] nlohmann::json Report();
+/// Registers /c8 on the debug server (once). Not in the standalone build.
+void RegisterEndpoint();
+/// The standalone checks of this file (Compare, controls, sink, fallback table). They add to the counters: for the standalone build, not for a game run.
+bool RunSelfTests();
+
+} // namespace Core::C8
