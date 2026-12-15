@@ -192,6 +192,9 @@ struct DrawRecord {
     /// C8d verify: range `r` (its hash and its bytes in the head) taken from `from`, as one capture of an engine-owned range both sides name by the same object
     /// (the caller checks the identity). False: not done (no ranges, a different layout or size word) or nothing changed.
     bool AdoptRange(const DrawRecord& from, u32 r);
+    /// C8d verify: the engine object's identity `id` mixed into range `r`'s hash (both sides do it for the same range: a different object is a difference even
+    /// with equal bytes). False: no such range.
+    bool MixRangeIdentity(u32 r, u64 id);
     /// False (and `overflow` set) past MaxBindings.
     bool AddBinding(const Binding& binding);
 };

@@ -4036,6 +4036,7 @@ struct C8SpotDraw {
     u32 cb12_size{0}, group_at{0};
     u64 g_staged{0}, g_value{0};
     u32 g_from{0}, g_size{0};
+    u64 material{0}; // C8d: the step's material (its constant buffer slot words are read again at the draw: C8RereadMaterialCb)
 };
 struct C8SpotRsEvent {
     u32 before_draw{}; // the draws described before it
@@ -4080,6 +4081,7 @@ struct C8SpotState {
     std::atomic<u64> oc_seen{0}, oc_sampled{0}, oc_native_passes{0}, oc_native_draws{0};
     std::atomic<u64> pilot_retried_draws{0};
     std::atomic<u64> verify_engine_bytes_moved{0}, verify_engine_identity_differs{0}; // C8d: C8AdoptEngineRanges
+    std::atomic<u64> material_cb_reread{0}; // C8d: draws whose material constant buffer object changed between the build and the draw / describe
     std::atomic<u64> verify_owned_moved{0}; // verify: candidate draws whose owned bytes changed between the build and the reference's read (re-read: C8SpotDescribeOne) // pilot: a draw DrawNative refused as ObjectStale mid-pass, taken after the refresh
     // ObjectStale references by scope (0 verify, 1 pilot, 2 outcheck) and binding class (C8SpotRefresh): the same object (id unchanged, generation taken again) or a
     // replaced one (the draw stays refused)
@@ -4455,7 +4457,7 @@ bool C8BuildSpotPass(const Plan& plan, const C8SpotInputs& in, C8SpotPass& out) 
                 out.draws.emplace_back();
             }
             C8SpotDraw& dr = out.draws[out.count++];
-            dr.step = s, dr.triangles = triangles, dr.vs = vs, dr.ps = ps, dr.raster = raster_object;
+            dr.step = s, dr.triangles = triangles, dr.vs = vs, dr.ps = ps, dr.raster = raster_object, dr.material = material;
             G::DrawDesc& dd = dr.desc;
             dd.Clear();
             if (level.group) {
@@ -4570,6 +4572,7 @@ bool C8BuildSpotGuarded(const Plan& plan, const C8SpotInputs& in, C8SpotPass& ou
 }
 
 bool C8SpotCan(Core::Vkb::Graphics::DrawDesc& dd, Core::Vkb::Graphics::NativeWhy& why, u32 scope);
+bool C8RereadMaterialCb(C8SpotDraw& dr); // (C8d, below; unguarded engine reads as the in-step replay's: the build read the same material moments before)
 
 /// Pilot (on the worker, inside the task's splice): every draw checked first; then DrawNative in plan order. Results as C8DecalPilot (Refused: nothing was issued;
 /// the caller runs the legacy Generate for the whole view; Failed: the family is switched off, the rest of the pass is not drawn this frame).
@@ -4590,6 +4593,9 @@ C8PilotResult C8SpotPilot(C8SpotPass& pass, const char*& why, u32& emitted, s64&
     const u64 submit_failed_before = G::NativeSubmitFailed();
     for (u32 i = 0; i < pass.count; ++i) {
         G::DrawDesc& dd = pass.draws[i].desc;
+        if (C8RereadMaterialCb(pass.draws[i])) { // C8d: the material's buffer as at the legacy draw (its BindMaterial reads it right before)
+            C8S().material_cb_reread.fetch_add(1, std::memory_order_relaxed);
+        }
         const G::Site site{.ghidra = dd.kind == 0 ? SpotIndexedSite : SpotIndirectSite, .family = static_cast<u8>(Core::C8::Pass::Spot)};
         bool drawn = G::DrawNative(dd, site);
         if (!drawn) {
@@ -4743,14 +4749,46 @@ bool C8SpotCan(Core::Vkb::Graphics::DrawDesc& dd, Core::Vkb::Graphics::NativeWhy
     return any && G::CanDrawNative(dd, &why);
 }
 
+/// C8d: the material's constant buffer slots (CB 2 of both stages: ctx 0x290 / 0x310; CB 3: 0x298 / 0x318 with a second buffer) read again from the material
+/// at the draw, as the legacy run's BindMaterial reads them right before its draw: the material's render object keeps two buffers and an index (+ 0x440) the
+/// engine flips when it updates the material's constants, so the object the build read (before the whole pass) can be the other one by the draw. Engine
+/// ranges only (the build names them Engine). True: a slot changed (counted by the caller).
+bool C8RereadMaterialCb(C8SpotDraw& dr) {
+    namespace G = Core::Vkb::Graphics;
+    if (dr.material == 0) {
+        return false;
+    }
+    ReaderLock(dr.material + 0x1e0);
+    const u64 object = R<u64>(dr.material + 0x38);
+    const u64 index_word = R<u64>(object + 0x440);
+    const u64 index = (index_word & 0xffffffffull) * 0xb0;
+    const u64 slot = R<u64>(object + 0xc0 + index);
+    const u64 second = (index_word >> 32) != 0 ? R<u64>(object + 0x2d0 + index) : 0;
+    ReaderUnlock(dr.material + 0x1e0);
+    bool changed = false;
+    for (G::SlotBinding& b : dr.desc.slots) {
+        if (b.kind != 3 || b.cb.kind != G::ConstRange::Kind::Engine || b.stage > 1 || (b.slot != 2 && b.slot != 3)) {
+            continue;
+        }
+        const u64 now = b.slot == 2 ? slot : second;
+        if (now == 0 || now == b.cb.buffer.object) {
+            continue; // (no second buffer now: the slot keeps the word the build gave it)
+        }
+        b.cb.buffer = C8Ref(now);
+        changed = true;
+    }
+    return changed;
+}
+
 /// C8d verify (spot and G-buffer): the engine-owned constant ranges of a described candidate draw (ConstRange Engine: the canonical record reads their bytes
 /// through the engine object's data address when it is made) taken from the reference's record of the same step, so both sides' bytes come from one capture.
 /// Only a range whose engine object is the one the reference's context names in that slot right after its draw (same object, same size word, same range
 /// position) is taken; owned ranges (CB 12, group data) are never touched. `ref_ctx`: the worker's context right after the reference draw. Per range taken
 /// with different bytes: `moved` (the race measured: another thread renamed or rewrote the buffer between the two reads); an engine slot whose object differs
 /// from the reference's: `differs` (left as it is: a mismatch).
-void C8AdoptEngineRanges(const Core::Vkb::Graphics::DrawDesc& dd, Core::C8::DrawRecord& cand, const Core::C8::DrawRecord& ref, const u8* ref_ctx, u32& moved,
-                         u32& differs) {
+std::atomic<u32> g_c8_cb_differs_logged{0};
+void C8AdoptEngineRanges(const Core::Vkb::Graphics::DrawDesc& dd, Core::C8::DrawRecord& cand, Core::C8::DrawRecord& ref, const u8* ref_ctx, u32& moved,
+                         u32& differs, u64 material, u32 step) {
     namespace G = Core::Vkb::Graphics;
     using Core::C8::BindKind;
     if (ref_ctx == nullptr || cand.range_count == 0 || cand.range_count != ref.range_count) {
@@ -4785,8 +4823,25 @@ void C8AdoptEngineRanges(const Core::Vkb::Graphics::DrawDesc& dd, Core::C8::Draw
         }
         u64 bound;
         std::memcpy(&bound, ref_ctx + 0x280 + stage * 0x80 + slot * 8, 8);
+        // identity: each side's object id mixed into its range hash (a different object is a difference, equal bytes or not)
+        const u64 cand_id = sb->cb.buffer.id != 0 ? sb->cb.buffer.id : (IsHeapPointer(sb->cb.buffer.object) ? R<u64>(sb->cb.buffer.object + 0x10) : 0);
+        const u64 ref_id = bound != 0 && IsHeapPointer(bound) ? R<u64>(bound + 0x10) : 0;
         if (bound != sb->cb.buffer.object) {
             ++differs;
+            if (g_c8_cb_differs_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+                u64 index_word = 0, at0 = 0, at1 = 0;
+                if (material != 0) {
+                    const u64 object = R<u64>(material + 0x38);
+                    index_word = R<u64>(object + 0x440);
+                    at0 = R<u64>(object + 0xc0), at1 = R<u64>(object + 0xc0 + 0xb0);
+                }
+                LOG_INFO(Core, "C8d cb identity differs: step {} stage {} slot {} cand {:#x} id {:#x} ref {:#x} id {:#x} material {:#x} index_word {:#x} buffers[0] {:#x} [1] {:#x}",
+                         step, stage, slot, sb->cb.buffer.object, cand_id, bound, ref_id, material, index_word, at0, at1);
+            }
+        }
+        cand.MixRangeIdentity(range, cand_id);
+        ref.MixRangeIdentity(range, ref_id);
+        if (bound != sb->cb.buffer.object) {
             continue;
         }
         if (cand.AdoptRange(ref, range)) {
@@ -4802,7 +4857,7 @@ void C8AdoptEngineRanges(const Core::Vkb::Graphics::DrawDesc& dd, Core::C8::Draw
 struct C8SpotDescribed {
     C8SpotPass* pass{};
     // C8d: the reference's records, issued draws and context (C8AdoptEngineRanges; null: no adoption)
-    const Core::C8::PassRecord* ref{};
+    Core::C8::PassRecord* ref{};
     const std::vector<std::pair<u32, u8>>* issued{};
     const u8* ref_ctx{};
     u32 next{0}, next_event{0};
@@ -4837,6 +4892,9 @@ void C8SpotDescribeOne(C8SpotDescribed& st, u32 j) {
     if (!dd.constants.empty() && Core::C8::Hash64(dd.constants.data(), dd.constants.size()) != before) {
         C8S().verify_owned_moved.fetch_add(1, std::memory_order_relaxed); // (the source changed between the build and the reference's read: the race measured)
     }
+    if (C8RereadMaterialCb(dr)) { // C8d: the material's buffer as the reference's BindMaterial just read it
+        C8S().material_cb_reread.fetch_add(1, std::memory_order_relaxed);
+    }
     Core::C8::DrawRecord& rec = st.recs[j];
     rec = Core::C8::DrawRecord{};
     bool ok = G::DescribeNative(dd, rec);
@@ -4848,7 +4906,7 @@ void C8SpotDescribeOne(C8SpotDescribed& st, u32 j) {
     if (ok && st.ref != nullptr && st.issued != nullptr && !st.issued->empty() && st.issued->back().first == dr.step && st.issued->back().second != 0 &&
         !st.ref->draws.empty()) {
         u32 moved = 0, differs = 0;
-        C8AdoptEngineRanges(dd, rec, st.ref->draws.back(), st.ref_ctx, moved, differs);
+        C8AdoptEngineRanges(dd, rec, st.ref->draws.back(), st.ref_ctx, moved, differs, dr.material, dr.step);
         C8S().verify_engine_bytes_moved.fetch_add(moved, std::memory_order_relaxed);
         C8S().verify_engine_identity_differs.fetch_add(differs, std::memory_order_relaxed);
     }
@@ -5025,6 +5083,9 @@ void C8SpotOutcheckNative(C8SpotPass& pass, Core::Vkb::Stream::Outcheck::Check* 
         if (i >= skip_from && i < skip_to) {
             continue;
         }
+        if (C8RereadMaterialCb(pass.draws[i])) {
+            C8S().material_cb_reread.fetch_add(1, std::memory_order_relaxed);
+        }
         const G::DrawDesc& dd = pass.draws[i].desc;
         const G::Site site{.ghidra = dd.kind == 0 ? SpotIndexedSite : SpotIndirectSite, .family = static_cast<u8>(Core::C8::Pass::Spot)};
         if (!G::DrawNative(dd, site)) {
@@ -5103,6 +5164,7 @@ nlohmann::json C8SpotReport() {
                         {"draws_unresolved", v(c.verify_unresolved_draws)}, {"arena_short_unresolved", v(c.verify_arena_short)},
                         {"reference_faults", v(c.verify_generate_faults)}, {"owned_bytes_moved_since_build", v(c.verify_owned_moved)},
                         {"engine_cb_bytes_moved_between_reads", v(c.verify_engine_bytes_moved)}, {"engine_cb_object_differs", v(c.verify_engine_identity_differs)}}},
+            {"material_cb_reread", v(c.material_cb_reread)},
             {"views_by_kind", kinds},
             {"by_view", views},
             {"outcheck", {{"verify_instances_seen", v(c.oc_seen)}, {"sampled", v(c.oc_sampled)}, {"native_passes", v(c.oc_native_passes)}, {"native_draws", v(c.oc_native_draws)}}}};
@@ -5168,6 +5230,7 @@ struct C8GbufState {
     std::atomic<u64> oc_seen{0}, oc_sampled{0}, oc_native_passes{0}, oc_native_draws{0}, oc_aborted{0};
     std::atomic<u64> verify_gate_paired{0}, census_tagged_chunks{0};
     std::atomic<u64> verify_engine_bytes_moved{0}, verify_engine_identity_differs{0};
+    std::atomic<u64> material_cb_reread{0}, oc_pick{0};
     std::mutex oc_mutex;
     std::map<u32, std::pair<u64, u64>> oc_by_key; // outcheck: key (C8GbufOutcheckKey) -> (checks begun, their native draws)
 };
@@ -5590,7 +5653,7 @@ bool C8BuildGbufPass(const GPlan& plan, const C8GbufInputs& in, C8GbufPass& out)
                 out.draws.emplace_back();
             }
             C8GbufDraw& dr = out.draws[out.count++];
-            dr.step = s, dr.triangles = triangles, dr.vs = vs, dr.ps = ps, dr.raster = raster_object;
+            dr.step = s, dr.triangles = triangles, dr.vs = vs, dr.ps = ps, dr.raster = raster_object, dr.material = material;
             dr.depth_stencil = depth_stencil, dr.stencil_ref = stencil_ref;
             G::DrawDesc& dd = dr.desc;
             dd.Clear();
@@ -5731,7 +5794,7 @@ bool C8ReplayOwned(std::vector<C8SpotRsEvent>& events, u32& next_event, std::arr
 /// Verify: the candidate described in step with the reference (as the spot's C8SpotDescribed)
 struct C8GbufDescribed {
     C8GbufPass* pass{};
-    const Core::C8::PassRecord* ref{};
+    Core::C8::PassRecord* ref{};
     const std::vector<std::pair<u32, u8>>* issued{};
     const u8* ref_ctx{};
     u32 chunk{0};
@@ -5751,6 +5814,9 @@ void C8GbufDescribeOne(C8GbufDescribed& st, u32 j) {
         C8GB().verify_owned_moved.fetch_add(1, std::memory_order_relaxed);
     }
     G::DrawDesc& dd = dr.desc;
+    if (C8RereadMaterialCb(dr)) {
+        C8GB().material_cb_reread.fetch_add(1, std::memory_order_relaxed);
+    }
     Core::C8::DrawRecord& rec = st.recs[j];
     rec = Core::C8::DrawRecord{};
     bool ok = G::DescribeNative(dd, rec);
@@ -5762,7 +5828,7 @@ void C8GbufDescribeOne(C8GbufDescribed& st, u32 j) {
     if (ok && st.ref != nullptr && st.issued != nullptr && !st.issued->empty() && st.issued->back().first == dr.step && st.issued->back().second != 0 &&
         !st.ref->draws.empty()) {
         u32 moved = 0, differs = 0;
-        C8AdoptEngineRanges(dd, rec, st.ref->draws.back(), st.ref_ctx, moved, differs);
+        C8AdoptEngineRanges(dd, rec, st.ref->draws.back(), st.ref_ctx, moved, differs, dr.material, dr.step);
         C8GB().verify_engine_bytes_moved.fetch_add(moved, std::memory_order_relaxed);
         C8GB().verify_engine_identity_differs.fetch_add(differs, std::memory_order_relaxed);
     }
@@ -5919,6 +5985,9 @@ C8PilotResult C8GbufPilot(C8GbufPass& pass, const char*& why, u32& emitted, s64&
     bool failed = false;
     for (u32 i = 0; i < pass.count; ++i) {
         G::DrawDesc& dd = pass.draws[i].desc;
+        if (C8RereadMaterialCb(pass.draws[i])) {
+            C8GB().material_cb_reread.fetch_add(1, std::memory_order_relaxed);
+        }
         const G::Site site{.ghidra = dd.kind == 0 ? GBufferIndexedSite : GBufferIndirectSite, .family = static_cast<u8>(Core::C8::Pass::GBuffer)};
         bool drawn = G::DrawNative(dd, site);
         if (!drawn) {
@@ -6069,6 +6138,9 @@ void C8GbufOutcheckNative(C8GbufPass& pass, Core::Vkb::Stream::Outcheck::Check* 
         if (i >= skip_from && i < skip_to) {
             continue;
         }
+        if (C8RereadMaterialCb(pass.draws[i])) {
+            C8GB().material_cb_reread.fetch_add(1, std::memory_order_relaxed);
+        }
         const G::DrawDesc& dd = pass.draws[i].desc;
         const G::Site site{.ghidra = dd.kind == 0 ? GBufferIndexedSite : GBufferIndirectSite, .family = static_cast<u8>(Core::C8::Pass::GBuffer)};
         if (!G::DrawNative(dd, site)) {
@@ -6144,6 +6216,7 @@ nlohmann::json C8GbufReport() {
                         {"arena_short_unresolved", v(c.verify_arena_short)}, {"reference_faults", v(c.verify_generate_faults)},
                         {"owned_bytes_moved_since_build", v(c.verify_owned_moved)}, {"engine_cb_bytes_moved_between_reads", v(c.verify_engine_bytes_moved)},
                         {"engine_cb_object_differs", v(c.verify_engine_identity_differs)}}},
+            {"material_cb_reread", v(c.material_cb_reread)},
             {"views_by_kind", kinds},
             {"by_chunk", chunks},
             {"census_tagged_chunks", v(c.census_tagged_chunks)},
@@ -9449,7 +9522,8 @@ bool ParKickG(u64 rd, u64 mode, u64 list, u64 args, u64 flags, u64 query_mode) {
             if (c8_mode == 3) {
                 const u64 seen = C8GB().oc_seen.fetch_add(1, std::memory_order_relaxed);
                 if (seen < 8 || seen % C8OC().every == 0) {
-                    c8_oc_chunk = static_cast<u32>(seen % chunks);
+                    // (alternated over the sampled passes: `seen` itself is a multiple of `every` here, even when `every` is, so seen % chunks stayed 0)
+                    c8_oc_chunk = static_cast<u32>(C8GB().oc_pick.fetch_add(1, std::memory_order_relaxed) % chunks);
                 }
             }
             // the original calls this pass still makes on the render thread (adapters, per pass): the group publish (per published group batch), ParSend's ring

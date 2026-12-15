@@ -656,6 +656,15 @@ void DrawRecord::SetConstants(const void* data, u32 size) {
     }
 }
 
+bool DrawRecord::MixRangeIdentity(u32 r, u64 id) {
+    if (r >= range_count) {
+        return false;
+    }
+    range_hash[r] = Hash64(&id, sizeof(id), range_hash[r]);
+    const_hash = Hash64(range_hash.data(), range_count * sizeof(u64));
+    return true;
+}
+
 bool DrawRecord::AdoptRange(const DrawRecord& from, u32 r) {
     if (r >= range_count || range_count != from.range_count || range_at[r] != from.range_at[r] || const_size != from.const_size) {
         return false;
