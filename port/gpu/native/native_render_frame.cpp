@@ -98,7 +98,11 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <mutex>
+#include <string>
 #include <thread>
+#include <fmt/format.h>
 #include <nlohmann/json.hpp>
 
 #include "common/logging/log.h"
@@ -115,6 +119,7 @@
 #include "native/native_presenter.h"
 #include "native/native_vkb_stream.h"
 #include "native/native_vkb.h"
+#include "native/native_vkb_work_census.h"
 
 namespace Core::NativeRenderFrame {
 namespace {
@@ -191,6 +196,35 @@ using MapReadFn = s32(PS4_SYSV_ABI*)(u64, u64, u32, u32, u32, u64);
 using UnmapFn = void(PS4_SYSV_ABI*)(u64, u64, u32);
 constexpr u64 RenderJobsEnd = 0x01c57462;
 using JobFn = void(PS4_SYSV_ABI*)(u64, u64, u64);
+/// C8n census (TLG_C8_A4F_CENSUS=1, debug, off by default): the A4f jobs by class (vtable and its + 0x30 function as Ghidra addresses, kind), calls, frames seen,
+/// time; each job runs inside a WorkCensus scope "a4f:<vtable>:<kind>", so with TLG_VKB_WORK_CENSUS=1 the vkb work census lists what each class emits (draws,
+/// dispatches, fills, copies, clears) by engine call site. The jobs run as before (same order, same lock); nothing else changes.
+bool A4fCensusOn() {
+    static const bool on = [] { const char* e = std::getenv("TLG_C8_A4F_CENSUS"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+struct A4fClass {
+    u64 fn{};
+    u32 kind{};
+    u64 calls{}, ns{}, frames{}, last_frame{~0ull}, max_per_frame{}, this_frame{};
+    std::string scope; ///< (stable: the map's nodes do not move)
+};
+std::mutex a4f_mutex;
+std::map<std::pair<u64, u32>, A4fClass> a4f_classes; ///< (vtable Ghidra address, kind) -> class
+u64 GhidraOf(u64 address) {
+    const u64 base = NativeDraw::ImageBase();
+    return base != 0 && address >= base ? address - base + 0x1000000 : address;
+}
+nlohmann::json A4fCensusReport() {
+    nlohmann::json out = nlohmann::json::array();
+    std::scoped_lock lock{a4f_mutex};
+    for (const auto& [key, c] : a4f_classes) {
+        out.push_back({{"vtable", fmt::format("{:#010x}", key.first)}, {"fn_0x30", fmt::format("{:#010x}", c.fn)}, {"kind", c.kind}, {"calls", c.calls},
+                       {"frames", c.frames}, {"max_per_frame", c.max_per_frame}, {"us_mean", c.calls != 0 ? static_cast<double>(c.ns) / 1e3 / static_cast<double>(c.calls) : 0.0},
+                       {"scope", c.scope}});
+    }
+    return out;
+}
 std::atomic<u64> scan_frames{0}, scan_without_main{0}, scan_secondary{0}, scan_resolution_changes{0};
 
 constexpr u64 ViewScanEnd = 0x01c55ce0, RenderFrameEnd = 0x01c58e0d, ParityCounter = 0x0691f094, ParityBit = 0x0691f098, EngineCore = 0x069a1b40;
@@ -1392,7 +1426,36 @@ u64 PS4_SYSV_ABI RenderJobs(GuestHooks::MidContext* c) {
         for (u32 i = 0; i < count; ++i) {
             const u64 job = R<u64>(list + 8ull * i);
             if (R<u32>(job + 0x74) == kind) {
-                reinterpret_cast<JobFn>(R<u64>(R<u64>(job) + 0x30))(job, context, frame_data);
+                const u64 fn = R<u64>(R<u64>(job) + 0x30);
+                if (A4fCensusOn()) [[unlikely]] {
+                    const u64 vtable = GhidraOf(R<u64>(job));
+                    const u64 frame = job_frames.load(std::memory_order_relaxed);
+                    const char* scope = nullptr;
+                    {
+                        std::scoped_lock census_lock{a4f_mutex};
+                        A4fClass& k = a4f_classes[{vtable, kind}];
+                        if (k.scope.empty()) {
+                            k.fn = GhidraOf(fn), k.kind = kind;
+                            k.scope = fmt::format("a4f:{:#010x}:{}", vtable, kind);
+                        }
+                        if (k.last_frame != frame) {
+                            k.last_frame = frame, k.this_frame = 0, ++k.frames;
+                        }
+                        k.max_per_frame = std::max(k.max_per_frame, ++k.this_frame);
+                        ++k.calls;
+                        scope = k.scope.c_str();
+                    }
+                    const auto t0 = std::chrono::steady_clock::now();
+                    {
+                        const Core::Vkb::WorkCensus::Scope work_scope{scope};
+                        reinterpret_cast<JobFn>(fn)(job, context, frame_data);
+                    }
+                    const u64 ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+                    std::scoped_lock census_lock{a4f_mutex};
+                    a4f_classes[{vtable, kind}].ns += ns;
+                } else {
+                    reinterpret_cast<JobFn>(fn)(job, context, frame_data);
+                }
                 ++counts[kind];
             }
         }
@@ -1496,7 +1559,8 @@ nlohmann::json Report() {
                                   {"z_passes", atlas_zpasses.load()}, {"border_quads", atlas_border_quads.load()}, {"atlas_full", atlas_full.load()}}},
             {"a4g_auto_exposure", {{"frames", exposure_frames.load()}, {"map_failed", exposure_map_failed.load()}, {"no_entity", exposure_no_entity.load()},
                                    {"last_value", [] { const u32 v = exposure_last.load(); float f; std::memcpy(&f, &v, 4); return f; }()}}},
-            {"a4f_render_jobs", {{"frames", job_frames.load()}, {"async", jobs_async.load()}, {"graphics", jobs_graphics.load()}}},
+            {"a4f_render_jobs", {{"frames", job_frames.load()}, {"async", jobs_async.load()}, {"graphics", jobs_graphics.load()}, {"census_on", A4fCensusOn()},
+                                 {"classes", A4fCensusReport()}}},
             {"a4e_view_scan", {{"frames", scan_frames.load()}, {"without_main_view", scan_without_main.load()}, {"secondary_views", scan_secondary.load()},
                                {"resolution_changes", scan_resolution_changes.load()}}},
             {"a4d_dynamic_resources", {{"frames", dynamic_frames.load()}, {"updates", dynamic_updates.load()}}},
