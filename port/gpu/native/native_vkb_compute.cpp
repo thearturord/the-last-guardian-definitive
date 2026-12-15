@@ -974,6 +974,9 @@ std::atomic<u64> c_native_dispatches{0}, c_native_submit_failed{0}, c_native_own
 inline u64 ObjectOf(const Decoded& d, const Variant& v, const boost::container::small_vector<u64, 16>& list, u32 index, const Source& src) {
     return d.ctx != 0 ? SlotObject(d.ctx, src.kind, src.slot, v.async) : index < list.size() ? list[index] : 0;
 }
+std::atomic<u64> c_native_injected{0}; ///< C8 rev. 3: dispatches dropped by the TLG_C8_INJECT_DROP hook
+std::array<std::atomic<u64>, static_cast<size_t>(DispatchDrop::Count)> c_native_drop_by{}; ///< C8 rev. 3: native dispatches dropped, by Submit exit
+thread_local DispatchDrop t_dispatch_drop = DispatchDrop::None; ///< C8 rev. 3: Submit's failing exit on this thread (set only at a failure)
 /// C8f: the old body of Record: resolves and enqueues the dispatch (captured or native). False: dropped (each reason counted as before).
 bool Submit(const Decoded& d, Variant& v) {
     const u64 ctx = d.ctx, shader = d.shader;
@@ -993,6 +996,7 @@ bool Submit(const Decoded& d, Variant& v) {
     }
     if (v.multi_binding) {
         c_skip_multi_binding.fetch_add(1, std::memory_order_relaxed);
+        t_dispatch_drop = DispatchDrop::MultiBinding;
         return false;
     }
     const u64 t0 = DispatchTimesOn() ? NowNs() : 0; // note 60: no clock reads per dispatch with the timers off
@@ -1152,6 +1156,7 @@ bool Submit(const Decoded& d, Variant& v) {
                     BuildLayout(ctx, shader, v.async, false, v.live);
                 } else if ((layout = d.flat) == nullptr) {
                     c_skip_special.fetch_add(1, std::memory_order_relaxed);
+                    t_dispatch_drop = DispatchDrop::Special;
                     return false;
                 }
                 v.info->user_data = std::span<const u32>{layout->sgpr.data(), layout->sgpr.size()};
@@ -1170,6 +1175,7 @@ bool Submit(const Decoded& d, Variant& v) {
                 const u64 bytes = static_cast<u64>(v.program.SharedMemSize()) * groups;
                 if (bytes == 0 || bytes > (8ull << 20)) {
                     c_skip_shared_memory.fetch_add(1, std::memory_order_relaxed);
+                    t_dispatch_drop = DispatchDrop::SharedMemory;
                     return false;
                 }
                 const Stream::Slice slice = Stream::HostRing(bytes, alignment);
@@ -1180,11 +1186,13 @@ bool Submit(const Decoded& d, Variant& v) {
             }
             default:
                 c_skip_special.fetch_add(1, std::memory_order_relaxed);
+                t_dispatch_drop = DispatchDrop::Special;
                 return false;
             }
         }
         if (!ok) {
             c_skip_buffer.fetch_add(1, std::memory_order_relaxed);
+            t_dispatch_drop = DispatchDrop::Buffer;
             return false;
         }
     }
@@ -1252,6 +1260,7 @@ bool Submit(const Decoded& d, Variant& v) {
         vk::Image image{};
         if (object == 0 || !Core::Vkb::ViewForCompute(Rd<u64>(object, 0x10), v.image_types[i], cmd, view, &image)) {
             c_skip_image.fetch_add(1, std::memory_order_relaxed);
+            t_dispatch_drop = DispatchDrop::Image;
             return false;
         }
         image_infos.push_back({{}, view, vk::ImageLayout::eGeneral});
@@ -1268,6 +1277,7 @@ bool Submit(const Decoded& d, Variant& v) {
         const vk::Sampler sampler = object != 0 ? Core::Vkb::SamplerFor(object, compare, own.bias_q, own.aniso) : vk::Sampler{};
         if (!sampler) {
             c_skip_sampler.fetch_add(1, std::memory_order_relaxed);
+            t_dispatch_drop = DispatchDrop::Sampler;
             return false;
         }
         sampler_infos.push_back({sampler, {}, vk::ImageLayout::eUndefined});
@@ -1278,6 +1288,7 @@ bool Submit(const Decoded& d, Variant& v) {
         Core::Vkb::BufferWindow w;
         if (!Core::Vkb::FindBuffer(indirect_address, 12, w) || (w.offset & 3) != 0) {
             c_skip_indirect_args.fetch_add(1, std::memory_order_relaxed);
+            t_dispatch_drop = DispatchDrop::IndirectArgs;
             return false;
         }
         args_buffer = w.buffer, args_offset = w.offset;
@@ -2196,6 +2207,8 @@ nlohmann::json NativeReport() {
             {"async_dispatches", c_native_async_dispatches.load()},
             {"refused", refused},
             {"submit_failed", c_native_submit_failed.load()},
+            {"injected_drops", c_native_injected.load()},
+            {"drop_by", [] { nlohmann::json j; for (size_t i = 1; i < c_native_drop_by.size(); ++i) { j[DispatchDropName(static_cast<DispatchDrop>(i))] = c_native_drop_by[i].load(); } return j; }()},
             {"owned_bytes", c_native_owned_bytes.load()},
             {"engine_constants", c_native_engine_constants.load()},
             {"flat_built", c_native_flat_built.load()},
@@ -2247,13 +2260,63 @@ nlohmann::json Report() {
             {"native", NativeReport()}};
 }
 
+namespace {
+thread_local DispatchResult t_last_dispatch_result{};
+DispatchResult DispatchNativeExImpl(const DispatchDesc& desc, const Site& site);
+} // namespace
+const char* DispatchDropName(DispatchDrop d) {
+    constexpr const char* n[] = {"none", "multi_binding", "special", "shared_memory", "buffer", "image", "sampler", "indirect_args", "injected"};
+    static_assert(std::size(n) == static_cast<size_t>(DispatchDrop::Count));
+    return d < DispatchDrop::Count ? n[static_cast<size_t>(d)] : "?";
+}
+Graphics::DropClass DispatchResult::Class() const {
+    if (outcome != Graphics::DrawOutcome::Dropped) {
+        return Graphics::DropClass::None;
+    }
+    return injected ? Graphics::DropClass::Injected : drop == DispatchDrop::Image ? Graphics::DropClass::Tolerated : Graphics::DropClass::Failure;
+}
+DispatchResult DispatchNativeEx(const DispatchDesc& desc, const Site& site) {
+    t_last_dispatch_result = DispatchNativeExImpl(desc, site);
+    if (t_last_dispatch_result.outcome == Graphics::DrawOutcome::Dropped) {
+        c_native_drop_by[static_cast<size_t>(t_last_dispatch_result.drop)].fetch_add(1, std::memory_order_relaxed);
+    }
+    return t_last_dispatch_result;
+}
+DispatchResult LastDispatchResult() {
+    return t_last_dispatch_result;
+}
+u64 NativeInjectedDrops() {
+    return c_native_injected.load(std::memory_order_relaxed);
+}
 bool DispatchNative(const DispatchDesc& desc, Site site) {
+    return DispatchNativeEx(desc, site).Issued();
+}
+namespace {
+DispatchResult DispatchNativeExImpl(const DispatchDesc& desc, const Site& site) {
+    DispatchResult r{};
+    t_dispatch_drop = DispatchDrop::None;
+    if (Graphics::ConsumeInjectDrop()) [[unlikely]] { // the test hook (per thread, shared with draws): the checks run; then a drop, nothing resolved or enqueued
+        NativeWhy w = NativeWhy::Unsupported;
+        if (!CanDispatchNative(desc, &w)) {
+            c_native_refused[std::min<size_t>(static_cast<size_t>(w), c_native_refused.size() - 1)].fetch_add(1, std::memory_order_relaxed);
+            r.why = w;
+            return r;
+        }
+        c_native_submit_failed.fetch_add(1, std::memory_order_relaxed);
+        c_native_injected.fetch_add(1, std::memory_order_relaxed);
+        r.outcome = Graphics::DrawOutcome::Dropped, r.drop = DispatchDrop::Injected, r.injected = true, r.job_key = Graphics::NextNativeKey();
+        return r;
+    }
+    const auto recorded = [&r](bool killed) {
+        r.outcome = Graphics::DrawOutcome::Recorded, r.killed = killed, r.job_key = Graphics::NextNativeKey();
+        return r;
+    };
     const bool async = desc.queue == DispatchDesc::Queue::Async;
     // issue 74: the device context's queue, as TakeDispatchImpl sets it; an async dispatch's game queue, as TagAsc sets it (its jobs are held until that
     // queue's submit, in stream order, as the captured dispatch's)
     const Core::Vkb::QueueScope queue_scope{async ? desc.async_queue : Core::Vkb::GraphicsQueue};
     if (async && NoAsyncDispatch()) {
-        return true; // (a kill experiment: skipped as a captured async dispatch would be)
+        return recorded(true); // (a kill experiment: skipped as a captured async dispatch would be)
     }
     const u64 base = Core::NativeDraw::ImageBase();
     Core::Vkb::WorkCensus::Note("dispatch_native", base != 0 && site.ghidra != 0 ? base + site.ghidra - 0x1000000 : 0); // ("dispatch" stays the bypass count)
@@ -2264,20 +2327,24 @@ bool DispatchNative(const DispatchDesc& desc, Site site) {
     NativeWhy why = NativeWhy::NotReady;
     if (!Ready() || !CanDispatchNativeLocked(desc, v, key, why) || !DecodeFromDesc(desc, *v, true, t_decoded, why)) {
         c_native_refused[std::min<size_t>(static_cast<size_t>(why), c_native_refused.size() - 1)].fetch_add(1, std::memory_order_relaxed);
-        return false; // nothing was resolved, allocated or enqueued
+        r.why = why;
+        return r; // nothing was resolved, allocated or enqueued
     }
     c_native_engine_constants.fetch_add(t_decoded.engine_cbs, std::memory_order_relaxed);
     if (async ? DebugSkipAsync(*v, t_decoded.x, t_decoded.y, t_decoded.z) : DebugSkip(*v, t_decoded.x, t_decoded.y, t_decoded.z, t_decoded.indirect_address != 0)) {
-        return true; // (a kill experiment: skipped as a captured dispatch would be)
+        return recorded(true); // (a kill experiment: skipped as a captured dispatch would be)
     }
     if (!Submit(t_decoded, *v)) {
         c_native_submit_failed.fetch_add(1, std::memory_order_relaxed); // (dropped as a captured dispatch would be; the caller must not issue it again)
-        return true;
+        r.outcome = Graphics::DrawOutcome::Dropped, r.drop = t_dispatch_drop == DispatchDrop::None ? DispatchDrop::Special : t_dispatch_drop;
+        r.job_key = Graphics::NextNativeKey();
+        return r;
     }
     c_native_dispatches.fetch_add(1, std::memory_order_relaxed);
     c_native_async_dispatches.fetch_add(async ? 1 : 0, std::memory_order_relaxed);
-    return true;
+    return recorded(false);
 }
+} // namespace
 bool CanDispatchNative(const DispatchDesc& desc, NativeWhy* why) {
     std::scoped_lock lock{mutex};
     Variant* v = nullptr;

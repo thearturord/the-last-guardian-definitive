@@ -17,6 +17,7 @@
 #include <nlohmann/json.hpp>
 #include "common/logging/log.h"
 #include "native/native_coord.h"
+#include "native/native_vkb.h"
 #include "native/native_vkb_stream.h"
 
 namespace Core::C8::Graph {
@@ -27,6 +28,10 @@ namespace Coord = Core::Vkb::Coord;
 constexpr u32 MaxLive = 64;      ///< live units (declared, recording or awaiting retirement): beyond it Declare refuses (bounded memory)
 constexpr u32 TraceKeep = 32;    ///< finished units' traces kept for the report
 constexpr u64 FenceFlips = 2;    ///< flips after the commit before the fence is sampled (the game submit that carried the work has handed out its value)
+constexpr u32 BlockAfter = 3;    ///< consecutive staged units failed by a real (DropClass::Failure) drop before the path is blocked
+constexpr u64 LoadWindowFlips = 120; ///< a tolerated drop within this many flips after SetLoadEpoch counts as "during load"
+constexpr u64 ProbeLostFlips = 64;   ///< a fence probe not resolved this many flips after the commit: given up (the fence alone decides)
+constexpr u64 TicketBase = 1ull << 62; ///< Stream::RecordingValueOrTicket: values >= this are tickets (ResolveValue maps them)
 
 u64 NowNs() {
     return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -48,6 +53,29 @@ u64 LiveLastValue() {
 u64 LiveCompleted() {
     return Core::Vkb::Stream::CompletedValue();
 }
+bool LiveStageBegin() {
+    return Core::Vkb::Stream::StageBegin();
+}
+u32 LiveStageCommit(bool* split) {
+    const Core::Vkb::Stream::StageResult r = Core::Vkb::Stream::StageCommit();
+    *split = r.split;
+    return r.jobs;
+}
+u32 LiveStageDiscard() {
+    return Core::Vkb::Stream::StageDiscard();
+}
+void LiveFlushBatch() {
+    G::FlushBatch();
+}
+void LiveProbe(std::shared_ptr<std::atomic<u64>> slot) {
+    const Core::Vkb::QueueScope queue_scope{Core::Vkb::GraphicsQueue}; // issue 74: held with the unit's draws, released at the game's graphics submit
+    Core::Vkb::Stream::Defer(Core::Vkb::Stream::Work::Other, [slot = std::move(slot)](vk::CommandBuffer) {
+        slot->store(Core::Vkb::Stream::RecordingValueOrTicket(), std::memory_order_release);
+    });
+}
+u64 LiveResolve(u64 v) {
+    return Core::Vkb::Stream::ResolveValue(v);
+}
 
 enum class St : u8 { Declared, Recording, Committed, Partial, FailedClean, Refused, Cancelled };
 constexpr const char* StNames[] = {"declared", "recording", "committed", "partial", "failed_clean", "refused", "cancelled"};
@@ -64,6 +92,9 @@ struct Trace {
     Version version{};
     u64 published_ns{}, declared_ns{}, ready_ns{}, assigned_ns{}, first_record_ns{}, commit_ns{}, submit_ns{}, released_ns{};
     u64 commit_frame{}, submit_frame{}, fence{};
+    u64 actual{};              ///< fence probe: the timeline value the unit's work actually went out with (0: unknown)
+    u64 actual_frame{}, complete_frame{}, complete_ns{};
+    bool staged{};
     u32 worker{NoWorker}, steps{}, recorded{}, deps{}, waits{};
     St final{St::Declared};
     std::string reason;
@@ -80,7 +111,10 @@ struct Rec {
     std::atomic<bool> cancel{false};
     bool retire{};     ///< the owner is done with it (or it never had GPU work)
     bool fenced{};
+    bool probe_done{};
+    bool slack_noted{};
     u32 recorded{};
+    std::shared_ptr<std::atomic<u64>> probe; ///< staged units: the value (or ticket) the probe job recorded; 0 until it ran
     Trace tr;
 };
 
@@ -132,6 +166,10 @@ public:
         be.completed = be.completed ? be.completed : LiveCompleted;
         live = fake == nullptr;
         if (live) {
+            be.stage_begin = LiveStageBegin, be.stage_commit = LiveStageCommit, be.stage_discard = LiveStageDiscard, be.flush_batch = LiveFlushBatch;
+            be.resolve = LiveResolve;
+            const char* fp = std::getenv("TLG_C8_FENCE_PROBE");
+            be.probe = fp != nullptr && fp[0] == '0' ? nullptr : LiveProbe;
             const char* e = std::getenv("TLG_C8_INJECT_FAIL");
             inject = e == nullptr ? 0 : !std::strcmp(e, "first") ? 1 : !std::strcmp(e, "middle") ? 2 : !std::strcmp(e, "last") ? 3 : 0;
             const char* a = std::getenv("TLG_C8_GRAPH_AUDIT");
@@ -150,7 +188,8 @@ public:
     std::map<u64, std::unique_ptr<Rec>> recs; ///< live units by id (declaration order)
     std::map<std::pair<u32, u32>, Version> latest; ///< (view, slot): the newest version declared
     std::vector<u64> signalled;
-    u64 next_id{1}, epoch{};
+    u64 next_id{1}, epoch{}, load_frame{};
+    u32 consecutive_failures{};
     bool blocked{};
     std::string block_reason;
     std::deque<Trace> done;
@@ -159,6 +198,13 @@ public:
     std::atomic<u64> undeclared_uses{0}; ///< (counted in the preflight, outside the lock)
     u64 declared_n{}, released{}, cancelled{}, edges_native{}, edges_coord{}, edges_rect_split{}, edges_native_only{},
         tail_omitted{}, wrong_worker{}, cascade_cancels{}, early_n{}, early_sum_ns{}, early_max_ns{}, max_live{};
+    // drop classes (per failed unit) and staging
+    u64 fail_tolerated_load{}, fail_tolerated_steady{}, fail_injected{}, fail_real{}, fail_rejected_late{}, staged_commits{}, staged_discards{},
+        discarded_jobs{}, unstaged{}, stage_split{};
+    // fence probe (rev. 3 §2 retirement margin)
+    std::array<u64, 8> lag_known_flips{}, lag_complete_flips{}; ///< flips from the commit until the actual value was known / completed (7: 7 or more)
+    u64 probes{}, probes_resolved{}, probes_lost{}, fence_short{}, fence_slack_sum{}, complete_ns_sum{}, complete_ns_max{};
+    s64 fence_slack_min{INT64_MAX};
 
     Rec* Find(u64 id) {
         const auto it = recs.find(id);
@@ -434,6 +480,8 @@ public:
         out.steps = n_pre + n_draw + static_cast<u32>(u.post.size());
         // ---- preflight: the whole unit, no irreversible effect
         std::string why;
+        bool staged = false;
+        std::shared_ptr<std::atomic<u64>> probe;
         const auto finish = [&](St st, RecordStatus s) {
             std::scoped_lock lock{m};
             r->st = st;
@@ -447,9 +495,34 @@ public:
             if (Failed(st)) {
                 CascadeLocked(r->id);
             }
-            if (st == St::Partial && !blocked) {
-                blocked = true;
-                block_reason = fmt::format("unit {} view {} slot {}: {}", r->id, u.view, u.slot, out.reason);
+            if (st == St::Committed || st == St::Partial) {
+                r->tr.staged = staged;
+                if (staged && be.probe != nullptr && st == St::Committed) {
+                    r->probe = probe;
+                    ++probes;
+                }
+            }
+            // the blocking policy: real failures only (a tolerated or injected drop, a late rejection: this unit's fallback, nothing more)
+            const G::DropClass cls = out.failure.Class();
+            if (s == RecordStatus::Committed) {
+                consecutive_failures = 0;
+            } else if (s == RecordStatus::Partial || s == RecordStatus::FailedClean) {
+                const bool load = be.frame() <= load_frame + LoadWindowFlips;
+                switch (cls) {
+                case G::DropClass::Tolerated: ++(load ? fail_tolerated_load : fail_tolerated_steady); break;
+                case G::DropClass::Injected: ++fail_injected; break;
+                case G::DropClass::Failure: ++fail_real; break;
+                default: ++fail_rejected_late; break;
+                }
+                if (cls == G::DropClass::Failure) {
+                    ++consecutive_failures;
+                    const bool block = s == RecordStatus::Partial || consecutive_failures >= BlockAfter;
+                    if (block && !blocked) {
+                        blocked = true;
+                        block_reason = fmt::format("unit {} view {} slot {}: {} ({}; {} real failures in a row)", r->id, u.view, u.slot, out.reason,
+                                                   s == RecordStatus::Partial ? "partial commit" : "staged, discarded", consecutive_failures);
+                    }
+                }
             }
             ++status[static_cast<size_t>(s)];
             out.status = s;
@@ -497,11 +570,18 @@ public:
             out.reason = "cancelled", out.fallback = true;
             return finish(St::Cancelled, RecordStatus::Cancelled);
         }
-        // ---- the steps, in order; commit or fail closed
+        // ---- the steps, in order, into the private stage; commit at one stream position or discard
         const u32 inject_at = inject == 0 || n_draw == 0 ? ~0u : n_pre + (inject == 1 ? 0 : inject == 2 ? n_draw / 2 : n_draw - 1);
+        if (be.stage_begin != nullptr) {
+            if (be.flush_batch != nullptr) {
+                be.flush_batch(); // (this thread's open batch from before the unit goes to the stream now, not into the unit's stage)
+            }
+            staged = be.stage_begin();
+        }
         {
             std::scoped_lock lock{m};
             r->tr.first_record_ns = NowNs();
+            ++(staged ? staged_commits : unstaged); // (staged_commits is corrected below on a discard)
         }
         for (u32 s = 0; s < out.steps; ++s) {
             G::DrawResult res{};
@@ -524,26 +604,54 @@ public:
             out.failed_at = s, out.failure = res;
             out.tail_omitted = out.steps - s - 1;
             out.reason = fmt::format("step {} {}{}", s, res.outcome == G::DrawOutcome::Rejected ? "rejected" : "dropped", res.injected ? " (injected)" : "");
-            if (out.recorded == 0 && res.outcome == G::DrawOutcome::Rejected) {
-                out.fallback = true; // nothing of the unit reached the stream: the fallback runs once for all of it
+            if (staged) {
+                // nothing of the unit reached the stream: its open batch rows go into the stage, then all of it is dropped (ring pins released, layout
+                // transitions back to this thread); the caller's fallback runs once for the whole unit
+                if (be.flush_batch != nullptr) {
+                    be.flush_batch();
+                }
+                const u32 dropped = be.stage_discard != nullptr ? be.stage_discard() : 0;
+                {
+                    std::scoped_lock lock{m};
+                    --staged_commits, ++staged_discards, discarded_jobs += dropped;
+                }
+                out.reason += fmt::format(", staged: {} jobs discarded", dropped);
+                out.discarded = out.recorded;
+                out.recorded = 0, out.tail_omitted = 0, out.fallback = true;
                 return finish(St::FailedClean, RecordStatus::FailedClean);
             }
             if (out.recorded == 0) {
-                // a drop at the first step: nothing was enqueued (ring slices it took stay pinned by the stream until released); the fallback runs once
+                // unstaged, a failure at the first step: nothing was enqueued (ring slices it took stay pinned by the stream until released); fallback once
                 out.fallback = true;
                 return finish(St::FailedClean, RecordStatus::FailedClean);
             }
-            // a partial commit: never replayed, the tail is not issued (reported), the path is blocked
+            // unstaged partial commit: never replayed, the tail is not issued (reported)
             {
                 std::scoped_lock lock{m};
                 tail_omitted += out.tail_omitted;
             }
             static std::atomic<u32> logged{0};
             if (live && logged.fetch_add(1, std::memory_order_relaxed) < 8) {
-                LOG_ERROR(Render_Vulkan, "C8 graph: unit {} (view {} slot {}) failed after {} of {} steps ({}); tail of {} not issued, path blocked", r->id,
+                LOG_ERROR(Render_Vulkan, "C8 graph: unit {} (view {} slot {}) failed after {} of {} steps, unstaged ({}); tail of {} not issued", r->id,
                           u.view, u.slot, out.recorded, out.steps, out.reason, out.tail_omitted);
             }
             return finish(St::Partial, RecordStatus::Partial);
+        }
+        if (staged) {
+            if (be.flush_batch != nullptr) {
+                be.flush_batch(); // (the unit's last lean rows into the stage)
+            }
+            if (be.probe != nullptr) {
+                probe = std::make_shared<std::atomic<u64>>(0);
+                be.probe(probe); // (the stage's last job: records the value the unit's command buffer goes out with)
+            }
+            bool split = false;
+            out.committed_jobs = be.stage_commit != nullptr ? be.stage_commit(&split) : 0;
+            out.split = split;
+            if (split) {
+                std::scoped_lock lock{m};
+                ++stage_split; // (a placeholder bypassed the stage: committed, but not at one position; counted, must be 0)
+            }
         }
         return finish(St::Committed, RecordStatus::Committed);
     }
@@ -589,6 +697,7 @@ public:
         {
             std::scoped_lock lock{m};
             epoch = e;
+            load_frame = be.frame();
             latest.clear();
         }
         CancelWhere([](const Rec& r, u64 e) { return r.unit.version.load_epoch != e; }, e, "reload");
@@ -637,7 +746,35 @@ public:
                         r.fenced = true;
                         r.tr.fence = be.last_value();
                     }
-                    release = r.retire && r.fenced && be.completed() >= r.tr.fence;
+                    const u64 completed = be.completed();
+                    if (r.probe != nullptr && !r.probe_done) { // the value the unit's command buffer actually went out with
+                        const u64 v = r.probe->load(std::memory_order_acquire);
+                        const u64 actual = v == 0 ? ~0ull : v >= TicketBase ? (be.resolve != nullptr ? be.resolve(v) : ~0ull) : v;
+                        if (actual != ~0ull && actual != 0) {
+                            r.probe_done = true;
+                            r.tr.actual = actual, r.tr.actual_frame = frame;
+                            ++probes_resolved;
+                            ++lag_known_flips[std::min<u64>(frame - r.tr.commit_frame, 7)];
+                        } else if (frame > r.tr.commit_frame + ProbeLostFlips) {
+                            r.probe_done = true; // (given up: the fence alone decides; counted)
+                            ++probes_lost;
+                        }
+                    }
+                    if (r.tr.actual != 0 && r.fenced && !r.slack_noted) { // was the 2-flip fence at or past the actual value?
+                        r.slack_noted = true;
+                        const s64 slack = static_cast<s64>(r.tr.fence) - static_cast<s64>(r.tr.actual);
+                        fence_short += slack < 0 ? 1 : 0;
+                        fence_slack_min = std::min(fence_slack_min, slack);
+                        fence_slack_sum += slack > 0 ? static_cast<u64>(slack) : 0;
+                    }
+                    if (r.tr.actual != 0 && r.tr.complete_frame == 0 && completed >= r.tr.actual) {
+                        r.tr.complete_frame = frame, r.tr.complete_ns = NowNs();
+                        ++lag_complete_flips[std::min<u64>(frame - r.tr.commit_frame, 7)];
+                        const u64 ns = r.tr.complete_ns > r.tr.commit_ns ? r.tr.complete_ns - r.tr.commit_ns : 0;
+                        complete_ns_sum += ns, complete_ns_max = std::max(complete_ns_max, ns);
+                    }
+                    // released once the GPU passed the fence and, when measured, the actual value too (whichever is later)
+                    release = r.retire && r.fenced && (r.probe == nullptr || r.probe_done) && completed >= std::max(r.tr.fence, r.tr.actual);
                 }
                 if (!release) {
                     ++it;
@@ -690,6 +827,19 @@ public:
         j["refused"] = rf;
         j["record"] = st;
         j["edges"] = {{"native", edges_native}, {"coord", edges_coord}, {"split_by_rect", edges_rect_split}, {"native_only_must_be_0", edges_native_only}};
+        j["drop_classes"] = {{"tolerated_during_load", fail_tolerated_load}, {"tolerated_steady", fail_tolerated_steady}, {"injected", fail_injected},
+                             {"real_failure", fail_real}, {"rejected_after_preflight", fail_rejected_late}, {"consecutive_real", consecutive_failures}};
+        j["staging"] = {{"staged_commits", staged_commits}, {"staged_discards", staged_discards}, {"discarded_jobs", discarded_jobs},
+                        {"unstaged_units", unstaged}, {"split_must_be_0", stage_split}};
+        if (live) {
+            j["staging"]["stream"] = Core::Vkb::Stream::StageReport();
+        }
+        j["fence_probe"] = {{"probes", probes}, {"resolved", probes_resolved}, {"lost", probes_lost}, {"fence_flips", FenceFlips},
+                            {"fence_short_must_be_0", fence_short}, {"fence_minus_actual_min", fence_slack_min == INT64_MAX ? 0 : fence_slack_min},
+                            {"fence_minus_actual_mean", probes_resolved ? fence_slack_sum / probes_resolved : 0},
+                            {"value_known_after_flips", lag_known_flips}, {"completed_after_flips", lag_complete_flips},
+                            {"complete_after_commit_mean_us", probes_resolved ? complete_ns_sum / probes_resolved / 1000 : 0},
+                            {"complete_after_commit_max_us", complete_ns_max / 1000}};
         j["would_release_early"] = {{"units", early_n}, {"mean_us", early_n ? early_sum_ns / early_n / 1000 : 0}, {"max_us", early_max_ns / 1000}};
         nlohmann::json tr = nlohmann::json::array();
         const auto rel = [](u64 t, u64 base) -> s64 { return t == 0 || base == 0 ? -1 : static_cast<s64>((t - base) / 1000); };
@@ -700,7 +850,8 @@ public:
                           {"recorded", t.recorded}, {"deps", t.deps}, {"waits", t.waits}, {"declared_us", rel(t.declared_ns, b)}, {"ready_us", rel(t.ready_ns, b)},
                           {"assigned_us", rel(t.assigned_ns, b)}, {"first_record_us", rel(t.first_record_ns, b)}, {"commit_us", rel(t.commit_ns, b)},
                           {"submit_us", rel(t.submit_ns, b)}, {"released_us", rel(t.released_ns, b)}, {"commit_frame", t.commit_frame},
-                          {"submit_frame", t.submit_frame}, {"fence", t.fence}});
+                          {"submit_frame", t.submit_frame}, {"fence", t.fence},
+                          {"actual", t.actual}, {"actual_frame", t.actual_frame}, {"complete_frame", t.complete_frame}, {"staged", t.staged}});
         }
         j["traces"] = tr;
         return j;
@@ -708,15 +859,17 @@ public:
     std::string TraceBlock() {
         std::scoped_lock lock{m};
         std::string s = "C8 graph trace (us from publication; -1 not reached)\n"
-                        "  id view slot  epoch.frame.seq  final         worker  publ  decl  ready  assign  first  commit  submit  retire  fence\n";
+                        "  id view slot  epoch.frame.seq  final         worker  publ  decl  ready  assign  first  commit  submit  retire  fence  actual  known+f  done+f  staged\n";
         const auto rel = [](u64 t, u64 base) -> s64 { return t == 0 || base == 0 ? -1 : static_cast<s64>((t - base) / 1000); };
         for (const Trace& t : done) {
             const u64 b = t.published_ns != 0 ? t.published_ns : t.declared_ns;
-            s += fmt::format("  {:>2} {:>4} {:>4}  {}.{}.{}  {:<12} {:>6}  {:>4}  {:>4}  {:>5}  {:>6}  {:>5}  {:>6}  {:>6}  {:>6}  {}{}\n", t.id, t.view, t.slot,
+            s += fmt::format("  {:>2} {:>4} {:>4}  {}.{}.{}  {:<12} {:>6}  {:>4}  {:>4}  {:>5}  {:>6}  {:>5}  {:>6}  {:>6}  {:>6}  {:>5}  {:>6}  {:>7}  {:>6}  {:>6}{}{}\n", t.id, t.view, t.slot,
                              t.version.load_epoch, t.version.frame, t.version.seq, StNames[static_cast<size_t>(t.final)],
                              t.worker == NoWorker ? -1 : static_cast<s64>(t.worker), t.published_ns != 0 ? 0 : -1, rel(t.declared_ns, b),
                              rel(t.ready_ns, b), rel(t.assigned_ns, b), rel(t.first_record_ns, b), rel(t.commit_ns, b), rel(t.submit_ns, b),
-                             rel(t.released_ns, b), t.fence, t.reason.empty() ? "" : "  ", t.reason);
+                             rel(t.released_ns, b), t.fence, t.actual, t.actual_frame ? static_cast<s64>(t.actual_frame - t.commit_frame) : -1,
+                             t.complete_frame ? static_cast<s64>(t.complete_frame - t.commit_frame) : -1, t.staged ? "yes" : "no",
+                             t.reason.empty() ? "" : "  ", t.reason);
         }
         return s;
     }
@@ -820,13 +973,58 @@ struct Fake {
     static bool CanDraw(const G::DrawDesc&, G::NativeWhy*) {
         return true;
     }
+    static inline thread_local G::NativeDrop drop_kind = G::NativeDrop::Other; ///< the fake drop's class: Image (tolerated) or Other
+    static inline thread_local bool drop_injected = true;
+    // a fake stream with private staging (Stream::StageBegin / StageCommit / StageDiscard's contract)
+    static inline thread_local bool staging = false;
+    static inline thread_local u32 staged = 0;
+    static inline std::atomic<u32> streamed{0}, commits{0};
+    static inline std::shared_ptr<std::atomic<u64>> last_probe;
+    static inline std::atomic<u64> resolved{~0ull};
     static G::DrawResult Draw(const G::DrawDesc&, const G::Site&) {
         drawn.fetch_add(1);
         if (drop_every != 0 && ++drop_count >= drop_every) {
             drop_count = 0;
-            return G::DrawResult{G::DrawOutcome::Dropped, G::NativeWhy::Count, 1, G::NativeDrop::Other, 0, true};
+            return G::DrawResult{G::DrawOutcome::Dropped, G::NativeWhy::Count, 1, drop_kind, 0, drop_injected};
+        }
+        if (staging) {
+            ++staged;
+        } else {
+            streamed.fetch_add(1);
         }
         return G::DrawResult{G::DrawOutcome::Recorded, G::NativeWhy::Count, 1};
+    }
+    static bool StageBegin() {
+        if (staging) {
+            return false;
+        }
+        staging = true, staged = 0;
+        return true;
+    }
+    static u32 StageCommit(bool* split) {
+        staging = false, *split = false;
+        const u32 n = staged;
+        staged = 0;
+        streamed.fetch_add(n), commits.fetch_add(1);
+        return n;
+    }
+    static u32 StageDiscard() {
+        staging = false;
+        const u32 n = staged;
+        staged = 0;
+        return n;
+    }
+    static void FlushBatch() {}
+    static void Probe(std::shared_ptr<std::atomic<u64>> slot) {
+        last_probe = std::move(slot);
+        if (staging) {
+            ++staged;
+        } else {
+            streamed.fetch_add(1);
+        }
+    }
+    static u64 Resolve(u64 v) {
+        return v >= TicketBase ? resolved.load() : v;
     }
     static u64 Frame() {
         return frame.load();
@@ -922,10 +1120,9 @@ std::string SelfTest() {
                   fmt::format("inject first: failed_clean, nothing issued, fallback once, path open ({})", r.reason));
         } else {
             const u32 at = where == 2 ? 2 : 4;
-            check(r.status == RecordStatus::Partial && r.recorded == at && issued == at && !r.fallback && r.tail_omitted == 4 - at && g.blocked,
-                  fmt::format("inject {}: partial after {} draws, no fallback (no replay), tail {} reported not issued, path blocked", name, r.recorded, r.tail_omitted));
-            Refusal why{};
-            check(!g.Declare(input(), FakeUnit(2, 2, 1, true, Rect{0, 512, 512, 512}), &why) && why == Refusal::Blocked, "blocked path refuses later units before they start");
+            check(r.status == RecordStatus::Partial && r.recorded == at && issued == at && !r.fallback && r.tail_omitted == 4 - at && !g.blocked,
+                  fmt::format("inject {} (unstaged): partial after {} draws, no fallback (no replay), tail {} reported not issued; an injected drop does not block",
+                              name, r.recorded, r.tail_omitted));
         }
         check(g.Record(t, g.Assign(t)).status == RecordStatus::NotReady && Fake::drawn.load() - before == issued, fmt::format("inject {}: unit not replayed", name));
         check(g.Record(dep, 0).status == RecordStatus::Cancelled, fmt::format("inject {}: the dependent is cancelled before it starts", name));
@@ -1025,6 +1222,109 @@ std::string SelfTest() {
         }
         check(accepted == MaxLive && why == Refusal::Capacity, fmt::format("bounded: {} live units, then capacity refusals", accepted));
         g.Teardown();
+    }
+    Backend fs = fb; // the same fakes plus a private stage, a fence probe and ticket resolution
+    fs.stage_begin = Fake::StageBegin, fs.stage_commit = Fake::StageCommit, fs.stage_discard = Fake::StageDiscard, fs.flush_batch = Fake::FlushBatch;
+    fs.probe = Fake::Probe, fs.resolve = Fake::Resolve;
+    Fake::frame = 1, Fake::last_value = 0, Fake::completed = 0;
+    for (u32 where = 1; where <= 3; ++where) { // 7. staged: a drop anywhere discards the whole unit (nothing reaches the stream), the fallback runs once
+        Instance g{&fs};
+        g.inject = where;
+        const Ticket t = g.Declare(input(), FakeUnit(0, 1, 5, true, slot0), nullptr);
+        Unit ud = FakeUnit(0, 1, 1, false, slot0);
+        ud.view = 1;
+        const Ticket dep = g.Declare(input(), std::move(ud), nullptr);
+        const u32 streamed = Fake::streamed.load(), commits = Fake::commits.load();
+        const RecordResult r = g.Record(t, g.Assign(t));
+        const u32 at = where == 1 ? 0 : where == 2 ? 2 : 4;
+        check(r.status == RecordStatus::FailedClean && r.fallback && r.recorded == 0 && r.discarded == at && Fake::streamed.load() == streamed &&
+                  Fake::commits.load() == commits && !g.blocked,
+              fmt::format("staged inject {}: discarded after {} staged draws, nothing in the stream, fallback once, path open ({})", where, r.discarded, r.reason));
+        check(g.Record(dep, 0).status == RecordStatus::Cancelled, "staged: the dependent of a discarded unit is cancelled before it starts");
+    }
+    { // 7b. staged commit: every job of the unit (draws + the probe) enters the stream in one commit
+        Instance g{&fs};
+        const u32 streamed = Fake::streamed.load(), commits = Fake::commits.load();
+        const Ticket t = g.Declare(input(), FakeUnit(0, 1, 5, true, slot0), nullptr);
+        const u32 mid_stream = Fake::streamed.load();
+        const RecordResult r = g.Record(t, g.Assign(t));
+        check(mid_stream == streamed && r.Success() && r.committed_jobs == 6 && !r.split && Fake::streamed.load() == streamed + 6 && Fake::commits.load() == commits + 1,
+              fmt::format("staged commit: {} jobs in one commit (5 draws + fence probe)", r.committed_jobs));
+    }
+    { // 8. drop classes: tolerated and injected drops never block; real failures block (unstaged at once, staged after BlockAfter in a row)
+        Fake::frame = 1;
+        Instance g{&fb};
+        Fake::drop_every = 2, Fake::drop_kind = G::NativeDrop::Image, Fake::drop_injected = false;
+        const Ticket a = g.Declare(input(), FakeUnit(0, 1, 4, true, slot0), nullptr);
+        const RecordResult ra = g.Record(a, g.Assign(a));
+        check(ra.status == RecordStatus::Partial && ra.failure.Class() == G::DropClass::Tolerated && !g.blocked && g.fail_tolerated_load == 1,
+              "unstaged tolerated (image) drop during load: partial, counted as tolerated_during_load, path open");
+        Fake::drop_kind = G::NativeDrop::Other;
+        const Ticket b = g.Declare(input(), FakeUnit(1, 1, 4, true, slot1), nullptr);
+        const RecordResult rb = g.Record(b, g.Assign(b));
+        Refusal why{};
+        check(rb.status == RecordStatus::Partial && rb.failure.Class() == G::DropClass::Failure && g.blocked, "unstaged real failure after a partial commit: path blocked");
+        check(!g.Declare(input(), FakeUnit(2, 2, 1, true, Rect{0, 512, 512, 512}), &why) && why == Refusal::Blocked, "blocked path refuses later units before they start");
+        Instance h{&fs};
+        u32 blocked_after = 0;
+        for (u32 i = 0; i < BlockAfter + 1 && blocked_after == 0; ++i) {
+            const Ticket t = h.Declare(input(), FakeUnit(0, 10 + i, 4, true, slot0), nullptr);
+            if (!t) {
+                break;
+            }
+            const RecordResult r = h.Record(t, h.Assign(t));
+            if (r.status != RecordStatus::FailedClean) {
+                break;
+            }
+            blocked_after = h.blocked ? i + 1 : 0;
+        }
+        check(blocked_after == BlockAfter, fmt::format("staged real failures: blocked after {} consecutive units (want {})", blocked_after, BlockAfter));
+        Instance k{&fs};
+        Fake::drop_kind = G::NativeDrop::Image;
+        for (u32 i = 0; i < BlockAfter + 2; ++i) {
+            const Ticket t = k.Declare(input(), FakeUnit(0, 20 + i, 4, true, slot0), nullptr);
+            (void)k.Record(t, k.Assign(t));
+        }
+        check(!k.blocked, "staged tolerated drops, however many: never blocked");
+        Fake::drop_every = 0, Fake::drop_kind = G::NativeDrop::Other, Fake::drop_injected = true;
+    }
+    { // 9. fence probe: the actual value decides with the fence; a short fence is counted and not trusted
+        Instance g{&fs};
+        Fake::frame = 50, Fake::last_value = 100, Fake::completed = 90;
+        auto in = input();
+        const std::weak_ptr<const std::vector<u8>> weak = in;
+        const Ticket t = g.Declare(std::move(in), FakeUnit(0, 50, 2, true, slot0), nullptr);
+        check(g.Record(t, g.Assign(t)).Success() && Fake::last_probe != nullptr, "probe staged with the unit");
+        const auto probe = Fake::last_probe;
+        g.Poll();
+        probe->store(105); // the unit's command buffer went out with 105
+        Fake::frame = 52, Fake::last_value = 103;
+        g.Poll();
+        check(g.probes_resolved == 1 && g.fence_short == 1 && g.lag_known_flips[2] == 1, "actual 105 known 2 flips after the commit; fence 103 is short (counted)");
+        Fake::completed = 104;
+        g.Poll();
+        check(!weak.expired(), "GPU past the fence (103) but not the actual value (105): held");
+        Fake::completed = 105;
+        g.Poll();
+        check(weak.expired() && g.lag_complete_flips[2] == 1, "GPU at 105: released; completion lag recorded");
+        // a ticket (prerecorded): unknown until the stream resolves it
+        const Ticket t2 = g.Declare(input(), FakeUnit(0, 60, 1, true, slot0), nullptr);
+        check(g.Record(t2, g.Assign(t2)).Success(), "second unit committed at frame 52");
+        Fake::last_probe->store(TicketBase + 5);
+        Fake::resolved = ~0ull;
+        Fake::frame = 55, Fake::last_value = 120, Fake::completed = 120;
+        g.Poll();
+        check(g.probes_resolved == 1 && !g.recs.empty(), "ticket not resolved yet: held");
+        Fake::resolved = 110;
+        g.Poll();
+        check(g.probes_resolved == 2 && g.recs.empty() && g.fence_short == 1, "ticket resolved to 110 (fence 120: not short): released");
+        // a probe that never runs: given up after ProbeLostFlips, the fence alone decides
+        const Ticket t3 = g.Declare(input(), FakeUnit(0, 70, 1, true, slot0), nullptr);
+        check(g.Record(t3, g.Assign(t3)).Success(), "third unit committed");
+        Fake::frame = 55 + ProbeLostFlips + 1;
+        g.Poll();
+        check(g.probes_lost == 1 && g.recs.empty(), "lost probe: counted, released on the fence");
+        Fake::last_probe.reset();
     }
     return fmt::format("{} c8 graph self-test: {} failed\n", fails == 0 ? "PASS" : "FAIL", fails) + log;
 }

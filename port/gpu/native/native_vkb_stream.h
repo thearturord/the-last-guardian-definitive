@@ -438,6 +438,26 @@ void PinGuestRing(u32 first, u32 last);
 /// Guest ring section `s` is entered (its old data is done with)
 void GuestSectionEntered(u32 s);
 [[nodiscard]] nlohmann::json GuestPinReport();
+/// C8 rev. 3 (native_c8_graph): private staging of one unit's jobs on this thread. Between StageBegin and StageCommit / StageDiscard every job this thread
+/// enqueues gets its stream identity as usual (pending ring pins merged into it (D24), pending layout transitions, issue 74 queue tag, coord frame, trace id)
+/// and is then kept in a private list instead of entering the stream. StageCommit puts the whole list at ONE stream position: into this thread's placeholder
+/// under its lock in one push (a worker pass, P1), else as one pre-filled, already closed placeholder (a Splice the resolver handles in place, job by job,
+/// with issue 74 holds per job; never handed to a run-ahead runner, never registered as open, so the heap mover cannot push into it). No other thread's job
+/// can land between two of the unit's jobs. StageDiscard destroys the list: each job's ring pins are released by its RingPins (D24: never recorded), and the
+/// layout transitions the jobs carried go back to this thread's pending list (they still happen, ahead of the next job). Not available (false) with
+/// TLG_VKB_RECORDER=0 (jobs run at once) or when already staging. A placeholder opened while staging (OpenSplice) goes to the stream directly and marks the
+/// stage `split` (StageCommit still commits; the graph treats a split stage as not atomic).
+[[nodiscard]] bool StageBegin();
+[[nodiscard]] bool Staging();
+[[nodiscard]] u32 StagedJobs();
+struct StageResult {
+    u32 jobs{};
+    bool split{};   ///< a placeholder bypassed the stage (the commit is not one position)
+    bool into_sink{}; ///< pushed into this thread's open placeholder (else its own closed placeholder)
+};
+StageResult StageCommit();
+u32 StageDiscard(); ///< returns the jobs dropped
+[[nodiscard]] nlohmann::json StageReport();
 /// The GDS stand-in (64 KiB, device local), a 64 KiB zero-initialised buffer for empty buffer slots, and a 1x1 image view in the general layout for empty image slots
 [[nodiscard]] vk::Buffer GdsBuffer();
 /// Kill-experiment TLG_VKB_HOST_SCRATCH=1 (wrong picture, fps bound only): a 256 MiB zeroed device-local buffer that stands in for every engine buffer read in place

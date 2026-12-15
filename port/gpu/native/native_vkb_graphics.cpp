@@ -6144,7 +6144,7 @@ struct NativeDrawScope {
 
 namespace {
 /// C8 rev. 3: this draw's native key (DrawResult::job_key): a per-thread serial under a thread slot (no shared write per draw)
-u64 NextNativeKey() {
+u64 NativeKeyImpl() {
     static std::atomic<u64> slots{0};
     thread_local const u64 slot = (slots.fetch_add(1, std::memory_order_relaxed) + 1) & 0xffff;
     thread_local u64 serial = 0;
@@ -6183,6 +6183,12 @@ bool InjectDropNow() {
 }
 } // namespace
 
+u64 NextNativeKey() {
+    return NativeKeyImpl();
+}
+bool ConsumeInjectDrop() {
+    return InjectDropNow();
+}
 void SetInjectDrop(u32 every) {
     t_inject_env = 0; // (the programmatic setting wins over the environment on this thread)
     t_inject_every = every, t_inject_count = 0;

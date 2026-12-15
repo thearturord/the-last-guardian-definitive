@@ -10,18 +10,27 @@
 //   Ready    every earlier unit it depends on has committed its work into the stream (stream order is GPU order on the graphics queue) and every
 //            external prerequisite (Signal) has happened. A prerequisite that failed or was cancelled cancels its dependents before they start.
 //   Assign   the worker is chosen when the unit becomes ready, before recording (least loaded, then lowest id); Record on another worker is refused.
-//   Record   preflight of the whole unit with no side effect (CanDrawNative for each draw, each op's check, generations, declared-access audit), then the
-//            steps in order through DrawNativeEx. A failure before anything was recorded: FailedClean, the caller runs its fallback once. A failure
-//            after a partial commit: Partial; the unit is never replayed, its tail is not issued and is reported (tail_omitted), the path is blocked
-//            (later Declares are refused so their fallback is chosen before they start) until Unblock().
+//   Record   preflight of the whole unit with no side effect (CanDrawNative for each draw, each op's check, generations, declared-access audit), then
+//            the steps in order through DrawNativeEx into the stream's private stage (Stream::StageBegin: every job the unit makes is kept on this thread).
+//            All Recorded: the stage is committed at ONE stream position (Stream::StageCommit) -> Committed. Any drop or late rejection: the stage is
+//            discarded (nothing reached the stream; ring pins released, layout transitions kept) -> FailedClean, the caller runs its fallback once.
+//            Without a stage (TLG_VKB_RECORDER=0, or a nested stage) the old rule holds: a failure after a partial commit is Partial (never replayed,
+//            tail not issued and reported).
+//   Block    the path is blocked (later Declares refused, their fallback chosen before they start) only for real failures (DropClass::Failure): at once
+//            after an unstaged Partial, or after BlockAfter consecutive staged FailedClean units. Tolerated drops (an image the backend does not know yet,
+//            which the captured path skips too: typical after a load) and injected test drops fail their own unit only.
 //   Retire   a committed unit's input (the shared_ptr) and its staged descriptions are released only once the GPU passed the fence of the game submit
 //            that carried its work: the fence is the stream's LastValue() sampled once the flip count is FenceFlips past the commit (issue 74 releases
 //            graphics work at the game's SubmitAndFlip), then CompletedValue() >= fence. The stream's own D24 ring pins are never touched.
+//            Fence probe (staged units; TLG_C8_FENCE_PROBE=0 off): the last job of the stage records the timeline value its command buffer actually goes
+//            out with (RecordingValueOrTicket, resolved through ResolveValue). Release then needs CompletedValue() >= max(fence, actual), and the report
+//            gives the measured lags (flips until the value was known, until it completed) and fence_short (the 2-flip fence was below the actual value).
 //
 // Existing submission guards stay (issue 74 queue scope inside DrawNativeEx, SR2, same-frame queries, D24). The graph only logs where native readiness
 // would have released the work earlier than the game's submit did (rev. 3 §5 comparison: would_release_early).
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
@@ -118,6 +127,9 @@ struct RecordResult {
     u32 recorded{};  ///< steps whose outcome was Recorded
     u32 failed_at{}; ///< the failing step (valid for FailedClean / Partial / Refused)
     u32 tail_omitted{};
+    u32 discarded{};      ///< staged: steps that were Recorded into the stage and then discarded with it (nothing reached the stream)
+    u32 committed_jobs{}; ///< staged and committed: the stream jobs put at one position (draw jobs, batches, the fence probe)
+    bool split{};         ///< staged, but a placeholder bypassed the stage (not one position; counted, must not happen)
     Vkb::Graphics::DrawResult failure{}; ///< the failing step's result
     std::string reason;
     bool fallback{};  ///< the caller runs its fallback for the whole unit, once (nothing of the unit reached the stream)
@@ -154,6 +166,14 @@ struct Backend {
     u64 (*last_value)(){}; ///< Stream::LastValue
     u64 (*completed)(){};  ///< Stream::CompletedValue
     bool (*generation_current)(const Access&){}; ///< null: generations are not checked against a live table
+    /// Private staging (Stream::StageBegin / StageCommit / StageDiscard; Graphics::FlushBatch). A fake backend without stage_begin records unstaged.
+    bool (*stage_begin)(){};
+    u32 (*stage_commit)(bool* split){}; ///< returns the jobs committed; `split`: not one stream position
+    u32 (*stage_discard)(){};
+    void (*flush_batch)(){};
+    /// Fence probe: enqueue (into the open stage) a job that stores the timeline value (or ticket) its recording goes out with into *slot
+    void (*probe)(std::shared_ptr<std::atomic<u64>> slot){};
+    u64 (*resolve)(u64 value_or_ticket){}; ///< Stream::ResolveValue (~0: not known yet)
 };
 /// Fault injection (TLG_C8_INJECT_FAIL=first|middle|last): 0 off, 1 the first draw, 2 the middle draw (n / 2), 3 the last draw fails as a drop
 void SetInjectFail(u32 where);

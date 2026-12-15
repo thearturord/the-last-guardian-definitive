@@ -251,6 +251,15 @@ std::mutex frame_written_mutex; ///< R4a: noted by the recording threads
 std::mutex ring_mutex; ///< V4g: the host ring (filled where calls are resolved, reset at the submit)
 thread_local std::vector<Transition> pending_transitions;
 thread_local Splice* t_sink = nullptr; ///< P1: this thread's jobs go into a placeholder
+/// C8 rev. 3 (StageBegin): this thread's privately staged jobs (in the order made)
+struct Stage {
+    bool active{};
+    bool split{};
+    std::vector<std::unique_ptr<Job>> jobs;
+};
+thread_local Stage t_stage;
+std::atomic<u64> c_stage_begun{0}, c_stage_refused{0}, c_stage_commits{0}, c_stage_commit_jobs{0}, c_stage_into_sink{0}, c_stage_discards{0},
+    c_stage_discard_jobs{0}, c_stage_split{0}, c_stage_transitions_returned{0}, c_stage_most{0};
 std::atomic<u64> c_splices{0}, c_splice_jobs{0}, c_splice_waits{0}, c_splice_wait_us{0};
 std::array<std::atomic<u64>, 16> c_splice_wait_us_by{}, c_splice_by{}; ///< census: the wait and the placeholders by Splice::label
 /// note 60: the hand-over from the engine's threads to the recording thread is a lock-free multi-producer queue (Vyukov's intrusive MPSC: a producer links its job
@@ -4522,6 +4531,14 @@ void EnqueueImpl(std::unique_ptr<Job> job) {
                       static_cast<u64>(job->splice) << 25 | static_cast<u64>(t_sink != nullptr) << 26;
         Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Enq, job->coord_id, a, t_sink != nullptr ? t_sink->coord_id : 0);
     }
+    if (t_stage.active) [[unlikely]] { // C8 rev. 3: kept privately until StageCommit / StageDiscard (identity, pins and transitions taken above)
+        if (!job->splice) {
+            t_stage.jobs.push_back(std::move(job));
+            return;
+        }
+        t_stage.split = true; // (a placeholder must sit in the stream before its worker fills it: it goes now; the commit is not one position)
+        c_stage_split.fetch_add(1, std::memory_order_relaxed);
+    }
     if (t_mover) { // issue 130: the heap mover's copies ahead of every draw made after its swap
         if (PushToOldestSplice(job)) {
             c_mover_into_splice.fetch_add(1, std::memory_order_relaxed);
@@ -4566,6 +4583,100 @@ void EnqueueImpl(std::unique_ptr<Job> job) {
         recorder_sleeping.store(false, std::memory_order_seq_cst);
         recorder_sleeping.notify_one();
     }
+}
+
+// ------------------------------------------------------------------------------------------------ C8 rev. 3: private staging of one unit
+bool StageBegin() {
+    if (t_stage.active || !RecorderOn()) {
+        c_stage_refused.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    t_stage.active = true, t_stage.split = false;
+    t_stage.jobs.clear();
+    c_stage_begun.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+bool Staging() {
+    return t_stage.active;
+}
+u32 StagedJobs() {
+    return static_cast<u32>(t_stage.jobs.size());
+}
+StageResult StageCommit() {
+    StageResult r{};
+    if (!t_stage.active) {
+        return r;
+    }
+    t_stage.active = false;
+    r.split = t_stage.split;
+    std::vector<std::unique_ptr<Job>> jobs = std::move(t_stage.jobs);
+    t_stage.jobs.clear();
+    r.jobs = static_cast<u32>(jobs.size());
+    if (jobs.empty()) {
+        return r;
+    }
+    for (u64 most = c_stage_most.load(std::memory_order_relaxed); jobs.size() > most && !c_stage_most.compare_exchange_weak(most, jobs.size());) {
+    }
+    c_stage_commits.fetch_add(1, std::memory_order_relaxed);
+    c_stage_commit_jobs.fetch_add(jobs.size(), std::memory_order_relaxed);
+    if (t_sink != nullptr) { // a worker pass: all of them into its placeholder in one push (the heap mover's pushes take the same lock: none lands in between)
+        r.into_sink = true;
+        c_stage_into_sink.fetch_add(1, std::memory_order_relaxed);
+        {
+            std::scoped_lock lock{t_sink->m};
+            for (auto& j : jobs) {
+                t_sink->jobs.push_back(std::move(j));
+            }
+            if (PassTraceOn() && t_sink->jobs_total == 0) {
+                t_sink->t_first = RecNs();
+            }
+            t_sink->jobs_total += static_cast<u32>(jobs.size());
+        }
+        t_sink->pushed.fetch_add(static_cast<u32>(jobs.size()), std::memory_order_acq_rel);
+        t_sink->pushed.notify_all();
+        return r;
+    }
+    // one stream position: a placeholder already filled and closed (the resolver takes its jobs in place, in order, nothing between them; a closed
+    // placeholder is never handed to a run-ahead runner; it is not in open_splices, so the heap mover cannot push into it; only the resolver holds it)
+    auto sp = std::make_unique<Splice>();
+    sp->work = Work::Draw;
+    sp->open_serial = OrderSerial();
+    sp->label = 14; // (census: a C8 committed unit)
+    sp->jobs = std::move(jobs);
+    sp->closed.store(1, std::memory_order_release);
+    sp->pushed.store(static_cast<u32>(sp->jobs.size()) | 0x80000000u, std::memory_order_release);
+    sp->refs.store(1, std::memory_order_release);
+    EnqueueImpl(std::move(sp)); // (no before-enqueue hook: the caller flushed its open batch into the stage)
+    return r;
+}
+u32 StageDiscard() {
+    if (!t_stage.active) {
+        return 0;
+    }
+    t_stage.active = false;
+    std::vector<std::unique_ptr<Job>> jobs = std::move(t_stage.jobs);
+    t_stage.jobs.clear();
+    // the layout changes the jobs carried still have to happen: back to this thread's pending list, ahead of what is pending now
+    std::vector<Transition> back;
+    for (auto& j : jobs) {
+        back.insert(back.end(), j->transitions.begin(), j->transitions.end());
+    }
+    if (!back.empty()) {
+        c_stage_transitions_returned.fetch_add(back.size(), std::memory_order_relaxed);
+        back.insert(back.end(), pending_transitions.begin(), pending_transitions.end());
+        pending_transitions.swap(back);
+    }
+    c_stage_discards.fetch_add(1, std::memory_order_relaxed);
+    c_stage_discard_jobs.fetch_add(jobs.size(), std::memory_order_relaxed);
+    const u32 n = static_cast<u32>(jobs.size());
+    jobs.clear(); // (each job's RingPins releases its never-recorded ring sections, D24)
+    return n;
+}
+nlohmann::json StageReport() {
+    return {{"begun", c_stage_begun.load()},         {"refused", c_stage_refused.load()},       {"commits", c_stage_commits.load()},
+            {"commit_jobs", c_stage_commit_jobs.load()}, {"into_sink", c_stage_into_sink.load()}, {"discards", c_stage_discards.load()},
+            {"discard_jobs", c_stage_discard_jobs.load()}, {"split_must_be_0", c_stage_split.load()},
+            {"transitions_returned", c_stage_transitions_returned.load()}, {"most_jobs", c_stage_most.load()}};
 }
 
 namespace {

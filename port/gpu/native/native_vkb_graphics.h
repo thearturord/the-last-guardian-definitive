@@ -146,6 +146,12 @@ enum class NativeDrop : u8 { None, Image, Other };
 ///   Dropped   accepted, then dropped while it was resolved (Submit or a BindStage it called; ring slices may be pinned): the caller must not issue it again
 ///   Recorded  its job (or lean row) is in the stream on this thread's behalf; GPU completion is observed later through the C8 graph's ticket fence
 enum class DrawOutcome : u8 { Rejected, Accepted, Dropped, Recorded };
+/// C8 rev. 3: how a drop is treated (the C8 graph's blocking policy, the producers' counters)
+///   Tolerated  an image or texture view the backend does not know yet (bind_image / bind_image_late; a compute dispatch's image skip): the captured path
+///              skips the same draw, so dropping it matches the reference; typical right after a load. Never blocks a path.
+///   Injected   the TLG_C8_INJECT_DROP test hook: fails its own pass only.
+///   Failure    any other drop: a real disagreement with the captured path.
+enum class DropClass : u8 { None, Tolerated, Injected, Failure };
 struct DrawResult {
     DrawOutcome outcome{DrawOutcome::Rejected};
     NativeWhy why{NativeWhy::Count}; ///< Rejected: the refusal reason (Count otherwise)
@@ -158,7 +164,51 @@ struct DrawResult {
     [[nodiscard]] bool Issued() const { ///< DrawNative's answer: true unless refused
         return outcome == DrawOutcome::Dropped || outcome == DrawOutcome::Recorded;
     }
+    [[nodiscard]] DropClass Class() const {
+        return outcome != DrawOutcome::Dropped ? DropClass::None
+               : injected                      ? DropClass::Injected
+               : drop == NativeDrop::Image     ? DropClass::Tolerated
+                                               : DropClass::Failure;
+    }
 };
+/// C8 rev. 3 producer counter scheme (native plan/c8/c8t-attribution.md): one tally per pass attempt, fed every DrawNativeEx / DispatchNativeEx result in
+/// order. A mid-pass rejection is not a submit failure: it is `rejected_mid` (the pass is partial; nothing was dropped by the backend).
+struct PassTally {
+    u32 recorded{}, rejected_first{}, rejected_mid{}, dropped_tolerated{}, dropped_injected{}, dropped_failure{};
+    enum class Verdict : u8 { Complete, Refused, Partial };
+    template <class R>
+    void Note(const R& r) {
+        switch (r.outcome) {
+        case DrawOutcome::Recorded: ++recorded; break;
+        case DrawOutcome::Rejected: ++(Issued() == 0 ? rejected_first : rejected_mid); break;
+        case DrawOutcome::Dropped: {
+            const DropClass c = r.Class();
+            ++(c == DropClass::Tolerated ? dropped_tolerated : c == DropClass::Injected ? dropped_injected : dropped_failure);
+            break;
+        }
+        default: break;
+        }
+    }
+    [[nodiscard]] u32 Issued() const { ///< results that reached the backend (recorded or dropped)
+        return recorded + dropped_tolerated + dropped_injected + dropped_failure;
+    }
+    /// Complete: every result Recorded. Refused: the first result was Rejected and nothing reached the backend (the fallback may run for the whole pass).
+    /// Partial: anything else (never a success; the legacy path must not replay what was issued).
+    [[nodiscard]] Verdict Of() const {
+        if (Issued() == recorded && rejected_first == 0 && rejected_mid == 0) {
+            return Verdict::Complete;
+        }
+        return Issued() == 0 ? Verdict::Refused : Verdict::Partial;
+    }
+    /// The path should be switched off only for this (a tolerated or injected drop fails its own pass, nothing more)
+    [[nodiscard]] bool RealFailure() const {
+        return dropped_failure != 0;
+    }
+};
+/// C8 rev. 3: the per-thread TLG_C8_INJECT_DROP / SetInjectDrop hook, one tick (draws and native dispatches share it); true: drop this one
+[[nodiscard]] bool ConsumeInjectDrop();
+/// C8 rev. 3: a fresh native key (DrawResult::job_key's scheme) for this thread
+[[nodiscard]] u64 NextNativeKey();
 [[nodiscard]] DrawResult DrawNativeEx(const DrawDesc& desc, const Site& site);
 [[nodiscard]] DrawResult LastDrawResult(); ///< rev3: this thread's latest DrawNativeEx / DrawNative result (replaces the NativeSubmitFailed() delta)
 DrawResult DrawNativeExImpl(const DrawDesc& desc, const Site& site);

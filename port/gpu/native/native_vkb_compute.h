@@ -80,7 +80,7 @@ enum class NativeWhy : u32 { NotReady, NoShader, VariantMissing, SlotMissing, Fl
 /// issue 74); an Async description as a captured dispatch of the async context, in the scope of its `async_queue` (TagAsc's), with the async kill switches.
 /// The async context's side effects (NativeDraw::AsyncContextEffects) are the producer's, as the device context's are. False: nothing was done (refused, counted by reason). True with native.submit_failed advanced: dropped while resolved (as a captured dispatch
 /// would be); the caller must not issue it again. Takes none of TakeDispatch's context side effects (stamps, counters, pending maps): the producer's boundary.
-[[nodiscard]] bool DispatchNative(const DispatchDesc& desc, Site site);
+[[nodiscard]] bool DispatchNative(const DispatchDesc& desc, Site site); ///< (C8 rev. 3: DispatchNativeEx(...).Issued())
 /// What DispatchNative checks before it does anything, with no side effect beyond counters (a whole pass is checked before its first dispatch)
 [[nodiscard]] bool CanDispatchNative(const DispatchDesc& desc, NativeWhy* why = nullptr);
 /// C8f verify: the candidate's canonical record (no side effect); false: refused
@@ -88,8 +88,28 @@ bool DescribeNative(const DispatchDesc& desc, Core::C8::DrawRecord& out);
 /// C8f verify: while set on this thread, every captured device dispatch appends its canonical record (built before resolution) to `sink` (null: off).
 /// `async`: the captured dispatches of the async context instead (an async family's verify); the other queue's are not recorded.
 void SetReferenceSink(Core::C8::PassRecord* sink, bool async = false);
-/// Native dispatches dropped by Submit after DispatchNative accepted them (a pass compares it before and after)
+/// Native dispatches dropped by Submit after DispatchNative accepted them. A diagnostic total only: a per-dispatch decision uses DispatchNativeEx (another
+/// thread's drop moves this counter too).
 [[nodiscard]] u64 NativeSubmitFailed();
+/// C8 rev. 3: the explicit outcome of one native dispatch, decided on the calling thread at the point of the drop (Graphics::DrawOutcome's model: Rejected,
+/// Dropped, Recorded; Accepted is never returned). `drop`: the Submit exit (Image is the captured path's own skip: Graphics::DropClass::Tolerated).
+enum class DispatchDrop : u8 { None, MultiBinding, Special, SharedMemory, Buffer, Image, Sampler, IndirectArgs, Injected, Count };
+[[nodiscard]] const char* DispatchDropName(DispatchDrop d);
+struct DispatchResult {
+    Graphics::DrawOutcome outcome{Graphics::DrawOutcome::Rejected};
+    NativeWhy why{NativeWhy::Count}; ///< Rejected: the refusal reason
+    u64 job_key{};                   ///< Recorded / Dropped: this dispatch's native key (Graphics::DrawResult::job_key's scheme); 0: nothing issued
+    DispatchDrop drop{DispatchDrop::None};
+    bool injected{};                 ///< the TLG_C8_INJECT_DROP hook (shared with the thread's draws)
+    bool killed{};                   ///< a kill experiment skipped it (NoAsyncDispatch, DebugSkip): Recorded, as DispatchNative's true
+    [[nodiscard]] bool Issued() const {
+        return outcome == Graphics::DrawOutcome::Dropped || outcome == Graphics::DrawOutcome::Recorded;
+    }
+    [[nodiscard]] Graphics::DropClass Class() const; ///< None / Tolerated (Image) / Injected / Failure
+};
+[[nodiscard]] DispatchResult DispatchNativeEx(const DispatchDesc& desc, const Site& site);
+[[nodiscard]] DispatchResult LastDispatchResult(); ///< this thread's latest DispatchNativeEx / DispatchNative
+[[nodiscard]] u64 NativeInjectedDrops();
 
 bool LanternCensusActive();
 void LanternDrawRead(u64 address, u64 size, u64 vs_hash, u64 ps_hash, u32 stage, u32 slot);
