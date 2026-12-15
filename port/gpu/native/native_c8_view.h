@@ -125,6 +125,8 @@ struct BufferBytes {
     u32 ring_index{~0u}; ///< material: the ring entry the version was written to
     u64 version{};       ///< material: the store's fill sequence; others 0
     std::vector<u8> bytes;
+    u64 owner{};         ///< material: the light buffer object (the store's key; identity only)
+    u64 epoch{};         ///< material: the epoch of the selected version
 };
 inline constexpr u32 NoBlock = ~0u;
 /// One slot binding of a caster: kind 1 view, 2 sampler, 3 constant buffer (block: index into SpotViewInput::constants, NoBlock: empty slot)
@@ -249,6 +251,9 @@ void NoteMaterialConstants(u64 light_object, u32 group, u32 ring_index, u64 buff
 void NoteSceneDrawBegin(u64 fd);
 /// XtickPublished(fd) at the end of SceneDraw: stamps `fd` with the current material epoch and opens the next one
 void NoteSceneDrawEnd(u64 fd);
+/// Verify classification: is `range_hash` (Core::C8 canonical range hash: Hash64 over [u32 size][bytes]) the bytes of a version of (light, group) filled
+/// in a later epoch than `epoch` (the published one)? True: the reference bound a newer material version (the legacy N+1 race), not a wrong candidate.
+[[nodiscard]] bool NewerMaterialMatches(u64 light, u32 group, u64 epoch, u64 range_hash);
 /// Stage load / reload / teardown: every published input and stored version of the old load becomes stale
 void CancelLoad();
 [[nodiscard]] u64 LoadEpoch();

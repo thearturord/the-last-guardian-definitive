@@ -4,6 +4,7 @@
 
 #ifndef C8_STANDALONE_TEST
 #include "native/native_c8_graph.h" // (rev3: the /c8_graph endpoint)
+#include "native/native_c8_view.h"  // (rev3: the /c8_view endpoints)
 #endif
 #include "native/native_c8.h"
 
@@ -485,7 +486,12 @@ void SubmitImpl(Side side, PassRecord&& record) {
 RunMode Mode() {
     static const RunMode mode = [] {
         const RunMode m = Cfg().mode;
-        if (m != RunMode::Off) {
+#ifndef C8_STANDALONE_TEST
+        const bool view_on = Core::C8::View::On();
+#else
+        const bool view_on = false;
+#endif
+        if (m != RunMode::Off || view_on) { // (rev3: the spot view's endpoints with TLG_C8_SPOT_VIEW=1 alone too)
             RegisterEndpoint();
         }
         return m;
@@ -1255,6 +1261,16 @@ void RegisterEndpoint() {
                                             SelfTest(nullptr);
                                         }
                                         return Report();
+                                    });
+        Core::DebugServer::Register("/c8_view_selftest", "C8 rev3 spot view (native_c8_view): the private fixtures (ring advance, stale generation, slot reuse, load cancel, read guard, negative builder cases)",
+                                    [](const Core::DebugServer::Params&) -> nlohmann::json { return Core::C8::View::SelfTest(); });
+        Core::DebugServer::Register("/c8_view", "C8 rev3 spot view (TLG_C8_SPOT_VIEW=1): publication by reason, material store, live inputs, guest reads in the producer; ?selftest=1 adds the fixtures",
+                                    [](const Core::DebugServer::Params& params) -> nlohmann::json {
+                                        nlohmann::json out = Core::C8::View::Report();
+                                        if (const auto it = params.find("selftest"); it != params.end() && it->second == "1") {
+                                            out["selftest"] = Core::C8::View::SelfTest();
+                                        }
+                                        return out;
                                     });
         Core::DebugServer::Register("/c8_graph", "C8 rev3 graph units (TLG_C8_SPOT_VIEW=1): readiness, assignment, recording, retirement trace; ?selftest=1 runs the offline cases",
                                     [](const Core::DebugServer::Params& params) -> nlohmann::json {

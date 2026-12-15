@@ -150,6 +150,27 @@ public:
         ++sel_found_;
         return Sel::Found;
     }
+    bool NewerMatches(u64 light, u32 group, u64 epoch, u64 range_hash) {
+        std::scoped_lock lock{m_};
+        const auto it = map_.find(light | group);
+        if (it == map_.end()) {
+            return false;
+        }
+        for (u32 i = 0; i < it->second.count; ++i) {
+            const MatVersion& v = it->second.v[i];
+            if (v.epoch <= epoch) {
+                continue;
+            }
+            std::vector<u8> sized(4 + v.bytes.size());
+            const u32 n = static_cast<u32>(v.bytes.size());
+            std::memcpy(sized.data(), &n, 4);
+            std::memcpy(sized.data() + 4, v.bytes.data(), n);
+            if (Core::C8::Hash64(sized.data(), sized.size()) == range_hash) {
+                return true;
+            }
+        }
+        return false;
+    }
     void Cancel() {
         std::scoped_lock lock{m_};
         map_.clear();
@@ -347,6 +368,8 @@ struct Publisher {
             }
             blocks[group] = AddBlock(group == 0 ? ConstSource::Material : ConstSource::MaterialSecond, v.buffer_object, std::move(v.bytes), v.ring_index, v.seq,
                                      v.buffer_id);
+            in.constants[blocks[group]].owner = light;
+            in.constants[blocks[group]].epoch = v.epoch;
             objects[group] = v.buffer_object;
             C().material_selected.fetch_add(1, std::memory_order_relaxed);
         }
@@ -818,6 +841,9 @@ void NoteSceneDrawEnd(u64 fd) {
         Store().SceneDrawEnd(fd, Ledger().scene_draws_begun.load(std::memory_order_acquire));
     }
 }
+bool NewerMaterialMatches(u64 light, u32 group, u64 epoch, u64 range_hash) {
+    return Store().NewerMatches(light, group, epoch, range_hash);
+}
 void CancelLoad() {
     Ledger().load_epoch.fetch_add(1, std::memory_order_acq_rel);
     Store().Cancel();
@@ -839,7 +865,7 @@ u64 InputHash(const SpotViewInput& in) {
         h.Add(f.key), h.Add(f.raster), h.Add(f.ps);
     }
     for (const BufferBytes& b : in.constants) {
-        h.Add(b.source), h.Add(b.engine_object), h.Add(b.id), h.Add(b.ring_index), h.Add(b.version), h.Bytes(b.bytes);
+        h.Add(b.source), h.Add(b.engine_object), h.Add(b.id), h.Add(b.ring_index), h.Add(b.version), h.Bytes(b.bytes), h.Add(b.owner), h.Add(b.epoch);
     }
     for (const SpotCaster& c : in.casters) {
         h.Add(c.step), h.Add(c.batch), h.Add(c.kind), h.Add(c.count), h.Add(c.first), h.Add(c.instances), h.Add(c.base_vertex), h.Add(c.triangles);

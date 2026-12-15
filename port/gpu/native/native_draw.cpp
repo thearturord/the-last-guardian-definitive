@@ -34,6 +34,7 @@
 #include "tlg_game_sema.h"
 #include "tlg_toggles.h" // sigjmp_buf, tlg_setjmp, runtime_fault_recover
 #endif
+#include "native/native_c8_view.h"
 #include "native/native_linux.h" // Linux side of the Windows calls (empty on Windows)
 #include "native/shadps4/core/guest_heap.h"
 #include "native/native_primitive.h"
@@ -9410,7 +9411,8 @@ u64 PS4_SYSV_ABI LightWrites(u64 object, u64 source, u64 a2, u64 a3, u64 a4, u64
     // fresh block of the frame ring (64 MB, lapped after about 50 frames) and the buffer's descriptor is pointed at the block, the way the game's UpdateSubresource does it for a dynamic constant buffer.
     static const bool light_ring = [] { const char* e = std::getenv("TLG_LIGHT_RING"); return e == nullptr || e[0] != '0'; }(); // LEGACY(light_ring): default on since 2026-11-11 (review notes A3), =0 old path
     static const u64 original = Core::GuestHooks::OriginalEntry("LightWrites");
-    if (!light_ring || original == 0 || !IsHeapPointer(object)) {
+    const bool c8_view = Core::C8::View::On(); // C8 rev3: the spot view's material version store is fed here, with or without the light ring
+    if ((!light_ring && !c8_view) || original == 0 || !IsHeapPointer(object)) {
         return 0;
     }
     // C7e.2 E4 sizing (with /test_delay?job_times=1): the whole fill (the game's function and the ring copy below) is timed
@@ -9424,6 +9426,33 @@ u64 PS4_SYSV_ABI LightWrites(u64 object, u64 source, u64 a2, u64 a3, u64 a4, u64
         }
     } fill_time{Core::TestDelay::JobTimesOn(), Core::TestDelay::JobTimesOn() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}};
     reinterpret_cast<GuestDraw6>(original)(object, source, a2, a3, a4, a5);
+    if (c8_view) {
+        // C8 rev3 (native plan/c8/c8t-spot-publication.md §2): the producer event of the material constants: each group's ring entry the fill just wrote
+        // (index = object + 0x440 after its increment), its bytes (buffer + 0x30, ByteWidth + 0x180), into the version store with the current epoch
+        Guarded([&]() -> u64 {
+            const u32 index = Rd<u32>(object, 0x440);
+            const u64 second = Rd<u64>(source, 0x40);
+            const bool has_second = second != 0 && Rd<u64>(second, 0x58) != 0;
+            for (u32 group = 0; group < 2 && index < 3; ++group) {
+                if (group == 1 && !has_second) {
+                    continue;
+                }
+                const u64 buffer = Rd<u64>(object, (group == 0 ? 0xc0ull : 0x2d0ull) + index * 0xb0ull);
+                if (!IsHeapPointer(buffer)) {
+                    continue;
+                }
+                const u64 memory = Rd<u64>(buffer, 0x30);
+                const u32 size = Rd<u32>(buffer, 0x180);
+                if (memory != 0 && size != 0 && size <= 0x1000) {
+                    Core::C8::View::NoteMaterialConstants(object, group, index, buffer, reinterpret_cast<const void*>(memory), size);
+                }
+            }
+            return 0;
+        });
+        if (!light_ring) {
+            return 0x8000000000000000ull; // (the game's fill ran here; the old path has no ring copy)
+        }
+    }
     Guarded([&]() -> u64 {
         const u64 holder = Rd<u64>(ImageBase() + 0x6b03558 - 0x1000000, 0);
         const u64 allocator = holder != 0 ? Rd<u64>(holder, 0x10238) : 0;

@@ -431,7 +431,13 @@ u64 PS4_SYSV_ABI LightRecords(GuestHooks::MidContext* c) {
     return Global(LightRecordsEnd);
 }
 
+std::atomic<u64> g_render_frame_data{0}; ///< C8 rev3: RenderFrameData()
+u64 RenderFrameData() {
+    return g_render_frame_data.load(std::memory_order_acquire);
+}
+
 u64 PS4_SYSV_ABI DynamicResources(GuestHooks::MidContext* c) {
+    g_render_frame_data.store(c->rsi, std::memory_order_release); // (C8 rev3: before the legacy switch, so the publication always knows its frame data)
     if (LegacyOn()) {
         return 0;
     }

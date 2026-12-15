@@ -20,6 +20,7 @@
 #include <nlohmann/json.hpp>
 
 #include "common/logging/log.h"
+#include "native/native_c8_view.h"
 #include "native/native_c_path.h"
 #include "native/native_guest.h"
 #include "native/native_hooks.h"
@@ -3530,6 +3531,7 @@ u64 PS4_SYSV_ABI SceneDrawTask(u64, u64, u64, u64, u64, u64, u64, u64) {
         }
     }
     state.store(1, std::memory_order_release);
+    Core::C8::View::NoteSceneDrawBegin(fd); // C8 rev3 (TLG_C8_SPOT_VIEW=1): a SceneDraw began (per-object overlap marking)
     ObjectLogBegin(fd); // extra frames: this frame data's object blocks are logged again
     Core::NativeRenderScene::SampleObjectListAtSceneDraw(); // decoupling stage 2 census
     Core::NativeRenderScene::PublishObjectIds(side, fd); // decoupling stage 2: this frame's object ids, before the game rebuilds the list
@@ -3541,6 +3543,7 @@ u64 PS4_SYSV_ABI SceneDrawTask(u64, u64, u64, u64, u64, u64, u64, u64) {
         SceneSnapshot(scene, fd);
     }
     Core::TestDelay::XtickPublished(fd); // decoupling stage 2 cross-tick probe: generation fd published
+    Core::C8::View::NoteSceneDrawEnd(fd); // C8 rev3 (TLG_C8_SPOT_VIEW=1): fd's material epoch (fills so far belong to this frame)
     VkbVulkan::Reflex::NoteFrameData(fd); // F2b G4b: this FrameData holds this tick's frame (its Reflex id follows it to the render thread)
     return 1ull << 63;
 }
