@@ -96,7 +96,14 @@ struct DrawDesc {
 /// Refusal reasons of DrawNative / CanDrawNative (graphics report "native.refused")
 /// C8d (P-A7) FetchMissing: an input layout with no fetch shader for the vertex shader yet (the captured path's fetch gate: the engine makes it at a captured draw),
 /// or a fetch object other than the one the vertex shader has now (Core::NativeDraw::FetchObjectFor)
-enum class NativeWhy : u32 { NotReady, Kind, NoFixed, VariantMissing, FlatStage, RecordStage, Attributes, SlotMissing, Unsupported, HandOver, ObjectStale, FetchMissing, Count };
+/// C8i: flat user-data stages are described (FlatStage is no longer given). FlatSlotMissing: a slot the stage's flat layout reads (a direct input, or a slot the
+/// engine's masks name for a table input) has no entry in `slots` (an entry naming no object is an empty slot), or a vertex buffer slot an input layout
+/// element uses has no entry in `vertex`. FlatInput: an input the layout cannot be built from a description for (an unordered access view in a graphics
+/// stage, the global table, an unknown type; at stage 0 the fetch shader without `fetch`, the vertex table without `input_layout`).
+enum class NativeWhy : u32 {
+    NotReady, Kind, NoFixed, VariantMissing, FlatStage, RecordStage, Attributes, SlotMissing, Unsupported, HandOver, ObjectStale, FetchMissing, FlatSlotMissing, FlatInput,
+    Count
+};
 /// The draw is issued through the same resolution, publication and recording as a captured one (graphics queue). False: nothing was done (refused, counted
 /// by reason). True with the report's native.submit_failed advanced: the draw was dropped while it was resolved, as a captured draw would be; the caller must
 /// not issue it again.

@@ -1367,9 +1367,11 @@ std::atomic<u64> c_native_draws{0}, c_native_engine_constants{0}, c_native_owned
     c_native_reference_records{0};
 std::array<std::atomic<u64>, static_cast<size_t>(NativeWhy::Count)> c_native_refused{};
 constexpr std::array<const char*, static_cast<size_t>(NativeWhy::Count)> NativeWhyNames{
-    "not_ready", "kind", "no_fixed", "variant_missing", "flat_stage", "record_stage", "attributes", "slot_missing", "unsupported", "hand_over", "object_stale", "fetch_missing"};
+    "not_ready", "kind", "no_fixed", "variant_missing", "flat_stage", "record_stage", "attributes", "slot_missing", "unsupported", "hand_over", "object_stale", "fetch_missing",
+    "flat_slot_missing", "flat_input"};
 Stream::Slice RowSlice(u64 size);
 Stream::Slice OwnedSlice(std::span<const u8> bytes);
+bool BuildFlatFromDesc(const DrawDesc& in, const Stage& st, Core::NativeDraw::UserLayout& out);
 bool NativeRow(const Decoded& d, const Stage& st, u32* row, boost::container::small_vector<Stream::Use, 64>& uses, u64 serial);
 /// C8d (P-A5): a serial no batch has (FastRow pushes every hazard under it): the row of a native draw that opens a batch through Submit (per thread, as the tables)
 inline u64 NativeRowSerial() {
@@ -1720,12 +1722,14 @@ bool BindStage(const Decoded& d, Stage& st, vk::CommandBuffer cmd, VkbShader::Pu
             ok = src.size != 0 && bind_range(src.address, src.size);
         } else if (src.cls == Source::Class::Special) {
             if (desc.buffer_type == VkbShader::BufferType::Flatbuf) {
-                if (d.ctx == 0) { // C8b: a native draw has no context to rebuild it from (DrawNative refuses flat stages before this; kept as a guard)
+                // RESIDUAL (as for compute): the flat user data is rebuilt from the engine objects per draw (C8i: a native draw's from its description, by the
+                // same builder; the graphics mutex is held, as for st.live of a captured draw)
+                if (d.ctx != 0) {
+                    Core::NativeDraw::BuildUserLayout(d.ctx, st.index, st.shader, st.index == 0 ? 0x28 : 0x3c, false, st.live);
+                } else if (d.native == nullptr || !BuildFlatFromDesc(*d.native, st, st.live)) {
                     c_skip_special.fetch_add(1, std::memory_order_relaxed);
                     return SubmitFail(SubmitWhy::BindFlatNative);
                 }
-                // RESIDUAL (as for compute): the flat user data is rebuilt from the engine objects per draw
-                Core::NativeDraw::BuildUserLayout(d.ctx, st.index, st.shader, st.index == 0 ? 0x28 : 0x3c, false, st.live);
                 st.info->user_data = std::span<const u32>{st.live.sgpr.data(), st.live.sgpr.size()};
                 st.info->RefreshFlatBuf();
                 if (t_depth_pass && DepthCensusOn()) { // X0 census: the flat user data of the cascades' stages (size, same as the stage's previous draw)
@@ -2469,6 +2473,184 @@ std::array<u64, 8> ViewsOf(const DrawDesc& in) {
     views[7] = in.rtv[7].object;
     return views;
 }
+/// C8i: a stage with flat user data (the shader's own table walk over descriptor words; BindStage rebuilds them per draw)
+bool FlatStage(const Stage& st) {
+    return st.has_flat || (st.info && std::any_of(st.info->buffers.begin(), st.info->buffers.end(),
+                                                  [](const auto& b) { return b.buffer_type == VkbShader::BufferType::Flatbuf; }));
+}
+/// C8i: every input of a stage's usage table, as the layout builder visits it: `fn(type, kind, slot)` with the slot kind (1 resource, 2 sampler, 3 constant
+/// buffer, 4 unordered access) for a direct input and for each slot the engine's masks name of a table input (19, 21, 22, 25), else kind 0
+template <typename Fn>
+void ForEachFlatInput(const Stage& st, Fn&& fn) {
+    const u64 shader = st.shader;
+    const u64 gnm = shader != 0 ? Rd<u64>(shader, 0x120) : 0;
+    if (gnm == 0) {
+        return;
+    }
+    const u32 inputs_offset = st.index == 0 ? 0x28 : 0x3c;
+    const u32 count = Rd<u8>(gnm, 3);
+    for (u32 i = 0; i < count && i < 40; ++i) {
+        const u64 e = gnm + inputs_offset + i * 4;
+        const u32 type = Rd<u8>(e, 0);
+        const u32 slot = Rd<u8>(e, 1);
+        switch (type) {
+        case 0: fn(type, 1u, slot); break;
+        case 1: fn(type, 2u, slot); break;
+        case 2: fn(type, 3u, slot); break;
+        case 4: fn(type, 4u, slot); break;
+        case 19:
+        case 21:
+        case 22:
+        case 25: {
+            const u32 limit = type == 19 ? 128u : type == 25 ? 8u : 16u;
+            const u32 kind = type == 19 ? 1u : type == 21 ? 2u : type == 22 ? 3u : 4u;
+            const std::array<u64, 2> used = Core::NativeDraw::UsedSlotsOf(shader, type);
+            for (u32 s = 0; s < limit; ++s) {
+                if (((used[s >> 6] >> (s & 63)) & 1) != 0) {
+                    fn(type, kind, s);
+                }
+            }
+            break;
+        }
+        default:
+            fn(type, 0u, 0u);
+            break;
+        }
+    }
+}
+/// C8i: the vertex buffer slot binding of a description (null: not named)
+const VertexBinding* FindVertex(const DrawDesc& in, u32 slot) {
+    for (u32 i = 0; i < static_cast<u32>(in.vertex_count) && i < in.vertex.size(); ++i) {
+        if (in.vertex[i].slot == slot) {
+            return &in.vertex[i];
+        }
+    }
+    return nullptr;
+}
+/// C8i: whether the description names everything the flat layout of `st` reads (the slots of its direct inputs and of its tables' masks, with an entry that
+/// may name no object: an empty slot; at stage 0 the fetch shader and every vertex buffer slot the input layout's elements use). False: `why` set.
+bool FlatDescribable(const DrawDesc& in, const Stage& st, NativeWhy& why) {
+    bool ok = true;
+    ForEachFlatInput(st, [&](u32 type, u32 kind, u32 slot) {
+        if (!ok) {
+            return;
+        }
+        if (kind == 1 || kind == 2 || kind == 3) {
+            if (FindSlot(in, st.index, kind, slot) == nullptr) {
+                ok = false, why = NativeWhy::FlatSlotMissing;
+            }
+            return;
+        }
+        switch (type) {
+        case 27: // the extended user data pointer: the builder's own table
+            return;
+        case 18:
+            if (st.index != 0 || in.fetch == 0) {
+                ok = false, why = NativeWhy::FlatInput;
+            }
+            return;
+        case 23: {
+            const u64 layout = st.index == 0 ? GuardedObject(in.input_layout) : 0;
+            const u32 elements = layout != 0 ? Rd<u32>(layout, Core::NativeDraw::LayoutElementCount) : 0;
+            if (layout == 0 || elements == 0 || elements > 32) {
+                ok = false, why = NativeWhy::FlatInput;
+                return;
+            }
+            for (u32 el = 0; el < elements && ok; ++el) {
+                const u32 vertex_slot = Rd<u32>(layout + Core::NativeDraw::LayoutElements + el * Core::NativeDraw::LayoutElementStride, 8);
+                if (FindVertex(in, vertex_slot) == nullptr) {
+                    ok = false, why = NativeWhy::FlatSlotMissing;
+                }
+            }
+            return;
+        }
+        default: // unordered access views in a graphics stage (no description slot), the global table (26), an unknown type
+            ok = false, why = NativeWhy::FlatInput;
+            return;
+        }
+    });
+    return ok;
+}
+/// C8i: the description's answers to the layout builder for stage `stage`
+struct FlatReaderSelf {
+    const DrawDesc* in;
+    u32 stage;
+};
+u64 FlatSlotWord(const void* self, u32 kind, u32 slot) {
+    const auto& f = *static_cast<const FlatReaderSelf*>(self);
+    const SlotBinding* s = kind <= 3 ? FindSlot(*f.in, f.stage, kind, slot) : nullptr;
+    return s == nullptr ? 0 : kind == 3 ? s->cb.buffer.object : s->object.object;
+}
+u64 FlatFetch(const void* self) {
+    return static_cast<const FlatReaderSelf*>(self)->in->fetch;
+}
+u64 FlatInputLayout(const void* self) {
+    return static_cast<const FlatReaderSelf*>(self)->in->input_layout;
+}
+u64 FlatVertex(const void* self, u32 slot, u32 field) {
+    const VertexBinding* b = FindVertex(*static_cast<const FlatReaderSelf*>(self)->in, slot);
+    return b == nullptr ? 0 : field == 0 ? b->buffer.object : field == 1 ? b->stride : b->offset;
+}
+bool BuildFlatFromDesc(const DrawDesc& in, const Stage& st, Core::NativeDraw::UserLayout& out) {
+    const FlatReaderSelf self{&in, st.index};
+    Core::NativeDraw::SlotReader reader{};
+    reader.slot = &FlatSlotWord, reader.fetch = &FlatFetch, reader.input_layout = &FlatInputLayout, reader.vertex = &FlatVertex, reader.self = &self;
+    Core::NativeDraw::BuildUserLayoutFrom(reader, st.index, st.shader, st.index == 0 ? 0x28 : 0x3c, false, out);
+    return out.unsupported_types == 0;
+}
+/// C8i: the canonical identity of a flat stage's user data, pointer-free: per input of its usage table, in order, the slot's object id (a direct input or a
+/// table mask's slot), the fetch shader's code address, and per vertex table element the inputs its V# is made from (its slot, the buffer's id, stride,
+/// offset, the element's format index and byte offset). A captured draw reads the context (as the builder does), a native one its description.
+u64 FlatIdentity(const Decoded& d, const Stage& st) {
+    const auto id_of = [](u64 object) -> u64 { return object != 0 && IsHeapPointer(object) ? Rd<u64>(object, 0x10) : 0; };
+    const u64 ctx = d.ctx;
+    const DrawDesc* in = d.native;
+    u64 h = 0xcbf29ce484222325ull;
+    const auto mix = [&](u64 w) { h = (h ^ w) * 0x100000001b3ull; };
+    ForEachFlatInput(st, [&](u32 type, u32 kind, u32 slot) {
+        mix(u64{type} << 32 | kind << 16 | slot);
+        if (kind >= 1 && kind <= 3) {
+            u64 object = 0;
+            if (ctx != 0) {
+                object = SlotObject(ctx, st.index, kind, slot);
+            } else if (in != nullptr) {
+                const SlotBinding* s = FindSlot(*in, st.index, kind, slot);
+                object = s == nullptr ? 0 : GuardedObject(kind == 3 ? s->cb.buffer.object : s->object.object);
+            }
+            mix(id_of(object));
+            return;
+        }
+        if (type == 18) {
+            const u64 fetch = ctx != 0 ? (st.index == 0 && Rd<u64>(ctx, CtxVertexShader) != 0 ? Core::NativeDraw::FetchObjectOf(ctx, Rd<u64>(ctx, CtxVertexShader)) : 0)
+                                       : in != nullptr && st.index == 0 ? in->fetch : 0;
+            mix(fetch != 0 ? Rd<u64>(fetch, 0x30) : 0);
+            return;
+        }
+        if (type == 23) {
+            const u64 layout = st.index != 0 ? 0 : ctx != 0 ? Rd<u64>(ctx, CtxInputLayout) : in != nullptr ? GuardedObject(in->input_layout) : 0;
+            const u32 elements = layout != 0 ? Rd<u32>(layout, Core::NativeDraw::LayoutElementCount) : 0;
+            for (u32 el = 0; el < elements && el < 32; ++el) {
+                const u64 element = layout + Core::NativeDraw::LayoutElements + el * Core::NativeDraw::LayoutElementStride;
+                const u32 vertex_slot = Rd<u32>(element, 8);
+                u64 buffer = 0;
+                u32 stride = 0, offset = 0;
+                if (ctx != 0) {
+                    buffer = vertex_slot < 32 ? Rd<u64>(ctx, 0x70 + vertex_slot * 8) : 0;
+                    if (buffer != 0) {
+                        stride = Rd<u32>(ctx, 0x170 + vertex_slot * 4), offset = Rd<u32>(ctx, 0x1f0 + vertex_slot * 4);
+                    }
+                } else if (const VertexBinding* b = in != nullptr ? FindVertex(*in, vertex_slot) : nullptr; b != nullptr) {
+                    buffer = b->buffer.object;
+                    if (buffer != 0) {
+                        stride = b->stride, offset = b->offset;
+                    }
+                }
+                mix(vertex_slot), mix(id_of(buffer)), mix(u64{stride} << 32 | offset), mix(u64{Rd<u32>(element, 4)} << 32 | Rd<u32>(element, 12));
+            }
+        }
+    });
+    return h;
+}
 /// C8b: the same state from an explicit description (reads no context). False: a Source cannot be bound from it (`why` set). The constant spans point into
 /// `in.constants`: `in` must outlive the use of `d`.
 bool DecodeFromDesc(const DrawDesc& in, const Variant& v, Decoded& d, NativeWhy& why) {
@@ -2587,6 +2769,11 @@ bool DecodeFromDesc(const DrawDesc& in, const Variant& v, Decoded& d, NativeWhy&
             d.vertex.push_back({true, e});
         }
     }
+    for (const Stage* st : {&v.vs, &v.ps}) { // C8i: a flat stage's layout is built from the description at the bind (BindStage): all it reads named
+        if ((st != &v.ps || v.has_ps) && FlatStage(*st) && !FlatDescribable(in, *st, why)) {
+            return false;
+        }
+    }
     for (const SlotBinding& s : in.slots) { // the AA jitter: the pixel stage's shader resource slots, by slot
         if (s.stage == 1 && s.kind == 1) {
             d.srv.push_back({s.slot, GuardedObject(s.object.object)});
@@ -2660,6 +2847,11 @@ void Canonical(const Decoded& d, const Variant& v, const VkbVulkan::FixedState& 
         const u32 base = (st->index & 1) << 8;
         for (u32 i = 0; i < st->buffers.size(); ++i) {
             const Source& src = st->buffers[i];
+            if (src.cls == Source::Class::Special && st->info && i < st->info->buffers.size() &&
+                st->info->buffers[i].buffer_type == VkbShader::BufferType::Flatbuf) { // C8i: the flat user data by what it is built from (pointer-free)
+                add(0x800 | (st->index & 1), BindKind::Other, FlatIdentity(d, *st), 0, 0, 0);
+                continue;
+            }
             if (src.cls != Source::Class::Slot) {
                 continue; // (program constants and special buffers: the variant's own, equal by its key)
             }
@@ -5622,13 +5814,7 @@ bool CanDrawNativeLocked(const DrawDesc& in, Variant*& out, u64& key, NativeWhy&
     if (v.record) {
         return refuse(NativeWhy::RecordStage);
     }
-    const auto flat = [](const Stage& st) {
-        return st.has_flat || (st.info && std::any_of(st.info->buffers.begin(), st.info->buffers.end(),
-                                                      [](const auto& b) { return b.buffer_type == VkbShader::BufferType::Flatbuf; }));
-    };
-    if (flat(v.vs) || (v.has_ps && flat(v.ps))) { // L5: rebuilt from the context per draw
-        return refuse(NativeWhy::FlatStage);
-    }
+    // (C8i: a flat stage is no longer refused here: DecodeFromDesc checks that the description names what its layout reads, BindStage builds it)
     if (!v.attributes.empty() && in.input_layout == 0) { // (C8c P-A6: the attributes are decoded from the description's input layout and vertex slots)
         return refuse(NativeWhy::Attributes);
     }

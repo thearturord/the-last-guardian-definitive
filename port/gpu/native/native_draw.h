@@ -216,16 +216,25 @@ struct UserLayout {
 };
 /// `stage` as the engine numbers it (5 compute); `inputs_offset`: where the usage table starts in the Gnm block (0x28 vertex / compute, 0x3c pixel)
 void BuildUserLayout(u64 ctx, u32 stage, u64 shader, u32 inputs_offset, bool tags, UserLayout& out);
-/// C8f: where the layout builder finds the objects of the slot tables when there is no device context (a native dispatch's description). `slot` answers the
-/// raw word of slot `s` of the table of `kind` (UserLayout tag kinds: 1 shader resource view, 2 sampler, 3 constant buffer, 4 unordered access view), 0 for a
-/// slot it does not name; the builder applies the same object guards as for a context word. BuildUserLayout itself reads the context through the same template.
+/// C8f: where the layout builder finds the objects of the slot tables when there is no device context (a native draw's or dispatch's description). `slot`
+/// answers the raw word of slot `s` of the table of `kind` (UserLayout tag kinds: 1 shader resource view, 2 sampler, 3 constant buffer, 4 unordered access
+/// view), 0 for a slot it does not name; the builder applies the same object guards as for a context word. BuildUserLayout itself reads the context through
+/// the same template. C8i (stage 0 only; null: the input type is unsupported): `fetch` the fetch shader object (FetchObjectOf's answer, type 18);
+/// `input_layout` the input layout object (type 23); `vertex` a vertex buffer slot's `field`: 0 its buffer object (0: none bound, the empty descriptor),
+/// 1 its stride, 2 its byte offset (the words at ctx + 0x70 / + 0x170 / + 0x1f0 of that slot).
 struct SlotReader {
     u64 (*slot)(const void* self, u32 kind, u32 s){};
+    u64 (*fetch)(const void* self){};
+    u64 (*input_layout)(const void* self){};
+    u64 (*vertex)(const void* self, u32 slot, u32 field){};
     const void* self{};
 };
-/// C8f: BuildUserLayout's layout from `reader` instead of a context. The stage-0 inputs (fetch shader, vertex buffer table) and the global table (type 26) need a
-/// context: they are marked in `unsupported_types` (compute shaders have neither stage-0 input; no game shader uses type 26, note 8).
+/// C8f: BuildUserLayout's layout from `reader` instead of a context: the same words from the same computation. The global table (type 26) needs a context
+/// (no game shader uses it, note 8), and a stage-0 input the reader does not answer: they are marked in `unsupported_types`.
 void BuildUserLayoutFrom(const SlotReader& reader, u32 stage, u64 shader, u32 inputs_offset, bool tags, UserLayout& out);
+/// C8i: the input layout object's words the vertex buffer table reads (element count; the elements, each with its format index at + 4, vertex buffer slot at
+/// + 8 and byte offset at + 12)
+inline constexpr u64 LayoutElementCount = 0x430, LayoutElements = 0x38, LayoutElementStride = 0x20;
 /// C8f: the slots of a table input `type` (19 resources, 21 samplers, 22 constant buffers, 25 unordered access views) the engine's own masks in the shader's stage
 /// block name (the slots the layout builder's tables hold for the shader; bit s of word s / 64)
 [[nodiscard]] std::array<u64, 2> UsedSlotsOf(u64 shader, u32 type);

@@ -1703,7 +1703,8 @@ bool DecodeFromDesc(const DispatchDesc& in, const Variant& v, bool build_flat, D
             return refuse(NativeWhy::FlatUnresolved); // (a slot the tables hold that the description does not name, or an input that needs a context)
         }
         if (build_flat) {
-            const Core::NativeDraw::SlotReader reader{&DescSlotWord, &in};
+            Core::NativeDraw::SlotReader reader{};
+            reader.slot = &DescSlotWord, reader.self = &in;
             Core::NativeDraw::BuildUserLayoutFrom(reader, 5, d.shader, 0x28, false, t_native_flat);
             if (t_native_flat.unsupported_types != 0) {
                 return refuse(NativeWhy::FlatUnresolved);

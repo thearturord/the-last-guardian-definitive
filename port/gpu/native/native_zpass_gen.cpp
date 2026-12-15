@@ -67,6 +67,7 @@
 #include "native/native_c8.h"
 #include "native/native_debug_server.h"
 #include "native/native_vkb_aa.h"
+#include "native/native_vkb_compute.h"
 #include "native/native_vkb_graphics.h"
 #include "native/native_vkb_objects.h"
 #include "native/native_vkb_stream.h"
@@ -3167,7 +3168,7 @@ u64 C8DecalVariant(u64 rd, u64 d, u64& vs, u64& ps) {
 const char* C8WhyName(Core::Vkb::Graphics::NativeWhy why) {
     static constexpr const char* names[] = {"vkb_not_ready",    "vkb_kind",       "vkb_no_fixed",  "vkb_variant_missing", "vkb_flat_stage", "vkb_record_stage",
                                             "vkb_attributes",   "vkb_slot_missing", "vkb_unsupported", "vkb_hand_over",     "vkb_object_stale",
-                                            "vkb_fetch_missing"};
+                                            "vkb_fetch_missing", "vkb_flat_slot_missing", "vkb_flat_input"};
     const u32 i = static_cast<u32>(why);
     return i < std::size(names) ? names[i] : "vkb_refused";
 }
@@ -4549,16 +4550,22 @@ bool C8BuildSpotPass(const Plan& plan, const C8SpotInputs& in, C8SpotPass& out) 
             dr.group_at = group_at;
             dr.g_size = group_owned ? static_cast<u32>(cb_group.size()) : 0;
             dr.g_staged = g_staged, dr.g_value = g_value, dr.g_from = g_from;
-            // the slots, sorted by (stage, kind, slot): non-zero shader resources and samplers; every constant buffer slot named
+            // the slots, sorted by (stage, kind, slot): non-zero shader resources and samplers, and (C8i) every one the engine's masks name for a flat
+            // stage's tables, empty ones as object 0; every constant buffer slot named (an owned one with its engine object, which a flat table reads)
             for (u8 st = 0; st < 2; ++st) {
+                const u64 shader = st == 0 ? vs : ps;
+                const std::array<u64, 2> srv_mask = shader != 0 ? Core::NativeDraw::UsedSlotsOf(shader, 19) : std::array<u64, 2>{};
+                const u64 sampler_mask = shader != 0 ? Core::NativeDraw::UsedSlotsOf(shader, 21)[0] : 0;
                 for (u32 i = 0; i < 128; ++i) {
-                    if (const u64 object = word(0x580 + st * 0x400 + i * 8); object != 0) {
-                        dd.slots.push_back({.stage = st, .kind = 1, .slot = static_cast<u8>(i), .object = ref(object)});
+                    const u64 object = word(0x580 + st * 0x400 + i * 8);
+                    if (object != 0 || ((srv_mask[i >> 6] >> (i & 63)) & 1) != 0) {
+                        dd.slots.push_back({.stage = st, .kind = 1, .slot = static_cast<u8>(i), .object = object != 0 ? ref(object) : G::ObjectRef{}});
                     }
                 }
                 for (u32 i = 0; i < 16; ++i) {
-                    if (const u64 object = sampler[st * 16 + i]; object != 0) {
-                        dd.slots.push_back({.stage = st, .kind = 2, .slot = static_cast<u8>(i), .object = ref(object)});
+                    const u64 object = sampler[st * 16 + i];
+                    if (object != 0 || ((sampler_mask >> i) & 1) != 0) {
+                        dd.slots.push_back({.stage = st, .kind = 2, .slot = static_cast<u8>(i), .object = object != 0 ? ref(object) : G::ObjectRef{}});
                     }
                 }
                 for (u32 i = 0; i < 16; ++i) {
@@ -4568,10 +4575,12 @@ bool C8BuildSpotPass(const Plan& plan, const C8SpotInputs& in, C8SpotPass& out) 
                         b.cb.kind = G::ConstRange::Kind::Owned;
                         b.cb.offset = 0;
                         b.cb.size = static_cast<u32>(cb12.size());
+                        b.cb.buffer = ref(word(at));
                     } else if (at == 0x340 && group_owned) {
                         b.cb.kind = G::ConstRange::Kind::Owned;
                         b.cb.offset = group_at;
                         b.cb.size = static_cast<u32>(cb_group.size());
+                        b.cb.buffer = ref(word(at));
                     } else if (const u64 object = word(at); object != 0) {
                         b.cb.kind = G::ConstRange::Kind::Engine;
                         b.cb.buffer = ref(object);
@@ -5549,7 +5558,7 @@ bool C8ResourceSetBlock(u64 rd, u64 material, u64 object_list, bool rs_clone_ok,
 /// owned when given)
 template <class Ref>
 void C8EmitSlots(const std::array<u8, 0xd80>& words, const std::array<u64, 32>& sampler, bool cb12_owned, u32 cb12_size, bool group_owned, u32 group_at, u32 group_size,
-                 Ref&& ref, Core::Vkb::Graphics::DrawDesc& dd) {
+                 Ref&& ref, Core::Vkb::Graphics::DrawDesc& dd, u64 vs = 0, u64 ps = 0) {
     namespace G = Core::Vkb::Graphics;
     const auto word = [&](u32 offset) {
         u64 v;
@@ -5557,14 +5566,20 @@ void C8EmitSlots(const std::array<u8, 0xd80>& words, const std::array<u64, 32>& 
         return v;
     };
     for (u8 st = 0; st < 2; ++st) {
+        // C8i: a flat stage's table inputs read every slot the engine's masks name (19 resources, 21 samplers): those are named even when empty (object 0)
+        const u64 shader = st == 0 ? vs : ps;
+        const std::array<u64, 2> srv_mask = shader != 0 ? Core::NativeDraw::UsedSlotsOf(shader, 19) : std::array<u64, 2>{};
+        const u64 sampler_mask = shader != 0 ? Core::NativeDraw::UsedSlotsOf(shader, 21)[0] : 0;
         for (u32 i = 0; i < 128; ++i) {
-            if (const u64 object = word(0x580 + st * 0x400 + i * 8); object != 0) {
-                dd.slots.push_back({.stage = st, .kind = 1, .slot = static_cast<u8>(i), .object = ref(object)});
+            const u64 object = word(0x580 + st * 0x400 + i * 8);
+            if (object != 0 || ((srv_mask[i >> 6] >> (i & 63)) & 1) != 0) {
+                dd.slots.push_back({.stage = st, .kind = 1, .slot = static_cast<u8>(i), .object = object != 0 ? ref(object) : Core::Vkb::Graphics::ObjectRef{}});
             }
         }
         for (u32 i = 0; i < 16; ++i) {
-            if (const u64 object = sampler[st * 16 + i]; object != 0) {
-                dd.slots.push_back({.stage = st, .kind = 2, .slot = static_cast<u8>(i), .object = ref(object)});
+            const u64 object = sampler[st * 16 + i];
+            if (object != 0 || ((sampler_mask >> i) & 1) != 0) {
+                dd.slots.push_back({.stage = st, .kind = 2, .slot = static_cast<u8>(i), .object = object != 0 ? ref(object) : Core::Vkb::Graphics::ObjectRef{}});
             }
         }
         for (u32 i = 0; i < 16; ++i) {
@@ -5574,10 +5589,12 @@ void C8EmitSlots(const std::array<u8, 0xd80>& words, const std::array<u64, 32>& 
                 b.cb.kind = G::ConstRange::Kind::Owned;
                 b.cb.offset = 0;
                 b.cb.size = cb12_size;
+                b.cb.buffer = ref(word(at)); // (C8i: a flat stage's table names the engine object; the bytes stay the owned ones)
             } else if (at == 0x340 && group_owned) {
                 b.cb.kind = G::ConstRange::Kind::Owned;
                 b.cb.offset = group_at;
                 b.cb.size = group_size;
+                b.cb.buffer = ref(word(at));
             } else if (const u64 object = word(at); object != 0) {
                 b.cb.kind = G::ConstRange::Kind::Engine;
                 b.cb.buffer = ref(object);
@@ -5864,7 +5881,7 @@ bool C8BuildGbufPass(const GPlan& plan, const C8GbufInputs& in, C8GbufPass& out)
             dr.group_at = group_at;
             dr.g_size = group_owned ? static_cast<u32>(cb_group.size()) : 0;
             dr.g_staged = g_staged, dr.g_value = g_value, dr.g_from = g_from;
-            C8EmitSlots(words, sampler, cb12_owned, static_cast<u32>(cb12.size()), group_owned, group_at, static_cast<u32>(cb_group.size()), ref, dd);
+            C8EmitSlots(words, sampler, cb12_owned, static_cast<u32>(cb12.size()), group_owned, group_at, static_cast<u32>(cb_group.size()), ref, dd, vs, ps);
             out.triangles += triangles;
             ++out.drawn;
             out.drawn_triangles += triangles;
@@ -6647,7 +6664,7 @@ const char* C8ZDesc(u64 c, u32 kind, u64 count, u64 first, u64 a3, C8ZRun& run, 
             sampler[s * 16 + i] = R<u64>(c + 0x1d80 + s * 0x80 + i * 8);
         }
     }
-    C8EmitSlots(words, sampler, false, 0, false, 0, 0, [](u64 object) { return C8Ref(object); }, dd);
+    C8EmitSlots(words, sampler, false, 0, false, 0, 0, [](u64 object) { return C8Ref(object); }, dd, vs, ps);
     return nullptr;
 }
 
@@ -7259,7 +7276,64 @@ struct C8FState {
     std::atomic<u64> hits{0}, misses{0}, resets{0}, variant_null{0}, verify_compared{0}, verify_differs{0}, verify_uncached{0};
     std::vector<nlohmann::json> samples; // (mutex) the first 8 cache answers that differed from the engine's
     std::atomic<u64> engine_prologue{0}, engine_special{0};
+    // C8i diagnostics (the forward pilot's vkb_variant_missing): pilot: per decision refusal VariantMissing, a hash of the refused description's key inputs
+    // (shaders, fixed key, targets, slot objects): a key refused once is a first sighting (the legacy draw makes the variant), one refused again and again is
+    // a key the captured path never makes. Verify: the decision's descriptions against the live run's, per step (the first differing field per draw).
+    std::map<u64, u32> missing_keys; // (mutex; at most 4096)
+    std::atomic<u64> missing_refusals{0};
+    std::map<std::string, u64> decision_desc_differs; // (mutex) first differing field -> draws
+    std::atomic<u64> decision_desc_compared{0};
 };
+/// C8i diagnostic: the variant-relevant inputs of a description, hashed (the backend's key is internal; equal inputs give the same key)
+u64 C8FDescKey(const Core::Vkb::Graphics::DrawDesc& dd) {
+    std::vector<u64> w = {dd.vs.object, dd.ps.object, dd.rtv_count, dd.dsv.object, dd.input_layout, dd.fetch, dd.kind};
+    w.insert(w.end(), dd.fixed_key.begin(), dd.fixed_key.end());
+    for (const auto& r : dd.rtv) {
+        w.push_back(r.object);
+    }
+    for (const auto& b : dd.slots) {
+        w.push_back(u64{b.stage} << 16 | u64{b.kind} << 8 | b.slot);
+        w.push_back(b.kind == 3 ? static_cast<u64>(b.cb.kind) : b.object.object);
+    }
+    return Core::C8::Hash64(w.data(), w.size() * 8);
+}
+/// C8i diagnostic: the first field in which two descriptions of the same step differ (null: none)
+const char* C8FDescDiff(const Core::Vkb::Graphics::DrawDesc& a, const Core::Vkb::Graphics::DrawDesc& b) {
+    if (a.vs.object != b.vs.object || a.ps.object != b.ps.object) {
+        return "shaders";
+    }
+    if (a.fixed_key != b.fixed_key) {
+        return "fixed_key";
+    }
+    if (a.rtv_count != b.rtv_count || a.dsv.object != b.dsv.object) {
+        return "targets";
+    }
+    for (u32 i = 0; i < 8; ++i) {
+        if (a.rtv[i].object != b.rtv[i].object) {
+            return "targets";
+        }
+    }
+    if (a.input_layout != b.input_layout || a.fetch != b.fetch || a.vertex_count != b.vertex_count) {
+        return "vertex_input";
+    }
+    if (a.index.view.object != b.index.view.object || a.count != b.count || a.first != b.first || a.base_vertex != b.base_vertex) {
+        return "draw_args";
+    }
+    if (a.slots.size() != b.slots.size()) {
+        return "slot_count";
+    }
+    for (size_t i = 0; i < a.slots.size(); ++i) {
+        const auto& x = a.slots[i];
+        const auto& y = b.slots[i];
+        if (x.stage != y.stage || x.kind != y.kind || x.slot != y.slot) {
+            return "slot_layout";
+        }
+        if (x.kind == 3 ? (x.cb.kind != y.cb.kind || x.cb.buffer.object != y.cb.buffer.object) : x.object.object != y.object.object) {
+            return x.kind == 1 ? "srv" : x.kind == 2 ? "sampler" : "cb";
+        }
+    }
+    return nullptr;
+}
 C8FState& C8F() {
     static C8FState state;
     return state;
@@ -7444,6 +7518,14 @@ bool C8FPass(const FPlan& plan) {
             G::NativeWhy w{};
             if (!G::CanDrawNative(dry.draws[i].desc, &w)) {
                 z.refusals[slot][static_cast<u32>(w)].fetch_add(1, std::memory_order_relaxed);
+                if (w == G::NativeWhy::VariantMissing) {
+                    f.missing_refusals.fetch_add(1, std::memory_order_relaxed);
+                    const u64 key = C8FDescKey(dry.draws[i].desc);
+                    std::scoped_lock lock{f.mutex};
+                    if (f.missing_keys.size() < 4096 || f.missing_keys.contains(key)) {
+                        ++f.missing_keys[key];
+                    }
+                }
                 return decline(C8WhyName(w));
             }
         }
@@ -7552,6 +7634,16 @@ bool C8FPass(const FPlan& plan) {
     if (!same_steps) {
         z.decision_steps_differ.fetch_add(1, std::memory_order_relaxed);
     }
+    for (u32 i = 0; i < run.count && i < dry.count; ++i) { // (C8i diagnostic: does the dry decision describe what the live run draws?)
+        if (dry.draws[i].step != run.draws[i].step || !dry.draws[i].built || !run.draws[i].built) {
+            continue;
+        }
+        f.decision_desc_compared.fetch_add(1, std::memory_order_relaxed);
+        if (const char* field = C8FDescDiff(dry.draws[i].desc, run.draws[i].desc); field != nullptr) {
+            std::scoped_lock lock{f.mutex};
+            ++f.decision_desc_differs[field];
+        }
+    }
     z.ref_issued.fetch_add(run.count, std::memory_order_relaxed);
     z.ref_captured.fetch_add(run.captured, std::memory_order_relaxed);
     CC::Count(CC::Pass::Forward, CC::Counter::DrawsReference, run.count);
@@ -7591,6 +7683,17 @@ nlohmann::json C8FReport() {
     out["variant_cache"] = {{"entries", entries}, {"hits", v(f.hits)}, {"misses", v(f.misses)}, {"resets", v(f.resets)}, {"no_variant", v(f.variant_null)},
                             {"verify_compared", v(f.verify_compared)}, {"verify_differs", v(f.verify_differs)}, {"verify_uncached", v(f.verify_uncached)},
                             {"verify_differ_samples", samples}};
+    {
+        std::scoped_lock lock{f.mutex};
+        u32 repeated = 0, most = 0;
+        for (const auto& [key, n] : f.missing_keys) {
+            repeated += n > 1 ? 1 : 0;
+            most = std::max(most, n);
+        }
+        out["variant_missing_diagnostic"] = {{"pilot_refusals", v(f.missing_refusals)}, {"distinct_keys", f.missing_keys.size()}, {"keys_refused_again", repeated},
+                                             {"most_refusals_of_one_key", most}, {"verify_decision_vs_live_compared", v(f.decision_desc_compared)},
+                                             {"verify_decision_vs_live_differs_by_field", f.decision_desc_differs}};
+    }
     out["adapters"]["engine_forward_prologue"] = v(f.engine_prologue);
     out["adapters"]["engine_special_token"] = v(f.engine_special);
     return out;
@@ -8978,7 +9081,313 @@ void ScanInst(InstScanArgs& a) {
     }
 }
 
-void GenerateInst(Target& t, const InstPlan& p) {
+
+// ------------------------------------------------------------------------------------------------------------------------------- C8h: the instancing producer
+// C8h (native plan/c8/c8f-dispatch-native-contract.md section 5.5; TLG_C8_PASSES=instancing with TLG_C8_MODE=verify|outcheck|pilot; default off, not in
+// `all`): the dispatches of GenerateInst as explicit descriptions (Core::Vkb::Compute::DispatchDesc), issued with DispatchNative.
+//   description  per dispatch, from the generator's own writes: a shadow of the compute tables (ctx + 0x500 .. 0x20d8 and the shader word + 0x4670) taken
+//                from the context when the pass starts and updated by every put / set_shader of the generator (the slots it never writes, the samplers among
+//                them, stay as the context held them: nothing else writes them during the pass). A constant buffer the pass updated (UpdateSubresource, or
+//                the dry run's staged block) is bound as owned bytes, the snapshot of what the update sent (the resource's size from its source, at the
+//                update), naming the object; one the pass did not update is the engine's (bound where it renamed it). Counter starts: ctx + 0x20d8 per UAV
+//                slot as the pass starts (the generator never writes them: inherited from the last SetCsUavs), GDS base ctx + 0x130b8. Groups as the game
+//                asks (the backend widens the grid_x module itself; the record keeps the game's 1 x 1 x 1).
+//   pilot        GenerateInst runs live (its context words, ring copies, UpdateSubresource, uploads, copies and waits are the engine-visible work of the pass:
+//                the counted adapters ctx_setter (table words), update_subresource; the copies and uploads are the loop's own engine calls) and each
+//                dispatch is replaced: the pending Maps taken, DispatchNative, DispatchContextEffects (stamps, a buffer UAV's view + 0x84, ctx + 0x4f18,
+//                ctx + 0x34 / + 0x3c). A refusal: that dispatch and the rest of the pass legacy (at the first: the pass's fallback; later: the leak gate).
+//                A Submit failure switches the family off.
+//   verify       GenerateInst runs live with the compute reference sink; per dispatch, before it: the description and the candidate's effects over a copy of
+//                the context; after it: DescribeNative, the reference's record, and the boundary (the copy against the context, bytes 0 .. 0x13100; the
+//                noted object words against the objects now). Paired in dispatch order.
+//   outcheck     a sampled verify instance. A dry run first (GenerateInst on a private copy of the context, nothing engine-visible) gives the descriptions
+//                and the targets: the buffers behind every UAV the pass binds (texture UAVs by view), the pass's GDS counter range when a dispatch binds the
+//                GDS. Then the reference (the live verify run), R, the targets back, the live run's descriptions replayed natively, N.
+//                TLG_C8_OUTCHECK_CONTROL=aa (the A/A control, buffer targets only): before the live run, the dry run's descriptions twice natively from the
+//                same pre-state (N1 as the reference, N2), then the pre-state back (Meta::poison with no ranges) and the live run; a difference there is
+//                inherent to the shaders (append order), before any native compare is trusted. TLG_C8_OUTCHECK_CONTROL=1..4: the first owned byte of
+//                the first dispatch flipped in the native replay (a positive control).
+constexpr u32 C8IcCtxBytes = 0x13100;          // (the context words the backend reads end at + 0x130e8)
+constexpr u32 C8IcShadowBytes = 0x4678;        // the compute tables (+ 0x500 .. 0x20f8) and the shader word (+ 0x4670)
+constexpr u64 C8IcView = 0x7d00, C8IcViewAA = 0x7daa; // outcheck Meta.view keys
+// C8h: at most this many targets per check (every one saved, restored and compared); images also take a shadow image of the stream's pool (16). The memory
+// is the stream's budget (TLG_C8_OUTCHECK_MB: four copies of every buffer target), which skips a larger check itself (counted by the stream).
+constexpr u32 C8IcMaxTargets = 512, C8IcMaxImageTargets = 16;
+
+/// One run of the family over the pass (thread-local): role 1 pilot, 2 verify reference, 3 dry run (descriptions only)
+struct C8IcRun {
+    u32 role{0};
+    u64 ctx{0};
+    std::vector<u8> shadow;                                   // the compute tables as the generator left them
+    std::array<u32, 8> counts{};                              // ctx + 0x20d8 as the pass starts
+    u32 gds_base{0};
+    std::unordered_map<u64, std::pair<u32, u32>> updated;     // constant buffer object -> (offset, size) of its last update's bytes in `bytes`
+    std::vector<u8> bytes;
+    std::vector<Core::Vkb::Compute::DispatchDesc> descs;      // per dispatch, in order (verify, dry run)
+    std::vector<std::array<u32, 3>> groups;
+    std::vector<u64> sites;
+    bool short_update{false};                                 // a dry-run staged block shorter than its resource (its descriptions cannot be replayed)
+    // pilot
+    bool native_off{false}, failed{false};
+    u32 emitted{0}, legacy{0};
+    const char* why{nullptr};
+    // verify
+    Core::C8::PassRecord* ref{nullptr};
+    Core::C8::PassRecord ref_out, cand_out;
+    size_t records_before{0};
+    std::vector<u8> scratch;
+    std::vector<std::pair<u64, u32>> writes;
+    bool described_all{true}, unresolved{false};
+    u32 captured{0}, issued{0}, puts{0}, updates{0};
+    void Reset(u32 r, u64 c) {
+        role = r, ctx = c;
+        shadow.assign(reinterpret_cast<const u8*>(c), reinterpret_cast<const u8*>(c) + C8IcShadowBytes);
+        for (u32 s = 0; s < 8; ++s) {
+            counts[s] = R<u32>(c + 0x20d8 + 4 * s);
+        }
+        gds_base = R<u32>(c + 0x130b8);
+        updated.clear(), bytes.clear(), descs.clear(), groups.clear(), sites.clear();
+        short_update = false;
+        native_off = failed = false;
+        emitted = legacy = 0;
+        why = nullptr;
+        ref = nullptr;
+        ref_out = {}, cand_out = {};
+        records_before = 0;
+        writes.clear();
+        described_all = true, unresolved = false;
+        captured = issued = puts = updates = 0;
+    }
+};
+thread_local C8IcRun t_c8_ic;
+
+struct C8IcState {
+    std::atomic<u64> seq{0};
+    std::atomic<bool> disabled{false};
+    std::atomic<u64> passes{0}, native_passes{0}, native_dispatches{0}, submit_failed{0}, refused_at_first{0}, tail_passes{0}, tail_dispatches{0};
+    std::atomic<u64> ref_issued{0}, ref_captured{0}, described{0}, describe_refused{0}, variant_missing{0}, unresolved{0};
+    std::atomic<u64> boundary_dispatches{0}, boundary_differs{0}, object_words_differ{0};
+    std::atomic<u64> adapter_puts{0}, adapter_updates{0}, owned_blocks{0}, engine_blocks{0}, inherited_counts{0};
+    std::atomic<u64> oc_seen{0}, oc_sampled{0}, oc_native_passes{0}, oc_aa_passes{0}, oc_aborted{0}, oc_gds_targets{0};
+    std::atomic<u64> oc_begun{0}, oc_targets{0}, oc_target_bytes{0}, oc_targets_max{0}, oc_target_bytes_max{0}, oc_controls{0}; // checks begun: targets and bytes compared
+    std::array<std::atomic<u64>, static_cast<size_t>(Core::Vkb::Compute::NativeWhy::Count)> refusals{};
+    std::mutex mutex;
+    std::map<u32, u64> diff_offsets; // the first differing context offset of a boundary difference -> dispatches (at most 64 offsets)
+};
+C8IcState& C8Ic() {
+    static C8IcState state;
+    return state;
+}
+Core::Vkb::Graphics::ObjectRef C8IcRef(u64 object) {
+    if (object == 0 || !IsHeapPointer(object) || (object & 7) != 0) {
+        return {}; // (an unused slot can hold any word: never dereferenced, as the backend's SlotObject)
+    }
+    return {.object = object, .id = R<u64>(object + 0x10), .pointer_gen = Core::Vkb::ObjectPointerGen(object)};
+}
+const char* C8IcWhy(Core::Vkb::Compute::NativeWhy why) {
+    static constexpr const char* names[] = {"vkb_not_ready", "vkb_no_shader", "vkb_variant_missing", "vkb_slot_missing", "vkb_flat_unresolved",
+                                            "vkb_unsupported", "vkb_hand_over", "vkb_object_stale", "vkb_queue_mismatch", "vkb_zero_groups"};
+    const u32 i = static_cast<u32>(why);
+    return i < std::size(names) ? names[i] : "vkb_unknown";
+}
+/// The generator wrote a table word (`address` inside the shadow; 8 bytes)
+void C8IcPut(C8IcRun& run, u32 address, u64 value) {
+    if (address + 8 <= run.shadow.size()) {
+        std::memcpy(run.shadow.data() + address, &value, 8);
+        ++run.puts;
+    }
+}
+/// The pass updated constant buffer `resource` with `size` bytes at `source` (the snapshot the update sends: the resource's own size)
+void C8IcUpdate(C8IcRun& run, u64 resource, const u8* source, u32 size) {
+    ++run.updates;
+    const u32 need = R<u32>(resource + 0x180);
+    if (size < need) {
+        run.short_update = true;
+        run.updated.erase(resource); // (bound as the engine's: only a live run's update is complete)
+        return;
+    }
+    const u32 at = static_cast<u32>(run.bytes.size());
+    run.bytes.insert(run.bytes.end(), source, source + need);
+    run.updated[resource] = {at, need};
+}
+/// The description of the dispatch about to be made, from the shadow
+void C8IcDescribe(C8IcRun& run, u32 x, u32 y, u32 z, Core::Vkb::Compute::DispatchDesc& d) {
+    namespace CP = Core::Vkb::Compute;
+    namespace CG = Core::Vkb::Graphics;
+    C8IcState& st = C8Ic();
+    const auto word = [&](u32 address) { u64 v = 0; std::memcpy(&v, run.shadow.data() + address, 8); return v; };
+    d.Clear();
+    d.queue = CP::DispatchDesc::Queue::Graphics;
+    d.x = x, d.y = y, d.z = z;
+    d.cs = C8IcRef(word(0x4670));
+    d.gds_base = run.gds_base;
+    for (u32 s = 0; s < 128; ++s) {
+        if (const CG::ObjectRef r = C8IcRef(word(0x1980 + s * 8)); r.object != 0) {
+            d.slots.push_back({.kind = 1, .slot = static_cast<u8>(s), .object = r});
+        }
+    }
+    for (u32 s = 0; s < 16; ++s) {
+        if (const CG::ObjectRef r = C8IcRef(word(0x2000 + s * 8)); r.object != 0) {
+            d.slots.push_back({.kind = 2, .slot = static_cast<u8>(s), .object = r});
+        }
+    }
+    for (u32 s = 0; s < 16; ++s) {
+        const CG::ObjectRef r = C8IcRef(word(0x500 + s * 8));
+        if (r.object == 0) {
+            continue;
+        }
+        if (const auto it = run.updated.find(r.object); it != run.updated.end()) {
+            const u32 at = static_cast<u32>(d.constants.size());
+            d.constants.insert(d.constants.end(), run.bytes.begin() + it->second.first, run.bytes.begin() + it->second.first + it->second.second);
+            d.slots.push_back({.kind = 3, .slot = static_cast<u8>(s), .cb = {.kind = CG::ConstRange::Kind::Owned, .offset = at, .size = it->second.second, .buffer = r}});
+            st.owned_blocks.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            d.slots.push_back({.kind = 3, .slot = static_cast<u8>(s), .cb = {.kind = CG::ConstRange::Kind::Engine, .buffer = r}});
+            st.engine_blocks.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    for (u32 s = 0; s < 8; ++s) {
+        if (const CG::ObjectRef r = C8IcRef(word(0x2098 + s * 8)); r.object != 0) {
+            d.slots.push_back({.kind = 4, .slot = static_cast<u8>(s), .object = r, .initial_count = run.counts[s]});
+            st.inherited_counts.fetch_add(run.counts[s] != ~0u ? 1 : 0, std::memory_order_relaxed);
+        }
+    }
+}
+/// The family's part of a dispatch of the generator (before it). True: taken (natively, or recorded only by a dry run): the legacy dispatch is not made.
+bool C8IcDispatch(C8IcRun& run, u32 x, u32 y, u32 z, u64 site) {
+    namespace CP = Core::Vkb::Compute;
+    namespace CG = Core::Vkb::Graphics;
+    namespace CC = Core::C8;
+    if (run.role == 3) {
+        C8IcDescribe(run, x, y, z, run.descs.emplace_back());
+        run.groups.push_back({x, y, z}), run.sites.push_back(site);
+        return true;
+    }
+    if (run.role == 1) {
+        if (run.native_off) {
+            ++run.legacy;
+            return false;
+        }
+        thread_local CP::DispatchDesc desc;
+        C8IcDescribe(run, x, y, z, desc);
+        NativeDraw::FlushPendingMaps(); // (TakeDispatch takes this thread's pending Map before each dispatch)
+        const u64 failed_before = CP::NativeSubmitFailed();
+        if (!CP::DispatchNative(desc, CG::Site{.ghidra = site, .family = static_cast<u8>(CC::Pass::Instancing)})) {
+            CP::NativeWhy w{};
+            run.why = run.why != nullptr ? run.why : CP::CanDispatchNative(desc, &w) ? "vkb_refused_at_dispatch" : C8IcWhy(w);
+            run.native_off = true;
+            ++run.legacy;
+            return false; // (this dispatch and the rest of the pass legacy)
+        }
+        ++run.emitted;
+        if (CP::NativeSubmitFailed() != failed_before) {
+            run.failed = true;
+            run.native_off = true;
+        }
+        NativeDraw::DispatchContextEffects(run.ctx, x, y, z, false, true);
+        return true;
+    }
+    if (run.role == 2) {
+        C8IcDescribe(run, x, y, z, run.descs.emplace_back());
+        run.groups.push_back({x, y, z}), run.sites.push_back(site);
+        std::memcpy(run.scratch.data(), reinterpret_cast<const void*>(run.ctx), C8IcCtxBytes);
+        run.writes.clear();
+        NativeDraw::DispatchContextEffects(reinterpret_cast<u64>(run.scratch.data()), x, y, z, false, false, &run.writes);
+        run.records_before = run.ref->draws.size();
+    }
+    return false;
+}
+Core::C8::SideEffect C8IcEffect(u32 tag, const void* bytes, u32 size) {
+    u32 low = 0;
+    if (size <= 4) {
+        std::memcpy(&low, bytes, size);
+    } else {
+        low = static_cast<u32>(Core::C8::Hash64(bytes, size));
+    }
+    return {Core::C8::Effect::Other, (u64{tag} << 32) | low};
+}
+/// Verify, after the reference's dispatch: the pair and the boundary entries
+void C8IcAfter(C8IcRun& run) {
+    namespace CP = Core::Vkb::Compute;
+    namespace CC = Core::C8;
+    if (run.role != 2) {
+        return;
+    }
+    C8IcState& z = C8Ic();
+    const u32 i = run.issued++;
+    const bool captured = run.ref->draws.size() != run.records_before;
+    run.captured += captured ? 1 : 0;
+    const auto put = [](CC::PassRecord& out, const CC::DrawRecord& src) {
+        CC::DrawRecord& r = out.draws.emplace_back(src);
+        r.epoch = out.id.epoch;
+        r.frame = out.id.frame;
+        r.view = out.id.view;
+        r.pass_index = out.id.pass_index;
+        r.ordinal = static_cast<u32>(out.draws.size() - 1);
+    };
+    thread_local CC::DrawRecord described;
+    described = CC::DrawRecord{};
+    const CP::DispatchDesc& d = run.descs.back();
+    bool have = CP::DescribeNative(d, described), placeholder = false; // (after the reference: it compiled the variant if the module had none)
+    (have ? z.described : z.describe_refused).fetch_add(1, std::memory_order_relaxed);
+    if (!have) {
+        run.described_all = false;
+        CP::NativeWhy w{};
+        if (!CP::CanDispatchNative(d, &w) && w == CP::NativeWhy::VariantMissing && captured) {
+            described = CC::DrawRecord{}; // the reference's variant exists now and the candidate's key finds none: the keys differ (a mismatch)
+            const std::array<u32, 8> words = {0x10u, d.x, d.y, d.z, 0u, 0u, 0xffffffffu, 0xffffffffu};
+            described.SetState(words.data(), static_cast<u32>(words.size()));
+            described.args = {d.x, d.y, 0, d.z, CC::ArgsKind::Dispatch};
+            placeholder = true;
+            z.variant_missing.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    if (captured && (have || placeholder)) {
+        put(run.ref_out, run.ref->draws[run.records_before]);
+        put(run.cand_out, described);
+    } else {
+        run.unresolved = true;
+        z.unresolved.fetch_add(1, std::memory_order_relaxed);
+    }
+    z.boundary_dispatches.fetch_add(1, std::memory_order_relaxed);
+    const u8* live = reinterpret_cast<const u8*>(run.ctx);
+    const u8* cand = run.scratch.data();
+    u32 cand_word = 0, ref_word = 0;
+    if (std::memcmp(live, cand, C8IcCtxBytes) != 0) {
+        u32 at = 0;
+        while (at + 4 <= C8IcCtxBytes && std::memcmp(live + at, cand + at, 4) == 0) {
+            at += 4;
+        }
+        std::memcpy(&cand_word, cand + at, 4);
+        std::memcpy(&ref_word, live + at, 4);
+        cand_word ^= 0x80000000u | at;
+        ref_word ^= 0x80000000u | at;
+        z.boundary_differs.fetch_add(1, std::memory_order_relaxed);
+        std::scoped_lock lock{z.mutex};
+        if (z.diff_offsets.size() < 64 || z.diff_offsets.contains(at)) {
+            ++z.diff_offsets[at];
+        }
+    }
+    const u32 tag = 0x40000000u | 0x3e0000u | (i & 0xffffu);
+    run.cand_out.effects.push_back(C8IcEffect(tag, &cand_word, 4));
+    run.ref_out.effects.push_back(C8IcEffect(tag, &ref_word, 4));
+    thread_local std::vector<u64> cand_words, ref_words;
+    cand_words.clear(), ref_words.clear();
+    for (const auto& [address, value] : run.writes) {
+        cand_words.insert(cand_words.end(), {address, u64{value}});
+        ref_words.insert(ref_words.end(), {address, u64{R<u32>(address)}});
+    }
+    if (cand_words != ref_words) {
+        z.object_words_differ.fetch_add(1, std::memory_order_relaxed);
+    }
+    const u32 object_tag = 0x40000000u | 0x3f0000u | (i & 0xffffu);
+    run.cand_out.effects.push_back(C8IcEffect(object_tag, cand_words.data(), static_cast<u32>(cand_words.size() * 8)));
+    run.ref_out.effects.push_back(C8IcEffect(object_tag, ref_words.data(), static_cast<u32>(ref_words.size() * 8)));
+}
+void GenerateInst(Target& t, const InstPlan& p, C8IcRun* c8 = nullptr);
+
+/// `c8` (C8h; null: the generator alone): the instancing family's run, told every table word, constant buffer update and dispatch of the pass
+void GenerateInst(Target& t, const InstPlan& p, C8IcRun* c8) {
     const u64 H = p.holder, F = p.scene, D = p.device, ctx = p.ctx;
     const bool live = t.live;
     using Virtual = u64(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u64, u64);
@@ -8995,8 +9404,16 @@ void GenerateInst(Target& t, const InstPlan& p) {
         t.direct_offset = src.offset;
         t.Put(address, &src.value, 8);
         t.direct_object = 0;
+        if (c8 != nullptr) {
+            C8IcPut(*c8, address, src.value);
+        }
     };
-    const auto set_shader = [&](u64 shader) { t.Set<u64>(ShaderWord, shader); };
+    const auto set_shader = [&](u64 shader) {
+        t.Set<u64>(ShaderWord, shader);
+        if (c8 != nullptr) {
+            C8IcPut(*c8, ShaderWord, shader);
+        }
+    };
     u32 inst_kind = 0;
     // the verify run does not toggle the systems' current buffer (the loop does, before its dispatches): the generator keeps its own copy of the value it would have left
     std::unordered_map<u64, u32> current_buffer;
@@ -9005,12 +9422,24 @@ void GenerateInst(Target& t, const InstPlan& p) {
         return it != current_buffer.end() ? it->second : R<u32>(rd + 0x20);
     };
     const auto dispatch = [&](u32 x, u32 y, u32 z, u64 site) {
+        if (c8 != nullptr && c8->role == 3) { // (C8h dry run: the description only, no statistics)
+            (void)C8IcDispatch(*c8, x, y, z, site);
+            ++t.draws;
+            return;
+        }
         inst_dispatches[site == InstSite1 ? 0 : site == InstSite2 ? 1 : site == InstSite3 ? 2 : site == InstSite4 ? 3 : 4].fetch_add(1, std::memory_order_relaxed);
         if (site == InstSite1) {
             Core::RareEvents::Note("instancing_loop1", fmt::format("a dispatch of loop 1 ({}, {} x {} x {}), shader {:#x}: written from the engine's code, never verified before", live ? "generated" : "verify shadow", x, y, z, t.Get<u64>(ShaderWord)));
         }
+        if (c8 != nullptr && C8IcDispatch(*c8, x, y, z, site)) { // C8h: taken natively
+            ++t.draws;
+            return;
+        }
         if (live) {
             Timed(CallId::DrawIssue, [&] { NativeDraw::IssueDispatch(ctx, x, y, z, false, site, false); });
+            if (c8 != nullptr) {
+                C8IcAfter(*c8);
+            }
         } else {
             t.marks.push_back({t.arena.size(), 3u, x, y, z, t.Get<u64>(ShaderWord), 0});
             t.marks.back().blocks = std::move(t.blocks);
@@ -9029,6 +9458,9 @@ void GenerateInst(Target& t, const InstPlan& p) {
     // dispatch (a block staged again at the same address replaces the pending one)
     const auto stage = [&](u64 resource, u64 source, const u8* bytes, u32 size) {
         if (!live) {
+            if (c8 != nullptr) {
+                C8IcUpdate(*c8, resource, bytes, size);
+            }
             const u32 n = std::min<u32>(R<u32>(resource + 0x180), size);
             for (auto& [address, block] : t.blocks) {
                 if (address == source) {
@@ -9039,7 +9471,12 @@ void GenerateInst(Target& t, const InstPlan& p) {
             t.blocks.push_back({source, std::vector<u8>(bytes, bytes + n)});
         }
     };
-    const auto update_live = [&](u64 resource, u64 source) { vcall(0xd0, resource, 0, 0, source, 0); };
+    const auto update_live = [&](u64 resource, u64 source) {
+        if (c8 != nullptr) { // (C8h: the bytes this update sends, the resource's size from `source`, as the engine copies them)
+            C8IcUpdate(*c8, resource, reinterpret_cast<const u8*>(source), R<u32>(resource + 0x180));
+        }
+        vcall(0xd0, resource, 0, 0, source, 0);
+    };
     const auto upload_flush = [&](u64 rd, u64 object) {
         if (live) {
             reinterpret_cast<u64(PS4_SYSV_ABI*)(u64, u64, u64, u64)>(Global(0x01c458b0))(rd, ctx, object, 0);
@@ -9295,6 +9732,334 @@ void GenerateInst(Target& t, const InstPlan& p) {
     }
     put(CbTable, {0, 0, 0});
     put(SrvTable, {0, 0, 0});
+}
+/// The descriptions natively, in order (outcheck replays). False: one was refused or dropped (`emitted` says how many went).
+bool C8IcReplay(const std::vector<Core::Vkb::Compute::DispatchDesc>& descs, const std::vector<u64>& sites, u32& emitted) {
+    namespace CP = Core::Vkb::Compute;
+    namespace CG = Core::Vkb::Graphics;
+    const u64 failed_before = CP::NativeSubmitFailed();
+    emitted = 0;
+    for (size_t i = 0; i < descs.size(); ++i) {
+        NativeDraw::FlushPendingMaps();
+        if (!CP::DispatchNative(descs[i], CG::Site{.ghidra = sites[i], .family = static_cast<u8>(Core::C8::Pass::Instancing)}) ||
+            CP::NativeSubmitFailed() != failed_before) {
+            return false;
+        }
+        ++emitted;
+    }
+    return true;
+}
+
+struct C8IcOutcheckConfig {
+    u64 every{32};
+    bool control{false}, aa{false}, every_control{false};
+    char control_kind{'1'}; ///< '1' the first owned byte flipped, '2' every native dispatch dropped, '3' the middle native dispatch dropped ('4': '2' at every check)
+};
+const C8IcOutcheckConfig& C8IcOC() {
+    static const C8IcOutcheckConfig cfg = [] {
+        C8IcOutcheckConfig c;
+        if (const char* e = std::getenv("TLG_C8_OUTCHECK_EVERY"); e != nullptr && e[0] != 0) {
+            c.every = std::max<u64>(std::strtoull(e, nullptr, 10), 1);
+        }
+        const std::string k = [] { const char* e = std::getenv("TLG_C8_OUTCHECK_CONTROL"); return e != nullptr ? std::string{e} : std::string{}; }();
+        c.aa = k == "aa";
+        c.control = !c.aa && !k.empty() && k[0] >= '1' && k[0] <= '4';
+        c.control_kind = c.control ? (k[0] == '4' ? '2' : k[0]) : '1';
+        c.every_control = c.control && k[0] == '4';
+        Core::C8::SetOutcheckReport(&Core::Vkb::Stream::Outcheck::Report);
+        return c;
+    }();
+    return cfg;
+}
+
+/// Outcheck, before the reference: the dry run's descriptions, the targets from them, saved. Null: not checked (counted).
+Core::Vkb::Stream::Outcheck::Check* C8IcOutcheckBegin(const InstPlan& plan, C8IcRun& dry, const Core::C8::PassIdentity& id, bool& control, bool& aa) {
+    namespace O = Core::Vkb::Stream::Outcheck;
+    namespace CP = Core::Vkb::Compute;
+    namespace CC = Core::C8;
+    C8IcState& z = C8Ic();
+    const C8IcOutcheckConfig& cfg = C8IcOC();
+    const u64 seen = z.oc_seen.fetch_add(1, std::memory_order_relaxed);
+    if (seen >= 8 && seen % cfg.every != 0) {
+        return nullptr;
+    }
+    aa = cfg.aa;
+    // the dry run: the generator over a private copy of the context (no engine-visible write, no dispatch), the descriptions recorded
+    std::vector<u8> copy(reinterpret_cast<const u8*>(plan.ctx), reinterpret_cast<const u8*>(plan.ctx) + CtxBytes);
+    dry.Reset(3, plan.ctx);
+    Target t;
+    t.live = false;
+    t.base = copy.data();
+    GenerateInst(t, plan, &dry);
+    if (dry.descs.empty() || (aa && dry.short_update)) {
+        O::Skip(dry.descs.empty() ? "no_dispatches" : "dry_update_short");
+        return nullptr;
+    }
+    std::vector<O::Target> targets;
+    bool gds = false, images = false;
+    for (const CP::DispatchDesc& d : dry.descs) {
+        CP::NativeWhy w{};
+        if (!CP::CanDispatchNative(d, &w)) {
+            O::Skip(C8IcWhy(w));
+            return nullptr;
+        }
+        thread_local CC::DrawRecord rec;
+        rec = CC::DrawRecord{};
+        if (!CP::DescribeNative(d, rec)) {
+            O::Skip("describe_refused");
+            return nullptr;
+        }
+        for (u32 b = 0; b < rec.binding_count && b < rec.bindings.size(); ++b) {
+            gds |= rec.bindings[b].slot == 0x700 && rec.bindings[b].kind == static_cast<u8>(CC::BindKind::Other);
+        }
+        for (const CP::SlotRef& s : d.slots) {
+            if (s.kind != 4) {
+                continue;
+            }
+            const u64 view = s.object.object;
+            O::Target target{};
+            target.label = s.slot;
+            if (R<u32>(view + 0x44) == 1) { // a buffer view: its range of its buffer
+                const u64 buffer = R<u64>(view + 0x30);
+                const u64 bytes = buffer != 0 ? R<u32>(buffer + 0x180) : 0;
+                u64 offset = 0, size = bytes;
+                Core::Vkb::ViewRange(view, false, buffer, bytes, offset, size);
+                if (buffer == 0 || size == 0) {
+                    O::Skip("uav_buffer_unknown");
+                    return nullptr;
+                }
+                target.buffer = buffer, target.offset = offset, target.size = size & ~u64{3};
+            } else {
+                target.view_id = R<u64>(view + 0x10);
+                images = true;
+            }
+            const bool known = std::any_of(targets.begin(), targets.end(), [&](const O::Target& k) {
+                return k.view_id == target.view_id && k.buffer == target.buffer && k.offset == target.offset && k.size == target.size;
+            });
+            if (!known) {
+                targets.push_back(target);
+            }
+        }
+    }
+    if (gds && !aa) {
+        if (dry.gds_base + 32 <= (64u << 10)) {
+            targets.push_back(O::Target{.offset = dry.gds_base, .size = 32, .gds = true}); // (the counters of UAV slots 0 .. 7: gds_base + 4 slot)
+            z.oc_gds_targets.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    const u64 image_targets = static_cast<u64>(std::count_if(targets.begin(), targets.end(), [](const O::Target& t) { return t.view_id != 0; }));
+    if (targets.empty() || targets.size() > C8IcMaxTargets || image_targets > C8IcMaxImageTargets) {
+        O::Skip(targets.empty() ? "no_targets" : image_targets > C8IcMaxImageTargets ? "too_many_image_targets" : "too_many_targets");
+        return nullptr;
+    }
+    if (aa && (gds || images)) {
+        O::Skip("aa_needs_buffer_targets"); // (the A/A puts the pre-state back with Meta::poison, which takes engine buffers only)
+        return nullptr;
+    }
+    const u64 k = z.oc_sampled.fetch_add(1, std::memory_order_relaxed);
+    control = cfg.control && (cfg.every_control || k % 4 == 3);
+    const O::Meta meta{.frame = Core::DebugServer::PresentCount(), .view = aa ? C8IcViewAA : C8IcView, .seq = id.frame, .control = control, .poison = aa};
+    const char* why = nullptr;
+    O::Check* const check = O::Begin(std::span<const O::Target>{targets.data(), targets.size()}, meta, why);
+    if (check != nullptr) { // the targets this check compares (all of them: each is saved, restored and compared)
+        u64 bytes = 0;
+        for (const O::Target& t : targets) {
+            bytes += t.size;
+        }
+        const auto raise = [](std::atomic<u64>& m, u64 value) {
+            u64 cur = m.load(std::memory_order_relaxed);
+            while (value > cur && !m.compare_exchange_weak(cur, value, std::memory_order_relaxed)) {
+            }
+        };
+        z.oc_begun.fetch_add(1, std::memory_order_relaxed);
+        z.oc_targets.fetch_add(targets.size(), std::memory_order_relaxed);
+        z.oc_target_bytes.fetch_add(bytes, std::memory_order_relaxed);
+        raise(z.oc_targets_max, targets.size());
+        raise(z.oc_target_bytes_max, bytes);
+        z.oc_controls.fetch_add(control ? 1 : 0, std::memory_order_relaxed);
+    }
+    return check;
+}
+
+/// The pass under the family (plan.Ok()). Always completes the pass: natively, or legacy with a fallback reason.
+void C8Instancing(Target& live, const InstPlan& plan) {
+    namespace CP = Core::Vkb::Compute;
+    namespace CC = Core::C8;
+    namespace O = Core::Vkb::Stream::Outcheck;
+    C8IcState& z = C8Ic();
+    z.passes.fetch_add(1, std::memory_order_relaxed);
+    CC::Count(CC::Pass::Instancing, CC::Counter::ViewsAttempted);
+    const auto legacy = [&](const char* why) {
+        CC::Fallback(CC::Pass::Instancing, why);
+        GenerateInst(live, plan);
+        CC::NoteCoverage(CC::Pass::Instancing, 0, static_cast<u64>(live.draws), false, 0);
+    };
+    if (z.disabled.load(std::memory_order_relaxed)) {
+        return legacy("family_disabled");
+    }
+    if (!CC::Live()) {
+        return legacy("live_off");
+    }
+    C8IcRun& run = t_c8_ic;
+    if (CC::PilotOn(CC::Pass::Instancing)) {
+        run.Reset(1, plan.ctx);
+        GenerateInst(live, plan, &run);
+        if (run.emitted == 0) {
+            z.refused_at_first.fetch_add(1, std::memory_order_relaxed);
+            CC::Fallback(CC::Pass::Instancing, run.why != nullptr ? run.why : "no_dispatches");
+            CC::NoteCoverage(CC::Pass::Instancing, 0, static_cast<u64>(live.draws), false, 0);
+            return;
+        }
+        CC::NoteAdapter(CC::Pass::Instancing, CC::AdapterKind::CtxSetter, run.puts);
+        CC::NoteAdapter(CC::Pass::Instancing, CC::AdapterKind::UpdateSubresource, run.updates);
+        z.adapter_puts.fetch_add(run.puts, std::memory_order_relaxed);
+        z.adapter_updates.fetch_add(run.updates, std::memory_order_relaxed);
+        z.native_dispatches.fetch_add(run.emitted, std::memory_order_relaxed);
+        if (run.legacy != 0) {
+            z.tail_passes.fetch_add(1, std::memory_order_relaxed);
+            z.tail_dispatches.fetch_add(run.legacy, std::memory_order_relaxed);
+            CC::NoteLegacy(CC::Pass::Instancing, CC::LegacyKind::Recapture, run.legacy, CC::LegacyScope::NativeInstance); // (the leak gate)
+        }
+        CC::Count(CC::Pass::Instancing, CC::Counter::ViewsEligible);
+        CC::Count(CC::Pass::Instancing, CC::Counter::DrawsNative, run.emitted);
+        if (run.failed) {
+            z.submit_failed.fetch_add(1, std::memory_order_relaxed);
+            z.disabled.store(true, std::memory_order_relaxed);
+        } else if (run.legacy == 0) {
+            z.native_passes.fetch_add(1, std::memory_order_relaxed);
+            CC::Count(CC::Pass::Instancing, CC::Counter::ViewsExecutedNative);
+        }
+        CC::NoteCoverage(CC::Pass::Instancing, 0, static_cast<u64>(live.draws), true, run.emitted);
+        return;
+    }
+    // Verify (outcheck included)
+    const CC::PassIdentity id{.pass = CC::Pass::Instancing, .image = 0, .epoch = 0, .frame = z.seq.fetch_add(1, std::memory_order_relaxed), .view = 0, .pass_index = 0};
+    bool oc_control = false, oc_aa = false;
+    thread_local C8IcRun dry;
+    O::Check* oc = CC::OutcheckOn(CC::Pass::Instancing) ? C8IcOutcheckBegin(plan, dry, id, oc_control, oc_aa) : nullptr;
+    if (oc != nullptr && oc_aa) { // the A/A control: the dry run's descriptions twice from the same pre-state, then the pre-state back (Meta::poison)
+        u32 emitted = 0;
+        if (!C8IcReplay(dry.descs, dry.sites, emitted)) {
+            z.oc_aborted.fetch_add(1, std::memory_order_relaxed);
+            O::Abort(oc, "native_failed"); // (Abort puts the pre-state back: the live run below makes the frame's output)
+        } else {
+            O::Reference(oc);
+            if (!C8IcReplay(dry.descs, dry.sites, emitted)) {
+                z.oc_aborted.fetch_add(1, std::memory_order_relaxed);
+                O::Abort(oc, "native_failed");
+            } else {
+                z.oc_aa_passes.fetch_add(1, std::memory_order_relaxed);
+                O::Finish(oc);
+            }
+        }
+        oc = nullptr;
+    }
+    CC::PassRecord ref;
+    ref.id = id;
+    run.Reset(2, plan.ctx);
+    run.ref = &ref;
+    run.ref_out.id = id;
+    run.cand_out.id = id;
+    run.scratch.resize(C8IcCtxBytes);
+    {
+        struct SinkScope {
+            explicit SinkScope(CC::PassRecord* r) { CP::SetReferenceSink(r); }
+            ~SinkScope() { CP::SetReferenceSink(nullptr); }
+        } sink_scope{&ref};
+        GenerateInst(live, plan, &run);
+    }
+    if (oc != nullptr) {
+        O::Reference(oc);
+        std::vector<u8>* flip = nullptr;
+        // the positive controls: '1' the first owned byte of the first dispatch with owned bytes flipped; '2' no native dispatch (N is the restored pre-state:
+        // every target the pass writes differs); '3' the middle dispatch left out
+        const char kind = oc_control ? C8IcOC().control_kind : '0';
+        if (kind == '1') {
+            for (CP::DispatchDesc& d : run.descs) {
+                if (!d.constants.empty()) {
+                    flip = &d.constants;
+                    break;
+                }
+            }
+        }
+        if (flip != nullptr) {
+            (*flip)[0] ^= 0x01;
+        }
+        u32 emitted = 0;
+        bool ok = true;
+        if (kind == '2') {
+            ok = true; // (nothing issued)
+        } else if (kind == '3' && run.descs.size() > 1) {
+            const size_t middle = run.descs.size() / 2;
+            const CP::DispatchDesc dropped = std::move(run.descs[middle]);
+            const u64 dropped_site = run.sites[middle];
+            run.descs.erase(run.descs.begin() + static_cast<std::ptrdiff_t>(middle));
+            run.sites.erase(run.sites.begin() + static_cast<std::ptrdiff_t>(middle));
+            ok = C8IcReplay(run.descs, run.sites, emitted);
+            run.descs.insert(run.descs.begin() + static_cast<std::ptrdiff_t>(middle), dropped);
+            run.sites.insert(run.sites.begin() + static_cast<std::ptrdiff_t>(middle), dropped_site);
+        } else {
+            ok = C8IcReplay(run.descs, run.sites, emitted);
+        }
+        if (flip != nullptr) {
+            (*flip)[0] ^= 0x01;
+        }
+        if (!ok) {
+            z.oc_aborted.fetch_add(1, std::memory_order_relaxed);
+            O::Abort(oc, emitted == 0 ? "native_refused_at_dispatch" : "native_failed");
+        } else {
+            z.oc_native_passes.fetch_add(1, std::memory_order_relaxed);
+            O::Finish(oc);
+        }
+    }
+    z.ref_issued.fetch_add(run.issued, std::memory_order_relaxed);
+    z.ref_captured.fetch_add(run.captured, std::memory_order_relaxed);
+    CC::Count(CC::Pass::Instancing, CC::Counter::DrawsReference, run.issued);
+    if (run.captured != ref.draws.size() || run.issued != run.descs.size()) {
+        run.unresolved = true; // (records the hook did not see issued, or a dispatch it did not see: not expected)
+    }
+    run.ref_out.unresolved = run.unresolved;
+    run.cand_out.unresolved = run.unresolved;
+    const bool described_all = run.described_all;
+    const u32 issued = run.issued;
+    CC::Submit(CC::Side::Reference, std::move(run.ref_out));
+    CC::Submit(CC::Side::Candidate, std::move(run.cand_out));
+    if (described_all) {
+        CC::Count(CC::Pass::Instancing, CC::Counter::ViewsEligible);
+        CC::Count(CC::Pass::Instancing, CC::Counter::DrawsNative, issued);
+        CC::NoteCoverage(CC::Pass::Instancing, 0, issued, true, issued);
+    } else {
+        CC::Fallback(CC::Pass::Instancing, "vkb_describe_refused"); // (the reference ran: it was the fallback)
+        CC::NoteCoverage(CC::Pass::Instancing, 0, issued, false, 0);
+    }
+}
+
+nlohmann::json C8InstancingReport() {
+    C8IcState& z = C8Ic();
+    const auto v = [](const std::atomic<u64>& a) { return a.load(std::memory_order_relaxed); };
+    nlohmann::json offsets = nlohmann::json::object();
+    {
+        std::scoped_lock lock{z.mutex};
+        for (const auto& [at, n] : z.diff_offsets) {
+            offsets[fmt::format("{:#x}", at)] = n;
+        }
+    }
+    return {{"disabled_by_submit_failure", z.disabled.load(std::memory_order_relaxed)},
+            {"passes", v(z.passes)},
+            {"pilot", {{"passes_native", v(z.native_passes)}, {"dispatches_native", v(z.native_dispatches)}, {"submit_failed", v(z.submit_failed)},
+                       {"refused_at_first_dispatch", v(z.refused_at_first)}, {"legacy_tail_passes", v(z.tail_passes)}, {"legacy_tail_dispatches", v(z.tail_dispatches)}}},
+            {"descriptions", {{"owned_blocks", v(z.owned_blocks)}, {"engine_blocks", v(z.engine_blocks)}, {"inherited_counts", v(z.inherited_counts)}}},
+            {"adapters", {{"table_words", v(z.adapter_puts)}, {"update_subresource", v(z.adapter_updates)}}},
+            {"verify", {{"reference_dispatches_issued", v(z.ref_issued)}, {"reference_dispatches_captured", v(z.ref_captured)}, {"described", v(z.described)},
+                        {"describe_refused", v(z.describe_refused)}, {"variant_missing", v(z.variant_missing)}, {"unresolved", v(z.unresolved)},
+                        {"boundary_dispatches", v(z.boundary_dispatches)}, {"boundary_differs", v(z.boundary_differs)},
+                        {"object_words_differ", v(z.object_words_differ)}, {"boundary_diff_offsets", offsets}}},
+            {"outcheck", {{"seen", v(z.oc_seen)}, {"sampled", v(z.oc_sampled)}, {"native_passes", v(z.oc_native_passes)}, {"aa_passes", v(z.oc_aa_passes)},
+                          {"aborted", v(z.oc_aborted)}, {"gds_targets", v(z.oc_gds_targets)}, {"begun", v(z.oc_begun)}, {"controls", v(z.oc_controls)},
+                          {"targets_per_check_mean", v(z.oc_begun) != 0 ? static_cast<double>(v(z.oc_targets)) / static_cast<double>(v(z.oc_begun)) : 0.0},
+                          {"targets_per_check_max", v(z.oc_targets_max)},
+                          {"target_bytes_per_check_mean", v(z.oc_begun) != 0 ? static_cast<double>(v(z.oc_target_bytes)) / static_cast<double>(v(z.oc_begun)) : 0.0},
+                          {"target_bytes_per_check_max", v(z.oc_target_bytes_max)}}}};
 }
 
 struct IConfig {
@@ -11745,7 +12510,13 @@ bool HandleInst(u64 holder, u64 scene, u64 original_loop) {
         Target live;
         live.live = true;
         live.base = reinterpret_cast<u8*>(plan.ctx);
-        Timed(CallId::PassInst, [&] { GenerateInst(live, plan); });
+        Timed(CallId::PassInst, [&] {
+            if (Core::C8::PassOn(Core::C8::Pass::Instancing)) { // C8h (TLG_C8_PASSES=instancing)
+                C8Instancing(live, plan);
+            } else {
+                GenerateInst(live, plan);
+            }
+        });
         std::scoped_lock lock{s.mutex};
         ++is.v.generated;
         is.v.generated_draws += live.draws;
@@ -11766,6 +12537,7 @@ nlohmann::json Report() {
     out["job_loop"] = NativeJobGen::Report(); // B7 (core/native_job_gen.cpp)
     out["render_frame"] = NativeRenderFrame::Report(); // A4 (native_render_frame.cpp)
     out["pass_loops"] = NativePassLoops::Report(); // A5b (native_pass_loops.cpp)
+    out["c8_instancing"] = C8InstancingReport(); // C8h
     out["scene_prepare"] = NativeScenePrepare::Report(); // A1b / A1c (native_scene_prepare.cpp)
     out["physics"] = NativePhysics::Report(); // A15 (native_physics.cpp)
     out["physics_delay"] = NativePhysicsDelay::Report(); // A15 delayed tasks (native_physics_delay.cpp)

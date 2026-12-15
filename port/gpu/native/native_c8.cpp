@@ -37,7 +37,7 @@ constexpr u32 LastMismatches = 4;
 constexpr u64 ControlsEvery = 256;
 constexpr size_t NotFound = static_cast<size_t>(-1);
 
-constexpr const char* PassNames[] = {"decal", "spot", "light_mask", "gbuffer", "zpass", "tile_cull", "forward"};
+constexpr const char* PassNames[] = {"decal", "spot", "light_mask", "gbuffer", "zpass", "tile_cull", "forward", "instancing"};
 constexpr const char* CounterNames[] = {"views_attempted", "views_eligible",  "views_fallback", "views_executed_native", "views_verified",  "views_mismatched",
                                         "views_unresolved", "draws_native",    "draws_reference", "controls_run",        "controls_caught", "controls_not_applicable"};
 constexpr const char* LegacyNames[] = {"ctx_write",      "update_subresource", "find_variant", "set_index_buffer", "inline_draw_hook",
@@ -99,7 +99,9 @@ Config Load() {
     }
     // `all`: every family but tile_cull (C8f: by name only until its pilot is verified, so that `all` runs stay the graphics evidence they were)
     // (C8g: forward too, until its pilot is verified)
-    constexpr u32 all = ((1u << PassCount) - 1) & ~(1u << static_cast<u32>(Pass::TileCull)) & ~(1u << static_cast<u32>(Pass::Forward));
+    // (C8h: instancing too, until its pilot is verified)
+    constexpr u32 all = ((1u << PassCount) - 1) & ~(1u << static_cast<u32>(Pass::TileCull)) & ~(1u << static_cast<u32>(Pass::Forward)) &
+                        ~(1u << static_cast<u32>(Pass::Instancing));
     const char* p = std::getenv("TLG_C8_PASSES");
     if (p == nullptr) {
         c.pass_mask = 1u << static_cast<u32>(Pass::Decal); // (C8b's set: the C8c families only by name, so that a C8b run is unchanged)

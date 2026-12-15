@@ -934,7 +934,8 @@ u32 LmFloatBits(u32 value) { // (Viewport's conversion: the integer as a float)
 }
 const char* LmWhyName(G::NativeWhy why) {
     static constexpr const char* names[] = {"vkb_not_ready",    "vkb_kind",        "vkb_no_fixed",   "vkb_variant_missing", "vkb_flat_stage",  "vkb_record_stage",
-                                            "vkb_attributes",   "vkb_slot_missing", "vkb_unsupported", "vkb_hand_over",      "vkb_object_stale", "vkb_fetch_missing"};
+                                            "vkb_attributes",   "vkb_slot_missing", "vkb_unsupported", "vkb_hand_over",      "vkb_object_stale", "vkb_fetch_missing",
+                                            "vkb_flat_slot_missing", "vkb_flat_input"};
     const u32 i = static_cast<u32>(why);
     return i < std::size(names) ? names[i] : "vkb_refused";
 }

@@ -38,7 +38,8 @@ enum class RunMode : u8 { Off = 0, Verify = 1, Pilot = 2, Outcheck = 3 };
 /// (TLG_C8_PASSES=zpass).
 /// C8f: TileCull = the tile light cull's three compute dispatches (S13, A10a; render thread; DispatchNative), opt-in by name (TLG_C8_PASSES=tile_cull).
 /// C8g: Forward = the forward lists (DrawForwardPass: S16 / S18b / S20; render thread; coverage kind = the pass mode), opt-in by name (TLG_C8_PASSES=forward).
-enum class Pass : u8 { Decal = 0, Spot = 1, LightMask = 2, GBuffer = 3, ZPass = 4, TileCull = 5, Forward = 6, Count };
+/// C8h: Instancing = the GPU instancing pass's compute dispatches (B4 GenerateInst; DispatchNative), opt-in by name (TLG_C8_PASSES=instancing), not in `all`.
+enum class Pass : u8 { Decal = 0, Spot = 1, LightMask = 2, GBuffer = 3, ZPass = 4, TileCull = 5, Forward = 6, Instancing = 7, Count };
 
 /// The launch mode (TLG_C8_MODE, read once). Any thread.
 RunMode Mode();
