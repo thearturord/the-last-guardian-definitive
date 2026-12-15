@@ -402,10 +402,11 @@ struct Target {
     u64 gb_buffer{0}, gb_src{0}; // shadow: the native group bind ran since the last draw
     u32 gb_n{0};
     // C8c spot verify (worker run only; null otherwise): the visibility answers read once for both sides (H7), and the reference observer: per issued worker draw,
-    // 1 when the reference sink `c8_ref` took a record for it
+    // its plan step (`c8_step`, set by Generate before the draw) and 1 when the reference sink `c8_ref` took a record for it
     const std::vector<u8>* use_culled{nullptr};
     Core::C8::PassRecord* c8_ref{nullptr};
-    std::vector<u8>* c8_issued{nullptr};
+    std::vector<std::pair<u32, u8>>* c8_issued{nullptr};
+    u32 c8_step{0};
 
     template <class T>
     T Get(u32 offset) const {
@@ -962,7 +963,7 @@ void IssueDraw(Target& t, u32 kind, u64 count, u64 first, u64 a3 = 0) {
             ++t.refused;
         }
         if (t.c8_issued != nullptr) {
-            t.c8_issued->push_back(t.c8_ref != nullptr && t.c8_ref->draws.size() != records ? 1 : 0); // (C8c verify: the sink's record of this draw)
+            t.c8_issued->push_back({t.c8_step, static_cast<u8>(t.c8_ref != nullptr && t.c8_ref->draws.size() != records ? 1 : 0)}); // (C8c verify: the sink's record)
         }
         return;
     }
@@ -1130,6 +1131,7 @@ void Generate(Target& t, const Plan& plan) {
             if (t.live) {
                 Core::Vkb::Graphics::SetStepHint(level.batch, step.material); // R7 step B
             }
+            t.c8_step = s; // (C8c verify: the step the observer pairs this draw by)
             if (level.group) {
                 IssueDraw(t, 1, level.indirect_buffer, (u64{step.index} * 9 + plan.view_type) * 0x18);
             } else {
@@ -4050,6 +4052,10 @@ struct C8SpotState {
     std::array<std::atomic<u64>, 16> view_kind0{}, view_kind2{}, view_ps_null{};  // census from the described draws, by view
     std::array<std::array<std::atomic<u64>, static_cast<size_t>(Core::Vkb::Graphics::NativeWhy::Count)>, 3> refusals{}; // CanDrawNative refusals in verify, by view 0 .. 2
     std::atomic<u64> oc_seen{0}, oc_sampled{0}, oc_native_passes{0}, oc_native_draws{0};
+    std::atomic<u64> pilot_retried_draws{0}; // pilot: a draw DrawNative refused as ObjectStale mid-pass, taken after the refresh
+    // ObjectStale references by scope (0 verify, 1 pilot, 2 outcheck) and binding class (C8SpotRefresh): the same object (id unchanged, generation taken again) or a
+    // replaced one (the draw stays refused)
+    std::array<std::array<std::atomic<u64>, 6>, 3> stale_refreshed{}, stale_replaced{};
 };
 C8SpotState& C8S() {
     static C8SpotState state;
@@ -4525,16 +4531,18 @@ bool C8BuildSpotGuarded(const Plan& plan, const C8SpotInputs& in, C8SpotPass& ou
     return a.ok;
 }
 
+bool C8SpotCan(Core::Vkb::Graphics::DrawDesc& dd, Core::Vkb::Graphics::NativeWhy& why, u32 scope);
+
 /// Pilot (on the worker, inside the task's splice): every draw checked first; then DrawNative in plan order. Results as C8DecalPilot (Refused: nothing was issued;
 /// the caller runs the legacy Generate for the whole view; Failed: the family is switched off, the rest of the pass is not drawn this frame).
 /// `emitted` / `emitted_triangles`: what the backend took.
-C8PilotResult C8SpotPilot(const C8SpotPass& pass, const char*& why, u32& emitted, s64& emitted_triangles) {
+C8PilotResult C8SpotPilot(C8SpotPass& pass, const char*& why, u32& emitted, s64& emitted_triangles) {
     namespace G = Core::Vkb::Graphics;
     emitted = 0;
     emitted_triangles = 0;
     for (u32 i = 0; i < pass.count; ++i) {
         G::NativeWhy w{};
-        if (!G::CanDrawNative(pass.draws[i].desc, &w)) {
+        if (!C8SpotCan(pass.draws[i].desc, w, 1)) {
             why = C8WhyName(w);
             return C8PilotResult::Refused;
         }
@@ -4543,9 +4551,18 @@ C8PilotResult C8SpotPilot(const C8SpotPass& pass, const char*& why, u32& emitted
     bool failed = false;
     const u64 submit_failed_before = G::NativeSubmitFailed();
     for (u32 i = 0; i < pass.count; ++i) {
-        const G::DrawDesc& dd = pass.draws[i].desc;
+        G::DrawDesc& dd = pass.draws[i].desc;
         const G::Site site{.ghidra = dd.kind == 0 ? SpotIndexedSite : SpotIndirectSite, .family = static_cast<u8>(Core::C8::Pass::Spot)};
-        if (!G::DrawNative(dd, site)) {
+        bool drawn = G::DrawNative(dd, site);
+        if (!drawn) {
+            // a generation bump between the check and this draw (another thread created or deleted an object at a colliding pointer): refreshed once, retried
+            G::NativeWhy w{};
+            if (!G::CanDrawNative(dd, &w) && w == G::NativeWhy::ObjectStale && C8SpotCan(dd, w, 1)) {
+                drawn = G::DrawNative(dd, site);
+                C8S().pilot_retried_draws.fetch_add(drawn ? 1 : 0, std::memory_order_relaxed);
+            }
+        }
+        if (!drawn) {
             if (emitted == 0) {
                 G::NativeWhy w{};
                 why = G::CanDrawNative(dd, &w) ? "vkb_refused_at_draw" : C8WhyName(w);
@@ -4627,11 +4644,71 @@ void C8SpotEffects(s64 draws, s64 triangles, const std::array<u32, 4>& skips, co
     out.push_back(C8Effect(0x50030001u, &stores, 4));
 }
 
-/// Verify on the worker: the reference's records (issue order, `issued[i]` 1 when the sink took the i-th issued draw) paired with the candidate's DescribeNative
-/// records by position (both follow the plan's order and skip rules; a skip only one side makes shows as a count or field mismatch), plus the boundary entries.
-/// VariantMissing on the candidate: a placeholder record (a mismatch), as A7. True: every candidate draw was described.
-bool C8SpotCompare(const C8SpotPass& cand, const Core::C8::PassRecord& ref, const std::vector<u8>& issued, const Core::C8::PassIdentity& id, bool unresolved_in,
-                   std::vector<Core::C8::SideEffect>&& ref_effects, std::vector<Core::C8::SideEffect>&& cand_effects, u32 view) {
+/// The object references of a description whose pointer generation moved since the build (ObjectStale). The generation is a hashed counter per pointer slot that
+/// any engine object created or deleted at a pointer hashing to the same slot bumps (native_vkb_objects.h, 65536 slots): with a few hundred objects per spot pass
+/// and the game creating and deleting objects on other threads during the pass, a bump on an unchanged object is expected. An object whose id (+ 0x10, never
+/// reused) is still the one taken at the build is the same engine object (the legacy path reads the same pointer with no check at all): its generation is taken
+/// again (`refreshed`). An id that changed is a replaced object: left stale, the draw stays refused (`replaced`). Per binding class (0 shaders, 1 targets,
+/// 2 index / arguments, 3 shader resources, 4 samplers, 5 constant buffers) into `refreshed` / `replaced`. True: something was refreshed.
+bool C8SpotRefresh(Core::Vkb::Graphics::DrawDesc& dd, std::array<u32, 6>& refreshed, std::array<u32, 6>& replaced) {
+    namespace G = Core::Vkb::Graphics;
+    bool any = false;
+    const auto one = [&](G::ObjectRef& r, u32 cls) {
+        if (r.object == 0 || Core::Vkb::ObjectPointerGen(r.object) == r.pointer_gen) {
+            return;
+        }
+        if (r.id != 0 && IsHeapPointer(r.object) && R<u64>(r.object + 0x10) == r.id) {
+            r.pointer_gen = Core::Vkb::ObjectPointerGen(r.object);
+            ++refreshed[cls];
+            any = true;
+        } else {
+            ++replaced[cls];
+        }
+    };
+    one(dd.vs, 0), one(dd.ps, 0);
+    for (G::ObjectRef& r : dd.rtv) {
+        one(r, 1);
+    }
+    one(dd.dsv, 1);
+    one(dd.index.view, 2), one(dd.args, 2);
+    for (G::SlotBinding& b : dd.slots) {
+        if (b.kind == 3) {
+            if (b.cb.kind == G::ConstRange::Kind::Engine) {
+                one(b.cb.buffer, 5);
+            }
+        } else {
+            one(b.object, b.kind == 2 ? 4 : 3);
+        }
+    }
+    return any;
+}
+
+/// CanDrawNative, with one refresh of the references on ObjectStale (C8SpotRefresh; counted by `scope`: 0 verify, 1 pilot, 2 outcheck)
+bool C8SpotCan(Core::Vkb::Graphics::DrawDesc& dd, Core::Vkb::Graphics::NativeWhy& why, u32 scope) {
+    namespace G = Core::Vkb::Graphics;
+    if (G::CanDrawNative(dd, &why)) {
+        return true;
+    }
+    if (why != G::NativeWhy::ObjectStale) {
+        return false;
+    }
+    std::array<u32, 6> refreshed{}, replaced{};
+    const bool any = C8SpotRefresh(dd, refreshed, replaced);
+    C8SpotState& c = C8S();
+    for (u32 i = 0; i < 6; ++i) {
+        c.stale_refreshed[scope][i].fetch_add(refreshed[i], std::memory_order_relaxed);
+        c.stale_replaced[scope][i].fetch_add(replaced[i], std::memory_order_relaxed);
+    }
+    return any && G::CanDrawNative(dd, &why);
+}
+
+/// Verify on the worker: the reference's records (per issued draw: its plan step and whether the sink took a record) paired with the candidate's DescribeNative
+/// records by plan step (a draw only one side has stays: missing / extra), plus the boundary entries. A pair with a side that has no record (the sink missed a
+/// reference draw; the backend would not describe a candidate draw: ObjectStale after the refresh, SlotMissing ...) is left out of both records and the instance
+/// is unresolved, never a mismatch; VariantMissing on the candidate (no variant of its key exists: its key differs from every one the reference made) is a
+/// placeholder record, a mismatch, as A7. True: every candidate draw was described.
+bool C8SpotCompare(C8SpotPass& cand, const Core::C8::PassRecord& ref, const std::vector<std::pair<u32, u8>>& issued, const Core::C8::PassIdentity& id,
+                   bool unresolved_in, std::vector<Core::C8::SideEffect>&& ref_effects, std::vector<Core::C8::SideEffect>&& cand_effects, u32 view) {
     namespace G = Core::Vkb::Graphics;
     C8SpotState& c = C8S();
     Core::C8::PassRecord ref_out, cand_out;
@@ -4649,27 +4726,37 @@ bool C8SpotCompare(const C8SpotPass& cand, const Core::C8::PassRecord& ref, cons
     };
     thread_local Core::C8::DrawRecord described;
     bool unresolved = unresolved_in, described_all = true;
-    size_t k = 0;
-    const size_t n = std::max<size_t>(issued.size(), cand.count);
-    for (size_t i = 0; i < n; ++i) {
+    size_t i = 0, j = 0, k = 0; // i: the reference's issued draws, k: its records, j: the candidate's draws
+    while (i < issued.size() || j < cand.count) {
+        const u32 rs = i < issued.size() ? issued[i].first : ~0u;
+        const u32 cs = j < cand.count ? cand.draws[j].step : ~0u;
+        const bool take_ref = rs != ~0u && rs <= cs;
+        const bool take_cand = cs != ~0u && cs <= rs;
         const Core::C8::DrawRecord* r = nullptr;
-        const bool have_ref = i < issued.size();
-        const bool ref_dropped = have_ref && issued[i] == 0;
-        if (have_ref && issued[i] != 0 && k < ref.draws.size()) {
-            r = &ref.draws[k++];
+        bool ref_dropped = false;
+        if (take_ref) {
+            if (issued[i].second != 0 && k < ref.draws.size()) {
+                r = &ref.draws[k];
+            }
+            ref_dropped = issued[i].second == 0;
+            k += issued[i].second != 0 ? 1 : 0;
+            ++i;
         }
         bool have_cand = false, placeholder = false;
-        if (i < cand.count) {
-            const G::DrawDesc& dd = cand.draws[i].desc;
+        if (take_cand) {
+            G::DrawDesc& dd = cand.draws[j].desc;
             described = Core::C8::DrawRecord{};
             have_cand = G::DescribeNative(dd, described);
-            (have_cand ? c.verify_described : c.verify_describe_refused).fetch_add(1, std::memory_order_relaxed);
             if (!have_cand) {
-                described_all = false;
                 G::NativeWhy w{};
-                if (!G::CanDrawNative(dd, &w)) {
+                if (C8SpotCan(dd, w, 0)) { // (ObjectStale on unchanged objects: refreshed, described again)
+                    described = Core::C8::DrawRecord{};
+                    have_cand = G::DescribeNative(dd, described);
+                }
+                if (!have_cand) {
+                    described_all = false;
                     if (view < 3 && static_cast<u32>(w) < c.refusals[view].size()) {
-                        c.refusals[view][static_cast<u32>(w)].fetch_add(1, std::memory_order_relaxed); // (the G9 census: FlatStage, Attributes ...)
+                        c.refusals[view][static_cast<u32>(w)].fetch_add(1, std::memory_order_relaxed); // (also the G9 census: FlatStage, Attributes ...)
                     }
                     if (w == G::NativeWhy::VariantMissing && !ref_dropped) {
                         described = Core::C8::DrawRecord{};
@@ -4681,16 +4768,19 @@ bool C8SpotCompare(const C8SpotPass& cand, const Core::C8::PassRecord& ref, cons
                     }
                 }
             }
+            (have_cand ? c.verify_described : c.verify_describe_refused).fetch_add(1, std::memory_order_relaxed);
+            ++j;
         }
         const bool cand_record = have_cand || placeholder;
-        if (r != nullptr) {
+        if (take_ref && take_cand && r != nullptr && cand_record) {
             put(ref_out, *r);
-        }
-        if (cand_record) {
             put(cand_out, described);
-        }
-        if ((have_ref && r == nullptr) || (i < cand.count && !cand_record)) {
-            unresolved = true; // (a side issued a draw it has no record of)
+        } else if (take_ref && !take_cand && r != nullptr) {
+            put(ref_out, *r); // (a draw only the reference made: missing)
+        } else if (take_cand && !take_ref && cand_record) {
+            put(cand_out, described); // (only the candidate: extra)
+        } else {
+            unresolved = true; // (a side has no record of the step: neither side's record goes in, so later draws stay paired)
             c.verify_unresolved_draws.fetch_add(1, std::memory_order_relaxed);
         }
     }
@@ -4706,7 +4796,7 @@ bool C8SpotCompare(const C8SpotPass& cand, const Core::C8::PassRecord& ref, cons
 
 /// Outcheck (TLG_C8_MODE=outcheck, on the worker): the slot's depth view (the only target; A4h cleared it before the splice) saved before the reference, as
 /// C8OutcheckBegin does for A7. Null: not checked.
-Core::Vkb::Stream::Outcheck::Check* C8SpotOutcheckBegin(const C8SpotPass& pass, const Core::C8::PassIdentity& id, bool& control) {
+Core::Vkb::Stream::Outcheck::Check* C8SpotOutcheckBegin(C8SpotPass& pass, const Core::C8::PassIdentity& id, bool& control) {
     namespace G = Core::Vkb::Graphics;
     namespace O = Core::Vkb::Stream::Outcheck;
     C8SpotState& c = C8S();
@@ -4721,7 +4811,7 @@ Core::Vkb::Stream::Outcheck::Check* C8SpotOutcheckBegin(const C8SpotPass& pass, 
     }
     for (u32 i = 0; i < pass.count; ++i) {
         G::NativeWhy w{};
-        if (!G::CanDrawNative(pass.draws[i].desc, &w)) {
+        if (!C8SpotCan(pass.draws[i].desc, w, 2)) {
             O::Skip(C8WhyName(w));
             return nullptr;
         }
@@ -4822,6 +4912,21 @@ nlohmann::json C8SpotReport() {
             {"pilot_draws_native", v(c.native_draws)},
             {"pilot_submit_failed", v(c.submit_failed)},
             {"pilot_refused_whole_view", v(c.refused_pilot)},
+            {"pilot_retried_draws", v(c.pilot_retried_draws)},
+            {"stale_refs", [&] {
+                 static constexpr const char* scopes[] = {"verify", "pilot", "outcheck"};
+                 static constexpr const char* classes[] = {"shaders", "targets", "index_args", "srv", "sampler", "cb"};
+                 nlohmann::json j = nlohmann::json::object();
+                 for (u32 sc = 0; sc < 3; ++sc) {
+                     nlohmann::json r = nlohmann::json::object(), x = nlohmann::json::object();
+                     for (u32 i = 0; i < 6; ++i) {
+                         r[classes[i]] = v(c.stale_refreshed[sc][i]);
+                         x[classes[i]] = v(c.stale_replaced[sc][i]);
+                     }
+                     j[scopes[sc]] = {{"refreshed_same_object", r}, {"replaced_object", x}};
+                 }
+                 return j;
+             }()},
             {"verify", {{"reference_draws_issued", v(c.ref_issued)}, {"reference_draws_captured", v(c.ref_captured)}, {"candidate_draws_described", v(c.verify_described)},
                         {"candidate_draws_refused", v(c.verify_describe_refused)}, {"candidate_variant_missing_as_mismatch", v(c.verify_variant_missing)},
                         {"draws_unresolved", v(c.verify_unresolved_draws)}, {"arena_short_unresolved", v(c.verify_arena_short)},
@@ -7011,7 +7116,7 @@ void ParDone(const Target& t, const ParTask& task, u64 steps) {
     ps.group_fail.fetch_add(t.group_fail, std::memory_order_relaxed);
 }
 /// C8c verify, after the legacy run (the reference) on the worker: outcheck's native half, the boundary entries of both sides, the compare (contract section 5.1)
-void C8SpotVerifyDone(const ParTask& task, const Plan& plan, C8SpotPass& c8p, const Target& t, const Core::C8::PassRecord& ref, const std::vector<u8>& issued,
+void C8SpotVerifyDone(const ParTask& task, const Plan& plan, C8SpotPass& c8p, const Target& t, const Core::C8::PassRecord& ref, const std::vector<std::pair<u32, u8>>& issued,
                       bool faulted, Core::Vkb::Stream::Outcheck::Check* oc, bool oc_control) {
     namespace CC = Core::C8;
     C8SpotState& c = C8S();
@@ -7031,7 +7136,7 @@ void C8SpotVerifyDone(const ParTask& task, const Plan& plan, C8SpotPass& c8p, co
         return;
     }
     u64 captured = 0;
-    for (const u8 x : issued) {
+    for (const auto& [step, x] : issued) {
         captured += x;
     }
     c.ref_issued.fetch_add(issued.size(), std::memory_order_relaxed);
@@ -7215,7 +7320,7 @@ void ParWork(ParTask& task, u32 index) {
     }
     // Verify: the legacy run below is the reference (it draws as today), observed through the backend's sink on this thread; outcheck saves the depth first
     CC::PassRecord c8_ref;
-    std::vector<u8> c8_issued;
+    std::vector<std::pair<u32, u8>> c8_issued;
     bool oc_control = false;
     Core::Vkb::Stream::Outcheck::Check* const oc =
         c8_verify && task.c8_mode == 3 ? C8SpotOutcheckBegin(c8p, task.c8_id, oc_control) : nullptr;

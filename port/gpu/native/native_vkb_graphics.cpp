@@ -39,6 +39,7 @@
 #include <nlohmann/json.hpp>
 
 #include "common/logging/log.h"
+#include "common/thread.h"
 #include "tlg_settings.h"
 #include <deque>
 #include <filesystem>
@@ -1366,6 +1367,21 @@ std::array<std::atomic<u64>, static_cast<size_t>(NativeWhy::Count)> c_native_ref
 constexpr std::array<const char*, static_cast<size_t>(NativeWhy::Count)> NativeWhyNames{
     "not_ready", "kind", "no_fixed", "variant_missing", "flat_stage", "record_stage", "attributes", "slot_missing", "unsupported", "hand_over", "object_stale"};
 Stream::Slice RowSlice(u64 size);
+/// C8c: why Submit (or a BindStage it called) dropped a draw: written at each failing exit (failure paths only), read by DrawNative for native.submit_failed_by.
+/// Every exit keeps its own skip counter as before.
+enum class SubmitWhy : u8 {
+    None, SkipPs, LateDepth, LateNoAttachment, Target, Depth, NoAttachment, RecordRow, BindUav, BindFlatNative, BindSpecial, BindProgramConstant, BindCbMissing,
+    BindCbWindow, BindBufferView, BindImageLate, BindImage, BindSampler, Vertex, IndexAlign, Index, Indirect, Count
+};
+constexpr const char* SubmitWhyNames[] = {"none", "skip_ps", "late_depth", "late_no_attachment", "target", "depth", "no_attachment", "record_row", "bind_uav",
+                                          "bind_flat_native", "bind_special", "bind_program_constant", "bind_cb_missing", "bind_cb_window", "bind_buffer_view",
+                                          "bind_image_late", "bind_image", "bind_sampler", "vertex", "index_align", "index", "indirect"};
+static_assert(std::size(SubmitWhyNames) == static_cast<size_t>(SubmitWhy::Count));
+thread_local SubmitWhy t_submit_why = SubmitWhy::None;
+bool SubmitFail(SubmitWhy why) {
+    t_submit_why = why;
+    return false;
+}
 
 /// Binds one stage (stream recording held, outside a pass: images may be moved to the general layout). False: the draw cannot run (counted).
 /// R5 TLG_VKB_DRAW_DUMP: one line into log/vkb_draw_dump.txt (its own file: the game log drops lines when it is busy)
@@ -1674,14 +1690,14 @@ bool BindStage(const Decoded& d, Stage& st, vk::CommandBuffer cmd, VkbShader::Pu
             }
         } else if (src.cls == Source::Class::Slot) {
             c_skip_uav.fetch_add(1, std::memory_order_relaxed); // an unordered access view in a graphics stage: not bound yet
-            return false;
+            return SubmitFail(SubmitWhy::BindUav);
         } else if (src.cls == Source::Class::ProgramConstant) {
             ok = src.size != 0 && bind_range(src.address, src.size);
         } else if (src.cls == Source::Class::Special) {
             if (desc.buffer_type == VkbShader::BufferType::Flatbuf) {
                 if (d.ctx == 0) { // C8b: a native draw has no context to rebuild it from (DrawNative refuses flat stages before this; kept as a guard)
                     c_skip_special.fetch_add(1, std::memory_order_relaxed);
-                    return false;
+                    return SubmitFail(SubmitWhy::BindFlatNative);
                 }
                 // RESIDUAL (as for compute): the flat user data is rebuilt from the engine objects per draw
                 Core::NativeDraw::BuildUserLayout(d.ctx, st.index, st.shader, st.index == 0 ? 0x28 : 0x3c, false, st.live);
@@ -1722,12 +1738,12 @@ bool BindStage(const Decoded& d, Stage& st, vk::CommandBuffer cmd, VkbShader::Pu
                 ok = true;
             } else {
                 c_skip_special.fetch_add(1, std::memory_order_relaxed);
-                return false;
+                return SubmitFail(SubmitWhy::BindSpecial);
             }
         }
         if (!ok) {
             c_skip_buffer.fetch_add(1, std::memory_order_relaxed);
-            return false;
+            return SubmitFail(src.cls == Source::Class::ProgramConstant ? SubmitWhy::BindProgramConstant : src.kind == 3 ? (i < so.buffers.size() && so.buffers[i] != 0 ? SubmitWhy::BindCbWindow : SubmitWhy::BindCbMissing) : SubmitWhy::BindBufferView);
         }
         ++buffer_index;
     }
@@ -1738,7 +1754,7 @@ bool BindStage(const Decoded& d, Stage& st, vk::CommandBuffer cmd, VkbShader::Pu
         if (late_img != nullptr) { // R2b part 2b: the view id now, our view by the resolver
             if (object == 0) {
                 c_skip_image.fetch_add(1, std::memory_order_relaxed);
-                return false;
+                return SubmitFail(SubmitWhy::BindImageLate);
             }
             late_img->push_back({.view_id = Rd<u64>(object, 0x10), .type = st.image_types[i], .slot = static_cast<u16>(b.images.size()), .written = info.images[i].is_written});
             b.images.push_back({{}, {}, vk::ImageLayout::eGeneral});
@@ -1748,7 +1764,7 @@ bool BindStage(const Decoded& d, Stage& st, vk::CommandBuffer cmd, VkbShader::Pu
         vk::Image image{};
         if (object == 0 || !Core::Vkb::ViewForCompute(Rd<u64>(object, 0x10), st.image_types[i], cmd, view, &image)) {
             c_skip_image.fetch_add(1, std::memory_order_relaxed);
-            return false;
+            return SubmitFail(SubmitWhy::BindImage);
         }
         if (StageCensusOn()) {
             StageMix(1, object), StageMix(1, reinterpret_cast<u64>(static_cast<VkImageView>(view)));
@@ -1773,7 +1789,7 @@ bool BindStage(const Decoded& d, Stage& st, vk::CommandBuffer cmd, VkbShader::Pu
                                                                : vk::Sampler{};
         if (!sampler) {
             c_skip_sampler.fetch_add(1, std::memory_order_relaxed);
-            return false;
+            return SubmitFail(SubmitWhy::BindSampler);
         }
         if (StageCensusOn()) {
             StageMix(2, reinterpret_cast<u64>(static_cast<VkSampler>(sampler)));
@@ -2646,7 +2662,7 @@ bool Submit(const Decoded& d, Variant& v, const VkbVulkan::FixedState& fixed) {
         return out;
     }();
     if (!skip_ps.empty() && v.has_ps && v.ps.info && std::find(skip_ps.begin(), skip_ps.end(), v.ps.info->pgm_hash) != skip_ps.end()) {
-        return false;
+        return SubmitFail(SubmitWhy::SkipPs);
     }
     const u64 t0 = TimesOn() ? NowNs() : 0; // note 60: no clock reads per draw with the timers off
     // views the engine made through a path its view-creation hooks do not see are noted at their first use (their description is kept at + 0x40)
@@ -2725,14 +2741,14 @@ bool Submit(const Decoded& d, Variant& v, const VkbVulkan::FixedState& fixed) {
             const u64 dsv = d.dsv;
             if (dsv == 0) {
                 c_skip_depth.fetch_add(1, std::memory_order_relaxed);
-                return false;
+                return SubmitFail(SubmitWhy::LateDepth);
             }
             job->late_targets.push_back({.view_id = Rd<u64>(dsv, 0x10), .format = vk::Format::eUndefined, .cb = 0xff});
             job->want_stencil = v.key.stencil_format != Core::NativeTarget::DepthTarget::StencilFormat::Invalid;
         }
         if (job->late_targets.empty()) {
             c_skip_no_attachment.fetch_add(1, std::memory_order_relaxed);
-            return false;
+            return SubmitFail(SubmitWhy::LateNoAttachment);
         }
         width = height = layers = 0; // set by the resolver
     }
@@ -2780,7 +2796,7 @@ bool Submit(const Decoded& d, Variant& v, const VkbVulkan::FixedState& fixed) {
                             resource ? Rd<u64>(resource, 0x30) : 0);
             }
             c_skip_target.fetch_add(1, std::memory_order_relaxed);
-            return false;
+            return SubmitFail(SubmitWhy::Target);
         }
         if (Core::Vkb::ContractCensusOn()) { // api-contract.md V7 (debug): the RTV's DXGI sRGB-ness (29, 91, 93; 90 / 92 typeless map to sRGB in the engine table) against our attachment format
             const u32 dxgi = Rd<u32>(views[cb], 0x40);
@@ -2797,7 +2813,7 @@ bool Submit(const Decoded& d, Variant& v, const VkbVulkan::FixedState& fixed) {
         Core::Vkb::Attachment a;
         if (dsv == 0 || !Core::Vkb::AttachmentFor(Rd<u64>(dsv, 0x10), vk::Format::eUndefined, cmd, a)) {
             c_skip_depth.fetch_add(1, std::memory_order_relaxed);
-            return false;
+            return SubmitFail(SubmitWhy::Depth);
         }
         pass.depth = a.view;
         attachment_uses.push_back(Stream::ImageUse(a.image, true));
@@ -2806,7 +2822,7 @@ bool Submit(const Decoded& d, Variant& v, const VkbVulkan::FixedState& fixed) {
     }
     if (width == ~0u) {
         c_skip_no_attachment.fetch_add(1, std::memory_order_relaxed);
-        return false;
+        return SubmitFail(SubmitWhy::NoAttachment);
     }
 #if defined(__clang__)
     pass.extent = {width, height};
@@ -2847,7 +2863,7 @@ bool Submit(const Decoded& d, Variant& v, const VkbVulkan::FixedState& fixed) {
         if (d.ctx == 0 || (v.has_ps && !BuildRow(d.ctx, v.ps, row, uses)) || !BuildRow(d.ctx, v.vs, row, uses)) { // (a native draw never has a record-mode variant)
             c_rec_row_fail.fetch_add(1, std::memory_order_relaxed);
             t_row_failed = true; // the caller draws it the plain way
-            return false;
+            return SubmitFail(SubmitWhy::RecordRow);
         }
         push.buf_offsets.fill(0);
         push.row_base = static_cast<u32>(slice.offset / 4);
@@ -2905,7 +2921,7 @@ bool Submit(const Decoded& d, Variant& v, const VkbVulkan::FixedState& fixed) {
         } else if (!have || e.bytes <= attribute.inst_offset ||
             !Core::Vkb::BufferOfObject(e.buffer, e.start + attribute.inst_offset, e.bytes - attribute.inst_offset, w)) { // R7: by the slot's buffer object
             c_skip_vertex.fetch_add(1, std::memory_order_relaxed);
-            return false;
+            return SubmitFail(SubmitWhy::Vertex);
         }
         const u32 data_format = attribute.data_format != 0 ? attribute.data_format : e.data_format;
         const u32 num_format = attribute.data_format != 0 ? attribute.num_format : e.num_format;
@@ -2957,7 +2973,7 @@ bool Submit(const Decoded& d, Variant& v, const VkbVulkan::FixedState& fixed) {
                 index_late = true;
             } else if ((w.offset % index_bytes) != 0) {
                 c_skip_index.fetch_add(1, std::memory_order_relaxed);
-                return false;
+                return SubmitFail(SubmitWhy::IndexAlign);
             }
         }
         if (!index_late) {
@@ -2965,7 +2981,7 @@ bool Submit(const Decoded& d, Variant& v, const VkbVulkan::FixedState& fixed) {
         const bool found = late != nullptr ? static_cast<bool>(w.buffer) : view != 0 && Core::Vkb::BufferOfObject(view, 0, index_range, w);
         if (address == 0 || index_range == 0 || d.index_format != 0x39 || type > 1 || !found || (w.offset % index_bytes) != 0) {
             c_skip_index.fetch_add(1, std::memory_order_relaxed);
-            return false;
+            return SubmitFail(SubmitWhy::Index);
         }
         if (Core::Vkb::R7CensusOn()) {
             Core::Vkb::R7Census(4, view, address, index_range); // note 56
@@ -2987,7 +3003,7 @@ bool Submit(const Decoded& d, Variant& v, const VkbVulkan::FixedState& fixed) {
                              .what = LateBuffer::Args});
         } else if (packed == 0 || !Core::Vkb::BufferOfObject(a1, static_cast<u32>(a2), 20, w) || (w.offset & 3) != 0) {
             c_skip_indirect.fetch_add(1, std::memory_order_relaxed);
-            return false;
+            return SubmitFail(SubmitWhy::Indirect);
         }
         if (late == nullptr) { // (R2b: else filled by DrawJob::ResolveLate)
             args_buffer = w.buffer, args_offset = w.offset;
@@ -5241,14 +5257,28 @@ u64 VariantKeyFrom(const DrawDesc& in) {
     return VariantKeyCore(DescKeySource{in}, in.vs.object, in.ps.object, in.fetch, in.fixed, in.kind == 2); // (C8c G5: as VariantKey(ctx, ..., kind == 2))
 }
 /// Package 4 (L1): the object named is still the one the producer took (its pointer's generation, and its id when given)
-bool Fresh(const ObjectRef& r) {
+/// C8c: which reference of a description was stale, and how (native.stale_by). ObjectPointerGen is a hashed table (65,536 slots) bumped by every engine object
+/// creation or deletion whose pointer hashes to the slot, so a changed generation with the id still in place may be another object's churn (gen_only), not
+/// this object's deletion; the counts tell the two apart for the producer.
+enum class StaleRef : u8 { Vs, Ps, Dsv, Rtv, Index, Args, Vertex, Srv, Sampler, Cb, Count };
+enum class StaleHow : u8 { GenOnly, GenAndId, IdOnly, NotHeap, Count };
+constexpr const char* StaleRefNames[] = {"vs", "ps", "dsv", "rtv", "index", "args", "vertex", "srv", "sampler", "cb"};
+constexpr const char* StaleHowNames[] = {"gen_only", "gen_and_id", "id_only", "not_heap"};
+static_assert(std::size(StaleRefNames) == static_cast<size_t>(StaleRef::Count) && std::size(StaleHowNames) == static_cast<size_t>(StaleHow::Count));
+std::array<std::array<std::atomic<u64>, static_cast<size_t>(StaleHow::Count)>, static_cast<size_t>(StaleRef::Count)> c_native_stale{};
+bool Fresh(const ObjectRef& r, StaleRef what) {
     if (r.object == 0) {
         return true;
     }
-    if (Core::Vkb::ObjectPointerGen(r.object) != r.pointer_gen) {
-        return false;
+    const bool gen_same = Core::Vkb::ObjectPointerGen(r.object) == r.pointer_gen;
+    const bool heap = IsHeapPointer(r.object); // (the id is read only from a heap object)
+    const bool id_same = r.id == 0 || (heap && Rd<u64>(r.object, 0x10) == r.id);
+    if (gen_same && id_same) {
+        return true;
     }
-    return r.id == 0 || (IsHeapPointer(r.object) && Rd<u64>(r.object, 0x10) == r.id); // (the id is read only from a heap object)
+    const StaleHow how = r.id != 0 && !heap ? StaleHow::NotHeap : !gen_same && id_same ? StaleHow::GenOnly : !gen_same ? StaleHow::GenAndId : StaleHow::IdOnly;
+    c_native_stale[static_cast<size_t>(what)][static_cast<size_t>(how)].fetch_add(1, std::memory_order_relaxed);
+    return false;
 }
 /// What DrawNative checks before it decodes (graphics mutex held): no side effect. `out`: the variant; `key`: its key.
 bool CanDrawNativeLocked(const DrawDesc& in, Variant*& out, u64& key, NativeWhy& why) {
@@ -5269,15 +5299,17 @@ bool CanDrawNativeLocked(const DrawDesc& in, Variant*& out, u64& key, NativeWhy&
     if (in.fixed == nullptr) {
         return refuse(NativeWhy::NoFixed);
     }
-    bool fresh = Fresh(in.vs) && Fresh(in.ps) && Fresh(in.dsv) && Fresh(in.index.view) && Fresh(in.args);
+    bool fresh = Fresh(in.vs, StaleRef::Vs) && Fresh(in.ps, StaleRef::Ps) && Fresh(in.dsv, StaleRef::Dsv) && Fresh(in.index.view, StaleRef::Index) &&
+                 Fresh(in.args, StaleRef::Args);
     for (u32 i = 0; fresh && i < static_cast<u32>(in.vertex_count); ++i) {
-        fresh = Fresh(in.vertex[i].buffer);
+        fresh = Fresh(in.vertex[i].buffer, StaleRef::Vertex);
     }
     for (u32 cb = 0; fresh && cb < 8; ++cb) {
-        fresh = (cb < 7 && cb >= in.rtv_count) || Fresh(in.rtv[cb]);
+        fresh = (cb < 7 && cb >= in.rtv_count) || Fresh(in.rtv[cb], StaleRef::Rtv);
     }
     for (const SlotBinding& s : in.slots) {
-        fresh = fresh && (s.kind == 3 ? s.cb.kind != ConstRange::Kind::Engine || Fresh(s.cb.buffer) : Fresh(s.object));
+        fresh = fresh && (s.kind == 3 ? s.cb.kind != ConstRange::Kind::Engine || Fresh(s.cb.buffer, StaleRef::Cb)
+                                      : Fresh(s.object, s.kind == 2 ? StaleRef::Sampler : StaleRef::Srv));
     }
     if (!fresh) {
         return refuse(NativeWhy::ObjectStale);
@@ -5329,6 +5361,25 @@ struct ForgetNative {
 };
 } // namespace
 
+namespace {
+std::array<std::atomic<u64>, static_cast<size_t>(SubmitWhy::Count)> c_native_submit_failed_by{};
+/// C8c: a native draw Submit dropped, by reason; the first 8 logged (reason, kind, variant key, thread, whether its jobs go into a placeholder of a pass made on
+/// another thread, the shaders, the first image or buffer it names when that was the reason's object)
+void NoteSubmitFailed(const DrawDesc& desc, u64 key, Site site) {
+    const SubmitWhy why = t_submit_why;
+    c_native_submit_failed_by[std::min<size_t>(static_cast<size_t>(why), c_native_submit_failed_by.size() - 1)].fetch_add(1, std::memory_order_relaxed);
+    static std::atomic<u32> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) >= 8) {
+        return;
+    }
+    LOG_WARNING(Render_Vulkan,
+                "vkb native draw dropped by Submit: {} (kind {}, count {}, variant key {:#x}, family {}, thread '{}', splice {}, vs id {} ps id {}, dsv id {}, rtvs {}, "
+                "index view id {}, args id {} offset {})",
+                SubmitWhyNames[static_cast<size_t>(why)], desc.kind, desc.count, key, site.family, Common::GetCurrentThreadName(), Stream::SinkOpenSerial() != 0,
+                desc.vs.id, desc.ps.id, desc.dsv.id, desc.rtv_count, desc.index.view.id, desc.args.id, desc.args_offset);
+}
+} // namespace
+
 bool DrawNative(const DrawDesc& desc, Site site) {
     const Core::Vkb::QueueScope queue_scope{Core::Vkb::GraphicsQueue}; // issue 74: the device context's queue, as TakeDraw sets it
     const u64 base = Core::NativeDraw::ImageBase();
@@ -5343,9 +5394,11 @@ bool DrawNative(const DrawDesc& desc, Site site) {
         return false; // nothing was resolved, allocated or enqueued
     }
     c_native_engine_constants.fetch_add(t_decoded.engine_cbs, std::memory_order_relaxed);
+    t_submit_why = SubmitWhy::None;
     if (!Submit(t_decoded, *v, *desc.fixed)) {
         // a target or resource was not found: dropped as a captured draw would be (ring slices may be pinned already); the caller must not issue it again
         c_native_submit_failed.fetch_add(1, std::memory_order_relaxed);
+        NoteSubmitFailed(desc, key, site);
         return true;
     }
     c_native_draws.fetch_add(1, std::memory_order_relaxed);
@@ -5397,9 +5450,25 @@ nlohmann::json NativeReport() {
     for (u32 i = 0; i < NativeWhyNames.size(); ++i) {
         refused[NativeWhyNames[i]] = c_native_refused[i].load();
     }
+    nlohmann::json failed_by = nlohmann::json::object();
+    for (u32 i = 0; i < c_native_submit_failed_by.size(); ++i) {
+        if (const u64 n = c_native_submit_failed_by[i].load(); n != 0) {
+            failed_by[SubmitWhyNames[i]] = n;
+        }
+    }
+    nlohmann::json stale = nlohmann::json::object();
+    for (u32 r = 0; r < c_native_stale.size(); ++r) {
+        for (u32 h = 0; h < c_native_stale[r].size(); ++h) {
+            if (const u64 n = c_native_stale[r][h].load(); n != 0) {
+                stale[StaleRefNames[r]][StaleHowNames[h]] = n;
+            }
+        }
+    }
     return {{"draws", c_native_draws.load()},
             {"refused", refused},
             {"submit_failed", c_native_submit_failed.load()},
+            {"submit_failed_by", failed_by},
+            {"stale_by", stale},
             {"stageable_bindings", c_native_stageable.load()},
             {"engine_constants", c_native_engine_constants.load()},
             {"owned_bytes", c_native_owned_bytes.load()},
