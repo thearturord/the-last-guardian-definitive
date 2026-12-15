@@ -577,4 +577,18 @@ void FrameAllocRewind(u32 mark);
 /// default): it may then be called off the render thread
 [[nodiscard]] bool FrameAllocIsLocked();
 
+/// C8 JS leaves (native plan/c8/c8r-js-leaves.md; TLG_C8_JS_LEAVES=1 native, 2 verify; default off): the port's calls of a context's UpdateSubresource(ctx,
+/// buffer, 0, 0, source) (virtual + 0xd0). A dynamic constant buffer (+ 0x124 == 1, + 0x188 bit 2) on the device context (0x02480f90, stamp ctx + 0x47ac) or
+/// on a compute context with the frame ring path (0x024721a0, ctx + 0x2310 set, stamp ctx + 0x22fc) is renamed natively: + 0x2c the stamp, a frame ring block
+/// (AllocFrameGarlic, align 0x10) with + 0x180 bytes of the source, the descriptor words + 0x60 / 0x64 / 0x68 / 0x6c, a new version + 0x160. Anything else
+/// (another virtual, the compute context's command-buffer payload path, another resource) calls the virtual, as without the switch.
+void UpdateSubresource(u64 ctx, u64 buffer, u64 source);
+/// C8 JS leaves: TLG_C8_JS_LEAVES value (0 off, 1 native, 2 verify)
+[[nodiscard]] u32 JsLeavesMode();
+/// C8 JS leaves: the WaitRender mid hook (01c4efb0) has returned at once (its default skip, TLG_LEGACY_WORKER_WAITRENDER unset) at least once
+[[nodiscard]] bool WaitRenderSkipSeen();
+/// C8 JS leaves: counters (/js_census "js_leaves")
+[[nodiscard]] nlohmann::json JsLeavesReport();
+void NoteWaitRenderElided();
+
 } // namespace Core::NativeDraw

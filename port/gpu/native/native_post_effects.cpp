@@ -85,7 +85,7 @@ struct Context {
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u32, u32, u32)>(Slot(0x58))(self, a, b, c);
     }
     void UpdateSubresource(u64 buffer, u64 source) const {
-        reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u32, u64, u64, u32, u32)>(Slot(0xd0))(self, buffer, 0, 0, source, 0, 0);
+        ::Core::NativeDraw::UpdateSubresource(self, buffer, source); // (C8 JS leaves)
     }
 };
 

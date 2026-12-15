@@ -218,7 +218,7 @@ bool IsSkinned(u64 mesh) {
 }
 
 void UpdateBuffer(u64 ctx, u64 buffer, u64 source) {
-    reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u64, u64)>(Virtual(ctx, 0xd0))(ctx, buffer, 0, 0, source, 0, 0);
+    ::Core::NativeDraw::UpdateSubresource(ctx, buffer, source); // (C8 JS leaves: UpdateSubresource; the switch off: the virtual as before)
 }
 
 /// The group entries' snapshots (the game's lists copied for this frame).

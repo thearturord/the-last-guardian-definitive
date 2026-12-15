@@ -809,7 +809,7 @@ void BorderQuad(u64 rd, float a, float b, float c, float d) {
     W<float>(rd + 0x4598, c);
     W<float>(rd + 0x459c, d);
     const u64 ctx = R<u64>(rd + 0x2d8);
-    reinterpret_cast<UpdateSubresourceFn>(R<u64>(R<u64>(ctx) + 0xd0))(ctx, R<u64>(rd + 0x4610), 0, 0, rd + 0x4590, 0, 0);
+    ::Core::NativeDraw::UpdateSubresource(ctx, R<u64>(rd + 0x4610), rd + 0x4590); // (C8 JS leaves: UpdateSubresource; the switch off: the virtual as before)
     W<u64>(R<u64>(rd + 0x2d8) + 0x290, R<u64>(rd + 0x4610));
     reinterpret_cast<DrawAutoFn>(Global(DrawAuto))(R<u64>(rd + 0x2d8), 4, 0);
 }
@@ -975,7 +975,7 @@ u64 PS4_SYSV_ABI ComputeList(GuestHooks::MidContext* c) {
         const u64 entry = R<u64>(list + 8ull * i);
         const u64 block = R<u64>(R<u64>(entry + 0x288) + 0x38);
         ctx = R<u64>(rd + 0x2d8);
-        reinterpret_cast<UpdateSubresourceFn>(R<u64>(R<u64>(ctx) + 0xd0))(ctx, R<u64>(block + 0x10), 0, 0, R<u64>(block), 0, 0);
+        ::Core::NativeDraw::UpdateSubresource(ctx, R<u64>(block + 0x10), R<u64>(block)); // (C8 JS leaves: UpdateSubresource; the switch off: the virtual as before)
     }
     u32 entries = 0;
     for (u32 i = 0; i < R<u32>(frame_data + 0x31e80); ++i, ++entries) {

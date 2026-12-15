@@ -234,7 +234,7 @@ void Apply0(const Plan& p, Writer& w) {
     w.Put(p.v[1] + 0x20, block + 32, 32);
     w.Put<u32>(p.rsp, 0); // the seventh argument slot
     if (w.Live()) {
-        reinterpret_cast<Virtual>(R<u64>(R<u64>(p.context) + 0xd0))(p.context, p.v[11], 0, 0, p.v[2], 0, 0); // UpdateSubresource
+        ::Core::NativeDraw::UpdateSubresource(p.context, p.v[11], p.v[2]); // (C8 JS leaves: UpdateSubresource; the switch off: the virtual as before) // UpdateSubresource
     }
     u64 views[3] = {p.v[12], p.v[13], p.v[14]};
     w.Put(p.rsp + 0xe0, views, 24); // the three views on the stack (the 16 bytes at +0xe0 were cleared first, +0xf0 is the third)
@@ -320,7 +320,7 @@ void Apply1(const Plan& p, Writer& w) {
     w.Put(p.v[1] + 0x20, block + 32, 32);
     w.Put<u32>(p.rsp, 0); // the seventh argument slot
     if (w.Live()) {
-        reinterpret_cast<Virtual>(R<u64>(R<u64>(p.context) + 0xd0))(p.context, p.v[12], 0, 0, p.v[2], 0, 0); // UpdateSubresource
+        ::Core::NativeDraw::UpdateSubresource(p.context, p.v[12], p.v[2]); // (C8 JS leaves: UpdateSubresource; the switch off: the virtual as before) // UpdateSubresource
     }
     u64 views[4] = {p.v[13], p.v[14], p.v[15], p.v[16]};
     w.Put(p.rsp + 0x140, views, 32);
@@ -942,7 +942,7 @@ void Apply8(const Plan& p, Writer& w) {
     w.Put(p.v[1] + 0x20, block + 32, 32);
     w.Put<u32>(p.rsp, 0); // the seventh argument slot
     if (w.Live()) {
-        reinterpret_cast<Virtual>(R<u64>(R<u64>(p.context) + 0xd0))(p.context, p.v[9], 0, 0, p.v[2], 0, 0); // UpdateSubresource
+        ::Core::NativeDraw::UpdateSubresource(p.context, p.v[9], p.v[2]); // (C8 JS leaves: UpdateSubresource; the switch off: the virtual as before) // UpdateSubresource
     }
     u64 views[5] = {p.v[10], p.v[11], p.v[12], 0, 0};
     w.Put(p.rsp + 0x100, views, 40);
@@ -1032,7 +1032,7 @@ void Apply9(const Plan& p, Writer& w) {
     w.Put(p.v[1] + 0x20, block + 32, 32);
     w.Put<u32>(p.rsp, 0); // the seventh argument slot
     if (w.Live()) {
-        reinterpret_cast<Virtual>(R<u64>(R<u64>(p.context) + 0xd0))(p.context, p.v[9], 0, 0, p.v[2], 0, 0); // UpdateSubresource
+        ::Core::NativeDraw::UpdateSubresource(p.context, p.v[9], p.v[2]); // (C8 JS leaves: UpdateSubresource; the switch off: the virtual as before) // UpdateSubresource
     }
     u64 views[5] = {p.v[10], p.v[11], p.v[12], p.v[14], 0};
     w.Put(p.rsp + 0x100, views, 40);
@@ -1167,7 +1167,7 @@ void Apply10(const Plan& p, Writer& w) {
     w.Put<u64>(p.rsp + 0xd0, p.v[7]);
     w.Put<u32>(p.rsp, 0); // the seventh argument slot
     if (w.Live()) {
-        reinterpret_cast<Virtual>(R<u64>(vtable + 0xd0))(context, p.v[3], 0, 0, p.v[2], 0, 0); // UpdateSubresource
+        ::Core::NativeDraw::UpdateSubresource(context, p.v[3], p.v[2]); // UpdateSubresource (C8 JS leaves)
     }
     w.Put<u64>(p.rsp + 0xe0, p.v[8]);
     w.Put<u32>(p.rsp + 0xc8, static_cast<u32>(p.v[9]));
@@ -1289,7 +1289,7 @@ void ApplySteps(const Plan& p, Writer& w) {
         case Step::Update:
             w.Put<u32>(p.rsp, 0); // the seventh argument slot
             if (w.Live()) {
-                reinterpret_cast<Virtual>(R<u64>(vtable + 0xd0))(context, s.a, 0, 0, s.b, 0, 0);
+                ::Core::NativeDraw::UpdateSubresource(context, s.a, s.b); // (C8 JS leaves)
             }
             break;
         case Step::SetCb:

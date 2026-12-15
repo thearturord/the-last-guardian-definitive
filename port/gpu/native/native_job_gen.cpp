@@ -266,7 +266,7 @@ void Apply(const Iteration& it, Writer& w) {
     const u64 vtable = R<u64>(it.context);
     if (w.Live()) {
         // UpdateSubresource(context, constant buffer, 0, 0, staged block, 0, 0)
-        reinterpret_cast<Virtual>(R<u64>(vtable + 0xd0))(it.context, it.constant_buffer, 0, 0, it.staged_370, 0, 0);
+        ::Core::NativeDraw::UpdateSubresource(it.context, it.constant_buffer, it.staged_370); // (C8 JS leaves)
     }
     // the table of the four views on the stack, then SetConstantBuffers(context, 1, 4, table)
     alignas(32) u64 table[4] = {it.views[0], it.views[1], it.views[2], it.views[3]};

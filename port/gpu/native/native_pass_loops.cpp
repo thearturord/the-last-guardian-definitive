@@ -359,7 +359,7 @@ void DebugTargetQuad(u64 rd, u64 srv, u64 matrix, u64 rect, u32 level) {
     std::memcpy(reinterpret_cast<void*>(rd + 0x45c0), reinterpret_cast<const void*>(matrix), 0x40);
     std::memcpy(reinterpret_cast<void*>(rd + 0x4600), reinterpret_cast<const void*>(rect), 0x10);
     const u64 c2 = R<u64>(rd + 0x2d8);
-    reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u32, u64, u64, u32, u32)>(Vcall(c2, 0xd0))(c2, R<u64>(rd + 0x4610), 0, 0, rd + 0x4590, 0, 0);
+    ::Core::NativeDraw::UpdateSubresource(c2, R<u64>(rd + 0x4610), rd + 0x4590); // (C8 JS leaves: UpdateSubresource; the switch off: the virtual as before)
     const u64 cb = R<u64>(rd + 0x4610);
     W<u64>(R<u64>(rd + 0x2d8) + 0x290, cb);
     W<u64>(R<u64>(rd + 0x2d8) + 0x310, cb);
@@ -490,7 +490,7 @@ void ColourConstant(u64 rd, u64 rgba, float scale, u64 k_global) {
                         k * static_cast<float>(R<u8>(rgba + 3))};
     std::memcpy(reinterpret_cast<void*>(rd + 0x2d10), f, 16);
     const u64 ctx = R<u64>(rd + 0x2d8);
-    reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u32, u64, u64, u32, u32)>(Vcall(ctx, 0xd0))(ctx, R<u64>(rd + 0x2db0), 0, 0, rd + 0x2d10, 0, 0);
+    ::Core::NativeDraw::UpdateSubresource(ctx, R<u64>(rd + 0x2db0), rd + 0x2d10); // (C8 JS leaves: UpdateSubresource; the switch off: the virtual as before)
 }
 /// One part drawn: topology from 0x025384d0 [kind], indexed (the source has an index buffer: count, start, base = item + 0x60, 1) or auto.
 void DrawPart(u64 rd, u64 part, u64 item, u64 src) {
@@ -846,7 +846,7 @@ void ShadowedLightMask(u64 rd, u64 view, u64 mask, u64 depth, u64 depth_view, u3
     LightMaskConstants(rd, light, view);
     {
         const u64 c = R<u64>(rd + 0x2d8);
-        reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u32, u64, u64, u32, u32)>(Vcall(c, 0xd0))(c, R<u64>(rd + 0x2e10), 0, 0, rd + 0x2dc0, 0, 0);
+        ::Core::NativeDraw::UpdateSubresource(c, R<u64>(rd + 0x2e10), rd + 0x2dc0); // (C8 JS leaves: UpdateSubresource; the switch off: the virtual as before)
     }
     Targets(R<u64>(rd + 0x2d8), 1, R<u64>(mask + 0x50), depth);
     DepthStencil(R<u64>(rd + 0x2d8), R<u64>(rd + 0x3bf8));
@@ -1171,7 +1171,7 @@ void C8LightMaskEnd(const LmCall& a, const C8LightMask& lm, u64 c, bool dry, C8L
     }
     if (!dry) { // E6 / E7 (adapter): the constants where the forward prologue reads them, and the buffer updated from them as the call leaves it
         std::memcpy(reinterpret_cast<void*>(rd + 0x2dc0), lm.cb.data(), 0x50);
-        reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u32, u64, u64, u32, u32)>(Vcall(c, 0xd0))(c, R<u64>(rd + 0x2e10), 0, 0, rd + 0x2dc0, 0, 0);
+        ::Core::NativeDraw::UpdateSubresource(c, R<u64>(rd + 0x2e10), rd + 0x2dc0); // (C8 JS leaves: UpdateSubresource; the switch off: the virtual as before)
         LM().adapter_update.fetch_add(1, std::memory_order_relaxed);
         Core::C8::NoteAdapter(Core::C8::Pass::LightMask, Core::C8::AdapterKind::UpdateSubresource);
     }
@@ -1786,7 +1786,7 @@ void FurShells(u64 rd, u64 lights, u64 view, u64 target_set, float scale) {
                 }
                 {
                     const u64 c = R<u64>(rd + 0x2d8);
-                    reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u32, u64, u64, u32, u32)>(Vcall(c, 0xd0))(c, R<u64>(rd + 0x3980), 0, 0, rd + 0x38f0, 0, 0);
+                    ::Core::NativeDraw::UpdateSubresource(c, R<u64>(rd + 0x3980), rd + 0x38f0); // (C8 JS leaves: UpdateSubresource; the switch off: the virtual as before)
                 }
                 std::memcpy(reinterpret_cast<void*>(rd + 0x39c0), reinterpret_cast<const void*>(fur + 0x110), 0x10);
                 W<float>(rd + 0x39d0, static_cast<float>(R<s32>(fur + 0x2cc)));
@@ -1842,7 +1842,7 @@ void FurShells(u64 rd, u64 lights, u64 view, u64 target_set, float scale) {
                 W<u32>(rd + 0x3b3c, 0);
                 {
                     const u64 c = R<u64>(rd + 0x2d8);
-                    reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u32, u64, u64, u32, u32)>(Vcall(c, 0xd0))(c, R<u64>(rd + 0x3b80), 0, 0, rd + 0x3990, 0, 0);
+                    ::Core::NativeDraw::UpdateSubresource(c, R<u64>(rd + 0x3b80), rd + 0x3990); // (C8 JS leaves: UpdateSubresource; the switch off: the virtual as before)
                 }
                 // the shell's stencil volume
                 DepthStencil(R<u64>(rd + 0x2d8), R<u64>(rd + 0x3bf8));

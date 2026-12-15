@@ -10449,6 +10449,7 @@ u64 PS4_SYSV_ABI K2TaskObject(Core::GuestHooks::MidContext* c) {
     return 0;
 }
 
+std::atomic<bool> wait_render_skip_seen{false}; ///< C8 JS leaves: WaitRenderChain's skip has run (see WaitRenderSkipSeen)
 /// Mid hook at the entry of RenderDev::WaitRender (01c4efb0, device vtable 026e6e68 + 0x48: waits once on s_condWaitRender while the render thread's busy flag
 /// DAT_0689eed5 is set, i.e. until ps4render has finished recording the frame it took). Debug census (TLG_VKB_WAITRENDER_CENSUS=1, issue 1 / fix A cost):
 /// the call chain (return address, then the rbp chain) of every call, counted per chain, with how many calls found the render busy (those block).
@@ -10457,6 +10458,9 @@ u64 PS4_SYSV_ABI WaitRenderChain(Core::GuestHooks::MidContext* c) {
     // (ps4render pinned to core 0, workers 0-3 share cores 0-3); no data is guarded. The wait returns at once (continues at the lone `ret` at 01c4efa0). TLG_LEGACY_WORKER_WAITRENDER=1: the engine's wait.
     static const bool skip = [] { const char* e = std::getenv("TLG_LEGACY_WORKER_WAITRENDER"); return e == nullptr || e[0] != '1'; }();
     if (skip) {
+        if (!wait_render_skip_seen.load(std::memory_order_relaxed)) {
+            wait_render_skip_seen.store(true, std::memory_order_relaxed); // (C8 JS leaves: the port's worker loop may leave the call out)
+        }
         return ImageBase() + 0x1c4efa0 - 0x1000000;
     }
     static const bool on = [] { const char* e = std::getenv("TLG_VKB_WAITRENDER_CENSUS"); return e != nullptr && e[0] == '1'; }();
@@ -15581,6 +15585,147 @@ bool FrameAllocIsLocked() {
 }
 void FrameAllocRewind(u32 mark) {
     FrameAllocRewindImpl(mark);
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------- C8 JS leaves
+namespace {
+struct JsLeafStats {
+    std::atomic<u64> native_device{0}, native_compute{0}, engine_other{0}, engine_compute_payload{0}, engine_shape{0};
+    std::atomic<u64> verify_compared{0}, verify_ctx_differs{0}, verify_device_differs{0};
+    std::atomic<u64> wait_render_elided{0};
+    std::mutex mutex;
+    std::map<std::string, u64> first_differs;
+};
+JsLeafStats& JsLeaves() {
+    static JsLeafStats stats;
+    return stats;
+}
+template <class T>
+T JlR(u64 a) {
+    T v;
+    std::memcpy(&v, reinterpret_cast<const void*>(a), sizeof(T));
+    return v;
+}
+template <class T>
+void JlW(u64 a, T v) {
+    std::memcpy(reinterpret_cast<void*>(a), &v, sizeof(T));
+}
+u64 JlGlobal(u64 ghidra) {
+    return ImageBase() + (ghidra - 0x1000000);
+}
+void JlDiffer(const char* what, u32 code) {
+    JsLeafStats& st = JsLeaves();
+    const std::string key = fmt::format("update_subresource:{}:{:#x}", what, code);
+    std::scoped_lock lock{st.mutex};
+    if (st.first_differs.size() < 64 || st.first_differs.contains(key)) {
+        ++st.first_differs[key];
+    }
+}
+} // namespace
+
+u32 JsLeavesMode() {
+    static const u32 mode = [] { const char* e = std::getenv("TLG_C8_JS_LEAVES"); return e != nullptr && (e[0] == '1' || e[0] == '2') ? static_cast<u32>(e[0] - '0') : 0u; }();
+    return mode;
+}
+bool WaitRenderSkipSeen() {
+    return wait_render_skip_seen.load(std::memory_order_relaxed);
+}
+void NoteWaitRenderElided() {
+    JsLeaves().wait_render_elided.fetch_add(1, std::memory_order_relaxed);
+}
+
+void UpdateSubresource(u64 ctx, u64 buffer, u64 source) {
+    using Update7 = void(PS4_SYSV_ABI*)(u64, u64, u32, u64, u64, u32, u32);
+    const u64 fn = JlR<u64>(JlR<u64>(ctx) + 0xd0);
+    const auto engine = [&] { reinterpret_cast<Update7>(fn)(ctx, buffer, 0, 0, source, 0, 0); };
+    const u32 mode = JsLeavesMode();
+    if (mode == 0) {
+        engine();
+        return;
+    }
+    JsLeafStats& st = JsLeaves();
+    const bool device = fn == JlGlobal(0x02480f90), compute = fn == JlGlobal(0x024721a0);
+    if (!device && !compute) {
+        st.engine_other.fetch_add(1, std::memory_order_relaxed);
+        engine();
+        return;
+    }
+    if (compute && JlR<u8>(ctx + 0x2310) == 0) {
+        st.engine_compute_payload.fetch_add(1, std::memory_order_relaxed); // (the command buffer payload path: the engine's)
+        engine();
+        return;
+    }
+    if (buffer == 0 || !IsHeapPointer(buffer) || JlR<s32>(buffer + 0x124) != 1 || (JlR<u8>(buffer + 0x188) & 4) == 0 || JlR<u32>(buffer + 0x180) == 0) {
+        st.engine_shape.fetch_add(1, std::memory_order_relaxed);
+        engine();
+        return;
+    }
+    const u32 size = JlR<u32>(buffer + 0x180);
+    const u32 stamp = JlR<u32>(ctx + (device ? 0x47ac : 0x22fc));
+    if (mode == 1) {
+        // what the engine's buffer branch writes (0x02480f90 / 0x024721a0 with + 0x2310 set: the same sequence, read from out/eboot.elf)
+        JlW<u32>(buffer + 0x2c, stamp);
+        const u64 holder = JlR<u64>(JlGlobal(0x06b03558));
+        const u64 block = reinterpret_cast<u64(PS4_SYSV_ABI*)(u64, u64, u64)>(JlGlobal(0x02476350))(JlR<u64>(holder + 0x10238), size, 0x10);
+        std::memcpy(reinterpret_cast<void*>(block), reinterpret_cast<const void*>(source), size);
+        JlW<u32>(buffer + 0x60, static_cast<u32>(block));
+        JlW<u32>(buffer + 0x64, (static_cast<u32>(block >> 32) & 0xfffu) | 0x100000u);
+        JlW<u32>(buffer + 0x6c, 0x20077facu);
+        JlW<u32>(buffer + 0x68, (size + 0xfu) >> 4);
+        JlW<s64>(buffer + 0x160, reinterpret_cast<std::atomic<s64>*>(holder + 0x302a0)->fetch_add(1));
+        (device ? st.native_device : st.native_compute).fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    // verify: the engine's call against the leaf's expected effects (the context unchanged: the leaf writes none; the buffer as the leaf would leave it)
+    thread_local std::vector<u8> expected, ctx_copy;
+    const u32 ctx_bytes = device ? 0x13100u : 0x2318u; // (the compute context: up to its + 0x2310 flag)
+    expected.assign(reinterpret_cast<const u8*>(source), reinterpret_cast<const u8*>(source) + size);
+    ctx_copy.assign(reinterpret_cast<const u8*>(ctx), reinterpret_cast<const u8*>(ctx) + ctx_bytes);
+    const s64 version_before = JlR<s64>(buffer + 0x160);
+    engine();
+    st.verify_compared.fetch_add(1, std::memory_order_relaxed);
+    if (std::memcmp(reinterpret_cast<const void*>(ctx), ctx_copy.data(), ctx_bytes) != 0) {
+        u32 at = 0;
+        while (at + 4 <= ctx_bytes && std::memcmp(reinterpret_cast<const u8*>(ctx) + at, ctx_copy.data() + at, 4) == 0) {
+            at += 4;
+        }
+        st.verify_ctx_differs.fetch_add(1, std::memory_order_relaxed);
+        JlDiffer(device ? "device_ctx" : "compute_ctx", at);
+        return;
+    }
+    const u64 address = u64{JlR<u32>(buffer + 0x60)} | (u64{JlR<u32>(buffer + 0x64) & 0xfffu} << 32);
+    u32 code = 0;
+    if (JlR<u32>(buffer + 0x68) != (size + 0xfu) >> 4 || JlR<u32>(buffer + 0x6c) != 0x20077facu || (JlR<u32>(buffer + 0x64) & ~0xfffu) != 0x100000u) {
+        code = 2;
+    } else if (JlR<u32>(buffer + 0x2c) != stamp) {
+        code = 3;
+    } else if (JlR<s64>(buffer + 0x160) == version_before) {
+        code = 4;
+    } else if (address == 0 || std::memcmp(reinterpret_cast<const void*>(address), expected.data(), size) != 0) {
+        code = 5;
+    }
+    if (code != 0) {
+        st.verify_device_differs.fetch_add(1, std::memory_order_relaxed);
+        JlDiffer(device ? "device_buffer" : "compute_buffer", code);
+    }
+}
+
+nlohmann::json JsLeavesReport() {
+    JsLeafStats& st = JsLeaves();
+    const auto v = [](const std::atomic<u64>& a) { return a.load(std::memory_order_relaxed); };
+    nlohmann::json first = nlohmann::json::object();
+    {
+        std::scoped_lock lock{st.mutex};
+        for (const auto& [k, n] : st.first_differs) {
+            first[k] = n;
+        }
+    }
+    return {{"mode", JsLeavesMode()},
+            {"update_subresource", {{"native_device", v(st.native_device)}, {"native_compute", v(st.native_compute)}, {"engine_other_virtual", v(st.engine_other)},
+                                    {"engine_compute_payload", v(st.engine_compute_payload)}, {"engine_other_resource", v(st.engine_shape)},
+                                    {"verify_compared", v(st.verify_compared)}, {"verify_ctx_differs", v(st.verify_ctx_differs)},
+                                    {"verify_device_differs", v(st.verify_device_differs)}, {"first_differs", first}}},
+            {"wait_render", {{"skip_seen", WaitRenderSkipSeen()}, {"calls_elided", v(st.wait_render_elided)}}}};
 }
 
 } // namespace Core::NativeDraw

@@ -445,7 +445,14 @@ u64 PS4_SYSV_ABI WorkerMain(u64 start, u64, u64, u64, u64, u64, u64, u64) {
             }
         } else if (kind == 1) {
             const u64 object = R<u64>(R<u64>(Global(App)) + 0x48);
-            reinterpret_cast<void(PS4_SYSV_ABI*)(u64)>(Virtual(object, 0x48))(object);
+            // C8 JS leaves (TLG_C8_JS_LEAVES=1): the device's WaitRender (virtual + 0x48 = 0x01c4efb0) returns at once under its default skip hook
+            // (WaitRenderChain: a jump to its lone `ret`, nothing else): once that skip has been seen, the call is left out (the census row 01c4efb0)
+            const u64 wait = Virtual(object, 0x48);
+            if (Core::NativeDraw::JsLeavesMode() == 1 && wait == Global(0x01c4efb0) && Core::NativeDraw::WaitRenderSkipSeen()) {
+                Core::NativeDraw::NoteWaitRenderElided();
+            } else {
+                reinterpret_cast<void(PS4_SYSV_ABI*)(u64)>(wait)(object);
+            }
         }
         u64 job = 0;
         bool got = kind < 6 && main_ring.Pop(tcb, job);

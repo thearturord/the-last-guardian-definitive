@@ -1169,8 +1169,7 @@ u64 PS4_SYSV_ABI DispatchAndReadback512K(u64 owner, u64 value, u64 output, u64, 
 
     const u64 constants = owner + 0x620;
     W(constants, std::array<u32, 4>{static_cast<u32>(value), 0, 0, 0});
-    using UpdateFn = void(PS4_SYSV_ABI*)(u64, u64, u32, u64, u64, u32, u32);
-    reinterpret_cast<UpdateFn>(Virtual(ctx, 0xd0))(ctx, R<u64>(owner + 0x630), 0, 0, constants, 0, 0);
+    ::Core::NativeDraw::UpdateSubresource(ctx, R<u64>(owner + 0x630), constants); // (C8 JS leaves: UpdateSubresource; the switch off: the virtual as before)
     W<u64>(ctx + CsConstant, R<u64>(owner + 0x630));
     W<u64>(ctx + CsUav, R<u64>(owner + 0x618));
     const u64 updated_device = CurrentRenderDevice();

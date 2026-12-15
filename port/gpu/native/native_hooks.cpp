@@ -1126,6 +1126,7 @@ nlohmann::json JsCensusReport() {
             {"entered", entered},
             {"note", "calls are entries of the engine function (an acting hook at the same entry may replace its body: status chained); sites are a sample of "
                      "return addresses (Ghidra), at most 256 per function per frame"},
+            {"js_leaves", NativeDraw::JsLeavesReport()}, // (C8 JS leaves: TLG_C8_JS_LEAVES)
             {"rows", rows}};
 }
 

@@ -3359,7 +3359,7 @@ void GenerateDecal(Target& t, const DPlan& plan) {
             if (t.live) {
                 note(Core::C8::LegacyKind::UpdateSubresource);
                 Timed(CallId::DecalUpdate, [&] {
-                    reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u64, u64)>(R<u64>(R<u64>(plan.ctx) + 0xd0))(plan.ctx, R<u64>(rd + 0x3b80), 0, 0, rd + DecalStageBase, 0, 0);
+                    ::Core::NativeDraw::UpdateSubresource(plan.ctx, R<u64>(rd + 0x3b80), rd + DecalStageBase); // (C8 JS leaves: UpdateSubresource; the switch off: the virtual as before)
                 });
             } else {
                 t.stages.push_back(shadow_stage);
@@ -4054,7 +4054,7 @@ void C8DecalEnd(const DPlan& plan, const C8DecalPass& pass, u32 emitted, Target&
             C8D().adapter_update_subresource.fetch_add(1, std::memory_order_relaxed);
             Core::C8::NoteAdapter(Core::C8::Pass::Decal, Core::C8::AdapterKind::UpdateSubresource);
             Timed(CallId::DecalUpdate, [&] {
-                reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u64, u64)>(R<u64>(R<u64>(ctx) + 0xd0))(ctx, R<u64>(rd + 0x3b80), 0, 0, rd + DecalStageBase, 0, 0);
+                ::Core::NativeDraw::UpdateSubresource(ctx, R<u64>(rd + 0x3b80), rd + DecalStageBase); // (C8 JS leaves: UpdateSubresource; the switch off: the virtual as before)
             });
         }
         // The per-primitive words the loop writes at every updated primitive (idempotent: their last value)
@@ -9571,7 +9571,7 @@ void GenerateSkin(Target& t, const SkinPlan& p, C8SkRun* c8 = nullptr) {
         }
         if (t.live) {
             Timed(CallId::SkinUpdate, [&] {
-                reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u64, u64)>(R<u64>(R<u64>(ctx) + 0xd0))(ctx, buffer, 0, 0, S_live + source_offset, 0, 0);
+                ::Core::NativeDraw::UpdateSubresource(ctx, buffer, S_live + source_offset); // (C8 JS leaves: UpdateSubresource; the switch off: the virtual as before)
             });
         } else {
             std::vector<u8> block(bytes);
@@ -10203,7 +10203,7 @@ void GenerateWet(Target& t, const WetPlan& p, C8SkRun* c8 = nullptr) {
             if (c8 != nullptr) {
                 c8_update(resource, source, bytes, size);
             }
-            Timed(CallId::WetUpdate, [&] { vcall(0xd0, resource, 0, 0, source, 0); });
+            Timed(CallId::WetUpdate, [&] { ::Core::NativeDraw::UpdateSubresource(ctx, resource, source); }); // (C8 JS leaves)
         } else {
             if (c8 != nullptr) {
                 c8_update(resource, source, bytes, size);
@@ -10916,7 +10916,7 @@ void C8ViewConstants(u64 block, u64 ctx, u64 view, u32 previous, float lod, u32 
                          C8IcLeafUpdate(c, buffer, source);
                      } else {
                          static_cast<U*>(user)->engine = true;
-                         reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u32, u64, u64, u32, u32)>(R<u64>(R<u64>(c) + 0xd0))(c, buffer, 0, 0, source, 0, 0);
+                         ::Core::NativeDraw::UpdateSubresource(c, buffer, source); // (C8 JS leaves: UpdateSubresource; the switch off: the virtual as before)
                      }
                  },
                  &u);
@@ -11298,7 +11298,7 @@ void GenerateInst(Target& t, const InstPlan& p, C8IcRun* c8) {
         if (c8 != nullptr) {
             ++c8->engine_updates;
         }
-        vcall(0xd0, resource, 0, 0, source, 0);
+        ::Core::NativeDraw::UpdateSubresource(ctx, resource, source); // (C8 JS leaves; the switch off: the virtual as before)
     };
     const auto upload_flush = [&](u64 rd, u64 object) {
         if (live) {

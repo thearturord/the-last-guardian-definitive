@@ -1399,7 +1399,7 @@ void BuildSceneRecords(u64 rd, u64 view, u64 sp, S4Out& o) {
     }
     W<u32>(rd + 0x20, R<u32>(rd + 0x4410));
     const u64 ctx = R<u64>(rd + 0x2d8);
-    reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u32, u64, u64, u32, u32)>(R<u64>(R<u64>(ctx) + 0xd0))(ctx, R<u64>(rd + 0x3240), 0, 0, rd + 0x3180, 0, 0);
+    ::Core::NativeDraw::UpdateSubresource(ctx, R<u64>(rd + 0x3240), rd + 0x3180); // (C8 JS leaves: UpdateSubresource; the switch off: the virtual as before)
     reinterpret_cast<void(PS4_SYSV_ABI*)(u64)>(Global(FrameHook))(R<u64>(Global(FrameHookObject)));
     W<u64>(sp + 0x60, rd + 0x87e0);
     reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64)>(Global(CasterList))(rd + 0x87e0, R<u64>(rd + 0x2d8), view);
@@ -2375,7 +2375,7 @@ u64 PS4_SYSV_ABI DeferredDecals(GuestHooks::MidContext* c) {
             std::memcpy(reinterpret_cast<void*>(rd + 0x3620), reinterpret_cast<const void*>(decal + 0x20), 0x10);
             std::memcpy(reinterpret_cast<void*>(rd + 0x3630), reinterpret_cast<const void*>(decal + 0x30), 0x10);
             const u64 dc = R<u64>(rd + 0x2d8);
-            reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u32, u64, u64, u32, u32)>(R<u64>(R<u64>(dc) + 0xd0))(dc, R<u64>(rd + 0x3640), 0, 0, rd + 0x3510, 0, 0);
+            ::Core::NativeDraw::UpdateSubresource(dc, R<u64>(rd + 0x3640), rd + 0x3510); // (C8 JS leaves: UpdateSubresource; the switch off: the virtual as before)
             reinterpret_cast<Call2>(Global(DecalTextures))(R<u64>(rd + 0x2d8), object);
             if (c8 != nullptr) {
                 C8S7Bind(*c8, object); // (the bind's stores, for the description; the engine's bind above stays: a counted adapter)
@@ -2537,7 +2537,7 @@ u64 PS4_SYSV_ABI CascadeConstantsStart(GuestHooks::MidContext* c) {
         }
         W<u64>(sp + 0x3c0, view);
         const u64 ctx = R<u64>(rd + 0x2d8);
-        reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u32, u64, u64, u32, u32)>(R<u64>(R<u64>(ctx) + 0xd0))(ctx, R<u64>(rd + 0x3170), 0, 0, rd + 0x2e20, 0, 0);
+        ::Core::NativeDraw::UpdateSubresource(ctx, R<u64>(rd + 0x3170), rd + 0x2e20); // (C8 JS leaves: UpdateSubresource; the switch off: the virtual as before)
         c->r13 = rd;
         s8_frames.fetch_add(1, std::memory_order_relaxed);
         return Global(0x01c5fd06);
@@ -2627,7 +2627,7 @@ namespace {
 using Update7 = void(PS4_SYSV_ABI*)(u64, u64, u32, u64, u64, u32, u32);
 /// The draw context's UpdateSubresource (virtual + 0xd0) of a whole buffer from `source`.
 void UpdateBuffer(u64 ctx, u64 buffer, u64 source) {
-    reinterpret_cast<Update7>(R<u64>(R<u64>(ctx) + 0xd0))(ctx, buffer, 0, 0, source, 0, 0);
+    ::Core::NativeDraw::UpdateSubresource(ctx, buffer, source); // (C8 JS leaves: UpdateSubresource; the switch off: the virtual as before)
 }
 u64 Virtual(u64 object, u64 offset) {
     return R<u64>(R<u64>(object) + offset);
