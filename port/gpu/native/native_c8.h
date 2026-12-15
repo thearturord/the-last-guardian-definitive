@@ -46,7 +46,7 @@ enum class RunMode : u8 { Off = 0, Verify = 1, Pilot = 2, Outcheck = 3 };
 /// C8l (W4): GBufferMode1 = S6's mode 1 list (DrawGBufferPrimitives kind 1, view + 0x6b8; render thread; needs TLG_GEN_MODE1=1; coverage kind 1), opt-in
 /// by name (TLG_C8_PASSES=gbuffer_mode1), not in `all`.
 /// C8 async: Skin = the skinning loop's dispatches on the async compute context (B3 GenerateSkin; DispatchNative on the async queue), opt-in by name
-/// (TLG_C8_PASSES=skin), not in `all`. Wet = the wet simulation's dispatches (B5 GenerateWet), reserved for its async family (TLG_C8_PASSES=wet), not in `all`.
+/// (TLG_C8_PASSES=skin), not in `all`. Wet = the wet simulation's dispatches (B5 GenerateWet), on the async queue (TLG_C8_PASSES=wet), not in `all`.
 /// (Integration: Skin/Wet were 10/11 in their worktree; GBufferMode1 kept 10.)
 enum class Pass : u8 { Decal = 0, Spot = 1, LightMask = 2, GBuffer = 3, ZPass = 4, TileCull = 5, Forward = 6, Instancing = 7, Post = 8, DeferredDecal = 9, GBufferMode1 = 10, Skin = 11, Wet = 12, Count };
 
@@ -123,6 +123,8 @@ enum class AdapterKind : u8 {
     ClearRtv,        ///< C8j: the engine's render target clear inside a post effect (SMAA), per call
     TextureLookup,   ///< C8 native leaves (TLG_C8_NATIVE_LEAVES=1): FUN_01c59060 still called by a native zpass / forward instance (no render data yet, or a pending update)
     ContextWait,     ///< C8 async: the context's wait virtual (+ 0x78) a compute loop calls after its dispatches (the skinning loop's), per call
+    Pm4Packet,       ///< C8 async: the context's PM4 packet virtual (+ 0xb8) a compute loop calls (the wet loop's, at its start and end), per call
+    Readback,        ///< C8 async: a readback of the wet loop (CopyResource into its staging resource, Map, memcpy, Unmap), per object
     Count
 };
 
