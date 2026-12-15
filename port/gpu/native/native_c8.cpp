@@ -177,6 +177,9 @@ struct State {
     std::mutex result_mutex; // guards the fields below
     std::array<Mismatch, LastMismatches> last{};
     u32 last_count = 0, last_next = 0;
+    // per family (one family's mismatches cannot push out another's): its first LastMismatches (kept) and its newest LastMismatches (a ring)
+    std::array<std::array<Mismatch, LastMismatches>, PassCount> fam_first{}, fam_last{};
+    std::array<u32, PassCount> fam_first_count{}, fam_last_count{}, fam_last_next{};
     std::optional<SelfTestResult> synthetic, real;
     PassIdentity real_id;
     u64 self_tests = 0;
@@ -391,6 +394,14 @@ void CompareAndNote(const PassRecord& ref, const PassRecord& cand) {
     s.last[s.last_next] = m;
     s.last_next = (s.last_next + 1) % LastMismatches;
     s.last_count = std::min(s.last_count + 1, LastMismatches);
+    if (const size_t f = static_cast<size_t>(pass); f < PassCount) {
+        if (s.fam_first_count[f] < LastMismatches) {
+            s.fam_first[f][s.fam_first_count[f]++] = m;
+        }
+        s.fam_last[f][s.fam_last_next[f]] = m;
+        s.fam_last_next[f] = (s.fam_last_next[f] + 1) % LastMismatches;
+        s.fam_last_count[f] = std::min(s.fam_last_count[f] + 1, LastMismatches);
+    }
 }
 
 void SubmitImpl(Side side, PassRecord&& record) {
@@ -1179,6 +1190,21 @@ nlohmann::json Report() {
         last.push_back(ToJson(s.last[i]));
     }
     out["last_mismatches"] = last;
+    nlohmann::json by_family = nlohmann::json::object();
+    for (size_t f = 0; f < PassCount; ++f) {
+        if (s.fam_first_count[f] == 0) {
+            continue;
+        }
+        nlohmann::json first = nlohmann::json::array(), newest = nlohmann::json::array();
+        for (u32 k = 0; k < s.fam_first_count[f]; ++k) {
+            first.push_back(ToJson(s.fam_first[f][k]));
+        }
+        for (u32 k = 0; k < s.fam_last_count[f]; ++k) { // newest first
+            newest.push_back(ToJson(s.fam_last[f][(s.fam_last_next[f] + LastMismatches - 1 - k) % LastMismatches]));
+        }
+        by_family[PassNames[f]] = {{"first", first}, {"last", newest}};
+    }
+    out["mismatches_by_family"] = by_family; // (C8e: per family, the first and the newest LastMismatches)
     nlohmann::json st = nlohmann::json::object();
     st["runs"] = s.self_tests;
     st["all_ok"] = s.self_tests_ok;

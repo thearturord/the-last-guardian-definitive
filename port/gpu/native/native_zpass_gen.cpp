@@ -4485,6 +4485,7 @@ bool C8BuildSpotPass(const Plan& plan, const C8SpotInputs& in, C8SpotPass& out) 
             }
             C8SpotDraw& dr = out.draws[out.count++];
             dr.step = s, dr.triangles = triangles, dr.vs = vs, dr.ps = ps, dr.raster = raster_object, dr.material = material;
+            dr.reread_swapped = false, dr.reread_pre = false;
             G::DrawDesc& dd = dr.desc;
             dd.Clear();
             if (level.group) {
@@ -4939,7 +4940,7 @@ void C8SpotDescribeOne(C8SpotDescribed& st, u32 j) {
     if (!dd.constants.empty() && Core::C8::Hash64(dd.constants.data(), dd.constants.size()) != before) {
         C8S().verify_owned_moved.fetch_add(1, std::memory_order_relaxed); // (the source changed between the build and the reference's read: the race measured)
     }
-    if (C8RereadMaterialCb(dr)) { // C8d: the material's buffer as the reference's BindMaterial just read it
+    if (!dr.reread_pre && C8RereadMaterialCb(dr)) { // C8d: the material's buffer as the reference's BindMaterial read it (normally done before the reference draw: C8SpotPreDraw)
         C8S().material_cb_reread.fetch_add(1, std::memory_order_relaxed);
     }
     Core::C8::DrawRecord& rec = st.recs[j];
@@ -4975,6 +4976,20 @@ void C8SpotInterleave(void* state, u32 step) {
     C8SpotDescribed& st = *static_cast<C8SpotDescribed*>(state);
     while (st.next < st.pass->count && st.pass->draws[st.next].step <= step) {
         C8SpotDescribeOne(st, st.next++);
+    }
+}
+/// Verify, right before the reference's draw of `step` (its BindMaterial has just read the material's buffer index): the candidate draw of that step reads the
+/// material's buffer now, as the pilot does right before its DrawNative (C8GbufPreDraw's rule; the engine advances the index while the pass runs)
+void C8SpotPreDraw(void* state, u32 step) {
+    C8SpotDescribed& st = *static_cast<C8SpotDescribed*>(state);
+    for (u32 j = st.next; j < st.pass->count && st.pass->draws[j].step <= step; ++j) {
+        C8SpotDraw& dr = st.pass->draws[j];
+        if (dr.step == step && !dr.reread_pre) {
+            dr.reread_pre = true;
+            if (C8RereadMaterialCb(dr)) {
+                C8S().material_cb_reread.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
     }
 }
 void C8SpotInterleaveFinish(C8SpotDescribed& st) { // (the candidate's draws after the reference's last: described now)
@@ -9676,6 +9691,7 @@ void ParWork(ParTask& task, u32 index) {
         C8SpotInterleaveBegin(c8p, t_c8_described);
         t_c8_described.ref = &c8_ref, t_c8_described.issued = &c8_issued, t_c8_described.ref_ctx = t.base; // (C8d: engine ranges from one capture)
         t.c8_interleave = &t_c8_described;
+        t.c8_pre_draw_fn = &C8SpotPreDraw; // (the material's buffer read at the reference's bind)
     }
     struct SinkScope { // (outside the guarded call: cleared even when the run faults)
         explicit SinkScope(Core::C8::PassRecord* r) : on{r != nullptr} {
