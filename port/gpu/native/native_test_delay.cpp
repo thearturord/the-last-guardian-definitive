@@ -2,6 +2,8 @@
 // Sensitivity test switches: see native_test_delay.h. Test only, all off unless set.
 
 #include "native/native_test_delay.h"
+#include "native/native_frame.h"
+#include "native/native_systems.h"
 
 #include <algorithm>
 #include <array>
@@ -499,6 +501,9 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
         publish_ids.store(false, std::memory_order_relaxed);
         xtick_on.store(false, std::memory_order_relaxed);
         own_on.store(false, std::memory_order_relaxed);
+        NativeFrame::SetQueryWake(false, true);
+        NativeFrame::SetJobSleep(false, true);
+        NativeSystems::SetSr2Edge(false, true);
         job_times_on.store(false, std::memory_order_relaxed);
         extra_frames.store(0, std::memory_order_relaxed);
         k7_on.store(false, std::memory_order_relaxed);
@@ -618,6 +623,15 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     }
     if (const auto it = p.find("extra_frames"); it != p.end()) {
         extra_frames.store(static_cast<u32>(std::atoi(it->second.c_str())), std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("sr2_edge"); it != p.end()) {
+        NativeSystems::SetSr2Edge(it->second == "1", false);
+    }
+    if (const auto it = p.find("job_sleep"); it != p.end()) {
+        NativeFrame::SetJobSleep(it->second == "1", false);
+    }
+    if (const auto it = p.find("query_wake"); it != p.end()) {
+        NativeFrame::SetQueryWake(it->second == "1", false);
     }
     if (const auto it = p.find("job_times"); it != p.end()) {
         job_times_on.store(it->second == "1", std::memory_order_relaxed);

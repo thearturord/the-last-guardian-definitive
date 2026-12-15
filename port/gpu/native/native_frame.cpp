@@ -2,6 +2,9 @@
 // Engine ownership plan A16: see native_frame.h. Written from the engine's code read in Ghidra (no decompiler output copied).
 
 #include <chrono>
+#include <condition_variable>
+#include <ctime>
+#include "native/native_query_trace.h"
 #include <unordered_map>
 #include "native/native_intrin.h"
 
@@ -72,6 +75,34 @@ constexpr u64 CreateEqueue = 0x024bf158, DeleteEqueue = 0x024bf178, AddHrTimer =
 
 std::atomic<u64> main_frames{0};
 std::atomic<u64> worker_threads{0}, worker_jobs{0}, worker_blocked{0}, worker_idles{0}, worker_exits{0};
+// CollectJob (012558a0) parks on the query label. Only back off after
+// scanning the other queues. Never hold a guest pointer across the retry.
+constexpr u64 CollectCallback = 0x01729b90;
+const bool default_query_wake = [] {
+    const char* e = std::getenv("TLG_QUERY_WAKE");
+    return e && e[0] == '1';
+}();
+std::atomic<bool> query_wake{default_query_wake};
+std::atomic<u64> collect_retries{0}, collect_cpu_ns{0}, collect_sleeps{0}, collect_woken{0};
+struct QueryWake {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::atomic<u64> address{0}, epoch{0};
+};
+QueryWake& WakeState() {
+    static auto* state = new QueryWake;
+    return *state;
+}
+u64 WorkerCpuNs() {
+#ifdef __linux__
+    timespec t{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) == 0) {
+        return static_cast<u64>(t.tv_sec) * 1'000'000'000 + t.tv_nsec;
+    }
+#endif
+    return 0;
+}
+
 /// CPU census (/test_delay?job_times=1): per job callback (job + 8) and the first word of its record (job + 0x30): runs, ns; the loop's own time
 struct JobTime {
     u64 runs = 0, ns = 0, max_ns = 0, blocked = 0;
@@ -87,9 +118,10 @@ std::unordered_map<u64, std::string> job_task_names; ///< task run function -> n
 std::atomic<bool> g_blocked_watch{false};
 std::atomic<s32> g_blocked_sleepers{0};
 std::atomic<u64> c_watch_takes{0}, c_blocked_sleeps{0}, c_watch_wakes{0};
+const bool default_job_sleep = [] { const char* e = std::getenv("TLG_JOB_BLOCKED_SLEEP"); return e != nullptr && e[0] == '1'; }();
+std::atomic<bool> job_sleep{default_job_sleep}; ///< live: /test_delay?job_sleep=0/1 (read every pass of the worker loop; both directions are safe mid-run)
 bool JobSpinLegacy() { // true = the engine's re-picking (the default)
-    static const bool on = [] { const char* e = std::getenv("TLG_JOB_BLOCKED_SLEEP"); return e == nullptr || e[0] != '1'; }();
-    return on;
+    return !job_sleep.load(std::memory_order_relaxed);
 }
 std::atomic<u64> jt_loop_ns{0}, jt_sleep_ns{0}, jt_job_ns{0}, jt_nap_ns{0}, jt_naps{0};
 thread_local bool t_jt_worker = false;
@@ -170,6 +202,29 @@ struct Ring {
     }
 };
 } // namespace
+
+u64 MainFrameCount() {
+    return main_frames.load(std::memory_order_relaxed);
+}
+
+void SetJobSleep(bool enabled, bool reset) {
+    job_sleep.store(reset ? default_job_sleep : enabled);
+}
+void SetQueryWake(bool enabled, bool reset) {
+    query_wake.store(reset ? default_query_wake : enabled);
+}
+
+void NotifyQueryLabel(u64 address) {
+    if (!query_wake || !address || WakeState().address.load() != address) {
+        return;
+    }
+    auto& w = WakeState();
+    {
+        std::lock_guard lock{w.mutex};
+        ++w.epoch;
+    }
+    w.changed.notify_all();
+}
 
 u64 PS4_SYSV_ABI TaskGraphRun(u64 manager, u64 flag_a, u64 flag_b, u64, u64, u64, u64, u64) {
     if (LegacyOn()) {
@@ -255,6 +310,21 @@ u64 PS4_SYSV_ABI WorkerMain(u64 start, u64, u64, u64, u64, u64, u64, u64) {
     awake.fetch_add(1);
     worker_threads.fetch_add(1, std::memory_order_relaxed);
     const Ring main_ring{system + 0x160}, second{system + 0x148}, third{system + 0x178}, blocked{system + 0x190};
+    const bool trace_queries = QueryTrace::On();
+    u64 retry_start = 0, retries = 0, epoch = 0;
+    bool parked_collect = false;
+    // Charge contiguous retry runs, including empty scans. End the span
+    // before running any job or sleeping on the ordinary idle semaphore.
+    const auto finish_retries = [&] {
+        if (retries) {
+            const u64 end = WorkerCpuNs();
+            if (retry_start && end >= retry_start) {
+                collect_cpu_ns.fetch_add(end - retry_start, std::memory_order_relaxed);
+            }
+            collect_retries.fetch_add(retries, std::memory_order_relaxed);
+            retries = 0;
+        }
+    };
     bool take_blocked = true;
     bool watching = false; // this worker is the blocked-job watcher
     const auto blocked_left = [&] { return static_cast<s32>(R<u32>(blocked.base + 0x10) - R<u32>(blocked.base + 0xc)); }; // a racy read: a hint only
@@ -312,7 +382,21 @@ u64 PS4_SYSV_ABI WorkerMain(u64 start, u64, u64, u64, u64, u64, u64, u64) {
         }
         if (got) {
             const u64 sync = R<u64>(job + 0x18);
+            const bool wake_enabled = query_wake.load(std::memory_order_relaxed);
+            const bool collect = sync && (trace_queries || wake_enabled) && R<u64>(job + 8) == Global(CollectCallback);
+            if (wake_enabled && collect) {
+                auto& w = WakeState();
+                w.address.store(sync);
+                epoch = w.epoch.load();
+            }
+            if (!collect) {
+                finish_retries();
+            }
             if (sync != 0 && (R<u32>(sync) & R<u32>(job + 0x20)) != 0) { // still waiting on its sync word: parked on the blocked ring
+                parked_collect = wake_enabled && collect;
+                if (trace_queries && collect && retries++ == 0) {
+                    retry_start = WorkerCpuNs();
+                }
                 blocked.Acquire(tcb);
                 const u32 write = R<u32>(blocked.base + 0x10), size = R<u32>(blocked.base + 8);
                 if (static_cast<s32>(write - R<u32>(blocked.base + 0xc)) < static_cast<s32>(size)) {
@@ -326,6 +410,10 @@ u64 PS4_SYSV_ABI WorkerMain(u64 start, u64, u64, u64, u64, u64, u64, u64) {
                     JtNote(R<u64>(job + 8), R<u64>(job + 0x30), 0, true);
                 }
                 continue;
+            }
+            finish_retries();
+            if (trace_queries && collect) {
+                QueryTrace::NoteCollectRun(job);
             }
             leave_watch();
             W<u64>(tcb - 0x40, 0);
@@ -352,6 +440,7 @@ u64 PS4_SYSV_ABI WorkerMain(u64 start, u64, u64, u64, u64, u64, u64, u64) {
             }
             worker_jobs.fetch_add(1, std::memory_order_relaxed);
         } else if (take_blocked) { // nothing to do: asleep until work is posted
+            finish_retries();
             leave_watch();
             awake.fetch_sub(1);
             CallG(SignalSema, R<u64>(system + 0x1b0), u64{1});
@@ -362,6 +451,15 @@ u64 PS4_SYSV_ABI WorkerMain(u64 start, u64, u64, u64, u64, u64, u64, u64) {
             }
             awake.fetch_add(1);
             worker_idles.fetch_add(1, std::memory_order_relaxed);
+        } else if (query_wake && parked_collect && blocked_left() == 1 && JobSpinLegacy()) {
+            // A notification only prompts another normal ring scan. Bound the
+            // wait for new work, cancellation, label reuse or alternate writers.
+            auto& w = WakeState();
+            std::unique_lock lock{w.mutex};
+            ++collect_sleeps;
+            if (w.changed.wait_for(lock, std::chrono::microseconds(200), [&] { return w.epoch.load() != epoch; })) {
+                ++collect_woken;
+            }
         } else if (!JobSpinLegacy()) { // this pass parked a job and found nothing else: only parked jobs are left
             bool free = false;
             if (watching || g_blocked_watch.compare_exchange_strong(free, true, std::memory_order_acq_rel)) {
@@ -1409,7 +1507,8 @@ nlohmann::json Report() {
                       {"submit_skipped", job_submit_skipped.load()}, {"runs", job_runs.load()}, {"runs_raised", job_runs_raised.load()},
                       {"pool_waits", job_pool_waits.load()}, {"verify", VerifyOn("jobs")}, {"verify_same", jv_same.load()}, {"verify_differ", jv_differ.load()},
                       {"verify_first", [] { std::scoped_lock lock(jv_lock); return jv_first; }()}}},
-            {"workers", {{"threads", worker_threads.load()}, {"jobs", worker_jobs.load()}, {"blocked", worker_blocked.load()}, {"idles", worker_idles.load()},
+            {"workers", {{"query_wake", query_wake.load()}, {"collect_retries", collect_retries.load()}, {"collect_cpu_ns", collect_cpu_ns.load()},
+                         {"collect_sleeps", collect_sleeps.load()}, {"collect_woken", collect_woken.load()}, {"threads", worker_threads.load()}, {"jobs", worker_jobs.load()}, {"blocked", worker_blocked.load()}, {"idles", worker_idles.load()},
                          {"exits", worker_exits.load()}, {"watch_takes", c_watch_takes.load()}, {"blocked_sleeps", c_blocked_sleeps.load()},
                          {"watch_wakes", c_watch_wakes.load()}, {"legacy_spin", JobSpinLegacy()}}},
             {"job_times", [] {

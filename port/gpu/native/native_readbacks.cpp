@@ -214,6 +214,7 @@ void ReleaseRef32(u64 object) {
 }
 /// One family's table at one recording: its groups, each with one reference of ours (given back when the copy goes, on the guest thread that drops it last).
 struct TableCopy {
+    u32 trace_seq = 0;
     u64 recording = 0; ///< the number of the submit that carried the records (0 until submitted)
     std::vector<u64> groups;
     TableCopy() = default;
@@ -447,6 +448,10 @@ void ReaderBody(u64 rd, u64 frame, Sink& sink, StackMirror& stack) {
             const u64 records = Map(R<u64>(rd + 0x27a0));
             u32 n = 0;
             const u32 count = R<u32>(counter);
+            if (!sink.dry && Core::QueryTrace::On()) {
+                const auto& copy = copies.copy[1];
+                Core::QueryTrace::NoteBoxRead(frame, copy ? copy->trace_seq : 0, copy ? copy->recording : 0, count);
+            }
             if (count != 0) {
                 n = count < 0x2000 ? count : 0x2000;
                 Call1(0x01ce58e0, table);
@@ -464,6 +469,9 @@ void ReaderBody(u64 rd, u64 frame, Sink& sink, StackMirror& stack) {
                     const u64 object = GroupObject(group + 0x28, group + 0x30, word >> 16);
                     const u64 filter = R<u64>(group + 0x40);
                     const bool kept = filter == 0 || (object != 0 && reinterpret_cast<s32(PS4_SYSV_ABI*)(u64, u32)>(filter)(object, word & 0xffff) != 0);
+                    if (!sink.dry && Core::QueryTrace::On()) {
+                        Core::QueryTrace::NoteBoxHit(group, object, filter, key >> 16, word >> 16, kept);
+                    }
                     if (kept) {
                         u8 entry[0xc0];
                         std::memcpy(entry, reinterpret_cast<const void*>(record), 0x80);
@@ -473,6 +481,9 @@ void ReaderBody(u64 rd, u64 frame, Sink& sink, StackMirror& stack) {
                         std::memcpy(entry + 0xac, stack.keep, 0xc);
                         std::memset(entry + 0xb8, 0, 8);
                         sink.Append(group + 0x48, entry, 0xc0, 0x5555);
+                        if (!sink.dry && Core::QueryTrace::On()) {
+                            Core::QueryTrace::NoteAppend(group, object, R<u32>(group + 0x50), entry);
+                        }
                         sr_boxes_kept.fetch_add(1, std::memory_order_relaxed);
                     }
                     Unlock(group + 0x24);
@@ -668,6 +679,7 @@ void NoteRecordingSubmitted() {
         for (u32 f = 0; f < Families; ++f) {
             if (copies.pending[f] != nullptr) {
                 copies.pending[f]->recording = copies.submits;
+                copies.pending[f]->trace_seq = Core::QueryTrace::CurrentSubmit();
                 old[f] = std::move(copies.submitted[f]);
                 copies.submitted[f] = std::move(copies.pending[f]);
             }
@@ -687,6 +699,7 @@ u64 PS4_SYSV_ABI StagingReader(u64 device, u64 frame, u64, u64, u64, u64, u64, u
     }
     Sink sink;
     ReaderBody(device, frame, sink, mirror);
+    if (Core::QueryTrace::On()) Core::QueryTrace::NoteReaderEnd();
     sr_calls.fetch_add(1, std::memory_order_relaxed);
     return 1;
 }
@@ -1188,8 +1201,29 @@ nlohmann::json ComputeReport(const ComputeReadbackStats& stats) {
 
 } // namespace
 
+// Trace-only observers at two direct users of the decoded 0xc0-byte
+// records. Both test group+0x50 before accessing the list at +0x48.
+static void ObserveGroup(u64 site, u64 group) {
+    const u32 n = R<u32>(group + 0x50);
+    Core::QueryTrace::NoteConsumer(site, group, n, n ? R<const u8*>(group + 0x48) : nullptr);
+}
+static u64 PS4_SYSV_ABI QueryTriangleUse(GuestHooks::MidContext* c) {
+    ObserveGroup(0x0128c100, c->rsi);
+    return 0;
+}
+static u64 PS4_SYSV_ABI QueryMoveUse(GuestHooks::MidContext* c) {
+    ObserveGroup(0x017da465, R<u64>(c->r13 + 0x25a8));
+    return 0;
+}
+
 u64 FindHandler(const char* name) {
     const std::string_view n{name};
+    if (n == "query_triangle_use") {
+        return reinterpret_cast<u64>(&QueryTriangleUse);
+    }
+    if (n == "query_move_use") {
+        return reinterpret_cast<u64>(&QueryMoveUse);
+    }
     if (n == "readback_compute_flipped") {
         return reinterpret_cast<u64>(&ReadbackImageFlipped);
     }

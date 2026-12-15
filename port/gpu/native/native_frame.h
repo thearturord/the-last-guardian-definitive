@@ -13,6 +13,12 @@ struct MidContext;
 
 namespace Core::NativeFrame {
 
+u64 MainFrameCount();
+void SetQueryWake(bool enabled, bool reset);
+/// C7c: blocked-job sleep (one watcher re-picks parked jobs, the others sleep) live; reset: back to TLG_JOB_BLOCKED_SLEEP
+void SetJobSleep(bool enabled, bool reset);
+void NotifyQueryLabel(u64 address);
+
 /// A16a, the task graph run (ghidra 0x01e4b3d0, rdi = the task manager, esi / edx = two flags passed to every task's run): every node reset (state + 0x80,
 /// and + 0x24 "ran" unless the second flag is set) and announced (0x01e4a5d0); then the ready list (+ 0x68 / + 0x70, linked by + 0x90) is run one node at a
 /// time (0x01e4a6f0 marks it running, its run slot + 0x30 unless it already ran, done state 4, its dependants released 0x01e4a8a0, a node without flags

@@ -30,6 +30,7 @@
 #include "native/native_timeline.h"
 #include "native/native_prof.h"
 #include "native/native_hooks.h"
+#include "native/native_query_trace.h"
 #include "native/native_draw.h"
 #include "native/native_test_delay.h"
 #include "core/memory.h"
@@ -750,6 +751,12 @@ void InstallForEboot(VAddr base, u64 image_size, bool game_only) {
     nlohmann::json config;
     try {
         config = nlohmann::json::parse(text);
+        if (!QueryTrace::On() && config.contains("hooks")) {
+            auto& hooks = config.at("hooks");
+            hooks.erase(std::remove_if(hooks.begin(), hooks.end(), [](const auto& h) {
+                return h.value("query_trace_only", false);
+            }), hooks.end());
+        }
     } catch (const std::exception& e) {
         TLG_LOG(HOOK, Error, "guest hooks: cannot read {}: {}", source, e.what());
         return;

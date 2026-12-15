@@ -48,13 +48,6 @@ u64 Ghidra(u64 runtime) {
     const u64 base = GuestHooks::EbootBase();
     return base != 0 && runtime >= base && runtime < base + 0x4000000 ? runtime - base + 0x1000000 : runtime;
 }
-u32 Tid() {
-#ifdef _WIN32
-    return static_cast<u32>(GetCurrentThreadId());
-#else
-    return 0;
-#endif
-}
 bool Plausible(u64 p) {
     return p >= 0x10000 && p < (1ull << 40) && (p & 7) == 0;
 }
@@ -103,7 +96,7 @@ s32 Insert(u64 node) { // manager thread only
 std::array<std::atomic<u64>, MaxNodes> disp_t{}, job_t{}, body_t{}, done_t{};
 std::array<std::atomic<u32>, MaxNodes> done_tid{};
 std::array<std::vector<u32>, MaxNodes> deps_now; // the runtime prerequisites at the last dispatch (manager thread)
-std::atomic<u32> manager_tid{0};
+std::atomic<u32> manager_tid{0}, last_job_tid{0}, last_inline_tid{0};
 
 struct Series {
     std::vector<u32> v;
@@ -189,7 +182,7 @@ void CloseFrame() {
             last[b] = a;
             Edge& e = edges[{b, static_cast<u32>(a)}];
             ++e.frames;
-            if (done_tid[a].load() != manager_tid.load()) {
+            if (const u32 tid = done_tid[a].load(); tid != 0 && tid != manager_tid.load()) {
                 ++e.worker;
             }
             if (d < best) {
@@ -317,6 +310,8 @@ nlohmann::json Endpoint(const DebugServer::Params& p) {
     j["missing_done"] = missing_done;
     j["dispatched_before_done"] = late_dispatch;
     j["manager_tid"] = manager_tid.load();
+    j["last_job_done_tid"] = last_job_tid.load();
+    j["last_manager_observed_tid"] = last_inline_tid.load();
     j["poll_expected"] = fmt::format("{:#x}", PollSiteExpected);
     for (const auto& [k, c] : poll_sites) {
         j["poll_sites"].push_back({{"manager", fmt::format("{:#x}", k.first)}, {"ret", fmt::format("{:#x}", k.second)}, {"calls", c}});
@@ -410,7 +405,7 @@ u64 PS4_SYSV_ABI RunHook(u64 manager, u64, u64, u64, u64, u64, u64, u64) {
     RegisterEndpoint();
     std::lock_guard lock(stats_lock);
     ++runs;
-    manager_tid.store(Tid());
+    manager_tid.store(FrameTimeline::ThreadId());
     (void)manager;
     return 0;
 }
@@ -473,7 +468,8 @@ void OnDispatch(u64 node, u64 ret) {
                 if (done_t[a].load() == 0 && Finished(dep)) {
                     // done without a job of ours seeing it (a node with no jobs): the first sight is now, on the manager
                     SetOnce(done_t[a], now);
-                    done_tid[a].store(Tid());
+                    done_tid[a].store(FrameTimeline::ThreadId());
+                    last_inline_tid.store(FrameTimeline::ThreadId());
                 }
             }
         }
@@ -513,7 +509,8 @@ void OnJobEnd(u64 owner) {
     }
     u64 zero = 0;
     if (done_t[i].compare_exchange_strong(zero, FrameTimeline::Now())) {
-        done_tid[i].store(Tid());
+        done_tid[i].store(FrameTimeline::ThreadId());
+        last_job_tid.store(FrameTimeline::ThreadId());
         done_marks.fetch_add(1, std::memory_order_relaxed);
     }
 }

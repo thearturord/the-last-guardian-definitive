@@ -240,7 +240,7 @@ u64 PS4_SYSV_ABI FrameStart(GuestHooks::MidContext* c) {
         return 0;
     }
     const u64 rd = c->r15, frame = c->rsi, sp = c->rsp;
-    Core::QueryTrace::NoteBeginRecording(); // query round trip trace (TLG_QUERY_TRACE=1, off)
+    Core::QueryTrace::NoteBeginRecording(frame); // query round trip trace (TLG_QUERY_TRACE=1, off)
     const u64 async_ctx = R<u64>(R<u64>(R<u64>(Global(RenderDevice)) + 0x2c8) + 0x30258);
     W<u64>(sp + 0x78, async_ctx);
     const u64 pending = rd + 0x2a8;
@@ -266,7 +266,9 @@ u64 PS4_SYSV_ABI FrameStart(GuestHooks::MidContext* c) {
     }
     Unlock(rd + 0x2bc);
     W<u64>(sp + 0xb0, frame);
+    if (Core::QueryTrace::On()) Core::QueryTrace::SetSkinPass(true);
     reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u32)>(Global(SkinningCompute))(rd + 0x1ce0, frame, 1);
+    if (Core::QueryTrace::On()) Core::QueryTrace::SetSkinPass(false);
     c->r14 = frame;
     c->r15 = rd;
     b1_frames.fetch_add(1, std::memory_order_relaxed);
@@ -625,6 +627,11 @@ u64 PS4_SYSV_ABI BoxGroup(GuestHooks::MidContext* c) {
                     b3_boxes.fetch_add(boxes, std::memory_order_relaxed);
                 }
                 BoxEntryDispatches(rd, entry, e, first, total, [&](const BoxDispatch& d, bool skinned) {
+                    if (Core::QueryTrace::On()) {
+                        u32 m;
+                        std::memcpy(&m, d.constants + 24, sizeof(m));
+                        Core::QueryTrace::NoteBoxInput(entry, R<u64>(R<u64>(entry + 0x28) + 8ull * m), R<u64>(entry + 0x40), e, m, d.views[0], d.views[1]);
+                    }
                     std::memcpy(reinterpret_cast<void*>(rd + 0x2720), d.constants, sizeof(d.constants));
                     UpdateBuffer(ctx, R<u64>(rd + 0x2780), rd + 0x2720);
                     std::memcpy(reinterpret_cast<void*>(sp + 0x140), d.views, sizeof(d.views));
@@ -995,9 +1002,9 @@ u64 PS4_SYSV_ABI Finish(GuestHooks::MidContext* c) {
     }
     // issue 295: the table copies of this recording belong to the records the reader reads after this submit's label. Noted before the submit: the label still
     // says "pending" (the reader set it after its last read), so no read can pass it before this unit is done.
-    NativeReadbacks::NoteRecordingSubmitted();
     const u32 trace_seq = Core::QueryTrace::NoteB5(); // query round trip trace (TLG_QUERY_TRACE=1, off): this unit's submit is made on this thread now
     Core::QueryTrace::SetSubmit(trace_seq);
+    NativeReadbacks::NoteRecordingSubmitted();
     reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64)>(Global(0x02472ed0))(c->r13, R<u64>(rd + 0x2c0)); // the async queue submit, its label word gets 0x11
     Core::QueryTrace::SetSubmit(0);
     W<u8>(Global(0x067d6b20), 1);

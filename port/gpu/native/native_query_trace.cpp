@@ -9,8 +9,11 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <mutex>
+#include <unordered_map>
+#include "native/native_frame.h"
 #include <thread>
 #include <utility>
 #include <vector>
@@ -37,10 +40,53 @@ struct Slot {
 };
 std::array<Slot, Ring> slots;
 std::atomic<u32> next_seq{0}, last_label_seq{0};
-std::atomic<u64> last_request{0}, last_pickup{0}, last_collect{0};
+// Observations only. Never dereference a saved guest address. A frame
+// can be reused, so consume each producer token at most once.
+struct RequestToken {
+    u64 id = 0, tick = 0, time = 0;
+};
+struct SkinBinding {
+    u64 request = 0, address = 0, offset = 0, bytes = 0, time = 0;
+};
+thread_local bool skin_pass = false;
+thread_local std::unordered_map<u64, SkinBinding> skin_outputs;
+struct BoxInput {
+    u64 group, object, filter, current, previous;
+    u32 g, m;
+    SkinBinding now, prior;
+};
+struct Recording {
+    u32 seq = 0;
+    u64 frame = 0, pickup = 0, b3 = 0;
+    RequestToken request;
+    std::vector<BoxInput> inputs;
+};
+std::unordered_map<u64, RequestToken> requests;
+std::unordered_map<u64, u64> jobs;
+std::array<Recording, Ring> recordings;
+thread_local Recording recording, reading;
+thread_local u32 reader_seq = 0;
+thread_local u64 checked = 0, changed = 0, missing = 0;
+thread_local bool first_hit = false;
+std::array<std::pair<u64, u32>, 8192> segments{};
+u64 request_id = 0, unpicked = 0, unmatched = 0, matched = 0, reused = 0, empty = 0;
+u64 inputs_checked = 0, inputs_changed = 0, inputs_missing = 0, segment_count = 0, routed = 0;
+nlohmann::json example, route_example, use_example;
+struct Decoded {
+    u64 object = 0, time = 0, tick = 0, generation = 0;
+    u32 producer = 0, reader = 0, count = 0;
+    std::array<u8, 0x80> geometry{};
+    std::array<u8, 12> ids{};
+};
+thread_local std::unordered_map<u64, Decoded> appended;
+thread_local u64 read_generation = 0;
+std::unordered_map<u64, Decoded> published;
+u64 used = 0, different = 0, unknown_use = 0, empty_use = 0;
+std::vector<s64> use_delay;
+std::atomic<u64> last_pickup{0};
 thread_local u32 t_submit = 0;
 thread_local u64 t_enter = 0, t_enter_collect = 0;
-thread_local u32 t_enter_seq = 0;
+thread_local u64 collect_start = 0;
 
 Slot* SlotOf(u32 seq) {
     if (seq == 0) {
@@ -81,14 +127,16 @@ constexpr u64 GpuRing = 4096;
 struct GpuRow {
     u64 value = 0, begin = 0, end = 0;
 };
+std::array<std::pair<u64, u64>, GpuRing> queue_submits;
 std::array<GpuRow, GpuRing> gpu_rows; // stats_mutex
 struct Finalize {
     u32 seq;
     u64 value, submitted, label;
 };
 std::deque<Finalize> to_finalize; // stats_mutex
-std::array<std::vector<s64>, 5> gpu_samples; // stats_mutex
-constexpr const char* GpuNames[5] = {"gpu_submitted_to_begin", "gpu_begin_to_end (own)", "gpu_prev_end_to_begin", "gpu_end_to_label", "gpu_prev_end_minus_submitted"};
+std::array<std::vector<s64>, 7> gpu_samples; // stats_mutex
+constexpr const char* GpuNames[7] = {"gpu_submitted_to_begin", "gpu_begin_to_end (own)", "gpu_prev_end_to_begin", "gpu_end_to_label", "gpu_prev_end_minus_submitted",
+    "queue_return_to_gpu_begin", "resolver_done_to_queue_return"};
 u64 gpu_finalized = 0, gpu_dropped = 0;
 // the query unit's submission content, summed over units (stats_mutex)
 u64 content_units = 0, content_foreign = 0, content_waits = 0, content_signals = 0;
@@ -144,10 +192,21 @@ nlohmann::json Endpoint(const DebugServer::Params& p) {
         gpu_finalized = gpu_dropped = 0;
         content_units = content_foreign = content_waits = content_signals = 0;
         content_kind.fill(0);
+        unpicked = unmatched = matched = reused = empty = 0;
+        inputs_checked = inputs_changed = inputs_missing = segment_count = routed = 0;
+        example = route_example = use_example = nullptr;
+        used = different = unknown_use = empty_use = 0;
+        use_delay.clear();
         return {{"reset", true}};
     }
     nlohmann::json j;
     j["on"] = On();
+    j["delivery"] = {{"unpicked", unpicked}, {"unmatched_pickup", unmatched}, {"matched_pickup", matched},
+                     {"retained_reads", reused}, {"empty", empty}, {"checked", inputs_checked}, {"changed", inputs_changed},
+                     {"missing", inputs_missing}, {"segments", segment_count}, {"routed", routed},
+                     {"first_hit", example}, {"route", route_example}};
+    j["consumers"] = {{"first", use_example}, {"matched", used}, {"different", different}, {"unknown", unknown_use},
+                      {"empty", empty_use}, {"append_to_use", Stats(use_delay)}};
     j["units"] = next_seq.load();
     j["closed"] = closed;
     j["incomplete"] = incomplete;
@@ -247,6 +306,16 @@ void FinalizeLocked() {
             add(3, static_cast<s64>(f.label) - static_cast<s64>(own.end));
         }
         add(4, static_cast<s64>(prev.end) - static_cast<s64>(f.submitted));
+        const auto [v, returned] = queue_submits[f.value % GpuRing];
+        if (v == f.value) {
+            add(5, static_cast<s64>(own.begin) - static_cast<s64>(returned));
+            add(6, static_cast<s64>(returned) - static_cast<s64>(f.submitted));
+            if (example.is_object() && example["producer"] == f.seq) {
+                example["queue_return_ns"] = returned;
+                example["gpu_begin_ns"] = own.begin;
+                example["gpu_end_ns"] = own.end;
+            }
+        }
         ++gpu_finalized;
     }
 }
@@ -257,22 +326,71 @@ bool On() {
     static const bool on = [] { const char* e = std::getenv("TLG_QUERY_TRACE"); return e != nullptr && e[0] == '1'; }();
     return on;
 }
-void NoteRequest() {
-    if (On()) {
-        const u64 now = Now();
-        last_request.store(now, std::memory_order_relaxed);
-        if (const u64 p = last_pickup.load(std::memory_order_relaxed); p != 0) {
-            std::scoped_lock lock{stats_mutex};
-            if (pickup_to_request.size() < MaxSamples) {
-                pickup_to_request.push_back(static_cast<s64>(now) - static_cast<s64>(p));
-            }
-        }
+void NoteRequest(u64 frame) {
+    if (!On()) return;
+    const u64 now = Now();
+    std::scoped_lock lock{stats_mutex};
+    if (requests.size() >= Ring) requests.clear();
+    if (requests.contains(frame)) ++unpicked;
+    requests[frame] = {++request_id, NativeFrame::MainFrameCount(), now};
+    if (const u64 p = last_pickup.load(); p && pickup_to_request.size() < MaxSamples) {
+        pickup_to_request.push_back(static_cast<s64>(now) - static_cast<s64>(p));
     }
 }
-void NoteBeginRecording() {
-    if (On()) {
-        RegisterEndpoint();
-        last_pickup.store(Now(), std::memory_order_relaxed);
+void NoteBeginRecording(u64 frame) {
+    if (!On()) return;
+    RegisterEndpoint();
+    recording = {};
+    recording.frame = frame;
+    recording.pickup = Now();
+    last_pickup.store(recording.pickup);
+    std::scoped_lock lock{stats_mutex};
+    if (auto token = requests.extract(frame); token && token.mapped().time <= recording.pickup) {
+        recording.request = token.mapped();
+        ++matched;
+    } else {
+        ++unmatched;
+    }
+}
+void SetSkinPass(bool active) {
+    skin_pass = active;
+    if (active && skin_outputs.size() > 4096) skin_outputs.clear();
+}
+void NoteSkinOutput(u64 buffer, u64 address, u64 offset, u64 bytes) {
+    if (skin_pass) skin_outputs[buffer] = {recording.request.id, address, offset, bytes, Now()};
+}
+// A bound writable range is evidence of a candidate producer. Do not
+// infer an allocation lifetime or completion from the view address alone.
+static SkinBinding LastSkinBinding(u64 view) {
+    if (!view) return {};
+    u64 buffer;
+    std::memcpy(&buffer, reinterpret_cast<const void*>(view + 0x30), sizeof(buffer));
+    const auto it = skin_outputs.find(buffer);
+    if (!buffer || it == skin_outputs.end()) return {};
+    u64 address;
+    std::memcpy(&address, reinterpret_cast<const void*>(buffer + 0x30), sizeof(address));
+    return address == it->second.address ? it->second : SkinBinding{};
+}
+void NoteBoxInput(u64 group, u64 mesh, u64 filter, u32 g, u32 m, u64 current, u64 previous) {
+    if (!recording.b3) recording.b3 = Now();
+    recording.inputs.push_back({group, mesh, filter, current, previous, g, m, LastSkinBinding(current), LastSkinBinding(previous)});
+}
+void NoteQueueSubmit(u64 value) {
+    const u64 time = Now();
+    std::scoped_lock lock{stats_mutex};
+    queue_submits[value % GpuRing] = {value, time};
+}
+void NoteSegment(u32 seq, u64 value) {
+    std::scoped_lock lock{stats_mutex};
+    segments[value % segments.size()] = {value, seq};
+    ++segment_count;
+}
+void NoteRoute(u64 value, u64 compute) {
+    std::scoped_lock lock{stats_mutex};
+    const auto [v, seq] = segments[value % segments.size()];
+    if (v == value && seq) {
+        ++routed;
+        route_example = {{"seq", seq}, {"graphics", value}, {"compute", compute}};
     }
 }
 u32 NoteB5() {
@@ -285,8 +403,15 @@ u32 NoteB5() {
     for (auto& x : s.t) {
         x.store(0, std::memory_order_relaxed);
     }
-    s.t[Request].store(last_request.load(std::memory_order_relaxed), std::memory_order_relaxed);
-    s.t[Pickup].store(last_pickup.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    s.value.store(0);
+    s.label_unit.store(0);
+    s.t[Request].store(recording.request.time);
+    s.t[Pickup].store(recording.pickup);
+    {
+        std::scoped_lock lock{stats_mutex};
+        recording.seq = seq;
+        recordings[seq % Ring] = std::move(recording);
+    }
     s.t[B5].store(now, std::memory_order_relaxed);
     s.seq.store(seq, std::memory_order_release);
     return seq;
@@ -327,18 +452,24 @@ void NoteLabel(u32 seq) {
     Set(seq, Label, Now());
     last_label_seq.store(seq, std::memory_order_release);
 }
-void NoteCollectMade() {
-    if (On()) {
-        last_collect.store(Now(), std::memory_order_relaxed);
-    }
+void NoteCollectMade(u64 job) {
+    if (!On()) return;
+    std::scoped_lock lock{stats_mutex};
+    if (jobs.size() >= Ring) jobs.clear();
+    jobs[job] = Now();
+}
+void NoteCollectRun(u64 job) {
+    std::scoped_lock lock{stats_mutex};
+    auto token = jobs.extract(job);
+    collect_start = token ? token.mapped() : 0;
 }
 void NoteReaderEnter() {
     if (!On()) {
         return;
     }
     t_enter = Now();
-    t_enter_collect = last_collect.load(std::memory_order_relaxed);
-    t_enter_seq = last_label_seq.load(std::memory_order_acquire);
+    t_enter_collect = std::exchange(collect_start, 0);
+    reader_seq = 0;
 }
 void NoteReaderRead(u64 consumed_unit) {
     if (!On() || t_enter == 0) {
@@ -349,9 +480,10 @@ void NoteReaderRead(u64 consumed_unit) {
     // explicit: the B5 unit whose label unit number is the one the label's newest unit has now
     u32 seq = 0;
     if (consumed_unit != 0) {
-        for (u32 back = 0; back < 64 && guessed > back; ++back) {
-            if (Slot* sl = SlotOf(guessed - back); sl != nullptr && sl->label_unit.load(std::memory_order_relaxed) == consumed_unit) {
-                seq = guessed - back;
+        const u32 newest = next_seq.load();
+        for (u32 back = 0; back < Ring && newest > back; ++back) {
+            if (Slot* sl = SlotOf(newest - back); sl != nullptr && sl->label_unit.load(std::memory_order_relaxed) == consumed_unit) {
+                seq = newest - back;
                 break;
             }
         }
@@ -367,13 +499,131 @@ void NoteReaderRead(u64 consumed_unit) {
         }
     }
     if (seq == 0) {
-        seq = guessed;
+        t_enter = 0;
+        return;
     }
+    reader_seq = seq;
     Set(seq, CollectMade, t_enter_collect);
     Set(seq, Enter, t_enter);
     Set(seq, Read, now);
     Close(seq);
     t_enter = 0;
+}
+void NoteBoxRead(u64 frame, u32 producer, u64 generation, u32 count) {
+    std::scoped_lock lock{stats_mutex};
+    read_generation = generation;
+    if (!count) ++empty;
+    if (producer && reader_seq && producer != reader_seq) ++reused;
+    const Recording& r = recordings[producer % Ring];
+    reading = producer && r.seq == producer ? r : Recording{};
+    first_hit = count && example.is_null() && reading.seq && reader_seq;
+    if (first_hit) {
+        example = {{"request_id", r.request.id}, {"request_frame", r.request.tick}, {"reader_frame", NativeFrame::MainFrameCount()},
+                   {"producer", producer}, {"reader", reader_seq}, {"generation", generation}, {"count", count},
+                   {"recording_data", r.frame}, {"reader_data", frame}, {"b3_ns", r.b3}};
+        if (Slot* slot = SlotOf(producer)) {
+            example["label_unit"] = slot->label_unit.load();
+            example["value"] = slot->value.load();
+            for (u32 k = 0; k < Steps; ++k) example[StepNames[k]] = slot->t[k].load();
+        }
+    }
+}
+void NoteBoxHit(u64 group, u64 object, u64 filter, u32 g, u32 m, bool kept) {
+    const auto& inputs = reading.inputs;
+    auto it = std::find_if(inputs.begin(), inputs.end(), [&](const BoxInput& x) { return x.g == g && x.m == m; });
+    if (it == inputs.end()) {
+        ++missing;
+    } else {
+        ++checked;
+        if (it->group != group || it->object != object || it->filter != filter) ++changed;
+    }
+    if (first_hit) {
+        first_hit = false;
+        std::scoped_lock lock{stats_mutex};
+        if (example.is_null()) return;
+        example["decoded"] = {{"time_ns", Now()}, {"group", group}, {"object", object}, {"filter", filter},
+                              {"g", g}, {"m", m}, {"kept", kept}};
+        if (it != inputs.end()) {
+            example["views"] = {it->current, it->previous};
+            example["skin_requests"] = {it->now.request, it->prior.request};
+        }
+    }
+}
+void NoteAppend(u64 group, u64 object, u32 count, const u8* entry) {
+    auto& d = appended[group];
+    if (count == 1) {
+        d.object = object;
+        d.time = Now();
+        d.tick = NativeFrame::MainFrameCount();
+        d.producer = reading.seq;
+        d.reader = reader_seq;
+        d.generation = read_generation;
+        std::memcpy(d.geometry.data(), entry, d.geometry.size());
+        std::memcpy(d.ids.data(), entry + 0xa0, d.ids.size());
+    }
+    d.count = count;
+}
+
+void NoteConsumer(u64 site, u64 group, u32 count, const u8* first) {
+    const u64 now = Now();
+    std::scoped_lock lock{stats_mutex};
+    if (!count) {
+        ++empty_use;
+        return;
+    }
+    const auto it = published.find(group);
+    if (it == published.end() || !it->second.producer || !it->second.reader || !first) {
+        ++unknown_use;
+        return;
+    }
+    const auto& d = it->second;
+    if (d.count != count || std::memcmp(first, d.geometry.data(), d.geometry.size()) ||
+        std::memcmp(first + 0xa0, d.ids.data(), d.ids.size())) {
+        ++different;
+        return;
+    }
+    ++used;
+    if (use_delay.size() < MaxSamples) use_delay.push_back(static_cast<s64>(now) - static_cast<s64>(d.time));
+    if (use_example.is_null()) {
+        const auto& r = recordings[d.producer % Ring];
+        use_example = {{"site", site}, {"group", group}, {"object", d.object}, {"count", count},
+                       {"producer", d.producer}, {"reader", d.reader}, {"generation", d.generation},
+                       {"decoded_frame", d.tick}, {"use_frame", NativeFrame::MainFrameCount()},
+                       {"append_ns", d.time}, {"use_ns", now}};
+        if (r.seq == d.producer) {
+            use_example["request_id"] = r.request.id;
+            use_example["request_frame"] = r.request.tick;
+            use_example["pickup_ns"] = r.pickup;
+            use_example["b3_ns"] = r.b3;
+            u32 index;
+            std::memcpy(&index, d.ids.data(), sizeof(index));
+            for (const auto& x : r.inputs) {
+                if (x.group == group && x.m == index && x.object == d.object) {
+                    use_example["views"] = {x.current, x.previous};
+                    for (const auto& b : {x.now, x.prior}) {
+                        use_example["skin_bindings"].push_back({{"request", b.request}, {"address", b.address},
+                                                               {"offset", b.offset}, {"bytes", b.bytes}, {"time_ns", b.time}});
+                    }
+                    break;
+                }
+            }
+        }
+        if (const Slot* slot = SlotOf(d.producer)) {
+            use_example["label_unit"] = slot->label_unit.load();
+            use_example["value"] = slot->value.load();
+            for (u32 k = 0; k < Steps; ++k) use_example[StepNames[k]] = slot->t[k].load();
+        }
+    }
+}
+
+void NoteReaderEnd() {
+    std::scoped_lock lock{stats_mutex};
+    published.swap(appended);
+    appended.clear();
+    inputs_checked += std::exchange(checked, 0);
+    inputs_changed += std::exchange(changed, 0);
+    inputs_missing += std::exchange(missing, 0);
+    reader_seq = 0;
 }
 void NoteLabelUnit(u64 unit) {
     if (Slot* sl = SlotOf(t_submit)) {

@@ -1,6 +1,9 @@
 ﻿// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
 #include <algorithm>
 #include <optional>
 #include <array>
@@ -59,6 +62,7 @@
 #include "native/native_a18_phantom.h"
 #include "native/native_physics.h"
 #include "native/native_physics_delay.h"
+#include "native/native_systems.h"
 #include "native/native_graph_census.h"
 #include "native/native_physics_trico.h"
 #include "native/native_render_scene.h"
@@ -9311,6 +9315,7 @@ std::array<FrameEntry, 8> frames{};
 std::map<std::string, u64> by_path;
 u64 registrations = 0, late = 0, last_alt = ~0ull, begins = 0, begins_alt = 0, begins_current = 0, last_begin_frame = 0, begin_frame_changes = 0;
 std::map<u64, u32> late_logged; ///< per producer, the late registrations logged in full (20 each)
+thread_local u64 t_task_vtable = 0; ///< the vtable (Ghidra address) of the task object whose job last started on this thread (K2TaskObject)
 std::atomic<u32> last_event{0}; ///< the last of: 1 AnimationTick started, 2 query frame data reset, 3 its BeginRecording
 std::map<std::string, u64> trico_after; ///< Trico registrations by the last event before them
 std::atomic<u64> trico_regs{0};
@@ -9395,9 +9400,37 @@ void Registered(char table, u64 table_base, u64 group, u64 ret) {
     const char* path = frame == current ? "current" : frame == alt ? "alternate" : "other";
     FrameEntry& e = Entry(frame);
     const u64 producer = ret - ImageBase() + 0x1000000;
+    // a caller outside the game's code is the port's own native code: named by its symbol and offset (dladdr), not as a wrong guest address
+    std::string who = fmt::format("{:#x}", producer);
+#ifndef _WIN32
+    if (ret - ImageBase() >= 0x2000000) {
+        Dl_info info{};
+        if (dladdr(reinterpret_cast<void*>(ret), &info) != 0 && info.dli_sname != nullptr) {
+            who = fmt::format("{}+{:#x}", info.dli_sname, ret - reinterpret_cast<u64>(info.dli_saddr));
+        } else if (info.dli_fbase != nullptr) {
+            who = fmt::format("host+{:#x}", ret - reinterpret_cast<u64>(info.dli_fbase));
+        }
+    }
+#endif
     ++registrations;
     ++e.regs;
-    ++by_path[fmt::format("{} {:#x} {}{}", table, producer, path, e.begins_since_reset != 0 ? " LATE" : "")];
+    static const char* const event_names[] = {"-", "after AnimationTick start", "after reset", "after BeginRecording"};
+    const u32 last_ev = last_event.load(std::memory_order_relaxed);
+    ++by_path[fmt::format("{} {} {}{} ({}{}{})", table, who, path, e.begins_since_reset != 0 ? " LATE" : "", event_names[last_ev < 4 ? last_ev : 0],
+                          Core::NativePhysicsDelay::InDelayAnimPost() ? ", in DelayAnimPostPhysicsTick" : "",
+                          ret - ImageBase() >= 0x2000000 ? [&] {
+                              // the job's extension: its sync word (+ 0x8c), flags (+ 0x4c) and whether the query lock list (slot 19 + 0x58) holds it
+                              const u64 x = t_job_ext;
+                              if (!IsHeapPointer(x)) {
+                                  return fmt::format(", task vt {:#x}, no ext", t_task_vtable);
+                              }
+                              const u64 slot19 = Rd<u64>(Rd<u64>(ImageBase() + 0x6832568 - 0x1000000, 0), 0x98);
+                              bool listed = false;
+                              for (u32 i = 0; IsHeapPointer(slot19) && i < Rd<u32>(slot19, 0x60) && i < 64; ++i) {
+                                  listed |= Rd<u64>(Rd<u64>(slot19, 0x58), i * 8) == x;
+                              }
+                              return fmt::format(", task vt {:#x}, ext +0x8c {} +0x4c&0x42 {:#x} listed {}", t_task_vtable, Rd<u32>(x, 0x8c), Rd<u32>(x, 0x4c) & 0x42, listed);
+                          }() : std::string{})];
     if (e.begins_since_reset != 0 && late_logged[producer]++ < 20) {
         TLG_LOG(CP, Warn, "K2 census: LATE registration table {} producer {:#x} into {} frame data {:#x} (state {}, begins since its reset {}, group active {}), switch bit {}",
                 table, producer, path, frame, Rd<u32>(frame, 0x31ef8), e.begins_since_reset,
@@ -9405,6 +9438,18 @@ void Registered(char table, u64 table_base, u64 group, u64 ret) {
     }
     if (e.begins_since_reset != 0) {
         ++late;
+    }
+    if (table == 'C' && ret - ImageBase() >= 0x2000000 && Core::NativePhysicsDelay::InDelayAnimPost() == false && t_task_vtable == 0x26d54b8) {
+        // the port's Trico post-physics step (NativePhysicsTrico::AnimPost) in an AnimationTick job: the item query producer (K2 census, 2026-12-14)
+        static std::atomic<u64> native_trico{0};
+        if (trico_ext.load(std::memory_order_relaxed) == 0 && t_job_ext != 0) {
+            trico_ext.store(t_job_ext, std::memory_order_relaxed);
+        }
+        static const u64 trace_at = [] { const char* e = std::getenv("TLG_K2_TRACE_AT"); return e != nullptr ? std::strtoull(e, nullptr, 10) : 3000ull; }();
+        if (native_trico.fetch_add(1, std::memory_order_relaxed) == trace_at) {
+            trace_left.store(1500, std::memory_order_relaxed);
+        }
+        Trace(e.begins_since_reset != 0 ? "Trico item registration LATE (lock word)" : "Trico item registration (lock word)", IsHeapPointer(t_job_ext) ? Rd<u32>(t_job_ext, 0x8c) : 0xdead);
     }
     if (producer == 0x17d57e1) {
         if (trico_ext.load(std::memory_order_relaxed) == 0 && t_job_ext != 0) {
@@ -9736,6 +9781,7 @@ void AfterListCleared(u64 slot19) {
 
 /// Mid hook at 012532a0 in DelayPrepareTick, right after 017287c0 cleared the query lock list (r12 = slot 19): K2 lock list (default)
 u64 PS4_SYSV_ABI LockListRefill(Core::GuestHooks::MidContext* c) {
+    Guarded([&]() -> u64 { Core::NativeSystems::Sr2EdgeCycle(); return 0; }); // SR2 edge (default off)
     if (LockList::On() && IsHeapPointer(c->r12)) {
         Guarded([&]() -> u64 { LockList::AfterListCleared(c->r12); return 0; });
     }
@@ -10106,6 +10152,13 @@ u64 PS4_SYSV_ABI QueryCarryAfterReset(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
 
 /// Mid hook right after the scheduler ran a job's callback (01e4bb59, r12 = the job): the end of an AnimationTick module job (callback 01caa310, its object at job + 0x40)
 u64 PS4_SYSV_ABI AnimJobDone(Core::GuestHooks::MidContext* c) {
+    if (K2Census::On() && K2Census::t_job_ext != 0) {
+        if (K2Census::t_job_ext == K2Census::trico_ext.load(std::memory_order_relaxed)) {
+            K2Census::Trace("Trico's job done (lock word)", Rd<u32>(K2Census::t_job_ext, 0x8c));
+        }
+        K2Census::t_job_ext = 0;
+        K2Census::t_task_vtable = 0;
+    }
     if (LockList::On()) {
         LockList::t_ext = 0; // a job ended on this thread
     }
@@ -10176,6 +10229,9 @@ u64 PS4_SYSV_ABI AnimQueryRecording(Core::GuestHooks::MidContext* c) {
 }
 
 u64 PS4_SYSV_ABI K2TaskObject(Core::GuestHooks::MidContext* c) {
+    if (K2Census::On()) {
+        K2Census::t_task_vtable = IsHeapPointer(c->rdi) ? Rd<u64>(c->rdi, 0) - ImageBase() + 0x1000000 : 0; // diagnostics: the class of the task object this job runs
+    }
     if (LockList::On() && IsHeapPointer(c->rdi) && Rd<u64>(c->rdi, 0) - ImageBase() + 0x1000000 == 0x26d54b8) {
         LockList::t_ext = c->rdi;
     }

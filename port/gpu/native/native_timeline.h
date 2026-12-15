@@ -3,6 +3,9 @@
 
 #pragma once
 
+#ifdef __linux__
+#include <unistd.h>
+#endif
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -158,6 +161,9 @@ inline u64 ThreadCycles() {
 inline u32 ThreadId() {
 #ifdef _WIN32
     return GetCurrentThreadId();
+#elif defined(__linux__)
+    static thread_local const u32 tid = static_cast<u32>(::gettid());
+    return tid;
 #else
     return static_cast<u32>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
 #endif

@@ -301,6 +301,22 @@
       "expect": "554889e541574156"
     },
     {
+      "name": "QueryTriangleConsumer",
+      "ghidra": "0x128c100",
+      "mode": "mid",
+      "query_trace_only": true,
+      "handler": "query_triangle_use",
+      "expect": "554889e541574156"
+    },
+    {
+      "name": "QueryMoveConsumer",
+      "ghidra": "0x17da465",
+      "mode": "mid",
+      "query_trace_only": true,
+      "handler": "query_move_use",
+      "expect": "498b85a8250000"
+    },
+    {
       "name": "K2_TricoChain",
       "ghidra": "0x17d3f40",
       "mode": "mid",

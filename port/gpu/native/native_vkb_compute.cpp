@@ -44,6 +44,7 @@
 #include "native/native_coord.h"
 #include "native/native_vkb_stream.h"
 #include "native/native_test_delay.h"
+#include "native/native_query_trace.h"
 #include "native/native_vkb_util.h"
 #include "native/shadps4/shader_recompiler/backend/bindings.h"
 #include "native/shadps4/shader_recompiler/backend/spirv/emit_spirv.h"
@@ -1012,7 +1013,11 @@ void Record(u64 ctx, u64 shader, Variant& v, u32 x, u32 y, u32 z, u64 indirect_a
         if (bytes != 0 && src.kind == 1 && !v.info->buffers[index].is_written) {
             Core::TestDelay::TwinRead(9, Rd<u64>(buffer, 0x30) + offset, size); // stage 2 census: compute read-only buffer view
         }
-        return bytes != 0 && Core::Vkb::BufferOfObject(buffer, offset, size, w) && bind_window(index, Rd<u64>(buffer, 0x30) + offset, size, w);
+        const bool bound = bytes != 0 && Core::Vkb::BufferOfObject(buffer, offset, size, w) && bind_window(index, Rd<u64>(buffer, 0x30) + offset, size, w);
+        if (bound && v.async && v.info->buffers[index].is_written && Core::QueryTrace::On()) {
+            Core::QueryTrace::NoteSkinOutput(buffer, Rd<u64>(buffer, 0x30), offset, size);
+        }
+        return bound;
     };
     for (u32 i = 0; i < v.buffers.size(); ++i) {
         const Source& src = v.buffers[i];

@@ -3,6 +3,7 @@
 // decompile side by side; no decompiler output copied). Off with TLG_LEGACY_ENGINE_SYSTEMS=1, per part with TLG_SYSTEMS_OFF=cond,timer,
 // subtitle,animal.
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -17,6 +18,7 @@
 
 #include "native/native_c_path.h"
 #include "native/native_guest.h"
+#include "native/native_log.h"
 #include "native/native_systems.h"
 
 namespace Core::NativeSystems {
@@ -216,6 +218,96 @@ u64 PS4_SYSV_ABI FramerateLimitterTick(u64, u64, u64, u64, u64, u64, u64, u64) {
 
 namespace {
 std::atomic<u64> break_runs{0}, break_commands{0}, break_dropped{0};
+}
+
+// ----- SR2 (2026-12-15): Task:TricoPhysicsExtTick_AnimationPostPhysicsTick after Task:DelayPrepareTick -----
+namespace {
+const bool default_sr2_edge = [] { const char* e = std::getenv("TLG_SR2_EDGE"); return e != nullptr && e[0] == '1'; }();
+std::atomic<bool> sr2_want{default_sr2_edge};
+u64 sr2_prepare = 0, sr2_trico = 0; ///< the two task nodes the edge is on (DelayPrepareTick's thread only)
+bool sr2_installed = false;
+std::atomic<u64> sr2_adds{0}, sr2_removes{0}, sr2_refused_cycle{0}, sr2_missing_task{0}, sr2_cycles{0};
+bool StagedHas(u64 node, u64 dep) { // the node's staged prerequisites (+ 0x28, count + 0x30) hold dep
+    for (u32 i = 0; i < R<u32>(node + 0x30) && i < 256; ++i) {
+        if (R<u64>(R<u64>(node + 0x28) + 8ull * i) == dep) {
+            return true;
+        }
+    }
+    return false;
+}
+/// true when `target` is a prerequisite of `from`, directly or through others (active + 0x40 / + 0x48 and staged + 0x28 / + 0x30 lists):
+/// then the edge target -> from would close a cycle and the graph would never finish
+bool Reaches(u64 from, u64 target) {
+    std::vector<u64> todo{from}, seen;
+    while (!todo.empty() && seen.size() < 4096) {
+        const u64 n = todo.back();
+        todo.pop_back();
+        if (std::find(seen.begin(), seen.end(), n) != seen.end()) {
+            continue;
+        }
+        seen.push_back(n);
+        for (const u64 list : {n + 0x40, n + 0x28}) {
+            const u32 count = R<u32>(list + 8);
+            const u64 data = R<u64>(list);
+            for (u32 i = 0; data != 0 && i < count && i < 256; ++i) {
+                const u64 dep = R<u64>(data + 8ull * i);
+                if (dep == target) {
+                    return true;
+                }
+                if (dep != 0) {
+                    todo.push_back(dep);
+                }
+            }
+        }
+    }
+    return false;
+}
+} // namespace
+
+void SetSr2Edge(bool enabled, bool reset) {
+    sr2_want.store(reset ? default_sr2_edge : enabled);
+}
+
+void Sr2EdgeCycle() {
+    sr2_cycles.fetch_add(1, std::memory_order_relaxed);
+    const bool want = sr2_want.load(std::memory_order_relaxed);
+    if (!want && !sr2_installed) {
+        return;
+    }
+    const u64 prepare = TaskNamed(0x0253e5df, 0x15); // Task:DelayPrepareTick
+    const u64 trico = TaskNamed(0x0253dfc2, 0x31);   // Task:TricoPhysicsExtTick_AnimationPostPhysicsTick
+    if (prepare != sr2_prepare || trico != sr2_trico) { // a new graph (a load): whatever we added went with the old nodes
+        sr2_prepare = prepare, sr2_trico = trico;
+        sr2_installed = false;
+    }
+    if (prepare == 0 || trico == 0) {
+        sr2_missing_task.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (want && !StagedHas(trico, prepare)) {
+        if (Reaches(prepare, trico)) {
+            if (sr2_refused_cycle.fetch_add(1, std::memory_order_relaxed) == 0) {
+                TLG_LOG(CP, Warn, "SR2 edge refused: Trico's post-physics task is already a prerequisite of DelayPrepareTick (a cycle)");
+            }
+            return;
+        }
+        CallA(0x01e473b0, trico, prepare); // Task_AddDependency: staged, active from the next graph run
+        sr2_adds.fetch_add(1, std::memory_order_relaxed);
+        sr2_installed = true;
+    } else if (!want && sr2_installed) {
+        if (StagedHas(trico, prepare)) {
+            CallA(0x01e47530, trico, prepare); // Task_RemoveDependency
+            sr2_removes.fetch_add(1, std::memory_order_relaxed);
+        }
+        sr2_installed = false;
+    } else if (want) {
+        sr2_installed = true;
+    }
+}
+
+nlohmann::json Sr2EdgeReport() {
+    return {{"want", sr2_want.load()}, {"installed", sr2_installed}, {"adds", sr2_adds.load()}, {"removes", sr2_removes.load()},
+            {"refused_cycle", sr2_refused_cycle.load()}, {"missing_task", sr2_missing_task.load()}, {"cycles", sr2_cycles.load()}};
 }
 
 u64 PS4_SYSV_ABI MissionCommandsBreakTick(u64, u64, u64, u64, u64, u64, u64, u64) {
@@ -5919,6 +6011,7 @@ nlohmann::json Report() {
              {{"runs", animal_runs.load()}, {"animals", animal_count.load()}, {"hidden", animal_hidden.load()},
               {"refreshes", animal_refreshes.load()}}},
             {"limiter", {{"runs", limiter_runs.load()}, {"switches", limiter_switches.load()}}},
+            {"sr2_edge", Sr2EdgeReport()},
             {"mission_break", {{"runs", break_runs.load()}, {"commands", break_commands.load()}, {"dropped", break_dropped.load()}}},
             {"animal_precompute",
              {{"runs", pre_runs.load()}, {"spawned", pre_spawned.load()}, {"flocks", pre_flocks.load()}, {"simple", pre_simple.load()},

@@ -364,6 +364,9 @@ void TraceDone(Splice* sp) {
     r.next = (r.next + 1) % 4096;
 }
 void TraceSubmitted(u64 value) {
+    if (Core::QueryTrace::On()) {
+        Core::QueryTrace::NoteQueueSubmit(value);
+    }
     if (!PassTraceOn()) {
         return;
     }
@@ -658,6 +661,7 @@ std::unordered_map<const void*, TokenSeg> token_segment;
 /// (resolver) per segment id: its tokens not released yet, and its value once released. Only the first release reads the segment.
 struct SegTokens {
     u32 left = 0;
+    u32 query_seq = 0;
     bool released = false;
     u64 value = 0;
 };
@@ -1969,6 +1973,7 @@ u64 RouteJoin(u64 value, vk::CommandBuffer& acquire) {
 void RouteUnit(const SubmitItem& item, std::vector<vk::CommandBufferSubmitInfo>& cmd_infos, std::vector<vk::SemaphoreSubmitInfo>& signals,
                std::vector<vk::SubmitInfo2>& submits) {
     const u64 cv = ++owner_compute_next;
+    if (Core::QueryTrace::On()) Core::QueryTrace::NoteRoute(item.value, cv);
     std::vector<Core::Vkb::Coord::Range> transfer;
     if (!route_same_family && item.fp) {
         for (const auto& r : OwnershipRanges(*item.fp)) {
@@ -3050,6 +3055,9 @@ void PrerecRelease(Job* token) {
     (void)CloseSubmission();
     const u64 value = next_value.fetch_add(1, std::memory_order_relaxed) + 1;
     RaiseClosed(value); // (Drain waits until it is on the queue)
+    if (st.query_seq) {
+        Core::QueryTrace::NoteSegment(st.query_seq, value);
+    }
     ticket_values[seg->id & 8191].store(value, std::memory_order_release);
     if (seg->gid != 0) {
         Core::Vkb::Coord::Graph::SetValue(seg->gid, value); // C5h
@@ -3431,6 +3439,16 @@ std::vector<std::unique_ptr<Job>> TakeReleased(u32 queue) {
         }
         if (h.job->queue == queue) {
             h.seq = snapshot.seq;
+            // Pump may also release older jobs from other queues. Carry the
+            // authorizing unit on the token, independent of the eventual pump.
+            if (h.job->token && Core::QueryTrace::CurrentSubmit()) {
+                const auto token = token_segment.find(h.job.get());
+                if (token != token_segment.end()) {
+                    if (const auto st = seg_tokens.find(token->second.id); st != seg_tokens.end()) { // (trace only: never throw on a missing token)
+                        st->second.query_seq = Core::QueryTrace::CurrentSubmit();
+                    }
+                }
+            }
         } else if (graphics && graphics_cuts - h.graphics_cut >= 2) {
             h.seq = ++submit_seq[h.job->queue]; // as if its queue had submitted
             c_released_early.fetch_add(1, std::memory_order_relaxed);
@@ -5156,21 +5174,33 @@ struct GpuClock {
 GpuClock gpu_clock; ///< under the stream lock
 void CalibrateGpuClockLocked() {
     const u64 now = FrameTimeline::Now();
-    if (gpu_clock.valid && now - gpu_clock.taken_ns < 500'000'000ull) {
+    if (gpu_clock.taken_ns && now - gpu_clock.taken_ns < 500'000'000ull) {
         return;
     }
     gpu_clock.taken_ns = now;
-#ifdef _WIN32
+    gpu_clock.valid = false;
+#if defined(_WIN32) || defined(__linux__)
     if (!instance->IsCalibratedTimestampsSupported()) {
         return;
     }
+#ifdef _WIN32
+    constexpr auto domain = vk::TimeDomainEXT::eQueryPerformanceCounter;
     static const long long frequency = [] {
         LARGE_INTEGER f{};
         QueryPerformanceFrequency(&f);
         return static_cast<long long>(f.QuadPart);
     }();
+#else
+    // Linux steady_clock uses CLOCK_MONOTONIC, not MONOTONIC_RAW.
+    constexpr auto domain = vk::TimeDomainEXT::eClockMonotonic;
+    const auto [result, domains] = instance->GetPhysicalDevice().getCalibrateableTimeDomainsEXT();
+    if (result != vk::Result::eSuccess || std::find(domains.begin(), domains.end(), domain) == domains.end()) {
+        return;
+    }
+    constexpr long long frequency = 1'000'000'000;
+#endif
     const std::array<vk::CalibratedTimestampInfoEXT, 2> infos = {vk::CalibratedTimestampInfoEXT{.timeDomain = vk::TimeDomainEXT::eDevice},
-                                                                 vk::CalibratedTimestampInfoEXT{.timeDomain = vk::TimeDomainEXT::eQueryPerformanceCounter}};
+                                                                 vk::CalibratedTimestampInfoEXT{.timeDomain = domain}};
     std::array<u64, 2> stamps{};
     u64 deviation = 0;
     if (frequency <= 0 ||
