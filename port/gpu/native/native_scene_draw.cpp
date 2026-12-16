@@ -3,6 +3,7 @@
 // and decompile side by side, float order traced from the asm; no decompiler output copied). Off with TLG_LEGACY_SCENE_DRAW=1, per part
 // with TLG_SCENE_DRAW_OFF=task,body.
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -391,10 +392,42 @@ void CondorPins(u64 fd) {
 }
 } // namespace
 namespace {
+/// The geometry scene (TLG_GBUFFER_OWN): the camera's record of the snapshot being made
+u64& GeometryView() {
+    static thread_local u64 record = 0;
+    return record;
+}
+/// Objects of the camera's first list that were left out and are wanted after all. Then the main list is put in the order it would have had: that of the first list
+void CompleteMainList(u64 fd, u64 p, u64 record, const std::vector<u32>& places) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const u64 list = R<u64>(p + 0x1b0);
+    W<u64>(fd + 0x31e20, record);
+    for (const u32 k : places) {
+        BatchCall(fd, 0, R<u64>(list + 16ull * k), 0, R<float>(list + 16ull * k + 8));
+    }
+    W<u64>(fd + 0x31e20, 0);
+    std::unordered_map<u64, u32> place;
+    for (u32 k = 0, n = R<u32>(p + 0x1b8); k < n; ++k) {
+        place[R<u64>(list + 16ull * k)] = k;
+    }
+    auto* const heads = reinterpret_cast<u64*>(R<u64>(record + 0x478));
+    const auto of = [&](u64 head) { const auto it = place.find(R<u64>(head + 0x70)); return it != place.end() ? it->second : ~0u; };
+    std::stable_sort(heads, heads + R<u32>(record + 0x480), [&](u64 a, u64 b) { return of(a) < of(b); });
+    Core::GeometryOwn::NoteCompletion(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()));
+}
 /// One main-chain view `p` (scene + 0x1bb28 list): its record (0x01dff9a0), the shadow caster's split records, look values, lights,
 /// scene object lists, instanced groups, the 13 batch lists, triangle pieces, decal groups; the first (main) view also gets the scene
 /// bounds, the pins on Trico, the debug batches and the probe count.
 void MainView(u64 fd, u64 scene, u64 p, u64 main) {
+    const bool timed = Core::GeometryOwn::On() && p == main; // (the geometry scene's report, TLG_GBUFFER_OWN)
+    auto part_from = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto part = [&](Core::GeometryOwn::Part which) {
+        if (timed) [[unlikely]] {
+            const auto now = std::chrono::steady_clock::now();
+            Core::GeometryOwn::NotePart(which, static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - part_from).count()));
+            part_from = now;
+        }
+    };
     if (R<u64>(p + 0x138) != 0) {
         ViewCall(fd, R<u64>(p + 0x138), R<u64>(p + 0x140), R<u32>(p + 0x5b8));
         W<u32>(R<u64>(fd + 0x31e20) + 0xa4c, R<u32>(p + 0x5bc));
@@ -472,15 +505,31 @@ void MainView(u64 fd, u64 scene, u64 p, u64 main) {
             AddRef(g);
         }
         // the 13 batch lists of the view (p + 0x1b0, 0x18 apart): (fd, list index, object, 0, xmm0 = entry + 8)
+        part(Core::GeometryOwn::Part::ViewAndLights);
+        static thread_local std::vector<u32> own_rest; // (the geometry scene: the places of the first list that are prepared here all the same)
+        u32 main_batches = 0, early_batches = 0;
         for (u32 l = 0; l < 13; ++l) {
             const u64 list = R<u64>(p + 0x1b0 + 0x18ull * l);
             const u32 n = R<u32>(p + 0x1b8 + 0x18ull * l);
-            for (u32 k = 0; k < n; ++k) {
+            if (l == 0 && timed && Core::GeometryOwn::Take(own_rest)) [[unlikely]] {
+                for (const u32 k : own_rest) {
+                    BatchCall(fd, 0, R<u64>(list + 16ull * k), 0, R<float>(list + 16ull * k + 8));
+                }
+            } else for (u32 k = 0; k < n; ++k) {
                 BatchCall(fd, l, R<u64>(list + 16ull * k), 0, R<float>(list + 16ull * k + 8));
             }
+            if (l == 0) {
+                part(Core::GeometryOwn::Part::MainList);
+                main_batches = R<u32>(R<u64>(fd + 0x31e20) + 0x480), early_batches = R<u32>(R<u64>(fd + 0x31e20) + 0x708);
+            }
         }
+        part(Core::GeometryOwn::Part::OtherLists);
         if (R<u32>(scene + 0x290) != 0) {
             W<u64>(R<u64>(fd + 0x31e20) + 0x458, R<u64>(R<u64>(scene + 0x288)));
+        }
+        if (timed) [[unlikely]] {
+            const u64 record = R<u64>(fd + 0x31e20); // (reads only)
+            Core::GeometryOwn::Ready(scene, p, record, R<u32>(record + 0x480) != main_batches || R<u32>(record + 0x708) != early_batches);
         }
         // triangle pieces (p + 0x160, 0x38 B each): a header (main and sub-piece corner counts, corner buffer) and the corners
         for (u32 i = 0, n = R<u32>(p + 0x190); i < n; ++i) {
@@ -568,8 +617,9 @@ void MainView(u64 fd, u64 scene, u64 p, u64 main) {
         W<u32>(t + 0xa8, probes);
         W<float>(t + 0x9c, static_cast<float>(static_cast<u64>(probes)));
     }
-    if (Core::GeometryOwn::On() && p == main) [[unlikely]] {
-        Core::GeometryOwn::Publish(scene, p, R<u64>(fd + 0x31e20)); // (the geometry scene, reads only: TLG_GBUFFER_OWN)
+    part(Core::GeometryOwn::Part::BehindLists);
+    if (timed && R<u64>(fd + 0x31e20) != 0) [[unlikely]] {
+        GeometryView() = R<u64>(fd + 0x31e20);
     }
     if (Core::GeometryCapture::On() && p == main) [[unlikely]] {
         Core::GeometryCapture::NoteBatches(p, R<u64>(fd + 0x31e20)); // (offline cave dataset, reads only: TLG_SCENE_CAPTURE)
@@ -3406,6 +3456,11 @@ namespace {
 void SceneSnapshot(u64 scene, u64 fd) {
     body_runs.fetch_add(1, std::memory_order_relaxed);
     SceneLock(scene);
+    const bool own_geometry = Core::GeometryOwn::On();
+    const auto own_from = own_geometry ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (own_geometry && R<u64>(scene + 0x1bb28) != 0) [[unlikely]] {
+        Core::GeometryOwn::Look(scene, R<u64>(scene + 0x1bb28)); // (reads only, on its own thread, until Settle)
+    }
     reinterpret_cast<void(PS4_SYSV_ABI*)(u64, float)>(Global(0x01e23950))(fd, R<float>(R<u64>(Global(App)) + 0x19c));
     std::memcpy(reinterpret_cast<void*>(fd), reinterpret_cast<const void*>(scene + 0x1bbb0), 0x5b0);
     W<u64>(fd + 0x29de8, R<u64>(Global(0x069aeae8)));
@@ -3509,6 +3564,10 @@ void SceneSnapshot(u64 scene, u64 fd) {
         W<u64>(fd + 0x31e20, 0);
         W<u64>(fd + 0x31e28, 0);
     }
+    if (own_geometry) [[unlikely]] {
+        GeometryView() = 0;
+        Core::GeometryOwn::NotePart(Core::GeometryOwn::Part::Before, static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - own_from).count()));
+    }
     for (u64 p = main; p != 0; p = R<u64>(p)) {
         main_views.fetch_add(1, std::memory_order_relaxed);
         MainView(fd, scene, p, main);
@@ -3524,6 +3583,16 @@ void SceneSnapshot(u64 scene, u64 fd) {
         }
         W<u64>(fd + 0x31e20, 0);
         Core::ShadowOwn::NoteCompletion(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()));
+    }
+    if (own_geometry) [[unlikely]] {
+        static thread_local std::vector<u32> places;
+        if (Core::GeometryOwn::Settle(places) && GeometryView() != 0) {
+            CompleteMainList(fd, main, GeometryView(), places);
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        SceneTail(fd, scene, main);
+        Core::GeometryOwn::NotePart(Core::GeometryOwn::Part::Tail, static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()));
+        return;
     }
     SceneTail(fd, scene, main);
 }

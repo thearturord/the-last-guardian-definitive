@@ -2,7 +2,9 @@
 // The persistent geometry scene on facts made by hand: the changes a captured cave does not show (a model replaced, a program that comes late, a ring that
 // steps, a body out of sight). Against the capture: tests/scene_replay/gbuffer.cpp.
 #include <cstdio>
-#include "geometry_live/facts.h"
+#include <functional>
+#include "geometry_live/plan.h"
+#include "render_core/takeover.h"
 
 using namespace geometry;
 using namespace geometry::live;
@@ -135,10 +137,129 @@ void StartsAgain() {
     }
     CHECK(false);
 }
+/// A body planned once in some shape can be planned again in it: so nothing that can refuse a plan may leave every shape as it was
+void ShapesDecide() {
+    World base;
+    Shelf shelf;
+    ProgramRec solid{}, crowd{};
+    solid.has_pixel = true, solid.vertex.buffers = {{BufferKind::Constants, 0}, {BufferKind::Constants, 1}, {BufferKind::Constants, 2}, {BufferKind::Stream, 0}, {BufferKind::Stream, 40}}, solid.pixel.images = {0, 24}, solid.pixel.buffers = {{BufferKind::Constants, 12}};
+    crowd = solid, crowd.instanced = true, crowd.vertex.buffers = {{BufferKind::Constants, 0}, {BufferKind::Constants, 8}, {BufferKind::Stream, 80}, {BufferKind::Stream, 81}, {BufferKind::Stream, 82}, {BufferKind::Stream, 83}}, crowd.vertex.images = {66};
+    ProgramRec skinned = solid;
+    skinned.vertex.buffers.push_back({BufferKind::Stream, 88}), skinned.vertex.buffers.push_back({BufferKind::Constants, 3}), skinned.pixel.images.push_back(10), skinned.pixel.images.push_back(55);
+    shelf.records = {solid, crowd, skinned}, shelf.edition = 1;
+    for (const bool coloured : {false, true}) shelf.numbers[{{1, 7}, false, coloured}] = 0, shelf.numbers[{{1, 7}, true, coloured}] = 1, shelf.numbers[{{2, 7}, false, coloured}] = 2;
+    static constexpr u64 Man = 0x500, Skin = 0x3100, Pose = 0x1100;
+    const auto whole = [&](World& w) {
+        Facts& f = w.f;
+        for (BodyFact& b : f.bodies) b.programs = {{{1, 7}, {1, 7}}};
+        for (auto& [id, m] : f.models) m.streams[0] = {0x90000 + id, 64, 4};
+        SurfaceRec& s = f.surfaces[Stone].values;
+        s.has_set = true, s.set_stages = 1, f.surfaces[Stone].set.fill(88), f.surfaces[Stone].vertex_textures = {99};
+        f.clusters[Group].views = {{0xa0000, 64, 4}};
+        BodyFact man = w.Body(Man, WallModel, 15);
+        man.object.path = man.object.state_high = 1, man.object.skin_ready = true, man.previous_pose = Pose, man.object.sections[0].material = Skin, man.programs = {{{2, 7}, {2, 7}}};
+        f.bodies.push_back(man), f.models[Pose] = f.models[WallModel];
+        f.surfaces[Skin] = f.surfaces[Stone], f.surfaces[Skin].values.second = Published(160, 5), f.surfaces[Skin].more[0] = 5, f.surfaces[Skin].extra = {6};
+        f.camera.flags = 0;
+    };
+    const auto shapes = [](Facts& f) {
+        std::vector<u64> all;
+        for (auto& [id, s] : f.surfaces) s.shape = ShapeOf(s);
+        for (const BodyFact& b : f.bodies) all.push_back(StandingOf(b, f).shape);
+        return all;
+    };
+    const auto plan = [&](World& w) {
+        Mirror m;
+        Planned out;
+        ++w.f.frame;
+        return MakePlan(w.f, m, shelf, 320, 180, nullptr, 0, out);
+    };
+    whole(base);
+    const auto before = shapes(base.f);
+    const std::string good = plan(base);
+    CHECK(good.empty());
+    u32 seen = 0;
+    CHECK(!MarkSeen(base.f, seen) && seen == 3); // (all three are in the plan: a change of one nobody sees would prove nothing)
+    if (!good.empty()) std::printf("  %s\n", good.c_str());
+    CHECK(StandingOf(base.f.bodies[0], base.f).ours && !StandingOf(base.f.bodies[1], base.f).ours && StandingOf(base.f.bodies[2], base.f).ours); // (a group feeds other passes)
+    using Change = std::function<void(Facts&)>;
+    const auto body = [](u32 i, auto fn) -> Change { return [=](Facts& f) { fn(f.bodies[i]); }; };
+    const auto surface = [](u64 id, auto fn) -> Change { return [=](Facts& f) { fn(f.surfaces[id]); }; };
+    const std::vector<std::pair<const char*, Change>> breaks{
+        {"another material kind", surface(Stone, [](SurfaceFact& s) { s.values.code = 4; })}, {"no constants", surface(Stone, [](SurfaceFact& s) { s.values.constants.clear(); })}, {"no second constants", surface(Skin, [](SurfaceFact& s) { s.values.second.clear(); })},
+        {"no texture", surface(Stone, [](SurfaceFact& s) { s.textures[0] = 0; })}, {"no further texture", surface(Skin, [](SurfaceFact& s) { s.more[0] = 0; })}, {"no extra", surface(Skin, [](SurfaceFact& s) { s.extra.clear(); })},
+        {"no parameter set", surface(Stone, [](SurfaceFact& s) { s.values.has_set = false; })}, {"the set at another stage", surface(Stone, [](SurfaceFact& s) { s.values.set_stages = 2; })}, {"a hole in the set", surface(Stone, [](SurfaceFact& s) { s.set[0] = 0; })},
+        {"no vertex texture", surface(Stone, [](SurfaceFact& s) { s.vertex_textures = {0}; })}, {"no surface", [](Facts& f) { f.surfaces.erase(Stone); }},
+        {"a program nobody has", body(0, [](BodyFact& b) { b.programs[0].colour.vertex = 9; })}, {"a depth program nobody has", body(1, [](BodyFact& b) { b.programs[0].depth.vertex = 9; })}, {"programs of another kind", body(0, [](BodyFact& b) { b.programs[0].colour.vertex = 2; })},
+        {"detail lists", body(0, [](BodyFact& b) { b.object.detail_lists = true; })}, {"a special entry", body(0, [](BodyFact& b) { b.object.source = true; })}, {"no previous pose", body(2, [](BodyFact& b) { b.previous_pose = 0; })},
+        {"no model", body(0, [](BodyFact& b) { b.object.model = 1; })}, {"no render data", [](Facts& f) { f.models[WallModel].render_data = false; }}, {"no vertices", [](Facts& f) { f.models[WallModel].vertices = {}; }}, {"no stream", [](Facts& f) { f.models[WallModel].streams[0] = {}; }},
+        {"no indices", [](Facts& f) { f.models[WallModel].indices.bytes = 0; }}, {"no group", [](Facts& f) { f.clusters.erase(Group); }}, {"no list of the group", [](Facts& f) { f.clusters[Group].kept = {}; }}, {"no records", [](Facts& f) { f.clusters[Group].records = {}; }},
+        {"no previous records", [](Facts& f) { f.clusters[Group].previous_records = {}; }}, {"no view of the group", [](Facts& f) { f.clusters[Group].views.clear(); }}, {"no parameters of the group", [](Facts& f) { f.clusters[Group].parameters.clear(); }},
+        {"a group that has none", body(0, [](BodyFact& b) { b.object.group = 0x4001; })},
+    };
+    for (const auto& [name, change] : breaks) {
+        World w;
+        whole(w), change(w.f);
+        const auto after = shapes(w.f);
+        const std::string why = plan(w);
+        if (why.empty()) std::printf("  note: \"%s\" refuses nothing\n", name);
+        const bool told = after != before;
+        if (!told) std::printf("  \"%s\" (%s) leaves every shape as it was\n", name, why.c_str());
+        CHECK(told && !why.empty());
+    }
+    // what moves every frame decides nothing: the game's preparation must not come back for it
+    const std::vector<Change> still{body(0, [](BodyFact& b) { b.object.world[12] = 3, b.previous_world[12] = 2, b.tag = 1, b.mark = 2; }), surface(Stone, [](SurfaceFact& s) { s.values.constants[3] = 9, s.textures[0] = 78, s.values.parameters[2] = 4; }),
+                                    [](Facts& f) { f.models[Pose].vertices.address += 64, f.clusters[Group].records.address += 64; }};
+    for (const Change& change : still) {
+        World w;
+        whole(w), change(w.f);
+        CHECK(shapes(w.f) == before && plan(w).empty());
+    }
+    // what other passes read stays prepared
+    const std::vector<Change> shared{body(0, [](BodyFact& b) { b.object.material_override = true; }), body(0, [](BodyFact& b) { b.object.flags = 0x20; }), surface(Stone, [](SurfaceFact& s) { s.values.code = 2; }), surface(Stone, [](SurfaceFact& s) { s.values.code = 1; }),
+                                     surface(Stone, [](SurfaceFact& s) { s.values.code = 3; }), surface(Stone, [](SurfaceFact& s) { s.values.flags = 0x800; }), surface(Stone, [](SurfaceFact& s) { s.values.flags = 0x200; }),
+                                     [](Facts& f) { // one section of glass before one of stone, and the other way round
+                                         f.surfaces[0x3200] = f.surfaces[Stone], f.surfaces[0x3200].values.code = 1;
+                                         auto& s = f.bodies[0].object.sections;
+                                         s.insert(s.begin(), s[0]), s[0].material = 0x3200, f.bodies[0].programs.push_back(f.bodies[0].programs[0]);
+                                     },
+                                     [](Facts& f) {
+                                         f.surfaces[0x3200] = f.surfaces[Stone], f.surfaces[0x3200].values.code = 1;
+                                         auto& s = f.bodies[0].object.sections;
+                                         s.push_back(s[0]), s[1].material = 0x3200, f.bodies[0].programs.push_back(f.bodies[0].programs[0]);
+                                     }};
+    for (const Change& change : shared) {
+        World w;
+        whole(w), change(w.f), shapes(w.f);
+        CHECK(!StandingOf(w.f.bodies[0], w.f).ours);
+    }
+}
+void WhoPrepares() {
+    struct Known { int as; bool prepare; };
+    const std::unordered_map<u64, Known> known{{1, {10, false}}, {2, {20, true}}, {3, {30, false}}, {4, {40, false}}, {5, {50, true}}};
+    std::vector<u32> rest, left;
+    const auto ask = [&](const std::vector<u64>& list, int off = 0) { return render::Ask(known, static_cast<u32>(list.size()), [&](u32 i) { return list[i]; }, [](u32) {}, [&](u64 id) { return static_cast<int>(id) * 10 + (id == 3 ? off : 0); }, rest, left); };
+    using V = std::vector<u32>;
+    CHECK(ask({1, 2, 3, 4, 5}).AllKnown() && rest == V({1, 4}) && left == V({0, 2, 3}));
+    render::KeepLast(rest, left);
+    CHECK(rest == V({1, 3, 4}) && left == V({0, 2})); // (the list's order is kept)
+    CHECK(ask({1}).AllKnown());
+    render::KeepLast(rest, left);
+    CHECK(rest == V({0}) && left.empty());
+    CHECK(ask({2, 5}).AllKnown());
+    render::KeepLast(rest, left);
+    CHECK(rest == V({0, 1}) && left.empty());
+    CHECK(ask({5, 1}).AllKnown());
+    render::KeepLast(rest, left);
+    CHECK(rest == V({0, 1}) && left.empty());
+    const auto a = ask({1, 9, 3}, 1);
+    CHECK(a.fresh == 1 && a.changed == 1 && !a.AllKnown());
+    CHECK(ask({}).AllKnown() && rest.empty() && left.empty());
+}
 } // namespace
 
 int main() {
-    EditsOnlyWhatChanged(), RingsStep(), OutOfSight(), LatePrograms(), ComeAndGo(), StartsAgain();
+    ShapesDecide(), WhoPrepares(), EditsOnlyWhatChanged(), RingsStep(), OutOfSight(), LatePrograms(), ComeAndGo(), StartsAgain();
     std::printf("%s persistent geometry scene: %d checks, %d failed\n", g_failed == 0 ? "PASS" : "FAIL", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

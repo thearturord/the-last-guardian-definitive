@@ -617,6 +617,9 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     if (const auto it = p.find("gbuffer_own"); it != p.end()) { // the geometry scene (TLG_GBUFFER_OWN): 0 the game's pass, 1 ours, check compares
         Core::GeometryOwn::SetMode(it->second);
     }
+    if (const auto it = p.find("gbuffer_parts"); it != p.end()) { // 1 the game leaves this pass's preparation out, 2 the facts are read on the planner's thread
+        Core::GeometryOwn::SetParts(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)));
+    }
     if (const auto it = p.find("gbuffer_fault"); it != p.end()) { // tests: what is made wrong (geometry_live/plan.h), 16: every frame is refused
         Core::GeometryOwn::SetFaults(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)));
     }

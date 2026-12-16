@@ -39,6 +39,7 @@ struct SurfaceFact {
     std::array<u64, 9> textures{}, more{}; ///< views
     std::vector<u64> vertex_textures, extra;
     std::array<u64, 8> set{};
+    u64 shape{}; ///< ShapeOf, as it was read
 };
 struct ClusterFact {
     u32 instances{};
@@ -56,6 +57,18 @@ struct Facts {
     std::map<u64, SurfaceFact> surfaces;
     std::map<u64, ClusterFact> clusters;
 };
+/// What of a surface can decide whether it is drawn, where, and whether everything its programs read is there. Not: what its constants and textures are
+u64 ShapeOf(const SurfaceFact& s);
+/// The same of a body with its model, sections and cluster. A body whose shape was planned once can be planned again: every refusal of geometry_scene's Plan that
+/// names a body hangs on these facts alone (tests/geometry_live). `ours`: no pass but ours reads what the engine prepares of it
+struct Standing {
+    u64 shape{};
+    bool ours{};
+};
+Standing StandingOf(const BodyFact& body, const Facts& facts);
+/// What of the shown bodies differs between two readings of one frame, by kind (tests: may a frame be read that early?)
+struct Moved { u32 heads{}, sections{}, worlds{}, poses{}, programs{}, models{}, surfaces{}, constants{}; [[nodiscard]] u32 All() const { return heads + sections + worlds + poses + programs + models + surfaces + constants; } };
+Moved Compare(const Facts& a, const Facts& b);
 /// The scene, with the way back from our keys to the caller's names
 struct Scene {
     SceneStore store{1};

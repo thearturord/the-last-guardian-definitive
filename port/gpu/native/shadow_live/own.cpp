@@ -33,6 +33,7 @@
 #include "common/thread.h"
 #include "native/shadps4/video_core/renderer_vulkan/vk_instance.h"
 #include "native/vkb_core/vkb_device.h"
+#include "render_core/takeover.h"
 #include "shadow_live/gpu.h"
 #include "shadow_live/layer.h"
 #include "shadow_live/live.h"
@@ -211,7 +212,7 @@ bool Fault(u32 bit) {
     static std::array<std::atomic<u32>, 4> n{};
     return (g_faults.load(std::memory_order_relaxed) & bit) != 0 && n[static_cast<std::size_t>(std::countr_zero(bit))].fetch_add(1, std::memory_order_relaxed) % (bit == 8 ? 64 : 16) == 7;
 }
-constexpr u32 StreakToTake = 30; ///< views drawn in a row before the game stops preparing them
+using render::StreakToTake; ///< views drawn in a row before the game stops preparing them
 /// The passes timed on the GPU. Ours with the layer: first what the layer takes, then the rest
 enum Timed : u32 { GameSlot0, GameSecondLight, OursWhole, OursCopy, OursCopyRest, OursMake, OursMakeRest };
 void PollTimes(OwnState& s) {
@@ -857,15 +858,10 @@ bool Take(u64 scene, u64 view, u64 frame_view, std::vector<u64>& rest) {
         first = R<u64>(scene + 0x1bb38) == view;
         if (!first || (R<u8>(R<u64>(R<u64>(view + 0x198)) + 0x238) & 8) != 0 || !ReadPlainView(frame_view)) return;
         const u64 list = R<u64>(view + 0x1b0);
-        const u32 n = R<u32>(view + 0x1b8);
-        for (u32 i = 0; i < n; ++i) {
-            if (i + 8 < n) PrefetchObject(R<u64>(list + 16ull * (i + 8)));
-            const u64 o = R<u64>(list + 16ull * i);
-            const auto it = known->objects.find(o);
-            if (it == known->objects.end()) ++fresh;
-            else if (!(it->second.as == ReadSignature(o))) ++changed;
-            else if (it->second.prepare) rest.push_back(o);
-        }
+        static thread_local std::vector<u32> prepared, left;
+        const auto a = render::Ask(known->objects, R<u32>(view + 0x1b8), [&](u32 i) { return R<u64>(list + 16ull * i); }, [&](u32 i) { PrefetchObject(R<u64>(list + 16ull * i)); }, ReadSignature, prepared, left);
+        fresh = a.fresh, changed = a.changed;
+        for (const u32 i : prepared) rest.push_back(R<u64>(list + 16ull * i));
         mine = fresh == 0 && changed == 0;
     });
     mine = mine && read;
