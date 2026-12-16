@@ -88,7 +88,7 @@ struct Input {
     bool owned{};     ///< the game has not prepared this view: ours must draw it
     bool completed{}; ///< check mode: owned, and the game's preparation was completed behind our plan
     u64 frame_view{}, serial{};
-    u64 label{};      ///< the content clock when it was copied (shadow_scene/content.h)
+    u64 label{};      ///< the content clock when it was copied (render_core/content.h)
     ViewFacts facts;
     std::unordered_map<u64, MaterialFact> materials;
     bool pending{}, decided{};     ///< our thread is at it; it will not be refused any more

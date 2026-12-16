@@ -25,7 +25,7 @@ const T& Ok(const Result<T>& r) {
     return std::get<T>(r);
 }
 template <typename T>
-Code CodeOf(const Result<T>& r) {
+render::Code CodeOf(const Result<T>& r) {
     return ok(r) ? Code::Count : std::get<Refusal>(r).code;
 }
 

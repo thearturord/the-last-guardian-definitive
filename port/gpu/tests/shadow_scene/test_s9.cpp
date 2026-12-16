@@ -3,7 +3,7 @@
 // behind it must never go unseen, wherever it falls between the planner, the stream and the writer's own steps.
 #include <deque>
 #include <random>
-#include "shadow_scene/content.h"
+#include "render_core/content.h"
 #include "shadow_scene/still.h"
 #include "stage.h"
 

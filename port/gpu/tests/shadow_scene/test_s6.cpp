@@ -5,7 +5,7 @@
 #include <functional>
 #include <random>
 #include "fixture.h"
-#include "shadow_live/depth_diff.h"
+#include "render_core/image_diff.h"
 #include "shadow_live/facts.h"
 
 namespace shadow::test {
@@ -50,7 +50,7 @@ struct Planned {
     Audit audit;
     std::size_t selected{};
     const Packet& At(std::size_t i = 0) const { return audit.planned.at(i); }
-    Code Blocked() const { return audit.blockers.empty() ? Code::Count : audit.blockers[0].code; }
+    render::Code Blocked() const { return audit.blockers.empty() ? Code::Count : audit.blockers[0].code; }
 };
 std::shared_ptr<Planned> Plan(const ViewFacts& v) {
     auto p = std::make_shared<Planned>();

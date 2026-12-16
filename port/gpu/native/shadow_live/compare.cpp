@@ -18,7 +18,7 @@
 #include <fmt/format.h>
 #include <nlohmann/json.hpp>
 #include "shadow_live/gpu.h"
-#include "shadow_live/depth_diff.h"
+#include "render_core/image_diff.h"
 #include "shadow_live/live.h"
 #include "shadow_live/reader.h"
 #include "native/native_draw.h"

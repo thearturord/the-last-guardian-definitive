@@ -11,6 +11,7 @@
 #include <span>
 #include <unordered_map>
 #include <vector>
+#include "render_core/content.h"
 #include "shadow_scene/depth_planner.h"
 
 namespace shadow {
@@ -112,34 +113,5 @@ private:
     Counts n_{};
 };
 
-/// What the layer's image holds. Asked once per job, in the order of the stream. `label`: ContentClock::Label taken before the job's place in the stream was
-/// opened: every write it covers is in front of the job.
-class LayerBook {
-public:
-    enum class Use : u8 {
-        Copy, ///< the image holds the layer and nothing behind it was written since
-        Make, ///< draw the layer's sections, then keep them in the image
-        Draw, ///< draw them, keep nothing
-    };
-    /// `unchanged(label)`: no write to anything the layer read has been announced since `label`. `watched()`: everything can be watched (asked only if needed)
-    template <class Unchanged, class Watched>
-    Use Decide(u64 serial, u64 layer, u64 label, Unchanged&& unchanged, Watched&& watched) {
-        if (serial <= serial_) return Use::Draw; // (out of order: the image belongs to the later job)
-        serial_ = serial;
-        if (holds_ == layer && layer != 0 && unchanged(label_)) return Use::Copy;
-        rewritten_ += holds_ == layer && layer != 0;
-        if (!watched()) {
-            holds_ = 0;
-            return Use::Draw;
-        }
-        holds_ = layer, label_ = label;
-        return Use::Make;
-    }
-    void Forget() { holds_ = 0; }
-    [[nodiscard]] u64 Holds() const { return holds_; }
-    [[nodiscard]] u64 Rewritten() const { return rewritten_; } ///< times the same layer was drawn again because of its contents
-
-private:
-    u64 serial_{}, holds_{}, label_{}, rewritten_{};
-};
+using LayerBook = RetainedBook;
 } // namespace shadow

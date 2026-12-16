@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <algorithm>
 #include <bit>
-#include "shadow_live/depth_diff.h"
+#include <cstring>
+#include "render_core/image_diff.h"
 
-namespace shadow::live {
+namespace render {
 DepthDiff CompareDepth(std::span<const float> ours, std::span<const float> theirs, u32 width, float clear) {
     DepthDiff d;
     d.texels = std::max(ours.size(), theirs.size());
@@ -29,4 +30,18 @@ DepthDiff CompareDepth(std::span<const float> ours, std::span<const float> their
     if (d.differing != 0) d.x0 = x0, d.y0 = y0, d.x1 = x1, d.y1 = y1;
     return d;
 }
-} // namespace shadow::live
+std::optional<TexelDiff> CompareTexels(std::span<const u8> ours, std::span<const u8> theirs, u32 width, u32 texel_bytes) {
+    const std::size_t row = std::size_t{width} * texel_bytes;
+    if (row == 0 || ours.size() != theirs.size() || ours.size() % row != 0) return std::nullopt;
+    TexelDiff d{.texels = ours.size() / texel_bytes};
+    u32 x0 = ~0u, y0 = ~0u;
+    for (std::size_t i = 0; i < d.texels; ++i) {
+        if (std::memcmp(&ours[i * texel_bytes], &theirs[i * texel_bytes], texel_bytes) == 0) continue;
+        ++d.differing;
+        const u32 x = static_cast<u32>(i % width), y = static_cast<u32>(i / width);
+        x0 = std::min(x0, x), y0 = std::min(y0, y), d.x1 = std::max(d.x1, x), d.y1 = std::max(d.y1, y);
+    }
+    if (d.differing != 0) d.x0 = x0, d.y0 = y0;
+    return d;
+}
+} // namespace render

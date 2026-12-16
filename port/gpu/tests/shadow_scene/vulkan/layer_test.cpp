@@ -4,7 +4,7 @@
 #include <cstdio>
 #include <map>
 #include "shadow_live/layer.h"
-#include "shadow_scene/content.h"
+#include "render_core/content.h"
 #include "native/native_vkb_stream.h"
 
 namespace {

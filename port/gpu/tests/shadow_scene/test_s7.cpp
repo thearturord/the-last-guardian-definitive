@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <functional>
 #include <random>
+#include <set>
 #include "fixture.h"
 #include "shadow_live/facts.h"
 #include "shadow_scene/record.h"
@@ -147,6 +148,19 @@ void Persistence() {
     g.v.objects.clear(), ++g.v.frame;
     CHECK(!m.Sync(g.v) && m.Last().removed > 0 && Draws(g.v, m.Get()).empty());
 }
+void OneAddressTwoSizes() { // two meshes that start at one address and have different lengths are two buffers
+    Game g;
+    ModelFact a = g.v.models.begin()->second, b = a;
+    b.vertices.bytes = a.vertices.bytes + 32;
+    for (std::size_t i = 0; i < 2; ++i) g.v.objects[i].group = 0, g.v.objects[i].model = 900 + i, g.v.objects[i].id = 50 + i;
+    g.v.models[900] = a, g.v.models[901] = b;
+    Mirror m;
+    CHECK(!m.Sync(g.v));
+    std::set<u64> sizes;
+    for (const auto& [k, f] : m.Get().buffers) if (f.address == a.vertices.address) sizes.insert(f.bytes);
+    CHECK(sizes.contains(a.vertices.bytes) && sizes.contains(b.vertices.bytes));
+    for (const auto& [k, f] : m.Get().buffers) CHECK(m.Get().table.Find(k)->lease->bytes == f.bytes);
+}
 void ReusedName() { // an address the game uses again for another object, material or texture
     Game g;
     Mirror m;
@@ -160,6 +174,6 @@ void ReusedName() { // an address the game uses again for another object, materi
 }
 } // namespace
 void RunS7() {
-    SameAsFresh(), Persistence(), ReusedName();
+    SameAsFresh(), Persistence(), OneAddressTwoSizes(), ReusedName();
 }
 } // namespace shadow::test

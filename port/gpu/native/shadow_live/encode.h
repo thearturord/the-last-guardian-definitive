@@ -6,10 +6,11 @@
 #include <optional>
 #include <span>
 #include <string>
-#include "native/shadps4/video_core/renderer_vulkan/vk_common.h" // (the port's Vulkan configuration: before any other Vulkan header)
+#include "render_gpu/bindings.h"
 #include "shadow_scene/record.h"
 
 namespace shadow::live {
+using namespace render::gpu;
 /// depth.vert / depth_cutout.frag: Constants
 struct PushConstants {
     std::array<float, 16> clip_from_object{};
@@ -35,15 +36,6 @@ struct PipelineKey {
 };
 PipelineKey KeyOf(const cmd::Pipeline& p);
 
-struct BufferBinding {
-    vk::Buffer buffer{};
-    vk::DeviceSize offset{}, bytes{};
-};
-struct ImageBinding {
-    vk::Image image{};
-    vk::ImageView view{};
-    vk::ImageLayout layout{vk::ImageLayout::eGeneral};
-};
 struct Bindings {
     std::function<std::optional<BufferBinding>(const Key&)> buffer;
     std::function<std::optional<ImageBinding>(const Key&)> image; ///< the target and the alpha textures

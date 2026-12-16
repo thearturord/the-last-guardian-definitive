@@ -11,7 +11,7 @@ mkdir -p "$out"
 defs=()
 [ -f "$native/shadow_scene/depth_planner.cpp" ] && defs+=(-DSHADOW_S2)
 [ -f "$native/shadow_scene/record.cpp" ] && defs+=(-DSHADOW_S3)
-srcs=("$native"/shadow_scene/*.cpp "$native"/shadow_live/{facts,depth_diff}.cpp "$here"/*.cpp)
+srcs=("$native"/shadow_scene/*.cpp "$native"/render_core/*.cpp "$native"/shadow_live/facts.cpp "$here"/*.cpp)
 flags=(-std=c++20 -ffp-contract=off -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion -Werror -I"$native" -I"$here" "${defs[@]}")
 g++ "${flags[@]}" -O2 "${srcs[@]}" -o "$out/shadow-scene-test"
 "$out/shadow-scene-test"

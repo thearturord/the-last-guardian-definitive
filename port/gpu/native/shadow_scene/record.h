@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// record: a frozen Schedule -> typed commands. Spans record independently, in any order and on any thread; the unit joins them in pass order and hands
-// them to the sink once, or not at all. A recorder sees only the Schedule: the store, the snapshot and the resource table are out of reach.
+// record: a frozen Schedule -> the depth pass's typed commands, span by span.
 #pragma once
-#include <mutex>
 #include <string>
 #include <vector>
+#include "render_core/record.h"
 #include "shadow_scene/pass_graph.h"
 
 namespace shadow {
@@ -38,19 +37,8 @@ using Command = std::variant<cmd::Wait, cmd::Access, cmd::Begin, cmd::Clear, cmd
                              cmd::DrawGroup, cmd::DrawIndirect, cmd::Streams, cmd::Probe, cmd::Keep>;
 std::string ToText(const Command& c);
 
-/// Where a whole unit goes, once. False: the sink took nothing (it must not keep a part).
-class CommandSink {
-public:
-    virtual ~CommandSink() = default;
-    virtual bool Submit(std::vector<Command>&& unit) = 0;
-};
-
-/// One span's private commands. Each span binds all its state: it depends on no other span having run.
-struct Chunk {
-    Schedule of;
-    u32 span{};
-    std::vector<Command> commands;
-};
+using CommandSink = Sink<Command>;
+using Chunk = SpanChunk<Schedule, Command>;
 /// The pipeline a packet binds (a backend makes them ahead of the recording)
 cmd::Pipeline PipelineOf(const Pass& pass, const Packet& p);
 Result<Chunk> RecordSpan(const Schedule& s, u32 span);
@@ -60,21 +48,10 @@ struct Live {
     u64 load{};
     Key atlas{};
 };
-/// One unit: spans in, one commit or nothing. Keeps the schedule (and the storage it holds) until Completed(). Thread safe.
-class Unit {
+/// The depth pass as one unit (render_core/record.h)
+class Unit : public SpanUnit<Schedule, Command> {
 public:
-    explicit Unit(Schedule s) : schedule_(std::move(s)), chunks_(schedule_->spans.size()) {}
-    std::optional<Refusal> Deliver(Chunk c);
-    void Cancel();
+    explicit Unit(Schedule s) : SpanUnit(s, s->spans.size()) {}
     std::optional<Refusal> Commit(CommandSink& sink, const Live& live);
-    /// The GPU finished the unit (or it was never submitted): the storage it held may go
-    void Completed();
-
-private:
-    enum class State : u8 { Open, Cancelled, Committed, Failed };
-    std::mutex m_;
-    State state_{State::Open};
-    Schedule schedule_;
-    std::vector<std::optional<Chunk>> chunks_;
 };
 } // namespace shadow

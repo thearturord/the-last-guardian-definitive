@@ -17,9 +17,8 @@ std::string Num(float f) {
 struct Text {
     std::string operator()(const cmd::Wait& c) const { return "wait " + std::to_string(c.node); }
     std::string operator()(const cmd::Access& c) const {
-        static constexpr const char* stages[] = {"index", "vertex", "depth", "indirect", "pixel"};
         return std::string(c.write ? "write " : "read ") + Name(c.resource) + " v" + std::to_string(c.content) + " s" + std::to_string(c.storage) + " [" + std::to_string(c.offset) +
-               "+" + std::to_string(c.bytes) + "] " + stages[static_cast<std::size_t>(c.stage)];
+               "+" + std::to_string(c.bytes) + "] " + StageName(c.stage);
     }
     std::string operator()(const cmd::Begin& c) const {
         return "begin " + Name(c.atlas) + " slot " + std::to_string(c.slot) + " size " + std::to_string(c.size) + " frame " + std::to_string(c.stamp.load) + "/" +
@@ -96,9 +95,7 @@ Result<Chunk> RecordSpan(const Schedule& s, u32 span) {
     std::optional<cmd::Alpha> alpha;
     std::optional<cmd::Streams> streams;
     const auto bind = [&](auto& last, const auto& now) {
-        if (last == now) return;
-        last = now;
-        out.commands.emplace_back(now);
+        if (Changes(last, now)) out.commands.emplace_back(now);
     };
     for (u32 i = 0; i < s->spans[span].count; ++i) {
         const Packet& p = s->pass.packets[s->spans[span].first + i];
@@ -120,59 +117,25 @@ Result<Chunk> RecordSpan(const Schedule& s, u32 span) {
     return out;
 }
 
-std::optional<Refusal> Unit::Deliver(Chunk c) {
-    const std::scoped_lock lock{m_};
-    if (state_ == State::Cancelled) return Refusal{Code::Cancelled, {}, "late span of a cancelled unit"};
-    if (state_ != State::Open) return Refusal{Code::AlreadyCommitted, {}, {}};
-    if (c.of != schedule_ || c.span >= chunks_.size()) return Refusal{Code::Stale, {}, "span of another schedule"};
-    if (chunks_[c.span]) return Refusal{Code::AlreadyCommitted, {}, "span delivered twice"};
-    const u32 at = c.span;
-    chunks_[at] = std::move(c);
-    return std::nullopt;
-}
-void Unit::Cancel() {
-    const std::scoped_lock lock{m_};
-    if (state_ != State::Open) return; // (a committed unit is the GPU's: it completes)
-    state_ = State::Cancelled;
-    chunks_.clear(), schedule_.reset();
-}
 std::optional<Refusal> Unit::Commit(CommandSink& sink, const Live& live) {
-    const std::scoped_lock lock{m_};
-    if (state_ == State::Cancelled) return Refusal{Code::Cancelled, {}, {}};
-    if (state_ != State::Open) return Refusal{Code::AlreadyCommitted, {}, "one commit, no retry"};
-    for (const auto& c : chunks_) {
-        if (!c) return Refusal{Code::NotRecorded, {}, "a span is missing"}; // (still open: it may arrive)
-    }
-    const Pass& p = schedule_->pass;
-    if (live.load != p.stamp.load || !(live.atlas == p.target.atlas)) {
-        state_ = State::Cancelled;
-        chunks_.clear(), schedule_.reset();
-        return Refusal{Code::Cancelled, live.atlas, "the world or the atlas changed since the plan"};
-    }
-    std::vector<Command> all;
-    std::size_t n = schedule_->waits.size() + schedule_->uses.size() + 5;
-    for (const auto& c : chunks_) n += c->commands.size();
-    all.reserve(n);
-    for (const u32 w : schedule_->waits) all.emplace_back(cmd::Wait{w});
-    for (const Use& u : schedule_->uses) all.emplace_back(cmd::Access{u.resource, u.content, u.storage, u.offset, u.bytes, u.stage, u.write});
-    all.emplace_back(cmd::Begin{p.target.atlas, p.target.slot, p.target.size, p.stamp});
-    if (p.keep) all.emplace_back(cmd::Keep{});
-    else all.emplace_back(cmd::Clear{p.clear_depth}); // (the whole slot view, whatever the viewport)
-    all.emplace_back(cmd::SetViewport{p.viewport});
-    for (auto& c : chunks_) all.insert(all.end(), c->commands.begin(), c->commands.end());
-    all.emplace_back(cmd::End{});
-    all.emplace_back(cmd::Signal{schedule_->node});
-    chunks_.clear();
-    const bool taken = sink.Submit(std::move(all));
-    state_ = taken ? State::Committed : State::Failed;
-    if (!taken) {
-        schedule_.reset();
-        return Refusal{Code::SinkRefused, {}, "the sink took nothing"};
-    }
-    return std::nullopt;
-}
-void Unit::Completed() {
-    const std::scoped_lock lock{m_};
-    if (state_ == State::Committed) schedule_.reset();
+    return Join(
+        sink,
+        [&](const ScheduleData& s) -> std::optional<Refusal> {
+            if (live.load == s.pass.stamp.load && live.atlas == s.pass.target.atlas) return std::nullopt;
+            return Refusal{Code::Cancelled, live.atlas, "the world or the atlas changed since the plan"};
+        },
+        [](const ScheduleData& s, std::vector<Command>& all) {
+            const Pass& p = s.pass;
+            for (const u32 w : s.waits) all.emplace_back(cmd::Wait{w});
+            for (const Use& u : s.uses) all.emplace_back(cmd::Access{u.resource, u.content, u.storage, u.offset, u.bytes, u.stage, u.write});
+            all.emplace_back(cmd::Begin{p.target.atlas, p.target.slot, p.target.size, p.stamp});
+            if (p.keep) all.emplace_back(cmd::Keep{});
+            else all.emplace_back(cmd::Clear{p.clear_depth}); // (the whole slot view, whatever the viewport)
+            all.emplace_back(cmd::SetViewport{p.viewport});
+        },
+        [](const ScheduleData& s, std::vector<Command>& all) {
+            all.emplace_back(cmd::End{});
+            all.emplace_back(cmd::Signal{s.node});
+        });
 }
 } // namespace shadow

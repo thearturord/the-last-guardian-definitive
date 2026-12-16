@@ -45,7 +45,7 @@ void Sections() {
     CHECK(CodeOf(Describe(s, Ok(Select(s, w.View())), single)) == Code::UnknownMaterialMode);
 }
 
-Code PlanCode(const std::function<void(World&, InstanceRec&, MeshRec&, MaterialRec&)>& edit, const std::function<void(TargetLease&)>& target = {}) {
+render::Code PlanCode(const std::function<void(World&, InstanceRec&, MeshRec&, MaterialRec&)>& edit, const std::function<void(TargetLease&)>& target = {}) {
     World w;
     InstanceRec o = World::Object(w.mesh, 1);
     MeshRec m = *w.store.Peek<MeshRec>(w.mesh);
@@ -121,7 +121,7 @@ struct Compiled {
         table = w.Resources(s);
     }
     ResourceState Of(Key k) const { return *table.Find(k); }
-    Code Run() const { return CodeOf(Compile(pass, table, opt)); }
+    render::Code Run() const { return CodeOf(Compile(pass, table, opt)); }
 };
 void Graph() {
     {

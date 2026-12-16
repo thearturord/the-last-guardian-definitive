@@ -46,7 +46,7 @@ struct Bench : World {
         CHECK(!u.Deliver(Ok(RecordSpan(plan, 0))) && !u.Commit(r, {1, atlas}));
         return r.depth;
     }
-    Code Refused(const MeshRec& m, const MaterialRec& a) {
+    render::Code Refused(const MeshRec& m, const MaterialRec& a) {
         CHECK(!store.Update(card, m) && !store.Update(leaf, a));
         return CodeOf(Small(Seal()));
     }

@@ -152,7 +152,7 @@ void Facing() {
     opt.others = {{5, {}}};
     CHECK(Ok(Compile(p, t, opt))->waits == std::vector<u32>{5});
 }
-Code GroupCode(const std::function<void(Grove&, GroupRec&)>& edit, GroupRule rule = GroupRule::Sphere) {
+render::Code GroupCode(const std::function<void(Grove&, GroupRec&)>& edit, GroupRule rule = GroupRule::Sphere) {
     Grove g{60, rule};
     GroupRec r = *g.store.Peek<GroupRec>(g.group);
     edit(g, r);

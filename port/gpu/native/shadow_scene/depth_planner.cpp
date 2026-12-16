@@ -82,7 +82,7 @@ namespace {
 /// One casting section's packet, or why it cannot be drawn (everything it needs must be known)
 Result<Packet> SectionPacket(const Snapshot& snap, const InstanceRec& o, Key k, const MeshRec& mesh, u32 s, const MaterialRec& mat, const LightRec& light) {
     const Section& sec = mesh.sections[s];
-    const auto refuse = [&](Code c, const char* what) { return Refusal{c, k, what}; };
+    const auto refuse = [&](const render::Code& c, const char* what) { return Refusal{c, k, what}; };
     if (mat.program == VertexProgram::Unknown) return refuse(Code::UnprovenFeature, "which vertex program the material uses is not known");
     if (mat.program == VertexProgram::Custom) return refuse(Code::CustomShaderUnimplemented, "the material's own depth shader, not proven to keep the shared position");
     const bool cutout = mat.alpha == AlphaMode::Cutout;

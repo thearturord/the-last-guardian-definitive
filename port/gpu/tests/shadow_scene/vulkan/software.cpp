@@ -10,34 +10,21 @@
 #include <random>
 #include "shadow_scene/hidden.h"
 #include "shadow_scene/still.h"
-#include "shadow_live/depth_diff.h"
+#include "render_core/image_diff.h"
 #include "shadow_live/facts.h"
 #include "shadow_live/gpu.h"
+#include "common/headless.h"
 
 using namespace shadow;
 using namespace shadow::live;
 namespace {
-int g_checks = 0, g_failed = 0, g_validation = 0;
+int g_checks = 0, g_failed = 0;
 #define CHECK(c) do { ++g_checks; if (!(c)) { ++g_failed; std::printf("FAIL line %d: %s\n", __LINE__, #c); } } while (0)
-template <typename T>
-T Vk(vk::ResultValue<T> r) {
-    if (r.result != vk::Result::eSuccess) { std::printf("vulkan: %s\n", vk::to_string(r.result).c_str()); std::exit(1); }
-    return std::move(r.value);
-}
-VKAPI_ATTR vk::Bool32 VKAPI_CALL OnMessage(vk::DebugUtilsMessageSeverityFlagBitsEXT, vk::DebugUtilsMessageTypeFlagsEXT, const vk::DebugUtilsMessengerCallbackDataEXT* d, void*) {
-    if (++g_validation <= 5) std::printf("validation: %.700s\n", d->pMessage);
-    return VK_FALSE;
-}
+using headless::Vk;
 constexpr u32 N = Gpu::Size;
 constexpr u64 Base = 0x100000, MemoryBytes = 32u << 20;
 
-struct Machine {
-    vk::Instance instance;
-    vk::PhysicalDevice gpu;
-    vk::Device device;
-    vk::Queue queue;
-    vk::CommandPool pool;
-    VmaAllocator vma{};
+struct Machine : headless::Device {
     VkBuffer memory{};
     u8* bytes{};
     u64 used{};
@@ -45,15 +32,6 @@ struct Machine {
     vk::ImageView texture_view;
     vk::Sampler sampler;
     Gpu ours;
-    void Run(const std::function<void(vk::CommandBuffer)>& record) {
-        const auto cb = Vk(device.allocateCommandBuffers({.commandPool = pool, .level = vk::CommandBufferLevel::ePrimary, .commandBufferCount = 1}))[0];
-        CHECK(cb.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit}) == vk::Result::eSuccess);
-        record(cb);
-        CHECK(cb.end() == vk::Result::eSuccess);
-        const vk::CommandBufferSubmitInfo one{.commandBuffer = cb};
-        CHECK(queue.submit2(vk::SubmitInfo2{.commandBufferInfoCount = 1, .pCommandBufferInfos = &one}) == vk::Result::eSuccess && queue.waitIdle() == vk::Result::eSuccess);
-        device.freeCommandBuffers(pool, cb);
-    }
     /// Data into the test's "game memory"; its place is named by an address, as in the game
     template <typename T>
     BufferFact Put(const std::vector<T>& v, u32 stride) {
@@ -66,48 +44,10 @@ struct Machine {
     }
 };
 vk::Image MakeImage(Machine& m, vk::Format f, u32 size, u32 layers, vk::ImageUsageFlags usage) {
-    const VkImageCreateInfo ci = vk::ImageCreateInfo{.imageType = vk::ImageType::e2D, .format = f, .extent = {size, size, 1}, .mipLevels = 1, .arrayLayers = layers,
-                                                     .samples = vk::SampleCountFlagBits::e1, .tiling = vk::ImageTiling::eOptimal, .usage = usage};
-    VmaAllocationCreateInfo a{};
-    a.usage = VMA_MEMORY_USAGE_AUTO;
-    VkImage i{};
-    VmaAllocation kept{};
-    if (vmaCreateImage(m.vma, &ci, &a, &i, &kept, nullptr) != VK_SUCCESS) std::exit(1);
-    return i;
+    return m.MakeImage({.imageType = vk::ImageType::e2D, .format = f, .extent = {size, size, 1}, .mipLevels = 1, .arrayLayers = layers, .samples = vk::SampleCountFlagBits::e1, .tiling = vk::ImageTiling::eOptimal, .usage = usage});
 }
 void Setup(Machine& m) {
-    static vk::detail::DynamicLoader loader;
-    const auto get = loader.getProcAddress<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr");
-    VULKAN_HPP_DEFAULT_DISPATCHER.init(get);
-    const vk::ApplicationInfo app{.apiVersion = VK_API_VERSION_1_3};
-    const char* layer = "VK_LAYER_KHRONOS_validation";
-    const char* debug = "VK_EXT_debug_utils";
-    const std::array<vk::ValidationFeatureEnableEXT, 1> sync{vk::ValidationFeatureEnableEXT::eSynchronizationValidation};
-    const vk::ValidationFeaturesEXT more{.enabledValidationFeatureCount = 1, .pEnabledValidationFeatures = sync.data()};
-    m.instance = Vk(vk::createInstance({.pNext = &more, .pApplicationInfo = &app, .enabledLayerCount = 1, .ppEnabledLayerNames = &layer, .enabledExtensionCount = 1, .ppEnabledExtensionNames = &debug}));
-    VULKAN_HPP_DEFAULT_DISPATCHER.init(m.instance);
-    (void)Vk(m.instance.createDebugUtilsMessengerEXT({.messageSeverity = vk::DebugUtilsMessageSeverityFlagBitsEXT::eError | vk::DebugUtilsMessageSeverityFlagBitsEXT::eWarning,
-                                                      .messageType = vk::DebugUtilsMessageTypeFlagBitsEXT::eValidation, .pfnUserCallback = OnMessage}));
-    for (const auto& g : Vk(m.instance.enumeratePhysicalDevices())) {
-        if (g.getProperties().deviceType == vk::PhysicalDeviceType::eCpu) m.gpu = g;
-    }
-    if (!m.gpu) { std::puts("no software device: nothing was run"); std::exit(2); }
-    std::printf("device: %s\n", m.gpu.getProperties().deviceName.data());
-    const float one = 1.f;
-    const vk::DeviceQueueCreateInfo q{.queueFamilyIndex = 0, .queueCount = 1, .pQueuePriorities = &one};
-    const std::array<const char*, 2> ext{VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME};
-    vk::PhysicalDeviceDepthClipEnableFeaturesEXT clip{.depthClipEnable = true};
-    vk::PhysicalDeviceVulkan13Features v13{.pNext = &clip, .shaderDemoteToHelperInvocation = true, .synchronization2 = true, .dynamicRendering = true};
-    vk::PhysicalDeviceVulkan11Features v11{.pNext = &v13, .shaderDrawParameters = true};
-    const vk::PhysicalDeviceFeatures2 features{.pNext = &v11, .features = {.sampleRateShading = true, .depthClamp = true}};
-    m.device = Vk(m.gpu.createDevice({.pNext = &features, .queueCreateInfoCount = 1, .pQueueCreateInfos = &q, .enabledExtensionCount = ext.size(), .ppEnabledExtensionNames = ext.data()}));
-    VULKAN_HPP_DEFAULT_DISPATCHER.init(m.device);
-    m.queue = m.device.getQueue(0, 0), m.pool = Vk(m.device.createCommandPool({.queueFamilyIndex = 0}));
-    VmaVulkanFunctions fn{};
-    fn.vkGetInstanceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr, fn.vkGetDeviceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
-    VmaAllocatorCreateInfo ai{};
-    ai.physicalDevice = m.gpu, ai.device = m.device, ai.instance = m.instance, ai.vulkanApiVersion = VK_API_VERSION_1_3, ai.pVulkanFunctions = &fn;
-    if (vmaCreateAllocator(&ai, &m.vma) != VK_SUCCESS) std::exit(1);
+    m.Open(headless::Pick::Cpu, true);
     const VkBufferCreateInfo bci = vk::BufferCreateInfo{.size = MemoryBytes, .usage = vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eIndexBuffer | vk::BufferUsageFlagBits::eIndirectBuffer | vk::BufferUsageFlagBits::eTransferSrc};
     VmaAllocationCreateInfo a{};
     a.usage = VMA_MEMORY_USAGE_AUTO, a.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT, a.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
@@ -610,8 +550,8 @@ int main() {
     Machine m;
     Setup(m);
     Numbers(m), Cutouts(m), PackedMesh(m), Groups(m), Hidden(m), Still(m);
-    CHECK(g_validation == 0);
-    std::printf("%s shadow scene on a software device: %d checks, %d failed, %d validation messages\n", g_failed == 0 ? "PASS" : "FAIL", g_checks, g_failed, g_validation);
+    CHECK(m.validation == 0);
+    std::printf("%s shadow scene on a software device: %d checks, %d failed, %d validation messages\n", g_failed == 0 ? "PASS" : "FAIL", g_checks, g_failed, m.validation);
     std::fflush(stdout);
     std::_Exit(g_failed == 0 ? 0 : 1); // (the process ends here: nothing is torn down)
 }

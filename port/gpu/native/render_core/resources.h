@@ -4,9 +4,9 @@
 #pragma once
 #include <memory>
 #include <vector>
-#include "shadow_scene/scene_store.h"
+#include "render_core/store.h"
 
-namespace shadow {
+namespace render {
 
 /// One allocation. Two resources with the same `allocation` alias where their ranges meet.
 struct Backing {
@@ -49,4 +49,4 @@ private:
     std::vector<u32> at_; ///< resource index -> states_
     std::vector<ResourceState> states_;
 };
-} // namespace shadow
+} // namespace render

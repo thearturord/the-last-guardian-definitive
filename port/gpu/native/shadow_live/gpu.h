@@ -6,8 +6,9 @@
 #include <span>
 #include <utility>
 #include <vector>
+#include "render_gpu/host_buffer.h"
+#include "render_gpu/timer.h"
 #include "shadow_live/encode.h"
-#include <vk_mem_alloc.h>
 
 namespace shadow::live {
 struct DeviceFacts {
@@ -16,11 +17,6 @@ struct DeviceFacts {
     bool depth_clip_enable{}; ///< VK_EXT_depth_clip_enable: then depth is clamped as well as clipped, as the game's spot pipelines do
     u32 images{3};            ///< read back per comparison: the reference, then ours. 0: none, and no image of ours (the replacement draws into the slot)
     vk::Format format{vk::Format::eD32Sfloat}; ///< of the depth attachment
-};
-/// The game's slot: one mip and layer of an image kept in the general layout
-struct SlotImage {
-    vk::Image image{};
-    u32 mip{}, layer{};
 };
 class Gpu {
 public:
@@ -37,10 +33,10 @@ public:
     void Record(vk::CommandBuffer cmd, const SlotImage& slot, std::span<const std::span<const Command>> units, const Bindings& b) const;
     /// Diagnosis: bytes of a buffer behind image `i`'s place in the host buffer (recorded before Record, whose last barrier covers it)
     void CopyOut(vk::CommandBuffer cmd, const BufferBinding& from, u32 i, u64 at) const {
-        cmd.copyBuffer(from.buffer, vk::Buffer{host_}, vk::BufferCopy{.srcOffset = from.offset, .dstOffset = ImageBytes * i + at, .size = from.bytes});
+        cmd.copyBuffer(from.buffer, host_.Handle(), vk::BufferCopy{.srcOffset = from.offset, .dstOffset = ImageBytes * i + at, .size = from.bytes});
     }
     /// Once the device finished the recording
-    [[nodiscard]] std::span<const float> Read(u32 i) const { return {mapped_ + std::size_t{i} * Size * Size, std::size_t{Size} * Size}; }
+    [[nodiscard]] std::span<const float> Read(u32 i) const { return {host_.As<float>() + std::size_t{i} * Size * Size, std::size_t{Size} * Size}; }
 
 private:
     const char* Objects();
@@ -50,8 +46,7 @@ private:
     std::vector<std::pair<PipelineKey, vk::Pipeline>> pipelines_;
     VkImage image_{};
     vk::ImageView view_{};
-    VkBuffer host_{};
-    const float* mapped_{};
+    gpu::HostBuffer host_;
     const char* why_{};
     bool tried_{};
 };
@@ -67,42 +62,6 @@ private:
     VkImage image_{};
     vk::Format format_{};
     const char* why_{};
-    bool tried_{};
-};
-/// GPU times of passes: up to `Marks` timestamps each, a ring of passes on their way, answered through host memory (the pass's number is written behind its
-/// answers, so an old answer is never taken for a new one). A pass that finds no free place is not timed.
-class PassTimer {
-public:
-    static constexpr u32 Marks = 5, Places = 16;
-    const char* Make(vk::Device device, VmaAllocator allocator, float ns_per_tick); ///< once; null: made
-    struct Ticket {
-        u32 place{~0u};
-        u64 number{};
-        explicit operator bool() const { return place != ~0u; }
-    };
-    Ticket Take(u32 kind); ///< any thread
-    void Give(const Ticket& t); ///< it was never recorded
-    void Say(const Ticket& t, u32 kind) { if (t) places_[t.place].kind = kind; } ///< before Finish: what it turned out to be
-    void Start(vk::CommandBuffer cmd, const Ticket& t) const; ///< outside a render pass; writes mark 0
-    void Mark(vk::CommandBuffer cmd, const Ticket& t, u32 i) const;
-    void Finish(vk::CommandBuffer cmd, const Ticket& t, u32 marks); ///< outside a render pass, after marks 1 .. marks - 1
-    /// got(kind, ns between the marks)
-    void Poll(const std::function<void(u32 kind, std::span<const u64> ns)>& got);
-
-private:
-    struct Place {
-        std::atomic<u64> number{0}; ///< 0: free
-        u32 kind{};
-        std::atomic<u32> marks{0};
-    };
-    [[nodiscard]] const u64* Host(u32 place) const { return mapped_ + std::size_t{place} * (Marks + 1); }
-    std::array<Place, Places> places_;
-    std::atomic<u64> next_{0};
-    vk::QueryPool pool_{};
-    VkBuffer host_{};
-    const u64* mapped_{};
-    float ns_per_tick_{1};
-    const char* why_{"not made"};
     bool tried_{};
 };
 } // namespace shadow::live

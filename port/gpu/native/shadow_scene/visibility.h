@@ -5,16 +5,10 @@
 #pragma once
 #include <span>
 #include <vector>
+#include "render_core/cull.h"
 #include "shadow_scene/scene_store.h"
 
 namespace shadow {
-
-/// An occluder volume as seen from the light (the engine builds it per view from an occluder object: BuildVolume / 0x01d8fdc0, still the engine's).
-/// Hidden = the box is inside every plane of the volume and inside none of its openings.
-struct OccluderVolume {
-    std::vector<Plane> planes;
-    std::vector<std::vector<Plane>> openings;
-};
 
 /// What the caller nominates (the parts still inherited: which light the camera views shadow, whether it has a view this frame, the occluders)
 struct ViewRequest {
@@ -60,12 +54,6 @@ namespace policy {
 /// Pass-1 exclusion (CullRange 921): bits that keep an object out of a light pass
 inline constexpr u32 ObjectMask = 0x101, PassOneExclude = 0x101200, Forced = 0x101000;
 static_assert((Forced & ~PassOneExclude) == 0, "pass 1 excludes every forced bit: the forced path cannot occur for a light view");
-/// The light's six planes from its view-projection, in the engine's order: near, far, left, right, top, bottom (PlanesOurs / 0x01de13e0; the
-/// engine normalizes with an approximate root, here exactly). False: a degenerate plane.
-bool Frustum(const Mat44& clip_from_world, std::array<Plane, 6>& out);
-bool OutsidePlane(const Plane& p, const Box& b);
-bool OutsideAny(const std::array<Plane, 6>& planes, const Box& b);
-bool OccludedBy(const OccluderVolume& v, const Box& b, float w);
-float CentreDistanceSquared(const Box& b, const Vec3& eye);
+using namespace render::cull;
 } // namespace policy
 } // namespace shadow

@@ -8,7 +8,7 @@
 #include <optional>
 #include <vector>
 #include "shadow_scene/depth_planner.h"
-#include "shadow_scene/resources.h"
+#include "render_core/resources.h"
 #include "shadow_scene/visibility.h"
 
 namespace shadow::live {
