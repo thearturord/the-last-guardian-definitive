@@ -79,6 +79,7 @@ struct Unit {
     std::vector<u64> waits;                       ///< external prerequisites (shared atlas ops), by the key their producer Signals
     u64 published_ns{};                           ///< when its input was published (trace)
     bool hold{};                                  ///< true: kept after commit until Retire (a later reader of the input); false: retired at commit
+    bool audit_index{};                           ///< r3.2 A: the slot-0 spotlight unit (DeclareView, slot 0): TLG_C8_AUDIT_INDEX may apply to its audit
 };
 struct Ticket {
     u64 id{};
@@ -91,6 +92,11 @@ constexpr WorkerId NoWorker = ~0u;
 
 enum class Refusal : u8 { None, Off, Blocked, NoInput, StaleEpoch, StaleVersion, StaleGeneration, Empty, Capacity, Count };
 [[nodiscard]] const char* RefusalName(Refusal r);
+/// r3.2 A: the declaration audit's membership predicate. A read needs any access with that id; a write needs one with write permission. Id 0 is not
+/// checkable (true). Linear: the original scan. Indexed: lower_bound on an array certified nondecreasing by resource id (the caller certifies it).
+[[nodiscard]] bool DeclaredLinear(const std::vector<Access>& a, u64 id, bool write);
+[[nodiscard]] bool DeclaredIndexed(const std::vector<Access>& a, u64 id, bool write);
+[[nodiscard]] bool AccessesSortedById(const std::vector<Access>& a);
 /// Declares a unit; Ticket{} when refused (`why`). The input is kept alive until retirement.
 Ticket Declare(std::shared_ptr<const void> input, Unit&& unit, Refusal* why = nullptr);
 /// P's types (native_c8_view.h: SpotViewInput, ViewPlan with version / view / slot / draws[i].desc / accesses[i] {resource_id, generation, offset, size,
@@ -101,6 +107,7 @@ Ticket DeclareView(std::shared_ptr<const Input> input, Plan&& plan, Vkb::Graphic
     Unit u;
     u.version = Version{plan.version.load_epoch, plan.version.frame, plan.version.seq};
     u.view = plan.view, u.slot = plan.slot;
+    u.audit_index = plan.slot == 0; // (DeclareView's only caller is the spot view: slot 0 is the identified slot-0 spotlight unit)
     u.pre = std::move(pre), u.post = std::move(post), u.waits = std::move(waits), u.published_ns = published_ns;
     u.draws.reserve(plan.draws.size());
     for (auto& d : plan.draws) {
@@ -291,6 +298,7 @@ enum class Phase : u8 {
     ResolveVariant,   ///< the description's checks and its variant (CheckDescNative with the unit memo, the per-thread variant cache; the mutex on a miss)
     ResolveCopy,      ///< the object copies (the process-wide object cache: validated, or copied when new or changed)
     ResolveRest,      ///< flat layouts, input elements, the PortDraw
+    PreflightAudit,   ///< r3.2 A: the whole declared-access audit loop of a unit's preflight (sortedness check included)
     Count
 };
 void Add(Phase p, u64 ns);

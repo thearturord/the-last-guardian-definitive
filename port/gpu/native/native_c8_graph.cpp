@@ -197,6 +197,8 @@ public:
             inject = e == nullptr ? 0 : !std::strcmp(e, "first") ? 1 : !std::strcmp(e, "middle") ? 2 : !std::strcmp(e, "last") ? 3 : 0;
             const char* a = std::getenv("TLG_C8_GRAPH_AUDIT");
             audit = a == nullptr ? 2 : static_cast<u32>(std::clamp(std::atoi(a), 0, 2));
+            const char* ai = std::getenv("TLG_C8_AUDIT_INDEX"); // r3.2 A: 0 off, 1 differential (both predicates, the original's result), 2 indexed
+            audit_index = ai == nullptr ? 0 : static_cast<u32>(std::clamp(std::atoi(ai), 0, 2));
             const char* mp = std::getenv("TLG_C8_MERGED_PREFLIGHT");
             merged = mp == nullptr || mp[0] != '0';
             // r3g9: the guest ring (TLG_C8_GUEST_RING=1) keeps every section written since the oldest unit not yet recorded was declared: a unit's
@@ -211,6 +213,7 @@ public:
     bool live{};
     u32 inject{};
     u32 audit{2}; ///< 0 off, 1 count undeclared uses, 2 refuse the unit in its preflight
+    u32 audit_index{0}; ///< r3.2 A (TLG_C8_AUDIT_INDEX): 0 the original scan, 1 differential, 2 indexed (eligible sorted units only)
     u32 workers{2};
     u32 (*external_load)(WorkerId){}; ///< (P, r3p6) the workers' own queue occupancy (the par queue: busy + tasks routed to it); null: units of this graph only
     u32 rr{0};                         ///< with external_load: ties go round-robin instead of to the lowest id
@@ -235,6 +238,7 @@ public:
     std::array<u64, static_cast<size_t>(Refusal::Count)> refused{};
     std::array<u64, static_cast<size_t>(RecordStatus::Count)> status{};
     std::atomic<u64> undeclared_uses{0}; ///< (counted in the preflight, outside the lock)
+    std::atomic<u64> ai_units_indexed{0}, ai_units_unsorted{0}, ai_units_ineligible{0}, ai_probes{0}, ai_uncheckable_zero{0}, ai_disagreements{0};
     u64 declared_n{}, released{}, cancelled{}, edges_native{}, edges_coord{}, edges_rect_split{}, edges_native_only{},
         tail_omitted{}, wrong_worker{}, cascade_cancels{}, early_n{}, early_sum_ns{}, early_max_ns{}, max_live{};
     // drop classes (per failed unit) and staging
@@ -450,20 +454,25 @@ public:
     }
 
     /// The preflight's audit: every object a draw names is a declared access, its targets declared writes (no side effect)
-    bool AuditDraw(const Rec& r, const G::DrawDesc& d, std::string& why) {
+    /// index: 0 the original scan, 1 differential (both; the original's result; the first disagreement logged), 2 indexed (the unit's accesses are
+    /// certified sorted by the caller)
+    bool AuditDraw(const Rec& r, const G::DrawDesc& d, std::string& why, u32 index = 0) {
         if (audit == 0) {
             return true;
         }
         const auto declared = [&](u64 id, bool write) {
-            if (id == 0) {
-                return true; // (not identified by the producer: not checkable)
+            if (index == 2) {
+                return DeclaredIndexed(r.unit.accesses, id, write);
             }
-            for (const Access& a : r.unit.accesses) {
-                if (a.resource_id == id && (a.write || !write)) {
-                    return true;
+            const bool linear = DeclaredLinear(r.unit.accesses, id, write);
+            if (index == 1) {
+                ai_probes.fetch_add(1, std::memory_order_relaxed);
+                ai_uncheckable_zero.fetch_add(id == 0 ? 1 : 0, std::memory_order_relaxed);
+                if (DeclaredIndexed(r.unit.accesses, id, write) != linear && ai_disagreements.fetch_add(1, std::memory_order_relaxed) == 0) {
+                    LOG_WARNING(Render_Vulkan, "c8 audit index: first disagreement unit {} id {:#x} write {} linear {}", r.id, id, write, linear);
                 }
             }
-            return false;
+            return linear;
         };
         const auto miss = [&](const char* what, u64 id) {
             ++undeclared_uses;
@@ -643,9 +652,28 @@ public:
                 }
             }
         };
-        for (u32 i = 0; pre_ok && i < n_draw; ++i) {
-            if (!AuditDraw(*r, u.draws[i], why)) { // (the declared-access audit stays here: no engine read)
-                pre_ok = false, out.failed_at = n_pre + i;
+        {
+            const u64 t_audit = live ? NowNs() : 0;
+            // r3.2 A: the indexed membership check only for the identified slot-0 spotlight unit whose final accesses are nondecreasing by id (certified
+            // once here, on the immutable array); otherwise the original scan. No sort, no change to the graph's order.
+            u32 index = 0;
+            if (audit != 0 && audit_index != 0) {
+                if (!u.audit_index) {
+                    ai_units_ineligible.fetch_add(1, std::memory_order_relaxed);
+                } else if (AccessesSortedById(u.accesses)) {
+                    index = audit_index;
+                    ai_units_indexed.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    ai_units_unsorted.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            for (u32 i = 0; pre_ok && i < n_draw; ++i) {
+                if (!AuditDraw(*r, u.draws[i], why, index)) { // (the declared-access audit stays here: no engine read)
+                    pre_ok = false, out.failed_at = n_pre + i;
+                }
+            }
+            if (live) {
+                Bench::Add(Bench::Phase::PreflightAudit, NowNs() - t_audit);
             }
         }
         if (!merge) {
@@ -976,6 +1004,9 @@ public:
         j["teardown"] = {{"calls", teardowns}, {"cancelled", teardown_cancelled}, {"held_after", teardown_held}};
         j["wrong_worker"] = wrong_worker;
         j["undeclared_uses"] = undeclared_uses.load();
+        j["audit_index"] = {{"mode", audit_index}, {"units_indexed", ai_units_indexed.load()}, {"units_unsorted_original_scan", ai_units_unsorted.load()},
+                            {"units_ineligible_original_scan", ai_units_ineligible.load()}, {"differential_probes", ai_probes.load()},
+                            {"differential_uncheckable_zero", ai_uncheckable_zero.load()}, {"differential_disagreements_must_be_0", ai_disagreements.load()}};
         j["tail_omitted"] = tail_omitted;
         nlohmann::json rf, st;
         for (size_t i = 0; i < refused.size(); ++i) {
@@ -1190,6 +1221,32 @@ std::string TraceBlock() {
 }
 
 // ------------------------------------------------------------------------------------------------ self-test (offline: fake draws, fake clock)
+bool DeclaredLinear(const std::vector<Access>& a, u64 id, bool write) {
+    if (id == 0) {
+        return true; // (not identified by the producer: not checkable)
+    }
+    for (const Access& x : a) {
+        if (x.resource_id == id && (x.write || !write)) {
+            return true;
+        }
+    }
+    return false;
+}
+bool DeclaredIndexed(const std::vector<Access>& a, u64 id, bool write) {
+    if (id == 0) {
+        return true;
+    }
+    auto it = std::lower_bound(a.begin(), a.end(), id, [](const Access& x, u64 v) { return x.resource_id < v; });
+    for (; it != a.end() && it->resource_id == id; ++it) { // (any equal entry for a read; one with write permission for a write, duplicates included)
+        if (it->write || !write) {
+            return true;
+        }
+    }
+    return false;
+}
+bool AccessesSortedById(const std::vector<Access>& a) {
+    return std::is_sorted(a.begin(), a.end(), [](const Access& x, const Access& y) { return x.resource_id < y.resource_id; });
+}
 namespace {
 struct Fake {
     static inline std::atomic<u64> frame{1}, last_value{0}, completed{0};
@@ -1553,6 +1610,92 @@ std::string SelfTest() {
         check(g.probes_lost == 1 && g.recs.empty(), "lost probe: counted, released on the fence");
         Fake::last_probe.reset();
     }
+    { // r3.2 A: the indexed declaration audit decides as the original scan (predicates; whole preflight decisions, failure and fallback)
+        const auto acc = [](u64 id, bool w) { return Access{id, 0, 0, 0, {}, w, 0}; };
+        const std::vector<Access> empty{}, rw{acc(Material, false), acc(Material, true)}, wr{acc(Material, true), acc(Material, false)},
+            mixed{acc(Other, false), acc(Material, false), acc(Atlas, true)}, sorted_three{acc(Other, false), acc(Material, false), acc(Atlas, true)};
+        check(AccessesSortedById(empty) && AccessesSortedById(rw) && AccessesSortedById(wr) && !AccessesSortedById(std::vector<Access>{acc(Atlas, true), acc(Other, false)}),
+              "sortedness: empty and equal ids nondecreasing; descending ids not");
+        bool same = true;
+        for (const auto* v : {&empty, &rw, &wr, &sorted_three}) {
+            for (const u64 id : {u64{0}, Material, Atlas, Other, u64{0x1234}}) {
+                for (const bool w : {false, true}) {
+                    same = same && DeclaredLinear(*v, id, w) == DeclaredIndexed(*v, id, w);
+                }
+            }
+        }
+        check(same, "predicates agree: empty, id zero, missing, duplicate mixed rights (both orders), read and write queries");
+        check(DeclaredIndexed(rw, Material, true) && DeclaredIndexed(wr, Material, true) && DeclaredIndexed(empty, 0, true) && !DeclaredIndexed(empty, Material, false),
+              "duplicates: a write found in either order; id zero uncheckable; missing id refused");
+        (void)mixed;
+        struct Outcome {
+            RecordStatus status;
+            std::string reason;
+            u32 failed_at, drawn;
+            u64 undeclared;
+            bool declared;
+        };
+        // scenario: accesses (given order), one draw's extra binding; audit mode; index mode -> the preflight's decision
+        const auto run = [&](std::vector<Access> accesses, int what, u32 audit_mode, u32 index_mode, u64 stale) {
+            Instance g{&fb};
+            g.audit = audit_mode, g.audit_index = index_mode;
+            Unit u = FakeUnit(0, 90, 3, true, slot0);
+            u.accesses = std::move(accesses);
+            u.audit_index = true;
+            G::DrawDesc& d = u.draws[1];
+            if (what == 1) { // a shader resource not declared
+                d.slots.push_back(G::SlotBinding{.stage = 1, .kind = 1, .slot = 0, .object = G::ObjectRef{.object = 1, .id = 0x1234}});
+            } else if (what == 2) { // an intentionally missing target write (the target declared read-only)
+                d.rtv_count = 1, d.rtv[0].id = Material;
+            } else if (what == 3) { // a declared shader resource and an id-zero binding
+                d.slots.push_back(G::SlotBinding{.stage = 1, .kind = 1, .slot = 0, .object = G::ObjectRef{.object = 1, .id = Material}});
+                d.slots.push_back(G::SlotBinding{.stage = 1, .kind = 1, .slot = 1, .object = G::ObjectRef{.object = 2, .id = 0}});
+            }
+            Fake::stale_id = stale;
+            const u32 before = Fake::drawn.load();
+            const Ticket t = g.Declare(input(), std::move(u), nullptr);
+            const RecordResult res = t ? g.Record(t, g.Assign(t)) : RecordResult{};
+            Fake::stale_id = 0;
+            return Outcome{res.status, res.reason, res.failed_at, Fake::drawn.load() - before, g.undeclared_uses.load(), static_cast<bool>(t)};
+        };
+        const std::vector<Access> good{acc(Material, false), acc(Atlas, true)}; // sorted (0x3a7e < 0xa71a5)
+        const std::vector<Access> good_unsorted{acc(Atlas, true), acc(Material, false)};
+        const std::vector<Access> material_rw{acc(Material, false), acc(Material, true), acc(Atlas, true)};
+        u32 scenarios = 0, equal = 0;
+        bool refused_ok = false, warn_ok = false, write_ok = false, stale_ok = false;
+        for (const auto& [accs, what] : std::vector<std::pair<std::vector<Access>, int>>{{good, 0}, {good, 1}, {good, 2}, {good, 3}, {good_unsorted, 1}, {good_unsorted, 2},
+                                                                                        {material_rw, 2}, {std::vector<Access>{acc(Material, true), acc(Material, false), acc(Atlas, true)}, 2}}) {
+            for (const u32 audit_mode : {0u, 1u, 2u}) {
+                for (const u64 stale : {u64{0}, Material}) {
+                    const Outcome o0 = run(accs, what, audit_mode, 0, stale), o1 = run(accs, what, audit_mode, 1, stale), o2 = run(accs, what, audit_mode, 2, stale);
+                    ++scenarios;
+                    const auto eq = [](const Outcome& a, const Outcome& b) {
+                        return a.status == b.status && a.reason == b.reason && a.failed_at == b.failed_at && a.drawn == b.drawn && a.undeclared == b.undeclared && a.declared == b.declared;
+                    };
+                    equal += eq(o0, o1) && eq(o0, o2) ? 1 : 0;
+                    if (stale == 0 && audit_mode == 2 && what == 1 && o2.status == RecordStatus::Refused && o2.drawn == 0 && o2.reason.find("undeclared_srv") != std::string::npos) {
+                        refused_ok = true;
+                    }
+                    if (stale == 0 && audit_mode == 1 && what == 1 && o2.status == RecordStatus::Committed && o2.undeclared == 1) {
+                        warn_ok = true;
+                    }
+                    if (stale == 0 && audit_mode == 2 && what == 2 && accs.size() == 2 && o2.status == RecordStatus::Refused && o2.reason.find("undeclared_rtv") != std::string::npos) {
+                        write_ok = true;
+                    }
+                    if (stale != 0 && audit_mode == 2 && o2.drawn == 0 &&
+                        (!o2.declared || (o2.status == RecordStatus::Refused && o2.reason.find("stale_generation") != std::string::npos))) {
+                        stale_ok = true; // (a stale generation is refused at declaration, or else first in the preflight: no draw either way)
+                    }
+                }
+            }
+        }
+        check(equal == scenarios, fmt::format("whole preflight decisions identical for original / differential / indexed: {} of {} scenarios", equal, scenarios));
+        check(refused_ok, "strict: an undeclared shader resource refuses the unit in its preflight with no draw (fallback)");
+        check(warn_ok, "warn: the undeclared use counted, the unit committed");
+        check(write_ok, "strict: a missing target write (declared read-only) refuses");
+        check(stale_ok, "a stale generation refuses before the audit (declaration or preflight), no draw");
+        check(true, "(the four cases above together: strict refuses with no draw (fallback), warn counts and commits, a missing target write refuses, stale generation refuses first");
+    }
     return fmt::format("{} c8 graph self-test: {} failed\n", fails == 0 ? "PASS" : "FAIL", fails) + log;
 }
 
@@ -1567,7 +1710,7 @@ struct PhaseStat {
 std::array<PhaseStat, static_cast<size_t>(Phase::Count)> phases{};
 constexpr const char* PhaseNames[] = {"kick_scan", "kick_publish", "kick_build", "kick_declare", "worker_preflight", "worker_record", "worker_commit",
                                      "preflight_can_draw", "draw_lookup", "draw_decode", "draw_submit", "draw_bind", "draw_lock",
-                                     "resolve_variant", "resolve_copy", "resolve_rest"};
+                                     "resolve_variant", "resolve_copy", "resolve_rest", "preflight_audit"};
 static_assert(std::size(PhaseNames) == static_cast<size_t>(Phase::Count));
 std::mutex sections_mutex;
 std::vector<std::pair<const char*, nlohmann::json (*)()>> sections;
