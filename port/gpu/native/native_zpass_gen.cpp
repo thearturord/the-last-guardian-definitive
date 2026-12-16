@@ -5238,7 +5238,8 @@ void C8SpotCensus(u32 view, u32 slot, u32 coverage_kind, const Plan& plan, u64 d
     }
     Core::ShadowCensus::NoteSpot(view, slot, coverage_kind, plan.view_type, desc, draws);
 }
-/// exp-shadow-scene comparison (TLG_SHADOW_LIVE): the draws the legacy run above issued, named for our own drawing of the same view behind them
+/// exp-shadow-scene comparison (TLG_SHADOW_LIVE): the draws the legacy run above issued, named for our own drawing of the same view behind them.
+/// `desc`: the hand-over's copy. The engine's own one is on its stack, at one address for every light: by now it may describe the next light's pass.
 void C8SpotLive(const Plan& plan, u64 desc, u64 render_device, const C8SpotPass& pass, const std::vector<std::pair<u32, u8>>& issued, bool faulted) {
     if (pass.count == 0) {
         return;
@@ -16025,7 +16026,7 @@ void ParWork(ParTask& task, u32 index) {
     if (c8_verify) {
         C8SpotVerifyDone(task, plan, c8p, t, c8_ref, c8_issued, reference_faulted, oc_native, oc_control);
         if (Core::ShadowLive::On() && task.c8_mode == 1) [[unlikely]] {
-            C8SpotLive(plan, task.desc, rd, c8p, c8_issued, reference_faulted); // (still inside the slot's placeholder: behind its draws in the stream)
+            C8SpotLive(plan, scan_args.desc, rd, c8p, c8_issued, reference_faulted); // (still inside the slot's placeholder: behind its draws in the stream)
         }
     }
 }

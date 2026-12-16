@@ -20,12 +20,13 @@ constexpr u32 PsNone = 0x26c53528, PsAlpha = 0x268b7235, PsFloorOnlyA = 0x3d3f37
 
 struct BufferFact {
     u64 address{}, bytes{}; ///< address 0: not there
-    u32 stride{};
+    u32 stride{}; ///< the descriptor's element size (the vertices: 4, see VertexBytes)
     bool operator==(const BufferFact&) const = default;
 };
 /// A GCN buffer descriptor (four words)
 BufferFact DecodeBuffer(const std::array<u32, 4>& v);
 
+constexpr u32 VertexBytes = 32; ///< a depth vertex: the programs' own step, not the descriptor's
 /// The per-vertex streams a model may own, with their shader resource slots (40 + n)
 enum class Stream : u8 { PackedMatrices, PackedIds, SecondUv, BlendWeights, CellTable, CellIds, Count };
 constexpr std::array<u32, static_cast<std::size_t>(Stream::Count)> StreamEntry{0, 1, 6, 7, 8, 11};

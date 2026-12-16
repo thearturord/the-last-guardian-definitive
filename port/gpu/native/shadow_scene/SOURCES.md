@@ -98,17 +98,19 @@ tests that sphere only: at the view's edge the new path may draw an instance the
 - `rd + 0x3bf0` is called a depth-stencil state in `native_pass_loops.cpp` and a raster state in `c8t-spot-publication.md`. `ShadowAtlas` sets a reference
   value beside ctx + 0x46e0, so that one is the depth-stencil state and ctx + 0x46c8 (rd + 0x3bf0) the raster state.
 
-## Live reader (`native/shadow_live/reader.cpp`, S6: offsets from the port's own source and the two census runs; not yet run in the game)
+## Live reader (`native/shadow_live/reader.cpp`, S6: offsets from the port's own source and the two census runs; first live run: no read faulted, 95 of 95 casters equal)
 
 | Input | Where | Note |
 |---|---|---|
 | Position, index buffers | model + 0x38 -> + 0x20: + 0x48 -> + 0x38 -> view + 0x28; + 0x50 -> + 0x38 -> + 0x20 | a skinned object's own model is already posed; the batch's other pose (batch + 0x28) is for motion vectors only |
+| Element sizes (descriptor strides) | vertices 4 in 386,821 of 386,821 captured draws, size always a multiple of 32 (the program steps 32 bytes itself); streams: entry 0 64, 1 4, 6 8, 7 16, 8 4, 11 16 | the first live run refused every section: the reader expected 32 here |
+| Which light a spot worker draws | the hand-over's copy of the pass description, + 0x28 | the engine's own is on its stack, one address for both lights (712 and 457 passes): stale by the end of the worker |
 | Per-vertex streams | + 0x60 array, + 0x68 count; entry = shader slot - 40 | the engine's default object fills holes |
 | Packed mesh | it owns stream entry 0 (the matrices) | replaces the S5 assumption on never-drawn sections |
 | Cell table (`5c9208f2`) | stream entry 8 | of the mesh, not of the material; the column count is material constants + 0x18 |
 | Own alpha programs | the pass block + 0x1a0 always; constants + 0x34 with material flag 1, dithered with flag 0x10 | + 0x1a0 is the "other constant" (dword 104) above |
 | Material constants | render object + 0xc0 + index * 0xb0, index at + 0x440 | the reader takes no engine lock: the index is read before and after, a torn read refuses |
 | Object constants | frame view record: view + 0, projection + 0x80, eye + 0x140 | world relative to the eye, then view, then projection, in the engine's order: the multiplied-out matrix has other bits |
-| Refused | object flags 0x9e, level-of-detail primitive lists, a vertex stride other than 32, unknown index or vertex buffer | none occurred in the captures |
+| Refused | object flags 0x9e, level-of-detail primitive lists, vertex elements other than 4 bytes or not a whole number of 32-byte vertices, unknown index or vertex buffer | none occurred in the captures |
 
 **Inherited from the game's draws in the comparison:** which program a material's own one is (by hash), the pass's texture sampler, and everything listed above as the engine's product.

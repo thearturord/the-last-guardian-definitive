@@ -128,7 +128,7 @@ void Import(const View& v, Layer layer, Replayed& sc) {
         u32 mesh_program = 0; // (all primitives of a mesh share the fetch; a mesh the run never drew stays unknown)
         for (const auto& p : o.prims) mesh_program = p.vs != 0 ? p.vs : mesh_program;
         ModelFact& m = f.models[u64(id) + 1];
-        m.render_data = o.model_rd != 0, m.vertices = any, m.indices = any, m.vertices.stride = 32;
+        m.render_data = o.model_rd != 0, m.vertices = any, m.indices = any, m.vertices.stride = 4;
         m.streams_known = mesh_program != 0 || (layer == Layer::NotPacked && (o.o3a & 1) != 0);
         m.streams.fill(any);
         m.At(Stream::PackedMatrices) = mesh_program == program::Packed ? BufferFact{0x1000, 1u << 30, 64} : BufferFact{};

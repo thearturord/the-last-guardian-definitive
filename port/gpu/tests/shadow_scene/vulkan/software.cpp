@@ -164,7 +164,7 @@ ObjectFact& Add(ViewFacts& v, u64 model, u64 material, u32 indices) {
 }
 ModelFact Model(Machine& m, const std::vector<Vertex>& v, const std::vector<u16>& i) {
     ModelFact f;
-    f.render_data = f.streams_known = true, f.vertices = m.Put(v, 32), f.indices = m.Put(i, 2);
+    f.render_data = f.streams_known = true, f.vertices = m.Put(v, 4), f.indices = m.Put(i, 2);
     return f;
 }
 std::vector<u16> Count(std::size_t n) {

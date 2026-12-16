@@ -20,7 +20,7 @@ struct Facts {
     Facts() {
         v.frame = 7, v.clip_from_world = CubeLight().clip_from_world, v.list_owner = 1, v.view_bits = 4, v.second_reference = 0.25f, v.sampler = 3;
         ModelFact m;
-        m.render_data = m.streams_known = true, m.vertices = {0x10000, 3200, 32}, m.indices = {0x20000, 600, 2};
+        m.render_data = m.streams_known = true, m.vertices = {0x10000, 3200, 4}, m.indices = {0x20000, 600, 2};
         v.models[5] = m;
         MaterialFact a;
         a.texture = 88, a.constants.emplace();
@@ -86,7 +86,13 @@ void Plain() {
     }
     CHECK(With([](Facts& x) { x.Object().flags = 0x10; })->Blocked() == Code::UnprovenFeature);
     CHECK(With([](Facts& x) { x.Object().world[15] = Nan; })->Blocked() == Code::InvalidRecord);
-    CHECK(With([](Facts& x) { x.Mesh().vertices.stride = 28; })->audit.planned.empty());
+    CHECK(With([](Facts& x) { x.Mesh().vertices.stride = 32; })->Blocked() == Code::UnprovenFeature && With([](Facts& x) { x.Mesh().vertices.bytes = 3204; })->Blocked() == Code::UnprovenFeature);
+    { // the descriptor as the game has it: 4-byte elements, eight to a vertex
+        Facts x;
+        x.Mesh().vertices = DecodeBuffer({0xa6610700u, 0x00040010u, 0x3238u, 0x18027204u});
+        const auto real = Plan(x.v);
+        CHECK(x.Mesh().vertices == (BufferFact{0x10a6610700ull, 0x3238 * 4, 4}) && real->audit.planned.size() == 1 && real->At().vertex_stride == 32);
+    }
     CHECK(With([](Facts& x) { x.Mesh().streams_known = false; })->Blocked() == Code::UnprovenFeature);
     CHECK(With([](Facts& x) { x.Mesh().indices = {}; })->Blocked() == Code::MissingMesh && With([](Facts& x) { x.Mesh().vertices.address = 0; })->Blocked() == Code::MissingMesh);
     CHECK(With([](Facts& x) { x.Object().model = 4; })->audit.planned.empty());

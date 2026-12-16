@@ -105,9 +105,10 @@ std::optional<Refusal> Import(const ViewFacts& v, Scene& out) {
             const ModelFact& m = it->second;
             mesh.render_data = m.render_data;
             mesh.vertex_buffer = buffer(m.vertices), mesh.index_buffer = buffer(m.indices);
-            mesh.vertex_stride = m.vertices.stride, mesh.position_offset = 0, mesh.uv_offset = 24, mesh.index_bytes = 2;
-            // (every depth program fetches float3 at 0 and the first uv at 24 of a 32-byte vertex: another stride is not that layout)
-            mesh.position = m.vertices.stride == 32 ? PositionFormat::Float3 : PositionFormat::Unknown;
+            mesh.vertex_stride = VertexBytes, mesh.position_offset = 0, mesh.uv_offset = 24, mesh.index_bytes = 2;
+            // Every depth program steps 32 bytes itself through a buffer of 4-byte elements: float3 at 0, the first uv at 24. All 386,821 captured draws have
+            // that element size and a whole number of vertices; anything else is a layout not seen, and refused.
+            mesh.position = m.vertices.stride == 4 && m.vertices.bytes % VertexBytes == 0 ? PositionFormat::Float3 : PositionFormat::Unknown;
             if (m.streams_known) mesh.fetch = m.At(Stream::PackedMatrices).address != 0 ? VertexFetch::Packed : VertexFetch::Plain;
             mesh.packed_matrices = buffer(m.At(Stream::PackedMatrices)), mesh.packed_ids = buffer(m.At(Stream::PackedIds));
             mesh.uv1_buffer = buffer(m.At(Stream::SecondUv)), mesh.blend_weights = buffer(m.At(Stream::BlendWeights));

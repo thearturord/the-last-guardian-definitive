@@ -364,6 +364,9 @@ std::string Compare(const std::shared_ptr<Shot>& shot, u32 view_type, u64 pass_b
     const Audit& plan = std::get<Audit>(audit);
     std::map<std::string, u32> blockers;
     for (const Refusal& b : plan.blockers) ++blockers[Text(b)];
+    std::map<std::string, u32> strides; // (the element sizes a refusal may come from)
+    for (const auto& [id, m] : v.models) ++strides[fmt::format("{} bytes % 32 = {}", m.vertices.stride, m.vertices.bytes % VertexBytes)];
+    r["vertex_elements"] = strides;
     r["planned"] = plan.planned.size(), r["skipped"] = plan.skipped, r["blocked"] = blockers;
 
     // the game's draws found in the plan, and what each side would do with them
