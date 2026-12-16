@@ -54,36 +54,87 @@ std::optional<Refusal> CheckTarget(const Snapshot& snap, const Selection& sel, c
 }
 } // namespace
 
-Result<Pass> Describe(const Snapshot& snap, const Selection& sel, const TargetLease& target) {
+namespace {
+/// One casting section's packet, or why it cannot be drawn (everything it needs must be known)
+Result<Packet> SectionPacket(const InstanceRec& o, Key k, const MeshRec& mesh, u32 s, const MaterialRec& mat, const TargetLease& target, const LightRec& light) {
+    const Section& sec = mesh.sections[s];
+    const auto refuse = [&](Code c, const char* what) { return Refusal{c, k, what}; };
+    if (o.instance_group) return refuse(Code::IndirectUnimplemented, "instance group (GPU-made arguments)");
+    if (o.state_high == 1 || mesh.skinned) return refuse(Code::SkinnedUnimplemented, "posed vertices come from a compute pass");
+    if (mat.alpha == AlphaMode::Cutout) return refuse(Code::CutoutUnimplemented, "alpha-tested section");
+    if (mat.alpha != AlphaMode::Opaque) return refuse(Code::UnknownMaterialMode, "section neither opaque nor cutout");
+    if (!mesh.render_data) return refuse(Code::MissingMesh, "render data not made yet");
+    if (mesh.position != PositionFormat::Float3 || mesh.index_bytes != 2 || sec.topology != Topology::TriangleList) {
+        return refuse(Code::UnprovenFeature, "vertex format, index size or topology");
+    }
+    if (mesh.vertex_stride < 12 || mesh.position_offset > mesh.vertex_stride - 12) return refuse(Code::InvalidRange, "position outside the vertex");
+    if (sec.index_count == 0 || sec.index_count % 3 != 0 || sec.first_index > UINT32_MAX - sec.index_count) return refuse(Code::InvalidRange, "index range");
+    Packet p;
+    p.instance = k, p.mesh = o.mesh, p.material = sec.material, p.section = s;
+    p.raster = (mat.flags & 0x2e) != 0 ? 1 : 0;
+    const float det = Determinant(o.world);
+    if (!Finite(o.world) || !Finite(det) || det == 0.f) return refuse(Code::InvalidRecord, "singular or non-finite transform");
+    if (det < 0.f && target.depth.raster[p.raster].cull != CullMode::None) {
+        return refuse(Code::UnprovenFeature, "mirrored transform with face culling (the winding rule is not proven)");
+    }
+    p.topology = sec.topology, p.first_index = sec.first_index, p.index_count = sec.index_count, p.base_vertex = sec.base_vertex;
+    p.index_buffer = mesh.index_buffer, p.vertex_buffer = mesh.vertex_buffer;
+    p.index_bytes = mesh.index_bytes, p.vertex_stride = mesh.vertex_stride, p.position_offset = mesh.position_offset, p.position = mesh.position;
+    p.clip_from_object = policy::ClipFromObject(light.clip_from_world, o.world);
+    if (!Finite(p.clip_from_object)) return refuse(Code::InvalidRecord, "non-finite constants");
+    return p;
+}
+/// The one implementation. `collect` null: the first refusal ends the view (Describe). Set: each refusal is appended and the planner goes on with
+/// the next section (section refusals) or the next object (object refusals).
+Result<Pass> DescribeImpl(const Snapshot& snap, const Selection& sel, const TargetLease& target, std::vector<Refusal>* collect) {
     if (sel.stamp != snap.Stamp()) return Refusal{Code::Stale, sel.light, "selection of another frame"};
     const LightRec* light = snap.Get<LightRec>(sel.light);
     if (light == nullptr) return Refusal{Code::Stale, sel.light, "light"};
     if (auto bad = CheckTarget(snap, sel, target, *light)) return *bad;
-
     Pass out;
     out.stamp = snap.Stamp(), out.light = sel.light, out.target = target;
     out.viewport = {0.f, 0.f, static_cast<float>(target.size), static_cast<float>(target.size)};
     const bool split = target.lists == ListMode::Split;
+    std::optional<Refusal> first;
+    // false: stop (Describe's first refusal is in `first`)
+    const auto refused = [&](Refusal r) {
+        if (collect == nullptr) {
+            first = std::move(r);
+            return false;
+        }
+        collect->push_back(std::move(r));
+        return true;
+    };
     for (const Key k : sel.casters) {
         const InstanceRec* o = snap.Get<InstanceRec>(k);
         if (o == nullptr) return Refusal{Code::Stale, k, "caster"};
-        const auto refuse = [&](Code c, const char* what) { return Refusal{c, k, what}; };
         if ((o->flags & 0x20) != 0) {
             out.skipped.push_back({k, ~0u, Skip::OtherList});
             continue;
         }
         if (o->material_override) {
-            if (!split) return refuse(Code::UnprovenFeature, "material override in a single-list view");
+            if (!split) {
+                if (!refused(Refusal{Code::UnprovenFeature, k, "material override in a single-list view"})) return *first;
+                continue;
+            }
             out.skipped.push_back({k, ~0u, Skip::MaterialOverride});
             continue;
         }
-        if (o->has_instance_source) return refuse(Code::InstanceSourceUnimplemented, "its primitives come from virtual calls of object + 0x98");
+        if (o->has_instance_source) {
+            if (!refused(Refusal{Code::InstanceSourceUnimplemented, k, "its primitives come from virtual calls of object + 0x98"})) return *first;
+            continue;
+        }
         const MeshRec* mesh = snap.Get<MeshRec>(o->mesh);
-        if (mesh == nullptr) return refuse(Code::MissingMesh, "mesh not in this frame");
+        if (mesh == nullptr) {
+            if (!refused(Refusal{Code::MissingMesh, k, "mesh not in this frame"})) return *first;
+            continue;
+        }
         for (u32 s = 0; s < mesh->sections.size(); ++s) {
-            const Section& sec = mesh->sections[s];
-            const MaterialRec* mat = snap.Get<MaterialRec>(sec.material);
-            if (mat == nullptr) return refuse(Code::MissingMaterial, "section material not in this frame"); // (the engine draws these with the previous shaders)
+            const MaterialRec* mat = snap.Get<MaterialRec>(mesh->sections[s].material);
+            if (mat == nullptr) { // (the engine draws these with the previous shaders)
+                if (!refused(Refusal{Code::MissingMaterial, k, "section material not in this frame"})) return *first;
+                continue;
+            }
             if ((mat->flags & 0x200) != 0) {
                 out.skipped.push_back({k, s, Skip::MaterialNeverDrawn});
                 continue;
@@ -96,33 +147,26 @@ Result<Pass> Describe(const Snapshot& snap, const Selection& sel, const TargetLe
                 out.skipped.push_back({k, s, Skip::SurfaceKind});
                 continue;
             }
-            // from here the section casts: everything it needs must be known
-            if (o->instance_group) return refuse(Code::IndirectUnimplemented, "instance group (GPU-made arguments)");
-            if (o->state_high == 1 || mesh->skinned) return refuse(Code::SkinnedUnimplemented, "posed vertices come from a compute pass");
-            if (mat->alpha == AlphaMode::Cutout) return refuse(Code::CutoutUnimplemented, "alpha-tested section");
-            if (mat->alpha != AlphaMode::Opaque) return refuse(Code::UnknownMaterialMode, "section neither opaque nor cutout");
-            if (!mesh->render_data) return refuse(Code::MissingMesh, "render data not made yet");
-            if (mesh->position != PositionFormat::Float3 || mesh->index_bytes != 2 || sec.topology != Topology::TriangleList) {
-                return refuse(Code::UnprovenFeature, "vertex format, index size or topology");
+            auto packet = SectionPacket(*o, k, *mesh, s, *mat, target, *light);
+            if (!ok(packet)) {
+                if (!refused(std::get<Refusal>(std::move(packet)))) return *first;
+                continue;
             }
-            if (mesh->vertex_stride < 12 || mesh->position_offset > mesh->vertex_stride - 12) return refuse(Code::InvalidRange, "position outside the vertex");
-            if (sec.index_count == 0 || sec.index_count % 3 != 0 || sec.first_index > UINT32_MAX - sec.index_count) return refuse(Code::InvalidRange, "index range");
-            Packet p;
-            p.instance = k, p.mesh = o->mesh, p.material = sec.material, p.section = s;
-            p.raster = (mat->flags & 0x2e) != 0 ? 1 : 0;
-            const float det = Determinant(o->world);
-            if (!Finite(o->world) || !Finite(det) || det == 0.f) return refuse(Code::InvalidRecord, "singular or non-finite transform");
-            if (det < 0.f && target.depth.raster[p.raster].cull != CullMode::None) {
-                return refuse(Code::UnprovenFeature, "mirrored transform with face culling (the winding rule is not proven)");
-            }
-            p.topology = sec.topology, p.first_index = sec.first_index, p.index_count = sec.index_count, p.base_vertex = sec.base_vertex;
-            p.index_buffer = mesh->index_buffer, p.vertex_buffer = mesh->vertex_buffer;
-            p.index_bytes = mesh->index_bytes, p.vertex_stride = mesh->vertex_stride, p.position_offset = mesh->position_offset, p.position = mesh->position;
-            p.clip_from_object = policy::ClipFromObject(light->clip_from_world, o->world);
-            if (!Finite(p.clip_from_object)) return refuse(Code::InvalidRecord, "non-finite constants");
-            out.packets.push_back(p);
+            out.packets.push_back(std::get<Packet>(std::move(packet)));
         }
     }
     return out;
+}
+} // namespace
+Result<Pass> Describe(const Snapshot& snap, const Selection& sel, const TargetLease& target) {
+    return DescribeImpl(snap, sel, target, nullptr);
+}
+Result<Audit> AuditView(const Snapshot& snap, const Selection& sel, const TargetLease& target) {
+    Audit a;
+    auto pass = DescribeImpl(snap, sel, target, &a.blockers);
+    if (!ok(pass)) return std::get<Refusal>(std::move(pass));
+    a.packets = std::get<Pass>(pass).packets.size();
+    a.skipped = std::get<Pass>(pass).skipped.size();
+    return a;
 }
 } // namespace shadow

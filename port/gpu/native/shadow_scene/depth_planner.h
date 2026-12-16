@@ -72,6 +72,13 @@ struct Pass {
     std::vector<Skipped> skipped;
 };
 Result<Pass> Describe(const Snapshot& snap, const Selection& sel, const TargetLease& target);
+/// Diagnostic (replay census, never a drawing path): every caster section's refusal in the view instead of the first. The target's own refusal still
+/// ends it. A view is drawable only when the list is empty; Describe's answer is unchanged by this function.
+struct Audit {
+    std::vector<Refusal> blockers;
+    std::size_t packets{}, skipped{};
+};
+Result<Audit> AuditView(const Snapshot& snap, const Selection& sel, const TargetLease& target);
 
 namespace policy {
 /// BuildBatches' six kinds: material + 0x15c, + 0x158

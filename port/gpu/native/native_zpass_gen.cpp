@@ -37,6 +37,7 @@
 #endif
 #include <windows.h>
 #endif
+#include "native/native_shadow_census.h"
 #include "native/native_test_delay.h"
 #include "native/native_linux.h" // Linux side of the Windows calls (empty on Windows)
 #include <fmt/format.h>
@@ -5200,6 +5201,34 @@ bool C8BuildSpotGuarded(const Plan& plan, const C8SpotInputs& in, C8SpotPass& ou
     return a.ok;
 }
 
+/// exp-shadow-scene census (read-only, TLG_SHADOW_CENSUS_DIR): the built spot pass as plain values
+void C8SpotCensus(u32 view, u32 slot, u32 coverage_kind, const Plan& plan, u64 desc, const C8SpotPass& pass) {
+    thread_local std::vector<Core::ShadowCensus::Draw> draws;
+    draws.resize(pass.count);
+    for (u32 i = 0; i < pass.count; ++i) {
+        const C8SpotDraw& dr = pass.draws[i];
+        const auto& dd = dr.desc;
+        Core::ShadowCensus::Draw& c = draws[i];
+        c = {};
+        c.kind = dd.kind, c.count = dd.count, c.first = dd.first, c.instances = dd.instances, c.args_offset = dd.args_offset;
+        c.args = dd.args.object, c.index_view = dd.index.view.object, c.index_format = dd.index.format, c.index_type = dd.index.type;
+        c.vs = dd.vs.object, c.ps = dd.ps.object, c.fixed = dd.fixed;
+        c.record = dr.record, c.batch = dr.batch, c.material = dr.material, c.triangles = dr.triangles;
+        for (const auto& b : Core::Vkb::Graphics::SlotsOf(dd)) {
+            if (b.stage == 0 && b.kind == 1) {
+                c.srv0.emplace_back(b.slot, b.object.object);
+            } else if (b.stage == 1 && b.kind == 1) {
+                ++c.ps_srv;
+            } else if (b.stage == 1 && b.kind == 2) {
+                ++c.ps_samplers;
+            }
+        }
+        if (dr.g_size != 0 && dr.group_at + dr.g_size <= dd.constants.size()) {
+            c.group_data.assign(dd.constants.begin() + dr.group_at, dd.constants.begin() + dr.group_at + dr.g_size);
+        }
+    }
+    Core::ShadowCensus::NoteSpot(view, slot, coverage_kind, plan.view_type, desc, draws);
+}
 bool C8SpotCan(Core::Vkb::Graphics::DrawDesc& dd, Core::Vkb::Graphics::NativeWhy& why, u32 scope);
 bool C8RereadMaterialCb(C8SpotDraw& dr); // (C8d, below; unguarded engine reads as the in-step replay's: the build read the same material moments before)
 
@@ -15753,6 +15782,13 @@ void ParWork(ParTask& task, u32 index) {
         } else if (!C8BuildSpotGuarded(plan, in, c8p)) {
             c8_why = c8p.reason != nullptr ? c8p.reason : CC::Reason::BuildError;
         }
+        if (Core::ShadowCensus::On()) [[unlikely]] {
+            if (c8_why == nullptr) {
+                C8SpotCensus(task.view, task.slot, task.c8_kind, plan, task.desc, c8p);
+            } else {
+                Core::ShadowCensus::NoteSpotSkipped(c8_why, task.view, task.c8_kind);
+            }
+        }
         if (c8_why == nullptr) {
             const u32 v = task.view & 15;
             C8S().view_kind0[v].fetch_add(c8p.kind0, std::memory_order_relaxed);
@@ -16913,6 +16949,9 @@ bool ParKick(u64 rd, u64 desc, u32 view) {
                           : c8_scale > 1.0f                               ? "border_scale"
                                                                           : nullptr;
         task.c8_kind = static_cast<u8>(c8_kind & 15);
+        if (why != nullptr && Core::ShadowCensus::On()) [[unlikely]] {
+            Core::ShadowCensus::NoteSpotSkipped(why, view, c8_kind); // (exp-shadow-scene census)
+        }
         if (why != nullptr) {
             task.c8_mode = 0;
             CC::Fallback(CC::Pass::Spot, why);
