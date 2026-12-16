@@ -67,6 +67,7 @@ struct Shot {
     std::set<u64> material_faults;
     std::vector<Drawing> drawings;
     bool control{};
+    std::vector<std::string> extra; ///< what the drawings behind the second are (reports only: the plan with the values of another moment)
     std::size_t plain{};      ///< of `drawings`: the comparison itself; the rest are probes
     std::vector<json> probes; ///< what each probe drew
     std::map<Key, std::pair<u64, u64>> copied; ///< probes: buffer -> where its bytes are in the last image's place, and how many
@@ -84,8 +85,8 @@ struct Shot {
 struct CollectSink final : CommandSink {
     std::vector<Command>& to;
     explicit CollectSink(std::vector<Command>& t) : to(t) {}
-    bool Submit(const std::vector<Command>& unit) override {
-        to = unit;
+    bool Submit(std::vector<Command>&& unit) override {
+        to = std::move(unit);
         return true;
     }
 };
@@ -102,7 +103,7 @@ struct State {
     std::chrono::steady_clock::time_point since{};
     std::unordered_map<u64, u32> own_program;  ///< (m) INHERITED: material -> the hash of its own vertex program, from the game's draws
     std::unordered_map<u64, u32> shader_hash;  ///< (m)
-    u32 gpu_images{3};
+    u32 gpu_images{5};
     Gpu gpu; ///< the spot worker that holds `busy`
     std::condition_variable wake;
     std::deque<std::shared_ptr<Shot>> done; ///< (m) for the comparing thread
@@ -174,6 +175,7 @@ void CompareMain() {
         json& r = shot->report;
         const DepthDiff same = CompareDepth(image[1], image[0], Size, 1.f);
         r["n"] = shot->number, r["result"] = same.differing == 0 ? "equal" : "different", r["drawn_sections"] = ToJson(same);
+        for (std::size_t i = 0; i < shot->extra.size() && i + 3 < image.size(); ++i) r[shot->extra[i]] = ToJson(CompareDepth(image[i + 3], image[0], Size, 1.f));
         if (image.size() > 2) r[shot->control ? "control" : "whole_plan"] = ToJson(CompareDepth(image[2], image[0], Size, 1.f));
         json where = json::array(); // (the first differing texels: alone or in a patch)
         for (std::size_t i = 0; i < image[0].size() && where.size() < 24 && same.differing != 0; ++i) {
@@ -241,7 +243,7 @@ void CompareMain() {
         if (same.differing != 0 && s.dumps != 0 && sections != s.dumped_sections) {
             --s.dumps, s.dumped_sections = sections;
             for (std::size_t i = 0; i < image.size(); ++i) {
-                const std::string name = fmt::format("{}/shot_{:03}_{}.f32", s.folder, shot->number, i == 0 ? "game" : i == 1 ? "ours" : shot->control ? "control" : "whole");
+                const std::string name = fmt::format("{}/shot_{:03}_{}.f32", s.folder, shot->number, i == 0 ? "game" : i == 1 ? "ours" : i >= 3 ? "extra" : shot->control ? "control" : "whole");
                 if (std::FILE* f = std::fopen(name.c_str(), "wb"); f != nullptr) {
                     std::fwrite(image[i].data(), 1, Gpu::ImageBytes, f);
                     std::fclose(f);
@@ -369,7 +371,7 @@ void Probes(Shot& shot, const Pass& pass, std::vector<Packet> packets, const Vie
         if (some.empty() || 2 + shot.drawings.size() >= images) return;
         for (Packet& p : some) if (p.alpha_texture.valid()) p.alpha_test.reference = -1.f, p.alpha_test.floor = 0.f, p.alpha_test.dither = false;
         Pass one = pass;
-        what["object"] = v.objects[shot.scene.objects.at(some[0].instance)].id, what["variant"] = static_cast<u32>(some[0].variant), what["packets"] = some.size();
+        what["object"] = v.objects[shot.scene.ObjectOf(some[0].instance)].id, what["variant"] = static_cast<u32>(some[0].variant), what["packets"] = some.size();
         one.packets = std::move(some);
         auto d = MakeDrawing(shot.scene, std::move(one));
         if (!ok(d)) {
@@ -386,7 +388,7 @@ void Probes(Shot& shot, const Pass& pass, std::vector<Packet> packets, const Vie
                 Packet all = p;
                 all.source = DrawSource::AllInstances, all.list = {}, all.args = {}, all.args_offset = 0;
                 add({all}, {{"what", "group, all instead of the engine's list"}, {"instances", p.instances}});
-            } else if (const auto& g = v.groups.at(v.objects[shot.scene.objects.at(p.instance)].group); true) {
+            } else if (const auto& g = v.groups.at(v.objects[shot.scene.ObjectOf(p.instance)].group); true) {
                 const auto key = [&](const BufferFact& f) {
                     for (const auto& [k, b] : shot.scene.buffers) if (b == f) return k;
                     return Key{};
@@ -406,7 +408,7 @@ void Probes(Shot& shot, const Pass& pass, std::vector<Packet> packets, const Vie
 }
 
 /// The whole comparison on the spot worker: plan, check against the game's draws, our units, the job. An answer: why not.
-std::string Compare(const std::shared_ptr<Shot>& shot, u32 view_type, u64 pass_block, u64 dsv_view, const std::vector<EngineDraw>& draws) {
+std::string Compare(const std::shared_ptr<Shot>& shot, u32 view_type, u64 pass_block, u64 dsv_view, const std::array<u64, 16>& pass_samplers, const std::vector<EngineDraw>& draws) {
     State& s = S();
     ViewFacts& v = shot->facts;
     json& r = shot->report;
@@ -418,7 +420,7 @@ std::string Compare(const std::shared_ptr<Shot>& shot, u32 view_type, u64 pass_b
         if (const auto bad = Import(v, first)) return "facts refused: " + Text(*bad);
         const auto sel = Select(first.snap, RequestOf(v, first));
         if (!ok(sel)) return "selection refused: " + Text(std::get<Refusal>(sel));
-        for (const Key& k : std::get<Selection>(sel).casters) casters.push_back(first.objects.at(k));
+        for (const Key& k : std::get<Selection>(sel).casters) casters.push_back(first.ObjectOf(k));
     }
     std::set<u64> ours, theirs(shot->engine_selection.begin(), shot->engine_selection.end());
     for (const std::size_t i : casters) ours.insert(v.objects[i].id);
@@ -484,7 +486,32 @@ std::string Compare(const std::shared_ptr<Shot>& shot, u32 view_type, u64 pass_b
             if (const auto it = s.own_program.find(id); m.Own() && it != s.own_program.end()) m.own_vertex_program = it->second;
         }
     }
-    r["samplers"] = samplers.size();
+    r["samplers"] = samplers.size(), r["sampler_slots"] = [&] {
+        std::map<std::string, u32> n; // slot -> draws whose sampler is the pass's own in that slot, or not
+        for (const EngineDraw& d : draws) if (d.sampler != 0) ++n[fmt::format("{} {}", d.sampler_slot, d.sampler == pass_samplers[d.sampler_slot & 15] ? "the pass's" : "other")];
+        return json(n);
+    }();
+    { // the two facts the replacement takes from elsewhere: a material's own program from its primitive, and which constants the game bound
+        u32 own = 0, own_differ = 0, bound = 0, bound_differ = 0;
+        json other = json::array();
+        for (const EngineDraw& d : draws) {
+            const auto m = v.materials.find(d.material);
+            if (m == v.materials.end()) continue;
+            if (m->second.Own()) {
+                u64 vs = 0;
+                (void)Guarded([&] { vs = OwnVertexShader(NativeGuest::R<u64>(d.record + 0x28)); });
+                ++own, own_differ += vs != d.vs;
+            }
+            if (d.material_buffer == 0 || m->second.constants_from == 0) continue;
+            const auto early = shot->materials_early.find(d.material);
+            ++bound;
+            if (d.material_buffer == m->second.constants_from) continue;
+            ++bound_differ;
+            if (other.size() < 24) other.push_back({{"material", d.material}, {"the_batches_one", early != shot->materials_early.end() && early->second.constants_from == d.material_buffer}});
+        }
+        r["own_program_from_primitive"] = {{"draws", own}, {"differ", own_differ}};
+        r["material_buffer"] = {{"draws", bound}, {"not_the_one_we_read", bound_differ}, {"list", other}};
+    }
     if (samplers.size() > 1) return "the game's cutout draws use more than one sampler";
     v.sampler = sampler_object != 0 ? 1 : 0;
     if (sampler_object != 0) {
@@ -509,7 +536,7 @@ std::string Compare(const std::shared_ptr<Shot>& shot, u32 view_type, u64 pass_b
     // the game's draws found in the plan, and what each side would do with them
     std::map<std::pair<u64, u64>, const Packet*> by_section; // object, primitive
     for (const Packet& p : plan.planned) {
-        const ObjectFact& o = v.objects[scene.objects.at(p.instance)];
+        const ObjectFact& o = v.objects[scene.ObjectOf(p.instance)];
         by_section[{o.id, o.sections[p.section].id}] = &p;
     }
     json missing = json::array(), odd = json::array(), cells = json::array();
@@ -517,6 +544,8 @@ std::string Compare(const std::shared_ptr<Shot>& shot, u32 view_type, u64 pass_b
     std::set<const Packet*> drawn;
     u32 missing_count = 0, matrices = 0, matrices_differ = 0, state_differs = 0, range_differs = 0, texture_differs = 0, texture_slot = 0, unread = 0;
     float matrix_gap = 0;
+    u32 late_worlds = 0;
+    std::map<const Packet*, std::array<float, 16>> at_the_draw;
     u32 buffers_differ = 0, base_differs = 0;
     json buffer_list = json::array();
     std::map<std::string, u32> programs;
@@ -557,6 +586,21 @@ std::string Compare(const std::shared_ptr<Shot>& shot, u32 view_type, u64 pass_b
             }
         }
         ++matrices, matrices_differ += !equal;
+        if (!equal && v.camera) { // the same camera with the object's transform of this moment: a draw made after the next frame had moved the object
+            std::array<float, 16> w{};
+            if (Guarded([&] { w = ReadWorld(object); })) {
+                Mat34 world{};
+                std::array<float, 4> world_w{};
+                for (std::size_t i = 0; i < 4; ++i) {
+                    for (std::size_t c = 0; c < 3; ++c) world[4 * c + i] = w[4 * i + c];
+                    world_w[i] = w[4 * i + 3];
+                }
+                const auto late = policy::ClipFromObject(*v.camera, world, world_w);
+                bool same = true;
+                for (std::size_t row = 0; row < 4; ++row) for (std::size_t col = 0; col < 4; ++col) same = same && std::memcmp(&late[4 * row + col], &matrix[4 * col + row], 4) == 0;
+                late_worlds += same, at_the_draw[&p] = late;
+            }
+        }
         const char* state = StateDiffers(static_cast<const VkbVulkan::FixedState*>(d.fixed), p.raster == 1);
         state_differs += state != nullptr;
         const bool range = d.kind == 2 ? (p.source == DrawSource::Single || (p.source == DrawSource::ProducerList && p.args_offset != d.args_offset)) : (p.first_index != d.first || p.index_count != d.count);
@@ -590,10 +634,10 @@ std::string Compare(const std::shared_ptr<Shot>& shot, u32 view_type, u64 pass_b
     u32 extra = 0, extra_unexplained = 0;
     for (const Packet& p : plan.planned) {
         if (drawn.contains(&p)) continue;
-        ++extra, extra_unexplained += !v.objects[scene.objects.at(p.instance)].may_skip;
+        ++extra, extra_unexplained += !v.objects[scene.ObjectOf(p.instance)].may_skip;
     }
     r["draws"] = {{"game", draws.size()}, {"in_plan", drawn.size()}, {"not_in_plan", missing_count}, {"unread", unread}, {"plan_only", extra}, {"plan_only_unexplained", extra_unexplained},
-                  {"matrices", matrices}, {"matrices_differ", matrices_differ}, {"matrix_gap", matrix_gap}, {"state_differs", state_differs}, {"range_differs", range_differs},
+                  {"matrices", matrices}, {"matrices_differ", matrices_differ}, {"matrix_gap", matrix_gap}, {"matrices_of_moved_objects", late_worlds}, {"state_differs", state_differs}, {"range_differs", range_differs},
                   {"texture_differs", texture_differs}, {"texture_not_slot_0", texture_slot}, {"programs", programs}, {"missing", missing}, {"odd", odd}};
     r["cell_columns"] = cells, r["buffers_differ"] = buffers_differ, r["base_vertex_differs"] = base_differs, r["buffers"] = buffer_list;
     if (missing_count + unread != 0) r["note"] = "the plan lacks sections the game drew: the images cannot be equal";
@@ -621,6 +665,35 @@ std::string Compare(const std::shared_ptr<Shot>& shot, u32 view_type, u64 pass_b
         shot->drawings.push_back(std::get<Drawing>(std::move(d)));
     }
 
+    if (two && moved_materials != 0) { // what the view is with the material values of the moment the frame was published
+        ViewFacts early = v;
+        for (auto& [id, m] : early.materials) {
+            if (const auto it = shot->materials_early.find(id); it != shot->materials_early.end()) {
+                const u32 program = m.own_vertex_program;
+                m = it->second, m.own_vertex_program = program;
+            }
+        }
+        Scene other;
+        if (!Import(early, other)) {
+            const auto chosen = Select(other.snap, RequestOf(early, other));
+            const auto whole = ok(chosen) ? Describe(other.snap, std::get<Selection>(chosen), other.target) : Result<Pass>{std::get<Refusal>(chosen)};
+            // (the same facts but for the values: the same packets in the same order; our keys of the compared scene are kept, only the values change)
+            Pass then = pass;
+            then.packets = plan.planned;
+            if (ok(whole) && std::get<Pass>(whole).packets.size() == then.packets.size()) {
+                for (std::size_t i = 0; i < then.packets.size(); ++i) then.packets[i].alpha_test = std::get<Pass>(whole).packets[i].alpha_test;
+                if (auto d = MakeDrawing(scene, std::move(then)); ok(d)) shot->drawings.push_back(std::get<Drawing>(std::move(d))), shot->extra.push_back("materials_as_published");
+            }
+        }
+    }
+    if (two && !at_the_draw.empty()) { // and what it is with the transforms the moved objects have now: the game's own draws read them this late
+        Pass late = pass;
+        late.packets = plan.planned;
+        for (std::size_t i = 0; i < late.packets.size(); ++i) {
+            if (const auto it = at_the_draw.find(&plan.planned[i]); it != at_the_draw.end()) late.packets[i].clip_from_object = it->second;
+        }
+        if (auto d = MakeDrawing(scene, std::move(late)); ok(d)) shot->drawings.push_back(std::get<Drawing>(std::move(d))), shot->extra.push_back("transforms_as_at_the_draw");
+    }
     shot->plain = shot->drawings.size();
     if (const auto& drew = shot->drawings[0].schedule->pass.packets; s.probes != 0 && !shot->control && std::any_of(drew.begin(), drew.end(), [](const Packet& p) { return p.records.valid(); })) {
         --s.probes;
@@ -744,7 +817,7 @@ void NoteBatches(u64 view, u64 frame_view) {
     s.batched = std::move(shot), s.batched_view = frame_view, s.since = std::chrono::steady_clock::now();
 }
 
-void NoteSpot(u64 frame_view, u32 view_type, u64 pass_block, u64 dsv_view, const std::vector<EngineDraw>& draws, u32 described, u32 not_issued, bool faulted) {
+void NoteSpot(u64 frame_view, u32 view_type, u64 pass_block, u64 dsv_view, const std::array<u64, 16>& pass_samplers, const std::vector<EngineDraw>& draws, u32 described, u32 not_issued, bool faulted) {
     State& s = S();
     std::shared_ptr<Shot> shot;
     {
@@ -771,6 +844,6 @@ void NoteSpot(u64 frame_view, u32 view_type, u64 pass_block, u64 dsv_view, const
         GiveUp(*shot, "the light view was set up again between its batches and this pass");
         return;
     }
-    if (const std::string why = Compare(shot, view_type, pass_block, dsv_view, draws); !why.empty()) GiveUp(*shot, why);
+    if (const std::string why = Compare(shot, view_type, pass_block, dsv_view, pass_samplers, draws); !why.empty()) GiveUp(*shot, why);
 }
 } // namespace Core::ShadowLive

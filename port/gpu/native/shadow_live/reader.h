@@ -9,6 +9,15 @@ namespace Core::ShadowLive {
 /// Category 0 and the light view's own data at the end of the cull
 void ReadView(u64 scene, u64 light_view, shadow::live::ViewFacts& out);
 shadow::live::ObjectFact ReadObject(u64 object);
+/// The same in two parts: what the selection needs (into an existing fact, marked not detailed), then its sections
+void ReadObjectHead(u64 object, shadow::live::ObjectFact& out);
+void ReadSections(u64 object, shadow::live::ObjectFact& out);
+/// False: the object is not the one the head was read from any more (its component, model or group was replaced)
+bool SameObject(const shadow::live::ObjectFact& head);
+/// ReadView with object heads only; the vectors of `out` are reused
+void ReadViewHeads(u64 scene, u64 light_view, shadow::live::ViewFacts& out);
+/// The vertex shader object of the depth variant the engine chose for a primitive (its data + 0x48, + 8; kept there from draw to draw); 0: none yet
+u64 OwnVertexShader(u64 primitive);
 /// The engine's output list of the view (the oracle of our selection)
 std::vector<u64> ReadEngineSelection(u64 light_view);
 /// The frame view's camera and list split

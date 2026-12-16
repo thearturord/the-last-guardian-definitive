@@ -31,7 +31,7 @@ struct Raster : CommandSink {
     cmd::Streams streams{};
     DepthVariant variant{};
     Raster(const std::vector<Vec3>& v, const std::vector<u16>& i) : vertices(v), indices(i) {}
-    bool Submit(const std::vector<Command>& unit) override {
+    bool Submit(std::vector<Command>&& unit) override {
         cmd::Constants k{};
         cmd::SetViewport vp{};
         bool less_equal = false;

@@ -151,7 +151,7 @@ void Import(const View& v, Layer layer, Replayed& sc) {
     if (v.owner40 != -1000) f.list_owner = v.owner40;
     if (v.a40 >= 0) f.view_bits = static_cast<u8>(v.a40);
     if (const auto bad = live::Import(f, sc.s)) std::fprintf(stderr, "%s: import refused: %s %s\n", v.name.c_str(), CodeName(bad->code), bad->detail.c_str()), std::exit(2);
-    for (const auto& [k, i] : sc.s.objects) sc.ids[k] = int(f.objects[i].id) - 1;
+    sc.snap.ForEach<InstanceRec>([&](Key k, const InstanceRec&) { sc.ids[k] = int(f.objects[sc.s.ObjectOf(k)].id) - 1; });
     for (const auto& [k, id] : sc.s.materials) sc.mats[k] = int(id) - 1;
 }
 const TargetLease& Target(const View&, const Replayed& sc) { return sc.s.target; }

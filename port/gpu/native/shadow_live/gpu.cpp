@@ -48,7 +48,8 @@ const char* Gpu::Objects() {
     const auto [lr, layout] = device.createPipelineLayout({.setLayoutCount = 1, .pSetLayouts = &set_layout_, .pushConstantRangeCount = 1, .pPushConstantRanges = &range});
     if (lr != vk::Result::eSuccess) return "pipeline layout";
     layout_ = layout;
-    const VkImageCreateInfo ci{.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_D32_SFLOAT, .extent = {Size, Size, 1}, .mipLevels = 1,
+    if (d_.images == 0) return nullptr;
+    const VkImageCreateInfo ci{.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = static_cast<VkFormat>(d_.format), .extent = {Size, Size, 1}, .mipLevels = 1,
                                .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
                                .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
                                .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
@@ -56,7 +57,7 @@ const char* Gpu::Objects() {
     on_device.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
     VmaAllocation image_memory{}, host_memory{};
     if (vmaCreateImage(d_.allocator, &ci, &on_device, &image_, &image_memory, nullptr) != VK_SUCCESS) return "our depth image";
-    const auto [vr, view] = device.createImageView({.image = vk::Image{image_}, .viewType = vk::ImageViewType::e2D, .format = vk::Format::eD32Sfloat,
+    const auto [vr, view] = device.createImageView({.image = vk::Image{image_}, .viewType = vk::ImageViewType::e2D, .format = d_.format,
                                                     .subresourceRange = {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1}});
     if (vr != vk::Result::eSuccess) return "our depth view";
     view_ = view;
@@ -95,7 +96,7 @@ void Gpu::MakePipeline(const PipelineKey& key) {
     const vk::PipelineColorBlendStateCreateInfo no_color{};
     const std::array<vk::DynamicState, 2> dynamic{vk::DynamicState::eViewport, vk::DynamicState::eScissor};
     const vk::PipelineDynamicStateCreateInfo dynamic_info{.dynamicStateCount = 2, .pDynamicStates = dynamic.data()};
-    const vk::PipelineRenderingCreateInfo rendering{.depthAttachmentFormat = vk::Format::eD32Sfloat};
+    const vk::PipelineRenderingCreateInfo rendering{.depthAttachmentFormat = d_.format};
     vk::Pipeline made{};
     if (vert && (frag || !IsCutout(key.variant)) && key.compare == CompareOp::LessEqual) {
         const auto [r, p] = device.createGraphicsPipeline({}, {.pNext = &rendering, .stageCount = frag ? 2u : 1u, .pStages = stages.data(), .pVertexInputState = &no_input,

@@ -4,6 +4,7 @@
 // Where each field is read: shadow_live/reader.cpp; what each rule rests on: shadow_scene/SOURCES.md.
 #pragma once
 #include <map>
+#include <unordered_map>
 #include <optional>
 #include <vector>
 #include "shadow_scene/depth_planner.h"
@@ -44,6 +45,7 @@ struct MaterialFact {
     u32 own_word{};                             ///< its object + 0x48, word + 0x28: bit 0 an own depth program (0 without the object)
     std::optional<std::array<float, 40>> constants{}; ///< the 160 bytes of its constant buffer of this frame
     std::optional<float> columns{};             ///< OwnCells: its own parameter list (+ 0x178, + 0x180 vectors; constant slot 12), vector 1 z (absent: a shorter list)
+    u64 constants_from{};                       ///< reports only: the buffer object they were read through (one of three per material, the render object's index picks)
     u64 texture{};                              ///< the view its alpha comes from (pixel slot 0)
     u32 own_vertex_program{};                   ///< INHERITED: the hash of its own program, learned from the game's draws (0: not seen yet)
     [[nodiscard]] bool Own() const { return (own_word & 1) != 0 || (flags & 0x100) != 0; }
@@ -69,6 +71,7 @@ struct ObjectFact {
     u32 base_vertex{};
     u64 model{}, group{};
     std::vector<SectionFact> sections;
+    bool detailed{true}; ///< its sections, model, materials and group were read for this frame (a persistent importer keeps the rest as it was: they are not casters)
 };
 struct ViewFacts {
     u64 frame{1};
@@ -96,7 +99,8 @@ struct Scene {
     ResourceTable table{FrameStamp{}};
     Key light{}, atlas{};
     TargetLease target{};
-    std::map<Key, std::size_t> objects;  ///< instance -> ViewFacts::objects
+    std::unordered_map<u32, std::size_t> objects; ///< instance index -> ViewFacts::objects
+    [[nodiscard]] std::size_t ObjectOf(Key instance) const { return objects.at(instance.index); }
     std::map<Key, u64> materials;
     std::map<Key, BufferFact> buffers;
     std::map<Key, u64> textures;
@@ -105,5 +109,31 @@ struct Scene {
 DepthState MeasuredDepthState();
 /// Facts -> records. A fact that is missing stays missing (the planner refuses what needs it); a record the store refuses is reported.
 std::optional<Refusal> Import(const ViewFacts& facts, Scene& out);
+/// The same from frame to frame: one persistent scene, in which only what changed is edited. After each Sync its plan is the one a fresh Import of the same
+/// facts gives (test_s7 checks that); an object whose facts are not `detailed` keeps its mesh, and must not be drawn in that frame.
+class Mirror {
+public:
+    /// `facts.frame` must grow from call to call
+    std::optional<Refusal> Sync(const ViewFacts& facts);
+    [[nodiscard]] const shadow::live::Scene& Get() const { return *scene_; }
+    [[nodiscard]] shadow::live::Scene& Get() { return *scene_; }
+    struct Edits { u32 instances{}, meshes{}, materials{}, groups{}, resources{}, removed{}, resets{}; };
+    [[nodiscard]] const Edits& Last() const { return edits_; } ///< of the last Sync
+
+private:
+    struct Object { Key instance{}, mesh{}; ObjectFact fact; ModelFact model; bool has_model{}; u64 seen{}; };
+    struct Material { Key key{}; MaterialFact fact; float second_reference{}; u32 sampler{}; };
+    struct Range { u64 address{}, bytes{}; bool operator==(const Range&) const = default; };
+    struct RangeHash { std::size_t operator()(const Range& r) const { return static_cast<std::size_t>((r.address ^ r.bytes * 0x9e3779b97f4a7c15ull) * 0xff51afd7ed558ccdull >> 17); } };
+    std::optional<Refusal> Edit(const ViewFacts& facts, FrameStamp stamp);
+    std::unique_ptr<shadow::live::Scene> scene_;
+    std::unordered_map<u64, Object> objects_;
+    std::vector<Object*> order_; ///< by the last Sync's object index
+    std::unordered_map<u64, Material> materials_;
+    std::unordered_map<u64, Key> groups_, textures_;
+    std::unordered_map<Range, Key, RangeHash> ranges_;
+    u64 next_image_{3};
+    Edits edits_;
+};
 ViewRequest RequestOf(const ViewFacts& facts, const Scene& scene);
 } // namespace shadow::live

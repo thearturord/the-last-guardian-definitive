@@ -185,7 +185,7 @@ std::vector<Vertex> Soup(u32 triangles, u32 seed) {
 }
 struct Collect final : CommandSink {
     std::vector<Command> c;
-    bool Submit(const std::vector<Command>& unit) override { return c = unit, true; }
+    bool Submit(std::vector<Command>&& unit) override { return c = std::move(unit), true; }
 };
 struct Made {
     Scene scene;

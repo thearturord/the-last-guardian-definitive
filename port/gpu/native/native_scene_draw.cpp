@@ -25,6 +25,7 @@
 #include "native/native_guest.h"
 #include "native/native_shadow_census.h"
 #include "native/shadow_live/live.h"
+#include "native/shadow_live/own.h"
 #include "native/native_hooks.h"
 #include "native/native_scene_draw.h"
 #include "native/vkb_core/vkb_reflex.h"
@@ -3453,6 +3454,9 @@ void SceneSnapshot(u64 scene, u64 fd) {
         AddBatches(fd, R<u64>(p + 0x1b0), R<u32>(p + 0x1b8));
         if (Core::ShadowCensus::On()) [[unlikely]] {
             Core::ShadowCensus::NoteBatches(p, R<u64>(fd + 0x31e20)); // (exp-shadow-scene census, read-only)
+        }
+        if (Core::ShadowOwn::Live()) [[unlikely]] {
+            Core::ShadowOwn::Publish(scene, p, R<u64>(fd + 0x31e20)); // (exp-shadow-scene S7, reads only: TLG_SHADOW_OWN)
         }
         if (Core::ShadowLive::On()) [[unlikely]] {
             Core::ShadowLive::NoteBatches(p, R<u64>(fd + 0x31e20)); // (exp-shadow-scene comparison, reads only)

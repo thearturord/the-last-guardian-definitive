@@ -86,6 +86,7 @@ cmd::Pipeline PipelineOf(const Pass& pass, const Packet& p) {
 Result<Chunk> RecordSpan(const Schedule& s, u32 span) {
     if (s == nullptr || span >= s->spans.size()) return Refusal{Code::InvalidRecord, {}, "span"};
     Chunk out{s, span, {}};
+    out.commands.reserve(16 + std::size_t{s->spans[span].count} * 7);
     std::optional<cmd::Pipeline> pipeline;
     std::optional<cmd::Index> index;
     std::optional<cmd::Vertex> vertex;
@@ -146,6 +147,9 @@ std::optional<Refusal> Unit::Commit(CommandSink& sink, const Live& live) {
         return Refusal{Code::Cancelled, live.atlas, "the world or the atlas changed since the plan"};
     }
     std::vector<Command> all;
+    std::size_t n = schedule_->waits.size() + schedule_->uses.size() + 5;
+    for (const auto& c : chunks_) n += c->commands.size();
+    all.reserve(n);
     for (const u32 w : schedule_->waits) all.emplace_back(cmd::Wait{w});
     for (const Use& u : schedule_->uses) all.emplace_back(cmd::Access{u.resource, u.content, u.storage, u.offset, u.bytes, u.stage, u.write});
     all.emplace_back(cmd::Begin{p.target.atlas, p.target.slot, p.target.size, p.stamp});
@@ -155,7 +159,7 @@ std::optional<Refusal> Unit::Commit(CommandSink& sink, const Live& live) {
     all.emplace_back(cmd::End{});
     all.emplace_back(cmd::Signal{schedule_->node});
     chunks_.clear();
-    const bool taken = sink.Submit(all);
+    const bool taken = sink.Submit(std::move(all));
     state_ = taken ? State::Committed : State::Failed;
     if (!taken) {
         schedule_.reset();

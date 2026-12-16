@@ -13,7 +13,7 @@ struct StreamSink final : CommandSink {
     const ScheduleData& s;
     const GraphBindings& b;
     StreamSink(const ScheduleData& schedule, const GraphBindings& bindings) : s(schedule), b(bindings) {}
-    bool Submit(const std::vector<Command>& unit) override {
+    bool Submit(std::vector<Command>&& unit) override {
         std::vector<Stream::Use> uses;
         for (const Use& u : s.uses) {
             if (u.stage == Stage::DepthTarget || u.stage == Stage::Pixel) {

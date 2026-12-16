@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "shadow_scene/pass_graph.h"
 #include <algorithm>
+#include <array>
+#include <map>
 #include <set>
 
 namespace shadow {
@@ -14,8 +16,10 @@ Result<Schedule> Compile(Pass pass, const ResourceTable& table, const CompileOpt
     if (table.Stamp() != pass.stamp) return Refusal{Code::Stale, {}, "resource facts of another frame"};
     if (opt.node == 0 || opt.packets_per_span == 0) return Refusal{Code::InvalidRecord, {}, "graph node or span size"};
     auto out = std::make_shared<ScheduleData>();
+    out->uses.reserve(1 + 4 * pass.packets.size());
     std::set<u32> waits;
     // one state check per resource use: this frame's version, a lease on the current storage, a known writer, the range inside the lease
+    std::array<std::pair<Key, Stage>, 256> whole{}; // (whole-buffer uses repeat from packet to packet: checked and noted once while they stay in this small table)
     const auto use = [&](const Key& k, Stage stage, u64 offset, u64 bytes, bool image) -> std::optional<Refusal> {
         if (!k.valid() || k.kind != Kind::Resource) return Refusal{Code::MissingProducer, k, "unnamed resource"};
         if (k.epoch != pass.stamp.load) return Refusal{Code::WrongEpoch, k, {}};
@@ -37,12 +41,14 @@ Result<Schedule> Compile(Pass pass, const ResourceTable& table, const CompileOpt
     if (auto bad = use(pass.target.atlas, Stage::DepthTarget, 0, 0, true)) return *bad;
     for (const Packet& p : pass.packets) {
         if (auto bad = use(p.index_buffer, Stage::Index, u64{p.first_index} * p.index_bytes, u64{p.index_count} * p.index_bytes, false)) return *bad;
-        const ResourceState* v = table.Find(p.vertex_buffer); // (which vertices the indices name is not known here: the whole buffer)
-        if (auto bad = use(p.vertex_buffer, Stage::Vertex, 0, v != nullptr && v->lease != nullptr ? v->lease->bytes : 0, false)) return *bad;
-        for (const Key& k : {p.uv1_buffer, p.packed_ids, p.packed_matrices, p.blend_weights, p.cell_ids, p.cell_table}) { // (whole buffers, as the vertices)
-            if (!k.valid()) continue;
+        // (which vertices the indices name is not known here: the whole buffer)
+        for (const Key& k : {p.vertex_buffer, p.uv1_buffer, p.packed_ids, p.packed_matrices, p.blend_weights, p.cell_ids, p.cell_table}) { // (whole buffers, as the vertices)
+            if (!k.valid() && !(k == p.vertex_buffer)) continue;
+            auto& seen = whole[k.index % whole.size()];
+            if (k.valid() && seen == std::pair{k, Stage::Vertex}) continue;
             const ResourceState* r = table.Find(k);
             if (auto bad = use(k, Stage::Vertex, 0, r != nullptr && r->lease != nullptr ? r->lease->bytes : 0, false)) return *bad;
+            seen = {k, Stage::Vertex};
         }
         if (p.source != DrawSource::Single) {
             if (auto bad = use(p.records, Stage::Vertex, 0, u64{p.instances} * GroupRec::RecordBytes, false)) return *bad;
@@ -52,12 +58,16 @@ Result<Schedule> Compile(Pass pass, const ResourceTable& table, const CompileOpt
             if (auto bad = use(p.args, Stage::Indirect, p.args_offset, 20, false)) return *bad;
         }
         if (p.alpha_texture.valid()) {
+            auto& seen = whole[p.alpha_texture.index % whole.size()];
+            if (seen == std::pair{p.alpha_texture, Stage::Pixel}) continue;
             if (auto bad = use(p.alpha_texture, Stage::Pixel, 0, 0, true)) return *bad;
+            seen = {p.alpha_texture, Stage::Pixel};
         }
     }
     // aliasing: nothing else may share the storage the pass clears and writes (a sibling slot, or a buffer it reads)
     const Use& target = out->uses.front();
-    for (const auto& [k, r] : table.All()) {
+    for (const ResourceState& r : table.All()) {
+        const Key& k = r.resource;
         if (k == target.resource || r.lease == nullptr || r.lease->allocation != target.hold->allocation) continue;
         if (Overlap(r.lease->base, r.lease->bytes, target.hold->base, target.hold->bytes)) {
             return Refusal{r.image ? Code::AtlasOverlap : Code::AliasConflict, k, "shares the storage this pass clears"};
@@ -93,6 +103,7 @@ Result<Schedule> Compile(Pass pass, const ResourceTable& table, const CompileOpt
         return a.offset < b.offset;
     });
     std::vector<Use> merged;
+    merged.reserve(out->uses.size());
     for (Use& u : out->uses) {
         if (!merged.empty() && merged.back().resource == u.resource && merged.back().stage == u.stage && u.offset <= merged.back().offset + merged.back().bytes) {
             merged.back().bytes = std::max(merged.back().bytes, u.offset + u.bytes - merged.back().offset);

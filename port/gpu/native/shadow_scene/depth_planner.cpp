@@ -174,6 +174,7 @@ Result<Pass> DescribeImpl(const Snapshot& snap, const Selection& sel, const Targ
     Pass out;
     out.stamp = snap.Stamp(), out.light = sel.light, out.target = target;
     out.viewport = {0.f, 0.f, static_cast<float>(target.size), static_cast<float>(target.size)};
+    out.packets.reserve(sel.casters.size() * 2);
     const bool split = target.lists == ListMode::Split;
     std::optional<Refusal> first;
     // false: stop (Describe's first refusal is in `first`)

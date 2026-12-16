@@ -38,7 +38,7 @@ std::string ToText(const Command& c);
 class CommandSink {
 public:
     virtual ~CommandSink() = default;
-    virtual bool Submit(const std::vector<Command>& unit) = 0;
+    virtual bool Submit(std::vector<Command>&& unit) = 0;
 };
 
 /// One span's private commands. Each span binds all its state: it depends on no other span having run.

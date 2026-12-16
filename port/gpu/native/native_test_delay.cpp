@@ -2,6 +2,7 @@
 // Sensitivity test switches: see native_test_delay.h. Test only, all off unless set.
 
 #include "native/native_c8.h"
+#include "native/shadow_live/own.h"
 #include "native/native_test_delay.h"
 #include "native/native_frame.h"
 #include "native/native_systems.h"
@@ -604,6 +605,9 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     }
     if (const auto it = p.find("sched_all"); it != p.end()) {
         sched_all.store(it->second == "1", std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("shadow_own"); it != p.end()) { // exp-shadow-scene S7 (TLG_SHADOW_OWN): 0 the game's own pass, 1 ours
+        Core::ShadowOwn::SetLive(it->second != "0");
     }
     if (const auto it = p.find("c8"); it != p.end()) {
         Core::C8::SetLive(it->second != "0");

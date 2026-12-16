@@ -39,6 +39,7 @@
 #endif
 #include "native/native_shadow_census.h"
 #include "native/shadow_live/live.h"
+#include "native/shadow_live/own.h"
 #include "native/native_test_delay.h"
 #include "native/native_linux.h" // Linux side of the Windows calls (empty on Windows)
 #include <fmt/format.h>
@@ -5240,7 +5241,7 @@ void C8SpotCensus(u32 view, u32 slot, u32 coverage_kind, const Plan& plan, u64 d
 }
 /// exp-shadow-scene comparison (TLG_SHADOW_LIVE): the draws the legacy run above issued, named for our own drawing of the same view behind them.
 /// `desc`: the hand-over's copy. The engine's own one is on its stack, at one address for every light: by now it may describe the next light's pass.
-void C8SpotLive(const Plan& plan, u64 desc, u64 render_device, const C8SpotPass& pass, const std::vector<std::pair<u32, u8>>& issued, bool faulted) {
+void C8SpotLive(const Plan& plan, u64 desc, u64 render_device, u64 context, const C8SpotPass& pass, const std::vector<std::pair<u32, u8>>& issued, bool faulted) {
     if (pass.count == 0) {
         return;
     }
@@ -5278,6 +5279,11 @@ void C8SpotLive(const Plan& plan, u64 desc, u64 render_device, const C8SpotPass&
                 }
             }
         }
+        for (const auto& b : Core::Vkb::Graphics::SlotsOf(dd)) {
+            if (b.kind == 3 && b.slot == 2 && b.cb.kind == Core::Vkb::Graphics::ConstRange::Kind::Engine && (d.material_buffer == 0 || b.stage == 1)) {
+                d.material_buffer = b.cb.buffer.object;
+            }
+        }
         if (dr.cb12_size >= 0x1c && dd.constants.size() >= 0x1c) {
             std::memcpy(&d.slot12_z1, dd.constants.data() + 0x18, 4);
         }
@@ -5288,17 +5294,18 @@ void C8SpotLive(const Plan& plan, u64 desc, u64 render_device, const C8SpotPass&
                 if (b.stage == 1 && b.kind == 1 && used(views) && b.slot < d.texture_slot) {
                     d.texture = b.object.object, d.texture_slot = b.slot;
                 } else if (b.stage == 1 && b.kind == 2 && used(samplers) && d.sampler == 0) {
-                    d.sampler = b.object.object;
+                    d.sampler = b.object.object, d.sampler_slot = b.slot;
                 }
             }
         }
         draws.push_back(d);
     }
     struct Read {
-        u64 desc{}, frame_view{};
-    } read{.desc = desc};
-    (void)NativeDraw::GuardedCall([](void* p) { auto* r = static_cast<Read*>(p); r->frame_view = R<u64>(r->desc + 0x28); }, &read);
-    Core::ShadowLive::NoteSpot(read.frame_view, plan.view_type, render_device + 0x2910, pass.draws[0].desc.dsv.id, draws, pass.count, not_issued, faulted);
+        u64 desc{}, context{}, frame_view{};
+        std::array<u64, 16> samplers{};
+    } read{.desc = desc, .context = context};
+    (void)NativeDraw::GuardedCall([](void* p) { auto* r = static_cast<Read*>(p); r->frame_view = R<u64>(r->desc + 0x28), r->samplers = R<std::array<u64, 16>>(r->context + 0x1e00); }, &read);
+    Core::ShadowLive::NoteSpot(read.frame_view, plan.view_type, render_device + 0x2910, pass.draws[0].desc.dsv.id, read.samplers, draws, pass.count, not_issued, faulted);
 }
 bool C8SpotCan(Core::Vkb::Graphics::DrawDesc& dd, Core::Vkb::Graphics::NativeWhy& why, u32 scope);
 bool C8RereadMaterialCb(C8SpotDraw& dr); // (C8d, below; unguarded engine reads as the in-step replay's: the build read the same material moments before)
@@ -13507,6 +13514,7 @@ struct ParTask {
     bool view_oc_keep_legacy{false};
     bool view_oc_verify_frame{false}; ///< the check was forced by a C8v downstream / final-image frame (Meta.view carries 0x40000 then)
     Core::C8::Verify::SpotDecision view_verify{}; ///< C8v (revision after sv4ds): decided at the kick (want, control, keep_legacy, the snapshot reservation)
+    bool own_shadow{false}; ///< exp-shadow-scene S7 (TLG_SHADOW_OWN): the shadow scene draws this pass; with view_verify.want the game's pass first (check mode)
     u8 view_oc_kind{0};                                                    ///< (r3p8) the slot outcheck's control kind (SpotOcKind), decided at its Begin
     s32 view_oc_removed{-1};                                               ///< (r3p8) RemoveCaster: the planned draw left out
     std::shared_ptr<std::vector<Core::Vkb::Graphics::DrawDesc>> view_oc_draws; ///< (r3p8) ViewMatrix / MaterialN1: the changed copy of the plan's draws
@@ -15789,11 +15797,52 @@ nlohmann::json SpotViewBenchSection() {
                                {"last_srv", {{"vk_image_type", v(sv.ao_srv_type)}, {"layers", v(sv.ao_srv_layers)}, {"levels", v(sv.ao_srv_levels)}}}}}}; // (r3p10: publication / build sub-phases, CB slots kept and skipped)
 }
 
+/// exp-shadow-scene S7: the shadow scene's own pass into the slot (cleared by its own load). False: nothing was submitted, the caller draws the view as before
+bool OwnShadowDraw(const ParTask& task) {
+    ParState& ps = PS();
+    const u64 rd = reinterpret_cast<u64>(ps.rd_snapshots[task.slot].data()), ctx = reinterpret_cast<u64>(ps.snapshots[task.slot].data());
+    struct A {
+        u64 desc, ctx;
+        Core::ShadowOwn::PassIn in;
+    } a{ParListFor(task.slot, true), ctx, {.context = ctx, .pass_block = rd + 0x2910, .view_type = task.view}};
+    if (!NativeDraw::GuardedCall([](void* p) {
+            auto* a = static_cast<A*>(p);
+            a->in.frame_view = R<u64>(a->desc + 0x28);
+            const u64 dsv = R<u64>(a->ctx + 0x44d0); // (the context's depth stencil view)
+            a->in.dsv_view = dsv != 0 ? R<u64>(dsv + 0x10) : 0;
+        }, &a) || a.in.dsv_view == 0) {
+        return false;
+    }
+    Core::ShadowOwn::Drawn drawn;
+    if (!Core::ShadowOwn::Draw(a.in, drawn)) {
+        return false;
+    }
+    ps.pend_draws.fetch_add(drawn.draws, std::memory_order_relaxed); // (the device's draw counters, as the original's: E1)
+    ps.pend_triangles.fetch_add(drawn.triangles, std::memory_order_relaxed);
+    return true;
+}
+u64 OwnShadowSlotView(const ParTask& task) {
+    struct A { u64 ctx, id; } a{reinterpret_cast<u64>(PS().snapshots[task.slot].data()), 0};
+    (void)NativeDraw::GuardedCall([](void* p) { auto* a = static_cast<A*>(p); a->id = R<u64>(R<u64>(a->ctx + 0x44d0) + 0x10); }, &a);
+    return a.id;
+}
 void ParWork(ParTask& task, u32 index) {
     if (task.kind == 1) {
         ParWorkG(task, index);
         return;
     }
+    if (task.own_shadow && !task.view_verify.want && OwnShadowDraw(task)) {
+        return;
+    }
+    struct OriginalTime { // (only with the experiment on: what the same view costs its own path)
+        bool on;
+        std::chrono::steady_clock::time_point t0{std::chrono::steady_clock::now()};
+        ~OriginalTime() {
+            if (on) {
+                Core::ShadowOwn::NoteOriginal(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()));
+            }
+        }
+    } original_time{Core::ShadowOwn::On() && task.view == 1 && !task.own_shadow};
     // diagnostic (TLG_C8_DIAG_TASK_SLEEP_US=N, default 0): a spotlight (view 1) task sleeps N us before its work: added latency without CPU or power (does the
     // placeholder's latency reach the frame?)
     static const u64 diag_sleep_us = [] { const char* e = std::getenv("TLG_C8_DIAG_TASK_SLEEP_US"); return e != nullptr ? std::strtoull(e, nullptr, 10) : 0ull; }();
@@ -15832,6 +15881,9 @@ void ParWork(ParTask& task, u32 index) {
     if (!plan.scanned) {
         ps.scan_faults.fetch_add(1, std::memory_order_relaxed);
         ps.serial_next[task.view].store(true, std::memory_order_relaxed);
+        if (task.own_shadow && task.view_verify.want) {
+            Core::C8::Verify::LegacySlotSkippedFor(task.view_verify, "scan_faulted");
+        }
         if (task.c8_mode != 0) {
             Core::C8::Fallback(Core::C8::Pass::Spot, "scan_faulted");
             Core::C8::NoteCoverage(Core::C8::Pass::Spot, task.c8_kind, 0, false, 0);
@@ -15994,6 +16046,19 @@ void ParWork(ParTask& task, u32 index) {
     const SpotViewLegacy view_legacy{.issued = &view_issued, .refused = t.refused, .rs_fail = t.rs_fail, .group_fail = t.group_fail, .unlearned = t.unlearned,
                                      .worker_steps = static_cast<u32>(plan.steps.size()), .shared_culled = t.use_culled != nullptr};
     ParDone(t, task, plan.steps.size());
+    if (task.own_shadow && task.view_verify.want) { // exp-shadow-scene S7, check: the game's slot kept aside, then ours over it; the light mask is made from both (native_c8_verify)
+        const u64 dsv_view = OwnShadowSlotView(task);
+        if (reference_faulted) {
+            Core::C8::Verify::LegacySlotSkippedFor(task.view_verify, "reference_faulted");
+        } else {
+            Core::C8::Verify::LegacySlotDoneFor(task.view_verify, dsv_view);
+            if (OwnShadowDraw(task)) {
+                Core::C8::Verify::NativeSlotDoneFor(task.view_verify, dsv_view);
+            } else {
+                Core::C8::Verify::LegacySlotSkippedFor(task.view_verify, "own_pass_refused");
+            }
+        }
+    }
     if (view_check) {
         SpotViewVerifyNote vnote;
         if (task.view_plan != nullptr) {
@@ -16038,7 +16103,7 @@ void ParWork(ParTask& task, u32 index) {
     if (c8_verify) {
         C8SpotVerifyDone(task, plan, c8p, t, c8_ref, c8_issued, reference_faulted, oc_native, oc_control);
         if (Core::ShadowLive::On() && task.c8_mode == 1) [[unlikely]] {
-            C8SpotLive(plan, scan_args.desc, rd, c8p, c8_issued, reference_faulted); // (still inside the slot's placeholder: behind its draws in the stream)
+            C8SpotLive(plan, scan_args.desc, rd, reinterpret_cast<u64>(ps.snapshots[task.slot].data()), c8p, c8_issued, reference_faulted); // (still inside the slot's placeholder: behind its draws in the stream)
         }
     }
 }
@@ -17081,6 +17146,16 @@ bool ParKick(u64 rd, u64 desc, u32 view) {
         task.view_oc_keep_legacy = view_task.view_oc_keep_legacy;
         task.view_verify = view_task.view_verify;
     }
+    if (view == 1 && Core::ShadowOwn::Live() && !view_taken && task.c8_mode == 0) { // exp-shadow-scene S7: atlas slot 0, uncached, no border step
+        float scale = 0.0f;
+        u32 cache_bits = 0;
+        const u32 own_kind = C8SpotKind(desc, view, &scale, &cache_bits);
+        task.own_shadow = (own_kind & 3) == 0 && cache_bits == 0 && scale <= 1.0f;
+        if (task.own_shadow && Core::ShadowOwn::CheckOn()) {
+            static std::atomic<u64> seq{0};
+            task.view_verify = Core::C8::Verify::KickDecide(0, seq.fetch_add(1, std::memory_order_relaxed), OwnShadowSlotView(task));
+        }
+    }
     if (t_spot_clear.pending) { // milestone 3: the clear goes with the task (the worker makes it first, in this placeholder)
         task.own_clear = true, task.own_clear_view = t_spot_clear.view_id, task.own_clear_depth = t_spot_clear.depth;
         t_spot_clear.pending = false;
@@ -17094,6 +17169,9 @@ bool ParKick(u64 rd, u64 desc, u32 view) {
 bool SpotClearOwnable() {
     // 1: the slot task owns the clear; 2 (r3m3, validation): every other slot-0 pass, the original engine clear on the others (compared by S0)
     static const int sw = [] { const char* e = std::getenv("TLG_C8_VIEW_OWN_CLEAR"); return e == nullptr ? 0 : e[0] == '1' ? 1 : e[0] == '2' ? 2 : 0; }();
+    if (Core::ShadowOwn::Live() && Cfg().on && Core::Vkb::SkipEnginePs4()) { // exp-shadow-scene S7: our pass clears the slot itself; the worker does it when the game's path draws
+        return true;
+    }
     if (sw == 0 || !Cfg().on || !Core::C8::View::On() || !Core::Vkb::SkipEnginePs4()) {
         return false;
     }

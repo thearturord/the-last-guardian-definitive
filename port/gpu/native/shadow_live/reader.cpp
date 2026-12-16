@@ -34,19 +34,20 @@ u64 ModelOf(u64 o) {
 }
 } // namespace
 
-ObjectFact ReadObject(u64 o) {
-    ObjectFact f;
-    f.id = o;
+void ReadObjectHead(u64 o, ObjectFact& f) {
+    f.id = o, f.detailed = false;
     f.state_low = R<u32>(o + 0x30), f.state_high = R<u32>(o + 0x34), f.path = f.state_high, f.flags = R<u32>(o + 0x38);
     if (const u64 d = R<u64>(o + 0x28); d != 0) {
         f.component = true, f.component_active = R<u32>(d + 0x21c) != 0, f.component_bypass = (R<u8>(d + 0x24) & 0x10) != 0;
         f.box = Floats<8>(d + 0x170), f.world = Floats<16>(d + 0x190);
+    } else {
+        f.component = f.component_active = f.component_bypass = false, f.box = {}, f.world = {};
     }
     f.group = R<u64>(o + 0xa0);
     f.skin_ready = R<u32>(o + 0x18c) != 0, f.skin_force = (R<u32>(o + 0x188) >> 31) != 0;
     const u64 src = R<u64>(o + 0x98);
     f.source = src != 0 && R<u64>(src + 0x38) == o;
-    f.model = ModelOf(o);
+    f.model = ModelOf(o), f.material_override = false;
     if (f.model != 0 && (f.flags & 0x40) == 0) {
         const u64 p = R<u64>(o + 0xa8), id = R<u64>(f.model + 0x48);
         f.material_override = p != 0 && id != 0 && R<u32>(p + 0x48) == R<u32>(id + 0x48);
@@ -54,7 +55,10 @@ ObjectFact ReadObject(u64 o) {
     f.detail_lists = R<u32>(o + 0xe8) != 0 && R<u32>(o + 0xb0) >= 2;
     f.may_skip = (R<u8>(o + 0x3a) & 1) != 0;
     f.base_vertex = R<u32>(o + 0x50);
-    if (f.source) return f; // (its primitives come from virtual calls: refused by the planner)
+}
+void ReadSections(u64 o, ObjectFact& f) {
+    f.sections.clear(), f.detailed = true;
+    if (f.source) return; // (its primitives come from virtual calls: refused by the planner)
     const u32 n = std::min(R<u32>(o + 0x70), 4096u);
     for (u32 i = 0; i < n; ++i) {
         const u64 e = R<u64>(R<u64>(o + 0x68) + 8ull * i), sub = R<u64>(e + 0x50);
@@ -62,9 +66,21 @@ ObjectFact ReadObject(u64 o) {
         if (mat == 0 && sub != 0) mat = R<u64>(sub + 0x50);
         f.sections.push_back({e, mat, R<u32>(e + 0x5c), R<u32>(e + 0x60)});
     }
+}
+ObjectFact ReadObject(u64 o) {
+    ObjectFact f;
+    ReadObjectHead(o, f), ReadSections(o, f);
     return f;
 }
-void ReadView(u64 scene, u64 w, ViewFacts& out) {
+bool SameObject(const ObjectFact& f) {
+    return (R<u64>(f.id + 0x28) != 0) == f.component && ModelOf(f.id) == f.model && R<u64>(f.id + 0xa0) == f.group && R<u32>(f.id + 0x50) == f.base_vertex;
+}
+u64 OwnVertexShader(u64 primitive) {
+    const u64 variant = primitive != 0 ? R<u64>(primitive + 0x48) : 0;
+    return variant != 0 ? R<u64>(variant + 8) : 0;
+}
+namespace {
+void ReadLightView(u64 w, ViewFacts& out) {
     out.eye = Floats<3>(w + 0x150), out.clip_from_world = Floats<16>(w + 0x10);
     out.cached = (R<u8>(R<u64>(R<u64>(w + 0x198)) + 0x238) & 8) != 0;
     for (u32 r = 0, n = std::min(R<u32>(w + 0x190), 256u); r < n; ++r) {
@@ -77,9 +93,21 @@ void ReadView(u64 scene, u64 w, ViewFacts& out) {
         }
         out.occluders.push_back(std::move(v));
     }
+}
+} // namespace
+void ReadView(u64 scene, u64 w, ViewFacts& out) {
+    ReadLightView(w, out);
     const u32 n = R<u32>(scene + 0x90);
     out.objects.reserve(n);
     for (u32 i = 0; i < n; ++i) out.objects.push_back(ReadObject(R<u64>(R<u64>(scene + 0x88) + 8ull * i)));
+}
+void ReadViewHeads(u64 scene, u64 w, ViewFacts& out) {
+    out.occluders.clear();
+    ReadLightView(w, out);
+    const u32 n = R<u32>(scene + 0x90);
+    const u64 list = R<u64>(scene + 0x88);
+    out.objects.resize(n);
+    for (u32 i = 0; i < n; ++i) ReadObjectHead(R<u64>(list + 8ull * i), out.objects[i]);
 }
 std::vector<u64> ReadEngineSelection(u64 w) {
     std::vector<u64> v(std::min(R<u32>(w + 0x1b8), 65536u));
@@ -129,6 +157,7 @@ bool ReadMaterial(u64 material, MaterialFact& m) {
     const u64 index = R<u64>(object + 0x440);
     const u64 buffer = R<u64>(object + 0xc0 + (index & 0xffffffffu) * 0xb0);
     if (const u64 view = R<u64>(object + 0x450); view != 0) m.texture = R<u64>(view + 0x10);
+    m.constants_from = buffer;
     if (buffer == 0) return R<u64>(object + 0x440) == index;
     const BufferFact b = DecodeBuffer(R<std::array<u32, 4>>(buffer + 0x60));
     if (b.address == 0 || b.bytes < sizeof(float) * 40) return R<u64>(object + 0x440) == index;

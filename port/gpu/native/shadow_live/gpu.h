@@ -13,7 +13,8 @@ struct DeviceFacts {
     vk::Device device{};
     VmaAllocator allocator{};
     bool depth_clip_enable{}; ///< VK_EXT_depth_clip_enable: then depth is clamped as well as clipped, as the game's spot pipelines do
-    u32 images{3};            ///< read back per comparison: the reference, then ours
+    u32 images{3};            ///< read back per comparison: the reference, then ours. 0: none, and no image of ours (the replacement draws into the slot)
+    vk::Format format{vk::Format::eD32Sfloat}; ///< of the depth attachment
 };
 /// The game's slot: one mip and layer of an image kept in the general layout
 struct SlotImage {

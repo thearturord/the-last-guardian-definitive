@@ -14,7 +14,7 @@ struct TraceSink : CommandSink {
     std::vector<Command> commands;
     u32 submits{};
     bool accept{true};
-    bool Submit(const std::vector<Command>& unit) override {
+    bool Submit(std::vector<Command>&& unit) override {
         ++submits;
         if (!accept) return false;
         commands = unit;

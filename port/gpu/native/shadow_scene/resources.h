@@ -2,7 +2,6 @@
 // resources: logical resources -> this frame's version, backing lease and producer. Content changes (a new version in the same storage) are kept apart from
 // storage replacement (a rename): a lease names the storage it holds, and holding it keeps that storage alive until the last user lets go.
 #pragma once
-#include <map>
 #include <memory>
 #include <vector>
 #include "shadow_scene/scene_store.h"
@@ -29,16 +28,25 @@ struct ResourceState {
 class ResourceTable {
 public:
     explicit ResourceTable(FrameStamp s) : stamp_(s) {}
-    void Set(ResourceState s) { states_[s.resource] = std::move(s); }
-    [[nodiscard]] const ResourceState* Find(const Key& k) const {
-        const auto it = states_.find(k);
-        return it != states_.end() ? &it->second : nullptr;
+    void Set(ResourceState s) {
+        if (s.resource.index >= at_.size()) at_.resize(std::size_t{s.resource.index} + 1, None);
+        u32& i = at_[s.resource.index];
+        if (i == None) i = static_cast<u32>(states_.size()), states_.emplace_back();
+        states_[i] = std::move(s); // (an index names one live resource: a reused one replaces the facts of the generation before)
     }
-    [[nodiscard]] const std::map<Key, ResourceState>& All() const { return states_; }
+    [[nodiscard]] const ResourceState* Find(const Key& k) const {
+        const u32 i = k.index < at_.size() ? at_[k.index] : None;
+        return i != None && states_[i].resource == k ? &states_[i] : nullptr;
+    }
+    [[nodiscard]] const std::vector<ResourceState>& All() const { return states_; }
     [[nodiscard]] const FrameStamp& Stamp() const { return stamp_; }
+    /// The same facts hold for another frame (a persistent importer, which sets again what changed)
+    void Restamp(FrameStamp s) { stamp_ = s; }
 
 private:
+    static constexpr u32 None = ~0u;
     FrameStamp stamp_;
-    std::map<Key, ResourceState> states_;
+    std::vector<u32> at_; ///< resource index -> states_
+    std::vector<ResourceState> states_;
 };
 } // namespace shadow

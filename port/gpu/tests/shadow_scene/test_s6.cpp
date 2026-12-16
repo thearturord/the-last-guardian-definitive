@@ -15,6 +15,11 @@ using namespace shadow::live;
 constexpr float Nan = std::numeric_limits<float>::quiet_NaN();
 
 /// One visible object with one section, as a light at the origin with the cube frustum sees it
+const GroupRec* FirstGroup(const Snapshot& snap) {
+    const GroupRec* g = nullptr;
+    snap.ForEach<InstanceRec>([&](Key, const InstanceRec& o) { g = g == nullptr ? snap.Get<GroupRec>(o.group) : g; });
+    return g;
+}
 struct Facts {
     ViewFacts v;
     Facts() {
@@ -71,11 +76,11 @@ void Plain() {
     CHECK(p->selected == 1 && p->audit.planned.size() == 1 && p->audit.blockers.empty());
     const Packet& k = p->At();
     CHECK(k.variant == DepthVariant::RigidOpaque && k.first_index == 30 && k.index_count == 36 && k.base_vertex == 2 && k.raster == 0 && k.vertex_stride == 32 && k.index_bytes == 2);
-    CHECK(p->scene.buffers.at(k.vertex_buffer).address == 0x10000 && p->scene.buffers.at(k.index_buffer).address == 0x20000 && p->scene.objects.at(k.instance) == 0 && p->scene.materials.at(k.material) == 6);
+    CHECK(p->scene.buffers.at(k.vertex_buffer).address == 0x10000 && p->scene.buffers.at(k.index_buffer).address == 0x20000 && p->scene.ObjectOf(k.instance) == 0 && p->scene.materials.at(k.material) == 6);
     CHECK(k.clip_from_object[3] == 2 && k.clip_from_object[7] == 3); // (the engine's fourth row is the translation)
     CHECK(With([](Facts& x) { x.Mat().flags = 2; })->At().raster == 1);
     // buffers of one address and size are one resource, whoever names them; none of the game's is a target
-    const auto two = With([](Facts& x) { x.v.models[50] = x.Mesh(), x.v.objects.push_back(x.Object()), x.v.objects[1].model = 50; });
+    const auto two = With([](Facts& x) { x.v.models[50] = x.Mesh(), x.v.objects.push_back(x.Object()), x.v.objects[1].id = 2, x.v.objects[1].model = 50; });
     CHECK(two->audit.planned.size() == 2 && two->At(0).vertex_buffer == two->At(1).vertex_buffer && two->scene.buffers.size() == 2);
     CHECK(!two->scene.buffers.contains(two->scene.atlas) && !two->scene.textures.contains(two->scene.atlas));
     // what the planner must refuse or leave out
@@ -158,7 +163,7 @@ void Meshes() {
     CHECK(With([](Facts& x) { x.Object().base_vertex = 0, x.Object().group = 9; })->audit.planned.empty());                                                   // (its facts were not read)
     const auto rule = [](int cull) {
         const auto p = With([=](Facts& x) { x.Group(cull); });
-        const auto* g = p->scene.snap.Get<GroupRec>(p->scene.snap.Get<InstanceRec>(p->scene.objects.begin()->first)->group);
+        const auto* g = FirstGroup(p->scene.snap);
         return std::pair{g->rule, g->shape};
     };
     CHECK(rule(7) == std::pair(GroupRule::Unknown, GroupShape::Unknown) && rule(0) == std::pair(GroupRule::Sphere, GroupShape::Blend) && rule(53) == std::pair(GroupRule::SphereFacing, GroupShape::Rigid));
