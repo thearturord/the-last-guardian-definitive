@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// capture: the camera's G-buffer in a cave dataset (the second client of scene_replay/recorder.h; TLG_SCENE_CAPTURE=<folder>). It takes the frames the shadow
+// client takes, as a pass of its own ("pass": "gbuffer" in frames.jsonl): the whole memory behind the main view's batches and behind the pass, the targets before
+// the depth passes, between them and the colour pass, and behind it, what every draw bound (the oracle), and everything the draws read on the device.
+// On such a frame the two lists are drawn by this thread, in order and in plain form; no other frame is touched.
+#pragma once
+#include "common/types.h"
+
+namespace Core::GeometryCapture {
+[[nodiscard]] bool On();
+/// The cull's end, scene locked; `frame`: the dataset's number of it
+void NoteCull(u64 scene, u64 frame, u64 burst);
+/// Behind the batches of a camera view, scene locked
+void NoteBatches(u64 view, u64 frame_view);
+/// The render thread, GBufferFirst: targets bound and velocity cleared; the depth passes done and the colour targets cleared; the main list drawn
+void BeforeDepth(u64 rd, u64 frame_view);
+void BeforeColour(u64 rd, u64 frame_view, u64 env_texture, bool velocity);
+void After(u64 rd, u64 frame_view);
+} // namespace Core::GeometryCapture

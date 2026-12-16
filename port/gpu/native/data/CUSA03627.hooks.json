@@ -301,6 +301,22 @@
       "expect": "554889e541574156"
     },
     {
+      "name": "QueryTriangleConsumer",
+      "ghidra": "0x128c100",
+      "mode": "mid",
+      "query_trace_only": true,
+      "handler": "query_triangle_use",
+      "expect": "554889e541574156"
+    },
+    {
+      "name": "QueryMoveConsumer",
+      "ghidra": "0x17da465",
+      "mode": "mid",
+      "query_trace_only": true,
+      "handler": "query_move_use",
+      "expect": "498b85a8250000"
+    },
+    {
       "name": "K2_TricoChain",
       "ghidra": "0x17d3f40",
       "mode": "mid",
@@ -562,6 +578,13 @@
       "ghidra": "0x1e4a6f0",
       "mode": "call",
       "handler": "sched_dispatch",
+      "expect": "554889e541574156"
+    },
+    {
+      "name": "GraphCensusRun",
+      "ghidra": "0x1e4a040",
+      "mode": "call",
+      "handler": "graph_census_run",
       "expect": "554889e541574156"
     },
     {
@@ -2414,6 +2437,27 @@
       "expect": "4c89f183b9800700"
     },
     {
+      "name": "ParticleSimTail",
+      "ghidra": "0x1cf1e37",
+      "mode": "mid",
+      "handler": "particle_sim_tail",
+      "expect": "4d8bb76003000048"
+    },
+    {
+      "name": "ElectricityTail",
+      "ghidra": "0x18ae473",
+      "mode": "mid",
+      "handler": "electricity_tail",
+      "expect": "4c8bb8d802000049"
+    },
+    {
+      "name": "ElectricityTailEnd",
+      "ghidra": "0x18ae911",
+      "mode": "mid",
+      "handler": "electricity_tail_end",
+      "expect": "49c7842460030000"
+    },
+    {
       "name": "RenderSceneS19Transparents",
       "ghidra": "0x1c6674b",
       "mode": "mid",
@@ -3651,6 +3695,30 @@
       "mode": "mid",
       "handler": "extra_frames",
       "expect": "803d20abcc040075"
+    },
+    {
+      "name": "HavokProbeCollide",
+      "ghidra": "0x1050880",
+      "mode": "call",
+      "handler": "havok_probe_collide",
+      "havok_probe_only": true,
+      "expect": "554889e541574156"
+    },
+    {
+      "name": "HavokProbeSolve",
+      "ghidra": "0x10514a0",
+      "mode": "call",
+      "handler": "havok_probe_solve",
+      "havok_probe_only": true,
+      "expect": "554889e541574156"
+    },
+    {
+      "name": "HavokProbeMeshQuery",
+      "ghidra": "0x1f851f0",
+      "mode": "call",
+      "handler": "havok_probe_mesh_query",
+      "havok_probe_only": true,
+      "expect": "554889e541574156"
     }
   ]
 }

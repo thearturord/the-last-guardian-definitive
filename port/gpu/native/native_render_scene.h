@@ -100,6 +100,15 @@ u64 PS4_SYSV_ABI TemporalResolve(GuestHooks::MidContext* context);
 /// cuts: mid hook at 0x01c6723c (S20's end), continues at 0x01c67866.
 u64 PS4_SYSV_ABI LateCallbacks(GuestHooks::MidContext* context);
 
+/// C8o-b: the ElectricityEffectManager's GPU tail (0x018acc10): mid hook at 0x018ae473 (TLG_C8_ITEM_PORT=1: the port's tail, continues at 0x018ae90a;
+/// verify: the engine's tail with the state saved) and at 0x018ae911 (verify: the compare). Both return 0 with TLG_C8_ITEM_PORT unset.
+u64 PS4_SYSV_ABI ElectricityTail(GuestHooks::MidContext* context);
+u64 PS4_SYSV_ABI ElectricityTailEnd(GuestHooks::MidContext* context);
+
+/// C8p: the particle item's simulation (0x01cf0490, the S13 item virtual + 0x50) from its tail: mid hook at 0x01cf1e37 (r15 = the simulation object, rax = the
+/// render device), continues at 0x01cf1f41. Returns 0 (the engine's tail) unless TLG_C8_PASSES selects particles under TLG_VKB.
+u64 PS4_SYSV_ABI ParticleSimTail(GuestHooks::MidContext* context);
+
 /// S22, the bent-normal / AO object (clear once, or the pixel or async compute passes): mid hook at 0x01c67866 (S21's end), continues at 0x01c68052.
 u64 PS4_SYSV_ABI BentNormals(GuestHooks::MidContext* context);
 

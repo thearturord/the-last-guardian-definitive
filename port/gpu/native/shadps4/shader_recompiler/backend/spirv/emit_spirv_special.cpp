@@ -15,6 +15,9 @@ void EmitPrologue(EmitContext& ctx) {
     if (ctx.info.loads.Get(IR::Attribute::WorkgroupIndex)) {
         ctx.DefineWorkgroupIndex();
     }
+    if (Sirit::ValidId(ctx.row_base_out) && Sirit::ValidId(ctx.base_instance)) { // tlg G1: the row base to the pixel stage
+        ctx.OpStore(ctx.row_base_out, ctx.OpLoad(ctx.U32[1], ctx.base_instance));
+    }
     ctx.DefineIndexedResources();
     ctx.DefineBufferProperties();
 }

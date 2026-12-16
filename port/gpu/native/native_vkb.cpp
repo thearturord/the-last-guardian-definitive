@@ -33,6 +33,9 @@
 #include "native/native_vkb_stream.h"
 #include "native/native_vkb_side_census.h"
 #include "native/native_vkb_work_census.h"
+#include "native/native_query_trace.h"
+#include "native/native_frame.h"
+#include "native/native_coord_trace.h"
 
 namespace Core::Vkb {
 
@@ -128,6 +131,7 @@ void Run(const Entry& entry, bool graphics, u32 pipe_id) {
             entry.fence.Signal([](void*, u64, u32) {}, irq); // K1: an older unit's end: its interrupt, not its label value
         } else {
             entry.fence.Signal(WriteGuest, irq);
+            if (entry.unit) NativeFrame::NotifyQueryLabel(entry.fence.address);
         }
         c_fences[graphics ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
         break;
@@ -142,6 +146,7 @@ void Run(const Entry& entry, bool graphics, u32 pipe_id) {
             }
         }
         std::memcpy(reinterpret_cast<void*>(entry.address), entry.data.data(), entry.bytes);
+        if (entry.unit) NativeFrame::NotifyQueryLabel(entry.address);
         c_writes.fetch_add(1, std::memory_order_relaxed);
         break;
     }
@@ -189,6 +194,9 @@ bool SkipEnginePs4() {
 std::array<std::atomic<u64>, static_cast<size_t>(EngineCall::Count)> engine_calls_skipped{};
 void NoteEngineCallSkipped(EngineCall call) {
     engine_calls_skipped[static_cast<size_t>(call)].fetch_add(1, std::memory_order_relaxed);
+}
+u64 EngineCallSkippedCount(EngineCall call) {
+    return engine_calls_skipped[static_cast<size_t>(call)].load(std::memory_order_relaxed);
 }
 nlohmann::json EngineCallsSkipped() {
     static constexpr const char* names[] = {"clear_rtv", "clear_dsv", "copy_texture", "target_eliminate", "clear_quad", "htile_clear", "fast_clear_eliminate"};
@@ -459,7 +467,20 @@ u64 BeginLabelUnit(u64 address) {
     const u64 pending = 0x11;
     std::memcpy(reinterpret_cast<void*>(address), &pending, sizeof(pending));
     c_label_units.fetch_add(1, std::memory_order_relaxed);
+    if (Core::QueryTrace::CurrentSubmit() != 0) {
+        Core::QueryTrace::NoteLabelUnit(unit); // query round trip trace (TLG_QUERY_TRACE=1, off): the explicit unit number of this B5 unit
+    }
     return unit;
+}
+
+u64 Flips() {
+    return c_flips.load(std::memory_order_relaxed);
+}
+
+u64 LabelUnitOf(u64 address) {
+    std::scoped_lock lock{label_mutex};
+    const auto it = label_units.find(address);
+    return it != label_units.end() ? it->second : 0;
 }
 
 void Dma(const NativeSync::DmaCopy& dma, u32 queue) {
@@ -492,6 +513,7 @@ struct Pending {
     bool graphics;
     u32 pipe_id;
     std::chrono::steady_clock::time_point made{}; ///< when the engine made the submit (V4g: the latency to its records)
+    u32 query_seq = 0; ///< query round trip trace (TLG_QUERY_TRACE=1): the B5 unit this submit carries, 0 none
 };
 std::atomic<u64> c_latency_us[2]{}, c_latency_n[2]{}, c_latency_max_us[2]{}, c_queue_us[2]{};
 void NoteQueued(u32 k, std::chrono::steady_clock::time_point made) {
@@ -513,7 +535,9 @@ void CompletionThread() {
             job = std::move(pending.front());
             pending.pop_front();
         }
+        Core::QueryTrace::NotePopped(job.query_seq);
         Stream::Wait(job.value);
+        Core::QueryTrace::NoteWaited(job.query_seq);
         // sensitivity experiment: TLG_VKB_COMPUTE_DELAY_US=N runs the records of a compute submit N us later (is the compute round trip on the frame's critical path)
         static const u64 compute_delay_us = [] { const char* e = std::getenv("TLG_VKB_COMPUTE_DELAY_US"); return e != nullptr ? std::strtoull(e, nullptr, 10) : 0ull; }();
         if (compute_delay_us != 0 && !job.graphics && !job.entries.empty()) {
@@ -524,6 +548,7 @@ void CompletionThread() {
         for (const Entry& entry : job.entries) {
             Run(entry, job.graphics, job.pipe_id);
         }
+        Core::QueryTrace::NoteLabel(job.query_seq);
         if (job.made != std::chrono::steady_clock::time_point{}) {
             const u64 us = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - job.made).count());
             const u32 k = job.graphics ? 0 : 1;
@@ -537,11 +562,11 @@ void CompletionThread() {
     }
 }
 
-void Complete(u64 value, std::vector<Entry>&& entries, bool graphics, u32 pipe_id, std::chrono::steady_clock::time_point made = {}) {
+void Complete(u64 value, std::vector<Entry>&& entries, bool graphics, u32 pipe_id, std::chrono::steady_clock::time_point made = {}, u32 query_seq = 0) {
     static std::once_flag started;
     std::call_once(started, [] { std::thread{CompletionThread}.detach(); });
     std::scoped_lock lock{pending_mutex};
-    pending.push_back({value, std::move(entries), graphics, pipe_id, made});
+    pending.push_back({value, std::move(entries), graphics, pipe_id, made, query_seq});
     c_overlap_most_pending.store(std::max<u64>(c_overlap_most_pending.load(std::memory_order_relaxed), pending.size()), std::memory_order_relaxed);
     pending_changed.notify_one();
 }
@@ -649,10 +674,14 @@ void SubmitGraphics() {
 void SubmitCompute(u32 queue, u32 pipe_id) {
     c_submits[1].fetch_add(1, std::memory_order_relaxed);
     if (Stream::Ready() && OverlapOn()) {
-        Stream::DeferUnlocked([entries = Take(queue), queue, pipe_id, made = std::chrono::steady_clock::now()](vk::CommandBuffer) mutable {
+        const u32 query_seq = Core::QueryTrace::CurrentSubmit(); // query round trip trace (TLG_QUERY_TRACE=1, off)
+        Stream::DeferUnlocked([entries = Take(queue), queue, pipe_id, made = std::chrono::steady_clock::now(), query_seq](vk::CommandBuffer) mutable {
             NoteQueued(1, made);
+            Core::QueryTrace::NoteRecorder(query_seq);
+            Core::QueryTrace::SetSubmit(query_seq); // the stream's SubmitImpl notes this submission's content
             // issue 74: this compute queue's held work goes now (the device context's stays held); the records once all of it is on the GPU
-            Stream::SubmitQueue(queue, [entries = std::move(entries), pipe_id, made](u64 value) mutable {
+            Stream::SubmitQueue(queue, [entries = std::move(entries), pipe_id, made, query_seq](u64 value) mutable {
+                Core::QueryTrace::NoteSubmitted(query_seq, value);
                 Compute::FrameDone();
                 static const bool early = [] { const char* e = std::getenv("TLG_VKB_EARLY_COMPUTE_FENCE"); return e != nullptr && e[0] == '1'; }(); // kill-experiment only
                 if (early) {
@@ -661,8 +690,9 @@ void SubmitCompute(u32 queue, u32 pipe_id) {
                     }
                     return;
                 }
-                Complete(value, std::move(entries), false, pipe_id, made);
+                Complete(value, std::move(entries), false, pipe_id, made, query_seq);
             });
+            Core::QueryTrace::SetSubmit(0);
         });
         return;
     }
@@ -718,6 +748,7 @@ void FlipNow(const NativeFlip::Request& request) {
         }
     }
     c_flips.fetch_add(1, std::memory_order_relaxed);
+    Core::Vkb::CoordTrace::NoteFlip(); // COORD-1212 trace
 }
 } // namespace
 

@@ -84,6 +84,15 @@ void runtime_sema_report(void);
 unsigned runtime_sema_waiters(uint32_t id);
 int32_t runtime_sema_signal(uint32_t id, int32_t count);
 void runtime_sema_test_hooks(void (**meters_fn)(uint64_t *, int), volatile uint64_t **spin);
+void runtime_sema_reject_hooks(volatile uint64_t **ctl); /* C7c.1 O3c: [0] on, [1] fast refusals, [2] locked refusals; [3] per-thread statistics (C7 M2) */
+/* C7 M2/O3d: per-thread statistics (TLG_STATS_PERTHREAD); runtime_pt_add adds 1 to the caller's slot or to *shared (atomically if asked) */
+enum { RT_PT_MUTEX_LOCKS, RT_PT_MUTEX_UNLOCKS, RT_PT_COND_WAITS, RT_PT_COND_WAKEUPS, RT_PT_SEM_ACQUIRED, RT_PT_SEM_SIGNALED, RT_PT_COUNT };
+void runtime_pt_add(int idx, size_t *shared, int atomic);
+size_t runtime_pt_total(int idx);
+/* Havok probe (TLG_HAVOK_PROBE=1, runtime_sema.c): per thread kind meters, appended to the K4 meters */
+int runtime_havok_probe_on(void);
+void runtime_mutex_meter(uint64_t cycles);
+void runtime_yield_meter(uintptr_t site, uint64_t cycles);
 uintptr_t runtime_time_resolve(const char *name);
 void runtime_content_configure(const uint32_t values[5]);
 uintptr_t runtime_content_resolve(const char *name);

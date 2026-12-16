@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
+#include <initializer_list>
 
 #include <array>
 #include <functional>
@@ -46,14 +47,56 @@ struct Transition {
 };
 void PendTransition(vk::Image image, vk::ImageLayout old_layout, vk::ImageAspectFlags aspect);
 
+struct Use;
+/// COORD-1212-bazzite C5c: where a job publishes its uses (Job::Publish)
+struct UseSink {
+    virtual void Add(const Use& use) = 0;
+};
+/// V4d: what a command reads or writes, for the barriers: a range of a buffer, or a whole image (by handle)
+struct Use {
+    u64 handle{};
+    u64 begin{}, end{};
+    bool write{};
+    bool image{}; ///< COORD-1212-bazzite C5b: the handle is an image (ownership transfers must never treat it as a buffer)
+};
+[[nodiscard]] inline Use BufferUse(vk::Buffer buffer, u64 offset, u64 size, bool write) {
+    return {reinterpret_cast<u64>(static_cast<VkBuffer>(buffer)), offset, size == VK_WHOLE_SIZE ? ~0ull : offset + size, write};
+}
+[[nodiscard]] inline Use ImageUse(vk::Image image, bool write) {
+    return {reinterpret_cast<u64>(static_cast<VkImage>(image)), 0, ~0ull, write, true};
+}
 /// V4g: the recording thread. An engine call is resolved where it is made (its engine state read, our objects found) into a job; the job's Vulkan commands are recorded on
 /// our recording thread, in the order the jobs were made (the stream lock held, the command buffer begun; a job that is not a draw ends an open pass). An unlocked job (a submit)
 /// runs without the lock and gets no command buffer. `TLG_VKB_RECORDER=0` (or `TLG_VKB_OVERLAP=0`) runs every job at once on the calling thread.
+/// COORD-1212-bazzite C6a (D24): the host ring sections (1 MiB each, a bit each) whose data an owner (a job until it is recorded, then the recording until its
+/// submission) still needs. A section is reused only once no owner pins it and the value its owners were submitted with is done. Released (unpinned) when an
+/// owner goes away without its data having been recorded; handed to the current recording when that happens during recording.
+struct RingPins {
+    u64 mask{};
+    u64 guest{}; ///< C8 guest ring (TLG_C8_GUEST_RING=1): its sections the owner's work reads by address (resolved into the port's guest-addressable ring)
+    RingPins() = default;
+    RingPins(const RingPins&) = delete;
+    RingPins& operator=(const RingPins&) = delete;
+    ~RingPins();
+};
 struct Job {
     virtual ~Job() = default;
+    RingPins ring_pins; ///< D24: the host ring data it was made with (texture uploads), until it is recorded
     virtual void Run(vk::CommandBuffer cmd) = 0;
     /// R4a (note 65): run in stream order on the resolver before the job goes to a recording thread (a draw's late buffers)
     virtual void Prepare() {}
+    /// COORD-1212-bazzite C5c: publishes everything its recording will touch (after Prepare, before recording) into `sink`; false: it cannot (then it is an
+    /// ordering boundary). Default: what its producer declared (`declared`). Draws and draw batches publish their own resolved uses (no copy). Only with
+    /// /coord?declare=1. The stream adds the buffer copies Prepare put in front of it (copies_first). Audited per value against the recording.
+    virtual bool Publish(UseSink& sink) const;
+    /// COORD-1212-bazzite C5g: its logical recording workload (Coord::Graph::Pass: 0 shadow, 1 G-buffer, 2 compute, 3 other). Draws and batches from their pass.
+    [[nodiscard]] virtual u8 PassKind() const {
+        return work == Work::Dispatch || work == Work::CopyGds ? 2 : 3;
+    }
+    /// C6b (D19): a draw's pass shape (colour targets << 1 | depth), 0xffff outside a pass
+    [[nodiscard]] virtual u16 PassShape() const {
+        return 0xffff;
+    }
     Work work{Work::Other};
     bool locked{true};
     s8 query{}; ///< R4a: +1 opens an occlusion query, -1 ends it (our splits never cut a submission inside one; an engine submit inside one carries it on, D4-10)
@@ -75,6 +118,18 @@ struct Job {
     std::vector<Copy> copies_first;
     std::atomic<Job*> queue_next{nullptr}; ///< note 60: the lock-free hand-over queue's link
     u64 census_tag{0}, census_program{0}; ///< decoupling stage 2 owner-2 census (/test_delay?own=1): generation | scene, program
+    u8 g0_class{0xff}; ///< G0 census (TLG_G0_CENSUS=1): the pass class of the draw it was made for (0xff: none)
+    u32 coord_id{0};   ///< COORD-1212 trace (armed /coord_trace): the job's id (0: not traced)
+    bool no_prerecord{false}; ///< COORD-1212 C3: never recorded ahead of its release (its recording reads the submission's timeline value: readbacks, AA, dumps)
+    bool token{false};        ///< COORD-1212 C3: a held job's stand-in whose real job is recorded ahead (resolver internal)
+    bool c8_guard{false};     ///< C8 rev3 r3g5 H1: enqueued inside a guarded unit (View::NoGuestReadScope): its Prepare / Run count guest reads (Reads::JobScope)
+    u32 coord_frame{0};       ///< COORD-1212-bazzite C4: the frame (flips so far) it was made in; with queue, its batch and coord_index its stable identity
+    u32 coord_index{0};       ///< C4: its place in its batch (a pre-recorded segment)
+    /// COORD-1212-bazzite C5a: the uses its producer published before it is recorded (null: not declared; observed while recording only). image: begin/end ~0.
+    std::unique_ptr<std::vector<Use>> declared;
+    std::unique_ptr<std::vector<bool>> declared_image; ///< C5a: per declared use, an image
+    /// C5a: its producer authorized it earlier than the game's submit of its queue (proved its inputs final); honoured only with /coord?sched=2
+    bool producer_authorized{false};
 };
 /// A2 (note 46; TLG_VKB_JOB_POOL, default on, =0 off): the memory of jobs of one size is reused (a job is made on the engine's thread and freed on the recording thread,
 /// thousands a frame; each was a heap block of several KB)
@@ -146,7 +201,14 @@ struct Splice final : Job {
     std::atomic<u32> refs{2}; ///< the resolver and the filling thread: the last one done deletes it
     u64 open_serial{};        ///< OrderSerial() when the engine's thread put it into the stream (move census)
     u32 label{0};             ///< census: what the placeholder holds (parallel passes: the view, 15 = a G-buffer chunk), for the wait by label
+    // pass trace (TLG_PASS_TRACE=1, capture only): steady-clock ns of each step of this placeholder's life
+    u64 t_frame{}, t_open{}, t_pick{}, t_first{}, t_wend{}, t_close{}, t_reach{}, t_leave{}, wait_ns{}, cpu_cycles{};
+    u32 q_reach{}, q_leave{}, jobs_total{};
 };
+bool PassTraceOn();
+/// pass trace: the worker took the placeholder's task / finished it (thread cycles it used in between)
+void PassTracePick(Splice* splice);
+void PassTraceWorkerEnd(Splice* splice);
 /// Issue 130 (api-contract.md W5, 2026-11-27): the engine's heap mover (GpuHeap_MoveOneResource / GpuHeap_DropTopMipsOverBudget, on a game worker) copies a resource
 /// to new memory and swaps the engine's pointers only once the copy has run on the GPU (on the PS4 the async copy runs ahead of the frame's graphics work). A pass drawn
 /// on one of our workers sits in the stream at its placeholder but reads the engine's pointers later, so a draw made after the swap must find the copy done in front
@@ -179,6 +241,18 @@ template <class F>
 void Defer(Work work, F&& f) {
     auto job = std::make_unique<FnJob<std::decay_t<F>>>(std::decay_t<F>(std::forward<F>(f)));
     job->work = work;
+    Enqueue(std::move(job));
+}
+/// C5c: `uses` when declarations are on (/coord?declare=1), else nothing (no allocation)
+std::vector<Use> DeclareIf(std::initializer_list<Use> uses);
+/// C6 (D5): a job that publishes its uses before recording (they must cover everything its recording touches; audited per value)
+template <class F>
+void DeferDeclared(Work work, std::vector<Use> declared, F&& f) {
+    auto job = std::make_unique<FnJob<std::decay_t<F>>>(std::decay_t<F>(std::forward<F>(f)));
+    job->work = work;
+    if (!declared.empty()) {
+        job->declared = std::make_unique<std::vector<Use>>(std::move(declared));
+    }
     Enqueue(std::move(job));
 }
 /// Issue 111: a job with its own Prepare (run in stream order on the resolver, R4a; not run with the single recorder or without the recording thread)
@@ -266,18 +340,6 @@ struct Recording {
 /// V4: the same for a draw: an open render pass stays open (Record ends it: every other command runs outside a pass)
 [[nodiscard]] Recording RecordDraw();
 
-/// V4d: what a command reads or writes, for the barriers: a range of a buffer, or a whole image (by handle)
-struct Use {
-    u64 handle{};
-    u64 begin{}, end{};
-    bool write{};
-};
-[[nodiscard]] inline Use BufferUse(vk::Buffer buffer, u64 offset, u64 size, bool write) {
-    return {reinterpret_cast<u64>(static_cast<VkBuffer>(buffer)), offset, size == VK_WHOLE_SIZE ? ~0ull : offset + size, write};
-}
-[[nodiscard]] inline Use ImageUse(vk::Image image, bool write) {
-    return {reinterpret_cast<u64>(static_cast<VkImage>(image)), 0, ~0ull, write};
-}
 /// V4d: before a command is recorded (lock held: the recording's): one full memory barrier when the command touches a range an earlier command wrote since the last barrier,
 /// or writes a range one read since then (an open pass ends first); then the command's uses are noted. True: a barrier was recorded.
 /// `TLG_LEGACY_VKB_BARRIERS=1` brings back the old rule (a barrier before every command but a draw, and at every pass change).
@@ -285,6 +347,9 @@ struct Use {
 /// kind (Current: the job's). `TLG_VKB_FULL_BARRIERS=1`: every barrier waits for all earlier work (V4d).
 enum class Agent : u8 { Current = 0, Graphics = 1, Compute = 2, Transfer = 4 };
 bool Hazard(vk::CommandBuffer cmd, std::span<const Use> uses, Agent agent = Agent::Current);
+/// exp-shadow-scene S9: `seen(handle)` is called on the recording thread for every declared write to one of these buffers or images (`handles` sorted). The check
+/// behind the announcements of ContentFacts: a write that was not announced must not stay unseen. Empty: off. One watcher.
+void WatchWrites(std::vector<u64> handles, void (*seen)(u64 handle));
 /// R5 census TLG_VKB_HAZARD_LOG=1: the shader hash the next Hazard calls belong to (recording thread), for log/vkb_hazards.txt
 void SetHazardTag(u64 tag);
 /// census (TLG_VKB_OVERLAP_CENSUS=1): the job being recorded is a dispatch of the engine's async compute context
@@ -343,6 +408,14 @@ void NoteWait(u32 queue, u64 label);
 [[nodiscard]] u64 LastValue();
 /// R4a: the timeline value the command buffer being recorded on this thread goes out with (inside a job; LastValue() + 1 on the single recorder)
 u64 RecordingValue();
+/// COORD-1212 C3 (TLG_COORD_PRERECORD=1, off): held work of the game's queues is recorded ahead of the game's submit, submitted only at it.
+/// While a held job is recorded ahead its submission's value is not known: RecordingValueOrTicket gives a ticket (a value >= 2^62) that ResolveValue maps to
+/// the real value once the work is released (~0 until then). Use it only where the value is a lifetime (compared with CompletedValue through ResolveValue).
+[[nodiscard]] bool PrerecordOn();
+u64 RecordingValueOrTicket();
+[[nodiscard]] u64 ResolveValue(u64 value);
+/// The next job this thread enqueues is never recorded ahead (its recording reads the exact timeline value)
+void NoPrerecordNext();
 /// Waits until the GPU has passed `value`
 void Wait(u64 value);
 
@@ -355,8 +428,54 @@ struct Slice {
 [[nodiscard]] Slice HostRing(u64 size, u64 alignment);
 /// Scene on the GPU R1: the host ring's buffer (the record-mode row table)
 vk::Buffer HostRingBuffer();
-/// R3c: changes when the host ring wraps (a per-thread chunk taken before is not used further)
+/// R3c: changes when the host ring wraps or skips a section (a per-thread chunk taken before is not used further)
 u64 HostRingGeneration();
+/// C6a (D24): the current owner (the recording on a recording thread, else the next job this thread enqueues) pins the ring sections of a slice of a chunk taken
+/// at `generation`; false: the ring moved on since (the chunk must be taken again)
+[[nodiscard]] bool PinRing(u64 offset, u64 size, u64 generation);
+/// C8 guest ring (native_vkb_objects.h GuestRing): the D24 rule for its sections. A resolution of an address inside the ring pins sections [first, last] on
+/// the current owner (the job whose Prepare runs, the recording, else the next job this thread enqueues), released into the value it is submitted with.
+void PinGuestRing(u32 first, u32 last);
+/// May guest ring section `s` be entered again: nothing pins it and the value its readers were submitted with is done (waited for when it is on the queue;
+/// false while it is not on the queue yet)
+[[nodiscard]] bool GuestSectionFree(u32 s);
+/// Guest ring section `s` is entered (its old data is done with)
+void GuestSectionEntered(u32 s);
+[[nodiscard]] nlohmann::json GuestPinReport();
+/// C8 rev. 3 (native_c8_graph): private staging of one unit's jobs on this thread. Between StageBegin and StageCommit / StageDiscard every job this thread
+/// enqueues gets its stream identity as usual (pending ring pins merged into it (D24), pending layout transitions, issue 74 queue tag, coord frame, trace id)
+/// and is then kept in a private list instead of entering the stream. StageCommit puts the whole list at ONE stream position: into this thread's placeholder
+/// under its lock in one push (a worker pass, P1), else as one pre-filled, already closed placeholder (a Splice the resolver handles in place, job by job,
+/// with issue 74 holds per job; never handed to a run-ahead runner, never registered as open, so the heap mover cannot push into it). No other thread's job
+/// can land between two of the unit's jobs. StageDiscard destroys the list: each job's ring pins are released by its RingPins (D24: never recorded), and the
+/// layout transitions the jobs carried go back to this thread's pending list (they still happen, ahead of the next job). Not available (false) with
+/// TLG_VKB_RECORDER=0 (jobs run at once) or when already staging. A placeholder opened while staging (OpenSplice) goes to the stream directly and marks the
+/// stage `split` (StageCommit still commits; the graph treats a split stage as not atomic).
+[[nodiscard]] bool StageBegin();
+[[nodiscard]] bool Staging();
+[[nodiscard]] u32 StagedJobs();
+struct StageResult {
+    u32 jobs{};
+    bool split{};   ///< a placeholder bypassed the stage (the commit is not one position)
+    bool into_sink{}; ///< pushed into this thread's open placeholder (else its own closed placeholder)
+};
+StageResult StageCommit();
+u32 StageDiscard(); ///< returns the jobs dropped
+[[nodiscard]] nlohmann::json StageReport();
+/// C8 rev. 3 §5 (evidence only; nothing here changes a release): the game's releases of its queues (issue 74: SubmitQueue, the graphics queue's at
+/// SubmitAndFlip, a compute queue's at its kick) and when submission values reached the GPU queue
+struct ReleaseMark {
+    u64 seq{};   ///< per queue, 1, 2, ...
+    u64 ns{};    ///< steady clock at the game's submit call (the release decision)
+    u64 value{}; ///< the timeline value the release handed out
+    u32 queue{};
+    bool deferred{}; ///< part of the released work still waited behind another queue's label (released later, at that queue's submit)
+};
+[[nodiscard]] u64 GameReleaseSeq(u32 queue);
+/// The first release of `queue` after its release number `seq` still in the ring (the last 256 releases of all queues)
+[[nodiscard]] bool GameReleaseAfter(u32 queue, u64 seq, ReleaseMark& out);
+/// When the submission carrying `value` went to vkQueueSubmit2 (the first submitted value >= `value` in the last 1024)
+[[nodiscard]] bool GpuSubmitNs(u64 value, u64& ns);
 /// The GDS stand-in (64 KiB, device local), a 64 KiB zero-initialised buffer for empty buffer slots, and a 1x1 image view in the general layout for empty image slots
 [[nodiscard]] vk::Buffer GdsBuffer();
 /// Kill-experiment TLG_VKB_HOST_SCRATCH=1 (wrong picture, fps bound only): a 256 MiB zeroed device-local buffer that stands in for every engine buffer read in place
@@ -404,5 +523,141 @@ u32 NoteCapturedDraw(nlohmann::json row, std::span<const vk::DescriptorBufferInf
 [[nodiscard]] nlohmann::json CaptureReport();
 /// note 91: debugger mode: a timestamp right after a draw (recording lock held), for the per-draw GPU times of gpu_passes.json and the capture
 void StampDraw(u64 id, u64 vs, u64 ps, u32 count, u32 instances);
+
+/// C8b output proof (TLG_C8_MODE=outcheck): the targets of one pass instance are saved into shadow images of ours (S0) before the original pass, copied after it
+/// into a host buffer (R) and restored from S0; after the native pass they are copied again (N). R and N are compared on a worker thread once the GPU has passed
+/// the last copy (never on the engine's thread); the targets keep N. Every copy is a job of the frame stream, made where it is called (in the order of the passes'
+/// draws), on the pass's queue (issue 74: Meta::queue, the graphics queue unless an async family sets it), with its uses declared (C5c) and its barriers from Hazard. Engine's thread; a check is used by one thread only.
+namespace Outcheck {
+struct Target {
+    u64 view_id{}; ///< the engine view (+ 0x10)
+    bool depth{};  ///< a depth stencil view (both aspects are copied when the image has stencil)
+    /// C8f (F6): a buffer range instead of an image (view_id 0): the engine buffer object `buffer`, bytes [offset, offset + size) (resolved with BufferOfObject;
+    /// a range the CPU sees in place is refused: buffer_in_place). Saved into the check's own readback buffer; compared exactly, as dwords.
+    u64 buffer{};
+    u64 offset{}, size{};
+    /// C8f: a range of the GDS stand-in instead (`offset`, `size` inside its 64 KiB; a pass's own append counter range only: other ranges may belong to
+    /// work of other threads between the steps)
+    bool gds{};
+    /// C8f: a buffer target compared in aligned segments of this many dwords, each as a sorted multiset (0: exact). For lists a pass appends to with atomics
+    /// (their order is not deterministic); the report's buffer diagnostics name the segment size at which a difference is a permutation only.
+    u32 multiset_dwords{};
+    /// C8f: a buffer target compared exactly but for the dwords [multiset_first, multiset_first + multiset_count), compared as one sorted multiset (an
+    /// unordered append list inside the range); takes precedence over multiset_dwords. 0: none.
+    u32 multiset_first{}, multiset_count{};
+    /// C8f: with Meta::poison, the dwords [poison_first, poison_first + poison_count) of this buffer target start both compared passes as Meta::poison_value;
+    /// the rest of the target starts both from the true pre-state (S1). 0: this target is not poisoned.
+    u32 poison_first{}, poison_count{};
+    u32 label{}; ///< C8f: the caller's name for the target (reported with its differences; the tile cull: its UAV index)
+};
+/// C8 rev. 3 verification (native_c8_verify): one image plane of a compared check, handed to Meta::tolerant on the compare thread (pointers valid during the call)
+struct Meta;
+struct PlaneView {
+    const Meta* meta{};
+    u64 view_id{};
+    u32 format{};   ///< VkFormat of the plane's image (a depth-stencil image: the depth plane carries it, the stencil plane has `stencil`)
+    bool stencil{}; ///< the stencil plane (one byte per texel)
+    u32 width{}, height{}, layers{}, texel{};
+    const u8* ref{};    ///< R (the reference run's output)
+    const u8* native{}; ///< N
+    const u8* before{}; ///< S0 (the targets before the first run)
+    bool exact_equal{}; ///< R == N bytewise (the check's own exact verdict for this plane)
+};
+struct Meta {
+    u64 frame{};     ///< presents so far
+    u64 view{};      ///< the pass instance's view (list kind)
+    u64 seq{};       ///< the instance's number in its family
+    bool control{};  ///< a positive control: the native pass was changed on purpose (a difference is expected and counted apart)
+    /// C8f: poisoned pre-state (engine buffer targets only; Begin refuses image and GDS targets with it). After the save (S1) each target's poison range
+    /// (Target::poison_first / poison_count; none: the target is not poisoned) is filled with `poison_value` (in the S0 region too: the "changed"
+    /// classification then counts the range's dwords the original wrote), the original pass runs; Reference puts S1 back and fills the ranges again before
+    /// the native pass; Finish (after N) and Abort put S1 back: the caller then runs the pass once more from the true pre-state (its output is the frame's).
+    /// Both compared passes start from the same state: S1 outside the ranges, the poison inside, so a range dword one side writes and the other does not
+    /// differs, whatever the pre-state held.
+    bool poison{};
+    u32 poison_value{0xdeadbeefu};
+    /// C8 async: the game queue the check's copies belong to (issue 74): the queue of the pass's dispatches, so that its held copies are released with them, in
+    /// stream order (0 graphics; 1..64 an async compute queue, as AsyncQueueOf reads it). A copy on another queue than the pass's would be released at the other
+    /// queue's submit, out of order with the pass.
+    u32 queue{0};
+    /// C8 rev. 3 verification: also hand every image plane to this function after the exact compare (compare thread; raw verdict unchanged)
+    void (*tolerant)(const PlaneView&){};
+    u64 tag{}; ///< the caller's sample id (passed through to `tolerant`)
+    /// C8 rev. 3: Finish copies N and then puts S0 back into the targets (a pure side run: the targets are as before the check; the real pass runs after)
+    bool restore_after{};
+    /// C8 rev. 3: Finish copies N and then puts R back into the targets (the frame keeps the reference run's output, e.g. the legacy slot contents)
+    bool keep_reference{};
+};
+struct Check;
+/// Resolves `targets` and saves them (S0). Null: skipped, `why` set (static storage, counted).
+[[nodiscard]] Check* Begin(std::span<const Target> targets, const Meta& meta, const char*& why);
+/// After the original pass: the targets to R, then S0 back into them.
+void Reference(Check* check);
+/// After the native pass: the targets to N; the check goes to the compare (it is not used by the caller after this).
+void Finish(Check* check);
+/// The native pass failed after Reference: the targets get R back (the original pass's output); the check is dropped (`why`, counted).
+void Abort(Check* check, const char* why);
+/// A sampled instance skipped before Begin (`why` static storage, counted)
+void Skip(const char* why);
+[[nodiscard]] nlohmann::json Report();
+
+/// C8 rev. 3 verification: private GPU copies of an engine view's image (its mip / layers as Begin resolves a target), from the shadow pool. Every copy is a
+/// job of the frame stream made where it is called (stream order), on `queue` (issue 74). A snapshot is kept until Drop and then until the GPU passed the
+/// last job that used it. Engine's thread or a worker; a handle is used by one thread at a time.
+/// Take: the view's image now (in stream order) -> handle (0: refused, `why`)
+[[nodiscard]] u64 SnapshotTake(u64 view_id, bool depth, u32 queue, const char*& why);
+/// main r3.1: a reserved snapshot filled by the check's own verified copy job, from its first (image) target: at the Reference step (R, the original
+/// pass's output) or at the Finish step (N, the native output), in that job's stream position. False (why): refused; the reservation stays untaken.
+[[nodiscard]] bool AttachSnapshot(Check* c, bool at_finish, u64 handle, const char*& why);
+/// main r3.1: the S1 slot check's R and N depth-plane hashes by (Meta.view, Meta.seq), once compared (false: not yet / evicted)
+[[nodiscard]] bool OutcheckPlaneHashes(u32 view, u64 seq, u64& r, u64& n);
+/// r3m3: the same check's S0 depth-plane hash (the target before the pass, after its clear)
+[[nodiscard]] bool OutcheckS0Hash(u32 view, u64 seq, u64& s0);
+/// Put: the snapshot into `view_id`'s image (same format, extent and layers, else false), shifted by (dx, dy) texels (a control: the uncovered strip keeps what the
+/// image held). Both aspects of a depth-stencil image.
+[[nodiscard]] bool SnapshotPut(u64 handle, u64 view_id, bool depth, s32 dx, s32 dy, u32 queue, const char*& why);
+/// r3g13: a Put into the destination's rectangle only (its source shifted by dx / dy, clipped); the rest of the image is untouched (rw / rh 0: SnapshotPut)
+[[nodiscard]] bool SnapshotPutRect(u64 handle, u64 view_id, bool depth, s32 dx, s32 dy, u32 rx, u32 ry, u32 rw, u32 rh, u32 queue, const char*& why);
+/// r3g13: the depth of the rectangle set to `depth` (the slot-only clear controls), on `queue`
+[[nodiscard]] bool ImageFillDepthRect(u64 view_id, float depth, u32 rx, u32 ry, u32 rw, u32 rh, u32 queue, const char*& why);
+/// r3g10: a Put of this snapshot ran (on the GPU timeline's recording) before its Take was made: it copied nothing (the reader saw what the image held)
+[[nodiscard]] bool SnapshotPutRanUntaken(u64 handle);
+/// The snapshot was taken from the image `view_id` resolves to now (same Vulkan image, mip and first layer)
+[[nodiscard]] bool SnapshotSameImage(u64 handle, u64 view_id, bool depth);
+void SnapshotDrop(u64 handle);
+/// A snapshot entry reserved now (no copy yet) for a Take another thread makes later (SnapshotTakeInto). A Put from it before its Take was made (in stream
+/// order the Take must come first: the taking thread's placeholder sits ahead of the putting thread's jobs) copies nothing (counted put_untaken).
+[[nodiscard]] u64 SnapshotReserve(u64 view_id, bool depth, const char*& why);
+[[nodiscard]] bool SnapshotTakeInto(u64 handle, u64 view_id, bool depth, u32 queue, const char*& why);
+/// The depth aspect of `view_id`'s image cleared to `depth` (a verification control; a stream job on `queue`)
+[[nodiscard]] bool ImageClearDepth(u64 view_id, float depth, u32 queue, const char*& why);
+/// (P, r3p8) A one-texel probe of an engine depth view's image: a stream job (here, on `queue`) copies one texel of its depth plane into a host buffer;
+/// (fx, fy): its position as fractions of the extent in 1/65536 (32768, 32768: the centre).
+/// The verification's self-check that a Put / clear reached the image the consumer reads. 0: refused (`why`).
+[[nodiscard]] u64 ImageProbeTexel(u64 view_id, u32 fx, u32 fy, u32 queue, const char*& why);
+/// r3g13: the same at texel (x, y) (clamped to the image)
+[[nodiscard]] u64 ImageProbeTexelXY(u64 view_id, u32 x, u32 y, u32 queue, const char*& why);
+enum class ProbeState : u8 { Pending, Ready, Lost };
+/// The probe's 32 bits once the GPU passed its copy (Ready); Lost: the slot was reused (more than 256 probes in flight) or the handle is unknown
+[[nodiscard]] ProbeState ImageProbeResult(u64 handle, u32& bits);
+/// r3g12: the two snapshots' contents compared on the host (the S1 slot as the legacy and the native runs left it): copied into a readback buffer by a
+/// job in stream order (after both Takes; `queue` the caller's), read once the GPU passed it. Depth planes only (D16 / D32). At most 8 outstanding.
+struct SnapDiff {
+    u64 hash_a{}, hash_b{}; ///< main r3.1: content hashes of the two images' depth (the stream outcheck's R / N readbacks hash the same way)
+    bool a_untaken{};                ///< `a`'s Take had not run when the copy ran (its contents are not the legacy slot's)
+    u32 width{}, height{}, layers{};
+    u64 texels{}, differing{};
+    u32 x0{}, y0{}, x1{}, y1{};      ///< the differing texels' box (valid when differing != 0)
+    u64 a_clear_b_drawn{}, b_clear_a_drawn{}, both_drawn{}; ///< by the clear values 0.0 / 1.0: a caster in one only, or both drew different depths
+    float max_abs{};
+    u64 outside{}; ///< r3g13: differing texels outside the rectangle (not counted above); their box
+    u32 ox0{~0u}, oy0{~0u}, ox1{}, oy1{};
+};
+[[nodiscard]] u64 SnapshotDiff(u64 a, u64 b, u32 queue, const char*& why);
+/// r3g13: the same with the slot's rectangle: `differing` and the classes count inside it, `outside` the rest
+[[nodiscard]] u64 SnapshotDiffRect(u64 a, u64 b, u32 rx, u32 ry, u32 rw, u32 rh, u32 queue, const char*& why);
+[[nodiscard]] ProbeState SnapshotDiffResult(u64 id, SnapDiff& out); ///< Ready: `out` filled and the readback freed
+[[nodiscard]] nlohmann::json SnapshotReport();
+} // namespace Outcheck
 
 } // namespace Core::Vkb::Stream

@@ -13,6 +13,8 @@
 namespace Core::NativePhysicsDelay {
 
 u64 FindHandler(const char* name);
+/// true on a thread inside Task:DelayAnimPostPhysicsTick (0x01255c50, the late post-physics steps): diagnostics (K2 census)
+bool InDelayAnimPost();
 nlohmann::json Report();
 
 } // namespace Core::NativePhysicsDelay

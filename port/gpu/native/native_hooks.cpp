@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -30,6 +31,8 @@
 #include "native/native_timeline.h"
 #include "native/native_prof.h"
 #include "native/native_hooks.h"
+#include "native/native_js_census_table.h"
+#include "native/native_query_trace.h"
 #include "native/native_draw.h"
 #include "native/native_test_delay.h"
 #include "core/memory.h"
@@ -77,6 +80,7 @@ struct Hook {
     u8* header{};
     u64 ring_entries{};
     u64 last_count{};
+    s32 census{-1}; ///< C8 JS-layer census (TLG_C8_JS_CENSUS): the index of its JsCensus::Functions entry (-1: not a census hook)
 
     std::atomic<u64>* counter() const {
         return reinterpret_cast<std::atomic<u64>*>(header);
@@ -108,6 +112,28 @@ thread_local u64 current_fault_stack[3] = {};
 std::unique_ptr<FaultRecord[]> fault_ring;
 std::atomic<u64> fault_head{0};
 u64 fault_tail = 0;
+
+/// C8 JS-layer census (TLG_C8_JS_CENSUS, debug, default off). 1: an observing "args" hook (entry counter and a small ring of return addresses) is put only on
+/// the entries of the JS-layer functions that an existing hook already patched (the observer chains in front of it: no new code patch). 2: also on the other
+/// entries, with a new patch where DisplacedLength accepts the prologue (a refused one is listed as not instrumented). The function bodies run as before;
+/// the observer reads the registers and the return address only. Report: the debug server's /js_census.
+u32 JsCensusMode() {
+    static const u32 mode = [] { const char* e = std::getenv("TLG_C8_JS_CENSUS"); return e != nullptr ? static_cast<u32>(std::strtoul(e, nullptr, 10)) : 0u; }();
+    return mode;
+}
+constexpr u64 JsCensusRing = 256; ///< return addresses kept per function per frame (a sample when a function is entered more often in a frame)
+struct JsCensusState {
+    std::mutex mutex;
+    std::vector<std::string> status; ///< per JsCensus::Functions entry: "chained", "new_patch", or why it is not instrumented
+    std::vector<Hook*> hook;          ///< per entry (null: not instrumented)
+    std::vector<std::unordered_map<u64, u64>> sites; ///< per entry: Ghidra return address -> sampled calls
+    std::vector<u64> max_per_frame, frames_entered, sampled;
+    u64 first_frame{~0ull}, frames{};
+};
+JsCensusState& JsCensusData() {
+    static JsCensusState s;
+    return s;
+}
 
 std::filesystem::path ConfigPath() {
     const auto& serial = MemoryPatcher::g_game_serial;
@@ -750,6 +776,19 @@ void InstallForEboot(VAddr base, u64 image_size, bool game_only) {
     nlohmann::json config;
     try {
         config = nlohmann::json::parse(text);
+        if (!QueryTrace::On() && config.contains("hooks")) {
+            auto& hooks = config.at("hooks");
+            hooks.erase(std::remove_if(hooks.begin(), hooks.end(), [](const auto& h) {
+                return h.value("query_trace_only", false);
+            }), hooks.end());
+        }
+        // Havok probe (native_physics.cpp): its timing hooks only with TLG_HAVOK_PROBE=1
+        if (const char* e = std::getenv("TLG_HAVOK_PROBE"); !(e != nullptr && e[0] == '1') && config.contains("hooks")) {
+            auto& hooks = config.at("hooks");
+            hooks.erase(std::remove_if(hooks.begin(), hooks.end(), [](const auto& h) {
+                return h.value("havok_probe_only", false);
+            }), hooks.end());
+        }
     } catch (const std::exception& e) {
         TLG_LOG(HOOK, Error, "guest hooks: cannot read {}: {}", source, e.what());
         return;
@@ -897,6 +936,58 @@ void InstallForEboot(VAddr base, u64 image_size, bool game_only) {
             }
         }
         LOG_INFO(Core, "guest hooks: {} installed, {} failed ({})", installed, failed, source);
+        if (const u32 census_mode = JsCensusMode(); census_mode != 0 && !game_only) {
+            JsCensusState& js = JsCensusData();
+            std::scoped_lock census_lock{js.mutex};
+            const size_t n = JsCensus::Functions.size();
+            js.status.assign(n, std::string());
+            js.hook.assign(n, nullptr);
+            js.sites.assign(n, {});
+            js.max_per_frame.assign(n, 0), js.frames_entered.assign(n, 0), js.sampled.assign(n, 0);
+            u32 chained = 0, patched = 0, skipped = 0;
+            std::unordered_set<u64> seen;
+            for (size_t i = 0; i < n; ++i) {
+                const auto& f = JsCensus::Functions[i];
+                if (f.ghidra < ghidra_base || f.ghidra - ghidra_base + 16 > image_size) {
+                    js.status[i] = "not_instrumented: address outside the image";
+                    ++skipped;
+                    continue;
+                }
+                const u64 offset = f.ghidra - ghidra_base;
+                if (!seen.insert(offset).second) {
+                    js.status[i] = "not_instrumented: duplicate address";
+                    ++skipped;
+                    continue;
+                }
+                const bool shared = stub_at_offset.contains(offset);
+                if (!shared && census_mode < 2) {
+                    js.status[i] = "not_instrumented: no existing hook at the entry (TLG_C8_JS_CENSUS=2 adds a new patch)";
+                    ++skipped;
+                    continue;
+                }
+                auto hook = std::make_unique<Hook>();
+                hook->name = fmt::format("js_census.{}", f.name);
+                hook->offset = offset;
+                hook->mode = Mode::Args;
+                hook->ring_entries = JsCensusRing;
+                hook->census = static_cast<s32>(i);
+                if (InstallHook(*hook, reinterpret_cast<u8*>(base), image_size)) {
+                    js.status[i] = shared ? "chained" : "new_patch";
+                    js.hook[i] = hook.get();
+                    hooks.push_back(std::move(hook));
+                    ++(shared ? chained : patched);
+                } else {
+                    js.status[i] = "not_instrumented: the hook framework refused the entry (see the log)";
+                    ++skipped;
+                }
+            }
+            TLG_LOG(HOOK, Info, "C8 JS-layer census (mode {}): {} chained on existing hooks, {} new patches, {} not instrumented", census_mode, chained, patched,
+                    skipped);
+            DebugServer::Register("/js_census",
+                                  "C8 JS-layer census (TLG_C8_JS_CENSUS=1|2 at launch): per inherited JsDevice / JsDeviceContext function (kb spike_wp1 + 3), calls, calls per "
+                                  "frame, max per frame, sampled engine call sites, or why it is not instrumented",
+                                  [](const DebugServer::Params&) -> nlohmann::json { return JsCensusReport(); });
+        }
         if (game_only) {
             std::printf("Game fixes (old renderer): %u hooks installed, %u failed\n", installed, failed);
         }
@@ -990,6 +1081,55 @@ bool IsActive() {
     return !hooks.empty();
 }
 
+nlohmann::json JsCensusReport() {
+    nlohmann::json rows = nlohmann::json::array();
+    const u32 mode = JsCensusMode();
+    if (mode == 0) {
+        return {{"on", false}, {"how", "TLG_C8_JS_CENSUS=1 (observers on hooked entries only) or 2 (also new patches), set at launch"}};
+    }
+    JsCensusState& js = JsCensusData();
+    std::scoped_lock lock{js.mutex};
+    const double frames = static_cast<double>(std::max<u64>(js.frames, 1));
+    u64 instrumented = 0, entered = 0;
+    for (size_t i = 0; i < js.status.size(); ++i) {
+        const auto& f = JsCensus::Functions[i];
+        nlohmann::json row = {{"address", fmt::format("{:08x}", f.ghidra)}, {"name", f.name}, {"class", f.cls}, {"status", js.status[i]}};
+        if (const Hook* h = js.hook[i]; h != nullptr) {
+            ++instrumented;
+            const u64 calls = h->counter()->load(std::memory_order_relaxed);
+            entered += calls != 0 ? 1 : 0;
+            std::vector<std::pair<u64, u64>> sites(js.sites[i].begin(), js.sites[i].end());
+            std::sort(sites.begin(), sites.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+            nlohmann::json top = nlohmann::json::array();
+            for (size_t k = 0; k < sites.size() && k < 12; ++k) {
+                top.push_back({{"site", fmt::format("{:08x}", sites[k].first)}, {"sampled", sites[k].second}});
+            }
+            row["calls"] = calls;
+            row["calls_per_frame"] = static_cast<double>(calls) / frames;
+            row["max_per_frame"] = js.max_per_frame[i];
+            row["frames_entered"] = js.frames_entered[i];
+            row["sampled"] = js.sampled[i];
+            row["distinct_sites"] = sites.size();
+            row["sites"] = top;
+        }
+        rows.push_back(std::move(row));
+    }
+    // most entered first, then the not instrumented ones
+    std::stable_sort(rows.begin(), rows.end(), [](const nlohmann::json& a, const nlohmann::json& b) {
+        return a.value("calls", u64{0}) > b.value("calls", u64{0});
+    });
+    return {{"on", true},
+            {"mode", mode},
+            {"frames", js.frames},
+            {"functions", js.status.size()},
+            {"instrumented", instrumented},
+            {"entered", entered},
+            {"note", "calls are entries of the engine function (an acting hook at the same entry may replace its body: status chained); sites are a sample of "
+                     "return addresses (Ghidra), at most 256 per function per frame"},
+            {"js_leaves", NativeDraw::JsLeavesReport()}, // (C8 JS leaves: TLG_C8_JS_LEAVES)
+            {"rows", rows}};
+}
+
 void OnFrame() {
     if (!hooks_ready.load(std::memory_order_acquire) || hooks.empty()) {
         return;
@@ -1024,9 +1164,40 @@ void OnFrame() {
         fault_tail = head;
     }
     nlohmann::json published_calls = nlohmann::json::object();
+    const bool js_census = JsCensusMode() != 0;
+    std::unique_lock<std::mutex> js_lock;
+    if (js_census) {
+        js_lock = std::unique_lock<std::mutex>{JsCensusData().mutex};
+        JsCensusState& js = JsCensusData();
+        if (js.first_frame == ~0ull) {
+            js.first_frame = frame;
+        }
+        ++js.frames;
+    }
     for (auto& hook : hooks) {
         const u64 total = hook->counter()->load(std::memory_order_relaxed);
         const u64 delta = total - hook->last_count;
+        if (hook->census >= 0) { // C8 JS-layer census: the frame's calls and its sampled return addresses (not in "hooks" or the csv files)
+            JsCensusState& js = JsCensusData();
+            const size_t i = static_cast<size_t>(hook->census);
+            if (js_census && i < js.sites.size() && delta != 0) {
+                js.max_per_frame[i] = std::max(js.max_per_frame[i], delta);
+                ++js.frames_entered[i];
+                const u64 first = delta > hook->ring_entries ? total - hook->ring_entries : hook->last_count;
+                const u64 base_address = NativeDraw::ImageBase();
+                for (u64 seq = first; seq < total; ++seq) {
+                    const auto* entry = reinterpret_cast<const volatile u64*>(hook->header + RingHeaderSize + (seq & (hook->ring_entries - 1)) * hook->entry_size);
+                    const u64 ret = entry[6];
+                    if (entry[7] != seq) {
+                        continue; // not published yet, or overwritten
+                    }
+                    ++js.sites[i][base_address != 0 && ret >= base_address ? ret - base_address + 0x1000000 : ret];
+                    ++js.sampled[i];
+                }
+            }
+            hook->last_count = total;
+            continue;
+        }
         published_calls[hook->name] = {{"calls_last_frame", delta}, {"total", total}};
         if (delta != 0 && counts_file.is_open()) {
             counts_file << frame << ',' << hook->name << ',' << delta << ',' << total << '\n';

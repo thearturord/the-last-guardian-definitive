@@ -26,6 +26,8 @@ namespace Core::Vkb {
 [[nodiscard]] bool SkipEnginePs4();
 enum class EngineCall : u32 { ClearRtv, ClearDsv, CopyTexture, TargetEliminate, ClearQuad, HtileClear, FastClearEliminate, Count };
 void NoteEngineCallSkipped(EngineCall call);
+/// The calls of `call` skipped so far (any thread; C8 native leaves verify: the A4h clear / decompress was the engine call skipped, nothing more)
+[[nodiscard]] u64 EngineCallSkippedCount(EngineCall call);
 [[nodiscard]] nlohmann::json EngineCallsSkipped();
 
 /// Developer dumps (issue 36, log cause C): one-time notes and value dumps that print state for the developer at warning or error level (the scene slot groups'
@@ -69,6 +71,8 @@ void Write(u64 address, const u32* data, u32 bytes, u32 queue, u64 unit = 0);
 /// api-contract.md K1: JsComputeQueue_Submit (02472ed0) on a shared label (the engine set it to 0x11 just now): this unit becomes the label's newest; the records of an
 /// older unit on it (still on our completion thread) no longer write it. Returns the unit's number for its Fence / Write.
 u64 BeginLabelUnit(u64 address);
+/// the label unit number the label's newest unit has (0: none); query round trip trace
+u64 LabelUnitOf(u64 address);
 void Dma(const NativeSync::DmaCopy& dma, u32 queue);
 
 /// R6 census (note 36, `TLG_VKB_ASYNC_CENSUS=1`): the async compute queue against graphics, in recording order. Work: 0 a graphics draw, 1 a graphics dispatch, 2 an async
@@ -95,6 +99,8 @@ void Flip(const NativeFlip::Request& request);
 
 /// Graphics submits so far (the clock of deferred destruction)
 [[nodiscard]] u64 GraphicsSubmits();
+/// flips so far (G0 census frame counter)
+[[nodiscard]] u64 Flips();
 /// R3 census: the engine's frame allocator window (`JsDevice_AllocFrameGarlic`'s ring), noted by the allocator hook
 void NoteFrameRing(u64 base, u64 size);
 /// R3 census: the frame ring's window in the in-place import (false when unknown)

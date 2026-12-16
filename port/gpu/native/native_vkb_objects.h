@@ -42,6 +42,29 @@ void ObjectsTick();
 /// once, when Vulkan allows it: a cube as a 2D array, a 2D view as a one-layer array, and back); its image is moved to the general layout (the barrier recorded into `cmd`) when
 /// it is not there yet. False: no such view, or the type cannot be had (counted).
 bool ViewForCompute(u64 view_id, vk::ImageViewType want, vk::CommandBuffer cmd, vk::ImageView& out, vk::Image* image = nullptr);
+/// C8 rev3 r3g8 (port handles): while alive on this thread, the object pointers given to SamplerFor / ViewRange / BufferOfObject are port-owned copies of
+/// engine objects (Graphics' PortUnit windows): their reads are not engine reads (not counted by Reads)
+struct CopyReadScope {
+    CopyReadScope();
+    ~CopyReadScope();
+    CopyReadScope(const CopyReadScope&) = delete;
+    CopyReadScope& operator=(const CopyReadScope&) = delete;
+    bool prev;
+};
+/// C8 rev3 r3g6 atlas reader census (debug; armed by native_c8_verify on downstream frames): which bindings resolve a view of a watched image through
+/// ViewForCompute (every graphics and compute shader resource of the backend goes through it). `WatchImageOfView`: the image of engine view `view_id`
+/// (+ 0x10) is watched under `label` (static storage) until `frames` presents passed. A reader is keyed by the tag its binder set on this thread
+/// (graphics BindStage / FastRow: the stage's program hash, bit 63 set for the pixel stage; 0: untagged, the compute paths) and the game queue (CurrentQueue).
+void WatchImageOfView(u64 view_id, const char* label, u32 frames = 600);
+void SetReaderTag(u64 tag);
+/// `shader`: the binding stage's engine shader object (r3g7: on a census hit its program figure, code address (+0xb8) >> 8, is reported: the key of /stats
+/// shader_names, which names the class file and entry)
+struct ReaderTagScope {
+    explicit ReaderTagScope(u64 tag, u64 shader = 0);
+    ~ReaderTagScope();
+    u64 prev, prev_shader;
+};
+[[nodiscard]] nlohmann::json WatchReport();
 /// The view type an image binding of a recompiled module declares, for its T#'s host view type (`GetHostViewType`): the type `ViewForCompute` is asked for. Draws and
 /// dispatches both use it. A 1D image is declared as 2D (note 41); a cube as a 2D array of all its faces (spirv_emit_context.cpp ImageType: the module computes the layer,
 /// slice x 6 + face, itself). `TLG_VKB_CUBE_AS_ARRAY=0` (issue 34; the old way) asks for a cube view instead, which `ViewForCompute` cuts to the first cube of the range.
@@ -61,6 +84,23 @@ struct Attachment {
     vk::Image image{}; ///< V4d: for the barriers
 };
 bool AttachmentFor(u64 view_id, vk::Format format, vk::CommandBuffer cmd, Attachment& out);
+/// C8b outcheck: the image under engine view `view_id` and the subresources the view covers (its range, mip and layer counts resolved); the size of the view's
+/// first mip; the image's own format, type and sample count. False: no such view, or its image was deleted. No side effects.
+struct ViewImage {
+    vk::Image image{};
+    vk::Format format{};
+    vk::ImageType type{};
+    vk::ImageSubresourceRange range{};
+    u32 width{}, height{}, depth{};
+    u32 samples{1};
+    bool is_depth{}, has_stencil{};
+    u64 texture_id{};
+    vk::Format view_format{};          ///< the view's own (may differ from the image's)
+    vk::ComponentMapping components{}; ///< the channels it gives a shader
+};
+/// What a sampler of SamplerFor was made with (false: not one of them)
+bool SamplerInfoOf(vk::Sampler sampler, vk::SamplerCreateInfo& out);
+bool ViewImageFor(u64 view_id, ViewImage& out);
 /// note 46 / issue 82: moves whenever a view or an image goes or an image's layout is set back; while it stays, an AttachmentFor answer for the same view id and format stays
 [[nodiscard]] u64 ViewEpoch();
 /// Button icons (native_vkb_xbox_pad.h): moves when the view a lookup gives for the same view id changes although the view stays (the Xbox swap switched on
@@ -112,6 +152,8 @@ struct BufferWindow {
     bool device{};
 };
 bool FindBuffer(u64 address, u64 size, BufferWindow& out);
+/// COORD-1212-bazzite C6a: the host bytes (the backing view the GPU reads) under [offset, offset + size) of `buffer` when it is an in-place window's buffer; else null
+[[nodiscard]] const u8* InPlaceBytes(u64 buffer, u64 offset, u64 size);
 /// tier-2 gap pass (debug): the buffer lives in our device memory (its engine memory is not updated by the GPU). No side effects.
 bool BufferOnDevice(u64 address, u64 size);
 /// Rows by pointer (G3): a generation per engine object pointer (hashed), bumped whenever an engine object is created or deleted at that pointer (the creation and
@@ -138,6 +180,39 @@ void BufferCpuWritten(u64 address, u64 size);
 /// True when [address, address + size) lies in a buffer we draw from our own device copy (R3d / V4e, mode 2): a CPU write into its memory with no API call
 /// (the fur results, open item N94b) would not reach the GPU.
 [[nodiscard]] bool BufferHasDeviceCopy(u64 address, u64 size);
+/// exp-shadow-scene S9: when were the bytes behind a buffer range or a texture view last written? (Only with TrackContents: off, nothing is noted.)
+/// Every way the port has of writing them is announced where its job is made (render_core/content.h): Unmap, UpdateSubresource, file reads, engine moves and
+/// copies, fills, GDS reads, texture uploads. `watchable` is false for what can change without an announcement: memory read in place (the CPU may write it at any
+/// time), a buffer a draw's shaders write, a texture the GPU writes, a copy of ours that is not in the stream yet.
+struct ContentFacts {
+    u64 id{};         ///< the engine object's (0: none known at this address)
+    u64 stamp{};      ///< of the last announced write
+    u64 handle{};     ///< our VkBuffer or VkImage (0: read in place)
+    u64 offset{};     ///< of the range in its Vulkan buffer
+    bool there{}, watchable{};
+};
+void TrackContents();
+[[nodiscard]] u64 ContentLabel(); ///< every write stamped up to it is in the stream already
+struct ContentAsk {
+    u64 address{}, size{}; ///< a buffer range ...
+    u64 view{};            ///< ... or, not 0, a texture view
+};
+/// No side effect (no device copy is made, nothing is remembered). `there` false: a lookup would find nothing now
+void PeekContents(std::span<const ContentAsk> asks, std::span<ContentFacts> out);
+/// The buffers one dispatch writes: announced from Add until this object goes, which must be after its job is enqueued
+class DispatchWrites {
+public:
+    DispatchWrites() = default;
+    DispatchWrites(const DispatchWrites&) = delete;
+    DispatchWrites& operator=(const DispatchWrites&) = delete;
+    ~DispatchWrites();
+    void Add(u64 address, u64 size);
+
+private:
+    u64 stamp_{};
+};
+/// A draw's shaders write it (found before the draw's job is enqueued, or by the resolver in stream order): not watchable from now on
+void NoteDrawWrites(u64 address, u64 size);
 /// census: the caller of the next BufferCpuWritten (0 Unmap, 1 UpdateSubresource, 2 other)
 void SetCpuWriteKind(u32 kind);
 nlohmann::json UploadCensusReport();
@@ -188,6 +263,11 @@ void R3dDumpTraced(const std::string& label); ///< debug R3d trace: the device b
 void R3dStaleCheck(const std::string& label); ///< debug (TLG_VKB_R3D_STALE_CHECK=<submit>): device copies vs engine memory, at the census trigger
 u64 R3dTraceSize(); ///< debug: TLG_VKB_R3D_TRACE=<bytes> (0: off)
 void R3dTraceMapRead(u64 memory, u64 bytes, u64 caller); ///< debug R3d trace: a Map READ against the fur copies into that memory
+/// RB0 census (ASTRA-RB-1212, debug, TLG_RB0=1, report /rb0; no behaviour change): who calls CopyBuffer (kind 1 AsyncCopyResource, 2 the Gnm DMA copy helper,
+/// with the engine caller), and the first engine Map READ of each copy's destination (its caller, age, whether the copy had finished on the GPU)
+[[nodiscard]] bool Rb0On();
+void Rb0Site(u32 kind, u64 caller);
+void Rb0MapRead(u64 memory, u64 bytes, u64 caller);
 /// R7 census (TLG_VKB_R7_CENSUS=1, note 56): a buffer binding as today's path resolved it (address from the descriptor words), against the engine object it came from.
 /// `bind`: 0 constant buffer, 1 buffer view (SRV), 2 UAV view, 3 vertex, 4 index; `object` the slot's object (a buffer, or a view for 1 and 2)
 bool R7CensusOn();
@@ -199,8 +279,32 @@ bool BufferOfObjectFields(u64 buffer, u64 id, u64 memory, u64 bytes, u64 offset,
 /// R7: a constant buffer's current data (the engine renames every constant buffer, note 56): in the frame ring, our window by arithmetic. False: elsewhere (the caller
 /// copies its bytes at the draw, as a D3D11 driver versions a constant buffer per draw).
 bool ConstantInRing(u64 address, u64 size, BufferWindow& out);
+/// C8 guest ring (TLG_C8_GUEST_RING=1; off: nothing is made, nothing resolves differently): port-owned device memory with guest addresses, for a native
+/// producer that renames an engine buffer into port memory (the engine's later readers find the data through the buffer object's address, as in its frame
+/// ring). Device-local, CPU-visible and coherent, mapped below 40 bits (TLG_C8_GUEST_RING_MB, default 16, in 64 sections). Every resolution of an address in
+/// it (ConstantInRing, BufferInRing, BufferOfObject, FindBuffer: by arithmetic, never cached) pins the sections it reads on the work that reads them (D24); a
+/// section takes new blocks only once its newest block is TLG_C8_GUEST_RING_LAP frames old (default 3) and nothing that read it is pinned or on the GPU.
+namespace GuestRing {
+[[nodiscard]] bool On();
+struct Block {
+    u64 address{}; ///< the guest address (0: none; the caller takes its fallback)
+    u8* data{};    ///< where the CPU writes it (the same memory)
+};
+/// A block of `bytes` (at most a section) aligned to `alignment`: the producer writes it now, before any work that reads it is made. Engine's thread or any.
+[[nodiscard]] Block Alloc(u64 bytes, u64 alignment);
+/// r3g9: a section written at a frame >= hold() - 1 is not entered again (hold: the oldest frame whose readers may still resolve addresses in the ring
+/// without a pin yet: the C8 graph's oldest unrecorded unit; ~0: none). Called only when a section would be entered again; must not allocate from the ring.
+void SetHold(u64 (*hold)());
+[[nodiscard]] nlohmann::json Report();
+} // namespace GuestRing
 /// R2b (note 64): a buffer range in the frame ring, by arithmetic (resolved at the capture: ring windows are never resolved later)
 bool BufferInRing(u64 address, u64 size, BufferWindow& out);
+/// C8 rev3 (spot view publication, read-only, no pin, no counter): where the CPU reads [address, address + size) of an engine constant buffer's current data
+/// (its V# base), by the same ranges the draw resolves it with. FrameRing: R3a's frame ring in device memory (placed mapping: the guest address is the host
+/// address); GuestRing: the C8 guest ring; GuestMemory: guest or own-arena memory (the draw copies it at the draw); Straddle: crosses a ring's end; None:
+/// none of these (not readable as guest data).
+enum class HostRange : u8 { FrameRing, GuestRing, GuestMemory, Straddle, None };
+[[nodiscard]] HostRange ConstantHostRange(u64 address, u64 size);
 void NoteConstantCopied();
 /// note 56 bisect (TLG_VKB_R7_NO_CB_COPY=1): constant buffers outside the frame ring bound in place again, not copied at the draw
 inline bool R7NoCopy() { static const bool on = [] { const char* e = std::getenv("TLG_VKB_R7_NO_CB_COPY"); return e != nullptr && e[0] == '1'; }(); return on; }

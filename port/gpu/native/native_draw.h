@@ -216,13 +216,92 @@ struct UserLayout {
 };
 /// `stage` as the engine numbers it (5 compute); `inputs_offset`: where the usage table starts in the Gnm block (0x28 vertex / compute, 0x3c pixel)
 void BuildUserLayout(u64 ctx, u32 stage, u64 shader, u32 inputs_offset, bool tags, UserLayout& out);
+/// C8f: where the layout builder finds the objects of the slot tables when there is no device context (a native draw's or dispatch's description). `slot`
+/// answers the raw word of slot `s` of the table of `kind` (UserLayout tag kinds: 1 shader resource view, 2 sampler, 3 constant buffer, 4 unordered access
+/// view), 0 for a slot it does not name; the builder applies the same object guards as for a context word. BuildUserLayout itself reads the context through
+/// the same template. C8i (stage 0 only; null: the input type is unsupported): `fetch` the fetch shader object (FetchObjectOf's answer, type 18);
+/// `input_layout` the input layout object (type 23); `vertex` a vertex buffer slot's `field`: 0 its buffer object (0: none bound, the empty descriptor),
+/// 1 its stride, 2 its byte offset (the words at ctx + 0x70 / + 0x170 / + 0x1f0 of that slot).
+struct SlotReader {
+    u64 (*slot)(const void* self, u32 kind, u32 s){};
+    u64 (*fetch)(const void* self){};
+    u64 (*input_layout)(const void* self){};
+    u64 (*vertex)(const void* self, u32 slot, u32 field){};
+    const void* self{};
+};
+/// C8f: BuildUserLayout's layout from `reader` instead of a context: the same words from the same computation. The global table (type 26) needs a context
+/// (no game shader uses it, note 8), and a stage-0 input the reader does not answer: they are marked in `unsupported_types`.
+void BuildUserLayoutFrom(const SlotReader& reader, u32 stage, u64 shader, u32 inputs_offset, bool tags, UserLayout& out);
+/// C8i: the input layout object's words the vertex buffer table reads (element count; the elements, each with its format index at + 4, vertex buffer slot at
+/// + 8 and byte offset at + 12)
+inline constexpr u64 LayoutElementCount = 0x430, LayoutElements = 0x38, LayoutElementStride = 0x20;
+/// C8f: the slots of a table input `type` (19 resources, 21 samplers, 22 constant buffers, 25 unordered access views) the engine's own masks in the shader's stage
+/// block name (the slots the layout builder's tables hold for the shader; bit s of word s / 64)
+[[nodiscard]] std::array<u64, 2> UsedSlotsOf(u64 shader, u32 type);
 /// The same for the async compute context `jcc` (JsComputeContext): its shader's offset table (`cs_obj + 0x130`) places every slot's descriptor in a user data register or in the
 /// staging table (`jcc + 0x138`), as MakeAscRecord does; the table pointers, the global table, the counter range and the immediate go into their registers.
 /// `unsupported_types` bit 31: a layout the builder does not know.
 void BuildAsyncLayout(u64 jcc, bool tags, UserLayout& out);
+/// C8 async: what BuildAsyncLayout reads of the async context, explicit: the bound shader (+ 0x1d10), the staging table (+ 0x138; `staging_dwords` at least
+/// the shader's table size), the counter range (+ 0x1940), the counter base (+ 0x22f8), the immediate (+ 0x1944), the global table (+ 0x118), and the slot
+/// tables through `slot(self, kind, slot)` (kinds 1 resource + 0x1d18, 2 sampler + 0x2178, 3 constant buffer + 0x21f8, 4 unordered access + 0x2118)
+struct AsyncLayoutInputs {
+    u64 shader{};
+    const u32* staging{};
+    u32 staging_dwords{};
+    u32 counter_range{}, gds_base{}, immediate{};
+    u64 global_table{};
+    u64 (*slot)(const void* self, u32 kind, u32 slot){};
+    const void* self{};
+};
+/// C8 async: BuildAsyncLayout from explicit inputs (the same words from the same computation)
+void BuildAsyncLayoutFrom(const AsyncLayoutInputs& in, bool tags, UserLayout& out);
+/// C8 async (issue 74): the game queue of the async compute context `jcc` as TagAsc opens its queue scope (its Gnm virtual queue id at + 0x1c88, 1..64;
+/// UnknownQueue when it cannot be read; NoQueue with TLG_VKB_RELEASE_AT_SUBMIT=0)
+[[nodiscard]] u32 AsyncContextQueue(u64 jcc);
+/// C8 async: what a captured dispatch of the async context leaves in `jcc` and the engine's objects besides the dispatch (TagAsc's AscSideEffects: the last-use
+/// stamps of the shader, its constant buffers, views and their resources, the constant buffer cache + 0x2278, a buffer view's two rewritten fields, a counter
+/// UAV's initial count + 0x2158 back to ~0, its view + 0x84 and the counter range + 0x1940; then + 0x34 += 1, + 0x3c += x y z). `jcc` may be a private copy.
+/// `write_objects` false: the engine objects' words are not written (a dry run); `object_writes`, when given, gets every (address, u32 value) written, in order.
+void AsyncContextEffects(u64 jcc, u32 x, u32 y, u32 z, bool write_objects, std::vector<std::pair<u64, u32>>* object_writes = nullptr);
 /// V4: the fixed-function state of the draw the device context `ctx` is about to make, from its blend, rasterizer and depth-stencil objects, topology and viewport (cached per state;
 /// null when one is missing or holds a value Vulkan has no equivalent for)
 [[nodiscard]] const VkbVulkan::FixedState* FixedStateOf(u64 ctx);
+/// C8b: what FixedStateOf reads from the device context, given explicitly (native plan/c8/c8b-vkb-typed-entry.md section 5.1)
+struct FixedInputs {
+    u64 blend{}, raster{}, depth_stencil{}; ///< 0: the device's default object (device + 0x30280 / 0x30278 / 0x30288)
+    u64 dsv{}, ps{};                         ///< the depth stencil view and the pixel shader object (0: none)
+    u32 topology{};
+    bool target7{};                          ///< ctx + 0x130e0 is set
+    u8 stencil_ref{};
+    std::array<u32, 4> blend_factor{};       ///< the bits of the four floats
+    std::array<u32, 6> viewport{};           ///< the bits of x, y, width, height, near, far
+};
+/// C8b: the fixed state of explicit inputs: the same interned state FixedStateOf gives for a context holding them. `key`: its 24 key words (set whenever they
+/// were computed, also when the result is null). Does not touch the note 153 shadow of this thread.
+[[nodiscard]] const VkbVulkan::FixedState* FixedStateFrom(const FixedInputs& in, std::array<u64, 24>* key = nullptr);
+/// C8c verify: FixedStateOf with its key words (no note 153 shadow update)
+[[nodiscard]] const VkbVulkan::FixedState* FixedStateOf(u64 ctx, std::array<u64, 24>* key);
+/// C8b: this thread's pending in-place Map (and texture Map) is taken now, as the next captured draw would take it
+void FlushPendingMaps();
+/// C8c (light mask): what a captured draw of kind 0 or 1 (or 2) leaves in the device context `ctx` besides the draw itself (ExecSideEffects: the instance count
+/// back to 1, the first vertex word and its shadows, the draw counters + 0x30 / + 0x38, the last-use stamps of the shaders, state objects, input layout and its
+/// vertex buffers). `ctx` may be a private copy of a context. `stamp_objects` false: the engine objects' stamps are not written (a dry run). `stamped`, when given,
+/// gets every object stamped (or that would be), in order, repeats included.
+void DrawContextEffects(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3, bool stamp_objects, std::vector<u64>* stamped = nullptr);
+/// C8f (F5): what a captured dispatch of the device context leaves in `ctx` and the engine's objects besides the dispatch itself (TakeDispatchImpl after
+/// Compute::Dispatch: ComputeSideEffects when ctx + 0x4670 is set: the last-use stamps of the shader, its samplers, views and resources, a buffer UAV's
+/// view + 0x84 and ctx + 0x4f18; then ctx + 0x34 += 1 and, when direct, ctx + 0x3c += x y z). `ctx` may be a private copy. `write_objects` false: the
+/// engine objects' words are not written (a dry run); `object_writes`, when given, gets every (address, u32 value) written (or that would be), in order.
+void DispatchContextEffects(u64 ctx, u32 x, u32 y, u32 z, bool indirect, bool write_objects, std::vector<std::pair<u64, u32>>* object_writes = nullptr);
+/// C8c: the usage flags and last-use stamp `stamp` a captured draw's first use of these targets leaves in them (ApplyTargetSideEffects for explicit targets: the
+/// first `rtv_count` colour views, at most 7, and the depth stencil view). Idempotent.
+void TargetSideEffects(u32 rtv_count, const u64* rtv, u64 dsv, u32 stamp);
+/// C8c: FetchObjectOf for explicit inputs: the fetch object of vertex shader `vs` with input layout `input_layout` bound (0 without a layout, or while the engine
+/// has not made it: a captured draw then runs the engine's own path once)
+[[nodiscard]] u64 FetchObjectFor(u64 input_layout, u64 vs);
+/// C8b: draws this thread's capture hook (TakeDraw) has taken so far. A native pass samples it before and after: any rise is a legacy capture inside the pass.
+[[nodiscard]] u64 ThreadCapturedDraws();
 /// V4: the fetch shader of the vertex shader `vs` with the bound input layout (its fetch object, + 0x30 its code), 0 when there is none
 [[nodiscard]] u64 FetchObjectOf(u64 ctx, u64 vs);
 /// V4: element `element` of the bound input layout as the vertex buffer table describes it (the engine's V#, decoded): where its data starts, how many bytes the buffer has from
@@ -237,6 +316,14 @@ struct VertexElement {
     u32 num_format{};
 };
 bool VertexElementOf(u64 ctx, u32 element, VertexElement& out);
+/// C8c (P-A6): the same answer from an explicit vertex buffer table instead of the context's: input layout object `layout`, and per vertex slot the buffer
+/// object, its byte offset and stride (`slots[i]` for slot `slots[i].slot`; a slot not listed has no buffer). No context read.
+struct VertexSlot {
+    u32 slot{};
+    u64 buffer{};
+    u32 offset{}, stride{};
+};
+bool VertexElementFrom(u64 layout, u32 element, const VertexSlot* slots, u32 slot_count, VertexElement& out);
 /// Census of the draws the generators issue (`TLG_GEN_CENSUS=1`): kind 0 indexed, 1 indirect; calls, ticks in the tag, ticks in the engine draw function, draws the tag took over.
 void TagCensusRead(std::array<u64, 5>& ticks, u64& calls);
 void UserDataCensusRead(u64& scan_ticks, u64& fill_ticks, u64& tables, u64& slots);
@@ -481,5 +568,27 @@ const StateTemplate* IndirectStateTemplate(const u32* packets, u32 dwords);
 /// RenderScene rewrite (engine ownership A6b): the engine's inline graphics end-of-pipe label (the store of 0x10 at `address` when the graphics work so far is done),
 /// without its PS4 packet: under the backend the same fence the InlineFence hooks record. False when the backend is off (the caller keeps the engine's code).
 bool GraphicsLabelFence(u64 address);
+
+/// Frozen-input equivalence test (freeze_sim, test only): the engine's frame allocator offset (`allocator + 4`, under the allocator lock), so each frame of the same tick
+/// rewinds to where the one before started once its GPU work is done (else the tick's frame ring fills: VolatileGarlic out of memory). 0 / no-op before the first allocation.
+[[nodiscard]] u32 FrameAllocMark();
+void FrameAllocRewind(u32 mark);
+/// True when every call of the engine's frame allocator (JsDevice_AllocFrameGarlic, through its hook) takes the allocator lock (the light / slot / skin rings: on by
+/// default): it may then be called off the render thread
+[[nodiscard]] bool FrameAllocIsLocked();
+
+/// C8 JS leaves (native plan/c8/c8r-js-leaves.md; TLG_C8_JS_LEAVES=1 native, 2 verify; default off): the port's calls of a context's UpdateSubresource(ctx,
+/// buffer, 0, 0, source) (virtual + 0xd0). A dynamic constant buffer (+ 0x124 == 1, + 0x188 bit 2) on the device context (0x02480f90, stamp ctx + 0x47ac) or
+/// on a compute context with the frame ring path (0x024721a0, ctx + 0x2310 set, stamp ctx + 0x22fc) is renamed natively: + 0x2c the stamp, a frame ring block
+/// (AllocFrameGarlic, align 0x10) with + 0x180 bytes of the source, the descriptor words + 0x60 / 0x64 / 0x68 / 0x6c, a new version + 0x160. Anything else
+/// (another virtual, the compute context's command-buffer payload path, another resource) calls the virtual, as without the switch.
+void UpdateSubresource(u64 ctx, u64 buffer, u64 source);
+/// C8 JS leaves: TLG_C8_JS_LEAVES value (0 off, 1 native, 2 verify)
+[[nodiscard]] u32 JsLeavesMode();
+/// C8 JS leaves: the WaitRender mid hook (01c4efb0) has returned at once (its default skip, TLG_LEGACY_WORKER_WAITRENDER unset) at least once
+[[nodiscard]] bool WaitRenderSkipSeen();
+/// C8 JS leaves: counters (/js_census "js_leaves")
+[[nodiscard]] nlohmann::json JsLeavesReport();
+void NoteWaitRenderElided();
 
 } // namespace Core::NativeDraw

@@ -28,6 +28,8 @@
 #include "video_core/renderer_vulkan/shader_list.h"
 #include "video_core/renderer_vulkan/shader_recipe.h"
 #include "native/native_vkb_shader_prebuild.h"
+#include "native/native_c8_view.h"
+#include "native/native_c8_graph.h"
 #include "../tlggpu.h"
 #include <algorithm>
 #include <atomic>
@@ -1831,6 +1833,10 @@ extern "C" __attribute__((sysv_abi)) int tlg_lua_load(void* L, void* options, co
         std::printf("Shader prebuild: stage load%s%s\n", what.c_str(),
                     loads == 0 ? " (first of the session: no wait)" : "");
         Core::Vkb::Prebuild::StageLoad(what.c_str(), loads == 0); // no-op unless the new engine's pre-build is on
+        if (Core::C8::View::On()) { // C8 rev3: every published spot view input and stored material version of the old load is stale; the graph cancels its unstarted units
+            Core::C8::View::CancelLoad();
+            Core::C8::Graph::SetLoadEpoch(Core::C8::View::LoadEpoch());
+        }
         if (loads++ != 0) {
             Vulkan::ShaderRecipe::WaitImport("stage load");
         }

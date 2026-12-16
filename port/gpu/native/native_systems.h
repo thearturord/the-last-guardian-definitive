@@ -31,8 +31,14 @@ u64 PS4_SYSV_ABI SmallAnimalPrepareTick(u64, u64, u64, u64, u64, u64, u64, u64);
 /// + 0x100 bit 3) changes, seven tasks' dependencies are rewired (Lua, script GC, behind-physics scripts, world transform, editor, object
 /// manager, AI interests). Call hook "systems_limiter".
 u64 PS4_SYSV_ABI FramerateLimitterTick(u64, u64, u64, u64, u64, u64, u64, u64);
-/// TLG_SR2_EDGE=1 orders Trico's attachment queries after DelayPrepareTick resets the item table.
+/// SR2 (2026-12-15, physics-query-plan-bazzite.md): Trico's attachment queries (table C of the delayed query frame data) are registered by
+/// Task:TricoPhysicsExtTick_AnimationPostPhysicsTick, which the engine orders against DelayPrepareTick's reset of that table only by timing:
+/// when it runs first, its groups are cleared unrecorded. TLG_SR2_EDGE=1 (live: /test_delay?sr2_edge=0/1, default off) adds the missing
+/// prerequisite DelayPrepareTick -> that task (the engine's Task_AddDependency, refused if it would close a cycle). Called once a cycle from
+/// DelayPrepareTick (its lock-list mid hook).
 void Sr2EdgeCycle();
+void SetSr2Edge(bool enabled, bool reset);
+nlohmann::json Sr2EdgeReport();
 
 /// mission_commands_break (ghidra 0x01960180): finished mission commands dropped from the list, then each remaining one gets its break
 /// step (0x01953380) outside the list lock. Call hook "systems_mission_break".

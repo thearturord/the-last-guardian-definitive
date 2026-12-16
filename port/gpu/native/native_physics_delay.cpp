@@ -18,6 +18,7 @@
 #include "native/native_guest.h"
 #include "native/native_hooks.h"
 #include "native/native_physics_delay.h"
+#include "native/native_query_trace.h"
 
 namespace Core::NativePhysicsDelay {
 using namespace Core::NativeGuest;
@@ -252,7 +253,9 @@ void VerifyGather(u64 d) {
 void ComputeFrame(u64 d) {
     SpinLock(d + 0x38);
     const u64 compute = R<u64>(R<u64>(Global(App)) + 0x48);
-    reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64)>(Vcall(compute, 0x18))(compute, R<u64>(d + 0x28), 1);
+    const u64 frame = R<u64>(d + 0x28);
+    Core::QueryTrace::NoteRequest(frame); // before publication, which can race B1
+    reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64)>(Vcall(compute, 0x18))(compute, frame, 1);
     SpinUnlock(d + 0x130);
     SpinUnlock(d + 0x38);
 }
@@ -266,18 +269,25 @@ void CollectResults(u64 d) {
         u64 zero, data;
         u32 one, pad2;
     } description{Global(CollectJob), 0, 0, 0, R<u64>(R<u64>(Global(0x0689eed8)) + 0x2c0), 1, 0};
+    static const bool nowait = [] { const char* e = std::getenv("TLG_TEST_QUERY_NOWAIT"); return e != nullptr && e[0] == '1'; }(); // kill-experiment only
+    if (nowait) {
+        description.data = 0; // no sync word: the job is not parked on the query pass's label
+    }
     const u64 job = CallA(JobCreate, reinterpret_cast<u64>(&description));
     W<u64>(job + 0x30, Global(JobRecordVtable));
     W<u64>(job + 0x38, 0);
     const u64 owner = R<u64>(job + 0x10);
     W<u64>(job + 0x38, owner != 0 ? (u64{R<u32>(owner + 0x1c)} << 32) | R<u32>(owner + 0x20) : 0);
+    Core::QueryTrace::NoteCollectMade(job);
     SubmitJob(job);
     SpinUnlock(d + 0x38);
 }
 /// 0x01255c50 (Task:DelayAnimPostPhysicsTick): after the debug wait (+ 0x13c), each extension (+ 0x58, count read once) with + 0x30 set told
 /// the late post-physics step (virtual + 0x50, the step time + 0x24), held by a reference meanwhile.
+thread_local bool t_in_delay_anim = false;
 void AnimPost(u64 d) {
     SpinLock(d + 0x38);
+    t_in_delay_anim = true;
     const float step = R<float>(d + 0x24);
     DebugSleep(R<u32>(d + 0x13c));
     const u64 data = R<u64>(d + 0x58);
@@ -298,6 +308,7 @@ void AnimPost(u64 d) {
         }
         Release(e);
     }
+    t_in_delay_anim = false;
     SpinUnlock(d + 0x38);
 }
 /// 0x01256850 (Task:DelayProxyPostPhysicsTick): after the debug wait (+ 0x140), each proxy (+ 0x70, count + 0x78 read again after a call)
@@ -353,6 +364,9 @@ u64 PS4_SYSV_ABI ProxyHook(u64, u64, u64, u64, u64, u64, u64, u64) {
     return Own("delay_proxy", proxy_runs, [](u64 d) { ProxyPost(d); });
 }
 } // namespace
+bool InDelayAnimPost() {
+    return t_in_delay_anim;
+}
 
 u64 FindHandler(const char* name) {
     const std::string n = name;

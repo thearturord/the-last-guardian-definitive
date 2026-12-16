@@ -181,10 +181,21 @@ public:
         return OpAccessChain(result_type, shared_mem, index);
     }
 
+    /// tlg C9 / G1: the draw's row base (push data, or with row_base_from_draw the draw's base instance / the flat varying)
+    Id LoadRowBase() {
+        if (Sirit::ValidId(row_base_in)) {
+            return OpLoad(U32[1], row_base_in);
+        }
+        if (profile.row_base_from_draw && Sirit::ValidId(base_instance)) {
+            return OpLoad(U32[1], base_instance);
+        }
+        return OpLoad(U32[1], OpAccessChain(TypePointer(spv::StorageClass::PushConstant, U32[1]), push_data_block, ConstU32(PushData::RowBaseIndex)));
+    }
+
     Id EmitFlatbufferLoad(Id flatbuf_offset) {
         if (indexed_flat_row != ~0u) {
             // tlg C9: the flat user data sits in the draw's row of the table, behind the slots
-            const Id row_base{OpLoad(U32[1], OpAccessChain(TypePointer(spv::StorageClass::PushConstant, U32[1]), push_data_block, ConstU32(PushData::RowBaseIndex)))};
+            const Id row_base{LoadRowBase()};
             const Id index{OpIAdd(U32[1], OpIAdd(U32[1], row_base, ConstU32(indexed_flat_row)), flatbuf_offset)};
             return OpLoad(U32[1], OpAccessChain(TypePointer(spv::StorageClass::StorageBuffer, U32[1]), indexed_table, u32_zero_value, index));
         }
@@ -260,6 +271,8 @@ public:
     Id vertex_index{};
     Id instance_id{};
     Id push_data_block{};
+    Id row_base_out{}; ///< tlg G1: vertex stage output of the row base (row_base_from_draw)
+    Id row_base_in{};  ///< tlg G1: pixel stage flat input of the row base
     // tlg: object motion vectors (runtime_info.h, MotionVectors).
     Id motion_out_cur{};
     Id motion_out_prev{};

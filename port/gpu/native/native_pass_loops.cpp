@@ -11,16 +11,24 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <span>
 #include <string>
 #include <vector>
 #include <nlohmann/json.hpp>
 
 #include "common/logging/log.h"
+#include "native/native_c8.h"
+#include "native/native_c8_verify.h"
 #include "native/native_c_path.h"
 #include "native/native_ctx_trace.h"
+#include "native/native_debug_server.h"
+#include "native/native_draw.h"
 #include "native/native_guest.h"
 #include "native/native_hooks.h"
 #include "native/native_pass_loops.h"
+#include "native/native_vkb_graphics.h"
+#include "native/native_vkb_objects.h"
+#include "native/native_vkb_stream.h"
 
 namespace Core::NativePassLoops {
 using namespace Core::NativeGuest;
@@ -352,7 +360,7 @@ void DebugTargetQuad(u64 rd, u64 srv, u64 matrix, u64 rect, u32 level) {
     std::memcpy(reinterpret_cast<void*>(rd + 0x45c0), reinterpret_cast<const void*>(matrix), 0x40);
     std::memcpy(reinterpret_cast<void*>(rd + 0x4600), reinterpret_cast<const void*>(rect), 0x10);
     const u64 c2 = R<u64>(rd + 0x2d8);
-    reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u32, u64, u64, u32, u32)>(Vcall(c2, 0xd0))(c2, R<u64>(rd + 0x4610), 0, 0, rd + 0x4590, 0, 0);
+    ::Core::NativeDraw::UpdateSubresource(c2, R<u64>(rd + 0x4610), rd + 0x4590); // (C8 JS leaves: UpdateSubresource; the switch off: the virtual as before)
     const u64 cb = R<u64>(rd + 0x4610);
     W<u64>(R<u64>(rd + 0x2d8) + 0x290, cb);
     W<u64>(R<u64>(rd + 0x2d8) + 0x310, cb);
@@ -483,7 +491,7 @@ void ColourConstant(u64 rd, u64 rgba, float scale, u64 k_global) {
                         k * static_cast<float>(R<u8>(rgba + 3))};
     std::memcpy(reinterpret_cast<void*>(rd + 0x2d10), f, 16);
     const u64 ctx = R<u64>(rd + 0x2d8);
-    reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u32, u64, u64, u32, u32)>(Vcall(ctx, 0xd0))(ctx, R<u64>(rd + 0x2db0), 0, 0, rd + 0x2d10, 0, 0);
+    ::Core::NativeDraw::UpdateSubresource(ctx, R<u64>(rd + 0x2db0), rd + 0x2d10); // (C8 JS leaves: UpdateSubresource; the switch off: the virtual as before)
 }
 /// One part drawn: topology from 0x025384d0 [kind], indexed (the source has an index buffer: count, start, base = item + 0x60, 1) or auto.
 void DrawPart(u64 rd, u64 part, u64 item, u64 src) {
@@ -662,8 +670,9 @@ void SkyboxCloud(u64 rd, u32 w, u32 h, u32 samples) {
 // ----- part 3: the shadowed light mask -----
 /// The light mask constants (render device + 0x2dc0 .. + 0x2e0c): the light's projection (light + 0x90) inverted (identity when its
 /// determinant is within 1e-5 of 0) times the view's two matrices (view + 0x210, + 0x250) and the light's rows + 0xd0 .. + 0x10c, the atlas
-/// size and its inverse, the light's + 8 / + 4 words. Generated from our trace of the engine's code (float order kept, no FMA).
-void LightMaskConstants(u64 rd, u64 light, u64 view) {
+/// size and its inverse, the light's + 8 / + 4 words. Generated from our trace of the engine's code (float order kept, no FMA). C8c: written to `dst`
+/// (0x50 bytes; LightMaskConstants: render device + 0x2dc0, the engine's place).
+void LightMaskConstantsTo(u64 rd, u64 light, u64 view, u64 dst) {
     const float t3 = (R<float>(light + 0xac) * R<float>(light + 0x98)) - (R<float>(light + 0xa8) * R<float>(light + 0x9c));
     const float t6 = (R<float>(light + 0xbc) * R<float>(light + 0x98)) - (R<float>(light + 0xb8) * R<float>(light + 0x9c));
     const float t10 = (R<float>(light + 0xcc) * R<float>(light + 0x98)) - (R<float>(light + 0xc8) * R<float>(light + 0x9c));
@@ -781,26 +790,29 @@ void LightMaskConstants(u64 rd, u64 light, u64 view) {
     const float t524 = ((t410 * R<float>(light + 0xd8)) + (t413 * R<float>(light + 0x108))) + ((t411 * R<float>(light + 0xe8)) + (t412 * R<float>(light + 0xf8)));
     const float t525 = ((t410 * R<float>(light + 0xdc)) + (t413 * R<float>(light + 0x10c))) + ((t411 * R<float>(light + 0xec)) + (t412 * R<float>(light + 0xfc)));
     const float t526 = 1.0f / static_cast<float>(static_cast<s64>(R<u32>(rd + 0x4118)));
-    W<float>(rd + 0x2dc0, t462);
-    W<float>(rd + 0x2dc4, t463);
-    W<float>(rd + 0x2dc8, t464);
-    W<float>(rd + 0x2dcc, t465);
-    W<float>(rd + 0x2dd0, t466);
-    W<float>(rd + 0x2dd4, t467);
-    W<float>(rd + 0x2dd8, t468);
-    W<float>(rd + 0x2ddc, t469);
-    W<float>(rd + 0x2de0, t518);
-    W<float>(rd + 0x2de4, t519);
-    W<float>(rd + 0x2de8, t520);
-    W<float>(rd + 0x2dec, t521);
-    W<float>(rd + 0x2df0, t522);
-    W<float>(rd + 0x2df4, t523);
-    W<float>(rd + 0x2df8, t524);
-    W<float>(rd + 0x2dfc, t525);
-    W<float>(rd + 0x2e00, static_cast<float>(static_cast<s64>(R<u32>(rd + 0x4118))));
-    W<float>(rd + 0x2e04, t526);
-    W<u32>(rd + 0x2e08, R<u32>(light + 0x8));
-    W<u32>(rd + 0x2e0c, R<u32>(light + 0x4));
+    W<float>(dst + 0x00, t462);
+    W<float>(dst + 0x04, t463);
+    W<float>(dst + 0x08, t464);
+    W<float>(dst + 0x0c, t465);
+    W<float>(dst + 0x10, t466);
+    W<float>(dst + 0x14, t467);
+    W<float>(dst + 0x18, t468);
+    W<float>(dst + 0x1c, t469);
+    W<float>(dst + 0x20, t518);
+    W<float>(dst + 0x24, t519);
+    W<float>(dst + 0x28, t520);
+    W<float>(dst + 0x2c, t521);
+    W<float>(dst + 0x30, t522);
+    W<float>(dst + 0x34, t523);
+    W<float>(dst + 0x38, t524);
+    W<float>(dst + 0x3c, t525);
+    W<float>(dst + 0x40, static_cast<float>(static_cast<s64>(R<u32>(rd + 0x4118))));
+    W<float>(dst + 0x44, t526);
+    W<u32>(dst + 0x48, R<u32>(light + 0x8));
+    W<u32>(dst + 0x4c, R<u32>(light + 0x4));
+}
+void LightMaskConstants(u64 rd, u64 light, u64 view) {
+    LightMaskConstantsTo(rd, light, view, rd + 0x2dc0);
 }
 /// 0x01c6ed40: a shadowed spot light's mask into `mask` (its + 0x50 view, viewport + 0x84 x + 0x88) over `depth` for atlas slot `slot`
 /// (render device + 0x41f0 + 0x10 * slot: the light view (+ 0x2c8 = the light), its first vertex + 0xc, its atlas index + 8). Unless
@@ -835,7 +847,7 @@ void ShadowedLightMask(u64 rd, u64 view, u64 mask, u64 depth, u64 depth_view, u3
     LightMaskConstants(rd, light, view);
     {
         const u64 c = R<u64>(rd + 0x2d8);
-        reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u32, u64, u64, u32, u32)>(Vcall(c, 0xd0))(c, R<u64>(rd + 0x2e10), 0, 0, rd + 0x2dc0, 0, 0);
+        ::Core::NativeDraw::UpdateSubresource(c, R<u64>(rd + 0x2e10), rd + 0x2dc0); // (C8 JS leaves: UpdateSubresource; the switch off: the virtual as before)
     }
     Targets(R<u64>(rd + 0x2d8), 1, R<u64>(mask + 0x50), depth);
     DepthStencil(R<u64>(rd + 0x2d8), R<u64>(rd + 0x3bf8));
@@ -862,6 +874,701 @@ void ShadowedLightMask(u64 rd, u64 view, u64 mask, u64 depth, u64 depth_view, u3
     ClearSrvs(R<u64>(rd + 0x2d8));
 }
 
+
+// ----- C8c stage 5: the shadowed light mask through the typed backend entry -----
+// native plan/c8/c8c-decalbox-contract.md (sections 3 and 6, E1 .. E11) and c8c-spotlight-contract.md section 5.2. Off unless TLG_C8_MODE selects the light_mask family
+// (TLG_C8_PASSES=light_mask, or all). One pass instance is one call of 0x01c6ed40 on the render thread (S11: the stencil mark and the shade; S18b: the shade only).
+// At the call's entry, before any side effect, its draws are described from stable inputs (the slot table entry, the light, the view, the device's fixed objects) and
+// the context words the call inherits (the shader resource, sampler and constant buffer slots of both stages, target 7); the light constants go into owned bytes.
+//   verify:   ShadowedLightMask (A5b, live) runs under the reference sink; then each candidate draw is described (DescribeNative), and the candidate's end boundary runs
+//             dry over a copy of the context taken before the call; both records (draws and boundary entries) go to the checker under one PassIdentity. Outcheck: on
+//             sampled calls the native draws are made again after the original into the same targets (the mask and the depth stencil) and the outputs compared.
+//   pilot:    CanDrawNative for every draw, C8LightMaskBegin (the pending Map, the targets' usage), DrawNative in order, C8LightMaskEnd (the boundary, live).
+// The boundary replays what ShadowedLightMask leaves (E1 .. E5, E8, E9) without its draws: the same context writes in the same order, and each draw's capture-side
+// context effects (Core::NativeDraw::DrawContextEffects: the instance count, the first vertex words, the counters + 0x30 / + 0x38, the last-use stamps including the
+// input layout and the vertex buffers). E6 / E7: the call's constants to renderDev + 0x2dc0 and one UpdateSubresource of renderDev + 0x2e10 from them, at the place the
+// call makes it (the counted adapter), so that the forward prologue and the later readers of the buffer see what they see today. E10: FlushPendingMaps before the first
+// native draw. E11: renderDev + 0x10 / + 0x14 are not written (verify compares their change).
+// Not taken native (whole call on the A5b path, counted by reason): TLG_PASS_LOOPS_OFF / _VERIFY for light_mask, an A5b dry run or context trace on this thread, a
+// missing light or atlas slot, a fetch shader the engine has not made yet, a constant buffer of an unexpected size, a fixed state the backend has none for.
+namespace G = Core::Vkb::Graphics;
+
+struct LmCall {
+    u64 rd{}, view{}, mask{}, depth{}, depth_view{};
+    u32 slot{}, from_volume{};
+};
+
+/// The description of one call (thread-local, capacities reused)
+struct C8LightMask {
+    std::array<G::DrawDesc, 2> draws{}; // [0, count): the stencil mark (S11 only), then the shade
+    u32 count{0};
+    std::array<u8, 0x50> cb{};          // the call's light constants: renderDev + 0x2dc0 after the call (E6)
+    std::vector<u8> upload;             // what the call's UpdateSubresource sends to renderDev + 0x2e10 (the constants, then device bytes when the buffer is larger)
+    std::vector<u8> prior;              // that buffer's bytes before the call (the mark draw reads them)
+};
+thread_local C8LightMask t_c8_lm;
+
+struct C8LmStats {
+    std::atomic<u64> seq{0};
+    std::atomic<bool> disabled{false}; // a native draw failed after the first was issued: the family stays on the A5b path until restart
+    std::atomic<u64> built{0}, built_draws{0}, native_calls{0}, native_draws{0}, submit_failed{0}, adapter_update{0};
+    std::atomic<u64> ref_draws{0}, ref_records{0}, described{0}, describe_refused{0}, variant_missing{0}, unresolved{0};
+    std::atomic<u64> oc_seen{0}, oc_sampled{0}, oc_native_calls{0}, oc_native_draws{0};
+    std::array<std::atomic<u64>, 2> calls{}, native{}; // by coverage kind: 0 S11 (mark and shade), 1 S18b (shade)
+};
+C8LmStats& LM() {
+    static C8LmStats s;
+    return s;
+}
+
+G::ObjectRef LmRef(u64 object) {
+    if (object == 0) {
+        return {};
+    }
+    return {.object = object, .id = R<u64>(object + 0x10), .pointer_gen = Core::Vkb::ObjectPointerGen(object)};
+}
+u32 LmFloatBits(u32 value) { // (Viewport's conversion: the integer as a float)
+    const float f = static_cast<float>(static_cast<s64>(value));
+    u32 bits = 0;
+    std::memcpy(&bits, &f, 4);
+    return bits;
+}
+const char* LmWhyName(G::NativeWhy why) {
+    static constexpr const char* names[] = {"vkb_not_ready",    "vkb_kind",        "vkb_no_fixed",   "vkb_variant_missing", "vkb_flat_stage",  "vkb_record_stage",
+                                            "vkb_attributes",   "vkb_slot_missing", "vkb_unsupported", "vkb_hand_over",      "vkb_object_stale", "vkb_fetch_missing",
+                                            "vkb_flat_slot_missing", "vkb_flat_input"};
+    const u32 i = static_cast<u32>(why);
+    return i < std::size(names) ? names[i] : "vkb_refused";
+}
+
+/// The call as draws (no side effect). False: `why` (static storage).
+bool C8LightMaskDescribe(const LmCall& a, u64 ctx, C8LightMask& out, const char*& why) {
+    const auto fail = [&](const char* reason) {
+        why = reason;
+        return false;
+    };
+    out.count = 0;
+    const u64 rd = a.rd;
+    const u64 entry = rd + 0x41f0 + (u64{a.slot} << 4);
+    const u64 light_view = R<u64>(entry);
+    const u64 light = light_view != 0 ? R<u64>(light_view + 0x2c8) : 0;
+    const u32 atlas = R<u32>(entry + 8);
+    if (light == 0 || atlas >= 4 || a.mask == 0 || a.depth == 0) {
+        return fail(Core::C8::Reason::UnsupportedResource);
+    }
+    const u64 atlas_srv = R<u64>(rd + 0x4188 + 8ull * atlas), rtv = R<u64>(a.mask + 0x50);
+    if (atlas_srv == 0 || rtv == 0) {
+        return fail(Core::C8::Reason::UnsupportedResource);
+    }
+    // The backend draws vertex plus pixel pipelines only (DrawImplBody's special refusal)
+    if (R<u64>(ctx + 0x4680) != 0 || R<u64>(ctx + 0x4688) != 0 || R<u32>(ctx + 0x130c8) == 0x200) {
+        return fail("special_stage");
+    }
+    const u64 layout = R<u64>(rd + 0x3d68);
+    const u64 vs_mark = R<u64>(rd + 0x7a8), vs_shade = R<u64>(rd + 0x7b8), ps_shade = R<u64>(rd + 0xbf8);
+    for (const u64 vs : {a.from_volume == 0 ? vs_mark : vs_shade, vs_shade}) {
+        if (vs == 0 || R<u64>(vs + 0x420) != 0) {
+            return fail("special_stage");
+        }
+    }
+    if (layout == 0) {
+        return fail(Core::C8::Reason::UnsupportedState);
+    }
+    // The fetch shaders: the engine makes one at the first captured draw of a (vertex shader, input layout) pair; until then the call stays on the A5b path
+    const u64 fetch_mark = Core::NativeDraw::FetchObjectFor(layout, vs_mark), fetch_shade = Core::NativeDraw::FetchObjectFor(layout, vs_shade);
+    if ((a.from_volume == 0 && fetch_mark == 0) || fetch_shade == 0) {
+        return fail("fetch_missing");
+    }
+    // The constant buffer the call updates (renderDev + 0x2e10) and what the update sends: UpdateSubresource with no box copies the buffer's whole size from + 0x2dc0
+    const u64 cbo = R<u64>(rd + 0x2e10);
+    const u32 n = cbo != 0 ? R<u32>(cbo + 0x180) : 0;
+    if (n == 0 || n > 0x400) {
+        return fail("constant_buffer_size");
+    }
+    LightMaskConstantsTo(rd, light, a.view, reinterpret_cast<u64>(out.cb.data()));
+    out.upload.resize(n);
+    std::memcpy(out.upload.data(), out.cb.data(), std::min<u32>(n, 0x50));
+    if (n > 0x50) {
+        std::memcpy(out.upload.data() + 0x50, reinterpret_cast<const void*>(rd + 0x2dc0 + 0x50), n - 0x50);
+    }
+    const u64 prior_address = static_cast<u64>(R<u32>(cbo + 0x60)) | static_cast<u64>(R<u32>(cbo + 0x64) & 0xffu) << 32; // (where the engine renamed it: its V#)
+    out.prior.clear();
+    if (prior_address != 0) {
+        out.prior.assign(reinterpret_cast<const u8*>(prior_address), reinterpret_cast<const u8*>(prior_address) + n);
+    }
+
+    // The inherited snapshot: the slots the call reads and does not write
+    std::array<std::array<u64, 128>, 2> srv{};
+    std::array<std::array<u64, 16>, 2> sampler{}, cbs{};
+    for (u32 s = 0; s < 2; ++s) {
+        for (u32 i = 0; i < 128; ++i) {
+            srv[s][i] = R<u64>(ctx + 0x580 + s * 0x400 + i * 8);
+        }
+        for (u32 i = 0; i < 16; ++i) {
+            sampler[s][i] = R<u64>(ctx + 0x1d80 + s * 0x80 + i * 8);
+            cbs[s][i] = R<u64>(ctx + 0x280 + s * 0x80 + i * 8);
+        }
+    }
+    const u64 target7 = R<u64>(ctx + 0x130e0);
+    const std::array<u32, 6> viewport = {0, 0, LmFloatBits(R<u32>(a.mask + 0x84)), LmFloatBits(R<u32>(a.mask + 0x88)), 0, 0x3f800000u};
+    std::array<u32, 4> factors{};
+    for (u32 i = 0; i < 4; ++i) {
+        factors[i] = R<u32>(Global(0x02523a60) + i * 4);
+    }
+    // The slots of one draw, sorted by (stage, kind, slot). `stages`: 1 the vertex stage only (no pixel shader), 2 both. The shade's pixel slots 0 / 1 are the call's
+    // (the depth view, the atlas slot). Every constant buffer slot is named: the one holding renderDev + 0x2e10 as owned bytes (`owned`: the draw's constants), the
+    // others as the engine's buffers (not updated by the call).
+    const auto add_slots = [&](G::DrawDesc& d, u32 stages, bool shade, bool owned) {
+        for (u8 s = 0; s < stages; ++s) {
+            for (u32 i = 0; i < 128; ++i) {
+                u64 object = srv[s][i];
+                if (shade && s == 1 && i < 2) {
+                    object = i == 0 ? a.depth_view : atlas_srv;
+                }
+                if (object != 0) {
+                    d.slots.push_back({.stage = s, .kind = 1, .slot = static_cast<u8>(i), .object = LmRef(object)});
+                }
+            }
+            for (u32 i = 0; i < 16; ++i) {
+                if (sampler[s][i] != 0) {
+                    d.slots.push_back({.stage = s, .kind = 2, .slot = static_cast<u8>(i), .object = LmRef(sampler[s][i])});
+                }
+            }
+            for (u32 i = 0; i < 16; ++i) {
+                G::SlotBinding b{.stage = s, .kind = 3, .slot = static_cast<u8>(i)};
+                if (cbs[s][i] == cbo && owned) {
+                    b.cb.kind = G::ConstRange::Kind::Owned;
+                    b.cb.offset = 0;
+                    b.cb.size = n;
+                } else if (cbs[s][i] != 0) {
+                    b.cb.kind = G::ConstRange::Kind::Engine;
+                    b.cb.buffer = LmRef(cbs[s][i]);
+                }
+                d.slots.push_back(b);
+            }
+        }
+    };
+    Core::NativeDraw::FixedInputs in;
+    in.raster = R<u64>(rd + 0x3bf8);
+    in.dsv = a.depth;
+    in.target7 = target7 != 0;
+    in.blend_factor = factors;
+    in.viewport = viewport;
+    if (a.from_volume == 0) { // the stencil mark: the light's frustum volume (36 vertices from its first vertex), no pixel shader, no colour target
+        G::DrawDesc& d = out.draws[out.count++];
+        d.Clear();
+        d.kind = 1;
+        d.count = 0x24;
+        d.first = R<u32>(entry + 0xc);
+        d.instances = 1;
+        d.vs = LmRef(vs_mark);
+        d.input_layout = layout;
+        d.fetch = fetch_mark;
+        d.vertex[0] = {.slot = 0, .buffer = LmRef(R<u64>(rd + 0x3ff8)), .stride = 0x10, .offset = 0};
+        d.vertex_count = 1;
+        in.blend = R<u64>(rd + 0x3ce0);
+        in.depth_stencil = R<u64>(rd + 0x3c70);
+        in.ps = 0;
+        in.topology = 4;
+        in.stencil_ref = 0;
+        d.fixed = Core::NativeDraw::FixedStateFrom(in, &d.fixed_key);
+        if (d.fixed == nullptr) {
+            return fail("fixed_state_null");
+        }
+        d.rtv_count = 0;
+        d.rtv[7] = LmRef(target7);
+        d.dsv = LmRef(a.depth);
+        add_slots(d, 1, false, !out.prior.empty());
+        d.constants.assign(out.prior.begin(), out.prior.end());
+    }
+    {
+        G::DrawDesc& d = out.draws[out.count++];
+        d.Clear();
+        d.kind = 1;
+        d.count = 4;
+        d.first = 0;
+        d.instances = 1;
+        d.vs = LmRef(vs_shade);
+        d.ps = LmRef(ps_shade);
+        d.input_layout = layout;
+        d.fetch = fetch_shade;
+        d.vertex[0] = {.slot = 0, .buffer = LmRef(R<u64>(rd + 0x4018)), .stride = 0x10, .offset = 0};
+        d.vertex_count = 1;
+        in.blend = R<u64>(rd + 0x3ca8 + 8ull * (a.slot + 8));
+        in.depth_stencil = R<u64>(rd + (a.from_volume != 0 ? 0x3c48 : 0x3c78));
+        in.ps = ps_shade;
+        in.topology = 5;
+        in.stencil_ref = a.from_volume != 0 ? 8 : 1;
+        d.fixed = Core::NativeDraw::FixedStateFrom(in, &d.fixed_key);
+        if (d.fixed == nullptr) {
+            return fail("fixed_state_null");
+        }
+        d.rtv_count = 1;
+        d.rtv[0] = LmRef(rtv);
+        d.rtv[7] = LmRef(target7);
+        d.dsv = LmRef(a.depth);
+        add_slots(d, 2, true, true);
+        d.constants.assign(out.upload.begin(), out.upload.end());
+    }
+    LM().built.fetch_add(1, std::memory_order_relaxed);
+    LM().built_draws.fetch_add(out.count, std::memory_order_relaxed);
+    return true;
+}
+
+/// The boundary before the first native draw: this thread's pending Map (E10: the mark reads the frustum volumes A4c wrote with WRITE_DISCARD), and the usage flags
+/// and last-use stamps of each draw's targets (what the captured draw's first use of a target set applies; idempotent)
+void C8LightMaskBegin(u64 ctx, const C8LightMask& lm) {
+    Core::NativeDraw::FlushPendingMaps();
+    const u32 stamp = R<u32>(ctx + 0x47ac);
+    for (u32 i = 0; i < lm.count; ++i) {
+        const G::DrawDesc& d = lm.draws[i];
+        std::array<u64, 7> views{};
+        for (u32 k = 0; k < d.rtv_count && k < 7; ++k) {
+            views[k] = d.rtv[k].object;
+        }
+        Core::NativeDraw::TargetSideEffects(d.rtv_count, views.data(), d.dsv.object, stamp);
+    }
+}
+
+/// What C8LightMaskEnd does outside the context words: written when live, only reported when dry
+struct C8LmBoundary {
+    std::vector<u64> stamped; // every object a draw's context effects stamp, in order (repeats included)
+    u32 stamp{0};             // the stamp they get (ctx + 0x47ac)
+};
+
+/// The boundary after the native draws (E1 .. E9): ShadowedLightMask's context writes in its order, with each DrawAuto replaced by the context effects of a captured
+/// draw. `c`: the device context (live) or a private copy of it taken before the call (dry, verify). Dry: no reference count moves, no engine object is stamped, the
+/// device bytes and the UpdateSubresource are not made (the caller compares them from `lm`).
+void C8LightMaskEnd(const LmCall& a, const C8LightMask& lm, u64 c, bool dry, C8LmBoundary& out) {
+    const u64 rd = a.rd;
+    const u64 entry = rd + 0x41f0 + (u64{a.slot} << 4);
+    out.stamped.clear();
+    const auto shader = [&](u32 offset, u64 object, u8 bit) {
+        if (!dry) {
+            SetCounted(c + offset, object, c + 0x46a0, bit);
+        } else if (R<u64>(c + offset) != object) {
+            W<u64>(c + offset, object);
+            W<u8>(c + 0x46a0, R<u8>(c + 0x46a0) | bit);
+        }
+    };
+    const auto draw_effects = [&](u32 count, u32 first) { Core::NativeDraw::DrawContextEffects(c, 1, count, first, 0, !dry, &out.stamped); };
+    Viewport(c, R<u32>(a.mask + 0x84), R<u32>(a.mask + 0x88));
+    if (a.from_volume == 0) {
+        std::memset(reinterpret_cast<void*>(c + 0x4484), 0, 0x44);
+        W<u8>(c + 0x44c8, 1);
+        W<u64>(c + 0x44d0, a.depth);
+        W<u8>(c + 0x44d8, 1);
+        DepthStencil(c, R<u64>(rd + 0x3bf8));
+        Blend(c, R<u64>(rd + 0x3ce0), 0x02523a60);
+        Rasterizer(c, R<u64>(rd + 0x3c70), 0);
+        W<u64>(c + 0x70, R<u64>(rd + 0x3ff8));
+        W<u32>(c + 0x170, 0x10);
+        W<u32>(c + 0x1f0, 0);
+        W<u64>(c + 0x68, R<u64>(rd + 0x3d68));
+        Topology(c, 4);
+        shader(0x4698, R<u64>(rd + 0x7a8), 1);
+        shader(0x4690, 0, 2);
+        draw_effects(0x24, R<u32>(entry + 0xc));
+    }
+    if (!dry) { // E6 / E7 (adapter): the constants where the forward prologue reads them, and the buffer updated from them as the call leaves it
+        std::memcpy(reinterpret_cast<void*>(rd + 0x2dc0), lm.cb.data(), 0x50);
+        ::Core::NativeDraw::UpdateSubresource(c, R<u64>(rd + 0x2e10), rd + 0x2dc0); // (C8 JS leaves: UpdateSubresource; the switch off: the virtual as before)
+        LM().adapter_update.fetch_add(1, std::memory_order_relaxed);
+        Core::C8::NoteAdapter(Core::C8::Pass::LightMask, Core::C8::AdapterKind::UpdateSubresource);
+    }
+    Targets(c, 1, R<u64>(a.mask + 0x50), a.depth);
+    DepthStencil(c, R<u64>(rd + 0x3bf8));
+    Blend(c, R<u64>(rd + 0x3ca8 + 8ull * (a.slot + 8)), 0x02523a60);
+    if (a.from_volume != 0) {
+        Rasterizer(c, R<u64>(rd + 0x3c48), 8);
+    } else {
+        Rasterizer(c, R<u64>(rd + 0x3c78), 1);
+    }
+    W<u64>(c + 0x70, R<u64>(rd + 0x4018));
+    W<u32>(c + 0x170, 0x10);
+    W<u32>(c + 0x1f0, 0);
+    W<u64>(c + 0x68, R<u64>(rd + 0x3d68));
+    Topology(c, 5);
+    shader(0x4698, R<u64>(rd + 0x7b8), 1);
+    shader(0x4690, R<u64>(rd + 0xbf8), 2);
+    W<u64>(c + 0x980, a.depth_view);
+    W<u64>(c + 0x988, R<u64>(rd + 0x4188 + 8ull * R<u32>(entry + 8)));
+    draw_effects(4, 0);
+    ClearSrvs(c);
+    out.stamp = R<u32>(c + 0x47ac);
+}
+
+/// The boundary entries of one side, in a fixed order: each word's tag in the high half (context offset; | LmTagDevice for a render device word; | LmTagSpecial for a
+/// table hash or a stamp), the low 32 bits of a hash of its bytes (the value itself for 4 bytes or less)
+struct LmWord {
+    u32 offset, size;
+};
+constexpr std::array<LmWord, 36> LmBoundaryWords = {{
+    {0x44e8, 4},   {0x44ec, 0x18}, {0x466c, 1}, {0x4484, 4}, {0x4488, 0x40}, {0x44c8, 1}, {0x44d0, 8}, {0x44d8, 1}, {0x46c8, 8}, {0x46d8, 1},
+    {0x46f0, 8},   {0x46f8, 0x10}, {0x4708, 4}, {0x470c, 1}, {0x46e0, 8},    {0x46e8, 4}, {0x46ec, 1}, {0x68, 8},    {0x70, 8},    {0x170, 4},
+    {0x1f0, 4},    {0x4480, 4},    {0x447c, 1}, {0x4698, 8}, {0x4690, 8},    {0x46a0, 1}, {0x4724, 4}, {0x479c, 4}, {0x47a0, 4}, {0x4734, 4},
+    {0x476c, 4},   {0x4750, 4},    {0x4788, 4}, {0x30, 4},   {0x38, 4},      {0x130e0, 8},
+}};
+constexpr u32 LmTagDevice = 0x80000000u, LmTagSpecial = 0x40000000u;
+Core::C8::SideEffect LmEffect(u32 tag, const void* bytes, u32 size) {
+    u32 low = 0;
+    if (size <= 4) {
+        std::memcpy(&low, bytes, size);
+    } else {
+        low = static_cast<u32>(Core::C8::Hash64(bytes, size));
+    }
+    return {Core::C8::Effect::Other, (u64{tag} << 32) | low};
+}
+/// `words`: the context after the call; `device_cb`: renderDev + 0x2dc0's 0x50 bytes after it (E6); `rd10_add` / `rd14_add`: the device counters' change (E11);
+/// `buffer_hash`: the bytes renderDev + 0x2e10 reads after the call (E7); `stamped` (distinct) and `stamp_of(i)`: each object's last-use stamp after the call (E9)
+template <class StampOf>
+void LmEffects(const u8* words, const u8* device_cb, s32 rd10_add, s32 rd14_add, u64 buffer_hash, const std::vector<u64>& stamped, StampOf&& stamp_of,
+               std::vector<Core::C8::SideEffect>& out) {
+    out.clear();
+    for (const LmWord& w : LmBoundaryWords) {
+        out.push_back(LmEffect(w.offset, words + w.offset, w.size));
+    }
+    out.push_back(LmEffect(LmTagSpecial | 0x580, words + 0x580, 0x800)); // E8: both stages' shader resource tables
+    out.push_back(LmEffect(LmTagSpecial | 0x280, words + 0x280, 0x100)); // (unwritten: the constant buffer and sampler slots)
+    out.push_back(LmEffect(LmTagSpecial | 0x1d80, words + 0x1d80, 0x100));
+    out.push_back(LmEffect(LmTagDevice | 0x2dc0, device_cb, 0x50));
+    out.push_back(LmEffect(LmTagDevice | 0x10, &rd10_add, 4));
+    out.push_back(LmEffect(LmTagDevice | 0x14, &rd14_add, 4));
+    out.push_back(LmEffect(LmTagSpecial | 0x2e10, &buffer_hash, 8));
+    for (u32 i = 0; i < stamped.size(); ++i) {
+        const u32 stamp = stamp_of(i);
+        out.push_back(LmEffect(LmTagSpecial | 0x2c0000 | i, &stamp, 4));
+    }
+}
+/// The bytes the buffer at renderDev + 0x2e10 holds now (where the engine renamed it), hashed; 0: none
+u64 LmBufferHash(u64 rd) {
+    const u64 cbo = R<u64>(rd + 0x2e10);
+    if (cbo == 0) {
+        return 0;
+    }
+    const u64 address = static_cast<u64>(R<u32>(cbo + 0x60)) | static_cast<u64>(R<u32>(cbo + 0x64) & 0xffu) << 32;
+    const u32 n = R<u32>(cbo + 0x180);
+    return address != 0 && n != 0 && n <= 0x400 ? Core::C8::Hash64(reinterpret_cast<const void*>(address), n) : 0;
+}
+
+enum class LmResult : u8 { Refused, Executed, Failed };
+constexpr u64 LightMaskSite = 0x01c6ed40; // (the function the draws replace: both of its DrawAuto calls)
+
+/// Pilot. Refused (`why` set): a draw the backend would not take, found before any was issued (Begin may have run: idempotent, and the A5b path does the same).
+/// Executed: every draw issued and the end boundary applied. Failed: the backend dropped or refused a draw after the first was issued: the rest are not issued, the
+/// end boundary is applied for the whole call and the family is switched off.
+LmResult C8LightMaskPilot(const LmCall& a, u64 ctx, const C8LightMask& lm, const char*& why, u32& emitted) {
+    emitted = 0;
+    for (u32 i = 0; i < lm.count; ++i) {
+        G::NativeWhy w{};
+        if (!G::CanDrawNative(lm.draws[i], &w)) {
+            why = LmWhyName(w);
+            return LmResult::Refused;
+        }
+    }
+    const u64 captured_before = Core::NativeDraw::ThreadCapturedDraws(); // capture-hook leak gate
+    C8LightMaskBegin(ctx, lm);
+    const G::Site site{.ghidra = LightMaskSite, .family = static_cast<u8>(Core::C8::Pass::LightMask)};
+    bool failed = false;
+    for (u32 i = 0; i < lm.count; ++i) {
+        if (!G::DrawNative(lm.draws[i], site)) {
+            if (emitted == 0) {
+                G::NativeWhy w{};
+                why = G::CanDrawNative(lm.draws[i], &w) ? "vkb_refused_at_draw" : LmWhyName(w);
+                return LmResult::Refused;
+            }
+            failed = true;
+            break;
+        }
+        ++emitted;
+        if (G::LastDrawResult().outcome == G::DrawOutcome::Dropped) { // accepted, then dropped while resolved (graphics.native.submit_failed_by has the reason)
+            failed = true;
+            break;
+        }
+    }
+    C8LmBoundary boundary;
+    C8LightMaskEnd(a, lm, ctx, false, boundary);
+    if (const u64 leaked = Core::NativeDraw::ThreadCapturedDraws() - captured_before; leaked != 0) {
+        Core::C8::NoteLegacy(Core::C8::Pass::LightMask, Core::C8::LegacyKind::Recapture, leaked, Core::C8::LegacyScope::NativeInstance);
+    }
+    LM().native_draws.fetch_add(emitted, std::memory_order_relaxed);
+    if (failed) {
+        LM().submit_failed.fetch_add(1, std::memory_order_relaxed);
+        LM().disabled.store(true, std::memory_order_relaxed);
+        return LmResult::Failed;
+    }
+    LM().native_calls.fetch_add(1, std::memory_order_relaxed);
+    return LmResult::Executed;
+}
+
+/// Outcheck sampling (the decal family's switches: TLG_C8_OUTCHECK_EVERY, default 32, after the first 8; TLG_C8_OUTCHECK_CONTROL 1 / 2 / 3 on every 4th sampled call)
+struct LmOutcheckConfig {
+    u64 every{32};
+    bool control{false};
+    char control_kind{'1'}; ///< 1: flip the shade's owned constant byte 0; 2: no native draw; 3: leave out draw count / 2
+};
+const LmOutcheckConfig& LmOC() {
+    static const LmOutcheckConfig cfg = [] {
+        LmOutcheckConfig c;
+        if (const char* e = std::getenv("TLG_C8_OUTCHECK_EVERY"); e != nullptr && e[0] != 0) {
+            c.every = std::max<u64>(std::strtoull(e, nullptr, 10), 1);
+        }
+        const char* k = std::getenv("TLG_C8_OUTCHECK_CONTROL");
+        c.control = k != nullptr && (k[0] == '1' || k[0] == '2' || k[0] == '3');
+        c.control_kind = c.control ? k[0] : '1';
+        Core::C8::SetOutcheckReport(&Core::Vkb::Stream::Outcheck::Report);
+        return c;
+    }();
+    return cfg;
+}
+/// Outcheck, before the original call of a sampled verify instance: the native call must be possible as a whole; its targets (the mask's view, and the depth stencil
+/// view when a draw may write it: the mark writes stencil) are saved. Null: not checked.
+Core::Vkb::Stream::Outcheck::Check* C8LmOutcheckBegin(const C8LightMask& lm, const Core::C8::PassIdentity& id, bool& control) {
+    namespace O = Core::Vkb::Stream::Outcheck;
+    const LmOutcheckConfig& cfg = LmOC();
+    const u64 seen = LM().oc_seen.fetch_add(1, std::memory_order_relaxed);
+    if (seen >= 8 && seen % cfg.every != 0) {
+        return nullptr;
+    }
+    for (u32 i = 0; i < lm.count; ++i) {
+        G::NativeWhy w{};
+        if (!G::CanDrawNative(lm.draws[i], &w)) {
+            O::Skip(LmWhyName(w));
+            return nullptr;
+        }
+    }
+    std::array<O::Target, 9> targets{};
+    u32 n = 0;
+    const auto add = [&](const G::ObjectRef& r, bool depth) {
+        if (r.object == 0) {
+            return;
+        }
+        const u64 view_id = r.id != 0 ? r.id : R<u64>(r.object + 0x10);
+        for (u32 i = 0; i < n; ++i) {
+            if (targets[i].view_id == view_id) {
+                return;
+            }
+        }
+        targets[n++] = {.view_id = view_id, .depth = depth};
+    };
+    bool depth_written = false;
+    for (u32 i = 0; i < lm.count; ++i) {
+        const G::DrawDesc& d = lm.draws[i];
+        for (u32 cb = 0; cb < 8 && n < 8; ++cb) {
+            if (cb < d.rtv_count || cb == 7) {
+                add(d.rtv[cb], false);
+            }
+        }
+        depth_written = depth_written || (d.fixed != nullptr && G::WritesDepthStencil(*d.fixed));
+    }
+    if (depth_written) {
+        add(lm.draws[0].dsv, true);
+    }
+    const u64 k = LM().oc_sampled.fetch_add(1, std::memory_order_relaxed);
+    control = cfg.control && k % 4 == 3;
+    const O::Meta meta{.frame = Core::DebugServer::PresentCount(), .view = id.view, .seq = id.frame, .control = control};
+    const char* why = nullptr;
+    return O::Begin(std::span<const O::Target>{targets.data(), n}, meta, why);
+}
+/// Outcheck, after the original call: its output to R and the saved targets back; the native draws (no Begin / End: the original applied the boundary, and DrawNative
+/// writes no context word); their output to N
+void C8LmOutcheckNative(C8LightMask& lm, Core::Vkb::Stream::Outcheck::Check* check, bool control) {
+    namespace O = Core::Vkb::Stream::Outcheck;
+    O::Reference(check);
+    std::vector<u8>& flip = lm.draws[lm.count - 1].constants;
+    const char kind = LmOC().control_kind;
+    const bool flipped = control && kind == '1' && !flip.empty();
+    const u32 skip_from = control && kind == '2' ? 0u : control && kind == '3' ? lm.count / 2 : ~0u;
+    const u32 skip_to = control && kind == '2' ? lm.count : control && kind == '3' ? lm.count / 2 + 1 : 0u;
+    if (flipped) {
+        flip[0] ^= 0x01;
+    }
+    const G::Site site{.ghidra = LightMaskSite, .family = static_cast<u8>(Core::C8::Pass::LightMask)};
+    u32 emitted = 0;
+    bool failed = false;
+    for (u32 i = 0; i < lm.count; ++i) {
+        if (i >= skip_from && i < skip_to) {
+            continue;
+        }
+        if (!G::DrawNative(lm.draws[i], site) || G::LastDrawResult().outcome == G::DrawOutcome::Dropped) {
+            failed = true;
+            break;
+        }
+        ++emitted;
+    }
+    if (flipped) {
+        flip[0] ^= 0x01; // (DrawNative copied the bytes: the description is the verify candidate's again)
+    }
+    LM().oc_native_draws.fetch_add(emitted, std::memory_order_relaxed);
+    if (failed) {
+        O::Abort(check, emitted == 0 ? "native_refused_at_draw" : "native_failed");
+        return;
+    }
+    LM().oc_native_calls.fetch_add(1, std::memory_order_relaxed);
+    O::Finish(check);
+}
+
+/// Verify: the reference call (A5b, live) under the reference sink, then the candidate's records and boundary, both to the checker. True: every candidate draw was
+/// described. `legacy`: runs the A5b call (returns the hook's value into `result`).
+template <class Legacy>
+bool C8LightMaskVerify(const LmCall& a, u64 ctx, C8LightMask& lm, u32 kind, Legacy&& legacy, u64& result) {
+    C8LmStats& c = LM();
+    const Core::C8::PassIdentity id{.pass = Core::C8::Pass::LightMask,
+                                    .image = 0,
+                                    .epoch = 0,
+                                    .frame = c.seq.fetch_add(1, std::memory_order_relaxed),
+                                    .view = a.slot,
+                                    .pass_index = kind};
+    Core::C8::PassRecord ref;
+    ref.id = id;
+    bool oc_control = false;
+    Core::Vkb::Stream::Outcheck::Check* const oc = Core::C8::OutcheckOn(Core::C8::Pass::LightMask) ? C8LmOutcheckBegin(lm, id, oc_control) : nullptr;
+    thread_local std::vector<u8> before; // the context before the call (the dry boundary's target)
+    constexpr size_t CopyBytes = 0x13100;
+    before.resize(CopyBytes);
+    std::memcpy(before.data(), reinterpret_cast<const void*>(ctx), CopyBytes);
+    const s32 rd10_before = R<s32>(a.rd + 0x10), rd14_before = R<s32>(a.rd + 0x14);
+    const u64 captured_before = Core::NativeDraw::ThreadCapturedDraws();
+    {
+        struct SinkScope {
+            explicit SinkScope(Core::C8::PassRecord* r) { G::SetReferenceSink(r); }
+            ~SinkScope() { G::SetReferenceSink(nullptr); }
+        } sink_scope{&ref};
+        result = legacy();
+    }
+    const u64 captured = Core::NativeDraw::ThreadCapturedDraws() - captured_before;
+    c.ref_draws.fetch_add(captured, std::memory_order_relaxed);
+    c.ref_records.fetch_add(ref.draws.size(), std::memory_order_relaxed);
+    Core::C8::Count(Core::C8::Pass::LightMask, Core::C8::Counter::DrawsReference, captured);
+    Core::C8::NoteLegacy(Core::C8::Pass::LightMask, Core::C8::LegacyKind::CtxWrite, 1, Core::C8::LegacyScope::Reference);
+    Core::C8::NoteLegacy(Core::C8::Pass::LightMask, Core::C8::LegacyKind::UpdateSubresource, 1, Core::C8::LegacyScope::Reference);
+    if (oc != nullptr) {
+        C8LmOutcheckNative(lm, oc, oc_control);
+    }
+    // The boundary entries. Candidate: C8LightMaskEnd dry over the copy. Reference: what the call left.
+    Core::C8::PassRecord cand;
+    cand.id = id;
+    {
+        C8LmBoundary dev;
+        C8LightMaskEnd(a, lm, reinterpret_cast<u64>(before.data()), true, dev);
+        std::vector<u64> distinct;
+        for (const u64 o : dev.stamped) {
+            if (std::find(distinct.begin(), distinct.end(), o) == distinct.end()) {
+                distinct.push_back(o);
+            }
+        }
+        const G::DrawDesc& shade = lm.draws[lm.count - 1];
+        const u64 upload_hash = Core::C8::Hash64(shade.constants.data(), shade.constants.size());
+        LmEffects(before.data(), lm.cb.data(), 0, 0, upload_hash, distinct, [&](u32) { return dev.stamp; }, cand.effects);
+        LmEffects(reinterpret_cast<const u8*>(ctx), reinterpret_cast<const u8*>(a.rd + 0x2dc0), R<s32>(a.rd + 0x10) - rd10_before, R<s32>(a.rd + 0x14) - rd14_before,
+                  LmBufferHash(a.rd), distinct, [&](u32 i) { return R<u32>(distinct[i] + 0x2c); }, ref.effects);
+    }
+    // The draws: the candidate's described now (after the reference made any variant the backend lacked), in order. A candidate draw refused as VariantMissing
+    // stands as a placeholder (no program keys: a mismatch, the key differs from the reference's); any other refusal leaves the pair unresolved.
+    bool unresolved = captured != ref.draws.size(), described_all = true;
+    thread_local Core::C8::DrawRecord described;
+    for (u32 i = 0; i < lm.count; ++i) {
+        const G::DrawDesc& d = lm.draws[i];
+        described = Core::C8::DrawRecord{};
+        if (G::DescribeNative(d, described)) {
+            c.described.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            c.describe_refused.fetch_add(1, std::memory_order_relaxed);
+            described_all = false;
+            G::NativeWhy w{};
+            if (G::CanDrawNative(d, &w) || w != G::NativeWhy::VariantMissing) {
+                unresolved = true;
+                continue;
+            }
+            described = Core::C8::DrawRecord{};
+            const std::array<u32, 8> words = {d.kind, d.count, d.first, 0u, d.instances, d.rtv_count, 0xffffffffu, 0xffffffffu};
+            described.SetState(words.data(), static_cast<u32>(words.size()));
+            described.args = {d.count, d.instances, d.first};
+            c.variant_missing.fetch_add(1, std::memory_order_relaxed);
+        }
+        Core::C8::DrawRecord& r = cand.draws.emplace_back(described);
+        r.epoch = id.epoch, r.frame = id.frame, r.view = id.view, r.pass_index = id.pass_index;
+        r.ordinal = static_cast<u32>(cand.draws.size() - 1);
+    }
+    if (unresolved) {
+        c.unresolved.fetch_add(1, std::memory_order_relaxed);
+    }
+    ref.unresolved = ref.unresolved || unresolved;
+    cand.unresolved = ref.unresolved;
+    Core::C8::Submit(Core::C8::Side::Reference, std::move(ref));
+    Core::C8::Submit(Core::C8::Side::Candidate, std::move(cand));
+    return described_all;
+}
+
+/// The hook's C8 branch (the family is selected): the call native (pilot), checked (verify, outcheck), or on the A5b path with a fallback reason
+template <class Legacy>
+u64 C8LightMaskCall(const LmCall& a, u64 ctx, Legacy&& legacy) {
+    using Core::C8::Pass;
+    const u32 kind = a.from_volume != 0 ? 1 : 0;
+    Core::C8::Count(Pass::LightMask, Core::C8::Counter::ViewsAttempted);
+    LM().calls[kind].fetch_add(1, std::memory_order_relaxed);
+    C8LightMask& lm = t_c8_lm;
+    const char* why = nullptr;
+    if (Off("light_mask") || Verify("light_mask")) {
+        why = "a5b_switch"; // (TLG_PASS_LOOPS_OFF / _VERIFY own the call)
+    } else if (engine_recording || dry_snaps != nullptr || engine_snaps != nullptr || NativeCtxTrace::Active()) {
+        why = "a5b_check_active";
+    } else if (LM().disabled.load(std::memory_order_relaxed)) {
+        why = "family_disabled";
+    } else if (!Core::C8::Live()) {
+        why = "live_off";
+    } else if (!C8LightMaskDescribe(a, ctx, lm, why)) {
+        why = why != nullptr ? why : Core::C8::Reason::BuildError;
+    }
+    if (why == nullptr && Core::C8::PilotOn(Pass::LightMask)) {
+        u32 emitted = 0;
+        const LmResult r = C8LightMaskPilot(a, ctx, lm, why, emitted);
+        if (r != LmResult::Refused) {
+            Core::C8::Count(Pass::LightMask, Core::C8::Counter::ViewsEligible);
+            Core::C8::Count(Pass::LightMask, Core::C8::Counter::DrawsNative, emitted);
+            if (r == LmResult::Executed) {
+                Core::C8::Count(Pass::LightMask, Core::C8::Counter::ViewsExecutedNative);
+                LM().native[kind].fetch_add(1, std::memory_order_relaxed);
+            }
+            Core::C8::NoteCoverage(Pass::LightMask, kind, lm.count, true, emitted);
+            return Handled;
+        }
+    } else if (why == nullptr) {
+        u64 result = Handled;
+        if (C8LightMaskVerify(a, ctx, lm, kind, legacy, result)) {
+            Core::C8::Count(Pass::LightMask, Core::C8::Counter::ViewsEligible);
+            Core::C8::Count(Pass::LightMask, Core::C8::Counter::DrawsNative, lm.count);
+            LM().native[kind].fetch_add(1, std::memory_order_relaxed);
+            Core::C8::NoteCoverage(Pass::LightMask, kind, lm.count, true, lm.count);
+        } else {
+            Core::C8::Fallback(Pass::LightMask, "vkb_describe_refused"); // (the reference ran: it was the fallback)
+            Core::C8::NoteCoverage(Pass::LightMask, kind, lm.count, false, 0);
+        }
+        return result;
+    }
+    Core::C8::Fallback(Pass::LightMask, why);
+    Core::C8::NoteCoverage(Pass::LightMask, kind, a.from_volume != 0 ? 1 : 2, false, 0);
+    Core::C8::NoteLegacy(Pass::LightMask, Core::C8::LegacyKind::CtxWrite, 1, Core::C8::LegacyScope::Fallback);
+    return legacy();
+}
+
+nlohmann::json C8LightMaskReport() {
+    C8LmStats& c = LM();
+    const auto v = [](const std::atomic<u64>& x) { return x.load(std::memory_order_relaxed); };
+    return {{"disabled_by_submit_failure", c.disabled.load(std::memory_order_relaxed)},
+            {"calls", {{"s11", v(c.calls[0])}, {"s18b", v(c.calls[1])}}},
+            {"native_or_described", {{"s11", v(c.native[0])}, {"s18b", v(c.native[1])}}},
+            {"built", v(c.built)},
+            {"draws_built", v(c.built_draws)},
+            {"pilot_calls_native", v(c.native_calls)},
+            {"pilot_draws_native", v(c.native_draws)},
+            {"pilot_submit_failed", v(c.submit_failed)},
+            {"adapters", {{"update_subresource", v(c.adapter_update)}}},
+            {"verify", {{"reference_draws_captured", v(c.ref_draws)}, {"reference_records", v(c.ref_records)}, {"candidate_draws_described", v(c.described)},
+                        {"candidate_draws_refused", v(c.describe_refused)}, {"candidate_variant_missing_as_mismatch", v(c.variant_missing)},
+                        {"instances_unresolved", v(c.unresolved)}}},
+            {"outcheck", {{"verify_instances_seen", v(c.oc_seen)}, {"sampled", v(c.oc_sampled)}, {"native_calls", v(c.oc_native_calls)}, {"native_draws", v(c.oc_native_draws)}}}};
+}
 
 // ----- part 4: the forward constants and the transparent / fur list pass -----
 u64 GpuTexView(u64 rd, u64 texture) {
@@ -1078,7 +1785,7 @@ void FurShells(u64 rd, u64 lights, u64 view, u64 target_set, float scale) {
                 }
                 {
                     const u64 c = R<u64>(rd + 0x2d8);
-                    reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u32, u64, u64, u32, u32)>(Vcall(c, 0xd0))(c, R<u64>(rd + 0x3980), 0, 0, rd + 0x38f0, 0, 0);
+                    ::Core::NativeDraw::UpdateSubresource(c, R<u64>(rd + 0x3980), rd + 0x38f0); // (C8 JS leaves: UpdateSubresource; the switch off: the virtual as before)
                 }
                 std::memcpy(reinterpret_cast<void*>(rd + 0x39c0), reinterpret_cast<const void*>(fur + 0x110), 0x10);
                 W<float>(rd + 0x39d0, static_cast<float>(R<s32>(fur + 0x2cc)));
@@ -1134,7 +1841,7 @@ void FurShells(u64 rd, u64 lights, u64 view, u64 target_set, float scale) {
                 W<u32>(rd + 0x3b3c, 0);
                 {
                     const u64 c = R<u64>(rd + 0x2d8);
-                    reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u32, u64, u64, u32, u32)>(Vcall(c, 0xd0))(c, R<u64>(rd + 0x3b80), 0, 0, rd + 0x3990, 0, 0);
+                    ::Core::NativeDraw::UpdateSubresource(c, R<u64>(rd + 0x3b80), rd + 0x3990); // (C8 JS leaves: UpdateSubresource; the switch off: the virtual as before)
                 }
                 // the shell's stencil volume
                 DepthStencil(R<u64>(rd + 0x2d8), R<u64>(rd + 0x3bf8));
@@ -1328,10 +2035,87 @@ u64 PS4_SYSV_ABI SkyboxCloudHook(u64 rd, u64 w, u64 h, u64 samples, u64, u64, u6
     CounterOf("skybox").runs.fetch_add(1, std::memory_order_relaxed);
     return Handled;
 }
+/// C8 rev. 3 verification (native_c8_verify, TLG_C8_VERIFY=downstream): the call's draws for the downstream dual run; `wrong_matrix`: the control (the shade's
+/// constant rows + 0x20 and + 0x30 swapped, put back after)
+bool C8LmDownstreamDraw(void* p, bool wrong_matrix) {
+    C8LightMask& lm = *static_cast<C8LightMask*>(p);
+    std::vector<u8>& cb = lm.draws[lm.count - 1].constants;
+    std::array<u8, 0x20> saved{};
+    const bool perturb = wrong_matrix && cb.size() >= 0x40;
+    if (perturb) { // rows + 0x20 and + 0x30 swapped (the light-space lookup transposed: wrong for almost every texel)
+        std::memcpy(saved.data(), cb.data() + 0x20, 0x20);
+        std::memcpy(cb.data() + 0x20, saved.data() + 0x10, 0x10);
+        std::memcpy(cb.data() + 0x30, saved.data(), 0x10);
+    }
+    const G::Site site{.ghidra = LightMaskSite, .family = static_cast<u8>(Core::C8::Pass::LightMask)};
+    bool ok = true;
+    for (u32 i = 0; i < lm.count && ok; ++i) {
+        ok = G::DrawNativeEx(lm.draws[i], site).outcome == G::DrawOutcome::Recorded;
+    }
+    if (perturb) {
+        std::memcpy(cb.data() + 0x20, saved.data(), 0x20);
+    }
+    return ok;
+}
+/// Before the real call: describe it (no side effect), check every draw, then the dual run over the legacy and the native slot contents (the targets and the
+/// atlas are put back before the real call runs)
+void C8LmDownstream(const LmCall& a, u64 ctx, u32 index) {
+    namespace O = Core::Vkb::Stream::Outcheck;
+    thread_local C8LightMask lm;
+    const char* why = nullptr;
+    if (!C8LightMaskDescribe(a, ctx, lm, why)) {
+        Core::C8::Verify::NoteSkipped(why != nullptr ? why : "lm_describe_refused");
+        return;
+    }
+    for (u32 i = 0; i < lm.count; ++i) {
+        G::NativeWhy w{};
+        if (!G::CanDrawNative(lm.draws[i], &w)) {
+            Core::C8::Verify::NoteSkipped(LmWhyName(w));
+            return;
+        }
+    }
+    const G::DrawDesc& shade = lm.draws[lm.count - 1];
+    u64 atlas_srv_id = 0;
+    for (const G::SlotBinding& b : shade.slots) {
+        if (b.stage == 1 && b.kind == 1 && b.slot == 1) {
+            atlas_srv_id = b.object.id;
+        }
+    }
+    std::array<O::Target, 2> targets{};
+    u32 n = 0;
+    if (shade.rtv_count >= 1 && shade.rtv[0].id != 0) {
+        targets[n++] = {.view_id = shade.rtv[0].id, .depth = false};
+    }
+    if (shade.dsv.id != 0) {
+        targets[n++] = {.view_id = shade.dsv.id, .depth = true}; // (the mark writes its stencil; both planes compared, the stencil exactly)
+    }
+    if (n == 0 || atlas_srv_id == 0) {
+        Core::C8::Verify::NoteSkipped("lm_targets_unknown");
+        return;
+    }
+    Core::C8::Verify::LightMaskDownstream(index, atlas_srv_id, std::span<const O::Target>{targets.data(), n}, &C8LmDownstreamDraw, &lm);
+}
+
 u64 PS4_SYSV_ABI ShadowedLightMaskHook(u64 rd, u64 view, u64 mask, u64 depth, u64 depth_view, u64 slot, u64, u64 caller_rsp) {
     const u64 from_volume = R<u32>(caller_rsp);
-    return Run("light_mask", "PassShadowedLightMask", Ctx(rd), {rd, view, mask, depth, depth_view, slot, from_volume, 0, 0},
-               [&] { ShadowedLightMask(rd, view, mask, depth, depth_view, static_cast<u32>(slot), static_cast<u32>(from_volume)); });
+    if (Core::C8::Verify::DownstreamOn()) [[unlikely]] { // C8 rev. 3 verification: the first consumer of the S1 slot, before the real call
+        const u32 index = R<u32>(rd + 0x41f0 + (slot << 4) + 8);
+        if (Core::C8::Verify::WantLightMask(index)) {
+            const LmCall call{.rd = rd, .view = view, .mask = mask, .depth = depth, .depth_view = depth_view, .slot = static_cast<u32>(slot),
+                              .from_volume = static_cast<u32>(from_volume)};
+            C8LmDownstream(call, Ctx(rd), index);
+        }
+    }
+    const auto a5b = [&] {
+        return Run("light_mask", "PassShadowedLightMask", Ctx(rd), {rd, view, mask, depth, depth_view, slot, from_volume, 0, 0},
+                   [&] { ShadowedLightMask(rd, view, mask, depth, depth_view, static_cast<u32>(slot), static_cast<u32>(from_volume)); });
+    };
+    if (Core::C8::PassOn(Core::C8::Pass::LightMask)) [[unlikely]] { // C8c stage 5 (TLG_C8_PASSES=light_mask)
+        const LmCall call{.rd = rd, .view = view, .mask = mask, .depth = depth, .depth_view = depth_view, .slot = static_cast<u32>(slot),
+                          .from_volume = static_cast<u32>(from_volume)};
+        return C8LightMaskCall(call, Ctx(rd), a5b);
+    }
+    return a5b();
 }
 u64 PS4_SYSV_ABI ForwardConstantsHook(u64 rd, u64 lights, u64 view, u64 mode, u64, u64, u64, u64) {
     return Run("forward_constants", "PassForwardConstants", Ctx(rd), {rd, lights, view, mode, 0, 0, 0, 0, 0},
@@ -1404,6 +2188,9 @@ nlohmann::json Report() {
         out[n] = {{"ours", c->runs.load()}, {"engine", c->engine.load()}, {"verify", {c->verify_runs.load(), c->verify_diffs.load()}}};
     }
     out["first_diff"] = first_diff;
+    if (Core::C8::PassOn(Core::C8::Pass::LightMask)) {
+        out["c8_light_mask"] = C8LightMaskReport();
+    }
     return out;
 }
 

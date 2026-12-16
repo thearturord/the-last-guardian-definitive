@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Sensitivity test switches: see native_test_delay.h. Test only, all off unless set.
 
+#include "native/native_c8.h"
+#include "native/native_c8_verify.h"
+#include "native/geometry_live/own.h"
+#include "native/shadow_live/own.h"
 #include "native/native_test_delay.h"
+#include "native/native_frame.h"
+#include "native/native_systems.h"
+#include "native/native_physics.h"
+#include "native/native_draw.h"
 
 #include <algorithm>
 #include <array>
@@ -18,6 +26,7 @@
 #include <deque>
 #include <unordered_set>
 #include <x86intrin.h>
+#include <fmt/format.h>
 #include <nlohmann/json.hpp>
 
 #include "common/logging/log.h"
@@ -68,6 +77,7 @@ std::string tasks_asked = [] { const char* e = std::getenv("TLG_TEST_DELAY_TASK"
 std::atomic<u64> c_render{0}, c_resolver{0}, c_record{0}, c_gpu{0}, c_present{0}, c_gpu_skipped{0};
 std::atomic<bool> armed{false};
 std::atomic<bool> no_capture{false};
+std::atomic<u32> skip_shadows{0};
 std::atomic<bool> no_cs_waw{false};
 std::atomic<bool> sched_all{false};
 std::atomic<u64> c_sched_polls{0}, c_sched_moved{0}, c_sched_multi{0}, c_sched_idle{0};
@@ -101,9 +111,27 @@ std::mutex xcensus_mutex;
 std::unordered_map<u64, std::array<u64, 2>> xcensus_counts;
 std::array<std::atomic<u64>, 2> xcensus_images{};
 std::atomic<bool> job_times_on{false};
+std::atomic<u64> c_light_fills{0}, c_light_fill_ns{0};
+std::atomic<bool> wide_cull2_on{[] { const char* e = std::getenv("TLG_VKB_WIDE_CULL2"); return e != nullptr && e[0] == '1'; }()};
 std::atomic<u32> xshots_extra{0}, xshots_real{0}, xshots_total{0};
 std::atomic<bool> gbuf_half{false};
 std::atomic<bool> gskip{false};
+std::atomic<bool> cut_after_pass{[] { const char* e = std::getenv("TLG_TEST_CUT_AFTER_PASS"); return e != nullptr && e[0] == '1'; }()};
+// COORD-1212 C2 live bounds (2026-12-12): release_hold=0 turns issue 74's release-at-submit off (picture bug in the corridor scenes: bound only);
+// ahead_past_hold=1 lets run-ahead placeholders run while work is held (their pass may reach the GPU before held work made before it: bound only)
+const bool release_hold_default = [] { const char* e = std::getenv("TLG_VKB_RELEASE_AT_SUBMIT"); return e == nullptr || e[0] != '0'; }();
+std::atomic<bool> release_hold{release_hold_default};
+std::atomic<bool> ahead_past_hold{false};
+const bool prerecord_default = [] { const char* e = std::getenv("TLG_COORD_PRERECORD"); return e != nullptr && e[0] == '1'; }();
+std::atomic<bool> prerecord{prerecord_default}; ///< COORD-1212 C3 (live: /test_delay?prerecord=0/1)
+// COORD-1212 C3b (each live, default from its variable): one submission owner batching consecutive values; no segment cut at signal marks; buffer copies recorded
+// ahead unless fur tracing reads their value
+bool EnvOn(const char* name) { const char* e = std::getenv(name); return e != nullptr && e[0] == '1'; }
+const bool batch_submit_default = EnvOn("TLG_COORD_BATCH_SUBMIT"), no_signal_cut_default = EnvOn("TLG_COORD_NO_SIGNAL_CUT"), fur_early_default = EnvOn("TLG_COORD_FUR_EARLY");
+std::atomic<bool> batch_submit{batch_submit_default}, no_signal_cut{no_signal_cut_default}, fur_early{fur_early_default};
+std::atomic<bool> seg_barrier_off{false}; ///< C3 kill experiment (test only)
+std::atomic<bool> freeze_sim{false}; ///< equivalence test: extra frames of the same tick until cleared (test only)
+std::atomic<u32> seg_cap{0}; ///< C3: a segment ends at this many draws (weight; 0: the default, TLG_VKB_SPLIT's 512)
 std::atomic<bool> splice_ahead{[] { const char* e = std::getenv("TLG_VKB_SPLICE_AHEAD"); return e == nullptr || e[0] != '0'; }()}; // DEFAULT since 2026-12-02 (owner)
 std::atomic<u32> gchunks{[] { const char* e = std::getenv("TLG_VKB_PAR_GCHUNKS"); return e != nullptr ? static_cast<u32>(std::atoi(e)) : 2u; }()};
 std::atomic<bool> gsplit{[] { const char* e = std::getenv("TLG_VKB_PAR_GSPLIT"); return e == nullptr || e[0] != '0'; }()};
@@ -207,6 +235,7 @@ void SlotPop() {
 
 // K4: the game's kernel semaphores (src/runtime_sema.c): meters in TSC cycles and the spin-before-sleep setting, handed over at boot
 void (*sema_meters_fn)(u64*, int) = nullptr;
+volatile u64* sema_reject_ctl = nullptr; ///< C7c.1 O3c (runtime_sema.c): [0] on, [1] fast refusals, [2] locked refusals
 volatile u64* sema_spin_cycles = nullptr;
 std::atomic<u64> sema_spin_us{0};
 double TscPerUs() {
@@ -229,6 +258,10 @@ void SetSemaSpin(u64 us) {
 nlohmann::json SemaJson() {
     nlohmann::json j;
     j["spin_us"] = sema_spin_us.load();
+    if (sema_reject_ctl != nullptr) {
+        j["reject_fast"] = {{"on", __atomic_load_n(&sema_reject_ctl[0], __ATOMIC_RELAXED) != 0}, {"fast", __atomic_load_n(&sema_reject_ctl[1], __ATOMIC_RELAXED)},
+                            {"locked", __atomic_load_n(&sema_reject_ctl[2], __ATOMIC_RELAXED)}, {"stats_perthread", __atomic_load_n(&sema_reject_ctl[3], __ATOMIC_RELAXED) != 0}};
+    }
     if (sema_meters_fn == nullptr) {
         j["meters"] = "not connected";
         return j;
@@ -247,6 +280,42 @@ nlohmann::json SemaJson() {
     j["waits"] = m[8];
     return j;
 }
+} // namespace (reopened below)
+/// Havok probe (TLG_HAVOK_PROBE=1, src/runtime_sema.c): the per thread kind meters and the yield sites appended to the K4 meters.
+nlohmann::json HavokRuntimeJson() {
+    nlohmann::json j;
+    if (sema_meters_fn == nullptr) {
+        j["meters"] = "not connected";
+        return j;
+    }
+    constexpr int Base = 9, Kinds = 4, PerKind = 12, Sites = 8, Total = Base + Kinds * PerKind + Sites * 3;
+    u64 m[Total]{};
+    sema_meters_fn(m, Total);
+    const double r = TscPerUs() / 1000.0; // cycles per ns
+    static const char* const kind_names[Kinds] = {"other", "havok_worker", "game_worker", "main"};
+    for (int k = 0; k < Kinds; ++k) {
+        const u64* v = m + Base + k * PerKind;
+        j["kinds"][kind_names[k]] = {{"sema_blocks", v[0]}, {"sema_block_ns", static_cast<u64>(v[1] / r)}, {"hk_blocks", v[2]},
+                                     {"hk_block_ns", static_cast<u64>(v[3] / r)}, {"hk_wake_latency_ns", static_cast<u64>(v[4] / r)},
+                                     {"hk_nowait", v[5]}, {"hk_signals", v[6]}, {"hk_signal_woke", v[7]}, {"mutex_contended", v[8]},
+                                     {"mutex_wait_ns", static_cast<u64>(v[9] / r)}, {"yields", v[10]}, {"yield_ns", static_cast<u64>(v[11] / r)}};
+    }
+    j["spin_hits"] = m[6];
+    j["spin_ns"] = static_cast<u64>(m[7] / r);
+    j["spin_us_setting"] = sema_spin_us.load();
+    const u64 base = NativeDraw::ImageBase();
+    for (int i = 0; i < Sites; ++i) {
+        const u64* v = m + Base + Kinds * PerKind + 3 * i;
+        if (v[0] == 0) {
+            continue;
+        }
+        const u64 site = v[0] >= base && v[0] < base + 0x8000000 ? v[0] - base + 0x1000000 : v[0];
+        j["yield_sites"].push_back({{"site", fmt::format("{:#x}", site)}, {"in_image", v[0] >= base && v[0] < base + 0x8000000}, {"yields", v[1]},
+                                    {"ns", static_cast<u64>(v[2] / r)}});
+    }
+    return j;
+}
+namespace {
 std::atomic<u64> skip_below{0}, c_skipped_dispatches{0};
 std::mutex skip_keep_mutex;
 std::vector<u64> skip_keep{0xe15f3156, 0x9369a7f3, 0x950403da, 0xb664417a, 0xb5a91460, 0xbdcd8c92};
@@ -344,6 +413,8 @@ nlohmann::json ReportJson() {
     j["task_list"] = tasks_asked;
     j["spans_registered"] = spans;
     j["no_capture"] = no_capture.load();
+    j["c8"] = Core::C8::Live();
+    j["skip_shadows"] = skip_shadows.load();
     j["no_cs_waw"] = no_cs_waw.load();
     j["sched_all"] = {{"on", sched_all.load()}, {"polls", c_sched_polls.load()}, {"moved", c_sched_moved.load()}, {"polls_moving_several", c_sched_multi.load()},
                       {"polls_idle", c_sched_idle.load()}};
@@ -446,6 +517,7 @@ nlohmann::json ReportJson() {
     j["k7"] = {{"on", k7_on.load()}, {"cap_us", k7_cap_us.load()}, {"gates", c_k7_gates.load()}, {"waits", c_k7_waits.load()}, {"wait_us", c_k7_wait_us.load()},
                {"capped", c_k7_capped.load()}, {"offset_us", k7_offset_us.load()}, {"offsets", c_k7_offsets.load()}, {"ids_known", id_phys_update.load() != ~0u && id_phys_end.load() != ~0u && id_begin_rec.load() != ~0u}};
     j["sema"] = SemaJson();
+    j["light_fill"] = {{"fills", c_light_fills.load()}, {"ns", c_light_fill_ns.load()}};
     j["skip_dispatch_below"] = skip_below.load();
     j["skipped_dispatches"] = c_skipped_dispatches.load();
     return j;
@@ -463,14 +535,28 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
             v->store(0, std::memory_order_relaxed);
         }
         no_capture.store(false, std::memory_order_relaxed);
+        skip_shadows.store(0, std::memory_order_relaxed);
+        release_hold.store(release_hold_default, std::memory_order_relaxed);
+        ahead_past_hold.store(false, std::memory_order_relaxed);
+        prerecord.store(prerecord_default, std::memory_order_relaxed);
+        batch_submit.store(batch_submit_default, std::memory_order_relaxed);
+        seg_cap.store(0, std::memory_order_relaxed);
+        seg_barrier_off.store(false, std::memory_order_relaxed);
+        freeze_sim.store(false, std::memory_order_relaxed);
+        no_signal_cut.store(no_signal_cut_default, std::memory_order_relaxed);
+        fur_early.store(fur_early_default, std::memory_order_relaxed);
         no_cs_waw.store(false, std::memory_order_relaxed);
         sched_all.store(false, std::memory_order_relaxed);
         drop_count.store(0, std::memory_order_release);
         twin_on.store(false, std::memory_order_relaxed);
+        Core::C8::SetLive(true);
         twin_census.store(false, std::memory_order_relaxed);
         publish_ids.store(false, std::memory_order_relaxed);
         xtick_on.store(false, std::memory_order_relaxed);
         own_on.store(false, std::memory_order_relaxed);
+        NativeFrame::SetQueryWake(false, true);
+        NativeFrame::SetJobSleep(false, true);
+        NativeSystems::SetSr2Edge(false, true);
         job_times_on.store(false, std::memory_order_relaxed);
         extra_frames.store(0, std::memory_order_relaxed);
         k7_on.store(false, std::memory_order_relaxed);
@@ -499,6 +585,9 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     }
     set("k7_cap_us", k7_cap_us);
     set("k7_offset_us", k7_offset_us);
+    if (const auto it = p.find("sema_reject"); it != p.end() && sema_reject_ctl != nullptr) { // C7c.1 O3c: refuse full-semaphore signals before the lock
+        __atomic_store_n(&sema_reject_ctl[0], it->second == "1" ? 1 : 0, __ATOMIC_RELAXED);
+    }
     if (const auto it = p.find("sema_spin"); it != p.end()) {
         SetSemaSpin(std::strtoull(it->second.c_str(), nullptr, 10));
     }
@@ -509,8 +598,36 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
             *sema_spin_cycles = us != 0 ? (static_cast<u64>(static_cast<double>(us) * TscPerUs()) | (u64{1} << 63)) : 0;
         }
     }
+    if (const auto it = p.find("hk_spin"); it != p.end()) { // Havok research: only the hkSemaphore waits (Havok workers, the step's caller) spin up to us before blocking
+        const u64 us = std::strtoull(it->second.c_str(), nullptr, 10);
+        sema_spin_us.store(us, std::memory_order_relaxed);
+        if (sema_spin_cycles != nullptr) {
+            *sema_spin_cycles = us != 0 ? (static_cast<u64>(static_cast<double>(us) * TscPerUs()) | (u64{1} << 62)) : 0;
+        }
+    }
     if (const auto it = p.find("sched_all"); it != p.end()) {
         sched_all.store(it->second == "1", std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("shadow_own"); it != p.end()) { // exp-shadow-scene S7 (TLG_SHADOW_OWN): 0 the game's own pass, 1 ours
+        Core::ShadowOwn::SetLive(it->second != "0");
+    }
+    if (const auto it = p.find("shadow_parts"); it != p.end()) { // 1 the game leaves the view's preparation out, 2 hidden sections are left out
+        Core::ShadowOwn::SetParts(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)));
+    }
+    if (const auto it = p.find("gbuffer_own"); it != p.end()) { // the geometry scene (TLG_GBUFFER_OWN): 0 the game's pass, 1 ours, check compares
+        Core::GeometryOwn::SetMode(it->second);
+    }
+    if (const auto it = p.find("gbuffer_fault"); it != p.end()) { // tests: what is made wrong (geometry_live/plan.h), 16: every frame is refused
+        Core::GeometryOwn::SetFaults(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)));
+    }
+    if (const auto it = p.find("shadow_check"); it != p.end()) { // 0: the check mode of the launch rests
+        Core::C8::Verify::SetPaused(it->second == "0");
+    }
+    if (const auto it = p.find("shadow_fault"); it != p.end()) { // tests: what is made to fail (shadow_live/own.h)
+        Core::ShadowOwn::SetFaults(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)));
+    }
+    if (const auto it = p.find("c8"); it != p.end()) {
+        Core::C8::SetLive(it->second != "0");
     }
     if (const auto it = p.find("twin"); it != p.end()) {
         twin_on.store(it->second == "1", std::memory_order_relaxed);
@@ -540,6 +657,36 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     if (const auto it = p.find("ahead"); it != p.end()) {
         splice_ahead.store(it->second == "1", std::memory_order_relaxed);
     }
+    if (const auto it = p.find("cut_after_pass"); it != p.end()) {
+        cut_after_pass.store(it->second == "1", std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("release_hold"); it != p.end()) {
+        release_hold.store(it->second == "1", std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("freeze_sim"); it != p.end()) {
+        freeze_sim.store(it->second == "1", std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("seg_barrier_off"); it != p.end()) {
+        seg_barrier_off.store(it->second == "1", std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("seg_cap"); it != p.end()) {
+        seg_cap.store(static_cast<u32>(std::atoi(it->second.c_str())), std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("batch_submit"); it != p.end()) {
+        batch_submit.store(it->second == "1", std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("no_signal_cut"); it != p.end()) {
+        no_signal_cut.store(it->second == "1", std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("fur_early"); it != p.end()) {
+        fur_early.store(it->second == "1", std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("prerecord"); it != p.end()) {
+        prerecord.store(it->second == "1", std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("ahead_past_hold"); it != p.end()) {
+        ahead_past_hold.store(it->second == "1", std::memory_order_relaxed);
+    }
     if (const auto it = p.find("gskip"); it != p.end()) {
         gskip.store(it->second == "1", std::memory_order_relaxed);
     }
@@ -560,6 +707,33 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     }
     if (const auto it = p.find("extra_frames"); it != p.end()) {
         extra_frames.store(static_cast<u32>(std::atoi(it->second.c_str())), std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("sr2_edge"); it != p.end()) {
+        NativeSystems::SetSr2Edge(it->second == "1", false);
+    }
+    if (const auto it = p.find("ring_peek"); it != p.end()) {
+        NativeFrame::SetRingPeek(it->second == "1");
+    }
+    if (const auto it = p.find("nap_yield"); it != p.end()) {
+        NativeFrame::SetNapYield(it->second == "1");
+    }
+    if (const auto it = p.find("wide_cull2"); it != p.end()) {
+        wide_cull2_on.store(it->second == "1", std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("stats_perthread"); it != p.end()) {
+        NativeFrame::SetStatsPerThread(it->second == "1");
+        if (sema_reject_ctl != nullptr) { // the runtime's mutex/condvar/semaphore statistics too (C7 M2/O3d)
+            __atomic_store_n(&sema_reject_ctl[3], it->second == "1" ? 1 : 0, __ATOMIC_RELAXED);
+        }
+    }
+    if (const auto it = p.find("job_sleep"); it != p.end()) {
+        NativeFrame::SetJobSleep(it->second == "1", false);
+    }
+    if (const auto it = p.find("query_wake"); it != p.end()) {
+        NativeFrame::SetQueryWake(it->second == "1", false);
+    }
+    if (const auto it = p.find("havok_probe"); it != p.end()) {
+        NativePhysics::SetProbe(it->second == "1");
     }
     if (const auto it = p.find("job_times"); it != p.end()) {
         job_times_on.store(it->second == "1", std::memory_order_relaxed);
@@ -619,6 +793,9 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     }
     if (const auto it = p.find("no_cs_waw"); it != p.end()) {
         no_cs_waw.store(it->second == "1", std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("skip_shadows"); it != p.end()) {
+        skip_shadows.store(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)), std::memory_order_relaxed);
     }
     if (const auto it = p.find("no_capture"); it != p.end()) {
         no_capture.store(it->second == "1", std::memory_order_relaxed);
@@ -1162,12 +1339,42 @@ bool GSplit() {
     return gsplit.load(std::memory_order_relaxed);
 }
 
+bool ReleaseHold() {
+    return release_hold.load(std::memory_order_relaxed);
+}
+bool FreezeSim() {
+    return freeze_sim.load(std::memory_order_relaxed);
+}
+bool SegBarrierOff() {
+    return seg_barrier_off.load(std::memory_order_relaxed);
+}
+u32 SegCap() {
+    return seg_cap.load(std::memory_order_relaxed);
+}
+bool BatchSubmit() {
+    return batch_submit.load(std::memory_order_relaxed);
+}
+bool NoSignalCut() {
+    return no_signal_cut.load(std::memory_order_relaxed);
+}
+bool FurEarly() {
+    return fur_early.load(std::memory_order_relaxed);
+}
+bool Prerecord() {
+    return prerecord.load(std::memory_order_relaxed);
+}
+bool AheadPastHold() {
+    return ahead_past_hold.load(std::memory_order_relaxed);
+}
 bool SpliceAhead() {
     return splice_ahead.load(std::memory_order_relaxed);
 }
 
 bool GSkip() {
     return gskip.load(std::memory_order_relaxed);
+}
+bool CutAfterPass() {
+    return cut_after_pass.load(std::memory_order_relaxed);
 }
 
 bool GbufHalf() {
@@ -1192,6 +1399,13 @@ u32 ExtraFrames() {
 
 bool JobTimesOn() {
     return job_times_on.load(std::memory_order_relaxed);
+}
+void NoteLightFill(u64 ns) {
+    c_light_fills.fetch_add(1, std::memory_order_relaxed);
+    c_light_fill_ns.fetch_add(ns, std::memory_order_relaxed);
+}
+bool WideCull2() {
+    return wide_cull2_on.load(std::memory_order_relaxed);
 }
 
 bool OwnCensusOn() {
@@ -1411,6 +1625,9 @@ bool NoCsWaw() {
 bool NoCapture() {
     return no_capture.load(std::memory_order_relaxed);
 }
+u32 SkipShadows() {
+    return skip_shadows.load(std::memory_order_relaxed);
+}
 
 void AtTaskStart(u32 id) {
     if (task_profiling.load(std::memory_order_relaxed)) {
@@ -1487,6 +1704,9 @@ void AtTaskEnd(u32 id) {
 
 } // namespace Core::TestDelay
 
+extern "C" void tlggpu_set_sema_reject(volatile u64* ctl) {
+    Core::TestDelay::sema_reject_ctl = ctl;
+}
 extern "C" void tlggpu_set_sema_test(void (*meters)(u64* out, int n), volatile u64* spin_cycles) {
     Core::TestDelay::sema_meters_fn = meters;
     Core::TestDelay::sema_spin_cycles = spin_cycles;

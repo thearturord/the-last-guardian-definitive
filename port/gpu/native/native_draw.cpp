@@ -1,6 +1,9 @@
 ﻿// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
 #include <algorithm>
 #include <optional>
 #include <array>
@@ -31,11 +34,11 @@
 #include "tlg_game_sema.h"
 #include "tlg_toggles.h" // sigjmp_buf, tlg_setjmp, runtime_fault_recover
 #endif
+#include "native/native_c8_view.h"
 #include "native/native_linux.h" // Linux side of the Windows calls (empty on Windows)
 #include "native/shadps4/core/guest_heap.h"
 #include "native/native_primitive.h"
 #include "native/native_log.h"
-#include "native/native_systems.h"
 #include "native/native_config.h"
 #include "common/logging/log.h"
 #include "common/thread.h"
@@ -60,6 +63,8 @@
 #include "native/native_a18_phantom.h"
 #include "native/native_physics.h"
 #include "native/native_physics_delay.h"
+#include "native/native_systems.h"
+#include "native/native_graph_census.h"
 #include "native/native_physics_trico.h"
 #include "native/native_render_scene.h"
 #include "native/native_frame_start.h"
@@ -1710,8 +1715,9 @@ u64 UserDataClock() {
 
 // Descriptors of the objects bound in the context's tables (api stage 0 = vertex, 1 = pixel).
 /// Writes up to `max_dwords` of the descriptor of shader resource slot `slot`; returns the descriptor size in dwords.
-u32 ResourceDescriptor(u64 ctx, u32 stage, u32 slot, u32* out, u32 max_dwords) {
-    const u64 view = Obj(Rd<u64>(ctx, Ctx::ShaderResourceTable(stage) + slot * 8));
+/// C8f: the same for the raw slot word `raw` (Obj applied here, as before): the context wrapper below and a description's slot reader share it
+u32 ResourceDescriptorOf(u64 raw, u32 stage, u32* out, u32 max_dwords) {
+    const u64 view = Obj(raw);
     u32 size = 0;
     if (view) {
         const u32 kind = Rd<u32>(view, 0x44);
@@ -1733,9 +1739,13 @@ u32 ResourceDescriptor(u64 ctx, u32 stage, u32 slot, u32* out, u32 max_dwords) {
     return size;
 }
 
-/// Unordered access view `slot` of the compute stage (V# for buffers, T# for textures).
-u32 UavDescriptor(u64 ctx, u32 slot, u32* out, u32 max_dwords) {
-    const u64 view = slot < 8 ? Rd<u64>(ctx, 0x2098 + slot * 8) : 0;
+u32 ResourceDescriptor(u64 ctx, u32 stage, u32 slot, u32* out, u32 max_dwords) {
+    return ResourceDescriptorOf(Rd<u64>(ctx, Ctx::ShaderResourceTable(stage) + slot * 8), stage, out, max_dwords);
+}
+
+/// Unordered access view `slot` of the compute stage (V# for buffers, T# for textures). C8f: `UavDescriptorOf` takes the slot's raw word (no Obj guard, as
+/// before; the context wrapper keeps the `slot < 8` test before its read).
+u32 UavDescriptorOf(u64 view, u32* out, u32 max_dwords) {
     u32 size = 0;
     if (view) {
         const bool buffer = Rd<u32>(view, 0x44) == 1;
@@ -1754,23 +1764,32 @@ u32 UavDescriptor(u64 ctx, u32 slot, u32* out, u32 max_dwords) {
     }
     return size;
 }
+u32 UavDescriptor(u64 ctx, u32 slot, u32* out, u32 max_dwords) {
+    return UavDescriptorOf(slot < 8 ? Rd<u64>(ctx, 0x2098 + slot * 8) : 0, out, max_dwords);
+}
 
-void ConstBufferDescriptor(u64 ctx, u32 stage, u32 slot, u32* out) {
-    const u64 buffer = Obj(Rd<u64>(ctx, Ctx::ConstantBufferTable(stage) + slot * 8));
+void ConstBufferDescriptorOf(u64 raw, u32 stage, u32* out) {
+    const u64 buffer = Obj(raw);
     for (u32 i = 0; i < 4; ++i) {
         out[i] = buffer ? Rd<u32>(buffer, 0x60 + i * 4) : 0;
     }
     NoteDescriptor(stage, buffer ? 1 : 0, out);
     SetLastDescriptorObject(buffer);
 }
+void ConstBufferDescriptor(u64 ctx, u32 stage, u32 slot, u32* out) {
+    ConstBufferDescriptorOf(Rd<u64>(ctx, Ctx::ConstantBufferTable(stage) + slot * 8), stage, out);
+}
 
-void SamplerDescriptor(u64 ctx, u32 stage, u32 slot, u32* out) {
-    const u64 sampler = Obj(Rd<u64>(ctx, Ctx::SamplerTable(stage) + slot * 8));
+void SamplerDescriptorOf(u64 raw, u32 stage, u32* out) {
+    const u64 sampler = Obj(raw);
     for (u32 i = 0; i < 4; ++i) {
         out[i] = sampler ? Rd<u32>(sampler, 0x64 + i * 4) : 0;
     }
     NoteDescriptor(stage, sampler ? 3 : 0, out);
     SetLastDescriptorObject(sampler, true);
+}
+void SamplerDescriptor(u64 ctx, u32 stage, u32 slot, u32* out) {
+    SamplerDescriptorOf(Rd<u64>(ctx, Ctx::SamplerTable(stage) + slot * 8), stage, out);
 }
 
 /// Which dwords of the tables behind user data pointers a shader reads: the scalar loads (`s_load_*`) from the SGPR
@@ -2270,7 +2289,44 @@ void SynthesizeUserData(u64 ctx, u32 stage, u64 shader_block, u64 gnm, u64 input
 
 /// V3a (see UserLayout in native_draw.h): the user data the usage table describes, placed as SynthesizeUserData places it (registers, tables behind pointers, the extended user data),
 /// with the engine objects' own descriptor words, or with a tag per slot. Compile time only.
-void BuildUserLayoutImpl(u64 ctx, u32 stage, u64 shader, u32 inputs_offset, bool tags, UserLayout& out) {
+/// C8f: the slot reader of the layout builder. `CtxLayoutReader` is the context's words, read as BuildUserLayout always read them (one table word per descriptor,
+/// the UAV slot tested against 8 before its read; the stage-0 inputs: the vertex shader word, then the fetch object; the input layout, then per element its
+/// vertex buffer slot word and, for a bound one, its stride and offset words). A description's reader (FnLayoutReader over SlotReader) answers the same
+/// questions from the description; it has no global table (type 26).
+struct CtxLayoutReader {
+    u64 ctx;
+    u32 stage;
+    u64 Slot(u32 kind, u32 s) const {
+        switch (kind) {
+        case 1: return Rd<u64>(ctx, Ctx::ShaderResourceTable(stage) + s * 8);
+        case 2: return Rd<u64>(ctx, Ctx::SamplerTable(stage) + s * 8);
+        case 3: return Rd<u64>(ctx, Ctx::ConstantBufferTable(stage) + s * 8);
+        default: return s < 8 ? Rd<u64>(ctx, 0x2098 + s * 8) : 0;
+        }
+    }
+    u64 FetchObject() const {
+        const u64 vs = Rd<u64>(ctx, Ctx::VertexShader);
+        return stage == 0 && vs != 0 ? FetchObjectOf(ctx, vs) : 0;
+    }
+    u64 GlobalTable(bool& ok) const {
+        ok = true;
+        return Rd<u64>(ctx, 0x12f30);
+    }
+    u64 InputLayout() const {
+        return stage == 0 ? Rd<u64>(ctx, Ctx::InputLayout) : 0;
+    }
+    u64 VertexBuffer(u32 slot) const {
+        return slot < 32 ? Rd<u64>(ctx, Ctx::VertexBufferSlots + slot * 8) : 0;
+    }
+    u32 VertexStride(u32 slot) const {
+        return Rd<u32>(ctx, Ctx::VertexStrides + slot * 4);
+    }
+    u32 VertexOffset(u32 slot) const {
+        return Rd<u32>(ctx, Ctx::VertexOffsets + slot * 4);
+    }
+};
+template <class R>
+void BuildUserLayoutWith(const R& r, u32 stage, u64 shader, u32 inputs_offset, bool tags, UserLayout& out) {
     out = {};
     const u64 gnm = shader ? Rd<u64>(shader, 0x120) : 0;
     if (gnm == 0) {
@@ -2328,21 +2384,21 @@ void BuildUserLayoutImpl(u64 ctx, u32 stage, u64 shader, u32 inputs_offset, bool
         switch (type) {
         case 0: {
             const u32 size = (flags & 1) ? 8 : 4;
-            tags ? tag(1, slot, words.data(), size) : (void)ResourceDescriptor(ctx, stage, slot, words.data(), size);
+            tags ? tag(1, slot, words.data(), size) : (void)ResourceDescriptorOf(r.Slot(1, slot), stage, words.data(), size);
             put(start, words.data(), size);
             break;
         }
         case 1:
-            tags ? tag(2, slot, words.data(), 4) : SamplerDescriptor(ctx, stage, slot, words.data());
+            tags ? tag(2, slot, words.data(), 4) : SamplerDescriptorOf(r.Slot(2, slot), stage, words.data());
             put(start, words.data(), 4);
             break;
         case 2:
-            tags ? tag(3, slot, words.data(), 4) : ConstBufferDescriptor(ctx, stage, slot, words.data());
+            tags ? tag(3, slot, words.data(), 4) : ConstBufferDescriptorOf(r.Slot(3, slot), stage, words.data());
             put(start, words.data(), 4);
             break;
         case 4: {
             const u32 size = (flags & 1) ? 8 : 4;
-            tags ? tag(4, slot, words.data(), size) : (void)UavDescriptor(ctx, slot, words.data(), size);
+            tags ? tag(4, slot, words.data(), size) : (void)UavDescriptorOf(r.Slot(4, slot), words.data(), size);
             put(start, words.data(), size);
             break;
         }
@@ -2350,8 +2406,7 @@ void BuildUserLayoutImpl(u64 ctx, u32 stage, u64 shader, u32 inputs_offset, bool
             eud_ptr = static_cast<s32>(start);
             break;
         case 18: { // the fetch shader (its code, never tagged: the translator reads it)
-            const u64 vs = Rd<u64>(ctx, Ctx::VertexShader);
-            const u64 fetch = stage == 0 && vs != 0 ? FetchObjectOf(ctx, vs) : 0;
+            const u64 fetch = r.FetchObject();
             const u64 address = fetch != 0 ? Rd<u64>(fetch, 0x30) : 0;
             if (address == 0) {
                 out.unsupported_types |= 1u << 18;
@@ -2362,13 +2417,18 @@ void BuildUserLayoutImpl(u64 ctx, u32 stage, u64 shader, u32 inputs_offset, bool
             break;
         }
         case 26: { // the engine's global internal resource table (no shader of the game uses it, note 8)
-            const u64 table = Rd<u64>(ctx, 0x12f30);
+            bool ok = false;
+            const u64 table = r.GlobalTable(ok);
+            if (!ok) {
+                out.unsupported_types |= 1u << 26;
+                break;
+            }
             const u32 pointer_words[2] = {static_cast<u32>(table), static_cast<u32>(table >> 32)};
             put(start, pointer_words, 2);
             break;
         }
         case 23: { // the vertex buffer table: one V# per element of the input layout (as the engine builds it), or a tag per element
-            const u64 layout = stage == 0 ? Rd<u64>(ctx, Ctx::InputLayout) : 0;
+            const u64 layout = r.InputLayout();
             const u32 elements = layout ? Rd<u32>(layout, Layout::ElementCount) : 0;
             if (layout == 0 || elements == 0 || elements > 32) {
                 out.unsupported_types |= 1u << 23;
@@ -2386,15 +2446,15 @@ void BuildUserLayoutImpl(u64 ctx, u32 stage, u64 shader, u32 inputs_offset, bool
                 }
                 const u64 element = layout + Layout::Elements + el * Layout::ElementStride;
                 const u32 vertex_slot = Rd<u32>(element, 8);
-                const u64 buffer = vertex_slot < 32 ? Rd<u64>(ctx, Ctx::VertexBufferSlots + vertex_slot * 8) : 0;
+                const u64 buffer = r.VertexBuffer(vertex_slot);
                 if (buffer == 0) {
                     for (u32 k = 0; k < 4; ++k) {
                         v[k] = Rd<u32>(empty_descriptor, k * 4);
                     }
                     continue;
                 }
-                const u32 stride = Rd<u32>(ctx, Ctx::VertexStrides + vertex_slot * 4);
-                const u64 address = u64(Rd<u32>(ctx, Ctx::VertexOffsets + vertex_slot * 4)) + Rd<u32>(element, 12) + Rd<u64>(buffer, 0x30);
+                const u32 stride = r.VertexStride(vertex_slot);
+                const u64 address = u64(r.VertexOffset(vertex_slot)) + Rd<u32>(element, 12) + Rd<u64>(buffer, 0x30);
                 const u32 format = Rd<u32>(format_table, Rd<u32>(element, 4) * 4);
                 u32 extra = 0;
                 if ((format & 0x800) < 0x800 && ((format & 0xff) - 1) < 0xe) {
@@ -2434,13 +2494,13 @@ void BuildUserLayoutImpl(u64 ctx, u32 stage, u64 shader, u32 inputs_offset, bool
                 if (tags) {
                     tag(kind, s, w, entry);
                 } else if (type == 19) {
-                    (void)ResourceDescriptor(ctx, stage, s, w, 8);
+                    (void)ResourceDescriptorOf(r.Slot(1, s), stage, w, 8);
                 } else if (type == 25) {
-                    (void)UavDescriptor(ctx, s, w, 8);
+                    (void)UavDescriptorOf(r.Slot(4, s), w, 8);
                 } else if (type == 22) {
-                    ConstBufferDescriptor(ctx, stage, s, w);
+                    ConstBufferDescriptorOf(r.Slot(3, s), stage, w);
                 } else {
-                    SamplerDescriptor(ctx, stage, s, w);
+                    SamplerDescriptorOf(r.Slot(2, s), stage, w);
                 }
             }
             put_pointer(start, table.data());
@@ -2458,23 +2518,62 @@ void BuildUserLayoutImpl(u64 ctx, u32 stage, u64 shader, u32 inputs_offset, bool
     }
 }
 
+void BuildUserLayoutImpl(u64 ctx, u32 stage, u64 shader, u32 inputs_offset, bool tags, UserLayout& out) {
+    BuildUserLayoutWith(CtxLayoutReader{ctx, stage}, stage, shader, inputs_offset, tags, out);
+}
+/// C8f: BuildUserLayoutFrom's reader (the description's slots through the caller's function; no context)
+struct FnLayoutReader {
+    const SlotReader& r;
+    u32 stage;
+    u64 Slot(u32 kind, u32 s) const {
+        return r.slot(r.self, kind, s);
+    }
+    u64 FetchObject() const {
+        return stage == 0 && r.fetch != nullptr ? r.fetch(r.self) : 0;
+    }
+    u64 GlobalTable(bool& ok) const {
+        ok = false;
+        return 0;
+    }
+    u64 InputLayout() const {
+        return stage == 0 && r.input_layout != nullptr ? r.input_layout(r.self) : 0;
+    }
+    u64 VertexBuffer(u32 slot) const {
+        return r.vertex != nullptr ? r.vertex(r.self, slot, 0) : 0;
+    }
+    u32 VertexStride(u32 slot) const {
+        return r.vertex != nullptr ? static_cast<u32>(r.vertex(r.self, slot, 1)) : 0;
+    }
+    u32 VertexOffset(u32 slot) const {
+        return r.vertex != nullptr ? static_cast<u32>(r.vertex(r.self, slot, 2)) : 0;
+    }
+};
+
+/// C8 async: the slot tables of the async context (BuildAsyncLayout's reader)
+u64 AsyncCtxSlot(const void* self, u32 kind, u32 slot) {
+    const u64 jcc = *static_cast<const u64*>(self);
+    const u64 table = kind == 1 ? 0x1d18 : kind == 2 ? 0x2178 : kind == 3 ? 0x21f8 : 0x2118;
+    return Rd<u64>(jcc, table + slot * 8);
+}
 /// V3a part 2 (see BuildAsyncLayout in native_draw.h): the async context's user data, placed as MakeAscRecord places it, with the engine objects' descriptors or a tag per slot.
-void BuildAsyncLayoutImpl(u64 jcc, bool tags, UserLayout& out) {
+/// C8 async: over explicit inputs (AsyncLayoutInputs): the context's own words, or a description's copy of them.
+void BuildAsyncLayoutImpl(const AsyncLayoutInputs& in, bool tags, UserLayout& out) {
     out = {};
     const auto valid = [](u64 pointer) { return IsHeapPointer(pointer) && (pointer & 7) == 0; };
-    const u64 cs_obj = Rd<u64>(jcc, 0x1d10);
+    const u64 cs_obj = in.shader;
     if (!valid(cs_obj) || !valid(Rd<u64>(cs_obj, 0x120))) {
         out.unsupported_types |= 1u << 31;
         return;
     }
     const u64 offs = cs_obj + 0x130;
     const u32 table_dwords = Rd<u16>(offs, 0);
-    if (table_dwords > 0x600) {
+    if (table_dwords > 0x600 || table_dwords > in.staging_dwords) {
         out.unsupported_types |= 1u << 31;
         return;
     }
+    const auto slot_of = [&](u32 kind, u32 index) { return in.slot(in.self, kind, index); };
     auto& table = *out.tables.emplace_back(std::make_unique<std::vector<u32>>(std::max(table_dwords, 4u), 0u));
-    std::memcpy(table.data(), reinterpret_cast<const void*>(jcc + 0x138), table_dwords * sizeof(u32));
+    std::memcpy(table.data(), in.staging, table_dwords * sizeof(u32));
     bool ok = true;
     const auto place = [&](u16 offset, const u32* source, u32 dwords) {
         if (offset == 0xffff) {
@@ -2506,7 +2605,7 @@ void BuildAsyncLayoutImpl(u64 jcc, bool tags, UserLayout& out) {
     };
     for (u32 mask = Rd<u32>(cs_obj, 0xe4), index = 0; mask != 0 && ok; mask >>= 1, ++index) { // samplers
         if ((mask & 1) != 0) {
-            const u64 sampler = Rd<u64>(jcc, 0x2178 + index * 8);
+            const u64 sampler = slot_of(2, index);
             if (!valid(sampler)) {
                 ok = false;
                 break;
@@ -2517,7 +2616,7 @@ void BuildAsyncLayoutImpl(u64 jcc, bool tags, UserLayout& out) {
     }
     for (u32 mask = Rd<u32>(cs_obj, 0xe0), index = 0; mask != 0 && ok; mask >>= 1, ++index) { // constant buffers
         if ((mask & 1) != 0) {
-            const u64 buffer = Rd<u64>(jcc, 0x21f8 + index * 8);
+            const u64 buffer = slot_of(3, index);
             if (!valid(buffer)) {
                 ok = false;
                 break;
@@ -2528,7 +2627,7 @@ void BuildAsyncLayoutImpl(u64 jcc, bool tags, UserLayout& out) {
     }
     for (u32 mask = Rd<u32>(cs_obj, 0xf0), index = 0; mask != 0 && ok; mask >>= 1, ++index) { // shader resource views
         if ((mask & 1) != 0) {
-            const u64 view = Rd<u64>(jcc, 0x1d18 + index * 8);
+            const u64 view = slot_of(1, index);
             if (!valid(view)) {
                 ok = false;
                 break;
@@ -2548,10 +2647,10 @@ void BuildAsyncLayoutImpl(u64 jcc, bool tags, UserLayout& out) {
             place(Rd<u16>(offs, 0x22 + index * 2), words.data(), buffer ? 4 : 8);
         }
     }
-    u32 counter_range = Rd<u32>(jcc, 0x1940);
+    u32 counter_range = in.counter_range;
     for (u32 mask = Rd<u32>(cs_obj, 0x100), index = 0; mask != 0 && ok; mask >>= 1, ++index) { // unordered access views
         if ((mask & 1) != 0) {
-            const u64 view = Rd<u64>(jcc, 0x2118 + index * 8);
+            const u64 view = slot_of(4, index);
             if (!valid(view)) {
                 ok = false;
                 break;
@@ -2560,7 +2659,7 @@ void BuildAsyncLayoutImpl(u64 jcc, bool tags, UserLayout& out) {
             tags ? tag(4, index, buffer ? 4 : 8) : read(view + (buffer ? 0x74 : 0x54), buffer ? 4 : 8);
             place(Rd<u16>(offs, 0x122 + index * 2), words.data(), buffer ? 4 : 8);
             if (buffer && (Rd<u8>(view, 0x50) & 2) != 0 && Rd<u8>(offs, 0xd) != 0xff) {
-                counter_range = Rd<u32>(jcc, 0x22f8) << 16 | 0x10;
+                counter_range = in.gds_base << 16 | 0x10;
             }
         }
     }
@@ -2581,12 +2680,12 @@ void BuildAsyncLayoutImpl(u64 jcc, bool tags, UserLayout& out) {
     for (u32 k = 0; k < 4; ++k) {
         pointer(Rd<u8>(offs, 8 + k), table_address + Rd<u16>(offs, table_offsets[k]) * 4ull);
     }
-    pointer(Rd<u8>(offs, 0xc), Rd<u64>(jcc, 0x118)); // the global table
+    pointer(Rd<u8>(offs, 0xc), in.global_table); // the global table
     if (const u32 start = Rd<u8>(offs, 0xd); start != 0xff) {
         start < 16 ? (void)(out.sgpr[start] = counter_range) : (void)(ok = false);
     }
     if (const u32 start = Rd<u8>(offs, 0xe); start != 0xff) {
-        start < 16 ? (void)(out.sgpr[start] = Rd<u32>(jcc, 0x1944)) : (void)(ok = false);
+        start < 16 ? (void)(out.sgpr[start] = in.immediate) : (void)(ok = false);
     }
     if (!ok) {
         out.unsupported_types |= 1u << 31;
@@ -2986,12 +3085,40 @@ void ShadowCompare(const VkbVulkan::FixedState* got) {
     t_prev_valid = true;
 }
 
+/// C8b: every context word the fixed state reads (pure reads; Build reads them all first, then builds from them)
+FixedInputs Gather(u64 ctx) {
+    FixedInputs in;
+    in.blend = Rd<u64>(ctx, Ctx::BlendState);
+    in.raster = Rd<u64>(ctx, Ctx::RasterizerState);
+    in.depth_stencil = Rd<u64>(ctx, Ctx::DepthStencilState);
+    in.dsv = Rd<u64>(ctx, Ctx::DepthStencilView);
+    in.topology = Rd<u32>(ctx, Ctx::Topology);
+    in.ps = Rd<u64>(ctx, Ctx::PixelShader);
+    in.target7 = Rd<u64>(ctx, 0x130e0) != 0;
+    in.stencil_ref = Rd<u8>(ctx, Ctx::StencilRef);
+    for (u32 i = 0; i < 4; ++i) {
+        in.blend_factor[i] = Rd<u32>(ctx, Ctx::BlendFactor + i * 4);
+    }
+    for (u32 i = 0; i < 6; ++i) {
+        in.viewport[i] = Rd<u32>(ctx, Ctx::Viewport + i * 4);
+    }
+    return in;
+}
+
+const VkbVulkan::FixedState* BuildFrom(const FixedInputs& in, const DeviceAddresses& dev, std::array<u64, KeyWords>* key_out, bool shadow);
 /// The fixed-function state of the draw the context describes, or null when an object is not what the builder knows.
 const VkbVulkan::FixedState* Build(u64 ctx, const DeviceAddresses& dev) {
-    t_key_valid = false;
-    u64 blend = Rd<u64>(ctx, Ctx::BlendState);
-    u64 raster = Rd<u64>(ctx, Ctx::RasterizerState);
-    u64 ds = Rd<u64>(ctx, Ctx::DepthStencilState);
+    return BuildFrom(Gather(ctx), dev, nullptr, true);
+}
+
+/// C8b: the same from explicit inputs. `key_out`: the key words once computed. `shadow`: the note 153 shadow of this thread is kept (the captured draws only).
+const VkbVulkan::FixedState* BuildFrom(const FixedInputs& in, const DeviceAddresses& dev, std::array<u64, KeyWords>* key_out, bool shadow) {
+    if (shadow) {
+        t_key_valid = false;
+    }
+    u64 blend = in.blend;
+    u64 raster = in.raster;
+    u64 ds = in.depth_stencil;
     if (blend == 0) {
         blend = Rd<u64>(dev.device, 0x30280);
     }
@@ -3004,15 +3131,15 @@ const VkbVulkan::FixedState* Build(u64 ctx, const DeviceAddresses& dev) {
     if (blend == 0 || raster == 0 || ds == 0 || dev.topology_table == 0) {
         { Live().fixed_null[0].fetch_add(1, std::memory_order_relaxed); return nullptr; }
     }
-    const u64 dsv = Rd<u64>(ctx, Ctx::DepthStencilView);
+    const u64 dsv = in.dsv;
     const u32 dsv_flags = dsv ? Rd<u32>(dsv, 0x48) : 0;
     const u64 dsv_block = dsv ? dsv + 0x58 : 0;
-    const u32 topology = Rd<u32>(ctx, Ctx::Topology);
-    const u64 ps = Rd<u64>(ctx, Ctx::PixelShader);
+    const u32 topology = in.topology;
+    const u64 ps = in.ps;
     const u64 ps_gnm = ps ? Rd<u64>(ps, 0x120) : 0;
     const u32 ps_mask = ps_gnm ? Rd<u32>(ps_gnm + 8, 44) : 0xfu;
-    const bool target7 = Rd<u64>(ctx, 0x130e0) != 0;
-    const u32 stencil_ref = Rd<u8>(ctx, Ctx::StencilRef);
+    const bool target7 = in.target7;
+    const u32 stencil_ref = in.stencil_ref;
 
     std::array<u64, KeyWords> key{};
     key[0] = blend;
@@ -3027,16 +3154,19 @@ const VkbVulkan::FixedState* Build(u64 ctx, const DeviceAddresses& dev) {
     key[9] = dsv_block ? Rd<u64>(dsv_block, 8) : 0;
     key[10] = dsv_block ? Rd<u32>(dsv_block, 8 * 4) | u64(Rd<u32>(dsv_block, 12 * 4)) << 32 : 0;
     for (u32 i = 0; i < 4; ++i) {
-        key[11 + i] = Rd<u32>(ctx, Ctx::BlendFactor + i * 4);
+        key[11 + i] = in.blend_factor[i];
     }
     for (u32 i = 0; i < 6; ++i) {
-        key[15 + i] = Rd<u32>(ctx, Ctx::Viewport + i * 4);
+        key[15 + i] = in.viewport[i];
+    }
+    if (key_out != nullptr) {
+        *key_out = key;
     }
     u64 hash = 0xcbf29ce484222325ull;
     for (const u64 word : key) {
         hash = (hash ^ word) * 0x100000001b3ull;
     }
-    if (Core::HookDiff::DiffOn()) [[unlikely]] {
+    if (shadow && Core::HookDiff::DiffOn()) [[unlikely]] {
         t_key = key;
         t_key_valid = true;
         if (Core::HookDiff::DiffReal() && t_prev_valid && t_prev_state != nullptr && t_prev_key == key) {
@@ -3085,7 +3215,7 @@ const VkbVulkan::FixedState* Build(u64 ctx, const DeviceAddresses& dev) {
         }
     }
     for (u32 i = 0; i < 4; ++i) {
-        s.blend_constants[i] = Rd<float>(ctx, Ctx::BlendFactor + i * 4);
+        s.blend_constants[i] = std::bit_cast<float>(in.blend_factor[i]);
     }
     if (Core::Vkb::ContractCensusOn()) { // api-contract.md S7 / S10 (debug): per fixed state built
         Core::Vkb::ContractNote(fmt::format("S7 alpha to coverage {}", Rd<u8>(blend, 0x30)));
@@ -3166,12 +3296,12 @@ const VkbVulkan::FixedState* Build(u64 ctx, const DeviceAddresses& dev) {
     }
     // viewport (the context's rectangle and depth range) and the scissor the pipeline derives from it
     {
-        const float x = Rd<float>(ctx, Ctx::Viewport + 0);
-        const float y = Rd<float>(ctx, Ctx::Viewport + 4);
-        const float w = Rd<float>(ctx, Ctx::Viewport + 8);
-        const float h = Rd<float>(ctx, Ctx::Viewport + 12);
-        const float z_near = Rd<float>(ctx, Ctx::Viewport + 16);
-        const float z_far = Rd<float>(ctx, Ctx::Viewport + 20);
+        const float x = std::bit_cast<float>(in.viewport[0]);
+        const float y = std::bit_cast<float>(in.viewport[1]);
+        const float w = std::bit_cast<float>(in.viewport[2]);
+        const float h = std::bit_cast<float>(in.viewport[3]);
+        const float z_near = std::bit_cast<float>(in.viewport[4]);
+        const float z_far = std::bit_cast<float>(in.viewport[5]);
         const auto to_u32 = [](float f) { return static_cast<u32>(static_cast<s64>(f)); };
         const u32 left = to_u32(x);
         const u32 top = to_u32(y);
@@ -6228,25 +6358,26 @@ void RunComputeTracking(u64 ctx) {
 /// What PrepareDispatch and the compute part of the constant update engine flush (FUN_0247dad0) leave in the engine's
 /// objects besides command packets: the last-use stamps of the shader, its samplers and views, and the append / consume
 /// counter range. The descriptor tables of the flush are rebuilt by the next flush that runs (nothing reads them here).
-void ComputeSideEffects(u64 ctx) {
+template <class WriteObject>
+void ComputeSideEffectsCore(u64 ctx, WriteObject&& write_object) {
     const auto valid = [](u64 pointer) { return IsHeapPointer(pointer) && (pointer & 7) == 0; };
     const u64 cs = Rd<u64>(ctx, 0x4670);
     const u32 stamp = Rd<u32>(ctx, 0x47ac);
-    Wr<u32>(cs, 0x2c, stamp);
+    write_object(cs + 0x2c, stamp);
     const u32 samplers = Rd<u32>(cs, 0xb0) & 0xffff;
     for (u32 slot = 0; slot < 16; ++slot) {
         if (((samplers >> slot) & 1) != 0) {
             if (const u64 sampler = Rd<u64>(ctx, 5 * 0x80 + 0x280 + slot * 8); valid(sampler)) {
-                Wr<u32>(sampler, 0x2c, stamp);
+                write_object(sampler + 0x2c, stamp);
             }
         }
     }
     for (u32 slot = 0; slot < 128; ++slot) {
         if (((Rd<u64>(cs, slot < 64 ? 0xc0 : 0xc8) >> (slot & 63)) & 1) != 0) {
             if (const u64 view = Rd<u64>(ctx, 0x1980 + slot * 8); valid(view)) {
-                Wr<u32>(view, 0x2c, stamp);
+                write_object(view + 0x2c, stamp);
                 if (const u64 resource = Rd<u64>(view, 0x30); valid(resource)) {
-                    Wr<u32>(resource, 0x2c, stamp);
+                    write_object(resource + 0x2c, stamp);
                 }
             }
         }
@@ -6254,14 +6385,18 @@ void ComputeSideEffects(u64 ctx) {
     for (u32 bits = Rd<u32>(cs, 0xd0), slot = 0; bits != 0; bits >>= 1, ++slot) {
         if ((bits & 1) != 0) {
             if (const u64 view = Rd<u64>(ctx, 0x2098 + slot * 8); valid(view)) {
-                Wr<u32>(view, 0x2c, stamp);
+                write_object(view + 0x2c, stamp);
                 if (Rd<u32>(view, 0x44) == 1) {
-                    Wr<u32>(view, 0x84, slot);
+                    write_object(view + 0x84, slot);
                     Wr<u32>(ctx, 0x4f18, Rd<u32>(ctx, 0x130b8) << 16 | 0x10);
                 }
             }
         }
     }
+}
+/// C8f: `write_object(address, value)` writes one u32 of an engine object (a dry run only notes it); the context's own words are written as before
+void ComputeSideEffects(u64 ctx) {
+    ComputeSideEffectsCore(ctx, [](u64 address, u32 value) { Wr<u32>(address, 0, value); });
 }
 
 /// Cheap identity of the bound render and depth views (the flags and stamps of a target bind depend on these only).
@@ -6300,12 +6435,10 @@ void RefreshTargets(u64 ctx) {
     }
 }
 
-/// What the game's target bind leaves in the resources and views: usage flags and the last-use stamp.
-void ApplyTargetSideEffects(u64 ctx) {
-    const u32 stamp = Rd<u32>(ctx, 0x47ac);
-    const u32 count = Rd<u32>(ctx, Ctx::RenderTargetCount);
+/// What the game's target bind leaves in the resources and views: usage flags and the last-use stamp. `views`: the first `count` (at most 7) colour views.
+void TargetEffectsOf(u32 stamp, u32 count, const u64* views, u64 dsv) {
     for (u32 slot = 0; slot < count && slot < 7; ++slot) {
-        const u64 view = Rd<u64>(ctx, Ctx::RenderTargets + slot * 8);
+        const u64 view = views[slot];
         if (view == 0) {
             continue;
         }
@@ -6317,12 +6450,20 @@ void ApplyTargetSideEffects(u64 ctx) {
         }
         Wr<u32>(view, 0x2c, stamp);
     }
-    if (const u64 dsv = Rd<u64>(ctx, Ctx::DepthStencilView); dsv != 0) {
+    if (dsv != 0) {
         if (const u64 resource = Rd<u64>(dsv, 0x30); resource != 0) {
             Wr<u8>(resource, 0x135, Rd<u8>(resource, 0x135) | 0x40);
         }
         Wr<u32>(dsv, 0x2c, stamp);
     }
+}
+void ApplyTargetSideEffects(u64 ctx) {
+    const u32 count = std::min<u32>(Rd<u32>(ctx, Ctx::RenderTargetCount), 7);
+    std::array<u64, 7> views{};
+    for (u32 slot = 0; slot < count; ++slot) {
+        views[slot] = Rd<u64>(ctx, Ctx::RenderTargets + slot * 8);
+    }
+    TargetEffectsOf(Rd<u32>(ctx, 0x47ac), count, views.data(), Rd<u64>(ctx, Ctx::DepthStencilView));
 }
 
 /// The shadow copies PrepareDraw keeps of the first vertex / first instance registers of the vertex stage (stage 2 of a
@@ -6349,8 +6490,10 @@ void FirstVertexShadows(u64 ctx) {
     }
 }
 
-/// What the game's draw functions and PrepareDraw leave in the engine's objects besides command packets.
-void ExecSideEffects(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
+/// What the game's draw functions and PrepareDraw leave in the engine's objects besides command packets. `stamp_object(object, value)` writes one last-use
+/// stamp (C8c: a dry run only notes it).
+template <class Stamp>
+void ExecSideEffectsCore(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3, Stamp&& stamp_object) {
     if (kind == 2) {
         Wr<u32>(ctx, 0x4720, 0);
         const u32 stamp = Rd<u32>(ctx, 0x47ac);
@@ -6358,7 +6501,7 @@ void ExecSideEffects(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
                                  Rd<u64>(ctx, Ctx::BlendState), Rd<u64>(ctx, Ctx::RasterizerState),
                                  Rd<u64>(ctx, Ctx::DepthStencilState)}) {
             if (object != 0) {
-                Wr<u32>(object, 0x2c, stamp);
+                stamp_object(object, stamp);
             }
         }
         return;
@@ -6376,19 +6519,22 @@ void ExecSideEffects(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
                              Rd<u64>(ctx, Ctx::BlendState), Rd<u64>(ctx, Ctx::RasterizerState),
                              Rd<u64>(ctx, Ctx::DepthStencilState)}) {
         if (object != 0) {
-            Wr<u32>(object, 0x2c, stamp);
+            stamp_object(object, stamp);
         }
     }
     if (const u64 layout = Rd<u64>(ctx, Ctx::InputLayout); layout != 0) {
-        Wr<u32>(layout, 0x2c, stamp);
+        stamp_object(layout, stamp);
         const u32 elements = Rd<u32>(layout, Layout::ElementCount);
         for (u32 e = 0; e < elements && e < 32; ++e) {
             const u32 vertex_slot = Rd<u32>(layout + Layout::Elements + e * Layout::ElementStride, 8);
             if (const u64 buffer = vertex_slot < 32 ? Rd<u64>(ctx, Ctx::VertexBufferSlots + vertex_slot * 8) : 0; buffer != 0) {
-                Wr<u32>(buffer, 0x2c, stamp);
+                stamp_object(buffer, stamp);
             }
         }
     }
+}
+void ExecSideEffects(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
+    ExecSideEffectsCore(ctx, kind, a1, a2, a3, [](u64 object, u32 stamp) { Wr<u32>(object, 0x2c, stamp); });
 }
 
 /// Set when the PrepareDraw hook skipped PrepareDraw of an inlined draw: the constant update engine flush that the
@@ -6787,6 +6933,7 @@ bool On() {
     }();
     return on;
 }
+thread_local u64 t_captured_draws = 0; ///< C8b: draws this thread's capture hook took (inline or not)
 std::atomic<u64> draws{0}, inline_draws{0}, dispatches{0}, indirect_dispatches{0}, async_dispatches{0};
 std::atomic<u64> instance_resets{0}; ///< R5: draws whose instance count the engine's entry write set back to 1
 /// perf (heaviest save): our time on the engine thread per captured draw / dispatch (TakeDraw, TakeDispatch whole) and inside Graphics::Draw / Compute::Dispatch
@@ -6917,6 +7064,7 @@ u64 TakeDrawImpl(u64 ctx, u64 a1, u64 a2, u64 a3, u32 kind, bool inline_draw) {
     if (TimesOn()) {
         note_shader_ns.fetch_add(TakeNs() - n0, std::memory_order_relaxed);
     }
+    ++t_captured_draws; // C8b: per-thread capture count (ThreadCapturedDraws), sampled around native passes
     if (inline_draw) {
         inline_draws.fetch_add(1, std::memory_order_relaxed);
         TakePendingDynamicMap(); // pointer trace: as for every draw
@@ -6974,6 +7122,7 @@ bool TakeDrawWorker(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
     }
     draws.fetch_add(1, std::memory_order_relaxed);
     worker_draws.fetch_add(1, std::memory_order_relaxed);
+    ++t_captured_draws; // C8c (G8): a worker's captured draws count too (the leak gate of a native pass on a worker; lean and slow paths alike)
     const Core::Vkb::QueueScope queue_scope{Core::Vkb::GraphicsQueue}; // issue 74: a pass of the device context, made on another thread
     Core::Vkb::Graphics::Draw(ctx, kind, a1, a2, a3);
     ExecSideEffects(ctx, kind, a1, a2, a3);
@@ -7297,7 +7446,22 @@ struct JobShadow {
     u64 start;
     u64 exec;
     u64 setup;
+    u64 task; ///< job + 0: the engine task the job runs for (the runner makes it the thread's current task)
 };
+/// Names of the tasks seen in this capture (once per task: CaptureNote takes a lock).
+void NoteTaskName(u64 task) {
+    static thread_local std::unordered_set<u64> noted;
+    static thread_local u64 last_count = 0;
+    const u64 count = FrameTimeline::capture_count.load(std::memory_order_relaxed);
+    if (count < last_count) { // a new capture started: its file needs the names again
+        noted.clear();
+    }
+    last_count = count;
+    if (task == 0 || !noted.insert(task).second) {
+        return;
+    }
+    FrameTimeline::CaptureNote(task, Core::GraphCensus::NodeNameOf(task).c_str());
+}
 thread_local JobShadow job_shadow[512];
 thread_local u32 job_depth = 0;
 
@@ -7313,6 +7477,10 @@ u64 PS4_SYSV_ABI JobSpanExit() {
         const auto ghidra = [base](u64 address) { return address >= base ? address - base + 0x1000000 : address; };
         FrameTimeline::Record(FrameTimeline::GuestSpanInfo, ghidra(e.exec), end, ghidra(e.setup));
         FrameTimeline::Record(FrameTimeline::GuestSpan, (end - e.start) | (u64{JobSpanId} << 48), end, e.start);
+        if (e.task != 0) {
+            FrameTimeline::Record(FrameTimeline::TaskOfJob, e.task, end, 1);
+            NoteTaskName(e.task);
+        }
     }
     return e.ret;
 }
@@ -7332,7 +7500,9 @@ u64 PS4_SYSV_ABI JobSpanEnter(u64 pool, u64 job, u64 a2, u64 a3, u64 a4, u64 a5,
     e.ret = ret;
     e.exec = 0;
     e.setup = 0;
+    e.task = 0;
     if (job != 0) {
+        e.task = *reinterpret_cast<const u64*>(job);
         e.setup = *reinterpret_cast<const u64*>(job + 8);
         if (const u64 table = *reinterpret_cast<const u64*>(job + 0x30); table != 0) {
             e.exec = *reinterpret_cast<const u64*>(table);
@@ -7415,6 +7585,7 @@ u64 SchedPollAll(u64 m) {
 }
 
 u64 PS4_SYSV_ABI SchedPoll(u64 manager, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 ret, u64 caller_rsp) {
+    Core::GraphCensus::OnPoll(manager, ret);
     const bool all = manager != 0 && (Core::TestDelay::SchedAll() || Core::TestDelay::DropDepsOn());
     if (!FrameTimeline::capture_active.load(std::memory_order_relaxed) || manager == 0) {
         return all ? SchedPollAll(manager) : 0;
@@ -7455,6 +7626,7 @@ u64 PS4_SYSV_ABI SchedPoll(u64 manager, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, 
 }
 
 u64 PS4_SYSV_ABI SchedDispatch(u64 node, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 ret, u64 caller_rsp) {
+    Core::GraphCensus::OnDispatch(node, ret);
     if (!FrameTimeline::capture_active.load(std::memory_order_relaxed) || node == 0) {
         return 0;
     }
@@ -7548,7 +7720,27 @@ u64 LockedFrameAlloc(u64 original, u64 allocator, u64 size, u64 alignment) {
     return block;
 }
 
+std::atomic<u64> g_frame_allocator{0}; ///< the engine's frame allocator (freeze_sim test)
+u32 FrameAllocMarkImpl() {
+    const u64 a = g_frame_allocator.load(std::memory_order_acquire);
+    if (a == 0) {
+        return 0;
+    }
+    std::scoped_lock lock{g_frame_alloc_mutex};
+    return Rd<u32>(a, 4);
+}
+void FrameAllocRewindImpl(u32 mark) {
+    const u64 a = g_frame_allocator.load(std::memory_order_acquire);
+    if (a == 0 || mark == 0) {
+        return;
+    }
+    std::scoped_lock lock{g_frame_alloc_mutex};
+    Wr<u32>(a, 4, mark);
+}
 u64 PS4_SYSV_ABI RingDiscover(u64 allocator, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 ret) {
+    if (allocator != 0) {
+        g_frame_allocator.store(allocator, std::memory_order_release);
+    }
     if (allocator != 0 && Core::Vkb::On()) {
         (void)Core::Vkb::PlaceFrameRing(allocator); // R3a (TLG_VKB_RING_VRAM=1), once
         Core::Vkb::NoteFrameRing(Rd<u64>(allocator, 0x18), Rd<u64>(allocator, 0x0) & 0xffffffffull);
@@ -7762,6 +7954,9 @@ u64 TagCsCopy(u64 writer, u64 destination, u64 source, u64 bytes, u64 ret) {
         TakePendingDynamicMap(); // pointer trace: before a buffer copy that may read this thread's mapped buffer
         Core::Vkb::WorkCensus::Note("cs_copy", ret, bytes); // D2 census (debug)
         const Core::Vkb::QueueScope queue_scope{Core::Vkb::GraphicsQueue}; // issue 74: the device context's work
+        if (Core::Vkb::Rb0On()) [[unlikely]] {
+            Core::Vkb::Rb0Site(3, ret - ImageBase() + 0x1000000); // RB0 census: CsCopyBufferDwords' caller
+        }
         (void)Core::Vkb::CopyBuffer(destination, source, bytes); // V3c for buffers: our copy in the frame stream (the engine's copy shader and its packets are skipped)
         return 1;
     }
@@ -7818,6 +8013,9 @@ u64 PS4_SYSV_ABI TagAscCsCopy(u64 jcc, u64 destination, u64 source, u64 bytes_ar
         // api-contract.md W5b: the engine's buffer move (GpuHeap_MoveOneResource, the call at 01f7eec3) swaps the holder to the new buffer as soon as this returns
         if (ret - ImageBase() + 0x1000000 == 0x1f7eec8 && Core::Vkb::MoveBufferNow(destination, source, bytes)) {
             return 1;
+        }
+        if (Core::Vkb::Rb0On()) [[unlikely]] {
+            Core::Vkb::Rb0Site(4, ret - ImageBase() + 0x1000000); // RB0 census: the async context's buffer copy (FUN_02473340), its caller
         }
         (void)Core::Vkb::CopyBuffer(destination, source, bytes); // our copy in the frame stream
         return 1;
@@ -8099,6 +8297,9 @@ u64 PS4_SYSV_ABI TagAscCopyResource(u64 jcc, u64 destination, u64 source, u64 a3
         // our copy: a buffer's bytes, or a texture's first subresource (what the engine's memory copy of width x height bytes covers)
         const Core::Vkb::QueueScope queue_scope{AsyncQueueOf(jcc)}; // issue 74: the async compute context's work
         if (Rd<u32>(source, 0x124) == 1 && Rd<u32>(destination, 0x124) == 1) {
+            if (Core::Vkb::Rb0On()) [[unlikely]] {
+                Core::Vkb::Rb0Site(1, ret); // RB0 census: AsyncCopyResource's caller (as the hook receives it)
+            }
             (void)Core::Vkb::CopyBuffer(to, from, bytes);
         } else {
             (void)Core::Vkb::CopyTexture(Rd<u64>(destination, 0x10), 0, Rd<u64>(source, 0x10), 0);
@@ -8519,6 +8720,9 @@ u64 PS4_SYSV_ABI TagDmaCopy(u64 dcb, u64 destination, u64 source, u64 bytes, u64
     if (Core::Vkb::On()) {
         Core::Vkb::WorkCensus::Note("dma_copy", ret, size); // D2 census (debug)
         const Core::Vkb::QueueScope queue_scope{Core::Vkb::GraphicsQueue}; // issue 74: the device context's work
+        if (Core::Vkb::Rb0On()) [[unlikely]] {
+            Core::Vkb::Rb0Site(2, ret - ImageBase() + 0x1000000); // RB0 census: the DMA copy helper's caller
+        }
         if (size != 0 && !Core::Vkb::CopyBuffer(destination, source, size)) {
             Core::NativeSync::DmaCopy typed;
             typed.kind = Core::NativeSync::DmaCopy::Kind::MemoryToMemory;
@@ -9207,10 +9411,48 @@ u64 PS4_SYSV_ABI LightWrites(u64 object, u64 source, u64 a2, u64 a3, u64 a4, u64
     // fresh block of the frame ring (64 MB, lapped after about 50 frames) and the buffer's descriptor is pointed at the block, the way the game's UpdateSubresource does it for a dynamic constant buffer.
     static const bool light_ring = [] { const char* e = std::getenv("TLG_LIGHT_RING"); return e == nullptr || e[0] != '0'; }(); // LEGACY(light_ring): default on since 2026-11-11 (review notes A3), =0 old path
     static const u64 original = Core::GuestHooks::OriginalEntry("LightWrites");
-    if (!light_ring || original == 0 || !IsHeapPointer(object)) {
+    const bool c8_view = Core::C8::View::On(); // C8 rev3: the spot view's material version store is fed here, with or without the light ring
+    if ((!light_ring && !c8_view) || original == 0 || !IsHeapPointer(object)) {
         return 0;
     }
+    // C7e.2 E4 sizing (with /test_delay?job_times=1): the whole fill (the game's function and the ring copy below) is timed
+    struct FillTime {
+        bool on;
+        std::chrono::steady_clock::time_point t0;
+        ~FillTime() {
+            if (on) {
+                Core::TestDelay::NoteLightFill(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()));
+            }
+        }
+    } fill_time{Core::TestDelay::JobTimesOn(), Core::TestDelay::JobTimesOn() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}};
     reinterpret_cast<GuestDraw6>(original)(object, source, a2, a3, a4, a5);
+    if (c8_view) {
+        // C8 rev3 (native plan/c8/c8t-spot-publication.md §2): the producer event of the material constants: each group's ring entry the fill just wrote
+        // (index = object + 0x440 after its increment), its bytes (buffer + 0x30, ByteWidth + 0x180), into the version store with the current epoch
+        Guarded([&]() -> u64 {
+            const u32 index = Rd<u32>(object, 0x440);
+            const u64 second = Rd<u64>(source, 0x40);
+            const bool has_second = second != 0 && Rd<u64>(second, 0x58) != 0;
+            for (u32 group = 0; group < 2 && index < 3; ++group) {
+                if (group == 1 && !has_second) {
+                    continue;
+                }
+                const u64 buffer = Rd<u64>(object, (group == 0 ? 0xc0ull : 0x2d0ull) + index * 0xb0ull);
+                if (!IsHeapPointer(buffer)) {
+                    continue;
+                }
+                const u64 memory = Rd<u64>(buffer, 0x30);
+                const u32 size = Rd<u32>(buffer, 0x180);
+                if (memory != 0 && size != 0 && size <= 0x1000) {
+                    Core::C8::View::NoteMaterialConstants(object, group, index, buffer, reinterpret_cast<const void*>(memory), size);
+                }
+            }
+            return 0;
+        });
+        if (!light_ring) {
+            return 0x8000000000000000ull; // (the game's fill ran here; the old path has no ring copy)
+        }
+    }
     Guarded([&]() -> u64 {
         const u64 holder = Rd<u64>(ImageBase() + 0x6b03558 - 0x1000000, 0);
         const u64 allocator = holder != 0 ? Rd<u64>(holder, 0x10238) : 0;
@@ -9277,6 +9519,7 @@ std::array<FrameEntry, 8> frames{};
 std::map<std::string, u64> by_path;
 u64 registrations = 0, late = 0, last_alt = ~0ull, begins = 0, begins_alt = 0, begins_current = 0, last_begin_frame = 0, begin_frame_changes = 0;
 std::map<u64, u32> late_logged; ///< per producer, the late registrations logged in full (20 each)
+thread_local u64 t_task_vtable = 0; ///< the vtable (Ghidra address) of the task object whose job last started on this thread (K2TaskObject)
 std::atomic<u32> last_event{0}; ///< the last of: 1 AnimationTick started, 2 query frame data reset, 3 its BeginRecording
 std::map<std::string, u64> trico_after; ///< Trico registrations by the last event before them
 std::atomic<u64> trico_regs{0};
@@ -9361,9 +9604,37 @@ void Registered(char table, u64 table_base, u64 group, u64 ret) {
     const char* path = frame == current ? "current" : frame == alt ? "alternate" : "other";
     FrameEntry& e = Entry(frame);
     const u64 producer = ret - ImageBase() + 0x1000000;
+    // a caller outside the game's code is the port's own native code: named by its symbol and offset (dladdr), not as a wrong guest address
+    std::string who = fmt::format("{:#x}", producer);
+#ifndef _WIN32
+    if (ret - ImageBase() >= 0x2000000) {
+        Dl_info info{};
+        if (dladdr(reinterpret_cast<void*>(ret), &info) != 0 && info.dli_sname != nullptr) {
+            who = fmt::format("{}+{:#x}", info.dli_sname, ret - reinterpret_cast<u64>(info.dli_saddr));
+        } else if (info.dli_fbase != nullptr) {
+            who = fmt::format("host+{:#x}", ret - reinterpret_cast<u64>(info.dli_fbase));
+        }
+    }
+#endif
     ++registrations;
     ++e.regs;
-    ++by_path[fmt::format("{} {:#x} {}{}", table, producer, path, e.begins_since_reset != 0 ? " LATE" : "")];
+    static const char* const event_names[] = {"-", "after AnimationTick start", "after reset", "after BeginRecording"};
+    const u32 last_ev = last_event.load(std::memory_order_relaxed);
+    ++by_path[fmt::format("{} {} {}{} ({}{}{})", table, who, path, e.begins_since_reset != 0 ? " LATE" : "", event_names[last_ev < 4 ? last_ev : 0],
+                          Core::NativePhysicsDelay::InDelayAnimPost() ? ", in DelayAnimPostPhysicsTick" : "",
+                          ret - ImageBase() >= 0x2000000 ? [&] {
+                              // the job's extension: its sync word (+ 0x8c), flags (+ 0x4c) and whether the query lock list (slot 19 + 0x58) holds it
+                              const u64 x = t_job_ext;
+                              if (!IsHeapPointer(x)) {
+                                  return fmt::format(", task vt {:#x}, no ext", t_task_vtable);
+                              }
+                              const u64 slot19 = Rd<u64>(Rd<u64>(ImageBase() + 0x6832568 - 0x1000000, 0), 0x98);
+                              bool listed = false;
+                              for (u32 i = 0; IsHeapPointer(slot19) && i < Rd<u32>(slot19, 0x60) && i < 64; ++i) {
+                                  listed |= Rd<u64>(Rd<u64>(slot19, 0x58), i * 8) == x;
+                              }
+                              return fmt::format(", task vt {:#x}, ext +0x8c {} +0x4c&0x42 {:#x} listed {}", t_task_vtable, Rd<u32>(x, 0x8c), Rd<u32>(x, 0x4c) & 0x42, listed);
+                          }() : std::string{})];
     if (e.begins_since_reset != 0 && late_logged[producer]++ < 20) {
         TLG_LOG(CP, Warn, "K2 census: LATE registration table {} producer {:#x} into {} frame data {:#x} (state {}, begins since its reset {}, group active {}), switch bit {}",
                 table, producer, path, frame, Rd<u32>(frame, 0x31ef8), e.begins_since_reset,
@@ -9371,6 +9642,18 @@ void Registered(char table, u64 table_base, u64 group, u64 ret) {
     }
     if (e.begins_since_reset != 0) {
         ++late;
+    }
+    if (table == 'C' && ret - ImageBase() >= 0x2000000 && Core::NativePhysicsDelay::InDelayAnimPost() == false && t_task_vtable == 0x26d54b8) {
+        // the port's Trico post-physics step (NativePhysicsTrico::AnimPost) in an AnimationTick job: the item query producer (K2 census, 2026-12-14)
+        static std::atomic<u64> native_trico{0};
+        if (trico_ext.load(std::memory_order_relaxed) == 0 && t_job_ext != 0) {
+            trico_ext.store(t_job_ext, std::memory_order_relaxed);
+        }
+        static const u64 trace_at = [] { const char* e = std::getenv("TLG_K2_TRACE_AT"); return e != nullptr ? std::strtoull(e, nullptr, 10) : 3000ull; }();
+        if (native_trico.fetch_add(1, std::memory_order_relaxed) == trace_at) {
+            trace_left.store(1500, std::memory_order_relaxed);
+        }
+        Trace(e.begins_since_reset != 0 ? "Trico item registration LATE (lock word)" : "Trico item registration (lock word)", IsHeapPointer(t_job_ext) ? Rd<u32>(t_job_ext, 0x8c) : 0xdead);
     }
     if (producer == 0x17d57e1) {
         if (trico_ext.load(std::memory_order_relaxed) == 0 && t_job_ext != 0) {
@@ -9702,7 +9985,7 @@ void AfterListCleared(u64 slot19) {
 
 /// Mid hook at 012532a0 in DelayPrepareTick, right after 017287c0 cleared the query lock list (r12 = slot 19): K2 lock list (default)
 u64 PS4_SYSV_ABI LockListRefill(Core::GuestHooks::MidContext* c) {
-    Guarded([&]() -> u64 { Core::NativeSystems::Sr2EdgeCycle(); return 0; });
+    Guarded([&]() -> u64 { Core::NativeSystems::Sr2EdgeCycle(); return 0; }); // SR2 edge (default off)
     if (LockList::On() && IsHeapPointer(c->r12)) {
         Guarded([&]() -> u64 { LockList::AfterListCleared(c->r12); return 0; });
     }
@@ -10073,6 +10356,13 @@ u64 PS4_SYSV_ABI QueryCarryAfterReset(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
 
 /// Mid hook right after the scheduler ran a job's callback (01e4bb59, r12 = the job): the end of an AnimationTick module job (callback 01caa310, its object at job + 0x40)
 u64 PS4_SYSV_ABI AnimJobDone(Core::GuestHooks::MidContext* c) {
+    if (K2Census::On() && K2Census::t_job_ext != 0) {
+        if (K2Census::t_job_ext == K2Census::trico_ext.load(std::memory_order_relaxed)) {
+            K2Census::Trace("Trico's job done (lock word)", Rd<u32>(K2Census::t_job_ext, 0x8c));
+        }
+        K2Census::t_job_ext = 0;
+        K2Census::t_task_vtable = 0;
+    }
     if (LockList::On()) {
         LockList::t_ext = 0; // a job ended on this thread
     }
@@ -10143,6 +10433,9 @@ u64 PS4_SYSV_ABI AnimQueryRecording(Core::GuestHooks::MidContext* c) {
 }
 
 u64 PS4_SYSV_ABI K2TaskObject(Core::GuestHooks::MidContext* c) {
+    if (K2Census::On()) {
+        K2Census::t_task_vtable = IsHeapPointer(c->rdi) ? Rd<u64>(c->rdi, 0) - ImageBase() + 0x1000000 : 0; // diagnostics: the class of the task object this job runs
+    }
     if (LockList::On() && IsHeapPointer(c->rdi) && Rd<u64>(c->rdi, 0) - ImageBase() + 0x1000000 == 0x26d54b8) {
         LockList::t_ext = c->rdi;
     }
@@ -10185,6 +10478,7 @@ u64 PS4_SYSV_ABI K2TaskObject(Core::GuestHooks::MidContext* c) {
     return 0;
 }
 
+std::atomic<bool> wait_render_skip_seen{false}; ///< C8 JS leaves: WaitRenderChain's skip has run (see WaitRenderSkipSeen)
 /// Mid hook at the entry of RenderDev::WaitRender (01c4efb0, device vtable 026e6e68 + 0x48: waits once on s_condWaitRender while the render thread's busy flag
 /// DAT_0689eed5 is set, i.e. until ps4render has finished recording the frame it took). Debug census (TLG_VKB_WAITRENDER_CENSUS=1, issue 1 / fix A cost):
 /// the call chain (return address, then the rbp chain) of every call, counted per chain, with how many calls found the render busy (those block).
@@ -10193,6 +10487,9 @@ u64 PS4_SYSV_ABI WaitRenderChain(Core::GuestHooks::MidContext* c) {
     // (ps4render pinned to core 0, workers 0-3 share cores 0-3); no data is guarded. The wait returns at once (continues at the lone `ret` at 01c4efa0). TLG_LEGACY_WORKER_WAITRENDER=1: the engine's wait.
     static const bool skip = [] { const char* e = std::getenv("TLG_LEGACY_WORKER_WAITRENDER"); return e == nullptr || e[0] != '1'; }();
     if (skip) {
+        if (!wait_render_skip_seen.load(std::memory_order_relaxed)) {
+            wait_render_skip_seen.store(true, std::memory_order_relaxed); // (C8 JS leaves: the port's worker loop may leave the call out)
+        }
         return ImageBase() + 0x1c4efa0 - 0x1000000;
     }
     static const bool on = [] { const char* e = std::getenv("TLG_VKB_WAITRENDER_CENSUS"); return e != nullptr && e[0] == '1'; }();
@@ -10650,6 +10947,9 @@ void InstallUnmapSlot() {
 
 u64 PS4_SYSV_ABI TagMap(u64 ctx, u64 resource, u64 subresource, u64 type, u64 a4, u64 size, u64 ret, u64 caller_rsp) {
     static const bool map_census = [] { const char* e = std::getenv("TLG_VKB_MAP_CENSUS"); return e != nullptr && e[0] == '1'; }();
+    if (type == 1 && Core::Vkb::On() && Core::Vkb::Rb0On() && ctx != 0 && IsHeapPointer(resource) && (resource & 7) == 0 && Rd<u32>(resource, 0x124) == 1) [[unlikely]] {
+        Core::Vkb::Rb0MapRead(Rd<u64>(resource, 0x30), Rd<u32>(resource, 0x180), ret - ImageBase() + 0x1000000); // RB0 census: the engine's Map READ of a buffer
+    }
     if (type == 1 && Core::Vkb::On() && Core::Vkb::R3dTraceSize() != 0 && ctx != 0 && IsHeapPointer(resource) && (resource & 7) == 0 && Rd<u32>(resource, 0x124) == 1) {
         Core::Vkb::R3dTraceMapRead(Rd<u64>(resource, 0x30), Rd<u32>(resource, 0x180), ret - ImageBase() + 0x1000000); // debug R3d trace
     }
@@ -10965,27 +11265,29 @@ bool ExecEligibleAsc(u64 seq, u64 caller) {
 /// What the game's PrepareDispatch of the compute context and the constant update engine flush leave in the engine's
 /// objects besides command packets: last-use stamps, the two fields of a buffer view the engine rewrites, the append /
 /// consume counter range and the constant buffer cache.
-void AscSideEffects(u64 jcc, u64 x, u64 y, u64 z) {
+/// C8 async: the context's words are written into `jcc` (a private copy in a dry run); every engine object's word goes through `object_write(address, value)`.
+template <typename W>
+void AscSideEffectsCore(u64 jcc, u64 x, u64 y, u64 z, W&& object_write) {
     const u64 cs_obj = Rd<u64>(jcc, 0x1d10);
     const u64 offs = cs_obj + 0x130;
     const u32 stamp = Rd<u32>(jcc, 0x22fc);
-    Wr<u32>(cs_obj, 0x2c, stamp);
+    object_write(cs_obj + 0x2c, stamp);
     for (u32 mask = Rd<u32>(cs_obj, 0xe0), index = 0; mask != 0; mask >>= 1, ++index) {
         if ((mask & 1) != 0) {
             const u64 buffer = Rd<u64>(jcc, 0x21f8 + index * 8);
             Wr<u64>(jcc, 0x2278 + index * 8, Rd<u64>(buffer, 0x160));
-            Wr<u32>(buffer, 0x2c, stamp);
+            object_write(buffer + 0x2c, stamp);
         }
     }
     for (u32 mask = Rd<u32>(cs_obj, 0xf0), index = 0; mask != 0; mask >>= 1, ++index) {
         if ((mask & 1) != 0) {
             const u64 view = Rd<u64>(jcc, 0x1d18 + index * 8);
             if (const u32 kind = Rd<u32>(view, 0x44); kind == 0xb || kind == 1) {
-                Wr<u32>(view, 0x84, (Rd<u32>(view, 0x84) & 0xc7ffffffu) | 0x18000000u);
-                Wr<u32>(view, 0x7c, (Rd<u32>(view, 0x7c) & 0xffff0fffu) | 0xb000u);
+                object_write(view + 0x84, (Rd<u32>(view, 0x84) & 0xc7ffffffu) | 0x18000000u);
+                object_write(view + 0x7c, (Rd<u32>(view, 0x7c) & 0xffff0fffu) | 0xb000u);
             }
-            Wr<u32>(view, 0x2c, stamp);
-            Wr<u32>(Rd<u64>(view, 0x30), 0x2c, stamp);
+            object_write(view + 0x2c, stamp);
+            object_write(Rd<u64>(view, 0x30) + 0x2c, stamp);
         }
     }
     for (u32 mask = Rd<u32>(cs_obj, 0x100), index = 0; mask != 0; mask >>= 1, ++index) {
@@ -10993,16 +11295,19 @@ void AscSideEffects(u64 jcc, u64 x, u64 y, u64 z) {
             const u64 view = Rd<u64>(jcc, 0x2118 + index * 8);
             if (Rd<u32>(view, 0x44) == 1 && (Rd<u8>(view, 0x50) & 2) != 0) {
                 Wr<u32>(jcc, 0x2158 + index * 4, 0xffffffffu);
-                Wr<u32>(view, 0x84, index);
+                object_write(view + 0x84, index);
                 if (Rd<u8>(offs, 0xd) != 0xff) {
                     Wr<u32>(jcc, 0x1940, Rd<u32>(jcc, 0x22f8) << 16 | 0x10);
                 }
             }
-            Wr<u32>(Rd<u64>(view, 0x30), 0x2c, stamp);
+            object_write(Rd<u64>(view, 0x30) + 0x2c, stamp);
         }
     }
     Wr<u32>(jcc, 0x34, Rd<u32>(jcc, 0x34) + 1);
     Wr<u32>(jcc, 0x3c, Rd<u32>(jcc, 0x3c) + static_cast<u32>(x) * static_cast<u32>(y) * static_cast<u32>(z));
+}
+void AscSideEffects(u64 jcc, u64 x, u64 y, u64 z) {
+    AscSideEffectsCore(jcc, x, y, z, [](u64 address, u32 value) { Wr<u32>(address, 0, value); });
 }
 
 /// Dispatch of the async compute context: PrepareDispatch, the constant update engine flush and the dispatch packet.
@@ -13268,6 +13573,9 @@ u64 FindHandler(const std::string& name) {
     if (const u64 h = NativePhysicsDelay::FindHandler(name.c_str()); h != 0) { // A15 delayed tasks
         return h;
     }
+    if (const u64 h = Core::GraphCensus::FindHandler(name.c_str()); h != 0) { // redesign stage 2b
+        return h;
+    }
     if (const u64 h = NativePhysicsTrico::FindHandler(name.c_str()); h != 0) { // A15 Trico
         return h;
     }
@@ -13357,6 +13665,15 @@ u64 FindHandler(const std::string& name) {
     }
     if (name == "render_scene_s20") { // A6b (engine ownership plan)
         return reinterpret_cast<u64>(&NativeRenderScene::TemporalResolve);
+    }
+    if (name == "particle_sim_tail") { // C8p (native plan/c8/c8p-particle-sim-tail-contract.md)
+        return reinterpret_cast<u64>(&NativeRenderScene::ParticleSimTail);
+    }
+    if (name == "electricity_tail") { // C8o-b (native plan/c8/c8o-item-callbacks-contract.md)
+        return reinterpret_cast<u64>(&NativeRenderScene::ElectricityTail);
+    }
+    if (name == "electricity_tail_end") { // C8o-b
+        return reinterpret_cast<u64>(&NativeRenderScene::ElectricityTailEnd);
     }
     if (name == "render_scene_s21") { // A6b (engine ownership plan)
         return reinterpret_cast<u64>(&NativeRenderScene::LateCallbacks);
@@ -15107,20 +15424,95 @@ void IssueInlineAutoDraw(u64 ctx, u32 count, u64 site_ghidra) {
 void BuildUserLayout(u64 ctx, u32 stage, u64 shader, u32 inputs_offset, bool tags, UserLayout& out) {
     BuildUserLayoutImpl(ctx, stage, shader, inputs_offset, tags, out);
 }
+void BuildUserLayoutFrom(const SlotReader& reader, u32 stage, u64 shader, u32 inputs_offset, bool tags, UserLayout& out) {
+    BuildUserLayoutWith(FnLayoutReader{reader, stage}, stage, shader, inputs_offset, tags, out);
+}
+std::array<u64, 2> UsedSlotsOf(u64 shader, u32 type) {
+    return EngineUsedSlots(shader + 0x30, type);
+}
 void BuildAsyncLayout(u64 jcc, bool tags, UserLayout& out) {
-    BuildAsyncLayoutImpl(jcc, tags, out);
+    const AsyncLayoutInputs in{.shader = Rd<u64>(jcc, 0x1d10),
+                               .staging = reinterpret_cast<const u32*>(jcc + 0x138),
+                               .staging_dwords = 0x600,
+                               .counter_range = Rd<u32>(jcc, 0x1940),
+                               .gds_base = Rd<u32>(jcc, 0x22f8),
+                               .immediate = Rd<u32>(jcc, 0x1944),
+                               .global_table = Rd<u64>(jcc, 0x118),
+                               .slot = &AsyncCtxSlot,
+                               .self = &jcc};
+    BuildAsyncLayoutImpl(in, tags, out);
+}
+void BuildAsyncLayoutFrom(const AsyncLayoutInputs& in, bool tags, UserLayout& out) {
+    BuildAsyncLayoutImpl(in, tags, out);
+}
+u32 AsyncContextQueue(u64 jcc) {
+    return AsyncQueueOf(jcc);
+}
+void AsyncContextEffects(u64 jcc, u32 x, u32 y, u32 z, bool write_objects, std::vector<std::pair<u64, u32>>* object_writes) {
+    AscSideEffectsCore(jcc, x, y, z, [&](u64 address, u32 value) {
+        if (object_writes != nullptr) {
+            object_writes->push_back({address, value});
+        }
+        if (write_objects) {
+            Wr<u32>(address, 0, value);
+        }
+    });
 }
 const VkbVulkan::FixedState* FixedStateOf(u64 ctx) {
     return Fixed::Build(ctx, ResolveDevice());
 }
-bool VertexElementOf(u64 ctx, u32 element_index, VertexElement& out) {
-    const u64 layout = Rd<u64>(ctx, Ctx::InputLayout);
+const VkbVulkan::FixedState* FixedStateFrom(const FixedInputs& in, std::array<u64, 24>* key) {
+    return Fixed::BuildFrom(in, ResolveDevice(), key, false);
+}
+const VkbVulkan::FixedState* FixedStateOf(u64 ctx, std::array<u64, 24>* key) {
+    return Fixed::BuildFrom(Fixed::Gather(ctx), ResolveDevice(), key, false);
+}
+u64 ThreadCapturedDraws() {
+    return Vkb::t_captured_draws;
+}
+void FlushPendingMaps() {
+    TakePendingDynamicMap();
+}
+void DrawContextEffects(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3, bool stamp_objects, std::vector<u64>* stamped) {
+    ExecSideEffectsCore(ctx, kind, a1, a2, a3, [&](u64 object, u32 stamp) {
+        if (stamped != nullptr) {
+            stamped->push_back(object);
+        }
+        if (stamp_objects) {
+            Wr<u32>(object, 0x2c, stamp);
+        }
+    });
+}
+void TargetSideEffects(u32 rtv_count, const u64* rtv, u64 dsv, u32 stamp) {
+    TargetEffectsOf(stamp, std::min<u32>(rtv_count, 7), rtv, dsv);
+}
+void DispatchContextEffects(u64 ctx, u32 x, u32 y, u32 z, bool indirect, bool write_objects, std::vector<std::pair<u64, u32>>* object_writes) {
+    if (Rd<u64>(ctx, 0x4670) != 0) {
+        ComputeSideEffectsCore(ctx, [&](u64 address, u32 value) {
+            if (object_writes != nullptr) {
+                object_writes->push_back({address, value});
+            }
+            if (write_objects) {
+                Wr<u32>(address, 0, value);
+            }
+        });
+    }
+    Wr<u32>(ctx, 0x34, Rd<u32>(ctx, 0x34) + 1);
+    if (!indirect) {
+        Wr<u32>(ctx, 0x3c, Rd<u32>(ctx, 0x3c) + x * y * z);
+    }
+}
+namespace {
+/// VertexElementOf's computation over a source of the vertex buffer table: `src.Buffer(slot)`, `src.Offset(slot)`, `src.Stride(slot)`, read in the order the
+/// context version always read them
+template <typename Src>
+bool VertexElementCore(u64 layout, u32 element_index, const Src& src, VertexElement& out) {
     if (layout == 0 || element_index >= Rd<u32>(layout, Layout::ElementCount) || element_index >= 32) {
         return false;
     }
     const u64 element = layout + Layout::Elements + element_index * Layout::ElementStride;
     const u32 vertex_slot = Rd<u32>(element, 8);
-    const u64 buffer = vertex_slot < 32 ? Rd<u64>(ctx, Ctx::VertexBufferSlots + vertex_slot * 8) : 0;
+    const u64 buffer = vertex_slot < 32 ? src.Buffer(vertex_slot) : 0;
     if (buffer == 0 || !IsHeapPointer(buffer)) {
         return false;
     }
@@ -15135,21 +15527,67 @@ bool VertexElementOf(u64 ctx, u32 element_index, VertexElement& out) {
         }
     }
     const u32 word3 = (format >> 12 & 0xfff) | extra | (format & 0x700) << 4 | 0x20000000;
-    const u64 start = u64(Rd<u32>(ctx, Ctx::VertexOffsets + vertex_slot * 4)) + Rd<u32>(element, 12);
+    const u64 start = u64(src.Offset(vertex_slot)) + Rd<u32>(element, 12);
     const u64 width = Rd<u32>(buffer, 0x180);
     out.buffer = buffer;
     out.start = start;
     out.address = Rd<u64>(buffer, 0x30) + start;
     out.bytes = width > start ? width - start : 0;
-    out.stride = Rd<u32>(ctx, Ctx::VertexStrides + vertex_slot * 4);
+    out.stride = src.Stride(vertex_slot);
     out.num_format = (word3 >> 12) & 7;
     out.data_format = (word3 >> 15) & 0xf;
     return true;
+}
+struct CtxVertexSource {
+    u64 ctx;
+    u64 Buffer(u32 slot) const {
+        return Rd<u64>(ctx, Ctx::VertexBufferSlots + slot * 8);
+    }
+    u32 Offset(u32 slot) const {
+        return Rd<u32>(ctx, Ctx::VertexOffsets + slot * 4);
+    }
+    u32 Stride(u32 slot) const {
+        return Rd<u32>(ctx, Ctx::VertexStrides + slot * 4);
+    }
+};
+struct TableVertexSource {
+    const VertexSlot* slots;
+    u32 count;
+    const VertexSlot* Find(u32 slot) const {
+        for (u32 i = 0; i < count; ++i) {
+            if (slots[i].slot == slot) {
+                return &slots[i];
+            }
+        }
+        return nullptr;
+    }
+    u64 Buffer(u32 slot) const {
+        const VertexSlot* s = Find(slot);
+        return s != nullptr ? s->buffer : 0;
+    }
+    u32 Offset(u32 slot) const {
+        const VertexSlot* s = Find(slot);
+        return s != nullptr ? s->offset : 0;
+    }
+    u32 Stride(u32 slot) const {
+        const VertexSlot* s = Find(slot);
+        return s != nullptr ? s->stride : 0;
+    }
+};
+} // namespace
+bool VertexElementOf(u64 ctx, u32 element_index, VertexElement& out) {
+    return VertexElementCore(Rd<u64>(ctx, Ctx::InputLayout), element_index, CtxVertexSource{ctx}, out);
+}
+bool VertexElementFrom(u64 layout, u32 element_index, const VertexSlot* slots, u32 slot_count, VertexElement& out) {
+    return VertexElementCore(layout, element_index, TableVertexSource{slots, slot_count}, out);
 }
 
 u64 FetchObjectOf(u64 ctx, u64 vs) {
     // the fetch shader object belongs to the input layout; without a layout the game binds the shader with no fetch address
     return Rd<u64>(ctx, Ctx::InputLayout) != 0 ? Rd<u64>(vs + 0x30, 0xe0) : 0;
+}
+u64 FetchObjectFor(u64 input_layout, u64 vs) {
+    return input_layout != 0 && vs != 0 ? Rd<u64>(vs + 0x30, 0xe0) : 0;
 }
 
 VAddr ImageBase() {
@@ -15174,4 +15612,155 @@ bool GraphicsLabelFence(u64 address) {
     VkbGraphicsFence(address, 0x10, false);
     return true;
 }
+u32 FrameAllocMark() {
+    return FrameAllocMarkImpl();
+}
+bool FrameAllocIsLocked() {
+    return FrameAllocLocked();
+}
+void FrameAllocRewind(u32 mark) {
+    FrameAllocRewindImpl(mark);
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------- C8 JS leaves
+namespace {
+struct JsLeafStats {
+    std::atomic<u64> native_device{0}, native_compute{0}, engine_other{0}, engine_compute_payload{0}, engine_shape{0};
+    std::atomic<u64> verify_compared{0}, verify_ctx_differs{0}, verify_device_differs{0};
+    std::atomic<u64> wait_render_elided{0};
+    std::mutex mutex;
+    std::map<std::string, u64> first_differs;
+};
+JsLeafStats& JsLeaves() {
+    static JsLeafStats stats;
+    return stats;
+}
+template <class T>
+T JlR(u64 a) {
+    T v;
+    std::memcpy(&v, reinterpret_cast<const void*>(a), sizeof(T));
+    return v;
+}
+template <class T>
+void JlW(u64 a, T v) {
+    std::memcpy(reinterpret_cast<void*>(a), &v, sizeof(T));
+}
+u64 JlGlobal(u64 ghidra) {
+    return ImageBase() + (ghidra - 0x1000000);
+}
+void JlDiffer(const char* what, u32 code) {
+    JsLeafStats& st = JsLeaves();
+    const std::string key = fmt::format("update_subresource:{}:{:#x}", what, code);
+    std::scoped_lock lock{st.mutex};
+    if (st.first_differs.size() < 64 || st.first_differs.contains(key)) {
+        ++st.first_differs[key];
+    }
+}
+} // namespace
+
+u32 JsLeavesMode() {
+    static const u32 mode = [] { const char* e = std::getenv("TLG_C8_JS_LEAVES"); return e != nullptr && (e[0] == '1' || e[0] == '2') ? static_cast<u32>(e[0] - '0') : 0u; }();
+    return mode;
+}
+bool WaitRenderSkipSeen() {
+    return wait_render_skip_seen.load(std::memory_order_relaxed);
+}
+void NoteWaitRenderElided() {
+    JsLeaves().wait_render_elided.fetch_add(1, std::memory_order_relaxed);
+}
+
+void UpdateSubresource(u64 ctx, u64 buffer, u64 source) {
+    using Update7 = void(PS4_SYSV_ABI*)(u64, u64, u32, u64, u64, u32, u32);
+    const u64 fn = JlR<u64>(JlR<u64>(ctx) + 0xd0);
+    const auto engine = [&] { reinterpret_cast<Update7>(fn)(ctx, buffer, 0, 0, source, 0, 0); };
+    const u32 mode = JsLeavesMode();
+    if (mode == 0) {
+        engine();
+        return;
+    }
+    JsLeafStats& st = JsLeaves();
+    const bool device = fn == JlGlobal(0x02480f90), compute = fn == JlGlobal(0x024721a0);
+    if (!device && !compute) {
+        st.engine_other.fetch_add(1, std::memory_order_relaxed);
+        engine();
+        return;
+    }
+    if (compute && JlR<u8>(ctx + 0x2310) == 0) {
+        st.engine_compute_payload.fetch_add(1, std::memory_order_relaxed); // (the command buffer payload path: the engine's)
+        engine();
+        return;
+    }
+    if (buffer == 0 || !IsHeapPointer(buffer) || JlR<s32>(buffer + 0x124) != 1 || (JlR<u8>(buffer + 0x188) & 4) == 0 || JlR<u32>(buffer + 0x180) == 0) {
+        st.engine_shape.fetch_add(1, std::memory_order_relaxed);
+        engine();
+        return;
+    }
+    const u32 size = JlR<u32>(buffer + 0x180);
+    const u32 stamp = JlR<u32>(ctx + (device ? 0x47ac : 0x22fc));
+    if (mode == 1) {
+        // what the engine's buffer branch writes (0x02480f90 / 0x024721a0 with + 0x2310 set: the same sequence, read from out/eboot.elf)
+        JlW<u32>(buffer + 0x2c, stamp);
+        const u64 holder = JlR<u64>(JlGlobal(0x06b03558));
+        const u64 block = reinterpret_cast<u64(PS4_SYSV_ABI*)(u64, u64, u64)>(JlGlobal(0x02476350))(JlR<u64>(holder + 0x10238), size, 0x10);
+        std::memcpy(reinterpret_cast<void*>(block), reinterpret_cast<const void*>(source), size);
+        JlW<u32>(buffer + 0x60, static_cast<u32>(block));
+        JlW<u32>(buffer + 0x64, (static_cast<u32>(block >> 32) & 0xfffu) | 0x100000u);
+        JlW<u32>(buffer + 0x6c, 0x20077facu);
+        JlW<u32>(buffer + 0x68, (size + 0xfu) >> 4);
+        JlW<s64>(buffer + 0x160, reinterpret_cast<std::atomic<s64>*>(holder + 0x302a0)->fetch_add(1));
+        (device ? st.native_device : st.native_compute).fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    // verify: the engine's call against the leaf's expected effects (the context unchanged: the leaf writes none; the buffer as the leaf would leave it)
+    thread_local std::vector<u8> expected, ctx_copy;
+    const u32 ctx_bytes = device ? 0x13100u : 0x2318u; // (the compute context: up to its + 0x2310 flag)
+    expected.assign(reinterpret_cast<const u8*>(source), reinterpret_cast<const u8*>(source) + size);
+    ctx_copy.assign(reinterpret_cast<const u8*>(ctx), reinterpret_cast<const u8*>(ctx) + ctx_bytes);
+    const s64 version_before = JlR<s64>(buffer + 0x160);
+    engine();
+    st.verify_compared.fetch_add(1, std::memory_order_relaxed);
+    if (std::memcmp(reinterpret_cast<const void*>(ctx), ctx_copy.data(), ctx_bytes) != 0) {
+        u32 at = 0;
+        while (at + 4 <= ctx_bytes && std::memcmp(reinterpret_cast<const u8*>(ctx) + at, ctx_copy.data() + at, 4) == 0) {
+            at += 4;
+        }
+        st.verify_ctx_differs.fetch_add(1, std::memory_order_relaxed);
+        JlDiffer(device ? "device_ctx" : "compute_ctx", at);
+        return;
+    }
+    const u64 address = u64{JlR<u32>(buffer + 0x60)} | (u64{JlR<u32>(buffer + 0x64) & 0xfffu} << 32);
+    u32 code = 0;
+    if (JlR<u32>(buffer + 0x68) != (size + 0xfu) >> 4 || JlR<u32>(buffer + 0x6c) != 0x20077facu || (JlR<u32>(buffer + 0x64) & ~0xfffu) != 0x100000u) {
+        code = 2;
+    } else if (JlR<u32>(buffer + 0x2c) != stamp) {
+        code = 3;
+    } else if (JlR<s64>(buffer + 0x160) == version_before) {
+        code = 4;
+    } else if (address == 0 || std::memcmp(reinterpret_cast<const void*>(address), expected.data(), size) != 0) {
+        code = 5;
+    }
+    if (code != 0) {
+        st.verify_device_differs.fetch_add(1, std::memory_order_relaxed);
+        JlDiffer(device ? "device_buffer" : "compute_buffer", code);
+    }
+}
+
+nlohmann::json JsLeavesReport() {
+    JsLeafStats& st = JsLeaves();
+    const auto v = [](const std::atomic<u64>& a) { return a.load(std::memory_order_relaxed); };
+    nlohmann::json first = nlohmann::json::object();
+    {
+        std::scoped_lock lock{st.mutex};
+        for (const auto& [k, n] : st.first_differs) {
+            first[k] = n;
+        }
+    }
+    return {{"mode", JsLeavesMode()},
+            {"update_subresource", {{"native_device", v(st.native_device)}, {"native_compute", v(st.native_compute)}, {"engine_other_virtual", v(st.engine_other)},
+                                    {"engine_compute_payload", v(st.engine_compute_payload)}, {"engine_other_resource", v(st.engine_shape)},
+                                    {"verify_compared", v(st.verify_compared)}, {"verify_ctx_differs", v(st.verify_ctx_differs)},
+                                    {"verify_device_differs", v(st.verify_device_differs)}, {"first_differs", first}}},
+            {"wait_render", {{"skip_seen", WaitRenderSkipSeen()}, {"calls_elided", v(st.wait_render_elided)}}}};
+}
+
 } // namespace Core::NativeDraw

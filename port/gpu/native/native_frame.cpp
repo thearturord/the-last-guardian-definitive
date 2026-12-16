@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Engine ownership plan A16: see native_frame.h. Written from the engine's code read in Ghidra (no decompiler output copied).
 
+#include <thread>
 #include <chrono>
+#include <condition_variable>
+#include <ctime>
+#include "native/native_query_trace.h"
 #include <unordered_map>
 #include "native/native_intrin.h"
 
@@ -15,6 +19,7 @@
 #include <fmt/format.h>
 #include <nlohmann/json.hpp>
 
+#include "native/native_graph_census.h"
 #include "native/native_c_path.h"
 #include "native/native_draw.h"
 #include "native/native_frame.h"
@@ -71,6 +76,34 @@ constexpr u64 CreateEqueue = 0x024bf158, DeleteEqueue = 0x024bf178, AddHrTimer =
 
 std::atomic<u64> main_frames{0};
 std::atomic<u64> worker_threads{0}, worker_jobs{0}, worker_blocked{0}, worker_idles{0}, worker_exits{0};
+// CollectJob (012558a0) parks on the query label. Only back off after
+// scanning the other queues. Never hold a guest pointer across the retry.
+constexpr u64 CollectCallback = 0x01729b90;
+const bool default_query_wake = [] {
+    const char* e = std::getenv("TLG_QUERY_WAKE");
+    return e && e[0] == '1';
+}();
+std::atomic<bool> query_wake{default_query_wake};
+std::atomic<u64> collect_retries{0}, collect_cpu_ns{0}, collect_sleeps{0}, collect_woken{0};
+struct QueryWake {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::atomic<u64> address{0}, epoch{0};
+};
+QueryWake& WakeState() {
+    static auto* state = new QueryWake;
+    return *state;
+}
+u64 WorkerCpuNs() {
+#ifdef __linux__
+    timespec t{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) == 0) {
+        return static_cast<u64>(t.tv_sec) * 1'000'000'000 + t.tv_nsec;
+    }
+#endif
+    return 0;
+}
+
 /// CPU census (/test_delay?job_times=1): per job callback (job + 8) and the first word of its record (job + 0x30): runs, ns; the loop's own time
 struct JobTime {
     u64 runs = 0, ns = 0, max_ns = 0, blocked = 0;
@@ -86,9 +119,10 @@ std::unordered_map<u64, std::string> job_task_names; ///< task run function -> n
 std::atomic<bool> g_blocked_watch{false};
 std::atomic<s32> g_blocked_sleepers{0};
 std::atomic<u64> c_watch_takes{0}, c_blocked_sleeps{0}, c_watch_wakes{0};
+const bool default_job_sleep = [] { const char* e = std::getenv("TLG_JOB_BLOCKED_SLEEP"); return e != nullptr && e[0] == '1'; }();
+std::atomic<bool> job_sleep{default_job_sleep}; ///< live: /test_delay?job_sleep=0/1 (read every pass of the worker loop; both directions are safe mid-run)
 bool JobSpinLegacy() { // true = the engine's re-picking (the default)
-    static const bool on = [] { const char* e = std::getenv("TLG_JOB_BLOCKED_SLEEP"); return e == nullptr || e[0] != '1'; }();
-    return on;
+    return !job_sleep.load(std::memory_order_relaxed);
 }
 std::atomic<u64> jt_loop_ns{0}, jt_sleep_ns{0}, jt_job_ns{0}, jt_nap_ns{0}, jt_naps{0};
 thread_local bool t_jt_worker = false;
@@ -111,6 +145,11 @@ template <class... A>
 u64 CallG(u64 ghidra, A... a) {
     return reinterpret_cast<u64(PS4_SYSV_ABI*)(A...)>(Global(ghidra))(a...);
 }
+const bool default_nap_yield = [] { const char* e = std::getenv("TLG_NAP_YIELD"); return e != nullptr && e[0] == '1'; }();
+std::atomic<bool> nap_yield{default_nap_yield};
+bool NapYield() {
+    return nap_yield.load(std::memory_order_relaxed);
+}
 /// The engine's short sleep: a one-shot timer on the thread's own sleep queue (TCB - 0x28), waited with a `usec` timeout; usleep when no timer.
 void Nap(u64 tcb, s64 nsec, u32 usec) {
     const bool jt = t_jt_worker && Core::TestDelay::JobTimesOn();
@@ -125,6 +164,13 @@ void Nap(u64 tcb, s64 nsec, u32 usec) {
             }
         }
     } nap_time{jt, n0};
+    if (NapYield() && static_cast<s64>(usec) * 1000 < nsec) {
+        // C7c O2 (TEST, off: TLG_NAP_YIELD=1, live /test_delay?nap_yield=0/1): the timer (nsec) outlasts the wait's timeout (usec), so the wait
+        // returns empty after its timeout and the timer is deleted unfired. The emulated equeue spends that as a yield loop around its timer map
+        // (equeue.cpp WaitForSmallTimerImpl: one pass for a 1 us timeout); this is the same single yield without the timer bookkeeping.
+        std::this_thread::yield();
+        return;
+    }
     struct {
         s64 sec, nsec;
     } when{0, nsec};
@@ -140,6 +186,51 @@ void Nap(u64 tcb, s64 nsec, u32 usec) {
     } else {
         CallG(Usleep, u64{usec});
     }
+}
+/// C7c O1 (TEST, off: TLG_JOB_RING_PEEK=1, live /test_delay?ring_peek=0/1): a pop first compares the ring's read and write indices without the
+/// ring's spin lock and returns "empty" without locking when they are equal. A non-empty ring is popped under the lock exactly as before.
+const bool default_ring_peek = [] { const char* e = std::getenv("TLG_JOB_RING_PEEK"); return e != nullptr && e[0] == '1'; }();
+std::atomic<bool> ring_peek{default_ring_peek};
+bool RingPeek() {
+    return ring_peek.load(std::memory_order_relaxed);
+}
+/// C7 M1 (TEST, off: TLG_STATS_PERTHREAD=1, live /test_delay?stats_perthread=0/1): the hot worker counters (jobs, blocked, idles, peek skips) go to a
+/// per-thread cache line instead of shared atomics (sums are reported; both modes add to the same totals).
+const bool default_stats_pt = [] { const char* e = std::getenv("TLG_STATS_PERTHREAD"); return e != nullptr && e[0] == '1'; }();
+std::atomic<bool> stats_pt{default_stats_pt};
+struct alignas(64) PtStats {
+    std::atomic<u64> jobs{0}, blocked{0}, idles{0}, peek_skips{0};
+};
+constexpr u32 PtSlots = 64;
+PtStats pt_stats[PtSlots];
+std::atomic<u32> pt_next{0};
+alignas(64) std::atomic<u64> c_peek_skips{0};
+PtStats* MyPt() {
+    thread_local PtStats* mine = [] {
+        const u32 i = pt_next.fetch_add(1, std::memory_order_relaxed);
+        return i < PtSlots ? &pt_stats[i] : nullptr;
+    }();
+    return mine;
+}
+/// Adds to the per-thread slot (stats_perthread on and a slot left) or to the shared counter.
+void Count(std::atomic<u64> PtStats::*field, std::atomic<u64>& shared) {
+    if (stats_pt.load(std::memory_order_relaxed)) {
+        if (PtStats* p = MyPt()) {
+            (p->*field).store((p->*field).load(std::memory_order_relaxed) + 1, std::memory_order_relaxed); // single writer
+            return;
+        }
+    }
+    shared.fetch_add(1, std::memory_order_relaxed);
+}
+u64 PtSum(std::atomic<u64> PtStats::*field) {
+    u64 sum = 0;
+    for (const PtStats& p : pt_stats) {
+        sum += (p.*field).load(std::memory_order_relaxed);
+    }
+    return sum;
+}
+void CountPeekSkip() {
+    Count(&PtStats::peek_skips, c_peek_skips);
 }
 /// One of the job system's job rings: entries at + 0, size (a power of two) + 8, read + 0xc, write + 0x10, spin lock + 0x14.
 struct Ring {
@@ -157,6 +248,11 @@ struct Ring {
         Lock().compare_exchange_strong(held, 0);
     }
     bool Pop(u64 tcb, u64& job) const {
+        if (RingPeek() && std::atomic_ref<u32>(*reinterpret_cast<u32*>(base + 0xc)).load(std::memory_order_acquire) ==
+                              std::atomic_ref<u32>(*reinterpret_cast<u32*>(base + 0x10)).load(std::memory_order_acquire)) {
+            CountPeekSkip();
+            return false; // empty at this read: the locked check would have found it empty too unless a push landed in between (the same race as before)
+        }
         Acquire(tcb);
         const u32 read = R<u32>(base + 0xc);
         const bool got = read != R<u32>(base + 0x10);
@@ -169,6 +265,38 @@ struct Ring {
     }
 };
 } // namespace
+
+u64 MainFrameCount() {
+    return main_frames.load(std::memory_order_relaxed);
+}
+
+void SetJobSleep(bool enabled, bool reset) {
+    job_sleep.store(reset ? default_job_sleep : enabled);
+}
+void SetRingPeek(bool enabled) {
+    ring_peek.store(enabled);
+}
+void SetNapYield(bool enabled) {
+    nap_yield.store(enabled);
+}
+void SetStatsPerThread(bool enabled) {
+    stats_pt.store(enabled);
+}
+void SetQueryWake(bool enabled, bool reset) {
+    query_wake.store(reset ? default_query_wake : enabled);
+}
+
+void NotifyQueryLabel(u64 address) {
+    if (!query_wake || !address || WakeState().address.load() != address) {
+        return;
+    }
+    auto& w = WakeState();
+    {
+        std::lock_guard lock{w.mutex};
+        ++w.epoch;
+    }
+    w.changed.notify_all();
+}
 
 u64 PS4_SYSV_ABI TaskGraphRun(u64 manager, u64 flag_a, u64 flag_b, u64, u64, u64, u64, u64) {
     if (LegacyOn()) {
@@ -254,6 +382,21 @@ u64 PS4_SYSV_ABI WorkerMain(u64 start, u64, u64, u64, u64, u64, u64, u64) {
     awake.fetch_add(1);
     worker_threads.fetch_add(1, std::memory_order_relaxed);
     const Ring main_ring{system + 0x160}, second{system + 0x148}, third{system + 0x178}, blocked{system + 0x190};
+    const bool trace_queries = QueryTrace::On();
+    u64 retry_start = 0, retries = 0, epoch = 0;
+    bool parked_collect = false;
+    // Charge contiguous retry runs, including empty scans. End the span
+    // before running any job or sleeping on the ordinary idle semaphore.
+    const auto finish_retries = [&] {
+        if (retries) {
+            const u64 end = WorkerCpuNs();
+            if (retry_start && end >= retry_start) {
+                collect_cpu_ns.fetch_add(end - retry_start, std::memory_order_relaxed);
+            }
+            collect_retries.fetch_add(retries, std::memory_order_relaxed);
+            retries = 0;
+        }
+    };
     bool take_blocked = true;
     bool watching = false; // this worker is the blocked-job watcher
     const auto blocked_left = [&] { return static_cast<s32>(R<u32>(blocked.base + 0x10) - R<u32>(blocked.base + 0xc)); }; // a racy read: a hint only
@@ -302,7 +445,14 @@ u64 PS4_SYSV_ABI WorkerMain(u64 start, u64, u64, u64, u64, u64, u64, u64) {
             }
         } else if (kind == 1) {
             const u64 object = R<u64>(R<u64>(Global(App)) + 0x48);
-            reinterpret_cast<void(PS4_SYSV_ABI*)(u64)>(Virtual(object, 0x48))(object);
+            // C8 JS leaves (TLG_C8_JS_LEAVES=1): the device's WaitRender (virtual + 0x48 = 0x01c4efb0) returns at once under its default skip hook
+            // (WaitRenderChain: a jump to its lone `ret`, nothing else): once that skip has been seen, the call is left out (the census row 01c4efb0)
+            const u64 wait = Virtual(object, 0x48);
+            if (Core::NativeDraw::JsLeavesMode() == 1 && wait == Global(0x01c4efb0) && Core::NativeDraw::WaitRenderSkipSeen()) {
+                Core::NativeDraw::NoteWaitRenderElided();
+            } else {
+                reinterpret_cast<void(PS4_SYSV_ABI*)(u64)>(wait)(object);
+            }
         }
         u64 job = 0;
         bool got = kind < 6 && main_ring.Pop(tcb, job);
@@ -311,7 +461,21 @@ u64 PS4_SYSV_ABI WorkerMain(u64 start, u64, u64, u64, u64, u64, u64, u64) {
         }
         if (got) {
             const u64 sync = R<u64>(job + 0x18);
+            const bool wake_enabled = query_wake.load(std::memory_order_relaxed);
+            const bool collect = sync && (trace_queries || wake_enabled) && R<u64>(job + 8) == Global(CollectCallback);
+            if (wake_enabled && collect) {
+                auto& w = WakeState();
+                w.address.store(sync);
+                epoch = w.epoch.load();
+            }
+            if (!collect) {
+                finish_retries();
+            }
             if (sync != 0 && (R<u32>(sync) & R<u32>(job + 0x20)) != 0) { // still waiting on its sync word: parked on the blocked ring
+                parked_collect = wake_enabled && collect;
+                if (trace_queries && collect && retries++ == 0) {
+                    retry_start = WorkerCpuNs();
+                }
                 blocked.Acquire(tcb);
                 const u32 write = R<u32>(blocked.base + 0x10), size = R<u32>(blocked.base + 8);
                 if (static_cast<s32>(write - R<u32>(blocked.base + 0xc)) < static_cast<s32>(size)) {
@@ -320,11 +484,15 @@ u64 PS4_SYSV_ABI WorkerMain(u64 start, u64, u64, u64, u64, u64, u64, u64) {
                 }
                 blocked.ReleaseLock();
                 take_blocked = false;
-                worker_blocked.fetch_add(1, std::memory_order_relaxed);
+                Count(&PtStats::blocked, worker_blocked);
                 if (jt) {
                     JtNote(R<u64>(job + 8), R<u64>(job + 0x30), 0, true);
                 }
                 continue;
+            }
+            finish_retries();
+            if (trace_queries && collect) {
+                QueryTrace::NoteCollectRun(job);
             }
             leave_watch();
             W<u64>(tcb - 0x40, 0);
@@ -349,8 +517,9 @@ u64 PS4_SYSV_ABI WorkerMain(u64 start, u64, u64, u64, u64, u64, u64, u64) {
                     JtNote(jt_cb, jt_word, dt, false);
                 }
             }
-            worker_jobs.fetch_add(1, std::memory_order_relaxed);
+            Count(&PtStats::jobs, worker_jobs);
         } else if (take_blocked) { // nothing to do: asleep until work is posted
+            finish_retries();
             leave_watch();
             awake.fetch_sub(1);
             CallG(SignalSema, R<u64>(system + 0x1b0), u64{1});
@@ -360,7 +529,16 @@ u64 PS4_SYSV_ABI WorkerMain(u64 start, u64, u64, u64, u64, u64, u64, u64) {
                 jt_sleep_ns.fetch_add(JtNow() - s0, std::memory_order_relaxed);
             }
             awake.fetch_add(1);
-            worker_idles.fetch_add(1, std::memory_order_relaxed);
+            Count(&PtStats::idles, worker_idles);
+        } else if (query_wake && parked_collect && blocked_left() == 1 && JobSpinLegacy()) {
+            // A notification only prompts another normal ring scan. Bound the
+            // wait for new work, cancellation, label reuse or alternate writers.
+            auto& w = WakeState();
+            std::unique_lock lock{w.mutex};
+            ++collect_sleeps;
+            if (w.changed.wait_for(lock, std::chrono::microseconds(200), [&] { return w.epoch.load() != epoch; })) {
+                ++collect_woken;
+            }
         } else if (!JobSpinLegacy()) { // this pass parked a job and found nothing else: only parked jobs are left
             bool free = false;
             if (watching || g_blocked_watch.compare_exchange_strong(free, true, std::memory_order_acq_rel)) {
@@ -737,17 +915,20 @@ u64 PS4_SYSV_ABI JobRun(u64 system, u64 job, u64, u64, u64, u64, u64, u64) {
         return (1ull << 63) | result;
     }
     const u64 owner = R<u64>(job);
+    Core::GraphCensus::OnJobStart(owner); // stage 2b census (off unless TLG_GRAPH_CENSUS=1)
     const u64 previous = R<u64>(tcb - 0x18);
     W<u64>(tcb - 0x18, owner);
     using Body = void(PS4_SYSV_ABI*)(u64);
     if ((R<u8>(job + 0x24) & 0x40) == 0) {
         reinterpret_cast<Body>(R<u64>(job + 8))(job + 0x30);
+        Core::GraphCensus::OnBodyStart(owner);
         reinterpret_cast<Body>(R<u64>(R<u64>(job + 0x30)))(job + 0x30);
     } else {
         s32 priority = 0;
         CallG(GetPrio, CallG(PthreadSelf), reinterpret_cast<u64>(&priority));
         CallG(SetPrio, CallG(PthreadSelf), static_cast<u64>(static_cast<u32>(priority - 1)));
         reinterpret_cast<Body>(R<u64>(job + 8))(job + 0x30);
+        Core::GraphCensus::OnBodyStart(owner);
         reinterpret_cast<Body>(R<u64>(R<u64>(job + 0x30)))(job + 0x30);
         CallG(SetPrio, CallG(PthreadSelf), static_cast<u64>(static_cast<u32>(priority)));
         job_runs_raised.fetch_add(1, std::memory_order_relaxed);
@@ -766,6 +947,7 @@ u64 PS4_SYSV_ABI JobRun(u64 system, u64 job, u64, u64, u64, u64, u64, u64) {
     u64 result = 0;
     if (owner != 0) {
         CallG(NodeSignal, owner + 0x58);
+        Core::GraphCensus::OnJobEnd(owner);
         result = R<s32>(owner + 0x78) > 0 ? 0 : 1;
     }
     job_runs.fetch_add(1, std::memory_order_relaxed);
@@ -1404,9 +1586,10 @@ nlohmann::json Report() {
                       {"submit_skipped", job_submit_skipped.load()}, {"runs", job_runs.load()}, {"runs_raised", job_runs_raised.load()},
                       {"pool_waits", job_pool_waits.load()}, {"verify", VerifyOn("jobs")}, {"verify_same", jv_same.load()}, {"verify_differ", jv_differ.load()},
                       {"verify_first", [] { std::scoped_lock lock(jv_lock); return jv_first; }()}}},
-            {"workers", {{"threads", worker_threads.load()}, {"jobs", worker_jobs.load()}, {"blocked", worker_blocked.load()}, {"idles", worker_idles.load()},
+            {"workers", {{"query_wake", query_wake.load()}, {"collect_retries", collect_retries.load()}, {"collect_cpu_ns", collect_cpu_ns.load()},
+                         {"collect_sleeps", collect_sleeps.load()}, {"collect_woken", collect_woken.load()}, {"threads", worker_threads.load()}, {"jobs", worker_jobs.load() + PtSum(&PtStats::jobs)}, {"blocked", worker_blocked.load() + PtSum(&PtStats::blocked)}, {"idles", worker_idles.load() + PtSum(&PtStats::idles)},
                          {"exits", worker_exits.load()}, {"watch_takes", c_watch_takes.load()}, {"blocked_sleeps", c_blocked_sleeps.load()},
-                         {"watch_wakes", c_watch_wakes.load()}, {"legacy_spin", JobSpinLegacy()}}},
+                         {"watch_wakes", c_watch_wakes.load()}, {"legacy_spin", JobSpinLegacy()}, {"ring_peek", RingPeek()}, {"peek_skips", c_peek_skips.load() + PtSum(&PtStats::peek_skips)}, {"stats_perthread", stats_pt.load()}, {"nap_yield", NapYield()}, {"naps", jt_naps.load()}}},
             {"job_times", [] {
                  std::scoped_lock lock{job_time_lock};
                  nlohmann::json list = nlohmann::json::array();

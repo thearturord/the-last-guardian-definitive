@@ -3,6 +3,7 @@
 
 #include <string>
 
+#include <nlohmann/json_fwd.hpp>
 #include "common/types.h"
 
 /// Sensitivity test switches (skill perf-leads, 2026-12-01; causal profiling in the style of Coz). Each adds a fixed amount of work to ONE part of the frame:
@@ -40,6 +41,9 @@ void AtTaskStart(u32 id);
 /// K2 (design review 2026-12-01): /test_delay?no_capture=1 makes every engine draw return before our capture, live (TLG_VKB_TEST_NO_CAPTURE=1 does it from
 /// the start); ?off=1 clears it. Kill experiment only: nothing is drawn.
 [[nodiscard]] bool NoCapture();
+/// Shadow bound (2026-12-12, /test_delay?skip_shadows=N, live; off): 1 the cascade shadow maps' z-passes are not drawn (CascadeShadows: clears stay, the
+/// maps are empty), 2 also the spot shadow atlas z-passes (RenderFrame tail). Kill experiment only: no shadows in the picture.
+[[nodiscard]] u32 SkipShadows();
 
 /// K3 (design review 2026-12-01): /test_delay?skip_dispatch_below=N skips every non-indirect compute dispatch (device context and async) with fewer than N
 /// workgroups, live; 0 / ?off=1 = none skipped. Kill experiment only: the picture and the game's GPU results are wrong.
@@ -100,6 +104,11 @@ void XtickTag(u64 tag);
 [[nodiscard]] bool OwnCensusOn();
 /// CPU census of the engine's job workers (/test_delay?job_times=1): wall time per job callback, time in the worker loop outside jobs and semaphore sleeps
 [[nodiscard]] bool JobTimesOn();
+/// C7e E1 (TLG_VKB_WIDE_CULL2=1 patches InstanceCull 0xeb218825 for the wide loop; live /test_delay?wide_cull2=0/1 dispatches it wide or as the game's 1x1x1)
+[[nodiscard]] bool WideCull2();
+void NoteLightFill(u64 ns); ///< C7e.2 E4 sizing: one material light-buffer fill (LightWrites hook), counted while job_times is on
+/// Havok probe (TLG_HAVOK_PROBE=1): the runtime's per thread kind wait / yield meters (src/runtime_sema.c).
+nlohmann::json HavokRuntimeJson();
 /// Decoupling prototype (/test_delay?extra_frames=N): up to N extra frames of the last tick rendered and presented in the render thread's gap
 [[nodiscard]] u32 ExtraFrames();
 /// Extra frames test (/test_delay?extra_s10=1 or TLG_EXTRA_FRAMES_S10=1): the extra frames run RenderScene's S10 particle step too (normally skipped)
@@ -111,10 +120,31 @@ void XtickTag(u64 tag);
 [[nodiscard]] u32 ExtraObjects();
 /// Bound test (/test_delay?gbuf_half=1): the G-buffer pass a worker takes gets only the first half of its batches (wrong picture: measures the walk's cost on the chain)
 [[nodiscard]] bool GbufHalf();
+/// Bound test (/test_delay?cut_after_pass=1, TLG_TEST_CUT_AFTER_PASS=1): the resolver closes its submission right after each parallel pass placeholder (the pass goes to the queue at once)
+bool CutAfterPass();
 /// Bound test (/test_delay?gskip=1): the G-buffer worker passes make no jobs (the walk skipped; placeholders still opened and closed; wrong picture)
 [[nodiscard]] bool GSkip();
 /// Run-ahead placeholders (TLG_VKB_SPLICE_AHEAD, default 1 since 2026-12-02, =0 the resolver waits at each placeholder as before; /test_delay?ahead=0|1): the resolver does not wait at a worker pass still being made
 [[nodiscard]] bool SpliceAhead();
+/// COORD-1212 C2 bounds (live, /test_delay?release_hold=0 / ahead_past_hold=1; ?off restores the defaults): release-at-submit on / off (default: TLG_VKB_RELEASE_AT_SUBMIT);
+/// run-ahead placeholders allowed while work is held (order not kept: bound only)
+[[nodiscard]] bool ReleaseHold();
+[[nodiscard]] bool AheadPastHold();
+/// COORD-1212 C3 (TLG_COORD_PRERECORD=1, live /test_delay?prerecord=0/1): held work recorded ahead
+[[nodiscard]] bool Prerecord();
+/// COORD-1212 C3b (live /test_delay?batch_submit= / no_signal_cut= / fur_early=; ?off restores TLG_COORD_BATCH_SUBMIT / _NO_SIGNAL_CUT / _FUR_EARLY):
+/// one submission owner sends consecutive ready values in one vkQueueSubmit2; pre-recorded segments are not cut at signal marks; buffer copies are recorded ahead
+/// unless fur tracing reads their timeline value
+[[nodiscard]] bool BatchSubmit();
+/// C3: a pre-recorded segment ends at this many draws (/test_delay?seg_cap=N; 0: the submission split's 512)
+[[nodiscard]] u32 SegCap();
+/// C3 kill experiment (/test_delay?seg_barrier_off=1, test only): pre-recorded segments start without the full barrier
+[[nodiscard]] bool SegBarrierOff();
+/// Frozen-input equivalence test (/test_delay?extra_frames=1&freeze_sim=1, test only): the extra-frame loop renders the last tick again and again, its camera
+/// not extrapolated, and ignores the game's next request (the game waits on it: the simulation stands still) until freeze_sim=0
+[[nodiscard]] bool FreezeSim();
+[[nodiscard]] bool NoSignalCut();
+[[nodiscard]] bool FurEarly();
 /// The G-buffer worker pass split in two chunks for both pass workers (TLG_VKB_PAR_GSPLIT, default 1; /test_delay?gsplit=0|1 for the A/B)
 [[nodiscard]] bool GSplit();
 /// How many chunks a split G-buffer pass gets (TLG_VKB_PAR_GCHUNKS, default 2; /test_delay?gchunks=N; capped by the pass workers)

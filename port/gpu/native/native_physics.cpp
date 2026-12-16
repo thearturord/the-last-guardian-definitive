@@ -2,6 +2,7 @@
 // Engine ownership plan A15: see native_physics.h. Written from the engine's code (0x01dc7d00, 0x01dc7f80, 0x01db9040, 0x01db96a0).
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
@@ -11,12 +12,17 @@
 #include <thread>
 #include <vector>
 #include <immintrin.h>
+#include <chrono>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <nlohmann/json.hpp>
 
 #include "common/logging/log.h"
 #include "native/native_guest.h"
 #include "native/native_hooks.h"
 #include "native/native_physics.h"
+#include "native/native_test_delay.h"
 
 namespace Core::NativePhysics {
 using namespace Core::NativeGuest;
@@ -42,6 +48,245 @@ bool Off(const char* name) {
 bool Verify(const char* name) {
     return Listed("TLG_PHYSICS_VERIFY", name);
 }
+
+// ----- Havok probe (TLG_HAVOK_PROBE=1 at launch: the hooks marked havok_probe_only are installed; live: /test_delay?havok_probe=0/1) -----
+// Diagnostic only: times the world step (0x01f84b70 through PhysicsUpdate), its collide (0x01050880) and solve (0x010514a0) graphs, the gaps
+// between them, the 4 HavokWorkerThreads' CPU time over each, the sub-step count, the port's yield waits (EndPhase0, Spread) and the PhysicsMesh
+// query worker (0x01f851f0). Never changes what runs.
+namespace Probe {
+const bool env_on = [] { const char* e = std::getenv("TLG_HAVOK_PROBE"); return e != nullptr && e[0] == '1'; }();
+std::atomic<bool> on{env_on};
+u64 NowNs() {
+    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+u64 ClockNs(clockid_t c) {
+    timespec t{};
+    return clock_gettime(c, &t) == 0 ? static_cast<u64>(t.tv_sec) * 1'000'000'000ull + static_cast<u64>(t.tv_nsec) : 0;
+}
+u64 SelfCpu() {
+    return ClockNs(CLOCK_THREAD_CPUTIME_ID);
+}
+/// The HavokWorkerThreads by OS thread id (their host names are cut to 15 characters), found again every 4096 steps.
+std::mutex tid_mutex;
+std::vector<int> havok_tids;
+u64 tid_scan_at = 0;
+void ScanTids(u64 tick) {
+#ifdef __linux__
+    std::scoped_lock lock{tid_mutex};
+    if (!havok_tids.empty() && tick - tid_scan_at < 4096) {
+        return;
+    }
+    tid_scan_at = tick;
+    havok_tids.clear();
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator("/proc/self/task", ec)) {
+        std::ifstream f(e.path() / "comm");
+        std::string name;
+        std::getline(f, name);
+        if (name.rfind("HavokWorker", 0) == 0) {
+            havok_tids.push_back(std::atoi(e.path().filename().c_str()));
+        }
+    }
+#endif
+}
+/// Summed CPU time of the HavokWorkerThreads (per-thread CPU clock of another thread of this process: ((~tid) << 3) | 6).
+u64 WorkersCpu() {
+    u64 sum = 0;
+#ifdef __linux__
+    for (const int tid : havok_tids) {
+        sum += ClockNs(static_cast<clockid_t>((~static_cast<unsigned>(tid) << 3) | 6));
+    }
+#endif
+    return sum;
+}
+struct Acc {
+    std::atomic<u64> n{0}, wall{0}, cpu{0}, workers{0}, max{0};
+    void Add(u64 w, u64 c, u64 k) {
+        n.fetch_add(1, std::memory_order_relaxed);
+        wall.fetch_add(w, std::memory_order_relaxed);
+        cpu.fetch_add(c, std::memory_order_relaxed);
+        workers.fetch_add(k, std::memory_order_relaxed);
+        for (u64 m = max.load(std::memory_order_relaxed); w > m && !max.compare_exchange_weak(m, w);) {
+        }
+    }
+    nlohmann::json Json() const {
+        return {{"n", n.load()}, {"wall_ns", wall.load()}, {"cpu_ns", cpu.load()}, {"workers_cpu_ns", workers.load()}, {"max_ns", max.load()}};
+    }
+};
+Acc step, collide, solve, gaps[5], mesh_query;
+constexpr u32 HistBuckets = 160; // 0.25 ms each, the last one open
+std::array<std::atomic<u64>, HistBuckets> step_hist{};
+std::array<std::atomic<u64>, 10> substeps{}; // N = floor(dt * 360 + 0.1): 0..8, 9 = 9 or more
+std::atomic<u64> second_zero{0}, first_zero{0}, tiny{0}, outside_step{0};
+std::atomic<u64> end0_waits{0}, end0_wait_ns{0}, end0_yields{0}, spread_waits{0}, spread_wait_ns{0}, spread_yields{0};
+std::atomic<u64> end0_runs{0}, end0_ns{0}, begin0_runs{0}, begin0_ns{0};
+/// The step thread's context: the step's start, the last phase's exit (wall, own CPU) and the next gap's index.
+struct StepCtx {
+    bool in = false;
+    u32 gap = 0;
+    u64 mark_wall = 0, mark_cpu = 0, mark_workers = 0;
+};
+thread_local StepCtx ctx;
+void Mark(u64 wall, u64 cpu, u64 workers) {
+    ctx.mark_wall = wall, ctx.mark_cpu = cpu, ctx.mark_workers = workers;
+}
+void CloseGap(u64 wall, u64 cpu, u64 workers) {
+    if (ctx.gap < 5) {
+        gaps[ctx.gap].Add(wall - ctx.mark_wall, cpu - ctx.mark_cpu, workers - ctx.mark_workers);
+    }
+    ++ctx.gap;
+}
+/// Timed guest calls (call hook + exit stub, as the job spans): a per-thread shadow of return addresses.
+struct Shadow {
+    u64 ret, wall, cpu, workers;
+    u32 kind;
+};
+thread_local Shadow shadow[64];
+thread_local u32 depth = 0;
+enum Kind : u32 { Collide = 0, Solve = 1, MeshQuery = 2 };
+template <u32 K>
+u64 PS4_SYSV_ABI Exit() {
+    const Shadow e = shadow[--depth];
+    const u64 wall = NowNs(), cpu = SelfCpu();
+    if constexpr (K == MeshQuery) {
+        mesh_query.Add(wall - e.wall, cpu - e.cpu, 0);
+    } else {
+        const u64 workers = WorkersCpu();
+        (K == Collide ? collide : solve).Add(wall - e.wall, cpu - e.cpu, workers - e.workers);
+        Mark(wall, cpu, workers);
+    }
+    return e.ret;
+}
+template <u32 K>
+u64 PS4_SYSV_ABI Enter(u64, u64, u64, u64, u64, u64, u64 ret, u64 caller_rsp) {
+    if (!on.load(std::memory_order_relaxed) || depth >= 64) {
+        return 0;
+    }
+    if constexpr (K != MeshQuery) {
+        if (!ctx.in) { // a graph outside the world step: not timed
+            outside_step.fetch_add(1, std::memory_order_relaxed);
+            return 0;
+        }
+    }
+    static const u64 stub = GuestHooks::ExitStub(reinterpret_cast<u64>(&Exit<K>));
+    if (stub == 0) {
+        return 0;
+    }
+    Shadow& e = shadow[depth++];
+    e.ret = ret;
+    e.kind = K;
+    e.wall = NowNs();
+    e.cpu = SelfCpu();
+    e.workers = 0;
+    if constexpr (K != MeshQuery) {
+        e.workers = WorkersCpu();
+        CloseGap(e.wall, e.cpu, e.workers);
+    }
+    *reinterpret_cast<u64*>(caller_rsp - 8) = stub;
+    return 0;
+}
+/// Around the world step (PhysicsUpdate): the step's totals, its sub-step count, the gaps.
+struct StepScope {
+    bool active;
+    u64 wall = 0, cpu = 0, workers = 0;
+    explicit StepScope(float dt) : active{on.load(std::memory_order_relaxed)} {
+        if (!active) {
+            return;
+        }
+        ScanTids(step.n.load(std::memory_order_relaxed));
+        // the step's own count (0x01f84c46): N = floor(dt * 360 + 0.1), first sub-step round(N / 2), second N - first
+        const float k360 = R<float>(Global(0x024f1f2c)), k01 = R<float>(Global(0x024f1f30)), half = R<float>(Global(0x024f1f34));
+        if (!(std::fabs(dt) > R<float>(Global(0x024f1f28)))) { // the step's early exit (0x01f84bda: threshold >= |dt|)
+            tiny.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            const s32 n = static_cast<s32>(std::floor(dt * k360 + k01));
+            const s32 a = static_cast<s32>(std::round(static_cast<float>(n) * half));
+            substeps[std::clamp(n, 0, 9)].fetch_add(1, std::memory_order_relaxed);
+            if (n - a == 0) {
+                second_zero.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (a == 0) {
+                first_zero.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        wall = NowNs(), cpu = SelfCpu(), workers = WorkersCpu();
+        ctx = StepCtx{true, 0, wall, cpu, workers};
+    }
+    ~StepScope() {
+        if (!active) {
+            return;
+        }
+        const u64 w = NowNs(), c = SelfCpu(), k = WorkersCpu();
+        CloseGap(w, c, k);
+        ctx.in = false;
+        step.Add(w - wall, c - cpu, k - workers);
+        step_hist[std::min<u64>((w - wall) / 250'000, HistBuckets - 1)].fetch_add(1, std::memory_order_relaxed);
+    }
+};
+/// A port wait loop on a done counter (EndPhase0, Spread): its wall time and yields.
+struct WaitScope {
+    std::atomic<u64>&waits, &ns, &yields;
+    bool active;
+    u64 t0, n = 0;
+    WaitScope(std::atomic<u64>& w, std::atomic<u64>& t, std::atomic<u64>& y)
+        : waits{w}, ns{t}, yields{y}, active{on.load(std::memory_order_relaxed)}, t0{active ? NowNs() : 0} {}
+    void Yielded() {
+        ++n;
+    }
+    ~WaitScope() {
+        if (active) {
+            waits.fetch_add(1, std::memory_order_relaxed);
+            ns.fetch_add(NowNs() - t0, std::memory_order_relaxed);
+            yields.fetch_add(n, std::memory_order_relaxed);
+        }
+    }
+};
+struct TimeScope {
+    std::atomic<u64>&runs, &ns;
+    bool active;
+    u64 t0;
+    TimeScope(std::atomic<u64>& r, std::atomic<u64>& t) : runs{r}, ns{t}, active{on.load(std::memory_order_relaxed)}, t0{active ? NowNs() : 0} {}
+    ~TimeScope() {
+        if (active) {
+            runs.fetch_add(1, std::memory_order_relaxed);
+            ns.fetch_add(NowNs() - t0, std::memory_order_relaxed);
+        }
+    }
+};
+nlohmann::json Json() {
+    nlohmann::json j;
+    j["on"] = on.load();
+    j["hooks_env"] = env_on;
+    {
+        std::scoped_lock lock{tid_mutex};
+        j["havok_tids"] = havok_tids;
+    }
+    j["step"] = step.Json();
+    j["collide"] = collide.Json();
+    j["solve"] = solve.Json();
+    for (u32 i = 0; i < 5; ++i) {
+        j["gap"].push_back(gaps[i].Json());
+    }
+    j["mesh_query"] = mesh_query.Json();
+    std::vector<u64> h, n;
+    for (const auto& b : step_hist) {
+        h.push_back(b.load());
+    }
+    for (const auto& b : substeps) {
+        n.push_back(b.load());
+    }
+    j["step_hist_250us"] = h;
+    j["substeps_n"] = n;
+    j["second_substep_zero"] = second_zero.load();
+    j["first_substep_zero"] = first_zero.load();
+    j["tiny"] = tiny.load();
+    j["graphs_outside_step"] = outside_step.load();
+    j["end_phase0"] = {{"runs", end0_runs.load()}, {"ns", end0_ns.load()}, {"waits", end0_waits.load()}, {"wait_ns", end0_wait_ns.load()}, {"yields", end0_yields.load()}};
+    j["begin_phase0"] = {{"runs", begin0_runs.load()}, {"ns", begin0_ns.load()}};
+    j["spread"] = {{"waits", spread_waits.load()}, {"wait_ns", spread_wait_ns.load()}, {"yields", spread_yields.load()}};
+    return j;
+}
+} // namespace Probe
 
 std::atomic<u64> snoop_pre_runs{0}, snoop_post_runs{0}, update_runs{0}, end_runs{0}, engine_runs{0};
 std::atomic<u64> snoop_checks{0}, snoop_diffs{0}, snoop_groups{0};
@@ -235,7 +480,10 @@ StepInfo Step(u64 p) {
 void PhysicsUpdate(u64 p) {
     ManagerFrame(p, [p] {
         StepInfo step = Step(p);
-        reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64)>(Vcall(p, 0x60))(p, reinterpret_cast<u64>(&step));
+        {
+            Probe::StepScope probe{R<float>(p + 0x39c)};
+            reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64)>(Vcall(p, 0x60))(p, reinterpret_cast<u64>(&step));
+        }
         std::atomic_ref<u32>(*reinterpret_cast<u32*>(p + 0x360)).store(0);
         if (const u64 cb = R<u64>(p + 0x20); cb != 0) {
             reinterpret_cast<void(PS4_SYSV_ABI*)(u64)>(cb)(reinterpret_cast<u64>(&step));
@@ -368,8 +616,10 @@ void EndPhase0(u64 p) {
             for (u32 i = four; i < n; ++i) {
                 tell(i);
             }
+            Probe::WaitScope probe{Probe::end0_waits, Probe::end0_wait_ns, Probe::end0_yields};
             while (std::atomic_ref<u32>(done).load() < 4) {
                 std::this_thread::yield();
+                probe.Yielded();
             }
         }
         CallA(0x01e6d7e0, R<u64>(R<u64>(Global(App)) + 0x108));
@@ -546,9 +796,11 @@ u64 Own(const char* part, std::atomic<u64>& counter, F f, u64 result = 0) {
     return Handled | result;
 }
 u64 PS4_SYSV_ABI BeginPhase0Hook(u64 p, u64, u64, u64, u64, u64, u64, u64) {
+    Probe::TimeScope probe{Probe::begin0_runs, Probe::begin0_ns};
     return Own("phases", phase_runs, [p] { BeginPhase0(p); });
 }
 u64 PS4_SYSV_ABI EndPhase0Hook(u64 p, u64, u64, u64, u64, u64, u64, u64) {
+    Probe::TimeScope probe{Probe::end0_runs, Probe::end0_ns};
     return Own("phases", phase_runs, [p] { EndPhase0(p); });
 }
 u64 PS4_SYSV_ABI CharacterPostHook(u64 p, u64, u64, u64, u64, u64, u64, u64) {
@@ -1037,8 +1289,10 @@ void Spread(u64 job, u64 vtable, u64 holder, u64 array, u32 n, Walk walk) {
         });
     }
     walk(4 * q, n);
+    Probe::WaitScope probe{Probe::spread_waits, Probe::spread_wait_ns, Probe::spread_yields};
     while (std::atomic_ref<u32>(done).load() < 4) {
         std::this_thread::yield();
+        probe.Yielded();
     }
 }
 /// A walk run by the engine's range function (context: vtable, 0, holder, array, range, counter; the range passed apart).
@@ -1197,7 +1451,20 @@ u64 FindHandler(const char* name) {
     if (n == "phys_begin") {
         return reinterpret_cast<u64>(&PhysicsBeginHook);
     }
+    if (n == "havok_probe_collide") {
+        return reinterpret_cast<u64>(&Probe::Enter<Probe::Collide>);
+    }
+    if (n == "havok_probe_solve") {
+        return reinterpret_cast<u64>(&Probe::Enter<Probe::Solve>);
+    }
+    if (n == "havok_probe_mesh_query") {
+        return reinterpret_cast<u64>(&Probe::Enter<Probe::MeshQuery>);
+    }
     return 0;
+}
+
+void SetProbe(bool enabled) {
+    Probe::on.store(enabled, std::memory_order_relaxed);
 }
 
 nlohmann::json Report() {
@@ -1211,6 +1478,8 @@ nlohmann::json Report() {
     out["part5"] = {{"character_pre", char_pre_runs.load()}};
     out["part6"] = {{"begin", begin_runs.load()}};
     out["snoop_groups"] = snoop_groups.load();
+    out["havok_probe"] = Probe::Json();
+    out["havok_probe"]["runtime"] = TestDelay::HavokRuntimeJson();
     out["verify"] = {{"snoop", {snoop_checks.load(), snoop_diffs.load()}}};
     std::lock_guard lock{diff_mutex};
     out["first_diff"] = first_diff;

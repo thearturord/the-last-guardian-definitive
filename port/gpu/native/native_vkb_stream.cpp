@@ -12,6 +12,8 @@
 #include "native/native_test_delay.h"
 #include "native/native_vkb.h"
 
+#include <ctime>
+#include <cmath>
 #include <tuple>
 #include <map>
 #include <algorithm>
@@ -19,10 +21,12 @@
 #include <atomic>
 #include <immintrin.h>
 #include <cstdlib>
+#include <cstring>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <bit>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -35,6 +39,13 @@
 #include "common/thread.h"
 #include "native/shadps4/video_core/renderer_vulkan/vk_instance.h"
 #include "native/shadps4/video_core/renderer_vulkan/vk_scheduler.h"
+#include "native/native_query_trace.h"
+#include "native/native_g0_census.h"
+#include "native/native_coord_trace.h"
+#include "native/native_coord.h"
+#include "native/native_coord_frame.h"
+#include "native/native_coord_late.h"
+#include "native/native_c8_graph.h" // r3g5 H1: Reads::JobScope
 
 #include <vk_mem_alloc.h>
 #ifdef _WIN32
@@ -63,6 +74,50 @@ namespace {
 const VkbVulkan::Instance* instance = nullptr;
 std::mutex mutex; ///< the command buffer, the pool and the ring
 vk::Semaphore timeline{};
+// COORD-1212-bazzite C5b: the coordination compute queue's own timeline; units routed to it are done only when both timelines passed them. CompletedValue (and
+// so every lifetime in the backend) never passes a routed unit's value before its compute work is done: SafeCompleted.
+vk::Semaphore compute_timeline{};
+bool route_ready = false;          ///< the queue and its timeline exist
+bool route_same_family = false;    ///< the compute queue is a queue of the graphics family (no ownership transfers)
+u32 route_family = ~0u;
+std::atomic<bool> route_active{false};  ///< routed units not seen complete yet, or compute-owned resources not joined yet
+std::atomic<bool> route_join_request{false}; ///< the game's graphics submit: the owner joins everything at its next graphics submission
+std::atomic<bool> route_failed{false};
+std::mutex route_mutex;
+std::deque<std::pair<u64, u64>> routed_pending; ///< (route_mutex) (graphics value, compute value) of routed units whose compute work may still run
+u64 ComputeDone() {
+    return route_ready ? instance->GetDevice().getSemaphoreCounterValue(compute_timeline).value : 0;
+}
+/// The graphics timeline's value, held below the first routed unit whose compute work is not done
+u64 SafeCompleted() {
+    const u64 g = instance->GetDevice().getSemaphoreCounterValue(timeline).value;
+    if (!route_active.load(std::memory_order_acquire)) [[likely]] {
+        return g;
+    }
+    std::scoped_lock lock{route_mutex};
+    if (routed_pending.empty()) {
+        return g;
+    }
+    const u64 c = ComputeDone();
+    while (!routed_pending.empty() && routed_pending.front().second <= c) {
+        routed_pending.pop_front();
+    }
+    return routed_pending.empty() ? g : std::min(g, routed_pending.front().first - 1);
+}
+/// The compute value that must be done before graphics value `value` counts as done (0: none)
+u64 ComputeNeededFor(u64 value) {
+    if (!route_active.load(std::memory_order_acquire)) [[likely]] {
+        return 0;
+    }
+    std::scoped_lock lock{route_mutex};
+    u64 need = 0;
+    for (const auto& [v, cv] : routed_pending) {
+        if (v <= value) {
+            need = std::max(need, cv);
+        }
+    }
+    return need;
+}
 std::atomic<u64> recording_generation{0}; ///< note 60: one per command buffer begun (a recycled handle is a new recording)
 std::atomic<u64> next_value{0}; ///< R4a: the last timeline value handed out (a submission closed); last_value: the last one submitted
 std::atomic<u64> last_value{0};
@@ -93,7 +148,9 @@ struct StageKeyHash {
 };
 struct StageRegion {
     u64 begin, end, value;
+    u64 seq{}; ///< (C3) registration order: the regions are kept in it, so a segment finds its own by binary search
 };
+u64 stage_seq = 0; ///< (stage_mutex)
 std::deque<StageRegion> stage_in_flight; ///< R4a: registered at the copy, in ring order, with the value of the submission that carries it
 std::mutex stage_mutex; ///< R4a: the staging ring, its regions and its stamps (several recording threads)
 std::atomic<u64> c_stage_ring{0}, c_stage_ring_bytes{0}; ///< R3 census: copies whose source is the frame ring
@@ -169,6 +226,20 @@ bool NoPassBarrier() {
     return on;
 }
 constexpr u64 RingBytes = 64ull << 20;
+/// C6a (D24): the ring in sections. Per section: the owners (jobs not recorded yet, recordings not submitted yet) that pin it, and the highest value its data
+/// was submitted with. A section is entered again (its data overwritten) only when nothing pins it and that value is done; a section still needed is skipped.
+constexpr u64 RingSection = 1ull << 20;
+constexpr u32 RingSections = static_cast<u32>(RingBytes / RingSection);
+static_assert(RingSections <= 64, "one bit per section in RingPins");
+std::array<std::atomic<u32>, RingSections> ring_unsub{};
+std::array<std::atomic<u64>, RingSections> ring_value{};
+/// C8 guest ring: the same per section (one bit per section in RingPins::guest; 64 sections at most)
+constexpr u32 GuestSections = 64;
+std::array<std::atomic<u32>, GuestSections> guest_unsub{};
+std::array<std::atomic<u64>, GuestSections> guest_value{};
+std::atomic<u64> c_guest_pins{0}, c_guest_value_waits{0}, c_guest_pins_released{0};
+u32 ring_cur_sec = ~0u; ///< (ring_mutex) the section the head is in
+std::atomic<u64> c_ring_skips{0}, c_ring_value_waits{0}, c_ring_full_waits{0}, c_ring_forced{0}, c_ring_pins_released{0}, c_ring_pins_retaken{0};
 u64 ring_head = 0;
 u64 frame_ring_bytes = 0;
 /// V4d: what the commands since the last barrier wrote and read, by handle (ranges; more than 32 ranges of one handle merge into one)
@@ -182,6 +253,15 @@ std::mutex frame_written_mutex; ///< R4a: noted by the recording threads
 std::mutex ring_mutex; ///< V4g: the host ring (filled where calls are resolved, reset at the submit)
 thread_local std::vector<Transition> pending_transitions;
 thread_local Splice* t_sink = nullptr; ///< P1: this thread's jobs go into a placeholder
+/// C8 rev. 3 (StageBegin): this thread's privately staged jobs (in the order made)
+struct Stage {
+    bool active{};
+    bool split{};
+    std::vector<std::unique_ptr<Job>> jobs;
+};
+thread_local Stage t_stage;
+std::atomic<u64> c_stage_begun{0}, c_stage_refused{0}, c_stage_commits{0}, c_stage_commit_jobs{0}, c_stage_into_sink{0}, c_stage_discards{0},
+    c_stage_discard_jobs{0}, c_stage_split{0}, c_stage_transitions_returned{0}, c_stage_most{0};
 std::atomic<u64> c_splices{0}, c_splice_jobs{0}, c_splice_waits{0}, c_splice_wait_us{0};
 std::array<std::atomic<u64>, 16> c_splice_wait_us_by{}, c_splice_by{}; ///< census: the wait and the placeholders by Splice::label
 /// note 60: the hand-over from the engine's threads to the recording thread is a lock-free multi-producer queue (Vyukov's intrusive MPSC: a producer links its job
@@ -229,6 +309,7 @@ Job* QueuePop() {
     return nullptr;
 }
 thread_local bool on_recorder = false;
+thread_local bool t_on_pool = false; ///< C5f: a graph pool thread
 thread_local Job* t_preparing = nullptr; ///< issue 111: the job whose Prepare runs now on the resolver (CopyInStream goes with it)
 thread_local bool t_in_locked_run = false; ///< issue 111: a locked job's Run on this recording thread (its lock held, its command buffer begun)
 std::atomic<u64> c_copies_first{0}, c_copies_first_mb{0}, c_copies_first_in_run{0}, c_copies_first_own_job{0};
@@ -238,8 +319,167 @@ std::atomic<u64> c_rec_run_ns[static_cast<u32>(Work::Count) + 1]{}, c_rec_run_n[
 std::atomic<u64> c_rec_spin_hits{0}; ///< note 82: jobs that arrived while the resolver spun (no sleep, no wake-up)
 bool RecTimesOn() { static const bool on = [] { const char* e = std::getenv("TLG_VKB_TIMES"); return e != nullptr && e[0] == '1'; }(); return on; } ///< TLG_VKB_TIMES=1 only
 u64 RecNs() { return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); }
+// ---------------------------------------------------------------------------------------------------- pass trace (TLG_PASS_TRACE=1, capture only, 2026-12-12)
+// Per placeholder (parallel pass): when the render thread opened it (in the frame: since the last flip drain), when a pass worker took it, its first job, the
+// worker's end (and the thread cycles it used), the close, when the resolver reached it, how long it waited there, when it left, the jobs queued behind it,
+// and when the submission holding its jobs went to the queue. Samples kept per label (the newest 4096), summarised in Report().
+std::atomic<u64> g_trace_frame_ns{0}; ///< the end of the last flip drain
+struct TraceSample {
+    u64 open_in_frame, pick_lat, first_lat, worker_wall, worker_cpu, close_lat, reach_after_open, wait, leave_after_close, reach_before_close;
+    u32 q_reach, q_leave, jobs;
+};
+struct TraceRing {
+    std::vector<TraceSample> s;
+    size_t next = 0;
+    std::vector<u64> submit_after_leave;
+    size_t next_sub = 0;
+};
+std::mutex trace_mutex;
+std::array<TraceRing, 16> trace_rings;
+struct TracePending {
+    u32 label;
+    u64 target, leave;
+};
+std::vector<TracePending> trace_pending; ///< (trace_mutex) placeholders left by the resolver whose submission is not on the queue yet
+std::array<std::atomic<u64>, static_cast<u32>(Work::Count) + 1> c_trace_behind{}; ///< kinds of the jobs that were queued behind a placeholder while the resolver waited
+std::atomic<u64> c_trace_behind_left{0};
+double TraceCyclesPerNs() {
+    static const double r = [] {
+        const u64 c0 = __rdtsc();
+        const auto t0 = std::chrono::steady_clock::now();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        const u64 c1 = __rdtsc();
+        const double ns = static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+        return static_cast<double>(c1 - c0) / ns;
+    }();
+    return r;
+}
+u64 TraceThreadCycles() {
+#ifdef _WIN32
+    ULONG64 c = 0;
+    QueryThreadCycleTime(GetCurrentThread(), &c);
+    return c;
+#else
+    // C8 probe P2: the thread's CPU time (ns) in TSC cycles, the unit the trace converts with TraceCyclesPerNs (was 0 on Linux)
+    timespec t{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return static_cast<u64>((static_cast<double>(t.tv_sec) * 1e9 + static_cast<double>(t.tv_nsec)) * TraceCyclesPerNs());
+#endif
+}
+void TraceDone(Splice* sp) {
+    if (!PassTraceOn() || sp->t_open == 0 || sp->t_reach == 0 || sp->t_close == 0) {
+        return;
+    }
+    const auto d = [](u64 a, u64 b) { return b > a ? b - a : 0; };
+    TraceSample t{d(sp->t_frame, sp->t_open), d(sp->t_open, sp->t_pick), d(sp->t_pick, sp->t_first), d(sp->t_pick, sp->t_wend),
+                  static_cast<u64>(static_cast<double>(sp->cpu_cycles) / TraceCyclesPerNs()), d(sp->t_wend, sp->t_close), d(sp->t_open, sp->t_reach), sp->wait_ns,
+                  d(sp->t_close, sp->t_leave), d(sp->t_reach, sp->t_close), sp->q_reach, sp->q_leave, sp->jobs_total};
+    std::scoped_lock lock{trace_mutex};
+    TraceRing& r = trace_rings[sp->label & 15];
+    if (r.s.size() < 4096) {
+        r.s.push_back(t);
+    } else {
+        r.s[r.next] = t;
+    }
+    r.next = (r.next + 1) % 4096;
+}
+/// C8 rev. 3 §5 (evidence only): when each submission value reached vkQueueSubmit2 (ring of the last 1024) and each game release (ring of the last 256)
+struct GpuSubmitMark {
+    u64 value{}, ns{};
+};
+std::mutex release_marks_mutex;
+std::array<GpuSubmitMark, 1024> gpu_submit_marks{};
+u64 gpu_submit_count = 0; ///< (release_marks_mutex)
+std::array<ReleaseMark, 256> release_marks{};
+std::array<u64, 65> release_seq{}; ///< (release_marks_mutex) per game queue: releases so far
+u64 release_count = 0;             ///< (release_marks_mutex)
+u64 MarkNs() {
+    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+void NoteGpuSubmit(u64 value) {
+    const u64 now = MarkNs();
+    std::scoped_lock lock{release_marks_mutex};
+    gpu_submit_marks[gpu_submit_count++ % gpu_submit_marks.size()] = {value, now};
+}
+void TraceSubmitted(u64 value) {
+    NoteGpuSubmit(value);
+    if (Core::QueryTrace::On()) {
+        Core::QueryTrace::NoteQueueSubmit(value);
+    }
+    if (!PassTraceOn()) {
+        return;
+    }
+    const u64 now = RecNs();
+    std::scoped_lock lock{trace_mutex};
+    std::erase_if(trace_pending, [&](const TracePending& p) {
+        if (p.target > value) {
+            return false;
+        }
+        TraceRing& r = trace_rings[p.label & 15];
+        if (r.submit_after_leave.size() < 4096) {
+            r.submit_after_leave.push_back(now > p.leave ? now - p.leave : 0);
+        } else {
+            r.submit_after_leave[r.next_sub] = now > p.leave ? now - p.leave : 0;
+        }
+        r.next_sub = (r.next_sub + 1) % 4096;
+        return true;
+    });
+}
+nlohmann::json TraceReport() {
+    static constexpr const char* names[] = {"open_in_frame", "pick_latency", "first_job_after_pick", "worker_wall", "worker_cpu", "close_after_worker_end",
+                                            "resolver_reach_after_open", "resolver_wait", "resolver_leave_after_close", "resolver_reached_before_close"};
+    nlohmann::json out = nlohmann::json::object();
+    std::scoped_lock lock{trace_mutex};
+    for (u32 label = 0; label < 16; ++label) {
+        const TraceRing& r = trace_rings[label];
+        if (r.s.empty()) {
+            continue;
+        }
+        nlohmann::json j = nlohmann::json::object();
+        j["n"] = r.s.size();
+        for (u32 m = 0; m < 10; ++m) {
+            std::vector<u64> v;
+            v.reserve(r.s.size());
+            for (const TraceSample& t : r.s) {
+                const u64* f = &t.open_in_frame;
+                v.push_back(f[m]);
+            }
+            std::sort(v.begin(), v.end());
+            double sum = 0;
+            for (u64 x : v) {
+                sum += static_cast<double>(x);
+            }
+            j[names[m]] = {{"mean_ms", sum / static_cast<double>(v.size()) / 1e6}, {"p50_ms", static_cast<double>(v[v.size() / 2]) / 1e6},
+                           {"p90_ms", static_cast<double>(v[v.size() * 9 / 10]) / 1e6}};
+        }
+        double qr = 0, ql = 0, jobs = 0;
+        for (const TraceSample& t : r.s) {
+            qr += t.q_reach, ql += t.q_leave, jobs += t.jobs;
+        }
+        j["queued_behind_at_reach_mean"] = qr / static_cast<double>(r.s.size());
+        j["queued_behind_at_leave_mean"] = ql / static_cast<double>(r.s.size());
+        j["jobs_in_the_pass_mean"] = jobs / static_cast<double>(r.s.size());
+        if (!r.submit_after_leave.empty()) {
+            std::vector<u64> v = r.submit_after_leave;
+            std::sort(v.begin(), v.end());
+            j["submit_after_resolver_leave"] = {{"p50_ms", static_cast<double>(v[v.size() / 2]) / 1e6}, {"p90_ms", static_cast<double>(v[v.size() * 9 / 10]) / 1e6}};
+        }
+        out[std::to_string(label)] = std::move(j);
+    }
+    static constexpr const char* kinds[] = {"draw", "dispatch", "copy", "clear", "other", "upload", "copy_buffer", "copy_gds", "fill", "upload_initial", "upload_cpu_written", "query", "unknown"};
+    nlohmann::json behind = nlohmann::json::object();
+    for (u32 k = 0; k < c_trace_behind.size(); ++k) {
+        if (const u64 n = c_trace_behind[k].load(); n != 0) {
+            behind[k < std::size(kinds) ? kinds[k] : "other_kind"] = n;
+        }
+    }
+    out["jobs_queued_behind_a_waiting_placeholder_by_kind"] = std::move(behind);
+    out["cycles_per_ns"] = TraceCyclesPerNs();
+    return out;
+}
 constexpr size_t MaxJobs = 16384;
 std::atomic<u64> c_hazard_checks{0}, c_hazard_barriers{0}, c_begin_barriers{0};
+std::atomic<u64> c_sched_step_ns{0}, c_sched_step_n{0}, c_declare_ns{0}, c_declare_n{0}; ///< C6d (D25): the submitter's scheduling step; a held segment's declaration
 /// what made a barrier: [the command's kind][0 read after write, 1 write after write, 2 write after read][0 GDS, 1 null buffer, 2 other buffer, 3 image]
 std::atomic<u64> c_hazard_cause[6][3][4];
 bool LegacyBarriers() {
@@ -350,6 +590,7 @@ struct PassStamp {
 /// R4a (note 65): what one recording thread records into: its command pool, the command buffer of the submission it records, that buffer's pass, barrier tracking,
 /// stamps, staging copies and open query. The single recorder (and every thread before the recorder starts) shares one; each R4a recording thread has its own.
 struct Rec {
+    RingPins ring_pins; ///< C6a (D24): the host ring sections its recording since its last submission uses
     vk::CommandPool pool{};
     vk::CommandBuffer current{};
     bool current_has_work = false;
@@ -388,12 +629,130 @@ struct Rec {
     std::vector<std::pair<u64, u64>> touched; ///< U1: (handle, generation) of what the current command buffer's commands touched (open addressing, reset by generation)
     u64 census_generation = 0;
     u64 value = 0; ///< R4a: the timeline value of the submission this thread records (0: the shared recorder, which takes the next value at its submit)
+    u64 ticket = 0; ///< COORD-1212 C3: a pre-recorded segment's ticket while its value is not known (0: none)
+    std::vector<u64> ticket_regions; ///< C3: seq of the staging regions registered with that ticket (given the value at the release)
+    u32 chunk_index = 0;  ///< C4: parts of this submission already handed to the owner (a part never goes twice)
+    u32 chunk_weight = 0; ///< C4: draws recorded since the last part
+    bool chunk_held_noted = false; ///< C4: the not-released hold was counted for this part
+    Core::Vkb::Coord::Footprint fp; ///< C5a: what this submission's GPU work declared so far (all its parts), while footprints are on
+    bool route = false; ///< C5b: recorded for the compute queue (its pool is of the compute queue's family; no stamps; barriers in compute / transfer stages)
+    u8 game_queue = 0xff; ///< C5b: a pre-recorded segment's game queue
+    bool pool_compute = false; ///< C5b: `pool` is of the compute queue's family (its command buffers may go to the compute queue only, and only they may)
 };
 Rec shared_rec;
 thread_local Rec* t_rec = &shared_rec;
+thread_local u32 t_in_run = 0;      ///< C6a (D24): inside RunJob (a recording owns what the ring hands out)
+thread_local RingPins t_pending_pins; ///< C6a (D24): ring data made outside a recording (a texture upload), for the next job this thread enqueues
+/// C6a (D24): who owns ring data handed out now: the recording, on a recording thread or inside a job's recording; else the next job this thread enqueues
+RingPins& RingOwner() {
+    return t_in_run != 0 || on_recorder ? t_rec->ring_pins : t_pending_pins;
+}
+void PinSection(RingPins& p, u32 s) {
+    const u64 bit = 1ull << s;
+    if ((p.mask & bit) == 0) {
+        p.mask |= bit;
+        ring_unsub[s].fetch_add(1, std::memory_order_seq_cst);
+    }
+}
+template <typename F>
+void ForEachPin(u64 mask, F&& f) {
+    while (mask != 0) {
+        const u32 s = static_cast<u32>(std::countr_zero(mask));
+        mask &= mask - 1;
+        f(s);
+    }
+}
+/// `src`'s pins become `dst`'s (a pin both hold counts once)
+void MergePins(RingPins& dst, RingPins& src) {
+    if (&dst == &src || (src.mask == 0 && src.guest == 0)) {
+        return;
+    }
+    ForEachPin(src.mask, [&](u32 s) {
+        if ((dst.mask & (1ull << s)) != 0) {
+            ring_unsub[s].fetch_sub(1, std::memory_order_seq_cst);
+        }
+    });
+    ForEachPin(src.guest, [&](u32 s) {
+        if ((dst.guest & (1ull << s)) != 0) {
+            guest_unsub[s].fetch_sub(1, std::memory_order_seq_cst);
+        }
+    });
+    dst.mask |= src.mask, dst.guest |= src.guest;
+    src.mask = 0, src.guest = 0;
+}
+/// (SubmitLocked) the recording's pins end: its sections are free once `value` is done
+void ConvertPins(RingPins& p, u64 value) {
+    const auto convert = [value](std::atomic<u64>& slot, std::atomic<u32>& unsub) {
+        for (u64 v = slot.load(std::memory_order_relaxed); value > v && !slot.compare_exchange_weak(v, value, std::memory_order_seq_cst);) {
+        }
+        unsub.fetch_sub(1, std::memory_order_seq_cst);
+    };
+    ForEachPin(p.mask, [&](u32 s) { convert(ring_value[s], ring_unsub[s]); });
+    ForEachPin(p.guest, [&](u32 s) { convert(guest_value[s], guest_unsub[s]); });
+    p.mask = 0, p.guest = 0;
+}
+/// COORD-1212 C3: tickets stand for the value of a pre-recorded segment until its release (TicketBase + segment id; ticket_values: its value, 0 until known)
+constexpr u64 TicketBase = 1ull << 62;
+std::array<std::atomic<u64>, 8192> ticket_values{};
+thread_local bool t_ticket_ok = false; ///< the caller of RecValue takes a ticket (a lifetime it resolves later)
+struct PrerecSegment;
+/// (resolver) C3: the segment of each held token, with its id. The id is kept here, not read through the pointer: the first release of a
+/// segment lets its lane submit and delete it while its other tokens are still in this map (use after free; glibc reuses the freed
+/// block's first 16 bytes, where id and lane are, so the old by-id check crashed on Linux: lanes[garbage]; 2026-12-14)
+struct TokenSeg {
+    PrerecSegment* seg;
+    u64 id;
+};
+std::unordered_map<const void*, TokenSeg> token_segment;
+/// (resolver) per segment id: its tokens not released yet, and its value once released. Only the first release reads the segment.
+struct SegTokens {
+    u32 left = 0;
+    u32 query_seq = 0;
+    bool released = false;
+    u64 value = 0;
+};
+std::unordered_map<u64, SegTokens> seg_tokens;
+std::atomic<u64> c_prerec_ticket_uses{0}, c_prerec_value_unhandled{0}, c_prerec_stage_skipped{0};
+std::atomic<u64> c_prerec_jobs{0}, c_prerec_segments{0}, c_prerec_old_way{0}, c_prerec_cut_queue{0}, c_prerec_cut_mark{0}, c_prerec_cut_submit{0}, c_prerec_cut_old{0},
+    c_prerec_cut_cap{0}, c_prerec_released{0}, c_prerec_submit_wait_us{0}, c_prerec_open_query_at_release{0}, c_prerec_rec_us{0};
+std::atomic<u64> c_prerec_cut_route{0}; ///< C5b: a segment ended where the compute route changes (routable work and other work are never in one segment)
+std::array<std::atomic<u64>, 6> c_prerec_old_by{}; ///< C3: held the old way because: 0 query job, 1 inside an open query, 2 no_prerecord, 3 not locked / placeholder / token, 4 debugger mode, 5 other
+thread_local bool t_no_prerecord_next = false;
+void PrerecClose(std::atomic<u64>& why); ///< C3 (resolver): the open segment ends
+void PrerecFlush(); ///< C3 (resolver): posted items go to their lanes now
 /// the timeline value the command buffer being recorded will signal
 u64 RecValue() {
+    if (t_rec->value == 0 && t_rec->ticket != 0) [[unlikely]] { // C3: recorded ahead, its value comes at the release
+        (t_ticket_ok ? c_prerec_ticket_uses : c_prerec_value_unhandled).fetch_add(1, std::memory_order_relaxed); // (unhandled must stay 0: such a job is excluded)
+        return t_rec->ticket;
+    }
     return t_rec->value != 0 ? t_rec->value : next_value.load(std::memory_order_relaxed) + 1;
+}
+u64 ResolveTicket(u64 v) {
+    if (v < TicketBase) {
+        return v;
+    }
+    const u64 r = ticket_values[(v - TicketBase) & 8191].load(std::memory_order_acquire);
+    return r != 0 ? r : ~0ull;
+}
+/// COORD-1212-bazzite C5a: footprints are collected while the scheduler or the compute route is on
+bool FootprintsOn() {
+    return Core::Vkb::Coord::Sched() != 0 || Core::Vkb::Coord::ComputeRoute() || t_rec->route || // (a routed recording always: its ownership transfers need it)
+           Core::Vkb::Coord::LateWrite::On();                                                    // (C6a: the late-write audit reads the recorded uses)
+}
+std::atomic<u64> c_publish_ns{0}, c_publish_n{0}; ///< C6d (D25): held jobs' publication into their segment's declaration (resolver)
+std::atomic<u64> c_fp_calls{0}, c_fp_uses{0}, c_fp_sampled_ns{0}, c_fp_sampled{0}; ///< C6d (D25): footprint collection while recording (1 call in 64 timed)
+thread_local u32 t_fp_tick = 0;
+void NoteFootprint(std::span<const Use> uses, u8 agents) {
+    const bool timed = (++t_fp_tick & 63) == 0;
+    const u64 t0 = timed ? RecNs() : 0;
+    for (const Use& u : uses) {
+        t_rec->fp.Add(u.handle, u.begin, u.end, u.write, agents, u.image);
+    }
+    if (timed) {
+        c_fp_sampled_ns.fetch_add(RecNs() - t0, std::memory_order_relaxed), c_fp_sampled.fetch_add(1, std::memory_order_relaxed);
+        c_fp_calls.fetch_add(64, std::memory_order_relaxed), c_fp_uses.fetch_add(uses.size() * 64, std::memory_order_relaxed);
+    }
 }
 void FullBarrierLocked(vk::CommandBuffer cmd) {
     const vk::MemoryBarrier2 barrier{.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands, .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
@@ -472,7 +831,7 @@ bool MakeBuffer(u64 size, VkBufferUsageFlags usage, bool host, OwnedBuffer& out)
     return true;
 }
 
-u64 SubmitLocked();
+u64 SubmitLocked(bool partial = false);
 void MakePool() {
     if (!t_rec->pool) {
         t_rec->pool = instance->GetDevice().createCommandPool({.flags = vk::CommandPoolCreateFlagBits::eResetCommandBuffer, .queueFamilyIndex = instance->GetGraphicsQueueFamilyIndex()}).value;
@@ -490,7 +849,7 @@ vk::CommandBuffer Begin() {
         static const bool no_stamps = [] { const char* e = std::getenv("TLG_VKB_NO_STAMPS"); return e != nullptr && e[0] == '1'; }(); // kill-experiment: no GPU timestamps
         {
             std::scoped_lock stamp_lock{stamp_mutex};
-            t_rec->stamping = !no_stamps && stamp_pools[pool] && !pool_busy[pool];
+            t_rec->stamping = !no_stamps && !t_rec->route && stamp_pools[pool] && !pool_busy[pool]; // (C5b: none on the compute queue)
             if (t_rec->stamping) {
                 pool_busy[pool] = true; // R4a: taken now (a second recording thread must not begin in it); its stamps are read after the submission
             }
@@ -512,7 +871,17 @@ vk::CommandBuffer Begin() {
         t_rec->current_work = Work::Count;
         t_rec->cmd_written.clear();
         // V4d: what earlier submissions (the upload batch, the frame before) wrote is visible to this one
-        FullBarrierLocked(t_rec->current);
+        if (t_rec->ticket != 0 && Core::TestDelay::SegBarrierOff()) [[unlikely]] {
+            // KILL EXPERIMENT only (/test_delay?seg_barrier_off=1, never a default, results may be wrong): a pre-recorded segment starts without the full barrier;
+            // only the tracking is reset (as the barrier would), so its own hazards are still covered inside it. Bounds the GPU cost of those barriers.
+            t_rec->written_since.clear();
+            t_rec->read_since.clear();
+            t_rec->quiet_chain = true;
+            t_rec->chain_records.clear();
+            t_rec->chain_slots.clear();
+        } else {
+            FullBarrierLocked(t_rec->current);
+        }
         c_begin_barriers.fetch_add(1, std::memory_order_relaxed);
     }
     return t_rec->current;
@@ -537,7 +906,7 @@ void MarkWork(vk::CommandBuffer cmd, Work work) {
 }
 
 void Collect() {
-    const u64 done = instance->GetDevice().getSemaphoreCounterValue(timeline).value;
+    const u64 done = SafeCompleted(); // (C5b: a routed unit's command buffers and staging live until its compute work is done)
     while (!t_rec->in_flight.empty() && t_rec->in_flight.front().first <= done) {
         instance->GetDevice().freeCommandBuffers(t_rec->pool, t_rec->in_flight.front().second);
         t_rec->in_flight.pop_front();
@@ -546,6 +915,29 @@ void Collect() {
 
 } // namespace
 
+/// D24: an owner goes away with pins. During recording (a job recorded, then deleted on its recording thread, or a batch's draws): its data went into the
+/// recording, which keeps them. Otherwise its data was never recorded: free.
+RingPins::~RingPins() {
+    if (mask == 0 && guest == 0) {
+        return;
+    }
+    if ((t_in_run != 0 || on_recorder) && &t_rec->ring_pins != this && &t_pending_pins != this) {
+        MergePins(t_rec->ring_pins, *this);
+        return;
+    }
+    if (mask != 0) {
+        ForEachPin(mask, [](u32 s) { ring_unsub[s].fetch_sub(1, std::memory_order_seq_cst); });
+        c_ring_pins_released.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (guest != 0) {
+        ForEachPin(guest, [](u32 s) { guest_unsub[s].fetch_sub(1, std::memory_order_seq_cst); });
+        c_guest_pins_released.fetch_add(1, std::memory_order_relaxed);
+    }
+    mask = 0, guest = 0;
+}
+
+void RegisterCoordSelfTest();
+nlohmann::json PublicationReport();
 void Init(const VkbVulkan::Instance& instance_) {
     std::scoped_lock lock{mutex};
     if (instance != nullptr) {
@@ -556,8 +948,21 @@ void Init(const VkbVulkan::Instance& instance_) {
     MakePool();
     const vk::SemaphoreTypeCreateInfo type{.semaphoreType = vk::SemaphoreType::eTimeline, .initialValue = 0};
     timeline = device.createSemaphore({.pNext = &type}).value;
+    Core::Vkb::Coord::Init(); // COORD-1212-bazzite: /coord
+    if (instance->HasCoordComputeQueue()) { // C5b: the compute route's queue (TLG_COORD_COMPUTE_QUEUE=1 at start)
+        compute_timeline = device.createSemaphore({.pNext = &type}).value;
+        route_family = instance->GetCoordComputeFamily();
+        route_same_family = route_family == instance->GetGraphicsQueueFamilyIndex();
+        route_ready = true;
+    }
+    Core::Vkb::Coord::SetComputeQueue(route_ready, route_family, route_same_family);
+    RegisterCoordSelfTest();
+    Core::Vkb::Coord::AddReport("c5c", PublicationReport);
+    Core::Vkb::Coord::AddReport("graph", Core::Vkb::Coord::Graph::Report); // C5d-C5g
+    Core::Vkb::Coord::AddReport("late_write", Core::Vkb::Coord::LateWrite::Report); // C6a
+    Core::Vkb::Coord::LateWrite::Init([](u64 handle, u64 begin, u64 bytes) { return Core::Vkb::InPlaceBytes(handle, begin, bytes); }, [] { return SafeCompleted(); });
     const VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-    MakeBuffer(RingBytes, usage, true, ring_buffer);
+    MakeBuffer(RingBytes, usage | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, true, ring_buffer); // (G2: the indirect commands of the shadow groups ride in it too)
     MakeBuffer(64 << 10, usage, false, gds_buffer);
     MakeBuffer(64 << 10, usage, false, null_buffer);
     if (StageOn()) {
@@ -579,6 +984,7 @@ void Init(const VkbVulkan::Instance& instance_) {
                                 .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
     const VmaAllocationCreateInfo ialloc{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
     vmaCreateImage(instance->GetAllocator(), &ici, &ialloc, &null_image, &null_allocation, nullptr);
+    Core::Vkb::Coord::NoteImage(reinterpret_cast<u64>(null_image), static_cast<u32>(vk::ImageAspectFlagBits::eColor)); // C5b
     null_view = device.createImageView({.image = vk::Image{null_image}, .viewType = vk::ImageViewType::e2D, .format = vk::Format::eR8G8B8A8Unorm,
                                         .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}}).value;
     occlusion_pool = device.createQueryPool({.queryType = vk::QueryType::eOcclusion, .queryCount = QuerySlots}).value;
@@ -1027,7 +1433,39 @@ bool HoistCopy(vk::Buffer src, u64 src_offset, vk::Buffer dst, u64 dst_offset, u
     return true;
 }
 thread_local u64 t_job_census_tag = 0, t_job_census_program = 0; ///< owner-2 census: the job being recorded on this thread
+namespace {
+struct WriteWatch {
+    std::vector<u64> handles;
+    void (*seen)(u64){};
+};
+std::atomic<const WriteWatch*> write_watch{nullptr};
+} // namespace
+void WatchWrites(std::vector<u64> handles, void (*seen)(u64 handle)) {
+    static std::mutex m;
+    static std::array<std::unique_ptr<WriteWatch>, 64> kept; // (a recording thread looks at one for the length of a Hazard call: the 64th before this is out of use)
+    static u32 next = 0;
+    std::scoped_lock lock{m};
+    if (handles.empty()) {
+        write_watch.store(nullptr, std::memory_order_release);
+        return;
+    }
+    auto w = std::make_unique<WriteWatch>(WriteWatch{std::move(handles), seen});
+    write_watch.store(w.get(), std::memory_order_release);
+    kept[next++ % kept.size()] = std::move(w);
+}
 bool Hazard(vk::CommandBuffer cmd, std::span<const Use> uses, Agent agent) {
+    if (const WriteWatch* w = write_watch.load(std::memory_order_acquire); w != nullptr) [[unlikely]] {
+        for (const Use& u : uses) {
+            if (u.write && std::binary_search(w->handles.begin(), w->handles.end(), u.handle)) {
+                w->seen(u.handle);
+            }
+        }
+    }
+    if (Core::Vkb::CoordTrace::Armed()) [[unlikely]] {
+        for (const Use& u : uses) {
+            Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Use, Core::Vkb::CoordTrace::Current(), u.handle, u.begin, u.end | (u.write ? 1ull << 63 : 0ull));
+        }
+    }
     if (LegacyBarriers()) {
         EndPassLocked(EndWhy::Barrier);
         FullBarrierLocked(cmd); // the old rule: every command but a draw (draws call UsePass only)
@@ -1075,6 +1513,9 @@ bool Hazard(vk::CommandBuffer cmd, std::span<const Use> uses, Agent agent) {
     u8 cls = static_cast<u8>(agent);
     if (cls == 0) {
         cls = t_rec->current_work == Work::Draw ? 1 : t_rec->current_work == Work::Dispatch ? 2 : (IsCopyKind(t_rec->current_work) || t_rec->current_work == Work::Clear || IsUploadKind(t_rec->current_work)) ? 4 : 7;
+    }
+    if (FootprintsOn()) [[unlikely]] { // C5a: the submission's footprint (the same declarations the barrier tracker trusts)
+        NoteFootprint(uses, cls);
     }
     u8 src = 0;
     bool counted = false;
@@ -1150,8 +1591,9 @@ bool Hazard(vk::CommandBuffer cmd, std::span<const Use> uses, Agent agent) {
                                                        : cls == 2 ? vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eDrawIndirect
                                                        : cls == 1 ? vk::PipelineStageFlagBits2::eAllGraphics
                                                                   : vk::PipelineStageFlagBits2::eAllCommands;
-            const vk::MemoryBarrier2 barrier{.srcStageMask = StagesOf(src), .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
-                                             .dstStageMask = dst_stages,
+            const bool on_compute = t_rec->route; // C5b: graphics stages are not valid on the compute queue
+            const vk::MemoryBarrier2 barrier{.srcStageMask = on_compute ? vk::PipelineStageFlagBits2::eAllCommands : StagesOf(src), .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+                                             .dstStageMask = on_compute ? vk::PipelineStageFlagBits2::eAllCommands : dst_stages,
                                              .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite};
             cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
             Release(t_rec->written_since, src);
@@ -1195,6 +1637,14 @@ void NotePassDraw(u32 flags, u64 ps_hash, u32 format, const vk::Viewport& viewpo
 }
 
 bool UsePass(vk::CommandBuffer cmd, const Pass& pass, std::span<const Use> attachments) {
+    if (Core::Vkb::CoordTrace::Armed()) [[unlikely]] {
+        for (const Use& u : attachments) {
+            Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Use, Core::Vkb::CoordTrace::Current(), u.handle, u.begin, u.end | (u.write ? 1ull << 63 : 0ull));
+        }
+    }
+    if (FootprintsOn()) [[unlikely]] {
+        NoteFootprint(attachments, Core::Vkb::Coord::AgentGraphics);
+    }
     if (t_rec->pass_open && t_rec->open_pass == pass) {
         if (!t_rec->pass_stamps.empty() && t_rec->pass_stamps.back().end == ~0u) {
             ++t_rec->pass_stamps.back().draws;
@@ -1260,7 +1710,7 @@ bool UsePass(vk::CommandBuffer cmd, const Pass& pass, std::span<const Use> attac
 }
 
 namespace {
-u64 SubmitLocked();
+u64 SubmitLocked(bool partial);
 u32 Recorders();
 u64 CloseSubmission();
 std::atomic<u64> c_splits{0};
@@ -1276,6 +1726,7 @@ namespace {
 std::vector<std::unique_ptr<Job>> TakeReleased(u32 queue);
 void AddToSubmission(std::unique_ptr<Job> job);
 void RunJob(Job& job, bool lock_held = false);
+void TraceQueryUnit(u32 seq, const std::vector<std::unique_ptr<Job>>& released);
 } // namespace
 
 extern std::atomic<void (*)(u32)> g_before_enqueue; // R3b (defined at Enqueue)
@@ -1289,7 +1740,14 @@ u64 SubmitImpl(u32 queue, Snapshot* snap) {
         hook(~0u); // R3b: the open batch belongs to this submission
     }
     if (Recorders() > 1 && on_recorder && t_rec == &shared_rec) {
-        for (std::unique_ptr<Job>& job : TakeReleased(queue)) { // issue 74: the queue's held jobs, in stream order (their Prepare ran in stream order)
+        Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::GameSubmitReach, 0, queue);
+        PrerecClose(c_prerec_cut_submit); // C3: a game submit ends the open segment (a release takes whole segments; nothing when none is open)
+        PrerecFlush();
+        std::vector<std::unique_ptr<Job>> released = TakeReleased(queue);
+        if (const u32 trace_seq = Core::QueryTrace::CurrentSubmit(); trace_seq != 0) {
+            TraceQueryUnit(trace_seq, released); // query round trip trace (TLG_QUERY_TRACE=1, off): this submission's content
+        }
+        for (std::unique_ptr<Job>& job : released) { // issue 74: the queue's held jobs, in stream order (their Prepare ran in stream order)
             AddToSubmission(std::move(job));
         }
         if (snap != nullptr) {
@@ -1313,7 +1771,545 @@ u64 Submit(u32 queue) {
 }
 
 namespace {
-u64 SubmitLocked() {
+// ---------------------------------------------------------------------------------------------------- COORD-1212 C3b: one submission owner (live
+// /test_delay?batch_submit=1, TLG_COORD_BATCH_SUBMIT). A recording thread (worker, lane, runner) that finished a submission hands it here with its value instead of
+// waiting in value order itself; this thread sends every consecutive ready value in one vkQueueSubmit2, each SubmitInfo2 with its own command buffers and its own
+// timeline signal, so the queue sees the same submissions in the same order with the same values (waits, Drain, lifetimes unchanged). Direct submits (the stream's
+// start, the switch off) keep their path and wake this thread when they move last_value.
+struct SubmitItem {
+    u64 value{};
+    std::array<vk::CommandBuffer, 2> cmds{};
+    u32 count{};
+    u64 present_id{};
+    bool last{true}; ///< C4: false: a part of the submission `value` (no timeline signal); the part with last carries the signal
+    u32 chunk{};     ///< C4: the part's index within its value
+    u64 batch{};     ///< C4: the pre-recorded segment it comes from (0: none)
+    std::shared_ptr<Core::Vkb::Coord::Footprint> fp; ///< C5a: the whole submission's footprint (the last part; sealed), footprints on
+    bool route{};    ///< C5b: recorded for the compute queue (a whole segment, never parts, never sent ahead)
+    u8 game_queue{0xff}; ///< C5b: the game queue of a pre-recorded segment (collection pairs its results with the compute value)
+    bool audit{};    ///< C6d: the submitter audits fp against the value's declaration after the queue submit (off the recording thread)
+};
+std::mutex submitter_mutex;
+std::condition_variable submitter_cv;
+/// (submitter_mutex) by value: its parts in order. C4: the owner sends the parts that are there and keeps the entry (its cursor: what is left in it is what has not
+/// gone yet) until the last part, so a value's remainder never overtakes it and nothing already sent is sent again.
+std::map<u64, std::deque<SubmitItem>> submitter_pending;
+bool submitter_started = false;
+std::atomic<u64> c_batch_calls{0}, c_batch_items{0}, c_batch_most{0}, c_batch_wait_us{0};
+/// (owner) C4: the segments of submitted values, for their completion step
+std::deque<std::pair<u64, u64>> submitted_batches;
+u64 submitter_gen = 0; ///< (submitter_mutex) changes at every hand-over (C5a: the window is evaluated again only then)
+std::unordered_set<u64> parts_sent;   ///< (submitter_mutex) C4: values a part of which went already (their footprint is not complete: never issued ahead)
+std::unordered_set<u64> issued_ahead; ///< (submitter_mutex) C5a: values whose work went ahead; their pending entry is the signal only
+std::unordered_set<u64> decided;      ///< (submitter_mutex) C5a: values a non-trivial decision was noted for
+constexpr u64 SchedWindow = 16;
+/// (owner, submitter_mutex held) COORD-1212-bazzite C5a: the units from `expect` (the first value that cannot go in order) over the next SchedWindow values:
+/// a recorded, released unit whose every unsubmitted predecessor is proven independent (footprints from recording or from its producers) is proposed ahead.
+/// sched=1 notes the proposal only; sched=2 sends its command buffers now without a signal (into `early`) and leaves its value's signal in order (the pending
+/// entry becomes an empty submission that signals it), so every timeline value still means "all work up to it is done".
+/// (submitter, `lock` held on entry and exit) C6d (D25): the window is read under the lock; the graph edges and the proposal are made without it (a step took
+/// 30 us, and every hand-over waits for this mutex). What the window points at stays: only this thread removes pending items and forgets declarations, a map
+/// keeps its nodes, and a unit is issued only when its value is complete (nothing more of it can arrive meanwhile).
+void SchedStep(u64 expect, std::vector<SubmitItem>& early, std::unique_lock<std::mutex>& lock) {
+    if (submitter_pending.empty() || submitter_pending.rbegin()->first <= expect) {
+        return;
+    }
+    const u64 hi = std::min(submitter_pending.rbegin()->first, expect + SchedWindow - 1);
+    std::vector<Core::Vkb::Coord::Unit> window;
+    window.reserve(hi - expect + 1);
+    for (u64 v = expect; v <= hi; ++v) {
+        Core::Vkb::Coord::Unit u{.value = v};
+        if (issued_ahead.contains(v)) {
+            u.authorized = u.recorded = u.submitted = true;
+        } else if (const auto it = submitter_pending.find(v); it != submitter_pending.end() && !it->second.empty() && it->second.back().last &&
+                                                               !parts_sent.contains(v) && it->second.front().chunk == 0) {
+            u.authorized = true;
+            u.recorded = !it->second.back().route; // (handed over whole: released and recorded; C5b: a routed unit is never sent ahead)
+            u.batch = it->second.back().batch;
+            u.fp = it->second.back().fp.get();
+        } else {
+            u.fp = Core::Vkb::Coord::Declared(v); // (its producers' footprint, published at the release: authorized, still being recorded)
+            u.authorized = u.fp != nullptr;
+        }
+        window.push_back(u);
+    }
+    lock.unlock();
+    // C5e: the early frame graph's producer edges for the window (known before recording, across the window's start)
+    std::vector<Core::Vkb::Coord::Edge> graph_edges;
+    if (Core::Vkb::Coord::Graph::On()) {
+        std::vector<u64> producers;
+        for (const Core::Vkb::Coord::Unit& u : window) {
+            producers.clear();
+            if (!Core::Vkb::Coord::Graph::ProducerValues(u.value, producers)) {
+                for (const Core::Vkb::Coord::Unit& before : window) { // (its edges are not made yet: after everything before it)
+                    if (before.value < u.value) {
+                        graph_edges.push_back({before.value, u.value});
+                    }
+                }
+                continue;
+            }
+            for (const u64 p : producers) {
+                if (p >= expect) {
+                    graph_edges.push_back({p, u.value});
+                }
+            }
+        }
+    }
+    const std::vector<Core::Vkb::Coord::Decision> ds = Core::Vkb::Coord::Propose(window, graph_edges);
+    lock.lock();
+    const bool issue_on = Core::Vkb::Coord::Sched() == 2;
+    for (size_t i = 0; i < window.size(); ++i) {
+        const Core::Vkb::Coord::Unit& u = window[i];
+        const Core::Vkb::Coord::Decision& d = ds[i];
+        if (u.submitted || d.verdict == Core::Vkb::Coord::Verdict::InOrder || d.verdict == Core::Vkb::Coord::Verdict::HeldNotReady) {
+            continue;
+        }
+        const bool issue = issue_on && d.verdict == Core::Vkb::Coord::Verdict::Issue;
+        if (decided.insert(u.value).second || issue) {
+            Core::Vkb::Coord::NoteDecision(u, d, issue);
+        }
+        if (!issue) {
+            continue;
+        }
+        std::deque<SubmitItem>& q = submitter_pending[u.value];
+        SubmitItem signal_only{.value = u.value, .count = 0, .last = true, .batch = u.batch};
+        u32 narrowable = 0;
+        for (size_t k = 0; k < i; ++k) { // barrier generation: the predecessors that would need no barrier against it
+            if (!window[k].submitted && window[k].fp != nullptr && u.fp != nullptr && !Core::Vkb::Coord::BarrierFor(*u.fp, *window[k].fp).needed) {
+                ++narrowable;
+            }
+        }
+        Core::Vkb::Coord::NoteNarrowable(narrowable);
+        for (SubmitItem& item : q) {
+            item.last = false; // (its work goes now; the value is signalled in order later)
+            early.push_back(std::move(item));
+        }
+        q.clear();
+        q.push_back(signal_only);
+        issued_ahead.insert(u.value);
+    }
+}
+void SubmitterPoke() {
+    { std::scoped_lock lock{submitter_mutex}; }
+    submitter_cv.notify_all();
+}
+// ---------------------------------------------------------------------------------------------------- COORD-1212-bazzite C5b: the compute route (owner side)
+// A routed unit (a pre-recorded segment of a game compute queue, buffer and dispatch work only) keeps its graphics timeline value: the graphics submission of
+// that value hands its resources to the compute family (when the queue is of another family) and signals it; the compute submission waits for that value (so
+// everything before it in stream order, its producers included, is done), takes the resources, runs the work and signals the compute timeline. Later graphics
+// work goes on beside it; the first graphics submission that may touch what it touches (or cannot be proven not to, or the game's next graphics submit) joins:
+// it waits for the compute timeline and takes the resources back. Lifetimes stay on the graphics value: SafeCompleted holds every reader below a routed value
+// until its compute work is done.
+std::vector<vk::CommandBufferSubmitInfo> rq_cmd_infos;
+std::vector<vk::SemaphoreSubmitInfo> rq_waits, rq_signals;
+std::vector<vk::SubmitInfo2> rq_submits;
+u64 owner_compute_next = 0;                 ///< (owner) the last compute timeline value handed out
+u64 owner_outstanding_cv = 0;               ///< (owner) the compute value of the newest routed unit not joined yet (0: none)
+Core::Vkb::Coord::Footprint owner_outstanding; ///< (owner) what the routed units since the last join touch
+Core::Vkb::Coord::Footprint owner_owned;       ///< (owner) ranges the compute family owns now (another family only)
+vk::CommandPool owner_gfx_pool{}, owner_comp_pool{};
+std::deque<std::pair<u64, vk::CommandBuffer>> owner_gfx_inflight, owner_comp_inflight;
+/// The ranges to transfer for a footprint: per resource, read and write merged; images whole; retired handles dropped
+std::vector<Core::Vkb::Coord::Range> OwnershipRanges(const Core::Vkb::Coord::Footprint& fp) {
+    std::vector<Core::Vkb::Coord::Range> r;
+    r.reserve(fp.ranges.size());
+    for (Core::Vkb::Coord::Range x : fp.ranges) {
+        if (x.handle == 0 || Core::Vkb::Coord::Generation(x.handle) != x.generation) {
+            continue;
+        }
+        x.write = false;
+        if (x.image) {
+            x.begin = 0, x.end = ~0ull;
+        }
+        r.push_back(x);
+    }
+    std::sort(r.begin(), r.end(), [](const auto& a, const auto& b) { return std::tie(a.handle, a.generation, a.begin) < std::tie(b.handle, b.generation, b.begin); });
+    size_t out = 0;
+    for (size_t i = 0; i < r.size(); ++i) {
+        if (out != 0 && r[out - 1].handle == r[i].handle && r[out - 1].generation == r[i].generation && r[i].begin <= r[out - 1].end) {
+            r[out - 1].end = std::max(r[out - 1].end, r[i].end);
+            continue;
+        }
+        r[out++] = r[i];
+    }
+    r.resize(out);
+    return r;
+}
+bool Owned(const Core::Vkb::Coord::Range& x) {
+    for (const auto& o : owner_owned.ranges) {
+        if (o.handle == x.handle && o.generation == x.generation && o.begin <= x.begin && x.end <= o.end) {
+            return true;
+        }
+    }
+    return false;
+}
+/// A command buffer of `pool` with the release (on the source queue) or acquire (on the destination queue) half of the ownership transfers of `ranges`
+vk::CommandBuffer OwnershipCmd(vk::CommandPool pool, std::span<const Core::Vkb::Coord::Range> ranges, u32 src_family, u32 dst_family, bool release) {
+    const vk::Device device = instance->GetDevice();
+    const vk::CommandBuffer cmd = device.allocateCommandBuffers({.commandPool = pool, .level = vk::CommandBufferLevel::ePrimary, .commandBufferCount = 1}).value[0];
+    (void)cmd.begin(vk::CommandBufferBeginInfo{.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+    std::vector<vk::BufferMemoryBarrier2> buffers;
+    std::vector<vk::ImageMemoryBarrier2> images;
+    const auto src_stage = release ? vk::PipelineStageFlagBits2::eAllCommands : vk::PipelineStageFlagBits2::eNone;
+    const auto src_access = release ? vk::AccessFlagBits2::eMemoryWrite : vk::AccessFlagBits2::eNone;
+    const auto dst_stage = release ? vk::PipelineStageFlagBits2::eNone : vk::PipelineStageFlagBits2::eAllCommands;
+    const auto dst_access = release ? vk::AccessFlagBits2::eNone : vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+    for (const auto& r : ranges) {
+        if (r.image) {
+            const auto layout = static_cast<vk::ImageLayout>(Core::Vkb::Coord::ImageLayout(r.handle)); // (C6 D10: the image's own layout, kept)
+            u32 aspect = Core::Vkb::Coord::ImageAspect(r.handle);
+            if (aspect == 0) {
+                Core::Vkb::Coord::NoteRouteFallback(Core::Vkb::Coord::RouteFallback::UnknownAspect);
+                aspect = static_cast<u32>(vk::ImageAspectFlagBits::eColor);
+            }
+            images.push_back({.srcStageMask = src_stage, .srcAccessMask = src_access, .dstStageMask = dst_stage, .dstAccessMask = dst_access,
+                              .oldLayout = layout, .newLayout = layout, .srcQueueFamilyIndex = src_family,
+                              .dstQueueFamilyIndex = dst_family, .image = vk::Image{reinterpret_cast<VkImage>(r.handle)},
+                              .subresourceRange = {static_cast<vk::ImageAspectFlags>(aspect), 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS}});
+        } else {
+            buffers.push_back({.srcStageMask = src_stage, .srcAccessMask = src_access, .dstStageMask = dst_stage, .dstAccessMask = dst_access,
+                               .srcQueueFamilyIndex = src_family, .dstQueueFamilyIndex = dst_family, .buffer = vk::Buffer{reinterpret_cast<VkBuffer>(r.handle)},
+                               .offset = r.begin, .size = r.end == ~0ull ? VK_WHOLE_SIZE : r.end - r.begin});
+        }
+    }
+    cmd.pipelineBarrier2({.bufferMemoryBarrierCount = static_cast<u32>(buffers.size()), .pBufferMemoryBarriers = buffers.data(),
+                          .imageMemoryBarrierCount = static_cast<u32>(images.size()), .pImageMemoryBarriers = images.data()});
+    (void)cmd.end();
+    return cmd;
+}
+vk::CommandPool OwnerPool(bool compute) {
+    vk::CommandPool& pool = compute ? owner_comp_pool : owner_gfx_pool;
+    if (!pool) {
+        pool = instance->GetDevice().createCommandPool({.flags = vk::CommandPoolCreateFlagBits::eResetCommandBuffer,
+                                                        .queueFamilyIndex = compute ? route_family : instance->GetGraphicsQueueFamilyIndex()}).value;
+    }
+    return pool;
+}
+/// (owner) frees the transfer command buffers the GPU is done with; the route is idle once nothing is routed or owned
+void RouteOwnerCollect() {
+    if (!route_ready) {
+        return;
+    }
+    const vk::Device device = instance->GetDevice();
+    const u64 done = SafeCompleted(), cdone = ComputeDone();
+    while (!owner_gfx_inflight.empty() && owner_gfx_inflight.front().first <= done) {
+        device.freeCommandBuffers(owner_gfx_pool, owner_gfx_inflight.front().second);
+        owner_gfx_inflight.pop_front();
+    }
+    while (!owner_comp_inflight.empty() && owner_comp_inflight.front().first <= cdone) {
+        device.freeCommandBuffers(owner_comp_pool, owner_comp_inflight.front().second);
+        owner_comp_inflight.pop_front();
+    }
+    if (owner_outstanding_cv == 0) {
+        route_join_request.store(false, std::memory_order_relaxed);
+        std::scoped_lock lock{route_mutex};
+        if (routed_pending.empty()) {
+            route_active.store(false, std::memory_order_release);
+        }
+    }
+}
+/// (owner) a graphics submission must join the compute queue first
+bool NeedsJoin(const SubmitItem& item) {
+    if (route_join_request.load(std::memory_order_acquire) || route_failed.load(std::memory_order_relaxed) || Core::Vkb::Coord::RouteStrict()) {
+        return true; // (the game's graphics submit: everything joins once a frame; failure: join what is there)
+    }
+    if (!item.fp || !item.fp->Known() || !owner_outstanding.Known()) {
+        return true; // (a part, or a footprint that cannot vouch for itself: an ordering boundary)
+    }
+    if (!route_same_family && Core::Vkb::Coord::AnyOverlap(*item.fp, owner_owned)) {
+        return true; // (any access to a resource the compute family owns needs it back)
+    }
+    return Core::Vkb::Coord::DependsOn(*item.fp, owner_outstanding) != Core::Vkb::Coord::Dep::None;
+}
+/// (owner) the join before graphics submission `value`: the compute value it waits for; `acquire` (another family) takes the owned resources back first
+u64 RouteJoin(u64 value, vk::CommandBuffer& acquire) {
+    const bool forced = route_join_request.exchange(false, std::memory_order_acq_rel);
+    u64 cv = owner_outstanding_cv;
+    u32 transfers = 0;
+    if (!route_same_family && !owner_owned.ranges.empty()) {
+        const std::vector<Core::Vkb::Coord::Range> ranges = OwnershipRanges(owner_owned);
+        if (!ranges.empty()) {
+            const u32 gfx = instance->GetGraphicsQueueFamilyIndex();
+            const vk::CommandBuffer release = OwnershipCmd(OwnerPool(true), ranges, route_family, gfx, true);
+            cv = ++owner_compute_next;
+            rq_cmd_infos.push_back(vk::CommandBufferSubmitInfo{.commandBuffer = release});
+            rq_signals.push_back({.semaphore = compute_timeline, .value = cv, .stageMask = vk::PipelineStageFlagBits2::eAllCommands});
+            rq_submits.push_back({.commandBufferInfoCount = 1, .pCommandBufferInfos = &rq_cmd_infos.back(), .signalSemaphoreInfoCount = 1,
+                                 .pSignalSemaphoreInfos = &rq_signals.back()});
+            owner_comp_inflight.emplace_back(cv, release);
+            acquire = OwnershipCmd(OwnerPool(false), ranges, route_family, gfx, false);
+            owner_gfx_inflight.emplace_back(value, acquire);
+            transfers = static_cast<u32>(ranges.size());
+        }
+    }
+    owner_owned.Clear();
+    owner_outstanding.Clear();
+    owner_outstanding_cv = 0;
+    Core::Vkb::Coord::NoteJoin(value, cv, forced, transfers);
+    return cv;
+}
+/// (owner) a routed unit: its value's graphics submission (the release half of the transfers, the signal) and its compute submission
+void RouteUnit(const SubmitItem& item, std::vector<vk::CommandBufferSubmitInfo>& cmd_infos, std::vector<vk::SemaphoreSubmitInfo>& signals,
+               std::vector<vk::SubmitInfo2>& submits) {
+    const u64 cv = ++owner_compute_next;
+    if (Core::QueryTrace::On()) Core::QueryTrace::NoteRoute(item.value, cv);
+    std::vector<Core::Vkb::Coord::Range> transfer;
+    if (!route_same_family && item.fp) {
+        for (const auto& r : OwnershipRanges(*item.fp)) {
+            if (!Owned(r)) {
+                transfer.push_back(r);
+            }
+        }
+    }
+    const u32 gfx = instance->GetGraphicsQueueFamilyIndex();
+    vk::CommandBuffer release{}, acquire{};
+    if (!transfer.empty()) {
+        release = OwnershipCmd(OwnerPool(false), transfer, gfx, route_family, true);
+        acquire = OwnershipCmd(OwnerPool(true), transfer, gfx, route_family, false);
+        owner_gfx_inflight.emplace_back(item.value, release);
+        owner_comp_inflight.emplace_back(cv, acquire);
+    }
+    // graphics: hand over, signal the value (its lifetimes are held by SafeCompleted until the compute value below is done)
+    const u32 first = static_cast<u32>(cmd_infos.size());
+    if (release) {
+        cmd_infos.push_back(vk::CommandBufferSubmitInfo{.commandBuffer = release});
+    }
+    signals.push_back({.semaphore = timeline, .value = item.value, .stageMask = vk::PipelineStageFlagBits2::eAllCommands});
+    submits.push_back({.commandBufferInfoCount = release ? 1u : 0u, .pCommandBufferInfos = release ? &cmd_infos[first] : nullptr, .signalSemaphoreInfoCount = 1,
+                       .pSignalSemaphoreInfos = &signals.back()});
+    // compute: after its value (everything before it in stream order), take over, run, signal the compute timeline
+    rq_waits.push_back({.semaphore = timeline, .value = item.value, .stageMask = vk::PipelineStageFlagBits2::eAllCommands});
+    const u32 cfirst = static_cast<u32>(rq_cmd_infos.size());
+    if (acquire) {
+        rq_cmd_infos.push_back(vk::CommandBufferSubmitInfo{.commandBuffer = acquire});
+    }
+    for (u32 i = 0; i < item.count; ++i) {
+        rq_cmd_infos.push_back(vk::CommandBufferSubmitInfo{.commandBuffer = item.cmds[i]});
+    }
+    rq_signals.push_back({.semaphore = compute_timeline, .value = cv, .stageMask = vk::PipelineStageFlagBits2::eAllCommands});
+    rq_submits.push_back({.waitSemaphoreInfoCount = 1, .pWaitSemaphoreInfos = &rq_waits.back(),
+                         .commandBufferInfoCount = static_cast<u32>(rq_cmd_infos.size()) - cfirst, .pCommandBufferInfos = &rq_cmd_infos[cfirst],
+                         .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &rq_signals.back()});
+    {
+        std::scoped_lock lock{route_mutex};
+        routed_pending.emplace_back(item.value, cv);
+    }
+    route_active.store(true, std::memory_order_release);
+    for (const auto& r : transfer) {
+        owner_owned.ranges.push_back(r);
+    }
+    owner_owned.Seal();
+    if (item.fp) {
+        owner_outstanding.Merge(*item.fp);
+    } else {
+        owner_outstanding.unknown |= Core::Vkb::Coord::UnknownUndeclared;
+    }
+    owner_outstanding.Seal();
+    owner_outstanding_cv = cv;
+    Core::Vkb::Coord::NoteRouted(item.value, cv, static_cast<u32>(transfer.size()));
+    Core::Vkb::Coord::NoteCollection(item.game_queue, item.value, cv);
+}
+u64 owner_graph_retire_ns = 0;
+
+void SubmitterThread() {
+    Common::SetCurrentThreadName("vkb:Submit");
+    std::vector<SubmitItem> run;
+    std::vector<vk::CommandBufferSubmitInfo> cmd_infos;
+    std::vector<vk::SemaphoreSubmitInfo> signals;
+    std::vector<VkLatencySubmissionPresentIdNV> latencies;
+    std::vector<vk::SubmitInfo2> submits;
+    std::vector<vk::SemaphoreSubmitInfo> waits;
+    u64 sched_gen = 0;
+    u64 forget_below = 0; ///< C6d: declarations below it go once the run's audits are done
+    for (;;) {
+        run.clear();
+        {
+            std::unique_lock lock{submitter_mutex};
+            const u64 w0 = RecNs();
+            const auto ready = [] {
+                if (submitter_pending.empty()) {
+                    return false;
+                }
+                const auto& first = *submitter_pending.begin();
+                return first.first == last_value.load(std::memory_order_acquire) + 1 && !first.second.empty();
+            };
+            submitter_cv.wait_for(lock, std::chrono::milliseconds(2), ready);
+            if (!submitted_batches.empty()) { // C4: the completion step of what the GPU has finished
+                const u64 done = instance->GetDevice().getSemaphoreCounterValue(timeline).value;
+                while (!submitted_batches.empty() && submitted_batches.front().first <= done) {
+                    Core::Vkb::Coord::NoteBatchStep(submitted_batches.front().second, Core::Vkb::Coord::Step::Completed);
+                    submitted_batches.pop_front();
+                }
+            }
+            const bool in_order = ready();
+            if (!in_order && (Core::Vkb::Coord::Sched() == 0 || submitter_gen == sched_gen)) {
+                continue; // (C5a: with the scheduler on, a new hand-over is looked at even when the next value is not ready)
+            }
+            if (in_order) {
+                c_batch_wait_us.fetch_add((RecNs() - w0) / 1000, std::memory_order_relaxed);
+            }
+            // the longest ready prefix in value order: whole values, then the parts there are of the first value not complete yet (its remainder stays pending)
+            u64 expect = last_value.load(std::memory_order_acquire) + 1;
+            for (auto it = submitter_pending.begin(); it != submitter_pending.end() && it->first == expect;) {
+                bool complete = false;
+                while (!it->second.empty() && !complete) {
+                    complete = it->second.front().last;
+                    run.push_back(it->second.front());
+                    it->second.pop_front();
+                }
+                if (!complete) {
+                    parts_sent.insert(expect);
+                    break;
+                }
+                parts_sent.erase(expect);
+                issued_ahead.erase(expect);
+                decided.erase(expect);
+                it = submitter_pending.erase(it);
+                ++expect;
+            }
+            if (Core::Vkb::Coord::Sched() != 0 && submitter_gen != sched_gen) { // C5a: what cannot go in order: may a later unit go ahead?
+                sched_gen = submitter_gen;
+                const u64 s0 = RecNs();
+                SchedStep(expect, run, lock);
+                c_sched_step_ns.fetch_add(RecNs() - s0, std::memory_order_relaxed), c_sched_step_n.fetch_add(1, std::memory_order_relaxed);
+                forget_below = expect; // (C6d: after this run's audits)
+            }
+        }
+        if (run.empty()) {
+            continue;
+        }
+        cmd_infos.clear(), signals.clear(), latencies.clear(), submits.clear();
+        waits.clear(), rq_cmd_infos.clear(), rq_waits.clear(), rq_signals.clear(), rq_submits.clear();
+        // (the infos are pointed into: reserve for the worst case so nothing moves)
+        cmd_infos.reserve(run.size() * 4 + 4), signals.reserve(run.size() + 2), latencies.reserve(run.size() + 2), submits.reserve(run.size() * 2 + 2);
+        waits.reserve(run.size() + 2), rq_cmd_infos.reserve(run.size() * 4 + 4), rq_waits.reserve(run.size() * 2 + 2), rq_signals.reserve(run.size() * 2 + 2),
+            rq_submits.reserve(run.size() * 2 + 2);
+        RouteOwnerCollect();
+        u64 signaled = 0;
+        for (const SubmitItem& item : run) {
+            if (item.route) [[unlikely]] { // C5b: a routed unit: its value's graphics submission hands its resources over; its work runs on the compute queue
+                RouteUnit(item, cmd_infos, signals, submits);
+                if (item.last) {
+                    signaled = item.value;
+                }
+                continue;
+            }
+            vk::CommandBuffer acquire{};
+            u64 join_cv = 0;
+            if (owner_outstanding_cv != 0 && NeedsJoin(item)) { // C5b: it may touch what the compute queue does: wait for it (and take the resources back)
+                join_cv = RouteJoin(item.value, acquire);
+            }
+            const u32 first = static_cast<u32>(cmd_infos.size());
+            if (acquire) {
+                cmd_infos.push_back(vk::CommandBufferSubmitInfo{.commandBuffer = acquire});
+            }
+            for (u32 i = 0; i < item.count; ++i) {
+                vk::CommandBufferSubmitInfo info{};
+                info.commandBuffer = item.cmds[i];
+                cmd_infos.push_back(info);
+            }
+            const u32 count = static_cast<u32>(cmd_infos.size()) - first;
+            const bool signal = item.last; // C4: a part before the last signals nothing (its value is not done until all of it is)
+            if (signal) {
+                signals.push_back({.semaphore = timeline, .value = item.value, .stageMask = vk::PipelineStageFlagBits2::eAllCommands});
+                signaled = item.value;
+            }
+            if (join_cv != 0) {
+                waits.push_back({.semaphore = compute_timeline, .value = join_cv, .stageMask = vk::PipelineStageFlagBits2::eAllCommands});
+            }
+            latencies.push_back({.sType = VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV, .pNext = nullptr, .presentID = item.present_id});
+            submits.push_back({.pNext = signal && item.present_id != 0 ? &latencies.back() : nullptr, .waitSemaphoreInfoCount = join_cv != 0 ? 1u : 0u,
+                               .pWaitSemaphoreInfos = join_cv != 0 ? &waits.back() : nullptr, .commandBufferInfoCount = count,
+                               .pCommandBufferInfos = count != 0 ? &cmd_infos[first] : nullptr, .signalSemaphoreInfoCount = signal ? 1u : 0u,
+                               .pSignalSemaphoreInfos = signal ? &signals.back() : nullptr});
+        }
+        {
+            std::scoped_lock queue_lock{VkbVulkan::Scheduler::submit_mutex};
+            for (const SubmitItem& item : run) {
+                if (item.last) {
+                    Core::Flight::Add(Core::Flight::Kind::QueueSubmit, 0, item.value, 0);
+                }
+            }
+            if (const vk::Result result = instance->GetGraphicsQueue().submit2(submits); result != vk::Result::eSuccess) {
+                LOG_ERROR(Render_Vulkan, "vkb: frame stream submit (batched, {} submissions) failed: {}", run.size(), vk::to_string(result));
+            }
+            // C5b: the compute queue's work after the graphics submissions it waits for (each routed unit waits for its own value; joins release resources back)
+            if (!rq_submits.empty()) {
+                if (const vk::Result result = instance->GetCoordComputeQueue().submit2(rq_submits); result != vk::Result::eSuccess) {
+                    LOG_ERROR(Render_Vulkan, "COORD-1212-bazzite: compute queue submit ({} submissions) failed: {}; the compute route is off from here on", rq_submits.size(),
+                              vk::to_string(result));
+                    route_failed.store(true);
+                    Core::Vkb::Coord::NoteRouteFallback(Core::Vkb::Coord::RouteFallback::Failed);
+                    // C6 (D11): graphics may already wait for these compute values: unless the device is gone, let the compute queue drain and signal its timeline
+                    // from the host up to the last value handed out, so no graphics wait and no recycler (SafeCompleted) waits forever. The failed units' work is lost
+                    // (logged above); the route stays off.
+                    if (result != vk::Result::eErrorDeviceLost) {
+                        (void)instance->GetCoordComputeQueue().waitIdle();
+                        const vk::Device device = instance->GetDevice();
+                        if (device.getSemaphoreCounterValue(compute_timeline).value < owner_compute_next) {
+                            (void)device.signalSemaphore({.semaphore = compute_timeline, .value = owner_compute_next});
+                        }
+                    }
+                }
+            }
+        }
+        for (const SubmitItem& item : run) {
+            if (item.chunk != 0 || !item.last) {
+                Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Chunk, 0, item.value, item.chunk, item.last ? 1 : 0);
+                if (item.last) {
+                    Core::Vkb::Coord::NoteChunk(item.value, item.chunk, 0, true); // (the parts before it are counted where they are cut)
+                }
+            }
+            if (!item.last) {
+                continue;
+            }
+            TraceSubmitted(item.value);
+            Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::QueueSubmit, 0, item.value);
+            if (item.batch != 0) {
+                Core::Vkb::Coord::NoteBatchStep(item.batch, Core::Vkb::Coord::Step::Submitted);
+                submitted_batches.emplace_back(item.value, item.batch);
+            }
+        }
+        for (const SubmitItem& item : run) { // C6d: the declaration audits, after the work is on the queue
+            if (item.audit && item.fp) {
+                const u64 a0 = RecNs();
+                Core::Vkb::Coord::AuditDeclared(item.value, *item.fp);
+                Core::Vkb::Coord::NoteAudit(RecNs() - a0);
+            }
+        }
+        if (forget_below != 0) {
+            Core::Vkb::Coord::ForgetDeclared(forget_below);
+            forget_below = 0;
+        }
+        c_batch_calls.fetch_add(1, std::memory_order_relaxed);
+        c_batch_items.fetch_add(run.size(), std::memory_order_relaxed);
+        if (run.size() > c_batch_most.load(std::memory_order_relaxed)) {
+            c_batch_most.store(run.size(), std::memory_order_relaxed);
+        }
+        c_submits.fetch_add(run.size(), std::memory_order_relaxed);
+        if (signaled != 0) {
+            last_value.store(signaled, std::memory_order_release);
+            last_value.notify_all();
+            Core::Vkb::Coord::Graph::NoteSubmittedUpTo(signaled); // C5e: execution readiness of what depends on them
+        }
+        if (const u64 now = RecNs(); now - owner_graph_retire_ns > 2'000'000) { // C5d: frame data of completed work goes (every 2 ms at most)
+            owner_graph_retire_ns = now;
+            Core::Vkb::Coord::Graph::Retire(SafeCompleted());
+        }
+    }
+}
+void SubmitterHand(const SubmitItem& item) {
+    std::scoped_lock lock{submitter_mutex};
+    if (!submitter_started) {
+        submitter_started = true;
+        std::thread{SubmitterThread}.detach();
+    }
+    submitter_pending[item.value].push_back(item);
+    ++submitter_gen;
+    submitter_cv.notify_all();
+}
+
+u64 SubmitLocked(bool partial) {
     t_rec->jobs_in_cmd = 0;
     if (instance == nullptr) {
         return 0;
@@ -1325,6 +2321,11 @@ u64 SubmitLocked() {
         return next_value.load(std::memory_order_relaxed);
     }
     const u64 value = worker ? t_rec->value : next_value.load(std::memory_order_relaxed) + 1;
+    ConvertPins(t_rec->ring_pins, value); // C6a (D24): its ring data is free once this value is done
+    if (!partial && Core::Vkb::Coord::LateWrite::On()) [[unlikely]] { // C6a: the in-place bytes this unit reads, hashed as it goes to the queue
+        namespace LW = Core::Vkb::Coord::LateWrite;
+        LW::AtSubmit(value, t_rec->fp, static_cast<u8>((t_rec->ticket != 0 ? LW::Held : LW::Stream) | (t_rec->route ? LW::Routed : 0) | (t_on_pool ? LW::Graph : 0)));
+    }
     if (t_rec->current) {
         EndPassLocked(EndWhy::Submit);
         if (t_rec->query_open) {
@@ -1351,12 +2352,18 @@ u64 SubmitLocked() {
         }
         (void)t_rec->stage_cmd.end();
     }
-    if (worker) {
+    // C3b: the submission owner sends it (in value order, batched). C4/C5: any coordination path needs it; a part (partial) always goes through it.
+    const bool batched = worker && (Core::TestDelay::BatchSubmit() || Core::Vkb::Coord::NeedsOwner() || partial || t_rec->route ||
+                                    route_active.load(std::memory_order_acquire)); // (C5b: joins are the owner's)
+    if (!batched && route_active.load(std::memory_order_acquire)) [[unlikely]] {
+        Core::Vkb::Coord::NoteRouteFallback(Core::Vkb::Coord::RouteFallback::DirectPathActive); // a direct submit while compute work is not joined (counted)
+    }
+    if (worker && !batched) {
         // R4a: the submissions go to the queue in value order (each one's first barrier covers the ones before it)
         for (u64 last = last_value.load(std::memory_order_acquire); last + 1 != value; last = last_value.load(std::memory_order_acquire)) {
             last_value.wait(last, std::memory_order_acquire);
         }
-    } else {
+    } else if (!worker) {
         next_value.store(value, std::memory_order_relaxed);
     }
     std::array<vk::CommandBufferSubmitInfo, 2> cmd_infos{};
@@ -1387,6 +2394,59 @@ u64 SubmitLocked() {
     const vk::SemaphoreSubmitInfo signal{.semaphore = timeline, .value = value, .stageMask = vk::PipelineStageFlagBits2::eAllCommands};
     // F2b G4b: the work goes with the Reflex id of the frame the render thread is on (none unless Reflex runs)
     const VkLatencySubmissionPresentIdNV latency{.sType = VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV, .pNext = nullptr, .presentID = VkbVulkan::Reflex::SubmitId()};
+    if (batched) [[unlikely]] {
+        SubmitItem item{.value = value, .count = cmd_count, .present_id = latency.presentID, .last = !partial, .chunk = t_rec->chunk_index,
+                        .batch = t_rec->ticket != 0 ? t_rec->ticket - TicketBase : 0};
+        t_rec->chunk_index = partial ? t_rec->chunk_index + 1 : 0;
+        // C5b: only command buffers of the compute family's pool go to the compute queue; a routed recording made in a graphics pool (it is valid there: its
+        // barriers are all-commands, it has no stamps) goes on the graphics queue, counted
+        item.route = t_rec->route && (route_same_family || t_rec->pool_compute);
+        if (t_rec->route && !item.route) [[unlikely]] {
+            Core::Vkb::Coord::NoteRouteFallback(Core::Vkb::Coord::RouteFallback::Failed);
+        }
+        item.game_queue = t_rec->game_queue;
+        if (!partial && FootprintsOn()) {
+            const u64 t0 = RecNs();
+            item.fp = std::make_shared<Core::Vkb::Coord::Footprint>(std::move(t_rec->fp));
+            item.fp->Seal();
+            Core::Vkb::Coord::NoteFootprintSeen(*item.fp);
+            // C6 (D5): what was recorded against what was declared. C6d: the submitter does it after the queue submit (it took 18 us a value on this thread,
+            // on the recording's critical path); the declaration is kept until then
+            item.audit = Core::Vkb::Coord::DeclareOn() && Core::Vkb::Coord::AuditWanted(value);
+            Core::Vkb::Coord::NoteFootprintSubmit(RecNs() - t0, 0);
+        }
+        if (!partial) {
+            t_rec->fp.Clear();
+        }
+        for (u32 i = 0; i < cmd_count; ++i) {
+            item.cmds[i] = cmd_infos[i].commandBuffer;
+        }
+        if (t_rec->current) {
+            t_rec->in_flight.emplace_back(value, t_rec->current); // (freed once the value is done: not before the owner submitted it)
+        }
+        {
+            std::scoped_lock ring_lock{ring_mutex};
+            frame_ring_bytes = 0;
+        }
+        if (t_rec->stamping) {
+            const u32 pool = static_cast<u32>(t_rec->generation % StampPools);
+            std::scoped_lock stamp_lock{stamp_mutex};
+            if (t_rec->stamp_count != 0) {
+                stamped.push_back({value, t_rec->generation, pool, t_rec->stamp_count, std::move(t_rec->segments), std::move(t_rec->pass_stamps), t_rec->lean, std::move(t_rec->draw_stamps)});
+            } else {
+                pool_busy[pool] = false;
+            }
+            t_rec->segments.clear();
+            t_rec->pass_stamps.clear();
+            t_rec->draw_stamps.clear();
+            t_rec->last_stamp = ~0u;
+        }
+        t_rec->stamping = false;
+        t_rec->current = vk::CommandBuffer{};
+        t_rec->current_has_work = false;
+        SubmitterHand(item);
+        return value;
+    }
     const vk::SubmitInfo2 submit{.pNext = latency.presentID != 0 ? &latency : nullptr, .commandBufferInfoCount = cmd_count, .pCommandBufferInfos = cmd_infos.data(),
                                  .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &signal};
     {
@@ -1396,6 +2456,8 @@ u64 SubmitLocked() {
             LOG_ERROR(Render_Vulkan, "vkb: frame stream submit failed: {}", vk::to_string(result));
         }
     }
+    TraceSubmitted(value);
+    Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::QueueSubmit, 0, value);
     if (t_rec->current) {
         t_rec->in_flight.emplace_back(value, t_rec->current);
     }
@@ -1419,8 +2481,12 @@ u64 SubmitLocked() {
     t_rec->stamping = false;
     t_rec->current = vk::CommandBuffer{};
     t_rec->current_has_work = false;
+    t_rec->fp.Clear();
     last_value.store(value, std::memory_order_release);
     last_value.notify_all();
+    if (submitter_started) {
+        SubmitterPoke(); // C3b: the owner may wait for this value
+    }
     c_submits.fetch_add(1, std::memory_order_relaxed);
     return value;
 }
@@ -1432,12 +2498,67 @@ u64 LastValue() {
 u64 RecordingValue() {
     return RecValue();
 }
+namespace {
+extern std::atomic<u64> c_prerec_fix_us, c_prerec_fix_regions, c_prerec_collect_us;
+nlohmann::json LaneBacklog();
+nlohmann::json UnifiedReport();
+nlohmann::json PrerecordReport(const Core::DebugServer::Params&) {
+    return {{"on", PrerecordOn()},
+            {"jobs_recorded_ahead", c_prerec_jobs.load()},
+            {"jobs_held_the_old_way", c_prerec_old_way.load()},
+            {"old_way_because", {{"query_job", c_prerec_old_by[0].load()}, {"inside_open_query", c_prerec_old_by[1].load()}, {"no_prerecord", c_prerec_old_by[2].load()},
+                                 {"unlocked_placeholder_token", c_prerec_old_by[3].load()}, {"debugger", c_prerec_old_by[4].load()}, {"other", c_prerec_old_by[5].load()}}},
+            {"segments", c_prerec_segments.load()},
+            {"segments_released", c_prerec_released.load()},
+            {"cuts", {{"queue_change", c_prerec_cut_queue.load()}, {"mark", c_prerec_cut_mark.load()}, {"game_submit", c_prerec_cut_submit.load()},
+                      {"old_way_job", c_prerec_cut_old.load()}, {"cap", c_prerec_cut_cap.load()}}},
+            {"lane_record_ms", c_prerec_rec_us.load() / 1000.0},
+            {"lane_submit_ms_incl_value_order_wait", c_prerec_submit_wait_us.load() / 1000.0},
+            {"ticket_uses", c_prerec_ticket_uses.load()},
+            {"value_reads_unhandled_must_be_0", c_prerec_value_unhandled.load()},
+            {"staging_given_up_in_lanes", c_prerec_stage_skipped.load()},
+            {"releases_inside_an_open_query", c_prerec_open_query_at_release.load()},
+            {"lane_segments_waiting", LaneBacklog()},
+            {"unified_workers", UnifiedReport()},
+            {"submit_parts", {{"stage_fix_ms", c_prerec_fix_us.load() / 1000.0}, {"stage_regions_scanned", c_prerec_fix_regions.load()}, {"collect_ms", c_prerec_collect_us.load() / 1000.0},
+                              {"stage_own_overlap", c_stage_own_overlap.load()}, {"stage_in_flight_now", [] {
+                                  std::scoped_lock lock{stage_mutex};
+                                  return stage_in_flight.size();
+                              }()}}},
+            {"c3b", {{"batch_submit", Core::TestDelay::BatchSubmit()}, {"no_signal_cut", Core::TestDelay::NoSignalCut()}, {"fur_early", Core::TestDelay::FurEarly()},
+                     {"batched_calls", c_batch_calls.load()}, {"batched_submissions", c_batch_items.load()}, {"most_in_one_call", c_batch_most.load()},
+                     {"owner_wait_ms", c_batch_wait_us.load() / 1000.0}}}};
+}
+} // namespace
+bool PrerecordOn() {
+    static const bool registered = [] {
+        Core::DebugServer::Register("/prerecord", "COORD-1212 C3 (TLG_COORD_PRERECORD=1, live /test_delay?prerecord=): held work recorded ahead: jobs, segments, cuts, lane times, checks",
+                                    PrerecordReport);
+        return true;
+    }();
+    (void)registered;
+    return Core::TestDelay::Prerecord();
+}
+u64 RecordingValueOrTicket() {
+    t_ticket_ok = true;
+    const u64 v = RecValue();
+    t_ticket_ok = false;
+    return v;
+}
+u64 ResolveValue(u64 value) {
+    return ResolveTicket(value);
+}
+void NoPrerecordNext() {
+    t_no_prerecord_next = true;
+}
 
 u64 CompletedValue() {
-    return instance != nullptr ? instance->GetDevice().getSemaphoreCounterValue(timeline).value : 0;
+    return instance != nullptr ? SafeCompleted() : 0;
 }
 
 void PendTransition(vk::Image image, vk::ImageLayout old_layout, vk::ImageAspectFlags aspect) {
+    Core::Vkb::Coord::NoteImage(reinterpret_cast<u64>(static_cast<VkImage>(image)), static_cast<u32>(aspect)); // C5a/C5b: aspect for ownership transfers (always: rare)
+    Core::Vkb::Coord::NoteImageLayout(reinterpret_cast<u64>(static_cast<VkImage>(image)), static_cast<u32>(vk::ImageLayout::eGeneral)); // C6 D10: to GENERAL
     pending_transitions.push_back({image, old_layout, aspect});
 }
 
@@ -1494,7 +2615,36 @@ void CopyInStream(vk::Buffer source, u64 source_offset, vk::Buffer destination, 
 namespace {
 std::atomic<u64> c_held_at_split{0};
 size_t HeldCount();
+void RunJobBody(Job& job, bool lock_held);
 void RunJob(Job& job, bool lock_held) {
+    const Core::C8::Reads::JobScope reads{job.c8_guard, Core::C8::Reads::Role::JobRun}; // r3g5 H1 (no-op for an untagged job)
+    struct InRun { // C6a (D24): what the ring hands out now is the recording's; the job's own ring data goes with it
+        explicit InRun(Job& j) {
+            ++t_in_run;
+            MergePins(t_rec->ring_pins, j.ring_pins);
+        }
+        ~InRun() {
+            --t_in_run;
+        }
+    } in_run{job};
+    if (Core::Vkb::CoordTrace::Armed() && job.coord_id != 0) [[unlikely]] { // COORD-1212 trace: its recording, and the ranges it declares meanwhile
+        Core::Vkb::CoordTrace::SetCurrent(job.coord_id);
+        Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::RecBegin, job.coord_id, t_rec->value);
+        RunJobBody(job, lock_held);
+        Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::RecEnd, job.coord_id);
+        Core::Vkb::CoordTrace::SetCurrent(0);
+        return;
+    }
+    if (Core::G0Census::On()) [[unlikely]] { // G0 census: recording time by the job's pass class
+        const u8 cls = job.g0_class;
+        const auto t0 = std::chrono::steady_clock::now();
+        RunJobBody(job, lock_held);
+        Core::G0Census::NoteRecord(cls, static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()));
+        return;
+    }
+    RunJobBody(job, lock_held);
+}
+void RunJobBody(Job& job, bool lock_held) {
     t_job_census_tag = job.census_tag, t_job_census_program = job.census_program;
     if (job.locked || !job.transitions.empty()) {
         const bool shared = t_rec == &shared_rec; // R4a: a recording thread's state is its own (no lock; its submission is cut by the resolver)
@@ -1519,6 +2669,11 @@ void RunJob(Job& job, bool lock_held) {
             }
             cmd.pipelineBarrier2({.imageMemoryBarrierCount = static_cast<u32>(barriers.size()), .pImageMemoryBarriers = barriers.data()});
             t_rec->current_has_work = true;
+            if (FootprintsOn()) [[unlikely]] { // C5a: a layout change writes the whole image
+                for (const Transition& t : job.transitions) {
+                    t_rec->fp.Add(reinterpret_cast<u64>(static_cast<VkImage>(t.image)), 0, ~0ull, true, 7, true);
+                }
+            }
         }
         if (job.locked) {
             if (!job.copies_first.empty()) {
@@ -1530,8 +2685,20 @@ void RunJob(Job& job, bool lock_held) {
             MarkWork(cmd, job.work);
             t_rec->current_has_work = true;
             t_in_locked_run = true;
+            const u32 uses_before = t_rec->fp.uses;
             job.Run(cmd);
             t_in_locked_run = false;
+            if (FootprintsOn()) [[unlikely]] { // C5a: what the footprint cannot vouch for
+                if (job.query != 0) {
+                    t_rec->fp.unknown |= Core::Vkb::Coord::UnknownQuery;
+                }
+                if (job.no_prerecord && Core::Vkb::Coord::CpuConsumerBoundary()) {
+                    t_rec->fp.unknown |= Core::Vkb::Coord::UnknownCpuConsumer;
+                }
+                if (t_rec->fp.uses == uses_before && job.query == 0) {
+                    t_rec->fp.unknown |= Core::Vkb::Coord::UnknownUndeclared; // GPU work that declared nothing
+                }
+            }
             if (const u32 split = SplitJobs(); shared && split != 0 && (t_rec->jobs_in_cmd += job.weight) >= split && !t_rec->query_open) {
                 (void)SubmitLocked(); // its records (none: the engine's fences go with the engine's submits) need nothing
                 c_splits.fetch_add(1, std::memory_order_relaxed);
@@ -1582,6 +2749,36 @@ bool open_query = false;
 u64 open_query_address = 0; ///< D4-10: the block of the open query
 bool resume_query = false;  ///< D4-10: a submission closed inside a query: the next one begins with its continuation
 std::vector<Item> batch; ///< items for open_worker not handed over yet
+// ---------------------------------------------------------------------------------------------------- COORD-1212-bazzite C5f / C5g: graph-driven, pass-aware recording
+// With graph mode (/coord?graph=1, taken at a submission boundary) a stream submission is a task of the frame graph. The graph dispatches it into the ready
+// queue of its pass kind as soon as it is recordable (it has its value; nothing it records is made by another recording); the shared pool's threads take
+// tasks: each prefers one pass kind (index % 4 when the pool has four or more threads) and takes another kind's oldest task when that one is older than its
+// own by more than the pool's size (work stealing; nothing is tied to a thread). Items stream to the task while the resolver goes on, as they did to a worker.
+// The task's submission goes to the owner (it orders by value), so recording order is free.
+struct Lane;
+struct PoolTask {
+    u64 value{};
+    u64 gid{};
+    u8 kind{3};
+    bool dispatched{}; ///< (resolver) in a ready queue (once its pass kind is known: PassCut jobs of one kind, or its close)
+    std::mutex m;
+    std::condition_variable cv;
+    std::vector<Item> items;
+    std::atomic<bool> has_items{false}; ///< D23: items wait (set with them under m; read by its worker while it sleeps on its lane)
+    Lane* lane{};                        ///< (m) D23: the lane of the worker recording it, which sleeps on the lane's condition while the task waits on its producer
+};
+std::mutex pool_m;
+std::condition_variable pool_cv;
+std::array<std::deque<PoolTask*>, 4> pool_ready; ///< (pool_m) per pass kind, in value order
+std::atomic<u32> pool_ready_n{0};                ///< (written under pool_m) tasks in the ready queues (D23: a sleeping worker's wake condition)
+std::atomic<u32> pool_recording{0};
+bool pool_started = false;
+std::array<Rec, 8> pool_recs;
+PoolTask* open_task = nullptr;    ///< (resolver) graph mode: the open stream task
+u32 open_task_kind_jobs = 0;      ///< (resolver) jobs of the open task's dominant kind
+std::array<u32, 4> open_task_kinds{}; ///< (resolver) the open task's jobs by pass kind (weight)
+Worker graph_sentinel;            ///< open_worker while a graph task is open (only its non-null-ness is used)
+void PoolDispatch(PoolTask* t);
 std::atomic<u64> c_r4a_submissions{0}, c_r4a_jobs{0}, c_r4a_transition_jobs{0}, c_r4a_worker_waits{0}, c_r4a_batches{0};
 struct TransitionJob final : Job {
     void Run(vk::CommandBuffer) override {}
@@ -1597,10 +2794,25 @@ struct TransitionJob final : Job {
 /// the stream at once (images keep one layout: later work of another queue may use the image). Nothing of ours waits on held work: a held job has no timeline value
 /// until it is in a submission. The R4a path: the resolver's (no lock). The single recorder and the direct path: under `mutex`.
 bool ReleaseAtSubmitOn() {
-    static const bool on = [] { const char* e = std::getenv("TLG_VKB_RELEASE_AT_SUBMIT"); return e == nullptr || e[0] != '0'; }();
-    return on;
+    return Core::TestDelay::ReleaseHold(); // (TLG_VKB_RELEASE_AT_SUBMIT is its default; /test_delay?release_hold= changes it live, COORD-1212 C2 bound)
 }
 constexpr u8 MarkSignal = 1, MarkWait = 2;
+/// query round trip trace (TLG_QUERY_TRACE=1, off): the query unit's submission content (resolver thread)
+void TraceQueryUnit(u32 seq, const std::vector<std::unique_ptr<Job>>& released) {
+    const u32 foreign = open_worker != nullptr ? open_jobs : 0u;
+    std::array<u32, static_cast<size_t>(Work::Count)> by_kind{};
+    u32 waits = 0, signals = 0;
+    for (const std::unique_ptr<Job>& job : released) {
+        if (job->mark == MarkWait) {
+            ++waits;
+        } else if (job->mark == MarkSignal) {
+            ++signals;
+        } else if (static_cast<size_t>(job->work) < by_kind.size()) {
+            ++by_kind[static_cast<size_t>(job->work)];
+        }
+    }
+    Core::QueryTrace::NoteUnitContent(seq, foreign, by_kind.data(), static_cast<u32>(by_kind.size()), waits, signals);
+}
 struct MarkJob final : Job {
     void Run(vk::CommandBuffer) override {}
     u64 label{};
@@ -1634,7 +2846,593 @@ std::array<std::atomic<u64>, 65> c_held_by_queue{};
 size_t HeldCount() {
     return held.size();
 }
+// ---------------------------------------------------------------------------------------------------- COORD-1212 C3: held work recorded ahead
+// (TLG_COORD_PRERECORD=1, off; documents/native plan/render-coordination-plan.md). Issue 74 holds a game queue's work until the game's submit of that queue: the GPU
+// must not run it earlier (the game still writes its data between the call and the submit). Before C3 the work was also *recorded* only after that submit, so ~880
+// jobs a frame (heaviest) were recorded between the game's submit and vkQueueSubmit (C0: 2.7-3.2 ms). Now a held job that may be is handed to a pre-recording thread
+// (a lane) at once and recorded into a segment: one command buffer of one game queue, in stream order. A token takes its place among the held work, so holding,
+// releasing, marks and waits work as before. At the release the resolver closes its open submission and gives the segment the next timeline value: the lane submits
+// it in value order (SubmitLocked), with the stream's leading full barrier, so every barrier holds in GPU execution order, whatever order the CPU recorded in; inside
+// a segment, recording order is execution order. A segment ends at a queue change, a mark (signal / wait), the game's submit, a job that stays held the old way and
+// SegmentCap jobs, so a release always takes whole segments. Recorded ahead only: locked work without a query, outside an open query of its queue, not marked
+// no_prerecord (its recording reads the exact timeline value: readbacks, AA, dumps), not in debugger mode. The staging ring and descriptor recycling take a ticket
+// for the segment's value; a pre-recording thread never blocks on the ring (it reads in place instead).
+void RaiseClosed(u64 value);
+struct PrerecSegment {
+    u64 id{};
+    u8 queue{};
+    u32 lane{};
+    u32 jobs{};
+    u32 weight{}; ///< draws in it (a batch counts its draws), for the cap
+    bool closed{}; ///< (lane) no more jobs
+    std::atomic<u64> value{0}; ///< set at the release
+    Rec rec;
+    Core::Vkb::Coord::Footprint decl; ///< C5a (resolver): the uses its jobs' producers published
+    bool all_declared = true;         ///< C5a (resolver): every job of it published its uses
+    bool declare_pending = false;     ///< C6d (D25): released with a declaration the lane seals and publishes (set before the value; the lane's from then on)
+    u64 gid = 0;                      ///< C5h: its task in the frame graph (0: graph mode was off when it opened)
+};
+struct PrerecItem {
+    PrerecSegment* seg{};
+    std::unique_ptr<Job> job; ///< null: the segment is closed
+};
+struct Lane {
+    std::mutex m;
+    std::condition_variable cv;
+    std::deque<PrerecItem> items;
+    std::deque<PrerecSegment*> order; ///< (m) its segments not submitted yet, in the order they were opened
+    Rec home;                         ///< the command pool, and the submitted command buffers until done
+    std::atomic<bool> released{false};
+    bool waiting{};                   ///< (m) the lane's thread sleeps on cv (any posting wakes it)
+    bool idle{};                      ///< (m) D23: ... and has no work at all (a dispatched stream task may wake it)
+    std::atomic<bool> has_items{false}; ///< (set under m) items were posted (D23: read without m between a stream task's jobs)
+    std::atomic<bool> in_task{false};   ///< D23: its thread records a stream task (counted in its load)
+    std::vector<PrerecItem> local;    ///< (resolver) items not handed over yet (handed in batches: one wake-up per batch, not per job)
+    bool started{};
+    Rec compute_home;                 ///< C5b: the compute family's pool and its submitted command buffers (a queue of another family only)
+    Rec task_rec;                     ///< D23: the stream tasks its thread records (its own command pool)
+};
+constexpr u32 PrerecLanes = 3, MaxLanes = 8, SegmentCap = 256, LaneBatch = 32;
+u32 next_lane = 0; ///< (resolver) segments go round-robin over the lanes (any queue): the submission order is by value, not by lane
+std::array<Lane, MaxLanes> lanes;
+/// D23: the lanes in use: with unified workers and the graph, one per worker (Graph::PoolSize); otherwise the three held lanes
+u32 ActiveLanes() {
+    return Core::Vkb::Coord::UnifiedWorkers() && Core::Vkb::Coord::Graph::On() ? std::min(Core::Vkb::Coord::Graph::PoolSize(), MaxLanes) : PrerecLanes;
+}
+PrerecSegment* open_seg = nullptr;           ///< (resolver)
+u64 last_released_id = ~0ull; ///< (resolver) the id of the segment released last (ids are never reused; segment ids start at 0)
+u64 last_released_value = 0;                 ///< (resolver) its value
+std::array<bool, 65> held_query_open{};      ///< (resolver) a query began in the queue's held work and has not ended
+u64 next_segment = 0;
+
+void PrerecLaneThread(u32 index);
+void PrerecFlushLane(Lane& l) {
+    if (l.local.empty()) {
+        return;
+    }
+    bool wake = false;
+    {
+        std::scoped_lock lock{l.m};
+        for (PrerecItem& item : l.local) {
+            l.items.push_back(std::move(item));
+        }
+        l.has_items.store(true, std::memory_order_release);
+        wake = l.waiting;
+    }
+    l.local.clear();
+    if (wake) {
+        l.cv.notify_one();
+    }
+}
+/// (resolver) everything posted goes to its lane now (before the resolver sleeps, at a release, at a game submit)
+void PrerecFlush() {
+    for (Lane& l : lanes) {
+        PrerecFlushLane(l);
+    }
+}
+void PrerecPost(PrerecSegment* seg, std::unique_ptr<Job> job) {
+    Lane& l = lanes[seg->lane];
+    const bool close = !job;
+    l.local.push_back({seg, std::move(job)});
+    if (close || l.local.size() >= LaneBatch) {
+        PrerecFlushLane(l);
+    }
+}
+/// (resolver) the open segment ends here
+void PrerecClose(std::atomic<u64>& why) {
+    if (open_seg == nullptr) {
+        return;
+    }
+    why.fetch_add(1, std::memory_order_relaxed);
+    if (open_seg->gid != 0) { // C5h: the segment's task closes with what its jobs published
+        if (Core::Vkb::Coord::Footprint* fp = Core::Vkb::Coord::Graph::TaskFootprint(open_seg->gid); fp != nullptr) {
+            *fp = open_seg->decl;
+        }
+        (void)Core::Vkb::Coord::Graph::Close(open_seg->gid);
+    }
+    PrerecPost(open_seg, nullptr);
+    open_seg = nullptr;
+}
+/// COORD-1212-bazzite C5b (resolver): a held job of a game compute queue that may run on our compute queue: buffer and dispatch work only (no pass, no image
+/// copy or clear: those need the graphics queue for some formats), no layout change, not read back. Its segment holds only such jobs.
+bool Routable(const Job& job) {
+    if (!Core::Vkb::Coord::ComputeRoute()) {
+        return false;
+    }
+    using F = Core::Vkb::Coord::RouteFallback;
+    const auto no = [](F why) {
+        Core::Vkb::Coord::NoteRouteFallback(why);
+        return false;
+    };
+    if (!route_ready) {
+        return no(F::NoQueue);
+    }
+    if (route_failed.load(std::memory_order_relaxed)) {
+        return no(F::Failed);
+    }
+    if (Recorders() <= 1) {
+        return no(F::SingleRecorder);
+    }
+    if (job.queue == 0 || job.queue > 64) {
+        return no(F::NotComputeQueue);
+    }
+    const u32 kind = job.work == Work::Dispatch ? 1u : job.work == Work::CopyBuffer ? 2u : job.work == Work::Fill ? 4u : job.work == Work::CopyGds ? 8u : 0u;
+    if ((kind & Core::Vkb::Coord::RouteKinds()) == 0) {
+        return no(F::WorkKind);
+    }
+    if (const u32 only = Core::Vkb::Coord::RouteQueue(); only != 0 && job.queue != only) {
+        return no(F::NotComputeQueue);
+    }
+    if (!job.transitions.empty()) {
+        return no(F::Transitions);
+    }
+    if (job.no_prerecord) {
+        return no(F::NoPrerecord);
+    }
+    return true;
+}
+/// (resolver, in Hold after the job's layout changes went out) true: `job` is now a token, its real job went to a lane
+std::atomic<u64> c_published_jobs{0};
+std::array<std::atomic<u64>, static_cast<size_t>(Work::Count)> c_unpublished_jobs{}; ///< C5c: per work kind, jobs that could not publish their uses
+/// C5c: a job's published uses into a segment's declared footprint, with the buffer copies its Prepare put in front of it
+bool PublishJob(const Job& job, Core::Vkb::Coord::Footprint& decl) {
+    struct Sink final : UseSink {
+        Core::Vkb::Coord::Footprint& fp;
+        explicit Sink(Core::Vkb::Coord::Footprint& f) : fp(f) {}
+        void Add(const Use& u) override {
+            fp.Add(u.handle, u.begin, u.end, u.write, 7, u.image);
+        }
+    } sink{decl};
+    if (!job.Publish(sink)) {
+        return false;
+    }
+    for (const Job::Copy& c : job.copies_first) {
+        if (c.source) {
+            sink.Add(BufferUse(c.source, c.source_offset, c.bytes, false));
+        }
+        sink.Add(BufferUse(c.destination, 0, VK_WHOLE_SIZE, true)); // (the destination offset is not kept: the whole buffer, conservatively)
+    }
+    return true;
+}
+bool PrerecTake(std::unique_ptr<Job>& job) {
+    const u8 q = job->queue;
+    if (job->mark != 0) {
+        // a wait stops its queue's release there (Pump): a segment must end at it. A signal does not stop it (C3b no_signal_cut: the segment goes on; the signal
+        // stays a held item in its place, so it goes in stream order and the waits behind it are met as before)
+        if (job->mark == MarkWait || !Core::TestDelay::NoSignalCut()) {
+            PrerecClose(c_prerec_cut_mark);
+        }
+        return false;
+    }
+    if (job->query != 0) {
+        held_query_open[q] = job->query > 0;
+    }
+    const bool ahead = job->locked && job->query == 0 && !held_query_open[q] && !job->no_prerecord && !job->splice && !job->token && q <= 64 &&
+                       !Core::FrameWalk::DebuggerMode();
+    if (!ahead) {
+        const u32 why = job->query != 0 ? 0u : held_query_open[q] ? 1u : job->no_prerecord ? 2u : (!job->locked || job->splice || job->token) ? 3u : Core::FrameWalk::DebuggerMode() ? 4u : 5u;
+        c_prerec_old_by[why].fetch_add(1, std::memory_order_relaxed);
+        PrerecClose(c_prerec_cut_old);
+        c_prerec_old_way.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    const bool route = Routable(*job);
+    if (open_seg != nullptr && open_seg->rec.route != route) {
+        PrerecClose(c_prerec_cut_route);
+    }
+    if (open_seg != nullptr && open_seg->queue != q) {
+        PrerecClose(c_prerec_cut_queue);
+    } else if (open_seg != nullptr && (open_seg->jobs >= SegmentCap || open_seg->weight >= (Core::TestDelay::SegCap() != 0 ? Core::TestDelay::SegCap() : std::max(SplitJobs(), 1u)))) {
+        PrerecClose(c_prerec_cut_cap);
+    }
+    if (open_seg == nullptr) {
+        open_seg = new PrerecSegment;
+        open_seg->id = ++next_segment;
+        open_seg->queue = q;
+        open_seg->rec.route = route; // C5b: recorded for the compute queue
+        open_seg->rec.game_queue = q;
+        const u32 active = ActiveLanes();
+        open_seg->lane = next_lane++ % active;
+        if (Core::Vkb::Coord::Graph::On()) { // C5h: a task of the frame graph; the graph sends it to the least loaded lane
+            open_seg->gid = Core::Vkb::Coord::Graph::Open(0, q, true);
+            size_t best = ~size_t{0};
+            for (u32 i = 0; i < active; ++i) {
+                std::scoped_lock lane_lock{lanes[i].m};
+                const size_t load = lanes[i].order.size() + lanes[i].items.size() + (lanes[i].in_task.load(std::memory_order_relaxed) ? 1 : 0); // (D23)
+                if (load < best) {
+                    best = load, open_seg->lane = i;
+                }
+            }
+        }
+        Core::Vkb::Coord::NoteBatchStep(open_seg->id, Core::Vkb::Coord::Step::Published);
+        ticket_values[open_seg->id & 8191].store(0, std::memory_order_release);
+        c_prerec_segments.fetch_add(1, std::memory_order_relaxed);
+        Lane& l = lanes[open_seg->lane];
+        {
+            std::scoped_lock lock{l.m}; // (known to its lane from the start: it submits its segments in value order, see PrerecLaneThread)
+            l.order.push_back(open_seg);
+        }
+        if (!l.started) {
+            l.started = true;
+            std::thread{PrerecLaneThread, open_seg->lane}.detach();
+        }
+    }
+    auto token = std::make_unique<TransitionJob>();
+    token->token = true;
+    token->queue = q;
+    token->work = job->work;
+    token->coord_id = job->coord_id;
+    job->coord_index = open_seg->jobs; // C4: its place in its batch
+    const u64 pj0 = RecNs();
+    const bool published = (FootprintsOn() || open_seg->gid != 0) && PublishJob(*job, open_seg->decl);
+    c_publish_ns.fetch_add(RecNs() - pj0, std::memory_order_relaxed), c_publish_n.fetch_add(1, std::memory_order_relaxed);
+    if (published) { // C5a / C5c: publication (before recording, separate from the release)
+        c_published_jobs.fetch_add(1, std::memory_order_relaxed);
+        if (open_seg->gid != 0) {
+            Core::Vkb::Coord::Graph::AddJob(open_seg->gid, static_cast<Core::Vkb::Coord::Graph::Pass>(job->PassKind()), job->weight, true, 0, job->PassShape());
+        }
+    } else {
+        if (open_seg->gid != 0) {
+            Core::Vkb::Coord::Graph::AddJob(open_seg->gid, static_cast<Core::Vkb::Coord::Graph::Pass>(job->PassKind()), job->weight, false, 0, job->PassShape());
+        }
+        open_seg->all_declared = false;
+        c_unpublished_jobs[static_cast<size_t>(job->work) % c_unpublished_jobs.size()].fetch_add(1, std::memory_order_relaxed);
+    }
+    token_segment.emplace(token.get(), TokenSeg{open_seg, open_seg->id});
+    ++seg_tokens[open_seg->id].left;
+    ++open_seg->jobs;
+    open_seg->weight += job->weight;
+    c_prerec_jobs.fetch_add(1, std::memory_order_relaxed);
+    PrerecPost(open_seg, std::move(job));
+    job = std::move(token);
+    return true;
+}
+/// (resolver) a released token: its segment gets the next value (once), after what the resolver put in the stream so far
+void PrerecRelease(Job* token) {
+    const auto it = token_segment.find(token);
+    if (it == token_segment.end()) {
+        return;
+    }
+    const TokenSeg ts = it->second;
+    token_segment.erase(it);
+    SegTokens& st = seg_tokens[ts.id];
+    if (st.released) { // (its segment may be deleted already: never touch ts.seg here; by id, never by address, 2026-12-12)
+        Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Add, token->coord_id, st.value);
+        if (--st.left == 0) {
+            seg_tokens.erase(ts.id);
+        }
+        return;
+    }
+    // The first release of this segment: it is alive (its lane deletes it only after the value below is set).
+    PrerecSegment* seg = ts.seg;
+    last_released_id = seg->id;
+    if (seg == open_seg) {
+        PrerecClose(c_prerec_cut_submit); // (a release takes whole segments: the open one ends here)
+    }
+    if (open_query) {
+        c_prerec_open_query_at_release.fetch_add(1, std::memory_order_relaxed); // (D4-10: the engine's query runs on past this release; its draws here are not in it)
+    }
+    (void)CloseSubmission();
+    const u64 value = next_value.fetch_add(1, std::memory_order_relaxed) + 1;
+    RaiseClosed(value); // (Drain waits until it is on the queue)
+    if (st.query_seq) {
+        Core::QueryTrace::NoteSegment(st.query_seq, value);
+    }
+    ticket_values[seg->id & 8191].store(value, std::memory_order_release);
+    if (seg->gid != 0) {
+        Core::Vkb::Coord::Graph::SetValue(seg->gid, value); // C5h
+    }
+    Core::Vkb::Coord::NoteBatchStep(seg->id, Core::Vkb::Coord::Step::Authorized);
+    last_released_value = value;
+    st.released = true;
+    st.value = value;
+    if (seg->all_declared && seg->jobs != 0 && Core::Vkb::Coord::Sched() != 0) { // C5a: its producers' footprint, known before its recording ends
+        // C6d (D25): sealing and publishing it took 15 us a segment here (the release is on the serial path); the lane does it when it sees the release, before
+        // the value can be submitted. Until then the scheduler sees the value as not authorized (it is held, as without a declaration).
+        seg->declare_pending = true;
+    }
+    if (--st.left == 0) {
+        seg_tokens.erase(ts.id); // (st is not used after this)
+    }
+    Lane& l = lanes[seg->lane];
+    PrerecFlushLane(l); // (its items are all there before it can be submitted)
+    seg->value.store(value, std::memory_order_release); // (from here on the lane may submit and delete it: seg is not touched after the notify below)
+    Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Add, token->coord_id, value);
+    c_prerec_released.fetch_add(1, std::memory_order_relaxed);
+    bool wake = false;
+    {
+        std::scoped_lock lock{l.m};
+        l.released.store(true, std::memory_order_release);
+        wake = l.waiting;
+    }
+    if (wake) {
+        l.cv.notify_one();
+    }
+}
+std::atomic<u64> c_prerec_fix_us{0}, c_prerec_fix_regions{0}, c_prerec_collect_us{0};
+/// (lane) the segment's staging regions registered so far carry its value now (found by their seq: the list is in seq order)
+void PrerecFixTickets(PrerecSegment* seg, u64 value) {
+    const u64 f0 = RecNs();
+    {
+        std::scoped_lock stage_lock{stage_mutex};
+        c_prerec_fix_regions.fetch_add(seg->rec.ticket_regions.size(), std::memory_order_relaxed);
+        const u64 ticket = TicketBase + seg->id;
+        for (const u64 seq : seg->rec.ticket_regions) {
+            const auto it = std::lower_bound(stage_in_flight.begin(), stage_in_flight.end(), seq, [](const StageRegion& r, u64 q) { return r.seq < q; });
+            if (it != stage_in_flight.end() && it->seq == seq && it->value == ticket) {
+                it->value = value;
+            }
+        }
+        seg->rec.ticket_regions.clear();
+    }
+    c_prerec_fix_us.fetch_add((RecNs() - f0) / 1000, std::memory_order_relaxed);
+}
+/// C6d (D25, lane): a released segment's declaration, sealed and published by its lane (once; before any of it is submitted)
+void PrerecDeclare(PrerecSegment* seg, u64 value) {
+    if (!seg->declare_pending) {
+        return;
+    }
+    seg->declare_pending = false;
+    const u64 d0 = RecNs();
+    seg->decl.Seal();
+    Core::Vkb::Coord::Declare(value, std::move(seg->decl));
+    c_declare_ns.fetch_add(RecNs() - d0, std::memory_order_relaxed), c_declare_n.fetch_add(1, std::memory_order_relaxed);
+}
+void PrerecSubmit(Lane& l, PrerecSegment* seg, u64 value) {
+    PrerecDeclare(seg, value);
+    PrerecFixTickets(seg, value);
+    t_rec = &seg->rec;
+    t_rec->value = value;
+    const u64 w0 = RecNs();
+    (void)SubmitLocked(); // in value order (its first barrier covers everything before it on the queue)
+    c_prerec_submit_wait_us.fetch_add((RecNs() - w0) / 1000, std::memory_order_relaxed);
+    Rec& home = seg->rec.pool_compute ? l.compute_home : l.home; // (C5b: a command buffer goes back to the pool it came from)
+    for (auto& f : seg->rec.in_flight) {
+        home.in_flight.push_back(f);
+    }
+    seg->rec.in_flight.clear();
+    if (l.compute_home.pool && !l.compute_home.in_flight.empty()) {
+        t_rec = &l.compute_home;
+        Collect();
+    }
+    t_rec = &l.home;
+    const u64 k0 = RecNs();
+    Collect();
+    c_prerec_collect_us.fetch_add((RecNs() - k0) / 1000, std::memory_order_relaxed);
+}
+/// COORD-1212-bazzite C4 (lane): a released segment still being recorded: what it has recorded so far goes to the owner as a part of its value now (no signal);
+/// the lane records on into a new command buffer (it begins with the stream's full barrier, so the part's writes are seen by the rest). The owner sends the
+/// parts in order and the value's signal only with the last one. Nothing of a part is recorded or sent twice: the part's command buffer is closed here.
+void PrerecSubmitPart(Lane& l, PrerecSegment* seg, u64 value) {
+    PrerecDeclare(seg, value);
+    PrerecFixTickets(seg, value);
+    t_rec = &seg->rec;
+    t_rec->value = value; // (what it records from here on reads the real value)
+    const u32 weight = t_rec->chunk_weight;
+    (void)SubmitLocked(true);
+    Core::Vkb::Coord::NoteChunk(value, t_rec->chunk_index, weight, false);
+    t_rec->chunk_weight = 0;
+    t_rec->chunk_held_noted = false;
+    for (auto& f : seg->rec.in_flight) {
+        l.home.in_flight.push_back(f);
+    }
+    seg->rec.in_flight.clear();
+    t_rec = &l.home;
+}
+std::atomic<u64> c_lane_tasks{0}, c_lane_task_serves{0}, c_lane_task_serve_us{0}, c_lane_wakes_by_dispatch{0};
+nlohmann::json UnifiedReport() { // D23
+    return {{"on", Core::Vkb::Coord::UnifiedWorkers()}, {"active_lanes", ActiveLanes()}, {"stream_tasks_on_lanes", c_lane_tasks.load()},
+            {"lane_served_inside_a_task", c_lane_task_serves.load()}, {"lane_served_inside_a_task_ms", c_lane_task_serve_us.load() / 1000.0},
+            {"idle_workers_woken_by_dispatch", c_lane_wakes_by_dispatch.load()}};
+}
+nlohmann::json LaneBacklog() {
+    nlohmann::json a = nlohmann::json::array();
+    for (Lane& l : lanes) {
+        std::scoped_lock lock{l.m};
+        u64 unreleased = 0;
+        for (PrerecSegment* sg : l.order) {
+            unreleased += sg->value.load(std::memory_order_relaxed) == 0;
+        }
+        a.push_back({{"order", l.order.size()}, {"unreleased", unreleased}, {"items", l.items.size()}});
+    }
+    return a;
+}
+/// C5b (lane): the pool routed segments record from: the lane's own when the compute queue is of the graphics family, else one of the compute family
+vk::CommandPool LaneComputePool(Lane& l) {
+    if (route_same_family) {
+        return l.home.pool;
+    }
+    if (!l.compute_home.pool) {
+        l.compute_home.pool = instance->GetDevice().createCommandPool({.flags = vk::CommandPoolCreateFlagBits::eResetCommandBuffer, .queueFamilyIndex = route_family}).value;
+    }
+    return l.compute_home.pool;
+}
+/// (lane thread) its lane's state
+struct LaneState {
+    PrerecSegment* recording = nullptr;
+    std::deque<PrerecItem> mine;
+    bool scan = false;
+    std::vector<PrerecSegment*> declare; ///< C6d (D25): released segments whose declarations this round publishes
+};
+/// (lane thread) nothing of its lane to do now
+bool LaneQuiet(Lane& l, const LaneState& w) {
+    return w.mine.empty() && !w.scan && !l.released.load(std::memory_order_acquire) && !l.has_items.load(std::memory_order_acquire);
+}
+/// (lane thread) one round of its lane's work, without waiting: released (and recorded) segments submitted, lowest value first; the posted items taken and
+/// recorded until a release comes (submitting comes before recording ahead: the frame waits on the former)
+void LaneServe(Lane& l, LaneState& w) {
+    // The next segment to submit: the released one with the lowest value, once it is recorded. Segments of different game queues are released out of the order they
+    // were opened in (a compute queue's work may wait for the graphics submit while another queue's goes at its own), and the submissions go to the queue in value
+    // order: submitting a higher value first would wait for a lower one this lane has not recorded yet (the deadlock of 2026-12-12).
+    const auto next_to_submit = [&]() -> PrerecSegment* {
+        PrerecSegment* best = nullptr;
+        u64 best_value = ~0ull;
+        for (PrerecSegment* s : l.order) {
+            const u64 v = s->value.load(std::memory_order_acquire);
+            if (v != 0 && v < best_value) {
+                best_value = v, best = s;
+            }
+        }
+        return best != nullptr && best->closed ? best : nullptr;
+    };
+    {
+        std::unique_lock lock{l.m};
+        w.scan |= l.released.exchange(false, std::memory_order_acq_rel);
+        while (w.scan) { // released (and recorded) segments go first, lowest value first
+            PrerecSegment* seg = next_to_submit();
+            if (seg == nullptr) {
+                break;
+            }
+            std::erase(l.order, seg);
+            lock.unlock();
+            PrerecSubmit(l, seg, seg->value.load(std::memory_order_acquire));
+            if (w.recording == seg) {
+                w.recording = nullptr; // (a new segment can be allocated at this address: it must get its own pool, C5b: of its own family)
+            }
+            delete seg;
+            lock.lock();
+        }
+        w.scan = false;
+        for (PrerecSegment* s : l.order) { // C6d (D25): released segments still being recorded: their declarations, below (outside the lock)
+            if (s->value.load(std::memory_order_acquire) != 0 && s->declare_pending) { // (the flag is read only after the release's value)
+                w.declare.push_back(s);
+            }
+        }
+        while (!l.items.empty()) {
+            w.mine.push_back(std::move(l.items.front()));
+            l.items.pop_front();
+        }
+        l.has_items.store(false, std::memory_order_release);
+    }
+    for (PrerecSegment* s : w.declare) { // (this thread deletes segments, so these are alive)
+        PrerecDeclare(s, s->value.load(std::memory_order_acquire));
+    }
+    w.declare.clear();
+    while (!w.mine.empty()) {
+        if (l.released.load(std::memory_order_acquire)) [[unlikely]] {
+            break; // a release: its segment may be ready to submit; submitting comes before recording ahead (the frame waits on the former)
+        }
+        PrerecItem item = std::move(w.mine.front());
+        w.mine.pop_front();
+        PrerecSegment* seg = item.seg;
+        if (seg != w.recording || !seg->rec.pool) {
+            if (seg->gid != 0 && seg->rec.ticket == 0) {
+                Core::Vkb::Coord::Graph::NoteState(seg->gid, Core::Vkb::Coord::Graph::State::Recording); // C6b: its recording starts
+            }
+            w.recording = seg;
+            seg->rec.pool = seg->rec.route ? LaneComputePool(l) : l.home.pool; // (this thread's pool; C5b: of the compute queue's family)
+            seg->rec.pool_compute = seg->rec.route && !route_same_family;
+            seg->rec.ticket = TicketBase + seg->id;
+        }
+        if (!item.job) {
+            Core::Vkb::Coord::NoteBatchStep(seg->id, Core::Vkb::Coord::Step::Recorded);
+            if (seg->gid != 0) {
+                Core::Vkb::Coord::Graph::NoteState(seg->gid, Core::Vkb::Coord::Graph::State::Recorded); // C5h
+            }
+            std::scoped_lock lock{l.m};
+            seg->closed = true;
+            w.scan = true; // (a released segment may be complete now)
+            break;         // (submit it before recording on)
+        }
+        t_rec = &seg->rec;
+        const u64 r0 = RecNs();
+        t_preparing = nullptr;
+        const u32 weight = item.job->weight;
+        RunJob(*item.job);
+        const u64 rec_us = (RecNs() - r0) / 1000;
+        c_prerec_rec_us.fetch_add(rec_us, std::memory_order_relaxed);
+        if (Core::Vkb::Coord::UnifiedWorkers()) {
+            Core::Vkb::Coord::Graph::NoteHeldRecord(rec_us);
+        }
+        item.job.reset();
+        if (Core::Vkb::Coord::SplitSubmit() && !seg->rec.route) { // C4: a released segment the lane is still recording sends what it has (at least SplitMin draws) now
+            Rec& r = seg->rec;
+            r.chunk_weight += weight;
+            const bool closing_next = !w.mine.empty() && w.mine.front().seg == seg && !w.mine.front().job; // (its end is next: it goes whole at once anyway)
+            if (r.chunk_weight >= Core::Vkb::Coord::SplitMin() && !closing_next) {
+                const u64 v = seg->value.load(std::memory_order_acquire);
+                if (v == 0) {
+                    if (!r.chunk_held_noted) {
+                        r.chunk_held_noted = true;
+                        Core::Vkb::Coord::NoteSplitHeld(Core::Vkb::Coord::HoldWhy::NotReleased);
+                    }
+                } else if (r.query_open) {
+                    Core::Vkb::Coord::NoteSplitHeld(Core::Vkb::Coord::HoldWhy::QueryOpen);
+                } else if (r.current_has_work) {
+                    Core::Vkb::Coord::NoteSplitProposed();
+                    PrerecSubmitPart(l, seg, v);
+                }
+            }
+        }
+        t_rec = &l.home;
+    }
+    t_rec = &l.home;
+}
+PoolTask* PoolTryTake(u32 index, bool& stole, u8& preferred);
+void RunPoolTask(PoolTask* t, u32 index, bool stole, u8 preferred, Lane* l, LaneState* w);
+void PrerecLaneThread(u32 index) {
+    Common::SetCurrentThreadName(fmt::format("vkb:Lane{}", index + 1).c_str());
+    on_recorder = true;
+    Lane& l = lanes[index];
+    t_rec = &l.home;
+    MakePool();
+    LaneState w;
+    for (;;) {
+        {
+            std::unique_lock lock{l.m};
+            const auto any = [&] {
+                return !l.items.empty() || l.released.load(std::memory_order_acquire) ||
+                       (Core::Vkb::Coord::UnifiedWorkers() && pool_ready_n.load(std::memory_order_acquire) != 0); // D23: a stream task to record
+            };
+            if (w.mine.empty() && !w.scan && !any()) {
+                const u64 i0 = RecNs();
+                while (!any()) {
+                    l.waiting = l.idle = true;
+                    l.cv.wait(lock);
+                    l.waiting = l.idle = false;
+                }
+                if (Core::Vkb::Coord::UnifiedWorkers()) {
+                    Core::Vkb::Coord::Graph::NotePoolWait((RecNs() - i0) / 1000); // D23: the worker had nothing (pool idle)
+                }
+            }
+        }
+        LaneServe(l, w);
+        if (Core::Vkb::Coord::UnifiedWorkers() && LaneQuiet(l, w)) { // D23: its lane has nothing: a stream task of the graph
+            bool stole = false;
+            u8 preferred = 0xff;
+            if (PoolTask* t = PoolTryTake(index, stole, preferred); t != nullptr) {
+                RunPoolTask(t, index, stole, preferred, &l, &w);
+                t_rec = &l.home;
+            }
+        }
+    }
+}
+
 bool Holds(const Job& job) {
+    if (job.producer_authorized && job.mark == 0 && Core::Vkb::Coord::ProducerAuthorizationOn()) [[unlikely]] {
+        Core::Vkb::Coord::NoteProducerAuthorized(); // C5a: its producer authorized it before the game's submit: it goes at the next cut
+        return false;
+    }
     return ReleaseAtSubmitOn() && (job.locked || job.mark != 0) && job.queue <= 64;
 }
 void WarnEarly(const char* why) {
@@ -1679,6 +3477,7 @@ std::vector<std::unique_ptr<Job>> Pump() {
                     if (j.mark == MarkSignal) {
                         signal_went = true;
                     } else {
+                        Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Release, h.job->coord_id);
                         out.push_back(std::move(h.job));
                         c_released.fetch_add(1, std::memory_order_relaxed);
                     }
@@ -1720,6 +3519,16 @@ std::vector<std::unique_ptr<Job>> TakeReleased(u32 queue) {
         }
         if (h.job->queue == queue) {
             h.seq = snapshot.seq;
+            // Pump may also release older jobs from other queues. Carry the
+            // authorizing unit on the token, independent of the eventual pump.
+            if (h.job->token && Core::QueryTrace::CurrentSubmit()) {
+                const auto token = token_segment.find(h.job.get());
+                if (token != token_segment.end()) {
+                    if (const auto st = seg_tokens.find(token->second.id); st != seg_tokens.end()) { // (trace only: never throw on a missing token)
+                        st->second.query_seq = Core::QueryTrace::CurrentSubmit();
+                    }
+                }
+            }
         } else if (graphics && graphics_cuts - h.graphics_cut >= 2) {
             h.seq = ++submit_seq[h.job->queue]; // as if its queue had submitted
             c_released_early.fetch_add(1, std::memory_order_relaxed);
@@ -1750,6 +3559,13 @@ bool Hold(std::unique_ptr<Job>& job, Emit&& emit) {
         t->transitions.swap(job->transitions);
         emit(std::move(t));
     }
+    if (Recorders() > 1 && t_rec == &shared_rec) {
+        if (PrerecordOn()) { // COORD-1212 C3: recorded ahead by a lane, a token held in its place
+            (void)PrerecTake(job);
+        } else if (open_seg != nullptr) {
+            PrerecClose(c_prerec_cut_old); // (switched off live: the open segment ends before this job)
+        }
+    }
     const u8 q = job->queue;
     if (job->mark == MarkSignal) {
         if (held_count[q] == 0) {
@@ -1769,11 +3585,13 @@ bool Hold(std::unique_ptr<Job>& job, Emit&& emit) {
         c_held.fetch_add(1, std::memory_order_relaxed);
     }
     ++held_count[q];
+    Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Hold, job->coord_id);
     held.push_back({std::move(job), graphics_cuts, 0});
     if (held.size() > c_held_most.load(std::memory_order_relaxed)) {
         c_held_most.store(held.size(), std::memory_order_relaxed);
     }
     if (held.size() >= MaxHeld) {
+        PrerecClose(c_prerec_cut_submit); // (C3: everything goes now: the open segment ends)
         WarnEarly("too much held work");
         std::deque<Held> all;
         all.swap(held);
@@ -1805,6 +3623,29 @@ bool HoldDirect(std::unique_ptr<Job>& job) {
 }
 void FlushBatch() {
     if (batch.empty() || open_worker == nullptr) {
+        return;
+    }
+    if (open_task != nullptr) { // C5f: to the graph task (its recording thread may already be on it)
+        Lane* lane = nullptr;
+        {
+            std::scoped_lock lock{open_task->m};
+            open_task->items.insert(open_task->items.end(), batch.begin(), batch.end());
+            open_task->has_items.store(true, std::memory_order_release);
+            lane = open_task->lane;
+        }
+        open_task->cv.notify_one();
+        if (lane != nullptr) { // D23: its worker sleeps on its lane
+            bool wake = false;
+            {
+                std::scoped_lock lock{lane->m};
+                wake = lane->waiting;
+            }
+            if (wake) {
+                lane->cv.notify_one();
+            }
+        }
+        batch.clear();
+        c_r4a_batches.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     Worker& w = *open_worker;
@@ -1862,18 +3703,250 @@ u64 CloseSubmission() {
                     open_query_address);
         }
     }
+    PoolTask* closing = open_task;
+    if (open_task != nullptr) { // C5e: the task's edges; its declared footprint for the submission scheduler (before its end goes out: declared before audited)
+        const u64 gid = open_task->gid;
+        // (the builder thread seals it and declares it for the submission scheduler: off the resolver; a later declaration only means fewer chances
+        // to issue ahead, never a wrong one)
+        (void)Core::Vkb::Coord::Graph::Close(gid, Core::Vkb::Coord::Sched() != 0 ? value : 0);
+    }
+    const bool undispatched = closing != nullptr && !closing->dispatched; // (read before its end goes out: a dispatched task may be finished and deleted after)
     batch.push_back({nullptr, value});
     FlushBatch();
+    if (closing != nullptr) {
+        if (undispatched) {
+            closing->dispatched = true;
+            PoolDispatch(closing); // (from here on the pool may finish and delete it)
+        }
+        open_task = nullptr;
+        open_task_kind_jobs = 0;
+    }
     closed_value.store(value, std::memory_order_release);
     open_worker = nullptr;
     open_jobs = 0;
     c_r4a_submissions.fetch_add(1, std::memory_order_relaxed);
     return value;
 }
+std::atomic<u64> c_graph_pass_cuts{0};
+void PoolThread(u32 index);
+/// C5f: the graph hands a recordable task to the pool (the ready queue of its pass kind). D23 (unified workers): the lanes' threads take it; an idle one is
+/// woken, its preferred kind's first.
+void PoolDispatch(PoolTask* t) {
+    const bool unified = Core::Vkb::Coord::UnifiedWorkers();
+    const u32 n = std::min(Core::Vkb::Coord::Graph::PoolSize(), MaxLanes);
+    if (unified) {
+        for (u32 i = 0; i < n; ++i) { // (resolver: lane threads start on the resolver)
+            if (!lanes[i].started) {
+                lanes[i].started = true;
+                std::thread{PrerecLaneThread, i}.detach();
+            }
+        }
+    }
+    {
+        std::scoped_lock lock{pool_m};
+        // (separate pool threads take tasks only while unified is off; lanes' threads only while it is on: a live switch moves the work, never both)
+        if (!pool_started && !unified) {
+            pool_started = true;
+            for (u32 i = 0; i < Core::Vkb::Coord::Graph::PoolSize(); ++i) {
+                std::thread{PoolThread, i}.detach();
+            }
+        }
+        Core::Vkb::Coord::Graph::NoteDispatched(t->gid); // C6b (before a pool thread can take it)
+        pool_ready[t->kind % 4].push_back(t);
+        pool_ready_n.fetch_add(1, std::memory_order_release);
+    }
+    pool_cv.notify_all();
+    if (unified) {
+        const u32 kind = t->kind % 4;
+        for (u32 pass = 0; pass < 2; ++pass) { // its kind's workers first (with four or more), then any
+            for (u32 i = 0; i < n; ++i) {
+                if (pass == 0 && (n < 4 || i % 4 != kind)) {
+                    continue;
+                }
+                Lane& l = lanes[i];
+                bool wake = false;
+                {
+                    std::scoped_lock lock{l.m};
+                    if (l.idle) {
+                        l.idle = false; // (claimed: the next task wakes another)
+                        wake = true;
+                    }
+                }
+                if (wake) {
+                    c_lane_wakes_by_dispatch.fetch_add(1, std::memory_order_relaxed);
+                    l.cv.notify_one();
+                    return;
+                }
+            }
+        }
+    }
+}
+/// C5g: the next task for worker `index` (null: none): its preferred kind's oldest, unless another kind's oldest is older by more than the pool's size (stolen)
+PoolTask* PoolTryTakeLocked(u32 index, bool& stole, u8& preferred) {
+    const u32 n = Core::Vkb::Coord::Graph::PoolSize();
+    preferred = n >= 4 ? static_cast<u8>(index % 4) : 0xff;
+    size_t oldest = pool_ready.size();
+    u64 oldest_value = ~0ull;
+    for (size_t k = 0; k < pool_ready.size(); ++k) {
+        if (!pool_ready[k].empty() && pool_ready[k].front()->value < oldest_value) {
+            oldest = k, oldest_value = pool_ready[k].front()->value;
+        }
+    }
+    if (oldest == pool_ready.size()) {
+        return nullptr;
+    }
+    size_t pick = oldest;
+    if (preferred != 0xff && !pool_ready[preferred].empty() && pool_ready[preferred].front()->value <= oldest_value + n) {
+        pick = preferred;
+    }
+    stole = preferred != 0xff && pick != preferred;
+    u32 depth = 0;
+    for (const auto& q : pool_ready) {
+        depth += static_cast<u32>(q.size());
+    }
+    Core::Vkb::Coord::Graph::NoteReadyDepth(depth); // C6b
+    PoolTask* t = pool_ready[pick].front();
+    pool_ready[pick].pop_front();
+    pool_ready_n.fetch_sub(1, std::memory_order_release);
+    return t;
+}
+PoolTask* PoolTryTake(u32 index, bool& stole, u8& preferred) {
+    if (pool_ready_n.load(std::memory_order_acquire) == 0) {
+        return nullptr;
+    }
+    std::scoped_lock lock{pool_m};
+    return PoolTryTakeLocked(index, stole, preferred);
+}
+PoolTask* PoolTake(u32 index, bool& stole, u8& preferred) {
+    std::unique_lock lock{pool_m};
+    // (D23: under unified workers the lanes' threads take the tasks: a separate pool thread started earlier waits; every dispatch wakes it to look again)
+    const auto any = [] { return pool_ready_n.load(std::memory_order_relaxed) != 0 && !Core::Vkb::Coord::UnifiedWorkers(); };
+    if (!any()) {
+        const u64 t0 = RecNs();
+        pool_cv.wait(lock, any);
+        Core::Vkb::Coord::Graph::NotePoolWait((RecNs() - t0) / 1000);
+    }
+    return PoolTryTakeLocked(index, stole, preferred);
+}
+/// (a pool thread, or D23 a lane's thread with its lane `l`) records the stream task and hands it to the owner. A lane's work comes first: between the task's
+/// jobs and while the task waits on its producer, the lane is served (its submissions go through the owner, which never waits for value order: the task's
+/// own value cannot block them).
+void RunPoolTask(PoolTask* t, u32 index, bool stole, u8 preferred, Lane* l, LaneState* w) {
+    Rec* own = l != nullptr ? &l->task_rec : &pool_recs[index % pool_recs.size()];
+    t_rec = own;
+    t_on_pool = true;
+    if (l != nullptr) {
+        l->in_task.store(true, std::memory_order_relaxed);
+        c_lane_tasks.fetch_add(1, std::memory_order_relaxed);
+    }
+    const u32 now = pool_recording.fetch_add(1, std::memory_order_relaxed) + 1;
+    Core::Vkb::Coord::Graph::NotePoolTake(static_cast<Core::Vkb::Coord::Graph::Pass>(preferred == 0xff ? 3 : preferred),
+                                          static_cast<Core::Vkb::Coord::Graph::Pass>(t->kind % 4), stole, now);
+    Core::Vkb::Coord::Graph::NoteState(t->gid, Core::Vkb::Coord::Graph::State::Recording);
+    u64 stall_ns = 0, lane_ns = 0;
+    const u64 task_t0 = RecNs();
+    // (the lane is served only while submissions go through the owner: a direct submission waits for value order, and this task's value comes first)
+    const auto serve = [&] {
+        if (l == nullptr || !Core::Vkb::Coord::NeedsOwner() || LaneQuiet(*l, *w)) {
+            return;
+        }
+        const u64 s0 = RecNs();
+        t_on_pool = false;
+        while (!LaneQuiet(*l, *w)) {
+            LaneServe(*l, *w);
+        }
+        t_on_pool = true;
+        t_rec = own;
+        lane_ns += RecNs() - s0;
+        c_lane_task_serves.fetch_add(1, std::memory_order_relaxed);
+    };
+    std::vector<Item> mine;
+    for (bool done = false; !done;) {
+        {
+            std::unique_lock lock{t->m};
+            if (t->items.empty()) { // C6b (D20): stalled on the producer (the task is open, its next items not made yet)
+                const u64 w0 = RecNs();
+                if (l == nullptr || !Core::Vkb::Coord::NeedsOwner()) {
+                    t->cv.wait(lock, [&] { return !t->items.empty(); });
+                    stall_ns += RecNs() - w0;
+                } else { // D23: asleep on its lane, woken by the task's items or the lane's
+                    t->lane = l;
+                    lock.unlock();
+                    {
+                        std::unique_lock lane_lock{l->m};
+                        while (!t->has_items.load(std::memory_order_acquire) && l->items.empty() && !l->released.load(std::memory_order_acquire)) {
+                            l->waiting = true;
+                            l->cv.wait(lane_lock);
+                            l->waiting = false;
+                        }
+                    }
+                    stall_ns += RecNs() - w0;
+                    serve();
+                    continue;
+                }
+            }
+            mine.swap(t->items);
+            t->has_items.store(false, std::memory_order_relaxed);
+        }
+        for (const Item& item : mine) {
+            if (l != nullptr && (l->released.load(std::memory_order_relaxed) || l->has_items.load(std::memory_order_relaxed))) [[unlikely]] {
+                serve();
+            }
+            t_rec->value = item.value;
+            if (item.job != nullptr) {
+                RunJob(*item.job);
+                delete item.job;
+            } else {
+                (void)SubmitLocked(); // (to the owner: in value order whatever the recording order)
+                done = true;
+            }
+        }
+        mine.clear();
+    }
+    Core::Vkb::Coord::Graph::NoteState(t->gid, Core::Vkb::Coord::Graph::State::Recorded);
+    Core::Vkb::Coord::Graph::NotePoolRecord((RecNs() - task_t0 - stall_ns - lane_ns) / 1000, stall_ns / 1000);
+    if (lane_ns != 0) {
+        c_lane_task_serve_us.fetch_add(lane_ns / 1000, std::memory_order_relaxed);
+    }
+    pool_recording.fetch_sub(1, std::memory_order_relaxed);
+    t_on_pool = false;
+    if (l != nullptr) {
+        l->in_task.store(false, std::memory_order_relaxed);
+    }
+    delete t;
+}
+void PoolThread(u32 index) {
+    Common::SetCurrentThreadName(fmt::format("vkb:Pool{}", index + 1).c_str());
+    on_recorder = true;
+    for (;;) {
+        bool stole = false;
+        u8 preferred = 0xff;
+        PoolTask* t = PoolTake(index, stole, preferred);
+        RunPoolTask(t, index, stole, preferred, nullptr, nullptr);
+    }
+}
 void AddToSubmission(std::unique_ptr<Job> job) {
+    if (job->token) [[unlikely]] { // COORD-1212 C3: a released token: its segment (recorded ahead) gets its place and value here
+        PrerecRelease(job.get());
+        return;
+    }
+    if (open_task != nullptr && job->locked && !open_query && Core::Vkb::Coord::Graph::PassCut() != 0 && open_task_kind_jobs >= Core::Vkb::Coord::Graph::PassCut() &&
+        job->PassKind() != open_task->kind) {
+        (void)CloseSubmission(); // C5g: a stream task ends where the pass kind changes (a new task for the new kind)
+        c_graph_pass_cuts.fetch_add(1, std::memory_order_relaxed);
+    }
     if (open_worker == nullptr) {
         open_value = next_value.fetch_add(1, std::memory_order_relaxed) + 1;
         open_worker = &workers[open_value % Recorders()];
+        if (Core::Vkb::Coord::Graph::On() && Recorders() > 1) { // C5f: a task of the frame graph, recorded by the pool
+            open_worker = &graph_sentinel;
+            open_task = new PoolTask;
+            open_task->value = open_value;
+            open_task->kind = job->PassKind();
+            open_task->gid = Core::Vkb::Coord::Graph::Open(open_value, job->queue, false);
+            open_task_kind_jobs = 0;
+            open_task_kinds = {};
+        }
         if (resume_query) { // D4-10: the query cut at the last submission goes on first thing in this one
             resume_query = false;
             if (open_query) {
@@ -1897,6 +3970,38 @@ void AddToSubmission(std::unique_ptr<Job> job) {
     }
     const bool counts = job->locked;
     const u32 weight = job->weight;
+    if (open_task != nullptr) { // C5d: the job joins the task's frame data; its published uses its footprint
+        // what a footprint cannot vouch for is a boundary (as for a held segment): a game label, a run-ahead splice (a whole worker pass), a token, a query or
+        // a draw inside one, a CPU consumer, the debugger
+        bool published = job->mark == 0 && !job->splice && !job->token && job->query == 0 && !open_query &&
+                         !(job->no_prerecord && Core::Vkb::Coord::CpuConsumerBoundary()) && !Core::FrameWalk::DebuggerMode();
+        if (Core::Vkb::Coord::Footprint* fp = Core::Vkb::Coord::Graph::TaskFootprint(open_task->gid); published && fp != nullptr) {
+            for (const Transition& tr : job->transitions) { // (a layout change writes the whole image; an unlocked job records only these)
+                fp->Add(reinterpret_cast<u64>(static_cast<VkImage>(tr.image)), 0, ~0ull, true, 7, true);
+            }
+            published = !job->locked || PublishJob(*job, *fp);
+        }
+        namespace G = Core::Vkb::Coord::Graph;
+        const u8 why = static_cast<u8>((job->mark != 0 ? G::Label : 0) | (job->splice ? G::Splice : 0) | (job->token ? G::Token : 0) |
+                                       (job->query != 0 ? G::Query : 0) | (open_query && job->query == 0 ? G::InsideQuery : 0) |
+                                       (job->no_prerecord && Core::Vkb::Coord::CpuConsumerBoundary() ? G::CpuConsumer : 0) |
+                                       (Core::FrameWalk::DebuggerMode() ? G::Debugger : 0));
+        G::AddJob(open_task->gid, static_cast<G::Pass>(job->PassKind()), weight, published, why, job->PassShape());
+        if (job->locked) {
+            const u8 k = job->PassKind() % 4;
+            open_task_kinds[k] += weight;
+            if (open_task_kinds[k] > open_task_kinds[open_task->kind]) {
+                open_task->kind = k; // (its dominant kind so far)
+            }
+            open_task_kind_jobs = open_task_kinds[open_task->kind];
+        }
+        // C5g: dispatched once its kind is known (PassCut jobs of one kind; or at its close): recording starts while the resolver adds the rest
+        if (!open_task->dispatched && (Core::Vkb::Coord::Graph::PassCut() == 0 || open_task_kind_jobs >= Core::Vkb::Coord::Graph::PassCut())) {
+            open_task->dispatched = true;
+            PoolDispatch(open_task);
+        }
+    }
+    Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Add, job->coord_id, open_value);
     batch.push_back({job.release(), open_value});
     c_r4a_jobs.fetch_add(1, std::memory_order_relaxed);
     if (const u32 split = SplitJobs(); counts && split != 0 && (open_jobs += weight) >= split && !open_query) {
@@ -1907,7 +4012,19 @@ void AddToSubmission(std::unique_ptr<Job> job) {
         FlushBatch();
     }
 }
+void ResolveBody(std::unique_ptr<Job> job);
 void Resolve(std::unique_ptr<Job> job) {
+    if (Core::G0Census::On()) [[unlikely]] { // G0 census: resolver time by the job's pass class
+        const u8 cls = job->g0_class;
+        const auto t0 = std::chrono::steady_clock::now();
+        ResolveBody(std::move(job));
+        Core::G0Census::NoteResolve(cls, static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()));
+        return;
+    }
+    ResolveBody(std::move(job));
+}
+void ResolveBody(std::unique_ptr<Job> job) {
+    Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Resolve, job->coord_id);
     if (job->mark != 0) { // issue 74: a signal or wait of a game queue (no GPU work)
         (void)Hold(job, [](std::unique_ptr<Job> j) {
             if (j->locked || !j->transitions.empty()) {
@@ -1921,6 +4038,7 @@ void Resolve(std::unique_ptr<Job> job) {
     }
     if (!job->locked && job->transitions.empty()) {
         FlushBatch(); // (an unlocked job may wait for the GPU: what is resolved goes to its recording thread first)
+        const Core::C8::Reads::JobScope reads{job->c8_guard, Core::C8::Reads::Role::JobRun};
         job->Run(vk::CommandBuffer{});
         return;
     }
@@ -1931,11 +4049,15 @@ void Resolve(std::unique_ptr<Job> job) {
         AddToSubmission(std::move(t));
         c_r4a_transition_jobs.fetch_add(1, std::memory_order_relaxed);
         FlushBatch();
+        const Core::C8::Reads::JobScope reads{job->c8_guard, Core::C8::Reads::Role::JobRun};
         job->Run(vk::CommandBuffer{});
         return;
     }
     t_preparing = job.get();
-    job->Prepare();
+    {
+        const Core::C8::Reads::JobScope reads{job->c8_guard, Core::C8::Reads::Role::JobPrepare};
+        job->Prepare();
+    }
     t_preparing = nullptr;
     if (Hold(job, [](std::unique_ptr<Job> j) {
             if (!j->locked && j->transitions.empty()) {
@@ -2027,12 +4149,18 @@ void RunnerThread(u32 index) {
                             t.transitions.swap(inner->transitions);
                             RunJob(t);
                         }
-                        inner->Run(vk::CommandBuffer{});
+                        {
+                            const Core::C8::Reads::JobScope reads{inner->c8_guard, Core::C8::Reads::Role::JobRun};
+                            inner->Run(vk::CommandBuffer{});
+                        }
                         c_ahead_unlocked.fetch_add(1, std::memory_order_relaxed);
                         continue;
                     }
                     t_preparing = inner.get();
-                    inner->Prepare();
+                    {
+                        const Core::C8::Reads::JobScope reads{inner->c8_guard, Core::C8::Reads::Role::JobPrepare};
+                        inner->Prepare();
+                    }
                     t_preparing = nullptr;
                     RunJob(*inner);
                 }
@@ -2080,6 +4208,7 @@ bool HandToRunner(Splice* sp) {
             r.sp = sp;
         }
         r.cv.notify_one();
+        Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Ahead, sp->coord_id, value);
         c_ahead_splices.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
@@ -2112,6 +4241,7 @@ void RecorderThread() {
         } else {
             if (Recorders() > 1) {
                 FlushBatch(); // R4a: nothing resolved waits while the resolver sleeps
+                PrerecFlush(); // (C3: nor what the lanes may record ahead)
             }
             job_running.store(false, std::memory_order_seq_cst);
             recorder_idle_gen.fetch_add(1, std::memory_order_seq_cst);
@@ -2153,6 +4283,11 @@ void RecorderThread() {
             c_splice_by[static_cast<Splice*>(job.get())->label & 15].fetch_add(1, std::memory_order_relaxed);
             auto* sp = static_cast<Splice*>(job.get());
             c_splices.fetch_add(1, std::memory_order_relaxed);
+            Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::SpliceReach, sp->coord_id);
+            if (PassTraceOn()) {
+                sp->t_reach = RecNs();
+                sp->q_reach = static_cast<u32>(queue_size.load(std::memory_order_relaxed));
+            }
             if (!job->transitions.empty()) { // the layout changes the engine's thread decided before the placeholder (they ride on its next job: this one)
                 auto t = std::make_unique<TransitionJob>();
                 t->transitions.swap(job->transitions);
@@ -2165,7 +4300,7 @@ void RecorderThread() {
             if (Recorders() > 1 && Core::TestDelay::SpliceAhead() && (sp->pushed.load(std::memory_order_acquire) & 0x80000000u) == 0) {
                 if (open_query) {
                     c_ahead_query_open.fetch_add(1, std::memory_order_relaxed); // (a query open across it: in order as before)
-                } else if (ReleaseAtSubmitOn() && !held.empty()) {
+                } else if (ReleaseAtSubmitOn() && !held.empty() && !Core::TestDelay::AheadPastHold()) { // (C2 bound: ahead_past_hold=1 runs ahead anyway)
                     // issue 74: a runner submits the pass at once, past the hold: it would reach the GPU before the held work made before it (lost geometry on AMD)
                     c_ahead_held_work.fetch_add(1, std::memory_order_relaxed);
                 } else if (HandToRunner(sp)) {
@@ -2204,14 +4339,30 @@ void RecorderThread() {
                     FlushBatch(); // what is resolved so far goes to its recording thread while we wait
                 }
                 sp->pushed.wait(state, std::memory_order_acquire);
+                sp->wait_ns += RecNs() - w0;
                 c_splice_wait_us.fetch_add((RecNs() - w0) / 1000, std::memory_order_relaxed);
                 c_splice_wait_us_by[sp->label & 15].fetch_add((RecNs() - w0) / 1000, std::memory_order_relaxed);
             }
             job.release();
+            Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::SpliceLeave, sp->coord_id, sp->wait_ns);
+            if (PassTraceOn()) {
+                sp->t_leave = RecNs();
+                sp->q_leave = static_cast<u32>(queue_size.load(std::memory_order_relaxed));
+                c_trace_behind_left.store(sp->wait_ns != 0 ? sp->q_leave : 0, std::memory_order_relaxed);
+                std::scoped_lock lock{trace_mutex};
+                trace_pending.push_back({sp->label, open_worker != nullptr ? open_value : closed_value.load(std::memory_order_relaxed) + 1, sp->t_leave});
+            }
             if (sp->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                TraceDone(sp);
                 delete sp;
             }
             continue;
+        }
+        if (PassTraceOn()) {
+            if (const u64 left = c_trace_behind_left.load(std::memory_order_relaxed); left != 0) {
+                c_trace_behind_left.store(left - 1, std::memory_order_relaxed);
+                c_trace_behind[job->splice ? static_cast<u32>(Work::Count) : static_cast<u32>(job->work)].fetch_add(1, std::memory_order_relaxed);
+            }
         }
         const u32 kind = job->locked ? static_cast<u32>(job->work) : static_cast<u32>(Work::Count);
         if (Recorders() > 1) {
@@ -2306,6 +4457,7 @@ bool PushToOldestSplice(std::unique_ptr<Job>& job) {
         if (s->closed.load(std::memory_order_acquire) != 0) {
             continue;
         }
+        Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::MoverPush, job->coord_id, 0, s->coord_id);
         s->jobs.push_back(std::move(job));
         s->pushed.fetch_add(1, std::memory_order_acq_rel);
         s->pushed.notify_all();
@@ -2313,10 +4465,30 @@ bool PushToOldestSplice(std::unique_ptr<Job>& job) {
     }
     return false;
 }
+bool PassTraceOn() {
+    static const bool on = [] { const char* e = std::getenv("TLG_PASS_TRACE"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+void PassTracePick(Splice* splice) {
+    if (PassTraceOn() && splice != nullptr) {
+        splice->t_pick = RecNs();
+        splice->cpu_cycles = TraceThreadCycles();
+    }
+}
+void PassTraceWorkerEnd(Splice* splice) {
+    if (PassTraceOn() && splice != nullptr) {
+        splice->t_wend = RecNs();
+        splice->cpu_cycles = TraceThreadCycles() - splice->cpu_cycles;
+    }
+}
 Splice* OpenSplice() {
     auto job = std::make_unique<Splice>();
     job->work = Work::Draw;
     job->open_serial = OrderSerial();
+    if (PassTraceOn()) {
+        job->t_open = RecNs();
+        job->t_frame = g_trace_frame_ns.load(std::memory_order_relaxed);
+    }
     g_open_splices.fetch_add(1, std::memory_order_acq_rel);
     {
         std::scoped_lock lock{open_splices_mutex};
@@ -2337,11 +4509,16 @@ void CloseSplice(Splice* splice) {
     g_open_splices.fetch_sub(1, std::memory_order_acq_rel);
     {
         std::scoped_lock splice_lock{splice->m}; // (a heap mover job pushed under this lock is counted before the close)
+        if (PassTraceOn()) {
+            splice->t_close = RecNs();
+        }
+        Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::SpliceClose, splice->coord_id);
         splice->closed.store(1, std::memory_order_release);
         splice->pushed.fetch_or(0x80000000u, std::memory_order_acq_rel);
     }
     splice->pushed.notify_all();
     if (splice->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        TraceDone(splice);
         delete splice;
     }
 }
@@ -2388,6 +4565,14 @@ void TagQueue(Job& job) {
 }
 } // namespace
 void EnqueueImpl(std::unique_ptr<Job> job) {
+    MergePins(job->ring_pins, t_pending_pins); // C6a (D24): ring data made for it (a texture upload) is its own until it is recorded
+    if (Core::C8::View::GuestReadsForbidden()) [[unlikely]] { // C8 rev3 r3g5 H1: made inside a guarded unit: its resolver / recording side is counted too
+        job->c8_guard = true;
+        Core::C8::Reads::NoteJobTagged();
+    }
+    if (Core::G0Census::On() && job->g0_class == 0xff) [[unlikely]] {
+        job->g0_class = Core::G0Census::Current(); // G0 census: the class of the draw being captured on this thread
+    }
     if (Core::TestDelay::OwnCensusOn()) [[unlikely]] {
         job->census_tag = Core::TestDelay::OwnJobTag(), job->census_program = Core::TestDelay::OwnJobProgram();
     } else {
@@ -2399,6 +4584,25 @@ void EnqueueImpl(std::unique_ptr<Job> job) {
     }
     c_jobs.fetch_add(1, std::memory_order_relaxed);
     TagQueue(*job); // issue 74 (before a splice takes it: its queue was taken where it was made)
+    if (t_no_prerecord_next) [[unlikely]] { // C3
+        job->no_prerecord = true;
+        t_no_prerecord_next = false;
+    }
+    job->coord_frame = Core::Vkb::Coord::CurrentFrame(); // C4: the frame of its identity
+    if (Core::Vkb::CoordTrace::Armed()) [[unlikely]] { // COORD-1212 trace: the job enters the stream
+        job->coord_id = Core::Vkb::CoordTrace::NewId();
+        const u64 a = static_cast<u64>(job->work) | static_cast<u64>(job->queue) << 8 | static_cast<u64>(job->mark) << 16 | static_cast<u64>(job->locked) << 24 |
+                      static_cast<u64>(job->splice) << 25 | static_cast<u64>(t_sink != nullptr) << 26;
+        Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Enq, job->coord_id, a, t_sink != nullptr ? t_sink->coord_id : 0);
+    }
+    if (t_stage.active) [[unlikely]] { // C8 rev. 3: kept privately until StageCommit / StageDiscard (identity, pins and transitions taken above)
+        if (!job->splice) {
+            t_stage.jobs.push_back(std::move(job));
+            return;
+        }
+        t_stage.split = true; // (a placeholder must sit in the stream before its worker fills it: it goes now; the commit is not one position)
+        c_stage_split.fetch_add(1, std::memory_order_relaxed);
+    }
     if (t_mover) { // issue 130: the heap mover's copies ahead of every draw made after its swap
         if (PushToOldestSplice(job)) {
             c_mover_into_splice.fetch_add(1, std::memory_order_relaxed);
@@ -2410,6 +4614,11 @@ void EnqueueImpl(std::unique_ptr<Job> job) {
         {
             std::scoped_lock lock{t_sink->m};
             t_sink->jobs.push_back(std::move(job));
+            if (PassTraceOn()) {
+                if (t_sink->jobs_total++ == 0) {
+                    t_sink->t_first = RecNs();
+                }
+            }
         }
         t_sink->pushed.fetch_add(1, std::memory_order_acq_rel);
         t_sink->pushed.notify_all();
@@ -2440,6 +4649,129 @@ void EnqueueImpl(std::unique_ptr<Job> job) {
     }
 }
 
+// ------------------------------------------------------------------------------------------------ C8 rev. 3: private staging of one unit
+bool StageBegin() {
+    if (t_stage.active || !RecorderOn()) {
+        c_stage_refused.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    t_stage.active = true, t_stage.split = false;
+    t_stage.jobs.clear();
+    c_stage_begun.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+bool Staging() {
+    return t_stage.active;
+}
+u32 StagedJobs() {
+    return static_cast<u32>(t_stage.jobs.size());
+}
+StageResult StageCommit() {
+    StageResult r{};
+    if (!t_stage.active) {
+        return r;
+    }
+    t_stage.active = false;
+    r.split = t_stage.split;
+    std::vector<std::unique_ptr<Job>> jobs = std::move(t_stage.jobs);
+    t_stage.jobs.clear();
+    r.jobs = static_cast<u32>(jobs.size());
+    if (jobs.empty()) {
+        return r;
+    }
+    for (u64 most = c_stage_most.load(std::memory_order_relaxed); jobs.size() > most && !c_stage_most.compare_exchange_weak(most, jobs.size());) {
+    }
+    c_stage_commits.fetch_add(1, std::memory_order_relaxed);
+    c_stage_commit_jobs.fetch_add(jobs.size(), std::memory_order_relaxed);
+    if (t_sink != nullptr) { // a worker pass: all of them into its placeholder in one push (the heap mover's pushes take the same lock: none lands in between)
+        r.into_sink = true;
+        c_stage_into_sink.fetch_add(1, std::memory_order_relaxed);
+        {
+            std::scoped_lock lock{t_sink->m};
+            for (auto& j : jobs) {
+                t_sink->jobs.push_back(std::move(j));
+            }
+            if (PassTraceOn() && t_sink->jobs_total == 0) {
+                t_sink->t_first = RecNs();
+            }
+            t_sink->jobs_total += static_cast<u32>(jobs.size());
+        }
+        t_sink->pushed.fetch_add(static_cast<u32>(jobs.size()), std::memory_order_acq_rel);
+        t_sink->pushed.notify_all();
+        return r;
+    }
+    // one stream position: a placeholder already filled and closed (the resolver takes its jobs in place, in order, nothing between them; a closed
+    // placeholder is never handed to a run-ahead runner; it is not in open_splices, so the heap mover cannot push into it; only the resolver holds it)
+    auto sp = std::make_unique<Splice>();
+    sp->work = Work::Draw;
+    sp->open_serial = OrderSerial();
+    sp->label = 14; // (census: a C8 committed unit)
+    sp->jobs = std::move(jobs);
+    sp->closed.store(1, std::memory_order_release);
+    sp->pushed.store(static_cast<u32>(sp->jobs.size()) | 0x80000000u, std::memory_order_release);
+    sp->refs.store(1, std::memory_order_release);
+    EnqueueImpl(std::move(sp)); // (no before-enqueue hook: the caller flushed its open batch into the stage)
+    return r;
+}
+u32 StageDiscard() {
+    if (!t_stage.active) {
+        return 0;
+    }
+    t_stage.active = false;
+    std::vector<std::unique_ptr<Job>> jobs = std::move(t_stage.jobs);
+    t_stage.jobs.clear();
+    // the layout changes the jobs carried still have to happen: back to this thread's pending list, ahead of what is pending now
+    std::vector<Transition> back;
+    for (auto& j : jobs) {
+        back.insert(back.end(), j->transitions.begin(), j->transitions.end());
+    }
+    if (!back.empty()) {
+        c_stage_transitions_returned.fetch_add(back.size(), std::memory_order_relaxed);
+        back.insert(back.end(), pending_transitions.begin(), pending_transitions.end());
+        pending_transitions.swap(back);
+    }
+    c_stage_discards.fetch_add(1, std::memory_order_relaxed);
+    c_stage_discard_jobs.fetch_add(jobs.size(), std::memory_order_relaxed);
+    const u32 n = static_cast<u32>(jobs.size());
+    jobs.clear(); // (each job's RingPins releases its never-recorded ring sections, D24)
+    return n;
+}
+u64 GameReleaseSeq(u32 queue) {
+    std::scoped_lock lock{release_marks_mutex};
+    return queue <= 64 ? release_seq[queue] : 0;
+}
+bool GameReleaseAfter(u32 queue, u64 seq, ReleaseMark& out) {
+    std::scoped_lock lock{release_marks_mutex};
+    const u64 n = std::min<u64>(release_count, release_marks.size());
+    bool found = false;
+    for (u64 i = 0; i < n; ++i) {
+        const ReleaseMark& m = release_marks[(release_count - n + i) % release_marks.size()];
+        if (m.queue == queue && m.seq > seq && (!found || m.seq < out.seq)) {
+            out = m, found = true;
+        }
+    }
+    return found;
+}
+bool GpuSubmitNs(u64 value, u64& ns) {
+    std::scoped_lock lock{release_marks_mutex};
+    const u64 n = std::min<u64>(gpu_submit_count, gpu_submit_marks.size());
+    for (u64 i = 0; i < n; ++i) { // (oldest first: the first submission whose value reaches `value` carried it)
+        const GpuSubmitMark& m = gpu_submit_marks[(gpu_submit_count - n + i) % gpu_submit_marks.size()];
+        if (m.value >= value) {
+            ns = m.ns;
+            return true;
+        }
+    }
+    return false;
+}
+
+nlohmann::json StageReport() {
+    return {{"begun", c_stage_begun.load()},         {"refused", c_stage_refused.load()},       {"commits", c_stage_commits.load()},
+            {"commit_jobs", c_stage_commit_jobs.load()}, {"into_sink", c_stage_into_sink.load()}, {"discards", c_stage_discards.load()},
+            {"discard_jobs", c_stage_discard_jobs.load()}, {"split_must_be_0", c_stage_split.load()},
+            {"transitions_returned", c_stage_transitions_returned.load()}, {"most_jobs", c_stage_most.load()}};
+}
+
 namespace {
 struct PendingDone {
     u32 queue;
@@ -2453,12 +4785,23 @@ std::deque<PendingDone> pending_dones; ///< in the order of their submits
 std::mutex done_run_mutex;
 } // namespace
 void SubmitQueue(u32 queue, std::function<void(u64)> done) {
+    Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::GameSubmitCall, 0, queue);
+    if (queue == 0 && route_active.load(std::memory_order_relaxed)) {
+        route_join_request.store(true, std::memory_order_release); // C5b: what the compute queue holds is joined at the next graphics submission (once a frame)
+    }
     if (!ReleaseAtSubmitOn() || queue > 64) {
         done(Submit(queue));
         return;
     }
+    const u64 release_ns = MarkNs();
     Snapshot snap{};
     const u64 value = SubmitImpl(queue, &snap);
+    {
+        std::scoped_lock lock{release_marks_mutex};
+        const u64 seq = ++release_seq[queue];
+        const bool deferred = snap.seq >= snap.oldest_waiting[queue]; // (part of its work waits behind another queue's label: SubmitQueue's own test)
+        release_marks[release_count++ % release_marks.size()] = {.seq = seq, .ns = release_ns, .value = value, .queue = queue, .deferred = deferred};
+    }
     std::vector<std::function<void(u64)>> ready;
     {
         std::scoped_lock lock{done_mutex};
@@ -2525,10 +4868,26 @@ void Drain() {
         }
     }
     c_drains.fetch_add(1, std::memory_order_relaxed);
+    if (PassTraceOn()) {
+        g_trace_frame_ns.store(RecNs(), std::memory_order_relaxed);
+    }
     c_drain_us.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()), std::memory_order_relaxed);
 }
 
 void Wait(u64 value) {
+    if (value >= TicketBase) [[unlikely]] { // C3: a ticket: its value once released (a wait before the release is not expected: counted, bounded)
+        const auto t0 = std::chrono::steady_clock::now();
+        u64 real = ResolveTicket(value);
+        while (real == ~0ull && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(1)) {
+            std::this_thread::yield();
+            real = ResolveTicket(value);
+        }
+        if (real == ~0ull) {
+            c_prerec_value_unhandled.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        value = real;
+    }
     if (instance == nullptr || value == 0) {
         return;
     }
@@ -2539,6 +4898,16 @@ void Wait(u64 value) {
         if (device.waitSemaphores(wait, 100'000'000ull) == vk::Result::eErrorDeviceLost) {
             LOG_ERROR(Render_Vulkan, "vkb: device lost while waiting for the frame stream");
             return;
+        }
+    }
+    if (const u64 cv = ComputeNeededFor(value); cv != 0) { // C5b: routed units up to it run on the compute queue: done when it has passed them too
+        while (ComputeDone() < cv) {
+            const vk::SemaphoreWaitInfo wait{.semaphoreCount = 1, .pSemaphores = &compute_timeline, .pValues = &cv};
+            if (device.waitSemaphores(wait, 100'000'000ull) == vk::Result::eErrorDeviceLost) {
+                LOG_ERROR(Render_Vulkan, "vkb: device lost while waiting for the coordination compute queue");
+                route_failed.store(true);
+                return;
+            }
         }
     }
     const u64 us = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -2554,23 +4923,151 @@ std::atomic<u64> g_ring_generation{0};
 u64 HostRingGeneration() {
     return g_ring_generation.load(std::memory_order_acquire);
 }
-Slice HostRing(u64 size, u64 alignment) {
-    std::scoped_lock lock{ring_mutex};
-    alignment = std::max<u64>(alignment, 16);
-    u64 at = (ring_head + alignment - 1) & ~(alignment - 1);
-    if (at + size > RingBytes) {
-        at = 0;
-        c_ring_wraps.fetch_add(1, std::memory_order_relaxed);
-        g_ring_generation.fetch_add(1, std::memory_order_release); // R3c: per-thread chunks taken before the wrap are not used further
-        Wait(last_value.load(std::memory_order_relaxed)); // V4f: frames may still be on the GPU; the ring's start is reused only after they are done (a wrap is rare)
+/// (ring_mutex) D24: may section `s` be entered again (its data overwritten)? Nothing pins it, and its data's value is done. A value already on the queue
+/// is waited for (the GPU alone finishes it); one not on the queue yet (its unit is recorded or submitted by other threads, maybe by this one) is not: the
+/// section is skipped.
+bool RingSectionFree(u32 s) {
+    if (ring_unsub[s].load(std::memory_order_seq_cst) != 0) {
+        return false;
     }
+    const u64 v = ring_value[s].load(std::memory_order_seq_cst);
+    if (v == 0 || v <= SafeCompleted()) {
+        return true;
+    }
+    if (v <= last_value.load(std::memory_order_acquire)) {
+        c_ring_value_waits.fetch_add(1, std::memory_order_relaxed);
+        Wait(v);
+        return true;
+    }
+    return false;
+}
+Slice HostRing(u64 size, u64 alignment) {
+    std::unique_lock lock{ring_mutex};
+    alignment = std::max<u64>(alignment, 16);
+    const auto t0 = std::chrono::steady_clock::now();
+    bool forced = false, warned_full = false;
+    u32 scanned = 0;
+    u64 at = 0;
+    u32 first = 0, last = 0;
+    bool wrapped = false;
+    for (;;) {
+        at = (ring_head + alignment - 1) & ~(alignment - 1);
+        wrapped = false;
+        if (at + size > RingBytes) {
+            at = 0;
+            wrapped = true;
+        }
+        first = static_cast<u32>(at / RingSection), last = static_cast<u32>((at + size - 1) / RingSection);
+        u32 blocked = ~0u;
+        for (u32 sec = first; sec <= last && blocked == ~0u; ++sec) {
+            if ((sec == ring_cur_sec && !wrapped) || forced) {
+                continue; // (the section the head is in: entered already)
+            }
+            if (!RingSectionFree(sec)) {
+                blocked = sec;
+            }
+        }
+        if (blocked == ~0u) {
+            break;
+        }
+        // its data is still needed: the head goes past it (nothing is overwritten); per-thread chunks are taken again
+        c_ring_skips.fetch_add(1, std::memory_order_relaxed);
+        g_ring_generation.fetch_add(1, std::memory_order_seq_cst);
+        ring_head = std::min<u64>(u64{blocked + 1} * RingSection, RingBytes);
+        ring_cur_sec = ~0u;
+        if (++scanned > 2 * RingSections) { // every section is held by work not on the queue yet: wait for it to go out (other threads record and submit it)
+            if (!warned_full) {
+                warned_full = true;
+                c_ring_full_waits.fetch_add(1, std::memory_order_relaxed);
+            }
+            lock.unlock();
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+            lock.lock();
+            scanned = 0;
+            if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(2)) { // (should never happen: counted, warned)
+                forced = true;
+                c_ring_forced.fetch_add(1, std::memory_order_relaxed);
+                LOG_WARNING(Render_Vulkan, "vkb: the host ring is held whole by work not submitted for 2 s: a section is overwritten (stream.host_ring_forced)");
+            }
+        }
+    }
+    if (wrapped) {
+        c_ring_wraps.fetch_add(1, std::memory_order_relaxed);
+        g_ring_generation.fetch_add(1, std::memory_order_seq_cst); // R3c: per-thread chunks taken before the wrap are not used further
+    }
+    for (u32 sec = first; sec <= last; ++sec) {
+        if (sec != ring_cur_sec || wrapped) {
+            ring_value[sec].store(0, std::memory_order_seq_cst); // (entered: its old data is done with)
+        }
+    }
+    ring_cur_sec = last;
     frame_ring_bytes += size;
     if (frame_ring_bytes > RingBytes) {
-        c_ring_overrun.fetch_add(1, std::memory_order_relaxed); // one frame used more than the ring: its own earlier data is overwritten (counted)
+        c_ring_overrun.fetch_add(1, std::memory_order_relaxed); // one frame used more than the ring (counted)
     }
     ring_head = at + size;
     c_ring_bytes.fetch_add(size, std::memory_order_relaxed);
+    RingPins& owner = RingOwner();
+    for (u32 sec = first; sec <= last; ++sec) {
+        PinSection(owner, sec);
+    }
     return {vk::Buffer{ring_buffer.buffer}, at, static_cast<u8*>(ring_buffer.mapped) + at};
+}
+void PinGuestRing(u32 first, u32 last) {
+    RingPins& owner = t_preparing != nullptr ? t_preparing->ring_pins : RingOwner(); // (a job's Prepare on the resolver: the job itself)
+    for (u32 s = first; s <= last && s < GuestSections; ++s) {
+        if ((owner.guest & (1ull << s)) == 0) {
+            owner.guest |= 1ull << s;
+            guest_unsub[s].fetch_add(1, std::memory_order_seq_cst);
+            c_guest_pins.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
+bool GuestSectionFree(u32 s) {
+    if (s >= GuestSections || guest_unsub[s].load(std::memory_order_seq_cst) != 0) {
+        return false;
+    }
+    const u64 v = guest_value[s].load(std::memory_order_seq_cst);
+    if (v == 0 || v <= SafeCompleted()) {
+        return true;
+    }
+    if (v <= last_value.load(std::memory_order_acquire)) {
+        c_guest_value_waits.fetch_add(1, std::memory_order_relaxed);
+        Wait(v);
+        return true;
+    }
+    return false;
+}
+void GuestSectionEntered(u32 s) {
+    if (s < GuestSections) {
+        guest_value[s].store(0, std::memory_order_seq_cst);
+    }
+}
+nlohmann::json GuestPinReport() {
+    u32 pinned = 0;
+    for (const auto& u : guest_unsub) {
+        pinned += u.load(std::memory_order_relaxed) != 0 ? 1 : 0;
+    }
+    return {{"pins", c_guest_pins.load()}, {"value_waits", c_guest_value_waits.load()}, {"owners_dropped_unrecorded", c_guest_pins_released.load()},
+            {"sections_pinned_now", pinned}};
+}
+bool PinRing(u64 offset, u64 size, u64 generation) {
+    RingPins& owner = RingOwner();
+    const u32 first = static_cast<u32>(offset / RingSection), last = static_cast<u32>((offset + std::max<u64>(size, 1) - 1) / RingSection);
+    u64 added = 0;
+    for (u32 sec = first; sec <= last; ++sec) {
+        if ((owner.mask & (1ull << sec)) == 0) {
+            PinSection(owner, sec);
+            added |= 1ull << sec;
+        }
+    }
+    if (added != 0 && g_ring_generation.load(std::memory_order_seq_cst) != generation) { // the ring moved on before the pin: the section may be in use again
+        ForEachPin(added, [](u32 sec) { ring_unsub[sec].fetch_sub(1, std::memory_order_seq_cst); });
+        owner.mask &= ~added;
+        c_ring_pins_retaken.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    return true;
 }
 
 vk::Buffer HostRingBuffer() {
@@ -2775,6 +5272,9 @@ bool StageRead(vk::Buffer& buffer, u64& offset, u64 size) {
         return false;
     }
     const Use u = BufferUse(buffer, offset, size, false);
+    if (FootprintsOn()) [[unlikely]] {
+        t_rec->fp.Add(u.handle, u.begin, u.end, false, Core::Vkb::Coord::AgentTransfer);
+    }
     if (Touches(t_rec->cmd_written, u) != 0) { // (a write in an earlier submission is before the copy in queue order)
         c_stage_written.fetch_add(1, std::memory_order_relaxed); // our GPU work wrote it earlier in this submission: the copy in front would miss that
         return false;
@@ -2829,7 +5329,11 @@ bool StageRead(vk::Buffer& buffer, u64& offset, u64 size) {
     }
     size = copy_size; // the ring space and the copy below are for the copied range
     std::unique_lock stage_lock{stage_mutex}; // R4a: the ring, its regions and its stamps are shared by the recording threads
+    t_ticket_ok = true;
     const u64 mine = RecValue();
+    t_ticket_ok = false;
+    const u64 head_before = stage_head;
+    boost::container::small_vector<StageRegion, 8> popped; // C3: restored when a pre-recording thread gives the copy up
     u64 at = (stage_head + 255) & ~255ull;
     if (at + size > StageBytes) {
         at = 0;
@@ -2848,10 +5352,23 @@ bool StageRead(vk::Buffer& buffer, u64& offset, u64 size) {
             break;
         }
         wait_for = std::max(wait_for, r.value);
+        popped.push_back(r);
         stage_in_flight.pop_front();
     }
+    if (t_rec->ticket != 0 && wait_for != 0 && (wait_for >= TicketBase || CompletedValue() < wait_for)) [[unlikely]] {
+        // C3: a pre-recording thread never waits here (the submission it would wait for may wait in value order for a segment of this thread): read in place
+        for (auto it = popped.rbegin(); it != popped.rend(); ++it) {
+            stage_in_flight.push_front(*it);
+        }
+        stage_head = head_before;
+        c_prerec_stage_skipped.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
     stage_head = at + size;
-    stage_in_flight.push_back({at, at + size, mine}); // reserved now; the wait below runs without the lock (the submission it waits for may be another recording thread's)
+    stage_in_flight.push_back({at, at + size, mine, ++stage_seq}); // reserved now; the wait below runs without the lock (the submission it waits for may be another recording thread's)
+    if (mine >= TicketBase) {
+        t_rec->ticket_regions.push_back(stage_seq);
+    }
     stage_lock.unlock();
     if (wait_for != 0 && CompletedValue() < wait_for) {
         Wait(wait_for);
@@ -2928,21 +5445,33 @@ struct GpuClock {
 GpuClock gpu_clock; ///< under the stream lock
 void CalibrateGpuClockLocked() {
     const u64 now = FrameTimeline::Now();
-    if (gpu_clock.valid && now - gpu_clock.taken_ns < 500'000'000ull) {
+    if (gpu_clock.taken_ns && now - gpu_clock.taken_ns < 500'000'000ull) {
         return;
     }
     gpu_clock.taken_ns = now;
-#ifdef _WIN32
+    gpu_clock.valid = false;
+#if defined(_WIN32) || defined(__linux__)
     if (!instance->IsCalibratedTimestampsSupported()) {
         return;
     }
+#ifdef _WIN32
+    constexpr auto domain = vk::TimeDomainEXT::eQueryPerformanceCounter;
     static const long long frequency = [] {
         LARGE_INTEGER f{};
         QueryPerformanceFrequency(&f);
         return static_cast<long long>(f.QuadPart);
     }();
+#else
+    // Linux steady_clock uses CLOCK_MONOTONIC, not MONOTONIC_RAW.
+    constexpr auto domain = vk::TimeDomainEXT::eClockMonotonic;
+    const auto [result, domains] = instance->GetPhysicalDevice().getCalibrateableTimeDomainsEXT();
+    if (result != vk::Result::eSuccess || std::find(domains.begin(), domains.end(), domain) == domains.end()) {
+        return;
+    }
+    constexpr long long frequency = 1'000'000'000;
+#endif
     const std::array<vk::CalibratedTimestampInfoEXT, 2> infos = {vk::CalibratedTimestampInfoEXT{.timeDomain = vk::TimeDomainEXT::eDevice},
-                                                                 vk::CalibratedTimestampInfoEXT{.timeDomain = vk::TimeDomainEXT::eQueryPerformanceCounter}};
+                                                                 vk::CalibratedTimestampInfoEXT{.timeDomain = domain}};
     std::array<u64, 2> stamps{};
     u64 deviation = 0;
     if (frequency <= 0 ||
@@ -3236,7 +5765,7 @@ std::vector<Stamps> FinishedStamps() {
     }
     const u64 done = instance->GetDevice().getSemaphoreCounterValue(timeline).value;
     const bool capture = FrameTimeline::capture_active.load(std::memory_order_relaxed);
-    if (capture) {
+    if (capture || Core::QueryTrace::On() || Core::Vkb::CoordTrace::Armed()) { // (COORD-1212 trace: calibrated GPU stamps)
         CalibrateGpuClockLocked();
     }
     std::unique_lock stage_lock{stage_mutex};
@@ -3264,6 +5793,12 @@ std::vector<Stamps> FinishedStamps() {
         (void)instance->GetDevice().getQueryPoolResults(stamp_pools[s.pool], 0, s.count, r.ns.size() * sizeof(u64), r.ns.data(), sizeof(u64), vk::QueryResultFlagBits::e64);
         for (u64& t : r.ns) {
             t = static_cast<u64>(static_cast<double>(t) * stamp_period_ns);
+        }
+        if (Core::Vkb::CoordTrace::Armed() && !r.ns.empty() && gpu_clock.valid) { // COORD-1212 trace: the submission's GPU interval
+            Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Gpu, 0, s.value, GpuToCpuNs(r.ns.front()), GpuToCpuNs(r.ns.back()));
+        }
+        if (Core::QueryTrace::On() && !r.ns.empty()) { // query round trip trace: this submission's GPU begin (its first work, after its leading barrier) and end
+            Core::QueryTrace::NoteGpuSubmission(s.value, gpu_clock.valid ? GpuToCpuNs(r.ns.front()) : 0, gpu_clock.valid ? GpuToCpuNs(r.ns.back()) : 0);
         }
         if (capture) {
             TimelineSubmissionLocked(s, r.ns);
@@ -3425,7 +5960,8 @@ nlohmann::json Report() {
         work["stamps"] = StampsForcedFull() ? "full (TLG_VKB_STAMPS=1)" : Core::FrameWalk::DebuggerMode() ? "full (debugger mode)" : "lean: the total and busy share are right; the whole submission counts as its first kind (TLG_VKB_STAMPS=1 or debugger mode for the split by kind)";
         work["timed_submissions"] = work_submits, work["whole_run"] = all, work["last_window"] = last;
     }
-    return {{"occlusion", {{"begun", c_q_begun.load()}, {"ended", c_q_ended.load()}, {"seen", c_q_seen.load()}, {"hidden", c_q_hidden.load()},
+    nlohmann::json pass_trace = PassTraceOn() ? TraceReport() : nlohmann::json{};
+    return {{"pass_trace", std::move(pass_trace)}, {"occlusion", {{"begun", c_q_begun.load()}, {"ended", c_q_ended.load()}, {"seen", c_q_seen.load()}, {"hidden", c_q_hidden.load()},
                            {"first_answers_visible", c_q_first.load()}, {"nested_ignored", c_q_nested.load()}, {"dropped_unanswered", c_q_dropped.load()},
                            {"ended_by_a_submit", c_q_cut_by_submit.load()}, {"end_without_begin", c_q_unmatched_end.load()},
                            {"carried_across_a_submit", c_q_carried.load()}, {"chained_answers", c_q_chained_answers.load()},
@@ -3520,8 +6056,2255 @@ nlohmann::json Report() {
             {"wait_ms_mean", c_waits.load() ? static_cast<double>(c_wait_us_total.load()) / 1e3 / static_cast<double>(c_waits.load()) : 0.0},
             {"host_ring_mb_used", c_ring_bytes.load() >> 20},
             {"host_ring_wraps", c_ring_wraps.load()},
-            {"host_ring_overruns", c_ring_overrun.load()}};
+            {"host_ring_overruns", c_ring_overrun.load()},
+            {"sched_cost_d25", {{"publish_n", c_publish_n.load()}, {"publish_mean_ns", c_publish_n.load() != 0 ? c_publish_ns.load() / c_publish_n.load() : 0}, {"fp_calls_est", c_fp_calls.load()}, {"fp_uses_est", c_fp_uses.load()},
+                                {"fp_call_mean_ns", c_fp_sampled.load() != 0 ? c_fp_sampled_ns.load() / c_fp_sampled.load() : 0}, {"steps", c_sched_step_n.load()}, {"step_mean_ns", c_sched_step_n.load() != 0 ? c_sched_step_ns.load() / c_sched_step_n.load() : 0},
+                                {"declares", c_declare_n.load()}, {"declare_mean_ns", c_declare_n.load() != 0 ? c_declare_ns.load() / c_declare_n.load() : 0}}},
+            {"host_ring_d24", {{"sections_skipped_still_needed", c_ring_skips.load()}, {"waits_for_a_queued_value", c_ring_value_waits.load()},
+                               {"ring_held_whole_waits", c_ring_full_waits.load()}, {"forced_overwrites_must_be_0", c_ring_forced.load()},
+                               {"owners_dropped_unrecorded", c_ring_pins_released.load()}, {"chunk_pins_retaken", c_ring_pins_retaken.load()},
+                               {"sections_pinned_now", [] {
+                                    u32 n = 0;
+                                    for (const auto& u : ring_unsub) {
+                                        n += u.load(std::memory_order_relaxed) != 0;
+                                    }
+                                    return n;
+                                }()}}}};
 }
+
+std::vector<Use> DeclareIf(std::initializer_list<Use> uses) {
+    return Core::Vkb::Coord::DeclareOn() ? std::vector<Use>(uses) : std::vector<Use>{};
+}
+bool Job::Publish(UseSink& sink) const {
+    if (declared == nullptr) {
+        return false;
+    }
+    for (size_t i = 0; i < declared->size(); ++i) {
+        Use u = (*declared)[i];
+        u.image = u.image || (declared_image != nullptr && i < declared_image->size() && (*declared_image)[i]);
+        sink.Add(u);
+    }
+    return true;
+}
+nlohmann::json PublicationReport() {
+    nlohmann::json by = nlohmann::json::object();
+    static constexpr const char* names[] = {"draw", "dispatch", "copy", "clear", "other", "upload", "copy_buffer", "copy_gds", "fill", "upload_initial",
+                                            "upload_cpu_written"};
+    for (size_t i = 0; i < c_unpublished_jobs.size() && i < std::size(names); ++i) {
+        if (const u64 n = c_unpublished_jobs[i].load(); n != 0) {
+            by[names[i]] = n;
+        }
+    }
+    return {{"published_jobs", c_published_jobs.load()}, {"unpublished_by_kind", by}};
+}
+// ---------------------------------------------------------------------------------------------------- COORD-1212-bazzite: interface self-test (/coord_selftest)
+// Synthetic jobs through the real path (held on unused game queues 57..60, recorded by the lanes, released by a game-style submit on the resolver, sent by
+// the owner), each doing real GPU work into a buffer of its own whose bytes the CPU checks afterwards:
+//   partial  C4: 48 slow jobs released while the lane still records them (needs prerecord=1, split_submit=1): values split, bytes right
+//   ahead    C5a: a slow predecessor and an independent successor with published footprints (needs sched=2): the successor goes ahead; bytes right
+//   conflict C5a control: the same with overlapping writes: must be held; the later write must win (stream order kept)
+//   compute  C5b: a game compute queue's fill routed to the compute queue, then a graphics copy of its result (needs compute_route=1 and the queue): routed,
+//            joined, bytes right
+namespace {
+bool MakeTestBuffer(u64 size, bool host, OwnedBuffer& out) {
+    return MakeBuffer(size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, host, out);
+}
+void DropTestBuffer(OwnedBuffer& b) {
+    if (b.buffer) {
+        Core::Vkb::Coord::Retire(reinterpret_cast<u64>(b.buffer));
+        vmaDestroyBuffer(instance->GetAllocator(), b.buffer, b.allocation);
+        b = {};
+    }
+}
+template <class F>
+void TestJob(Work work, u32 weight, std::vector<Use> declared, F&& f) {
+    auto job = std::make_unique<FnJob<std::decay_t<F>>>(std::decay_t<F>(std::forward<F>(f)));
+    job->work = work;
+    job->weight = weight;
+    if (!declared.empty()) {
+        job->declared = std::make_unique<std::vector<Use>>(std::move(declared));
+    }
+    Enqueue(std::move(job));
+}
+/// The game-style submits of `queues` (in order) on the resolver, as the engine makes them; their done values (0: timed out)
+std::vector<u64> TestSubmit(std::vector<u32> queues) {
+    auto values = std::make_shared<std::vector<std::atomic<u64>>>(queues.size());
+    DeferUnlocked([values, queues](vk::CommandBuffer) {
+        for (size_t i = 0; i < queues.size(); ++i) {
+            SubmitQueue(queues[i], [values, i](u64 v) { (*values)[i].store(std::max<u64>(v, 1), std::memory_order_release); });
+        }
+    });
+    std::vector<u64> out(queues.size(), 0);
+    const auto t0 = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < queues.size(); ++i) {
+        while ((out[i] = (*values)[i].load(std::memory_order_acquire)) == 0 && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    return out;
+}
+std::vector<u32> ReadBack(OwnedBuffer& b, u64 bytes) {
+    vmaInvalidateAllocation(instance->GetAllocator(), b.allocation, 0, bytes);
+    std::vector<u32> w(bytes / 4);
+    std::memcpy(w.data(), b.mapped, bytes);
+    return w;
+}
+u64 Counter(const nlohmann::json& r, const char* a, const char* b, const char* c = nullptr) {
+    const nlohmann::json& x = c != nullptr ? r[a][b][c] : r[a][b];
+    return x.is_number() ? x.get<u64>() : 0;
+}
+nlohmann::json SelfTest(const Core::DebugServer::Params& params) {
+    nlohmann::json out = {{"config", Core::Vkb::Coord::Config()}, {"prerecord", PrerecordOn()}};
+    if (!PrerecordOn() || Recorders() <= 1) {
+        out["error"] = "needs /test_delay?prerecord=1 and the recording threads (TLG_VKB_RECORDERS >= 2), in a running scene";
+        return out;
+    }
+    // ---- partial (C4)
+    {
+        nlohmann::json t;
+        OwnedBuffer b;
+        constexpr u32 N = 48;
+        if (!Core::Vkb::Coord::SplitSubmit()) {
+            t["skipped"] = "split_submit=0";
+        } else if (MakeTestBuffer(N * 256, true, b)) {
+            const nlohmann::json r0 = Core::Vkb::Coord::Report();
+            {
+                Core::Vkb::QueueScope scope(60);
+                for (u32 i = 0; i < N; ++i) {
+                    TestJob(Work::Other, 4, {}, [buf = b.buffer, i](vk::CommandBuffer cmd) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(2)); // (a slow producer: the release comes while the lane records)
+                        (void)Hazard(cmd, {BufferUse(vk::Buffer{buf}, i * 256ull, 256, true)}, Agent::Transfer);
+                        cmd.fillBuffer(vk::Buffer{buf}, i * 256ull, 256, 0x60000000u | i);
+                    });
+                }
+            }
+            const u64 v = TestSubmit({60})[0];
+            Wait(v);
+            const std::vector<u32> w = ReadBack(b, N * 256);
+            u32 bad = 0;
+            for (u32 i = 0; i < N * 64; ++i) {
+                bad += w[i] != (0x60000000u | (i / 64));
+            }
+            const nlohmann::json r1 = Core::Vkb::Coord::Report();
+            t = {{"value", v}, {"bad_words", bad}, {"values_split", Counter(r1, "c4", "values_split") - Counter(r0, "c4", "values_split")},
+                 {"parts", Counter(r1, "c4", "chunks_submitted") - Counter(r0, "c4", "chunks_submitted")}};
+            t["pass"] = v != 0 && bad == 0 && t["parts"].get<u64>() != 0;
+        }
+        out["partial"] = t;
+        Wait(LastValue());
+        DropTestBuffer(b);
+    }
+    // ---- ahead / conflict (C5a)
+    for (const bool overlap : {false, true}) {
+        nlohmann::json t;
+        OwnedBuffer b;
+        if (Core::Vkb::Coord::Sched() != 2) {
+            t["skipped"] = "sched!=2";
+        } else if (MakeTestBuffer(4096, true, b)) {
+            u32 attempts = 0;
+            bool decided = false, bytes_ok = true, issued = false, conflict = false;
+            u64 last_v = 0;
+            for (; attempts < 8 && !decided; ++attempts) {
+                const u32 tag = attempts;
+                const u64 off_b = overlap ? 0 : 1024;
+                {
+                    Core::Vkb::QueueScope scope(59);
+                    TestJob(Work::Other, 1, {BufferUse(vk::Buffer{b.buffer}, 0, 256, true)}, [buf = b.buffer, tag](vk::CommandBuffer cmd) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(40)); // (the predecessor is not ready when its successor is)
+                        (void)Hazard(cmd, {BufferUse(vk::Buffer{buf}, 0, 256, true)}, Agent::Transfer);
+                        cmd.fillBuffer(vk::Buffer{buf}, 0, 256, 0x59000000u | tag);
+                    });
+                }
+                {
+                    Core::Vkb::QueueScope scope(58);
+                    TestJob(Work::Other, 1, {BufferUse(vk::Buffer{b.buffer}, off_b, 256, true)}, [buf = b.buffer, tag, off_b](vk::CommandBuffer cmd) {
+                        (void)Hazard(cmd, {BufferUse(vk::Buffer{buf}, off_b, 256, true)}, Agent::Transfer);
+                        cmd.fillBuffer(vk::Buffer{buf}, off_b, 256, 0x58000000u | tag);
+                    });
+                }
+                const std::vector<u64> v = TestSubmit({59, 58});
+                Wait(std::max(v[0], v[1]));
+                const std::vector<u32> w = ReadBack(b, 4096);
+                if (overlap) {
+                    bytes_ok &= w[0] == (0x58000000u | tag); // (the later write in stream order wins)
+                } else {
+                    bytes_ok &= w[0] == (0x59000000u | tag) && w[256] == (0x58000000u | tag);
+                }
+                const Core::Vkb::Coord::ValueDecisions d = Core::Vkb::Coord::DecisionsFor(v[1]); // (the successor's own decisions)
+                issued |= d.issued, conflict |= d.conflict;
+                last_v = v[1];
+                decided = overlap ? conflict : issued;
+            }
+            t = {{"attempts", attempts}, {"successor_value", last_v}, {"issued_ahead", issued}, {"held_conflict", conflict}, {"bytes_ok", bytes_ok}};
+            t["pass"] = bytes_ok && (overlap ? !issued && conflict : issued);
+            // C6a: no attempt decided (every one blocked by unknown game units ahead) is not a wrong order: inconclusive, not failed (wrong bytes, or an
+            // overlapping successor issued ahead, are failures)
+            t["inconclusive"] = !decided && bytes_ok && !(overlap && issued);
+            t["note"] = "an attempt can be blocked by game units ahead of it whose footprints are unknown (held_unknown): retried up to 8 times";
+        }
+        out[overlap ? "conflict" : "ahead"] = t;
+        Wait(LastValue());
+        DropTestBuffer(b);
+    }
+    // ---- compute (C5b)
+    {
+        nlohmann::json t;
+        OwnedBuffer dev, host;
+        if (!Core::Vkb::Coord::ComputeRoute() || !route_ready) {
+            t["skipped"] = !route_ready ? "no compute queue (TLG_COORD_COMPUTE_QUEUE=1 at start)" : "compute_route=0";
+        } else if (MakeTestBuffer(4096, false, dev) && MakeTestBuffer(4096, true, host)) {
+            const nlohmann::json r0 = Core::Vkb::Coord::Report();
+            {
+                Core::Vkb::QueueScope scope(57);
+                TestJob(Work::Fill, 1, {}, [buf = dev.buffer](vk::CommandBuffer cmd) {
+                    (void)Hazard(cmd, {BufferUse(vk::Buffer{buf}, 0, 4096, true)}, Agent::Transfer);
+                    cmd.fillBuffer(vk::Buffer{buf}, 0, 4096, 0x57C0FFEEu);
+                });
+            }
+            const u64 v = TestSubmit({57})[0];
+            auto copy_value = std::make_shared<std::atomic<u64>>(0);
+            TestJob(Work::CopyBuffer, 1, {}, [src = dev.buffer, dst = host.buffer, copy_value](vk::CommandBuffer cmd) { // (no game queue: graphics, at the next cut)
+                (void)Hazard(cmd, {BufferUse(vk::Buffer{src}, 0, 4096, false), BufferUse(vk::Buffer{dst}, 0, 4096, true)}, Agent::Transfer);
+                cmd.copyBuffer(vk::Buffer{src}, vk::Buffer{dst}, vk::BufferCopy{0, 0, 4096});
+                copy_value->store(RecordingValue(), std::memory_order_release);
+            });
+            const auto t0 = std::chrono::steady_clock::now();
+            while (copy_value->load(std::memory_order_acquire) == 0 && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            const u64 cv = copy_value->load();
+            Wait(std::max(v, cv));
+            const std::vector<u32> w = ReadBack(host, 4096);
+            u32 bad = 0;
+            for (const u32 x : w) {
+                bad += x != 0x57C0FFEEu;
+            }
+            const nlohmann::json r1 = Core::Vkb::Coord::Report();
+            t = {{"fill_value", v}, {"copy_value", cv}, {"bad_words", bad}, {"routed", Counter(r1, "c5b", "routed_units") - Counter(r0, "c5b", "routed_units")},
+                 {"joins", Counter(r1, "c5b", "joins") - Counter(r0, "c5b", "joins")},
+                 {"transfers", Counter(r1, "c5b", "ownership_transfers") - Counter(r0, "c5b", "ownership_transfers")}, {"same_family", route_same_family}};
+            t["pass"] = v != 0 && cv != 0 && bad == 0 && t["routed"].get<u64>() != 0 && t["joins"].get<u64>() != 0;
+        }
+        out["compute"] = t;
+        Wait(LastValue());
+        const auto t0 = std::chrono::steady_clock::now(); // (no join may still name the buffers when they go)
+        while (route_active.load(std::memory_order_acquire) && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(3)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        Wait(LastValue());
+        DropTestBuffer(dev);
+        DropTestBuffer(host);
+    }
+    out["late_write"] = Core::Vkb::Coord::LateWrite::Probe(); // ---- C6a: the late-write audit's own controls
+    // ---- C6a (D24): the host ring never overwrites data an owner still needs. A slice is held by an owner that is never submitted (a job not recorded yet,
+    // as issue 74 holds them) while more than the whole ring is handed out after it: its bytes must be intact and its section skipped. Control: the same
+    // without the owner: its bytes must be overwritten (the check sees an overwrite). Uses the ring for real (game data in it is pinned by its own owners).
+    if (params.contains("ring")) {
+        const auto release_pending = [] {
+            ForEachPin(t_pending_pins.mask, [](u32 sec) { ring_unsub[sec].fetch_sub(1, std::memory_order_seq_cst); });
+            t_pending_pins.mask = 0;
+        };
+        const auto run = [&](bool hold) {
+            release_pending();
+            RingPins holder;
+            const Slice kept = HostRing(4096, 256);
+            if (hold) {
+                MergePins(holder, t_pending_pins);
+            } else {
+                release_pending();
+            }
+            std::memset(kept.data, 0x5a, 4096);
+            const u64 skips0 = c_ring_skips.load();
+            const u8* b = static_cast<const u8*>(kept.data);
+            const auto intact_now = [&] { return std::all_of(b, b + 4096, [](u8 x) { return x == 0x5a; }); };
+            // spread over time (the game's own units must reach the queue for their sections to be entered again): held, four rings; the control, until its
+            // section is entered again (at most eight rings)
+            u64 handed = 0;
+            for (; handed < (hold ? 4 : 8) * RingBytes; handed += 256 * 1024) {
+                const Slice x = HostRing(256 * 1024, 256);
+                std::memset(x.data, 0xa5, 256 * 1024);
+                release_pending(); // (each of these owners goes away at once)
+                if (handed % (4ull << 20) == 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                if (!hold && !intact_now()) {
+                    break;
+                }
+            }
+            const bool intact = intact_now();
+            nlohmann::json r = {{"section", kept.offset / RingSection}, {"intact", intact}, {"skips", c_ring_skips.load() - skips0}, {"rings_handed", handed / static_cast<double>(RingBytes)}};
+            if (hold) {
+                ForEachPin(holder.mask, [](u32 sec) { ring_unsub[sec].fetch_sub(1, std::memory_order_seq_cst); });
+                holder.mask = 0;
+            }
+            return r;
+        };
+        nlohmann::json held_r = run(true), control = run(false);
+        out["ring"] = {{"held", held_r}, {"control_unheld", control},
+                       {"pass", held_r["intact"].get<bool>() && held_r["skips"].get<u64>() > 0 && !control["intact"].get<bool>()}};
+    }
+    // ---- C6a (D14): the synchronization validation's positive control, on request only (it makes one validation error on purpose): two fills of the same
+    // range in one command buffer with no barrier between them. Run with TLG_VK_VALIDATION_SYNC=1: the log must show one SYNC-HAZARD-WRITE-AFTER-WRITE for it.
+    if (params.contains("sync_control")) {
+        nlohmann::json t;
+        OwnedBuffer b;
+        if (MakeTestBuffer(4096, true, b)) {
+            LOG_WARNING(Render_Vulkan, "C6a sync control: the next WRITE_AFTER_WRITE hazard on buffer {:#x} is made on purpose", reinterpret_cast<u64>(b.buffer));
+            {
+                Core::Vkb::QueueScope scope(56);
+                TestJob(Work::Other, 1, {}, [buf = b.buffer](vk::CommandBuffer cmd) {
+                    (void)Hazard(cmd, {BufferUse(vk::Buffer{buf}, 0, 4096, true)}, Agent::Transfer);
+                    cmd.fillBuffer(vk::Buffer{buf}, 0, 4096, 0x11111111u);
+                    cmd.fillBuffer(vk::Buffer{buf}, 0, 4096, 0x22222222u); // (no barrier: the hazard)
+                });
+            }
+            const u64 v = TestSubmit({56})[0];
+            Wait(v);
+            Wait(LastValue());
+            const u64 handle = reinterpret_cast<u64>(b.buffer);
+            DropTestBuffer(b);
+            t = {{"value", v}, {"buffer", handle}, {"check", "the log: SYNC-HAZARD-WRITE-AFTER-WRITE naming this buffer"}};
+        }
+        out["sync_control"] = t;
+    }
+    return out;
+}
+} // namespace
+void RegisterCoordSelfTest() {
+    Core::DebugServer::Register("/coord_selftest", "COORD-1212-bazzite: synthetic jobs through C4 parts, C5a issue-ahead / conflict, C5b compute route (bytes checked)", SelfTest);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------
+// C8b output proof (TLG_C8_MODE=outcheck): the target copies of a checked pass instance and the deferred compare (native_vkb_stream.h: Outcheck).
+// Memory: shadow images (S0) are kept in a pool of at most 16, one per engine view at a time, replaced when the view's identity, format or extent changes; a
+// readback buffer (R and N) is made per check and freed after its compare. Both count against TLG_C8_OUTCHECK_MB (default 256); the high-water mark is reported.
+// A shadow image stays with its check until that check was compared (the GPU passed every copy that reads or writes it), so no two checks share one in flight.
+namespace Outcheck {
+std::atomic<u64> c_volume_targets{0}; ///< r3g9: 3D targets described (all slices compared as layers)
+namespace {
+constexpr u32 PoolMax = 16;
+constexpr u32 PendingMax = 4; ///< checks between Begin and their compare
+constexpr u32 FirstDiffs = 8;
+
+u64 BudgetBytes() {
+    static const u64 bytes = [] {
+        const char* e = std::getenv("TLG_C8_OUTCHECK_MB");
+        const u64 mb = e != nullptr && e[0] != 0 ? std::strtoull(e, nullptr, 10) : 256ull;
+        return std::clamp<u64>(mb, 16, 4096) << 20;
+    }();
+    return bytes;
+}
+
+/// The bytes per texel of a colour format a copy takes as is (0: not one; compressed and planar formats are not render targets)
+u32 ColorTexel(vk::Format f) {
+    using F = vk::Format;
+    switch (f) {
+    case F::eR8Unorm: case F::eR8Snorm: case F::eR8Uint: case F::eR8Sint: case F::eR8Srgb: return 1;
+    case F::eR8G8Unorm: case F::eR8G8Snorm: case F::eR8G8Uint: case F::eR8G8Sint: case F::eR16Unorm: case F::eR16Snorm: case F::eR16Uint: case F::eR16Sint:
+    case F::eR16Sfloat: case F::eB5G6R5UnormPack16: case F::eR5G6B5UnormPack16: case F::eA1R5G5B5UnormPack16: case F::eB5G5R5A1UnormPack16: case F::eR4G4B4A4UnormPack16:
+    case F::eB4G4R4A4UnormPack16: return 2;
+    case F::eR8G8B8A8Unorm: case F::eR8G8B8A8Snorm: case F::eR8G8B8A8Uint: case F::eR8G8B8A8Sint: case F::eR8G8B8A8Srgb: case F::eB8G8R8A8Unorm: case F::eB8G8R8A8Srgb:
+    case F::eA2B10G10R10UnormPack32: case F::eA2R10G10B10UnormPack32: case F::eA2B10G10R10UintPack32: case F::eB10G11R11UfloatPack32: case F::eE5B9G9R9UfloatPack32:
+    case F::eR16G16Unorm: case F::eR16G16Snorm: case F::eR16G16Uint: case F::eR16G16Sint: case F::eR16G16Sfloat: case F::eR32Uint: case F::eR32Sint: case F::eR32Sfloat:
+    case F::eA8B8G8R8UnormPack32: case F::eA8B8G8R8SrgbPack32: return 4;
+    case F::eR16G16B16A16Unorm: case F::eR16G16B16A16Snorm: case F::eR16G16B16A16Uint: case F::eR16G16B16A16Sint: case F::eR16G16B16A16Sfloat: case F::eR32G32Uint:
+    case F::eR32G32Sint: case F::eR32G32Sfloat: return 8;
+    case F::eR32G32B32A32Uint: case F::eR32G32B32A32Sint: case F::eR32G32B32A32Sfloat: return 16;
+    default: return 0;
+    }
+}
+
+/// One aspect of a target in the readback buffer: R at `offset`, N at `offset` + the check's `half`
+struct Plane {
+    vk::ImageAspectFlagBits aspect{};
+    u32 texel{};
+    u64 offset{};
+    u64 bytes{};
+};
+struct Saved {
+    u64 view_id{};
+    // C8f (F6): a buffer target (no image, no shadow image: its S1 copy is in the check's readback buffer at + 3 x half + the plane's offset)
+    bool is_buffer{};
+    u32 multiset{}; ///< C8f: Target::multiset_dwords
+    u32 ms_first{}, ms_count{}; ///< C8f: Target::multiset_first / multiset_count
+    u32 poison_first{}, poison_count{}, label{}; ///< C8f: Target::poison_first / poison_count (dwords, clamped to the target), label
+    vk::Buffer buf{};
+    u64 buf_offset{};
+    vk::Image image{}; ///< the engine's
+    vk::Format format{};
+    vk::ImageAspectFlags aspect{};
+    u32 mip{}, layer{}, layers{}, width{}, height{};
+    bool volume{}; ///< r3g9: the engine image is 3D: its `layers` depth slices (all of them) are the shadow's array layers (a 3D <-> 2D array copy)
+    u32 shadow{}; ///< its pool entry
+    vk::Image shadow_image{}; ///< (the entry's image: it stays while the entry is busy)
+    bool fresh{};             ///< the shadow image's layout is still undefined: the save moves it to the general layout first
+    std::array<Plane, 2> planes{};
+    u32 plane_count{};
+};
+struct Shadow {
+    vk::Image image{};
+    VmaAllocation allocation{};
+    u64 view_id{};
+    vk::Format format{};
+    u32 width{}, height{}, layers{};
+    u64 bytes{};
+    u64 last_use{};
+    bool busy{};
+    bool fresh{true}; ///< no save moved it to the general layout yet
+};
+struct Diff {
+    Meta meta;
+    u64 view_id{};
+    vk::Format format{};
+    bool stencil{};
+    u32 width{}, height{}, layer{}, x{}, y{};
+    u32 texel{};
+    std::array<u8, 16> ref{}, native{};
+    // C8f: a buffer target's difference: dwords differing, the first and last of them, and the smallest aligned power-of-two segment (in dwords) at which
+    // every segment holds the same multiset on both sides (0: none, not even the whole range: values differ, not only their order)
+    bool buffer{};
+    u64 differing_dwords{}, first_dword{}, last_dword{};
+    u32 multiset_segment{};
+};
+/// C8f: one differing buffer plane of a check: the target's label and the dword ranges that differ (runs closer than 16 dwords joined; at most 8)
+struct BufferDiff {
+    Meta meta;
+    u32 label{}, target{};
+    u64 view_id{};
+    u64 differing{};
+    std::vector<std::pair<u64, u64>> ranges; ///< [first, last]
+};
+enum class Step : u8 { Save, Reference, Finish, Abort };
+
+/// C8f: true when every aligned segment of `seg` dwords of `a` and `b` (`count` dwords) holds the same values in any order
+bool SegmentsSameMultiset(const u32* a, const u32* b, u64 count, u64 seg) {
+    std::vector<u32> x, y;
+    for (u64 at = 0; at < count; at += seg) {
+        const u64 n = std::min<u64>(seg, count - at);
+        if (std::memcmp(a + at, b + at, n * 4) == 0) {
+            continue;
+        }
+        x.assign(a + at, a + at + n);
+        y.assign(b + at, b + at + n);
+        std::sort(x.begin(), x.end());
+        std::sort(y.begin(), y.end());
+        if (x != y) {
+            return false;
+        }
+    }
+    return true;
+}
+} // namespace
+
+struct Check {
+    Meta meta;
+    std::vector<Saved> targets;
+    VkBuffer buffer{};
+    VmaAllocation allocation{};
+    void* mapped{};
+    u64 half{};        ///< N at + half, S0 (the targets before the original pass) at + 2 x half; C8f: buffer targets' saved copy (S1) at + 3 x half
+    u64 bytes{};       ///< the readback buffer's size
+    u64 value{};       ///< the timeline value of its last copy (set where that copy is recorded)
+    bool aborted{};
+    const char* why{}; ///< aborted: the reason
+    // main r3.1: reserved snapshots this check's own copy jobs fill (0: the Reference step, after R; 1: the Finish step, after N), target 0 only
+    std::array<u64, 2> attach_handle{};
+    std::array<vk::Image, 2> attach_image{};
+    std::array<bool, 2> attach_fresh{};
+    std::array<bool, 2> attach_done{}; ///< its copy was recorded (an aborted check never fills the Finish one) (Reference: O().mutex)
+    // main r3.1 (r31h: 24 Reference attaches "unfilled" in early frames): the Reference copy job is prerecordable and the Finish one is not, so the Finish job
+    // can be recorded on the CPU before the Reference job (GPU order is unchanged). The L release then waits for the Reference recording. (O().mutex)
+    bool reference_put{};    ///< its Reference step was enqueued (Put)
+    bool release_deferred{}; ///< Finish / Abort recorded first: L is released when the Reference job records
+    u64 release_value{};
+};
+void ReleaseAttached(Check& c, u64 value); // (defined with the snapshots)
+void ReferenceAttachRecorded(Check& c);    // (defined with the snapshots)
+
+namespace {
+struct State {
+    std::mutex mutex; ///< everything below but the atomics
+    std::vector<Shadow> pool;
+    u64 shadow_bytes{}, readback_bytes{}, high_water{};
+    u32 in_flight{};
+    u64 use_clock{};
+    std::map<std::string, u64> skipped, dropped, diff_texels;
+    std::vector<Diff> first;
+    std::deque<Check*> queue; ///< handed to the compare thread (their last copy recorded)
+    std::condition_variable cv;
+    bool worker{};
+    std::atomic<u64> begun{0}, checked{0}, equal{0}, different{0}, control_run{0}, control_caught{0}, control_missed{0};
+    std::atomic<u64> equal_changed{0}, equal_unchanged{0}, changed_texels{0}, s0_bytes{0}; ///< equal checks by whether the original pass changed a texel (R != S0)
+    /// C8d: controls by whether the original pass changed a texel: a missed control on a check whose original changed texels is a real miss (the copies or
+    /// the native draws misordered); on one that changed nothing the drop-all control cannot be caught (not applicable)
+    std::atomic<u64> control_missed_changed{0}, control_missed_unchanged{0};
+    /// C8d: the results by Meta::view (the G-buffer's diagnostic key, C8GbufOutcheckKey; other families their view): equal_changed, equal_unchanged,
+    /// different, control_caught, control_missed_changed, control_missed_unchanged (mutex)
+    std::map<u64, std::array<u64, 6>> by_view;
+    /// C8f: buffer planes that differed, by the smallest multiset segment (dwords; 0: values differ) (mutex); planes a multiset compare found equal
+    std::map<u32, u64> buffer_segments;
+    std::deque<BufferDiff> buffer_diffs; ///< C8f: the last 32 differing buffer planes (mutex)
+    std::map<u32, u64> buffer_diffs_by_label; ///< C8f: differing buffer planes by target label (mutex)
+    std::atomic<u64> multiset_equal_planes{0};
+    std::atomic<u64> bytes_copied{0}, bytes_compared{0}, shadows_made{0}, shadows_retired{0}, compare_us{0};
+};
+State& O() {
+    static State s;
+    return s;
+}
+void NoteHighWater(State& s) { // (s.mutex held)
+    s.high_water = std::max(s.high_water, s.shadow_bytes + s.readback_bytes);
+}
+
+std::vector<Use> UsesOf(const Check& c, Step step) {
+    std::vector<Use> uses;
+    const auto buffer = [&](const Plane& p, u32 region, bool write) { uses.push_back(BufferUse(vk::Buffer{c.buffer}, p.offset + region * c.half, p.bytes, write)); };
+    for (const Saved& t : c.targets) {
+        if (t.is_buffer) { // C8f (F6)
+            const Plane& p = t.planes[0];
+            const auto target = [&](bool write) { uses.push_back(BufferUse(t.buf, t.buf_offset, p.bytes, write)); };
+            switch (step) {
+            case Step::Save: target(c.meta.poison && t.poison_count != 0), buffer(p, 3, true), buffer(p, 2, true); break;
+            case Step::Reference: target(true), buffer(p, 0, true), buffer(p, 3, false); break;
+            case Step::Finish: target(c.meta.poison), buffer(p, 1, true), buffer(p, 3, false); break;
+            case Step::Abort: target(true), buffer(p, 0, false), buffer(p, 3, false); break;
+            }
+            continue;
+        }
+        const vk::Image shadow = t.shadow_image;
+        switch (step) {
+        case Step::Save:
+            uses.push_back(ImageUse(t.image, false));
+            uses.push_back(ImageUse(shadow, true));
+            for (u32 i = 0; i < t.plane_count; ++i) {
+                buffer(t.planes[i], 2, true);
+            }
+            break;
+        case Step::Reference:
+            uses.push_back(ImageUse(t.image, true)); // (read into R, then written from S0)
+            uses.push_back(ImageUse(shadow, false));
+            for (u32 i = 0; i < t.plane_count; ++i) {
+                buffer(t.planes[i], 0, true);
+            }
+            break;
+        case Step::Finish:
+            uses.push_back(ImageUse(t.image, c.meta.restore_after || c.meta.keep_reference));
+            for (u32 i = 0; i < t.plane_count; ++i) {
+                buffer(t.planes[i], 1, true);
+                if (c.meta.keep_reference && !c.meta.restore_after) {
+                    buffer(t.planes[i], 0, false);
+                }
+            }
+            if (c.meta.restore_after) {
+                uses.push_back(ImageUse(shadow, false));
+            }
+            break;
+        case Step::Abort:
+            uses.push_back(ImageUse(t.image, true));
+            for (u32 i = 0; i < t.plane_count; ++i) {
+                buffer(t.planes[i], 0, false);
+            }
+            break;
+        }
+    }
+    return uses;
+}
+
+/// r3g9: the engine side of a copy: the view's layers, or for a 3D image its one layer with `layers` depth slices (extent depth)
+vk::ImageSubresourceLayers EngineLayers(const Saved& t, vk::ImageAspectFlags aspect) {
+    return t.volume ? vk::ImageSubresourceLayers{aspect, t.mip, 0, 1} : vk::ImageSubresourceLayers{aspect, t.mip, t.layer, t.layers};
+}
+u32 EngineDepth(const Saved& t) {
+    return t.volume ? t.layers : 1u;
+}
+vk::ImageCopy WholeCopy(const Saved& t, bool to_shadow) {
+    const vk::ImageSubresourceLayers engine = EngineLayers(t, t.aspect), ours{t.aspect, 0, 0, t.layers};
+    return {.srcSubresource = to_shadow ? engine : ours, .srcOffset = {0, 0, 0}, .dstSubresource = to_shadow ? ours : engine, .dstOffset = {0, 0, 0},
+            .extent = {t.width, t.height, EngineDepth(t)}}; // (3D <-> 2D array: the depth equals the array side's layer count)
+}
+vk::BufferImageCopy PlaneCopy(const Saved& t, const Plane& p, u64 base) { // (a 3D image reads back slice after slice: the same layout as its layers)
+    return {.bufferOffset = base + p.offset, .bufferRowLength = 0, .bufferImageHeight = 0, .imageSubresource = EngineLayers(t, p.aspect),
+            .imageOffset = {0, 0, 0}, .imageExtent = {t.width, t.height, EngineDepth(t)}};
+}
+void HostBarrier(vk::CommandBuffer cmd) { // the copies into the readback buffer, for the host's read after the timeline wait
+    const vk::MemoryBarrier2 barrier{.srcStageMask = vk::PipelineStageFlagBits2::eTransfer, .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                                     .dstStageMask = vk::PipelineStageFlagBits2::eHost, .dstAccessMask = vk::AccessFlagBits2::eHostRead};
+    cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
+}
+void Handoff(Check* c);
+
+/// The recording of one step (recording thread, the stream's lock held, outside a pass). Hazard before each group of commands: the barriers the stream needs.
+void RecordStep(vk::CommandBuffer cmd, Check& c, Step step) {
+    State& s = O();
+    const vk::Buffer buffer{c.buffer};
+    u64 bytes = 0;
+    const auto attached = [&](u32 which, const Saved& t, size_t i) { // main r3.1: the slot into an attached snapshot, inside this verified copy job
+        if (i != 0 || !c.attach_image[which]) {
+            return;
+        }
+        const vk::Image to = c.attach_image[which];
+        Hazard(cmd, {ImageUse(t.image, false), ImageUse(to, true)});
+        if (c.attach_fresh[which]) {
+            const vk::ImageMemoryBarrier2 to_general{.srcStageMask = vk::PipelineStageFlagBits2::eNone, .srcAccessMask = vk::AccessFlagBits2::eNone,
+                                                     .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                                                     .dstAccessMask = vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eTransferRead,
+                                                     .oldLayout = vk::ImageLayout::eUndefined, .newLayout = vk::ImageLayout::eGeneral, .image = to,
+                                                     .subresourceRange = {t.aspect, 0, 1, 0, t.layers}};
+            cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_general});
+            c.attach_fresh[which] = false;
+        }
+        cmd.copyImage(t.image, vk::ImageLayout::eGeneral, to, vk::ImageLayout::eGeneral, WholeCopy(t, true));
+        if (which == 0) {
+            ReferenceAttachRecorded(c); // (under the outcheck mutex: the Finish job may record on another thread)
+        } else {
+            c.attach_done[1] = true;
+        }
+    };
+
+    for (size_t i = 0; i < c.targets.size(); ++i) {
+        const Saved& t = c.targets[i];
+        u64 target_bytes = 0;
+        for (u32 k = 0; k < t.plane_count; ++k) {
+            target_bytes += t.planes[k].bytes;
+        }
+        if (t.is_buffer) { // C8f (F6): buffer copies; the target's range, the check's regions R (0), N (1), S0 (2), S1 (3)
+            const Plane& p = t.planes[0];
+            const auto region = [&](u32 r) { return r * c.half + p.offset; };
+            const auto copy = [&](vk::Buffer src, u64 src_offset, vk::Buffer dst, u64 dst_offset) {
+                cmd.copyBuffer(src, dst, vk::BufferCopy{.srcOffset = src_offset, .dstOffset = dst_offset, .size = p.bytes});
+            };
+            switch (step) {
+            case Step::Save:
+                Hazard(cmd, {BufferUse(t.buf, t.buf_offset, p.bytes, false), BufferUse(buffer, region(3), p.bytes, true), BufferUse(buffer, region(2), p.bytes, true)});
+                copy(t.buf, t.buf_offset, buffer, region(3));
+                copy(t.buf, t.buf_offset, buffer, region(2));
+                if (c.meta.poison && t.poison_count != 0) { // C8f: the poison range, in S0 (the classification's baseline) and in the target
+                    const u64 at = u64{t.poison_first} * 4, n = u64{t.poison_count} * 4;
+                    Hazard(cmd, {BufferUse(buffer, region(2) + at, n, true), BufferUse(t.buf, t.buf_offset + at, n, true)});
+                    cmd.fillBuffer(buffer, region(2) + at, n, c.meta.poison_value);
+                    cmd.fillBuffer(t.buf, t.buf_offset + at, n, c.meta.poison_value);
+                }
+                s.s0_bytes.fetch_add(p.bytes, std::memory_order_relaxed);
+                bytes += 2 * p.bytes;
+                break;
+            case Step::Reference:
+                Hazard(cmd, {BufferUse(t.buf, t.buf_offset, p.bytes, false), BufferUse(buffer, region(0), p.bytes, true)});
+                copy(t.buf, t.buf_offset, buffer, region(0));
+                Hazard(cmd, {BufferUse(buffer, region(3), p.bytes, false), BufferUse(t.buf, t.buf_offset, p.bytes, true)});
+                copy(buffer, region(3), t.buf, t.buf_offset);
+                if (c.meta.poison && t.poison_count != 0) { // (C8f: the native pass starts from the same state: S1, the poison range)
+                    const u64 at = u64{t.poison_first} * 4, n = u64{t.poison_count} * 4;
+                    Hazard(cmd, {BufferUse(t.buf, t.buf_offset + at, n, true)});
+                    cmd.fillBuffer(t.buf, t.buf_offset + at, n, c.meta.poison_value);
+                }
+                bytes += 2 * p.bytes;
+                break;
+            case Step::Finish:
+                Hazard(cmd, {BufferUse(t.buf, t.buf_offset, p.bytes, false), BufferUse(buffer, region(1), p.bytes, true)});
+                copy(t.buf, t.buf_offset, buffer, region(1));
+                bytes += p.bytes;
+                if (c.meta.poison) { // C8f: the true pre-state back (the caller runs the pass again from it)
+                    Hazard(cmd, {BufferUse(buffer, region(3), p.bytes, false), BufferUse(t.buf, t.buf_offset, p.bytes, true)});
+                    copy(buffer, region(3), t.buf, t.buf_offset);
+                    bytes += p.bytes;
+                }
+                break;
+            case Step::Abort:
+                Hazard(cmd, {BufferUse(buffer, region(c.meta.poison ? 3 : 0), p.bytes, false), BufferUse(t.buf, t.buf_offset, p.bytes, true)});
+                copy(buffer, region(c.meta.poison ? 3 : 0), t.buf, t.buf_offset); // (C8f poison: R is the poisoned run's: the pre-state back instead)
+                bytes += p.bytes;
+                break;
+            }
+            continue;
+        }
+        switch (step) {
+        case Step::Save:
+            Hazard(cmd, {ImageUse(t.image, false), ImageUse(t.shadow_image, true)});
+            if (t.fresh) {
+                const vk::ImageMemoryBarrier2 to_general{.srcStageMask = vk::PipelineStageFlagBits2::eNone,
+                                                         .srcAccessMask = vk::AccessFlagBits2::eNone,
+                                                         .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                                                         .dstAccessMask = vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eTransferRead,
+                                                         .oldLayout = vk::ImageLayout::eUndefined,
+                                                         .newLayout = vk::ImageLayout::eGeneral,
+                                                         .image = t.shadow_image,
+                                                         .subresourceRange = {t.aspect, 0, 1, 0, t.layers}};
+                cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_general});
+            }
+            cmd.copyImage(t.image, vk::ImageLayout::eGeneral, t.shadow_image, vk::ImageLayout::eGeneral, WholeCopy(t, true));
+            { // S0 for the compare's classification: the same targets, read back as they are before the original pass
+                std::array<Use, 3> to_s0{ImageUse(t.image, false)};
+                u32 n = 1;
+                for (u32 k = 0; k < t.plane_count; ++k) {
+                    to_s0[n++] = BufferUse(buffer, 2 * c.half + t.planes[k].offset, t.planes[k].bytes, true);
+                }
+                Hazard(cmd, std::span<const Use>{to_s0.data(), n});
+                for (u32 k = 0; k < t.plane_count; ++k) {
+                    cmd.copyImageToBuffer(t.image, vk::ImageLayout::eGeneral, buffer, PlaneCopy(t, t.planes[k], 2 * c.half));
+                }
+            }
+            s.s0_bytes.fetch_add(target_bytes, std::memory_order_relaxed);
+            bytes += 2 * target_bytes;
+            break;
+        case Step::Reference: {
+            std::array<Use, 3> to_r{ImageUse(t.image, false)};
+            u32 n = 1;
+            for (u32 k = 0; k < t.plane_count; ++k) {
+                to_r[n++] = BufferUse(buffer, t.planes[k].offset, t.planes[k].bytes, true);
+            }
+            Hazard(cmd, std::span<const Use>{to_r.data(), n});
+            for (u32 k = 0; k < t.plane_count; ++k) {
+                cmd.copyImageToBuffer(t.image, vk::ImageLayout::eGeneral, buffer, PlaneCopy(t, t.planes[k], 0));
+            }
+            attached(0, t, i); // (R, before S0 goes back)
+            Hazard(cmd, {ImageUse(t.shadow_image, false), ImageUse(t.image, true)});
+            cmd.copyImage(t.shadow_image, vk::ImageLayout::eGeneral, t.image, vk::ImageLayout::eGeneral, WholeCopy(t, false));
+            bytes += 2 * target_bytes;
+            break;
+        }
+        case Step::Finish: {
+            std::array<Use, 3> to_n{ImageUse(t.image, false)};
+            u32 n = 1;
+            for (u32 k = 0; k < t.plane_count; ++k) {
+                to_n[n++] = BufferUse(buffer, c.half + t.planes[k].offset, t.planes[k].bytes, true);
+            }
+            Hazard(cmd, std::span<const Use>{to_n.data(), n});
+            for (u32 k = 0; k < t.plane_count; ++k) {
+                cmd.copyImageToBuffer(t.image, vk::ImageLayout::eGeneral, buffer, PlaneCopy(t, t.planes[k], c.half));
+            }
+            attached(1, t, i); // (N, before any restore)
+            bytes += target_bytes;
+            if (c.meta.restore_after) { // C8 rev. 3: a pure side run: S0 back (the real pass runs after it)
+                Hazard(cmd, {ImageUse(t.shadow_image, false), ImageUse(t.image, true)});
+                cmd.copyImage(t.shadow_image, vk::ImageLayout::eGeneral, t.image, vk::ImageLayout::eGeneral, WholeCopy(t, false));
+                bytes += target_bytes;
+            } else if (c.meta.keep_reference) { // C8 rev. 3: the frame keeps the reference run's output (R)
+                std::array<Use, 3> from_r{ImageUse(t.image, true)};
+                u32 m = 1;
+                for (u32 k = 0; k < t.plane_count; ++k) {
+                    from_r[m++] = BufferUse(buffer, t.planes[k].offset, t.planes[k].bytes, false);
+                }
+                Hazard(cmd, std::span<const Use>{from_r.data(), m});
+                for (u32 k = 0; k < t.plane_count; ++k) {
+                    cmd.copyBufferToImage(buffer, t.image, vk::ImageLayout::eGeneral, PlaneCopy(t, t.planes[k], 0));
+                }
+                bytes += target_bytes;
+            }
+            break;
+        }
+        case Step::Abort: {
+            std::array<Use, 3> from_r{ImageUse(t.image, true)};
+            u32 n = 1;
+            for (u32 k = 0; k < t.plane_count; ++k) {
+                from_r[n++] = BufferUse(buffer, t.planes[k].offset, t.planes[k].bytes, false);
+            }
+            Hazard(cmd, std::span<const Use>{from_r.data(), n});
+            for (u32 k = 0; k < t.plane_count; ++k) {
+                cmd.copyBufferToImage(buffer, t.image, vk::ImageLayout::eGeneral, PlaneCopy(t, t.planes[k], 0));
+            }
+            bytes += target_bytes;
+            break;
+        }
+        }
+    }
+    if (step == Step::Save || step == Step::Reference || step == Step::Finish) {
+        HostBarrier(cmd);
+    }
+    s.bytes_copied.fetch_add(bytes, std::memory_order_relaxed);
+    if (step == Step::Finish || step == Step::Abort) {
+        c.value = RecordingValue(); // (the job is never recorded ahead: the exact value)
+        ReleaseAttached(c, c.value); // main r3.1 (before the handoff: the compare thread may free the check)
+        Handoff(&c);
+    }
+}
+
+struct CopyJob final : Job {
+    CopyJob(Check* c, Step s) : check(c), step(s) {}
+    void Run(vk::CommandBuffer cmd) override {
+        ran = true;
+        RecordStep(cmd, *check, step);
+    }
+    ~CopyJob() override {
+        if (!ran && (step == Step::Finish || step == Step::Abort)) {
+            // never recorded (the stream went away): the check's memory is left as it is (its earlier copies may still be in flight); counted
+            State& s = O();
+            std::scoped_lock lock{s.mutex};
+            ++s.dropped["last_copy_not_recorded"];
+        }
+    }
+    Check* check;
+    Step step;
+    bool ran{false};
+};
+
+void Put(Check& c, Step step) {
+    if (step == Step::Reference) {
+        State& s0 = O();
+        std::scoped_lock lock{s0.mutex};
+        c.reference_put = true; // main r3.1
+    }
+    const Core::Vkb::QueueScope queue{c.meta.queue}; // issue 74: the pass's queue (the job takes it where it is made): the device context's, or an async family's
+    auto job = std::make_unique<CopyJob>(&c, step);
+    job->work = Work::Other;
+    job->no_prerecord = step == Step::Finish || step == Step::Abort; // C3: its recording reads the exact timeline value
+    if (Core::Vkb::Coord::DeclareOn()) { // C5c: everything its recording touches
+        job->declared = std::make_unique<std::vector<Use>>(UsesOf(c, step));
+    }
+    Enqueue(std::move(job));
+}
+
+/// The end of a check (compare thread, or Begin on a failure before any copy): its readback buffer goes, its shadow images are free again
+void Release(Check* c) {
+    State& s = O();
+    if (c->buffer != VK_NULL_HANDLE) {
+        vmaDestroyBuffer(instance->GetAllocator(), c->buffer, c->allocation);
+    }
+    std::scoped_lock lock{s.mutex};
+    s.readback_bytes -= c->bytes;
+    for (const Saved& t : c->targets) {
+        if (!t.is_buffer) {
+            s.pool[t.shadow].busy = false;
+        }
+    }
+    --s.in_flight;
+    delete c;
+}
+
+std::string HexBytes(const u8* p, u32 n) {
+    std::string out;
+    for (u32 i = 0; i < n; ++i) {
+        out += fmt::format("{:02x}", p[i]);
+    }
+    return out;
+}
+
+/// R against N, exact (no tolerance): per plane the texels that differ and the first of them (layer, row, column order). An equal check is then
+/// equal_changed (R != S0: the original pass changed texels, the native pass made the same ones) or equal_unchanged (N == R == S0: nothing to prove).
+} // namespace
+// main r3.1: content hashes of each check's first image plane (R, N) by (view, seq), for the capture acceptance join with snapshot diffs
+std::mutex g_rn_mutex;
+std::map<std::pair<u32, u64>, std::pair<u64, u64>> g_rn_hash; ///< (g_rn_mutex) bounded
+std::map<std::pair<u32, u64>, u64> g_s0_hash; ///< r3m3: S0 (the slot before the pass: after its clear) by (view, seq) (g_rn_mutex) bounded
+u64 Hash64(const u8* p, u64 bytes) {
+    u64 h = 1469598103934665603ull;
+    const u64 words = bytes / 8;
+    for (u64 i = 0; i < words; ++i) {
+        u64 w;
+        std::memcpy(&w, p + i * 8, 8);
+        h = (h ^ w) * 1099511628211ull;
+    }
+    for (u64 i = words * 8; i < bytes; ++i) {
+        h = (h ^ p[i]) * 1099511628211ull;
+    }
+    return h;
+}
+bool OutcheckS0Hash(u32 view, u64 seq, u64& s0) {
+    std::scoped_lock lock{g_rn_mutex};
+    const auto it = g_s0_hash.find({view, seq});
+    if (it == g_s0_hash.end()) {
+        return false;
+    }
+    s0 = it->second;
+    return true;
+}
+bool OutcheckPlaneHashes(u32 view, u64 seq, u64& r, u64& n) {
+    std::scoped_lock lock{g_rn_mutex};
+    const auto it = g_rn_hash.find({view, seq});
+    if (it == g_rn_hash.end()) {
+        return false;
+    }
+    r = it->second.first, n = it->second.second;
+    return true;
+}
+namespace {
+void Compare(Check& c) {
+    State& s = O();
+    const auto t0 = std::chrono::steady_clock::now();
+    vmaInvalidateAllocation(instance->GetAllocator(), c.allocation, 0, VK_WHOLE_SIZE);
+    const u8* base = static_cast<const u8*>(c.mapped);
+    bool same = true;
+    std::vector<std::pair<std::string, u64>> texels;
+    Diff first{};
+    bool have_first = false;
+    u64 compared = 0;
+    if (!c.targets.empty() && !c.targets[0].is_buffer && c.targets[0].plane_count != 0 && (c.meta.view & 0x20000u) != 0) { // main r3.1 (the S1 slot checks)
+        const Plane& p = c.targets[0].planes[0];
+        const u64 hr = Hash64(base + p.offset, p.bytes), hn = Hash64(base + c.half + p.offset, p.bytes);
+        std::scoped_lock lock{g_rn_mutex};
+        g_rn_hash[{c.meta.view, c.meta.seq}] = {hr, hn};
+        while (g_rn_hash.size() > 512) {
+            g_rn_hash.erase(g_rn_hash.begin());
+        }
+        g_s0_hash[{c.meta.view, c.meta.seq}] = Hash64(base + 2 * c.half + p.offset, p.bytes);
+        while (g_s0_hash.size() > 512) {
+            g_s0_hash.erase(g_s0_hash.begin());
+        }
+    }
+    for (const Saved& t : c.targets) {
+        for (u32 k = 0; k < t.plane_count; ++k) {
+            const Plane& p = t.planes[k];
+            const u8* r = base + p.offset;
+            const u8* n = base + c.half + p.offset;
+            compared += p.bytes;
+            if (std::memcmp(r, n, p.bytes) == 0) {
+                continue;
+            }
+            if (t.is_buffer) { // C8f: what kind of difference (values, or their order only), and the multiset compare when the target asks for it
+                const auto* rw = reinterpret_cast<const u32*>(r);
+                const auto* nw = reinterpret_cast<const u32*>(n);
+                const u64 count = p.bytes / 4;
+                u32 segment = 0;
+                for (u64 seg = 1; segment == 0; seg *= 2) {
+                    if (SegmentsSameMultiset(rw, nw, count, seg)) {
+                        segment = static_cast<u32>(std::min<u64>(seg, count));
+                    }
+                    if (seg >= count) {
+                        break;
+                    }
+                }
+                {
+                    std::scoped_lock lock{s.mutex};
+                    ++s.buffer_segments[segment];
+                }
+                if (t.ms_count != 0) { // C8f: exact outside the list range, one multiset inside it
+                    const u64 a = std::min<u64>(t.ms_first, count), b = std::min<u64>(u64{t.ms_first} + t.ms_count, count);
+                    if (std::memcmp(rw, nw, a * 4) == 0 && std::memcmp(rw + b, nw + b, (count - b) * 4) == 0) {
+                        std::vector<u32> x(rw + a, rw + b), y(nw + a, nw + b);
+                        std::sort(x.begin(), x.end());
+                        std::sort(y.begin(), y.end());
+                        if (x == y) {
+                            s.multiset_equal_planes.fetch_add(1, std::memory_order_relaxed);
+                            continue; // (equal under the target's compare)
+                        }
+                    }
+                } else if (t.multiset != 0 && SegmentsSameMultiset(rw, nw, count, t.multiset)) {
+                    s.multiset_equal_planes.fetch_add(1, std::memory_order_relaxed);
+                    continue; // (equal under the target's compare)
+                }
+                { // C8f: the differing ranges of this plane, by the target's label
+                    BufferDiff bd{.meta = c.meta, .label = t.label, .target = static_cast<u32>(&t - c.targets.data()), .view_id = t.view_id};
+                    for (u64 i = 0; i < count; ++i) {
+                        if (rw[i] == nw[i]) {
+                            continue;
+                        }
+                        ++bd.differing;
+                        if (!bd.ranges.empty() && i <= bd.ranges.back().second + 16) {
+                            bd.ranges.back().second = i;
+                        } else if (bd.ranges.size() < 8) {
+                            bd.ranges.push_back({i, i});
+                        } else {
+                            bd.ranges.back().second = i; // (the eighth range runs to the end)
+                        }
+                    }
+                    std::scoped_lock lock{s.mutex};
+                    ++s.buffer_diffs_by_label[t.label];
+                    s.buffer_diffs.push_back(std::move(bd));
+                    while (s.buffer_diffs.size() > 32) {
+                        s.buffer_diffs.pop_front();
+                    }
+                }
+                if (!have_first) {
+                    u64 differing = 0, first_at = 0, last_at = 0;
+                    for (u64 i = 0; i < count; ++i) {
+                        if (rw[i] != nw[i]) {
+                            first_at = differing++ == 0 ? i : first_at;
+                            last_at = i;
+                        }
+                    }
+                    first.buffer = true, first.differing_dwords = differing, first.first_dword = first_at, first.last_dword = last_at;
+                    first.multiset_segment = segment;
+                }
+            }
+            same = false;
+            u64 differing = 0;
+            const u64 count = p.bytes / p.texel;
+            for (u64 i = 0; i < count; ++i) {
+                if (std::memcmp(r + i * p.texel, n + i * p.texel, p.texel) == 0) {
+                    continue;
+                }
+                if (differing++ == 0 && !have_first) {
+                    const u64 per_layer = u64{t.width} * t.height;
+                    Diff d{.meta = c.meta, .view_id = t.view_id, .format = t.format, .stencil = p.aspect == vk::ImageAspectFlagBits::eStencil, .width = t.width,
+                           .height = t.height, .layer = static_cast<u32>(i / per_layer), .x = static_cast<u32>(i % per_layer % t.width),
+                           .y = static_cast<u32>(i % per_layer / t.width), .texel = std::min<u32>(p.texel, 16)};
+                    d.buffer = first.buffer, d.differing_dwords = first.differing_dwords, d.first_dword = first.first_dword, d.last_dword = first.last_dword;
+                    d.multiset_segment = first.multiset_segment; // (C8f: set just above for a buffer target)
+                    std::memcpy(d.ref.data(), r + i * p.texel, d.texel);
+                    std::memcpy(d.native.data(), n + i * p.texel, d.texel);
+                    first = d;
+                    have_first = true;
+                }
+            }
+            texels.emplace_back(t.is_buffer ? std::string{"buffer"} : vk::to_string(t.format) + (p.aspect == vk::ImageAspectFlagBits::eStencil ? ".stencil" : ""), differing);
+        }
+    }
+    // An equal check proves something only where the original pass changed its targets: the texels where R differs from S0 (the targets before it)
+    u64 changed = 0;
+    if (same || c.meta.control) { // (C8d: a control too: a miss proves something only where the original changed texels)
+        for (const Saved& t : c.targets) {
+            for (u32 k = 0; k < t.plane_count; ++k) {
+                const Plane& p = t.planes[k];
+                const u8* r = base + p.offset;
+                const u8* s0 = base + 2 * c.half + p.offset;
+                compared += p.bytes;
+                if (std::memcmp(r, s0, p.bytes) == 0) {
+                    continue;
+                }
+                const u64 count = p.bytes / p.texel;
+                for (u64 i = 0; i < count; ++i) {
+                    changed += std::memcmp(r + i * p.texel, s0 + i * p.texel, p.texel) != 0 ? 1 : 0;
+                }
+            }
+        }
+    }
+    if (c.meta.tolerant != nullptr) { // C8 rev. 3 verification: every image plane, after the exact verdict (which stays as it is)
+        for (const Saved& t : c.targets) {
+            if (t.is_buffer) {
+                continue;
+            }
+            for (u32 k = 0; k < t.plane_count; ++k) {
+                const Plane& p = t.planes[k];
+                const PlaneView v{.meta = &c.meta, .view_id = t.view_id, .format = static_cast<u32>(t.format), .stencil = p.aspect == vk::ImageAspectFlagBits::eStencil,
+                                  .width = t.width, .height = t.height, .layers = t.layers, .texel = p.texel, .ref = base + p.offset,
+                                  .native = base + c.half + p.offset, .before = base + 2 * c.half + p.offset,
+                                  .exact_equal = std::memcmp(base + p.offset, base + c.half + p.offset, p.bytes) == 0};
+                c.meta.tolerant(v);
+            }
+        }
+    }
+    s.bytes_compared.fetch_add(compared, std::memory_order_relaxed);
+    s.checked.fetch_add(1, std::memory_order_relaxed);
+    {
+        const u32 slot = c.meta.control ? (!same ? 3u : changed != 0 ? 4u : 5u) : (!same ? 2u : changed != 0 ? 0u : 1u);
+        std::scoped_lock lock{s.mutex};
+        ++s.by_view[c.meta.view][slot];
+    }
+    if (c.meta.control) { // a positive control: never a real difference (caught iff N != R)
+        (same ? s.control_missed : s.control_caught).fetch_add(1, std::memory_order_relaxed);
+        if (same) {
+            (changed != 0 ? s.control_missed_changed : s.control_missed_unchanged).fetch_add(1, std::memory_order_relaxed);
+        }
+    } else {
+        (same ? s.equal : s.different).fetch_add(1, std::memory_order_relaxed);
+        if (same) {
+            (changed != 0 ? s.equal_changed : s.equal_unchanged).fetch_add(1, std::memory_order_relaxed);
+            s.changed_texels.fetch_add(changed, std::memory_order_relaxed);
+        }
+        if (!same) {
+            std::scoped_lock lock{s.mutex};
+            for (const auto& [format, n] : texels) {
+                s.diff_texels[format] += n;
+            }
+            if (have_first && s.first.size() < FirstDiffs) {
+                s.first.push_back(first);
+            }
+        }
+    }
+    s.compare_us.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()),
+                           std::memory_order_relaxed);
+}
+
+/// The compare thread: waits for each check's last copy on the GPU (in hand-over order), then compares (or, aborted, only frees)
+void CompareLoop() {
+    Common::SetCurrentThreadName("vkb:Outcheck");
+    State& s = O();
+    for (;;) {
+        Check* c = nullptr;
+        {
+            std::unique_lock lock{s.mutex};
+            s.cv.wait(lock, [&] { return !s.queue.empty(); });
+            c = s.queue.front();
+            s.queue.pop_front();
+        }
+        Wait(c->value);
+        if (c->aborted) {
+            std::scoped_lock lock{s.mutex};
+            ++s.dropped[c->why != nullptr ? c->why : "aborted"];
+        } else {
+            Compare(*c);
+        }
+        Release(c);
+    }
+}
+void Handoff(Check* c) {
+    State& s = O();
+    {
+        std::scoped_lock lock{s.mutex};
+        if (!s.worker) {
+            s.worker = true;
+            std::thread(CompareLoop).detach();
+        }
+        s.queue.push_back(c);
+    }
+    s.cv.notify_one();
+}
+
+/// A shadow image for `t` (s.mutex held): the free entry of the same view, format and extent; else a new one (a free entry of the same view that no longer
+/// fits goes first, then, at the pool's size, the least recently used free entry). Over the budget (with `readback_more` the check's readback buffer), the least
+/// recently used free entries go. `fresh`: its layout is still undefined (a new image, or one whose first save was never made). ~0u: none (`why`).
+u32 ShadowFor(State& s, const Saved& t, u64 readback_more, bool& fresh, const char*& why) {
+    u64 shadow_bytes = 0;
+    for (u32 k = 0; k < t.plane_count; ++k) {
+        shadow_bytes += t.planes[k].bytes;
+    }
+    u32 same_view = ~0u, oldest = ~0u;
+    for (u32 i = 0; i < s.pool.size(); ++i) {
+        Shadow& e = s.pool[i];
+        if (e.busy || !e.image) {
+            continue;
+        }
+        if (e.view_id == t.view_id && e.format == t.format && e.width == t.width && e.height == t.height && e.layers == t.layers) {
+            e.busy = true;
+            e.last_use = ++s.use_clock;
+            fresh = e.fresh;
+            return i;
+        }
+        if (e.view_id == t.view_id) {
+            same_view = i;
+        }
+        if (oldest == ~0u || e.last_use < s.pool[oldest].last_use) {
+            oldest = i;
+        }
+    }
+    const auto retire = [&](u32 i) {
+        Shadow& e = s.pool[i];
+        Core::Vkb::RetireImage(e.image, e.allocation); // (free: its last check was compared, so the GPU is done with it)
+        s.shadow_bytes -= e.bytes;
+        e = Shadow{};
+        s.shadows_retired.fetch_add(1, std::memory_order_relaxed);
+    };
+    if (same_view != ~0u) { // the view's identity or extent changed
+        retire(same_view);
+    }
+    u32 slot = ~0u;
+    for (u32 i = 0; i < s.pool.size() && slot == ~0u; ++i) {
+        slot = !s.pool[i].image && !s.pool[i].busy ? i : ~0u;
+    }
+    if (slot == ~0u && s.pool.size() < PoolMax) {
+        slot = static_cast<u32>(s.pool.size());
+        s.pool.emplace_back();
+    }
+    if (slot == ~0u && oldest != ~0u && oldest != same_view) {
+        retire(oldest);
+        slot = oldest;
+    }
+    if (slot == ~0u) {
+        why = "shadow_pool_full";
+        return ~0u;
+    }
+    while (s.shadow_bytes + shadow_bytes + s.readback_bytes + readback_more > BudgetBytes()) { // the budget: the least recently used free entries go
+        u32 victim = ~0u;
+        for (u32 i = 0; i < s.pool.size(); ++i) {
+            const Shadow& e = s.pool[i];
+            if (e.image && !e.busy && (victim == ~0u || e.last_use < s.pool[victim].last_use)) {
+                victim = i;
+            }
+        }
+        if (victim == ~0u) {
+            why = "memory_budget";
+            return ~0u;
+        }
+        retire(victim);
+    }
+    const vk::ImageCreateInfo ci{.imageType = vk::ImageType::e2D,
+                                 .format = t.format,
+                                 .extent = {t.width, t.height, 1},
+                                 .mipLevels = 1,
+                                 .arrayLayers = t.layers,
+                                 .samples = vk::SampleCountFlagBits::e1,
+                                 .tiling = vk::ImageTiling::eOptimal,
+                                 .usage = vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst,
+                                 .sharingMode = vk::SharingMode::eExclusive,
+                                 .initialLayout = vk::ImageLayout::eUndefined};
+    const VkImageCreateInfo ci_raw = static_cast<VkImageCreateInfo>(ci);
+    const VmaAllocationCreateInfo alloc{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+    VkImage raw{};
+    VmaAllocation allocation{};
+    VmaAllocationInfo info{};
+    if (vmaCreateImage(instance->GetAllocator(), &ci_raw, &alloc, &raw, &allocation, &info) != VK_SUCCESS) {
+        why = "shadow_image_failed";
+        return ~0u;
+    }
+    Shadow& e = s.pool[slot];
+    e = {.image = vk::Image{raw}, .allocation = allocation, .view_id = t.view_id, .format = t.format, .width = t.width, .height = t.height, .layers = t.layers,
+         .bytes = info.size, .last_use = ++s.use_clock, .busy = true, .fresh = true};
+    s.shadow_bytes += info.size;
+    s.shadows_made.fetch_add(1, std::memory_order_relaxed);
+    // to the general layout in the save's own recording (its declared write), not as a pending transition: that would go with whichever job this thread
+    // enqueues next (an open draw batch is flushed in front of the save). The notes PendTransition makes are made here.
+    Core::Vkb::Coord::NoteImage(reinterpret_cast<u64>(static_cast<VkImage>(e.image)), static_cast<u32>(t.aspect));
+    Core::Vkb::Coord::NoteImageLayout(reinterpret_cast<u64>(static_cast<VkImage>(e.image)), static_cast<u32>(vk::ImageLayout::eGeneral));
+    fresh = true;
+    return slot;
+}
+
+/// The copy description of one target (no side effects). False: `why`.
+bool Describe(const Target& in, Saved& t, const char*& why) {
+    if (in.gds) { // C8f: a range of the GDS stand-in
+        if (in.size == 0 || (in.size & 3) != 0 || in.offset + in.size > (64u << 10) || (in.offset & 3) != 0) {
+            why = "gds_range";
+            return false;
+        }
+        t.is_buffer = true;
+        t.multiset = 0;
+        t.view_id = 0x6d5; // ("GDS")
+        t.buf = GdsBuffer();
+        t.buf_offset = in.offset;
+        t.format = vk::Format::eR32Uint;
+        t.width = static_cast<u32>(in.size / 4), t.height = 1, t.layers = 1;
+        t.plane_count = 1;
+        t.planes[0] = {.aspect = vk::ImageAspectFlagBits::eColor, .texel = 4};
+        return true;
+    }
+    if (in.buffer != 0) { // C8f (F6): a buffer range, compared as dwords (texel 4, one row)
+        Core::Vkb::BufferWindow w;
+        if (in.size == 0 || (in.size & 3) != 0 || !Core::Vkb::BufferOfObject(in.buffer, in.offset, in.size, w)) {
+            why = "buffer_unknown";
+            return false;
+        }
+        if (!w.device) {
+            why = "buffer_in_place"; // (the CPU may read it: a restore would race the engine)
+            return false;
+        }
+        t.is_buffer = true;
+        t.multiset = in.multiset_dwords;
+        t.ms_first = in.multiset_first, t.ms_count = in.multiset_count;
+        t.label = in.label;
+        {
+            const u64 dwords = in.size / 4;
+            const u64 first = std::min<u64>(in.poison_first, dwords);
+            t.poison_first = static_cast<u32>(first);
+            t.poison_count = static_cast<u32>(std::min<u64>(in.poison_count, dwords - first));
+        }
+        t.view_id = in.buffer;
+        t.buf = w.buffer;
+        t.buf_offset = w.offset;
+        t.format = vk::Format::eR32Uint;
+        t.width = static_cast<u32>(in.size / 4), t.height = 1, t.layers = 1;
+        t.plane_count = 1;
+        t.planes[0] = {.aspect = vk::ImageAspectFlagBits::eColor, .texel = 4};
+        return true;
+    }
+    Core::Vkb::ViewImage vi;
+    if (!Core::Vkb::ViewImageFor(in.view_id, vi)) {
+        why = "view_unknown";
+        return false;
+    }
+    if (vi.samples != 1) {
+        why = "target_msaa";
+        return false;
+    }
+    const bool volume = vi.type == vk::ImageType::e3D; // r3g9: a 3D target (the AO history): all its depth slices, compared as layers
+    if (vi.type != vk::ImageType::e2D && !volume) {
+        why = "target_not_2d";
+        return false;
+    }
+    if (vi.range.levelCount != 1 || vi.range.layerCount == 0) {
+        why = "view_range";
+        return false;
+    }
+    if (volume && (vi.is_depth || in.depth)) {
+        why = "view_kind";
+        return false;
+    }
+    if (vi.is_depth != in.depth) {
+        why = "view_kind";
+        return false;
+    }
+    t.view_id = in.view_id;
+    t.image = vi.image;
+    t.format = vi.format;
+    t.mip = vi.range.baseMipLevel, t.layer = vi.range.baseArrayLayer, t.layers = vi.range.layerCount;
+    t.width = vi.width, t.height = vi.height;
+    t.volume = volume;
+    if (volume) {
+        t.layer = 0, t.layers = std::max(1u, vi.depth); // (ViewImageFor gives the depth at the view's mip)
+        c_volume_targets.fetch_add(1, std::memory_order_relaxed);
+    }
+    t.plane_count = 0;
+    if (!vi.is_depth) {
+        const u32 texel = ColorTexel(vi.format);
+        if (texel == 0) {
+            why = "format_uncopyable";
+            return false;
+        }
+        t.aspect = vk::ImageAspectFlagBits::eColor;
+        t.planes[t.plane_count++] = {.aspect = vk::ImageAspectFlagBits::eColor, .texel = texel};
+        return true;
+    }
+    u32 depth = 0;
+    switch (vi.format) {
+    case vk::Format::eD16Unorm: depth = 2; break;
+    case vk::Format::eD32Sfloat: case vk::Format::eD32SfloatS8Uint: depth = 4; break;
+    default: why = "format_uncopyable"; return false;
+    }
+    t.aspect = vk::ImageAspectFlagBits::eDepth;
+    t.planes[t.plane_count++] = {.aspect = vk::ImageAspectFlagBits::eDepth, .texel = depth};
+    if (vi.has_stencil) {
+        t.aspect |= vk::ImageAspectFlagBits::eStencil;
+        t.planes[t.plane_count++] = {.aspect = vk::ImageAspectFlagBits::eStencil, .texel = 1};
+    }
+    return true;
+}
+} // namespace
+
+Check* Begin(std::span<const Target> targets, const Meta& meta, const char*& why) {
+    State& s = O();
+    const auto skip = [&](const char* reason) -> Check* {
+        why = reason;
+        Skip(reason);
+        return nullptr;
+    };
+    if (instance == nullptr || !Ready()) {
+        return skip("stream_not_ready");
+    }
+    if (targets.empty()) {
+        return skip("no_targets");
+    }
+    if (meta.poison && std::any_of(targets.begin(), targets.end(), [](const Target& t) { return t.buffer == 0 || t.gds; })) {
+        return skip("poison_target_kind"); // (C8f: poison is defined for engine buffer targets only: never an image, never a GDS counter range)
+    }
+    auto c = std::make_unique<Check>();
+    c->meta = meta;
+    u64 at = 0;
+    for (const Target& in : targets) {
+        Saved t;
+        const char* reason = nullptr;
+        if (!Describe(in, t, reason)) {
+            return skip(reason);
+        }
+        for (u32 k = 0; k < t.plane_count; ++k) {
+            Plane& p = t.planes[k];
+            p.bytes = u64{t.width} * t.height * t.layers * p.texel;
+            p.offset = at;
+            at += (p.bytes + 255) & ~255ull; // (buffer offsets of depth / stencil copies: a multiple of 4; of colour: of the texel size)
+        }
+        c->targets.push_back(t);
+    }
+    c->half = at;
+    const bool any_buffer = std::any_of(c->targets.begin(), c->targets.end(), [](const Saved& t) { return t.is_buffer; });
+    c->bytes = (any_buffer ? 4 : 3) * at; // R, N, S0 (C8f: S1, the buffer targets' saved copy)
+    const VkBufferCreateInfo bci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = c->bytes,
+                                 .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+    std::unique_lock lock{s.mutex};
+    if (s.in_flight >= PendingMax) {
+        lock.unlock();
+        return skip("checks_in_flight");
+    }
+    u32 taken = 0;
+    for (; taken < c->targets.size(); ++taken) {
+        if (c->targets[taken].is_buffer) {
+            continue; // (C8f: no shadow image)
+        }
+        const char* reason = nullptr;
+        bool fresh = false;
+        const u32 slot = ShadowFor(s, c->targets[taken], c->bytes, fresh, reason);
+        if (slot == ~0u) {
+            for (u32 i = 0; i < taken; ++i) {
+                if (!c->targets[i].is_buffer) {
+                    s.pool[c->targets[i].shadow].busy = false;
+                }
+            }
+            lock.unlock();
+            return skip(reason);
+        }
+        c->targets[taken].shadow = slot;
+        c->targets[taken].shadow_image = s.pool[slot].image;
+        c->targets[taken].fresh = fresh;
+    }
+    s.readback_bytes += c->bytes;
+    ++s.in_flight;
+    NoteHighWater(s);
+    lock.unlock();
+    VmaAllocationCreateInfo alloc{};
+    alloc.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+    alloc.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    VmaAllocationInfo info{};
+    if (vmaCreateBuffer(instance->GetAllocator(), &bci, &alloc, &c->buffer, &c->allocation, &info) != VK_SUCCESS || info.pMappedData == nullptr) {
+        if (c->buffer != VK_NULL_HANDLE) {
+            vmaDestroyBuffer(instance->GetAllocator(), c->buffer, c->allocation);
+        }
+        c->buffer = VK_NULL_HANDLE;
+        Release(c.release()); // (no copy was made: nothing is in flight)
+        return skip("readback_buffer_failed");
+    }
+    c->mapped = info.pMappedData;
+    {
+        std::scoped_lock relock{s.mutex};
+        for (const Saved& t : c->targets) {
+            if (!t.is_buffer) {
+                s.pool[t.shadow].fresh = false; // (the save below moves a fresh one to the general layout first)
+            }
+        }
+    }
+    s.begun.fetch_add(1, std::memory_order_relaxed);
+    if (meta.control) {
+        s.control_run.fetch_add(1, std::memory_order_relaxed);
+    }
+    Check* out = c.release();
+    if (static std::atomic<u32> logged{0}; (out->meta.view & 0x60000u) == 0x60000u && logged.fetch_add(1) < 6) { // main r3m1 diagnosis
+        for (const Saved& t : out->targets) {
+            LOG_WARNING(Render_Vulkan, "c8diag outcheck begin view {:#x} image {:#x} layer {} layers {} {}x{} fmt {} queue {}", t.view_id,
+                     reinterpret_cast<u64>(static_cast<VkImage>(t.image)), t.layer, t.layers, t.width, t.height, vk::to_string(t.format), out->meta.queue);
+        }
+    }
+    Put(*out, Step::Save);
+    return out;
+}
+
+void Reference(Check* check) {
+    Put(*check, Step::Reference);
+}
+
+void Finish(Check* check) {
+    Put(*check, Step::Finish);
+}
+
+void Abort(Check* check, const char* why) {
+    check->aborted = true;
+    check->why = why;
+    Put(*check, Step::Abort);
+}
+
+void Skip(const char* why) {
+    State& s = O();
+    std::scoped_lock lock{s.mutex};
+    ++s.skipped[why != nullptr ? why : "unknown"];
+}
+
+nlohmann::json Report() {
+    State& s = O();
+    const auto v = [](const std::atomic<u64>& a) { return a.load(std::memory_order_relaxed); };
+    std::scoped_lock lock{s.mutex};
+    nlohmann::json first = nlohmann::json::array();
+    for (const Diff& d : s.first) {
+        first.push_back({{"frame", d.meta.frame},
+                         {"view", d.meta.view},
+                         {"instance", d.meta.seq},
+                         {"target_view_id", d.view_id},
+                         {"format", vk::to_string(d.format) + (d.stencil ? ".stencil" : "")},
+                         {"extent", fmt::format("{}x{}", d.width, d.height)},
+                         {"layer", d.layer},
+                         {"x", d.x},
+                         {"y", d.y},
+                         {"ref", HexBytes(d.ref.data(), d.texel)},
+                         {"native", HexBytes(d.native.data(), d.texel)}});
+        if (d.buffer) {
+            first.back()["buffer"] = {{"differing_dwords", d.differing_dwords}, {"first_dword", d.first_dword}, {"last_dword", d.last_dword},
+                                      {"multiset_segment_dwords", d.multiset_segment}};
+        }
+    }
+    u32 shadows = 0;
+    for (const Shadow& e : s.pool) {
+        shadows += e.image ? 1 : 0;
+    }
+    const u64 dropped_total = [&] {
+        u64 n = 0;
+        for (const auto& [why, count] : s.dropped) {
+            n += count;
+        }
+        return n;
+    }();
+    return {{"volume_targets", v(c_volume_targets)}, {"instances", {{"begun", v(s.begun)}, {"checked", v(s.checked)}, {"pending", s.in_flight}, {"dropped", dropped_total}}},
+            {"equal", v(s.equal)},
+            {"equal_changed", v(s.equal_changed)},
+            {"equal_unchanged", v(s.equal_unchanged)},
+            {"changed_texels", v(s.changed_texels)},
+            {"different", v(s.different)},
+            {"different_texels_by_format", s.diff_texels},
+            {"first_differences", first},
+            {"controls", {{"run", v(s.control_run)}, {"caught", v(s.control_caught)}, {"missed", v(s.control_missed)},
+                          {"missed_original_changed", v(s.control_missed_changed)}, {"missed_original_unchanged", v(s.control_missed_unchanged)}}},
+            {"by_view", [&] {
+                 nlohmann::json j = nlohmann::json::object();
+                 for (const auto& [view, n] : s.by_view) {
+                     j[std::to_string(view)] = {{"equal_changed", n[0]}, {"equal_unchanged", n[1]}, {"different", n[2]}, {"control_caught", n[3]},
+                                                {"control_missed_original_changed", n[4]}, {"control_missed_original_unchanged", n[5]}};
+                 }
+                 return j;
+             }()},
+            {"buffer_differences_by_multiset_segment", [&] {
+                 nlohmann::json j = nlohmann::json::object();
+                 for (const auto& [seg, n] : s.buffer_segments) {
+                     j[std::to_string(seg)] = n;
+                 }
+                 return j;
+             }()},
+            {"buffer_planes_equal_as_multiset", v(s.multiset_equal_planes)},
+            {"buffer_differences_by_label", [&] {
+                 nlohmann::json j = nlohmann::json::object();
+                 for (const auto& [label, n] : s.buffer_diffs_by_label) {
+                     j[std::to_string(label)] = n;
+                 }
+                 return j;
+             }()},
+            {"buffer_differences_last", [&] {
+                 nlohmann::json j = nlohmann::json::array();
+                 for (const BufferDiff& d : s.buffer_diffs) {
+                     nlohmann::json ranges = nlohmann::json::array();
+                     for (const auto& [a, b] : d.ranges) {
+                         ranges.push_back({a, b});
+                     }
+                     j.push_back({{"frame", d.meta.frame}, {"view", d.meta.view}, {"instance", d.meta.seq}, {"control", d.meta.control}, {"label", d.label},
+                                  {"target", d.target}, {"view_id", d.view_id}, {"differing_dwords", d.differing}, {"ranges", ranges}});
+                 }
+                 return j;
+             }()},
+            {"skipped_by_reason", s.skipped},
+            {"dropped_by_reason", s.dropped},
+            {"bytes_copied", v(s.bytes_copied)},
+            {"bytes_copied_s0_readback", v(s.s0_bytes)},
+            {"bytes_compared", v(s.bytes_compared)},
+            {"compare_us", v(s.compare_us)},
+            {"memory", {{"shadow_images", shadows}, {"shadow_bytes", s.shadow_bytes}, {"readback_bytes", s.readback_bytes}, {"high_water_bytes", s.high_water},
+                        {"budget_bytes", BudgetBytes()}, {"shadows_made", v(s.shadows_made)}, {"shadows_retired", v(s.shadows_retired)}}}};
+}
+// ------------------------------------------------------------------------------------------------ C8 rev. 3 verification: snapshots
+namespace {
+struct Snap {
+    Saved t;               ///< the source as resolved at Take; t.shadow / t.shadow_image: the pool entry holding the copy
+    u64 last_value{};      ///< the timeline value of the last job that used it (recorded where the job is recorded)
+    u32 pending{};         ///< its jobs made and not recorded yet
+    bool dropped{};
+    bool taken{true};      ///< its Take job was made (a reservation: false until SnapshotTakeInto); a Put from an untaken snapshot copies nothing
+    bool fresh{};          ///< a reservation: the pool image's layout is still undefined (the Take moves it)
+};
+std::map<u64, Snap> snaps;  ///< (O().mutex)
+u64 next_snap = 1;          ///< (O().mutex)
+} // namespace
+std::atomic<u64> c_attach_unfilled{0};
+std::array<std::atomic<u64>, 2> c_attach_unfilled_by{}; ///< 0: Reference (L), 1: Finish (native end)
+std::atomic<u64> c_attach_ref_before{0};
+std::atomic<u64> c_attach_deferred{0}, c_attach_late_recorded{0}; ///< main r3.1: L releases deferred to a Reference job recorded after Finish; done ///< a Reference step recorded while its check had no L attached yet
+void ReleaseAttached(Check& c, u64 value) {
+    State& s = O();
+    std::scoped_lock lock{s.mutex};
+    for (u32 w = 0; w < 2; ++w) {
+        if (c.attach_handle[w] == 0) {
+            continue;
+        }
+        if (w == 0 && !c.attach_done[0] && c.reference_put) { // main r3.1: the Reference job is still to be recorded (prerecordable): release it then
+            c.release_deferred = true, c.release_value = value;
+            c_attach_deferred.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        if (auto it = snaps.find(c.attach_handle[w]); it != snaps.end()) {
+            it->second.last_value = std::max(it->second.last_value, value);
+            --it->second.pending;
+            if (!c.attach_done[w]) {
+                it->second.taken = false; // (never filled: an aborted check; a diff or put of it reports untaken)
+                c_attach_unfilled.fetch_add(1, std::memory_order_relaxed);
+                c_attach_unfilled_by[w].fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        c.attach_handle[w] = 0, c.attach_image[w] = vk::Image{};
+    }
+}
+void ReferenceAttachRecorded(Check& c) {
+    State& s = O();
+    std::scoped_lock lock{s.mutex};
+    c.attach_done[0] = true;
+    if (!c.release_deferred) {
+        return;
+    }
+    if (auto it = snaps.find(c.attach_handle[0]); it != snaps.end()) { // (the Finish value bounds it: the Reference copy runs before Finish on the GPU)
+        it->second.last_value = std::max(it->second.last_value, c.release_value);
+        --it->second.pending;
+    }
+    c.release_deferred = false;
+    c.attach_handle[0] = 0, c.attach_image[0] = vk::Image{};
+    c_attach_late_recorded.fetch_add(1, std::memory_order_relaxed);
+}
+bool AttachSnapshot(Check* c, bool at_finish, u64 handle, const char*& why) {
+    State& s = O();
+    if (c == nullptr || c->targets.empty() || c->targets[0].is_buffer) {
+        why = "attach_no_image_target";
+        return false;
+    }
+    const u32 w = at_finish ? 1u : 0u;
+    std::scoped_lock lock{s.mutex};
+    const auto it = snaps.find(handle);
+    if (it == snaps.end() || it->second.taken || c->attach_handle[w] != 0) {
+        why = it == snaps.end() ? "attach_unknown" : it->second.taken ? "attach_taken_twice" : "attach_slot_busy";
+        return false;
+    }
+    const Saved& t = c->targets[0];
+    const Saved& e = it->second.t;
+    if (e.image != t.image || e.format != t.format || e.width != t.width || e.height != t.height || e.layers != t.layers) {
+        why = "attach_shape_differs";
+        return false;
+    }
+    it->second.taken = true;
+    ++it->second.pending;
+    c->attach_handle[w] = handle, c->attach_image[w] = e.shadow_image, c->attach_fresh[w] = it->second.fresh;
+    it->second.fresh = false;
+    return true;
+}
+namespace {
+/// r3g9: reservations freed before their Take was made (the consumer used and dropped them first: its Put copied nothing), so a late Take can say so
+std::deque<u64> freed_untaken; ///< (O().mutex) bounded
+std::deque<u64> put_untaken;   ///< r3g10 (O().mutex) bounded: snapshots a Put ran from before their Take
+std::atomic<u64> c_snap_taken{0}, c_snap_put{0}, c_snap_refused{0}, c_snap_freed{0}, c_snap_unrecorded{0}, c_snap_reserved{0}, c_snap_put_untaken{0},
+    c_snap_cleared{0};
+/// Frees dropped snapshots whose GPU work is done (O().mutex held)
+void FreeSnaps(State& s) {
+    const u64 done = CompletedValue();
+    for (auto it = snaps.begin(); it != snaps.end();) {
+        if (it->second.dropped && it->second.pending == 0 && it->second.last_value <= done) {
+            if (!it->second.taken) {
+                freed_untaken.push_back(it->first);
+                if (freed_untaken.size() > 256) {
+                    freed_untaken.pop_front();
+                }
+            }
+            s.pool[it->second.t.shadow].busy = false;
+            c_snap_freed.fetch_add(1, std::memory_order_relaxed);
+            it = snaps.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+struct SnapJob final : Job {
+    u64 handle{};
+    bool take{};            ///< take: engine image -> snapshot; else snapshot -> `dst`
+    Saved src, dst;         ///< take: src = the engine's, dst = the snapshot's entry; put: src = the snapshot's, dst = the engine's target
+    bool fresh{};
+    s32 dx{}, dy{};
+    u32 rx{}, ry{}, rw{}, rh{}; ///< r3g13: a put limited to this rectangle of the destination (rw 0: the whole image, shifted by dx / dy as before)
+    bool ran{};
+    void Run(vk::CommandBuffer cmd) override {
+        ran = true;
+        if (!take) { // a Put from a reserved snapshot whose Take was never made (the legacy run did not happen): nothing to copy
+            State& s = O();
+            std::scoped_lock lock{s.mutex};
+            const auto it = snaps.find(handle);
+            if (it == snaps.end() || !it->second.taken) {
+                c_snap_put_untaken.fetch_add(1, std::memory_order_relaxed);
+                put_untaken.push_back(handle); // r3g10: this Put ran before its Take in stream order (the consumer saw no legacy contents)
+                if (put_untaken.size() > 256) {
+                    put_untaken.pop_front();
+                }
+                if (it != snaps.end()) {
+                    --it->second.pending;
+                }
+                return;
+            }
+        }
+        const vk::Image from = take ? src.image : src.shadow_image, to = take ? dst.shadow_image : dst.image;
+        Hazard(cmd, {ImageUse(from, false), ImageUse(to, true)});
+        if (fresh) {
+            const vk::ImageMemoryBarrier2 to_general{.srcStageMask = vk::PipelineStageFlagBits2::eNone, .srcAccessMask = vk::AccessFlagBits2::eNone,
+                                                     .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                                                     .dstAccessMask = vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eTransferRead,
+                                                     .oldLayout = vk::ImageLayout::eUndefined, .newLayout = vk::ImageLayout::eGeneral, .image = to,
+                                                     .subresourceRange = {src.aspect, 0, 1, 0, src.layers}};
+            cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_general});
+        }
+        const u32 ax = static_cast<u32>(std::abs(dx)), ay = static_cast<u32>(std::abs(dy));
+        if (!take && rw != 0) { // r3g13: only the rectangle (its source shifted by dx / dy, clipped to the image); the rest of the target is left as it is
+            const s64 W = src.width, H = src.height;
+            const s64 x0 = std::max<s64>({rx, dx, 0}), x1 = std::min<s64>({s64{rx} + rw, W, W + dx});
+            const s64 y0 = std::max<s64>({ry, dy, 0}), y1 = std::min<s64>({s64{ry} + rh, H, H + dy});
+            if (x1 > x0 && y1 > y0) {
+                const vk::ImageCopy region{.srcSubresource = {src.aspect, 0, 0, src.layers},
+                                           .srcOffset = {static_cast<s32>(x0 - dx), static_cast<s32>(y0 - dy), 0},
+                                           .dstSubresource = EngineLayers(dst, dst.aspect),
+                                           .dstOffset = {static_cast<s32>(x0), static_cast<s32>(y0), 0},
+                                           .extent = {static_cast<u32>(x1 - x0), static_cast<u32>(y1 - y0), EngineDepth(src)}};
+                cmd.copyImage(from, vk::ImageLayout::eGeneral, to, vk::ImageLayout::eGeneral, region);
+            }
+        } else if (ax < src.width && ay < src.height) {
+            const vk::ImageSubresourceLayers engine_take = EngineLayers(src, src.aspect), ours{src.aspect, 0, 0, src.layers},
+                engine_put = EngineLayers(dst, dst.aspect);
+            const vk::ImageCopy region{.srcSubresource = take ? engine_take : ours,
+                                       .srcOffset = {dx < 0 ? static_cast<s32>(ax) : 0, dy < 0 ? static_cast<s32>(ay) : 0, 0},
+                                       .dstSubresource = take ? ours : engine_put,
+                                       .dstOffset = {dx > 0 ? dx : 0, dy > 0 ? dy : 0, 0},
+                                       .extent = {src.width - ax, src.height - ay, EngineDepth(src)}};
+            cmd.copyImage(from, vk::ImageLayout::eGeneral, to, vk::ImageLayout::eGeneral, region);
+        }
+        const u64 value = RecordingValue(); // (never recorded ahead: the exact value)
+        State& s = O();
+        std::scoped_lock lock{s.mutex};
+        if (auto it = snaps.find(handle); it != snaps.end()) {
+            it->second.last_value = std::max(it->second.last_value, value);
+            --it->second.pending;
+        }
+    }
+    ~SnapJob() override {
+        if (!ran) { // (the stream went away: the entry stays busy; counted)
+            c_snap_unrecorded.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+};
+void PutSnapJob(std::unique_ptr<SnapJob> job, u32 queue) {
+    const Core::Vkb::QueueScope scope{queue}; // issue 74: the pass's queue
+    job->work = Work::Other;
+    static const bool prerec = [] { const char* e = std::getenv("TLG_C8_SNAP_PRERECORD"); return e != nullptr && e[0] == '1'; }();
+    job->no_prerecord = !(prerec && job->take); // main r3m1 diagnosis: a take prerecordable like the outcheck's Save / Reference copies
+    if (Core::Vkb::Coord::DeclareOn()) { // main r3m1: what it touches, as the outcheck's copies declare theirs (pending work on these images goes first)
+        const vk::Image from = job->take ? job->src.image : job->src.shadow_image, to = job->take ? job->dst.shadow_image : job->dst.image;
+        job->declared = std::make_unique<std::vector<Use>>(std::vector<Use>{ImageUse(from, false), ImageUse(to, true)});
+    }
+    Enqueue(std::move(job));
+}
+} // namespace
+
+u64 SnapshotTake(u64 view_id, bool depth, u32 queue, const char*& why) {
+    State& s = O();
+    if (instance == nullptr || !Ready()) {
+        why = "stream_not_ready";
+        c_snap_refused.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    Saved t;
+    if (!Describe(Target{.view_id = view_id, .depth = depth}, t, why) || t.is_buffer) {
+        c_snap_refused.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    if (static std::atomic<u32> logged{0}; t.view_id != 0 && logged.fetch_add(1) < 6) { // main r3m1 diagnosis
+        LOG_WARNING(Render_Vulkan, "c8diag snapshot take view {:#x} image {:#x} layer {} layers {} {}x{} fmt {} queue {}", t.view_id,
+                 reinterpret_cast<u64>(static_cast<VkImage>(t.image)), t.layer, t.layers, t.width, t.height, vk::to_string(t.format), queue);
+    }
+    auto job = std::make_unique<SnapJob>();
+    u64 handle = 0;
+    {
+        std::scoped_lock lock{s.mutex};
+        FreeSnaps(s);
+        bool fresh = false;
+        const u32 slot = ShadowFor(s, t, 0, fresh, why);
+        if (slot == ~0u) {
+            c_snap_refused.fetch_add(1, std::memory_order_relaxed);
+            return 0;
+        }
+        Snap e;
+        e.t = t;
+        e.t.shadow = slot, e.t.shadow_image = s.pool[slot].image;
+        e.pending = 1;
+        s.pool[slot].fresh = false;
+        handle = next_snap++;
+        job->src = t, job->dst = e.t, job->fresh = fresh;
+        snaps.emplace(handle, std::move(e));
+        NoteHighWater(s);
+    }
+    job->handle = handle, job->take = true;
+    PutSnapJob(std::move(job), queue);
+    c_snap_taken.fetch_add(1, std::memory_order_relaxed);
+    return handle;
+}
+u64 SnapshotReserve(u64 view_id, bool depth, const char*& why) {
+    State& s = O();
+    if (instance == nullptr || !Ready()) {
+        why = "stream_not_ready";
+        c_snap_refused.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    Saved t;
+    if (!Describe(Target{.view_id = view_id, .depth = depth}, t, why) || t.is_buffer) {
+        c_snap_refused.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    std::scoped_lock lock{s.mutex};
+    FreeSnaps(s);
+    bool fresh = false;
+    const u32 slot = ShadowFor(s, t, 0, fresh, why);
+    if (slot == ~0u) {
+        c_snap_refused.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    Snap e;
+    e.t = t;
+    e.t.shadow = slot, e.t.shadow_image = s.pool[slot].image;
+    e.taken = false, e.fresh = fresh;
+    s.pool[slot].fresh = false;
+    const u64 handle = next_snap++;
+    snaps.emplace(handle, std::move(e));
+    NoteHighWater(s);
+    c_snap_reserved.fetch_add(1, std::memory_order_relaxed);
+    return handle;
+}
+bool SnapshotPutRanUntaken(u64 handle) {
+    State& s = O();
+    std::scoped_lock lock{s.mutex};
+    return std::find(put_untaken.begin(), put_untaken.end(), handle) != put_untaken.end();
+}
+bool SnapshotTakeInto(u64 handle, u64 view_id, bool depth, u32 queue, const char*& why) {
+    State& s = O();
+    Saved t;
+    if (!Describe(Target{.view_id = view_id, .depth = depth}, t, why) || t.is_buffer) {
+        c_snap_refused.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    auto job = std::make_unique<SnapJob>();
+    {
+        std::scoped_lock lock{s.mutex};
+        const auto it = snaps.find(handle);
+        // (P, r3p8) a reservation the consumer already used and dropped is still filled while its entry lives: the light mask runs on the render thread
+        // and can reach its Put and drop on the CPU before the worker reaches this (sv7ds: reservation_unknown 62, legacy_not_taken 186); the Put job sits
+        // later in stream order than this Take, so filling it now still serves that Put. Only a freed entry (gone from `snaps`) or a second fill is refused.
+        if (it == snaps.end() || it->second.taken) {
+            // r3g9: a reservation freed untaken: the consumer reached its Put (and dropped it) before the legacy run's Take was made, so the consumer's
+            // dual run is earlier in stream order than the S1 unit that fills the slot (an ordering fact about the consumer, not a lifetime bug)
+            const bool consumer_first = it == snaps.end() && std::find(freed_untaken.begin(), freed_untaken.end(), handle) != freed_untaken.end();
+            why = it != snaps.end() ? "reservation_taken_twice" : consumer_first ? "reservation_freed_consumer_first" : "reservation_freed";
+            c_snap_refused.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        const Saved& e = it->second.t;
+        if (e.image != t.image || e.format != t.format || e.width != t.width || e.height != t.height || e.layers != t.layers) {
+            why = "reservation_shape_differs";
+            c_snap_refused.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        it->second.taken = true;
+        ++it->second.pending;
+        job->src = t, job->dst = e, job->fresh = it->second.fresh;
+    }
+    job->handle = handle, job->take = true;
+    PutSnapJob(std::move(job), queue);
+    c_snap_taken.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+namespace {
+struct ClearJob final : Job {
+    Saved t;
+    float depth{};
+    void Run(vk::CommandBuffer cmd) override {
+        Hazard(cmd, {ImageUse(t.image, true)});
+        const vk::ImageSubresourceRange range{vk::ImageAspectFlagBits::eDepth, t.mip, 1, t.layer, t.layers};
+        cmd.clearDepthStencilImage(t.image, vk::ImageLayout::eGeneral, vk::ClearDepthStencilValue{depth, 0}, range);
+    }
+};
+} // namespace
+bool ImageClearDepth(u64 view_id, float depth, u32 queue, const char*& why) {
+    Saved t;
+    if (!Describe(Target{.view_id = view_id, .depth = true}, t, why) || t.is_buffer) {
+        c_snap_refused.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    auto job = std::make_unique<ClearJob>();
+    job->t = t, job->depth = depth;
+    const Core::Vkb::QueueScope scope{queue};
+    job->work = Work::Other;
+    Enqueue(std::move(job));
+    c_snap_cleared.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+bool SnapshotPut(u64 handle, u64 view_id, bool depth, s32 dx, s32 dy, u32 queue, const char*& why) {
+    return SnapshotPutRect(handle, view_id, depth, dx, dy, 0, 0, 0, 0, queue, why);
+}
+bool SnapshotPutRect(u64 handle, u64 view_id, bool depth, s32 dx, s32 dy, u32 rx, u32 ry, u32 rw, u32 rh, u32 queue, const char*& why) {
+    State& s = O();
+    Saved t;
+    if (!Describe(Target{.view_id = view_id, .depth = depth}, t, why) || t.is_buffer) {
+        c_snap_refused.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    auto job = std::make_unique<SnapJob>();
+    {
+        std::scoped_lock lock{s.mutex};
+        const auto it = snaps.find(handle);
+        if (it == snaps.end() || it->second.dropped) {
+            why = "snapshot_unknown";
+            c_snap_refused.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        const Saved& src = it->second.t;
+        if (src.format != t.format || src.width != t.width || src.height != t.height || src.layers != t.layers || src.aspect != t.aspect) {
+            why = "snapshot_shape_differs";
+            c_snap_refused.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        ++it->second.pending;
+        job->src = src, job->dst = t;
+    }
+    job->handle = handle, job->take = false, job->dx = dx, job->dy = dy;
+    job->rx = rx, job->ry = ry, job->rw = rh != 0 ? rw : 0, job->rh = rh;
+    PutSnapJob(std::move(job), queue);
+    c_snap_put.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+// r3g13: a depth rectangle filled with one value (the slot-only clear controls): a staging buffer of the value copied into the rectangle
+namespace {
+struct FillBuffer {
+    VkBuffer buffer{VK_NULL_HANDLE};
+    VmaAllocation allocation{};
+    u64 value{}; ///< the timeline value of the copy that read it (0: not recorded yet)
+};
+std::vector<FillBuffer> fill_buffers; ///< (O().mutex) freed once the GPU passed them
+struct FillJob final : Job {
+    Saved t;
+    VkBuffer buffer{};
+    u32 rx{}, ry{}, rw{}, rh{};
+    u64 index{};
+    void Run(vk::CommandBuffer cmd) override {
+        Hazard(cmd, {ImageUse(t.image, true)});
+        const vk::BufferImageCopy region{.bufferOffset = 0, .bufferRowLength = 0, .bufferImageHeight = 0, .imageSubresource = EngineLayers(t, vk::ImageAspectFlagBits::eDepth),
+                                         .imageOffset = {static_cast<s32>(rx), static_cast<s32>(ry), 0}, .imageExtent = {rw, rh, EngineDepth(t)}};
+        cmd.copyBufferToImage(vk::Buffer{buffer}, t.image, vk::ImageLayout::eGeneral, region);
+        const u64 value = RecordingValue();
+        State& s = O();
+        std::scoped_lock lock{s.mutex};
+        for (FillBuffer& f : fill_buffers) {
+            if (f.buffer == buffer) {
+                f.value = value;
+            }
+        }
+    }
+};
+} // namespace
+bool ImageFillDepthRect(u64 view_id, float depth, u32 rx, u32 ry, u32 rw, u32 rh, u32 queue, const char*& why) {
+    State& s = O();
+    if (instance == nullptr || !Ready()) {
+        why = "stream_not_ready";
+        return false;
+    }
+    Saved t;
+    if (!Describe(Target{.view_id = view_id, .depth = true}, t, why) || t.is_buffer) {
+        return false;
+    }
+    rw = rx < t.width ? std::min(rw, t.width - rx) : 0, rh = ry < t.height ? std::min(rh, t.height - ry) : 0;
+    if (rw == 0 || rh == 0) {
+        why = "fill_rect_empty";
+        return false;
+    }
+    const bool d16 = t.format == vk::Format::eD16Unorm;
+    const u64 texel = d16 ? 2 : 4, bytes = u64{rw} * rh * t.layers * texel;
+    auto job = std::make_unique<FillJob>();
+    {
+        std::scoped_lock lock{s.mutex};
+        const u64 done = CompletedValue();
+        for (auto it = fill_buffers.begin(); it != fill_buffers.end();) { // (the ones the GPU passed)
+            if (it->value != 0 && it->value <= done) {
+                vmaDestroyBuffer(instance->GetAllocator(), it->buffer, it->allocation);
+                it = fill_buffers.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        const VkBufferCreateInfo bci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
+        VmaAllocationCreateInfo alloc{};
+        alloc.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+        alloc.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        VmaAllocationInfo info{};
+        FillBuffer f;
+        if (vmaCreateBuffer(instance->GetAllocator(), &bci, &alloc, &f.buffer, &f.allocation, &info) != VK_SUCCESS || info.pMappedData == nullptr) {
+            why = "fill_buffer_failed";
+            return false;
+        }
+        u8* p = static_cast<u8*>(info.pMappedData);
+        if (d16) {
+            const u16 v = static_cast<u16>(std::clamp(depth, 0.0f, 1.0f) * 65535.0f + 0.5f);
+            for (u64 i = 0; i < bytes / 2; ++i) {
+                std::memcpy(p + i * 2, &v, 2);
+            }
+        } else {
+            for (u64 i = 0; i < bytes / 4; ++i) {
+                std::memcpy(p + i * 4, &depth, 4);
+            }
+        }
+        vmaFlushAllocation(instance->GetAllocator(), f.allocation, 0, VK_WHOLE_SIZE);
+        fill_buffers.push_back(f);
+        job->t = t, job->buffer = f.buffer, job->rx = rx, job->ry = ry, job->rw = rw, job->rh = rh;
+    }
+    const Core::Vkb::QueueScope scope{queue};
+    job->work = Work::Other;
+    job->no_prerecord = true;
+    Enqueue(std::move(job));
+    c_snap_cleared.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+bool SnapshotSameImage(u64 handle, u64 view_id, bool depth) {
+    State& s = O();
+    Saved t;
+    const char* why = nullptr;
+    if (!Describe(Target{.view_id = view_id, .depth = depth}, t, why) || t.is_buffer) {
+        return false;
+    }
+    std::scoped_lock lock{s.mutex};
+    const auto it = snaps.find(handle);
+    return it != snaps.end() && it->second.t.image == t.image && it->second.t.mip == t.mip && it->second.t.layer == t.layer;
+}
+void SnapshotDrop(u64 handle) {
+    State& s = O();
+    std::scoped_lock lock{s.mutex};
+    if (const auto it = snaps.find(handle); it != snaps.end()) {
+        it->second.dropped = true;
+    }
+    FreeSnaps(s);
+}
+// ------------------------------------------------------------------------------------------------ (P, r3p8) one-texel probes of an engine image
+namespace {
+constexpr u32 ProbeSlots = 256;
+struct ProbeRing {
+    VkBuffer buffer{VK_NULL_HANDLE};
+    VmaAllocation allocation{};
+    const u8* mapped{};
+    std::array<u64, ProbeSlots> value{};  ///< the timeline value of the slot's copy (0: not recorded yet)
+    std::array<u64, ProbeSlots> handle{}; ///< the probe handle that owns the slot
+    u64 next{1};
+} probes; ///< (O().mutex)
+std::atomic<u64> c_probe_made{0}, c_probe_refused{0};
+struct ProbeJob final : Job {
+    Saved t;
+    u32 x{}, y{}, slot{};
+    u64 handle{};
+    void Run(vk::CommandBuffer cmd) override {
+        Hazard(cmd, {ImageUse(t.image, false)});
+        const vk::BufferImageCopy region{.bufferOffset = u64{slot} * 16, .bufferRowLength = 0, .bufferImageHeight = 0,
+                                         .imageSubresource = {vk::ImageAspectFlagBits::eDepth, t.mip, t.layer, 1},
+                                         .imageOffset = {static_cast<s32>(x), static_cast<s32>(y), 0}, .imageExtent = {1, 1, 1}};
+        cmd.copyImageToBuffer(t.image, vk::ImageLayout::eGeneral, vk::Buffer{probes.buffer}, region);
+        HostBarrier(cmd);
+        const u64 value = RecordingValue();
+        State& s = O();
+        std::scoped_lock lock{s.mutex};
+        if (probes.handle[slot] == handle) {
+            probes.value[slot] = value;
+        }
+    }
+};
+} // namespace
+u64 ProbeTexelImpl(u64 view_id, u32 fx, u32 fy, bool absolute, u32 queue, const char*& why);
+u64 ImageProbeTexel(u64 view_id, u32 fx, u32 fy, u32 queue, const char*& why) {
+    return ProbeTexelImpl(view_id, fx, fy, false, queue, why);
+}
+u64 ImageProbeTexelXY(u64 view_id, u32 x, u32 y, u32 queue, const char*& why) {
+    return ProbeTexelImpl(view_id, x, y, true, queue, why);
+}
+u64 ProbeTexelImpl(u64 view_id, u32 fx, u32 fy, bool absolute, u32 queue, const char*& why) {
+    State& s = O();
+    if (instance == nullptr || !Ready()) {
+        why = "stream_not_ready";
+        c_probe_refused.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    Saved t;
+    if (!Describe(Target{.view_id = view_id, .depth = true}, t, why) || t.is_buffer) {
+        c_probe_refused.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    auto job = std::make_unique<ProbeJob>();
+    {
+        std::scoped_lock lock{s.mutex};
+        if (probes.buffer == VK_NULL_HANDLE) {
+            const VkBufferCreateInfo bci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = ProbeSlots * 16, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+            VmaAllocationCreateInfo alloc{};
+            alloc.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+            alloc.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+            VmaAllocationInfo info{};
+            if (vmaCreateBuffer(instance->GetAllocator(), &bci, &alloc, &probes.buffer, &probes.allocation, &info) != VK_SUCCESS || info.pMappedData == nullptr) {
+                probes.buffer = VK_NULL_HANDLE;
+                why = "probe_buffer_failed";
+                c_probe_refused.fetch_add(1, std::memory_order_relaxed);
+                return 0;
+            }
+            probes.mapped = static_cast<const u8*>(info.pMappedData);
+        }
+        const u64 handle = probes.next++;
+        const u32 slot = static_cast<u32>(handle % ProbeSlots);
+        probes.handle[slot] = handle, probes.value[slot] = 0;
+        const u32 x = absolute ? fx : static_cast<u32>((u64{std::min<u32>(fx, 0xffff)} * t.width) >> 16),
+                  y = absolute ? fy : static_cast<u32>((u64{std::min<u32>(fy, 0xffff)} * t.height) >> 16);
+        job->t = t, job->x = std::min(x, t.width - 1), job->y = std::min(y, t.height - 1), job->slot = slot, job->handle = handle;
+    }
+    const u64 handle = job->handle;
+    const Core::Vkb::QueueScope scope{queue};
+    job->work = Work::Other;
+    job->no_prerecord = true;
+    Enqueue(std::move(job));
+    c_probe_made.fetch_add(1, std::memory_order_relaxed);
+    return handle;
+}
+ProbeState ImageProbeResult(u64 handle, u32& bits) {
+    State& s = O();
+    std::scoped_lock lock{s.mutex};
+    const u32 slot = static_cast<u32>(handle % ProbeSlots);
+    if (handle == 0 || probes.handle[slot] != handle) {
+        return ProbeState::Lost;
+    }
+    if (probes.value[slot] == 0 || CompletedValue() < probes.value[slot]) {
+        return ProbeState::Pending;
+    }
+    std::memcpy(&bits, probes.mapped + u64{slot} * 16, 4);
+    return ProbeState::Ready;
+}
+// ------------------------------------------------------------------------------------------------ r3g12: snapshot against snapshot, on the host
+namespace {
+struct DiffEntry {
+    VkBuffer buffer{VK_NULL_HANDLE};
+    VmaAllocation allocation{};
+    const u8* mapped{};
+    u64 bytes{}; ///< one image's bytes (b at + bytes)
+    u64 value{}; ///< the copy's timeline value (0: not recorded yet)
+    u32 width{}, height{}, layers{}, texel{};
+    vk::Format format{};
+    bool a_untaken{};
+    u32 rx{}, ry{}, rw{}, rh{}; ///< r3g13: the slot's rectangle (rw 0: the whole image is "inside")
+};
+std::map<u64, DiffEntry> diffs; ///< (O().mutex)
+u64 next_diff = 1;
+struct DiffJob final : Job {
+    u64 id{}, a{}, b{};
+    void Run(vk::CommandBuffer cmd) override {
+        State& s = O();
+        std::scoped_lock lock{s.mutex};
+        const auto d = diffs.find(id);
+        const auto sa = snaps.find(a), sb = snaps.find(b);
+        if (sa != snaps.end()) {
+            --sa->second.pending;
+        }
+        if (sb != snaps.end()) {
+            --sb->second.pending;
+        }
+        if (d == diffs.end() || sa == snaps.end() || sb == snaps.end()) {
+            return;
+        }
+        d->second.a_untaken = !sa->second.taken;
+        const Saved& ta = sa->second.t;
+        const Saved& tb = sb->second.t;
+        Hazard(cmd, {ImageUse(ta.shadow_image, false), ImageUse(tb.shadow_image, false)});
+        const auto region = [&](const Saved& t, u64 offset) {
+            return vk::BufferImageCopy{.bufferOffset = offset, .bufferRowLength = 0, .bufferImageHeight = 0,
+                                       .imageSubresource = {vk::ImageAspectFlagBits::eDepth, 0, 0, t.layers}, .imageOffset = {0, 0, 0},
+                                       .imageExtent = {t.width, t.height, 1}};
+        };
+        cmd.copyImageToBuffer(ta.shadow_image, vk::ImageLayout::eGeneral, vk::Buffer{d->second.buffer}, region(ta, 0));
+        cmd.copyImageToBuffer(tb.shadow_image, vk::ImageLayout::eGeneral, vk::Buffer{d->second.buffer}, region(tb, d->second.bytes));
+        HostBarrier(cmd);
+        const u64 value = RecordingValue();
+        d->second.value = value;
+        sa->second.last_value = std::max(sa->second.last_value, value), sb->second.last_value = std::max(sb->second.last_value, value);
+    }
+};
+float DepthAt(vk::Format f, const u8* p) {
+    if (f == vk::Format::eD16Unorm) {
+        u16 v;
+        std::memcpy(&v, p, 2);
+        return static_cast<float>(v) / 65535.0f;
+    }
+    float v;
+    std::memcpy(&v, p, 4);
+    return v;
+}
+} // namespace
+u64 SnapshotDiff(u64 a, u64 b, u32 queue, const char*& why) {
+    return SnapshotDiffRect(a, b, 0, 0, 0, 0, queue, why);
+}
+u64 SnapshotDiffRect(u64 a, u64 b, u32 rx, u32 ry, u32 rw, u32 rh, u32 queue, const char*& why) {
+    State& s = O();
+    if (instance == nullptr || !Ready()) {
+        why = "stream_not_ready";
+        return 0;
+    }
+    auto job = std::make_unique<DiffJob>();
+    {
+        std::scoped_lock lock{s.mutex};
+        const auto sa = snaps.find(a), sb = snaps.find(b);
+        if (sa == snaps.end() || sb == snaps.end()) {
+            why = "diff_snapshot_unknown";
+            return 0;
+        }
+        const Saved& ta = sa->second.t;
+        const Saved& tb = sb->second.t;
+        if (ta.width != tb.width || ta.height != tb.height || ta.layers != tb.layers || ta.format != tb.format || ta.plane_count == 0 ||
+            ta.planes[0].aspect != vk::ImageAspectFlagBits::eDepth) {
+            why = "diff_shapes_differ";
+            return 0;
+        }
+        if (diffs.size() >= 8) {
+            why = "diff_too_many";
+            return 0;
+        }
+        DiffEntry e;
+        e.width = ta.width, e.height = ta.height, e.layers = ta.layers, e.texel = ta.planes[0].texel, e.format = ta.format;
+        if (e.format == vk::Format::eD32SfloatS8Uint) {
+            e.texel = 4; // (the depth aspect alone reads back as 4 bytes a texel)
+        }
+        e.bytes = u64{e.width} * e.height * e.layers * e.texel;
+        const VkBufferCreateInfo bci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = e.bytes * 2, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        VmaAllocationCreateInfo alloc{};
+        alloc.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+        alloc.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        VmaAllocationInfo info{};
+        if (vmaCreateBuffer(instance->GetAllocator(), &bci, &alloc, &e.buffer, &e.allocation, &info) != VK_SUCCESS || info.pMappedData == nullptr) {
+            why = "diff_buffer_failed";
+            return 0;
+        }
+        e.mapped = static_cast<const u8*>(info.pMappedData);
+        ++sa->second.pending, ++sb->second.pending; // (kept until the copy is recorded)
+        job->id = next_diff++, job->a = a, job->b = b;
+        e.rx = rx, e.ry = ry, e.rw = rh != 0 ? rw : 0, e.rh = rh;
+        diffs.emplace(job->id, e);
+    }
+    const u64 id = job->id;
+    const Core::Vkb::QueueScope scope{queue};
+    job->work = Work::Other;
+    job->no_prerecord = true;
+    Enqueue(std::move(job));
+    return id;
+}
+ProbeState SnapshotDiffResult(u64 id, SnapDiff& out) {
+    State& s = O();
+    DiffEntry e;
+    {
+        std::scoped_lock lock{s.mutex};
+        const auto it = diffs.find(id);
+        if (it == diffs.end()) {
+            return ProbeState::Lost;
+        }
+        if (it->second.value == 0 || CompletedValue() < it->second.value) {
+            return ProbeState::Pending;
+        }
+        e = it->second;
+        diffs.erase(it);
+    }
+    out = SnapDiff{.a_untaken = e.a_untaken, .width = e.width, .height = e.height, .layers = e.layers, .texels = u64{e.width} * e.height * e.layers};
+    out.hash_a = Hash64(e.mapped, e.bytes), out.hash_b = Hash64(e.mapped + e.bytes, e.bytes); // main r3.1
+    if (e.rw != 0) {
+        out.texels = u64{e.rw} * e.rh * e.layers;
+    }
+    u32 x0 = ~0u, y0 = ~0u, x1 = 0, y1 = 0;
+    const u64 plane = u64{e.width} * e.height;
+    for (u64 i = 0; i < out.texels; ++i) {
+        const u8* pa = e.mapped + i * e.texel;
+        const u8* pb = e.mapped + e.bytes + i * e.texel;
+        if (std::memcmp(pa, pb, e.texel) == 0) {
+            continue;
+        }
+        if (e.rw != 0) { // r3g13: differences outside the slot's rectangle counted apart (other lights' regions: not this slot's contents)
+            const u32 x = static_cast<u32>(i % e.width), y = static_cast<u32>((i % plane) / e.width);
+            if (x < e.rx || y < e.ry || x >= e.rx + e.rw || y >= e.ry + e.rh) {
+                ++out.outside;
+                out.ox0 = std::min(out.ox0, x), out.oy0 = std::min(out.oy0, y), out.ox1 = std::max(out.ox1, x), out.oy1 = std::max(out.oy1, y);
+                continue;
+            }
+        }
+        ++out.differing;
+        const float da = DepthAt(e.format, pa), db = DepthAt(e.format, pb);
+        const bool ca = da == 0.0f || da == 1.0f, cb = db == 0.0f || db == 1.0f;
+        out.a_clear_b_drawn += ca && !cb ? 1 : 0, out.b_clear_a_drawn += cb && !ca ? 1 : 0, out.both_drawn += !ca && !cb ? 1 : 0;
+        out.max_abs = std::max(out.max_abs, std::fabs(da - db));
+        const u32 x = static_cast<u32>(i % e.width), y = static_cast<u32>((i % plane) / e.width);
+        x0 = std::min(x0, x), y0 = std::min(y0, y), x1 = std::max(x1, x), y1 = std::max(y1, y);
+    }
+    if (out.differing != 0) {
+        out.x0 = x0, out.y0 = y0, out.x1 = x1, out.y1 = y1;
+    }
+    vmaDestroyBuffer(instance->GetAllocator(), e.buffer, e.allocation);
+    return ProbeState::Ready;
+}
+nlohmann::json SnapshotReport() {
+    State& s = O();
+    std::scoped_lock lock{s.mutex};
+    FreeSnaps(s);
+    return {{"taken", c_snap_taken.load()}, {"put", c_snap_put.load()}, {"refused", c_snap_refused.load()}, {"freed", c_snap_freed.load()},
+            {"reserved", c_snap_reserved.load()}, {"put_untaken", c_snap_put_untaken.load()}, {"depth_clears", c_snap_cleared.load()},
+            {"live", snaps.size()}, {"jobs_not_recorded", c_snap_unrecorded.load()}, {"probes", c_probe_made.load()}, {"probes_refused", c_probe_refused.load()}, {"attach_unfilled", c_attach_unfilled.load()}, {"attach_unfilled_reference", c_attach_unfilled_by[0].load()}, {"attach_unfilled_finish", c_attach_unfilled_by[1].load()}, {"attach_release_deferred", c_attach_deferred.load()}, {"attach_reference_recorded_after_finish", c_attach_late_recorded.load()}};
+}
+
+} // namespace Outcheck
 
 } // namespace Core::Vkb::Stream
 

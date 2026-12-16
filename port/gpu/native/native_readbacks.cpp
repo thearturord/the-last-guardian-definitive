@@ -22,6 +22,8 @@
 #include "native/native_hooks.h"
 #include "native/native_log.h"
 #include "native/native_readbacks.h"
+#include "native/native_query_trace.h"
+#include "native/native_vkb.h"
 
 namespace Core::NativeReadbacks {
 namespace {
@@ -158,6 +160,13 @@ struct StackMirror {
 };
 thread_local StackMirror mirror;
 
+/// KILL-EXPERIMENT only (TLG_TEST_QUERY_NOWAIT=1, off): the reader never waits the query pass; a tick whose result is not done yet is skipped
+/// (its hits are lost). Bounds the chain's ~3 ms GPU wait. Never a default.
+bool QueryNoWait() {
+    static const bool on = [] { const char* e = std::getenv("TLG_TEST_QUERY_NOWAIT"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+std::atomic<u64> sr_nowait_skipped{0}, sr_nowait_read{0};
 std::atomic<u64> sr_calls{0}, sr_rays{0}, sr_rays_kept{0}, sr_boxes{0}, sr_boxes_kept{0}, sr_index{0}, sr_hits{0}, sr_items{0};
 
 /// Records whose key (`key` offset, 32-bit) repeats keep the one with the smaller distance (+ 0xc), the engine's pairwise order.
@@ -205,6 +214,7 @@ void ReleaseRef32(u64 object) {
 }
 /// One family's table at one recording: its groups, each with one reference of ours (given back when the copy goes, on the guest thread that drops it last).
 struct TableCopy {
+    u32 trace_seq = 0;
     u64 recording = 0; ///< the number of the submit that carried the records (0 until submitted)
     std::vector<u64> groups;
     TableCopy() = default;
@@ -333,7 +343,18 @@ private:
 
 void ReaderBody(u64 rd, u64 frame, Sink& sink, StackMirror& stack) {
     if (!sink.dry && R<u64>(rd + 0x2c0) != 0) {
+        if (QueryNoWait()) {
+            if ((R<u32>(R<u64>(rd + 0x2c0)) & 1) != 0) { // the unit is not done (0x11): skip this tick, no wait
+                sr_nowait_skipped.fetch_add(1, std::memory_order_relaxed);
+                // still a new async batch, or the compute context's command buffer fills up (handleReserveFailed); its packets go unread
+                Call1(0x0246e8e0, R<u64>(R<u64>(R<u64>(Global(RenderDevice)) + 0x2c8) + 0x30258));
+                return;
+            }
+            sr_nowait_read.fetch_add(1, std::memory_order_relaxed);
+        }
+        Core::QueryTrace::NoteReaderEnter(); // query round trip trace (TLG_QUERY_TRACE=1, off)
         Call1(0x02473180, R<u64>(rd + 0x2c0)); // the CPU waits the async queue's label
+        Core::QueryTrace::NoteReaderRead(Core::QueryTrace::On() ? Core::Vkb::LabelUnitOf(R<u64>(rd + 0x2c0) & 0xfffffffffffcull) : 0);
         W<u64>(R<u64>(rd + 0x2c0), 0x11);
         Call1(0x0246e8e0, R<u64>(R<u64>(R<u64>(Global(RenderDevice)) + 0x2c8) + 0x30258)); // a new async batch
     }
@@ -427,6 +448,10 @@ void ReaderBody(u64 rd, u64 frame, Sink& sink, StackMirror& stack) {
             const u64 records = Map(R<u64>(rd + 0x27a0));
             u32 n = 0;
             const u32 count = R<u32>(counter);
+            if (!sink.dry && Core::QueryTrace::On()) {
+                const auto& copy = copies.copy[1];
+                Core::QueryTrace::NoteBoxRead(frame, copy ? copy->trace_seq : 0, copy ? copy->recording : 0, count);
+            }
             if (count != 0) {
                 n = count < 0x2000 ? count : 0x2000;
                 Call1(0x01ce58e0, table);
@@ -444,6 +469,9 @@ void ReaderBody(u64 rd, u64 frame, Sink& sink, StackMirror& stack) {
                     const u64 object = GroupObject(group + 0x28, group + 0x30, word >> 16);
                     const u64 filter = R<u64>(group + 0x40);
                     const bool kept = filter == 0 || (object != 0 && reinterpret_cast<s32(PS4_SYSV_ABI*)(u64, u32)>(filter)(object, word & 0xffff) != 0);
+                    if (!sink.dry && Core::QueryTrace::On()) {
+                        Core::QueryTrace::NoteBoxHit(group, object, filter, key >> 16, word >> 16, kept);
+                    }
                     if (kept) {
                         u8 entry[0xc0];
                         std::memcpy(entry, reinterpret_cast<const void*>(record), 0x80);
@@ -453,6 +481,9 @@ void ReaderBody(u64 rd, u64 frame, Sink& sink, StackMirror& stack) {
                         std::memcpy(entry + 0xac, stack.keep, 0xc);
                         std::memset(entry + 0xb8, 0, 8);
                         sink.Append(group + 0x48, entry, 0xc0, 0x5555);
+                        if (!sink.dry && Core::QueryTrace::On()) {
+                            Core::QueryTrace::NoteAppend(group, object, R<u32>(group + 0x50), entry);
+                        }
                         sr_boxes_kept.fetch_add(1, std::memory_order_relaxed);
                     }
                     Unlock(group + 0x24);
@@ -648,6 +679,7 @@ void NoteRecordingSubmitted() {
         for (u32 f = 0; f < Families; ++f) {
             if (copies.pending[f] != nullptr) {
                 copies.pending[f]->recording = copies.submits;
+                copies.pending[f]->trace_seq = Core::QueryTrace::CurrentSubmit();
                 old[f] = std::move(copies.submitted[f]);
                 copies.submitted[f] = std::move(copies.pending[f]);
             }
@@ -667,6 +699,7 @@ u64 PS4_SYSV_ABI StagingReader(u64 device, u64 frame, u64, u64, u64, u64, u64, u
     }
     Sink sink;
     ReaderBody(device, frame, sink, mirror);
+    if (Core::QueryTrace::On()) Core::QueryTrace::NoteReaderEnd();
     sr_calls.fetch_add(1, std::memory_order_relaxed);
     return 1;
 }
@@ -1136,8 +1169,7 @@ u64 PS4_SYSV_ABI DispatchAndReadback512K(u64 owner, u64 value, u64 output, u64, 
 
     const u64 constants = owner + 0x620;
     W(constants, std::array<u32, 4>{static_cast<u32>(value), 0, 0, 0});
-    using UpdateFn = void(PS4_SYSV_ABI*)(u64, u64, u32, u64, u64, u32, u32);
-    reinterpret_cast<UpdateFn>(Virtual(ctx, 0xd0))(ctx, R<u64>(owner + 0x630), 0, 0, constants, 0, 0);
+    ::Core::NativeDraw::UpdateSubresource(ctx, R<u64>(owner + 0x630), constants); // (C8 JS leaves: UpdateSubresource; the switch off: the virtual as before)
     W<u64>(ctx + CsConstant, R<u64>(owner + 0x630));
     W<u64>(ctx + CsUav, R<u64>(owner + 0x618));
     const u64 updated_device = CurrentRenderDevice();
@@ -1168,8 +1200,29 @@ nlohmann::json ComputeReport(const ComputeReadbackStats& stats) {
 
 } // namespace
 
+// Trace-only observers at two direct users of the decoded 0xc0-byte
+// records. Both test group+0x50 before accessing the list at +0x48.
+static void ObserveGroup(u64 site, u64 group) {
+    const u32 n = R<u32>(group + 0x50);
+    Core::QueryTrace::NoteConsumer(site, group, n, n ? R<const u8*>(group + 0x48) : nullptr);
+}
+static u64 PS4_SYSV_ABI QueryTriangleUse(GuestHooks::MidContext* c) {
+    ObserveGroup(0x0128c100, c->rsi);
+    return 0;
+}
+static u64 PS4_SYSV_ABI QueryMoveUse(GuestHooks::MidContext* c) {
+    ObserveGroup(0x017da465, R<u64>(c->r13 + 0x25a8));
+    return 0;
+}
+
 u64 FindHandler(const char* name) {
     const std::string_view n{name};
+    if (n == "query_triangle_use") {
+        return reinterpret_cast<u64>(&QueryTriangleUse);
+    }
+    if (n == "query_move_use") {
+        return reinterpret_cast<u64>(&QueryMoveUse);
+    }
     if (n == "readback_compute_flipped") {
         return reinterpret_cast<u64>(&ReadbackImageFlipped);
     }
@@ -1216,7 +1269,7 @@ nlohmann::json Report() {
                          {"pair", ComputeReport(pair_stats)}, {"dispatch_512k", ComputeReport(dispatch_stats)},
                          {"staging_created", flipped_staging_created.load()}, {"staging_failed", flipped_staging_failed.load()},
                          {"selector_miss", triple_selector_miss.load()}}},
-            {"reader", {{"calls", sr_calls.load()}, {"rays", sr_rays.load()}, {"rays_kept", sr_rays_kept.load()}, {"boxes", sr_boxes.load()},
+            {"reader", {{"nowait_test", QueryNoWait()}, {"nowait_skipped", sr_nowait_skipped.load()}, {"nowait_read", sr_nowait_read.load()}, {"calls", sr_calls.load()}, {"rays", sr_rays.load()}, {"rays_kept", sr_rays_kept.load()}, {"boxes", sr_boxes.load()},
                         {"boxes_kept", sr_boxes_kept.load()}, {"index", sr_index.load()}, {"hits", sr_hits.load()}, {"items", sr_items.load()}}},
             {"reader_tables", ReaderTablesReport()},
             {"fur", {{"calls", fur_calls.load()}, {"pending", fur_pending.load()}, {"packed", fur_packed.load()}}},

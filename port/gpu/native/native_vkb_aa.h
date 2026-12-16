@@ -48,6 +48,7 @@ void FollowMenu();
 /// row's Off (no anti-aliasing at all: upscaler off, the game's SMAA off, native size, no DLAA), read live. Counted per decision (Report "game_smaa").
 /// TLG_VKB_SMAA_ROW_OFF=0: the old rule (cleared only while our AA runs; with the row's Off the game's SMAA was still drawn)
 [[nodiscard]] bool ClearGameSmaa();
+[[nodiscard]] bool WouldClearGameSmaa(); ///< ClearGameSmaa's decision now, not counted (C8 outcheck: SMAA draws that are drawn, not cleared, are plain draws)
 /// TLG_VKB_SMAA_ROW_OFF (default on): with it off, the old rule above and the lean draw path may take the SMAA draw while our AA is off
 [[nodiscard]] bool SmaaRowOffSwitch();
 /// Recording thread, recording lock held: a draw of the motion pass with its pass's attachments (colours, then depth)

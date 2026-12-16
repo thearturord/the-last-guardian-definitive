@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "native/native_coord.h"
 #include "native/vkb_core/vkb_device.h"
 #include "native/native_a18_phantom.h"
+#include "render_core/content.h"
 #include "native/native_vkb_objects.h"
 #include "native/native_content.h"
 #include "native/native_vkb_indexed.h"
@@ -10,6 +12,7 @@
 #include "native/native_desc.h"
 #include "native/native_tsharp_watch.h"
 #include "native/native_vkb_util.h"
+#include "native/native_c8_graph.h" // r3g5 H1: Reads (guest reads under the C8 guard)
 
 #include "native/shadps4/video_core/renderer_vulkan/vk_common.h"
 #include "native/shadps4/video_core/host_shaders/fill_pattern_comp.h"
@@ -36,6 +39,8 @@
 #include <windows.h>
 #endif
 #include <map>
+#include <tuple>
+#include <cstring>
 #include <string>
 #include <mutex>
 #include <set>
@@ -55,6 +60,7 @@
 #include "native/native_vkb_xbox_pad.h"
 #include "native/shadps4/video_core/renderer_vulkan/vk_host_import.h"
 #include "native/shadps4/video_core/renderer_vulkan/vk_instance.h"
+#include "native/native_test_delay.h"
 
 #include <vk_mem_alloc.h>
 #include <xxhash.h>
@@ -68,6 +74,20 @@ void* runtime_low_map(size_t size, int prot);
 
 
 namespace Core::Vkb {
+namespace {
+thread_local bool t_copy_read = false; ///< r3g8: the helpers read port-owned copies of engine objects (CopyReadScope): not an engine read
+inline void NoteObj(u64 address, Core::C8::Reads::Reader reader) {
+    if (!t_copy_read) {
+        Core::C8::Reads::Note(address, reader);
+    }
+}
+} // namespace
+CopyReadScope::CopyReadScope() : prev(t_copy_read) {
+    t_copy_read = true;
+}
+CopyReadScope::~CopyReadScope() {
+    t_copy_read = prev;
+}
 void BumpBufferEpoch(); ///< note 46: an A1 memo answer may have changed (definitions below)
 void BumpViewEpoch();
 void BumpSwapEpoch(); ///< button icons (below)
@@ -237,6 +257,8 @@ struct Image {
     u64 pack_key{}; ///< texture packs (native_vkb_texture_pack.h): the key of its top level while a pack is installed, else 0
     u32 contents_serial{}; ///< button icons, texture packs: moves at every new top level, so a key hashed from older contents is not stored over a newer one
     bool mutable_format{true}; ///< R5 test TLG_VKB_TARGETS_FIXED=1: false for color render targets made without MUTABLE_FORMAT (views in its own format only)
+    u32 samples{1};            ///< C8b outcheck (ViewImageFor): the sample count it was made with
+    u64 content{};             ///< S9 (TrackContents): the stamp of the last announced write
 };
 /// R5 bound test (TLG_VKB_TARGETS_FIXED=1, wrong picture where a target is read in another format): color render targets (not UAVs) are made without MUTABLE_FORMAT /
 /// EXTENDED_USAGE, which can keep the driver from compressing them
@@ -270,6 +292,8 @@ struct DeviceBuffer {
     VmaAllocation allocation{};
     u64 id{};
     bool gpu_writes{}; ///< bound as an unordered access view: the GPU writes it (its bytes are ours alone)
+    u64 content{};     ///< S9 (TrackContents): the stamp of the last announced write
+    bool draws_write{}; ///< S9: a draw's shaders wrote it
 };
 
 std::mutex mutex;
@@ -293,6 +317,7 @@ std::atomic<u64> c_dev_buffers{0}, c_dev_failed{0}, c_dev_bytes{0}, c_dev_destro
 std::map<std::string, u64> refused_pairs; ///< (mutex) our view's type, the type a module wanted
 std::atomic<u64> c_other_views{0}, c_other_view_refused{0}, c_tex_copies{0}, c_tex_copy_no_image{0}, c_tex_copy_mismatch{0};
 std::atomic<u64> c_display_found{0}, c_display_missed{0}, c_display_not_general{0};
+std::atomic<u32> g_display_width{0}, g_display_height{0}; ///< C6 benchmarks: the size of the image the engine last presented (its render size)
 std::atomic<u64> c_attach_views{0}, c_attach_refused{0}, c_clears_color{0}, c_clears_depth{0}, c_clear_no_view{0};
 std::atomic<u64> c_samplers_made{0}, c_samplers_invalid{0}, c_sampler_minmax{0}, c_sampler_border_rounded{0}, c_sampler_mirror_once{0};
 std::unordered_map<u64, vk::Sampler> samplers; ///< by engine sampler id (mutex)
@@ -379,7 +404,13 @@ void InitNewImages() {
     c_layout_jobs.fetch_add(1, std::memory_order_relaxed);
     c_layout_images.fetch_add(list.size(), std::memory_order_relaxed);
     const QueueScope no_queue{NoQueue}; // issue 74: a new image's layout belongs to no game queue (work of any queue may use the image next)
-    Stream::Defer(Stream::Work::Other, [list = std::move(list), zero](vk::CommandBuffer cmd) {
+    std::vector<Stream::Use> declared; // C5c: a new image's first layout (and zeros) is a write of it
+    if (Core::Vkb::Coord::DeclareOn()) {
+        for (const NewImage& n : list) {
+            declared.push_back(Stream::ImageUse(n.image, true));
+        }
+    }
+    Stream::DeferDeclared(Stream::Work::Other, std::move(declared), [list = std::move(list), zero](vk::CommandBuffer cmd) {
         boost::container::small_vector<vk::ImageMemoryBarrier2, 8> barriers;
         for (const NewImage& n : list) {
             barriers.push_back({.srcStageMask = vk::PipelineStageFlagBits2::eNone,
@@ -486,6 +517,7 @@ Image* MakeImage(const Object& texture) {
     if (img.type == vk::ImageType::e3D && !img.is_depth) {
         flags |= vk::ImageCreateFlagBits::e2DArrayCompatible;
     }
+    img.samples = samples;
     const vk::ImageCreateInfo ci{
         .flags = flags,
         .imageType = img.type,
@@ -527,9 +559,11 @@ Image* MakeImage(const Object& texture) {
         VkbVulkan::SetObjectName(instance->GetDevice(), img.image, "vkb tex {} {}x{}x{} mips {} layers {} {} {} usage {} bind {:#x}", texture.id, img.width, img.height, img.depth,
                                  img.mips, img.layers, vk::to_string(img.format), path, texture.usage, texture.bind);
     }
-    t_new_images.push_back({img.image, !img.is_depth ? vk::ImageAspectFlags{vk::ImageAspectFlagBits::eColor}
-                                      : HasStencil(img.format) ? (vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil)
-                                                               : vk::ImageAspectFlags{vk::ImageAspectFlagBits::eDepth},
+    const vk::ImageAspectFlags new_aspect = !img.is_depth ? vk::ImageAspectFlags{vk::ImageAspectFlagBits::eColor}
+                                            : HasStencil(img.format) ? (vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil)
+                                                                     : vk::ImageAspectFlags{vk::ImageAspectFlagBits::eDepth};
+    Core::Vkb::Coord::NoteImage(reinterpret_cast<u64>(static_cast<VkImage>(img.image)), static_cast<u32>(new_aspect)); // C5b: ownership transfers need the aspect
+    t_new_images.push_back({img.image, new_aspect,
                             !img.is_depth && (texture.bind & BindRenderTarget) == 0, !vk::componentsAreCompressed(img.format)});
     // teal light (s10_Pit, AMD): the light grids are bound as UAV, so they count as GPU-written and no CPU-fill path (MemoryLoaded) gives them the engine's
     // contents, but the engine fills them on the CPU; each such volume gets one copy of the engine's memory (VolumeFirstCopy, next frame)
@@ -681,11 +715,13 @@ void DestroyDue(u32 now, bool all) {
             c_views_destroyed.fetch_add(1, std::memory_order_relaxed);
         }
         if (d.image) {
+            Core::Vkb::Coord::Retire(reinterpret_cast<u64>(static_cast<VkImage>(d.image))); // C5a: its handle's next use is another resource
             vmaDestroyImage(instance->GetAllocator(), static_cast<VkImage>(d.image), d.allocation);
             c_images_destroyed.fetch_add(1, std::memory_order_relaxed);
         }
         if (d.buffer) {
             Indexed::ForgetBuffer(vk::Buffer{d.buffer}); // R1
+            Core::Vkb::Coord::Retire(reinterpret_cast<u64>(d.buffer)); // C5a
             vmaDestroyBuffer(instance->GetAllocator(), d.buffer, d.buffer_allocation);
             c_dev_destroyed.fetch_add(1, std::memory_order_relaxed);
         }
@@ -754,6 +790,7 @@ struct Watched {
     u64 ready_submit{};       ///< Device: bound from this submit on (the upload batch has copied it)
     VkBuffer device{};
     VmaAllocation allocation{};
+    u64 content{}; ///< S9 (TrackContents): the stamp of the last announced write
 };
 constexpr u64 SettleSubmits = 8;
 constexpr u32 SettleGiveUp = 4;
@@ -778,6 +815,49 @@ Watched* WatchedAt(u64 address, u64 size) {
     --it;
     return address >= it->first && address + size <= it->second.end ? &it->second : nullptr;
 }
+// S9 (native_vkb_objects.h: ContentFacts). Made before the write's job, gone after it is in the stream; never made with `mutex` held
+std::atomic<bool> track_contents{false};
+render::ContentClock content_clock;
+struct Rewrite {
+    u64 stamp{};
+    Rewrite() = default;
+    Rewrite(u64 address, u64 bytes) {
+        if (!track_contents.load(std::memory_order_relaxed) || bytes == 0) [[likely]] {
+            return;
+        }
+        stamp = content_clock.Begin();
+        const auto mark = [&](auto& by_address) {
+            auto it = by_address.upper_bound(address);
+            if (it != by_address.begin() && std::prev(it)->second.end > address) {
+                --it;
+            }
+            for (; it != by_address.end() && it->first < address + bytes; ++it) {
+                it->second.content = std::max(it->second.content, stamp);
+            }
+        };
+        std::scoped_lock lock{mutex};
+        mark(watched), mark(device_buffers);
+    }
+    Rewrite(const Rewrite&) = delete;
+    Rewrite& operator=(const Rewrite&) = delete;
+    ~Rewrite() {
+        if (stamp != 0) {
+            content_clock.End(stamp);
+        }
+    }
+};
+struct RewriteTexture : Rewrite {
+    explicit RewriteTexture(u64 texture_id) {
+        if (!track_contents.load(std::memory_order_relaxed)) [[likely]] {
+            return;
+        }
+        stamp = content_clock.Begin();
+        std::scoped_lock lock{mutex};
+        if (const auto it = images.find(texture_id); it != images.end()) {
+            it->second.content = std::max(it->second.content, stamp);
+        }
+    }
+};
 std::vector<std::pair<u64, u64>> gpu_write_pending; ///< destinations of our in-place copies and fills (stream lock held when pushed), marked at the tick
 std::mutex gpu_write_mutex;
 void NoteGpuWrite(u64 address, u64 size) {
@@ -838,10 +918,31 @@ VmaAllocation vram_ring_allocation{};
 std::atomic<u64> c_ring_vram_binds{0}, c_ring_vram_straddle{0};
 std::atomic<u64> host_side_ring_base{0}, host_side_ring_size{0};
 constexpr u64 VramRingSlack = 16ull << 20; ///< bound ranges may reach past the ring's end (the guest memory behind it was readable): our block is that much larger
+// C8 guest ring (TLG_C8_GUEST_RING=1): port-owned device memory at guest addresses (placed below 40 bits as the frame ring is), handed out by GuestRing::Alloc
+// for a native producer's renames. Resolved by arithmetic like the frame ring (never cached); every resolution pins the sections it reads (D24).
+std::atomic<u64> guest_ring_base{0}, guest_ring_end{0}, guest_section_bytes{0};
+VkBuffer guest_ring_buffer{};
+VmaAllocation guest_ring_allocation{};
+std::atomic<u64> c_guest_binds{0}, c_guest_straddle{0};
+inline bool InGuestRing(u64 address, u64 size, BufferWindow& out) {
+    const u64 base = guest_ring_base.load(std::memory_order_acquire);
+    if (base == 0 || address < base || address >= guest_ring_end.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    if (address + size > guest_ring_end.load(std::memory_order_relaxed)) {
+        c_guest_straddle.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    const u64 section = guest_section_bytes.load(std::memory_order_relaxed);
+    Stream::PinGuestRing(static_cast<u32>((address - base) / section), static_cast<u32>((address - base + std::max<u64>(size, 1) - 1) / section));
+    c_guest_binds.fetch_add(1, std::memory_order_relaxed);
+    out = {vk::Buffer{guest_ring_buffer}, address - base, true};
+    return true;
+}
 inline bool InVramRing(u64 address, u64 size, BufferWindow& out) {
     const u64 base = vram_ring_base.load(std::memory_order_acquire);
     if (base == 0 || address < base || address >= vram_ring_end.load(std::memory_order_relaxed)) {
-        return false;
+        return InGuestRing(address, size, out); // (C8 guest ring: the port's guest-addressable ring resolves as the frame ring does; off: never)
     }
     if (address + size > vram_ring_end.load(std::memory_order_relaxed)) {
         c_ring_vram_straddle.fetch_add(1, std::memory_order_relaxed);
@@ -1723,6 +1824,7 @@ nlohmann::json Report() {
 }
 } // namespace Changed
 void DynamicUnmapped(u64 memory, u64 bytes) {
+    const Rewrite rewrite{memory, bytes};
     c_dyn_unmaps.fetch_add(1, std::memory_order_relaxed);
     c_dyn_unmap_mb.fetch_add(bytes, std::memory_order_relaxed);
     PageCensus(memory, bytes);
@@ -1830,7 +1932,10 @@ void BufferCreated(const Object& buffer) {
         }
         const u64 bytes = buffer.bytes;
         Stream::NoteBytes(Stream::Work::UploadInitial, bytes);
-        Stream::Defer(Stream::Work::UploadInitial, [w, handle, bytes](vk::CommandBuffer cmd) {
+        Stream::DeferDeclared(Stream::Work::UploadInitial,
+                              w.buffer ? Stream::DeclareIf({Stream::BufferUse(w.buffer, w.offset, bytes, false), Stream::BufferUse(vk::Buffer{handle}, 0, bytes, true)})
+                                       : Stream::DeclareIf({Stream::BufferUse(vk::Buffer{handle}, 0, bytes, true)}),
+                              [w, handle, bytes](vk::CommandBuffer cmd) {
             if (w.buffer) {
                 Stream::Hazard(cmd, {Stream::BufferUse(w.buffer, w.offset, bytes, false), Stream::BufferUse(vk::Buffer{handle}, 0, bytes, true)});
                 cmd.copyBuffer(w.buffer, vk::Buffer{handle}, vk::BufferCopy{w.offset, 0, bytes});
@@ -2046,20 +2151,21 @@ void RingDecided(const char* route) {
 }
 
 #ifndef _WIN32
-/// The ring's memory mapped at an address below 40 bits: null when the placed route cannot be taken (the reason in ring_placed_failure).
-void* MapRingPlaced(VmaAllocation allocation) {
+/// The ring's memory mapped at an address below 40 bits: null when the placed route cannot be taken (the reason in `failure_out`; C8: the frame ring's and the
+/// guest ring's)
+void* MapRingPlaced(VmaAllocation allocation, std::string& failure_out) {
     VmaAllocationInfo info{};
     vmaGetAllocationInfo(instance->GetAllocator(), allocation, &info);
     const u64 align = instance->PlacedMapAlignment();
     if (info.offset != 0 || info.size % align != 0) {
-        ring_placed_failure = fmt::format("the memory block (offset {:#x}, {} bytes) is not a whole, {}-aligned allocation", info.offset, info.size, align);
+        failure_out = fmt::format("the memory block (offset {:#x}, {} bytes) is not a whole, {}-aligned allocation", info.offset, info.size, align);
         return nullptr;
     }
     // the runtime hands out its low memory page by page; a stricter alignment is reached by asking for more and using an aligned part of it
     const u64 bytes = info.size + (align > 4096 ? align : 0);
     void* const low = runtime_low_map(bytes, PROT_NONE);
     if (low == nullptr) {
-        ring_placed_failure = fmt::format("the runtime has no free address range of {} MiB below 40 bits", bytes >> 20);
+        failure_out = fmt::format("the runtime has no free address range of {} MiB below 40 bits", bytes >> 20);
         return nullptr;
     }
     const u64 at = (reinterpret_cast<u64>(low) + align - 1) & ~(align - 1);
@@ -2068,7 +2174,7 @@ void* MapRingPlaced(VmaAllocation allocation) {
     void* mapped = nullptr;
     const vk::Result result = instance->GetDevice().mapMemory2KHR(&map, &mapped);
     if (result != vk::Result::eSuccess || reinterpret_cast<u64>(mapped) != at) {
-        ring_placed_failure = fmt::format("the driver did not map it at {:#x} ({}, got {})", at, vk::to_string(result), mapped);
+        failure_out = fmt::format("the driver did not map it at {:#x} ({}, got {})", at, vk::to_string(result), mapped);
         if (result == vk::Result::eSuccess) {
             (void)instance->GetDevice().unmapMemory2KHR(vk::MemoryUnmapInfo{.memory = info.deviceMemory});
         }
@@ -2114,7 +2220,7 @@ bool PlaceFrameRing(u64 allocator) {
         void* host = info.pMappedData;
         bool vma_mapped = false; // mapped by vmaMapMemory (unmapped again before the buffer is destroyed)
 #ifndef _WIN32
-        if (want_placed && (host = MapRingPlaced(vram_ring_allocation)) == nullptr) {
+        if (want_placed && (host = MapRingPlaced(vram_ring_allocation, ring_placed_failure)) == nullptr) {
             // the placed route failed: the driver's own address, as on a driver without the feature (named here and in the report: principle 5)
             LOG_WARNING(Render_Vulkan, "vkb R3a: the frame ring cannot be mapped below 40 bits: {}; the driver's own address is tried", ring_placed_failure);
             vma_mapped = vmaMapMemory(instance->GetAllocator(), vram_ring_allocation, &host) == VK_SUCCESS;
@@ -2163,6 +2269,198 @@ void NoteBufferMap(u32 usage, u32 type, bool in_place, u64 bytes) {
     c_map_count[usage][type][in_place ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
     c_map_bytes[usage][type][in_place ? 1 : 0].fetch_add(bytes, std::memory_order_relaxed);
 }
+
+namespace GuestRing {
+namespace {
+struct Config {
+    bool on{false};
+    u64 bytes{16ull << 20};
+    u32 lap{3};
+};
+const Config& Cfg() {
+    static const Config c = [] {
+        Config k;
+        const char* e = std::getenv("TLG_C8_GUEST_RING");
+        k.on = e != nullptr && e[0] == '1';
+        if (const char* m = std::getenv("TLG_C8_GUEST_RING_MB"); m != nullptr && m[0] != 0) {
+            k.bytes = std::clamp<u64>(std::strtoull(m, nullptr, 10), 4, 256) << 20;
+        }
+        if (const char* l = std::getenv("TLG_C8_GUEST_RING_LAP"); l != nullptr && l[0] != 0) {
+            k.lap = static_cast<u32>(std::clamp<u64>(std::strtoull(l, nullptr, 10), 2, 16));
+        }
+        return k;
+    }();
+    return c;
+}
+constexpr u32 Sections = 64; ///< (one bit per section in RingPins::guest)
+std::mutex alloc_mutex;
+u64 head = 0;             ///< (alloc_mutex)
+u32 cur_section = ~0u;    ///< (alloc_mutex) the section the head is in
+std::array<u32, Sections> last_frame{}; ///< (alloc_mutex) the frame of the newest block in each section
+std::array<bool, Sections> used{};      ///< (alloc_mutex) the section has held a block
+u8* host_base = nullptr;
+const char* route = "off";
+std::string failure;
+std::atomic<u64> c_allocs{0}, c_bytes{0}, c_skips_lap{0}, c_skips_pinned{0}, c_full{0}, c_too_big{0}, c_wraps{0};
+/// Makes the ring once (the device is ready): dedicated device-local, CPU-visible, coherent memory, mapped below 40 bits (the placed route, as the frame ring),
+/// or at the driver's address when that is below 40 bits. False: off (`failure` says why).
+bool Make() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        if (!device_ready) {
+            failure = "the device was not ready at the first allocation";
+            return;
+        }
+        const u64 bytes = Cfg().bytes;
+#ifndef _WIN32
+        const bool want_placed = instance->IsMapMemoryPlacedSupported();
+#else
+        const bool want_placed = false;
+#endif
+        const u64 align = want_placed ? instance->PlacedMapAlignment() : 1;
+        const VkBufferCreateInfo ci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                                    .size = (bytes + align - 1) / align * align,
+                                    .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                             VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                                             VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                                    .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+        VmaAllocationCreateInfo alloc{};
+        alloc.usage = VMA_MEMORY_USAGE_UNKNOWN;
+        alloc.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        alloc.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT | (want_placed ? 0 : VMA_ALLOCATION_CREATE_MAPPED_BIT);
+        VmaAllocationInfo info{};
+        if (vmaCreateBuffer(instance->GetAllocator(), &ci, &alloc, &guest_ring_buffer, &guest_ring_allocation, &info) != VK_SUCCESS) {
+            failure = "no device-local CPU-visible memory";
+            guest_ring_buffer = VK_NULL_HANDLE;
+            return;
+        }
+        void* host = info.pMappedData;
+        bool vma_mapped = false;
+#ifndef _WIN32
+        if (want_placed && (host = MapRingPlaced(guest_ring_allocation, failure)) == nullptr) {
+            vma_mapped = vmaMapMemory(instance->GetAllocator(), guest_ring_allocation, &host) == VK_SUCCESS;
+            host = vma_mapped ? host : nullptr;
+        }
+#endif
+        const u64 mapped = reinterpret_cast<u64>(host);
+        if (host == nullptr || mapped + bytes > (1ull << 40)) {
+            // (the engine's buffer descriptions hold 40 bit addresses, as for the frame ring)
+            failure += host == nullptr ? " (not mapped)" : fmt::format(" (mapped at {:#x}: above 40 bits)", mapped);
+            if (vma_mapped) {
+                vmaUnmapMemory(instance->GetAllocator(), guest_ring_allocation);
+            }
+            vmaDestroyBuffer(instance->GetAllocator(), guest_ring_buffer, guest_ring_allocation);
+            guest_ring_buffer = VK_NULL_HANDLE;
+            return;
+        }
+        std::memset(host, 0, bytes);
+        host_base = static_cast<u8*>(host);
+        route = want_placed && failure.empty() ? "device memory, placed below 40 bits" : "device memory, at the driver's address";
+        guest_section_bytes.store(bytes / Sections, std::memory_order_relaxed);
+        guest_ring_end.store(mapped + bytes, std::memory_order_relaxed);
+        guest_ring_base.store(mapped, std::memory_order_release);
+        LOG_INFO(Render_Vulkan, "vkb C8 guest ring: {} MiB at {:#x} ({}), lap {} frames", bytes >> 20, mapped, route, Cfg().lap);
+    });
+    return guest_ring_base.load(std::memory_order_acquire) != 0;
+}
+/// (alloc_mutex) May section `s` take new blocks: its newest block is at least the lap old (the engine may still find older renamed data by address until
+/// then, as in its own frame ring), and nothing that read it by address is still pinned or on the GPU (D24)
+std::atomic<u64 (*)()> g_hold{nullptr}; ///< r3g9 (SetHold)
+std::atomic<u64> c_skips_held{0};
+bool SectionFree(u32 s, u32 frame) {
+    if (used[s] && frame < last_frame[s] + Cfg().lap) {
+        c_skips_lap.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    if (const auto hold = g_hold.load(std::memory_order_acquire); used[s] && hold != nullptr) {
+        if (const u64 oldest = hold(); oldest != ~0ull && u64{last_frame[s]} + 1 >= oldest) { // (a unit declared since this section was written has not recorded)
+            c_skips_held.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+    }
+    if (!Stream::GuestSectionFree(s)) {
+        c_skips_pinned.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    return true;
+}
+} // namespace
+
+bool On() {
+    return Cfg().on && Core::Vkb::On();
+}
+void SetHold(u64 (*hold)()) {
+    g_hold.store(hold, std::memory_order_release);
+}
+Block Alloc(u64 bytes, u64 alignment) {
+    if (!On() || bytes == 0 || !Make()) {
+        return {};
+    }
+    const u64 section = guest_section_bytes.load(std::memory_order_relaxed), total = section * Sections;
+    const u64 base = guest_ring_base.load(std::memory_order_acquire);
+    alignment = std::max<u64>(alignment, 16);
+    if (bytes > section) {
+        c_too_big.fetch_add(1, std::memory_order_relaxed); // (a block stays inside one section)
+        return {};
+    }
+    const u32 frame = Core::Vkb::Coord::CurrentFrame();
+    std::scoped_lock lock{alloc_mutex};
+    for (u32 tries = 0; tries <= Sections; ++tries) {
+        u64 at = (head + alignment - 1) & ~(alignment - 1);
+        if (at + bytes > total) {
+            at = 0;
+            cur_section = ~0u; // (the section at the start is entered again: checked)
+            c_wraps.fetch_add(1, std::memory_order_relaxed);
+        }
+        u32 s = static_cast<u32>(at / section);
+        if ((at + bytes - 1) / section != s) { // (to the next section's start)
+            at = (u64{s} + 1) * section;
+            if (at + bytes > total) {
+                at = 0;
+                c_wraps.fetch_add(1, std::memory_order_relaxed);
+            }
+            s = static_cast<u32>(at / section);
+            cur_section = ~0u;
+        }
+        if (s != cur_section) {
+            if (!SectionFree(s, frame)) {
+                head = ((u64{s} + 1) * section) % total; // (its data is still needed: the head goes past it)
+                cur_section = ~0u;
+                continue;
+            }
+            Stream::GuestSectionEntered(s);
+            cur_section = s;
+        }
+        used[s] = true;
+        last_frame[s] = frame;
+        head = at + bytes;
+        c_allocs.fetch_add(1, std::memory_order_relaxed);
+        c_bytes.fetch_add(bytes, std::memory_order_relaxed);
+        return {base + at, host_base + at};
+    }
+    c_full.fetch_add(1, std::memory_order_relaxed); // (every section is within its lap or still read: the caller takes its fallback)
+    return {};
+}
+nlohmann::json Report() {
+    const bool made = guest_ring_base.load(std::memory_order_acquire) != 0;
+    return {{"on", Cfg().on},
+            {"made", made},
+            {"route", made ? route : "not made"},
+            {"base", guest_ring_base.load()},
+            {"mb", Cfg().bytes >> 20},
+            {"lap_frames", Cfg().lap}, {"skips_held_by_unrecorded_units", c_skips_held.load(std::memory_order_relaxed)},
+            {"allocs", c_allocs.load()},
+            {"mb_handed_out", c_bytes.load() >> 20},
+            {"binds", c_guest_binds.load()},
+            {"ranges_leaving_it", c_guest_straddle.load()},
+            {"section_skips_lap", c_skips_lap.load()},
+            {"section_skips_pinned", c_skips_pinned.load()},
+            {"full_fallbacks", c_full.load()},
+            {"too_big_fallbacks", c_too_big.load()},
+            {"wraps", c_wraps.load()},
+            {"pins", Stream::GuestPinReport()}};
+}
+} // namespace GuestRing
 
 bool HostSideRing(u64& base, u64& size) {
     base = host_side_ring_base.load(std::memory_order_acquire);
@@ -2292,6 +2590,25 @@ bool ConstantInRing(u64 address, u64 size, BufferWindow& out) {
     }
     return false;
 }
+HostRange ConstantHostRange(u64 address, u64 size) {
+    const u64 end = address + std::max<u64>(size, 1);
+    const auto in = [&](u64 base, u64 limit) -> int { // 1 inside, 0 outside, -1 straddles the end
+        if (base == 0 || address < base || address >= limit) {
+            return 0;
+        }
+        return end <= limit ? 1 : -1;
+    };
+    if (const int r = in(vram_ring_base.load(std::memory_order_acquire), vram_ring_end.load(std::memory_order_relaxed)); r != 0) {
+        return r > 0 ? HostRange::FrameRing : HostRange::Straddle;
+    }
+    if (const int r = in(guest_ring_base.load(std::memory_order_acquire), guest_ring_end.load(std::memory_order_relaxed)); r != 0) {
+        return r > 0 ? HostRange::GuestRing : HostRange::Straddle;
+    }
+    if ((IsGuestAddress(address) && IsGuestAddress(end - 1)) || IsOwnArena(address, end - address)) {
+        return HostRange::GuestMemory;
+    }
+    return HostRange::None;
+}
 bool BufferInRing(u64 address, u64 size, BufferWindow& out) {
     if (InVramRing(address, size, out)) {
         c_r7_ring_buffers.fetch_add(1, std::memory_order_relaxed);
@@ -2303,6 +2620,9 @@ bool BufferOfObject(u64 buffer, u64 offset, u64 size, BufferWindow& out) {
     if (!device_ready || buffer == 0 || size == 0) {
         return false;
     }
+    NoteObj(buffer + 0x10, Core::C8::Reads::Reader::ObjectsBuffer); // r3g5 H1: id (+0x10), memory (+0x30), bytes (+0x180)
+    NoteObj(buffer + 0x30, Core::C8::Reads::Reader::ObjectsBuffer);
+    NoteObj(buffer + 0x180, Core::C8::Reads::Reader::ObjectsBuffer);
     return BufferOfObjectFields(buffer, Util::Rd<u64>(buffer, 0x10), Util::Rd<u64>(buffer, 0x30), Util::Rd<u32>(buffer, 0x180), offset, size, out);
 }
 bool BufferOfObjectFields(u64 buffer, u64 id, u64 memory, u64 bytes, u64 offset, u64 size, BufferWindow& out) {
@@ -2350,6 +2670,9 @@ bool BufferOfObjectFields(u64 buffer, u64 id, u64 memory, u64 bytes, u64 offset,
             c_r7_window_differs.fetch_add(1, std::memory_order_relaxed);
             static std::atomic<u32> logged{0};
             if (logged.fetch_add(1, std::memory_order_relaxed) < 24) {
+                NoteObj(buffer + 0x184, Core::C8::Reads::Reader::ObjectsBuffer); // r3g5 H1: usage, bind, misc (the log below)
+                NoteObj(buffer + 0x188, Core::C8::Reads::Reader::ObjectsBuffer);
+                NoteObj(buffer + 0x190, Core::C8::Reads::Reader::ObjectsBuffer);
                 LOG_WARNING(Render_Vulkan, "vkb R7 window check: object {:#x} id {} memory {:#x} bytes {} usage {} bind {:#x} misc {:#x}: +{} {} B cached {:x}+{} dev {} / fresh ok {} {:x}+{} dev {}", buffer, id, memory, m.bytes,
                             Util::Rd<u32>(buffer, 0x184), Util::Rd<u32>(buffer, 0x188), Util::Rd<u32>(buffer, 0x190), offset, size, reinterpret_cast<u64>(static_cast<VkBuffer>(m.window.buffer)),
                             m.window.offset + offset, m.window.device, fresh_ok, reinterpret_cast<u64>(static_cast<VkBuffer>(fresh.buffer)), fresh.offset, fresh.device);
@@ -2472,6 +2795,12 @@ void FillReadersCheck(u64 address, u64 size, int what) {
     }
 }
 
+const u8* InPlaceBytes(u64 buffer, u64 offset, u64 size) {
+    if (!device_ready || host_import == nullptr || !host_import->Available()) {
+        return nullptr;
+    }
+    return host_import->HostBytes(reinterpret_cast<VkBuffer>(buffer), offset, size);
+}
 BufferWindow SourceWindow(u64 address, u64 size) {
     FillReadersCheck(address, size, 1);
     BufferWindow out;
@@ -2858,7 +3187,126 @@ void MoveCensusBind(vk::Image image, u64 view_id) {
     }
 }
 bool ViewForComputeChecked(u64 view_id, vk::ImageViewType want, vk::CommandBuffer cmd, vk::ImageView& out, vk::Image* image);
+bool ViewForCompute2(u64 view_id, vk::ImageViewType want, vk::CommandBuffer cmd, vk::ImageView& out, vk::Image* image);
+namespace {
+// r3g6 atlas reader census
+std::atomic<bool> g_watch_on{false};
+std::mutex watch_mutex;
+struct AtlasWatch {
+    VkImage image{};
+    const char* label{};
+    u64 until_frame{};
+};
+std::vector<AtlasWatch> atlas_watched; ///< (watch_mutex)
+struct ReaderStats {
+    u64 binds{}, frames{}, last_frame{~0ull};
+    u64 program{}; ///< r3g7: the binding shader's code address >> 8 (the /stats shader_names key; 0: unknown)
+};
+std::map<std::tuple<std::string, u64, u32>, ReaderStats> readers; ///< (watch_mutex) by (label, tag, queue)
+thread_local u64 t_reader_tag = 0;
+thread_local u64 t_reader_shader = 0;
+void NoteWatched(u64 view_id, vk::Image found) {
+    VkImage img = static_cast<VkImage>(found);
+    if (img == VK_NULL_HANDLE) {
+        std::scoped_lock lock{mutex};
+        if (const auto v = views.find(view_id); v != views.end()) {
+            if (const auto i = images.find(v->second.texture_id); i != images.end()) {
+                img = static_cast<VkImage>(i->second.image);
+            }
+        }
+    }
+    if (img == VK_NULL_HANDLE) {
+        return;
+    }
+    const u64 frame = Core::Vkb::Coord::CurrentFrame();
+    std::scoped_lock lock{watch_mutex};
+    bool any = false;
+    for (const AtlasWatch& w : atlas_watched) {
+        if (frame > w.until_frame) {
+            continue;
+        }
+        any = true;
+        if (w.image == img) {
+            ReaderStats& r = readers[{w.label, t_reader_tag, static_cast<u32>(Core::Vkb::CurrentQueue())}];
+            ++r.binds;
+            if (r.program == 0 && t_reader_shader != 0 && IsHeapPointer(t_reader_shader)) {
+                r.program = Util::Rd<u64>(t_reader_shader, 0xb8) >> 8;
+            }
+            if (r.last_frame != frame) {
+                ++r.frames, r.last_frame = frame;
+            }
+        }
+    }
+    if (!any) {
+        g_watch_on.store(false, std::memory_order_relaxed);
+    }
+}
+} // namespace
+void WatchImageOfView(u64 view_id, const char* label, u32 frames) {
+    VkImage img = VK_NULL_HANDLE;
+    {
+        std::scoped_lock lock{mutex};
+        if (const auto v = views.find(view_id); v != views.end()) {
+            if (const auto i = images.find(v->second.texture_id); i != images.end()) {
+                img = static_cast<VkImage>(i->second.image);
+            }
+        }
+    }
+    if (img == VK_NULL_HANDLE) {
+        return;
+    }
+    const u64 until = Core::Vkb::Coord::CurrentFrame() + frames;
+    std::scoped_lock lock{watch_mutex};
+    bool found = false;
+    for (AtlasWatch& w : atlas_watched) {
+        if (w.image == img && std::strcmp(w.label, label) == 0) {
+            w.until_frame = std::max(w.until_frame, until), found = true;
+        }
+    }
+    if (!found) {
+        if (atlas_watched.size() >= 8) {
+            atlas_watched.erase(atlas_watched.begin());
+        }
+        atlas_watched.push_back({img, label, until});
+    }
+    g_watch_on.store(true, std::memory_order_relaxed);
+}
+void SetReaderTag(u64 tag) {
+    t_reader_tag = tag;
+}
+ReaderTagScope::ReaderTagScope(u64 tag, u64 shader) : prev(t_reader_tag), prev_shader(t_reader_shader) {
+    t_reader_tag = tag, t_reader_shader = shader;
+}
+ReaderTagScope::~ReaderTagScope() {
+    t_reader_tag = prev, t_reader_shader = prev_shader;
+}
+nlohmann::json WatchReport() {
+    std::scoped_lock lock{watch_mutex};
+    nlohmann::json w = nlohmann::json::array(), r = nlohmann::json::array();
+    for (const AtlasWatch& x : atlas_watched) {
+        w.push_back({{"label", x.label}, {"image", fmt::format("{:#x}", reinterpret_cast<u64>(x.image))}, {"until_frame", x.until_frame}});
+    }
+    for (const auto& [key, st] : readers) {
+        const auto& [label, tag, queue] = key;
+        r.push_back({{"label", label}, {"tag", fmt::format("{:#x}", tag)}, {"queue", queue}, {"binds", st.binds}, {"frames", st.frames}, {"last_frame", st.last_frame},
+                     {"program", fmt::format("{:#x}", st.program)}});
+    }
+    return {{"on", g_watch_on.load(std::memory_order_relaxed)}, {"frame", Core::Vkb::Coord::CurrentFrame()}, {"atlas_watched", w}, {"readers", r},
+            {"tag", "graphics: the binding stage's program hash, bit 63 set for the pixel stage; 0: untagged (compute)"}};
+}
+
 bool ViewForCompute(u64 view_id, vk::ImageViewType want, vk::CommandBuffer cmd, vk::ImageView& out, vk::Image* image) {
+    if (g_watch_on.load(std::memory_order_relaxed)) [[unlikely]] { // r3g6 atlas reader census
+        vk::Image local{};
+        const bool ok = ViewForCompute2(view_id, want, cmd, out, image != nullptr ? image : &local);
+        if (ok) {
+            NoteWatched(view_id, image != nullptr ? *image : local);
+        }
+        return ok;
+    }
+    return ViewForCompute2(view_id, want, cmd, out, image);
+}
+bool ViewForCompute2(u64 view_id, vk::ImageViewType want, vk::CommandBuffer cmd, vk::ImageView& out, vk::Image* image) {
     if (!MoveCensusOn()) {
         return ViewForComputeChecked(view_id, want, cmd, out, image);
     }
@@ -3023,6 +3471,7 @@ bool CopyTexture(u64 destination_id, u32 destination_sub, u64 source_id, u32 sou
     if (!On() || !device_ready) {
         return false;
     }
+    const RewriteTexture rewrite{destination_id};
     std::unique_lock lock{mutex};
     const auto d = images.find(destination_id);
     const auto s = images.find(source_id);
@@ -3075,7 +3524,8 @@ bool CopyTexture(u64 destination_id, u32 destination_sub, u64 source_id, u32 sou
         ++contract_counts[fmt::format("W texture copy {} -> {}", vk::to_string(from.format), vk::to_string(to.format))];
     }
     Stream::NoteBytes(Stream::Work::Copy, static_cast<u64>(region.extent.width) * region.extent.height * region.extent.depth * TexelBytes(to.format));
-    Stream::Defer(Stream::Work::Copy, [src = from.image, dst = to.image, region](vk::CommandBuffer cmd) {
+    Stream::DeferDeclared(Stream::Work::Copy, Stream::DeclareIf({Stream::ImageUse(from.image, false), Stream::ImageUse(to.image, true)}),
+                          [src = from.image, dst = to.image, region](vk::CommandBuffer cmd) {
         Stream::Hazard(cmd, {Stream::ImageUse(src, false), Stream::ImageUse(dst, true)});
         cmd.copyImage(src, vk::ImageLayout::eGeneral, dst, vk::ImageLayout::eGeneral, region);
     });
@@ -3141,6 +3591,101 @@ bool BufferGpuWrites(u64 address, u64 size) {
     bool straddle = false;
     const DeviceBuffer* d = DeviceBufferOf(address, std::max<u64>(size, 1), start, straddle);
     return d != nullptr && d->gpu_writes;
+}
+
+void DispatchWrites::Add(u64 address, u64 size) {
+    if (!track_contents.load(std::memory_order_relaxed)) [[likely]] {
+        return;
+    }
+    if (stamp_ == 0) {
+        stamp_ = content_clock.Begin();
+    }
+    std::scoped_lock lock{mutex};
+    u64 start = 0;
+    bool straddle = false;
+    if (const DeviceBuffer* d = DeviceBufferOf(address, size, start, straddle)) {
+        const_cast<DeviceBuffer*>(d)->content = std::max(d->content, stamp_);
+    } else if (auto w = watched.upper_bound(address); w != watched.begin() && address < (--w)->second.end) {
+        w->second.content = std::max(w->second.content, stamp_);
+    }
+}
+DispatchWrites::~DispatchWrites() {
+    if (stamp_ != 0) {
+        content_clock.End(stamp_);
+    }
+}
+void NoteDrawWrites(u64 address, u64 size) {
+    if (!track_contents.load(std::memory_order_relaxed)) [[likely]] {
+        return;
+    }
+    const Rewrite rewrite{address, size};
+    std::scoped_lock lock{mutex};
+    u64 start = 0;
+    bool straddle = false;
+    if (const DeviceBuffer* d = DeviceBufferOf(address, size, start, straddle)) {
+        const_cast<DeviceBuffer*>(d)->draws_write = true;
+    }
+}
+void TrackContents() {
+    track_contents.store(true, std::memory_order_relaxed);
+}
+u64 ContentLabel() {
+    return content_clock.Label();
+}
+namespace {
+bool PeekBuffer(u64 address, u64 size, ContentFacts& out) { // (mutex held) false: no buffer of ours
+    u64 start = 0;
+    bool straddle = false;
+    if (const DeviceBuffer* d = DeviceBufferOf(address, size, start, straddle)) {
+        out = {d->id, d->content, reinterpret_cast<u64>(d->buffer), address - start, true, !d->draws_write};
+        return true;
+    }
+    if (straddle) {
+        return true; // (there is none a lookup would give)
+    }
+    auto w = watched.upper_bound(address);
+    if (w == watched.begin() || address < (--w)->first || address + size > w->second.end) {
+        return false;
+    }
+    out.id = w->second.id, out.stamp = w->second.content;
+    if (DeviceBuffersMode() == 2 && w->second.cls == 0 && w->second.state == Watched::State::Device && !w->second.copy_pending && GraphicsSubmits() >= w->second.ready_submit) {
+        out = {w->second.id, w->second.content, reinterpret_cast<u64>(w->second.device), address - w->first, true, true};
+        return true;
+    }
+    return false;
+}
+void PeekTexture(u64 view_id, ContentFacts& out) { // (mutex held)
+    const auto v = views.find(view_id);
+    const auto i = v != views.end() ? images.find(v->second.texture_id) : images.end();
+    if (i != images.end()) {
+        const Image& img = i->second;
+        // (a texture our pad or texture-pack pictures stand in for: which picture a lookup gives can change with no write)
+        out = {i->first, img.content, reinterpret_cast<u64>(static_cast<VkImage>(img.image)), 0, true, !img.gpu_written && !img.is_depth && img.pad_key == 0 && img.pack_key == 0};
+    }
+}
+} // namespace
+void PeekContents(std::span<const ContentAsk> asks, std::span<ContentFacts> out) {
+    if (!device_ready) {
+        std::fill(out.begin(), out.end(), ContentFacts{});
+        return;
+    }
+    boost::container::small_vector<std::size_t, 64> in_place;
+    {
+        std::scoped_lock lock{mutex};
+        for (std::size_t i = 0; i < asks.size(); ++i) {
+            out[i] = {};
+            if (asks[i].view != 0) {
+                PeekTexture(asks[i].view, out[i]);
+            } else if (asks[i].size != 0 && !PeekBuffer(asks[i].address, asks[i].size, out[i])) {
+                in_place.push_back(i);
+            }
+        }
+    }
+    for (const std::size_t i : in_place) {
+        if (const auto w = host_import != nullptr ? host_import->Find(asks[i].address, asks[i].size) : VkbVulkan::HostImport::Window{}; w.buffer) {
+            out[i].offset = w.offset, out[i].there = true;
+        }
+    }
 }
 
 bool FindBuffer(u64 address, u64 size, BufferWindow& out) {
@@ -3280,6 +3825,7 @@ void BufferCpuWritten(u64 address, u64 size) {
     if (!On() || !device_ready || size == 0) {
         return;
     }
+    const Rewrite rewrite{address, size};
     struct CensusAtEnd {
         u64 address, size;
         bool copied{false};
@@ -3304,7 +3850,10 @@ void BufferCpuWritten(u64 address, u64 size) {
             if (const BufferWindow src = SourceWindow(address, size); src.buffer && !skip_uploads_gw) {
                 census_at_end.copied = true;
                 Stream::NoteBytes(Stream::Work::UploadCpuWritten, size);
-                Stream::Defer(Stream::Work::UploadCpuWritten, [src, device = written_device, offset = written_offset, size](vk::CommandBuffer cmd) {
+                Stream::DeferDeclared(Stream::Work::UploadCpuWritten,
+                                      Stream::DeclareIf({Stream::BufferUse(src.buffer, src.offset, size, false),
+                                                         Stream::BufferUse(vk::Buffer{written_device}, written_offset, size, true)}),
+                                      [src, device = written_device, offset = written_offset, size](vk::CommandBuffer cmd) {
                     if (Stream::HoistCopy(src.buffer, src.offset, vk::Buffer{device}, offset, size)) {
                         return;
                     }
@@ -3357,7 +3906,9 @@ void BufferCpuWritten(u64 address, u64 size) {
     }
     census_at_end.copied = true;
     Stream::NoteBytes(Stream::Work::UploadCpuWritten, size);
-    Stream::Defer(Stream::Work::UploadCpuWritten, [w, device_buffer, offset, size](vk::CommandBuffer cmd) {
+    Stream::DeferDeclared(Stream::Work::UploadCpuWritten,
+                          Stream::DeclareIf({Stream::BufferUse(w.buffer, w.offset, size, false), Stream::BufferUse(vk::Buffer{device_buffer}, offset, size, true)}),
+                          [w, device_buffer, offset, size](vk::CommandBuffer cmd) {
         if (Stream::HoistCopy(w.buffer, w.offset, vk::Buffer{device_buffer}, offset, size)) {
             return;
         }
@@ -3399,7 +3950,8 @@ vk::SamplerAddressMode AddressOf(u32 d3d) {
 }
 
 template <typename T>
-T RdObj(u64 base, u64 offset) {
+T RdObj(u64 base, u64 offset) { // (the sampler object's id and fields)
+    NoteObj(base + offset, Core::C8::Reads::Reader::ObjectsSampler); // r3g5 H1
     T value;
     std::memcpy(&value, reinterpret_cast<const void*>(base + offset), sizeof(T));
     return value;
@@ -3713,6 +4265,7 @@ void R3dStaleCheck(const std::string& label) {
     if (vmaCreateBuffer(instance->GetAllocator(), &ci, &alloc, &host, &allocation, &info) != VK_SUCCESS || info.pMappedData == nullptr) {
         return;
     }
+    Stream::NoPrerecordNext(); // COORD-1212 C3: its recording reads the exact timeline value (readback / copy slot)
     Stream::Defer(Stream::Work::Other, [items, host, allocation, mapped = info.pMappedData, label](vk::CommandBuffer cmd) {
         const vk::MemoryBarrier2 barrier{.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands, .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
                                          .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands, .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite};
@@ -3857,7 +4410,9 @@ void StagingCopied(u64 texture_id, u32 sub) {
         slot.value = ~0ull, slot.serial = serial;
         buffer = slot.buffer;
     }
-    Stream::Defer(Stream::Work::Copy, [image, buffer, width, height, depth, mip, layer, index, serial, key = std::pair<u64, u32>{texture_id, sub}](vk::CommandBuffer cmd) {
+    Stream::NoPrerecordNext(); // COORD-1212 C3: its recording reads the exact timeline value (readback / copy slot)
+    Stream::DeferDeclared(Stream::Work::Copy, Stream::DeclareIf({Stream::ImageUse(image, false), Stream::BufferUse(vk::Buffer{buffer}, 0, VK_WHOLE_SIZE, true)}),
+                          [image, buffer, width, height, depth, mip, layer, index, serial, key = std::pair<u64, u32>{texture_id, sub}](vk::CommandBuffer cmd) {
         Stream::Hazard(cmd, {Stream::ImageUse(image, false)});
         const vk::BufferImageCopy region{.imageSubresource = {vk::ImageAspectFlagBits::eColor, mip, layer, 1}, .imageExtent = {width, height, depth}};
         cmd.copyImageToBuffer(image, vk::ImageLayout::eGeneral, vk::Buffer{buffer}, region);
@@ -3872,6 +4427,7 @@ void StagingCopied(u64 texture_id, u32 sub) {
     c_staging_copies.fetch_add(1, std::memory_order_relaxed);
 }
 
+void Rb0NoteStaging(const std::string& shape, bool newest, bool waited, u64 us, u64 age); // RB0 census part 2 (below)
 bool StagingRead(u64 texture_id, u32 sub, u8* out, u32 row_pitch, u32 depth_pitch) {
     StagingCopy copy;
     u32 width = 0, height = 0, depth = 1, texel = 0;
@@ -3901,7 +4457,14 @@ bool StagingRead(u64 texture_id, u32 sub, u8* out, u32 row_pitch, u32 depth_pitc
     if (!newest) {
         c_staging_older.fetch_add(1, std::memory_order_relaxed);
     }
+    const bool rb0 = Rb0On();
+    const u64 rb0_done = rb0 ? Stream::CompletedValue() : 0;
+    const auto rb0_t0 = std::chrono::steady_clock::now();
     Stream::Wait(copy.value);
+    if (rb0) [[unlikely]] { // RB0 census part 2: does this CPU read block, and for how long (only a real block is counted)
+        const u64 us = rb0_done < copy.value ? static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - rb0_t0).count()) : 0;
+        Rb0NoteStaging(fmt::format("{}x{}x{} {}", width, height, depth, vk::to_string(format)), newest, rb0_done < copy.value, us, Stream::LastValue() - copy.value);
+    }
     // tier-1-readback-findings.md D4-04: the allocation may be host-visible without being host-coherent; the GPU's writes are visible to this read only after an invalidate
     // (a no-op on coherent memory)
     vmaInvalidateAllocation(instance->GetAllocator(), copy.allocation, 0, VK_WHOLE_SIZE);
@@ -3949,6 +4512,7 @@ std::string DescribeSampler(u64 object) {
 }
 
 vk::Sampler SamplerForLookup(u64 object, u64 id, u64 key, bool compare, s32 bias_q, u32 aniso);
+std::unordered_map<VkSampler, vk::SamplerCreateInfo> sampler_infos; ///< (mutex) SamplerInfoOf
 vk::Sampler SamplerFor(u64 object, bool compare, s32 bias_q, u32 aniso) {
     const LookupTimer lookup_timer{2};
     if (!device_ready || object == 0) {
@@ -4047,6 +4611,7 @@ vk::Sampler SamplerForLookup(u64 object, u64 id, u64 key, bool compare, s32 bias
     if (result != vk::Result::eSuccess) {
         return {};
     }
+    sampler_infos.emplace(static_cast<VkSampler>(sampler), ci);
     // open item D4-06: samplers are never retired from this cache when the engine deletes them (about 40 in a run, all at load); a growing count means they churn
     if (const u64 made = c_samplers_made.fetch_add(1, std::memory_order_relaxed) + 1; made >= 1024 && (made & (made - 1)) == 0) {
         Core::RareEvents::OpenItem("D4-06", fmt::format("{} samplers made and none retired (normal: about 40, all at load)", made));
@@ -4075,8 +4640,10 @@ bool DisplayImageAt(u64 address, DisplayImage& out) {
     if (img.layout != vk::ImageLayout::eGeneral) {
         c_display_not_general.fetch_add(1, std::memory_order_relaxed); // never drawn into: the presenter's barrier starts from undefined, our tracking says general from here on
         img.layout = vk::ImageLayout::eGeneral;
+        Core::Vkb::Coord::NoteImageLayout(reinterpret_cast<u64>(static_cast<VkImage>(img.image)), static_cast<u32>(img.layout)); // C6 D10
     }
     out = {img.image, img.format, img.width, img.height, img.mutable_format};
+    g_display_width.store(img.width, std::memory_order_relaxed), g_display_height.store(img.height, std::memory_order_relaxed);
     g_display_texture.store(at->second, std::memory_order_relaxed);
     c_display_found.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -4155,6 +4722,49 @@ bool AttachmentFor(u64 view_id, vk::Format format, vk::CommandBuffer cmd, Attach
     return true;
 }
 
+bool ViewImageFor(u64 view_id, ViewImage& out) {
+    std::scoped_lock lock{mutex};
+    const auto v = views.find(view_id);
+    if (v == views.end()) {
+        return false;
+    }
+    const auto i = images.find(v->second.texture_id);
+    if (i == images.end() || i->second.deleted) {
+        return false;
+    }
+    const View& view = v->second;
+    const Image& img = i->second;
+    vk::ImageSubresourceRange range = view.range;
+    if (range.levelCount == VK_REMAINING_MIP_LEVELS) {
+        range.levelCount = img.mips > range.baseMipLevel ? img.mips - range.baseMipLevel : 0;
+    }
+    if (range.layerCount == VK_REMAINING_ARRAY_LAYERS) {
+        range.layerCount = img.layers > range.baseArrayLayer ? img.layers - range.baseArrayLayer : 0;
+    }
+    const u32 mip = range.baseMipLevel;
+    out = {.image = img.image,
+           .format = img.format,
+           .type = img.type,
+           .range = range,
+           .width = std::max(img.width >> mip, 1u),
+           .height = std::max(img.height >> mip, 1u),
+           .depth = std::max(img.depth >> mip, 1u),
+           .samples = img.samples,
+           .is_depth = img.is_depth,
+           .has_stencil = img.is_depth && HasStencil(img.format),
+           .texture_id = view.texture_id,
+           .view_format = view.format,
+           .components = view.components};
+    return true;
+}
+bool SamplerInfoOf(vk::Sampler sampler, vk::SamplerCreateInfo& out) {
+    std::scoped_lock lock{mutex};
+    const auto it = sampler_infos.find(static_cast<VkSampler>(sampler));
+    if (it == sampler_infos.end()) return false;
+    out = it->second;
+    return true;
+}
+
 bool ClearColor(u64 view_id, const float* color) {
     if (!On() || !device_ready) {
         return false;
@@ -4171,12 +4781,14 @@ bool ClearColor(u64 view_id, const float* color) {
     vk::ImageSubresourceRange range = v->second.range;
     range.aspectMask = vk::ImageAspectFlagBits::eColor;
     const vk::Image clear_image = i->second.image;
+    const u64 cleared_id = v->second.texture_id;
     if (ContractCensusOn()) {
         ContractNote(fmt::format("W1 clear view {} image {} colour {:.3g} {:.3g} {:.3g} {:.3g}", vk::to_string(v->second.format), vk::to_string(i->second.format), color[0], color[1],
                                  color[2], color[3]));
     }
     lock.unlock();
-    Stream::Defer(Stream::Work::Clear, [image = clear_image, value, range](vk::CommandBuffer cmd) {
+    const RewriteTexture rewrite{cleared_id};
+    Stream::DeferDeclared(Stream::Work::Clear, Stream::DeclareIf({Stream::ImageUse(clear_image, true)}), [image = clear_image, value, range](vk::CommandBuffer cmd) {
         Stream::Hazard(cmd, {Stream::ImageUse(image, true)});
         cmd.clearColorImage(image, vk::ImageLayout::eGeneral, value, range);
     });
@@ -4216,7 +4828,7 @@ bool ClearDepthStencil(u64 view_id, u32 flags, float depth, u32 stencil) {
     }
     const vk::Image clear_image = i->second.image;
     lock.unlock();
-    Stream::Defer(Stream::Work::Clear, [image = clear_image, depth, stencil, range](vk::CommandBuffer cmd) {
+    Stream::DeferDeclared(Stream::Work::Clear, Stream::DeclareIf({Stream::ImageUse(clear_image, true)}), [image = clear_image, depth, stencil, range](vk::CommandBuffer cmd) {
         Stream::Hazard(cmd, {Stream::ImageUse(image, true)});
         cmd.clearDepthStencilImage(image, vk::ImageLayout::eGeneral, vk::ClearDepthStencilValue{depth, stencil}, range);
     });
@@ -4237,6 +4849,7 @@ bool TextureMapWritten(u64 texture_id, u32 subresource, const u8* data, u32 row_
     if (!On() || !device_ready || data == nullptr) {
         return false;
     }
+    const RewriteTexture rewrite{texture_id};
     vk::Image image{};
     vk::Format format{};
     vk::Extent3D extent{};
@@ -4288,7 +4901,8 @@ bool TextureMapWritten(u64 texture_id, u32 subresource, const u8* data, u32 row_
                                      .imageOffset = {0, 0, 0},
                                      .imageExtent = extent};
     Stream::NoteBytes(Stream::Work::Copy, bytes);
-    Stream::Defer(Stream::Work::Copy, [buffer = ring.buffer, image, region](vk::CommandBuffer cmd) {
+    // (C5c: the host ring is written by the CPU only; the copy's GPU access to it is a read of its own slice)
+    Stream::DeferDeclared(Stream::Work::Copy, Stream::DeclareIf({Stream::ImageUse(image, true)}), [buffer = ring.buffer, image, region](vk::CommandBuffer cmd) {
         Stream::Hazard(cmd, {Stream::ImageUse(image, true)});
         cmd.copyBufferToImage(buffer, image, vk::ImageLayout::eGeneral, region);
     });
@@ -4301,6 +4915,7 @@ static void UploadCpuWritten(u64 texture_id, u32 subresource, std::span<const u8
     if (!On() || !device_ready) {
         return;
     }
+    const RewriteTexture rewrite{texture_id};
     bool phantom = false;
     vk::Image image{};
     vk::Format format{};
@@ -4316,6 +4931,7 @@ static void UploadCpuWritten(u64 texture_id, u32 subresource, std::span<const u8
         Image& img = it->second;
         if (img.layout == vk::ImageLayout::eUndefined) {
             img.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+            Core::Vkb::Coord::NoteImageLayout(reinterpret_cast<u64>(static_cast<VkImage>(img.image)), static_cast<u32>(img.layout)); // C6 D10
             BumpViewEpoch(); // note 46: A1 memo answers may change
         }
         image = img.image, format = img.format, mips = img.mips, layers = img.layers, layout = img.layout;
@@ -4383,6 +4999,7 @@ u32 MemoryLoaded(u64 address, u64 bytes, bool gnf_payload, const u8* data) {
         return 0;
     }
     c_loaded_reads.fetch_add(1, std::memory_order_relaxed);
+    const Rewrite rewrite{address, bytes};
     // note 84: a texture whose engine object gives no memory size (the probe volumes: +0x38 is 0) gets it from its description, once (outside the lock)
     std::vector<u64> unsized;
     {
@@ -4485,7 +5102,9 @@ u32 MemoryLoaded(u64 address, u64 bytes, bool gnf_payload, const u8* data) {
             continue;
         }
         Stream::NoteBytes(Stream::Work::UploadCpuWritten, c.bytes);
-        Stream::Defer(Stream::Work::UploadCpuWritten, [src, c](vk::CommandBuffer cmd) {
+        Stream::DeferDeclared(Stream::Work::UploadCpuWritten,
+                              Stream::DeclareIf({Stream::BufferUse(src.buffer, src.offset, c.bytes, false), Stream::BufferUse(vk::Buffer{c.device}, c.offset, c.bytes, true)}),
+                              [src, c](vk::CommandBuffer cmd) {
             if (Stream::HoistCopy(src.buffer, src.offset, vk::Buffer{c.device}, c.offset, c.bytes)) {
                 return;
             }
@@ -4651,6 +5270,11 @@ bool ViewRange(u64 view, bool srv, u64 buffer, u64 bytes, u64& offset, u64& size
     if (view == 0 || buffer == 0 || bytes == 0) {
         return false;
     }
+    for (u64 w = 0; w < 3; ++w) { // r3g5 H1: the view's V# words 0..2, the buffer's 0..1 (one note per word)
+        NoteObj(view + (srv ? 0x78 : 0x74) + 4 * w, Core::C8::Reads::Reader::ObjectsVsharp);
+    }
+    NoteObj(buffer + 0x60, Core::C8::Reads::Reader::ObjectsVsharp);
+    NoteObj(buffer + 0x64, Core::C8::Reads::Reader::ObjectsVsharp);
     const u32* v = reinterpret_cast<const u32*>(view + (srv ? 0x78 : 0x74));
     const u64 base = static_cast<u64>(v[0]) | static_cast<u64>(v[1] & 0xfffu) << 32; // base: 44 bits
     const u32 stride = (v[1] >> 16) & 0x3fffu;
@@ -4685,6 +5309,7 @@ void TextureMoved(u64 new_id, u64 old_id, u32 first_mip) {
     if (!On() || !device_ready || upload_batch || new_id == 0 || old_id == 0 || new_id == old_id) {
         return;
     }
+    const RewriteTexture rewrite{new_id};
     std::unique_lock lock{mutex};
     const auto d = images.find(new_id);
     const auto s = images.find(old_id);
@@ -4747,7 +5372,8 @@ void TextureMoved(u64 new_id, u64 old_id, u32 first_mip) {
         return;
     }
     Stream::NoteBytes(Stream::Work::Copy, bytes);
-    Stream::Defer(Stream::Work::Copy, [src, dst, regions = std::move(regions)](vk::CommandBuffer cmd) {
+    Stream::DeferDeclared(Stream::Work::Copy, Stream::DeclareIf({Stream::ImageUse(src, false), Stream::ImageUse(dst, true)}),
+                          [src, dst, regions = std::move(regions)](vk::CommandBuffer cmd) {
         Stream::Hazard(cmd, {Stream::ImageUse(src, false), Stream::ImageUse(dst, true)});
         cmd.copyImage(src, vk::ImageLayout::eGeneral, dst, vk::ImageLayout::eGeneral, regions);
     });
@@ -4832,6 +5458,7 @@ void TextureLayerCopied(u64 dst_id, u32 dst_layer, u64 src_id, u32 src_layer, u3
     if (!On() || !device_ready || dst_id == 0 || src_id == 0 || dst_id == src_id) {
         return;
     }
+    const RewriteTexture rewrite{dst_id};
     std::unique_lock lock{mutex};
     const auto d = images.find(dst_id);
     const auto s = images.find(src_id);
@@ -4849,7 +5476,7 @@ void TextureLayerCopied(u64 dst_id, u32 dst_layer, u64 src_id, u32 src_layer, u3
     const vk::Image src = s->second.image, dst = d->second.image;
     lock.unlock(); // (no job is made under this module's lock: the recording thread's tick takes it)
     Stream::NoteBytes(Stream::Work::Copy, u64{region.extent.width} * region.extent.height * TexelBytes(d->second.format));
-    Stream::Defer(Stream::Work::Copy, [src, dst, region](vk::CommandBuffer cmd) {
+    Stream::DeferDeclared(Stream::Work::Copy, Stream::DeclareIf({Stream::ImageUse(src, false), Stream::ImageUse(dst, true)}), [src, dst, region](vk::CommandBuffer cmd) {
         Stream::Hazard(cmd, {Stream::ImageUse(src, false), Stream::ImageUse(dst, true)});
         cmd.copyImage(src, vk::ImageLayout::eGeneral, dst, vk::ImageLayout::eGeneral, region);
     });
@@ -4882,10 +5509,123 @@ void R3dTraceMapRead(u64 memory, u64 bytes, u64 caller) {
                     it->second.second == 0 ? "NOT RECORDED YET" : Stream::CompletedValue() >= it->second.second ? "done" : "NOT DONE");
     }
 }
+
+// ---------------------------------------------------------------------------------------------------- RB0 census (ASTRA-RB-1212, debug, TLG_RB0=1, /rb0)
+namespace {
+thread_local u32 t_rb0_kind = 0;
+thread_local u64 t_rb0_caller = 0;
+struct Rb0Consumer {
+    u64 n{}, age_submits{}, max_age_submits{}, age_us{}, gpu_not_done{}, not_recorded{}, bytes{};
+};
+struct Rb0Site_ {
+    u64 calls{}, bytes{}, in_place{}, device_dst{}, replaced_unread{};
+    std::map<u64, Rb0Consumer> consumers; ///< by Map caller (Ghidra address)
+};
+struct Rb0Pending {
+    u64 end{}, site{}, ns{}, submit{}, bytes{};
+    std::shared_ptr<std::atomic<u64>> value;
+};
+std::mutex rb0_mutex;
+struct Rb0Staging {
+    u64 reads{}, older{}, waited{}, wait_us{}, max_wait_us{}, age_values{};
+};
+std::map<std::string, Rb0Staging> rb0_staging; ///< RB0 part 2: StagingRead by texture shape and format
+std::map<u64, Rb0Site_> rb0_sites;       ///< (kind << 48 | caller)
+std::map<u64, Rb0Pending> rb0_pending;   ///< destination -> the last copy into it not read yet
+u64 rb0_first_submit = ~0ull;
+u64 Rb0Ns() {
+    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+nlohmann::json Rb0Report(const Core::DebugServer::Params&) {
+    std::scoped_lock lock{rb0_mutex};
+    const u64 frames = rb0_first_submit == ~0ull ? 0 : GraphicsSubmits() - rb0_first_submit;
+    nlohmann::json sites = nlohmann::json::array();
+    std::map<u64, std::pair<u64, u64>> unread; // site -> (count, bytes) still pending
+    for (const auto& [at, p] : rb0_pending) {
+        auto& u = unread[p.site];
+        ++u.first, u.second += p.bytes;
+    }
+    for (const auto& [key, s] : rb0_sites) {
+        nlohmann::json cons = nlohmann::json::array();
+        for (const auto& [caller, c] : s.consumers) {
+            cons.push_back({{"map_caller", fmt::format("{:#x}", caller)}, {"reads", c.n}, {"bytes", c.bytes},
+                            {"mean_age_game_submits", c.n ? static_cast<double>(c.age_submits) / c.n : 0.0}, {"max_age_game_submits", c.max_age_submits},
+                            {"mean_age_ms", c.n ? c.age_us / 1000.0 / c.n : 0.0}, {"gpu_copy_not_done_at_map", c.gpu_not_done}, {"copy_not_recorded_at_map", c.not_recorded}});
+        }
+        const auto u = unread.find(key);
+        sites.push_back({{"kind", (key >> 48) == 1 ? "AsyncCopyResource" : (key >> 48) == 2 ? "DmaCopy" : (key >> 48) == 3 ? "CsCopyBufferDwords" : (key >> 48) == 4 ? "AsyncCsCopy" : "untagged"}, {"caller", fmt::format("{:#x}", key & 0xffffffffffffull)},
+                         {"calls", s.calls}, {"calls_per_frame", frames ? static_cast<double>(s.calls) / frames : 0.0}, {"bytes_per_frame", frames ? static_cast<double>(s.bytes) / frames : 0.0},
+                         {"into_engine_memory", s.in_place}, {"into_our_device_copy", s.device_dst}, {"overwritten_before_any_map", s.replaced_unread},
+                         {"pending_unread_now", u != unread.end() ? u->second.first : 0}, {"first_map_readers", cons}});
+    }
+    nlohmann::json staging = nlohmann::json::array();
+    for (const auto& [shape, st] : rb0_staging) {
+        staging.push_back({{"texture", shape}, {"reads", st.reads}, {"reads_per_frame", frames ? static_cast<double>(st.reads) / frames : 0.0}, {"older_copy_used", st.older},
+                           {"cpu_blocked", st.waited}, {"blocked_ms_total", st.wait_us / 1000.0}, {"blocked_us_max", st.max_wait_us},
+                           {"blocked_ms_per_frame", frames ? st.wait_us / 1000.0 / frames : 0.0}, {"mean_age_values", st.reads ? static_cast<double>(st.age_values) / st.reads : 0.0}});
+    }
+    return {{"on", Rb0On()}, {"frames", frames}, {"sites", sites}, {"staging_reads", staging}};
+}
+} // namespace
+bool Rb0On() {
+    static const bool on = [] {
+        const char* e = std::getenv("TLG_RB0");
+        const bool v = e != nullptr && e[0] == '1';
+        if (v) {
+            Core::DebugServer::Register("/rb0", "RB0 census (TLG_RB0=1): CopyBuffer callers and the first engine Map READ of each destination", Rb0Report);
+        }
+        return v;
+    }();
+    return on;
+}
+void Rb0NoteStaging(const std::string& shape, bool newest, bool waited, u64 us, u64 age) {
+    std::scoped_lock lock{rb0_mutex};
+    Rb0Staging& st = rb0_staging[shape];
+    ++st.reads;
+    st.older += newest ? 0 : 1;
+    st.waited += waited ? 1 : 0;
+    st.wait_us += us;
+    st.max_wait_us = std::max(st.max_wait_us, us);
+    st.age_values += age;
+    if (rb0_first_submit == ~0ull) {
+        rb0_first_submit = GraphicsSubmits();
+    }
+}
+void Rb0Site(u32 kind, u64 caller) {
+    t_rb0_kind = kind, t_rb0_caller = caller;
+}
+void Rb0MapRead(u64 memory, u64 bytes, u64 caller) {
+    if (!Rb0On()) {
+        return;
+    }
+    const u64 now = Rb0Ns(), submit = GraphicsSubmits(), done = Stream::CompletedValue();
+    std::scoped_lock lock{rb0_mutex};
+    auto it = rb0_pending.upper_bound(memory);
+    if (it != rb0_pending.begin() && std::prev(it)->second.end > memory) {
+        --it;
+    }
+    while (it != rb0_pending.end() && it->first < memory + std::max<u64>(bytes, 1)) {
+        const Rb0Pending& p = it->second;
+        Rb0Consumer& c = rb0_sites[p.site].consumers[caller];
+        ++c.n;
+        c.bytes += p.bytes;
+        c.age_submits += submit - p.submit;
+        c.max_age_submits = std::max(c.max_age_submits, submit - p.submit);
+        c.age_us += (now - p.ns) / 1000;
+        const u64 v = p.value->load(std::memory_order_acquire);
+        if (v == 0) {
+            ++c.not_recorded;
+        } else if (const u64 real = Stream::ResolveValue(v); real == ~0ull || real > done) {
+            ++c.gpu_not_done;
+        }
+        it = rb0_pending.erase(it);
+    }
+}
 bool CopyBuffer(u64 destination, u64 source, u64 bytes) {
     if (!device_ready || bytes == 0) {
         return false;
     }
+    const Rewrite rewrite{destination, bytes};
     bool fur_traced = false;
     if (R3dTraceBytes() != 0) {
         std::scoped_lock lock{mutex};
@@ -4938,9 +5678,35 @@ bool CopyBuffer(u64 destination, u64 source, u64 bytes) {
         return false;
     }
     Stream::NoteBytes(Stream::Work::CopyBuffer, bytes);
-    Stream::Defer(Stream::Work::CopyBuffer, [from, to, bytes, fur_traced, destination](vk::CommandBuffer cmd) {
+    if (fur_traced || !Core::TestDelay::FurEarly()) {
+        Stream::NoPrerecordNext(); // COORD-1212 C3: its recording reads the exact timeline value when fur tracing is on (C3b fur_early: only then)
+    }
+    std::shared_ptr<std::atomic<u64>> rb0_value;
+    if (Rb0On()) [[unlikely]] { // RB0 census (debug): this copy, by its caller, until the first engine Map READ of its destination
+        rb0_value = std::make_shared<std::atomic<u64>>(0);
+        const u64 site = static_cast<u64>(t_rb0_kind) << 48 | (t_rb0_caller & 0xffffffffffffull);
+        std::scoped_lock lock{rb0_mutex};
+        if (rb0_first_submit == ~0ull) {
+            rb0_first_submit = GraphicsSubmits();
+        }
+        Rb0Site_& st = rb0_sites[site];
+        ++st.calls;
+        st.bytes += bytes;
+        ++(to.device ? st.device_dst : st.in_place);
+        auto [it, fresh] = rb0_pending.insert_or_assign(destination, Rb0Pending{destination + bytes, site, Rb0Ns(), GraphicsSubmits(), bytes, rb0_value});
+        if (!fresh) {
+            ++st.replaced_unread; // (counted on the new copy's site: the earlier copy was overwritten before any Map READ)
+        }
+    }
+    t_rb0_kind = 0, t_rb0_caller = 0;
+    Stream::DeferDeclared(Stream::Work::CopyBuffer,
+                          Stream::DeclareIf({Stream::BufferUse(from.buffer, from.offset, bytes, false), Stream::BufferUse(to.buffer, to.offset, bytes, true)}),
+                          [from, to, bytes, fur_traced, destination, rb0_value](vk::CommandBuffer cmd) {
         Stream::Hazard(cmd, {Stream::BufferUse(from.buffer, from.offset, bytes, false), Stream::BufferUse(to.buffer, to.offset, bytes, true)});
         cmd.copyBuffer(from.buffer, to.buffer, vk::BufferCopy{from.offset, to.offset, bytes});
+        if (rb0_value) {
+            rb0_value->store(Stream::RecordingValueOrTicket(), std::memory_order_release);
+        }
         if (fur_traced) {
             std::scoped_lock lock{fur_copy_mutex};
             fur_copy[destination].second = Stream::RecordingValue();
@@ -4965,13 +5731,16 @@ bool CopyFromGds(u64 gds_offset, u64 destination, u64 bytes) {
     if (!device_ready || bytes == 0 || gds_offset + bytes > (64u << 10)) {
         return false;
     }
+    const Rewrite rewrite{destination, bytes};
     BufferWindow to;
     if (!FindLocked(destination, bytes, to)) {
         c_copy_unresolved.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
     Stream::NoteBytes(Stream::Work::CopyGds, bytes);
-    Stream::Defer(Stream::Work::CopyGds, [gds_offset, to, bytes](vk::CommandBuffer cmd) {
+    Stream::DeferDeclared(Stream::Work::CopyGds,
+                          Stream::DeclareIf({Stream::BufferUse(Stream::GdsBuffer(), gds_offset, bytes, false), Stream::BufferUse(to.buffer, to.offset, bytes, true)}),
+                          [gds_offset, to, bytes](vk::CommandBuffer cmd) {
         Stream::Hazard(cmd, {Stream::BufferUse(Stream::GdsBuffer(), gds_offset, bytes, false), Stream::BufferUse(to.buffer, to.offset, bytes, true)});
         cmd.copyBuffer(Stream::GdsBuffer(), to.buffer, vk::BufferCopy{gds_offset, to.offset, bytes});
         if (!to.device) {
@@ -4992,12 +5761,13 @@ bool FillBuffer(u64 destination, u64 bytes, u32 value) {
         return false;
     }
     R3dTrace("GPU fill", destination, bytes);
+    const Rewrite rewrite{destination, bytes};
     BufferWindow to;
     if (!FindLocked(destination, bytes, to) || (to.offset & 3) != 0) {
         c_fill_unresolved.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
-    Stream::Defer(Stream::Work::Clear, [to, bytes, value](vk::CommandBuffer cmd) {
+    Stream::DeferDeclared(Stream::Work::Clear, Stream::DeclareIf({Stream::BufferUse(to.buffer, to.offset, bytes, true)}), [to, bytes, value](vk::CommandBuffer cmd) {
         Stream::Hazard(cmd, {Stream::BufferUse(to.buffer, to.offset, bytes, true)});
         cmd.fillBuffer(to.buffer, to.offset, bytes, value);
         if (!to.device) {
@@ -5054,6 +5824,7 @@ bool FillPattern(u64 destination, u64 bytes, u64 source, u32 dwords) {
         return false;
     }
     const u64 first = std::min<u64>(dwords * 4ull, bytes);
+    const Rewrite rewrite{destination, bytes};
     BufferWindow to, from;
     if (!FindLocked(destination, bytes, to) || !FindLocked(source, first, from)) {
         c_fill_unresolved.fetch_add(1, std::memory_order_relaxed);
@@ -5103,7 +5874,9 @@ bool FillPattern(u64 destination, u64 bytes, u64 source, u32 dwords) {
     const u64 source_base = from.offset & ~(align - 1), destination_base = to.offset & ~(align - 1);
     if (!FillDoubling() && FillPatternPipeline().pipeline && ((from.offset - source_base) & 3) == 0 && ((to.offset - destination_base) & 3) == 0 && bytes / 4 <= 0xffffffffull) {
         // one dispatch, as the engine's own shader: destination[i] = source[i mod pattern]
-        Stream::Defer(Stream::Work::Fill, [to, from, bytes, first, source_base, destination_base](vk::CommandBuffer cmd) {
+        Stream::DeferDeclared(Stream::Work::Fill,
+                              Stream::DeclareIf({Stream::BufferUse(from.buffer, from.offset, first, false), Stream::BufferUse(to.buffer, to.offset, bytes, true)}),
+                              [to, from, bytes, first, source_base, destination_base](vk::CommandBuffer cmd) {
             Stream::Hazard(cmd, {Stream::BufferUse(from.buffer, from.offset, first, false), Stream::BufferUse(to.buffer, to.offset, bytes, true)}, Stream::Agent::Compute);
             const FillPipeline& p = FillPatternPipeline();
             const vk::DescriptorBufferInfo source_info{.buffer = from.buffer, .offset = source_base, .range = from.offset - source_base + first};
@@ -5139,7 +5912,9 @@ bool FillPattern(u64 destination, u64 bytes, u64 source, u32 dwords) {
         }
         return true;
     }
-    Stream::Defer(Stream::Work::Fill, [to, from, bytes, first](vk::CommandBuffer cmd) {
+    Stream::DeferDeclared(Stream::Work::Fill,
+                          Stream::DeclareIf({Stream::BufferUse(from.buffer, from.offset, first, false), Stream::BufferUse(to.buffer, to.offset, bytes, true)}),
+                          [to, from, bytes, first](vk::CommandBuffer cmd) {
         Stream::Hazard(cmd, {Stream::BufferUse(from.buffer, from.offset, first, false), Stream::BufferUse(to.buffer, to.offset, bytes, true)}, Stream::Agent::Transfer);
         cmd.copyBuffer(from.buffer, to.buffer, vk::BufferCopy{from.offset, to.offset, first});
         const vk::MemoryBarrier2 step{.srcStageMask = vk::PipelineStageFlagBits2::eAllTransfer, .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
@@ -5283,7 +6058,8 @@ nlohmann::json ObjectsReport() {
                           {"cube_bindings_as_array", c_cube_as_array.load()},
                           {"xbox_pad", XboxPad::Report()},
                           {"texture_pack", TexturePack::Report()},
-                          {"display", {{"presented_from_our_image", c_display_found.load()}, {"no_image_at_the_display_buffer", c_display_missed.load()},
+                          {"display", {{"presented_image_size", fmt::format("{}x{}", g_display_width.load(), g_display_height.load())},
+                                       {"presented_from_our_image", c_display_found.load()}, {"no_image_at_the_display_buffer", c_display_missed.load()},
                                        {"never_drawn_into", c_display_not_general.load()}}},
                           {"attachments", {{"format_views_made", c_attach_views.load()}, {"refused", c_attach_refused.load()}}},
                           {"clears", {{"color", c_clears_color.load()}, {"depth_stencil", c_clears_depth.load()}, {"no_view", c_clear_no_view.load()}}},
@@ -5336,6 +6112,7 @@ nlohmann::json ObjectsReport() {
                           {"frame_ring_in_device_memory", {{"on", vram_ring_base.load() != 0}, {"route", ring_decided.load(std::memory_order_acquire) ? ring_route : RingVramOn() ? "not placed yet" : "off (TLG_VKB_RING_VRAM=0)"},
                                                            {"placed_failure", ring_decided.load(std::memory_order_acquire) ? ring_placed_failure : std::string{}}, {"base", vram_ring_base.load()}, {"binds", c_ring_vram_binds.load()},
                                                            {"ranges_leaving_it", c_ring_vram_straddle.load()}}},
+                          {"guest_ring", GuestRing::Report()}, // C8 (TLG_C8_GUEST_RING=1)
                           {"in_place_sources", {{"note", "binds read in place (TLG_VKB_SOURCE_CENSUS=1): engine buffer static / dynamic / staging, frame ring, other"},
                                                 {"binds", {c_src_binds[0].load(), c_src_binds[1].load(), c_src_binds[2].load(), c_src_binds[3].load(), c_src_binds[4].load()}},
                                                 {"mb", {c_src_bytes[0].load() >> 20, c_src_bytes[1].load() >> 20, c_src_bytes[2].load() >> 20, c_src_bytes[3].load() >> 20,

@@ -589,7 +589,9 @@ bool BufferBytesInStream(vk::Buffer destination, u64 destination_offset, std::sp
     }
     const u64 bytes = data.size();
     Stream::NoteBytes(Stream::Work::UploadCpuWritten, bytes);
-    Stream::Defer(Stream::Work::UploadCpuWritten, [staging, destination, destination_offset, bytes](vk::CommandBuffer cmd) {
+    Stream::DeferDeclared(Stream::Work::UploadCpuWritten,
+                          Stream::DeclareIf({Stream::BufferUse(vk::Buffer{staging.buffer}, 0, bytes, false), Stream::BufferUse(destination, destination_offset, bytes, true)}),
+                          [staging, destination, destination_offset, bytes](vk::CommandBuffer cmd) {
         const vk::Buffer source{staging.buffer};
         Stream::Hazard(cmd, {Stream::BufferUse(source, 0, bytes, false), Stream::BufferUse(destination, destination_offset, bytes, true)});
         cmd.copyBuffer(source, destination, vk::BufferCopy{0, destination_offset, bytes});

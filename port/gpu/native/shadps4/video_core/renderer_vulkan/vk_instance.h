@@ -83,6 +83,18 @@ public:
         return present_queue;
     }
 
+    /// COORD-1212-bazzite C5b (TLG_COORD_COMPUTE_QUEUE=1 at start): a queue for the coordination compute route: a spare queue of the graphics family when there
+    /// is one (no ownership transfers), else queue 0 of a compute family without graphics; none otherwise (the single-queue path)
+    [[nodiscard]] bool HasCoordComputeQueue() const {
+        return has_coord_compute;
+    }
+    vk::Queue GetCoordComputeQueue() const {
+        return coord_compute_queue;
+    }
+    [[nodiscard]] u32 GetCoordComputeFamily() const {
+        return coord_compute_family;
+    }
+
     TracyVkCtx GetProfilerContext() const {
         return profiler_context;
     }
@@ -574,6 +586,10 @@ private:
     vk::Queue graphics_queue;
     vk::Queue async_queue;     ///< second queue of the graphics family (TLG_ASC_QUEUE=1), null otherwise
     bool has_async_queue{};
+    vk::Queue coord_compute_queue; ///< C5b
+    u32 coord_compute_family{~0u};
+    u32 coord_compute_index{0};
+    bool has_coord_compute{};
     std::vector<vk::PhysicalDevice> physical_devices;
     std::vector<std::string> available_extensions;
     std::unordered_map<vk::Format, vk::FormatProperties3> format_properties;

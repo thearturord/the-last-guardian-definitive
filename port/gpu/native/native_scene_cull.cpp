@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <bit>
 #include <cmath>
 #include <cstdlib>
@@ -18,6 +19,10 @@
 #include "native/native_c_path.h"
 #include "native/native_guest.h"
 #include "native/native_scene_cull.h"
+#include "native/shadow_live/own.h"
+#include "native/native_shadow_census.h"
+#include "native/shadow_live/capture.h"
+#include "native/shadow_live/live.h"
 #include "native/native_vkb.h"
 #include "tlg_settings.h"
 #include "common/logging/log.h"
@@ -898,6 +903,11 @@ void CascadeSetup(u64 e, u64 cam, u64 sun, u64 o) {
 /// object's + 0xfc; else the camera distance, or the box centre height for forced ones). J + 0x50 counts the job done.
 void CullRange(u64 p, u64 j) {
     ranges_run.fetch_add(1, std::memory_order_relaxed);
+    const struct Timed { // (exp-shadow-scene, measuring only: processor time of the first light view's cull, all its jobs)
+        bool on;
+        std::chrono::steady_clock::time_point t0{};
+        ~Timed() { if (on) Core::ShadowOwn::AddGameCull(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()), 0); }
+    } timed{Core::ShadowOwn::On() && R<u32>(j + 0x40) == 1 && R<u64>(p + 0x1bb38) == R<u64>(j + 0x28), Core::ShadowOwn::On() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}};
     const s32 start = R<s32>(j + 0x38);
     if (start <= R<s32>(j + 0x3c)) {
         const u32 pass = R<u32>(j + 0x40);
@@ -2116,6 +2126,8 @@ void CullViews(u64 p) {
             }
         }
         const u32 kind = R<u32>(w + 0x6d0);
+        const bool own_timed = Core::ShadowOwn::On() && R<u64>(p + 0x1bb38) == w;
+        const auto own_t0 = own_timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (kind == 1 || kind == 2) {
             const u64 settings = R<u64>(R<u64>(R<u64>(Global(App)) + 0x108) + 0x2e0);
             if (R<u32>(settings + 0x308) == 0 && R<u64>(p + 0x1bb28) == w) {
@@ -2134,6 +2146,16 @@ void CullViews(u64 p) {
         } else if (kind == 3 && R<u32>(w + 0x1b8) >= 2) {
             Sort(R<u64>(w + 0x1b0), R<u32>(w + 0x1b8), 0x01e0d0a0);
         }
+        if (own_timed) [[unlikely]] Core::ShadowOwn::AddGameCull(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - own_t0).count()), 1);
+    }
+    if (Core::ShadowCensus::On()) [[unlikely]] {
+        Core::ShadowCensus::NoteCull(p); // (exp-shadow-scene census, read-only: TLG_SHADOW_CENSUS_DIR)
+    }
+    if (Core::ShadowCapture::On()) [[unlikely]] {
+        Core::ShadowCapture::NoteCull(p); // (offline cave dataset, reads only: TLG_SCENE_CAPTURE)
+    }
+    if (Core::ShadowLive::On()) [[unlikely]] {
+        Core::ShadowLive::NoteCull(p); // (exp-shadow-scene comparison, reads only: TLG_SHADOW_LIVE)
     }
     SpinUnlock(p);
 }

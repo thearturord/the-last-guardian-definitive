@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include "geometry_live/plan.h"
+#include <algorithm>
+
+namespace geometry::live {
+namespace {
+struct Collect final : CommandSink {
+    std::vector<Command>& to;
+    explicit Collect(std::vector<Command>& t) : to(t) {}
+    bool Submit(std::vector<Command>&& unit) override { return to = std::move(unit), true; }
+};
+std::string Text(const Refusal& r) { return std::string{CodeName(r.code)} + ": " + r.detail; }
+std::string Finish(Pass&& pass, const ResourceTable& table, u32 node, Drawn& out) {
+    if (pass.packets.empty()) return {};
+    auto c = Compile(std::move(pass), table, node, {}, 1u << 20);
+    if (!ok(c)) return Text(std::get<Refusal>(c));
+    out.schedule = std::move(std::get<Schedule>(c));
+    Unit unit{out.schedule};
+    for (u32 i = 0; i < out.schedule->spans.size(); ++i) {
+        auto span = RecordSpan(out.schedule, i);
+        if (!ok(span)) return Text(std::get<Refusal>(span));
+        if (const auto bad = unit.Deliver(std::move(std::get<Chunk>(span)))) return Text(*bad);
+    }
+    Collect sink{out.commands};
+    if (const auto bad = unit.Commit(sink, {out.schedule->pass.stamp.load, out.schedule->pass.depth})) return Text(*bad);
+    return {};
+}
+std::string Finish(Passes&& p, const ResourceTable& table, Pair& out) {
+    std::string why = Finish(std::move(p.depth), table, 1, out[0]);
+    return why.empty() ? Finish(std::move(p.colour), table, 2, out[1]) : why;
+}
+void Wrong(Passes& p, u32 faults) {
+    if ((faults & fault::NearestDraw) != 0 && !p.colour.packets.empty()) p.colour.packets.erase(p.colour.packets.begin());
+    if ((faults & fault::Stencil) != 0 && !p.colour.packets.empty()) p.colour.packets.front().raster.stencil_reference ^= 0x40;
+}
+std::vector<Planned::Material> MaterialsOf(const Pair& pair, const Scene& scene, const Shelf& shelf) {
+    std::vector<Planned::Material> all;
+    for (u32 n = 0; n < pair.size(); ++n) {
+        if (pair[n].schedule == nullptr) continue;
+        const Pass& pass = pair[n].schedule->pass;
+        std::vector<bool> had(pass.blocks.size());
+        for (const Packet& x : pass.packets) {
+            const ProgramRec& r = shelf.records[x.program];
+            const BodyRec& body = *scene.frame.Get<BodyRec>(x.instance);
+            const Key surface = scene.frame.Get<ModelRec>(body.placed.mesh)->sections[x.section].surface;
+            u32 at = x.buffers_at;
+            for (const StageInputs* in : {&r.vertex, &r.pixel}) {
+                if (in == &r.pixel && !r.has_pixel) break;
+                for (const BufferSlot& b : in->buffers) {
+                    const Bound& bound = pass.buffers[at++];
+                    if (b.kind != BufferKind::Constants || (b.slot != 2 && b.slot != 3) || bound.from != Bound::From::Block || had[bound.block]) continue;
+                    had[bound.block] = true, all.push_back({n, bound.block, scene.surfaces.at(surface), b.slot == 3});
+                }
+            }
+        }
+    }
+    return all;
+}
+} // namespace
+Catalogue Shelf::Numbers() const {
+    return {[this](const ProgramName& p, bool instanced, bool coloured) { const auto it = numbers.find({p, instanced, coloured}); return it != numbers.end() ? it->second : NoProgram; }, edition};
+}
+std::string MakePlan(const Facts& f, Mirror& mirror, const Shelf& shelf, u32 width, u32 height, const std::vector<u64>* engine_order, u32 faults, Planned& out) {
+    if (const auto bad = mirror.Sync(f, shelf.Numbers(), width, height)) return Text(*bad);
+    const Scene& scene = mirror.Get();
+    Camera camera = f.camera;
+    if ((faults & fault::PreviousCamera) != 0) camera.previous_clip[12] += 0.01f;
+    if ((faults & fault::Eye) != 0) camera.eye[0] += 0.001f;
+    auto selected = Select(scene.frame, camera, 0);
+    if (!ok(selected)) return Text(std::get<Refusal>(selected));
+    Selection& selection = std::get<Selection>(selected);
+    auto planned = Plan(scene.frame, camera, selection, shelf.records, scene.targets);
+    if (!ok(planned)) return Text(std::get<Refusal>(planned));
+    Passes& passes = std::get<Passes>(planned);
+    Wrong(passes, faults);
+    out.stamp = scene.frame.Stamp(), out.targets = scene.targets, out.edits = mirror.Last(), out.clusters = f.clusters;
+    out.bodies = static_cast<u32>(f.bodies.size()), out.seen = static_cast<u32>(selection.bodies.size()), out.elsewhere = passes.elsewhere;
+    for (const Pass* p : {&passes.depth, &passes.colour}) {
+        out.draws += static_cast<u32>(p->packets.size());
+        for (const Packet& x : p->packets) out.triangles += x.index_count / 3;
+    }
+    for (const auto& [id, c] : f.clusters) if (const auto* r = mirror.RingOf(id); r != nullptr) out.rings[id] = *r;
+    if (const std::string why = Finish(std::move(passes), scene.table, out.ours); !why.empty()) return why;
+
+    for (const bool images : {false, true}) for (const Drawn& d : out.ours) {
+        if (d.schedule == nullptr) continue;
+        for (const Use& u : d.schedule->uses) {
+            const bool image = u.stage == Stage::Pixel;
+            if (u.write || u.stage == Stage::DepthTarget || u.stage == Stage::ColorTarget || image != images || out.used.Place(u.resource) != ~0u) continue;
+            if (out.used.at.size() <= u.resource.index) out.used.at.resize(u.resource.index + 1, 0);
+            if (image) out.used.images.emplace_back(u.resource, scene.textures.at(u.resource));
+            else out.used.buffers.emplace_back(u.resource, scene.buffers.at(u.resource));
+            out.used.at[u.resource.index] = static_cast<u32>(out.used.buffers.size() + out.used.images.size());
+        }
+    }
+    if (engine_order == nullptr) return {};
+    out.materials[0] = MaterialsOf(out.ours, scene, shelf);
+    std::unordered_map<u64, std::size_t> place;
+    for (std::size_t i = 0; i < engine_order->size(); ++i) place[(*engine_order)[i]] = i;
+    const auto of = [&](const Seen& x) { const auto it = place.find(scene.bodies.at(x.body)); return it != place.end() ? it->second : ~std::size_t{}; };
+    const auto before = selection.bodies;
+    std::stable_sort(selection.bodies.begin(), selection.bodies.end(), [&](const Seen& a, const Seen& b) { return of(a) < of(b); });
+    for (std::size_t i = 0; i < before.size(); ++i) out.moved += !(before[i].body == selection.bodies[i].body), out.only_ties = out.only_ties && before[i].distance2 == selection.bodies[i].distance2;
+    if (out.moved == 0) return {};
+    auto again = Plan(scene.frame, camera, selection, shelf.records, scene.targets);
+    if (!ok(again)) return Text(std::get<Refusal>(again));
+    Wrong(std::get<Passes>(again), faults);
+    if (const std::string why = Finish(std::move(std::get<Passes>(again)), scene.table, out.ties.emplace()); !why.empty()) return why;
+    out.materials[1] = MaterialsOf(*out.ties, scene, shelf);
+    return {};
+}
+std::vector<Newer> NewerMaterials(const Planned& plan, u32 which, const std::map<u64, SurfaceFact>& now) {
+    std::vector<Newer> all;
+    const Pair& pair = which == 0 ? plan.ours : *plan.ties;
+    for (const auto& m : plan.materials[which]) {
+        const auto it = now.find(m.surface);
+        if (it == now.end()) continue;
+        const Published& bytes = m.second ? it->second.values.second : it->second.values.constants;
+        const auto own = pair[m.pass].schedule->pass.Bytes(m.block);
+        if (bytes.size() == own.size() && !std::equal(own.begin(), own.end(), bytes.begin())) all.push_back({m.pass, m.block, bytes});
+    }
+    return all;
+}
+} // namespace geometry::live

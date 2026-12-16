@@ -93,16 +93,25 @@
 // rbx = FrameData, r12 = the frame counter; the code after reads the render device from rsp + 0x50 and keeps rbx and r12; r11 = F.
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <mutex>
+#include <string>
 #include <thread>
+#include <vector>
+#include <fmt/format.h>
 #include <nlohmann/json.hpp>
 
 #include "common/logging/log.h"
+#include "native/native_c8.h"
+#include "native/native_c8_graph.h" // C8 rev3 r3g5 H4: Graph::OnResize at the main target re-creation
 #include "native/native_c_path.h"
+#include "native/native_device.h"
 #include "native/native_draw.h"
 #include "native/native_guest.h"
 #include "native/native_hooks.h"
@@ -115,6 +124,10 @@
 #include "native/native_presenter.h"
 #include "native/native_vkb_stream.h"
 #include "native/native_vkb.h"
+#include "native/native_vkb_objects.h"
+#include "native/native_vkb_work_census.h"
+#include "native/shadow_live/own.h"
+#include "native/native_zpass_gen.h"
 
 namespace Core::NativeRenderFrame {
 namespace {
@@ -181,6 +194,47 @@ using ClearDepthFn = void(PS4_SYSV_ABI*)(u64, u64, u32, u32, float);
 using ViewConstantsFn = void(PS4_SYSV_ABI*)(u64, u64, u64, u32, float);
 using UpdateSubresourceFn = void(PS4_SYSV_ABI*)(u64, u64, u32, u64, u64, u32, u32);
 using DrawAutoFn = void(PS4_SYSV_ABI*)(u64, u32, u32);
+// C8 native leaves for the spot family (TLG_C8_NATIVE_LEAVES=1; A4h, render thread). The atlas clear: under the backend with the engine's PS4 work skipped
+// (Vkb::SkipEnginePs4), the engine's ClearDepthStencilView does exactly our Vulkan depth clear (the B11 mid hook at its + 6: NoteView of an unknown view, the clear
+// on the graphics queue, then the engine body is skipped); the leaf makes that clear itself. The depth decompress: under the same skip the engine's call is
+// skipped by its hook (measure_target_eliminate); the leaf does not call it. Pilot (spot in pilot): the leaves replace the calls; a clear the backend refuses
+// calls the engine as before. Verify / outcheck (spot): the engine calls run (the reference) and each is checked to have been only the skipped call: the
+// skip counter moved and the context's 0x13100 bytes did not change.
+thread_local u32 t_spot_native_leaves = 0;
+std::atomic<u64> leaf_clear_native{0}, leaf_clear_engine{0}, leaf_decompress_native{0}, leaf_clear_compared{0}, leaf_clear_differs{0},
+    leaf_decompress_compared{0}, leaf_decompress_differs{0};
+bool C8LeavesSwitch() {
+    static const bool on = [] { const char* e = std::getenv("TLG_C8_NATIVE_LEAVES"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+/// 0 none, 1 pilot (leaves replace the calls), 2 verify (the engine calls checked)
+u32 SpotLeafMode() {
+    namespace CC = Core::C8;
+    if (!C8LeavesSwitch() || !Core::Vkb::SkipEnginePs4() || !CC::Live()) {
+        return 0;
+    }
+    return CC::PilotOn(CC::Pass::Spot) ? 1 : CC::VerifyOn(CC::Pass::Spot) ? 2 : 0;
+}
+constexpr size_t LeafCtxBytes = 0x13100;
+/// verify: the engine call `call` ran as only the skipped call (true: the same as the native leaf)
+template <class Fn>
+bool LeafVerifyCall(u64 ctx, Core::Vkb::EngineCall skipped, Fn&& call) {
+    thread_local std::vector<u8> before;
+    before.resize(LeafCtxBytes);
+    std::memcpy(before.data(), reinterpret_cast<const void*>(ctx), LeafCtxBytes);
+    const u64 n0 = Core::Vkb::EngineCallSkippedCount(skipped);
+    call();
+    return Core::Vkb::EngineCallSkippedCount(skipped) != n0 && std::memcmp(before.data(), reinterpret_cast<const void*>(ctx), LeafCtxBytes) == 0;
+}
+/// pilot: the atlas clear as the B11 hook makes it (true: done; false: the backend refused it, the caller calls the engine)
+bool NativeAtlasClear(u64 dsv, float depth) {
+    const u64 id = R<u64>(dsv + 0x10);
+    if (Core::Vkb::ViewFormat(id) == vk::Format::eUndefined) {
+        Core::NativeDevice::NoteView(Core::NativeDevice::Kind::DepthStencilView, dsv, dsv + 0x40);
+    }
+    const Core::Vkb::QueueScope queue_scope{Core::Vkb::GraphicsQueue}; // issue 74, as the hook
+    return Core::Vkb::ClearDepthStencil(id, 1, depth, 0);
+}
 std::atomic<u64> exposure_frames{0}, exposure_map_failed{0}, exposure_no_entity{0};
 std::atomic<u32> exposure_last{0};
 constexpr u64 DefaultEnvTexture = 0x01c58e50, EntityTable = 0x02716248, EnvClassId = 0x0691f0a8, ExposureScale = 0x024f1504, ExposureLimit = 0x024f1508;
@@ -191,6 +245,123 @@ using MapReadFn = s32(PS4_SYSV_ABI*)(u64, u64, u32, u32, u32, u64);
 using UnmapFn = void(PS4_SYSV_ABI*)(u64, u64, u32);
 constexpr u64 RenderJobsEnd = 0x01c57462;
 using JobFn = void(PS4_SYSV_ABI*)(u64, u64, u64);
+/// C8n census (TLG_C8_A4F_CENSUS=1, debug, off by default): the A4f jobs by class (vtable and its + 0x30 function as Ghidra addresses, kind), calls, frames seen,
+/// time; each job runs inside a WorkCensus scope "a4f:<vtable>:<kind>", so with TLG_VKB_WORK_CENSUS=1 the vkb work census lists what each class emits (draws,
+/// dispatches, fills, copies, clears) by engine call site. The jobs run as before (same order, same lock); nothing else changes.
+bool A4fCensusOn() {
+    static const bool on = [] { const char* e = std::getenv("TLG_C8_A4F_CENSUS"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+struct A4fClass {
+    u64 fn{};
+    u32 kind{};
+    u64 calls{}, ns{}, frames{}, last_frame{~0ull}, max_per_frame{}, this_frame{};
+    std::string scope; ///< (stable: the map's nodes do not move)
+};
+std::mutex a4f_mutex;
+std::map<std::pair<u64, u32>, A4fClass> a4f_classes; ///< (vtable Ghidra address, kind) -> class
+u64 GhidraOf(u64 address) {
+    const u64 base = NativeDraw::ImageBase();
+    return base != 0 && address >= base ? address - base + 0x1000000 : address;
+}
+/// C8r: the A4f job classes found by the census (cave, 3,714 frames; all kind 0) by their virtual + 0x30 (Ghidra):
+///   0x01990b10 (vtable 0x026dc300): `ret` (a one-byte function): nothing to port; the native path does not call it (its code byte checked once).
+///   0x01990c60 (vtable 0x026dc290): Water_VertexWorker: when job + 0x68 is 0 it returns at once (`cmpl $0, 0x68(%r14); je` to the epilogue, which only
+///     checks the stack guard): the native path makes that test; with + 0x68 set it calls the engine (counted fallback: a compute job, CSSet* / Dispatch /
+///     UpdateSubresource / wait through the context, not ported yet).
+///   0x0199bf00 (vtable 0x026dc488): Water_SimulateCompute: the wet simulation, already the B5 generator's (WetSim hook, TLG_WET_GEN, C8 family `wet`).
+///   0x01bcac40 (vtable 0x026e3c70): ParticleSim_Compute, and 0x01d7d260 (vtable 0x026ea490): Emitters_UpdateCompute: engine calls (counted fallbacks; see
+///     native plan/c8/c8r-a4f-port.md for what they emit and why they are not ported in this package).
+/// TLG_C8_A4F_PORT=1 with TLG_C8_PASSES=a4f: pilot takes the native decisions above; verify / outcheck run the engine's call and check that a job the native
+/// path would not call changed nothing (the job's first 0x100 bytes and the graphics context's 0x13100 bytes: verified, else mismatched).
+enum class A4fKind : u32 { NoOp, WaterVertex, WaterSim, Particles, Emitters, Other, Count };
+constexpr const char* A4fKindNames[] = {"noop_01990b10", "water_vertex_01990c60", "water_sim_0199bf00", "particles_01bcac40", "emitters_01d7d260", "other"};
+A4fKind A4fKindOf(u64 fn_ghidra) {
+    switch (fn_ghidra) {
+    case 0x01990b10: return A4fKind::NoOp;
+    case 0x01990c60: return A4fKind::WaterVertex;
+    case 0x0199bf00: return A4fKind::WaterSim;
+    case 0x01bcac40: return A4fKind::Particles;
+    case 0x01d7d260: return A4fKind::Emitters;
+    default: return A4fKind::Other;
+    }
+}
+bool A4fPortOn() {
+    static const bool on = [] { const char* e = std::getenv("TLG_C8_A4F_PORT"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+std::array<std::atomic<u64>, static_cast<size_t>(A4fKind::Count)> a4f_native{}, a4f_engine{}, a4f_verified{}, a4f_mismatched{};
+/// The job as the native path decides it: true when the engine's function would do nothing (the native path skips it)
+bool A4fNothingToDo(A4fKind k, u64 job, u64 fn) {
+    if (k == A4fKind::NoOp) {
+        static const bool is_ret = [fn] { return R<u8>(fn) == 0xc3; }(); // (the eboot's byte; a hook cannot patch a one-byte function)
+        return is_ret;
+    }
+    if (k == A4fKind::WaterVertex) {
+        return R<u32>(job + 0x68) == 0;
+    }
+    return false;
+}
+/// One A4f job through the C8 family (TLG_C8_A4F_PORT=1, the family on, Live()); false: not taken (the caller calls the engine as before)
+bool A4fJob(u64 job, u64 context, u64 frame_data, u64 fn) {
+    namespace CC = Core::C8;
+    if (!A4fPortOn() || !CC::PassOn(CC::Pass::A4f)) {
+        return false;
+    }
+    const A4fKind k = A4fKindOf(GhidraOf(fn));
+    const u32 ki = static_cast<u32>(k);
+    CC::Count(CC::Pass::A4f, CC::Counter::ViewsAttempted);
+    if (!CC::Live()) {
+        CC::Fallback(CC::Pass::A4f, "live_off");
+        CC::NoteCoverage(CC::Pass::A4f, ki, 1, false, 0);
+        return false;
+    }
+    const bool nothing = A4fNothingToDo(k, job, fn);
+    if (!nothing) {
+        static constexpr const char* reasons[] = {"noop_not_ret", "water_vertex_active", "water_sim_wet_family", "particles_not_ported", "emitters_not_ported", "class_unknown"};
+        CC::Fallback(CC::Pass::A4f, reasons[ki]);
+        CC::NoteCoverage(CC::Pass::A4f, ki, 1, false, 0);
+        a4f_engine[ki].fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    CC::Count(CC::Pass::A4f, CC::Counter::ViewsEligible);
+    if (CC::PilotOn(CC::Pass::A4f)) {
+        CC::Count(CC::Pass::A4f, CC::Counter::ViewsExecutedNative);
+        CC::NoteCoverage(CC::Pass::A4f, ki, 1, true, 0);
+        a4f_native[ki].fetch_add(1, std::memory_order_relaxed);
+        return true; // (the engine's function would have done nothing)
+    }
+    // verify / outcheck: the engine's call, checked to have changed nothing the native path leaves alone
+    thread_local std::vector<u8> ctx_before, job_before;
+    ctx_before.resize(0x13100), job_before.resize(0x100);
+    std::memcpy(ctx_before.data(), reinterpret_cast<const void*>(context), ctx_before.size());
+    std::memcpy(job_before.data(), reinterpret_cast<const void*>(job), job_before.size());
+    reinterpret_cast<JobFn>(fn)(job, context, frame_data);
+    const bool same = std::memcmp(ctx_before.data(), reinterpret_cast<const void*>(context), ctx_before.size()) == 0 &&
+                      std::memcmp(job_before.data(), reinterpret_cast<const void*>(job), job_before.size()) == 0;
+    CC::Count(CC::Pass::A4f, same ? CC::Counter::ViewsVerified : CC::Counter::ViewsMismatched);
+    (same ? a4f_verified : a4f_mismatched)[ki].fetch_add(1, std::memory_order_relaxed);
+    CC::NoteCoverage(CC::Pass::A4f, ki, 1, true, 0);
+    return true;
+}
+nlohmann::json A4fPortReport() {
+    nlohmann::json j = nlohmann::json::object();
+    j["on"] = A4fPortOn();
+    for (u32 i = 0; i < static_cast<u32>(A4fKind::Count); ++i) {
+        j[A4fKindNames[i]] = {{"native", a4f_native[i].load()}, {"engine", a4f_engine[i].load()}, {"verified", a4f_verified[i].load()}, {"mismatched", a4f_mismatched[i].load()}};
+    }
+    return j;
+}
+nlohmann::json A4fCensusReport() {
+    nlohmann::json out = nlohmann::json::array();
+    std::scoped_lock lock{a4f_mutex};
+    for (const auto& [key, c] : a4f_classes) {
+        out.push_back({{"vtable", fmt::format("{:#010x}", key.first)}, {"fn_0x30", fmt::format("{:#010x}", c.fn)}, {"kind", c.kind}, {"calls", c.calls},
+                       {"frames", c.frames}, {"max_per_frame", c.max_per_frame}, {"us_mean", c.calls != 0 ? static_cast<double>(c.ns) / 1e3 / static_cast<double>(c.calls) : 0.0},
+                       {"scope", c.scope}});
+    }
+    return out;
+}
 std::atomic<u64> scan_frames{0}, scan_without_main{0}, scan_secondary{0}, scan_resolution_changes{0};
 
 constexpr u64 ViewScanEnd = 0x01c55ce0, RenderFrameEnd = 0x01c58e0d, ParityCounter = 0x0691f094, ParityBit = 0x0691f098, EngineCore = 0x069a1b40;
@@ -262,7 +433,13 @@ u64 PS4_SYSV_ABI LightRecords(GuestHooks::MidContext* c) {
     return Global(LightRecordsEnd);
 }
 
+std::atomic<u64> g_render_frame_data{0}; ///< C8 rev3: RenderFrameData()
+u64 RenderFrameData() {
+    return g_render_frame_data.load(std::memory_order_acquire);
+}
+
 u64 PS4_SYSV_ABI DynamicResources(GuestHooks::MidContext* c) {
+    g_render_frame_data.store(c->rsi, std::memory_order_release); // (C8 rev3: before the legacy switch, so the publication always knows its frame data)
     if (LegacyOn()) {
         return 0;
     }
@@ -294,7 +471,7 @@ bool PartOff(const char* part) {
 }
 std::atomic<u64> dyntex_frames{0}, dyntex_filled{0}, dyntex_dropped{0};
 std::atomic<u64> target_frames{0}, target_rebuilds{0}, target_display_mode{0}, target_display_failed{0}, env_missing{0};
-std::atomic<u64> label_a{0}, label_b{0}, instance_runs{0}, tail_frames{0};
+std::atomic<u64> label_a{0}, label_b{0}, instance_runs{0}, tail_frames{0}, skip_scene_frames{0};
 // decoupling prototype (ExtraFrames): the last tick's RenderScene arguments, kept by RenderFrame's tail for the render thread's gap
 u64 x_rd = 0, x_fd = 0, x_main = 0;
 u32 x_flag = 0;
@@ -686,7 +863,11 @@ u64 PS4_SYSV_ABI ViewScan(GuestHooks::MidContext* c) {
     W<u32>(Global(ParityBit), parity & 1);
     W<u32>(R<u64>(rd + 0x2d8) + 0x130d8, parity & 1);
     const u32 resolution = R<u32>(R<u64>(R<u64>(R<u64>(Global(EngineCore)) + 0x48) + 0x130) + 0x44);
-    if (R<u32>(rd + 0x4118) != resolution) {
+    const bool forced = Core::C8::Graph::TakeResizeRequest(); // r3g5 H4 test hook (/c8_resize?engine=1): as a change to the same resolution
+    if (R<u32>(rd + 0x4118) != resolution || forced) {
+        if (Core::C8::Graph::On()) { // C8 rev3: unstarted units name the old targets: cancelled (their fallback runs) before the engine releases them
+            Core::C8::Graph::OnResize();
+        }
         W<u32>(rd + 0x4118, resolution);
         reinterpret_cast<Call0>(Global(ReleaseTargets))(rd);
         reinterpret_cast<Call0>(Global(CreateMainTargets))(rd);
@@ -729,7 +910,7 @@ void BorderQuad(u64 rd, float a, float b, float c, float d) {
     W<float>(rd + 0x4598, c);
     W<float>(rd + 0x459c, d);
     const u64 ctx = R<u64>(rd + 0x2d8);
-    reinterpret_cast<UpdateSubresourceFn>(R<u64>(R<u64>(ctx) + 0xd0))(ctx, R<u64>(rd + 0x4610), 0, 0, rd + 0x4590, 0, 0);
+    ::Core::NativeDraw::UpdateSubresource(ctx, R<u64>(rd + 0x4610), rd + 0x4590); // (C8 JS leaves: UpdateSubresource; the switch off: the virtual as before)
     W<u64>(R<u64>(rd + 0x2d8) + 0x290, R<u64>(rd + 0x4610));
     reinterpret_cast<DrawAutoFn>(Global(DrawAuto))(R<u64>(rd + 0x2d8), 4, 0);
 }
@@ -895,7 +1076,7 @@ u64 PS4_SYSV_ABI ComputeList(GuestHooks::MidContext* c) {
         const u64 entry = R<u64>(list + 8ull * i);
         const u64 block = R<u64>(R<u64>(entry + 0x288) + 0x38);
         ctx = R<u64>(rd + 0x2d8);
-        reinterpret_cast<UpdateSubresourceFn>(R<u64>(R<u64>(ctx) + 0xd0))(ctx, R<u64>(block + 0x10), 0, 0, R<u64>(block), 0, 0);
+        ::Core::NativeDraw::UpdateSubresource(ctx, R<u64>(block + 0x10), R<u64>(block)); // (C8 JS leaves: UpdateSubresource; the switch off: the virtual as before)
     }
     u32 entries = 0;
     for (u32 i = 0; i < R<u32>(frame_data + 0x31e80); ++i, ++entries) {
@@ -977,9 +1158,43 @@ u64 PS4_SYSV_ABI ShadowAtlas(GuestHooks::MidContext* c) {
                     W<u8>(ctx + 0x44c8, 1);
                     W<u64>(ctx + 0x44d0, dsv);
                     W<u8>(ctx + 0x44d8, 1);
-                    reinterpret_cast<ClearDepthFn>(Global(ClearDepthStencil))(R<u64>(rd + 0x2d8), dsv, 1, 0, one);
-                    if (R<u32>(view + 0x480) != 0) {
-                        reinterpret_cast<ViewConstantsFn>(Global(ViewConstants))(rd + 0x2910, R<u64>(rd + 0x2d8), view, 0, R<float>(data + 4));
+                    const u32 leaf_mode = SpotLeafMode();
+                    u32 native_leaves = 0;
+                    bool own_clear = false;
+                    if (slot == 0 && Core::NativeZPassGen::SpotClearOwnable()) { // milestone 3: the slot task owns the clear (and there is no decompress)
+                        const u64 id = R<u64>(dsv + 0x10);
+                        if (Core::Vkb::ViewFormat(id) == vk::Format::eUndefined) {
+                            Core::NativeDevice::NoteView(Core::NativeDevice::Kind::DepthStencilView, dsv, dsv + 0x40);
+                        }
+                        if (Core::Vkb::ViewFormat(id) != vk::Format::eUndefined) {
+                            Core::NativeZPassGen::ArmSpotClear(id, one);
+                            own_clear = true;
+                            native_leaves |= 3;
+                        }
+                    }
+                    if (own_clear) {
+                    } else if (leaf_mode == 1 && NativeAtlasClear(dsv, one)) {
+                        native_leaves |= 1;
+                        leaf_clear_native.fetch_add(1, std::memory_order_relaxed);
+                    } else if (leaf_mode == 2) {
+                        const u64 c_ctx = R<u64>(rd + 0x2d8);
+                        const bool same = LeafVerifyCall(c_ctx, Core::Vkb::EngineCall::ClearDsv,
+                                                         [&] { reinterpret_cast<ClearDepthFn>(Global(ClearDepthStencil))(c_ctx, dsv, 1, 0, one); });
+                        leaf_clear_compared.fetch_add(1, std::memory_order_relaxed);
+                        leaf_clear_differs.fetch_add(same ? 0 : 1, std::memory_order_relaxed);
+                    } else {
+                        if (leaf_mode == 1) {
+                            leaf_clear_engine.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        reinterpret_cast<ClearDepthFn>(Global(ClearDepthStencil))(R<u64>(rd + 0x2d8), dsv, 1, 0, one);
+                    }
+                    if (leaf_mode == 1 || own_clear) {
+                        native_leaves |= 2; // (the decompress after the pass: decided now, so the hand-over can count it)
+                    }
+                    const bool own_taken = Core::ShadowOwn::On() && Core::ShadowOwn::Owns(view); // (exp-shadow-scene: the game has not prepared this view)
+                    if (own_taken || R<u32>(view + 0x480) != 0) {
+                        const auto own_t0 = Core::ShadowOwn::On() && slot == 0 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                        Core::NativeZPassGen::C8SpotViewConstants(rd + 0x2910, R<u64>(rd + 0x2d8), view, 0, R<float>(data + 4)); // (C8 native leaves; else the engine's 0x01c90e20)
                         const u64 pass = sp + 0x240;
                         W<u64>(pass + 0x00, view + 0x478);
                         W<u32>(pass + 0x08, slot + 1);
@@ -992,10 +1207,37 @@ u64 PS4_SYSV_ABI ShadowAtlas(GuestHooks::MidContext* c) {
                         W<u8>(pass + 0x1d, R<s16>(data) < 0 ? 1 : 0);
                         W<u32>(pass + 0x20, 3);
                         W<u64>(pass + 0x28, view);
-                        reinterpret_cast<Call2>(Global(DrawZPass))(rd, pass);
+                        if (own_taken) {
+                            Core::NativeZPassGen::OwnShadowKick(rd, view, slot + 1);
+                        } else if ((Core::TestDelay::SkipShadows() & 2) == 0) { // shadow bound (test only): the spot atlas z-pass not drawn
+                            t_spot_native_leaves = native_leaves;
+                            reinterpret_cast<Call2>(Global(DrawZPass))(rd, pass);
+                            t_spot_native_leaves = 0;
+                        }
+                        if (own_clear) {
+                            (void)Core::NativeZPassGen::DisarmSpotClear(); // (consumed by the hand-over or the inline path; else counted lost)
+                            own_clear = false;
+                        }
                         atlas_zpasses.fetch_add(1, std::memory_order_relaxed);
+                        if (Core::ShadowOwn::On() && slot == 0) {
+                            Core::ShadowOwn::NoteHandOver(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - own_t0).count()), own_taken);
+                        }
                     }
-                    reinterpret_cast<Call2>(Global(DecompressDepth))(R<u64>(rd + 0x2d8), R<u64>(dsv + 0x30));
+                    if (own_clear) { // (armed but the z-pass was not drawn: nothing consumed it; the clear is still owed to the slot: made here as before)
+                        (void)Core::NativeZPassGen::DisarmSpotClear(false);
+                        reinterpret_cast<ClearDepthFn>(Global(ClearDepthStencil))(R<u64>(rd + 0x2d8), dsv, 1, 0, one);
+                    }
+                    if ((native_leaves & 2) != 0) {
+                        leaf_decompress_native.fetch_add(1, std::memory_order_relaxed); // (the engine's call would be skipped by its hook)
+                    } else if (leaf_mode == 2) {
+                        const u64 c_ctx = R<u64>(rd + 0x2d8);
+                        const bool same = LeafVerifyCall(c_ctx, Core::Vkb::EngineCall::TargetEliminate,
+                                                         [&] { reinterpret_cast<Call2>(Global(DecompressDepth))(c_ctx, R<u64>(dsv + 0x30)); });
+                        leaf_decompress_compared.fetch_add(1, std::memory_order_relaxed);
+                        leaf_decompress_differs.fetch_add(same ? 0 : 1, std::memory_order_relaxed);
+                    } else {
+                        reinterpret_cast<Call2>(Global(DecompressDepth))(R<u64>(rd + 0x2d8), R<u64>(dsv + 0x30));
+                    }
                 }
                 if ((data_flags & 0x400) != 0) {
                     mask |= 1u << slot;
@@ -1091,6 +1333,22 @@ u64 PS4_SYSV_ABI ShadowAtlas(GuestHooks::MidContext* c) {
     Core::Vkb::Stream::TestTickCopy();         // stage 2 bound: a copy per tick of the tick outputs images read (test only, off)
     Core::TestDelay::XtickScene(true);
     Core::TestDelay::XCensusKind(extras ? 0 : -1);
+    // KILL EXPERIMENT only (TLG_TEST_SKIP_SCENE=N, off, never a default; 2026-12-11): RenderScene is not called at all, so the render thread does
+    // no scene walk and no draw preparation; BeginRecording (the tick's compute work and the physics query pass), RenderFrame's per-frame updates,
+    // the hand-off and the flip stay. Bounds the game simulation's own rate with the render thread's scene cost removed. Nothing is drawn, the
+    // overlay / UI items RenderScene would release keep their references (leak for the run's length), twin / extra frames do not apply.
+    // TLG_TEST_SKIP_SCENE=N: from RenderFrame tail N on (after the load: the title and loading screens still render).
+    static const u64 skip_scene_from = [] { const char* e = std::getenv("TLG_TEST_SKIP_SCENE"); return e != nullptr ? std::strtoull(e, nullptr, 10) : 0ull; }();
+    if (skip_scene_from != 0 && tail_frames.load(std::memory_order_relaxed) >= skip_scene_from) [[unlikely]] {
+        skip_scene_frames.fetch_add(1, std::memory_order_relaxed);
+        Core::TestDelay::XCensusKind(-1);
+        NativeRenderScene::SetDeferConsume(false);
+        NativeRenderScene::SetCollectConsume(false);
+        Core::TestDelay::XtickScene(false);
+        Core::TestDelay::XtickEnd();
+        tail_frames.fetch_add(1, std::memory_order_relaxed);
+        return Global(RenderFrameEnd);
+    }
     reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u32)>(Global(0x01c593d0))(rd, frame_data, main, rebuild_flag);
     Core::TestDelay::XCensusKind(-1);
     Core::TestDelay::NoteImage();
@@ -1130,7 +1388,7 @@ u64 PS4_SYSV_ABI ExtraFrames(GuestHooks::MidContext* c) {
     constexpr u64 RequestSlot = 0x0689ef00;
     const u64 device = c->r15;
     u32 done = 0;
-    while (done < max && R<u64>(Global(RequestSlot)) == 0) {
+    while (Core::TestDelay::FreezeSim() || (done < max && R<u64>(Global(RequestSlot)) == 0)) { // (freeze_sim: the same tick until cleared, test only)
         if (Core::NativePresenter::Pending() > 1) { // the presenter is behind: no frame piles up
             x_presenter_waits.fetch_add(1, std::memory_order_relaxed);
             std::this_thread::yield();
@@ -1156,7 +1414,7 @@ u64 PS4_SYSV_ABI ExtraFrames(GuestHooks::MidContext* c) {
         alignas(16) static u8 saved_rec[0xa60];
         alignas(16) static u8 saved_block[0x1140];
         bool refilled = false;
-        if (XCamOn() && x_main_ok && x_cam_cur.valid && x_cam_prev.valid && x_cam_cur.ns > x_cam_prev.ns) {
+        if (XCamOn() && !Core::TestDelay::FreezeSim() && x_main_ok && x_cam_cur.valid && x_cam_prev.valid && x_cam_cur.ns > x_cam_prev.ns) {
             const float tick = static_cast<float>(x_cam_cur.ns - x_cam_prev.ns);
             const float f = std::clamp(static_cast<float>(XNowNs() - x_cam_cur.ns) / tick, 0.0f, 1.0f);
             float m[16], p[4];
@@ -1225,6 +1483,8 @@ u64 PS4_SYSV_ABI ExtraFrames(GuestHooks::MidContext* c) {
             (made != 0 ? x_obj_runs : x_obj_none).fetch_add(1, std::memory_order_relaxed);
             x_obj_blocks.fetch_add(made, std::memory_order_relaxed);
         }
+        const bool frozen = Core::TestDelay::FreezeSim();
+        const u32 alloc_mark = frozen ? Core::NativeDraw::FrameAllocMark() : 0; // (freeze_sim test: rewound once this frame is done on the GPU)
         NativeRenderScene::SetExtraImage(true);
         NativeRenderScene::SetDeferConsume(true);
         Core::TestDelay::XCensusKind(1);
@@ -1250,6 +1510,15 @@ u64 PS4_SYSV_ABI ExtraFrames(GuestHooks::MidContext* c) {
         Core::Vkb::SubmitGraphics();
         Core::Vkb::Stream::Drain();
         restore(); // after the recorders: they read the view's guest memory when they record
+        if (frozen && alloc_mark != 0) {
+            Core::Vkb::Stream::Wait(Core::Vkb::Stream::LastValue()); // this frame's blocks are read by its GPU work: done before they are handed out again
+            Core::NativeDraw::FrameAllocRewind(alloc_mark);
+        }
+        if (frozen) {
+            // the tick's other per-frame command space (the async compute context's DCB) is not rewound: frozen frames are paced (~25 a second) so a test's
+            // dozen captures stay far below where it runs out (several thousand frames)
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        }
         if (Libraries::VkbVideoOut::TlgExtraPresent(index)) {
             x_presents.fetch_add(1, std::memory_order_relaxed);
         } else {
@@ -1285,9 +1554,19 @@ u64 PS4_SYSV_ABI AutoExposure(GuestHooks::MidContext* c) {
     const u64 holder = R<u64>(env + 0x48);
     const u64 ctx = R<u64>(rd + 0x2d8), vtable = R<u64>(ctx);
     const u64 staging = R<u64>(holder + 0x18);
-    reinterpret_cast<CopyFn>(R<u64>(vtable + 0x88))(ctx, staging, R<u64>(holder));
+    // freeze_sim (equivalence test only): the exposure of the first frozen frame is kept (re-rendering one tick feeds its own luminance back each frame: the picture drifts)
+    static bool frozen_have = false;
+    static u32 frozen_value = 0;
+    const bool frozen = Core::TestDelay::FreezeSim();
+    if (!frozen) {
+        frozen_have = false;
+    }
     u32 value;
-    if (reinterpret_cast<MapReadFn>(R<u64>(vtable + 0x90))(ctx, staging, 0, 1, 0, sp + 0x240) >= 0) {
+    if (frozen && frozen_have) {
+        value = frozen_value;
+        W<u32>(holder + 0x20, value);
+    } else if (reinterpret_cast<CopyFn>(R<u64>(vtable + 0x88))(ctx, staging, R<u64>(holder)),
+               reinterpret_cast<MapReadFn>(R<u64>(vtable + 0x90))(ctx, staging, 0, 1, 0, sp + 0x240) >= 0) {
         const u64 data = R<u64>(sp + 0x240);
         const u32 pitch = R<u32>(sp + 0x248);
         float sum = 0.0f;
@@ -1312,6 +1591,9 @@ u64 PS4_SYSV_ABI AutoExposure(GuestHooks::MidContext* c) {
     } else {
         value = R<u32>(holder + 0x20);
         exposure_map_failed.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (frozen && !frozen_have) {
+        frozen_value = value, frozen_have = true;
     }
     W<u32>(entity + 0x294, value);
     u32 keep = R<u32>(sp + 0x3c);
@@ -1350,7 +1632,38 @@ u64 PS4_SYSV_ABI RenderJobs(GuestHooks::MidContext* c) {
         for (u32 i = 0; i < count; ++i) {
             const u64 job = R<u64>(list + 8ull * i);
             if (R<u32>(job + 0x74) == kind) {
-                reinterpret_cast<JobFn>(R<u64>(R<u64>(job) + 0x30))(job, context, frame_data);
+                const u64 fn = R<u64>(R<u64>(job) + 0x30);
+                if (A4fCensusOn()) [[unlikely]] {
+                    const u64 vtable = GhidraOf(R<u64>(job));
+                    const u64 frame = job_frames.load(std::memory_order_relaxed);
+                    const char* scope = nullptr;
+                    {
+                        std::scoped_lock census_lock{a4f_mutex};
+                        A4fClass& k = a4f_classes[{vtable, kind}];
+                        if (k.scope.empty()) {
+                            k.fn = GhidraOf(fn), k.kind = kind;
+                            k.scope = fmt::format("a4f:{:#010x}:{}", vtable, kind);
+                        }
+                        if (k.last_frame != frame) {
+                            k.last_frame = frame, k.this_frame = 0, ++k.frames;
+                        }
+                        k.max_per_frame = std::max(k.max_per_frame, ++k.this_frame);
+                        ++k.calls;
+                        scope = k.scope.c_str();
+                    }
+                    const auto t0 = std::chrono::steady_clock::now();
+                    {
+                        const Core::Vkb::WorkCensus::Scope work_scope{scope};
+                        if (!A4fJob(job, context, frame_data, fn)) {
+                            reinterpret_cast<JobFn>(fn)(job, context, frame_data);
+                        }
+                    }
+                    const u64 ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+                    std::scoped_lock census_lock{a4f_mutex};
+                    a4f_classes[{vtable, kind}].ns += ns;
+                } else if (!A4fJob(job, context, frame_data, fn)) {
+                    reinterpret_cast<JobFn>(fn)(job, context, frame_data);
+                }
                 ++counts[kind];
             }
         }
@@ -1441,6 +1754,10 @@ u64 PS4_SYSV_ABI MotionHistory(GuestHooks::MidContext* c) {
     return Global(MotionHistoryEnd);
 }
 
+u32 SpotNativeLeaves() {
+    return t_spot_native_leaves;
+}
+
 nlohmann::json Report() {
     return {{"legacy", LegacyOn()},
             {"a4a_light_records", {{"frames", light_frames.load()}, {"records", light_records.load()}, {"map_failed", light_map_failed.load()}}},
@@ -1450,11 +1767,16 @@ nlohmann::json Report() {
             {"a4j_env_ping_pong", {{"frames", env_frames.load()}}},
             {"a4i_compute_list", {{"frames", list_frames.load()}, {"entries", list_entries.load()}, {"engine_frames", list_engine_frames.load()},
                                   {"missing_texture", list_missing_texture.load()}}},
+            {"a4h_c8_native_leaves", {{"clear_native_engine", {leaf_clear_native.load(), leaf_clear_engine.load()}},
+                                      {"decompress_native", leaf_decompress_native.load()},
+                                      {"verify_clear_compared_differs", {leaf_clear_compared.load(), leaf_clear_differs.load()}},
+                                      {"verify_decompress_compared_differs", {leaf_decompress_compared.load(), leaf_decompress_differs.load()}}}},
             {"a4h_shadow_atlas", {{"frames", atlas_frames.load()}, {"new_views", atlas_new_views.load()}, {"cached_views", atlas_cached_views.load()},
                                   {"z_passes", atlas_zpasses.load()}, {"border_quads", atlas_border_quads.load()}, {"atlas_full", atlas_full.load()}}},
             {"a4g_auto_exposure", {{"frames", exposure_frames.load()}, {"map_failed", exposure_map_failed.load()}, {"no_entity", exposure_no_entity.load()},
                                    {"last_value", [] { const u32 v = exposure_last.load(); float f; std::memcpy(&f, &v, 4); return f; }()}}},
-            {"a4f_render_jobs", {{"frames", job_frames.load()}, {"async", jobs_async.load()}, {"graphics", jobs_graphics.load()}}},
+            {"a4f_render_jobs", {{"frames", job_frames.load()}, {"async", jobs_async.load()}, {"graphics", jobs_graphics.load()}, {"census_on", A4fCensusOn()}, {"c8_port", A4fPortReport()},
+                                 {"classes", A4fCensusReport()}}},
             {"a4e_view_scan", {{"frames", scan_frames.load()}, {"without_main_view", scan_without_main.load()}, {"secondary_views", scan_secondary.load()},
                                {"resolution_changes", scan_resolution_changes.load()}}},
             {"a4d_dynamic_resources", {{"frames", dynamic_frames.load()}, {"updates", dynamic_updates.load()}}},
@@ -1464,6 +1786,7 @@ nlohmann::json Report() {
                               {"display_failed", target_display_failed.load()}, {"env_missing", env_missing.load()}}},
             {"rest_labels", {{"before_jobs", label_a.load()}, {"after_exposure", label_b.load()}, {"instance_runs", instance_runs.load()}}},
             {"rest_tail_render_scene", tail_frames.load()},
+            {"test_skip_scene_frames", skip_scene_frames.load()},
             {"extra_frames", {{"presents", x_presents.load()}, {"present_failed", x_present_failed.load()}, {"gaps_used", x_gaps_used.load()}, {"gaps_empty", x_gaps_empty.load()}, {"presenter_waits", x_presenter_waits.load()}, {"last_index", x_last_index.load()}, {"camera_refills", x_cam_refills.load()}, {"camera_cuts", x_cam_cuts.load()}, {"camera_no_view", x_cam_no_view.load()}, {"camera_frac_milli_sum", x_cam_frac_milli.load()}, {"object_refill_frames", x_obj_runs.load()}, {"object_blocks", x_obj_blocks.load()}, {"object_none", x_obj_none.load()}}}};
 }
 

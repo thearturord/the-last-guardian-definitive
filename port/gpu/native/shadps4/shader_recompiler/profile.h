@@ -57,6 +57,9 @@ struct Profile {
     bool supports_shader_stencil_export{};
     /// tlg C9: graphics shaders read their guest buffers through the global indexed table (descriptor arrays) instead of push descriptors
     bool indexed_resources{};
+    /// tlg GPU-driven shadows G1 (TLG_VKB_GPU_SHADOWS): the draw's row base comes from the draw (gl_BaseInstance, the indirect command's firstInstance) instead of the
+    /// push data; the vertex stage passes it to the pixel stage as a flat varying (RowBaseLocation); the instance id is InstanceIndex - BaseInstance
+    bool row_base_from_draw{}; ///< (stored under salt 2; the recipe builder translates salt 2 with it, StageProfile)
     /// tlg issue 75 (TLG_VKB_READS_OUT_OF_BRANCH): pixel shaders read textures with automatic level choice before a per-pixel branch, not inside it
     bool reads_out_of_branch{};
     /// tlg look option (Extras "Realistic tree shade", TLG_LEAF_AO): ambient light inside tree crowns; bit k = material entry k, 0 = the pass

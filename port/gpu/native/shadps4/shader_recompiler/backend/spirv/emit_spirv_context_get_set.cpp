@@ -216,6 +216,9 @@ Id EmitGetAttributeU32(EmitContext& ctx, IR::Attribute attr, u32 comp) {
     case IR::Attribute::VertexId:
         return ctx.OpLoad(ctx.U32[1], ctx.vertex_index);
     case IR::Attribute::InstanceId:
+        if (ctx.profile.row_base_from_draw && Sirit::ValidId(ctx.base_instance)) { // tlg G1: firstInstance carries the row base
+            return ctx.OpISub(ctx.U32[1], ctx.OpLoad(ctx.U32[1], ctx.instance_id), ctx.OpLoad(ctx.U32[1], ctx.base_instance));
+        }
         return ctx.OpLoad(ctx.U32[1], ctx.instance_id);
     case IR::Attribute::BaseVertex:
         return ctx.OpLoad(ctx.U32[1], ctx.base_vertex);

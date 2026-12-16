@@ -38,6 +38,8 @@
 #include "native/native_renderdoc.h" // VKB: TLG_RENDERDOC
 #include "native/native_hooks.h" // VKB
 #include "native/native_debug_server.h" // VKB
+#include <nlohmann/json.hpp> // VKB: /quit
+#include "native/native_c8_graph.h" // VKB: C8 rev3 r3g5 H4 (Graph::Teardown at the orderly exit)
 #include "native/native_dev_keys.h" // VKB
 #include "native/shadps4/core/guest_heap.h" // VKB
 #include "native/shadps4/core/libraries/gnmdriver/gnmdriver.h" // VKB
@@ -282,6 +284,13 @@ bool TlgHdrStartup() {
 }
 
 extern "C" void tlggpu_flush_cache(void) {
+    if (Core::C8::Graph::On()) { // C8 rev3 r3g5 H4: every exit path comes here once (window close, the quit fallback, LoadExec after a quit)
+        static std::atomic<bool> torn_down{false};
+        if (!torn_down.exchange(true)) {
+            const u32 held = Core::C8::Graph::Teardown(); // unstarted units cancelled, GPU-finished ones released
+            std::printf("C8: graph teardown at exit, %u unit(s) still held (GPU work not completed)\n", held);
+        }
+    }
     Vulkan::ShaderRecipe::ReportBuilds(); // TLG_SHADER_PREBUILD / TLG_SHADER_BUILD_STATS
     const char* env = std::getenv("TLG_CACHE_FLUSH_ON_EXIT");
     static const bool enabled = !(env && env[0] == '0');
@@ -376,6 +385,18 @@ extern "C" int tlggpu_init(const TlgGpuConfig* config) {
     // VKB: the debug server (development; TLG_DEBUG_SERVER_PORT, JSON endpoints, native/native_debug_server.cpp)
     if (const char* port = std::getenv("TLG_DEBUG_SERVER_PORT"); port && std::atoi(port) > 0) {
         Core::DebugServer::Start(static_cast<u16>(std::atoi(port)));
+        // C8 rev3 r3g6: an orderly exit from a script (the same path as Ctrl+X: the game's quit once no load runs, then LoadExec ends the process
+        // through tlggpu_flush_cache, where the C8 graph teardown line is printed; the 10 s fallback ends it through the same function)
+        Core::DebugServer::Register("/quit", "Requests the orderly quit (as Ctrl+X): the game's own quit once no load is running; ?confirm=1 required",
+                                    [](const Core::DebugServer::Params& params) -> nlohmann::json {
+                                        const auto it = params.find("confirm");
+                                        if (it == params.end() || it->second != "1") {
+                                            return {{"error", "add ?confirm=1"}};
+                                        }
+                                        const bool already = TlgQuit::Requested();
+                                        TlgQuit::Request("debug endpoint /quit");
+                                        return {{"requested", true}, {"already_requested", already}};
+                                    });
     }
     const std::string title = config->title ? config->title : "The Last Guardian";
     const s32 width = config->width, height = config->height;
