@@ -6323,6 +6323,14 @@ inline void NoteNativeLock() {
 bool VariantWritesShared(const Variant& v) {
     return FlatStage(v.vs) || (v.has_ps && FlatStage(v.ps));
 }
+/// r3m4 (TLG_C8_PORT_LOCKFREE=1, default off). Audit of a port draw with a non-flat variant: Submit / DecodeFromDesc touch only thread-local memos
+/// (t_targets, t_decoded, t_probe), atomics, the host ring (its own lock, per-thread pins, generation checks), Stream::Enqueue (already called without the
+/// mutex by W2), the variant (immutable after creation; its stage Info is owned per variant and written only by a flat stage) and the PortDraw (immutable).
+bool PortLockFreeOn() {
+    static const bool on = [] { const char* e = std::getenv("TLG_C8_PORT_LOCKFREE"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+std::atomic<u64> c_port_probe_lock_free{0};
 std::atomic<u64> c_native_cache_hits{0}, c_native_cache_misses{0}, c_native_cache_verify{0}, c_native_cache_verify_diff{0};
 bool NativeLeanVerify() {
     static const bool on = [] { const char* e = std::getenv("TLG_C8_NATIVE_LEAN_VERIFY"); return e != nullptr && e[0] == '1'; }();
@@ -6589,7 +6597,7 @@ nlohmann::json PortReport() {
             {"variant_gone", c_port_variant_gone.load(std::memory_order_relaxed)}, {"refused_at_resolve", refused},
             {"object_cache_hits", c_port_cache_hits.load(std::memory_order_relaxed)}, {"object_recopied", c_port_cache_recopied.load(std::memory_order_relaxed)},
             {"elements_hits", c_port_elements_hits.load(std::memory_order_relaxed)}, {"resolve_tsc", ResolveTscReport()}, {"variant_hits", c_port_variant_hits.load(std::memory_order_relaxed)},
-            {"variant_misses", c_port_variant_misses.load(std::memory_order_relaxed)}, {"sampler_gen_only_accepted", c_port_sampler_gen_only.load(std::memory_order_relaxed)}, {"flat_stages_resolved", c_port_flat_resolved.load(std::memory_order_relaxed)}, {"flat_stages_bound", c_port_flat_bound.load(std::memory_order_relaxed)}, {"draws_without_graphics_mutex", c_port_lock_free.load(std::memory_order_relaxed)}, {"reuse", PortReuseReport()}};
+            {"variant_misses", c_port_variant_misses.load(std::memory_order_relaxed)}, {"sampler_gen_only_accepted", c_port_sampler_gen_only.load(std::memory_order_relaxed)}, {"flat_stages_resolved", c_port_flat_resolved.load(std::memory_order_relaxed)}, {"flat_stages_bound", c_port_flat_bound.load(std::memory_order_relaxed)}, {"draws_without_graphics_mutex", c_port_lock_free.load(std::memory_order_relaxed)}, {"probes_without_graphics_mutex", c_port_probe_lock_free.load(std::memory_order_relaxed)}, {"reuse", PortReuseReport()}};
 }
 nlohmann::json NativePathReport() {
     nlohmann::json all = nlohmann::json::object(), worker = nlohmann::json::object();
@@ -7464,8 +7472,7 @@ DrawResult DrawNativeExImpl(const DrawDesc& desc, const Site& site) {
     std::unique_lock lock{mutex, std::defer_lock}; // as the captured path: Submit may touch variant-shared stage state
     // r3m4 (TLG_C8_PORT_LOCKFREE=1, default off; from r3g15's draft): a port draw's variant was found at publication (no variant map access here), and a
     // variant without a flat stage has no variant-shared state for Submit to write (the W2 path's rule, DrawNativeLean): such a draw takes no graphics mutex
-    static const bool port_lockfree = [] { const char* e = std::getenv("TLG_C8_PORT_LOCKFREE"); return e != nullptr && e[0] == '1'; }();
-    const bool need_lock = !port_lockfree || port == nullptr || port->variant == nullptr || VariantWritesShared(*static_cast<const Variant*>(port->variant));
+    const bool need_lock = !PortLockFreeOn() || port == nullptr || port->variant == nullptr || VariantWritesShared(*static_cast<const Variant*>(port->variant));
     if (need_lock) {
         const UnitTimer timer{BP::DrawLock}; // r3g7
         lock.lock();
@@ -7526,8 +7533,13 @@ bool DrawNative(const DrawDesc& desc, Site site) {
 bool CanDrawNative(const DrawDesc& desc, NativeWhy* why) {
     const ReadSite read_site{RS::CanDraw}; // r3g5 H1
     if (const PortDraw* port = PortHandlesOn() ? desc.port.get() : nullptr; port != nullptr) { // r3g8: the publication's handles
-        std::scoped_lock lock{mutex};
-        NoteNativeLock();
+        std::unique_lock lock{mutex, std::defer_lock};
+        if (!PortLockFreeOn() || port->variant == nullptr || VariantWritesShared(*static_cast<const Variant*>(port->variant))) {
+            lock.lock();
+            NoteNativeLock();
+        } else {
+            c_port_probe_lock_free.fetch_add(1, std::memory_order_relaxed);
+        }
         const PortScope port_scope{port};
         const ForgetNative forget{t_probe};
         const Variant* v = static_cast<const Variant*>(port->variant);
