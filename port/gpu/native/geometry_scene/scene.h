@@ -18,6 +18,7 @@ constexpr u32 NoProgram = ~0u;
 struct BodyRec {
     static constexpr Kind RecordKind = Kind::Instance;
     InstanceRec placed;
+    u64 rank{}; ///< when the world learned of it: decides between bodies at one distance, the same way for as long as they live
     Mat44 world{}, previous_world{}; ///< row vectors: p' = p * world
     u32 placement{};     ///< how its programs place a vertex (object + 0x50)
     u32 shade{};         ///< skinned only (object + 0x160)

@@ -6,7 +6,15 @@
 #include "geometry_live/facts.h"
 
 namespace Core::GeometryLive {
-/// The cull's end, scene locked: the camera's selection facts and the bodies of category 0
+/// All of one frame that the scene knows, in one look behind the batches, scene locked: the heads of all bodies, then the rest of those the camera will draw
+/// (geometry::live::MarkSeen). What the cull used is still there then, unchanged (held over every captured frame). `f` keeps its storage from frame to frame.
+/// Empty, or why the frame cannot be read
+std::optional<render::Refusal> ReadFrame(u64 scene, u64 cull_view, u64 frame_view, geometry::live::Facts& f, u32& seen);
+/// The GPU's cull may have stepped the clusters' rings since: the clusters as the pass finds them. False: one of them is another than the plan's
+struct RingNow { u64 cluster{}; geometry::live::BufferFact records{}, previous{}; };
+bool ReadRings(const std::map<u64, geometry::live::ClusterFact>& planned, std::vector<RingNow>& out);
+
+/// The same in the game's own three moments, for all bodies (the capture and its replay). The cull's end, scene locked: the camera's selection facts and the bodies of category 0
 void ReadAtCull(u64 scene, u64 cull_view, geometry::live::Facts& out);
 /// Behind the batches, scene locked: the drawing camera, the shown bodies' places, models, programs, and surfaces as published for this frame (the game goes on
 /// to the next version of a material's constants while the pass is drawn: a later look finds that, or half of it)

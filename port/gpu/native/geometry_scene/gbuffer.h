@@ -11,10 +11,21 @@ inline constexpr Code NoCamera{"no_camera"}, SpecialEntry{"special_entry"}, NoPr
 }
 enum class Verdict : u8 { Selected, NotShown, Masked, Inactive, Excluded, SkinNotReady, OutsideFrustum, Occluded, Count };
 const char* VerdictName(Verdict v);
-struct Seen { Key body{}; float distance2{}; };
+struct Seen { Key body{}; float distance2{}; u64 rank{}; };
 struct Selection {
-    std::vector<Seen> bodies; ///< near first; bodies at one distance in the registry's order, the same every frame
+    std::vector<Seen> bodies; ///< near first; bodies at one distance in the order the world learned of them, the same every frame
     std::array<u32, static_cast<std::size_t>(Verdict::Count)> verdicts{};
+};
+/// The rule for one body, for whoever needs to know before the scene is sealed (an importer that reads only what will be drawn). Empty: no usable view
+class Eye {
+public:
+    static std::optional<Eye> Of(const Camera& camera);
+    /// Count: its facts are broken (`why`)
+    [[nodiscard]] Verdict Judge(const InstanceRec& body, const char*& why) const;
+
+private:
+    const Camera* camera_{};
+    std::array<Plane, 6> planes_{};
 };
 /// The camera's bodies of one category
 Result<Selection> Select(const SceneFrame& frame, const Camera& camera, u32 category);

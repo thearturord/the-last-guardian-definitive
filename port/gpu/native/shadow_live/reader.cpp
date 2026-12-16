@@ -126,20 +126,23 @@ void Prefetch(u64 at) {
 void PrefetchObject(u64 o) {
     for (const u32 at : {0x28u, 0x68u, 0xa8u, 0xe8u, 0x18cu}) Prefetch(o + at);
 }
-void ReadViewHeads(u64 scene, u64 w, ViewFacts& out) {
-    out.occluders.clear();
-    ReadLightView(w, out);
+void ReadHeads(u64 scene, const std::function<void(u32)>& size, const std::function<ObjectFact&(u32)>& at) {
     const u32 n = R<u32>(scene + 0x90);
     const u64 list = R<u64>(scene + 0x88);
-    out.objects.resize(n);
+    size(n);
     // the objects lie apart in memory: most of the time here is waiting for them. Two are asked for ahead, then their components (a prefetch never faults)
     for (u32 i = 0; i < n; ++i) {
         if (i + 12 < n) PrefetchObject(R<u64>(list + 8ull * (i + 12)));
         if (i + 6 < n) {
-            if (const u64 d = R<u64>(R<u64>(list + 8ull * (i + 6)) + 0x28); d != 0) for (const u32 at : {0x24u, 0x170u, 0x1b0u, 0x21cu}) Prefetch(d + at);
+            if (const u64 d = R<u64>(R<u64>(list + 8ull * (i + 6)) + 0x28); d != 0) for (const u32 to : {0x24u, 0x170u, 0x1b0u, 0x21cu}) Prefetch(d + to);
         }
-        ReadObjectHead(R<u64>(list + 8ull * i), out.objects[i]);
+        ReadObjectHead(R<u64>(list + 8ull * i), at(i));
     }
+}
+void ReadViewHeads(u64 scene, u64 w, ViewFacts& out) {
+    out.occluders.clear();
+    ReadLightView(w, out);
+    ReadHeads(scene, [&](u32 n) { out.objects.resize(n); }, [&](u32 i) -> ObjectFact& { return out.objects[i]; });
 }
 std::vector<u64> ReadEngineSelection(u64 w) {
     std::vector<u64> v(std::min(R<u32>(w + 0x1b8), 65536u));

@@ -9,6 +9,8 @@ void ReadObjectHead(u64 object, shadow::live::ObjectFact& out);
 void ReadSections(u64 object, shadow::live::ObjectFact& out);
 /// False: the object is not the one the head was read from any more (its component, model or group was replaced)
 bool SameObject(const shadow::live::ObjectFact& head);
+/// The heads of every object of category 0, in the engine's order: `size` is told how many, `at` gives the place of each
+void ReadHeads(u64 scene, const std::function<void(u32)>& size, const std::function<shadow::live::ObjectFact&(u32)>& at);
 /// ReadView with object heads only; the vectors of `out` are reused
 void ReadViewHeads(u64 scene, u64 light_view, shadow::live::ViewFacts& out);
 /// Asks the cache for what a head is read from (never faults)

@@ -8,7 +8,7 @@
 #include <optional>
 #include <vector>
 #include "shadow_scene/depth_planner.h"
-#include "render_core/resources.h"
+#include "render_core/importer.h"
 #include "shadow_scene/visibility.h"
 
 namespace shadow::live {
@@ -130,16 +130,13 @@ public:
 private:
     struct Object { Key instance{}, mesh{}; ObjectFact fact; ModelFact model; bool has_model{}; u64 seen{}; };
     struct Material { Key key{}; MaterialFact fact; float second_reference{}; u32 sampler{}; };
-    struct Range { u64 address{}, bytes{}; bool operator==(const Range&) const = default; };
-    struct RangeHash { std::size_t operator()(const Range& r) const { return static_cast<std::size_t>((r.address ^ r.bytes * 0x9e3779b97f4a7c15ull) * 0xff51afd7ed558ccdull >> 17); } };
     std::optional<Refusal> Edit(const ViewFacts& facts, FrameStamp stamp);
     std::unique_ptr<shadow::live::Scene> scene_;
     std::unordered_map<u64, Object> objects_;
     std::vector<Object*> order_; ///< by the last Sync's object index
     std::unordered_map<u64, Material> materials_;
-    std::unordered_map<u64, Key> groups_, textures_;
-    std::unordered_map<Range, Key, RangeHash> ranges_;
-    u64 next_image_{3};
+    std::unordered_map<u64, Key> groups_;
+    ResourceNames names_;
     Edits edits_;
 };
 ViewRequest RequestOf(const ViewFacts& facts, const Scene& scene);

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // The G-buffer of every captured frame, drawn again without the game.
-//   gbuffer DATASET [--cpu] [--frames A-B] [--near-first]
+//   gbuffer DATASET [--cpu] [--frames A-B] [--import]
 // Oracle: the game's own draws, as its backend bound them, through our encoder. They must give the game's targets bit for bit: only then does the capture hold
 // everything the pass reads, and only then is a difference of our own plan the plan's.
 // Ours: the capture's memory at its own addresses -> geometry_live/reader -> facts -> scene -> our selection and plan. Held against the game's draws one by
@@ -94,7 +94,7 @@ public:
     [[nodiscard]] Catalogue Numbers() const {
         std::map<std::tuple<ProgramName, bool, bool>, u32> by;
         for (u32 n = 0; n < programs.size(); ++n) if (Unknown(n).empty() && programs[n]["depth_format"] == TargetDepth && (programs[n]["colors"].empty() || programs[n]["colors"].size() == ColourTargets)) by.try_emplace({Name(n), programs[n]["indirect"], !programs[n]["colors"].empty()}, n);
-        return [by](const ProgramName& p, bool instanced, bool coloured) { const auto it = by.find({p, instanced, coloured}); return it != by.end() ? it->second : NoProgram; };
+        return {[by](const ProgramName& p, bool instanced, bool coloured) { const auto it = by.find({p, instanced, coloured}); return it != by.end() ? it->second : NoProgram; }, 1};
     }
 
 private:
@@ -420,7 +420,8 @@ void Compare(const std::string& pass, const std::string& at, const Pass& ours, c
 }
 
 // ----- the frame as our reader saw it
-struct Reading { Facts facts; std::map<u64, SurfaceFact> later; /* the surfaces as they are behind the pass */ std::vector<u64> selection; std::array<u64, 16> samplers{}; std::string missing; bool whole{}; };
+struct Reading { Facts facts, lean; /* what the live reader takes: one look behind the batches, details of seen bodies only */ std::vector<Core::GeometryLive::RingNow> rings; bool same_clusters{}; std::optional<Refusal> unread;
+                 std::map<u64, SurfaceFact> later; /* the surfaces as they are behind the pass */ std::vector<u64> selection; std::array<u64, 16> samplers{}; std::string missing; bool whole{}; };
 void Read(const dataset::Set& set, replay::Mapped& memory, std::map<u64, Reading>& out) {
     std::map<u64, std::pair<const dataset::Frame*, int>> at;
     for (const dataset::Frame& f : set.passes) {
@@ -440,8 +441,12 @@ void Read(const dataset::Set& set, replay::Mapped& memory, std::map<u64, Reading
                 r.facts.frame = it->second.first->Number() + 1;
                 ReadAtCull(line["scene"], line["view"], r.facts);
                 r.selection = Core::ShadowLive::ReadEngineSelection(line["view"]);
-            } else if (it->second.second == 1) ReadAtBatches(line["frame_view"], r.facts);
-            else {
+            } else if (it->second.second == 1) {
+                ReadAtBatches(line["frame_view"], r.facts);
+                u32 seen = 0;
+                r.lean.frame = r.facts.frame, r.unread = ReadFrame(line["scene"], line["view"], line["frame_view"], r.lean, seen);
+            } else {
+                r.same_clusters = ReadRings(r.lean.clusters, r.rings);
                 ReadAtPass(r.facts), r.samplers = ReadSamplers(line["rd"]), r.whole = true;
                 Facts again = r.facts;
                 again.surfaces.clear(), again.models.clear(), ReadAtBatches(line["frame_view"], again);
@@ -509,6 +514,99 @@ struct Ours {
         }
         return p;
     }
+};
+/// A pass in names that outlive an import: two imports of one frame must give the same text, whatever keys their records have
+std::vector<std::string> Spelled(const Pass& p, const Scene& s, const std::map<Key, BufferFact>& stepped = {}) {
+    const auto range = [&](const Key& k) {
+        if (!k.valid()) return std::string{"-"};
+        const auto it = stepped.find(k);
+        const BufferFact& b = it != stepped.end() ? it->second : s.buffers.at(k);
+        return Hex(b.address) + "+" + Hex(b.bytes);
+    };
+    std::vector<std::string> all;
+    for (const Packet& x : p.packets) {
+        std::string t = Hex(s.bodies.at(x.instance)) + "/" + std::to_string(x.section) + " p" + std::to_string(x.program) + " r" + std::to_string(int(x.raster.cull)) + "," + std::to_string(x.raster.stencil_reference) + "," + std::to_string(x.raster.stencil_write) +
+                        " i" + range(x.indices) + " " + std::to_string(x.first_index) + "+" + std::to_string(x.index_count) + " a" + range(x.args) + "@" + std::to_string(x.args_offset);
+        for (u32 i = 0; i < x.buffer_count; ++i) {
+            const Bound& b = p.buffers[x.buffers_at + i];
+            t += b.from == Bound::From::Nothing ? " -" : b.from == Bound::From::Resource ? " " + range(b.resource) : " =" + std::string{reinterpret_cast<const char*>(p.Bytes(b.block).data()), p.Bytes(b.block).size()};
+        }
+        for (u32 i = 0; i < x.image_count; ++i) t += " v" + Hex(s.textures.at(p.images[x.images_at + i]));
+        for (u32 i = 0; i < x.sampler_count; ++i) t += " s" + std::to_string(p.samplers[x.samplers_at + i]);
+        all.push_back(std::move(t));
+    }
+    return all;
+}
+/// The persistent scene over the captured frames: after every edit its plan must be, draw for draw and byte for byte, the plan of a scene made from nothing
+struct Persistent {
+    Mirror mirror;
+    std::map<std::string, std::vector<double>> ms;
+    static double Ms(std::chrono::steady_clock::time_point t) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); }
+    static std::optional<Passes> PlanOf(const Scene& s, const Camera& c, std::span<const ProgramRec> records, std::string& why) {
+        auto seen = Select(s.frame, c, 0);
+        if (!ok(seen)) return why = std::get<Refusal>(seen).detail, std::nullopt;
+        auto p = Plan(s.frame, c, std::get<Selection>(seen), records, s.targets);
+        if (!ok(p)) return why = std::string{CodeName(std::get<Refusal>(p).code)} + " " + std::get<Refusal>(p).detail, std::nullopt;
+        return std::move(std::get<Passes>(p));
+    }
+    /// `rings`: the clusters as the pass finds them, for facts read before it
+    void Step(const std::string& what, const std::string& at, const Facts& lean, const Facts& whole, const std::vector<Core::GeometryLive::RingNow>& rings, std::span<const ProgramRec> records, const Catalogue& numbers, u32 width, u32 height) {
+        std::string why;
+        const auto t = std::chrono::steady_clock::now();
+        const auto bad = mirror.Sync(lean, numbers, width, height);
+        ms[what].push_back(Ms(t));
+        if (!g_totals.Check("persistent: " + what + ": edited", !bad, at + (bad ? ": " + bad->detail : ""))) return;
+        std::map<Key, BufferFact> stepped;
+        for (const auto& r : rings) if (const auto* k = mirror.RingOf(r.cluster); k != nullptr) stepped[k->records] = r.records, stepped[k->previous] = r.previous;
+        Scene fresh;
+        if (!g_totals.Check("persistent: " + what + ": from nothing beside it", !Import(whole, numbers, width, height, fresh), at)) return;
+        const auto ours = PlanOf(mirror.Get(), lean.camera, records, why), its = PlanOf(fresh, whole.camera, records, why);
+        if (!g_totals.Check("persistent: " + what + ": both planned", ours && its, at + ": " + why)) return;
+        const bool same = Spelled(ours->depth, mirror.Get(), stepped) == Spelled(its->depth, fresh) && Spelled(ours->colour, mirror.Get(), stepped) == Spelled(its->colour, fresh);
+        g_totals.Check("persistent: " + what + ": the plan of a scene made from nothing, every draw, binding and constant", same, at);
+        const auto& e = mirror.Last();
+        std::printf("%s persistent (%s): %zu + %zu draws; edited %u bodies, %u models, %u surfaces, %u clusters, %u resources, removed %u; %.3f ms\n", at.c_str(), what.c_str(), ours->depth.packets.size(), ours->colour.packets.size(), e.bodies, e.models, e.surfaces, e.clusters,
+                    e.resources, e.removed, ms[what].back());
+    }
+    void Over(const std::map<u64, Reading>& readings, std::span<const ProgramRec> records, const Catalogue& numbers, u32 width, u32 height) {
+        u64 frame = 0;
+        std::vector<const Reading*> all;
+        for (const auto& [n, r] : readings) {
+            const std::string at = "frame " + std::to_string(n);
+            if (!g_totals.Check("persistent: one look behind the batches reads the frame", !r.unread && r.same_clusters, at)) continue;
+            Step("frame after frame", at, r.lean, r.facts, r.rings, records, numbers, width, height);
+            all.push_back(&r), frame = std::max(frame, r.facts.frame);
+        }
+        // the captured frames in a wild order, while bodies leave the world and others come back at the list's end: what the cave does not do by itself
+        std::vector<u64> gone;
+        std::set<u64> out_now;
+        for (std::size_t i = 0; i < all.size() * 2; ++i) {
+            const Reading& r = *all[i * 5 % all.size()];
+            Facts lean = r.lean, whole = r.facts;
+            lean.frame = whole.frame = ++frame;
+            for (std::size_t k = i * 13 % 37; k < whole.bodies.size(); k += 37) if (const u64 id = whole.bodies[k].object.id; out_now.insert(id).second) gone.push_back(id);
+            std::vector<u64> back;
+            while (gone.size() > 60) back.push_back(gone.front()), out_now.erase(gone.front()), returned_.push_back(gone.front()), gone.erase(gone.begin());
+            for (Facts* f : {&lean, &whole}) {
+                std::vector<BodyFact> kept;
+                std::map<u64, const BodyFact*> late;
+                const std::set<u64> moved{returned_.begin(), returned_.end()};
+                for (const BodyFact& b : f->bodies) if (moved.contains(b.object.id)) late[b.object.id] = &b; else if (!out_now.contains(b.object.id)) kept.push_back(b);
+                for (std::size_t k = 0; k < returned_.size(); ++k) // (its last return counts)
+                    if (!out_now.contains(returned_[k]) && std::find(returned_.begin() + static_cast<std::ptrdiff_t>(k) + 1, returned_.end(), returned_[k]) == returned_.end()) kept.push_back(*late.at(returned_[k]));
+                f->bodies = std::move(kept);
+            }
+            Step("bodies come and go", "step " + std::to_string(i), lean, whole, r.rings, records, numbers, width, height);
+        }
+        for (const auto& [k, v] : ms) {
+            auto s = v;
+            std::sort(s.begin(), s.end());
+            std::printf("cost: persistent import, %s: median %.3f ms, first %.3f ms, worst %.3f ms\n", k.c_str(), s[s.size() / 2], v.front(), s.back());
+        }
+    }
+
+private:
+    std::vector<u64> returned_;
 };
 /// What the frame costs one core of this machine, best of five, and what a better order would save (nothing is judged by it)
 struct Cost {
@@ -613,12 +711,14 @@ void Controls(const dataset::Set& set, const dataset::Frame& f, const Library& l
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 1 << 16);
-    if (argc < 2) return std::puts("gbuffer DATASET [--cpu] [--frames A-B]"), 2;
+    if (argc < 2) return std::puts("gbuffer DATASET [--cpu] [--frames A-B] [--import]"), 2;
     headless::Pick pick = headless::Pick::Gpu;
     u64 first = 0, last = ~0ull;
+    bool only_import = false; // (the persistent scene's checks alone: seconds)
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--cpu") pick = headless::Pick::Cpu;
+        if (a == "--import") only_import = true;
+        else if (a == "--cpu") pick = headless::Pick::Cpu;
         else if (a == "--frames" && i + 1 < argc) { if (std::sscanf(argv[++i], "%lu-%lu", &first, &last) < 1) return 2; }
         else return std::printf("unknown: %s\n", a.c_str()), 2;
     }
@@ -637,6 +737,11 @@ int main(int argc, char** argv) {
     if (const std::string why = memory.Reserve(ranges); !why.empty()) return std::printf("FAIL %s\n", why.c_str()), 1;
     std::map<u64, Reading> readings;
     Read(set, memory, readings);
+    {
+        const auto v = Device::Views(set.passes.front().line["snapshots"]["before"]);
+        Persistent{}.Over(readings, records, catalogue, (*v[0])["size"][0], (*v[0])["size"][1]);
+    }
+    if (only_import) std::fflush(stdout), std::_Exit(g_totals.Failed() == 0 ? 0 : 1);
     u64 draws = 0, late_total = 0;
     bool controls = true;
     Cost cost;

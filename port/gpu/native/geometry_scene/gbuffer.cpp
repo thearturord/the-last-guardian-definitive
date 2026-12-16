@@ -8,34 +8,41 @@ const char* VerdictName(Verdict v) {
     static constexpr const char* n[] = {"selected", "not_shown", "masked", "inactive", "excluded", "skin_not_ready", "outside_frustum", "occluded"};
     return v < Verdict::Count ? n[static_cast<u8>(v)] : "?";
 }
+std::optional<Eye> Eye::Of(const Camera& camera) {
+    Eye e;
+    e.camera_ = &camera;
+    if (!Finite(camera.cull_eye) || !Finite(camera.cull_clip) || !cull::Frustum(camera.cull_clip, e.planes_)) return std::nullopt;
+    return e;
+}
+Verdict Eye::Judge(const InstanceRec& o, const char*& why) const {
+    if (o.state_low == 0) return Verdict::NotShown;
+    if ((o.flags & 0x101) != 0) return Verdict::Masked;
+    if (!o.component_present || !o.component_active) return Verdict::Inactive;
+    if ((o.flags & 0x400) != 0) return Verdict::Excluded; // (kept out of the camera's views)
+    if (!o.component_bypass && o.state_high == 1 && !o.skin_bounds_ready) return Verdict::SkinNotReady;
+    const bool tested = !o.component_bypass && !(o.state_high == 1 && o.skin_force_once) && (o.flags & 0x101000) == 0 && !o.instance_group;
+    if (!tested) return Verdict::Selected;
+    if (!Finite(o.bounds)) return why = "bounds", Verdict::Count;
+    if (cull::OutsideAny(planes_, o.bounds)) return Verdict::OutsideFrustum;
+    if (!camera_->occluders.empty() && !Finite(o.occluder_w)) return why = "occluder weight", Verdict::Count;
+    for (const OccluderVolume& x : camera_->occluders) if (cull::OccludedBy(x, o.bounds, o.occluder_w)) return Verdict::Occluded;
+    return Verdict::Selected;
+}
 Result<Selection> Select(const SceneFrame& frame, const Camera& camera, u32 category) {
-    std::array<Plane, 6> planes{};
-    if (!Finite(camera.cull_eye) || !Finite(camera.cull_clip) || !cull::Frustum(camera.cull_clip, planes)) return Refusal{code::NoCamera, {}, "no usable view"};
+    const auto eye = Eye::Of(camera);
+    if (!eye) return Refusal{code::NoCamera, {}, "no usable view"};
     Selection out;
     std::optional<Refusal> bad;
     frame.ForEach<BodyRec>([&](Key k, const BodyRec& b) {
-        const InstanceRec& o = b.placed;
-        if (bad || (o.categories >> category & 1u) == 0) return;
-        const Verdict v = [&] {
-            if (o.state_low == 0) return Verdict::NotShown;
-            if ((o.flags & 0x101) != 0) return Verdict::Masked;
-            if (!o.component_present || !o.component_active) return Verdict::Inactive;
-            if ((o.flags & 0x400) != 0) return Verdict::Excluded; // (kept out of the camera's views)
-            if (!o.component_bypass && o.state_high == 1 && !o.skin_bounds_ready) return Verdict::SkinNotReady;
-            const bool tested = !o.component_bypass && !(o.state_high == 1 && o.skin_force_once) && (o.flags & 0x101000) == 0 && !o.instance_group;
-            if (!tested) return Verdict::Selected;
-            if (!Finite(o.bounds)) return bad = Refusal{Code::InvalidRecord, k, "bounds"}, Verdict::Count;
-            if (cull::OutsideAny(planes, o.bounds)) return Verdict::OutsideFrustum;
-            if (!camera.occluders.empty() && !Finite(o.occluder_w)) return bad = Refusal{Code::InvalidRecord, k, "occluder weight"}, Verdict::Count;
-            for (const OccluderVolume& x : camera.occluders) if (cull::OccludedBy(x, o.bounds, o.occluder_w)) return Verdict::Occluded;
-            return Verdict::Selected;
-        }();
-        if (v == Verdict::Count) return;
+        if (bad || (b.placed.categories >> category & 1u) == 0) return;
+        const char* why = nullptr;
+        const Verdict v = eye->Judge(b.placed, why);
+        if (v == Verdict::Count) { bad = Refusal{Code::InvalidRecord, k, why}; return; }
         ++out.verdicts[static_cast<u8>(v)];
-        if (v == Verdict::Selected) out.bodies.push_back({k, cull::CentreDistanceSquared(o.bounds, camera.cull_eye)});
+        if (v == Verdict::Selected) out.bodies.push_back({k, cull::CentreDistanceSquared(b.placed.bounds, camera.cull_eye), b.rank});
     });
     if (bad) return *bad;
-    std::sort(out.bodies.begin(), out.bodies.end(), [](const Seen& a, const Seen& b) { return a.distance2 != b.distance2 ? a.distance2 < b.distance2 : a.body < b.body; });
+    std::sort(out.bodies.begin(), out.bodies.end(), [](const Seen& a, const Seen& b) { return a.distance2 != b.distance2 ? a.distance2 < b.distance2 : a.rank != b.rank ? a.rank < b.rank : a.body < b.body; });
     return out;
 }
 

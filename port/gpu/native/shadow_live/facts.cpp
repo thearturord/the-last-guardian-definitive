@@ -90,11 +90,11 @@ bool SameMesh(const ObjectFact& a, const ObjectFact& b) {
 std::optional<Refusal> Mirror::Sync(const ViewFacts& v) {
     edits_ = {};
     // names are only ever added while the scene lives (a buffer or texture nobody reads any more costs a record): it starts again before that grows large
-    if (scene_ != nullptr && (ranges_.size() > 16384 || textures_.size() > 8192 || materials_.size() > 8192 || groups_.size() > 4096)) scene_.reset(), edits_.resets = 1;
+    if (scene_ != nullptr && (names_.Buffers() > 16384 || names_.Images() > 8192 || materials_.size() > 8192 || groups_.size() > 4096)) scene_.reset(), edits_.resets = 1;
     const FrameStamp stamp{1, v.frame, v.frame};
     if (scene_ == nullptr) {
         scene_ = std::make_unique<shadow::live::Scene>();
-        objects_.clear(), order_.clear(), materials_.clear(), groups_.clear(), textures_.clear(), ranges_.clear();
+        objects_.clear(), order_.clear(), materials_.clear(), groups_.clear(), names_ = {};
     }
     scene_->snap = {}; // (the last frame's pages are written in place once nobody else holds them)
     const auto bad = Edit(v, stamp);
@@ -104,39 +104,18 @@ std::optional<Refusal> Mirror::Sync(const ViewFacts& v) {
 std::optional<Refusal> Mirror::Edit(const ViewFacts& v, FrameStamp stamp) {
     shadow::live::Scene& out = *scene_;
     out.table.Restamp(stamp);
-    std::optional<Refusal> bad;
-    const auto make = [&](auto record) {
-        auto k = out.store.Create(std::move(record));
-        if (ok(k)) return std::get<Key>(k);
-        if (!bad) bad = std::get<Refusal>(k);
-        return Key{};
-    };
-    const auto put = [&](Key& k, auto record) { // created once, edited after
-        if (!k.valid()) k = make(std::move(record));
-        else if (auto no = out.store.Update(k, std::move(record)); no && !bad) bad = *no;
-    };
-    const auto publish = [&](Key k, u64 allocation, u64 base, u64 bytes, bool image) {
-        ++edits_.resources;
-        out.table.Set({k, 1, 1, std::make_shared<const Backing>(Backing{allocation, base, bytes, 1}), Readiness::Ready, 0, image, Provenance::EngineImport});
-    };
-    // one resource per distinct range; the game's memory is one allocation
+    Editor edit{out.store, Provenance::EngineImport};
+    const auto put = [&](Key& k, auto record) { edit.Put(k, std::move(record)); };
+    bool fresh = false;
     const auto buffer = [&](const BufferFact& b) {
-        if (b.address == 0 || b.bytes == 0) return Key{};
-        const auto [it, fresh] = ranges_.try_emplace({b.address, b.bytes});
-        if (fresh) {
-            it->second = make(ResourceRec{b.bytes, Provenance::EngineImport});
-            publish(it->second, 2, b.address, b.bytes, false), out.buffers[it->second] = b;
-        }
-        return it->second;
+        const Key k = names_.Buffer(edit, out.table, b.address, b.bytes, fresh);
+        if (fresh) out.buffers[k] = b, ++edits_.resources;
+        return k;
     };
     const auto texture = [&](u64 view) {
-        if (view == 0) return Key{};
-        const auto [it, fresh] = textures_.try_emplace(view);
-        if (fresh) {
-            it->second = make(ResourceRec{1, Provenance::EngineImport});
-            publish(it->second, next_image_++, 0, 1, true), out.textures[it->second] = view;
-        }
-        return it->second;
+        const Key k = names_.Image(edit, out.table, view, fresh);
+        if (fresh) out.textures[k] = view, ++edits_.resources;
+        return k;
     };
     for (const auto& [id, m] : v.materials) {
         Material& e = materials_[id];
@@ -213,7 +192,7 @@ std::optional<Refusal> Mirror::Edit(const ViewFacts& v, FrameStamp stamp) {
                 if (!g.valid()) {
                     GroupRec unread;
                     unread.provenance = Provenance::EngineImport;
-                    g = make(unread);
+                    g = edit.Make(unread);
                 }
                 r.group = g;
             }
@@ -247,10 +226,10 @@ std::optional<Refusal> Mirror::Edit(const ViewFacts& v, FrameStamp stamp) {
     constexpr u32 size = 2048;
     if (!out.atlas.valid()) {
         constexpr u64 bytes = u64{size} * size * 4;
-        out.atlas = make(ResourceRec{bytes, Provenance::PassOutput});
-        publish(out.atlas, 1, 0, bytes, true); // (an allocation of its own: it shares nothing with what is read)
+        out.atlas = edit.Make(ResourceRec{bytes, Provenance::PassOutput});
+        out.table.Set({out.atlas, 1, 1, std::make_shared<const Backing>(Backing{1, 0, bytes, 1}), Readiness::Ready, 0, true, Provenance::EngineImport}), ++edits_.resources; // (an allocation of its own: it shares nothing with what is read)
     }
-    if (bad) return bad;
+    if (edit.Bad()) return edit.Bad();
     auto sealed = out.store.Seal(stamp);
     if (!ok(sealed)) return std::get<Refusal>(sealed);
     out.snap = std::get<Snapshot>(std::move(sealed));

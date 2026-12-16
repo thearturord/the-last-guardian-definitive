@@ -108,9 +108,32 @@ ClusterFact ReadCluster(u64 group) {
 }
 } // namespace
 
-void ReadAtCull(u64 scene, u64 v, Facts& out) {
-    Camera& c = out.camera;
+namespace {
+void ReadCullCamera(u64 v, Camera& c) {
     c.cull_clip = Floats<16>(v + 0x10), c.cull_eye = Floats<3>(v + 0x150), c.occluders = ShadowLive::ReadOccluders(v);
+}
+} // namespace
+std::optional<Refusal> ReadFrame(u64 scene, u64 cull_view, u64 frame_view, Facts& f, u32& seen) {
+    f.models.clear(), f.surfaces.clear(), f.clusters.clear();
+    ReadCullCamera(cull_view, f.camera);
+    ShadowLive::ReadHeads(scene, [&](u32 n) { f.bodies.resize(n); }, [&](u32 i) -> ObjectFact& { return f.bodies[i].object; });
+    if (auto bad = MarkSeen(f, seen)) return bad;
+    for (BodyFact& b : f.bodies) if (b.object.detailed) ShadowLive::ReadSections(b.object.id, b.object);
+    ReadAtBatches(frame_view, f), ReadAtPass(f);
+    return std::nullopt;
+}
+bool ReadRings(const std::map<u64, ClusterFact>& planned, std::vector<RingNow>& out) {
+    out.clear();
+    for (const auto& [id, then] : planned) {
+        ClusterFact now = ReadCluster(id);
+        out.push_back({id, now.records, now.previous_records});
+        now.records = then.records, now.previous_records = then.previous_records;
+        if (!(now == then)) return false;
+    }
+    return true;
+}
+void ReadAtCull(u64 scene, u64 v, Facts& out) {
+    ReadCullCamera(v, out.camera);
     const u32 n = R<u32>(scene + 0x90);
     for (u32 i = 0; i < n; ++i) {
         BodyFact b;
@@ -123,6 +146,7 @@ void ReadAtBatches(u64 v, Facts& f) {
     c.view = Floats<16>(v), c.clip = Floats<16>(v + 0x40), c.projection = Floats<16>(v + 0x80), c.previous_clip = Floats<16>(v + 0xc0);
     c.eye = Floats<4>(v + 0x140), c.forward = Floats<4>(v + 0x2a0), c.previous_eye = Floats<4>(v + 0x130), c.previous_back = Floats<4>(v + 0x120);
     c.flags = R<u32>(v + 0xa40);
+    c.has_grid = c.has_sun = false, f.list_owner.reset();
     if (const u64 g = R<u64>(v + 0x458); g != 0) c.has_grid = true, c.grid_origin = Floats<3>(g + 0x120), c.grid_scale = R<float>(g + 0x100);
     if (const u64 s = R<u64>(v + 0x448); s != 0) {
         const u64 w = R<u64>(s + 0x2d0);
@@ -133,7 +157,8 @@ void ReadAtBatches(u64 v, Facts& f) {
     const auto model = [&](u64 id) { if (id != 0 && !f.models.contains(id)) f.models[id] = ReadModel(id); };
     for (BodyFact& b : f.bodies) {
         ObjectFact& o = b.object;
-        b.programs.resize(o.sections.size());
+        if (!o.detailed) continue;
+        b.programs.assign(o.sections.size(), {}), b.previous_pose = 0;
         if (!o.component || o.state_low == 0) continue;
         const u64 d = R<u64>(o.id + 0x28);
         o.world = Floats<16>(d + 0x190), b.previous_world = Floats<16>(d + 0x1d0);
@@ -146,7 +171,7 @@ void ReadAtBatches(u64 v, Facts& f) {
 }
 void ReadAtPass(Facts& f) {
     for (const BodyFact& b : f.bodies) {
-        if (!b.object.component || b.object.state_low == 0) continue;
+        if (!b.object.detailed || !b.object.component || b.object.state_low == 0) continue;
         if (const u64 g = b.object.group; g != 0 && !f.clusters.contains(g)) f.clusters[g] = ReadCluster(g);
     }
 }

@@ -2,6 +2,7 @@
 // reader: the game's objects -> shadow_live/facts.h. Read only; every call must run under NativeDraw::GuardedCall. The one place of the shadow scene that
 // follows engine pointers. The layouts: shadow_scene/SOURCES.md, "live reader".
 #pragma once
+#include <functional>
 #include "common/types.h"
 #include "shadow_live/facts.h"
 
