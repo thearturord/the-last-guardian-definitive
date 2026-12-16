@@ -9,7 +9,7 @@
 
 namespace shadow {
 
-enum class Stage : u8 { Index, Vertex, DepthTarget };
+enum class Stage : u8 { Index, Vertex, DepthTarget, Indirect, Pixel };
 struct Use {
     Key resource{};
     u64 content{}, storage{};

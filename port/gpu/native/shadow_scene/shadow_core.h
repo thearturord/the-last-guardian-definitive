@@ -17,7 +17,7 @@ using u64 = std::uint64_t;
 
 /// A typed registry identity: the load epoch it was made in, a dense index and the generation of that index (bumped at reuse). All three must
 /// match for a key to name a live record; an index reused after removal has another generation; a world reset moves the epoch.
-enum class Kind : u8 { Instance, Mesh, Material, Light, Resource, Count };
+enum class Kind : u8 { Instance, Mesh, Material, Light, Resource, Group, Count };
 struct Key {
     u64 epoch{};
     u32 index{}, generation{};
@@ -46,7 +46,8 @@ enum class Code : u8 {
     DeadHandle, WrongEpoch, WrongKind, InvalidRecord, StaleSeal, NoRetireProof,
     // selection / planning
     Stale, NoView, CachedLight, BorderLight, NotSlotZero, InvalidLight, InvalidBounds, UnprovenFeature, MissingMesh, MissingMaterial,
-    SkinBoundsUnpublished, OccluderInputMissing, CutoutUnimplemented, SkinnedUnimplemented, IndirectUnimplemented, InstanceSourceUnimplemented,
+    SkinBoundsUnpublished, OccluderInputMissing, CutoutInputMissing, PoseUnpublished, MissingGroup, GroupRuleUnproven, GroupShapeUnimplemented,
+    GroupListUnpublished, CustomShaderUnimplemented, InstanceSourceUnimplemented,
     UnknownMaterialMode, InvalidRange,
     // resources / graph
     NoTarget, TargetMismatch, MissingProducer, PendingWriter, StorageRenamedWithoutLease, RangeOutOfLease, AliasConflict,

@@ -18,6 +18,12 @@ u32 SurfaceKind(u32 code, u32 sub) {
     default: return 0;
     }
 }
+bool InstanceOutside(const std::array<Plane, 6>& planes, const Vec3& c, float radius) {
+    for (const Plane& p : planes) {
+        if ((p.n[2] * c[2] + (p.n[1] * c[1] + (p.n[0] * c[0] + p.d))) > 1.f + radius) return true;
+    }
+    return false;
+}
 std::array<float, 16> ClipFromObject(const Mat44& c, const Mat34& w) {
     std::array<float, 16> out{};
     for (std::size_t row = 0; row < 4; ++row) {
@@ -48,6 +54,7 @@ std::optional<Refusal> CheckTarget(const Snapshot& snap, const Selection& sel, c
     }
     for (const RasterState& r : t.depth.raster) {
         if (r.cull == CullMode::Unknown || !Finite(r.bias_constant) || !Finite(r.bias_slope)) return Refusal{Code::UnprovenFeature, t.atlas, "raster state not imported"};
+        if (r.cull != CullMode::None && t.depth.front == FrontFace::Unknown) return Refusal{Code::UnprovenFeature, t.atlas, "culling without a known front face"};
     }
     if (t.lists == ListMode::Unknown) return Refusal{Code::UnprovenFeature, t.atlas, "which primitives the view files into its shadow list is not known"};
     return std::nullopt;
@@ -56,13 +63,15 @@ std::optional<Refusal> CheckTarget(const Snapshot& snap, const Selection& sel, c
 
 namespace {
 /// One casting section's packet, or why it cannot be drawn (everything it needs must be known)
-Result<Packet> SectionPacket(const InstanceRec& o, Key k, const MeshRec& mesh, u32 s, const MaterialRec& mat, const TargetLease& target, const LightRec& light) {
+Result<Packet> SectionPacket(const Snapshot& snap, const InstanceRec& o, Key k, const MeshRec& mesh, u32 s, const MaterialRec& mat, const LightRec& light) {
     const Section& sec = mesh.sections[s];
     const auto refuse = [&](Code c, const char* what) { return Refusal{c, k, what}; };
-    if (o.instance_group) return refuse(Code::IndirectUnimplemented, "instance group (GPU-made arguments)");
-    if (o.state_high == 1 || mesh.skinned) return refuse(Code::SkinnedUnimplemented, "posed vertices come from a compute pass");
-    if (mat.alpha == AlphaMode::Cutout) return refuse(Code::CutoutUnimplemented, "alpha-tested section");
-    if (mat.alpha != AlphaMode::Opaque) return refuse(Code::UnknownMaterialMode, "section neither opaque nor cutout");
+    if (mat.program == VertexProgram::Unknown) return refuse(Code::UnprovenFeature, "which vertex program the material uses is not known");
+    if (mat.program == VertexProgram::Custom) return refuse(Code::CustomShaderUnimplemented, "the material's own depth shader");
+    const bool cutout = mat.alpha == AlphaMode::Cutout;
+    if (!cutout && mat.alpha != AlphaMode::Opaque) return refuse(Code::UnknownMaterialMode, "section neither opaque nor cutout");
+    if ((o.state_high == 1) != mesh.skinned) return refuse(Code::PoseUnpublished, "a skinned object without a pose, or a pose on an object that has none");
+    if (mesh.skinned && mesh.pose_frame != snap.Stamp().frame) return refuse(Code::PoseUnpublished, "no pose published for this frame");
     if (!mesh.render_data) return refuse(Code::MissingMesh, "render data not made yet");
     if (mesh.position != PositionFormat::Float3 || mesh.index_bytes != 2 || sec.topology != Topology::TriangleList) {
         return refuse(Code::UnprovenFeature, "vertex format, index size or topology");
@@ -74,14 +83,38 @@ Result<Packet> SectionPacket(const InstanceRec& o, Key k, const MeshRec& mesh, u
     p.raster = (mat.flags & 0x2e) != 0 ? 1 : 0;
     const float det = Determinant(o.world);
     if (!Finite(o.world) || !Finite(det) || det == 0.f) return refuse(Code::InvalidRecord, "singular or non-finite transform");
-    if (det < 0.f && target.depth.raster[p.raster].cull != CullMode::None) {
-        return refuse(Code::UnprovenFeature, "mirrored transform with face culling (the winding rule is not proven)");
-    }
     p.topology = sec.topology, p.first_index = sec.first_index, p.index_count = sec.index_count, p.base_vertex = sec.base_vertex;
     p.index_buffer = mesh.index_buffer, p.vertex_buffer = mesh.vertex_buffer;
     p.index_bytes = mesh.index_bytes, p.vertex_stride = mesh.vertex_stride, p.position_offset = mesh.position_offset, p.position = mesh.position;
     p.clip_from_object = policy::ClipFromObject(light.clip_from_world, o.world);
     if (!Finite(p.clip_from_object)) return refuse(Code::InvalidRecord, "non-finite constants");
+    if (cutout) {
+        const AlphaTest& a = mat.alpha_test;
+        if (!mat.alpha_texture.valid() || a.sampler == 0 || !Finite(a.reference) || !Finite(a.uv_transform)) return refuse(Code::CutoutInputMissing, "alpha texture, sampler, reference or uv transform");
+        if (mesh.uv_offset == ~0u || mesh.vertex_stride < 8 || mesh.uv_offset > mesh.vertex_stride - 8) return refuse(Code::CutoutInputMissing, "uv stream");
+        p.uv_offset = mesh.uv_offset, p.alpha_texture = mat.alpha_texture, p.alpha_test = a;
+    }
+    p.variant = cutout ? DepthVariant::Cutout : DepthVariant::RigidOpaque;
+    if (o.instance_group) {
+        const GroupRec* g = snap.Get<GroupRec>(o.group);
+        if (g == nullptr) return refuse(Code::MissingGroup, "the group's instances are not in this frame");
+        if (g->rule == GroupRule::Unknown) return refuse(Code::GroupRuleUnproven, "which instances the engine keeps is not known");
+        if (g->shape == GroupShape::Unknown) return refuse(Code::GroupRuleUnproven, "whether its vertices are bent is not known");
+        if (g->shape == GroupShape::Swing) return refuse(Code::GroupShapeUnimplemented, "fur / swing vertices");
+        if (mesh.sections.size() > 1 && !g->sections_share_instances) return refuse(Code::GroupRuleUnproven, "how many instances each further section draws is not known");
+        if (!g->records.valid()) return refuse(Code::MissingGroup, "no instance records");
+        p.variant = cutout ? DepthVariant::GroupCutout : DepthVariant::GroupOpaque;
+        p.instances = g->instances, p.records = g->records;
+        if (g->rule == GroupRule::Sphere) {
+            p.source = DrawSource::AllInstances;
+        } else {
+            if (!g->list.valid() || !g->args.valid() || g->pass > 8 || g->list_frame != snap.Stamp().frame) {
+                return refuse(Code::GroupListUnpublished, "the facing cull's list for this pass and frame");
+            }
+            p.source = DrawSource::ProducerList, p.list = g->list, p.args = g->args;
+            p.args_offset = (u64{s} * 9 + g->pass) * 0x18;
+        }
+    }
     return p;
 }
 /// The one implementation. `collect` null: the first refusal ends the view (Describe). Set: each refusal is appended and the planner goes on with
@@ -139,7 +172,11 @@ Result<Pass> DescribeImpl(const Snapshot& snap, const Selection& sel, const Targ
                 out.skipped.push_back({k, s, Skip::MaterialNeverDrawn});
                 continue;
             }
-            if ((mat->flags & 0x800) != 0) {
+            if ((mat->flags & 0x800) != 0 && !target.view_bits) {
+                if (!refused(Refusal{Code::UnprovenFeature, k, "a 0x800 material in a view whose byte + 0xa40 is not known"})) return *first;
+                continue;
+            }
+            if ((mat->flags & 0x800) != 0 && (*target.view_bits & 0xc) != 0) {
                 out.skipped.push_back({k, s, Skip::MaterialNotInLightViews});
                 continue;
             }
@@ -147,11 +184,12 @@ Result<Pass> DescribeImpl(const Snapshot& snap, const Selection& sel, const Targ
                 out.skipped.push_back({k, s, Skip::SurfaceKind});
                 continue;
             }
-            auto packet = SectionPacket(*o, k, *mesh, s, *mat, target, *light);
+            auto packet = SectionPacket(snap, *o, k, *mesh, s, *mat, *light);
             if (!ok(packet)) {
                 if (!refused(std::get<Refusal>(std::move(packet)))) return *first;
                 continue;
             }
+            if (const Packet& p = std::get<Packet>(packet); p.source == DrawSource::AllInstances && p.instances == 0) continue; // (an empty group draws nothing)
             out.packets.push_back(std::get<Packet>(std::move(packet)));
         }
     }
@@ -165,8 +203,8 @@ Result<Audit> AuditView(const Snapshot& snap, const Selection& sel, const Target
     Audit a;
     auto pass = DescribeImpl(snap, sel, target, &a.blockers);
     if (!ok(pass)) return std::get<Refusal>(std::move(pass));
-    a.packets = std::get<Pass>(pass).packets.size();
     a.skipped = std::get<Pass>(pass).skipped.size();
+    a.planned = std::move(std::get<Pass>(pass).packets);
     return a;
 }
 } // namespace shadow

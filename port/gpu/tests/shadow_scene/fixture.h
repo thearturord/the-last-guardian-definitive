@@ -46,7 +46,7 @@ struct World {
     World() {
         ib = Ok(store.Create(ResourceRec{4096, Provenance::Asset}));
         vb = Ok(store.Create(ResourceRec{65536, Provenance::Asset}));
-        opaque = Ok(store.Create(MaterialRec{AlphaMode::Opaque, {}, 0, 0, 0, Provenance::Asset}));
+        opaque = Ok(store.Create(MaterialRec{AlphaMode::Opaque, {}, 0, 0, 0, Provenance::Asset, VertexProgram::SharedDepth}));
         MeshRec m;
         m.render_data = true, m.index_buffer = ib, m.vertex_buffer = vb, m.vertex_stride = 12, m.position = PositionFormat::Float3;
         m.sections = {{Topology::TriangleList, 0, 36, 0, opaque}};
@@ -83,8 +83,9 @@ struct World {
         TargetLease t;
         t.stamp = s.Stamp(), t.light = light, t.atlas = atlas, t.slot = 0, t.size = 2048;
         t.depth.compare = CompareOp::LessEqual, t.depth.provenance = Provenance::Fixture;
+        t.depth.front = FrontFace::Clockwise;
         t.depth.raster = {RasterState{CullMode::Back, 0.f, 0.f}, RasterState{CullMode::None, 0.f, 0.f}};
-        t.lists = ListMode::Split, t.provenance = Provenance::Fixture;
+        t.view_bits = 4, t.lists = ListMode::Split, t.provenance = Provenance::Fixture;
         return t;
     }
     static ResourceState State(Key k, u64 allocation, u64 bytes, bool image = false) {

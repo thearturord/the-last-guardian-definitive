@@ -23,7 +23,7 @@ void Sections() {
     // one object, several primitives in mesh order; nearest object first; every packet names its own range and material
     World w;
     MeshRec m = *w.store.Peek<MeshRec>(w.mesh);
-    const auto material = [&](u32 code, u32 sub, u32 flags, AlphaMode a = AlphaMode::Opaque) { return Ok(w.store.Create(MaterialRec{a, {}, code, sub, flags, Provenance::Asset})); };
+    const auto material = [&](u32 code, u32 sub, u32 flags, AlphaMode a = AlphaMode::Opaque) { return Ok(w.store.Create(MaterialRec{a, {}, code, sub, flags, Provenance::Asset, VertexProgram::SharedDepth})); };
     const Key never = material(0, 0, 0x200), not_light = material(0, 0, 0x800), glass = material(2, 0, 0), second = material(0, 0, 0x2), blend_skipped = material(3, 0, 0, AlphaMode::Blend);
     m.sections = {{Topology::TriangleList, 0, 36, 0, w.opaque}, {Topology::TriangleList, 36, 6, 4, never}, {Topology::TriangleList, 42, 6, 4, not_light},
                   {Topology::TriangleList, 48, 6, 4, glass},    {Topology::TriangleList, 54, 12, -2, second}, {Topology::TriangleList, 66, 3, 0, blend_skipped}};
@@ -65,11 +65,11 @@ void Refusals() {
     using A = MaterialRec;
     CHECK(PlanCode({}) == Code::Count);
     // features without an implementation: named, and only when the object would cast
-    CHECK(PlanCode([](W&, O&, M&, A& a) { a.alpha = AlphaMode::Cutout; }) == Code::CutoutUnimplemented);
+    CHECK(PlanCode([](W&, O&, M&, A& a) { a.alpha = AlphaMode::Cutout; }) == Code::CutoutInputMissing);
     CHECK(PlanCode([](W&, O&, M&, A& a) { a.alpha = AlphaMode::Unknown; }) == Code::UnknownMaterialMode);
-    CHECK(PlanCode([](W&, O&, M& m, A&) { m.skinned = true; }) == Code::SkinnedUnimplemented);
-    CHECK(PlanCode([](W&, O& o, M&, A&) { o.state_high = 1, o.skin_bounds_ready = true, o.bounds_frame = 1; }) == Code::SkinnedUnimplemented);
-    CHECK(PlanCode([](W&, O& o, M&, A&) { o.instance_group = true; }) == Code::IndirectUnimplemented);
+    CHECK(PlanCode([](W&, O&, M& m, A&) { m.skinned = true; }) == Code::PoseUnpublished);
+    CHECK(PlanCode([](W&, O& o, M&, A&) { o.state_high = 1, o.skin_bounds_ready = true, o.bounds_frame = 1; }) == Code::PoseUnpublished);
+    CHECK(PlanCode([](W&, O& o, M&, A&) { o.instance_group = true; }) == Code::MissingGroup);
     CHECK(PlanCode([](W&, O& o, M&, A&) { o.has_instance_source = true; }) == Code::InstanceSourceUnimplemented);
     CHECK(PlanCode([](W&, O& o, M&, A& a) { o.instance_group = true, a.flags = 0x800; }) == Code::Count); // excluded before it needs the feature
     CHECK(PlanCode([](W&, O& o, M&, A&) { o.flags = 0x20, o.has_instance_source = true; }) == Code::Count);
@@ -87,8 +87,9 @@ void Refusals() {
     CHECK(PlanCode([](W& w, O&, M& m, A&) { m.sections[0].material = Key{1, 99, 1, Kind::Material}, (void)w; }) == Code::MissingMaterial);
     CHECK(PlanCode([](W&, O& o, M&, A&) { o.mesh.generation = 7; }) == Code::MissingMesh);
     CHECK(PlanCode([](W&, O& o, M&, A&) { o.world = {}; }) == Code::InvalidRecord);
-    CHECK(PlanCode([](W&, O& o, M&, A&) { o.world[0] = -1.f; }) == Code::UnprovenFeature);                         // mirrored, back faces culled
-    CHECK(PlanCode([](W&, O& o, M&, A& a) { o.world[0] = -1.f, a.flags = 0x2; }) == Code::Count);                  // mirrored, not culled
+    CHECK(PlanCode([](W&, O& o, M&, A&) { o.world[0] = -1.f; }) == Code::Count); // mirrored: the pass's one winding rule applies to it as to any other
+    CHECK(PlanCode({}, [](TargetLease& t) { t.depth.front = FrontFace::Unknown; }) == Code::UnprovenFeature);
+    CHECK(PlanCode({}, [](TargetLease& t) { t.depth.front = FrontFace::Unknown, t.depth.raster[0].cull = CullMode::None; }) == Code::Count);
     // the target lease
     CHECK(PlanCode({}, [](TargetLease& t) { t.slot = 1; }) == Code::NotSlotZero);
     CHECK(PlanCode({}, [](TargetLease& t) { t.cached = true; }) == Code::CachedLight);

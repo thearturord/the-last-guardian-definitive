@@ -39,6 +39,16 @@ Result<Schedule> Compile(Pass pass, const ResourceTable& table, const CompileOpt
         if (auto bad = use(p.index_buffer, Stage::Index, u64{p.first_index} * p.index_bytes, u64{p.index_count} * p.index_bytes, false)) return *bad;
         const ResourceState* v = table.Find(p.vertex_buffer); // (which vertices the indices name is not known here: the whole buffer)
         if (auto bad = use(p.vertex_buffer, Stage::Vertex, 0, v != nullptr && v->lease != nullptr ? v->lease->bytes : 0, false)) return *bad;
+        if (p.source != DrawSource::Single) {
+            if (auto bad = use(p.records, Stage::Vertex, 0, u64{p.instances} * GroupRec::RecordBytes, false)) return *bad;
+        }
+        if (p.source == DrawSource::ProducerList) {
+            if (auto bad = use(p.list, Stage::Vertex, 0, u64{p.instances} * 4, false)) return *bad;
+            if (auto bad = use(p.args, Stage::Indirect, p.args_offset, 20, false)) return *bad;
+        }
+        if (p.alpha_texture.valid()) {
+            if (auto bad = use(p.alpha_texture, Stage::Pixel, 0, 0, true)) return *bad;
+        }
     }
     // aliasing: nothing else may share the storage the pass clears and writes (a sibling slot, or a buffer it reads)
     const Use& target = out->uses.front();

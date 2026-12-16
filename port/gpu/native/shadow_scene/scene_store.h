@@ -25,22 +25,35 @@ struct Section {
 };
 enum class PositionFormat : u8 { Unknown, Float3 };
 struct MeshRec {
-    bool skinned{};     ///< its vertices come from a pose (compute skinning output)
+    bool skinned{};     ///< vertex_buffer is a pose: the frame's skinning output (same vertex layout: the depth shader has no skinning variant)
+    u64 pose_frame{};   ///< skinned: the frame its producer published that pose for
     bool render_data{}; ///< its render data exists (model + 0x38; the engine makes it at first use: absent = refused, never made here)
     Key index_buffer{}, vertex_buffer{};
     u32 index_bytes{2}; ///< 2 (16-bit) is the only supported size
     u32 vertex_stride{}, position_offset{};
+    u32 uv_offset{~0u}; ///< two floats (cutout sections only); ~0 = not supplied
     PositionFormat position{PositionFormat::Unknown};
     std::vector<Section> sections; ///< the object's primitive list (object + 0x68), in order
     Provenance provenance{Provenance::Unknown};
+};
+/// The vertex program the engine draws the material's depth with. Custom (made from the material's own shader) may move vertices: not made here.
+enum class VertexProgram : u8 { Unknown, SharedDepth, Custom };
+/// What an alpha-tested section samples: discarded where texture.a < reference, at uv * scale + offset (material constants + 0x34, + 0x10, + 0x18)
+struct AlphaTest {
+    float reference{std::numeric_limits<float>::quiet_NaN()};
+    std::array<float, 4> uv_transform{std::numeric_limits<float>::quiet_NaN(), 0, 0, 0}; ///< scale xy, offset xy
+    u32 sampler{}; ///< backend sampler identity, 0 = not supplied
+    bool operator==(const AlphaTest&) const = default;
 };
 struct MaterialRec {
     AlphaMode alpha{AlphaMode::Unknown};
     Key alpha_texture{};  ///< cutout only
     u32 surface_code{};   ///< material + 0x15c (which draw list it goes to: policy::SurfaceKind)
     u32 surface_sub{};    ///< material + 0x158 (splits surface code 2)
-    u32 flags{};          ///< material + 0xd4 (0x200 never drawn, 0x800 not in light views, 0x2e the second raster state)
+    u32 flags{};          ///< material + 0xd4 (0x1 alpha test, 0x200 never drawn, 0x800 not in views whose byte + 0xa40 has 0xc, 0x2e two-sided)
     Provenance provenance{Provenance::Unknown};
+    VertexProgram program{VertexProgram::Unknown};
+    AlphaTest alpha_test{}; ///< cutout only
 };
 /// One scene object as its producers published it (no per-frame visibility bit: selection is decided here)
 struct InstanceRec {
@@ -55,11 +68,30 @@ struct InstanceRec {
     u32 flags{};                     ///< object + 0x38
     bool component_present{}, component_active{}; ///< object + 0x28 != 0; component + 0x21c != 0
     bool component_bypass{};         ///< component + 0x24 bit 0x10: no frustum test
-    bool instance_group{};           ///< object + 0xa0 != 0: an instance group, culled and drawn indirectly by the GPU: no frustum test here
+    bool instance_group{};           ///< object + 0xa0 != 0: an instance group (its instances are selected one by one, not by this box): no frustum test here
+    Key group{};                     ///< its instances (GroupRec)
     bool skin_bounds_ready{};        ///< object + 0x18c != 0 (skinned path; else skipped)
     bool skin_force_once{};          ///< object + 0x188 sign bit: forced in once (the engine clears the bit: an inherited side effect)
     bool has_instance_source{};      ///< object + 0x98 whose + 0x38 is the object: instances and model from virtual calls
     bool material_override{};        ///< object + 0xa8 taken (flags bit 0x40 clear, its id equal to the model's)
+    Provenance provenance{Provenance::Unknown};
+};
+/// Which instances the engine's GPU cull keeps for a view pass. Sphere: the instance's sphere against the six planes, one unit of margin, nothing else
+/// (compute eb218825): leaving it out can only add geometry outside the view, so every instance may be drawn. SphereFacing: also drops instances
+/// whose surface normal faces away (a3c4525b): those would change the depth, so the kept list itself is needed.
+enum class GroupRule : u8 { Unknown, Sphere, SphereFacing };
+/// Rigid: position = instance matrix * (vertex * scale). Swing: the fur / swing variants also bend the vertex (not made here).
+enum class GroupShape : u8 { Unknown, Rigid, Swing };
+struct GroupRec {
+    static constexpr u32 RecordBytes = 128; ///< rows 0-2: world from instance (3 x 4); row 4: scale (x: xy, y: z); row 7 w: the sphere's radius
+    u32 instances{};
+    Key records{};                    ///< `instances` records
+    GroupRule rule{GroupRule::Unknown};
+    GroupShape shape{GroupShape::Unknown};
+    bool sections_share_instances{};  ///< every section draws the same instances (proven; only asked for groups of several sections)
+    Key list{}, args{};               ///< the engine's kept indices for this light pass (u32 each) and its indirect arguments: SphereFacing only
+    u64 list_frame{};                 ///< the frame they were published for
+    u32 pass{~0u};                    ///< this light's pass (0 .. 8): arguments at (section * 9 + pass) * 0x18
     Provenance provenance{Provenance::Unknown};
 };
 struct LightRec {
@@ -80,6 +112,7 @@ template <> struct KindOf<MeshRec> { static constexpr Kind value = Kind::Mesh; }
 template <> struct KindOf<MaterialRec> { static constexpr Kind value = Kind::Material; };
 template <> struct KindOf<LightRec> { static constexpr Kind value = Kind::Light; };
 template <> struct KindOf<ResourceRec> { static constexpr Kind value = Kind::Resource; };
+template <> struct KindOf<GroupRec> { static constexpr Kind value = Kind::Group; };
 
 /// A dense table of one record type in pages of 64 slots. A page shared with a sealed snapshot is copied before its first write.
 template <typename R>
@@ -132,6 +165,7 @@ struct SnapshotData {
     Frozen<MaterialRec> materials;
     Frozen<LightRec> lights;
     Frozen<ResourceRec> resources;
+    Frozen<GroupRec> groups;
     std::vector<Key> changed, removed; ///< since the previous seal (dirty set)
 };
 
@@ -172,6 +206,7 @@ private:
         else if constexpr (std::is_same_v<R, MeshRec>) return d_->meshes;
         else if constexpr (std::is_same_v<R, MaterialRec>) return d_->materials;
         else if constexpr (std::is_same_v<R, LightRec>) return d_->lights;
+        else if constexpr (std::is_same_v<R, GroupRec>) return d_->groups;
         else return d_->resources;
     }
     std::shared_ptr<const SnapshotData> d_;
@@ -240,6 +275,7 @@ private:
         else if constexpr (std::is_same_v<R, MeshRec>) return meshes_;
         else if constexpr (std::is_same_v<R, MaterialRec>) return materials_;
         else if constexpr (std::is_same_v<R, LightRec>) return lights_;
+        else if constexpr (std::is_same_v<R, GroupRec>) return groups_;
         else return resources_;
     }
     template <typename R>
@@ -256,6 +292,7 @@ private:
     Table<MaterialRec> materials_;
     Table<LightRec> lights_;
     Table<ResourceRec> resources_;
+    Table<GroupRec> groups_;
     std::vector<Key> changed_, removed_;
 };
 } // namespace shadow

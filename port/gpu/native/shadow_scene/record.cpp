@@ -5,7 +5,7 @@
 namespace shadow {
 namespace {
 std::string Name(const Key& k) {
-    static constexpr const char* kinds = "IMALR"; // instance, mesh, material, light, resource
+    static constexpr const char* kinds = "IMALRG"; // instance, mesh, material, light, resource, group
     const char c = k.kind < Kind::Count ? kinds[static_cast<std::size_t>(k.kind)] : '?';
     return std::string(1, c) + std::to_string(k.index) + "." + std::to_string(k.generation);
 }
@@ -17,7 +17,7 @@ std::string Num(float f) {
 struct Text {
     std::string operator()(const cmd::Wait& c) const { return "wait " + std::to_string(c.node); }
     std::string operator()(const cmd::Access& c) const {
-        static constexpr const char* stages[] = {"index", "vertex", "depth"};
+        static constexpr const char* stages[] = {"index", "vertex", "depth", "indirect", "pixel"};
         return std::string(c.write ? "write " : "read ") + Name(c.resource) + " v" + std::to_string(c.content) + " s" + std::to_string(c.storage) + " [" + std::to_string(c.offset) +
                "+" + std::to_string(c.bytes) + "] " + stages[static_cast<std::size_t>(c.stage)];
     }
@@ -30,8 +30,12 @@ struct Text {
     std::string operator()(const cmd::Pipeline& c) const {
         static constexpr const char* compare[] = {"?", "less", "less_equal", "other"};
         static constexpr const char* cull[] = {"?", "none", "back", "front"};
-        return std::string("pipeline rigid_opaque ") + compare[static_cast<std::size_t>(c.compare)] + " cull " + cull[static_cast<std::size_t>(c.cull)] + " bias " + Num(c.bias_constant) +
-               " " + Num(c.bias_slope) + " stride " + std::to_string(c.stride) + " at " + std::to_string(c.position_offset);
+        static constexpr const char* variant[] = {"rigid_opaque", "cutout", "group_opaque", "group_cutout"};
+        static_assert(std::size(variant) == static_cast<std::size_t>(DepthVariant::Count));
+        return std::string("pipeline ") + variant[static_cast<std::size_t>(c.variant)] + " " + compare[static_cast<std::size_t>(c.compare)] + " cull " + cull[static_cast<std::size_t>(c.cull)] + " bias " + Num(c.bias_constant) +
+               " " + Num(c.bias_slope) + " stride " + std::to_string(c.stride) + " at " + std::to_string(c.position_offset) +
+               (c.uv_offset != ~0u ? " uv " + std::to_string(c.uv_offset) : "") +
+               (c.cull == CullMode::None ? "" : c.front == FrontFace::Clockwise ? " front cw" : c.front == FrontFace::CounterClockwise ? " front ccw" : " front ?");
     }
     std::string operator()(const cmd::Index& c) const { return "index " + Name(c.buffer) + " u" + std::to_string(8 * c.bytes); }
     std::string operator()(const cmd::Vertex& c) const { return "vertex " + Name(c.buffer); }
@@ -43,6 +47,19 @@ struct Text {
     std::string operator()(const cmd::Draw& c) const {
         return "draw " + Name(c.instance) + " section " + std::to_string(c.section) + " first " + std::to_string(c.first) + " count " + std::to_string(c.count) + " base " + std::to_string(c.base);
     }
+    std::string operator()(const cmd::Instances& c) const { return "instances " + Name(c.records) + (c.list.valid() ? " list " + Name(c.list) : ""); }
+    std::string operator()(const cmd::Alpha& c) const {
+        std::string s = "alpha " + Name(c.texture) + " sampler " + std::to_string(c.test.sampler) + " below " + Num(c.test.reference) + " uv";
+        for (const float f : c.test.uv_transform) s += " " + Num(f);
+        return s;
+    }
+    std::string operator()(const cmd::DrawGroup& c) const {
+        return "draw " + Name(c.instance) + " section " + std::to_string(c.section) + " first " + std::to_string(c.first) + " count " + std::to_string(c.count) + " base " + std::to_string(c.base) +
+               " instances " + std::to_string(c.instances);
+    }
+    std::string operator()(const cmd::DrawIndirect& c) const {
+        return "draw " + Name(c.instance) + " section " + std::to_string(c.section) + " arguments " + Name(c.args) + " at " + std::to_string(c.offset);
+    }
     std::string operator()(const cmd::End&) const { return "end"; }
     std::string operator()(const cmd::Signal& c) const { return "signal " + std::to_string(c.node); }
 };
@@ -53,7 +70,7 @@ std::string ToText(const Command& c) {
 
 cmd::Pipeline PipelineOf(const Pass& pass, const Packet& p) {
     const RasterState& r = pass.target.depth.raster[p.raster];
-    return {p.variant, pass.target.depth.compare, r.cull, r.bias_constant, r.bias_slope, p.vertex_stride, p.position_offset};
+    return {p.variant, pass.target.depth.compare, r.cull, r.bias_constant, r.bias_slope, p.vertex_stride, p.position_offset, p.uv_offset, pass.target.depth.front};
 }
 
 Result<Chunk> RecordSpan(const Schedule& s, u32 span) {
@@ -62,6 +79,8 @@ Result<Chunk> RecordSpan(const Schedule& s, u32 span) {
     std::optional<cmd::Pipeline> pipeline;
     std::optional<cmd::Index> index;
     std::optional<cmd::Vertex> vertex;
+    std::optional<cmd::Instances> instances;
+    std::optional<cmd::Alpha> alpha;
     const auto bind = [&](auto& last, const auto& now) {
         if (last == now) return;
         last = now;
@@ -72,8 +91,14 @@ Result<Chunk> RecordSpan(const Schedule& s, u32 span) {
         bind(pipeline, PipelineOf(s->pass, p));
         bind(index, cmd::Index{p.index_buffer, p.index_bytes});
         bind(vertex, cmd::Vertex{p.vertex_buffer});
+        if (p.source != DrawSource::Single) bind(instances, cmd::Instances{p.records, p.list});
+        if (p.alpha_texture.valid()) bind(alpha, cmd::Alpha{p.alpha_texture, p.alpha_test});
         out.commands.emplace_back(cmd::Constants{p.clip_from_object});
-        out.commands.emplace_back(cmd::Draw{p.instance, p.section, p.first_index, p.index_count, p.base_vertex});
+        switch (p.source) {
+        case DrawSource::Single: out.commands.emplace_back(cmd::Draw{p.instance, p.section, p.first_index, p.index_count, p.base_vertex}); break;
+        case DrawSource::AllInstances: out.commands.emplace_back(cmd::DrawGroup{p.instance, p.section, p.first_index, p.index_count, p.base_vertex, p.instances}); break;
+        case DrawSource::ProducerList: out.commands.emplace_back(cmd::DrawIndirect{p.instance, p.section, p.args, p.args_offset}); break;
+        }
     }
     return out;
 }

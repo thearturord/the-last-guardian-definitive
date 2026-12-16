@@ -14,10 +14,14 @@ struct RasterState {
     CullMode cull{CullMode::Unknown};
     float bias_constant{}, bias_slope{};
 };
+/// Which winding faces the light, for the viewport as recorded here (flipped: +y up). One convention for the whole pass: the engine's raster state comes
+/// from the material alone, so a mirrored object is culled by the same rule.
+enum class FrontFace : u8 { Unknown, Clockwise, CounterClockwise };
 struct DepthState {
     CompareOp compare{CompareOp::Unknown};
     bool write{true}, depth_clip{true};
     std::array<RasterState, 2> raster{};
+    FrontFace front{FrontFace::Unknown}; ///< asked only when a raster state culls
     Provenance provenance{Provenance::Unknown};
 };
 /// How the engine files primitives into a view's lists (the view owner's + 0x40: above 1 everything goes to list 0). Unknown is refused.
@@ -32,13 +36,17 @@ struct TargetLease {
     bool cached{};
     DepthState depth{};
     ListMode lists{ListMode::Unknown};
+    std::optional<u8> view_bits{}; ///< the frame view's byte + 0xa40: with any of 0xc, materials flagged 0x800 are left out (asked only when one occurs)
     Provenance provenance{Provenance::Unknown};
 };
 struct Viewport {
     float x{}, y{}, w{}, h{};
     bool operator==(const Viewport&) const = default;
 };
-enum class DepthVariant : u8 { RigidOpaque }; ///< position only, no pixel stage (the port's own shader; cutout and skinned are not made yet)
+/// The port's own shaders. Opaque ones have no pixel stage; a posed mesh uses the same ones (its vertices arrive posed).
+enum class DepthVariant : u8 { RigidOpaque, Cutout, GroupOpaque, GroupCutout, Count };
+/// Which instances a packet draws: one; every record of its group; or the list and arguments another pass made
+enum class DrawSource : u8 { Single, AllInstances, ProducerList };
 
 /// One indexed depth draw. Everything the recorder needs; no pointer back into the scene.
 struct Packet {
@@ -52,6 +60,13 @@ struct Packet {
     Key index_buffer{}, vertex_buffer{};
     u32 index_bytes{}, vertex_stride{}, position_offset{};
     PositionFormat position{PositionFormat::Unknown};
+    DrawSource source{DrawSource::Single};
+    u32 instances{1};                ///< AllInstances: how many; ProducerList: how many at most (the arguments hold the count)
+    Key records{}, list{}, args{};   ///< groups
+    u64 args_offset{};
+    u32 uv_offset{~0u};              ///< cutout
+    Key alpha_texture{};
+    AlphaTest alpha_test{};
     /// clip = row r: m[4r] x + m[4r+1] y + m[4r+2] z + m[4r+3] (column vectors): made here from the frame's transform and the light's matrix
     std::array<float, 16> clip_from_object{};
 };
@@ -75,14 +90,17 @@ Result<Pass> Describe(const Snapshot& snap, const Selection& sel, const TargetLe
 /// Diagnostic (replay census, never a drawing path): every caster section's refusal in the view instead of the first. The target's own refusal still
 /// ends it. A view is drawable only when the list is empty; Describe's answer is unchanged by this function.
 struct Audit {
+    std::vector<Packet> planned; ///< the sections that would draw
     std::vector<Refusal> blockers;
-    std::size_t packets{}, skipped{};
+    std::size_t skipped{};
 };
 Result<Audit> AuditView(const Snapshot& snap, const Selection& sel, const TargetLease& target);
 
 namespace policy {
 /// BuildBatches' six kinds: material + 0x15c, + 0x158
 u32 SurfaceKind(u32 code, u32 sub);
+/// The engine's per-instance test (compute eb218825): true = dropped. `planes` as policy::Frustum gives them (inside: n.p + d <= 0).
+bool InstanceOutside(const std::array<Plane, 6>& planes, const Vec3& centre, float radius);
 std::array<float, 16> ClipFromObject(const Mat44& clip_from_world, const Mat34& world);
 } // namespace policy
 } // namespace shadow

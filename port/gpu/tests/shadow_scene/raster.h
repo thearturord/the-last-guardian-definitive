@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// A software depth target for the tests: draws what the recorded commands say, nothing else.
+#pragma once
+#include <algorithm>
+#include <functional>
+#include <map>
+#include "fixture.h"
+#include "shadow_scene/record.h"
+
+namespace shadow::test {
+// ----- a software depth target: 64 x 64, the traced state's rules (viewport, [0, w] clip on depth, nearest wins); no face culling (its winding is unproven)
+struct Raster : CommandSink {
+    static constexpr int N = 64;
+    std::vector<float> depth = std::vector<float>(N * N, -1.f);
+    const std::vector<Vec3>& vertices;
+    const std::vector<u16>& indices;
+    u32 draws{};
+    // what the named resources hold (groups and cutouts)
+    std::map<Key, std::vector<std::array<float, 32>>> records;
+    std::map<Key, std::vector<u32>> lists;     ///< a producer's kept instances: its length is the arguments' count
+    std::map<Key, std::vector<Vec3>> poses;    ///< vertex buffers other than `vertices`
+    struct Range { u32 first{}, count{}; };
+    std::map<std::pair<Key, u64>, Range> arguments;
+    std::function<float(float, float)> alpha;  ///< the texture's alpha at a uv; a vertex's uv is its x, y
+    Raster(const std::vector<Vec3>& v, const std::vector<u16>& i) : vertices(v), indices(i) {}
+    bool Submit(const std::vector<Command>& unit) override {
+        cmd::Constants k{};
+        cmd::SetViewport vp{};
+        bool less_equal = false;
+        cmd::Instances group{};
+        cmd::Alpha cut{};
+        bool cutout = false;
+        const std::vector<Vec3>* from = &vertices;
+        for (const Command& c : unit) {
+            if (const auto* x = std::get_if<cmd::Clear>(&c)) std::fill(depth.begin(), depth.end(), x->depth);
+            if (const auto* x = std::get_if<cmd::SetViewport>(&c)) vp = *x;
+            if (const auto* x = std::get_if<cmd::Pipeline>(&c)) {
+                if (x->cull != CullMode::None) return false;
+                less_equal = x->compare == CompareOp::LessEqual;
+                cutout = x->variant == DepthVariant::Cutout || x->variant == DepthVariant::GroupCutout;
+            }
+            if (const auto* x = std::get_if<cmd::Constants>(&c)) k = *x;
+            if (const auto* x = std::get_if<cmd::Draw>(&c)) {
+                ++draws;
+                for (u32 t = 0; t + 2 < x->count; t += 3) Triangle(*x, t, k.clip_from_object, vp.v, less_equal, *from, nullptr, cutout ? &cut : nullptr);
+            }
+            if (const auto* x = std::get_if<cmd::Vertex>(&c)) from = poses.count(x->buffer) ? &poses.at(x->buffer) : &vertices;
+            if (const auto* x = std::get_if<cmd::Instances>(&c)) group = *x;
+            if (const auto* x = std::get_if<cmd::Alpha>(&c)) cut = *x;
+            const auto instance = [&](u32 id, const cmd::Draw& d) {
+                for (u32 t = 0; t + 2 < d.count; t += 3) Triangle(d, t, k.clip_from_object, vp.v, less_equal, *from, &records.at(group.records).at(id), cutout ? &cut : nullptr);
+            };
+            if (const auto* x = std::get_if<cmd::DrawGroup>(&c)) {
+                ++draws;
+                for (u32 i = 0; i < x->instances; ++i) instance(i, {x->instance, x->section, x->first, x->count, x->base});
+            }
+            if (const auto* x = std::get_if<cmd::DrawIndirect>(&c)) {
+                ++draws;
+                const Range r = arguments.at({x->args, x->offset});
+                for (const u32 id : lists.at(group.list)) instance(id, {x->instance, x->section, r.first, r.count, 0});
+            }
+        }
+        return true;
+    }
+    void Triangle(const cmd::Draw& d, u32 t, const std::array<float, 16>& m, const Viewport& v, bool less_equal, const std::vector<Vec3>& from,
+                  const std::array<float, 32>* record, const cmd::Alpha* cut) {
+        double s[3][3];
+        float uv[3][2];
+        for (u32 i = 0; i < 3; ++i) {
+            const Vec3& local = from.at(static_cast<std::size_t>(indices.at(d.first + t + i) + d.base));
+            Vec3 p = local;
+            uv[i][0] = local[0], uv[i][1] = local[1];
+            if (record != nullptr) { // the instance vertex rule: rows 0-2 of (x * s.x, y * s.x, z * s.y, 1), s = row 4
+                const auto& q = *record;
+                const float x = local[0] * q[16], y = local[1] * q[16], z = local[2] * q[17];
+                for (std::size_t r = 0; r < 3; ++r) p[r] = q[4 * r] * x + q[4 * r + 1] * y + q[4 * r + 2] * z + q[4 * r + 3];
+            }
+            double c[4];
+            for (u32 r = 0; r < 4; ++r) c[r] = double(m[4 * r]) * p[0] + double(m[4 * r + 1]) * p[1] + double(m[4 * r + 2]) * p[2] + m[4 * r + 3];
+            s[i][0] = v.x + (c[0] / c[3] * 0.5 + 0.5) * v.w, s[i][1] = v.y + (0.5 - c[1] / c[3] * 0.5) * v.h, s[i][2] = c[2] / c[3];
+        }
+        const double area = (s[1][0] - s[0][0]) * (s[2][1] - s[0][1]) - (s[2][0] - s[0][0]) * (s[1][1] - s[0][1]);
+        if (area == 0) return;
+        for (int y = 0; y < N; ++y) {
+            for (int x = 0; x < N; ++x) {
+                const double px = x + 0.5, py = y + 0.5;
+                double b[3];
+                for (int i = 0; i < 3; ++i) {
+                    const auto &p = s[(i + 1) % 3], &q = s[(i + 2) % 3];
+                    b[i] = ((q[0] - p[0]) * (py - p[1]) - (q[1] - p[1]) * (px - p[0])) / area;
+                }
+                if (b[0] < 0 || b[1] < 0 || b[2] < 0) continue;
+                const double z = b[0] * s[0][2] + b[1] * s[1][2] + b[2] * s[2][2];
+                float& at = depth[static_cast<std::size_t>(y * N + x)];
+                const float f = static_cast<float>(z);
+                if (cut != nullptr) { // (orthographic fixtures: the uv is linear on screen)
+                    const auto& u = cut->test.uv_transform;
+                    const auto mix = [&](int c) { return static_cast<float>(b[0] * uv[0][c] + b[1] * uv[1][c] + b[2] * uv[2][c]); };
+                    if (alpha(mix(0) * u[0] + u[2], mix(1) * u[1] + u[3]) < cut->test.reference) continue;
+                }
+                if (z >= 0 && z <= 1 && (less_equal ? f <= at : f < at)) at = f;
+            }
+        }
+    }
+};
+inline const std::vector<Vec3> CubeVertices = {{-.5f, -.5f, -.5f}, {.5f, -.5f, -.5f}, {.5f, .5f, -.5f}, {-.5f, .5f, -.5f}, {-.5f, -.5f, .5f}, {.5f, -.5f, .5f}, {.5f, .5f, .5f}, {-.5f, .5f, .5f}};
+inline const std::vector<u16> CubeIndices = {0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6, 0, 4, 5, 0, 5, 1, 3, 2, 6, 3, 6, 7, 1, 5, 6, 1, 6, 2, 0, 3, 7, 0, 7, 4};
+} // namespace shadow::test

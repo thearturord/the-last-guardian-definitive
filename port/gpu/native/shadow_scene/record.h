@@ -14,15 +14,22 @@ struct Access { Key resource{}; u64 content{}, storage{}, offset{}, bytes{}; Sta
 struct Begin { Key atlas{}; u32 slot{}, size{}; FrameStamp stamp{}; bool operator==(const Begin&) const = default; };
 struct Clear { float depth{}; bool operator==(const Clear&) const = default; };
 struct SetViewport { Viewport v{}; bool operator==(const SetViewport&) const = default; };
-struct Pipeline { DepthVariant variant{}; CompareOp compare{}; CullMode cull{}; float bias_constant{}, bias_slope{}; u32 stride{}, position_offset{}; bool operator==(const Pipeline&) const = default; };
+struct Pipeline { DepthVariant variant{}; CompareOp compare{}; CullMode cull{}; float bias_constant{}, bias_slope{}; u32 stride{}, position_offset{}, uv_offset{~0u}; FrontFace front{}; bool operator==(const Pipeline&) const = default; };
 struct Index { Key buffer{}; u32 bytes{}; bool operator==(const Index&) const = default; };
 struct Vertex { Key buffer{}; bool operator==(const Vertex&) const = default; };
 struct Constants { std::array<float, 16> clip_from_object{}; bool operator==(const Constants&) const = default; };
 struct Draw { Key instance{}; u32 section{}, first{}, count{}; std::int32_t base{}; bool operator==(const Draw&) const = default; };
+/// A group's instance records, and the list of those to draw (invalid key: record i is instance i)
+struct Instances { Key records{}, list{}; bool operator==(const Instances&) const = default; };
+struct Alpha { Key texture{}; AlphaTest test{}; bool operator==(const Alpha&) const = default; };
+struct DrawGroup { Key instance{}; u32 section{}, first{}, count{}; std::int32_t base{}; u32 instances{}; bool operator==(const DrawGroup&) const = default; };
+/// (the arguments hold count, instances, first index and base vertex)
+struct DrawIndirect { Key instance{}; u32 section{}; Key args{}; u64 offset{}; bool operator==(const DrawIndirect&) const = default; };
 struct End { bool operator==(const End&) const = default; };
 struct Signal { u32 node{}; bool operator==(const Signal&) const = default; };
 } // namespace cmd
-using Command = std::variant<cmd::Wait, cmd::Access, cmd::Begin, cmd::Clear, cmd::SetViewport, cmd::Pipeline, cmd::Index, cmd::Vertex, cmd::Constants, cmd::Draw, cmd::End, cmd::Signal>;
+using Command = std::variant<cmd::Wait, cmd::Access, cmd::Begin, cmd::Clear, cmd::SetViewport, cmd::Pipeline, cmd::Index, cmd::Vertex, cmd::Constants, cmd::Draw, cmd::End, cmd::Signal, cmd::Instances, cmd::Alpha,
+                             cmd::DrawGroup, cmd::DrawIndirect>;
 std::string ToText(const Command& c);
 
 /// Where a whole unit goes, once. False: the sink took nothing (it must not keep a part).

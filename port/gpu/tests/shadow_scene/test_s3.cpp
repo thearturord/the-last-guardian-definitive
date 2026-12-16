@@ -5,7 +5,7 @@
 #include <random>
 #include <thread>
 #include "fixture.h"
-#include "shadow_scene/record.h"
+#include "raster.h"
 
 namespace shadow::test {
 namespace {
@@ -53,7 +53,7 @@ const std::vector<std::string> TwoObjects = {
     "begin R2.1 slot 0 size 2048 frame 1/1/101",
     "clear 1",
     "viewport 0 0 2048 2048",
-    "pipeline rigid_opaque less_equal cull back bias 0 0 stride 12 at 0",
+    "pipeline rigid_opaque less_equal cull back bias 0 0 stride 12 at 0 front cw",
     "index R0.1 u16",
     "vertex R1.1",
     "constants 1 0 0 1.5 0 1 0 0.5 0 0 0.5 2.75 0 0 0 5",
@@ -93,7 +93,7 @@ void Traces() {
     // state changes inside a span, by hand: the second section has the other raster state (material flag 0x2), the second object goes back to the first
     World two;
     MeshRec m = *two.store.Peek<MeshRec>(two.mesh);
-    const Key flagged = Ok(two.store.Create(MaterialRec{AlphaMode::Opaque, {}, 0, 0, 0x2, Provenance::Asset}));
+    const Key flagged = Ok(two.store.Create(MaterialRec{AlphaMode::Opaque, {}, 0, 0, 0x2, Provenance::Asset, VertexProgram::SharedDepth}));
     m.sections.push_back({Topology::TriangleList, 36, 6, 2, flagged});
     CHECK(!two.store.Update(two.mesh, m));
     two.Add(1), two.Add(3);
@@ -105,7 +105,7 @@ void Traces() {
     CompileOptions opt;
     opt.node = 9, opt.others = {{7, {}}};
     const auto lines = Run(Ok(Compile(Ok(two.Plan(ts)), facts, opt)));
-    const std::string back = "pipeline rigid_opaque less_equal cull back bias 0 0 stride 12 at 0", none = "pipeline rigid_opaque less_equal cull none bias 0 0 stride 12 at 0";
+    const std::string back = "pipeline rigid_opaque less_equal cull back bias 0 0 stride 12 at 0 front cw", none = "pipeline rigid_opaque less_equal cull none bias 0 0 stride 12 at 0";
     const std::string c1 = "constants 1 0 0 1.5 0 1 0 0.5 0 0 0.5 2.75 0 0 0 5", c3 = "constants 1 0 0 3.5 0 1 0 0.5 0 0 0.5 2.75 0 0 0 5";
     CHECK(lines == (std::vector<std::string>{"wait 7", "read R0.1 v1 s1 [0+84] index", "read R1.1 v1 s1 [0+65536] vertex", "write R2.1 v1 s1 [0+16777216] depth",
                                              "begin R2.1 slot 0 size 2048 frame 1/1/101", "clear 1", "viewport 0 0 2048 2048",
@@ -203,62 +203,6 @@ void Commit() {
     CHECK(held.expired());
 }
 
-// ----- a software depth target: 64 x 64, the traced state's rules (viewport, [0, w] clip on depth, nearest wins); no face culling (its winding is unproven)
-struct Raster : CommandSink {
-    static constexpr int N = 64;
-    std::vector<float> depth = std::vector<float>(N * N, -1.f);
-    const std::vector<Vec3>& vertices;
-    const std::vector<u16>& indices;
-    u32 draws{};
-    Raster(const std::vector<Vec3>& v, const std::vector<u16>& i) : vertices(v), indices(i) {}
-    bool Submit(const std::vector<Command>& unit) override {
-        cmd::Constants k{};
-        cmd::SetViewport vp{};
-        bool less_equal = false;
-        for (const Command& c : unit) {
-            if (const auto* x = std::get_if<cmd::Clear>(&c)) std::fill(depth.begin(), depth.end(), x->depth);
-            if (const auto* x = std::get_if<cmd::SetViewport>(&c)) vp = *x;
-            if (const auto* x = std::get_if<cmd::Pipeline>(&c)) {
-                if (x->cull != CullMode::None) return false;
-                less_equal = x->compare == CompareOp::LessEqual;
-            }
-            if (const auto* x = std::get_if<cmd::Constants>(&c)) k = *x;
-            if (const auto* x = std::get_if<cmd::Draw>(&c)) {
-                ++draws;
-                for (u32 t = 0; t + 2 < x->count; t += 3) Triangle(*x, t, k.clip_from_object, vp.v, less_equal);
-            }
-        }
-        return true;
-    }
-    void Triangle(const cmd::Draw& d, u32 t, const std::array<float, 16>& m, const Viewport& v, bool less_equal) {
-        double s[3][3];
-        for (u32 i = 0; i < 3; ++i) {
-            const Vec3& p = vertices.at(static_cast<std::size_t>(indices.at(d.first + t + i) + d.base));
-            double c[4];
-            for (u32 r = 0; r < 4; ++r) c[r] = double(m[4 * r]) * p[0] + double(m[4 * r + 1]) * p[1] + double(m[4 * r + 2]) * p[2] + m[4 * r + 3];
-            s[i][0] = v.x + (c[0] / c[3] * 0.5 + 0.5) * v.w, s[i][1] = v.y + (0.5 - c[1] / c[3] * 0.5) * v.h, s[i][2] = c[2] / c[3];
-        }
-        const double area = (s[1][0] - s[0][0]) * (s[2][1] - s[0][1]) - (s[2][0] - s[0][0]) * (s[1][1] - s[0][1]);
-        if (area == 0) return;
-        for (int y = 0; y < N; ++y) {
-            for (int x = 0; x < N; ++x) {
-                const double px = x + 0.5, py = y + 0.5;
-                double b[3];
-                for (int i = 0; i < 3; ++i) {
-                    const auto &p = s[(i + 1) % 3], &q = s[(i + 2) % 3];
-                    b[i] = ((q[0] - p[0]) * (py - p[1]) - (q[1] - p[1]) * (px - p[0])) / area;
-                }
-                if (b[0] < 0 || b[1] < 0 || b[2] < 0) continue;
-                const double z = b[0] * s[0][2] + b[1] * s[1][2] + b[2] * s[2][2];
-                float& at = depth[static_cast<std::size_t>(y * N + x)];
-                const float f = static_cast<float>(z);
-                if (z >= 0 && z <= 1 && (less_equal ? f <= at : f < at)) at = f;
-            }
-        }
-    }
-};
-const std::vector<Vec3> CubeVertices = {{-.5f, -.5f, -.5f}, {.5f, -.5f, -.5f}, {.5f, .5f, -.5f}, {-.5f, .5f, -.5f}, {-.5f, -.5f, .5f}, {.5f, -.5f, .5f}, {.5f, .5f, .5f}, {-.5f, .5f, .5f}};
-const std::vector<u16> CubeIndices = {0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6, 0, 4, 5, 0, 5, 1, 3, 2, 6, 3, 6, 7, 1, 5, 6, 1, 6, 2, 0, 3, 7, 0, 7, 4};
 TargetLease Small(const World& w, const Snapshot& s, CompareOp compare = CompareOp::LessEqual) {
     TargetLease t = w.Target(s);
     t.size = Raster::N, t.depth.raster[0].cull = CullMode::None, t.depth.compare = compare;
