@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <optional>
+#include <future>
 #include <array>
 #include <bit>
 #include <atomic>
@@ -13969,6 +13970,7 @@ struct SpotViewState {
     std::atomic<u64> neg_views{0}, neg_baseline_equal{0}, neg_baseline_differs{0};
     // (r3p9) the plan is built and declared on the worker: its cost there (the render thread keeps scan + publish)
     std::atomic<u64> worker_build_ns{0}, worker_builds{0}, worker_declare_ns{0}, declare_self_preferred{0};
+    std::atomic<u64> split_resolves{0}; ///< (TLG_C8_SPLIT_RESOLVE) units whose resolution was split across a helper thread
     // (r3p12) G's port handles (TLG_C8_PORT_HANDLES=1): units resolved on the worker, draws resolved / refused (by reason), objects copied, the resolver's reads
     std::atomic<u64> port_units{0}, port_resolved{0}, port_refused{0}, port_objects{0}, port_resolver_reads{0}, port_resolve_ns{0};
     std::map<std::string, u64> port_refused_why;
@@ -14178,11 +14180,14 @@ void SpotViewResolve(Core::C8::View::ViewPlan& plan) {
         const auto r0 = std::chrono::steady_clock::now();
         Core::Vkb::Graphics::PortResolver resolver;
         u64 reads = 0;
-        {
-            CV::NoGuestReadScope scope{false};
-            for (CV::PlannedDraw& pd : vplan->draws) {
+        // (structural, TLG_C8_SPLIT_RESOLVE=1, default off) the draws' resolution is independent per draw: the second half goes to a helper thread with its own
+        // resolver (its own unit: each draw's desc.port keeps its unit alive) and its own read scope; joined here, before Declare. The process object cache and the
+        // reuse cache are sharded and locked; variant creation takes the graphics mutex (two units already resolve at once on the two pass workers).
+        static const bool split = [] { const char* e = std::getenv("TLG_C8_SPLIT_RESOLVE"); return e != nullptr && e[0] == '1'; }();
+        const auto resolve_range = [&sv](Core::Vkb::Graphics::PortResolver& rs, CV::PlannedDraw* first, CV::PlannedDraw* last) {
+            for (CV::PlannedDraw* pd = first; pd != last; ++pd) {
                 Core::Vkb::Graphics::NativeWhy why{};
-                if (resolver.Resolve(pd.desc, &why)) {
+                if (rs.Resolve(pd->desc, &why)) {
                     sv.port_resolved.fetch_add(1, std::memory_order_relaxed);
                 } else {
                     sv.port_refused.fetch_add(1, std::memory_order_relaxed);
@@ -14190,7 +14195,29 @@ void SpotViewResolve(Core::C8::View::ViewPlan& plan) {
                     sv.port_refused_why[C8WhyName(why)] += 1;
                 }
             }
+        };
+        const size_t n = vplan->draws.size();
+        const size_t half = split && n >= 32 ? n / 2 : n;
+        std::optional<Core::Vkb::Graphics::PortResolver> helper_resolver;
+        std::future<u64> helper;
+        if (half < n) {
+            helper_resolver.emplace();
+            CV::PlannedDraw* base = vplan->draws.data();
+            helper = std::async(std::launch::async, [&, base, half, n] {
+                CV::NoGuestReadScope scope{false};
+                resolve_range(*helper_resolver, base + half, base + n);
+                return scope.Reads();
+            });
+            sv.split_resolves.fetch_add(1, std::memory_order_relaxed);
+        }
+        {
+            CV::NoGuestReadScope scope{false};
+            resolve_range(resolver, vplan->draws.data(), vplan->draws.data() + half);
             reads = scope.Reads();
+        }
+        if (helper.valid()) {
+            reads += helper.get();
+            sv.port_objects.fetch_add(helper_resolver->Objects(), std::memory_order_relaxed);
         }
         sv.port_units.fetch_add(1, std::memory_order_relaxed);
         sv.port_objects.fetch_add(resolver.Objects(), std::memory_order_relaxed);
@@ -15531,7 +15558,7 @@ nlohmann::json SpotViewBenchSection() {
                            {"admit_refused", v(sv.admit_refused)}, {"not_ready", v(sv.not_ready)}, {"fallback_legacy", v(sv.fallback_legacy)}}},
             {"guest_reads", v(sv.builder_guest_reads) + v(sv.recorder_guest_reads)},
             // (r3p9) the plan's build and declaration moved to the worker: their cost there (the bench phases kick_build / kick_declare stay 0)
-            {"worker", {{"builds", v(sv.worker_builds)}, {"build_ns", v(sv.worker_build_ns)}, {"declare_ns", v(sv.worker_declare_ns)},
+            {"worker", {{"split_resolves", v(sv.split_resolves)}, {"builds", v(sv.worker_builds)}, {"build_ns", v(sv.worker_build_ns)}, {"declare_ns", v(sv.worker_declare_ns)},
                         {"requeued_to_chosen", v(sv.requeued_to_chosen)}, {"declared_and_kept", v(sv.declare_self_preferred)}}},
             {"cost", Core::C8::View::Report()["cost"]},
             {"port_handles", [&] {
@@ -15552,6 +15579,12 @@ void ParWork(ParTask& task, u32 index) {
     if (task.kind == 1) {
         ParWorkG(task, index);
         return;
+    }
+    // diagnostic (TLG_C8_DIAG_TASK_SLEEP_US=N, default 0): a spotlight (view 1) task sleeps N us before its work: added latency without CPU or power (does the
+    // placeholder's latency reach the frame?)
+    static const u64 diag_sleep_us = [] { const char* e = std::getenv("TLG_C8_DIAG_TASK_SLEEP_US"); return e != nullptr ? std::strtoull(e, nullptr, 10) : 0ull; }();
+    if (diag_sleep_us != 0 && task.view == 1) {
+        std::this_thread::sleep_for(std::chrono::microseconds(diag_sleep_us));
     }
     if (task.own_clear) { // milestone 3: the slot's atlas clear, owned by this task: first in its placeholder, before every path that draws the slot
         const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue};
