@@ -49,6 +49,7 @@ struct World {
         opaque = Ok(store.Create(MaterialRec{AlphaMode::Opaque, {}, 0, 0, 0, Provenance::Asset, VertexProgram::SharedDepth}));
         MeshRec m;
         m.render_data = true, m.index_buffer = ib, m.vertex_buffer = vb, m.vertex_stride = 12, m.position = PositionFormat::Float3;
+        m.fetch = VertexFetch::Plain;
         m.sections = {{Topology::TriangleList, 0, 36, 0, opaque}};
         m.provenance = Provenance::Asset;
         mesh = Ok(store.Create(m));

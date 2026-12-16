@@ -8,6 +8,7 @@ void RunS1();
 void RunS2();
 void RunS3();
 void RunS4();
+void RunS5();
 } // namespace shadow::test
 
 int main() {
@@ -19,6 +20,7 @@ int main() {
 #ifdef SHADOW_S3
     RunS3();
     RunS4();
+    RunS5();
 #endif
     std::printf("%s shadow scene: %d checks, %d failed\n", g_failed == 0 ? "PASS" : "FAIL", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;

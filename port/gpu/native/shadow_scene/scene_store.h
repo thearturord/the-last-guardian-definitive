@@ -24,6 +24,9 @@ struct Section {
     Key material{};
 };
 enum class PositionFormat : u8 { Unknown, Float3 };
+/// How an index reaches its vertex (the engine decides it per mesh). Plain: index + base vertex. Packed (program ea6c07aa, several placed copies merged into
+/// one mesh): index + base vertex names a u32 of `packed_ids`, low 22 bits the vertex, high 10 bits the row of `packed_matrices` that places it.
+enum class VertexFetch : u8 { Unknown, Plain, Packed };
 struct MeshRec {
     bool skinned{};     ///< vertex_buffer is a pose: the frame's skinning output (same vertex layout: the depth shader has no skinning variant)
     u64 pose_frame{};   ///< skinned: the frame its producer published that pose for
@@ -33,16 +36,27 @@ struct MeshRec {
     u32 vertex_stride{}, position_offset{};
     u32 uv_offset{~0u}; ///< two floats (cutout sections only); ~0 = not supplied
     PositionFormat position{PositionFormat::Unknown};
+    VertexFetch fetch{VertexFetch::Unknown};
+    Key packed_ids{}, packed_matrices{};  ///< Packed only: u32 each; 64 bytes each (four rows, row vector * matrix)
+    Key uv1_buffer{};                     ///< the second uv set: two floats, 8 bytes apart (sections whose material asks for it)
+    Key blend_weights{};                  ///< 16 bytes per vertex, x = the weight of an instance's first matrix (GroupShape::Blend)
+    Key cell_ids{};                       ///< 16 bytes per vertex, x = an index into the material's cell table (AlphaTest::cells)
     std::vector<Section> sections; ///< the object's primitive list (object + 0x68), in order
     Provenance provenance{Provenance::Unknown};
 };
-/// The vertex program the engine draws the material's depth with. Custom (made from the material's own shader) may move vertices: not made here.
+/// Where the engine's depth program for the material puts a vertex. SharedDepth: where the shared program does (the shared ones, and the materials' own
+/// programs proven equal in position: SOURCES.md lists them by hash). Custom: any other own program, which may move vertices: refused.
 enum class VertexProgram : u8 { Unknown, SharedDepth, Custom };
-/// What an alpha-tested section samples: discarded where texture.a < reference, at uv * scale + offset (material constants + 0x34, + 0x10, + 0x18)
+enum class UvSet : u8 { First, Second };
+/// What an alpha-tested section samples: discarded where texture.a < max(reference, floor), at uv * scale + offset (material constants + 0x34, + 0x10, + 0x18)
 struct AlphaTest {
     float reference{std::numeric_limits<float>::quiet_NaN()};
     std::array<float, 4> uv_transform{std::numeric_limits<float>::quiet_NaN(), 0, 0, 0}; ///< scale xy, offset xy
     u32 sampler{}; ///< backend sampler identity, 0 = not supplied
+    float floor{}; ///< the second reference some own programs test as well (never dithered); 0 = the program has none, NaN = it has one that is not known
+    bool dither{}; ///< own programs 8fd8eb89, 6f14820b: a reference below 1 is scaled per texel by 0.1 + 0.9 * noise(x, y)
+    UvSet uv{UvSet::First};
+    u32 cells{};   ///< own program 5c9208f2: the texture holds this many columns, u = (floor(cells * table[cell id]) + u) / cells; 0 = plain
     bool operator==(const AlphaTest&) const = default;
 };
 struct MaterialRec {
@@ -54,6 +68,7 @@ struct MaterialRec {
     Provenance provenance{Provenance::Unknown};
     VertexProgram program{VertexProgram::Unknown};
     AlphaTest alpha_test{}; ///< cutout only
+    Key cell_table{};       ///< floats in [0, 1): AlphaTest::cells only
 };
 /// One scene object as its producers published it (no per-frame visibility bit: selection is decided here)
 struct InstanceRec {
@@ -80,18 +95,21 @@ struct InstanceRec {
 /// (compute eb218825): leaving it out can only add geometry outside the view, so every instance may be drawn. SphereFacing: also drops instances
 /// whose surface normal faces away (a3c4525b): those would change the depth, so the kept list itself is needed.
 enum class GroupRule : u8 { Unknown, Sphere, SphereFacing };
-/// Rigid: position = instance matrix * (vertex * scale). Swing: the fur / swing variants also bend the vertex (not made here).
-enum class GroupShape : u8 { Unknown, Rigid, Swing };
+/// Rigid (program e8d59226): position = instance matrix * (vertex * scale of row 4). Blend (10494634): two matrices (rows 0-2, rows 3-5), each on
+/// vertex * row 7 w, mixed by the vertex's weight. (The engine's own names for the two, in its shader list, suggest the opposite; the code decides.)
+enum class GroupShape : u8 { Unknown, Rigid, Blend };
 struct GroupRec {
-    static constexpr u32 RecordBytes = 128; ///< rows 0-2: world from instance (3 x 4); row 4: scale (x: xy, y: z); row 7 w: the sphere's radius
+    /// rows 0-2: world from instance (3 x 4). Rigid: row 4 scale (x: xy, y: z). Blend: rows 3-5 the second matrix, row 6 w the u offset, row 7 w the scale.
+    /// Row 7 w is also the culling sphere's radius.
+    static constexpr u32 RecordBytes = 128;
     u32 instances{};
     Key records{};                    ///< `instances` records
     GroupRule rule{GroupRule::Unknown};
     GroupShape shape{GroupShape::Unknown};
-    bool sections_share_instances{};  ///< every section draws the same instances (proven; only asked for groups of several sections)
+    bool sections_share_instances{};  ///< every section draws the same instances (asked only for several sections without the engine's arguments)
     Key list{}, args{};               ///< the engine's kept indices for this light pass (u32 each) and its indirect arguments: SphereFacing only
     u64 list_frame{};                 ///< the frame they were published for
-    u32 pass{~0u};                    ///< this light's pass (0 .. 8): arguments at (section * 9 + pass) * 0x18
+    u32 pass{~0u};                    ///< this light's pass (0 .. 8; the light's slot + 1): arguments at (section * 9 + pass) * 0x18
     Provenance provenance{Provenance::Unknown};
 };
 struct LightRec {

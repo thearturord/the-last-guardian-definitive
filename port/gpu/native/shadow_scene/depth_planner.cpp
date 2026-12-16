@@ -67,12 +67,13 @@ Result<Packet> SectionPacket(const Snapshot& snap, const InstanceRec& o, Key k, 
     const Section& sec = mesh.sections[s];
     const auto refuse = [&](Code c, const char* what) { return Refusal{c, k, what}; };
     if (mat.program == VertexProgram::Unknown) return refuse(Code::UnprovenFeature, "which vertex program the material uses is not known");
-    if (mat.program == VertexProgram::Custom) return refuse(Code::CustomShaderUnimplemented, "the material's own depth shader");
+    if (mat.program == VertexProgram::Custom) return refuse(Code::CustomShaderUnimplemented, "the material's own depth shader, not proven to keep the shared position");
     const bool cutout = mat.alpha == AlphaMode::Cutout;
     if (!cutout && mat.alpha != AlphaMode::Opaque) return refuse(Code::UnknownMaterialMode, "section neither opaque nor cutout");
     if ((o.state_high == 1) != mesh.skinned) return refuse(Code::PoseUnpublished, "a skinned object without a pose, or a pose on an object that has none");
     if (mesh.skinned && mesh.pose_frame != snap.Stamp().frame) return refuse(Code::PoseUnpublished, "no pose published for this frame");
     if (!mesh.render_data) return refuse(Code::MissingMesh, "render data not made yet");
+    if (mesh.fetch == VertexFetch::Unknown) return refuse(Code::UnprovenFeature, "whether the mesh is a packed one is not known");
     if (mesh.position != PositionFormat::Float3 || mesh.index_bytes != 2 || sec.topology != Topology::TriangleList) {
         return refuse(Code::UnprovenFeature, "vertex format, index size or topology");
     }
@@ -90,20 +91,41 @@ Result<Packet> SectionPacket(const Snapshot& snap, const InstanceRec& o, Key k, 
     if (!Finite(p.clip_from_object)) return refuse(Code::InvalidRecord, "non-finite constants");
     if (cutout) {
         const AlphaTest& a = mat.alpha_test;
-        if (!mat.alpha_texture.valid() || a.sampler == 0 || !Finite(a.reference) || !Finite(a.uv_transform)) return refuse(Code::CutoutInputMissing, "alpha texture, sampler, reference or uv transform");
-        if (mesh.uv_offset == ~0u || mesh.vertex_stride < 8 || mesh.uv_offset > mesh.vertex_stride - 8) return refuse(Code::CutoutInputMissing, "uv stream");
-        p.uv_offset = mesh.uv_offset, p.alpha_texture = mat.alpha_texture, p.alpha_test = a;
+        if (!mat.alpha_texture.valid() || a.sampler == 0 || !Finite(a.reference) || !Finite(a.floor) || !Finite(a.uv_transform)) return refuse(Code::CutoutInputMissing, "alpha texture, sampler, reference or uv transform");
+        if (a.uv == UvSet::Second) {
+            if (!mesh.uv1_buffer.valid()) return refuse(Code::CutoutInputMissing, "second uv stream");
+            p.uv_offset = 0, p.uv1_buffer = mesh.uv1_buffer;
+        } else {
+            if (mesh.uv_offset == ~0u || mesh.vertex_stride < 8 || mesh.uv_offset > mesh.vertex_stride - 8) return refuse(Code::CutoutInputMissing, "uv stream");
+            p.uv_offset = mesh.uv_offset;
+        }
+        p.alpha_texture = mat.alpha_texture, p.alpha_test = a;
     }
     p.variant = cutout ? DepthVariant::Cutout : DepthVariant::RigidOpaque;
+    if (cutout && mat.alpha_test.cells != 0) {
+        if (o.instance_group || mat.alpha_test.uv != UvSet::First || sec.base_vertex != 0) return refuse(Code::UnprovenFeature, "texture cells with instances, the second uv set or a base vertex");
+        if (!mesh.cell_ids.valid() || !mat.cell_table.valid()) return refuse(Code::CutoutInputMissing, "cell ids or cell table");
+        p.variant = DepthVariant::CutoutCells, p.cell_ids = mesh.cell_ids, p.cell_table = mat.cell_table;
+    }
+    if (mesh.fetch == VertexFetch::Packed) {
+        if (cutout || mesh.skinned || o.instance_group) return refuse(Code::UnprovenFeature, "a packed mesh with alpha test, a pose or instances");
+        if (!mesh.packed_ids.valid() || !mesh.packed_matrices.valid()) return refuse(Code::MissingMesh, "packed ids or matrices");
+        p.variant = DepthVariant::PackedOpaque, p.packed_ids = mesh.packed_ids, p.packed_matrices = mesh.packed_matrices;
+    }
     if (o.instance_group) {
         const GroupRec* g = snap.Get<GroupRec>(o.group);
         if (g == nullptr) return refuse(Code::MissingGroup, "the group's instances are not in this frame");
         if (g->rule == GroupRule::Unknown) return refuse(Code::GroupRuleUnproven, "which instances the engine keeps is not known");
         if (g->shape == GroupShape::Unknown) return refuse(Code::GroupRuleUnproven, "whether its vertices are bent is not known");
-        if (g->shape == GroupShape::Swing) return refuse(Code::GroupShapeUnimplemented, "fur / swing vertices");
-        if (mesh.sections.size() > 1 && !g->sections_share_instances) return refuse(Code::GroupRuleUnproven, "how many instances each further section draws is not known");
+        if (cutout && mat.alpha_test.uv != UvSet::First) return refuse(Code::UnprovenFeature, "instances with the second uv set");
+        if (mesh.sections.size() > 1 && g->rule == GroupRule::Sphere && !g->sections_share_instances) return refuse(Code::GroupRuleUnproven, "how many instances each further section draws is not known");
         if (!g->records.valid()) return refuse(Code::MissingGroup, "no instance records");
         p.variant = cutout ? DepthVariant::GroupCutout : DepthVariant::GroupOpaque;
+        if (g->shape == GroupShape::Blend) {
+            if (!cutout) return refuse(Code::GroupShapeUnimplemented, "blended instances without alpha test");
+            if (!mesh.blend_weights.valid()) return refuse(Code::MissingMesh, "blend weights");
+            p.variant = DepthVariant::GroupBlendCutout, p.blend_weights = mesh.blend_weights;
+        }
         p.instances = g->instances, p.records = g->records;
         if (g->rule == GroupRule::Sphere) {
             p.source = DrawSource::AllInstances;

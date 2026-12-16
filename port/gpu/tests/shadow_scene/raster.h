@@ -2,6 +2,7 @@
 // A software depth target for the tests: draws what the recorded commands say, nothing else.
 #pragma once
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <map>
 #include "fixture.h"
@@ -22,6 +23,13 @@ struct Raster : CommandSink {
     struct Range { u32 first{}, count{}; };
     std::map<std::pair<Key, u64>, Range> arguments;
     std::function<float(float, float)> alpha;  ///< the texture's alpha at a uv; a vertex's uv is its x, y
+    // streams (by resource): packed ids, matrices as four rows, first-matrix weights, second uv set, cell ids, cell table
+    std::map<Key, std::vector<u32>> ids;
+    std::map<Key, std::vector<std::array<float, 16>>> matrices;
+    std::map<Key, std::vector<float>> weights, cell_ids, cell_tables;
+    std::map<Key, std::vector<std::array<float, 2>>> uv1;
+    cmd::Streams streams{};
+    DepthVariant variant{};
     Raster(const std::vector<Vec3>& v, const std::vector<u16>& i) : vertices(v), indices(i) {}
     bool Submit(const std::vector<Command>& unit) override {
         cmd::Constants k{};
@@ -37,8 +45,9 @@ struct Raster : CommandSink {
             if (const auto* x = std::get_if<cmd::Pipeline>(&c)) {
                 if (x->cull != CullMode::None) return false;
                 less_equal = x->compare == CompareOp::LessEqual;
-                cutout = x->variant == DepthVariant::Cutout || x->variant == DepthVariant::GroupCutout;
+                cutout = IsCutout(x->variant), variant = x->variant;
             }
+            if (const auto* x = std::get_if<cmd::Streams>(&c)) streams = *x;
             if (const auto* x = std::get_if<cmd::Constants>(&c)) k = *x;
             if (const auto* x = std::get_if<cmd::Draw>(&c)) {
                 ++draws;
@@ -67,10 +76,30 @@ struct Raster : CommandSink {
         double s[3][3];
         float uv[3][2];
         for (u32 i = 0; i < 3; ++i) {
-            const Vec3& local = from.at(static_cast<std::size_t>(indices.at(d.first + t + i) + d.base));
+            auto at = static_cast<std::size_t>(indices.at(d.first + t + i) + d.base);
+            const std::array<float, 16>* placed = nullptr;
+            if (variant == DepthVariant::PackedOpaque) {
+                const u32 id = ids.at(streams.packed_ids).at(at);
+                at = id & 0x3fffff, placed = &matrices.at(streams.packed_matrices).at(id >> 22);
+            }
+            const Vec3& local = from.at(at);
             Vec3 p = local;
             uv[i][0] = local[0], uv[i][1] = local[1];
-            if (record != nullptr) { // the instance vertex rule: rows 0-2 of (x * s.x, y * s.x, z * s.y, 1), s = row 4
+            if (streams.uv1.valid() && cut != nullptr) uv[i][0] = uv1.at(streams.uv1).at(at)[0], uv[i][1] = uv1.at(streams.uv1).at(at)[1];
+            if (placed != nullptr) { // row vector * matrix
+                for (std::size_t r = 0; r < 3; ++r) p[r] = local[0] * (*placed)[r] + local[1] * (*placed)[4 + r] + local[2] * (*placed)[8 + r] + (*placed)[12 + r];
+            }
+            if (variant == DepthVariant::CutoutCells) {
+                const float n = static_cast<float>(cut->test.cells);
+                uv[i][0] = (std::floor(n * cell_tables.at(streams.cell_table).at(static_cast<std::size_t>(cell_ids.at(streams.cell_ids).at(at)))) + uv[i][0]) / n;
+            }
+            if (record != nullptr && variant == DepthVariant::GroupBlendCutout) {
+                const auto& q = *record;
+                const float w = weights.at(streams.blend_weights).at(at), u = q[27];
+                const auto row = [&](std::size_t r) { return q[4 * r] * local[0] * q[31] + q[4 * r + 1] * local[1] * q[31] + q[4 * r + 2] * local[2] * q[31] + q[4 * r + 3]; };
+                for (std::size_t r = 0; r < 3; ++r) p[r] = w * row(r) + (1 - w) * row(3 + r);
+                uv[i][0] += std::trunc(u * 32) / 32;
+            } else if (record != nullptr) { // the instance vertex rule: rows 0-2 of (x * s.x, y * s.x, z * s.y, 1), s = row 4
                 const auto& q = *record;
                 const float x = local[0] * q[16], y = local[1] * q[16], z = local[2] * q[17];
                 for (std::size_t r = 0; r < 3; ++r) p[r] = q[4 * r] * x + q[4 * r + 1] * y + q[4 * r + 2] * z + q[4 * r + 3];
@@ -96,7 +125,12 @@ struct Raster : CommandSink {
                 if (cut != nullptr) { // (orthographic fixtures: the uv is linear on screen)
                     const auto& u = cut->test.uv_transform;
                     const auto mix = [&](int c) { return static_cast<float>(b[0] * uv[0][c] + b[1] * uv[1][c] + b[2] * uv[2][c]); };
-                    if (alpha(mix(0) * u[0] + u[2], mix(1) * u[1] + u[3]) < cut->test.reference) continue;
+                    float reference = cut->test.reference;
+                    if (cut->test.dither && reference < 1) {
+                        const auto fract = [](float q) { return q - std::floor(q); };
+                        reference *= 0.1f + 0.9f * fract(52.9829178f * fract(0.0671105608f * static_cast<float>(px) + 0.00583714992f * static_cast<float>(py)));
+                    }
+                    if (alpha(mix(0) * u[0] + u[2], mix(1) * u[1] + u[3]) < std::max(reference, cut->test.floor)) continue;
                 }
                 if (z >= 0 && z <= 1 && (less_equal ? f <= at : f < at)) at = f;
             }

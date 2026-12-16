@@ -171,7 +171,7 @@ void GroupRefusals() {
     CHECK(GroupCode([](Grove&, GroupRec&) {}) == Code::Count && GroupCode([](Grove&, GroupRec&) {}, facing) == Code::Count);
     CHECK(GroupCode([](Grove&, GroupRec& r) { r.rule = GroupRule::Unknown; }) == Code::GroupRuleUnproven);
     CHECK(GroupCode([](Grove&, GroupRec& r) { r.shape = GroupShape::Unknown; }) == Code::GroupRuleUnproven);
-    CHECK(GroupCode([](Grove&, GroupRec& r) { r.shape = GroupShape::Swing; }) == Code::GroupShapeUnimplemented);
+    CHECK(GroupCode([](Grove&, GroupRec& r) { r.shape = GroupShape::Blend; }) == Code::GroupShapeUnimplemented); // (only seen with alpha test)
     CHECK(GroupCode([](Grove&, GroupRec& r) { r.records = {}; }) == Code::MissingGroup);
     CHECK(GroupCode([](Grove& g, GroupRec&) { CHECK(!g.store.Remove<GroupRec>(g.group, Provenance::Asset)); }) == Code::MissingGroup);
     CHECK(GroupCode([](Grove&, GroupRec& r) { r.list_frame = 7; }, facing) == Code::GroupListUnpublished);
@@ -185,6 +185,7 @@ void GroupRefusals() {
     };
     CHECK(GroupCode([&](Grove& g, GroupRec&) { two_sections(g); }) == Code::GroupRuleUnproven);
     CHECK(GroupCode([&](Grove& g, GroupRec& r) { two_sections(g), r.sections_share_instances = true; }) == Code::Count);
+    CHECK(GroupCode([&](Grove& g, GroupRec&) { two_sections(g); }, facing) == Code::Count); // (each section has its own arguments)
     { // the second section's arguments, by hand: (1 * 9 + 1) * 24
         Grove g{60, facing};
         two_sections(g);

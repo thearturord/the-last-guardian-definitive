@@ -20,6 +20,11 @@ bool Resolves(const ScheduleData& s, const Bindings& b, std::string& why) {
             why = "shadow_scene_pipeline_not_made";
             return false;
         }
+        const cmd::Streams streams{{}, p.packed_ids, p.packed_matrices, p.blend_weights, p.cell_ids, p.cell_table};
+        if (!(streams == cmd::Streams{}) && !b.stream_set(streams, p.vertex_buffer)) {
+            why = "shadow_scene_descriptors_not_made";
+            return false;
+        }
         if ((p.source != DrawSource::Single && !b.instance_set({p.records, p.list})) || (p.alpha_texture.valid() && !b.alpha_set({p.alpha_texture, p.alpha_test}))) {
             why = "shadow_scene_descriptors_not_made";
             return false;
@@ -32,6 +37,7 @@ void Encode(vk::CommandBuffer cb, const std::vector<Command>& unit, const Bindin
     ImageBinding target{};
     cmd::Begin begin{};
     PushConstants push{};
+    Key vertices{};
     const auto constants = [&] { cb.pushConstants(b.layout, vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0, sizeof push, &push); };
     for (const Command& c : unit) {
         if (const auto* x = std::get_if<cmd::Begin>(&c)) {
@@ -47,12 +53,22 @@ void Encode(vk::CommandBuffer cb, const std::vector<Command>& unit, const Bindin
             cb.setViewport(0, vk::Viewport{x->v.x, x->v.y + x->v.h, x->v.w, -x->v.h, 0.f, 1.f});
         } else if (const auto* x = std::get_if<cmd::Pipeline>(&c)) {
             cb.bindPipeline(vk::PipelineBindPoint::eGraphics, b.pipeline(*x));
+            push.vertex_words = x->stride / 4;
         } else if (const auto* x = std::get_if<cmd::Index>(&c)) {
             const BufferBinding i = *b.buffer(x->buffer);
             cb.bindIndexBuffer(i.buffer, i.offset, vk::IndexType::eUint16);
         } else if (const auto* x = std::get_if<cmd::Vertex>(&c)) {
             const BufferBinding v = *b.buffer(x->buffer);
             cb.bindVertexBuffers(0, v.buffer, v.offset);
+            vertices = x->buffer;
+        } else if (const auto* x = std::get_if<cmd::Streams>(&c)) { // (recorded after the vertex buffer)
+            if (x->uv1.valid()) {
+                const BufferBinding v = *b.buffer(x->uv1);
+                cb.bindVertexBuffers(1, v.buffer, v.offset);
+            }
+            cmd::Streams rest = *x;
+            rest.uv1 = {};
+            if (!(rest == cmd::Streams{})) cb.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, b.layout, 2, b.stream_set(rest, vertices), {});
         } else if (const auto* x = std::get_if<cmd::Constants>(&c)) {
             push.clip_from_object = x->clip_from_object;
             constants();
@@ -63,6 +79,7 @@ void Encode(vk::CommandBuffer cb, const std::vector<Command>& unit, const Bindin
             cb.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, b.layout, 0, b.instance_set(*x), {});
         } else if (const auto* x = std::get_if<cmd::Alpha>(&c)) {
             push.uv_transform = x->test.uv_transform, push.alpha_reference = x->test.reference;
+            push.alpha_floor = x->test.floor, push.alpha_dither = x->test.dither ? 1 : 0, push.cells = x->test.cells;
             cb.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, b.layout, 1, b.alpha_set(*x), {});
         } else if (const auto* x = std::get_if<cmd::DrawGroup>(&c)) {
             cb.drawIndexed(x->count, x->instances, x->first, x->base, 0);

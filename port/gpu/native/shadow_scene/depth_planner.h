@@ -44,7 +44,11 @@ struct Viewport {
     bool operator==(const Viewport&) const = default;
 };
 /// The port's own shaders. Opaque ones have no pixel stage; a posed mesh uses the same ones (its vertices arrive posed).
-enum class DepthVariant : u8 { RigidOpaque, Cutout, GroupOpaque, GroupCutout, Count };
+enum class DepthVariant : u8 { RigidOpaque, Cutout, GroupOpaque, GroupCutout, PackedOpaque, GroupBlendCutout, CutoutCells, Count };
+/// The variant samples an alpha texture
+constexpr bool IsCutout(DepthVariant v) {
+    return v == DepthVariant::Cutout || v == DepthVariant::GroupCutout || v == DepthVariant::GroupBlendCutout || v == DepthVariant::CutoutCells;
+}
 /// Which instances a packet draws: one; every record of its group; or the list and arguments another pass made
 enum class DrawSource : u8 { Single, AllInstances, ProducerList };
 
@@ -64,7 +68,11 @@ struct Packet {
     u32 instances{1};                ///< AllInstances: how many; ProducerList: how many at most (the arguments hold the count)
     Key records{}, list{}, args{};   ///< groups
     u64 args_offset{};
-    u32 uv_offset{~0u};              ///< cutout
+    u32 uv_offset{~0u};              ///< cutout: inside the vertex, or inside uv1_buffer's 8 bytes when that is set
+    Key uv1_buffer{};                ///< cutout with the second uv set
+    Key packed_ids{}, packed_matrices{}; ///< PackedOpaque
+    Key blend_weights{};             ///< GroupBlendCutout
+    Key cell_ids{}, cell_table{};    ///< CutoutCells
     Key alpha_texture{};
     AlphaTest alpha_test{};
     /// clip = row r: m[4r] x + m[4r+1] y + m[4r+2] z + m[4r+3] (column vectors): made here from the frame's transform and the light's matrix

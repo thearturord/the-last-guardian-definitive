@@ -23,9 +23,11 @@ struct Bindings {
     std::function<std::optional<BufferBinding>(const Key&)> buffer;
     std::function<std::optional<ImageBinding>(const Key&)> image;
     std::function<vk::Pipeline(const cmd::Pipeline&)> pipeline; ///< the port's own pipelines (depth.vert, depth_cutout.frag), made ahead of use
-    vk::PipelineLayout layout{};                                ///< PushConstants (vertex | fragment); set 0: instance records and kept list, set 1: alpha texture
+    vk::PipelineLayout layout{};                                ///< PushConstants (vertex | fragment); set 0: instance records and kept list, set 1: alpha texture, set 2: streams
     std::function<vk::DescriptorSet(const cmd::Instances&)> instance_set; ///< null: not made
     std::function<vk::DescriptorSet(const cmd::Alpha&)> alpha_set;
+    /// packed ids and matrices with the vertex buffer they index, blend weights, cell ids and table (the second uv set is a vertex binding)
+    std::function<vk::DescriptorSet(const cmd::Streams&, const Key& vertices)> stream_set;
     /// the graph's identity of a resource: backend id and the pointer generation its tracker checks
     std::function<std::optional<std::pair<u64, u64>>(const Key&)> graph_id;
     std::function<Live()> live; ///< at commit: the current world and atlas
@@ -36,8 +38,10 @@ struct PushConstants {
     std::array<float, 4> uv_transform{};
     float alpha_reference{};
     u32 use_list{};
+    float alpha_floor{};
+    u32 alpha_dither{}, cells{}, vertex_words{};
 };
-static_assert(sizeof(PushConstants) == 88);
+static_assert(sizeof(PushConstants) == 104); // (128 is what every device has)
 /// Every binding the unit names resolves (no side effect: the graph's preflight)
 bool Resolves(const ScheduleData& s, const Bindings& b, std::string& why);
 void Encode(vk::CommandBuffer cb, const std::vector<Command>& unit, const Bindings& b);

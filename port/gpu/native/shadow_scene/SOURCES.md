@@ -44,10 +44,22 @@ caster cannot change the nearest depth, so drawing it is correct and only costs 
 | Fact | Evidence |
 |---|---|
 | Depth: LESS_OR_EQUAL, write, no bias, clamp and clip on; viewport (0, 2048, 2048, -2048); front face clockwise | both fixed states of 40,106 described draws |
-| Material flags 0x2e: two-sided, else back faces culled; flag 0x1: alpha test | 40,106 of 40,106 draws, with the material version of that moment (2 of 351 materials changed flags during the run) |
+| Material flags 0x2e: two-sided, else back faces culled; flag 0x1: alpha test for the shared programs | 40,106 of 40,106 draws, with the material version of that moment (2 of 351 materials changed flags during the run) |
 | 16-bit indices, triangle lists | all 40,106 |
 | Single-list views (owner + 0x40 = 2), view byte + 0xa40 = 4 (so 0x800 materials are left out) | 1,290 of 1,290 light views |
 | object + 0x50 is the mesh's base vertex (the port's batch code calls it `kind`) | `BuildBatches` writes it to constants + 0xd0; the depth shader adds that word to the vertex index |
+
+## Which program a section is drawn with (second census launch, 346,715 described draws, both cave lights, groups included; no draw lost)
+
+| Rule | Evidence |
+|---|---|
+| The material's own program when material + 0x48 is set and its + 0x28 has bit 0, or material flag 0x100; else the shared ones | 346,715 of 346,715 |
+| Own programs always test alpha, whatever flag 0x1 says | 26,917 of 26,917 |
+| Shared, alpha test: the second uv set when material + 0xd0 has bit 0 (`88d4f2fa`), else the first (`f2a5da62`) | 136,802 of 136,802 |
+| Packed mesh (`ea6c07aa`): a property of the mesh. The engine's variant search gets mesh + 0x78; **that word was not captured** | 17 meshes always, all others never |
+| Group with cull index (group + 0xac) 53: rigid program `e8d59226`; index 0: blended program `10494634` | 14,656 of 14,656 group draws, 16 groups |
+| A group's arguments: (section * 9 + light slot + 1) * 24 | 14,656 of 14,656 |
+| Skipped by an occlusion query of an earlier frame: only when object + 0x3a has bit 0 (batch flag 8) | all 3,434 planned sections the engine did not draw have it |
 
 ## Shaders (the port's own translations of the game's programs, read in its shader cache; program hashes)
 
@@ -56,15 +68,23 @@ caster cannot change the nearest depth, so drawing it is correct and only costs 
 | `1368e5e0` depth | vertex slot 0: 32-byte vertices as 4-byte elements, position = 3 floats at 0; clip = position * the node constants' matrix at + 0x10 |
 | `f2a5da62` depth, alpha test | the same, uv = 2 floats at 24, times material constants + 0x10, plus + 0x18 |
 | `268b7235` alpha test | discarded where the reference (material constants + 0x34) is above texture alpha |
+| `88d4f2fa` depth, alpha test | `f2a5da62` with the uv from a separate 8-byte stream |
+| `ea6c07aa` packed mesh | id = u32 stream[index + base vertex]; vertex = id & 0x3fffff, matrix = id >> 22 (64 bytes, row vector * matrix); then as `1368e5e0` |
+| `fa5b2213`, `cf160a2c`, `068633c9` materials' own | position exactly as `1368e5e0`; uv plain (`068633c9`: transformed) |
+| `5c9208f2` material's own | position as `1368e5e0`; u = (floor(N * table[per-vertex id]) + u) / N |
+| `678e1591`, `8fd8eb89`, `6f14820b`, `3d3f374d`, `3d9b374e` own alpha tests | discarded below material constants + 0x34 and / or another constant (dword 104 of its block); `8fd8eb89` and `6f14820b` scale the first, when below 1, by 0.1 + 0.9 * screen noise |
 | `e8d59226` instance group, alpha test | id = kept list[instance]; 128-byte record: rows 0-2 world from instance, row 4 scale (x: xy, y: z); u shifted by floor(8 fract(52.9829178 fract(0.0671105608 id + 0.00583714992))) / 8 |
-| `10494634` instance group, fur / swing | bends the vertex with further rows and a vertex stream: refused (GroupShape::Swing) |
+| `10494634` instance group, blended | two matrices (rows 0-2, rows 3-5) on position * row 7 w, mixed by the x of a 16-byte vertex stream; u + row 6 w cut to 32nds |
 | `eb218825` instance cull | per pass: sphere (record translation, radius row 7 w) against six planes, dropped when n.c + d > 1 + radius; appends the id, counts in arguments [pass * 6 + 1]. No LOD, distance or occlusion test |
-| `a3c4525b` instance cull | the same after a facing test against the surface the instance grows on |
+| `a3c4525b` instance cull | the same after a facing test: n = the surface normal where the instance grows (three weights and vertex indices per instance, snorm8 normals at + 20 of 32-byte posed vertices); kept when normalize(n) . a > -threshold[id]. The axis a is made of two constant blocks (per-pass matrix at + 880 + 64 * pass, third column of another matrix): not captured, so the kept list is still the engine's |
 
 `VS_ZPass` has no skinning variant (the run's shader list), so a posed vertex buffer has the plain layout.
-**Not proven:** which of these programs a given group uses (groups with flag 0x800002 and three input views are probably the facing cull with bent
-vertices); the instance count of a group's second section (`8da019a4` copies pass 0's count to the other passes of a section, not between sections);
-which materials use a depth shader of their own (seen: all 8 such materials have an object at + 0x48 or flags 0x110, none of the 7 others).
+The engine's shader list calls `e8d59226` INSTANCE_SWING INSTANCE_FUR and `10494634` plain; the code says the plain one is the one that bends. An earlier version of
+this file paired the facing cull with bent vertices: wrong, it is the other way round in all 16 groups.
+
+**Not proven:** that `a3c4525b` is table entry 53 (by its content: the only facing cull with a threshold); the instance count of a group's second section when the engine's
+arguments are not used (the one such group uses them); that an all-instances draw of a *blended* group equals the culled one outside the first matrix's sphere (the engine
+tests that sphere only: at the view's edge the new path may draw an instance the engine drops).
 
 ## What a live view also does (not done here, must not be lost at a cutover)
 

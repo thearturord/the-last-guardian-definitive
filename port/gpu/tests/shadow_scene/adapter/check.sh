@@ -7,7 +7,7 @@ gpu="$here/../../.."
 out="$(mktemp -d)"
 clang++ -std=c++23 -ffp-contract=off -Wall -Wextra -Wno-missing-field-initializers -Wno-missing-designated-field-initializers -Werror \
     -I"$gpu/native" -I"$gpu" -I"$gpu/shadps4" -I"$here" -c "$here/c8_adapter.cpp" -o "$out/c8_adapter.o"
-for v in "" "-DCUTOUT" "-DGROUP" "-DGROUP -DCUTOUT"; do # shellcheck disable=SC2086
+for v in "" "-DCUTOUT" "-DGROUP" "-DGROUP -DCUTOUT" "-DPACKED" "-DGROUP -DBLEND -DCUTOUT" "-DCELLS -DCUTOUT"; do # shellcheck disable=SC2086
     glslangValidator -V --target-env vulkan1.3 $v "$here/depth.vert" -o "$out/v.spv" > /dev/null
     spirv-val --target-env vulkan1.3 "$out/v.spv"
     echo "depth.vert ${v:-(rigid)}: $(stat -c %s "$out/v.spv") bytes of SPIR-V, valid"

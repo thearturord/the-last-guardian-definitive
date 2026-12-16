@@ -30,11 +30,11 @@ struct Text {
     std::string operator()(const cmd::Pipeline& c) const {
         static constexpr const char* compare[] = {"?", "less", "less_equal", "other"};
         static constexpr const char* cull[] = {"?", "none", "back", "front"};
-        static constexpr const char* variant[] = {"rigid_opaque", "cutout", "group_opaque", "group_cutout"};
+        static constexpr const char* variant[] = {"rigid_opaque", "cutout", "group_opaque", "group_cutout", "packed_opaque", "group_blend_cutout", "cutout_cells"};
         static_assert(std::size(variant) == static_cast<std::size_t>(DepthVariant::Count));
         return std::string("pipeline ") + variant[static_cast<std::size_t>(c.variant)] + " " + compare[static_cast<std::size_t>(c.compare)] + " cull " + cull[static_cast<std::size_t>(c.cull)] + " bias " + Num(c.bias_constant) +
                " " + Num(c.bias_slope) + " stride " + std::to_string(c.stride) + " at " + std::to_string(c.position_offset) +
-               (c.uv_offset != ~0u ? " uv " + std::to_string(c.uv_offset) : "") +
+               (c.uv_offset != ~0u ? (c.second_uv ? " uv1 " : " uv ") + std::to_string(c.uv_offset) : "") +
                (c.cull == CullMode::None ? "" : c.front == FrontFace::Clockwise ? " front cw" : c.front == FrontFace::CounterClockwise ? " front ccw" : " front ?");
     }
     std::string operator()(const cmd::Index& c) const { return "index " + Name(c.buffer) + " u" + std::to_string(8 * c.bytes); }
@@ -51,6 +51,16 @@ struct Text {
     std::string operator()(const cmd::Alpha& c) const {
         std::string s = "alpha " + Name(c.texture) + " sampler " + std::to_string(c.test.sampler) + " below " + Num(c.test.reference) + " uv";
         for (const float f : c.test.uv_transform) s += " " + Num(f);
+        if (c.test.floor != 0.f) s += " floor " + Num(c.test.floor);
+        if (c.test.dither) s += " dither";
+        if (c.test.cells != 0) s += " cells " + std::to_string(c.test.cells);
+        return s;
+    }
+    std::string operator()(const cmd::Streams& c) const {
+        std::string s = "streams";
+        for (const auto& [name, k] : {std::pair{" uv1 ", c.uv1}, {" ids ", c.packed_ids}, {" matrices ", c.packed_matrices}, {" weights ", c.blend_weights}, {" cell_ids ", c.cell_ids}, {" cell_table ", c.cell_table}}) {
+            if (k.valid()) s += name + Name(k);
+        }
         return s;
     }
     std::string operator()(const cmd::DrawGroup& c) const {
@@ -70,7 +80,7 @@ std::string ToText(const Command& c) {
 
 cmd::Pipeline PipelineOf(const Pass& pass, const Packet& p) {
     const RasterState& r = pass.target.depth.raster[p.raster];
-    return {p.variant, pass.target.depth.compare, r.cull, r.bias_constant, r.bias_slope, p.vertex_stride, p.position_offset, p.uv_offset, pass.target.depth.front};
+    return {p.variant, pass.target.depth.compare, r.cull, r.bias_constant, r.bias_slope, p.vertex_stride, p.position_offset, p.uv_offset, pass.target.depth.front, p.uv1_buffer.valid()};
 }
 
 Result<Chunk> RecordSpan(const Schedule& s, u32 span) {
@@ -81,6 +91,7 @@ Result<Chunk> RecordSpan(const Schedule& s, u32 span) {
     std::optional<cmd::Vertex> vertex;
     std::optional<cmd::Instances> instances;
     std::optional<cmd::Alpha> alpha;
+    std::optional<cmd::Streams> streams;
     const auto bind = [&](auto& last, const auto& now) {
         if (last == now) return;
         last = now;
@@ -90,7 +101,9 @@ Result<Chunk> RecordSpan(const Schedule& s, u32 span) {
         const Packet& p = s->pass.packets[s->spans[span].first + i];
         bind(pipeline, PipelineOf(s->pass, p));
         bind(index, cmd::Index{p.index_buffer, p.index_bytes});
+        if (vertex != cmd::Vertex{p.vertex_buffer}) streams.reset(); // (a packed mesh reads its vertices through the streams' bindings)
         bind(vertex, cmd::Vertex{p.vertex_buffer});
+        if (const cmd::Streams x{p.uv1_buffer, p.packed_ids, p.packed_matrices, p.blend_weights, p.cell_ids, p.cell_table}; !(x == cmd::Streams{})) bind(streams, x);
         if (p.source != DrawSource::Single) bind(instances, cmd::Instances{p.records, p.list});
         if (p.alpha_texture.valid()) bind(alpha, cmd::Alpha{p.alpha_texture, p.alpha_test});
         out.commands.emplace_back(cmd::Constants{p.clip_from_object});
