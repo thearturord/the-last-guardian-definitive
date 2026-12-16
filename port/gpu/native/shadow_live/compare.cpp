@@ -374,9 +374,6 @@ std::string Compare(const std::shared_ptr<Shot>& shot, u32 view_type, u64 pass_b
     std::map<std::string, u32> strides; // (the element sizes a refusal may come from)
     for (const auto& [id, m] : v.models) ++strides[fmt::format("{} bytes % 32 = {}", m.vertices.stride, m.vertices.bytes % VertexBytes)];
     r["vertex_elements"] = strides;
-    json columns = json::array();
-    for (const auto& [id, m] : v.materials) if (m.own_vertex_program == program::OwnCells) columns.push_back(m.columns ? json(*m.columns) : json(nullptr));
-    r["cell_columns"] = columns;
     r["planned"] = plan.planned.size(), r["skipped"] = plan.skipped, r["blocked"] = blockers;
 
     // the game's draws found in the plan, and what each side would do with them
@@ -385,7 +382,7 @@ std::string Compare(const std::shared_ptr<Shot>& shot, u32 view_type, u64 pass_b
         const ObjectFact& o = v.objects[scene.objects.at(p.instance)];
         by_section[{o.id, o.sections[p.section].id}] = &p;
     }
-    json missing = json::array(), odd = json::array();
+    json missing = json::array(), odd = json::array(), cells = json::array();
     std::map<std::string, u32> variants;
     std::set<const Packet*> drawn;
     u32 missing_count = 0, matrices = 0, matrices_differ = 0, state_differs = 0, range_differs = 0, texture_differs = 0, texture_slot = 0, unread = 0;
@@ -399,6 +396,11 @@ std::string Compare(const std::shared_ptr<Shot>& shot, u32 view_type, u64 pass_b
             continue;
         }
         const auto [vs, ps] = hashes[d.record];
+        if (vs == program::OwnCells) { // (the column count as the game bound it, which constant slots its program reads, and ours)
+            const auto m = v.materials.find(d.material);
+            const float mine = m != v.materials.end() ? m->second.columns.value_or(std::numeric_limits<float>::quiet_NaN()) : std::numeric_limits<float>::quiet_NaN();
+            cells.push_back({{"constant_slots", fmt::format("{:#x}", d.constant_slots)}, {"game", d.slot12_z1}, {"ours", mine}, {"equal", std::memcmp(&mine, &d.slot12_z1, 4) == 0}});
+        }
         const auto it = by_section.find({object, primitive});
         if (it == by_section.end()) {
             ++missing_count;
@@ -439,6 +441,7 @@ std::string Compare(const std::shared_ptr<Shot>& shot, u32 view_type, u64 pass_b
     r["draws"] = {{"game", draws.size()}, {"in_plan", drawn.size()}, {"not_in_plan", missing_count}, {"unread", unread}, {"plan_only", extra}, {"plan_only_unexplained", extra_unexplained},
                   {"matrices", matrices}, {"matrices_differ", matrices_differ}, {"matrix_gap", matrix_gap}, {"state_differs", state_differs}, {"range_differs", range_differs},
                   {"texture_differs", texture_differs}, {"texture_not_slot_0", texture_slot}, {"programs", programs}, {"missing", missing}, {"odd", odd}};
+    r["cell_columns"] = cells;
     if (missing_count + unread != 0) r["note"] = "the plan lacks sections the game drew: the images cannot be equal";
     if (drawn.empty()) return "nothing of the game's draws is in the plan";
 

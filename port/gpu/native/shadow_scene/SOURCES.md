@@ -107,7 +107,7 @@ tests that sphere only: at the view's edge the new path may draw an instance the
 | Which light a spot worker draws | the hand-over's copy of the pass description, + 0x28 | the engine's own is on its stack, one address for both lights (712 and 457 passes): stale by the end of the worker |
 | Per-vertex streams | + 0x60 array, + 0x68 count; entry = shader slot - 40 | the engine's default object fills holes |
 | Packed mesh | it owns stream entry 0 (the matrices) | replaces the S5 assumption on never-drawn sections |
-| Cell table (`5c9208f2`) | stream entry 8 | of the mesh, not of the material; the column count is + 0x18 of the material's *second* constant buffer (render object + 0x2d0 + index * 0xb0, present when the high half of + 0x440 is set; slot 3). Run `live2` refused the feathers: the first buffer was read |
+| Cell table (`5c9208f2`) | stream entry 8 | of the mesh, not of the material; the column count is vector 1 z of the material's own parameters (pointer + 0x178, number of vectors + 0x180, at most 7 used), which the engine binds as constant slot 12 (112 bytes). Runs `live2` and `live3` refused the feathers: first material constants + 0x18, then slot 3 was read, both wrong |
 | u of every alpha test | the pixel programs | its lowest bit is replaced by the sample's number (0) before the lookup |
 | Own alpha programs | the pass block + 0x1a0 always; constants + 0x34 with material flag 1, dithered with flag 0x10 | + 0x1a0 is the "other constant" (dword 104) above |
 | Material constants | render object + 0xc0 + index * 0xb0, index at + 0x440 | the reader takes no engine lock: the index is read before and after, a torn read refuses |

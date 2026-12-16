@@ -118,18 +118,15 @@ bool ReadMaterial(u64 material, MaterialFact& m) {
     m.surface_code = R<u32>(material + 0x15c), m.surface_sub = R<u32>(material + 0x158), m.flags = R<u32>(material + 0xd4), m.word_d0 = R<u32>(material + 0xd0);
     const u64 own = R<u64>(material + 0x48);
     m.own_word = own != 0 ? R<u32>(own + 0x28) : 0;
+    // its parameters: the engine copies up to 7 vectors of them to constant slot 12 of every draw whose material has an object at + 0x48
+    const u64 parameters = R<u64>(material + 0x178);
+    const u32 vectors = R<u32>(material + 0x180);
+    if (own != 0 && parameters != 0 && vectors >= 2) m.columns = R<float>(parameters + 0x18);
     const u64 object = R<u64>(material + 0x38);
     if (object == 0) return true; // (no render object yet: no constants, no texture)
     const u64 index = R<u64>(object + 0x440);
     const u64 buffer = R<u64>(object + 0xc0 + (index & 0xffffffffu) * 0xb0);
     if (const u64 view = R<u64>(object + 0x450); view != 0) m.texture = R<u64>(view + 0x10);
-    // the second buffer (vertex and pixel slot 3) exists when the index word's high half is set
-    const u64 second = (index >> 32) != 0 ? R<u64>(object + 0x2d0 + (index & 0xffffffffu) * 0xb0) : 0;
-    if (second != 0) {
-        const BufferFact s = DecodeBuffer(R<std::array<u32, 4>>(second + 0x60));
-        if (s.address != 0 && s.bytes >= 0x1c) m.columns = R<float>(s.address + 0x18);
-        if (DecodeBuffer(R<std::array<u32, 4>>(second + 0x60)) != s) return false;
-    }
     if (buffer == 0) return R<u64>(object + 0x440) == index;
     const BufferFact b = DecodeBuffer(R<std::array<u32, 4>>(buffer + 0x60));
     if (b.address == 0 || b.bytes < sizeof(float) * 40) return R<u64>(object + 0x440) == index;

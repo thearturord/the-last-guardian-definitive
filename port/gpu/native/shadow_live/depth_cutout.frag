@@ -22,7 +22,7 @@ void main() {
         reference *= fma(0.899999976, fract(52.9829178 * fract(gl_FragCoord.y * 0.00583714992 + 0.0671105608 * gl_FragCoord.x)), 0.100000001);
     }
     // The engine's programs put the sample's number into the lowest bit of u (0 here: one sample). Written the same way, so that the uv is also interpolated
-    // the same way. (The likely cause of 4 lone texels in live run 2; to be confirmed on the GPU.)
+    // the same way. (Live run 2 without it: texels closer than the game's in all 12 views; run 3 with it: none.)
     const float u = uintBitsToFloat((floatBitsToUint(alpha_uv.x) & 0xfffffffeu) | (uint(gl_SampleID) & 1u));
     const float a = texture(albedo, vec2(u, alpha_uv.y)).a;
     if (reference > a || pc.alpha_floor > a) discard;

@@ -14,7 +14,7 @@ DepthState MeasuredDepthState() {
 }
 
 namespace {
-/// Material constants: + 0x10 scale xy, + 0x18 offset xy, + 0x34 the alpha reference (the cell program's number of columns is in the second buffer)
+/// Material constants: + 0x10 scale xy, + 0x18 offset xy, + 0x34 the alpha reference (the cell program's number of columns is a parameter of the material)
 MaterialRec Convert(const MaterialFact& m, const ViewFacts& v, Key texture) {
     constexpr float unknown = std::numeric_limits<float>::quiet_NaN();
     const auto c = [&](u32 byte) { return m.constants ? (*m.constants)[byte / 4] : unknown; };
