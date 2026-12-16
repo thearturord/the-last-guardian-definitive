@@ -94,8 +94,9 @@ void Gpu::MakePipeline(const PipelineKey& key) {
     const vk::PipelineMultisampleStateCreateInfo one_sample{.rasterizationSamples = vk::SampleCountFlagBits::e1};
     const vk::PipelineDepthStencilStateCreateInfo depth{.depthTestEnable = true, .depthWriteEnable = true, .depthCompareOp = vk::CompareOp::eLessOrEqual};
     const vk::PipelineColorBlendStateCreateInfo no_color{};
-    const std::array<vk::DynamicState, 2> dynamic{vk::DynamicState::eViewport, vk::DynamicState::eScissor};
-    const vk::PipelineDynamicStateCreateInfo dynamic_info{.dynamicStateCount = 2, .pDynamicStates = dynamic.data()};
+    // (depth write is dynamic so that a probe uses the very pipeline of the draw it tests: the same positions bit for bit)
+    const std::array<vk::DynamicState, 3> dynamic{vk::DynamicState::eViewport, vk::DynamicState::eScissor, vk::DynamicState::eDepthWriteEnable};
+    const vk::PipelineDynamicStateCreateInfo dynamic_info{.dynamicStateCount = static_cast<u32>(dynamic.size()), .pDynamicStates = dynamic.data()};
     const vk::PipelineRenderingCreateInfo rendering{.depthAttachmentFormat = d_.format};
     vk::Pipeline made{};
     if (vert && (frag || !IsCutout(key.variant)) && key.compare == CompareOp::LessEqual) {

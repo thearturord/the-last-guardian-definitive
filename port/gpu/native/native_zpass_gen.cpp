@@ -13514,6 +13514,8 @@ struct ParTask {
     bool view_oc_keep_legacy{false};
     bool view_oc_verify_frame{false}; ///< the check was forced by a C8v downstream / final-image frame (Meta.view carries 0x40000 then)
     Core::C8::Verify::SpotDecision view_verify{}; ///< C8v (revision after sv4ds): decided at the kick (want, control, keep_legacy, the snapshot reservation)
+    bool own_taken{false};  ///< exp-shadow-scene: the game has not prepared the view: nothing of it is copied, only ours can draw it
+    Core::ShadowOwn::PassIn own_in{}; ///< what ours takes from the pass then
     u64 own_seq{0};         ///< its number in check mode (the downstream check joins on it)
     bool own_shadow{false}; ///< exp-shadow-scene S7 (TLG_SHADOW_OWN): the shadow scene draws this pass; with view_verify.want the game's pass first (check mode)
     u8 view_oc_kind{0};                                                    ///< (r3p8) the slot outcheck's control kind (SpotOcKind), decided at its Begin
@@ -15798,30 +15800,42 @@ nlohmann::json SpotViewBenchSection() {
                                {"last_srv", {{"vk_image_type", v(sv.ao_srv_type)}, {"layers", v(sv.ao_srv_layers)}, {"levels", v(sv.ao_srv_levels)}}}}}}; // (r3p10: publication / build sub-phases, CB slots kept and skipped)
 }
 
-/// exp-shadow-scene S7: the shadow scene's own pass into the slot (cleared by its own load). False: nothing was submitted, the caller draws the view as before
+/// exp-shadow-scene S7: the shadow scene's own pass into the slot. False: nothing was submitted
+bool OwnShadowDrawIn(const Core::ShadowOwn::PassIn& in) {
+    Core::ShadowOwn::Drawn drawn;
+    if (in.dsv_view == 0 || !Core::ShadowOwn::Draw(in, drawn)) {
+        return false;
+    }
+    PS().pend_draws.fetch_add(drawn.draws, std::memory_order_relaxed); // (the device's draw counters, as the original's: E1)
+    PS().pend_triangles.fetch_add(drawn.triangles, std::memory_order_relaxed);
+    return true;
+}
+/// What ours takes from the pass: the context (or its copy) and the render device (or its copy) at the hand-over
+void OwnShadowInputs(Core::ShadowOwn::PassIn& in, u64 ctx, u64 rd) {
+    struct A {
+        Core::ShadowOwn::PassIn& in;
+        u64 ctx, rd;
+    } a{in, ctx, rd};
+    (void)NativeDraw::GuardedCall([](void* p) {
+        auto* a = static_cast<A*>(p);
+        const u64 dsv = R<u64>(a->ctx + 0x44d0); // (the context's depth stencil view)
+        a->in.sampler_object = R<u64>(a->ctx + 0x1e28), a->in.second_reference = R<float>(a->rd + 0x2910 + 0x1a0), a->in.dsv_view = dsv != 0 ? R<u64>(dsv + 0x10) : 0;
+    }, &a);
+}
+/// The pass from its copies (handed over as the game's). False: the caller draws the view as before
 bool OwnShadowDraw(const ParTask& task) {
     ParState& ps = PS();
-    const u64 rd = reinterpret_cast<u64>(ps.rd_snapshots[task.slot].data()), ctx = reinterpret_cast<u64>(ps.snapshots[task.slot].data());
-    struct A {
-        u64 desc, ctx;
-        Core::ShadowOwn::PassIn in;
-    } a{ParListFor(task.slot, true), ctx, {.context = ctx, .pass_block = rd + 0x2910, .view_type = task.view,
-                          .leave_one_out = task.view_verify.want && task.view_verify.control == Core::C8::Verify::SpotControl::RemoveCaster}};
-    if (!NativeDraw::GuardedCall([](void* p) {
-            auto* a = static_cast<A*>(p);
-            a->in.frame_view = R<u64>(a->desc + 0x28);
-            const u64 dsv = R<u64>(a->ctx + 0x44d0); // (the context's depth stencil view)
-            a->in.dsv_view = dsv != 0 ? R<u64>(dsv + 0x10) : 0;
-        }, &a) || a.in.dsv_view == 0) {
+    Core::ShadowOwn::PassIn in{.view_type = task.view, .leave_one_out = task.view_verify.want && task.view_verify.control == Core::C8::Verify::SpotControl::RemoveCaster};
+    struct A { u64 desc, frame_view; } a{ParListFor(task.slot, true), 0};
+    if (!NativeDraw::GuardedCall([](void* p) { auto* a = static_cast<A*>(p); a->frame_view = R<u64>(a->desc + 0x28); }, &a)) {
         return false;
     }
-    Core::ShadowOwn::Drawn drawn;
-    if (!Core::ShadowOwn::Draw(a.in, drawn)) {
-        return false;
+    in.frame_view = a.frame_view;
+    if (task.view_verify.want) {
+        in.check = task.own_seq;
     }
-    ps.pend_draws.fetch_add(drawn.draws, std::memory_order_relaxed); // (the device's draw counters, as the original's: E1)
-    ps.pend_triangles.fetch_add(drawn.triangles, std::memory_order_relaxed);
-    return true;
+    OwnShadowInputs(in, reinterpret_cast<u64>(ps.snapshots[task.slot].data()), reinterpret_cast<u64>(ps.rd_snapshots[task.slot].data()));
+    return OwnShadowDrawIn(in);
 }
 u64 OwnShadowSlotView(const ParTask& task) {
     struct A { u64 ctx, id; } a{reinterpret_cast<u64>(PS().snapshots[task.slot].data()), 0};
@@ -15831,6 +15845,10 @@ u64 OwnShadowSlotView(const ParTask& task) {
 void ParWork(ParTask& task, u32 index) {
     if (task.kind == 1) {
         ParWorkG(task, index);
+        return;
+    }
+    if (task.own_taken) { // (refused after all: counted there, the slot keeps the shadow of the frame before)
+        (void)OwnShadowDrawIn(task.own_in);
         return;
     }
     if (task.own_shadow && !task.view_verify.want && OwnShadowDraw(task)) {
@@ -16603,7 +16621,9 @@ void ParSend(ParTask task) {
         W<s32>(rd + 0x14, R<s32>(rd + 0x14) + static_cast<s32>(tr));
     }
     const u64 bytes = std::clamp<u64>(ps.need[task.view].load(std::memory_order_relaxed) * 2, ParArenaMin, ParArenaMax);
-    if (task.c8_mode == 2 && C8OwnedArenaOn()) { // C8 owned arena: none for a native instance (taken on the worker if it falls back)
+    if (task.own_taken) { // (exp-shadow-scene: ours writes no ring data)
+        task.arena = nullptr, task.arena_size = 0;
+    } else if (task.c8_mode == 2 && C8OwnedArenaOn()) { // C8 owned arena: none for a native instance (taken on the worker if it falls back)
         task.arena = nullptr;
         task.arena_size = 0;
         task.arena_lazy = bytes;
@@ -17025,6 +17045,19 @@ void SpotClearNow() {
     const bool ok = Core::Vkb::ClearDepthStencil(t_spot_clear.view_id, 1, t_spot_clear.depth, 0);
     (ok ? OCS().render_thread : OCS().render_thread_refused).fetch_add(1, std::memory_order_relaxed);
 }
+/// The context as the loop leaves it: its prologue (the stage mode word and its dirty bit, no input layout) and its epilogue (no material block, the default raster state)
+void ZPassEndState(u64 rd, u64 ctx) {
+    if (R<u32>(ctx + 0x4480) != 4) {
+        W<u32>(ctx + 0x4480, 4);
+        W<u8>(ctx + 0x447c, R<u8>(ctx + 0x447c) | 1);
+    }
+    W<u64>(ctx + 0x68, 0);
+    W<u64>(ctx + 0x980, 0);
+    if (const u64 raster = R<u64>(rd + 0x3bf0); R<u64>(ctx + 0x46c8) != raster) {
+        W<u64>(ctx + 0x46c8, raster);
+        W<u8>(ctx + 0x46d8, 1);
+    }
+}
 /// The engine's thread: hand the pass to the worker. False: nothing done (the caller runs the pass as before).
 bool ParKick(u64 rd, u64 desc, u32 view) {
     ParState& ps = PS();
@@ -17085,17 +17118,7 @@ bool ParKick(u64 rd, u64 desc, u32 view) {
     view_task.slot = slot;
     const u8 view_mode = SpotViewMode(view);
     const bool view_taken = view_mode != 0 && SpotViewKick(view_task, rd, desc, ctx, view, view_mode);
-    // the context as the loop leaves it: its prologue (the stage mode word and its dirty bit, no input layout) and its epilogue (no material block, the default raster state)
-    if (R<u32>(ctx + 0x4480) != 4) {
-        W<u32>(ctx + 0x4480, 4);
-        W<u8>(ctx + 0x447c, R<u8>(ctx + 0x447c) | 1);
-    }
-    W<u64>(ctx + 0x68, 0);
-    W<u64>(ctx + 0x980, 0);
-    if (const u64 raster = R<u64>(rd + 0x3bf0); R<u64>(ctx + 0x46c8) != raster) {
-        W<u64>(ctx + 0x46c8, raster);
-        W<u8>(ctx + 0x46d8, 1);
-    }
+    ZPassEndState(rd, ctx);
     ParTask task;
     task.rd = rd;
     task.desc = desc;
@@ -17202,6 +17225,33 @@ bool SpotClearOwnable() {
     }
     static std::atomic<u64> alternate{0};
     return sw == 1 || (alternate.fetch_add(1, std::memory_order_relaxed) & 1) == 0;
+}
+void OwnShadowKick(u64 rd, u64 frame_view, u32 view_type) {
+    ParState& ps = PS();
+    ParTask task;
+    task.rd = rd, task.desc = 0, task.kind = 0, task.view = view_type, task.own_taken = true;
+    task.own_in = {.frame_view = frame_view, .view_type = view_type};
+    const u64 ctx = R<u64>(rd + 0x2d8);
+    OwnShadowInputs(task.own_in, ctx, rd);
+    // what later passes see of this one, as after the game's own hand-over
+    NativeDraw::HandOverTargets(ctx);
+    ParPublishGroups(frame_view + 0x478, R<u32>(ctx + 0x47ac)); // (the list holds the instance groups)
+    ZPassEndState(rd, ctx);
+    if (t_spot_clear.pending) { // (ours clears with its own pass)
+        t_spot_clear.pending = false;
+        OCS().handed_to_task.fetch_add(1, std::memory_order_relaxed);
+    }
+    for (u32 i = 0; i < ParSlots; ++i) { // a place among the worker's passes: no copy is made into it
+        bool expected = false;
+        if (ps.busy[i].compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            task.slot = i;
+            ParSend(task);
+            return;
+        }
+    }
+    ps.no_slot.fetch_add(1, std::memory_order_relaxed);
+    Core::Vkb::Graphics::FlushBatch(); // (no place: on this thread, behind what it has recorded)
+    (void)OwnShadowDrawIn(task.own_in);
 }
 void ArmSpotClear(u64 view_id, float depth) {
     t_spot_clear = {.pending = true, .view_id = view_id, .depth = depth};

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <functional>
 #include <random>
+#include "shadow_scene/hidden.h"
 #include "shadow_live/depth_diff.h"
 #include "shadow_live/facts.h"
 #include "shadow_live/gpu.h"
@@ -411,11 +412,69 @@ void Groups(Machine& m) {
     }
     Same("group, blended cutout", draw(group(records, true, kept), 2, DepthVariant::GroupBlendCutout, weights), Plain(m, placed, 2));
 }
+/// Hidden sections with the device's own queries: the whole view, the measuring one and the reduced one are the same image
+void Hidden(Machine& m) {
+    ViewFacts v = Empty();
+    v.materials[1].flags = 2, v.materials[2].flags |= 2;
+    const auto wall = [](float z) { return std::vector<Vertex>{{-3, -3, z, {}, 0, 0}, {3, -3, z, {}, 1, 0}, {3, 3, z, {}, 1, 1}, {-3, -3, z, {}, 0, 0}, {3, 3, z, {}, 1, 1}, {-3, 3, z, {}, 0, 1}}; };
+    v.models[1] = Model(m, wall(3), Count(6));
+    Add(v, 1, 1, 6);
+    for (u64 i = 0; i < 24; ++i) { // small soups: in front of the wall, behind it, beside it, opaque and cut out
+        auto s = Soup(12, 100 + static_cast<u32>(i));
+        const float x = float(i % 6) - 2.5f, y = float(i / 6) - 1.5f, z = i % 3 == 0 ? 2.f : 6.f;
+        for (Vertex& p : s) p.x = p.x * 0.1f + x, p.y = p.y * 0.1f + y, p.z = p.z * 0.1f + z;
+        v.models[10 + i] = Model(m, s, Count(s.size()));
+        Add(v, 10 + i, 1 + i % 2, static_cast<u32>(s.size()));
+    }
+    v.models[2] = Model(m, wall(3), Count(6)); // (the same depth as the wall: never hidden)
+    Add(v, 2, 1, 6);
+    Made x;
+    Build(v, x);
+    const Pass whole = x.schedule->pass;
+    for (const Packet& p : whole.packets) m.ours.MakePipeline(KeyOf(PipelineOf(whole, p)));
+    const vk::QueryPool pool = Vk(m.device.createQueryPool({.queryType = vk::QueryType::eOcclusion, .queryCount = 64}));
+    const auto draw = [&](Pass p) {
+        CompileOptions one;
+        one.packets_per_span = 4096;
+        x.schedule = std::get<Schedule>(Compile(std::move(p), x.scene.table, one));
+        Unit unit{x.schedule};
+        CHECK(!unit.Deliver(std::get<Chunk>(RecordSpan(x.schedule, 0))));
+        Collect sink;
+        CHECK(!unit.Commit(sink, Live{1, x.scene.atlas}));
+        Bindings b = Bind(m, x);
+        std::string why;
+        const bool probes = std::any_of(x.schedule->pass.packets.begin(), x.schedule->pass.packets.end(), [](const Packet& q) { return q.probe != 0; });
+        CHECK(Resolves(*x.schedule, b, why) != probes); // (probes need a pool)
+        b.probes = pool;
+        CHECK(Resolves(*x.schedule, b, why));
+        const std::array<std::span<const Command>, 1> units{sink.c};
+        m.Run([&](vk::CommandBuffer cb) { cb.resetQueryPool(pool, 0, 64), m.ours.Record(cb, {m.slot, 0, 2}, units, b); });
+        const auto image = m.ours.Read(1);
+        return std::vector<float>{image.begin(), image.end()};
+    };
+    const auto full = draw(whole);
+    HiddenSections h{{.still = 2, .again = 1000, .growth = 8}};
+    u32 left_out = 0, measured = 0;
+    for (u32 frame = 0; frame < 8; ++frame) {
+        Pass p = whole;
+        const auto o = h.Apply(p, true);
+        const auto image = draw(p);
+        CHECK(std::memcmp(image.data(), full.data(), image.size() * 4) == 0);
+        left_out = o.left_out;
+        if (o.measure != 0) {
+            std::vector<u32> samples(o.probes);
+            CHECK(m.device.getQueryPoolResults(pool, 0, o.probes, samples.size() * 4, samples.data(), 4, vk::QueryResultFlagBits::eWait) == vk::Result::eSuccess);
+            h.Deliver(o.measure, samples), ++measured;
+        }
+    }
+    std::printf("hidden sections: %u of %zu left out after %u measurement(s)\n", left_out, whole.packets.size(), measured);
+    CHECK(measured == 1 && left_out == 20 && h.Now().witnesses >= 2); // (the 16 behind the wall and 4 in front of it but outside the view; not the twin)
+}
 } // namespace
 int main() {
     Machine m;
     Setup(m);
-    Numbers(m), Cutouts(m), PackedMesh(m), Groups(m);
+    Numbers(m), Cutouts(m), PackedMesh(m), Groups(m), Hidden(m);
     CHECK(g_validation == 0);
     std::printf("%s shadow scene on a software device: %d checks, %d failed, %d validation messages\n", g_failed == 0 ? "PASS" : "FAIL", g_checks, g_failed, g_validation);
     std::fflush(stdout);

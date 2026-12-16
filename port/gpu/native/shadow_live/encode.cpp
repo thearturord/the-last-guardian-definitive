@@ -35,6 +35,7 @@ bool Resolves(const ScheduleData& s, const Bindings& b, std::string& why) {
         if ((u.stage == Stage::Index && x->offset % 2 != 0) || (u.stage == Stage::Indirect && x->offset % 4 != 0)) return refuse("index or argument buffer alignment");
     }
     for (const Packet& p : s.pass.packets) {
+        if (p.probe != 0 && !b.probes) return refuse("no queries for the probes");
         if (!b.pipeline(KeyOf(PipelineOf(s.pass, p)))) return refuse("a pipeline is not made");
         if (p.alpha_texture.valid() && !b.sampler(p.alpha_test.sampler)) return refuse("the sampler is not there");
         if (p.vertex_stride % 4 != 0 || p.position_offset % 4 != 0 || (p.uv_offset != ~0u && p.uv_offset % 4 != 0)) return refuse("a vertex layout that is not whole words");
@@ -50,7 +51,8 @@ void Encode(vk::CommandBuffer cb, std::span<const Command> unit, const Bindings&
     bool second_uv = false;
     std::array<vk::DescriptorBufferInfo, AlphaTexture> buffers{};
     vk::DescriptorImageInfo texture{};
-    bool dirty = true;
+    bool dirty = true, writes_depth = true;
+    std::optional<u32> probe;
     const auto put = [&](Binding at, const Key& k) {
         const auto x = k.valid() ? b.buffer(k) : std::nullopt;
         const vk::DescriptorBufferInfo info = x ? vk::DescriptorBufferInfo{.buffer = x->buffer, .offset = x->offset, .range = x->bytes} : vk::DescriptorBufferInfo{};
@@ -71,6 +73,17 @@ void Encode(vk::CommandBuffer cb, std::span<const Command> unit, const Bindings&
         }
         cb.pushConstants(b.layout, vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0, sizeof push, &push);
     };
+    const auto write = [&](bool on) {
+        if (writes_depth != on) cb.setDepthWriteEnable(on), writes_depth = on;
+    };
+    const auto drawing = [&](const auto& draw) {
+        flush();
+        write(!probe);
+        if (probe) cb.beginQuery(b.probes, *probe, {});
+        draw();
+        if (probe) cb.endQuery(b.probes, *probe);
+        probe.reset();
+    };
     for (const Command& c : unit) {
         if (const auto* begin = std::get_if<cmd::Begin>(&c)) {
             size = begin->size, target = *b.image(begin->atlas);
@@ -80,6 +93,7 @@ void Encode(vk::CommandBuffer cb, std::span<const Command> unit, const Bindings&
                                                     .storeOp = vk::AttachmentStoreOp::eStore, .clearValue = {.depthStencil = {.depth = clear->depth, .stencil = 0}}};
             cb.beginRendering({.renderArea = {{0, 0}, {size, size}}, .layerCount = 1, .pDepthAttachment = &depth});
             cb.setScissor(0, vk::Rect2D{{0, 0}, {size, size}});
+            cb.setDepthWriteEnable(true), writes_depth = true;
         } else if (const auto* view = std::get_if<cmd::SetViewport>(&c)) {
             cb.setViewport(0, vk::Viewport{view->v.x, view->v.y + view->v.h, view->v.w, -view->v.h, 0.f, 1.f}); // (y up in clip space, as every captured spot draw)
         } else if (const auto* pipeline = std::get_if<cmd::Pipeline>(&c)) {
@@ -111,15 +125,14 @@ void Encode(vk::CommandBuffer cb, std::span<const Command> unit, const Bindings&
             texture = {.sampler = b.sampler(alpha->test.sampler), .imageView = i.view, .imageLayout = i.layout};
             dirty = true;
         } else if (const auto* draw = std::get_if<cmd::Draw>(&c)) {
-            flush();
-            cb.drawIndexed(draw->count, 1, draw->first, draw->base, 0);
+            drawing([&] { cb.drawIndexed(draw->count, 1, draw->first, draw->base, 0); });
         } else if (const auto* group = std::get_if<cmd::DrawGroup>(&c)) {
-            flush();
-            cb.drawIndexed(group->count, group->instances, group->first, group->base, 0);
+            drawing([&] { cb.drawIndexed(group->count, group->instances, group->first, group->base, 0); });
         } else if (const auto* indirect = std::get_if<cmd::DrawIndirect>(&c)) {
-            flush();
             const BufferBinding a = *b.buffer(indirect->args);
-            cb.drawIndexedIndirect(a.buffer, a.offset + indirect->offset, 1, 0x18);
+            drawing([&] { cb.drawIndexedIndirect(a.buffer, a.offset + indirect->offset, 1, 0x18); });
+        } else if (const auto* p = std::get_if<cmd::Probe>(&c)) {
+            probe = p->index;
         } else if (std::holds_alternative<cmd::End>(c)) {
             cb.endRendering();
         } // (waits, accesses and the signal are the caller's)

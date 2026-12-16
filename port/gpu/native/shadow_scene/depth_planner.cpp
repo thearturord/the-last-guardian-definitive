@@ -99,7 +99,7 @@ Result<Packet> SectionPacket(const Snapshot& snap, const InstanceRec& o, Key k, 
     if (sec.index_count == 0 || sec.index_count % 3 != 0 || sec.first_index > UINT32_MAX - sec.index_count) return refuse(Code::InvalidRange, "index range");
     Packet p;
     p.instance = k, p.mesh = o.mesh, p.material = sec.material, p.section = s;
-    p.raster = (mat.flags & 0x2e) != 0 ? 1 : 0;
+    p.raster = (mat.flags & 0x2e) != 0 ? 1 : 0, p.posed = mesh.skinned;
     const float det = Determinant(o.world);
     if (!Finite(o.world) || !Finite(det) || det == 0.f) return refuse(Code::InvalidRecord, "singular or non-finite transform");
     p.topology = sec.topology, p.first_index = sec.first_index, p.index_count = sec.index_count, p.base_vertex = sec.base_vertex;

@@ -2,6 +2,7 @@
 // scene_store: the persistent PC shadow scene. Typed create / update / remove of instances, meshes, materials, lights and resources; Seal()
 // publishes an immutable Snapshot that later edits never touch (copy-on-write pages shared with older snapshots, so an unchanged page costs nothing).
 #pragma once
+#include <bit>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -58,7 +59,12 @@ struct AlphaTest {
     bool dither{}; ///< own programs 8fd8eb89, 6f14820b: a reference below 1 is scaled per texel by 0.1 + 0.9 * noise(x, y)
     UvSet uv{UvSet::First};
     u32 cells{};   ///< own program 5c9208f2: the texture holds this many columns, u = (floor(cells * table[cell id]) + u) / cells; 0 = plain
-    bool operator==(const AlphaTest&) const = default;
+    /// By their bits: an unknown value (NaN) equals itself, so that the same section is the same from frame to frame
+    bool operator==(const AlphaTest& o) const {
+        const auto bits = [](const AlphaTest& a) { return std::array{std::bit_cast<u32>(a.reference), std::bit_cast<u32>(a.uv_transform[0]), std::bit_cast<u32>(a.uv_transform[1]), std::bit_cast<u32>(a.uv_transform[2]),
+                                                                     std::bit_cast<u32>(a.uv_transform[3]), a.sampler, std::bit_cast<u32>(a.floor), u32{a.dither}, static_cast<u32>(a.uv), a.cells}; };
+        return bits(*this) == bits(o);
+    }
 };
 struct MaterialRec {
     AlphaMode alpha{AlphaMode::Unknown};

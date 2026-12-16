@@ -16,6 +16,8 @@ struct Raster : CommandSink {
     const std::vector<Vec3>& vertices;
     const std::vector<u16>& indices;
     u32 draws{};
+    std::vector<u32> samples; ///< per occlusion query: the samples that passed
+    std::optional<u32> probe;
     // what the named resources hold (groups and cutouts)
     std::map<Key, std::vector<std::array<float, 32>>> records;
     std::map<Key, std::vector<u32>> lists;     ///< a producer's kept instances: its length is the arguments' count
@@ -49,9 +51,11 @@ struct Raster : CommandSink {
             }
             if (const auto* x = std::get_if<cmd::Streams>(&c)) streams = *x;
             if (const auto* x = std::get_if<cmd::Constants>(&c)) k = *x;
+            if (const auto* x = std::get_if<cmd::Probe>(&c)) probe = x->index, samples.resize(std::max<std::size_t>(samples.size(), x->index + 1));
             if (const auto* x = std::get_if<cmd::Draw>(&c)) {
                 ++draws;
                 for (u32 t = 0; t + 2 < x->count; t += 3) Triangle(*x, t, k.clip_from_object, vp.v, less_equal, *from, nullptr, cutout ? &cut : nullptr);
+                probe.reset();
             }
             if (const auto* x = std::get_if<cmd::Vertex>(&c)) from = poses.count(x->buffer) ? &poses.at(x->buffer) : &vertices;
             if (const auto* x = std::get_if<cmd::Instances>(&c)) group = *x;
@@ -110,8 +114,10 @@ struct Raster : CommandSink {
         }
         const double area = (s[1][0] - s[0][0]) * (s[2][1] - s[0][1]) - (s[2][0] - s[0][0]) * (s[1][1] - s[0][1]);
         if (area == 0) return;
-        for (int y = 0; y < N; ++y) {
-            for (int x = 0; x < N; ++x) {
+        const auto [x0, x1] = std::minmax({s[0][0], s[1][0], s[2][0]});
+        const auto [y0, y1] = std::minmax({s[0][1], s[1][1], s[2][1]});
+        for (int y = std::max(0, static_cast<int>(std::floor(std::clamp(y0, 0., double(N))))); y < N && y <= y1; ++y) {
+            for (int x = std::max(0, static_cast<int>(std::floor(std::clamp(x0, 0., double(N))))); x < N && x <= x1; ++x) {
                 const double px = x + 0.5, py = y + 0.5;
                 double b[3];
                 for (int i = 0; i < 3; ++i) {
@@ -132,7 +138,10 @@ struct Raster : CommandSink {
                     }
                     if (alpha(mix(0) * u[0] + u[2], mix(1) * u[1] + u[3]) < std::max(reference, cut->test.floor)) continue;
                 }
-                if (z >= 0 && z <= 1 && (less_equal ? f <= at : f < at)) at = f;
+                if (z >= 0 && z <= 1 && (less_equal ? f <= at : f < at)) {
+                    if (probe) ++samples[*probe];
+                    else at = f;
+                }
             }
         }
     }

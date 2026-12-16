@@ -51,6 +51,7 @@ struct Bindings {
     std::function<vk::Pipeline(const PipelineKey&)> pipeline; ///< made ahead of use (null: not made)
     vk::PipelineLayout layout{};
     vk::DeviceSize storage_alignment{1};
+    vk::QueryPool probes{}; ///< reset by the caller; null: a unit with probes must not come here
 };
 /// Everything the unit names resolves and can be bound (no side effect)
 bool Resolves(const ScheduleData& s, const Bindings& b, std::string& why);

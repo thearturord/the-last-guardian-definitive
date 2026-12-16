@@ -27,6 +27,8 @@ namespace Core::NativeZPassGen {
 /// milestone 3 (TLG_C8_VIEW_OWN_CLEAR=1, default off): A4h hands slot 0's atlas clear to the slot's task instead of clearing it itself. Ownable: the switch, the
 /// generator on, S1 on and the engine's PS4 work skipped. Arm before the slot's DrawZPass; Disarm after it (true: never consumed, counted as lost).
 bool SpotClearOwnable();
+/// exp-shadow-scene: the hand-over of a light view the game has not prepared (ShadowOwn::Owns): ours draws it into slot view_type - 1, in this place of the frame
+void OwnShadowKick(u64 rd, u64 frame_view, u32 view_type);
 void ArmSpotClear(u64 view_id, float depth);
 bool DisarmSpotClear(bool count_lost = true);
 bool HandlePass(u64 render_device, u64 desc, u64 original_loop);

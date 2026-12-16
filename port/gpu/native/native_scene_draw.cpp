@@ -5,6 +5,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <bit>
 #include <cmath>
 #include <cstdio>
@@ -3451,12 +3452,34 @@ void SceneSnapshot(u64 scene, u64 fd) {
         W<u8>(R<u64>(fd + 0x31e20) + 0xa50, R<u8>(p + 0x5c0));
         LightCall(R<u64>(fd + 0x31e20), R<u64>(R<u64>(p + 0x198)));
         NameSet(R<u64>(fd + 0x31e20) + 0x790, R<u32>(R<u64>(R<u64>(p + 0x198)) + 0xc));
-        AddBatches(fd, R<u64>(p + 0x1b0), R<u32>(p + 0x1b8));
+        bool own_taken = false;
+        if (Core::ShadowOwn::On()) [[unlikely]] { // (exp-shadow-scene: a view ours draws is prepared only as far as other passes need it)
+            static thread_local std::vector<u64> rest;
+            auto t0 = std::chrono::steady_clock::now();
+            own_taken = Core::ShadowOwn::Take(scene, p, R<u64>(fd + 0x31e20), rest);
+            if (own_taken) { // (published first: a frame that cannot be is prepared whole)
+                const auto t1 = std::chrono::steady_clock::now();
+                own_taken = Core::ShadowOwn::Publish(scene, p, R<u64>(fd + 0x31e20), true);
+                t0 += std::chrono::steady_clock::now() - t1; // (it has its own meter)
+            }
+            if (own_taken) {
+                for (const u64 obj : rest) {
+                    BatchCall(fd, 0, obj, 0, 0.f);
+                }
+            } else {
+                AddBatches(fd, R<u64>(p + 0x1b0), R<u32>(p + 0x1b8));
+            }
+            if (R<u64>(scene + 0x1bb38) == p) {
+                Core::ShadowOwn::NotePreparation(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()), own_taken);
+            }
+        } else {
+            AddBatches(fd, R<u64>(p + 0x1b0), R<u32>(p + 0x1b8));
+        }
         if (Core::ShadowCensus::On()) [[unlikely]] {
             Core::ShadowCensus::NoteBatches(p, R<u64>(fd + 0x31e20)); // (exp-shadow-scene census, read-only)
         }
-        if (Core::ShadowOwn::Live()) [[unlikely]] {
-            Core::ShadowOwn::Publish(scene, p, R<u64>(fd + 0x31e20)); // (exp-shadow-scene S7, reads only: TLG_SHADOW_OWN)
+        if (!own_taken && Core::ShadowOwn::Live()) [[unlikely]] {
+            (void)Core::ShadowOwn::Publish(scene, p, R<u64>(fd + 0x31e20), false); // (exp-shadow-scene S7, reads only: TLG_SHADOW_OWN)
         }
         if (Core::ShadowLive::On()) [[unlikely]] {
             Core::ShadowLive::NoteBatches(p, R<u64>(fd + 0x31e20)); // (exp-shadow-scene comparison, reads only)

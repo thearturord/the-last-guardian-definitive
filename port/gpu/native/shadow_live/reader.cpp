@@ -181,6 +181,14 @@ GroupFact ReadGroup(u64 group, u32 view_type) {
     }
     return g;
 }
+Signature ReadSignature(u64 o) {
+    return {.component = R<u64>(o + 0x28), .model = ModelOf(o), .group = R<u64>(o + 0xa0), .source = R<u64>(o + 0x98), .material = R<u64>(o + 0xa8), .sections = R<u64>(o + 0x68),
+            .path = R<u32>(o + 0x34), .flags = R<u32>(o + 0x38), .base_vertex = R<u32>(o + 0x50), .count = R<u32>(o + 0x70), .details = R<u32>(o + 0xe8)};
+}
+bool ReadPlainView(u64 v) {
+    const u64 owner = R<u64>(v + 0x290), light = R<u64>(v + 0x2c8);
+    return (owner == 0 || R<s32>(owner + 0x40) > 1) && (R<u8>(v + 0xa41) & 3) == 0 && light != 0 && R<float>(light + 0xc) <= 1.f;
+}
 std::array<float, 16> ReadBatchMatrix(u64 batch) {
     return Floats<16>(R<u64>(R<u64>(R<u64>(batch + 0x68) + 0x130) + 0x30) + 0x10);
 }

@@ -29,6 +29,15 @@ bool ReadMaterial(u64 material, shadow::live::MaterialFact& out);
 shadow::live::GroupFact ReadGroup(u64 group, u32 view_type);
 /// A buffer view object's range (0: none)
 shadow::live::BufferFact View(u64 view);
+/// What the game's preparation of an object depends on: while it is the same, ours can draw it as it did before
+struct Signature {
+    u64 component{}, model{}, group{}, source{}, material{}, sections{};
+    u32 path{}, flags{}, base_vertex{}, count{}, details{};
+    bool operator==(const Signature&) const = default;
+};
+Signature ReadSignature(u64 object);
+/// The frame view can be taken over: one list, not cached, no border step
+bool ReadPlainView(u64 frame_view);
 /// The engine's own constants of a batch: clip from object, 16 floats
 std::array<float, 16> ReadBatchMatrix(u64 batch);
 /// ... and the base vertex its programs add themselves (dword 52)

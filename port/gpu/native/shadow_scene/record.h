@@ -27,11 +27,13 @@ struct Alpha { Key texture{}; AlphaTest test{}; bool operator==(const Alpha&) co
 struct DrawGroup { Key instance{}; u32 section{}, first{}, count{}; std::int32_t base{}; u32 instances{}; bool operator==(const DrawGroup&) const = default; };
 /// (the arguments hold count, instances, first index and base vertex)
 struct DrawIndirect { Key instance{}; u32 section{}; Key args{}; u64 offset{}; bool operator==(const DrawIndirect&) const = default; };
+/// The next draw is tested but not written, inside occlusion query `index`
+struct Probe { u32 index{}; bool operator==(const Probe&) const = default; };
 struct End { bool operator==(const End&) const = default; };
 struct Signal { u32 node{}; bool operator==(const Signal&) const = default; };
 } // namespace cmd
 using Command = std::variant<cmd::Wait, cmd::Access, cmd::Begin, cmd::Clear, cmd::SetViewport, cmd::Pipeline, cmd::Index, cmd::Vertex, cmd::Constants, cmd::Draw, cmd::End, cmd::Signal, cmd::Instances, cmd::Alpha,
-                             cmd::DrawGroup, cmd::DrawIndirect, cmd::Streams>;
+                             cmd::DrawGroup, cmd::DrawIndirect, cmd::Streams, cmd::Probe>;
 std::string ToText(const Command& c);
 
 /// Where a whole unit goes, once. False: the sink took nothing (it must not keep a part).

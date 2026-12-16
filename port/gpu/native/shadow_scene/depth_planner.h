@@ -78,6 +78,9 @@ struct Packet {
     /// Groups: clip from world (their records hold world positions). Else:
     /// clip = row r: m[4r] x + m[4r+1] y + m[4r+2] z + m[4r+3] (column vectors): made here from the frame's transform and the light's matrix
     std::array<float, 16> clip_from_object{};
+    bool posed{}; ///< its vertices are a frame's pose
+    u32 probe{};  ///< not 0: tested only, inside occlusion query `probe` - 1 (hidden.h); nothing is written
+    bool operator==(const Packet&) const = default;
 };
 enum class Skip : u8 { OtherList, MaterialOverride, SurfaceKind, MaterialNeverDrawn, MaterialNotInLightViews, Count };
 const char* SkipName(Skip s);

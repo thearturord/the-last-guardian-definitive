@@ -70,6 +70,7 @@ struct Text {
     std::string operator()(const cmd::DrawIndirect& c) const {
         return "draw " + Name(c.instance) + " section " + std::to_string(c.section) + " arguments " + Name(c.args) + " at " + std::to_string(c.offset);
     }
+    std::string operator()(const cmd::Probe& c) const { return "probe " + std::to_string(c.index); }
     std::string operator()(const cmd::End&) const { return "end"; }
     std::string operator()(const cmd::Signal& c) const { return "signal " + std::to_string(c.node); }
 };
@@ -108,6 +109,7 @@ Result<Chunk> RecordSpan(const Schedule& s, u32 span) {
         if (p.source != DrawSource::Single) bind(instances, cmd::Instances{p.records, p.list});
         if (p.alpha_texture.valid()) bind(alpha, cmd::Alpha{p.alpha_texture, p.alpha_test});
         out.commands.emplace_back(cmd::Constants{p.clip_from_object});
+        if (p.probe != 0) out.commands.emplace_back(cmd::Probe{p.probe - 1});
         switch (p.source) {
         case DrawSource::Single: out.commands.emplace_back(cmd::Draw{p.instance, p.section, p.first_index, p.index_count, p.base_vertex}); break;
         case DrawSource::AllInstances: out.commands.emplace_back(cmd::DrawGroup{p.instance, p.section, p.first_index, p.index_count, p.base_vertex, p.instances}); break;
