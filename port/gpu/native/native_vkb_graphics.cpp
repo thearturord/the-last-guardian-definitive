@@ -399,7 +399,7 @@ struct PortScope {
     PortScope& operator=(const PortScope&) = delete;
     const PortDraw* prev;
 };
-std::atomic<u64> c_port_resolved{0}, c_port_objects{0}, c_port_draws{0}, c_port_variant_gone{0};
+std::atomic<u64> c_port_resolved{0}, c_port_objects{0}, c_port_draws{0}, c_port_variant_gone{0}, c_port_lock_free{0};
 std::array<std::atomic<u64>, static_cast<size_t>(NativeWhy::Count)> c_port_refused{};
 
 
@@ -6589,7 +6589,7 @@ nlohmann::json PortReport() {
             {"variant_gone", c_port_variant_gone.load(std::memory_order_relaxed)}, {"refused_at_resolve", refused},
             {"object_cache_hits", c_port_cache_hits.load(std::memory_order_relaxed)}, {"object_recopied", c_port_cache_recopied.load(std::memory_order_relaxed)},
             {"elements_hits", c_port_elements_hits.load(std::memory_order_relaxed)}, {"resolve_tsc", ResolveTscReport()}, {"variant_hits", c_port_variant_hits.load(std::memory_order_relaxed)},
-            {"variant_misses", c_port_variant_misses.load(std::memory_order_relaxed)}, {"sampler_gen_only_accepted", c_port_sampler_gen_only.load(std::memory_order_relaxed)}, {"flat_stages_resolved", c_port_flat_resolved.load(std::memory_order_relaxed)}, {"flat_stages_bound", c_port_flat_bound.load(std::memory_order_relaxed)}, {"reuse", PortReuseReport()}};
+            {"variant_misses", c_port_variant_misses.load(std::memory_order_relaxed)}, {"sampler_gen_only_accepted", c_port_sampler_gen_only.load(std::memory_order_relaxed)}, {"flat_stages_resolved", c_port_flat_resolved.load(std::memory_order_relaxed)}, {"flat_stages_bound", c_port_flat_bound.load(std::memory_order_relaxed)}, {"draws_without_graphics_mutex", c_port_lock_free.load(std::memory_order_relaxed)}, {"reuse", PortReuseReport()}};
 }
 nlohmann::json NativePathReport() {
     nlohmann::json all = nlohmann::json::object(), worker = nlohmann::json::object();
@@ -7462,11 +7462,17 @@ DrawResult DrawNativeExImpl(const DrawDesc& desc, const Site& site) {
     }
     const PortScope port_scope{port};
     std::unique_lock lock{mutex, std::defer_lock}; // as the captured path: Submit may touch variant-shared stage state
-    {
+    // r3m4 (TLG_C8_PORT_LOCKFREE=1, default off; from r3g15's draft): a port draw's variant was found at publication (no variant map access here), and a
+    // variant without a flat stage has no variant-shared state for Submit to write (the W2 path's rule, DrawNativeLean): such a draw takes no graphics mutex
+    static const bool port_lockfree = [] { const char* e = std::getenv("TLG_C8_PORT_LOCKFREE"); return e != nullptr && e[0] == '1'; }();
+    const bool need_lock = !port_lockfree || port == nullptr || port->variant == nullptr || VariantWritesShared(*static_cast<const Variant*>(port->variant));
+    if (need_lock) {
         const UnitTimer timer{BP::DrawLock}; // r3g7
         lock.lock();
+        NoteNativeLock();
+    } else {
+        c_port_lock_free.fetch_add(1, std::memory_order_relaxed);
     }
-    NoteNativeLock();
     const ForgetNative forget{t_decoded}; // (on every exit: no span into desc.constants outlives this call)
     Variant* v = nullptr;
     u64 key = 0;
