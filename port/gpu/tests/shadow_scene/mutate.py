@@ -46,6 +46,12 @@ M+=[('shadow_live/facts.cpp',a,b) for a,b in [("& 0x3fffu","& 0xffffu"),("& 0xff
  ("!v.list_owner ? ListMode::Unknown : ",""),("*v.list_owner > 1 ? ListMode::Single : ListMode::Split","ListMode::Split"),("t.slot = v.slot, ","t.slot = 0, "),("made.try_emplace({b.address, b.bytes})","made.try_emplace({b.address, made.size()})"),
  ("r.skin_bounds_ready = o.skin_ready, ","r.skin_bounds_ready = true, "),("mesh.skinned = o.path == 1, ","")]]
 M+=[('shadow_live/depth_diff.cpp',a,b) for a,b in [("ba == bb","a == b"),("a < b, d.farther","a > b, d.farther"),("a == clear && b != clear","b != clear"),("!(gap <= d.max_abs)","gap > d.max_abs"),("x0 = std::min(x0, x)","x0 = x"),("ours.size() != theirs.size() || width == 0","width == 0")]]
+M+=[('hidden.cpp',a,b) for a,b in [("!p.posed && ",""),(" && p.source == DrawSource::Single",""),("n_.holds ? frame_ - measured_at_ >= o_.again || fresh >= o_.growth","n_.holds ? fresh >= o_.growth"),(" || fresh >= o_.growth",""),
+ ("return n_.holds && !want_whole_ ? resting_ : none;","return n_.holds ? resting_ : none;"),("!(viewport_ == pass.viewport) || ",""),(" || !(light_ == pass.light)",""),("s.seen + 1 != frame_ || !(s.packet == p)","!(s.packet == p)"),("s.seen + 1 != frame_ || !(s.packet == p)","s.seen + 1 != frame_"),
+ ("s.packet = p, s.since = frame_, s.hidden = false;","s.packet = p, s.hidden = false;"),("s.packet = p, s.since = frame_, s.hidden = false;","s.packet = p, s.since = frame_;"),("!(it->second == k)","false"),
+ ("it->second.seen == frame_ && it->second.since <= held_from_","it->second.seen == frame_"),("it->second.seen == frame_ && it->second.since <= held_from_","it->second.since <= held_from_"),("if (s.seen == frame_) --s.seen;","{}"),
+ ("!IsCutout(p.variant) && is_still(sections_.at(NameOf(p)));","is_still(sections_.at(NameOf(p)));"),("!IsCutout(p.variant) && is_still(sections_.at(NameOf(p)));","!IsCutout(p.variant);"),("if (m.opaque[i]) witnesses_","if (false) witnesses_"),("|| it->second.since > m.frame ",""),
+ ("if (!whole) resting_.erase(i)","if (false) resting_.erase(i)"),("samples.size() != m.sections.size()","false"),("measure != open_.number) return;","false) return;"),("measure == open_.number) open_ = {}","true) open_ = {}"),("open_.sections.size() >= o_.probes","false")]]
 from concurrent.futures import ThreadPoolExecutor
 def run(i):
     f,a,b=M[i]; d=f'{tmp}/{i}'; shutil.rmtree(d,ignore_errors=True)

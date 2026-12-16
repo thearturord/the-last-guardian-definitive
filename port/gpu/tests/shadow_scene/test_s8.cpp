@@ -178,8 +178,129 @@ void Holding() {
         }
     }
 }
+/// The rules one by one, on passes made by hand (the images above cannot tell a lucky rule from a kept one)
+Key K(u32 index, u32 generation = 1) {
+    return {1, index, generation, Kind::Instance};
+}
+struct Hand8 {
+    HiddenSections h;
+    Pass p;
+    explicit Hand8(const HiddenSections::Options& o) : h(o) { p.viewport = {0, 0, 2048, 2048}, p.light = K(7); }
+    Packet& Add(u32 instance, u32 section = 0) {
+        Packet k;
+        k.instance = K(instance), k.section = section, k.index_count = 36;
+        return p.packets.emplace_back(k);
+    }
+    HiddenSections::Outcome Frame(bool can = true, std::span<const Key> resting = {}, Pass* drawn = nullptr) {
+        Pass v = p;
+        std::erase_if(v.packets, [&](const Packet& k) { return std::find(resting.begin(), resting.end(), k.instance) != resting.end(); });
+        const auto o = h.Apply(v, can, resting);
+        if (drawn != nullptr) *drawn = std::move(v);
+        return o;
+    }
+    HiddenSections::Outcome Until(Pass* drawn = nullptr) { // (the first measuring frame)
+        HiddenSections::Outcome o;
+        for (u32 i = 0; i < 50 && o.measure == 0; ++i) o = Frame(true, {}, drawn);
+        CHECK(o.measure != 0);
+        return o;
+    }
+};
+void Rules() {
+    const HiddenSections::Options calm{.still = 3, .again = 1000, .growth = 100};
+    { // groups are never still
+        Hand8 t{calm};
+        t.Add(1).source = DrawSource::AllInstances, t.Add(2).source = DrawSource::ProducerList;
+        for (u32 i = 0; i < 10; ++i) CHECK(t.Frame().measure == 0);
+        CHECK(t.h.Now().still == 0);
+    }
+    { // measured again after `again` frames, and the frame before that asks for a whole pass
+        Hand8 t{{.still = 3, .again = 20, .growth = 100}};
+        t.Add(1), t.Add(2);
+        t.h.Deliver(t.Until().measure, std::array<u32, 2>{5, 0});
+        const std::array<Key, 1> rest{K(2, 1)};
+        CHECK(t.h.Resting().size() == 1 && t.h.Resting().at(2) == rest[0]);
+        u32 frames = 0;
+        for (; frames < 50 && !t.h.Resting().empty(); ++frames) {
+            const auto o = t.Frame(true, rest);
+            CHECK(!o.again && o.measure == 0 && o.left_out == 1 && o.left_out_indices == 36 && t.h.Now().still == 2);
+        }
+        CHECK(frames == 20);
+        const auto o = t.Frame();
+        CHECK(o.measure != 0 && o.probes == 2 && o.left_out == 0);
+        t.h.Deliver(o.measure, std::array<u32, 2>{5, 0});
+        CHECK(t.h.Resting().size() == 1);
+    }
+    for (const bool light : {false, true}) { // another viewport, another light: nothing of it holds
+        Hand8 t{calm};
+        t.Add(1), t.Add(2);
+        t.h.Deliver(t.Until().measure, std::array<u32, 2>{5, 0});
+        CHECK(t.Frame().left_out == 1);
+        if (light) t.p.light = K(7, 2);
+        else t.p.viewport = {2048, 0, 2048, 2048};
+        CHECK(t.Frame().left_out == 0 && !t.h.Now().holds && t.h.Now().still == 0);
+    }
+    { // a section that was away starts anew
+        Hand8 t{calm};
+        t.Add(1), t.Add(2);
+        for (u32 i = 0; i < 6; ++i) (void)t.Frame(false);
+        CHECK(t.h.Now().still == 2);
+        const Packet gone = t.p.packets.back();
+        t.p.packets.pop_back(), (void)t.Frame(false), t.p.packets.push_back(gone), (void)t.Frame(false);
+        CHECK(t.h.Now().still == 1);
+    }
+    { // another instance in the same place does not rest; the second try of the frame finds everything as old as it was
+        Hand8 t{calm};
+        t.Add(1), t.Add(2), t.Add(3);
+        t.h.Deliver(t.Until().measure, std::array<u32, 3>{5, 0, 0});
+        const std::array<Key, 1> other{K(2, 2)};
+        Pass without = t.p;
+        without.packets.erase(without.packets.begin() + 1);
+        CHECK(t.h.Apply(without, true, other).again); // (the new one is not in the pass: only its name tells)
+        const auto o = t.Frame();
+        CHECK(!o.again && o.left_out == 2 && t.h.Now().still == 3 && t.h.Now().holds);
+        t.p.packets[0].first_index = 3; // (the witness)
+        const std::array<Key, 2> both{K(2, 1), K(3, 1)};
+        CHECK(t.Frame(true, both).again && t.h.Resting().empty());
+        CHECK(t.Frame().left_out == 0 && t.h.Now().still == 2);
+    }
+    { // an instance rests only when all of its sections are hidden
+        Hand8 t{calm};
+        t.Add(1), t.Add(2, 0), t.Add(2, 1), t.Add(3, 0), t.Add(3, 1);
+        t.h.Deliver(t.Until().measure, std::array<u32, 5>{5, 0, 2, 0, 0});
+        CHECK(t.h.Resting().size() == 1 && t.h.Resting().contains(3) && t.Frame().left_out == 3);
+    }
+    { // what the others are tested against: still and opaque, nothing else. What is not a witness must not hide anything
+        Hand8 t{calm};
+        t.Add(1), t.Add(2).variant = DepthVariant::Cutout, t.Add(3);
+        Pass drawn;
+        HiddenSections::Outcome o;
+        for (u32 i = 0; i < 20 && o.measure == 0; ++i) t.p.packets[2].first_index = 3 * i, o = t.Frame(true, {}, &drawn);
+        CHECK(o.measure != 0 && o.probes == 2 && drawn.packets.size() == 5);
+        const auto is = [&](std::size_t at, u32 instance, u32 probe) { return drawn.packets[at].instance.index == instance && drawn.packets[at].probe == probe; };
+        CHECK(is(0, 1, 0) && is(1, 1, 1) && is(2, 2, 2) && is(3, 2, 0) && is(4, 3, 0));
+    }
+    { // answers and drops under another number are not for the open measurement
+        Hand8 t{calm};
+        t.Add(1), t.Add(2);
+        const u64 n = t.Until().measure;
+        t.h.Deliver(n + 1, std::array<u32, 2>{0, 0}), t.h.Drop(n + 1), t.h.Drop(0);
+        CHECK(t.h.Now().delivered == 0 && t.h.Now().dropped == 0 && !t.h.Now().holds);
+        t.h.Deliver(n, std::array<u32, 2>{5, 0});
+        CHECK(t.h.Now().delivered == 1 && t.Frame().left_out == 1);
+        t.h.Forget();
+        CHECK(t.Frame().left_out == 0 && t.h.Resting().empty());
+    }
+    { // no more probes than queries
+        Hand8 t{{.still = 3, .again = 1000, .growth = 100, .probes = 2}};
+        t.Add(1), t.Add(2), t.Add(3);
+        const auto o = t.Until();
+        CHECK(o.probes == 2);
+        t.h.Deliver(o.measure, std::array<u32, 2>{5, 0});
+        CHECK(t.Frame().left_out == 1);
+    }
+}
 } // namespace
 void RunS8() {
-    AlwaysTheWholeImage(), Holding();
+    AlwaysTheWholeImage(), Holding(), Rules();
 }
 } // namespace shadow::test

@@ -46,6 +46,8 @@ struct Drawn {
 /// The times of the same view's other parts, for the report: the game's own worker; the preparation; the render thread's hand-over
 void NoteOriginal(u64 ns);
 void NotePreparation(u64 ns, bool taken);
+/// Measuring only: processor time the game's cull of slot 0's view took (`views` 1 once a frame)
+void AddGameCull(u64 ns, u64 views);
 void NoteHandOver(u64 ns, bool taken);
 [[nodiscard]] nlohmann::json Report();
 } // namespace Core::ShadowOwn

@@ -142,7 +142,7 @@ struct OwnState {
     Meter preparation_theirs, preparation_ours, hand_over_theirs, hand_over_ours, take;
     std::atomic<u64> taken{0}, lost_views{0}, not_taken_new{0}, not_taken_changed{0}, not_taken_other{0}, still_prepared{0}, left_out{0}, rested{0}, woken{0}, edited_instances{0}, edited_meshes{0}, edited_materials{0}, left_out_triangles{0}, measuring{0};
     Meter plan_lists, plan_describe, plan_hidden, plan_compile;
-    std::atomic<u64> rebuilt{0};
+    std::atomic<u64> rebuilt{0}, game_cull_ns{0}, game_cull_views{0};
     u64 late_then{~u64{0}}; ///< (worker) late_materials when the lists were made
     Meter publish, details, sync, plan, device, total, prepare, encode, original;
     std::atomic<u64> published{0}, not_published{0}, views{0}, draws{0}, second_selection{0}, late_materials{0}, lost_buffers{0}, host_buffers{0}, edits{0};
@@ -696,6 +696,9 @@ bool Draw(const PassIn& pass, Drawn& out) {
 void NotePreparation(u64 ns, bool taken) {
     (taken ? S().preparation_ours : S().preparation_theirs).Add(ns);
 }
+void AddGameCull(u64 ns, u64 views) {
+    S().game_cull_ns.fetch_add(ns, std::memory_order_relaxed), S().game_cull_views.fetch_add(views, std::memory_order_relaxed);
+}
 void NoteHandOver(u64 ns, bool taken) {
     (taken ? S().hand_over_ours : S().hand_over_theirs).Add(ns);
 }
@@ -729,7 +732,7 @@ json Report() {
             {"hidden", {{"left_out_per_view", per_view(s.left_out)}, {"triangles_left_out_per_view", per_view(s.left_out_triangles)}, {"measuring_views", s.measuring.load()}, {"resting_casters_per_view", per_view(s.rested)}, {"woken", s.woken.load()}, {"left_out", s.left_out.load()}, {"now", hidden}}},
             {"checks", std::move(checks)},
             {"us_per_view", {{"scene_thread_publish", s.publish.Mean()}, {"worker_details", s.details.Mean()}, {"worker_scene_and_selection", s.sync.Mean()}, {"worker_plan", s.plan.Mean()},
-                             {"plan_lists", s.plan_lists.Mean()}, {"plan_describe", s.plan_describe.Mean()}, {"plan_hidden", s.plan_hidden.Mean()}, {"plan_compile", s.plan_compile.Mean()}, {"worker_device", s.device.Mean()}, {"worker_total", s.total.Mean()}, {"resolver_buffers", s.prepare.Mean()}, {"recorder_encode", s.encode.Mean()},
+                             {"cull_by_the_game", s.game_cull_views.load() != 0 ? static_cast<double>(s.game_cull_ns.load()) / 1e3 / static_cast<double>(s.game_cull_views.load()) : 0.0}, {"plan_lists", s.plan_lists.Mean()}, {"plan_describe", s.plan_describe.Mean()}, {"plan_hidden", s.plan_hidden.Mean()}, {"plan_compile", s.plan_compile.Mean()}, {"worker_device", s.device.Mean()}, {"worker_total", s.total.Mean()}, {"resolver_buffers", s.prepare.Mean()}, {"recorder_encode", s.encode.Mean()},
                              {"worker_total_of_the_games_own_path", s.original.Mean()},
                              {"preparation_by_the_game", s.preparation_theirs.Mean()}, {"preparation_when_taken", s.preparation_ours.Mean()}, {"take", s.take.Mean()},
                              {"hand_over_of_the_game", s.hand_over_theirs.Mean()}, {"hand_over_when_taken", s.hand_over_ours.Mean()}}},
