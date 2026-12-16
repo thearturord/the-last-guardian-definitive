@@ -53,7 +53,7 @@ struct Bound {
     std::vector<shadow::live::ImageBinding> textures;
     struct Found { u32 missing{}, in_place{}; };
     Found FindBuffers(const DrawSet& set); ///< where the job is resolved
-    bool FindTextures(const DrawSet& set); ///< where the job is made; false: one is not there
+    bool FindTextures(const DrawSet& set); ///< where the job is made; false: one is not there (its draws are left out, as a buffer's)
 };
 [[nodiscard]] shadow::live::Bindings BindingsOf(const DrawSet& set, const Bound& bound, const shadow::Key& atlas, const shadow::live::ImageBinding& slot, vk::Sampler sampler, vk::PipelineLayout layout, u64 alignment, vk::QueryPool probes);
 

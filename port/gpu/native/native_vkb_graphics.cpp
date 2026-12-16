@@ -1881,6 +1881,9 @@ bool BindStage(const Decoded& d, Stage& st, vk::CommandBuffer cmd, VkbShader::Pu
                 c_native_stageable.fetch_add(1, std::memory_order_relaxed); // L4: a native draw's binding staged from guest memory at recording time
             }
             uses.push_back(Stream::BufferUse(w.buffer, w.offset, size, desc.is_written));
+            if (desc.is_written) {
+                Core::Vkb::NoteDrawWrites(address, size);
+            }
             Core::Vkb::NoteBind(1, w, size, desc.is_written);
             return true;
         };
@@ -3948,6 +3951,9 @@ bool DrawJob::ResolveLate() {
 #endif
             b.stageable[l.slot] = !w.device && !l.written ? 1 : 0;
             uses.push_back(Stream::BufferUse(w.buffer, w.offset, l.size, l.written));
+            if (l.written) {
+                Core::Vkb::NoteDrawWrites(l.memory + l.offset, l.size);
+            }
             Core::Vkb::NoteBind(1, w, l.size, l.written);
             break;
         }

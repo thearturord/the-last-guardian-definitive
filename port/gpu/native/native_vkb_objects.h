@@ -179,7 +179,7 @@ void BufferCpuWritten(u64 address, u64 size);
 /// exp-shadow-scene S9: when were the bytes behind a buffer range or a texture view last written? (Only with TrackContents: off, nothing is noted.)
 /// Every way the port has of writing them is announced where its job is made (shadow_scene/content.h): Unmap, UpdateSubresource, file reads, engine moves and
 /// copies, fills, GDS reads, texture uploads. `watchable` is false for what can change without an announcement: memory read in place (the CPU may write it at any
-/// time), a buffer or texture the GPU writes by shaders or as a target, a copy of ours that is not in the stream yet.
+/// time), a buffer a draw's shaders write, a texture the GPU writes, a copy of ours that is not in the stream yet.
 struct ContentFacts {
     u64 id{};         ///< the engine object's (0: none known at this address)
     u64 stamp{};      ///< of the last announced write
@@ -195,6 +195,20 @@ struct ContentAsk {
 };
 /// No side effect (no device copy is made, nothing is remembered). `there` false: a lookup would find nothing now
 void PeekContents(std::span<const ContentAsk> asks, std::span<ContentFacts> out);
+/// The buffers one dispatch writes: announced from Add until this object goes, which must be after its job is enqueued
+class DispatchWrites {
+public:
+    DispatchWrites() = default;
+    DispatchWrites(const DispatchWrites&) = delete;
+    DispatchWrites& operator=(const DispatchWrites&) = delete;
+    ~DispatchWrites();
+    void Add(u64 address, u64 size);
+
+private:
+    u64 stamp_{};
+};
+/// A draw's shaders write it (found before the draw's job is enqueued, or by the resolver in stream order): not watchable from now on
+void NoteDrawWrites(u64 address, u64 size);
 /// census: the caller of the next BufferCpuWritten (0 Unmap, 1 UpdateSubresource, 2 other)
 void SetCpuWriteKind(u32 kind);
 nlohmann::json UploadCensusReport();

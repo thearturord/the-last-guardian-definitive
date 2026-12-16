@@ -18,7 +18,7 @@ void AlwaysTheWholeImage() {
     const auto unit = [&] { return static_cast<float>(rng() % 2001) / 1000.f - 1.f; };
     const auto box = [&] { return w.Box(rng() % 3 == 0 ? w.cut_mesh : w.mesh, {unit() * 4, unit() * 4, unit() * 4}, {1 + unit() / 2, 1 + unit() / 2, 1 + unit() / 2}); };
     for (u32 i = 0; i < 40; ++i) w.objects.push_back(Ok(w.store.Create(box())));
-    StillLayer still{{.still = 3, .pause = 4, .growth = 10, .least = 20, .shun = 15}};
+    StillLayer still{{.still = 3, .pause = 4, .growth = 10, .least = 20, .shun = 15, .retry = 12}};
     LightRec light = CubeLight();
     std::vector<float> layer;
     u64 holds = 0;
@@ -171,7 +171,7 @@ struct Hand9 {
     }
 };
 void Rules() {
-    const StillLayer::Options o{.still = 3, .pause = 5, .growth = 50, .least = 30, .shun = 10};
+    const StillLayer::Options o{.still = 3, .pause = 5, .growth = 50, .least = 30, .shun = 10, .retry = 10};
     { // three frames the same, then in; groups, poses and probes never
         Hand9 t{o};
         t.Add(1, 0, 300), t.Add(2).source = DrawSource::AllInstances, t.Add(3).source = DrawSource::ProducerList, t.Add(4).posed = true;
@@ -222,7 +222,7 @@ void Rules() {
         CHECK(t.Frame().left_out == 1); // (it starts anew)
     }
     { // ... and waits as long as a new one, however short it was away
-        Hand9 t{{.still = 8, .pause = 2, .growth = 10, .least = 30, .shun = 10}};
+        Hand9 t{{.still = 8, .pause = 2, .growth = 10, .least = 30, .shun = 10, .retry = 10}};
         t.Add(1), t.Add(2);
         while (!t.Frame().made) {}
         const Packet gone = t.p.packets.back();

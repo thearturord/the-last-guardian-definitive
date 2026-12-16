@@ -21,13 +21,14 @@ Bound::Found Bound::FindBuffers(const DrawSet& set) {
     return f;
 }
 bool Bound::FindTextures(const DrawSet& set) {
+    bool all = true;
     textures.clear();
     for (const DrawSet::Texture& t : set.textures) {
         ImageBinding i{.layout = vk::ImageLayout::eGeneral};
-        if (!Core::Vkb::ViewForCompute(t.view, vk::ImageViewType::e2D, vk::CommandBuffer{}, i.view, &i.image)) return false;
+        if (!Core::Vkb::ViewForCompute(t.view, vk::ImageViewType::e2D, vk::CommandBuffer{}, i.view, &i.image)) i = {}, all = false;
         textures.push_back(i);
     }
-    return true;
+    return all;
 }
 Bindings BindingsOf(const DrawSet& set, const Bound& bound, const Key& atlas, const ImageBinding& slot, vk::Sampler sampler, vk::PipelineLayout layout, u64 alignment, vk::QueryPool probes) {
     return {.buffer = [&](const Key& k) -> std::optional<BufferBinding> {
@@ -37,7 +38,7 @@ Bindings BindingsOf(const DrawSet& set, const Bound& bound, const Key& atlas, co
             .image = [&, atlas, slot](const Key& k) -> std::optional<ImageBinding> {
                 if (k == atlas) return slot;
                 const std::size_t at = set.places.Find(k) - set.buffers.size();
-                return at < bound.textures.size() && set.textures[at].key == k ? std::optional{bound.textures[at]} : std::nullopt;
+                return at < bound.textures.size() && set.textures[at].key == k && bound.textures[at].view ? std::optional{bound.textures[at]} : std::nullopt;
             },
             .sampler = [sampler](u32) { return sampler; },
             .pipeline = [&](const PipelineKey& k) {

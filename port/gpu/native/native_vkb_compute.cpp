@@ -1015,7 +1015,11 @@ bool Submit(const Decoded& d, Variant& v) {
     // R5 (note 38): per binding, its guest range and its entry in `uses` (the written range is narrowed below when the shader proves a write window)
     boost::container::small_vector<std::pair<u64, u64>, 16> guest_of(v.buffers.size(), {0, 0});
     boost::container::small_vector<u32, 16> use_of(v.buffers.size(), ~0u);
+    Core::Vkb::DispatchWrites announced; // (exp-shadow-scene S9: until the job below is in the stream)
     const auto bind_window = [&](u32 index, u64 address, u64 size, const Core::Vkb::BufferWindow& w) {
+        if (v.info->buffers[index].is_written) {
+            announced.Add(address, size);
+        }
         if (index < guest_of.size()) {
             guest_of[index] = {address, size};
             use_of[index] = static_cast<u32>(uses.size());

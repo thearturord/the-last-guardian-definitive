@@ -293,6 +293,7 @@ struct DeviceBuffer {
     u64 id{};
     bool gpu_writes{}; ///< bound as an unordered access view: the GPU writes it (its bytes are ours alone)
     u64 content{};     ///< S9 (TrackContents): the stamp of the last announced write
+    bool draws_write{}; ///< S9: a draw's shaders wrote it
 };
 
 std::mutex mutex;
@@ -3592,6 +3593,39 @@ bool BufferGpuWrites(u64 address, u64 size) {
     return d != nullptr && d->gpu_writes;
 }
 
+void DispatchWrites::Add(u64 address, u64 size) {
+    if (!track_contents.load(std::memory_order_relaxed)) [[likely]] {
+        return;
+    }
+    if (stamp_ == 0) {
+        stamp_ = content_clock.Begin();
+    }
+    std::scoped_lock lock{mutex};
+    u64 start = 0;
+    bool straddle = false;
+    if (const DeviceBuffer* d = DeviceBufferOf(address, size, start, straddle)) {
+        const_cast<DeviceBuffer*>(d)->content = std::max(d->content, stamp_);
+    } else if (auto w = watched.upper_bound(address); w != watched.begin() && address < (--w)->second.end) {
+        w->second.content = std::max(w->second.content, stamp_);
+    }
+}
+DispatchWrites::~DispatchWrites() {
+    if (stamp_ != 0) {
+        content_clock.End(stamp_);
+    }
+}
+void NoteDrawWrites(u64 address, u64 size) {
+    if (!track_contents.load(std::memory_order_relaxed)) [[likely]] {
+        return;
+    }
+    const Rewrite rewrite{address, size};
+    std::scoped_lock lock{mutex};
+    u64 start = 0;
+    bool straddle = false;
+    if (const DeviceBuffer* d = DeviceBufferOf(address, size, start, straddle)) {
+        const_cast<DeviceBuffer*>(d)->draws_write = true;
+    }
+}
 void TrackContents() {
     track_contents.store(true, std::memory_order_relaxed);
 }
@@ -3603,7 +3637,7 @@ bool PeekBuffer(u64 address, u64 size, ContentFacts& out) { // (mutex held) fals
     u64 start = 0;
     bool straddle = false;
     if (const DeviceBuffer* d = DeviceBufferOf(address, size, start, straddle)) {
-        out = {d->id, d->content, reinterpret_cast<u64>(d->buffer), address - start, true, !d->gpu_writes};
+        out = {d->id, d->content, reinterpret_cast<u64>(d->buffer), address - start, true, !d->draws_write};
         return true;
     }
     if (straddle) {

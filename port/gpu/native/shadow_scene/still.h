@@ -31,6 +31,7 @@ public:
         u32 growth{10}; ///< per cent of the layer's indices that wait to join: a new layer
         u32 least{30};  ///< per cent of the pass's indices a layer must hold (less: a copy costs more than it saves)
         u32 shun{600};  ///< frames a section stays out after Reject
+        u32 retry{60};  ///< and after `may_join` said no (its buffers may not be where they will stay yet)
     };
     StillLayer() = default;
     explicit StillLayer(const Options& o) : o_(o) {}
@@ -52,7 +53,7 @@ public:
     void Forget();
     [[nodiscard]] static u64 NameOf(const Packet& p) { return u64{p.instance.index} << 32 | p.section; }
     struct Counts {
-        u64 made{}, lost_members{}, grown{}, forgotten{};
+        u64 made{}, lost_members{}, grown{}, forgotten{}, too_small{}; ///< too_small: a layer not worth its copy
         u32 members{};
         u64 indices{};
         bool holds{};

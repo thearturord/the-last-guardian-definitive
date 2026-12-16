@@ -96,12 +96,13 @@ StillLayer::Outcome StillLayer::Apply(Pass& pass, const PassFacts& facts, std::s
         for (auto& [name, s] : sections_) {
             if (!(s.seen == frame_ && s.member) && !waits(s)) continue;
             if (may_join && !may_join(s.packet)) {
-                s.member = false, s.shunned = frame_ + o_.shun;
+                s.member = false, s.shunned = frame_ + o_.retry;
                 continue;
             }
             in.emplace_back(s.order, name), indices += s.packet.index_count;
         }
         Drop(), made_at_ = frame_;
+        n_.too_small += !in.empty() && indices * 100 < u64{o_.least} * whole;
         if (!in.empty() && indices * 100 >= u64{o_.least} * whole) {
             std::sort(in.begin(), in.end());
             out.made = true;

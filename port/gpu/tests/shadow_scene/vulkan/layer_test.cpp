@@ -107,7 +107,7 @@ int main() {
     const auto bind = BindingsOf(set, b, key(50), {}, {}, {}, 1, {});
     CHECK(bind.buffer(key(0)) && !bind.buffer(key(3)) && !bind.buffer(key(8)) && bind.image(key(9)) && bind.image(key(50)) && !bind.image(key(0)));
     g_textures.clear();
-    CHECK(!b.FindTextures(set));
+    CHECK(!b.FindTextures(set) && !BindingsOf(set, b, key(50), {}, {}, {}, 1, {}).image(key(9)));
     std::printf("%s live layer: %d checks, %d failed\n", g_failed == 0 ? "PASS" : "FAIL", g_checks, g_failed);
     return g_failed != 0;
 }
