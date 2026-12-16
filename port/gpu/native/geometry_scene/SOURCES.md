@@ -22,5 +22,5 @@ Rules measured in the game and written anew here:
   frame to frame; here they keep the registry's order.
 * Which pass a surface belongs to: `LayerOf`. Categories 9 to 12 (particles, fur) are blended after lighting and are never asked for here.
 * Stencil 0x20, with 0x40 for marked bodies; a surface whose colour comes later writes only bit 0x20.
-* `ViewBlock`, `BodyBlock`: the programs' interface. The five inverse matrices are ours (cofactors in double precision) and differ from the engine's in the last places; no program
+* `ViewBlock`, `BodyBlock`: the programs' interface. The inverse matrices are ours (cofactors in double precision) and differ from the engine's in the last places; no program
   of these passes reads them (checked by filling them with NaN).
