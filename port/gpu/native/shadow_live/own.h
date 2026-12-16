@@ -20,6 +20,7 @@ struct PassIn {
     u64 pass_block{};            ///< the pass's constants
     u64 dsv_view{};              ///< the slot's depth view id
     u32 view_type{};
+    bool leave_one_out{}; ///< the downstream check's control: our largest section is not drawn (it must show)
 };
 struct Drawn {
     u32 draws{};

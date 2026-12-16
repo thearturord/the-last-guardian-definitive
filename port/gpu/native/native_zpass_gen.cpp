@@ -13514,6 +13514,7 @@ struct ParTask {
     bool view_oc_keep_legacy{false};
     bool view_oc_verify_frame{false}; ///< the check was forced by a C8v downstream / final-image frame (Meta.view carries 0x40000 then)
     Core::C8::Verify::SpotDecision view_verify{}; ///< C8v (revision after sv4ds): decided at the kick (want, control, keep_legacy, the snapshot reservation)
+    u64 own_seq{0};         ///< its number in check mode (the downstream check joins on it)
     bool own_shadow{false}; ///< exp-shadow-scene S7 (TLG_SHADOW_OWN): the shadow scene draws this pass; with view_verify.want the game's pass first (check mode)
     u8 view_oc_kind{0};                                                    ///< (r3p8) the slot outcheck's control kind (SpotOcKind), decided at its Begin
     s32 view_oc_removed{-1};                                               ///< (r3p8) RemoveCaster: the planned draw left out
@@ -15804,7 +15805,8 @@ bool OwnShadowDraw(const ParTask& task) {
     struct A {
         u64 desc, ctx;
         Core::ShadowOwn::PassIn in;
-    } a{ParListFor(task.slot, true), ctx, {.context = ctx, .pass_block = rd + 0x2910, .view_type = task.view}};
+    } a{ParListFor(task.slot, true), ctx, {.context = ctx, .pass_block = rd + 0x2910, .view_type = task.view,
+                          .leave_one_out = task.view_verify.want && task.view_verify.control == Core::C8::Verify::SpotControl::RemoveCaster}};
     if (!NativeDraw::GuardedCall([](void* p) {
             auto* a = static_cast<A*>(p);
             a->in.frame_view = R<u64>(a->desc + 0x28);
@@ -15854,6 +15856,21 @@ void ParWork(ParTask& task, u32 index) {
         const bool ok = Core::Vkb::ClearDepthStencil(task.own_clear_view, 1, task.own_clear_depth, 0);
         (ok ? OCS().worker : OCS().worker_refused).fetch_add(1, std::memory_order_relaxed);
     }
+    // exp-shadow-scene S7, check mode: the slot as cleared is kept, the game draws (the reference), the slot is put back and ours draws; compared raw, and the
+    // light mask is made from both (native_c8_verify)
+    Core::Vkb::Stream::Outcheck::Check* own_check = nullptr;
+    const u64 own_dsv = task.own_shadow && task.view_verify.want ? OwnShadowSlotView(task) : 0;
+    const bool own_control = task.view_verify.control == Core::C8::Verify::SpotControl::RemoveCaster;
+    if (own_dsv != 0) {
+        namespace O = Core::Vkb::Stream::Outcheck;
+        const std::array<O::Target, 1> targets = {O::Target{.view_id = own_dsv, .depth = true}};
+        O::Meta meta{.frame = Core::DebugServer::PresentCount(), .view = 0x60000u, .seq = task.own_seq, .control = own_control}; // (the key native_c8_verify joins on: slot 0)
+        const char* why = nullptr;
+        own_check = O::Begin(std::span<const O::Target>{targets.data(), targets.size()}, meta, why);
+        if (own_check == nullptr || !Core::C8::Verify::AttachToCheck(task.view_verify, own_check)) {
+            Core::C8::Verify::LegacySlotSkippedFor(task.view_verify, why != nullptr ? why : "not_attached");
+        }
+    }
     // C8 rev3 (S1 spot view): the pilot records the published plan through the graph; false: the legacy run below takes the whole view (once)
     if (task.view_mode == 2 && task.view_input != nullptr && SpotViewPilot(task, index)) {
         return;
@@ -15883,6 +15900,9 @@ void ParWork(ParTask& task, u32 index) {
         ps.serial_next[task.view].store(true, std::memory_order_relaxed);
         if (task.own_shadow && task.view_verify.want) {
             Core::C8::Verify::LegacySlotSkippedFor(task.view_verify, "scan_faulted");
+            if (own_check != nullptr) {
+                Core::Vkb::Stream::Outcheck::Abort(own_check, "scan_faulted");
+            }
         }
         if (task.c8_mode != 0) {
             Core::C8::Fallback(Core::C8::Pass::Spot, "scan_faulted");
@@ -16046,16 +16066,20 @@ void ParWork(ParTask& task, u32 index) {
     const SpotViewLegacy view_legacy{.issued = &view_issued, .refused = t.refused, .rs_fail = t.rs_fail, .group_fail = t.group_fail, .unlearned = t.unlearned,
                                      .worker_steps = static_cast<u32>(plan.steps.size()), .shared_culled = t.use_culled != nullptr};
     ParDone(t, task, plan.steps.size());
-    if (task.own_shadow && task.view_verify.want) { // exp-shadow-scene S7, check: the game's slot kept aside, then ours over it; the light mask is made from both (native_c8_verify)
-        const u64 dsv_view = OwnShadowSlotView(task);
-        if (reference_faulted) {
-            Core::C8::Verify::LegacySlotSkippedFor(task.view_verify, "reference_faulted");
-        } else {
-            Core::C8::Verify::LegacySlotDoneFor(task.view_verify, dsv_view);
-            if (OwnShadowDraw(task)) {
-                Core::C8::Verify::NativeSlotDoneFor(task.view_verify, dsv_view);
+    if (task.own_shadow && task.view_verify.want) { // exp-shadow-scene S7, check: the game's slot is the reference; ours over the slot as it was cleared
+        namespace O = Core::Vkb::Stream::Outcheck;
+        Core::Vkb::Graphics::FlushBatch(); // (the game's last draws go into the stream before the copy)
+        if (own_check != nullptr) {
+            O::Reference(own_check);
+        }
+        const bool drew = OwnShadowDraw(task);
+        if (own_check != nullptr) {
+            if (drew && !reference_faulted) {
+                Core::C8::Verify::NativeSlotDoneFor(task.view_verify, own_dsv);
+                O::Finish(own_check);
             } else {
-                Core::C8::Verify::LegacySlotSkippedFor(task.view_verify, "own_pass_refused");
+                Core::C8::Verify::LegacySlotSkippedFor(task.view_verify, drew ? "reference_faulted" : "own_pass_refused");
+                O::Abort(own_check, drew ? "reference_faulted" : "own_pass_refused");
             }
         }
     }
@@ -17153,7 +17177,8 @@ bool ParKick(u64 rd, u64 desc, u32 view) {
         task.own_shadow = (own_kind & 3) == 0 && cache_bits == 0 && scale <= 1.0f;
         if (task.own_shadow && Core::ShadowOwn::CheckOn()) {
             static std::atomic<u64> seq{0};
-            task.view_verify = Core::C8::Verify::KickDecide(0, seq.fetch_add(1, std::memory_order_relaxed), OwnShadowSlotView(task));
+            task.own_seq = seq.fetch_add(1, std::memory_order_relaxed);
+            task.view_verify = Core::C8::Verify::KickDecide(0, task.own_seq, OwnShadowSlotView(task));
         }
     }
     if (t_spot_clear.pending) { // milestone 3: the clear goes with the task (the worker makes it first, in this placeholder)

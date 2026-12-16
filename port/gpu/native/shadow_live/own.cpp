@@ -45,6 +45,7 @@ bool Guarded(F&& fn) {
 struct Meter {
     std::atomic<u64> ns{0}, n{0};
     void Add(u64 t) { ns.fetch_add(t, std::memory_order_relaxed), n.fetch_add(1, std::memory_order_relaxed); }
+    [[nodiscard]] json Total() const { return {{"ns", ns.load()}, {"n", n.load()}}; } ///< (for windows: two reports subtracted)
     [[nodiscard]] json Mean() const { return n != 0 ? json(static_cast<double>(ns) / static_cast<double>(n) / 1000.0) : json(nullptr); }
 };
 /// One frame's light view as the scene thread saw it
@@ -79,12 +80,20 @@ OwnState& S() {
 }
 std::atomic<bool> g_live{true};
 
-using Buffers = std::vector<std::pair<Key, BufferBinding>>; // (sorted by key, as the schedule's uses are)
-template <class V>
-auto* FindIn(V& v, const Key& k) {
-    const auto it = std::lower_bound(v.begin(), v.end(), k, [](const auto& a, const Key& b) { return a.first < b; });
-    return it != v.end() && it->first == k ? &it->second : nullptr;
-}
+using Buffers = std::vector<std::pair<Key, BufferBinding>>;
+/// Where a resource is in a job's list, by its index in the scene
+struct Places {
+    std::vector<u32> at; ///< + 1; 0: not in the list
+    void Put(const Key& k, std::size_t place) {
+        if (at.size() <= k.index) at.resize(k.index + 1, 0);
+        at[k.index] = static_cast<u32>(place) + 1;
+    }
+    template <class V>
+    [[nodiscard]] auto* Find(V& v, const Key& k) const {
+        const u32 p = k.index < at.size() ? at[k.index] : 0;
+        return p != 0 && p <= v.size() && v[p - 1].first == k ? &v[p - 1].second : nullptr;
+    }
+};
 struct OwnJob final : VStream::Job {
     Schedule schedule;
     std::vector<Command> commands;
@@ -92,6 +101,7 @@ struct OwnJob final : VStream::Job {
     Buffers buffers;
     std::vector<std::pair<Key, ImageBinding>> images;
     std::vector<std::pair<PipelineKey, vk::Pipeline>> pipelines;
+    Places buffer_places, image_places;
     vk::PipelineLayout layout{};
     vk::Sampler sampler{};
     Key atlas{};
@@ -116,8 +126,8 @@ struct OwnJob final : VStream::Job {
         return true;
     }
     [[nodiscard]] Bindings Bound() const {
-        return {.buffer = [this](const Key& k) { const auto* b = FindIn(buffers, k); return b != nullptr ? std::optional{*b} : std::nullopt; },
-                .image = [this](const Key& k) { const auto* i = FindIn(images, k); return i != nullptr ? std::optional{*i} : std::nullopt; },
+        return {.buffer = [this](const Key& k) { const auto* b = buffer_places.Find(buffers, k); return b != nullptr ? std::optional{*b} : std::nullopt; },
+                .image = [this](const Key& k) { const auto* i = image_places.Find(images, k); return i != nullptr ? std::optional{*i} : std::nullopt; },
                 .sampler = [this](u32) { return sampler; },
                 .pipeline = [this](const PipelineKey& k) {
                     const auto it = std::find_if(pipelines.begin(), pipelines.end(), [&](const auto& p) { return p.first == k; });
@@ -131,9 +141,8 @@ struct OwnJob final : VStream::Job {
         std::vector<VStream::Use> uses;
         uses.reserve(buffers.size() + images.size());
         const Bindings b = Bound();
-        std::string why;
-        if (lost || !Resolves(*schedule, b, why)) { // a buffer went between the worker's check and here: the slot is cleared, the view is drawn again next frame
-            lost = true, S().lost_buffers.fetch_add(1, std::memory_order_relaxed);
+        if (lost) { // a buffer went between the worker's check and here: the slot is cleared, the view is drawn again next frame
+            S().lost_buffers.fetch_add(1, std::memory_order_relaxed);
         } else {
             for (const auto& [k, x] : buffers) uses.push_back(VStream::BufferUse(x.buffer, x.offset, x.bytes, false));
         }
@@ -250,8 +259,15 @@ std::string DrawView(OwnState& s, Input& in, const PassIn& pass, Drawn& drawn) {
     const shadow::live::Scene& scene = s.mirror.Get();
     auto described = Describe(scene.snap, selection, scene.target); // (one section that cannot be drawn refuses the view)
     if (!ok(described)) return "plan refused: " + Text(std::get<Refusal>(described));
-    auto compiled = Compile(std::get<Pass>(std::move(described)), scene.table, {.packets_per_span = 4096});
+    Pass& drawing = std::get<Pass>(described);
+    if (pass.leave_one_out && !drawing.packets.empty()) {
+        drawing.packets.erase(std::max_element(drawing.packets.begin(), drawing.packets.end(), [](const Packet& a, const Packet& b) { return a.index_count < b.index_count; }));
+    }
+    auto compiled = Compile(std::move(drawing), scene.table, {.packets_per_span = 4096});
     if (!ok(compiled)) return "unit refused: " + Text(std::get<Refusal>(compiled));
+    // A job takes its game queue where it is made. Untagged, it would run ahead of what is held for the graphics queue's submit: the readers of the slot of the
+    // frame before among it (own1 to own3 did: 449 untagged draws)
+    const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue};
     auto job = std::make_unique<OwnJob>();
     job->schedule = std::get<Schedule>(std::move(compiled));
     Unit unit{job->schedule};
@@ -280,16 +296,15 @@ std::string DrawView(OwnState& s, Input& in, const PassIn& pass, Drawn& drawn) {
         if (!Guarded([&] { job->sampler = Core::Vkb::SamplerFor(sampler_object, false, look.bias_q, look.aniso); })) return "the sampler could not be made";
     }
     job->layout = s.gpu.Layout(), job->atlas = scene.atlas, job->alignment = device.StorageMinAlignment();
-    const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue};
     for (const Use& u : job->schedule->uses) { // (sorted by resource)
         if (u.stage == Stage::DepthTarget) {
-            job->images.emplace_back(u.resource, ImageBinding{target.image, target.view, vk::ImageLayout::eGeneral});
+            job->image_places.Put(u.resource, job->images.size()), job->images.emplace_back(u.resource, ImageBinding{target.image, target.view, vk::ImageLayout::eGeneral});
         } else if (u.stage == Stage::Pixel) {
             ImageBinding i{.layout = vk::ImageLayout::eGeneral};
             if (!Core::Vkb::ViewForCompute(scene.textures.at(u.resource), vk::ImageViewType::e2D, vk::CommandBuffer{}, i.view, &i.image)) return "an alpha texture has no 2D view";
-            job->images.emplace_back(u.resource, i);
-        } else if (job->wanted.empty() || !(job->wanted.back().first == u.resource)) {
-            job->wanted.emplace_back(u.resource, scene.buffers.at(u.resource));
+            job->image_places.Put(u.resource, job->images.size()), job->images.emplace_back(u.resource, i);
+        } else if (job->buffer_places.Find(job->wanted, u.resource) == nullptr) {
+            job->buffer_places.Put(u.resource, job->wanted.size()), job->wanted.emplace_back(u.resource, scene.buffers.at(u.resource));
         }
     }
     for (const Packet& p : job->schedule->pass.packets) {
@@ -417,6 +432,7 @@ json Report() {
             {"lost_buffers", s.lost_buffers.load()}, {"host_buffers_per_view", per_view(s.host_buffers)}, {"records_edited_per_view", per_view(s.edits)},
             {"us_per_view", {{"scene_thread_publish", s.publish.Mean()}, {"worker_details", s.details.Mean()}, {"worker_scene_and_selection", s.sync.Mean()}, {"worker_plan", s.plan.Mean()},
                              {"worker_device", s.device.Mean()}, {"worker_total", s.total.Mean()}, {"resolver_buffers", s.prepare.Mean()}, {"recorder_encode", s.encode.Mean()},
-                             {"worker_total_of_the_games_own_path", s.original.Mean()}}}};
+                             {"worker_total_of_the_games_own_path", s.original.Mean()}}},
+            {"totals", {{"publish", s.publish.Total()}, {"worker", s.total.Total()}, {"resolver", s.prepare.Total()}, {"encode", s.encode.Total()}, {"game_worker", s.original.Total()}}}};
 }
 } // namespace Core::ShadowOwn
