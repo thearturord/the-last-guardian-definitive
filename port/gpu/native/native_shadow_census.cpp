@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Shadow scene census (read-only, default off): see native_shadow_census.h. Output folder TLG_SHADOW_CENSUS_DIR: cull.jsonl, batches.jsonl, spot.jsonl
-// (one JSON object a line, flushed per line). TLG_SHADOW_CENSUS_FULL_AFTER (default 150 uncached light views), _FULL_EVERY (6), _FULL_CAP (60): which
+// (one JSON object a line, flushed per line). TLG_SHADOW_CENSUS_FULL_AFTER (default 150 uncached light views), _FULL_EVERY (6, in CullViews calls: every light of the call), _FULL_CAP (60): which
 // light views also get their whole category-0 membership with every object's facts and primitives (the replay input); the other views get a compact line.
 #include "native/native_shadow_census.h"
 
@@ -33,7 +33,7 @@ struct Out {
     std::FILE* cull{};
     std::FILE* batches{};
     std::FILE* spot{};
-    std::atomic<u64> seq{0}, light_views{0}, full_views{0}, faults{0}, spot_passes{0};
+    std::atomic<u64> seq{0}, light_views{0}, full_views{0}, faults{0}, spot_passes{0}, calls{0};
     std::unordered_set<u64> materials_seen, fixed_seen, srv_seen, shader_seen, group_seen; // (dedupe keys: pointer ^ content hash)
     u64 full_after{150}, full_every{6}, full_cap{60};
 };
@@ -122,6 +122,16 @@ json MaterialFacts(u64 m) {
     }
     return j;
 }
+/// The translation cache's name of a shader object's program (object + 0xb8: code address; the hash in the footer after the code), 0 when not found
+u64 ShaderHash(u64 object) {
+    const u64 code = R<u64>(object + 0xb8) << 8;
+    for (u32 i = 0; i < 16384; ++i) {
+        if (R<u32>(code + 4ull * i) == 0x5362724f && (R<u32>(code + 4ull * i + 4) & 0xffffff) == 0x726468) { // "OrbShdr"
+            return R<u64>(code + 4ull * i + 16);
+        }
+    }
+    return 0;
+}
 void NoteMaterial(u64 m, json& extra) {
     if (m == 0) {
         return;
@@ -163,6 +173,8 @@ json ObjectFacts(u64 o, json& extra) {
             j["go_args"] = R<u64>(go + 0x110);
         }
         j["grp40"] = R<u32>(grp + 0x40);
+        j["grp_sim"] = json::array({R<u32>(grp + 0xa0), R<u32>(grp + 0xa4)}); // compute that writes the records each frame (0: none)
+        j["grp_cull"] = R<u32>(grp + 0xac);                                    // the per-pass cull (0: the default, table index 0x33)
     }
     j["o18c"] = R<u32>(o + 0x18c);
     j["o188"] = R<u32>(o + 0x188);
@@ -269,6 +281,7 @@ bool On() {
 void NoteCull(u64 scene) {
     Out& o = O();
     u32 index = 0;
+    bool call_full = false, decided = false;
     for (u64 w = R<u64>(scene + 0x1bb38); w != 0; w = R<u64>(w), ++index) {
         json j;
         json extra = json::array();
@@ -282,7 +295,12 @@ void NoteCull(u64 scene) {
                 return;
             }
             const u64 n = o.light_views.fetch_add(1, std::memory_order_relaxed);
-            const bool full = n >= o.full_after && (n - o.full_after) % o.full_every == 0 && o.full_views.load() < o.full_cap;
+            if (!decided) { // (per call: every n-th view would always be the same light of a pair)
+                const u64 call = o.calls.fetch_add(1, std::memory_order_relaxed);
+                call_full = n >= o.full_after && call % o.full_every == 0 && o.full_views.load() < o.full_cap;
+                decided = true;
+            }
+            const bool full = call_full;
             j["t"] = "cull";
             j["seq"] = o.seq.fetch_add(1, std::memory_order_relaxed);
             j["ns"] = Now();
@@ -407,18 +425,6 @@ void NoteSpot(u32 view, u32 slot, u32 coverage_kind, u32 view_type, u64 desc, co
                 if (go != 0) {
                     const u64 g28 = R<u64>(go + 0x28);
                     x["go_inst"] = g28 != 0 ? R<u32>(g28 + 0x48) : 0u;
-                    // the argument words in memory at the build (CPU time: what the GPU producer wrote for an earlier frame; count, instances, first, base vertex, first instance)
-                    if (d.args != 0) {
-                        const u64 vsharp = d.args + 0x60;
-                        const u64 base = u64{R<u32>(vsharp)} | (u64{R<u32>(vsharp + 4) & 0xfff} << 32);
-                        if (base > 0x1000000000ull && base < 0x2000000000ull) {
-                            json w = json::array();
-                            for (u32 k = 0; k < 5; ++k) {
-                                w.push_back(R<u32>(base + d.args_offset + 4 * k));
-                            }
-                            x["argw"] = std::move(w);
-                        }
-                    }
                     if (!d.group_data.empty() && o.group_seen.insert(go).second && o.group_seen.size() <= 16) {
                         extra.push_back(json{{"t", "group"}, {"go", go}, {"bytes", Hex(d.group_data.data(), d.group_data.size())}, {"views", R<u32>(go + 0xe0)}});
                         // the group's shader resource views (instance data): descriptor words and the first bytes they name
@@ -429,14 +435,8 @@ void NoteSpot(u32 view, u32 slot, u32 coverage_kind, u32 view_type, u64 desc, co
                             if (view_obj == 0) continue;
                             u32 v[4];
                             std::memcpy(v, reinterpret_cast<const void*>(view_obj + 0x78), 16);
-                            const u64 b = u64{v[0]} | (u64{v[1] & 0xfff} << 32);
-                            const u32 stride = (v[1] >> 16) & 0x3fff;
                             json gv = {{"t", "group_view"}, {"go", go}, {"i", i}, {"obj", view_obj}, {"cls", Rel(R<u64>(view_obj))}, {"v78", Hex(v, 16)},
                                        {"t58", Hex(reinterpret_cast<const void*>(view_obj + 0x58), 32)}};
-                            if (b > 0x1000000000ull && b < 0x2000000000ull) {
-                                const u64 bytes = std::min<u64>(stride != 0 ? u64{stride} * v[2] : v[2], 4096);
-                                gv["head"] = Hex(reinterpret_cast<const void*>(b), bytes);
-                            }
                             extra.push_back(std::move(gv));
                         }
                     }
@@ -495,7 +495,7 @@ void NoteSpot(u32 view, u32 slot, u32 coverage_kind, u32 view_type, u64 desc, co
             }
             for (const u64 sh : {d.vs, d.ps}) {
                 if (sh != 0 && o.shader_seen.insert(sh).second) {
-                    extra.push_back(json{{"t", "shader"}, {"obj", sh}, {"cls", Rel(R<u64>(sh))}, {"head", Hex(reinterpret_cast<const void*>(sh), 0x40)}});
+                    extra.push_back(json{{"t", "shader"}, {"obj", sh}, {"cls", Rel(R<u64>(sh))}, {"head", Hex(reinterpret_cast<const void*>(sh), 0x40)}, {"hash", ShaderHash(sh)}});
                 }
             }
             NoteMaterial(d.material, extra);

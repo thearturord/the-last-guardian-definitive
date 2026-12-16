@@ -9,7 +9,7 @@ namespace Stream = Core::Vkb::Stream;
 
 bool Resolves(const ScheduleData& s, const Bindings& b, std::string& why) {
     for (const Use& u : s.uses) {
-        const bool bound = u.stage == Stage::DepthTarget ? b.image(u.resource).has_value() : b.buffer(u.resource).has_value();
+        const bool bound = u.stage == Stage::DepthTarget || u.stage == Stage::Pixel ? b.image(u.resource).has_value() : b.buffer(u.resource).has_value();
         if (!bound || !b.graph_id(u.resource)) {
             why = "shadow_scene_unbound_resource";
             return false;
@@ -20,6 +20,10 @@ bool Resolves(const ScheduleData& s, const Bindings& b, std::string& why) {
             why = "shadow_scene_pipeline_not_made";
             return false;
         }
+        if ((p.source != DrawSource::Single && !b.instance_set({p.records, p.list})) || (p.alpha_texture.valid() && !b.alpha_set({p.alpha_texture, p.alpha_test}))) {
+            why = "shadow_scene_descriptors_not_made";
+            return false;
+        }
     }
     return true;
 }
@@ -27,6 +31,8 @@ bool Resolves(const ScheduleData& s, const Bindings& b, std::string& why) {
 void Encode(vk::CommandBuffer cb, const std::vector<Command>& unit, const Bindings& b) {
     ImageBinding target{};
     cmd::Begin begin{};
+    PushConstants push{};
+    const auto constants = [&] { cb.pushConstants(b.layout, vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0, sizeof push, &push); };
     for (const Command& c : unit) {
         if (const auto* x = std::get_if<cmd::Begin>(&c)) {
             begin = *x, target = *b.image(x->atlas);
@@ -48,9 +54,21 @@ void Encode(vk::CommandBuffer cb, const std::vector<Command>& unit, const Bindin
             const BufferBinding v = *b.buffer(x->buffer);
             cb.bindVertexBuffers(0, v.buffer, v.offset);
         } else if (const auto* x = std::get_if<cmd::Constants>(&c)) {
-            cb.pushConstants(b.layout, vk::ShaderStageFlagBits::eVertex, 0, sizeof x->clip_from_object, x->clip_from_object.data());
+            push.clip_from_object = x->clip_from_object;
+            constants();
         } else if (const auto* x = std::get_if<cmd::Draw>(&c)) {
             cb.drawIndexed(x->count, 1, x->first, x->base, 0);
+        } else if (const auto* x = std::get_if<cmd::Instances>(&c)) {
+            push.use_list = x->list.valid() ? 1 : 0; // (pushed with the draw's constants, which follow)
+            cb.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, b.layout, 0, b.instance_set(*x), {});
+        } else if (const auto* x = std::get_if<cmd::Alpha>(&c)) {
+            push.uv_transform = x->test.uv_transform, push.alpha_reference = x->test.reference;
+            cb.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, b.layout, 1, b.alpha_set(*x), {});
+        } else if (const auto* x = std::get_if<cmd::DrawGroup>(&c)) {
+            cb.drawIndexed(x->count, x->instances, x->first, x->base, 0);
+        } else if (const auto* x = std::get_if<cmd::DrawIndirect>(&c)) {
+            const BufferBinding a = *b.buffer(x->args);
+            cb.drawIndexedIndirect(a.buffer, a.offset + x->offset, 1, 0x18);
         } else if (std::holds_alternative<cmd::End>(c)) {
             cb.endRendering();
         } // (waits, accesses and the signal are the graph's: declared before recording)
@@ -68,6 +86,8 @@ struct StreamSink final : CommandSink {
         for (const Use& u : s.uses) {
             if (u.stage == Stage::DepthTarget) {
                 uses.push_back(Stream::ImageUse(b.image(u.resource)->image, true));
+            } else if (u.stage == Stage::Pixel) {
+                uses.push_back(Stream::ImageUse(b.image(u.resource)->image, false));
             } else {
                 const BufferBinding x = *b.buffer(u.resource);
                 uses.push_back(Stream::BufferUse(x.buffer, x.offset + u.offset, u.bytes, false));

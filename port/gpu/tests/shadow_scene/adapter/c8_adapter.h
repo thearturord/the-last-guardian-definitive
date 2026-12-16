@@ -22,12 +22,22 @@ struct ImageBinding {
 struct Bindings {
     std::function<std::optional<BufferBinding>(const Key&)> buffer;
     std::function<std::optional<ImageBinding>(const Key&)> image;
-    std::function<vk::Pipeline(const cmd::Pipeline&)> pipeline; ///< the port's own pipelines (depth_rigid.vert), made ahead of use
-    vk::PipelineLayout layout{};                                ///< one 64-byte vertex push constant
+    std::function<vk::Pipeline(const cmd::Pipeline&)> pipeline; ///< the port's own pipelines (depth.vert, depth_cutout.frag), made ahead of use
+    vk::PipelineLayout layout{};                                ///< PushConstants (vertex | fragment); set 0: instance records and kept list, set 1: alpha texture
+    std::function<vk::DescriptorSet(const cmd::Instances&)> instance_set; ///< null: not made
+    std::function<vk::DescriptorSet(const cmd::Alpha&)> alpha_set;
     /// the graph's identity of a resource: backend id and the pointer generation its tracker checks
     std::function<std::optional<std::pair<u64, u64>>(const Key&)> graph_id;
     std::function<Live()> live; ///< at commit: the current world and atlas
 };
+/// depth.vert / depth_cutout.frag: Constants
+struct PushConstants {
+    std::array<float, 16> clip_from_object{};
+    std::array<float, 4> uv_transform{};
+    float alpha_reference{};
+    u32 use_list{};
+};
+static_assert(sizeof(PushConstants) == 88);
 /// Every binding the unit names resolves (no side effect: the graph's preflight)
 bool Resolves(const ScheduleData& s, const Bindings& b, std::string& why);
 void Encode(vk::CommandBuffer cb, const std::vector<Command>& unit, const Bindings& b);

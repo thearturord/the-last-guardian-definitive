@@ -7,5 +7,10 @@ gpu="$here/../../.."
 out="$(mktemp -d)"
 clang++ -std=c++23 -ffp-contract=off -Wall -Wextra -Wno-missing-field-initializers -Wno-missing-designated-field-initializers -Werror \
     -I"$gpu/native" -I"$gpu" -I"$gpu/shadps4" -I"$here" -c "$here/c8_adapter.cpp" -o "$out/c8_adapter.o"
-glslangValidator -V --target-env vulkan1.3 "$here/depth_rigid.vert" -o "$out/depth_rigid.spv" > /dev/null
-echo "adapter: compiles ($(stat -c %s "$out/c8_adapter.o") bytes of object, not linked); depth_rigid.vert: $(stat -c %s "$out/depth_rigid.spv") bytes of SPIR-V"
+for v in "" "-DCUTOUT" "-DGROUP" "-DGROUP -DCUTOUT"; do # shellcheck disable=SC2086
+    glslangValidator -V --target-env vulkan1.3 $v "$here/depth.vert" -o "$out/v.spv" > /dev/null
+    spirv-val --target-env vulkan1.3 "$out/v.spv"
+    echo "depth.vert ${v:-(rigid)}: $(stat -c %s "$out/v.spv") bytes of SPIR-V, valid"
+done
+glslangValidator -V --target-env vulkan1.3 "$here/depth_cutout.frag" -o "$out/f.spv" > /dev/null && spirv-val --target-env vulkan1.3 "$out/f.spv"
+echo "adapter: compiles ($(stat -c %s "$out/c8_adapter.o") bytes of object, not linked); depth_cutout.frag valid"

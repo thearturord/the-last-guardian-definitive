@@ -5213,7 +5213,15 @@ void C8SpotCensus(u32 view, u32 slot, u32 coverage_kind, const Plan& plan, u64 d
         c.kind = dd.kind, c.count = dd.count, c.first = dd.first, c.instances = dd.instances, c.args_offset = dd.args_offset;
         c.args = dd.args.object, c.index_view = dd.index.view.object, c.index_format = dd.index.format, c.index_type = dd.index.type;
         c.vs = dd.vs.object, c.ps = dd.ps.object, c.fixed = dd.fixed;
-        c.record = dr.record, c.batch = dr.batch, c.material = dr.material, c.triangles = dr.triangles;
+        // (the C8c builder leaves its diagnostic record / batch empty: both from the plan)
+        c.record = dr.step < plan.steps.size() ? plan.steps[dr.step].record : 0, c.batch = 0;
+        for (const BatchLevel& level : plan.batches) {
+            if (dr.step >= level.first_step && dr.step < level.first_step + level.step_count) {
+                c.batch = level.batch;
+                break;
+            }
+        }
+        c.material = dr.material, c.triangles = dr.triangles;
         for (const auto& b : Core::Vkb::Graphics::SlotsOf(dd)) {
             if (b.stage == 0 && b.kind == 1) {
                 c.srv0.emplace_back(b.slot, b.object.object);
