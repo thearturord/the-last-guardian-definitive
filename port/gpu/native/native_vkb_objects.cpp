@@ -4,6 +4,7 @@
 #include "native/native_coord.h"
 #include "native/vkb_core/vkb_device.h"
 #include "native/native_a18_phantom.h"
+#include "shadow_scene/content.h"
 #include "native/native_vkb_objects.h"
 #include "native/native_content.h"
 #include "native/native_vkb_indexed.h"
@@ -257,6 +258,7 @@ struct Image {
     u32 contents_serial{}; ///< button icons, texture packs: moves at every new top level, so a key hashed from older contents is not stored over a newer one
     bool mutable_format{true}; ///< R5 test TLG_VKB_TARGETS_FIXED=1: false for color render targets made without MUTABLE_FORMAT (views in its own format only)
     u32 samples{1};            ///< C8b outcheck (ViewImageFor): the sample count it was made with
+    u64 content{};             ///< S9 (TrackContents): the stamp of the last announced write
 };
 /// R5 bound test (TLG_VKB_TARGETS_FIXED=1, wrong picture where a target is read in another format): color render targets (not UAVs) are made without MUTABLE_FORMAT /
 /// EXTENDED_USAGE, which can keep the driver from compressing them
@@ -290,6 +292,7 @@ struct DeviceBuffer {
     VmaAllocation allocation{};
     u64 id{};
     bool gpu_writes{}; ///< bound as an unordered access view: the GPU writes it (its bytes are ours alone)
+    u64 content{};     ///< S9 (TrackContents): the stamp of the last announced write
 };
 
 std::mutex mutex;
@@ -786,6 +789,7 @@ struct Watched {
     u64 ready_submit{};       ///< Device: bound from this submit on (the upload batch has copied it)
     VkBuffer device{};
     VmaAllocation allocation{};
+    u64 content{}; ///< S9 (TrackContents): the stamp of the last announced write
 };
 constexpr u64 SettleSubmits = 8;
 constexpr u32 SettleGiveUp = 4;
@@ -810,6 +814,49 @@ Watched* WatchedAt(u64 address, u64 size) {
     --it;
     return address >= it->first && address + size <= it->second.end ? &it->second : nullptr;
 }
+// S9 (native_vkb_objects.h: ContentFacts). Made before the write's job, gone after it is in the stream; never made with `mutex` held
+std::atomic<bool> track_contents{false};
+shadow::ContentClock content_clock;
+struct Rewrite {
+    u64 stamp{};
+    Rewrite() = default;
+    Rewrite(u64 address, u64 bytes) {
+        if (!track_contents.load(std::memory_order_relaxed) || bytes == 0) [[likely]] {
+            return;
+        }
+        stamp = content_clock.Begin();
+        const auto mark = [&](auto& by_address) {
+            auto it = by_address.upper_bound(address);
+            if (it != by_address.begin() && std::prev(it)->second.end > address) {
+                --it;
+            }
+            for (; it != by_address.end() && it->first < address + bytes; ++it) {
+                it->second.content = std::max(it->second.content, stamp);
+            }
+        };
+        std::scoped_lock lock{mutex};
+        mark(watched), mark(device_buffers);
+    }
+    Rewrite(const Rewrite&) = delete;
+    Rewrite& operator=(const Rewrite&) = delete;
+    ~Rewrite() {
+        if (stamp != 0) {
+            content_clock.End(stamp);
+        }
+    }
+};
+struct RewriteTexture : Rewrite {
+    explicit RewriteTexture(u64 texture_id) {
+        if (!track_contents.load(std::memory_order_relaxed)) [[likely]] {
+            return;
+        }
+        stamp = content_clock.Begin();
+        std::scoped_lock lock{mutex};
+        if (const auto it = images.find(texture_id); it != images.end()) {
+            it->second.content = std::max(it->second.content, stamp);
+        }
+    }
+};
 std::vector<std::pair<u64, u64>> gpu_write_pending; ///< destinations of our in-place copies and fills (stream lock held when pushed), marked at the tick
 std::mutex gpu_write_mutex;
 void NoteGpuWrite(u64 address, u64 size) {
@@ -1776,6 +1823,7 @@ nlohmann::json Report() {
 }
 } // namespace Changed
 void DynamicUnmapped(u64 memory, u64 bytes) {
+    const Rewrite rewrite{memory, bytes};
     c_dyn_unmaps.fetch_add(1, std::memory_order_relaxed);
     c_dyn_unmap_mb.fetch_add(bytes, std::memory_order_relaxed);
     PageCensus(memory, bytes);
@@ -3422,6 +3470,7 @@ bool CopyTexture(u64 destination_id, u32 destination_sub, u64 source_id, u32 sou
     if (!On() || !device_ready) {
         return false;
     }
+    const RewriteTexture rewrite{destination_id};
     std::unique_lock lock{mutex};
     const auto d = images.find(destination_id);
     const auto s = images.find(source_id);
@@ -3541,6 +3590,68 @@ bool BufferGpuWrites(u64 address, u64 size) {
     bool straddle = false;
     const DeviceBuffer* d = DeviceBufferOf(address, std::max<u64>(size, 1), start, straddle);
     return d != nullptr && d->gpu_writes;
+}
+
+void TrackContents() {
+    track_contents.store(true, std::memory_order_relaxed);
+}
+u64 ContentLabel() {
+    return content_clock.Label();
+}
+namespace {
+bool PeekBuffer(u64 address, u64 size, ContentFacts& out) { // (mutex held) false: no buffer of ours
+    u64 start = 0;
+    bool straddle = false;
+    if (const DeviceBuffer* d = DeviceBufferOf(address, size, start, straddle)) {
+        out = {d->id, d->content, reinterpret_cast<u64>(d->buffer), address - start, true, !d->gpu_writes};
+        return true;
+    }
+    if (straddle) {
+        return true; // (there is none a lookup would give)
+    }
+    auto w = watched.upper_bound(address);
+    if (w == watched.begin() || address < (--w)->first || address + size > w->second.end) {
+        return false;
+    }
+    out.id = w->second.id, out.stamp = w->second.content;
+    if (DeviceBuffersMode() == 2 && w->second.cls == 0 && w->second.state == Watched::State::Device && !w->second.copy_pending && GraphicsSubmits() >= w->second.ready_submit) {
+        out = {w->second.id, w->second.content, reinterpret_cast<u64>(w->second.device), address - w->first, true, true};
+        return true;
+    }
+    return false;
+}
+void PeekTexture(u64 view_id, ContentFacts& out) { // (mutex held)
+    const auto v = views.find(view_id);
+    const auto i = v != views.end() ? images.find(v->second.texture_id) : images.end();
+    if (i != images.end()) {
+        const Image& img = i->second;
+        // (a texture our pad or texture-pack pictures stand in for: which picture a lookup gives can change with no write)
+        out = {i->first, img.content, reinterpret_cast<u64>(static_cast<VkImage>(img.image)), 0, true, !img.gpu_written && !img.is_depth && img.pad_key == 0 && img.pack_key == 0};
+    }
+}
+} // namespace
+void PeekContents(std::span<const ContentAsk> asks, std::span<ContentFacts> out) {
+    if (!device_ready) {
+        std::fill(out.begin(), out.end(), ContentFacts{});
+        return;
+    }
+    boost::container::small_vector<std::size_t, 64> in_place;
+    {
+        std::scoped_lock lock{mutex};
+        for (std::size_t i = 0; i < asks.size(); ++i) {
+            out[i] = {};
+            if (asks[i].view != 0) {
+                PeekTexture(asks[i].view, out[i]);
+            } else if (asks[i].size != 0 && !PeekBuffer(asks[i].address, asks[i].size, out[i])) {
+                in_place.push_back(i);
+            }
+        }
+    }
+    for (const std::size_t i : in_place) {
+        if (const auto w = host_import != nullptr ? host_import->Find(asks[i].address, asks[i].size) : VkbVulkan::HostImport::Window{}; w.buffer) {
+            out[i].offset = w.offset, out[i].there = true;
+        }
+    }
 }
 
 bool FindBuffer(u64 address, u64 size, BufferWindow& out) {
@@ -3680,6 +3791,7 @@ void BufferCpuWritten(u64 address, u64 size) {
     if (!On() || !device_ready || size == 0) {
         return;
     }
+    const Rewrite rewrite{address, size};
     struct CensusAtEnd {
         u64 address, size;
         bool copied{false};
@@ -4624,11 +4736,13 @@ bool ClearColor(u64 view_id, const float* color) {
     vk::ImageSubresourceRange range = v->second.range;
     range.aspectMask = vk::ImageAspectFlagBits::eColor;
     const vk::Image clear_image = i->second.image;
+    const u64 cleared_id = v->second.texture_id;
     if (ContractCensusOn()) {
         ContractNote(fmt::format("W1 clear view {} image {} colour {:.3g} {:.3g} {:.3g} {:.3g}", vk::to_string(v->second.format), vk::to_string(i->second.format), color[0], color[1],
                                  color[2], color[3]));
     }
     lock.unlock();
+    const RewriteTexture rewrite{cleared_id};
     Stream::DeferDeclared(Stream::Work::Clear, Stream::DeclareIf({Stream::ImageUse(clear_image, true)}), [image = clear_image, value, range](vk::CommandBuffer cmd) {
         Stream::Hazard(cmd, {Stream::ImageUse(image, true)});
         cmd.clearColorImage(image, vk::ImageLayout::eGeneral, value, range);
@@ -4690,6 +4804,7 @@ bool TextureMapWritten(u64 texture_id, u32 subresource, const u8* data, u32 row_
     if (!On() || !device_ready || data == nullptr) {
         return false;
     }
+    const RewriteTexture rewrite{texture_id};
     vk::Image image{};
     vk::Format format{};
     vk::Extent3D extent{};
@@ -4755,6 +4870,7 @@ static void UploadCpuWritten(u64 texture_id, u32 subresource, std::span<const u8
     if (!On() || !device_ready) {
         return;
     }
+    const RewriteTexture rewrite{texture_id};
     bool phantom = false;
     vk::Image image{};
     vk::Format format{};
@@ -4838,6 +4954,7 @@ u32 MemoryLoaded(u64 address, u64 bytes, bool gnf_payload, const u8* data) {
         return 0;
     }
     c_loaded_reads.fetch_add(1, std::memory_order_relaxed);
+    const Rewrite rewrite{address, bytes};
     // note 84: a texture whose engine object gives no memory size (the probe volumes: +0x38 is 0) gets it from its description, once (outside the lock)
     std::vector<u64> unsized;
     {
@@ -5147,6 +5264,7 @@ void TextureMoved(u64 new_id, u64 old_id, u32 first_mip) {
     if (!On() || !device_ready || upload_batch || new_id == 0 || old_id == 0 || new_id == old_id) {
         return;
     }
+    const RewriteTexture rewrite{new_id};
     std::unique_lock lock{mutex};
     const auto d = images.find(new_id);
     const auto s = images.find(old_id);
@@ -5295,6 +5413,7 @@ void TextureLayerCopied(u64 dst_id, u32 dst_layer, u64 src_id, u32 src_layer, u3
     if (!On() || !device_ready || dst_id == 0 || src_id == 0 || dst_id == src_id) {
         return;
     }
+    const RewriteTexture rewrite{dst_id};
     std::unique_lock lock{mutex};
     const auto d = images.find(dst_id);
     const auto s = images.find(src_id);
@@ -5461,6 +5580,7 @@ bool CopyBuffer(u64 destination, u64 source, u64 bytes) {
     if (!device_ready || bytes == 0) {
         return false;
     }
+    const Rewrite rewrite{destination, bytes};
     bool fur_traced = false;
     if (R3dTraceBytes() != 0) {
         std::scoped_lock lock{mutex};
@@ -5566,6 +5686,7 @@ bool CopyFromGds(u64 gds_offset, u64 destination, u64 bytes) {
     if (!device_ready || bytes == 0 || gds_offset + bytes > (64u << 10)) {
         return false;
     }
+    const Rewrite rewrite{destination, bytes};
     BufferWindow to;
     if (!FindLocked(destination, bytes, to)) {
         c_copy_unresolved.fetch_add(1, std::memory_order_relaxed);
@@ -5595,6 +5716,7 @@ bool FillBuffer(u64 destination, u64 bytes, u32 value) {
         return false;
     }
     R3dTrace("GPU fill", destination, bytes);
+    const Rewrite rewrite{destination, bytes};
     BufferWindow to;
     if (!FindLocked(destination, bytes, to) || (to.offset & 3) != 0) {
         c_fill_unresolved.fetch_add(1, std::memory_order_relaxed);
@@ -5657,6 +5779,7 @@ bool FillPattern(u64 destination, u64 bytes, u64 source, u32 dwords) {
         return false;
     }
     const u64 first = std::min<u64>(dwords * 4ull, bytes);
+    const Rewrite rewrite{destination, bytes};
     BufferWindow to, from;
     if (!FindLocked(destination, bytes, to) || !FindLocked(source, first, from)) {
         c_fill_unresolved.fetch_add(1, std::memory_order_relaxed);

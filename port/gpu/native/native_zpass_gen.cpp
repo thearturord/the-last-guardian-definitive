@@ -15847,7 +15847,7 @@ void ParWork(ParTask& task, u32 index) {
         ParWorkG(task, index);
         return;
     }
-    if (task.own_taken) { // (refused after all: counted there, the slot keeps the shadow of the frame before)
+    if (task.own_taken) { // (what ours cannot draw after all is cleared and counted there)
         (void)OwnShadowDrawIn(task.own_in);
         return;
     }
@@ -15863,6 +15863,7 @@ void ParWork(ParTask& task, u32 index) {
             }
         }
     } original_time{Core::ShadowOwn::On() && task.view == 1 && !task.own_shadow};
+    const Core::ShadowOwn::GameTimer gpu_time{task.kind == 0 && !task.view_verify.want && task.view >= 1 ? task.view - 1 : ~0u};
     // diagnostic (TLG_C8_DIAG_TASK_SLEEP_US=N, default 0): a spotlight (view 1) task sleeps N us before its work: added latency without CPU or power (does the
     // placeholder's latency reach the frame?)
     static const u64 diag_sleep_us = [] { const char* e = std::getenv("TLG_C8_DIAG_TASK_SLEEP_US"); return e != nullptr ? std::strtoull(e, nullptr, 10) : 0ull; }();
@@ -17230,7 +17231,7 @@ void OwnShadowKick(u64 rd, u64 frame_view, u32 view_type) {
     ParState& ps = PS();
     ParTask task;
     task.rd = rd, task.desc = 0, task.kind = 0, task.view = view_type, task.own_taken = true;
-    task.own_in = {.frame_view = frame_view, .view_type = view_type};
+    task.own_in = {.frame_view = frame_view, .view_type = view_type, .only_ours = true};
     const u64 ctx = R<u64>(rd + 0x2d8);
     OwnShadowInputs(task.own_in, ctx, rd);
     // what later passes see of this one, as after the game's own hand-over

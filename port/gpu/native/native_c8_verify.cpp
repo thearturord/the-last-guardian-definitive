@@ -854,6 +854,17 @@ bool WantSlot(u32 slot) {
     RegisterEndpoint();
     return RoleOf(Frame()) != Role::None;
 }
+bool WantSlotWithin(u32 frames) {
+    if (!Cfg().downstream && !Cfg().final_image) {
+        return false;
+    }
+    for (u32 i = 0; i <= frames; ++i) {
+        if (RoleOf(Frame() + i) != Role::None) {
+            return true;
+        }
+    }
+    return false;
+}
 SpotControl SpotControlFor(u32 slot) {
     const u64 f = Frame();
     return slot == 0 && RoleOf(f) == Role::Downstream && ControlOf(f) == Control::RemoveCaster ? SpotControl::RemoveCaster : SpotControl::None;

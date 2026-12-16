@@ -79,6 +79,8 @@ enum class SpotControl : u8 { None, RemoveCaster };
 static_assert(sizeof(SpotDecision) > 0);
 /// Should the S1 spot outcheck of `slot` be sampled on this frame (forces the sampling on downstream / final frames)
 [[nodiscard]] bool WantSlot(u32 slot);
+/// exp-shadow-scene: ... this frame's, or one of the `frames` after it (the scene thread decides before the render thread's frame is known)
+bool WantSlotWithin(u32 frames);
 /// The native spot run's control on this frame (RemoveCaster: leave out the draw CasterToRemove names; the outcheck's Meta::control must be set)
 [[nodiscard]] SpotControl SpotControlFor(u32 slot);
 /// The draw to leave out: the one with the largest index count (`counts`: per planned draw)

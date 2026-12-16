@@ -347,6 +347,9 @@ struct Recording {
 /// kind (Current: the job's). `TLG_VKB_FULL_BARRIERS=1`: every barrier waits for all earlier work (V4d).
 enum class Agent : u8 { Current = 0, Graphics = 1, Compute = 2, Transfer = 4 };
 bool Hazard(vk::CommandBuffer cmd, std::span<const Use> uses, Agent agent = Agent::Current);
+/// exp-shadow-scene S9: `seen(handle)` is called on the recording thread for every declared write to one of these buffers or images (`handles` sorted). The check
+/// behind the announcements of ContentFacts: a write that was not announced must not stay unseen. Empty: off. One watcher.
+void WatchWrites(std::vector<u64> handles, void (*seen)(u64 handle));
 /// R5 census TLG_VKB_HAZARD_LOG=1: the shader hash the next Hazard calls belong to (recording thread), for log/vkb_hazards.txt
 void SetHazardTag(u64 tag);
 /// census (TLG_VKB_OVERLAP_CENSUS=1): the job being recorded is a dispatch of the engine's async compute context

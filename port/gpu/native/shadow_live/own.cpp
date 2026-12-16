@@ -1,21 +1,24 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// own: see own.h. Scene thread: object heads, camera and material values of the frame -> Input. Spot worker: the casters' details, the persistent scene,
-// selection, plan, one job. Resolver: the buffers. Recording thread: the draws.
+// own: see own.h. Scene thread: object heads, camera and material values of the frame -> Input. Planner thread, the scene still locked: the casters' details,
+// the persistent scene, selection, plan, commands -> Planned. Spot worker: one job. Resolver: the buffers, the still layer's state. Recording thread: the draws.
 #include "shadow_live/own.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
 #include <set>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <nlohmann/json.hpp>
 #include "native/native_c8.h"
+#include "native/native_c8_verify.h"
 #include "native/native_c8_view.h"
 #include "native/native_debug_server.h"
 #include "native/native_draw.h"
@@ -27,9 +30,11 @@
 #include "native/native_vkb_graphics.h"
 #include "native/native_vkb_objects.h"
 #include "native/native_vkb_stream.h"
+#include "common/thread.h"
 #include "native/shadps4/video_core/renderer_vulkan/vk_instance.h"
 #include "native/vkb_core/vkb_device.h"
 #include "shadow_live/gpu.h"
+#include "shadow_live/layer.h"
 #include "shadow_live/live.h"
 #include "shadow_live/reader.h"
 #include "shadow_scene/hidden.h"
@@ -55,14 +60,39 @@ struct Meter {
     [[nodiscard]] json Total() const { return {{"ns", ns.load()}, {"n", n.load()}}; } ///< (for windows: two reports subtracted)
     [[nodiscard]] json Mean() const { return n != 0 ? json(static_cast<double>(ns) / static_cast<double>(n) / 1000.0) : json(nullptr); }
 };
+/// What a plan takes from the pass and the frame does not hold: the last pass's, compared with the real ones when the pass comes
+struct PassValues {
+    u32 view_type{};
+    float second_reference{};
+    VkSampler sampler{};
+    vk::Format format{};
+    [[nodiscard]] bool Same(const PassValues& o) const { return view_type == o.view_type && std::memcmp(&second_reference, &o.second_reference, 4) == 0 && sampler == o.sampler && format == o.format; }
+};
+/// A finished plan: commands and names. No handle in it but our own pipelines'
+struct Planned {
+    PassValues with;
+    Key atlas{};
+    DrawSet rest;                        ///< the pass, or what is left of it over the layer
+    std::shared_ptr<const DrawSet> still; ///< the layer's own draws
+    u64 layer{};                         ///< its number (0: none)
+    u64 measure{};                       ///< with `probes` queries
+    u32 probes{};
+    std::vector<std::pair<u64, GroupFact>> groups; ///< as planned: their buffers change places until the pass comes
+    struct Note { u64 object{}, material{}; bool compared{}, posed{}; std::array<float, 16> clip_from_object{}; json place; std::optional<std::array<float, 40>> constants; };
+    std::vector<Note> notes; ///< check mode: what NoteCheck compares
+};
 /// One frame's light view as the scene thread saw it
 struct Input {
     enum class State : u8 { Free, Writing, Published, Taken };
     State state{State::Free};
-    bool owned{}; ///< the game has not prepared this view: ours must draw it
+    bool owned{};     ///< the game has not prepared this view: ours must draw it
+    bool completed{}; ///< check mode: owned, and the game's preparation was completed behind our plan
     u64 frame_view{}, serial{};
+    u64 label{};      ///< the content clock when it was copied (shadow_scene/content.h)
     ViewFacts facts;
     std::unordered_map<u64, MaterialFact> materials;
+    std::unique_ptr<Planned> plan;
+    std::string why; ///< there is none
 };
 /// The casters of the last view drawn: the game's preparation of one of them in the same state is not needed
 struct Drawable {
@@ -123,8 +153,15 @@ struct OwnState {
     std::shared_ptr<const Drawable> drawable;                ///< of the last plan
     std::vector<json> checks;                                ///< check mode's notes
     std::atomic<bool> forget{false};                         ///< a view was refused half way: what is hidden is not known any more
+    std::optional<PassValues> values;                        ///< of the last pass
     u32 streak{0};                                           ///< views drawn since the last one that was not
     std::map<std::string, u64> refused;
+
+    std::condition_variable plan_wanted, plan_done; ///< with `m`
+    Input* to_settle{};    ///< the scene thread's view
+    Input* to_plan{};
+    bool planning{};       ///< it is not finished
+    bool runs{};           ///< the planner thread
 
     std::mutex worker; ///< everything below: one view at a time
     Mirror mirror;
@@ -133,14 +170,23 @@ struct OwnState {
     std::vector<std::pair<std::size_t, u64>> caster_places; ///< their places in the object list, and names
     std::unordered_map<u64, Signature> signatures; ///< of the objects read for this view
     std::unordered_map<u64, std::pair<u64, u32>> shader_hash; ///< shader object -> its id and program hash
-    Gpu gpu;
-    vk::Format format{};
+    Gpu gpu_objects;
+    vk::Format format{}; ///< of the slot: they are made for it
     HiddenSections hidden;
     Probes probes;
-    std::unordered_map<u32, std::pair<Key, BufferBinding>> places; ///< by resource index: where the device has had it
+    StillLayer still;
+    std::shared_ptr<const DrawSet> still_set;
+    u64 still_number{};
+
+    Layer layer; ///< (its own lock)
+    PassTimer timer;
+    std::mutex polling;
+    std::array<Meter, 7> gpu; ///< by Timed
 
     Meter preparation_theirs, preparation_ours, hand_over_theirs, hand_over_ours, take;
-    std::atomic<u64> taken{0}, lost_views{0}, not_taken_new{0}, not_taken_changed{0}, not_taken_other{0}, still_prepared{0}, left_out{0}, rested{0}, woken{0}, edited_instances{0}, edited_meshes{0}, edited_materials{0}, left_out_triangles{0}, measuring{0};
+    Meter planner, settle, completion;
+    std::atomic<u64> completed_refused{0}, completed_for_check{0}, checks_missed{0}, replanned{0}, replan_refused{0}, cleared{0}, groups_moved{0}, draws_left_out{0};
+    std::atomic<u64> taken{0}, not_taken_new{0}, not_taken_changed{0}, not_taken_other{0}, still_prepared{0}, left_out{0}, rested{0}, woken{0}, edited_instances{0}, edited_meshes{0}, edited_materials{0}, left_out_triangles{0}, measuring{0};
     Meter plan_lists, plan_describe, plan_hidden, plan_compile;
     std::atomic<u64> rebuilt{0}, game_cull_ns{0}, game_cull_views{0};
     u64 late_then{~u64{0}}; ///< (worker) late_materials when the lists were made
@@ -153,85 +199,105 @@ OwnState& S() {
 }
 std::atomic<bool> g_live{true};
 std::atomic<u32> g_parts{[] { const char* e = std::getenv("TLG_SHADOW_PARTS"); return e != nullptr ? static_cast<u32>(std::strtoul(e, nullptr, 10)) : PartPreparation | PartHidden; }()};
+std::atomic<u32> g_faults{[] { const char* e = std::getenv("TLG_SHADOW_FAULT"); return e != nullptr ? static_cast<u32>(std::strtoul(e, nullptr, 10)) : 0u; }()};
+bool Fault(u32 bit) {
+    static std::array<std::atomic<u32>, 4> n{};
+    return (g_faults.load(std::memory_order_relaxed) & bit) != 0 && n[static_cast<std::size_t>(std::countr_zero(bit))].fetch_add(1, std::memory_order_relaxed) % (bit == 8 ? 64 : 16) == 7;
+}
 constexpr u32 StreakToTake = 30; ///< views drawn in a row before the game stops preparing them
+/// The passes timed on the GPU. Ours with the layer: first what the layer takes, then the rest
+enum Timed : u32 { GameSlot0, GameSecondLight, OursWhole, OursCopy, OursCopyRest, OursMake, OursMakeRest };
+void PollTimes(OwnState& s) {
+    const std::unique_lock lock{s.polling, std::try_to_lock};
+    if (!lock) return;
+    s.timer.Poll([&](u32 kind, std::span<const u64> ns) { for (std::size_t i = 0; i < ns.size() && kind + i < s.gpu.size(); ++i) s.gpu[kind + i].Add(ns[i]); });
+}
+void MakeTimer(OwnState& s) { // (the device is there)
+    static std::once_flag once;
+    std::call_once(once, [&] {
+        const VkbVulkan::Instance& device = Core::Vkb::Device::Instance();
+        s.timer.Make(device.GetDevice(), device.GetAllocator(), device.GetPhysicalDevice().getProperties().limits.timestampPeriod);
+    });
+}
+/// Null: the device is there, and our own objects for this format
+const char* MakeDevice(OwnState& s, vk::Format format) {
+    if (!Core::Vkb::Device::Ready()) return "no device";
+    const VkbVulkan::Instance& device = Core::Vkb::Device::Instance();
+    if (const char* why = s.gpu_objects.Make({device.GetDevice(), device.GetAllocator(), device.IsDepthClipEnableSupported(), 0, format})) return why;
+    s.probes.Make(device.GetDevice(), device.GetAllocator());
+    return nullptr;
+}
 
-using Buffers = std::vector<std::pair<Key, BufferBinding>>;
-/// Where a resource is in a job's list, by its index in the scene
-struct Places {
-    std::vector<u32> at; ///< + 1; 0: not in the list
-    void Put(const Key& k, std::size_t place) {
-        if (at.size() <= k.index) at.resize(k.index + 1, 0);
-        at[k.index] = static_cast<u32>(place) + 1;
-    }
-    template <class V>
-    [[nodiscard]] auto* Find(V& v, const Key& k) const {
-        const u32 p = k.index < at.size() ? at[k.index] : 0;
-        return p != 0 && p <= v.size() && v[p - 1].first == k ? &v[p - 1].second : nullptr;
-    }
-};
 struct OwnJob final : VStream::Job {
-    Schedule schedule;
-    std::vector<Command> commands;
-    struct Wanted { Key first; BufferFact second; u64 align{1}; };
-    std::vector<Wanted> wanted;
-    Buffers buffers;
-    std::vector<std::pair<Key, ImageBinding>> images;
-    std::vector<std::pair<PipelineKey, vk::Pipeline>> pipelines;
-    Places buffer_places, image_places;
+    std::unique_ptr<Planned> plan;
+    Bound rest, still;
+    ImageBinding slot;
+    SlotImage slot_place;
     vk::PipelineLayout layout{};
     vk::Sampler sampler{};
-    Key atlas{};
-    u64 alignment{1};
-    bool prepared{}, lost{};
-    u64 measure{}; ///< with `probes` queries
-    u32 probes{};
+    u64 alignment{1}, serial{}, label{};
+    bool prepared{}, control{};
+    LayerBook::Use use{LayerBook::Use::Draw};
+    Layer::Fill fill;
+    PassTimer::Ticket time;
 
     [[nodiscard]] u8 PassKind() const override { return 0; }
     /// The device's buffers of this moment of the stream (as a draw of the game's resolves its own)
     void Prepare() override {
         const auto t = Clock::now();
-        prepared = true, lost = !Resolve(), S().prepare.Add(Since(t));
-    }
-    bool Resolve() {
-        buffers.clear(), buffers.reserve(wanted.size());
-        u64 host = 0;
-        for (const auto& [k, f, align] : wanted) {
-            Core::Vkb::BufferWindow w;
-            if (!Core::Vkb::FindBuffer(f.address, f.bytes, w) || !w.buffer || w.offset % align != 0) return false;
-            buffers.emplace_back(k, BufferBinding{w.buffer, w.offset, f.bytes}), host += !w.device;
+        OwnState& s = S();
+        prepared = true;
+        auto found = rest.FindBuffers(plan->rest);
+        if (Fault(4) && !rest.buffers.empty()) rest.buffers[rest.buffers.size() / 2] = {}, ++found.missing;
+        if (plan->layer != 0) {
+            use = control ? LayerBook::Use::Draw : s.layer.Decide(serial, plan->layer, label, *plan->still, fill);
+            if (use != LayerBook::Use::Copy) {
+                const auto more = still.FindBuffers(*plan->still);
+                found.missing += more.missing, found.in_place += more.in_place;
+                if (more.missing != 0) s.layer.Forget(); // (what it holds is not the layer)
+            }
         }
-        S().host_buffers.fetch_add(host, std::memory_order_relaxed);
-        return true;
-    }
-    [[nodiscard]] Bindings Bound() const {
-        return {.buffer = [this](const Key& k) { const auto* b = buffer_places.Find(buffers, k); return b != nullptr ? std::optional{*b} : std::nullopt; },
-                .image = [this](const Key& k) { const auto* i = image_places.Find(images, k); return i != nullptr ? std::optional{*i} : std::nullopt; },
-                .sampler = [this](u32) { return sampler; },
-                .pipeline = [this](const PipelineKey& k) {
-                    const auto it = std::find_if(pipelines.begin(), pipelines.end(), [&](const auto& p) { return p.first == k; });
-                    return it != pipelines.end() ? it->second : vk::Pipeline{};
-                },
-                .layout = layout, .storage_alignment = alignment, .probes = S().probes.pool};
+        s.lost_buffers.fetch_add(found.missing, std::memory_order_relaxed), s.host_buffers.fetch_add(found.in_place, std::memory_order_relaxed);
+        s.prepare.Add(Since(t));
     }
     void Run(vk::CommandBuffer cmd) override {
         if (!prepared) Prepare();
         const auto t = Clock::now();
-        if (lost) { // a buffer went between the worker's check and here: the slot keeps the shadow of the frame before
-            S().lost_buffers.fetch_add(1, std::memory_order_relaxed);
-            if (measure != 0) S().probes.not_drawn.store(measure, std::memory_order_release);
-            return;
-        }
-        std::vector<VStream::Use> uses;
-        uses.reserve(buffers.size() + images.size());
-        for (const auto& [k, x] : buffers) uses.push_back(VStream::BufferUse(x.buffer, x.offset, x.bytes, false));
-        for (const auto& [k, x] : images) uses.push_back(VStream::ImageUse(x.image, k == atlas));
+        OwnState& s = S();
+        const auto depends = [&](std::initializer_list<std::pair<const DrawSet*, const Bound*>> sets) {
+            std::vector<VStream::Use> uses{VStream::ImageUse(slot.image, true)};
+            for (const auto& [set, b] : sets) {
+                for (const BufferBinding& x : b->buffers) if (x.buffer) uses.push_back(VStream::BufferUse(x.buffer, x.offset, x.bytes, false));
+                for (const ImageBinding& x : b->textures) uses.push_back(VStream::ImageUse(x.image, false));
+            }
+            (void)VStream::Hazard(cmd, uses, VStream::Agent::Graphics);
+        };
+        const auto moves = [&](bool from_slot) {
+            (void)VStream::Hazard(cmd, {VStream::ImageUse(slot.image, !from_slot), VStream::ImageUse(s.layer.image.Image(), from_slot)}, VStream::Agent::Transfer);
+        };
+        const auto draw = [&](const DrawSet& set, const Bound& b) {
+            depends({{&set, &b}});
+            s.draws_left_out.fetch_add(Encode(cmd, set.commands, BindingsOf(set, b, plan->atlas, slot, sampler, layout, alignment, s.probes.pool)), std::memory_order_relaxed);
+        };
         VStream::BreakPass(cmd);
-        (void)VStream::Hazard(cmd, uses);
-        if (measure != 0) cmd.resetQueryPool(S().probes.pool, 0, probes);
-        Encode(cmd, commands, Bound());
-        if (measure != 0) S().probes.Answer(cmd, probes, measure);
+        s.timer.Start(cmd, time);
+        if (plan->layer != 0) {
+            if (use == LayerBook::Use::Copy) {
+                moves(false), s.layer.image.Give(cmd, slot_place);
+            } else {
+                draw(*plan->still, still);
+                if (use == LayerBook::Use::Make) moves(true), s.layer.image.Take(cmd, slot_place), Layer::Watch(std::move(fill));
+            }
+            s.timer.Mark(cmd, time, 1);
+        }
+        if (plan->measure != 0) cmd.resetQueryPool(s.probes.pool, 0, plan->probes);
+        draw(plan->rest, rest);
+        if (plan->measure != 0) s.probes.Answer(cmd, plan->probes, plan->measure);
+        const u32 marks = plan->layer != 0 ? 3 : 2;
+        s.timer.Say(time, plan->layer == 0 ? OursWhole : use == LayerBook::Use::Copy ? OursCopy : OursMake);
+        s.timer.Mark(cmd, time, marks - 1), s.timer.Finish(cmd, time, marks);
         Core::Vkb::Graphics::ForgetDrawState(); // (the next draw of this recording sends its pipeline, state and set again)
-        S().encode.Add(Since(t));
+        s.encode.Add(Since(t));
     }
 };
 struct CollectSink final : CommandSink {
@@ -278,24 +344,8 @@ bool ReadDetails(OwnState& s, Input& in, std::size_t index) {
     return true;
 }
 
-/// Check mode: where the game's own inputs, read again now that its pass has run, are not the published ones: the casters and their places in the slot
-void NoteCheck(OwnState& s, const Input& in, const PassIn& pass, const Pass& drawing) {
-    const ViewFacts& v = in.facts;
-    const shadow::live::Scene& scene = s.mirror.Get();
-    std::unordered_map<u64, std::array<float, 16>> theirs;
-    std::map<u64, bool> material_moved;
-    const bool read = Guarded([&] {
-        using NativeGuest::R;
-        const u64 list = R<u64>(pass.frame_view + 0x478);
-        for (u32 i = 0, n = std::min(R<u32>(pass.frame_view + 0x480), 16384u); i < n; ++i) {
-            const u64 batch = R<u64>(list + 8ull * i);
-            theirs[R<u64>(batch + 0x70)] = ReadBatchMatrix(batch);
-        }
-        for (const auto& [id, m] : v.materials) {
-            MaterialFact now;
-            if (m.constants && ReadMaterial(id, now) && now.constants) material_moved[id] = std::memcmp(&*now.constants, &*m.constants, sizeof *m.constants) != 0;
-        }
-    });
+/// Check mode, the planner: what our pass was made of, for NoteCheck
+void KeepNotes(Planned& to, const ViewFacts& v, const shadow::live::Scene& scene, const Pass& drawing) {
     const auto place = [&](const ObjectFact& o) { // its box in the slot's texels
         std::array<float, 4> at{1e9f, 1e9f, -1e9f, -1e9f};
         for (u32 c = 0; c < 8; ++c) {
@@ -306,35 +356,126 @@ void NoteCheck(OwnState& s, const Input& in, const PassIn& pass, const Pass& dra
         }
         return json{static_cast<int>(at[0]), static_cast<int>(at[1]), static_cast<int>(at[2]), static_cast<int>(at[3])};
     };
-    json matrices = json::array(), materials = json::array();
-    std::unordered_set<u64> seen;
     for (const Packet& p : drawing.packets) {
         const ObjectFact& o = v.objects[scene.ObjectOf(p.instance)];
-        if (const auto it = material_moved.find(scene.materials.at(p.material)); it != material_moved.end() && it->second && p.alpha_texture.valid()) materials.push_back(place(o));
-        const auto it = theirs.find(o.id);
-        if (o.group != 0 || it == theirs.end() || !seen.insert(o.id).second) continue;
+        Planned::Note n{.object = o.id, .material = p.alpha_texture.valid() ? scene.materials.at(p.material) : 0, .compared = o.group == 0, .posed = p.posed, .clip_from_object = p.clip_from_object, .place = place(o)};
+        if (const auto m = v.materials.find(n.material); m != v.materials.end()) n.constants = m->second.constants;
+        to.notes.push_back(std::move(n));
+    }
+}
+/// The spot worker: where the game's own inputs, read now that its pass has run, are not the planned ones
+void NoteCheck(OwnState& s, const Input& in, const PassIn& pass, const Planned& plan) {
+    std::unordered_map<u64, std::array<float, 16>> theirs;
+    std::unordered_map<u64, bool> moved;
+    const bool read = Guarded([&] {
+        using NativeGuest::R;
+        const u64 list = R<u64>(pass.frame_view + 0x478);
+        for (u32 i = 0, n = std::min(R<u32>(pass.frame_view + 0x480), 16384u); i < n; ++i) {
+            const u64 batch = R<u64>(list + 8ull * i);
+            theirs[R<u64>(batch + 0x70)] = ReadBatchMatrix(batch);
+        }
+        for (const auto& n : plan.notes) {
+            MaterialFact now;
+            if (n.constants && !moved.contains(n.material) && ReadMaterial(n.material, now) && now.constants) moved[n.material] = std::memcmp(&*now.constants, &*n.constants, sizeof *n.constants) != 0;
+        }
+    });
+    json matrices = json::array(), materials = json::array();
+    std::unordered_set<u64> seen;
+    u32 compared = 0;
+    for (const auto& p : plan.notes) {
+        if (const auto it = moved.find(p.material); it != moved.end() && it->second) materials.push_back(p.place);
+        const auto it = theirs.find(p.object);
+        if (!p.compared || it == theirs.end() || !seen.insert(p.object).second) continue;
+        ++compared;
         float gap = 0;
         for (std::size_t r = 0; r < 4; ++r) for (std::size_t c = 0; c < 4; ++c) gap = std::max(gap, std::fabs(p.clip_from_object[4 * r + c] - it->second[4 * c + r]));
-        if (gap != 0) matrices.push_back({{"place", place(o)}, {"gap", gap}, {"posed", p.posed}});
+        if (gap != 0) matrices.push_back({{"place", p.place}, {"gap", gap}, {"posed", p.posed}});
     }
     const std::scoped_lock lock{s.m};
-    s.checks.push_back({{"seq", pass.check}, {"read", read}, {"control", pass.leave_one_out}, {"moved_in_the_games_constants", std::move(matrices)}, {"materials_moved", std::move(materials)}});
+    s.checks.push_back({{"seq", pass.check}, {"read", read}, {"control", pass.leave_one_out}, {"objects_compared", compared}, {"planned_without_the_games_preparation", in.owned}, {"layer", plan.layer}, {"moved_in_the_games_constants", std::move(matrices)}, {"materials_moved", std::move(materials)}});
     if (s.checks.size() > 96) s.checks.erase(s.checks.begin());
 }
 
-std::string DrawView(OwnState& s, Input& in, const PassIn& pass, Drawn& drawn) {
+/// A described pass -> finished commands and the names they use, all of them there now. Empty: done
+std::string MakeSet(OwnState& s, Pass&& pass, const shadow::live::Scene& scene, DrawSet& out) {
+    if (pass.packets.empty() && !pass.keep) return "an empty pass";
+    auto compiled = Compile(std::move(pass), scene.table, {.packets_per_span = 4096});
+    if (!ok(compiled)) return "unit refused: " + Text(std::get<Refusal>(compiled));
+    const Schedule schedule = std::get<Schedule>(std::move(compiled));
+    Unit unit{schedule};
+    for (u32 i = 0; i < schedule->spans.size(); ++i) {
+        auto chunk = RecordSpan(schedule, i);
+        if (!ok(chunk)) return "unit refused: " + Text(std::get<Refusal>(chunk));
+        if (const auto bad = unit.Deliver(std::get<Chunk>(std::move(chunk)))) return "unit refused: " + Text(*bad);
+    }
+    CollectSink sink{out.commands};
+    if (const auto bad = unit.Commit(sink, shadow::Live{1, scene.atlas})) return "unit refused: " + Text(*bad);
+    const u64 alignment = Core::Vkb::Device::Instance().StorageMinAlignment();
+    for (const Use& u : schedule->uses) { // (sorted by resource)
+        if (u.stage == Stage::DepthTarget) continue;
+        if (u.stage == Stage::Pixel) {
+            if (out.textures.empty() || !(out.textures.back().key == u.resource)) out.textures.push_back({u.resource, scene.textures.at(u.resource)});
+            continue;
+        }
+        if (out.buffers.empty() || !(out.buffers.back().key == u.resource)) out.buffers.push_back({u.resource, scene.buffers.at(u.resource)});
+        u64& align = out.buffers.back().align;
+        align = std::max(align, u.stage == Stage::Vertex ? alignment : u.stage == Stage::Index ? u64{2} : u64{4});
+    }
+    std::vector<Core::Vkb::ContentAsk> asks;
+    for (const auto& b : out.buffers) out.places.Put(b.key, asks.size()), asks.push_back({.address = b.at.address, .size = b.at.bytes});
+    for (const auto& x : out.textures) out.places.Put(x.key, asks.size()), asks.push_back({.view = x.view});
+    std::vector<Core::Vkb::ContentFacts> are(asks.size());
+    Core::Vkb::PeekContents(asks, are);
+    for (std::size_t i = 0; i < asks.size(); ++i) {
+        if (!are[i].there) return i < out.buffers.size() ? "a buffer is not there" : "an alpha texture is not there";
+        if (i < out.buffers.size() && are[i].offset % out.buffers[i].align != 0) return "a buffer starts where the device cannot bind it";
+    }
+    for (const Packet& p : schedule->pass.packets) {
+        if (p.vertex_stride % 4 != 0 || p.position_offset % 4 != 0 || (p.uv_offset != ~0u && p.uv_offset % 4 != 0)) return "a vertex layout that is not whole words";
+        if (p.probe != 0 && !s.probes.pool) return "no queries for the probes";
+        const PipelineKey key = KeyOf(PipelineOf(schedule->pass, p));
+        if (std::none_of(out.pipelines.begin(), out.pipelines.end(), [&](const auto& x) { return x.first == key; })) {
+            s.gpu_objects.MakePipeline(key);
+            const vk::Pipeline made = s.gpu_objects.Find(key);
+            if (!made) return "a pipeline is not made";
+            out.pipelines.emplace_back(key, made);
+        }
+        if (p.probe == 0) ++out.draws, out.triangles += p.index_count / 3 * (p.source == DrawSource::AllInstances ? p.instances : 1);
+    }
+    return {};
+}
+/// What a packet reads, as a watcher asks for it
+std::vector<Key> ReadsOf(const Packet& p) {
+    std::vector<Key> k;
+    for (const Key& x : {p.vertex_buffer, p.index_buffer, p.uv1_buffer, p.packed_ids, p.packed_matrices, p.cell_ids, p.cell_table, p.blend_weights, p.records, p.list, p.args, p.alpha_texture}) if (x.valid()) k.push_back(x);
+    return k;
+}
+
+/// `again`: the pass came with other values than the plan's. The whole view once more, from the frame's own facts, with nothing left out; what is kept from
+/// frame to frame stays as the last plan left it
+std::string PlanView(OwnState& s, Input& in, const PassValues& with, Planned& out, bool again) {
     ViewFacts& v = in.facts;
-    v.pass = pass.view_type, v.slot = 0, v.models.clear(), v.materials.clear(), v.groups.clear();
-    s.signatures.clear(), s.probes.Poll(s.hidden);
-    const bool hide = (g_parts.load(std::memory_order_relaxed) & PartHidden) != 0;
-    if (s.forget.exchange(false, std::memory_order_relaxed) || !hide) s.hidden.Forget();
+    if (s.format != vk::Format{} && s.format != with.format) return "the slot's format changed";
+    s.format = with.format;
+    if (const char* why = MakeDevice(s, with.format)) return why;
+    if (!again) v.models.clear(), v.materials.clear(), v.groups.clear(), s.signatures.clear(), s.probes.Poll(s.hidden), PollTimes(s);
+    if (again && !Guarded([&] { for (auto& [id, g] : v.groups) g = ReadGroup(id, with.view_type); })) return "a read faulted";
+    const u32 parts = g_parts.load(std::memory_order_relaxed);
+    const bool layered = !again && (parts & PartStill) != 0, hide = !again && !layered && (parts & PartHidden) != 0;
+    if (!again) {
+        const bool forget = s.forget.exchange(false, std::memory_order_relaxed);
+        if (forget || !hide) s.hidden.Forget();
+        if (!layered && s.still_set != nullptr) s.still.Forget(), s.still_set = nullptr;
+        if (const auto names = s.layer.TakeRejected(); !names.empty()) s.still.Reject(names);
+    }
     std::shared_ptr<const Drawable> before;
     {
         const std::scoped_lock lock{s.m};
         before = s.drawable;
     }
-    v.second_reference = pass.second_reference;
-    v.sampler = pass.sampler_object != 0 ? 1 : 0; // (pixel sampler 5, the one the cutout programs read: the pass's own, live14: 12,156 of 12,156 draws)
+    v.pass = with.view_type, v.slot = 0, v.second_reference = with.second_reference;
+    v.sampler = with.sampler != nullptr ? 1 : 0; // (pixel sampler 5, the one the cutout programs read: the pass's own, live14: 12,156 of 12,156 draws)
+    out.with = with;
     struct Measuring { // (a measurement that is not drawn gives no answer)
         OwnState& s;
         u64 number{};
@@ -344,16 +485,16 @@ std::string DrawView(OwnState& s, Input& in, const PassIn& pass, Drawn& drawn) {
     Pass drawing;
     std::shared_ptr<Drawable> drawable;
     auto t = Clock::now();
-    for (bool may_rest = hide && before != nullptr;; may_rest = false) { // (the second time only when something in front of a resting caster changed)
+    for (bool may_rest = (hide || layered) && before != nullptr;; may_rest = false) { // (the second time only when something in front of a resting caster changed)
         t = Clock::now();
         // casters all of whose sections are hidden, and which are what they were: not read, not described
-        const auto& hidden = s.hidden.Resting();
+        const auto& can_rest = layered ? s.still.Resting() : s.hidden.Resting();
         std::unordered_set<u64> rests;
         bool same = true;
         std::unordered_set<u64> casters;
         ViewFacts now;
         if (!Guarded([&] {
-                ReadCamera(pass.frame_view, now);
+                ReadCamera(in.frame_view, now);
                 // (last frame's casters, by their places in the list; when the list changed, by name)
                 const bool placed = std::all_of(s.caster_places.begin(), s.caster_places.end(), [&](const auto& x) { return x.first < v.objects.size() && v.objects[x.first].id == x.second; });
                 if (!placed) {
@@ -365,10 +506,10 @@ std::string DrawView(OwnState& s, Input& in, const PassIn& pass, Drawn& drawn) {
                     const ObjectFact& o = v.objects[i];
                     if (at + 8 < s.caster_places.size()) PrefetchObject(s.caster_places[at + 8].second), Prefetch(v.objects[s.caster_places[at + 8].first].section_list);
                     if (o.detailed) continue;
-                    if (may_rest && !hidden.empty()) {
+                    if (may_rest && !can_rest.empty()) {
                         const Key k = s.mirror.KeyOf(o.id);
-                        const auto it = hidden.find(k.index);
-                        if (it != hidden.end() && it->second == k && before->objects.contains(o.id) && s.mirror.Unchanged(o, in.materials)) {
+                        const auto it = can_rest.find(k.index);
+                        if (it != can_rest.end() && it->second == k && before->objects.contains(o.id) && s.mirror.Unchanged(o, in.materials)) {
                             rests.insert(o.id);
                             continue;
                         }
@@ -411,18 +552,18 @@ std::string DrawView(OwnState& s, Input& in, const PassIn& pass, Drawn& drawn) {
             if (round != 0) return "the selection does not settle";
             s.second_selection.fetch_add(1, std::memory_order_relaxed);
         }
-        s.last_casters = std::move(casters);
+        if (!again) s.last_casters = std::move(casters);
 
         t = Clock::now();
         const shadow::live::Scene& made = s.mirror.Get();
         std::vector<Key> resting;
         for (const Key& k : selection.casters) if (!rests.empty() && rests.contains(v.objects[made.ObjectOf(k)].id)) resting.push_back(k);
         // what Take compares with, and which materials the next frame publishes: made again only when a caster is new, gone or another than it was
-        const bool known = before != nullptr && before->objects.size() == selection.casters.size() && s.late_materials.load(std::memory_order_relaxed) == s.late_then &&
+        const bool known = again || (before != nullptr && before->objects.size() == selection.casters.size() && s.late_materials.load(std::memory_order_relaxed) == s.late_then &&
                            std::all_of(s.caster_places.begin(), s.caster_places.end(), [&](const auto& x) {
                                const auto it = before->objects.find(x.second);
                                return it != before->objects.end() && (rests.contains(x.second) || it->second.as == s.signatures[x.second]);
-                           });
+                           }));
         if (!known) {
             drawable = std::make_shared<Drawable>();
             drawable->objects.reserve(selection.casters.size());
@@ -449,9 +590,56 @@ std::string DrawView(OwnState& s, Input& in, const PassIn& pass, Drawn& drawn) {
         drawing = std::get<Pass>(std::move(described));
         if (!known) for (const Skipped& x : drawing.skipped) drawable->objects[v.objects[made.ObjectOf(x.instance)].id].prepare = true;
         s.plan_describe.Add(Since(part)), part = Clock::now();
-        if (pass.check != ~u64{0}) NoteCheck(s, in, pass, drawing);
+        if (CheckOn()) out.notes.clear(), KeepNotes(out, v, made, drawing);
+        if (layered) {
+            const std::uint64_t sampler = reinterpret_cast<u64>(with.sampler);
+            const PassFacts facts{.camera = v.camera, .clip_from_world = v.clip_from_world, .second_reference = with.second_reference, .sampler = sampler, .depth = drawing.target.depth, .atlas = made.atlas, .size = drawing.target.size};
+            const auto may_join = [&](const Packet& p) {
+                std::array<Core::Vkb::ContentAsk, 12> asks{};
+                std::array<Core::Vkb::ContentFacts, 12> are{};
+                std::size_t n = 0;
+                for (const Key& k : ReadsOf(p)) {
+                    if (const auto x = made.textures.find(k); x != made.textures.end()) asks[n++] = {.view = x->second};
+                    else if (const auto y = made.buffers.find(k); y != made.buffers.end()) asks[n++] = {.address = y->second.address, .size = y->second.bytes};
+                    else return false;
+                }
+                Core::Vkb::PeekContents({asks.data(), n}, {are.data(), n});
+                return std::all_of(are.begin(), are.begin() + static_cast<std::ptrdiff_t>(n), [](const auto& x) { return x.there && x.watchable; });
+            };
+            auto o = s.still.Apply(drawing, facts, resting, may_join);
+            if (o.again) {
+                s.woken.fetch_add(1, std::memory_order_relaxed);
+                if (!may_rest) return "the resting casters do not settle";
+                continue;
+            }
+            if (o.made) {
+                auto set = std::make_shared<DrawSet>();
+                const auto members = o.still.packets;
+                std::string why = MakeSet(s, std::move(o.still), made, *set);
+                if (why.empty()) {
+                    if (const char* bad = s.layer.image.Make(Core::Vkb::Device::Instance().GetDevice(), Core::Vkb::Device::Instance().GetAllocator(), with.format)) why = bad;
+                }
+                if (!why.empty()) {
+                    s.still.Forget(), s.still_set = nullptr;
+                    return "the layer: " + why;
+                }
+                for (const Packet& p : members) {
+                    DrawSet::Member m{.name = StillLayer::NameOf(p)};
+                    for (const Key& k : ReadsOf(p)) m.reads.push_back(static_cast<u32>(set->places.Find(k)));
+                    set->members.push_back(std::move(m));
+                }
+                s.still_set = std::move(set), s.still_number = o.layer;
+            }
+            if (o.layer != 0) {
+                if (s.still_set == nullptr || s.still_number != o.layer) return "the layer's own draws are not known";
+                out.still = s.still_set, out.layer = o.layer;
+            }
+            s.left_out.fetch_add(o.left_out, std::memory_order_relaxed), s.left_out_triangles.fetch_add(o.left_out_indices / 3, std::memory_order_relaxed);
+            s.rested.fetch_add(resting.size(), std::memory_order_relaxed), s.plan_hidden.Add(Since(part));
+            break;
+        }
         if (!hide) break;
-        const auto o = s.hidden.Apply(drawing, s.probes.Free() && !pass.leave_one_out, resting);
+        const auto o = s.hidden.Apply(drawing, s.probes.Free(), resting);
         if (o.again) {
             s.woken.fetch_add(1, std::memory_order_relaxed);
             if (!may_rest) return "the resting casters do not settle";
@@ -463,91 +651,106 @@ std::string DrawView(OwnState& s, Input& in, const PassIn& pass, Drawn& drawn) {
         s.plan_hidden.Add(Since(part));
         break;
     }
-    const shadow::live::Scene& scene = s.mirror.Get();
-    if (pass.leave_one_out && !drawing.packets.empty()) {
-        drawing.packets.erase(std::max_element(drawing.packets.begin(), drawing.packets.end(), [](const Packet& a, const Packet& b) { return a.index_count < b.index_count; }));
-    }
     const auto compile = Clock::now();
-    auto compiled = Compile(std::move(drawing), scene.table, {.packets_per_span = 4096});
-    if (!ok(compiled)) return "unit refused: " + Text(std::get<Refusal>(compiled));
+    const shadow::live::Scene& scene = s.mirror.Get();
+    out.atlas = scene.atlas;
+    if (std::string why = MakeSet(s, std::move(drawing), scene, out.rest); !why.empty()) return why;
+    for (const auto& [id, g] : v.groups) out.groups.emplace_back(id, g);
+    s.plan_compile.Add(Since(compile)), s.plan.Add(Since(t));
+    if (!again && Fault(1)) return "a fault was asked for";
+    if (measuring.number != 0) out.measure = s.probes.open = std::exchange(measuring.number, 0), out.probes = s.probes.count = probes;
+    if (drawable != nullptr) {
+        const std::scoped_lock lock{s.m};
+        s.drawable = std::move(drawable);
+    }
+    return {};
+}
+
+/// The plan as the pass's one job. Empty: submitted, `plan` is gone. `other`: the pass's values are not the plan's
+std::string Submit(OwnState& s, const Input& in, const PassIn& pass, const PassValues& now, const Core::Vkb::ViewImage& slot, const Core::Vkb::Attachment& target, std::unique_ptr<Planned>& plan, Drawn& drawn, bool& other) {
+    const auto t = Clock::now();
+    other = !now.Same(plan->with);
+    if (other) return "the pass came with other values";
+    // the instance groups: their lists and records are in other buffers of their rings by now
+    std::vector<std::pair<BufferFact, BufferFact>> moved;
+    if (!Guarded([&] {
+            for (const auto& [id, was] : plan->groups) {
+                const GroupFact is = ReadGroup(id, now.view_type);
+                const auto same = [&](const BufferFact& a, const BufferFact& b) {
+                    if (a.bytes != b.bytes || a.stride != b.stride || (a.address != 0) != (b.address != 0)) other = true;
+                    else if (a.address != b.address) moved.emplace_back(a, b);
+                };
+                other = other || is.instances != was.instances || is.cull != was.cull;
+                same(was.records, is.records), same(was.list, is.list), same(was.args, is.args);
+            }
+        })) {
+        return "a group could not be read";
+    }
+    if (other) return "an instance group changed";
+    for (auto& b : plan->rest.buffers) {
+        for (const auto& [from, to] : moved) if (b.at == from) { b.at = to, s.groups_moved.fetch_add(1, std::memory_order_relaxed); break; }
+    }
     // A job takes its game queue where it is made. Untagged, it would run ahead of what is held for the graphics queue's submit: the readers of the slot of the
     // frame before among it (own1 to own3 did: 449 untagged draws)
-    s.plan_compile.Add(Since(compile));
     const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue};
     auto job = std::make_unique<OwnJob>();
-    job->schedule = std::get<Schedule>(std::move(compiled));
-    Unit unit{job->schedule};
-    for (u32 i = 0; i < job->schedule->spans.size(); ++i) {
-        auto chunk = RecordSpan(job->schedule, i);
-        if (!ok(chunk)) return "unit refused: " + Text(std::get<Refusal>(chunk));
-        if (const auto bad = unit.Deliver(std::get<Chunk>(std::move(chunk)))) return "unit refused: " + Text(*bad);
-    }
-    CollectSink sink{job->commands};
-    if (const auto bad = unit.Commit(sink, shadow::Live{1, scene.atlas})) return "unit refused: " + Text(*bad);
-    s.plan.Add(Since(t));
-
-    // the device side, still before anything is submitted
-    t = Clock::now();
-    if (!Core::Vkb::Device::Ready()) return "no device";
+    if (!job->rest.FindTextures(plan->rest) || (plan->layer != 0 && !job->still.FindTextures(*plan->still))) return "an alpha texture has no 2D view";
     const VkbVulkan::Instance& device = Core::Vkb::Device::Instance();
-    Core::Vkb::ViewImage slot;
-    Core::Vkb::Attachment target;
-    if (!Core::Vkb::ViewImageFor(pass.dsv_view, slot) || !Core::Vkb::AttachmentFor(pass.dsv_view, vk::Format::eUndefined, {}, target) || !target.view) return "the slot's depth view is not known";
-    if (slot.width != Gpu::Size || slot.height != Gpu::Size || slot.samples != 1 || (slot.format != vk::Format::eD32Sfloat && slot.format != vk::Format::eD32SfloatS8Uint)) return "the slot is not 2048 x 2048 D32";
-    if (s.format != vk::Format{} && s.format != slot.format) return "the slot's format changed";
-    s.format = slot.format;
-    if (const char* why = s.gpu.Make({device.GetDevice(), device.GetAllocator(), device.IsDepthClipEnableSupported(), 0, slot.format})) return why;
-    s.probes.Make(device.GetDevice(), device.GetAllocator());
-    if (pass.sampler_object != 0) {
-        const auto look = Core::Vkb::Aa::LookFor(0);
-        if (!Guarded([&] { job->sampler = Core::Vkb::SamplerFor(pass.sampler_object, false, look.bias_q, look.aniso); })) return "the sampler could not be made";
-    }
-    job->layout = s.gpu.Layout(), job->atlas = scene.atlas, job->alignment = device.StorageMinAlignment();
-    for (const Use& u : job->schedule->uses) { // (sorted by resource)
-        if (u.stage == Stage::DepthTarget) {
-            job->image_places.Put(u.resource, job->images.size()), job->images.emplace_back(u.resource, ImageBinding{target.image, target.view, vk::ImageLayout::eGeneral});
-        } else if (u.stage == Stage::Pixel) {
-            ImageBinding i{.layout = vk::ImageLayout::eGeneral};
-            if (!Core::Vkb::ViewForCompute(scene.textures.at(u.resource), vk::ImageViewType::e2D, vk::CommandBuffer{}, i.view, &i.image)) return "an alpha texture has no 2D view";
-            job->image_places.Put(u.resource, job->images.size()), job->images.emplace_back(u.resource, i);
-        } else {
-            if (job->wanted.empty() || !(job->wanted.back().first == u.resource)) job->buffer_places.Put(u.resource, job->wanted.size()), job->wanted.push_back({u.resource, scene.buffers.at(u.resource)});
-            u64& align = job->wanted.back().align;
-            align = std::max(align, u.stage == Stage::Vertex ? job->alignment : u.stage == Stage::Index ? u64{2} : u64{4});
+    MakeTimer(s);
+    job->slot = {target.image, target.view, vk::ImageLayout::eGeneral}, job->slot_place = {slot.image, slot.range.baseMipLevel, slot.range.baseArrayLayer};
+    job->layout = s.gpu_objects.Layout(), job->sampler = vk::Sampler{now.sampler}, job->alignment = device.StorageMinAlignment(), job->serial = in.serial, job->label = in.label, job->control = pass.leave_one_out;
+    if (pass.leave_one_out) { // (the largest section, wherever it is)
+        const auto largest = [](std::vector<Command>& c) {
+            auto best = c.end();
+            for (auto it = c.begin(); it != c.end(); ++it) {
+                const auto* d = std::get_if<cmd::Draw>(&*it);
+                if (d != nullptr && (it == c.begin() || !std::holds_alternative<cmd::Probe>(*std::prev(it))) && (best == c.end() || std::get<cmd::Draw>(*best).count < d->count)) best = it;
+            }
+            return best;
+        };
+        auto a = largest(plan->rest.commands);
+        if (plan->layer != 0) {
+            auto own = std::make_shared<DrawSet>(*plan->still);
+            const auto b = largest(own->commands);
+            if (b != own->commands.end() && (a == plan->rest.commands.end() || std::get<cmd::Draw>(*a).count < std::get<cmd::Draw>(*b).count)) own->commands.erase(b), a = plan->rest.commands.end();
+            plan->still = std::move(own);
         }
+        if (a != plan->rest.commands.end()) plan->rest.commands.erase(a);
     }
-    for (const Packet& p : job->schedule->pass.packets) {
-        const PipelineKey key = KeyOf(PipelineOf(job->schedule->pass, p));
-        if (std::none_of(job->pipelines.begin(), job->pipelines.end(), [&](const auto& x) { return x.first == key; })) {
-            s.gpu.MakePipeline(key), job->pipelines.emplace_back(key, s.gpu.Find(key));
-        }
-        if (p.probe == 0) drawn.triangles += p.index_count / 3 * (p.source == DrawSource::AllInstances ? p.instances : 1);
-    }
-    // (a buffer the device has had before is looked up once, by the resolver; a new one here as well, while the view can still be refused)
-    for (const auto& w : job->wanted) {
-        auto& [k, x] = s.places[w.first.index];
-        if (!(k == w.first)) {
-            Core::Vkb::BufferWindow at;
-            if (!Core::Vkb::FindBuffer(w.second.address, w.second.bytes, at) || !at.buffer) return "a buffer is not there";
-            k = w.first, x = {at.buffer, at.offset, w.second.bytes};
-        }
-        job->buffers.emplace_back(k, x);
-    }
-    std::string why;
-    if (!Resolves(*job->schedule, job->Bound(), why)) {
-        s.places.clear();
-        return why;
-    }
-    drawn.draws = static_cast<u32>(job->schedule->pass.packets.size()) - probes;
+    drawn.draws = plan->rest.draws, drawn.triangles = plan->rest.triangles;
     job->work = VStream::Work::Draw, job->weight = std::max(1u, drawn.draws);
-    if (measuring.number != 0) job->measure = s.probes.open = std::exchange(measuring.number, 0), job->probes = s.probes.count = probes;
+    job->plan = std::move(plan);
+    if (!pass.leave_one_out) job->time = s.timer.Take(OursWhole);
     VStream::Enqueue(std::move(job));
-    {
-        const std::scoped_lock lock{s.m};
-        if (drawable != nullptr) s.drawable = std::move(drawable);
-    }
     s.device.Add(Since(t));
     return {};
+}
+void PlannerThread() {
+    Common::SetCurrentThreadName("vkb:ShadowPlan");
+    OwnState& s = S();
+    for (;;) {
+        Input* in = nullptr;
+        std::optional<PassValues> with;
+        {
+            std::unique_lock lock{s.m};
+            s.plan_wanted.wait(lock, [&] { return s.to_plan != nullptr; });
+            in = std::exchange(s.to_plan, nullptr), with = s.values;
+        }
+        const auto t = Clock::now();
+        auto plan = std::make_unique<Planned>();
+        std::string why = "no pass has shown its values yet";
+        if (with) {
+            const std::scoped_lock lock{s.worker};
+            why = PlanView(s, *in, *with, *plan, false);
+        }
+        s.planner.Add(Since(t));
+        {
+            const std::scoped_lock lock{s.m};
+            in->why = std::move(why), in->plan = in->why.empty() ? std::move(plan) : nullptr;
+            s.planning = false;
+        }
+        s.plan_done.notify_all();
+    }
 }
 void Register() {
     static std::once_flag once;
@@ -575,10 +778,13 @@ void SetLive(bool on) {
 void SetParts(u32 bits) {
     g_parts.store(bits, std::memory_order_relaxed);
 }
+void SetFaults(u32 bits) {
+    g_faults.store(bits, std::memory_order_relaxed);
+}
 bool Take(u64 scene, u64 view, u64 frame_view, std::vector<u64>& rest) {
     rest.clear();
     OwnState& s = S();
-    if (!Live() || CheckOn() || (g_parts.load(std::memory_order_relaxed) & PartPreparation) == 0 || Core::ShadowCensus::On() || Core::ShadowLive::On() || Core::TestDelay::ExtraFrames() != 0 || Core::C8::View::On() ||
+    if (!Live() || (g_parts.load(std::memory_order_relaxed) & PartPreparation) == 0 || Core::ShadowCensus::On() || Core::ShadowLive::On() || Core::TestDelay::ExtraFrames() != 0 || Core::C8::View::On() ||
         Core::C8::PassOn(Core::C8::Pass::Spot)) {
         return false; // (the others need the game's preparation)
     }
@@ -617,7 +823,38 @@ bool Take(u64 scene, u64 view, u64 frame_view, std::vector<u64>& rest) {
 bool Owns(u64 frame_view) {
     OwnState& s = S();
     const std::scoped_lock lock{s.m};
-    return std::any_of(s.inputs.begin(), s.inputs.end(), [&](const Input& i) { return i.state == Input::State::Published && i.owned && i.frame_view == frame_view; });
+    const auto it = std::find_if(s.inputs.begin(), s.inputs.end(), [&](const Input& i) { return i.state == Input::State::Published && i.owned && i.frame_view == frame_view; });
+    if (it == s.inputs.end()) return false;
+    if (!CheckOn() || !Core::C8::Verify::WantSlot(0)) return true;
+    if (!it->completed) s.checks_missed.fetch_add(1, std::memory_order_relaxed);
+    return !it->completed; // (a frame to check: the game's pass first, then ours, from the plan made without the game's preparation)
+}
+void Plan() {
+    OwnState& s = S();
+    const std::scoped_lock lock{s.m};
+    if (s.to_settle == nullptr) return;
+    if (!std::exchange(s.runs, true)) std::thread{PlannerThread}.detach();
+    s.to_plan = s.to_settle, s.planning = true;
+    s.plan_wanted.notify_one();
+}
+bool Settle() {
+    OwnState& s = S();
+    const auto t = Clock::now();
+    const bool wanted = CheckOn() && Core::C8::Verify::WantSlotWithin(2); // (the render thread comes to this frame one or two presents later)
+    std::unique_lock lock{s.m};
+    Input* in = std::exchange(s.to_settle, nullptr);
+    if (in == nullptr) return false;
+    s.plan_done.wait(lock, [&] { return !s.planning; });
+    s.settle.Add(Since(t));
+    if (in->plan == nullptr) {
+        const bool owned = std::exchange(in->owned, false);
+        ++s.refused[owned ? "the game's preparation completed: " + in->why : in->why], s.streak = 0, in->state = Input::State::Free;
+        s.forget.store(true, std::memory_order_relaxed), s.completed_refused.fetch_add(owned, std::memory_order_relaxed);
+        return owned;
+    }
+    in->completed = in->owned && wanted;
+    s.completed_for_check.fetch_add(in->completed, std::memory_order_relaxed);
+    return in->completed;
 }
 bool Publish(u64 scene, u64 view, u64 frame_view, bool taken) {
     if (!taken && !Live()) return false;
@@ -643,8 +880,11 @@ bool Publish(u64 scene, u64 view, u64 frame_view, bool taken) {
             s.not_published.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
-        in->state = Input::State::Writing, known = s.known_materials;
+        if (in->plan != nullptr && in->plan->measure != 0) s.probes.not_drawn.store(in->plan->measure, std::memory_order_release);
+        in->state = Input::State::Writing, in->plan = nullptr, in->completed = false, known = s.known_materials;
     }
+    Core::Vkb::TrackContents();
+    in->label = Core::Vkb::ContentLabel();
     in->materials.clear();
     const bool read = Guarded([&] { ReadViewHeads(scene, view, in->facts), ReadCamera(frame_view, in->facts); });
     if (read && known != nullptr) {
@@ -656,7 +896,7 @@ bool Publish(u64 scene, u64 view, u64 frame_view, bool taken) {
     }
     const std::scoped_lock lock{s.m};
     in->state = read ? Input::State::Published : Input::State::Free;
-    in->frame_view = frame_view, in->serial = ++s.serial, in->owned = taken;
+    in->frame_view = frame_view, in->serial = ++s.serial, in->owned = taken, s.to_settle = read ? in : nullptr;
     (read ? s.published : s.not_published).fetch_add(1, std::memory_order_relaxed);
     s.publish.Add(Since(t));
     return read;
@@ -675,15 +915,51 @@ bool Draw(const PassIn& pass, Drawn& out) {
         }
         if (in != nullptr) in->state = Input::State::Taken;
     }
-    std::string why = "the frame was not published";
-    if (in != nullptr) {
-        const std::scoped_lock lock{s.worker};
-        why = DrawView(s, *in, pass, out);
+    // the pass's own values; the next plan takes them
+    PassValues now{.view_type = pass.view_type, .second_reference = pass.second_reference};
+    Core::Vkb::ViewImage slot;
+    Core::Vkb::Attachment target;
+    std::string why = in == nullptr ? "the frame was not planned" : "";
+    u64 measure = in != nullptr && in->plan != nullptr ? in->plan->measure : 0;
+    if (!Core::Vkb::ViewImageFor(pass.dsv_view, slot) || !Core::Vkb::AttachmentFor(pass.dsv_view, vk::Format::eUndefined, {}, target) || !target.view) {
+        why = "the slot's depth view is not known";
+    } else if (slot.width != Gpu::Size || slot.height != Gpu::Size || slot.samples != 1 || (slot.format != vk::Format::eD32Sfloat && slot.format != vk::Format::eD32SfloatS8Uint)) {
+        why = "the slot is not 2048 x 2048 D32";
+    } else {
+        now.format = slot.format;
+        const auto look = Core::Vkb::Aa::LookFor(0);
+        if (pass.sampler_object != 0 && !Guarded([&] { now.sampler = static_cast<VkSampler>(Core::Vkb::SamplerFor(pass.sampler_object, false, look.bias_q, look.aniso)); })) {
+            why = "the sampler could not be made";
+        } else {
+            const std::scoped_lock lock{s.m};
+            s.values = now;
+        }
+    }
+    if (why.empty()) {
+        std::unique_ptr<Planned> plan = std::move(in->plan);
+        bool other = Fault(2);
+        if (plan != nullptr && pass.check != ~u64{0}) NoteCheck(s, *in, pass, *plan);
+        why = plan == nullptr ? "the frame was not planned" : other ? "a fault was asked for" : Submit(s, *in, pass, now, slot, target, plan, out, other);
+        if (other) { // (this frame's plan for this pass: its facts are still ours)
+            plan = std::make_unique<Planned>();
+            {
+                const std::scoped_lock lock{s.worker};
+                why = PlanView(s, *in, now, *plan, true);
+            }
+            if (why.empty()) why = Submit(s, *in, pass, now, slot, target, plan, out, other);
+            (why.empty() ? s.replanned : s.replan_refused).fetch_add(1, std::memory_order_relaxed);
+            if (measure != 0) s.probes.not_drawn.store(std::exchange(measure, 0), std::memory_order_release);
+        }
+    }
+    if (!why.empty() && measure != 0) s.probes.not_drawn.store(measure, std::memory_order_release);
+    if (!why.empty() && pass.only_ours) { // nobody can draw the view any more: no shadow of it in this frame, and not another frame's
+        const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue};
+        why = (Core::Vkb::ClearDepthStencil(pass.dsv_view, 1, 1.f, 0) ? "CLEARED: " : "NOT EVEN CLEARED: ") + why;
+        s.cleared.fetch_add(1, std::memory_order_relaxed);
     }
     const std::scoped_lock lock{s.m};
     if (in != nullptr) in->state = Input::State::Free;
     if (!why.empty()) {
-        if (in != nullptr && in->owned) s.lost_views.fetch_add(1, std::memory_order_relaxed), why = "LOST, the slot kept the frame before: " + why;
         ++s.refused[why], out = {}, s.streak = 0;
         if (in != nullptr) s.forget.store(true, std::memory_order_relaxed);
         return false;
@@ -692,6 +968,33 @@ bool Draw(const PassIn& pass, Drawn& out) {
     s.views.fetch_add(1, std::memory_order_relaxed), s.draws.fetch_add(out.draws, std::memory_order_relaxed);
     s.total.Add(Since(t));
     return true;
+}
+namespace {
+PassTimer::Ticket BeginGame(u32 slot) {
+    if (!On() || slot > 1 || !Core::Vkb::Device::Ready()) return {};
+    OwnState& s = S();
+    MakeTimer(s), PollTimes(s);
+    const auto ticket = s.timer.Take(slot == 0 ? GameSlot0 : GameSecondLight);
+    if (ticket) {
+        const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue};
+        VStream::Defer(VStream::Work::Other, [ticket](vk::CommandBuffer cmd) { VStream::BreakPass(cmd), S().timer.Start(cmd, ticket); });
+    }
+    return ticket;
+}
+} // namespace
+GameTimer::GameTimer(u32 slot) {
+    const auto ticket = BeginGame(slot);
+    place_ = ticket.place, number_ = ticket.number;
+}
+GameTimer::~GameTimer() {
+    const PassTimer::Ticket ticket{place_, number_};
+    if (!ticket) return;
+    Core::Vkb::Graphics::FlushBatch(); // (the pass's last draws)
+    const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue};
+    VStream::Defer(VStream::Work::Other, [ticket](vk::CommandBuffer cmd) { VStream::BreakPass(cmd), S().timer.Mark(cmd, ticket, 1), S().timer.Finish(cmd, ticket, 2); });
+}
+void NoteCompletion(u64 ns) {
+    S().completion.Add(ns);
 }
 void NotePreparation(u64 ns, bool taken) {
     (taken ? S().preparation_ours : S().preparation_theirs).Add(ns);
@@ -713,8 +1016,11 @@ json Report() {
         for (const auto& [why, n] : s.refused) refused[why] = n;
     }
     json hidden;
+    StillLayer::Counts still;
+    PollTimes(s);
     {
         const std::scoped_lock lock{s.worker};
+        still = s.still.Now();
         const auto& n = s.hidden.Now();
         hidden = {{"holds", n.holds}, {"still", n.still}, {"hidden", n.hidden}, {"witnesses", n.witnesses}, {"measured", n.measured}, {"delivered", n.delivered}, {"dropped", n.dropped}, {"broken", n.broken}};
     }
@@ -727,16 +1033,25 @@ json Report() {
     return {{"on", On()}, {"live", Live()}, {"check", CheckOn()}, {"published", s.published.load()}, {"not_published", s.not_published.load()}, {"views_drawn", s.views.load()},
             {"views_left_to_the_game", refused}, {"draws_per_view", per_view(s.draws)}, {"second_selection", s.second_selection.load()}, {"late_materials", s.late_materials.load()}, {"lists_made", s.rebuilt.load()},
             {"lost_buffers", s.lost_buffers.load()}, {"host_buffers_per_view", per_view(s.host_buffers)}, {"records_edited_per_view", {{"all", per_view(s.edits)}, {"instances", per_view(s.edited_instances)}, {"meshes", per_view(s.edited_meshes)}, {"materials", per_view(s.edited_materials)}}},
-            {"parts", g_parts.load()}, {"taken", s.taken.load()}, {"lost_views", s.lost_views.load()}, {"still_prepared_objects_per_taken_view", s.taken != 0 ? static_cast<double>(s.still_prepared) / static_cast<double>(s.taken) : 0.0},
+            {"parts", g_parts.load()}, {"taken", s.taken.load()}, {"lost_views", s.cleared.load()}, {"faults", g_faults.load()},
+            {"recovery", {{"preparation_completed_in_the_frame", s.completed_refused.load()}, {"planned_again_for_other_values", s.replanned.load()}, {"planned_again_in_vain", s.replan_refused.load()}, {"slots_cleared", s.cleared.load()},
+                          {"draws_left_out", s.draws_left_out.load()}, {"group_buffers_moved", s.groups_moved.load()}}},
+            {"check_of_taken_views", {{"preparation_completed_behind_our_plan", s.completed_for_check.load()}, {"wanted_but_not_completed", s.checks_missed.load()}}},
+            {"still", {{"holds", still.holds}, {"sections", still.members}, {"triangles", still.indices / 3}, {"layers_made", still.made}, {"lost_members", still.lost_members}, {"grown", still.grown}, {"forgotten", still.forgotten},
+                       {"copied", s.layer.n.copied.load()}, {"drawn_into_it", s.layer.n.made.load()}, {"drawn_only", s.layer.n.drawn.load()}, {"contents_changed", s.layer.n.rewritten.load()}, {"members_sent_away", s.layer.n.rejected.load()},
+                       {"unannounced_writes", s.layer.n.unannounced.load()}}},
+            {"gpu_us", {{"the_games_slot_0", s.gpu[GameSlot0].Mean()}, {"the_games_second_light", s.gpu[GameSecondLight].Mean()}, {"ours_whole", s.gpu[OursWhole].Mean()}, {"ours_copy", s.gpu[OursCopy].Mean()}, {"ours_rest_after_copy", s.gpu[OursCopyRest].Mean()},
+                        {"ours_layer_drawn", s.gpu[OursMake].Mean()}, {"ours_rest_after_layer", s.gpu[OursMakeRest].Mean()}}}, {"still_prepared_objects_per_taken_view", s.taken != 0 ? static_cast<double>(s.still_prepared) / static_cast<double>(s.taken) : 0.0},
             {"not_taken", {{"a_new_caster", s.not_taken_new.load()}, {"a_changed_caster", s.not_taken_changed.load()}, {"the_view", s.not_taken_other.load()}}},
             {"hidden", {{"left_out_per_view", per_view(s.left_out)}, {"triangles_left_out_per_view", per_view(s.left_out_triangles)}, {"measuring_views", s.measuring.load()}, {"resting_casters_per_view", per_view(s.rested)}, {"woken", s.woken.load()}, {"left_out", s.left_out.load()}, {"now", hidden}}},
             {"checks", std::move(checks)},
-            {"us_per_view", {{"scene_thread_publish", s.publish.Mean()}, {"worker_details", s.details.Mean()}, {"worker_scene_and_selection", s.sync.Mean()}, {"worker_plan", s.plan.Mean()},
+            {"us_per_view", {{"scene_thread_publish", s.publish.Mean()}, {"planner_thread", s.planner.Mean()}, {"scene_thread_waits_for_it", s.settle.Mean()}, {"completing_the_games_preparation", s.completion.Mean()}, {"worker_details", s.details.Mean()}, {"worker_scene_and_selection", s.sync.Mean()}, {"worker_plan", s.plan.Mean()},
                              {"cull_by_the_game", s.game_cull_views.load() != 0 ? static_cast<double>(s.game_cull_ns.load()) / 1e3 / static_cast<double>(s.game_cull_views.load()) : 0.0}, {"plan_lists", s.plan_lists.Mean()}, {"plan_describe", s.plan_describe.Mean()}, {"plan_hidden", s.plan_hidden.Mean()}, {"plan_compile", s.plan_compile.Mean()}, {"worker_device", s.device.Mean()}, {"worker_total", s.total.Mean()}, {"resolver_buffers", s.prepare.Mean()}, {"recorder_encode", s.encode.Mean()},
                              {"worker_total_of_the_games_own_path", s.original.Mean()},
                              {"preparation_by_the_game", s.preparation_theirs.Mean()}, {"preparation_when_taken", s.preparation_ours.Mean()}, {"take", s.take.Mean()},
                              {"hand_over_of_the_game", s.hand_over_theirs.Mean()}, {"hand_over_when_taken", s.hand_over_ours.Mean()}}},
-            {"totals", {{"publish", s.publish.Total()}, {"worker", s.total.Total()}, {"resolver", s.prepare.Total()}, {"encode", s.encode.Total()}, {"game_worker", s.original.Total()}, {"details", s.details.Total()}, {"sync", s.sync.Total()}, {"plan", s.plan.Total()}, {"plan_lists", s.plan_lists.Total()}, {"plan_describe", s.plan_describe.Total()}, {"plan_hidden", s.plan_hidden.Total()}, {"plan_compile", s.plan_compile.Total()}, {"device", s.device.Total()}, {"preparation_game", s.preparation_theirs.Total()}, {"preparation_taken", s.preparation_ours.Total()}, {"hand_over_game", s.hand_over_theirs.Total()},
+            {"totals", {{"planner", s.planner.Total()}, {"settle", s.settle.Total()}, {"completion", s.completion.Total()}, {"gpu_game_slot0", s.gpu[GameSlot0].Total()}, {"gpu_game_second", s.gpu[GameSecondLight].Total()}, {"gpu_ours_whole", s.gpu[OursWhole].Total()},
+                        {"gpu_ours_copy", s.gpu[OursCopy].Total()}, {"gpu_ours_copy_rest", s.gpu[OursCopyRest].Total()}, {"gpu_ours_make", s.gpu[OursMake].Total()}, {"gpu_ours_make_rest", s.gpu[OursMakeRest].Total()}, {"publish", s.publish.Total()}, {"worker", s.total.Total()}, {"resolver", s.prepare.Total()}, {"encode", s.encode.Total()}, {"game_worker", s.original.Total()}, {"details", s.details.Total()}, {"sync", s.sync.Total()}, {"plan", s.plan.Total()}, {"plan_lists", s.plan_lists.Total()}, {"plan_describe", s.plan_describe.Total()}, {"plan_hidden", s.plan_hidden.Total()}, {"plan_compile", s.plan_compile.Total()}, {"device", s.device.Total()}, {"preparation_game", s.preparation_theirs.Total()}, {"preparation_taken", s.preparation_ours.Total()}, {"hand_over_game", s.hand_over_theirs.Total()},
                         {"hand_over_taken", s.hand_over_ours.Total()}}}};
 }
 } // namespace Core::ShadowOwn

@@ -612,6 +612,9 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     if (const auto it = p.find("shadow_parts"); it != p.end()) { // 1 the game leaves the view's preparation out, 2 hidden sections are left out
         Core::ShadowOwn::SetParts(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)));
     }
+    if (const auto it = p.find("shadow_fault"); it != p.end()) { // tests: what is made to fail (shadow_live/own.h)
+        Core::ShadowOwn::SetFaults(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)));
+    }
     if (const auto it = p.find("c8"); it != p.end()) {
         Core::C8::SetLive(it->second != "0");
     }

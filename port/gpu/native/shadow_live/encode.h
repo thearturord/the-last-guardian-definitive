@@ -55,5 +55,6 @@ struct Bindings {
 };
 /// Everything the unit names resolves and can be bound (no side effect)
 bool Resolves(const ScheduleData& s, const Bindings& b, std::string& why);
-void Encode(vk::CommandBuffer cb, std::span<const Command> unit, const Bindings& b);
+/// A draw that reads something which is not there any more is left out, as the game's own path leaves out a draw whose buffer cannot be found. Returns how many
+u32 Encode(vk::CommandBuffer cb, std::span<const Command> unit, const Bindings& b);
 } // namespace shadow::live

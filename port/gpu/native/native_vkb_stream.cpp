@@ -1433,7 +1433,34 @@ bool HoistCopy(vk::Buffer src, u64 src_offset, vk::Buffer dst, u64 dst_offset, u
     return true;
 }
 thread_local u64 t_job_census_tag = 0, t_job_census_program = 0; ///< owner-2 census: the job being recorded on this thread
+namespace {
+struct WriteWatch {
+    std::vector<u64> handles;
+    void (*seen)(u64){};
+};
+std::atomic<const WriteWatch*> write_watch{nullptr};
+} // namespace
+void WatchWrites(std::vector<u64> handles, void (*seen)(u64 handle)) {
+    static std::mutex m;
+    static std::array<std::unique_ptr<WriteWatch>, 64> kept; // (a recording thread looks at one for the length of a Hazard call: the 64th before this is out of use)
+    static u32 next = 0;
+    std::scoped_lock lock{m};
+    if (handles.empty()) {
+        write_watch.store(nullptr, std::memory_order_release);
+        return;
+    }
+    auto w = std::make_unique<WriteWatch>(WriteWatch{std::move(handles), seen});
+    write_watch.store(w.get(), std::memory_order_release);
+    kept[next++ % kept.size()] = std::move(w);
+}
 bool Hazard(vk::CommandBuffer cmd, std::span<const Use> uses, Agent agent) {
+    if (const WriteWatch* w = write_watch.load(std::memory_order_acquire); w != nullptr) [[unlikely]] {
+        for (const Use& u : uses) {
+            if (u.write && std::binary_search(w->handles.begin(), w->handles.end(), u.handle)) {
+                w->seen(u.handle);
+            }
+        }
+    }
     if (Core::Vkb::CoordTrace::Armed()) [[unlikely]] {
         for (const Use& u : uses) {
             Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Use, Core::Vkb::CoordTrace::Current(), u.handle, u.begin, u.end | (u.write ? 1ull << 63 : 0ull));

@@ -9,6 +9,7 @@
 #include <functional>
 #include <random>
 #include "shadow_scene/hidden.h"
+#include "shadow_scene/still.h"
 #include "shadow_live/depth_diff.h"
 #include "shadow_live/facts.h"
 #include "shadow_live/gpu.h"
@@ -470,11 +471,145 @@ void Hidden(Machine& m) {
     std::printf("hidden sections: %u of %zu left out after %u measurement(s)\n", left_out, whole.packets.size(), measured);
     CHECK(measured == 1 && left_out == 20 && h.Now().witnesses >= 2); // (the 16 behind the wall and 4 in front of it but outside the view; not the twin)
 }
+/// The still layer on the device: made once, then copied under what moves; a buffer rewritten in place; a buffer that is gone; the pass timer
+void Still(Machine& m) {
+    ViewFacts v = Empty();
+    v.materials[1].flags = 2, v.materials[2].flags |= 2;
+    for (u64 i = 0; i < 16; ++i) {
+        auto s = Soup(12, 300 + static_cast<u32>(i));
+        for (Vertex& p : s) p.x = p.x * 0.3f + float(i % 4) - 1.5f, p.y = p.y * 0.3f + float(i / 4) - 1.5f;
+        v.models[10 + i] = Model(m, s, Count(s.size()));
+        Add(v, 10 + i, 1 + i % 2, static_cast<u32>(s.size()));
+    }
+    Made x;
+    Build(v, x);
+    const Pass whole = x.schedule->pass;
+    for (const Packet& p : whole.packets) m.ours.MakePipeline(KeyOf(PipelineOf(whole, p)));
+    const auto record = [&](Pass p) {
+        CompileOptions one;
+        one.packets_per_span = 4096;
+        x.schedule = std::get<Schedule>(Compile(std::move(p), x.scene.table, one));
+        Unit unit{x.schedule};
+        for (u32 i = 0; i < x.schedule->spans.size(); ++i) CHECK(!unit.Deliver(std::get<Chunk>(RecordSpan(x.schedule, i))));
+        Collect sink;
+        CHECK(!unit.Commit(sink, Live{1, x.scene.atlas}));
+        return std::move(sink.c);
+    };
+    const Bindings b = Bind(m, x);
+    const SlotImage target{m.ours.Target().image, 0, 0};
+    const auto full = [](vk::CommandBuffer cb) {
+        const vk::MemoryBarrier2 all{.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands, .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite, .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                                     .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite};
+        cb.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &all});
+    };
+    const auto read = [&] {
+        m.Run([&](vk::CommandBuffer cb) { m.ours.Record(cb, target, {}, b); });
+        const auto i = m.ours.Read(0);
+        return std::vector<float>{i.begin(), i.end()};
+    };
+    const auto whole_image = [&] {
+        const auto c = record(whole);
+        m.Run([&](vk::CommandBuffer cb) { full(cb); CHECK(Encode(cb, c, b) == 0); });
+        return read();
+    };
+    const auto same = [](const std::vector<float>& p, const std::vector<float>& q) { return std::memcmp(p.data(), q.data(), p.size() * 4) == 0; };
+    LayerImage layer;
+    CHECK(layer.Make(m.device, m.vma, vk::Format::eD32Sfloat) == nullptr && layer.Make(m.device, m.vma, vk::Format::eD32SfloatS8Uint) != nullptr);
+    PassTimer timer;
+    CHECK(timer.Make(m.device, m.vma, m.gpu.getProperties().limits.timestampPeriod) == nullptr);
+    const auto first = whole_image();
+    CHECK(Covered(first) > 100000);
+    StillLayer still{{.still = 2, .pause = 1, .growth = 10, .least = 10}};
+    LayerBook book;
+    const PassFacts facts{.camera = {}, .clip_from_world = v.clip_from_world, .second_reference = 0, .sampler = 1, .depth = whole.target.depth, .atlas = whole.target.atlas, .size = whole.target.size};
+    std::vector<Command> layer_commands;
+    u32 copied = 0, made = 0, timed = 0;
+    u64 clock = 0, written = 0;
+    for (u32 frame = 1; frame <= 12; ++frame) {
+        if (frame == 8) { // a member's vertices are written over in place: no record changes
+            const BufferFact at = v.models[13].vertices;
+            auto* p = reinterpret_cast<Vertex*>(m.bytes + (at.address - Base));
+            for (u64 i = 0; i < at.bytes / sizeof(Vertex); ++i) p[i].x += 0.4f;
+            written = ++clock;
+        }
+        Pass p = whole;
+        for (Packet& q : p.packets) if (q.instance == whole.packets[5].instance) q.clip_from_object[3] += 0.01f * float(frame); // (one moves)
+        const Pass asked = p;
+        const auto o = still.Apply(p, facts, {}, [](const Packet&) { return true; });
+        if (o.made) layer_commands = record(o.still);
+        const auto rest = record(p);
+        const auto ticket = timer.Take(7);
+        if (o.layer != 0) {
+            const auto use = book.Decide(frame, o.layer, clock, [&](u64 label) { return written <= label; }, [] { return true; });
+            CHECK(use != LayerBook::Use::Draw);
+            copied += use == LayerBook::Use::Copy, made += use == LayerBook::Use::Make;
+            m.Run([&](vk::CommandBuffer cb) {
+                timer.Start(cb, ticket);
+                full(cb);
+                if (use == LayerBook::Use::Copy) {
+                    layer.Give(cb, target);
+                } else {
+                    CHECK(Encode(cb, layer_commands, b) == 0);
+                    full(cb), layer.Take(cb, target);
+                }
+                timer.Mark(cb, ticket, 1);
+                full(cb); CHECK(Encode(cb, rest, b) == 0);
+                timer.Mark(cb, ticket, 2), timer.Finish(cb, ticket, 3);
+            });
+        } else {
+            m.Run([&](vk::CommandBuffer cb) { timer.Start(cb, ticket), full(cb); CHECK(Encode(cb, rest, b) == 0); timer.Mark(cb, ticket, 1), timer.Finish(cb, ticket, 2); });
+        }
+        timer.Poll([&](u32 kind, std::span<const u64> ns) { CHECK(kind == 7 && ns.size() == (o.layer != 0 ? 2u : 1u) && ns[0] + ns.back() > 0); ++timed; });
+        const auto ours = read();
+        const auto c = record(asked);
+        m.Run([&](vk::CommandBuffer cb) { full(cb); CHECK(Encode(cb, c, b) == 0); });
+        const auto want = read();
+        CHECK(same(ours, want) && (frame < 8 || !same(want, first)));
+    }
+    std::printf("still layer: copied %u, made %u, %u timed\n", copied, made, timed);
+    CHECK(copied >= 7 && made == 2 && book.Rewritten() == 1 && timed == 12);
+    // places: no more than there are, and one that was given back is there again
+    std::vector<PassTimer::Ticket> all;
+    for (u32 i = 0; i < PassTimer::Places; ++i) {
+        all.push_back(timer.Take(1));
+        CHECK(all.back());
+    }
+    CHECK(!timer.Take(1));
+    timer.Give(all[3]); CHECK(timer.Take(1).place == 3);
+    // the slot's own format: the depth goes over, its stencil and the other layers stay
+    LayerImage both;
+    CHECK(both.Make(m.device, m.vma, vk::Format::eD32SfloatS8Uint) == nullptr);
+    m.Run([&](vk::CommandBuffer cb) { full(cb), both.Take(cb, {m.slot, 0, 0}), full(cb), both.Give(cb, {m.slot, 0, 1}), full(cb); });
+    const std::array<float, 3> depth{0.25f, 0.25f, 0.75f};
+    for (u32 i = 0; i < 3; ++i) {
+        m.Run([&](vk::CommandBuffer cb) { m.ours.Record(cb, {m.slot, 0, i}, {}, b); });
+        const auto got = m.ours.Read(0);
+        CHECK(std::all_of(got.begin(), got.end(), [&](float f) { return f == depth[i]; }));
+    }
+    m.Run([&](vk::CommandBuffer cb) { // (as it was, for who comes after)
+        const vk::ImageSubresourceRange second{vk::ImageAspectFlagBits::eDepth, 0, 1, 1, 1};
+        full(cb), cb.clearDepthStencilImage(m.slot, vk::ImageLayout::eGeneral, vk::ClearDepthStencilValue{0.5f, 7}, second), full(cb);
+    });
+    // something a draw reads is gone: that draw is left out, the others are the same
+    for (const Key gone : {whole.packets[2].vertex_buffer, whole.packets[2].index_buffer, whole.packets[1].alpha_texture}) {
+        Bindings less = b;
+        less.buffer = [&](const Key& k) { return k == gone ? std::nullopt : b.buffer(k); }, less.image = [&](const Key& k) { return k == gone ? std::nullopt : b.image(k); };
+        Pass others = whole;
+        std::erase_if(others.packets, [&](const Packet& q) { return q.vertex_buffer == gone || q.index_buffer == gone || (gone.valid() && q.alpha_texture == gone); });
+        const u32 out = static_cast<u32>(whole.packets.size() - others.packets.size());
+        const auto c = record(whole);
+        m.Run([&](vk::CommandBuffer cb) { full(cb); CHECK(out != 0 && Encode(cb, c, less) == out); });
+        const auto got = read();
+        const auto d = record(others);
+        m.Run([&](vk::CommandBuffer cb) { full(cb); CHECK(Encode(cb, d, b) == 0); });
+        CHECK(same(got, read()));
+    }
+}
 } // namespace
 int main() {
     Machine m;
     Setup(m);
-    Numbers(m), Cutouts(m), PackedMesh(m), Groups(m), Hidden(m);
+    Numbers(m), Cutouts(m), PackedMesh(m), Groups(m), Hidden(m), Still(m);
     CHECK(g_validation == 0);
     std::printf("%s shadow scene on a software device: %d checks, %d failed, %d validation messages\n", g_failed == 0 ? "PASS" : "FAIL", g_checks, g_failed, g_validation);
     std::fflush(stdout);

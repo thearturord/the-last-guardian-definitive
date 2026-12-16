@@ -26,6 +26,7 @@ struct Text {
                std::to_string(c.stamp.frame) + "/" + std::to_string(c.stamp.material);
     }
     std::string operator()(const cmd::Clear& c) const { return "clear " + Num(c.depth); }
+    std::string operator()(const cmd::Keep&) const { return "keep"; }
     std::string operator()(const cmd::SetViewport& c) const { return "viewport " + Num(c.v.x) + " " + Num(c.v.y) + " " + Num(c.v.w) + " " + Num(c.v.h); }
     std::string operator()(const cmd::Pipeline& c) const {
         static constexpr const char* compare[] = {"?", "less", "less_equal", "other"};
@@ -155,7 +156,8 @@ std::optional<Refusal> Unit::Commit(CommandSink& sink, const Live& live) {
     for (const u32 w : schedule_->waits) all.emplace_back(cmd::Wait{w});
     for (const Use& u : schedule_->uses) all.emplace_back(cmd::Access{u.resource, u.content, u.storage, u.offset, u.bytes, u.stage, u.write});
     all.emplace_back(cmd::Begin{p.target.atlas, p.target.slot, p.target.size, p.stamp});
-    all.emplace_back(cmd::Clear{p.clear_depth}); // (the whole slot view, whatever the viewport)
+    if (p.keep) all.emplace_back(cmd::Keep{});
+    else all.emplace_back(cmd::Clear{p.clear_depth}); // (the whole slot view, whatever the viewport)
     all.emplace_back(cmd::SetViewport{p.viewport});
     for (auto& c : chunks_) all.insert(all.end(), c->commands.begin(), c->commands.end());
     all.emplace_back(cmd::End{});

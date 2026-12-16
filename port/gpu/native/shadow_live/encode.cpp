@@ -43,8 +43,9 @@ bool Resolves(const ScheduleData& s, const Bindings& b, std::string& why) {
     return true;
 }
 
-void Encode(vk::CommandBuffer cb, std::span<const Command> unit, const Bindings& b) {
-    u32 size = 0;
+u32 Encode(vk::CommandBuffer cb, std::span<const Command> unit, const Bindings& b) {
+    u32 size = 0, left_out = 0, missing = 0; // (`missing`: a bit per binding that names something which is not there)
+    bool no_index = false, no_pipeline = false;
     ImageBinding target{};
     PushConstants push{};
     DepthVariant variant{};
@@ -58,6 +59,7 @@ void Encode(vk::CommandBuffer cb, std::span<const Command> unit, const Bindings&
         const vk::DescriptorBufferInfo info = x ? vk::DescriptorBufferInfo{.buffer = x->buffer, .offset = x->offset, .range = x->bytes} : vk::DescriptorBufferInfo{};
         dirty = dirty || buffers[at] != info;
         buffers[at] = info;
+        missing = k.valid() && !x ? missing | 1u << at : missing & ~(1u << at);
     };
     const auto flush = [&] { // before a draw: the set when something in it changed, and the constants
         if (dirty) {
@@ -77,6 +79,10 @@ void Encode(vk::CommandBuffer cb, std::span<const Command> unit, const Bindings&
         if (writes_depth != on) cb.setDepthWriteEnable(on), writes_depth = on;
     };
     const auto drawing = [&](const auto& draw) {
+        if (no_index || no_pipeline || (missing & BindingMask(variant)) != 0) {
+            ++left_out, probe.reset();
+            return;
+        }
         flush();
         write(!probe);
         if (probe) cb.beginQuery(b.probes, *probe, {});
@@ -87,25 +93,29 @@ void Encode(vk::CommandBuffer cb, std::span<const Command> unit, const Bindings&
     for (const Command& c : unit) {
         if (const auto* begin = std::get_if<cmd::Begin>(&c)) {
             size = begin->size, target = *b.image(begin->atlas);
-        } else if (const auto* clear = std::get_if<cmd::Clear>(&c)) {
-            // the whole slot view is cleared by the load, then the pass draws into it
-            const vk::RenderingAttachmentInfo depth{.imageView = target.view, .imageLayout = target.layout, .loadOp = vk::AttachmentLoadOp::eClear,
-                                                    .storeOp = vk::AttachmentStoreOp::eStore, .clearValue = {.depthStencil = {.depth = clear->depth, .stencil = 0}}};
+        } else if (const auto* clear = std::get_if<cmd::Clear>(&c); clear != nullptr || std::holds_alternative<cmd::Keep>(c)) {
+            // the whole slot view is cleared by the load (or keeps what it holds), then the pass draws into it
+            const vk::RenderingAttachmentInfo depth{.imageView = target.view, .imageLayout = target.layout, .loadOp = clear != nullptr ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad,
+                                                    .storeOp = vk::AttachmentStoreOp::eStore, .clearValue = {.depthStencil = {.depth = clear != nullptr ? clear->depth : 1.f, .stencil = 0}}};
             cb.beginRendering({.renderArea = {{0, 0}, {size, size}}, .layerCount = 1, .pDepthAttachment = &depth});
             cb.setScissor(0, vk::Rect2D{{0, 0}, {size, size}});
             cb.setDepthWriteEnable(true), writes_depth = true;
         } else if (const auto* view = std::get_if<cmd::SetViewport>(&c)) {
             cb.setViewport(0, vk::Viewport{view->v.x, view->v.y + view->v.h, view->v.w, -view->v.h, 0.f, 1.f}); // (y up in clip space, as every captured spot draw)
         } else if (const auto* pipeline = std::get_if<cmd::Pipeline>(&c)) {
-            cb.bindPipeline(vk::PipelineBindPoint::eGraphics, b.pipeline(KeyOf(*pipeline)));
+            const vk::Pipeline made = b.pipeline(KeyOf(*pipeline));
+            no_pipeline = !made;
+            if (made) cb.bindPipeline(vk::PipelineBindPoint::eGraphics, made);
             dirty = dirty || variant != pipeline->variant;
             variant = pipeline->variant, second_uv = pipeline->second_uv;
             push.vertex_words = pipeline->stride / 4, push.position_word = pipeline->position_offset / 4;
             push.uv_word = pipeline->uv_offset != ~0u ? pipeline->uv_offset / 4 : 0, push.uv_words = second_uv ? 2 : push.vertex_words;
             if (!second_uv && buffers[Uvs] != buffers[Vertices]) buffers[Uvs] = buffers[Vertices], dirty = true;
+            if (!second_uv) missing = (missing >> Vertices & 1) != 0 ? missing | 1u << Uvs : missing & ~(1u << Uvs);
         } else if (const auto* index = std::get_if<cmd::Index>(&c)) {
-            const BufferBinding i = *b.buffer(index->buffer);
-            cb.bindIndexBuffer(i.buffer, i.offset, vk::IndexType::eUint16);
+            const auto i = b.buffer(index->buffer);
+            no_index = !i;
+            if (i) cb.bindIndexBuffer(i->buffer, i->offset, vk::IndexType::eUint16);
         } else if (const auto* vertex = std::get_if<cmd::Vertex>(&c)) {
             put(Vertices, vertex->buffer);
             if (!second_uv) put(Uvs, vertex->buffer);
@@ -121,21 +131,22 @@ void Encode(vk::CommandBuffer cb, std::span<const Command> unit, const Bindings&
         } else if (const auto* alpha = std::get_if<cmd::Alpha>(&c)) {
             push.uv_transform = alpha->test.uv_transform, push.alpha_reference = alpha->test.reference;
             push.alpha_floor = alpha->test.floor, push.alpha_dither = alpha->test.dither ? 1 : 0, push.cells = alpha->test.cells;
-            const ImageBinding i = *b.image(alpha->texture);
-            texture = {.sampler = b.sampler(alpha->test.sampler), .imageView = i.view, .imageLayout = i.layout};
-            dirty = true;
+            const auto i = b.image(alpha->texture);
+            missing = i ? missing & ~(1u << AlphaTexture) : missing | 1u << AlphaTexture;
+            if (i) texture = {.sampler = b.sampler(alpha->test.sampler), .imageView = i->view, .imageLayout = i->layout}, dirty = true;
         } else if (const auto* draw = std::get_if<cmd::Draw>(&c)) {
             drawing([&] { cb.drawIndexed(draw->count, 1, draw->first, draw->base, 0); });
         } else if (const auto* group = std::get_if<cmd::DrawGroup>(&c)) {
             drawing([&] { cb.drawIndexed(group->count, group->instances, group->first, group->base, 0); });
         } else if (const auto* indirect = std::get_if<cmd::DrawIndirect>(&c)) {
-            const BufferBinding a = *b.buffer(indirect->args);
-            drawing([&] { cb.drawIndexedIndirect(a.buffer, a.offset + indirect->offset, 1, 0x18); });
+            if (const auto a = b.buffer(indirect->args)) drawing([&] { cb.drawIndexedIndirect(a->buffer, a->offset + indirect->offset, 1, 0x18); });
+            else ++left_out, probe.reset();
         } else if (const auto* p = std::get_if<cmd::Probe>(&c)) {
             probe = p->index;
         } else if (std::holds_alternative<cmd::End>(c)) {
             cb.endRendering();
         } // (waits, accesses and the signal are the caller's)
     }
+    return left_out;
 }
 } // namespace shadow::live

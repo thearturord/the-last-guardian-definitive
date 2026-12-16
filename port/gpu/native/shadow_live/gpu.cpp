@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "shadow_live/gpu.h"
 #include <algorithm>
+#include <cstring>
+#include <utility>
 #include "video_core/host_shaders/shadow_cells_vert.h"
 #include "video_core/host_shaders/shadow_cutout_frag.h"
 #include "video_core/host_shaders/shadow_cutout_vert.h"
@@ -51,7 +53,7 @@ const char* Gpu::Objects() {
     if (d_.images == 0) return nullptr;
     const VkImageCreateInfo ci{.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = static_cast<VkFormat>(d_.format), .extent = {Size, Size, 1}, .mipLevels = 1,
                                .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
-                               .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                               .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
                                .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
     VmaAllocationCreateInfo on_device{};
     on_device.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
@@ -135,5 +137,103 @@ void Gpu::Record(vk::CommandBuffer cmd, const SlotImage& slot, std::span<const s
         full();
     }
     barrier(vk::PipelineStageFlagBits2::eHost, vk::AccessFlagBits2::eHostRead);
+}
+
+const char* LayerImage::Make(vk::Device device, VmaAllocator allocator, vk::Format format) {
+    (void)device;
+    if (tried_) return format == format_ ? why_ : "another format";
+    tried_ = true, format_ = format;
+    const VkImageCreateInfo ci{.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = static_cast<VkFormat>(format), .extent = {Gpu::Size, Gpu::Size, 1}, .mipLevels = 1,
+                               .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                               .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                               .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+    VmaAllocationCreateInfo on_device{};
+    on_device.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    VmaAllocation memory{};
+    why_ = vmaCreateImage(allocator, &ci, &on_device, &image_, &memory, nullptr) == VK_SUCCESS ? nullptr : "the layer's image";
+    return why_;
+}
+namespace {
+vk::ImageCopy WholeSlot(const SlotImage& slot, bool from_slot) {
+    const vk::ImageSubresourceLayers theirs{vk::ImageAspectFlagBits::eDepth, slot.mip, slot.layer, 1}, ours{vk::ImageAspectFlagBits::eDepth, 0, 0, 1};
+    return {.srcSubresource = from_slot ? theirs : ours, .dstSubresource = from_slot ? ours : theirs, .extent = {Gpu::Size, Gpu::Size, 1}};
+}
+} // namespace
+void LayerImage::Take(vk::CommandBuffer cmd, const SlotImage& slot) const {
+    // (all of it is written: what it held is let go)
+    const vk::ImageMemoryBarrier2 fresh{.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands, .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+                                        .dstStageMask = vk::PipelineStageFlagBits2::eCopy, .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                                        .oldLayout = vk::ImageLayout::eUndefined, .newLayout = vk::ImageLayout::eGeneral, .image = vk::Image{image_},
+                                        .subresourceRange = {format_ == vk::Format::eD32SfloatS8Uint ? vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil
+                                                                                                    : vk::ImageAspectFlags{vk::ImageAspectFlagBits::eDepth}, 0, 1, 0, 1}};
+    cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &fresh});
+    cmd.copyImage(slot.image, vk::ImageLayout::eGeneral, vk::Image{image_}, vk::ImageLayout::eGeneral, WholeSlot(slot, true));
+}
+void LayerImage::Give(vk::CommandBuffer cmd, const SlotImage& slot) const {
+    cmd.copyImage(vk::Image{image_}, vk::ImageLayout::eGeneral, slot.image, vk::ImageLayout::eGeneral, WholeSlot(slot, false));
+}
+
+const char* PassTimer::Make(vk::Device device, VmaAllocator allocator, float ns_per_tick) {
+    if (std::exchange(tried_, true)) return why_;
+    ns_per_tick_ = ns_per_tick;
+    const auto [r, pool] = device.createQueryPool({.queryType = vk::QueryType::eTimestamp, .queryCount = Places * Marks});
+    if (r != vk::Result::eSuccess) return why_ = "timestamp queries";
+    constexpr u64 bytes = u64{Places} * (Marks + 1) * 8;
+    const VkBufferCreateInfo ci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    VmaAllocationCreateInfo a{};
+    a.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST, a.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT, a.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    VmaAllocation kept{};
+    VmaAllocationInfo info{};
+    if (vmaCreateBuffer(allocator, &ci, &a, &host_, &kept, &info) != VK_SUCCESS || info.pMappedData == nullptr) return why_ = "the timestamps' buffer";
+    std::memset(info.pMappedData, 0, bytes), mapped_ = static_cast<const u64*>(info.pMappedData), pool_ = pool;
+    return why_ = nullptr;
+}
+PassTimer::Ticket PassTimer::Take(u32 kind) {
+    if (mapped_ == nullptr) return {};
+    const u64 number = next_.fetch_add(1, std::memory_order_relaxed) + 1;
+    for (u32 i = 0; i < Places; ++i) {
+        u64 free = 0;
+        if (!places_[i].number.compare_exchange_strong(free, number, std::memory_order_acq_rel)) continue;
+        places_[i].kind = kind, places_[i].marks.store(0, std::memory_order_release);
+        return {i, number};
+    }
+    return {};
+}
+void PassTimer::Give(const Ticket& t) {
+    if (t) places_[t.place].number.store(0, std::memory_order_release);
+}
+void PassTimer::Start(vk::CommandBuffer cmd, const Ticket& t) const {
+    if (!t) return;
+    cmd.resetQueryPool(pool_, t.place * Marks, Marks);
+    Mark(cmd, t, 0);
+}
+void PassTimer::Mark(vk::CommandBuffer cmd, const Ticket& t, u32 i) const {
+    if (t) cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, pool_, t.place * Marks + i); // (once everything before it is done: what the pass adds to the queue)
+}
+void PassTimer::Finish(vk::CommandBuffer cmd, const Ticket& t, u32 marks) {
+    if (!t) return;
+    const u64 at = u64{t.place} * (Marks + 1) * 8;
+    cmd.copyQueryPoolResults(pool_, t.place * Marks, marks, vk::Buffer{host_}, at, 8, vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait);
+    const auto then = [&](vk::PipelineStageFlags2 stage, vk::AccessFlags2 access) {
+        const vk::MemoryBarrier2 b{.srcStageMask = vk::PipelineStageFlagBits2::eTransfer, .srcAccessMask = vk::AccessFlagBits2::eTransferWrite, .dstStageMask = stage, .dstAccessMask = access};
+        cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &b});
+    };
+    then(vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite);
+    cmd.updateBuffer(vk::Buffer{host_}, at + Marks * 8, 8, &t.number);
+    then(vk::PipelineStageFlagBits2::eHost, vk::AccessFlagBits2::eHostRead);
+    places_[t.place].marks.store(marks, std::memory_order_release);
+}
+void PassTimer::Poll(const std::function<void(u32, std::span<const u64>)>& got) {
+    if (mapped_ == nullptr) return;
+    for (u32 i = 0; i < Places; ++i) {
+        Place& p = places_[i];
+        const u64 number = p.number.load(std::memory_order_acquire);
+        const u32 marks = p.marks.load(std::memory_order_acquire);
+        if (number == 0 || marks < 2 || std::atomic_ref<const u64>(Host(i)[Marks]).load(std::memory_order_acquire) != number) continue;
+        std::array<u64, Marks> ns{};
+        for (u32 m = 1; m < marks; ++m) ns[m - 1] = static_cast<u64>(static_cast<double>(Host(i)[m] - Host(i)[m - 1]) * static_cast<double>(ns_per_tick_));
+        got(p.kind, {ns.data(), marks - 1});
+        p.number.store(0, std::memory_order_release);
+    }
 }
 } // namespace shadow::live

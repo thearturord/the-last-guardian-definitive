@@ -13,6 +13,8 @@ struct Wait { u32 node{}; bool operator==(const Wait&) const = default; };
 struct Access { Key resource{}; u64 content{}, storage{}, offset{}, bytes{}; Stage stage{}; bool write{}; bool operator==(const Access&) const = default; };
 struct Begin { Key atlas{}; u32 slot{}, size{}; FrameStamp stamp{}; bool operator==(const Begin&) const = default; };
 struct Clear { float depth{}; bool operator==(const Clear&) const = default; };
+/// Instead of Clear: the pass goes on over the depth the slot holds
+struct Keep { bool operator==(const Keep&) const = default; };
 struct SetViewport { Viewport v{}; bool operator==(const SetViewport&) const = default; };
 struct Pipeline { DepthVariant variant{}; CompareOp compare{}; CullMode cull{}; float bias_constant{}, bias_slope{}; u32 stride{}, position_offset{}, uv_offset{~0u}; FrontFace front{}; bool second_uv{}; bool operator==(const Pipeline&) const = default; };
 struct Index { Key buffer{}; u32 bytes{}; bool operator==(const Index&) const = default; };
@@ -33,7 +35,7 @@ struct End { bool operator==(const End&) const = default; };
 struct Signal { u32 node{}; bool operator==(const Signal&) const = default; };
 } // namespace cmd
 using Command = std::variant<cmd::Wait, cmd::Access, cmd::Begin, cmd::Clear, cmd::SetViewport, cmd::Pipeline, cmd::Index, cmd::Vertex, cmd::Constants, cmd::Draw, cmd::End, cmd::Signal, cmd::Instances, cmd::Alpha,
-                             cmd::DrawGroup, cmd::DrawIndirect, cmd::Streams, cmd::Probe>;
+                             cmd::DrawGroup, cmd::DrawIndirect, cmd::Streams, cmd::Probe, cmd::Keep>;
 std::string ToText(const Command& c);
 
 /// Where a whole unit goes, once. False: the sink took nothing (it must not keep a part).

@@ -176,6 +176,25 @@ void BufferCpuWritten(u64 address, u64 size);
 /// True when [address, address + size) lies in a buffer we draw from our own device copy (R3d / V4e, mode 2): a CPU write into its memory with no API call
 /// (the fur results, open item N94b) would not reach the GPU.
 [[nodiscard]] bool BufferHasDeviceCopy(u64 address, u64 size);
+/// exp-shadow-scene S9: when were the bytes behind a buffer range or a texture view last written? (Only with TrackContents: off, nothing is noted.)
+/// Every way the port has of writing them is announced where its job is made (shadow_scene/content.h): Unmap, UpdateSubresource, file reads, engine moves and
+/// copies, fills, GDS reads, texture uploads. `watchable` is false for what can change without an announcement: memory read in place (the CPU may write it at any
+/// time), a buffer or texture the GPU writes by shaders or as a target, a copy of ours that is not in the stream yet.
+struct ContentFacts {
+    u64 id{};         ///< the engine object's (0: none known at this address)
+    u64 stamp{};      ///< of the last announced write
+    u64 handle{};     ///< our VkBuffer or VkImage (0: read in place)
+    u64 offset{};     ///< of the range in its Vulkan buffer
+    bool there{}, watchable{};
+};
+void TrackContents();
+[[nodiscard]] u64 ContentLabel(); ///< every write stamped up to it is in the stream already
+struct ContentAsk {
+    u64 address{}, size{}; ///< a buffer range ...
+    u64 view{};            ///< ... or, not 0, a texture view
+};
+/// No side effect (no device copy is made, nothing is remembered). `there` false: a lookup would find nothing now
+void PeekContents(std::span<const ContentAsk> asks, std::span<ContentFacts> out);
 /// census: the caller of the next BufferCpuWritten (0 Unmap, 1 UpdateSubresource, 2 other)
 void SetCpuWriteKind(u32 kind);
 nlohmann::json UploadCensusReport();

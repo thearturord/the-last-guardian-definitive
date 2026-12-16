@@ -3445,6 +3445,8 @@ void SceneSnapshot(u64 scene, u64 fd) {
         W<u32>(t + 0x2e8, R<u32>(t + 0x2e8) | 4);
     }
     W<u32>(fd + 0x31eac, R<u32>(scene + 0x31c));
+    static thread_local std::vector<u64> own_rest; // (exp-shadow-scene: the objects of a view ours draws that are prepared here all the same)
+    u64 own_view = 0, own_record = 0;
     // the plain views (+ 0x1bb38 chain)
     for (u64 p = R<u64>(scene + 0x1bb38); p != 0; p = R<u64>(p)) {
         views.fetch_add(1, std::memory_order_relaxed);
@@ -3454,16 +3456,16 @@ void SceneSnapshot(u64 scene, u64 fd) {
         NameSet(R<u64>(fd + 0x31e20) + 0x790, R<u32>(R<u64>(R<u64>(p + 0x198)) + 0xc));
         bool own_taken = false;
         if (Core::ShadowOwn::On()) [[unlikely]] { // (exp-shadow-scene: a view ours draws is prepared only as far as other passes need it)
-            static thread_local std::vector<u64> rest;
             auto t0 = std::chrono::steady_clock::now();
-            own_taken = Core::ShadowOwn::Take(scene, p, R<u64>(fd + 0x31e20), rest);
+            own_taken = Core::ShadowOwn::Take(scene, p, R<u64>(fd + 0x31e20), own_rest);
             if (own_taken) { // (published first: a frame that cannot be is prepared whole)
                 const auto t1 = std::chrono::steady_clock::now();
                 own_taken = Core::ShadowOwn::Publish(scene, p, R<u64>(fd + 0x31e20), true);
                 t0 += std::chrono::steady_clock::now() - t1; // (it has its own meter)
             }
             if (own_taken) {
-                for (const u64 obj : rest) {
+                own_view = p, own_record = R<u64>(fd + 0x31e20);
+                for (const u64 obj : own_rest) {
                     BatchCall(fd, 0, obj, 0, 0.f);
                 }
             } else {
@@ -3481,6 +3483,9 @@ void SceneSnapshot(u64 scene, u64 fd) {
         if (!own_taken && Core::ShadowOwn::Live()) [[unlikely]] {
             (void)Core::ShadowOwn::Publish(scene, p, R<u64>(fd + 0x31e20), false); // (exp-shadow-scene S7, reads only: TLG_SHADOW_OWN)
         }
+        if (Core::ShadowOwn::On() && R<u64>(scene + 0x1bb38) == p) [[unlikely]] {
+            Core::ShadowOwn::Plan(); // (on its own thread, while the main views are prepared)
+        }
         if (Core::ShadowLive::On()) [[unlikely]] {
             Core::ShadowLive::NoteBatches(p, R<u64>(fd + 0x31e20)); // (exp-shadow-scene comparison, reads only)
         }
@@ -3495,6 +3500,18 @@ void SceneSnapshot(u64 scene, u64 fd) {
     for (u64 p = main; p != 0; p = R<u64>(p)) {
         main_views.fetch_add(1, std::memory_order_relaxed);
         MainView(fd, scene, p, main);
+    }
+    if (Core::ShadowOwn::On() && Core::ShadowOwn::Settle() && own_view != 0) [[unlikely]] { // (exp-shadow-scene: the rest of the view's preparation, before the scene goes on)
+        const auto t0 = std::chrono::steady_clock::now();
+        W<u64>(fd + 0x31e20, own_record);
+        const u64 list = R<u64>(own_view + 0x1b0);
+        for (u32 i = 0, n = R<u32>(own_view + 0x1b8); i < n; ++i) {
+            if (const u64 obj = R<u64>(list + 16ull * i); std::find(own_rest.begin(), own_rest.end(), obj) == own_rest.end()) {
+                BatchCall(fd, 0, obj, 0, 0.f);
+            }
+        }
+        W<u64>(fd + 0x31e20, 0);
+        Core::ShadowOwn::NoteCompletion(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()));
     }
     SceneTail(fd, scene, main);
 }

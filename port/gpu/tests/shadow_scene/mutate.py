@@ -52,6 +52,13 @@ M+=[('hidden.cpp',a,b) for a,b in [("!p.posed && ",""),(" && p.source == DrawSou
  ("it->second.seen == frame_ && it->second.since <= held_from_","it->second.seen == frame_"),("it->second.seen == frame_ && it->second.since <= held_from_","it->second.since <= held_from_"),("if (s.seen == frame_) --s.seen;","{}"),
  ("!IsCutout(p.variant) && is_still(sections_.at(NameOf(p)));","is_still(sections_.at(NameOf(p)));"),("!IsCutout(p.variant) && is_still(sections_.at(NameOf(p)));","!IsCutout(p.variant);"),("if (m.opaque[i]) witnesses_","if (false) witnesses_"),("|| it->second.since > m.frame ",""),
  ("if (!whole) resting_.erase(i)","if (false) resting_.erase(i)"),("samples.size() != m.sections.size()","false"),("measure != open_.number) return;","false) return;"),("measure == open_.number) open_ = {}","true) open_ = {}"),("open_.sections.size() >= o_.probes","false")]]
+M+=[('still.cpp',a,b) for a,b in [("return !p.posed && ","return "),(" && p.source == DrawSource::Single",""),("!same && !resting.empty()","false"),("!(it->second == k) || names","names"),
+ ("if (!same) n_.forgotten += n_.holds, Drop(), sections_.clear(), facts_ = facts;","facts_ = facts;"),("s.seen + 1 != frame_ || !(s.packet == p)","!(s.packet == p)"),("s.seen + 1 != frame_ || !(s.packet == p)","s.seen + 1 != frame_"),
+ ("it->second.member && it->second.seen == frame_) return false","it->second.member) return false"),("frame_ - s.since >= o_.still && ",""),(" && frame_ >= s.shunned; };","; };"),("if (!full) resting_.erase(i), resting_sections_.erase(i);","(void)full;"),
+ ("indices * 100 >= u64{o_.least} * whole","true"),("frame_ - made_at_ >= o_.pause","true"),("waiting * 100 >= u64{o_.growth} * n_.indices","false"),("if (may_join && !may_join(s.packet))","if (false)"),("pass.keep = true, ","")]]
+M+=[('still.h',a,b) for a,b in [("if (serial <= serial_) return Use::Draw;",""),("holds_ == layer && layer != 0 && unchanged(label_)","layer != 0 && unchanged(label_)"),("holds_ == layer && layer != 0 && unchanged(label_)","holds_ == layer && layer != 0"),
+ ("holds_ = 0;\n            return Use::Draw;","return Use::Draw;"),("holds_ = layer, label_ = label;","holds_ = layer;")]]
+M+=[('content.h',a,b) for a,b in [("open_.empty() ? now_ : open_.front() - 1","now_"),("open_.front() - 1","open_.front()"),("std::erase(open_, stamp);","open_.clear();"),("open_.push_back(++now_);","open_.push_back(now_);")]]
 from concurrent.futures import ThreadPoolExecutor
 def run(i):
     f,a,b=M[i]; d=f'{tmp}/{i}'; shutil.rmtree(d,ignore_errors=True)

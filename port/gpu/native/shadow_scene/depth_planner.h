@@ -95,6 +95,7 @@ struct Pass {
     TargetLease target{};
     Viewport viewport{};
     float clear_depth{1.f}; ///< the whole slot view (ShadowAtlas); an empty packet list still clears
+    bool keep{};            ///< drawn over what the slot holds (the still layer): not cleared
     std::vector<Packet> packets;
     std::vector<Skipped> skipped;
 };
