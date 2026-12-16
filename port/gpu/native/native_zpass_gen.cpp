@@ -38,6 +38,7 @@
 #include <windows.h>
 #endif
 #include "native/native_shadow_census.h"
+#include "native/shadow_live/capture.h"
 #include "native/shadow_live/live.h"
 #include "native/shadow_live/own.h"
 #include "native/native_test_delay.h"
@@ -5305,7 +5306,12 @@ void C8SpotLive(const Plan& plan, u64 desc, u64 render_device, u64 context, cons
         std::array<u64, 16> samplers{};
     } read{.desc = desc, .context = context};
     (void)NativeDraw::GuardedCall([](void* p) { auto* r = static_cast<Read*>(p); r->frame_view = R<u64>(r->desc + 0x28), r->samplers = R<std::array<u64, 16>>(r->context + 0x1e00); }, &read);
-    Core::ShadowLive::NoteSpot(read.frame_view, plan.view_type, render_device + 0x2910, pass.draws[0].desc.dsv.id, read.samplers, draws, pass.count, not_issued, faulted);
+    if (Core::ShadowCapture::On()) {
+        Core::ShadowCapture::NoteSpot(read.frame_view, plan.view_type, render_device + 0x2910, pass.draws[0].desc.dsv.id, read.samplers, draws, not_issued, faulted);
+    }
+    if (Core::ShadowLive::On()) {
+        Core::ShadowLive::NoteSpot(read.frame_view, plan.view_type, render_device + 0x2910, pass.draws[0].desc.dsv.id, read.samplers, draws, pass.count, not_issued, faulted);
+    }
 }
 bool C8SpotCan(Core::Vkb::Graphics::DrawDesc& dd, Core::Vkb::Graphics::NativeWhy& why, u32 scope);
 bool C8RereadMaterialCb(C8SpotDraw& dr); // (C8d, below; unguarded engine reads as the in-step replay's: the build read the same material moments before)
@@ -16145,7 +16151,7 @@ void ParWork(ParTask& task, u32 index) {
     }
     if (c8_verify) {
         C8SpotVerifyDone(task, plan, c8p, t, c8_ref, c8_issued, reference_faulted, oc_native, oc_control);
-        if (Core::ShadowLive::On() && task.c8_mode == 1) [[unlikely]] {
+        if ((Core::ShadowLive::On() || Core::ShadowCapture::On()) && task.c8_mode == 1) [[unlikely]] {
             C8SpotLive(plan, scan_args.desc, rd, reinterpret_cast<u64>(ps.snapshots[task.slot].data()), c8p, c8_issued, reference_faulted); // (still inside the slot's placeholder: behind its draws in the stream)
         }
     }

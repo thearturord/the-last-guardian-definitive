@@ -25,6 +25,7 @@
 #include "native/native_c_path.h"
 #include "native/native_guest.h"
 #include "native/native_shadow_census.h"
+#include "native/shadow_live/capture.h"
 #include "native/shadow_live/live.h"
 #include "native/shadow_live/own.h"
 #include "native/native_hooks.h"
@@ -3485,6 +3486,9 @@ void SceneSnapshot(u64 scene, u64 fd) {
         }
         if (Core::ShadowOwn::On() && R<u64>(scene + 0x1bb38) == p) [[unlikely]] {
             Core::ShadowOwn::Plan(); // (on its own thread, while the main views are prepared)
+        }
+        if (Core::ShadowCapture::On()) [[unlikely]] {
+            Core::ShadowCapture::NoteBatches(p, R<u64>(fd + 0x31e20)); // (offline cave dataset, reads only)
         }
         if (Core::ShadowLive::On()) [[unlikely]] {
             Core::ShadowLive::NoteBatches(p, R<u64>(fd + 0x31e20)); // (exp-shadow-scene comparison, reads only)

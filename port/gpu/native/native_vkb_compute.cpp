@@ -3,6 +3,7 @@
 
 #include "native/native_vkb_aa.h"
 #include "native/native_vkb_shader_dump.h"
+#include "native/scene_replay/tap.h"
 #include "native/native_framewalk.h"
 #include "native/native_debug_server.h"
 #include "native/native_marker.h"
@@ -1415,7 +1416,19 @@ bool Submit(const Decoded& d, Variant& v) {
             declared.push_back(Stream::BufferUse(Stream::GdsBuffer(), 0, VK_WHOLE_SIZE, true));
         }
     }
-    Stream::DeferDeclared(Stream::Work::Dispatch, std::move(declared), [aa_jitter, aa_cut, fg_camera = std::move(fg_camera), dump_views = std::move(dump_views), dump_buffers, uses = std::move(uses), gds_inits = std::move(gds_inits), buffer_infos = std::move(buffer_infos), image_infos = std::move(image_infos),
+    Core::SceneCapture::TapCopy tap; // (offline cave dataset, TLG_SCENE_CAPTURE: what the skinning read and wrote)
+    if (Core::SceneCapture::g_tapping.load(std::memory_order_relaxed)) [[unlikely]] {
+        boost::container::small_vector<Core::SceneCapture::TapBinding, 16> bindings;
+        for (u32 i = 0; i < buffer_infos.size(); ++i) {
+            const bool known = i < guest_of.size();
+            bindings.push_back({known ? guest_of[i].first : 0, i < v.info->buffers.size() ? push.buf_offsets[i] : 0u, i < v.info->buffers.size() && v.info->buffers[i].is_written});
+        }
+        if (tap = Core::SceneCapture::TapDispatch(v.info->pgm_hash, x, y, z, v.async, bindings, buffer_infos); tap) {
+            Stream::NoPrerecordNext();
+        }
+    }
+    const auto tap_queued = tap.queued;
+    Stream::DeferDeclared(Stream::Work::Dispatch, std::move(declared), [tap = std::move(tap.copy), aa_jitter, aa_cut, fg_camera = std::move(fg_camera), dump_views = std::move(dump_views), dump_buffers, uses = std::move(uses), gds_inits = std::move(gds_inits), buffer_infos = std::move(buffer_infos), image_infos = std::move(image_infos),
                                            sampler_infos = std::move(sampler_infos), image_types = std::move(image_types), pipeline = v.pipeline, layout = v.pipeline_layout, push,
                                            args_buffer, args_offset, x, y, z, sid = Rd<u64>(shader, 0x10), hash = v.info->pgm_hash,
                                            stageable = std::move(stageable), lantern, job_async = v.async](vk::CommandBuffer cmd) mutable {
@@ -1465,6 +1478,9 @@ bool Submit(const Decoded& d, Variant& v) {
         } else {
             cmd.dispatch(x, y, z);
         }
+        if (tap) [[unlikely]] {
+            tap(cmd, buffer_infos);
+        }
         for (const auto& [id, name] : dump_views) {
             Core::Vkb::DumpView(cmd, id, name);
         }
@@ -1478,6 +1494,9 @@ bool Submit(const Decoded& d, Variant& v) {
             frame_timed.push_back({Stream::Generation(), sid, hash, stamp, x, y, z, args_buffer ? true : false});
         }
     });
+    if (tap_queued) [[unlikely]] {
+        tap_queued();
+    }
     c_recorded.fetch_add(1, std::memory_order_relaxed);
     if (v.async) {
         c_async_recorded.fetch_add(1, std::memory_order_relaxed);

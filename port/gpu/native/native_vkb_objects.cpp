@@ -4,7 +4,7 @@
 #include "native/native_coord.h"
 #include "native/vkb_core/vkb_device.h"
 #include "native/native_a18_phantom.h"
-#include "shadow_scene/content.h"
+#include "render_core/content.h"
 #include "native/native_vkb_objects.h"
 #include "native/native_content.h"
 #include "native/native_vkb_indexed.h"
@@ -817,7 +817,7 @@ Watched* WatchedAt(u64 address, u64 size) {
 }
 // S9 (native_vkb_objects.h: ContentFacts). Made before the write's job, gone after it is in the stream; never made with `mutex` held
 std::atomic<bool> track_contents{false};
-shadow::ContentClock content_clock;
+render::ContentClock content_clock;
 struct Rewrite {
     u64 stamp{};
     Rewrite() = default;
@@ -4512,6 +4512,7 @@ std::string DescribeSampler(u64 object) {
 }
 
 vk::Sampler SamplerForLookup(u64 object, u64 id, u64 key, bool compare, s32 bias_q, u32 aniso);
+std::unordered_map<VkSampler, vk::SamplerCreateInfo> sampler_infos; ///< (mutex) SamplerInfoOf
 vk::Sampler SamplerFor(u64 object, bool compare, s32 bias_q, u32 aniso) {
     const LookupTimer lookup_timer{2};
     if (!device_ready || object == 0) {
@@ -4610,6 +4611,7 @@ vk::Sampler SamplerForLookup(u64 object, u64 id, u64 key, bool compare, s32 bias
     if (result != vk::Result::eSuccess) {
         return {};
     }
+    sampler_infos.emplace(static_cast<VkSampler>(sampler), ci);
     // open item D4-06: samplers are never retired from this cache when the engine deletes them (about 40 in a run, all at load); a growing count means they churn
     if (const u64 made = c_samplers_made.fetch_add(1, std::memory_order_relaxed) + 1; made >= 1024 && (made & (made - 1)) == 0) {
         Core::RareEvents::OpenItem("D4-06", fmt::format("{} samplers made and none retired (normal: about 40, all at load)", made));
@@ -4750,7 +4752,16 @@ bool ViewImageFor(u64 view_id, ViewImage& out) {
            .samples = img.samples,
            .is_depth = img.is_depth,
            .has_stencil = img.is_depth && HasStencil(img.format),
-           .texture_id = view.texture_id};
+           .texture_id = view.texture_id,
+           .view_format = view.format,
+           .components = view.components};
+    return true;
+}
+bool SamplerInfoOf(vk::Sampler sampler, vk::SamplerCreateInfo& out) {
+    std::scoped_lock lock{mutex};
+    const auto it = sampler_infos.find(static_cast<VkSampler>(sampler));
+    if (it == sampler_infos.end()) return false;
+    out = it->second;
     return true;
 }
 

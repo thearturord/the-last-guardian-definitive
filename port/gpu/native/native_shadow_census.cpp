@@ -19,6 +19,9 @@
 #include "native/native_guest.h"
 #include "native/shadps4/video_core/renderer_vulkan/vk_fixed_state.h"
 
+namespace Core::ShadowLive {
+u64 ReadShaderHash(u64 object); // shadow_live/reader.h (its headers are found from native/ only)
+}
 namespace Core::ShadowCensus {
 using namespace Core::NativeGuest;
 using json = nlohmann::json;
@@ -263,22 +266,7 @@ void CasterFeatures(u64 o, json& counts) {
 /// The translation cache's name of a shader object's program (object + 0xb8: the code's byte address, as ShaderClassCompile reads it; the hash in the footer
 /// after the code, found as VkbAmdGpu::SearchBinaryInfo does), 0 when not found
 u64 ShaderHash(u64 object) {
-    const u64 code = R<u64>(object + 0xb8);
-    if (code == 0 || (code & 3) != 0) {
-        return 0;
-    }
-    if (R<u32>(code) == 0xBEEB03FF) {
-        const u64 at = code + (u64{R<u32>(code + 4)} + 1) * 8;
-        if (R<u32>(at) == 0x5362724f && (R<u32>(at + 4) & 0xffffff) == 0x726468) {
-            return R<u64>(at + 16);
-        }
-    }
-    for (u32 i = 0; i < 16384; ++i) {
-        if (R<u32>(code + 4ull * i) == 0x5362724f && (R<u32>(code + 4ull * i + 4) & 0xffffff) == 0x726468) { // "OrbShdr"
-            return R<u64>(code + 4ull * i + 16);
-        }
-    }
-    return 0;
+    return Core::ShadowLive::ReadShaderHash(object);
 }
 bool On() {
     static const bool on = [] {

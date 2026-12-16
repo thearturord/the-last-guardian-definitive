@@ -21,6 +21,7 @@
 #include "native/native_scene_cull.h"
 #include "native/shadow_live/own.h"
 #include "native/native_shadow_census.h"
+#include "native/shadow_live/capture.h"
 #include "native/shadow_live/live.h"
 #include "native/native_vkb.h"
 #include "tlg_settings.h"
@@ -2149,6 +2150,9 @@ void CullViews(u64 p) {
     }
     if (Core::ShadowCensus::On()) [[unlikely]] {
         Core::ShadowCensus::NoteCull(p); // (exp-shadow-scene census, read-only: TLG_SHADOW_CENSUS_DIR)
+    }
+    if (Core::ShadowCapture::On()) [[unlikely]] {
+        Core::ShadowCapture::NoteCull(p); // (offline cave dataset, reads only: TLG_SCENE_CAPTURE)
     }
     if (Core::ShadowLive::On()) [[unlikely]] {
         Core::ShadowLive::NoteCull(p); // (exp-shadow-scene comparison, reads only: TLG_SHADOW_LIVE)

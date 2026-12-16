@@ -78,7 +78,7 @@ struct Planned {
     u64 measure{};                       ///< with `probes` queries
     u32 probes{};
     std::vector<std::pair<u64, GroupFact>> groups; ///< as planned: their buffers change places until the pass comes
-    struct Note { u64 object{}, material{}; bool compared{}, posed{}; std::array<float, 16> clip_from_object{}; json place; std::optional<std::array<float, 40>> constants; };
+    struct Note { u64 object{}, material{}; bool compared{}, posed{}; std::array<float, 16> clip_from_object{}; json place; std::optional<std::array<float, 40>> constants; u64 model{}; BufferFact vertices, indices; };
     std::vector<Note> notes; ///< check mode: what NoteCheck compares
 };
 /// One frame's light view as the scene thread saw it
@@ -367,6 +367,7 @@ void KeepNotes(Planned& to, const ViewFacts& v, const shadow::live::Scene& scene
         const ObjectFact& o = v.objects[scene.ObjectOf(p.instance)];
         Planned::Note n{.object = o.id, .material = p.alpha_texture.valid() ? scene.materials.at(p.material) : 0, .compared = o.group == 0, .posed = p.posed, .clip_from_object = p.clip_from_object, .place = place(o)};
         if (const auto m = v.materials.find(n.material); m != v.materials.end()) n.constants = m->second.constants;
+        if (o.group == 0) n.model = o.model, n.vertices = scene.buffers.at(p.vertex_buffer), n.indices = scene.buffers.at(p.index_buffer);
         to.notes.push_back(std::move(n));
     }
 }
@@ -374,6 +375,7 @@ void KeepNotes(Planned& to, const ViewFacts& v, const shadow::live::Scene& scene
 void NoteCheck(OwnState& s, const Input& in, const PassIn& pass, const Planned& plan) {
     std::unordered_map<u64, std::array<float, 16>> theirs;
     std::unordered_map<u64, bool> moved;
+    json meshes = json::array(); // (a pose or a mesh the game's pass draws from another buffer than the plan names)
     const bool read = Guarded([&] {
         using NativeGuest::R;
         const u64 list = R<u64>(pass.frame_view + 0x478);
@@ -384,6 +386,14 @@ void NoteCheck(OwnState& s, const Input& in, const PassIn& pass, const Planned& 
         for (const auto& n : plan.notes) {
             MaterialFact now;
             if (n.constants && !moved.contains(n.material) && ReadMaterial(n.material, now) && now.constants) moved[n.material] = std::memcmp(&*now.constants, &*n.constants, sizeof *n.constants) != 0;
+        }
+        std::unordered_set<u64> looked;
+        for (const auto& n : plan.notes) {
+            if (n.model == 0 || !looked.insert(n.object).second) continue;
+            const u64 model = ReadObject(n.object).model;
+            const ModelFact is = ReadModel(model);
+            if (model == n.model && is.vertices.address == n.vertices.address && is.vertices.bytes == n.vertices.bytes && is.indices.address == n.indices.address && is.indices.bytes == n.indices.bytes) continue;
+            meshes.push_back({{"place", n.place}, {"posed", n.posed}, {"another_model", model != n.model}, {"vertices", {n.vertices.address, n.vertices.bytes, is.vertices.address, is.vertices.bytes}}, {"indices", {n.indices.address, n.indices.bytes, is.indices.address, is.indices.bytes}}});
         }
     });
     json matrices = json::array(), materials = json::array();
@@ -399,7 +409,7 @@ void NoteCheck(OwnState& s, const Input& in, const PassIn& pass, const Planned& 
         if (gap != 0) matrices.push_back({{"place", p.place}, {"gap", gap}, {"posed", p.posed}});
     }
     const std::scoped_lock lock{s.m};
-    s.checks.push_back({{"seq", pass.check}, {"read", read}, {"control", pass.leave_one_out}, {"objects_compared", compared}, {"planned_without_the_games_preparation", in.owned}, {"layer", plan.layer}, {"moved_in_the_games_constants", std::move(matrices)}, {"materials_moved", std::move(materials)}});
+    s.checks.push_back({{"seq", pass.check}, {"read", read}, {"control", pass.leave_one_out}, {"objects_compared", compared}, {"planned_without_the_games_preparation", in.owned}, {"layer", plan.layer}, {"moved_in_the_games_constants", std::move(matrices)}, {"materials_moved", std::move(materials)}, {"meshes_elsewhere", std::move(meshes)}});
     if (s.checks.size() > 96) s.checks.erase(s.checks.begin());
 }
 

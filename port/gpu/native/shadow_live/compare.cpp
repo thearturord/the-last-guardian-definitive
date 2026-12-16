@@ -776,6 +776,14 @@ void NoteCull(u64 scene) {
 }
 
 void NoteBatches(u64 view, u64 frame_view) {
+    if (State& w = S(); w.busy.load(std::memory_order_acquire)) { // the engine uses the frame view again: a view that still waits with it has lost its pass and must not take this frame's
+        std::shared_ptr<Shot> lost;
+        {
+            const std::scoped_lock lock{w.m};
+            if (w.batched && w.batched_view == frame_view) lost = std::move(w.batched), w.batched = nullptr;
+        }
+        if (lost) GiveUp(*lost, "its light pass never came here");
+    }
     State& s = S();
     std::shared_ptr<Shot> shot;
     {

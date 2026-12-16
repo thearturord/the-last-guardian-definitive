@@ -51,6 +51,13 @@ void Keep(Stage stage, u64 hash, std::span<const u32> spv, std::span<const u32> 
     s.modules.push_back({{spv.begin(), spv.end()}, {gcn.begin(), gcn.end()}});
 }
 
+void Each(const std::function<void(Stage, u64, std::span<const u32>, std::span<const u32>)>& fn) {
+    std::scoped_lock lock{mutex};
+    for (const auto& [key, shader] : shaders) {
+        for (const Module& m : shader.modules) fn(static_cast<Stage>(key.first), key.second, m.spv, m.gcn);
+    }
+}
+
 void NoteDraw(u64 vs, u64 ps) {
     std::scoped_lock lock{mutex};
     ++uses[{static_cast<u8>(Stage::Vertex), vs}];

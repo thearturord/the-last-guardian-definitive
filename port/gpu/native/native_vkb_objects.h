@@ -95,7 +95,11 @@ struct ViewImage {
     u32 samples{1};
     bool is_depth{}, has_stencil{};
     u64 texture_id{};
+    vk::Format view_format{};          ///< the view's own (may differ from the image's)
+    vk::ComponentMapping components{}; ///< the channels it gives a shader
 };
+/// What a sampler of SamplerFor was made with (false: not one of them)
+bool SamplerInfoOf(vk::Sampler sampler, vk::SamplerCreateInfo& out);
 bool ViewImageFor(u64 view_id, ViewImage& out);
 /// note 46 / issue 82: moves whenever a view or an image goes or an image's layout is set back; while it stays, an AttachmentFor answer for the same view id and format stays
 [[nodiscard]] u64 ViewEpoch();
@@ -177,7 +181,7 @@ void BufferCpuWritten(u64 address, u64 size);
 /// (the fur results, open item N94b) would not reach the GPU.
 [[nodiscard]] bool BufferHasDeviceCopy(u64 address, u64 size);
 /// exp-shadow-scene S9: when were the bytes behind a buffer range or a texture view last written? (Only with TrackContents: off, nothing is noted.)
-/// Every way the port has of writing them is announced where its job is made (shadow_scene/content.h): Unmap, UpdateSubresource, file reads, engine moves and
+/// Every way the port has of writing them is announced where its job is made (render_core/content.h): Unmap, UpdateSubresource, file reads, engine moves and
 /// copies, fills, GDS reads, texture uploads. `watchable` is false for what can change without an announcement: memory read in place (the CPU may write it at any
 /// time), a buffer a draw's shaders write, a texture the GPU writes, a copy of ours that is not in the stream yet.
 struct ContentFacts {

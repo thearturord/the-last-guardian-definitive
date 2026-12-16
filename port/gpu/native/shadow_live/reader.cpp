@@ -1,19 +1,32 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Compiled three times: in the game (memory as it is), in the game through a trace (reader_traced.cpp: SHADOW_READER_TRACED) and in the replay tool over a
+// capture at the same addresses (SHADOW_READER_OFFLINE). Every read goes through R.
 #include "shadow_live/reader.h"
 #include <algorithm>
 #include <cstring>
+#ifdef SHADOW_READER_OFFLINE
+#include "scene_replay/guest.h"
+#else
 #include "native/native_guest.h"
+#endif
 
 namespace Core::ShadowLive {
 using namespace Core::NativeGuest;
+#ifdef SHADOW_READER_TRACED
+namespace traced {
+template <class T>
+T R(u64 address) {
+    T v;
+    ReadTraced(address, &v, sizeof v);
+    return v;
+}
+#endif
 using namespace shadow;
 using namespace shadow::live;
 namespace {
 template <std::size_t N>
 std::array<float, N> Floats(u64 at) {
-    std::array<float, N> v;
-    std::memcpy(v.data(), reinterpret_cast<const void*>(at), sizeof v);
-    return v;
+    return R<std::array<float, N>>(at);
 }
 std::vector<Plane> Planes(u64 at, u32 n) {
     std::vector<Plane> v(std::min(n, 64u));
@@ -212,4 +225,53 @@ std::array<float, 16> ReadBatchMatrix(u64 batch) {
 u32 ReadBatchBase(u64 batch) {
     return R<u32>(R<u64>(R<u64>(R<u64>(batch + 0x68) + 0x130) + 0x30) + 52 * 4);
 }
+u64 ReadShaderHash(u64 object) {
+    const u64 code = R<u64>(object + 0xb8);
+    if (code == 0 || (code & 3) != 0) return 0;
+    const auto footer = [](u64 at) { return R<u32>(at) == 0x5362724f && (R<u32>(at + 4) & 0xffffff) == 0x726468; }; // "OrbShdr"
+    if (R<u32>(code) == 0xBEEB03FF) {
+        if (const u64 at = code + (u64{R<u32>(code + 4)} + 1) * 8; footer(at)) return R<u64>(at + 16);
+    }
+    for (u32 i = 0; i < 16384; ++i) if (footer(code + 4ull * i)) return R<u64>(code + 4ull * i + 16);
+    return 0;
+}
+
+void ReadAtCull(u64 scene, u64 light_view, ViewFacts& out, std::vector<u64>& engine_selection) {
+    ReadView(scene, light_view, out);
+    engine_selection = ReadEngineSelection(light_view);
+}
+u32 ReadAtBatches(u64 frame_view, ViewFacts& v) {
+    ReadCamera(frame_view, v);
+    std::map<u64, u64> own; // vertex shader object -> hash
+    u32 torn = 0;
+    for (ObjectFact& o : v.objects) {
+        if (o.component && o.state_low != 0) o.world = ReadWorld(o.id);
+        if (o.model != 0 && !v.models.contains(o.model)) v.models[o.model] = ReadModel(o.model);
+        for (const SectionFact& sec : o.sections) {
+            if (sec.material == 0) continue;
+            auto [it, fresh] = v.materials.try_emplace(sec.material);
+            MaterialFact& m = it->second;
+            if (fresh) {
+                bool whole = false;
+                for (u32 t = 0; t < 4 && !whole; ++t) m = {}, whole = ReadMaterial(sec.material, m);
+                if (!whole) ++torn, m.constants.reset();
+            }
+            if (!m.Own() || m.own_vertex_program != 0) continue;
+            if (const u64 vs = OwnVertexShader(sec.id); vs != 0) {
+                const auto [h, unseen] = own.try_emplace(vs);
+                if (unseen) h->second = ReadShaderHash(vs);
+                m.own_vertex_program = static_cast<u32>(h->second);
+            }
+        }
+    }
+    return torn;
+}
+void ReadAtPass(u64 pass_block, u32 view_type, ViewFacts& v) {
+    v.pass = view_type, v.slot = 0;
+    v.second_reference = R<float>(pass_block + 0x1a0);
+    for (const ObjectFact& o : v.objects) if (o.group != 0 && !v.groups.contains(o.group)) v.groups[o.group] = ReadGroup(o.group, view_type);
+}
+#ifdef SHADOW_READER_TRACED
+} // namespace traced
+#endif
 } // namespace Core::ShadowLive
