@@ -21,6 +21,7 @@
 #include "native/native_vkb_stream.h"
 #include "native/shadps4/video_core/renderer_vulkan/vk_instance.h"
 #include "native/vkb_core/vkb_device.h"
+#include "scene_replay/draw_tap.h"
 
 namespace Core::SceneCapture {
 namespace VStream = Core::Vkb::Stream;
@@ -72,12 +73,14 @@ struct Flight {
     std::vector<bool> on_device;
     std::vector<TextureCopy> textures;
     TextureCopy reference;
+    std::string snapshot;             ///< named: not the frame's last copies but targets on the way
+    std::vector<TextureCopy> targets; ///< the snapshot's
     render::gpu::HostBuffer host;
     std::atomic<u64> value{0};
     std::atomic<bool> recorded{false};
 };
 /// Where each subresource of a view goes, one after another
-bool Layout(TextureCopy& t, u64& used, bool depth) {
+bool Layout(TextureCopy& t, u64& used, bool depth, bool stencil = false) {
     const auto& v = t.image;
     const vk::Format f = v.format;
     const u32 block = depth ? 4 : vk::blockSize(f);
@@ -92,6 +95,10 @@ bool Layout(TextureCopy& t, u64& used, bool depth) {
             used = (used + 15) & ~u64{15}; // (a block's size, and 4)
         }
         if (depth) break;
+    }
+    if (depth && stencil && v.has_stencil) {
+        t.regions.push_back({.bufferOffset = used, .imageSubresource = {vk::ImageAspectFlagBits::eStencil, v.range.baseMipLevel, v.range.baseArrayLayer, 1}, .imageExtent = {v.width, v.height, 1}});
+        used += u64{v.width} * v.height;
     }
     t.bytes = used - t.at;
     return true;
@@ -129,6 +136,7 @@ struct CopyJob final : VStream::Job {
         for (std::size_t i = 0; i < windows.size(); ++i) if (f->buffer_at[i] != ~0ull) uses.push_back(VStream::BufferUse(windows[i].buffer, windows[i].offset, f->wanted.buffers[i].bytes, false));
         for (const auto& t : f->textures) if (!t.regions.empty()) uses.push_back(VStream::ImageUse(t.image.image, false));
         if (!f->reference.regions.empty()) uses.push_back(VStream::ImageUse(f->reference.image.image, false));
+        for (const auto& t : f->targets) if (!t.regions.empty()) uses.push_back(VStream::ImageUse(t.image.image, false));
         (void)VStream::Hazard(cmd, uses);
         const vk::MemoryBarrier2 before{.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands, .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite, .dstStageMask = vk::PipelineStageFlagBits2::eTransfer, .dstAccessMask = vk::AccessFlagBits2::eTransferRead};
         cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &before});
@@ -137,6 +145,7 @@ struct CopyJob final : VStream::Job {
         }
         for (const auto& t : f->textures) if (!t.regions.empty()) cmd.copyImageToBuffer(t.image.image, vk::ImageLayout::eGeneral, f->host.Handle(), t.regions);
         if (!f->reference.regions.empty()) cmd.copyImageToBuffer(f->reference.image.image, vk::ImageLayout::eGeneral, f->host.Handle(), f->reference.regions);
+        for (const auto& t : f->targets) if (!t.regions.empty()) cmd.copyImageToBuffer(t.image.image, vk::ImageLayout::eGeneral, f->host.Handle(), t.regions);
         Behind(cmd);
         f->value.store(VStream::RecordingValue(), std::memory_order_release);
         f->recorded.store(true, std::memory_order_release);
@@ -168,6 +177,7 @@ struct Recorder::State {
     json about;
     Sweep sweep;
     std::mutex sweeping;
+    u64 sweeps{}; ///< (sweeping)
     std::atomic<u32> base{0}; ///< 0 not begun, 1 on its way, 2 there
     json base_facts;
     std::FILE* dispatches{};
@@ -225,11 +235,11 @@ void Recorder::PrepareBase() {
 bool Recorder::BaseReady() const {
     return s_->base.load(std::memory_order_acquire) == 2;
 }
-void Recorder::TakeMemory(Frame& f) {
+void Recorder::TakeMemory(Frame& f, const char* name) {
     const std::scoped_lock lock{s_->sweeping};
     const auto t = Clock::now();
     const auto runs = s_->sweep.Take(GuestRanges(), s_->pieces, SweepThreads);
-    f.line["memory"] = {{"runs", s_->pieces.Put(Pack(runs)).Text()}, {"pages_changed", s_->sweep.Last().changed}, {"pages_held", s_->sweep.Last().held}, {"unreadable", s_->sweep.Last().unreadable}, {"ms", Ms(t)}};
+    f.line[name] = {{"order", ++s_->sweeps}, {"runs", s_->pieces.Put(Pack(runs)).Text()}, {"pages_changed", s_->sweep.Last().changed}, {"pages_held", s_->sweep.Last().held}, {"unreadable", s_->sweep.Last().unreadable}, {"ms", Ms(t)}};
 }
 void Recorder::KeepMoment(Frame& f, const char* name, TracedMemory& memory) {
     const std::size_t pages = memory.Pages();
@@ -239,8 +249,35 @@ void Recorder::GiveUp(std::shared_ptr<Frame> f, const std::string& why) {
     const std::scoped_lock lock{s_->m};
     ++s_->given_up;
     json j{{"n", f->line.value("n", 0ull)}, {"given_up", why}};
-    if (f->line.contains("memory")) j["memory"] = f->line["memory"]; // (the later frames' changes build on this one's)
+    for (const char* k : {"memory", "memory_batches", "memory_pass"}) if (f->line.contains(k)) j[k] = f->line[k]; // (the later frames' changes build on this one's)
+    if (f->line.contains("pass")) j["pass"] = f->line["pass"];
     s_->Line(j);
+}
+std::string Recorder::Keep(const void* bytes, u64 size) {
+    return s_->pieces.Put(std::span<const u8>{static_cast<const u8*>(bytes), size}).Text();
+}
+std::string Recorder::Snapshot(std::shared_ptr<Frame> frame, const char* name, std::span<const u64> views) {
+    if (!Core::Vkb::Device::Ready()) return "no device";
+    auto f = std::make_shared<Flight>();
+    f->frame = std::move(frame), f->snapshot = name;
+    u64 used = 0;
+    for (const u64 view : views) {
+        TextureCopy t{.view = view};
+        if (view != 0 && Core::Vkb::ViewImageFor(view, t.image)) {
+            vk::ImageView ignored{};
+            if (!t.image.is_depth) (void)Core::Vkb::ViewForCompute(view, vk::ImageViewType::e2D, vk::CommandBuffer{}, ignored); // (brought to the general layout)
+            (void)Layout(t, used, t.image.is_depth, true);
+        }
+        f->targets.push_back(std::move(t));
+    }
+    if (!f->host.Make(Core::Vkb::Device::Instance().GetAllocator(), std::max<u64>(used, 64), render::gpu::HostBuffer::For::Reading)) return "no memory for the copies";
+    const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue};
+    auto job = std::make_unique<CopyJob>();
+    job->work = VStream::Work::Other, job->no_prerecord = true, job->f = f;
+    VStream::Enqueue(std::move(job));
+    const std::scoped_lock lock{s_->m};
+    s_->Fly(std::move(f));
+    return {};
 }
 std::string Recorder::Finish(std::shared_ptr<Frame> frame, Wanted wanted) {
     if (!Core::Vkb::Device::Ready()) return "no device";
@@ -271,7 +308,7 @@ std::string Recorder::Finish(std::shared_ptr<Frame> frame, Wanted wanted) {
                 const auto [it, fresh] = s_->asked.try_emplace(view, LabelOf(now));
                 t.kept = !fresh && it->second == LabelOf(now) && !w.all_textures;
                 it->second = LabelOf(now);
-                if (!t.kept) (void)Layout(t, used, false);
+                if (!t.kept) (void)Layout(t, used, t.image.is_depth);
             }
             f->textures.push_back(std::move(t));
         };
@@ -381,7 +418,7 @@ void Recorder::State::Main() {
         } else {
             const std::scoped_lock lock{m};
 json j{{"n", f->frame != nullptr ? f->frame->line.value("n", 0ull) : ~0ull}, {"given_up", f->frame != nullptr ? "the copies were not done after 20 s" : "a dispatch's copies were not done after 20 s"}};
-            if (f->frame != nullptr && f->frame->line.contains("memory")) j["memory"] = f->frame->line["memory"];
+            if (f->frame != nullptr) for (const char* k : {"memory", "memory_batches", "memory_pass", "pass"}) if (f->frame->line.contains(k) && f->snapshot.empty()) j[k] = f->frame->line[k];
             ++given_up, Line(j);
             new std::shared_ptr<Flight>(f); // (the device may still write into it: never freed)
         }
@@ -392,6 +429,17 @@ json j{{"n", f->frame != nullptr ? f->frame->line.value("n", 0ull) : ~0ull}, {"g
 }
 void Recorder::State::Write(Flight& f) {
     const u8* host = f.host.As<const u8>();
+    if (!f.snapshot.empty()) {
+        json list = json::array();
+        for (const TextureCopy& t : f.targets) {
+            json j = t.regions.empty() ? json{{"piece", ""}} : FormatFacts(t);
+            if (!t.regions.empty()) j["piece"] = pieces.Put(std::span<const u8>{host + t.at, t.bytes}).Text();
+            j["view"] = t.view, j["depth"] = t.image.is_depth, j["stencil"] = t.image.is_depth && t.image.has_stencil;
+            list.push_back(std::move(j));
+        }
+        f.frame->snapshots[f.snapshot] = std::move(list);
+        return;
+    }
     json buffers = json::array(), textures = json::array(), texts = json::object();
     for (std::size_t i = 0; i < f.wanted.buffers.size(); ++i) {
         const auto& b = f.wanted.buffers[i];
@@ -424,6 +472,7 @@ void Recorder::State::Write(Flight& f) {
     }
     for (const auto& [name, text] : f.frame->texts) texts[name] = pieces.Put(std::span<const u8>{reinterpret_cast<const u8*>(text.data()), text.size()}).Text();
     line["texts"] = std::move(texts);
+    if (!f.frame->snapshots.is_null()) line["snapshots"] = std::move(f.frame->snapshots);
     const bool good = pieces.Flush();
     const std::scoped_lock lock{m};
     if (good) ++written, Line(line);
@@ -436,13 +485,14 @@ void Recorder::State::Close() {
         const auto keep = [&](std::span<const u32> w) { return pieces.Put(std::span<const u8>{reinterpret_cast<const u8*>(w.data()), w.size_bytes()}).Text(); };
         programs.push_back({stages[static_cast<std::size_t>(stage)], fmt::format("{:016x}", hash), keep(spv), keep(gcn)});
     });
-    const std::string list = programs.dump();
+    const std::string list = programs.dump(), library = ProgramLibrary().dump();
     json j = std::move(about);
     j["version"] = 1, j["image_base"] = NativeDraw::ImageBase(), j["base"] = base_facts, j["frames"] = written, j["given_up"] = given_up;
     j["left_over"] = {{"buffers", waiting_buffers.size()}, {"textures", waiting_textures.size()}, {"stale_textures", stale}}; // (nobody asks any more)
     std::ifstream status{"/proc/self/status"}; // (a page swapped out counts as not held: memory.h Sweep)
     for (std::string l; std::getline(status, l);) if (l.starts_with("VmSwap:")) j["swapped"] = l.substr(7);
     j["programs"] = {{"piece", pieces.Put(std::span<const u8>{reinterpret_cast<const u8*>(list.data()), list.size()}).Text()}, {"modules", programs.size()}};
+    j["library"] = {{"piece", pieces.Put(std::span<const u8>{reinterpret_cast<const u8*>(library.data()), library.size()}).Text()}};
     const auto p = Core::Vkb::Device::Instance().GetPhysicalDevice().getProperties();
     j["device"] = {{"name", std::string{p.deviceName.data()}}, {"driver", p.driverVersion}, {"storage_alignment", p.limits.minStorageBufferOffsetAlignment}};
     j["dispatches"] = {{"kept", taps}, {"left_out", taps_left}};

@@ -7,6 +7,7 @@
 #include <cstring>
 #include <functional>
 #include <utility>
+#include <vector>
 #include "render_gpu/bindings.h"
 #include <vk_mem_alloc.h>
 
@@ -20,6 +21,7 @@ inline void Vk(vk::Result r) {
     if (r != vk::Result::eSuccess) { std::printf("vulkan: %s\n", vk::to_string(r).c_str()); std::exit(1); }
 }
 enum class Pick { Cpu, Gpu }; ///< Cpu: Mesa's software driver or nothing
+enum class Programs { Ours, Materials }; ///< Materials: also what the game's own recompiled programs ask for (as the port's device has it)
 struct Device {
     vk::Instance instance;
     vk::PhysicalDevice gpu;
@@ -29,7 +31,7 @@ struct Device {
     VmaAllocator vma{};
     int validation{}; ///< messages so far
 
-    void Open(Pick pick, bool validate) {
+    void Open(Pick pick, bool validate, Programs programs = Programs::Ours) {
         static vk::detail::DynamicLoader loader;
         VULKAN_HPP_DEFAULT_DISPATCHER.init(loader.getProcAddress<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr"));
         const vk::ApplicationInfo app{.apiVersion = VK_API_VERSION_1_3};
@@ -51,13 +53,23 @@ struct Device {
         std::printf("device: %s\n", gpu.getProperties().deviceName.data());
         const float one = 1.f;
         const vk::DeviceQueueCreateInfo q{.queueFamilyIndex = 0, .queueCount = 1, .pQueuePriorities = &one};
-        const std::array<const char*, 2> ext{VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME};
+        const bool materials = programs == Programs::Materials;
+        std::vector<const char*> ext{VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME};
+        if (materials) {
+            for (const char* e : {VK_EXT_ROBUSTNESS_2_EXTENSION_NAME, VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME}) ext.push_back(e);
+            for (const auto& x : Vk(gpu.enumerateDeviceExtensionProperties())) if (std::strcmp(x.extensionName, VK_AMD_SHADER_EXPLICIT_VERTEX_PARAMETER_EXTENSION_NAME) == 0) ext.push_back(VK_AMD_SHADER_EXPLICIT_VERTEX_PARAMETER_EXTENSION_NAME);
+        }
         const vk::PhysicalDeviceFeatures has = gpu.getFeatures();
-        vk::PhysicalDeviceDepthClipEnableFeaturesEXT clip{.depthClipEnable = true};
-        vk::PhysicalDeviceVulkan13Features v13{.pNext = &clip, .shaderDemoteToHelperInvocation = true, .synchronization2 = true, .dynamicRendering = true};
-        vk::PhysicalDeviceVulkan11Features v11{.pNext = &v13, .shaderDrawParameters = true};
-        const vk::PhysicalDeviceFeatures2 features{.pNext = &v11, .features = {.sampleRateShading = true, .depthClamp = true, .samplerAnisotropy = has.samplerAnisotropy, .textureCompressionBC = has.textureCompressionBC}};
-        device = Vk(gpu.createDevice({.pNext = &features, .queueCreateInfoCount = 1, .pQueueCreateInfos = &q, .enabledExtensionCount = ext.size(), .ppEnabledExtensionNames = ext.data()}));
+        vk::PhysicalDeviceRobustness2FeaturesEXT robust{.robustBufferAccess2 = true, .robustImageAccess2 = true, .nullDescriptor = true};
+        vk::PhysicalDeviceProvokingVertexFeaturesEXT provoking{.pNext = &robust, .provokingVertexLast = true};
+        vk::PhysicalDeviceDepthClipControlFeaturesEXT control{.pNext = &provoking, .depthClipControl = true};
+        vk::PhysicalDeviceVulkan12Features v12{.pNext = &control, .storageBuffer8BitAccess = true, .shaderInt8 = true};
+        vk::PhysicalDeviceDepthClipEnableFeaturesEXT clip{.pNext = materials ? &v12 : nullptr, .depthClipEnable = true};
+        vk::PhysicalDeviceVulkan13Features v13{.pNext = &clip, .shaderDemoteToHelperInvocation = true, .subgroupSizeControl = materials, .synchronization2 = true, .dynamicRendering = true, .maintenance4 = materials};
+        vk::PhysicalDeviceVulkan11Features v11{.pNext = &v13, .storageBuffer16BitAccess = materials, .shaderDrawParameters = true};
+        vk::PhysicalDeviceFeatures2 features{.pNext = &v11, .features = {.sampleRateShading = true, .depthClamp = true, .samplerAnisotropy = has.samplerAnisotropy, .textureCompressionBC = has.textureCompressionBC}};
+        if (materials) features.features.robustBufferAccess = features.features.independentBlend = features.features.shaderInt64 = features.features.shaderInt16 = true;
+        device = Vk(gpu.createDevice({.pNext = &features, .queueCreateInfoCount = 1, .pQueueCreateInfos = &q, .enabledExtensionCount = static_cast<std::uint32_t>(ext.size()), .ppEnabledExtensionNames = ext.data()}));
         VULKAN_HPP_DEFAULT_DISPATCHER.init(device);
         queue = device.getQueue(0, 0), pool = Vk(device.createCommandPool({.queueFamilyIndex = 0}));
         VmaVulkanFunctions fn{};

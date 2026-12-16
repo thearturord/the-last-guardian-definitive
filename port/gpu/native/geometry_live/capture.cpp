@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include "native/shadps4/video_core/renderer_vulkan/vk_common.h"
+#include "geometry_live/capture.h"
+#include <algorithm>
+#include <mutex>
+#include "native/native_draw.h"
+#include "native/native_guest.h"
+#include "native/native_vkb_graphics.h"
+#include "scene_replay/draw_tap.h"
+#include "scene_replay/recorder.h"
+#include "shadow_live/capture.h"
+
+namespace Core::GeometryCapture {
+using Core::SceneCapture::DrawSink;
+using Core::SceneCapture::json;
+using Core::SceneCapture::Recorder;
+using NativeGuest::R;
+namespace {
+template <class F>
+bool Guarded(F&& fn) {
+    return NativeDraw::GuardedCall([](void* p) { (*static_cast<std::remove_reference_t<F>*>(p))(); }, &fn);
+}
+struct Shot {
+    std::shared_ptr<Core::SceneCapture::Frame> frame = std::make_shared<Core::SceneCapture::Frame>();
+    u64 view{}, frame_view{};
+    DrawSink depth, colour;
+};
+std::mutex g_m;
+std::vector<std::unique_ptr<Shot>> g_culled, g_batched; ///< (g_m) the next frame's cull comes before this one's pass
+std::unique_ptr<Shot> g_drawing;                        ///< the render thread's
+void GiveUp(std::unique_ptr<Shot> s, const std::string& why) {
+    Recorder::Instance().GiveUp(s->frame, why);
+    ShadowCapture::Release();
+}
+std::unique_ptr<Shot> Take(std::vector<std::unique_ptr<Shot>>& from, u64 Shot::* which, u64 value) { // (the oldest: they come in order)
+    const std::scoped_lock lock{g_m};
+    const auto it = std::find_if(from.begin(), from.end(), [&](const auto& x) { return (*x).*which == value; });
+    if (it == from.end()) return nullptr;
+    auto s = std::move(*it);
+    from.erase(it);
+    return s;
+}
+/// The bound targets' engine views: seven colours, depth
+std::array<u64, 8> Targets(u64 rd) {
+    std::array<u64, 8> v{};
+    (void)Guarded([&] {
+        const u64 ctx = R<u64>(rd + 0x2d8);
+        const auto id = [](u64 object) { return object != 0 ? R<u64>(object + 0x10) : 0; };
+        for (u32 i = 0, n = std::min(R<u32>(ctx + 0x4484), 7u); i < n; ++i) v[i] = id(R<u64>(ctx + 0x4488 + 8ull * i));
+        v[7] = id(R<u64>(ctx + 0x44d0));
+    });
+    return v;
+}
+void Snapshot(Shot& s, u64 rd, const char* name) {
+    Core::Vkb::Graphics::FlushBatch(); // (what is drawn so far goes into the stream first)
+    const auto v = Targets(rd);
+    if (const std::string why = Recorder::Instance().Snapshot(s.frame, name, v); !why.empty()) s.frame->line["snapshot_failed"] = why;
+}
+void Open(DrawSink& sink) {
+    sink.keep = [](const void* p, u64 n) { return Recorder::Instance().Keep(p, n); };
+    Core::SceneCapture::t_draws = &sink;
+}
+std::string SinkText(const DrawSink& s) {
+    json samplers = json::array();
+    for (const auto& [id, j] : s.samplers) samplers.push_back({id, j});
+    return json{{"draws", s.draws}, {"states", s.states}, {"samplers", std::move(samplers)}}.dump();
+}
+} // namespace
+bool On() {
+    return Core::SceneCapture::On();
+}
+void NoteCull(u64 scene, u64 frame, u64 burst) {
+    u64 view = 0;
+    if (!Guarded([&] { view = R<u64>(scene + 0x1bb28); }) || view == 0) return;
+    if (auto old = Take(g_culled, &Shot::view, view)) GiveUp(std::move(old), "its batches never came here");
+    auto s = std::make_unique<Shot>();
+    s->view = view;
+    s->frame->line = {{"n", frame}, {"pass", "gbuffer"}, {"burst", burst}, {"scene", scene}, {"view", view}};
+    ShadowCapture::Hold();
+    const std::scoped_lock lock{g_m};
+    g_culled.push_back(std::move(s));
+}
+void NoteBatches(u64 view, u64 frame_view) {
+    if (auto old = Take(g_batched, &Shot::frame_view, frame_view)) GiveUp(std::move(old), "its pass never came here");
+    auto s = Take(g_culled, &Shot::view, view);
+    if (s == nullptr) return;
+    s->frame_view = frame_view, s->frame->line["frame_view"] = frame_view;
+    Recorder::Instance().TakeMemory(*s->frame, "memory_batches");
+    const std::scoped_lock lock{g_m};
+    g_batched.push_back(std::move(s));
+}
+void BeforeDepth(u64 rd, u64 frame_view) {
+    g_drawing = Take(g_batched, &Shot::frame_view, frame_view);
+    if (g_drawing == nullptr) return;
+    Snapshot(*g_drawing, rd, "cleared");
+    Open(g_drawing->depth);
+}
+void BeforeColour(u64 rd, u64, u64 env_texture, bool velocity) {
+    if (g_drawing == nullptr) return;
+    Core::SceneCapture::t_draws = nullptr;
+    Snapshot(*g_drawing, rd, "before");
+    json& line = g_drawing->frame->line;
+    line["rd"] = rd, line["env_texture"] = env_texture, line["velocity"] = velocity, line["ctx"] = R<u64>(rd + 0x2d8);
+    Open(g_drawing->colour);
+}
+void After(u64 rd, u64) {
+    Core::SceneCapture::t_draws = nullptr;
+    if (g_drawing == nullptr) return;
+    auto s = std::move(g_drawing);
+    Snapshot(*s, rd, "after");
+    Recorder::Instance().TakeMemory(*s->frame, "memory_pass");
+    json& line = s->frame->line;
+    line["draws"] = {{"depth", s->depth.draws.size()}, {"colour", s->colour.draws.size()}};
+    if (line.contains("snapshot_failed")) return GiveUp(std::move(s), "a target could not be copied: " + line["snapshot_failed"].get<std::string>());
+    s->frame->texts.emplace_back("depth_draws", SinkText(s->depth));
+    s->frame->texts.emplace_back("colour_draws", SinkText(s->colour));
+    Core::SceneCapture::Wanted w;
+    auto buffers = s->depth.buffers;
+    buffers.insert(s->colour.buffers.begin(), s->colour.buffers.end());
+    auto textures = s->depth.textures;
+    textures.insert(s->colour.textures.begin(), s->colour.textures.end());
+    for (const auto& [address, bytes] : buffers) w.buffers.push_back({address, bytes});
+    w.textures.assign(textures.begin(), textures.end());
+    if (const std::string why = Recorder::Instance().Finish(s->frame, std::move(w)); !why.empty()) return GiveUp(std::move(s), why);
+    ShadowCapture::Release();
+}
+} // namespace Core::GeometryCapture

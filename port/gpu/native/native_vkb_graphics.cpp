@@ -6,6 +6,8 @@
 #include "native/native_vkb_dlss_glue.h"
 #include "native/native_vkb_postfx.h"
 #include "native/native_vkb_shader_dump.h"
+#include "native/scene_replay/draw_tap.h"
+#include "native/scene_replay/tap.h"
 #include "native/native_framewalk.h"
 #include "native/native_debug_server.h"
 #include "native/native_c_path.h"
@@ -293,6 +295,7 @@ struct Stage {
     vk::ShaderModule module{};
     std::vector<Source> buffers, images, samplers;
     u32 row_start{}; ///< R2 (record mode): the stage's first entry in the draw's row
+    u32 kept{};      ///< its module's place in ShaderDump (a capture's program library names it)
 };
 
 struct Variant {
@@ -312,7 +315,9 @@ struct Variant {
     bool row_twin_tried{};
     u32 row_dwords{};  ///< R2: the entries of a draw's row
     bool hdr_out{};    ///< the engine's HDR output pass (its pixel shader is render device + 0xff8): the upscale point with HDR on (Aa::RunUpscaleHdr)
+    s32 in_library{-1}; ///< its place in a capture's program library (scene_replay/draw_tap.h)
 };
+void NoteProgram(Variant& v, bool indirect); ///< (a capture only)
 } // namespace
 // r3g8 port handles (see PortResolver in the header)
 struct PortObject {
@@ -1076,7 +1081,7 @@ bool CompileStage(u64 ctx, u64 shader, u32 stage, u64 code_address, Stage& out, 
         }
     }
     out.module = VkbVulkan::CompileSPV(spv, instance->GetDevice());
-    Core::Vkb::ShaderDump::Keep(stage == 0 ? Core::Vkb::ShaderDump::Stage::Vertex : Core::Vkb::ShaderDump::Stage::Pixel, out.info->pgm_hash, spv, params.code); // note 89
+    out.kept = Core::Vkb::ShaderDump::Keep(stage == 0 ? Core::Vkb::ShaderDump::Stage::Vertex : Core::Vkb::ShaderDump::Stage::Pixel, out.info->pgm_hash, spv, params.code); // note 89
     // the slot map: the same layout with a tag per slot, flattened by the shader's own table walker
     Core::NativeDraw::UserLayout tagged;
     Nd::BuildUserLayout(ctx, stage, shader, inputs_offset, true, tagged);
@@ -1408,6 +1413,9 @@ void Compile(u64 ctx, u64 vs, u64 ps, u64 fetch_object, const VkbVulkan::FixedSt
         return;
     }
     v.ok = true;
+    if (!record && Core::SceneCapture::On()) [[unlikely]] {
+        NoteProgram(v, indirect);
+    }
     c_compiled.fetch_add(1, std::memory_order_relaxed);
     if (record) {
         c_rec_compiled.fetch_add(1, std::memory_order_relaxed);
@@ -3850,6 +3858,153 @@ bool Submit(const Decoded& d, Variant& v, const VkbVulkan::FixedState& fixed) {
     return true;
 }
 
+// ----- the dataset's draw tap (scene_replay/draw_tap.h): programs with their slots, and a draw's bindings as they are now. Reads only
+using TapJson = nlohmann::json;
+std::mutex g_library_mutex;
+TapJson g_library = TapJson::array(); ///< (g_library_mutex)
+TapJson StageText(const Stage& st) {
+    const auto source = [](const Source& s) { return TapJson{static_cast<u32>(s.cls), s.kind, s.slot, s.address, s.size}; };
+    TapJson buffers = TapJson::array(), images = TapJson::array(), samplers = TapJson::array();
+    for (u32 i = 0; i < st.buffers.size(); ++i) {
+        TapJson b = source(st.buffers[i]);
+        b.push_back(static_cast<u32>(st.info->buffers[i].buffer_type)), b.push_back(st.info->buffers[i].is_written);
+        buffers.push_back(std::move(b));
+    }
+    for (u32 i = 0; i < st.images.size(); ++i) {
+        TapJson b = source(st.images[i]);
+        b.push_back(static_cast<u32>(st.image_types[i])), b.push_back(st.info->images[i].is_written), b.push_back(st.info->images[i].NumBindings(*st.info));
+        images.push_back(std::move(b));
+    }
+    for (u32 i = 0; i < st.samplers.size(); ++i) {
+        TapJson b = source(st.samplers[i]);
+        b.push_back(i < st.info->samplers.size() && st.info->samplers[i].is_depth), b.push_back(st.constant_samplers[i] != nullptr);
+        samplers.push_back(std::move(b));
+    }
+    return {{"hash", fmt::format("{:016x}", st.info->pgm_hash)}, {"module", st.kept}, {"first_binding", st.start_in.unified}, {"first_buffer", st.start_in.buffer},
+            {"buffers", std::move(buffers)}, {"images", std::move(images)}, {"samplers", std::move(samplers)}, {"flat", st.has_flat}};
+}
+void NoteProgram(Variant& v, bool indirect) {
+    TapJson colors = TapJson::array();
+    const auto& k = v.key;
+    for (u32 i = 0; i < k.num_color_attachments; ++i) {
+        const auto& b = k.blend[i];
+        colors.push_back({static_cast<u32>(v.color_formats[i]), static_cast<u32>(static_cast<VkColorComponentFlags>(k.write_masks[i])), static_cast<bool>(b.enable), static_cast<u32>(b.src_color),
+                          static_cast<u32>(b.dst_color), static_cast<u32>(b.color_op), static_cast<u32>(b.src_alpha), static_cast<u32>(b.dst_alpha), static_cast<u32>(b.alpha_op)});
+    }
+    TapJson attributes = TapJson::array();
+    for (u32 i = 0; i < v.attributes.size(); ++i) {
+        const auto& a = v.fetch.attributes[i];
+        attributes.push_back({v.attributes[i].slot, a.data_format, a.num_format, a.inst_offset, a.instance_data});
+    }
+    TapJson j{{"vs", StageText(v.vs)}, {"indirect", indirect}, {"attributes", std::move(attributes)}, {"colors", std::move(colors)}, {"depth_format", static_cast<u32>(v.depth_format)},
+              {"has_depth", k.z_format != Core::NativeTarget::DepthTarget::ZFormat::Invalid}, {"has_stencil", k.stencil_format != Core::NativeTarget::DepthTarget::StencilFormat::Invalid},
+              {"topology", static_cast<u32>(k.prim_type)}, {"polygon", static_cast<u32>(k.polygon_mode)}, {"depth_clamp", k.depth_clamp_enable != 0}, {"depth_clip", k.depth_clip_enable != 0},
+              {"negative_one_to_one", k.negative_one_to_one != 0}, {"provoking_first", k.provoking_first != 0}, {"samples", k.num_samples}, {"logic_op", k.logic_op_enable != 0}};
+    if (v.has_ps) j["ps"] = StageText(v.ps);
+    const std::scoped_lock lock{g_library_mutex};
+    v.in_library = static_cast<s32>(g_library.size());
+    g_library.push_back(std::move(j));
+}
+TapJson SamplerText(vk::Sampler s) {
+    vk::SamplerCreateInfo i{};
+    if (!s || !Core::Vkb::SamplerInfoOf(s, i)) return nullptr;
+    return {static_cast<u32>(i.magFilter), static_cast<u32>(i.minFilter), static_cast<u32>(i.mipmapMode), static_cast<u32>(i.addressModeU), static_cast<u32>(i.addressModeV), static_cast<u32>(i.addressModeW),
+            i.mipLodBias, i.anisotropyEnable != 0, i.maxAnisotropy, i.minLod, i.maxLod, i.compareEnable != 0, static_cast<u32>(i.compareOp), static_cast<u32>(i.borderColor)};
+}
+u32 StateAt(const VkbVulkan::FixedState& f, Core::SceneCapture::DrawSink& sink) {
+    const auto [it, fresh] = sink.state_at.try_emplace(&f, static_cast<u32>(sink.states.size())); // (interned by FixedStateOf, never freed)
+    if (!fresh) return it->second;
+    const auto& v = f.viewports[0];
+    const auto& r = f.scissors[0];
+    const auto ops = [](const auto& o) { return TapJson{static_cast<u32>(o.fail_op), static_cast<u32>(o.pass_op), static_cast<u32>(o.depth_fail_op), static_cast<u32>(o.compare_op)}; };
+    sink.states.push_back({{"viewports", f.viewport_count}, {"viewport", {v.x, v.y, v.width, v.height, v.minDepth, v.maxDepth}}, {"scissor", {r.offset.x, r.offset.y, r.extent.width, r.extent.height}},
+                           {"clip_disabled", f.clip_disabled}, {"transform", {f.transform.x_offset, f.transform.y_offset, f.transform.x_scale, f.transform.y_scale}},
+                           {"depth", {f.depth_target, f.depth_test, f.depth_write, f.depth_clear, static_cast<u32>(f.depth_compare), f.depth_bounds_test}},
+                           {"bias", {f.depth_bias, f.depth_bias_constant, f.depth_bias_clamp, f.depth_bias_slope}},
+                           {"stencil", {f.stencil_target, f.stencil_test, f.stencil_clear}}, {"front", ops(f.stencil_front_ops)}, {"back", ops(f.stencil_back_ops)},
+                           {"reference", f.stencil_reference}, {"write_mask", f.stencil_write_mask}, {"compare_mask", f.stencil_compare_mask},
+                           {"restart", f.primitive_restart}, {"restart_list", instance->IsListRestartSupported() || !f.list_topology}, {"cull", static_cast<u32>(static_cast<VkCullModeFlags>(f.cull_mode))},
+                           {"front_face", static_cast<u32>(f.front_face)}, {"discard", f.rasterizer_discard}, {"color_enabled", f.color_enabled}, {"blend_constants", f.blend_constants}});
+    return it->second;
+}
+void TapDraw(u64 ctx, const Decoded& d, Variant& v, const VkbVulkan::FixedState& fixed, Core::SceneCapture::DrawSink& sink) {
+    if (v.in_library < 0) NoteProgram(v, d.kind == 2); // (made before the capture was asked for: not expected)
+    const auto kept = [&](u64 address, u64 bytes) {
+        return bytes != 0 && bytes <= (1u << 20) && address >= 0x800000000ull && address < 0x2000000000ull ? sink.keep(reinterpret_cast<const void*>(address), bytes) : std::string{};
+    };
+    const auto on_device = [&](u64 address, u64 bytes) { if (address != 0 && bytes != 0) sink.buffers.emplace(address, bytes); };
+    const Core::Vkb::Aa::SamplerLook look = Core::Vkb::Aa::LookFor(v.key.mrt_mask);
+    const auto stage = [&](Stage& st) {
+        const StageObjects& so = d.stage[st.index & 1];
+        TapJson buffers = TapJson::array(), images = TapJson::array(), samplers = TapJson::array();
+        for (u32 i = 0; i < st.buffers.size(); ++i) {
+            const Source& src = st.buffers[i];
+            const u64 object = i < so.buffers.size() ? so.buffers[i] : 0;
+            if (src.cls == Source::Class::Slot && src.kind == 3 && object != 0) {
+                const u64 address = static_cast<u64>(Rd<u32>(object, 0x60)) | static_cast<u64>(Rd<u32>(object, 0x64) & 0xffu) << 32, size = Rd<u32>(object, 0x180);
+                buffers.push_back({"constants", object, address, size, kept(address, size)});
+            } else if (src.cls == Source::Class::Slot && src.kind == 1 && object != 0) {
+                const u64 buffer = Rd<u64>(object, 0x30), bytes = buffer != 0 ? Rd<u32>(buffer, 0x180) : 0;
+                u64 offset = 0, size = bytes;
+                ViewRangeP(object, true, buffer, bytes, offset, size);
+                const u64 address = buffer != 0 ? Rd<u64>(buffer, 0x30) + offset : 0;
+                buffers.push_back({"view", object, address, size}), on_device(address, size);
+            } else if (src.cls == Source::Class::ProgramConstant) {
+                buffers.push_back({"program", 0, src.address, src.size, kept(src.address, src.size)});
+            } else if (src.cls == Source::Class::Special && st.info->buffers[i].buffer_type == VkbShader::BufferType::Flatbuf) {
+                Nd::BuildUserLayout(ctx, st.index, st.shader, st.index == 0 ? 0x28 : 0x3c, false, st.live); // (as BindStage does at every draw)
+                st.info->user_data = std::span<const u32>{st.live.sgpr.data(), st.live.sgpr.size()};
+                st.info->RefreshFlatBuf();
+                const auto& flat = st.info->flattened_ud_buf;
+                buffers.push_back({"flat", 0, 0, flat.size() * 4, sink.keep(flat.data(), flat.size() * 4)});
+            } else {
+                buffers.push_back({"none", object, static_cast<u32>(src.cls), src.kind});
+            }
+        }
+        for (u32 i = 0; i < st.images.size(); ++i) {
+            const u64 object = i < so.images.size() ? so.images[i] : 0, view = object != 0 ? Rd<u64>(object, 0x10) : 0;
+            images.push_back({object, view});
+            if (view != 0) sink.textures.insert(view);
+        }
+        for (u32 i = 0; i < st.samplers.size(); ++i) {
+            const u64 object = i < so.samplers.size() ? so.samplers[i] : 0;
+            const bool is_depth = i < st.info->samplers.size() && st.info->samplers[i].is_depth;
+            const Core::Vkb::Aa::SamplerLook own = Core::Vkb::Aa::ForSampler(look, is_depth);
+            const u64 name = st.constant_samplers[i] ? 0x100000000ull | st.constant_ids[i] : object;
+            if (!sink.samplers.contains(name)) sink.samplers[name] = SamplerText(st.constant_samplers[i] ? ConstantSamplerFor(st, i, is_depth, own) : object != 0 ? SamplerForP(object, is_depth, own.bias_q, own.aniso) : vk::Sampler{});
+            samplers.push_back(name);
+        }
+        return TapJson{{"buffers", std::move(buffers)}, {"images", std::move(images)}, {"samplers", std::move(samplers)}};
+    };
+    TapJson j{{"program", v.in_library}, {"state", StateAt(fixed, sink)}, {"kind", d.kind}, {"a", {d.a1, d.a2, d.a3}}, {"instances", d.instances}, {"vs_object", d.vs}, {"ps_object", d.ps}, {"vs", stage(v.vs)}};
+    if (v.has_ps) j["ps"] = stage(v.ps);
+    j["first_vertex"] = d.kind == 2 ? 0u : VulkanFirstVertex(d, v, static_cast<u32>(d.kind == 0 ? d.a3 : d.a2));
+    TapJson vertex = TapJson::array();
+    for (u32 i = 0; i < v.attributes.size(); ++i) {
+        const auto& [found, e] = d.vertex[i];
+        const auto& a = v.fetch.attributes[i];
+        const u32 data = a.data_format != 0 ? a.data_format : e.data_format, num = a.data_format != 0 ? a.num_format : e.num_format;
+        const u64 whole = e.buffer != 0 ? Rd<u64>(e.buffer, 0x30) : 0;
+        vertex.push_back({found, whole, whole != 0 ? Rd<u32>(e.buffer, 0x180) : 0, e.start + a.inst_offset, e.stride,
+                          static_cast<u32>(VkbVulkan::Vkb::LiverpoolToVK::SurfaceFormat(static_cast<VkbAmdGpu::DataFormat>(data), static_cast<VkbAmdGpu::NumberFormat>(num))), a.instance_data});
+        on_device(whole, whole != 0 ? Rd<u32>(e.buffer, 0x180) : 0);
+    }
+    j["vertex"] = std::move(vertex);
+    if ((d.kind == 0 || d.kind == 2) && d.index_view != 0) {
+        const u64 memory = Rd<u64>(d.index_view, 0x30), bytes = Rd<u32>(d.index_view, 0x180);
+        j["index"] = {d.index_view, memory, bytes, d.index_type, static_cast<u64>(Rd<u32>(d.index_view, 0x64) & 0xff) << 32 | (Rd<u32>(d.index_view, 0x60) & 0xfffffffeu), Rd<u32>(d.index_view, 0x68), d.index_format};
+        on_device(memory, bytes);
+    }
+    if (d.kind == 2 && d.a1 != 0 && IsHeapPointer(d.a1)) {
+        const u64 packed = Rd<u64>(d.a1, 0x30), address = (packed & 0xfffffff8ull) | (packed >> 32 & 0xff) << 32;
+        j["args"] = {d.a1, address, Rd<u32>(d.a1, 0x180), static_cast<u32>(d.a2)};
+        on_device(address, Rd<u32>(d.a1, 0x180));
+    }
+    TapJson targets = TapJson::array();
+    for (u32 i = 0; i < v.key.num_color_attachments; ++i) targets.push_back(d.rtv[i] != 0 ? Rd<u64>(d.rtv[i], 0x10) : 0);
+    j["targets"] = std::move(targets), j["depth"] = d.dsv != 0 ? Rd<u64>(d.dsv, 0x10) : 0;
+    sink.draws.push_back(std::move(j));
+}
 /// The captured draw: decoded from the context, then submitted (C8b: Record's old body is Submit). C8c verify: with a reference sink set on this thread, its
 /// canonical record goes there first, before anything is resolved.
 void Record(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u64 a1, u64 a2, u64 a3) {
@@ -3858,6 +4013,11 @@ void Record(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u
     bool noted = false;
     if (sink != nullptr) [[unlikely]] {
         noted = ReferenceRecordOf(ctx, v, fixed, kind, a1, a2, a3, *sink);
+    }
+    if (Core::SceneCapture::t_draws != nullptr) [[unlikely]] {
+        TapDraw(ctx, t_decoded, v, fixed, *Core::SceneCapture::t_draws);
+        Core::SceneCapture::t_draws->draws.back()["submitted"] = Submit(t_decoded, v, fixed);
+        return;
     }
     (void)Submit(t_decoded, v, fixed);
     if (noted && v.record && t_row_failed) { // R3: the row could not be built: the caller records the same draw again the plain way (and notes it then)
@@ -5818,7 +5978,7 @@ void DrawImplBody(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
     t_pipe_pending = false;
     // C8c (G6): with a reference sink on this thread the lean slot is passed by, so that Record notes the draw (the twin still records it: the reference keeps
     // its GPU path). The sink test sits after the cheap tests, so a thread with no sink only adds one thread-local read to a lean candidate.
-    if ((t_depth_pass || RecordAll()) && RecordOn() && (kind == 0 || kind == 2) && t_reference_sink == nullptr && BatchMatches(ctx) && Ready()) {
+    if ((t_depth_pass || RecordAll()) && RecordOn() && (kind == 0 || kind == 2) && t_reference_sink == nullptr && Core::SceneCapture::t_draws == nullptr && BatchMatches(ctx) && Ready()) {
         static const bool lean_times = [] { const char* e = std::getenv("TLG_VKB_LEAN_TIMES"); return e != nullptr && e[0] == '1'; }();
         const u64 lt0 = lean_times ? NowNs() : 0;
         struct LeanTimer {
@@ -5965,7 +6125,7 @@ void DrawImplBody(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
         (void)sized;
         Core::NativeZPassGen::R7Check(ctx, kind, a1, a2, it->second.get(), fixed);
     }
-    if ((t_depth_pass || RecordAll()) && RecordOn() && (kind == 0 || kind == 2) && Core::Vkb::Indexed::On()) { // R2 / R3: the cascades' indexed draws through their record-mode twin when it exists
+    if ((t_depth_pass || RecordAll()) && RecordOn() && (kind == 0 || kind == 2) && Core::Vkb::Indexed::On() && Core::SceneCapture::t_draws == nullptr) { // R2 / R3: the cascades' indexed draws through their record-mode twin when it exists
         auto [rit, rfresh] = record_variants.try_emplace(key);
         if (rfresh) {
             rit->second = std::make_unique<Variant>();
@@ -7955,3 +8115,10 @@ DrawResult LastDrawResult() {
     return t_last_draw_result;
 }
 } // namespace Core::Vkb::Graphics
+
+namespace Core::SceneCapture {
+nlohmann::json ProgramLibrary() {
+    const std::scoped_lock lock{Core::Vkb::Graphics::g_library_mutex};
+    return Core::Vkb::Graphics::g_library;
+}
+} // namespace Core::SceneCapture

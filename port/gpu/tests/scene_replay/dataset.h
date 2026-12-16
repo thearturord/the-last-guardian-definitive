@@ -31,8 +31,9 @@ class Set {
 public:
     json about;
     std::vector<Frame> frames; ///< the whole ones, in order
+    std::vector<Frame> passes; ///< further passes of those frames ("pass" in their line), in order
     std::vector<std::string> given_up;
-    std::map<u64, std::string> memory; ///< every frame's changes of the whole memory, the given-up ones' too, by frame number: each builds on those before
+    std::map<u64, std::string> memory; ///< every change of the whole memory, the given-up frames' too, by Order: each builds on those before
     std::vector<Dispatch> dispatches;
     PieceReader pieces;
     /// Empty: open
@@ -48,10 +49,10 @@ public:
             json j = json::parse(l);
             if (j.contains("given_up")) {
                 given_up.push_back(j["given_up"]);
-                if (j.contains("memory")) memory[j["n"]] = j["memory"]["runs"];
+                Note(j);
                 continue;
             }
-            memory[j["n"]] = j["memory"]["runs"];
+            Note(j);
             Frame x;
             for (const json& b : j["device"]["buffers"]) x.buffers[{b[0], b[1]}] = {b[0], b[1], Of(b[2]), b[3], b[4], b[5], b[6], b[7], b[8]};
             for (const json& t : j["device"]["textures"]) {
@@ -62,9 +63,9 @@ public:
             x.dispatches_before = j["device"].value("dispatches_before", 0ull);
             j.erase("device");
             x.line = std::move(j);
-            frames.push_back(std::move(x));
+            (x.line.contains("pass") ? passes : frames).push_back(std::move(x));
         }
-        std::sort(frames.begin(), frames.end(), [](const Frame& p, const Frame& q) { return p.Number() < q.Number(); });
+        for (auto* list : {&frames, &passes}) std::sort(list->begin(), list->end(), [](const Frame& p, const Frame& q) { return p.Number() < q.Number(); });
         std::ifstream d{folder + "/dispatches.jsonl"};
         for (std::string l; std::getline(d, l);) {
             const json j = json::parse(l);
@@ -74,6 +75,10 @@ public:
         }
         std::sort(dispatches.begin(), dispatches.end(), [](const Dispatch& p, const Dispatch& q) { return p.order < q.order; });
         return {};
+    }
+    /// The place of a frame's look at the whole memory among all of them ("memory", "memory_batches", "memory_pass"; older captures: one a frame, by its number)
+    static u64 Order(const json& line, const char* which = "memory") {
+        return line[which].contains("order") ? line[which]["order"].get<u64>() : line["n"].get<u64>();
     }
     static Name Of(const std::string& text) { return Name::Parse(text).value_or(Name{}); }
     /// A missing or damaged piece ends the replay: nothing is made up for it
@@ -96,6 +101,11 @@ public:
     [[nodiscard]] std::vector<Run> Moment(const Frame& f, const char* name) const {
         for (const json& m : f.line["moments"]) if (m["name"] == name) return Runs(m["runs"]);
         std::printf("FAIL dataset: frame %llu has no moment %s\n", static_cast<unsigned long long>(f.Number()), name), std::exit(1);
+    }
+
+private:
+    void Note(const json& line) {
+        for (const char* which : {"memory", "memory_batches", "memory_pass"}) if (line.contains(which)) memory[Order(line, which)] = line[which]["runs"];
     }
 };
 } // namespace dataset

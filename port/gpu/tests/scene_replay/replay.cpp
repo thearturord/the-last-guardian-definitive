@@ -5,7 +5,7 @@
 //   replay DATASET [--cpu] [--frames A-B] [--json FILE] [--pairing] [--explain FRAME] [--late FRAME]
 #include <cmath>
 #include <set>
-#include "dataset.h"
+#include "content.h"
 #include "common/headless.h"
 #include "native/native_skin_cpu.h"
 #include "render_core/image_diff.h"
@@ -41,11 +41,9 @@ std::string Hex(u64 v) {
 }
 
 // ----- what the device had: pieces on this device, each once
-class Device {
+class Device : public dataset::Content {
 public:
-    headless::Device d;
     Gpu ours;
-    u64 uploaded{}, reused{};
     void Open(headless::Pick pick) {
         d.Open(pick, true);
         if (const char* why = ours.Make({d.device, d.vma, true, 2}); why != nullptr) std::printf("FAIL device objects: %s\n", why), std::exit(1);
@@ -56,55 +54,6 @@ public:
             cb.clearDepthStencilImage(slot_, vk::ImageLayout::eGeneral, vk::ClearDepthStencilValue{1.f, 0}, vk::ImageSubresourceRange{vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1});
             headless::Device::Everything(cb);
         });
-    }
-    BufferBinding Buffer(const dataset::Set& set, const replay::Name& n, const std::function<void(std::vector<u8>&)>& change = {}) {
-        if (!change) if (const auto it = buffers_.find(n); it != buffers_.end()) return ++reused, it->second;
-        auto bytes = set.Bytes(n);
-        if (change) change(bytes);
-        const VkBufferCreateInfo ci = vk::BufferCreateInfo{.size = std::max<u64>(bytes.size(), 16), .usage = vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eIndexBuffer | vk::BufferUsageFlagBits::eIndirectBuffer};
-        VmaAllocationCreateInfo a{};
-        a.usage = VMA_MEMORY_USAGE_AUTO, a.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT, a.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        VkBuffer b{};
-        VmaAllocation kept{};
-        VmaAllocationInfo info{};
-        if (vmaCreateBuffer(d.vma, &ci, &a, &b, &kept, &info) != VK_SUCCESS) std::puts("FAIL no memory for a buffer"), std::exit(1);
-        std::memcpy(info.pMappedData, bytes.data(), bytes.size());
-        uploaded += bytes.size();
-        const BufferBinding x{vk::Buffer{b}, 0, bytes.size()};
-        if (!change) buffers_[n] = x;
-        return x;
-    }
-    std::optional<ImageBinding> Texture(const dataset::Set& set, const dataset::TextureCopy& t) {
-        if (!t.piece.valid() || t.format == 0) return std::nullopt;
-        const auto key = std::make_tuple(t.piece, t.view_format, t.channels);
-        if (const auto it = images_.find(key); it != images_.end()) return ++reused, it->second;
-        const auto bytes = set.Bytes(t.piece);
-        render::gpu::HostBuffer host;
-        if (!host.Make(d.vma, bytes.size(), render::gpu::HostBuffer::For::Writing)) std::puts("FAIL no memory for a texture"), std::exit(1);
-        std::memcpy(host.As<u8>(), bytes.data(), bytes.size());
-        const vk::ImageSubresourceRange all{vk::ImageAspectFlagBits::eColor, 0, t.mips, 0, t.layers};
-        const vk::Image image = d.MakeImage({.flags = t.view_format != t.format ? vk::ImageCreateFlagBits::eMutableFormat : vk::ImageCreateFlags{}, .imageType = vk::ImageType::e2D, .format = static_cast<vk::Format>(t.format),
-                                             .extent = {t.width, t.height, 1}, .mipLevels = t.mips, .arrayLayers = t.layers, .samples = vk::SampleCountFlagBits::e1, .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst});
-        std::vector<vk::BufferImageCopy> parts;
-        for (const json& p : t.parts) parts.push_back({.bufferOffset = p[0], .imageSubresource = {vk::ImageAspectFlagBits::eColor, p[1], p[2], 1}, .imageExtent = {p[3], p[4], 1}});
-        d.Run([&](vk::CommandBuffer cb) {
-            headless::Device::ToGeneral(cb, image, all);
-            cb.copyBufferToImage(host.Handle(), image, vk::ImageLayout::eGeneral, parts);
-            headless::Device::Everything(cb);
-        });
-        const auto c = [](u32 v) { return static_cast<vk::ComponentSwizzle>(v); };
-        const vk::ImageView view = headless::Vk(d.device.createImageView({.image = image, .viewType = vk::ImageViewType::e2D, .format = static_cast<vk::Format>(t.view_format),
-                                                                          .components = {c(t.channels[0]), c(t.channels[1]), c(t.channels[2]), c(t.channels[3])}, .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, t.mips, 0, 1}}));
-        uploaded += bytes.size();
-        return images_[key] = {image, view, vk::ImageLayout::eGeneral};
-    }
-    vk::Sampler Sampler(const json& s) {
-        auto& made = samplers_[s.dump()];
-        if (!made) {
-            made = headless::Vk(d.device.createSampler({.magFilter = s[0], .minFilter = s[1], .mipmapMode = s[2], .addressModeU = s[3], .addressModeV = s[4], .addressModeW = s[5], .mipLodBias = s[6],
-                                                        .anisotropyEnable = s[7].get<bool>(), .maxAnisotropy = s[8], .minLod = s[9], .maxLod = s[10]}));
-        }
-        return made;
     }
     /// A finished unit's picture. Empty with `why`: a resource it names is not in the capture
     std::vector<float> Draw(const dataset::Set& set, const dataset::Frame& f, const OfflineView& plan, const shadow::live::Scene& scene, std::string& why, const std::optional<std::pair<Key, std::function<void(std::vector<u8>&)>>>& change = {}) {
@@ -144,9 +93,6 @@ public:
 
 private:
     vk::Image slot_;
-    std::map<replay::Name, BufferBinding> buffers_;
-    std::map<std::tuple<replay::Name, u32, std::array<u32, 4>>, ImageBinding> images_;
-    std::map<std::string, vk::Sampler> samplers_;
 };
 
 // ----- the moments again: only the pages the capture has are readable
@@ -237,7 +183,7 @@ void Whole(const dataset::Set& set, const dataset::Frame& f, replay::Mapped& mem
     const auto m1 = memory.Guarded([&] { Core::ShadowLive::ReadAtCull(scene, view, own, a); });
     memory.Clear();
     put(set.Runs(set.about["base"]["runs"]));
-    for (const auto& [n, runs] : set.memory) if (n <= f.Number()) put(set.Runs(runs));
+    for (const auto& [n, runs] : set.memory) if (n <= dataset::Set::Order(f.line)) put(set.Runs(runs));
     const auto m2 = memory.Guarded([&] { Core::ShadowLive::ReadAtCull(scene, view, whole, b); });
     g_totals.Check("the whole memory holds what the cull's reader needs", !m1 && !m2, "lacks " + Hex(m2.value_or(0)));
     const std::string x = FactsText(own), y = FactsText(whole);
@@ -250,7 +196,7 @@ void Whole(const dataset::Set& set, const dataset::Frame& f, replay::Mapped& mem
     std::printf("whole memory at frame %llu: %zu pages; the cull's facts read from it: %llu of %llu lines are other ones than over the reader's own pages, selection %s\n", static_cast<unsigned long long>(f.Number()), memory.Pages(), static_cast<unsigned long long>(other), static_cast<unsigned long long>(lines), a == b ? "the same" : "another");
     u64 all = 0, unread = 0;
     for (u64 c = 0; c < 13; ++c) {
-        u64 n = 0, bad = 0, sections = 0, triangles = 0, buffers = 0, there = 0, posed = 0;
+        u64 n = 0, bad = 0, sections = 0, triangles = 0, buffers = 0, there = 0, loose = 0;
         std::vector<u64> objects;
         if (memory.Guarded([&] { n = R<u32>(scene + 0x90 + 0x18 * c); for (u64 i = 0; i < n; ++i) objects.push_back(R<u64>(R<u64>(scene + 0x88 + 0x18 * c) + 8 * i)); })) { std::printf("  category %llu: its list is not in the set\n", static_cast<unsigned long long>(c)), ++unread; continue; }
         if (n == 0) continue;
@@ -259,12 +205,13 @@ void Whole(const dataset::Set& set, const dataset::Frame& f, replay::Mapped& mem
             ModelFact m;
             if (memory.Guarded([&] { x1 = Core::ShadowLive::ReadObject(o), m = Core::ShadowLive::ReadModel(x1.model); })) { ++bad; continue; }
             for (const SectionFact& s : x1.sections) ++sections, triangles += s.triangles;
-            posed += x1.skin_ready;
-            if (m.vertices.address != 0) ++buffers, there += have.contains({m.vertices.address, m.vertices.bytes}) && have.contains({m.indices.address, m.indices.bytes});
+            if (m.vertices.address == 0) continue;
+            const bool indexed = m.indices.address != 0; // (effect quads, categories 9 to 12, are drawn without indices)
+            ++buffers, loose += !indexed, there += have.contains({m.vertices.address, m.vertices.bytes}) && (!indexed || have.contains({m.indices.address, m.indices.bytes}));
         }
         all += n, unread += bad;
-        std::printf("  category %llu: %llu objects, %llu not readable, %llu sections, %llu triangles, %llu posed; vertex and index buffers: %llu named, %llu of them in the set as the device had them\n", static_cast<unsigned long long>(c), static_cast<unsigned long long>(n),
-                    static_cast<unsigned long long>(bad), static_cast<unsigned long long>(sections), static_cast<unsigned long long>(triangles), static_cast<unsigned long long>(posed), static_cast<unsigned long long>(buffers), static_cast<unsigned long long>(there));
+        std::printf("  category %llu: %llu objects, %llu not readable, %llu sections, %llu triangles; geometry: %llu objects name theirs, %llu of them without indices, %llu in the set as the device had it\n", static_cast<unsigned long long>(c), static_cast<unsigned long long>(n),
+                    static_cast<unsigned long long>(bad), static_cast<unsigned long long>(sections), static_cast<unsigned long long>(triangles), static_cast<unsigned long long>(buffers), static_cast<unsigned long long>(loose), static_cast<unsigned long long>(there));
     }
     for (const auto& [what, head] : {std::pair{"light", 0x1bb38}, std::pair{"camera", 0x1bb28}}) {
         u64 n = 0, casters = 0;
@@ -605,7 +552,7 @@ int main(int argc, char** argv) {
     auto laid = set.memory.begin();
     std::size_t burst = ~0ull;
     for (const dataset::Frame& f : set.frames) {
-        for (; laid != set.memory.end() && laid->first <= f.Number(); ++laid) lay(set.Runs(laid->second));
+        for (; laid != set.memory.end() && laid->first <= dataset::Set::Order(f.line); ++laid) lay(set.Runs(laid->second));
         if (f.Number() < first || f.Number() > last) continue;
         const std::string at = At(f);
         // the whole memory and what the readers saw at the cull are the same moment's

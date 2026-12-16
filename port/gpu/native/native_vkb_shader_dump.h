@@ -17,7 +17,8 @@ namespace Core::Vkb::ShaderDump {
 enum class Stage : u8 { Vertex, Pixel, Compute, AsyncCompute };
 
 /// Compile time (under the variant lock): a copy of the module and the program it came from (distinct modules of one hash kept apart: specialisations differ).
-void Keep(Stage stage, u64 hash, std::span<const u32> spv, std::span<const u32> gcn);
+/// Its place among the modules of this hash.
+u32 Keep(Stage stage, u64 hash, std::span<const u32> spv, std::span<const u32> gcn);
 
 /// Every module kept so far (under the lock: `fn` must not compile anything)
 void Each(const std::function<void(Stage stage, u64 hash, std::span<const u32> spv, std::span<const u32> gcn)>& fn);

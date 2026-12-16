@@ -12,6 +12,7 @@
 #include "native/native_vkb.h"
 #include "native/native_vkb_aa.h"
 #include "native/native_vkb_objects.h"
+#include "geometry_live/capture.h"
 #include "scene_replay/recorder.h"
 #include "shadow_live/facts_text.h"
 #include "shadow_live/offline.h"
@@ -79,6 +80,14 @@ void TakeOut(std::vector<std::shared_ptr<Shot>>& from, std::vector<std::shared_p
 bool On() {
     return Core::SceneCapture::On();
 }
+void Hold() {
+    const std::scoped_lock lock{S().m};
+    ++S().open;
+}
+void Release() {
+    const std::scoped_lock lock{S().m};
+    Done(S());
+}
 void NoteCull(u64 scene) {
     State& s = S();
     u64 view = 0;
@@ -137,6 +146,7 @@ void NoteCull(u64 scene) {
         }
     }
     r.TakeMemory(*shot->frame); // (the scene is locked: the engine's objects stand still)
+    Core::GeometryCapture::NoteCull(scene, shot->frame->line["n"], shot->frame->line["burst"]);
     if (!read) return GiveUp(s, shot, "a read faulted at the cull");
     std::vector<std::shared_ptr<Shot>> never;
     {

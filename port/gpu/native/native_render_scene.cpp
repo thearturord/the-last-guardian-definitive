@@ -298,6 +298,7 @@
 #include "native/native_vkb_stream.h"
 #include "native/shadps4/core/guest_heap.h"
 #include "native/native_zpass_gen.h" // C8j: the Post family (C8PostBegin / C8PostDraw / C8PostEnd)
+#include "native/geometry_live/capture.h" // (offline cave dataset)
 #include "native/native_c8_verify.h"  // r3p11: the AO downstream consumer (G's r3g7)
 #include "tlg_settings.h"
 
@@ -1647,6 +1648,9 @@ u64 PS4_SYSV_ABI GBufferFirst(GuestHooks::MidContext* c) {
         W<u8>(ctx + 0x44d8, 1);
     }
     Clear(rd, velocity_target(), sp + 0x860);
+    if (Core::GeometryCapture::On()) [[unlikely]] {
+        Core::GeometryCapture::BeforeDepth(rd, view); // (offline cave dataset, TLG_SCENE_CAPTURE)
+    }
     SetRasterizer(rd, 0x3c30, 0x20);
     reinterpret_cast<void(PS4_SYSV_ABI*)(u64)>(Global(ProOn))(rd);
     if (R<u32>(view + 0x708) != 0) {
@@ -1683,9 +1687,15 @@ u64 PS4_SYSV_ABI GBufferFirst(GuestHooks::MidContext* c) {
     Clear(rd, R<u64>(env + 0x68), sp + 0x820);
     reinterpret_cast<void(PS4_SYSV_ABI*)(u64)>(Global(ProOn))(rd);
     const u32 velocity_on = (R<u32>(env_texture + 0x58) & 0x100) == 0 ? 1 : 0;
+    if (Core::GeometryCapture::On()) [[unlikely]] {
+        Core::GeometryCapture::BeforeColour(rd, view, env_texture, velocity_on != 0);
+    }
     if (R<u32>(view + 0x480) != 0) {
         reinterpret_cast<DrawGBufferFn>(Global(DrawGBufferPrimitives))(rd, 0, view + 0x478, R<u64>(view + 0x448), 0x20, 0, velocity_on);
         s5_gbuffer.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (Core::GeometryCapture::On()) [[unlikely]] {
+        Core::GeometryCapture::After(rd, view);
     }
     if (const u64 label = R<u64>(sp + 0x510); label != 0) {
         LabelWait(label);

@@ -26,6 +26,7 @@
 #include "native/native_guest.h"
 #include "native/native_shadow_census.h"
 #include "native/shadow_live/capture.h"
+#include "native/geometry_live/capture.h"
 #include "native/shadow_live/live.h"
 #include "native/shadow_live/own.h"
 #include "native/native_hooks.h"
@@ -565,6 +566,9 @@ void MainView(u64 fd, u64 scene, u64 p, u64 main) {
         }
         W<u32>(t + 0xa8, probes);
         W<float>(t + 0x9c, static_cast<float>(static_cast<u64>(probes)));
+    }
+    if (Core::GeometryCapture::On() && p == main) [[unlikely]] {
+        Core::GeometryCapture::NoteBatches(p, R<u64>(fd + 0x31e20)); // (offline cave dataset, reads only: TLG_SCENE_CAPTURE)
     }
     // ("Cascade%u" debug names: a local buffer only)
     W<u64>(fd + 0x31e20, 0);

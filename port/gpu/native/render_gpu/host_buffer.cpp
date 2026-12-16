@@ -6,7 +6,7 @@ namespace render::gpu {
 bool HostBuffer::Make(VmaAllocator allocator, u64 bytes, For use) {
     Free();
     const VkBufferCreateInfo ci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes,
-                                .usage = VkBufferUsageFlags(use == For::Reading ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : VK_BUFFER_USAGE_TRANSFER_SRC_BIT)};
+                                .usage = VkBufferUsageFlags(use == For::Reading ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : use == For::Writing ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)};
     VmaAllocationCreateInfo a{};
     a.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
     a.flags = VmaAllocationCreateFlags(use == For::Reading ? VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT : VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT) | VMA_ALLOCATION_CREATE_MAPPED_BIT;

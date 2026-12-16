@@ -12,4 +12,7 @@ namespace Core::ShadowCapture {
 void NoteCull(u64 scene);
 void NoteBatches(u64 view, u64 frame_view);
 void NoteSpot(u64 frame_view, u32 view_type, u64 pass_block, u64 dsv_view, const std::array<u64, 16>& pass_samplers, const std::vector<Core::ShadowLive::EngineDraw>& draws, u32 not_issued, bool faulted);
+/// Another client's pass of a taken frame is on its way: the capture does not end before it is released
+void Hold();
+void Release();
 } // namespace Core::ShadowCapture

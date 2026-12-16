@@ -39,6 +39,7 @@
 #endif
 #include "native/native_shadow_census.h"
 #include "native/shadow_live/capture.h"
+#include "native/scene_replay/draw_tap.h"
 #include "native/shadow_live/live.h"
 #include "native/shadow_live/own.h"
 #include "native/native_test_delay.h"
@@ -17067,6 +17068,9 @@ void ZPassEndState(u64 rd, u64 ctx) {
 }
 /// The engine's thread: hand the pass to the worker. False: nothing done (the caller runs the pass as before).
 bool ParKick(u64 rd, u64 desc, u32 view) {
+    if (Core::SceneCapture::t_draws != nullptr) [[unlikely]] {
+        return false; // (offline cave dataset: this pass's draws are noted, in order, on this thread)
+    }
     ParState& ps = PS();
     if ((ps.calls.fetch_add(1, std::memory_order_relaxed) & 255) == 0) {
         ParPublish();
@@ -17403,7 +17407,7 @@ bool HandleGBuffer(u64 render_device, u64 mode, u64 list, u64 args, u64 flags, u
     }
     (void)param7;
     using Loop = void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u64, u64);
-    if (ParOn() && ParGOn() && Core::Vkb::Stream::RecorderOn() && ParKickG(render_device, mode, list, args, flags, query_mode)) {
+    if (Core::SceneCapture::t_draws == nullptr && ParOn() && ParGOn() && Core::Vkb::Stream::RecorderOn() && ParKickG(render_device, mode, list, args, flags, query_mode)) {
         return true; // P2: the pass is the worker's
     }
     State& s = S();

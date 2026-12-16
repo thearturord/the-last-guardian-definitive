@@ -7,7 +7,7 @@
 namespace render::gpu {
 class HostBuffer {
 public:
-    enum class For : u8 { Reading, Writing };
+    enum class For : u8 { Reading, Writing, Shaders }; ///< Shaders: written here, read by them as storage
     HostBuffer() = default;
     HostBuffer(const HostBuffer&) = delete;
     HostBuffer& operator=(const HostBuffer&) = delete;

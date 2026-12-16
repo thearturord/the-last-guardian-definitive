@@ -97,6 +97,11 @@ namespace {
 void ReadLightView(u64 w, ViewFacts& out) {
     out.eye = Floats<3>(w + 0x150), out.clip_from_world = Floats<16>(w + 0x10);
     out.cached = (R<u8>(R<u64>(R<u64>(w + 0x198)) + 0x238) & 8) != 0;
+    out.occluders = ReadOccluders(w);
+}
+} // namespace
+std::vector<OccluderVolume> ReadOccluders(u64 w) {
+    std::vector<OccluderVolume> all;
     for (u32 r = 0, n = std::min(R<u32>(w + 0x190), 256u); r < n; ++r) {
         const u64 rec = R<u64>(w + 0x160) + 0x38ull * r;
         OccluderVolume v;
@@ -105,10 +110,10 @@ void ReadLightView(u64 w, ViewFacts& out) {
             const u64 sub = R<u64>(rec + 0x18) + 0x20ull * s;
             v.openings.push_back(Planes(R<u64>(sub), R<u32>(sub + 8)));
         }
-        out.occluders.push_back(std::move(v));
+        all.push_back(std::move(v));
     }
+    return all;
 }
-} // namespace
 void ReadView(u64 scene, u64 w, ViewFacts& out) {
     ReadLightView(w, out);
     const u32 n = R<u32>(scene + 0x90);

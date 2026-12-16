@@ -40,15 +40,17 @@ void WriteFile(const std::filesystem::path& path, const std::vector<u32>& words)
 
 } // namespace
 
-void Keep(Stage stage, u64 hash, std::span<const u32> spv, std::span<const u32> gcn) {
+u32 Keep(Stage stage, u64 hash, std::span<const u32> spv, std::span<const u32> gcn) {
     std::scoped_lock lock{mutex};
     Shader& s = shaders[{static_cast<u8>(stage), hash}];
-    for (const Module& m : s.modules) {
+    for (u32 i = 0; i < s.modules.size(); ++i) {
+        const Module& m = s.modules[i];
         if (m.spv.size() == spv.size() && std::equal(m.spv.begin(), m.spv.end(), spv.begin())) {
-            return;
+            return i;
         }
     }
     s.modules.push_back({{spv.begin(), spv.end()}, {gcn.begin(), gcn.end()}});
+    return static_cast<u32>(s.modules.size() - 1);
 }
 
 void Each(const std::function<void(Stage, u64, std::span<const u32>, std::span<const u32>)>& fn) {
