@@ -5,6 +5,7 @@
 //   LayerBook (stream order): may this frame copy the layer, or must the layer's own sections be drawn again? They are drawn again whenever the bytes behind
 //   them may have changed: vertices, indices, textures. The planner need not know: the same commands over new bytes are right.
 #pragma once
+#include <array>
 #include <functional>
 #include <optional>
 #include <span>
@@ -52,12 +53,26 @@ public:
     void Reject(std::span<const u64> sections);
     void Forget();
     [[nodiscard]] static u64 NameOf(const Packet& p) { return u64{p.instance.index} << 32 | p.section; }
+    static constexpr std::size_t PassFactCount = 7, ChangeCount = 6, StateCount = 6;
     struct Counts {
         u64 made{}, lost_members{}, grown{}, forgotten{}, too_small{}; ///< too_small: a layer not worth its copy
         u32 members{};
         u64 indices{};
         bool holds{};
+        // why (nothing below decides anything)
+        u64 frames{}, tries{}, refused{}; ///< tries: layers attempted; refused: sections `may_join` said no to
+        std::array<u64, PassFactCount> resets{}; ///< every section's history ended, by the pass fact that differed (the first frame counts as all)
+        std::array<u64, ChangeCount> changed{}, changed_members{}; ///< sections that could be still and were another packet than the frame before
+        u64 gone{}, rejected{};  ///< members not in the pass any more; members Reject took
+        struct Share { u32 sections{}; u64 indices{}; };
+        std::array<Share, StateCount> now{}; ///< the last pass by what its sections are
     };
+    enum PassFact : u8 { FactCamera, FactMatrix, FactSecondReference, FactSampler, FactDepthState, FactAtlas, FactSize };
+    enum Change : u8 { ChangeNew, ChangeGeneration, ChangeMatrix, ChangeAlpha, ChangeBuffers, ChangeOther };
+    enum State : u8 { Held, Waiting, Young, Shunned, ShunnedAsAnother, NeverStill }; ///< ShunnedAsAnother: out because of what another generation of the instance did
+    static constexpr std::array<const char*, PassFactCount> FactNames{"camera", "matrix", "second_alpha_reference", "sampler", "depth_state", "atlas", "size"};
+    static constexpr std::array<const char*, ChangeCount> ChangeNames{"new_or_was_away", "another_generation", "matrix", "alpha", "buffers", "other"};
+    static constexpr std::array<const char*, StateCount> StateNames{"held", "waiting", "young", "shunned", "shunned_as_another_generation", "never_still"};
     [[nodiscard]] const Counts& Now() const { return n_; }
 
 private:
@@ -66,6 +81,7 @@ private:
         u64 since{}, seen{}, shunned{}; ///< the frame it became what it is; the last frame it was in; out until this frame
         u32 order{};
         bool member{};
+        Key shunned_as{}; ///< (a count's)
     };
     void Drop();
     Options o_{};

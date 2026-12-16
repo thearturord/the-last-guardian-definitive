@@ -448,7 +448,7 @@ std::vector<Key> ReadsOf(const Packet& p) {
 }
 
 struct ReadsFound { bool there{true}, watchable{true}; };
-ReadsFound Reads(OwnState& s, const shadow::live::Scene& scene, const Packet& p) {
+ReadsFound Reads(OwnState& s, const shadow::live::Scene& scene, const Packet& p, bool joins = false) {
     std::array<Core::Vkb::ContentAsk, 12> asks{};
     std::array<Core::Vkb::ContentFacts, 12> are{};
     std::size_t n = 0;
@@ -461,11 +461,11 @@ ReadsFound Reads(OwnState& s, const shadow::live::Scene& scene, const Packet& p)
     ReadsFound f;
     for (std::size_t i = 0; i < n; ++i) {
         f.there = f.there && are[i].there, f.watchable = f.watchable && are[i].watchable;
-        if (p.source == DrawSource::Single && !are[i].watchable) {
+        if (joins && !are[i].watchable) {
             const std::scoped_lock lock{s.m};
             if (s.unwatched.size() < 24) s.unwatched.push_back({{"section", p.section}, {"variant", static_cast<u32>(p.variant)}, {"read", i}, {"texture", asks[i].view != 0}, {"bytes", asks[i].size}, {"address", asks[i].address}, {"object", are[i].id}, {"device", are[i].handle != 0}, {"indices", p.index_count}, {"posed", p.posed}});
         }
-        if (!are[i].there || !are[i].watchable) s.unwatchable[!are[i].there ? 0 : asks[i].view != 0 ? 1 : are[i].handle == 0 ? are[i].id == 0 ? 2 : 3 : 4].fetch_add(1, std::memory_order_relaxed);
+        if (joins && (!are[i].there || !are[i].watchable)) s.unwatchable[!are[i].there ? 0 : asks[i].view != 0 ? 1 : are[i].handle == 0 ? are[i].id == 0 ? 2 : 3 : 4].fetch_add(1, std::memory_order_relaxed);
     }
     return f;
 }
@@ -614,7 +614,7 @@ std::string PlanView(OwnState& s, Input& in, const PassValues& with, Planned& ou
             const std::uint64_t sampler = reinterpret_cast<u64>(with.sampler);
             const PassFacts facts{.camera = v.camera, .clip_from_world = v.clip_from_world, .second_reference = with.second_reference, .sampler = sampler, .depth = drawing.target.depth, .atlas = made.atlas, .size = drawing.target.size};
             const auto may_join = [&](const Packet& p) {
-                const ReadsFound f = Reads(s, made, p);
+                const ReadsFound f = Reads(s, made, p, true);
                 (f.there && f.watchable ? s.joined : s.kept_out).fetch_add(1, std::memory_order_relaxed);
                 return f.there && f.watchable;
             };
@@ -1047,12 +1047,17 @@ json Report() {
         const std::scoped_lock lock{s.m};
         for (const auto& [why, n] : s.refused) refused[why] = n;
     }
-    json hidden;
+    json hidden, why_still;
     StillLayer::Counts still;
     PollTimes(s);
     {
         const std::scoped_lock lock{s.worker};
         still = s.still.Now();
+        const auto named = [](const auto& names, const auto& n) { json j = json::object(); for (std::size_t i = 0; i < names.size(); ++i) j[names[i]] = n[i]; return j; };
+        json now = json::object();
+        for (std::size_t i = 0; i < still.now.size(); ++i) now[StillLayer::StateNames[i]] = {{"sections", still.now[i].sections}, {"triangles", still.now[i].indices / 3}};
+        why_still = {{"views", still.frames}, {"tries", still.tries}, {"refused", still.refused}, {"resets", named(StillLayer::FactNames, still.resets)}, {"changed", named(StillLayer::ChangeNames, still.changed)},
+                     {"changed_members", named(StillLayer::ChangeNames, still.changed_members)}, {"members_gone", still.gone}, {"members_rejected", still.rejected}, {"now", now}};
         const auto& n = s.hidden.Now();
         hidden = {{"holds", n.holds}, {"still", n.still}, {"hidden", n.hidden}, {"witnesses", n.witnesses}, {"measured", n.measured}, {"delivered", n.delivered}, {"dropped", n.dropped}, {"broken", n.broken}};
     }
@@ -1070,7 +1075,7 @@ json Report() {
                           {"draws_left_out", s.draws_left_out.load()}, {"group_buffers_moved", s.groups_moved.load()}}},
             {"first_unwatched", unwatched}, {"check_of_taken_views", {{"preparation_completed_behind_our_plan", s.completed_for_check.load()}, {"wanted_but_not_completed", s.checks_missed.load()}}},
             {"still", {{"holds", still.holds}, {"sections", still.members}, {"triangles", still.indices / 3}, {"layers_made", still.made}, {"lost_members", still.lost_members}, {"grown", still.grown}, {"forgotten", still.forgotten}, {"too_small", still.too_small}, {"asked_to_join", {{"joined", s.joined.load()}, {"kept_out", s.kept_out.load()}, {"not_there", s.unwatchable[0].load()}, {"a_texture", s.unwatchable[1].load()}, {"in_place_no_engine_buffer", s.unwatchable[2].load()}, {"in_place", s.unwatchable[3].load()}, {"written_by_the_gpu", s.unwatchable[4].load()}}},
-                       {"copied", s.layer.n.copied.load()}, {"drawn_into_it", s.layer.n.made.load()}, {"drawn_only", s.layer.n.drawn.load()}, {"contents_changed", s.layer.n.rewritten.load()}, {"reads_changed", {{"another_object", s.layer.n.other_object.load()}, {"moved", s.layer.n.moved.load()}, {"buffer_written", s.layer.n.written_buffer.load()}, {"texture_written", s.layer.n.written_texture.load()}}}, {"members_sent_away", s.layer.n.rejected.load()},
+                       {"copied", s.layer.n.copied.load()}, {"drawn_into_it", s.layer.n.made.load()}, {"drawn_only", s.layer.n.drawn.load()}, {"contents_changed", s.layer.n.rewritten.load()}, {"reads_changed", {{"another_object", s.layer.n.other_object.load()}, {"moved", s.layer.n.moved.load()}, {"buffer_written", s.layer.n.written_buffer.load()}, {"texture_written", s.layer.n.written_texture.load()}}}, {"members_sent_away", s.layer.n.rejected.load()}, {"sent_away_because", {{"it_kept_changing", s.layer.n.sent_changing.load()}, {"not_there", s.layer.n.sent_not_there.load()}, {"not_watchable", s.layer.n.sent_not_watchable.load()}}}, {"why", why_still},
                        {"unannounced_writes", s.layer.n.unannounced.load()}}},
             {"gpu_us", {{"the_games_slot_0", s.gpu[GameSlot0].Mean()}, {"the_games_second_light", s.gpu[GameSecondLight].Mean()}, {"ours_whole", s.gpu[OursWhole].Mean()}, {"ours_copy", s.gpu[OursCopy].Mean()}, {"ours_rest_after_copy", s.gpu[OursCopyRest].Mean()},
                         {"ours_layer_drawn", s.gpu[OursMake].Mean()}, {"ours_rest_after_layer", s.gpu[OursMakeRest].Mean()}}}, {"still_prepared_objects_per_taken_view", s.taken != 0 ? static_cast<double>(s.still_prepared) / static_cast<double>(s.taken) : 0.0},

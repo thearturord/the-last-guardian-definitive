@@ -68,7 +68,7 @@ void Layer::Changed(const DrawSet& set, const std::vector<u32>& which, bool at_o
     }
     if (often.empty()) return;
     for (const DrawSet::Member& m : set.members) {
-        if (std::any_of(m.reads.begin(), m.reads.end(), [&](u32 r) { return std::find(often.begin(), often.end(), r) != often.end(); })) rejected_.push_back(m.name), n.rejected.fetch_add(1, std::memory_order_relaxed);
+        if (std::any_of(m.reads.begin(), m.reads.end(), [&](u32 r) { return std::find(often.begin(), often.end(), r) != often.end(); })) rejected_.push_back(m.name), n.rejected.fetch_add(1, std::memory_order_relaxed), (!at_once ? n.sent_changing : std::any_of(m.reads.begin(), m.reads.end(), [&](u32 r) { return r < held_.size() && !held_[r].there; }) ? n.sent_not_there : n.sent_not_watchable).fetch_add(1, std::memory_order_relaxed);
     }
 }
 shadow::LayerBook::Use Layer::Decide(u64 serial, u64 number, u64 label, const DrawSet& set, Fill& fill) {
