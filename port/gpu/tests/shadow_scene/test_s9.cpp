@@ -9,8 +9,8 @@
 
 namespace shadow::test {
 namespace {
-PassFacts FactsOf(const Pass& p, const LightRec& l) {
-    return {.camera = l.camera, .clip_from_world = l.clip_from_world, .second_reference = 0.5f, .sampler = 1, .depth = p.target.depth, .atlas = p.target.atlas, .size = p.target.size};
+PassFacts FactsOf(const Pass& p, const LightRec& l, float second = 0.5f, u64 sampler = 1) {
+    return {.camera = l.camera, .clip_from_world = l.clip_from_world, .second_reference = second, .sampler = sampler, .depth = p.target.depth, .atlas = p.target.atlas, .size = p.target.size};
 }
 void AlwaysTheWholeImage() {
     Stage8 w;
@@ -22,6 +22,8 @@ void AlwaysTheWholeImage() {
     LightRec light = CubeLight();
     std::vector<float> layer;
     u64 holds = 0;
+    float second = 0.5f;
+    u64 sampler = 1;
     u32 different = 0, copied = 0, made = 0, rested = 0, again = 0, refused = 0, left_out = 0, rejected = 0;
     for (u32 frame = 0; frame < 900; ++frame) {
         Key touched{};
@@ -39,9 +41,16 @@ void AlwaysTheWholeImage() {
             CHECK(!w.store.Update(w.light, light));
         }
         if (frame % 97 == 96) {
-            std::vector<u64> names;
-            for (const auto& [i, k] : still.Resting()) if (names.size() < 2) names.push_back(u64{i} << 32);
+            std::vector<StillLayer::Name> names;
+            for (const auto& [i, k] : still.Resting()) if (names.size() < 2) names.push_back({k, 0});
             still.Reject(names), rejected += static_cast<u32>(names.size());
+        }
+        if (frame % 61 == 60) ++sampler;
+        if (frame % 131 == 130) { // the second reference, as the live side gives it to every cutout material: above 1 nothing of them is left
+            second = second < 1 ? 2.f : 0.5f;
+            MaterialRec m = *w.Seal().Get<MaterialRec>(w.cut);
+            m.alpha_test.floor = second;
+            CHECK(!w.store.Update(w.cut, m));
         }
         const Pass whole = w.Whole();
         Pass ours = whole;
@@ -52,9 +61,9 @@ void AlwaysTheWholeImage() {
         }
         std::erase_if(ours.packets, [&](const Packet& p) { return std::find(resting.begin(), resting.end(), p.instance) != resting.end(); });
         const auto may = [&](const Packet& p) { const bool no = p.instance.index % 11 == 5 && frame > 300; refused += no; return !no; };
-        auto o = still.Apply(ours, FactsOf(whole, light), resting, may);
+        auto o = still.Apply(ours, FactsOf(whole, light, second, sampler), resting, may);
         rested += static_cast<u32>(resting.size());
-        if (o.again) ours = whole, o = still.Apply(ours, FactsOf(whole, light), {}, may), ++again;
+        if (o.again) ours = whole, o = still.Apply(ours, FactsOf(whole, light, second, sampler), {}, may), ++again;
         CHECK(!o.again && ours.keep == (o.layer != 0) && ours.packets.size() + o.left_out == whole.packets.size());
         if (o.made) layer = w.Draw(o.still).depth, holds = o.layer, ++made;
         CHECK(o.layer == 0 || holds == o.layer);
@@ -63,7 +72,7 @@ void AlwaysTheWholeImage() {
     }
     CHECK(different == 0);
     CHECK(copied > 400 && made > 20 && rested > 5000 && again > 2 && refused > 5 && rejected > 5 && left_out > 10000);
-    CHECK(still.Now().lost_members > 10 && still.Now().grown > 3 && still.Now().forgotten > 2);
+    CHECK(still.Now().lost_members > 10 && still.Now().grown > 3 && still.Now().forgotten > 2 && still.Now().alpha_changes > 10 && still.Now().settled > 3);
 }
 
 /// The stream: writers, the planner and the resolver take their steps in any order. What a job shows must be what lies in front of it in the stream.
@@ -162,7 +171,7 @@ struct Hand9 {
         k.instance = K(instance), k.section = section, k.index_count = indices;
         return p.packets.emplace_back(k);
     }
-    StillLayer::Outcome Frame(std::span<const Key> resting = {}, Pass* drawn = nullptr, const std::function<bool(const Packet&)>& may = {}) {
+    StillLayer::Outcome Frame(std::span<const Key> resting = {}, Pass* drawn = nullptr, const std::function<StillLayer::Admission(const Packet&)>& may = {}) {
         Pass v = p;
         std::erase_if(v.packets, [&](const Packet& k) { return std::find(resting.begin(), resting.end(), k.instance) != resting.end(); });
         auto o = s.Apply(v, f, resting, may);
@@ -252,9 +261,9 @@ void Rules() {
         while (!t.Frame().made) {}
         const std::array<Key, 1> two{K(2)}, other{K(2, 2)};
         CHECK(t.Frame(other).again && !t.Frame(two).again);
-        t.f.second_reference = 1;
+        t.f.size = 1024;
         CHECK(t.Frame(two).again);
-        t.f.second_reference = 0;
+        t.f.size = 2048;
         CHECK(!t.Frame(two).again);
         Pass without = t.p;
         without.packets.pop_back();
@@ -262,7 +271,7 @@ void Rules() {
         (void)t.s.Apply(v, t.f, {}, {}); // (2 is not cast this frame)
         CHECK(t.Frame(two).again);
     }
-    for (u32 what = 0; what < 14; ++what) { // anything every packet depends on: nothing of it holds
+    for (u32 what = 0; what < 12; ++what) { // anything every packet depends on: nothing of it holds
         Hand9 t{o};
         t.Add(1);
         while (!t.Frame().made) {}
@@ -274,37 +283,97 @@ void Rules() {
         case 3: t.f.camera->view_projection[3] = 1; break;
         case 4: t.f.camera.reset(); break;
         case 5: t.f.clip_from_world[0] = 2; break;
-        case 6: t.f.second_reference = 2; break;
-        case 7: t.f.sampler = 2; break;
+        case 6: t.f.depth.write = false; break;
+        case 7: t.f.depth.depth_clip = false; break;
         case 8: t.f.atlas = K(9); break;
         case 9: t.f.size = 1024; break;
-        case 10: t.f.depth.raster[1].bias_slope = 1; break;
-        case 11: t.f.depth.raster[0].cull = CullMode::Back; break;
-        case 12: t.f.depth.front = FrontFace::Clockwise; break;
+        case 10: t.f.depth.raster[1].bias_slope = 1, t.f.depth.front = FrontFace::Clockwise; break;
         default: t.f.depth.compare = CompareOp::Less; break;
         }
         CHECK(t.Frame().layer == 0 && t.s.Now().forgotten == 1 && t.s.Resting().empty());
     }
-    { // refused by `may_join`: not asked again for `shun` frames; rejected: out at once, for as long
-        Hand9 t{o};
+    { // refused by `may_join`: asked again soon, then less and less often; rejected: out at once, until two looks find the same
+        Hand9 t{{.still = 3, .pause = 1, .growth = 10, .least = 30, .shun = 10, .retry = 2}};
         t.Add(1), t.Add(2);
-        u32 asked = 0;
-        const auto not_two = [&](const Packet& k) { asked += k.instance.index == 2; return k.instance.index != 2; };
-        while (!t.Frame({}, nullptr, not_two).made) {}
-        CHECK(asked == 1 && t.s.Now().members == 1);
-        for (u32 i = 0; i < 9; ++i) CHECK(!t.Frame({}, nullptr, not_two).made);
-        CHECK(asked == 1);
-        CHECK(t.Frame().made && t.s.Now().members == 2); // (allowed now)
-        const std::array<u64, 2> name{u64{1} << 32, u64{77} << 32};
-        t.s.Reject(name);
-        CHECK(!t.s.Resting().contains(1) && t.s.Resting().contains(2));
-        const auto x = t.Frame();
-        CHECK(x.made && x.left_out == 1 && x.still.packets[0].instance == K(2));
+        std::vector<u32> asked;
         u32 at = 0;
-        for (u32 i = 1; i < 30 && at == 0; ++i) if (t.Frame().made) at = i;
-        CHECK(at == 9 && t.s.Now().members == 2);
+        const auto not_two = [&](const Packet& k) { if (k.instance.index == 2) asked.push_back(at); return k.instance.index != 2; };
+        for (; at < 60; ++at) (void)t.Frame({}, nullptr, not_two);
+        CHECK(t.s.Now().members == 1 && asked.size() > 5 && asked[1] - asked[0] == 2 && asked[2] - asked[1] == 4 && asked[3] - asked[2] == 8 && asked[4] - asked[3] == 10 && asked[5] - asked[4] == 10);
+        for (u32 i = 0; i < 12; ++i) (void)t.Frame();
+        CHECK(t.s.Now().members == 2); // (allowed now)
+        u64 content = 5;
+        std::vector<u32> looks;
+        const auto look = [&](const Packet& k) { if (k.instance.index == 1) looks.push_back(at); return StillLayer::Admission{true, content}; };
+        const std::array<StillLayer::Name, 3> name{{{K(1), 0}, {K(77), 0}, {K(2, 2), 0}}}; // (nobody; another generation than the one that is there)
+        t.s.Reject(name);
+        CHECK(!t.s.Resting().contains(1) && t.s.Resting().contains(2) && t.s.Now().rejected == 1);
+        const auto x = t.Frame({}, nullptr, look);
+        CHECK(x.made && x.left_out == 1 && x.still.packets[0].instance == K(2) && t.s.Now().now[StillLayer::Proving].sections == 1);
+        for (at = 1; at < 45; ++at) { ++content; CHECK(!t.Frame({}, nullptr, look).made); } // (written all the time: it stays out, and is looked at seldom)
+        CHECK(looks.size() == 4 && looks[1] - looks[0] == 10 && t.s.Now().settled == 0);
+        u32 joined = 0;
+        for (u32 i = 1; i < 40 && joined == 0; ++i, ++at) if (t.Frame({}, nullptr, look).made) joined = i;
+        CHECK(joined > 10 && joined <= 20 && t.s.Now().members == 2 && t.s.Now().settled == 1);
         t.s.Forget();
         CHECK(!t.s.Now().holds && t.s.Resting().empty() && t.Frame().layer == 0);
+    }
+    { // what was said of an instance is not said of the next one in its place, nor of other buffers
+        for (u32 what = 0; what < 4; ++what) {
+            Hand9 t{{.still = 3, .pause = 1, .growth = 10, .least = 30, .shun = 100, .retry = 2}};
+            t.Add(1), t.Add(2);
+            while (!t.Frame().made) {}
+            const std::array<StillLayer::Name, 1> one{{{K(1), 0}}};
+            t.s.Reject(one);
+            CHECK(t.Frame().left_out == 1);
+            if (what == 0) t.p.packets[0].instance = K(1, 2);
+            if (what == 1) t.p.packets[0].vertex_buffer = K(5);
+            if (what == 2) t.p.packets[0].index_buffer = K(5);
+            if (what == 3) t.p.packets[0].clip_from_object[3] = 7; // (moved: the same bytes)
+            u32 left = 0;
+            for (u32 i = 0; i < 6; ++i) left = t.Frame().left_out;
+            CHECK(left == (what == 3 ? 1u : 2u));
+            if (what == 0) {
+                t.s.Reject(one);
+                CHECK(t.Frame().left_out == 2); // (late news of the one before)
+            }
+        }
+    }
+    for (u32 what = 0; what < 2; ++what) { // what only the alpha test reads: the opaque ones stay as they are, the others start anew
+        Hand9 t{o};
+        t.Add(1, 0, 300), t.Add(2).variant = DepthVariant::Cutout, t.Add(3, 0, 300);
+        while (!t.Frame().made) {}
+        const std::array<Key, 1> opaque{K(3)}, cut{K(2)};
+        CHECK(t.Frame(cut).left_out == 3);
+        if (what == 0) t.f.second_reference = 2;
+        else t.f.sampler = 2;
+        CHECK(t.Frame(cut).again); // (not described: its answer is not known)
+        auto x = t.Frame(opaque);
+        CHECK(!x.again && x.made && x.left_out == 2 && x.still.packets.size() == 2 && !IsCutout(x.still.packets[0].variant) && !IsCutout(x.still.packets[1].variant));
+        CHECK(t.s.Now().forgotten == 0 && t.s.Now().alpha_changes == 1 && !t.s.Resting().contains(2));
+        CHECK(!t.Frame(opaque).made);
+        if (what == 0) t.f.second_reference = 3;
+        else t.f.sampler = 3;
+        x = t.Frame(opaque); // (no cutout in the layer: it is as good as before)
+        CHECK(!x.again && !x.made && x.left_out == 2 && t.s.Now().alpha_changes == 2);
+        for (u32 i = 0; i < 2; ++i) CHECK(t.Frame().left_out == 2);
+    }
+    { // a layer has to be worth its copy; and after a while a little growth is enough
+        Hand9 t{{.still = 3, .pause = 2, .growth = 50, .least = 0, .late = 20, .worth = 1000}};
+        t.Add(1, 0, 999);
+        for (u32 i = 0; i < 10; ++i) CHECK(t.Frame().layer == 0);
+        CHECK(t.s.Now().tries == 0 && t.s.Now().unworthy > 0);
+        t.Add(2, 0, 1);
+        while (!t.Frame().made) {}
+        CHECK(t.s.Now().members == 2);
+        t.Add(3, 0, 10);
+        u32 at = 0;
+        for (u32 i = 1; i < 40 && at == 0; ++i) if (t.Frame().made) at = i;
+        CHECK(at == 20 && t.s.Now().members == 3);
+        t.Add(4, 0, 9);
+        for (u32 i = 0; i < 40; ++i) CHECK(!t.Frame().made); // (less than one per cent)
+        t.p.packets[0].first_index = 3;
+        CHECK(t.Frame().layer == 0 && t.s.Now().too_small == 1); // (without the large one it is not worth it)
     }
     { // a member `may_join` refuses at a later layer while its instance rests: back in the pass
         Hand9 t{o};

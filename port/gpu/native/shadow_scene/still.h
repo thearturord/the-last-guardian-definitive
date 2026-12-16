@@ -31,8 +31,11 @@ public:
         u32 pause{20};  ///< frames between two layers, unless a member was lost
         u32 growth{10}; ///< per cent of the layer's indices that wait to join: a new layer
         u32 least{30};  ///< per cent of the pass's indices a layer must hold (less: a copy costs more than it saves)
-        u32 shun{600};  ///< frames a section stays out after Reject
-        u32 retry{60};  ///< and after `may_join` said no (its buffers may not be where they will stay yet)
+        u32 late{300};  ///< so many frames after the last layer one per cent is enough (what was sent away and has settled comes back)
+        u64 worth{0};   ///< indices a layer must hold at least: the copy costs the same whatever it holds (measured by the caller)
+        u32 shun{60};   ///< after Reject: frames until the bytes behind the section are looked at, and between two looks. It may join again once two looks in a
+                        ///< row found the same (a matter of cost alone: what is shown is decided by LayerBook)
+        u32 retry{8};   ///< after `may_join` said no (its buffers may not be where they will stay yet); doubled each time, up to `shun`
     };
     StillLayer() = default;
     explicit StillLayer(const Options& o) : o_(o) {}
@@ -47,10 +50,21 @@ public:
     /// Instances all of whose sections are in the layer: while such a one is the same (the caller's check: transform, sections, materials) and cast by the
     /// view, it need not be described
     [[nodiscard]] const std::unordered_map<u32, Key>& Resting() const { return resting_; }
-    /// Once per frame. `resting`: casters of the view left out of `pass`, from Resting(). `may_join`: the bytes behind a section can be watched for changes
-    Outcome Apply(Pass& pass, const PassFacts& facts, std::span<const Key> resting, const std::function<bool(const Packet&)>& may_join);
-    /// These sections' bytes change again and again: out, and not back for a while
-    void Reject(std::span<const u64> sections);
+    /// May the bytes behind a section be watched for changes, and which are they: equal `content` twice: nothing was written between
+    struct Admission {
+        bool ok{};
+        u64 content{};
+        Admission(bool o, u64 c = 0) : ok(o), content(c) {} // NOLINT(google-explicit-constructor)
+    };
+    /// Once per frame. `resting`: casters of the view left out of `pass`, from Resting()
+    Outcome Apply(Pass& pass, const PassFacts& facts, std::span<const Key> resting, const std::function<Admission(const Packet&)>& may_join);
+    /// These sections' bytes change again and again: out until they have settled. Another generation of the instance is another section
+    struct Name {
+        Key instance{};
+        u32 section{};
+        bool operator==(const Name&) const = default;
+    };
+    void Reject(std::span<const Name> sections);
     void Forget();
     [[nodiscard]] static u64 NameOf(const Packet& p) { return u64{p.instance.index} << 32 | p.section; }
     static constexpr std::size_t PassFactCount = 7, ChangeCount = 6, StateCount = 6;
@@ -64,15 +78,16 @@ public:
         std::array<u64, PassFactCount> resets{}; ///< every section's history ended, by the pass fact that differed (the first frame counts as all)
         std::array<u64, ChangeCount> changed{}, changed_members{}; ///< sections that could be still and were another packet than the frame before
         u64 gone{}, rejected{};  ///< members not in the pass any more; members Reject took
+        u64 alpha_changes{}, settled{}, unworthy{}; ///< only the cutout sections' history ended; sections that settled after Reject; layers not tried: too few indices
         struct Share { u32 sections{}; u64 indices{}; };
         std::array<Share, StateCount> now{}; ///< the last pass by what its sections are
     };
     enum PassFact : u8 { FactCamera, FactMatrix, FactSecondReference, FactSampler, FactDepthState, FactAtlas, FactSize };
     enum Change : u8 { ChangeNew, ChangeGeneration, ChangeMatrix, ChangeAlpha, ChangeBuffers, ChangeOther };
-    enum State : u8 { Held, Waiting, Young, Shunned, ShunnedAsAnother, NeverStill }; ///< ShunnedAsAnother: out because of what another generation of the instance did
+    enum State : u8 { Held, Waiting, Young, Refused, Proving, NeverStill }; ///< Refused: `may_join` said no; Proving: Reject took it
     static constexpr std::array<const char*, PassFactCount> FactNames{"camera", "matrix", "second_alpha_reference", "sampler", "depth_state", "atlas", "size"};
     static constexpr std::array<const char*, ChangeCount> ChangeNames{"new_or_was_away", "another_generation", "matrix", "alpha", "buffers", "other"};
-    static constexpr std::array<const char*, StateCount> StateNames{"held", "waiting", "young", "shunned", "shunned_as_another_generation", "never_still"};
+    static constexpr std::array<const char*, StateCount> StateNames{"held", "waiting", "young", "refused", "proving", "never_still"};
     [[nodiscard]] const Counts& Now() const { return n_; }
 
 private:
@@ -81,7 +96,9 @@ private:
         u64 since{}, seen{}, shunned{}; ///< the frame it became what it is; the last frame it was in; out until this frame
         u32 order{};
         bool member{};
-        Key shunned_as{}; ///< (a count's)
+        u32 refusals{};             ///< by `may_join`, in a row
+        bool proving{}, looked{};   ///< sent away by Reject; `content` is what the last look found
+        u64 content{};
     };
     void Drop();
     Options o_{};

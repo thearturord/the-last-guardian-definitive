@@ -175,9 +175,13 @@ struct OwnState {
     vk::Format format{}; ///< of the slot: they are made for it
     HiddenSections hidden;
     Probes probes;
-    StillLayer still;
+    /// A copy of the slot takes 1.03 ms at 180p's full clock and the layer's draws about 1.35 ns a triangle (cached1: 1.41 M, 1.9 ms): 0.8 M to be even
+    StillLayer still{{.worth = 2'400'000}};
     std::shared_ptr<const DrawSet> still_set;
     u64 still_number{};
+
+    struct GroupLook { u64 hash{}; u32 instances{}, looks{}, same{}; int cull{}; bool zero{}; };
+    std::map<u64, GroupLook> group_looks; ///< check mode: do the groups' instance records change from view to view? (could they rest in the layer)
 
     Layer layer; ///< (its own lock)
     PassTimer timer;
@@ -447,7 +451,7 @@ std::vector<Key> ReadsOf(const Packet& p) {
     return k;
 }
 
-struct ReadsFound { bool there{true}, watchable{true}; };
+struct ReadsFound { bool there{true}, watchable{true}; u64 content{}; };
 ReadsFound Reads(OwnState& s, const shadow::live::Scene& scene, const Packet& p, bool joins = false) {
     std::array<Core::Vkb::ContentAsk, 12> asks{};
     std::array<Core::Vkb::ContentFacts, 12> are{};
@@ -461,6 +465,7 @@ ReadsFound Reads(OwnState& s, const shadow::live::Scene& scene, const Packet& p,
     ReadsFound f;
     for (std::size_t i = 0; i < n; ++i) {
         f.there = f.there && are[i].there, f.watchable = f.watchable && are[i].watchable;
+        for (const u64 x : {are[i].id, are[i].handle, are[i].offset, are[i].stamp}) f.content = (f.content ^ x) * 0x100000001b3ull + (f.content >> 29);
         if (joins && !are[i].watchable) {
             const std::scoped_lock lock{s.m};
             if (s.unwatched.size() < 24) s.unwatched.push_back({{"section", p.section}, {"variant", static_cast<u32>(p.variant)}, {"read", i}, {"texture", asks[i].view != 0}, {"bytes", asks[i].size}, {"address", asks[i].address}, {"object", are[i].id}, {"device", are[i].handle != 0}, {"indices", p.index_count}, {"posed", p.posed}});
@@ -616,7 +621,7 @@ std::string PlanView(OwnState& s, Input& in, const PassValues& with, Planned& ou
             const auto may_join = [&](const Packet& p) {
                 const ReadsFound f = Reads(s, made, p, true);
                 (f.there && f.watchable ? s.joined : s.kept_out).fetch_add(1, std::memory_order_relaxed);
-                return f.there && f.watchable;
+                return StillLayer::Admission{f.there && f.watchable, f.content};
             };
             auto o = s.still.Apply(drawing, facts, resting, may_join);
             if (o.again) {
@@ -636,7 +641,7 @@ std::string PlanView(OwnState& s, Input& in, const PassValues& with, Planned& ou
                     return "the layer: " + why;
                 }
                 for (const Packet& p : members) {
-                    DrawSet::Member m{.name = StillLayer::NameOf(p)};
+                    DrawSet::Member m{.name = {p.instance, p.section}};
                     for (const Key& k : ReadsOf(p)) m.reads.push_back(static_cast<u32>(set->places.Find(k)));
                     set->members.push_back(std::move(m));
                 }
@@ -667,6 +672,21 @@ std::string PlanView(OwnState& s, Input& in, const PassValues& with, Planned& ou
     const shadow::live::Scene& scene = s.mirror.Get();
     if (!in.owned) { // (a view that was taken reads what the last one read)
         for (const Packet& p : drawing.packets) if (!Reads(s, scene, p).there) return "something a section reads is not there";
+    }
+    if (!again && CheckOn() && s.frame % 4 == 0) {
+        (void)Guarded([&] { // (read only)
+            for (const auto& [id, g] : v.groups) {
+                u64 h = 0xcbf29ce484222325ull, any = 0;
+                if (g.records.address == 0) continue;
+                for (u64 at = 0, n = std::min<u64>(g.records.bytes, u64{g.instances} * 128); at + 8 <= n; at += 8) {
+                    const u64 x = NativeGuest::R<u64>(g.records.address + at);
+                    h = (h ^ x) * 0x100000001b3ull, h ^= h >> 31, any |= x;
+                }
+                auto& l = s.group_looks[id];
+                if (l.looks++ != 0) l.same += l.hash == h && l.instances == g.instances;
+                l.hash = h, l.instances = g.instances, l.cull = g.cull, l.zero = any == 0;
+            }
+        });
     }
     decided();
     const auto compile = Clock::now();
@@ -1047,16 +1067,17 @@ json Report() {
         const std::scoped_lock lock{s.m};
         for (const auto& [why, n] : s.refused) refused[why] = n;
     }
-    json hidden, why_still;
+    json hidden, why_still, groups = json::array();
     StillLayer::Counts still;
     PollTimes(s);
     {
         const std::scoped_lock lock{s.worker};
         still = s.still.Now();
+        for (const auto& [id, g] : s.group_looks) groups.push_back({{"instances", g.instances}, {"cull", g.cull}, {"looks", g.looks}, {"same_as_the_look_before", g.same}, {"all_zero", g.zero}});
         const auto named = [](const auto& names, const auto& n) { json j = json::object(); for (std::size_t i = 0; i < names.size(); ++i) j[names[i]] = n[i]; return j; };
         json now = json::object();
         for (std::size_t i = 0; i < still.now.size(); ++i) now[StillLayer::StateNames[i]] = {{"sections", still.now[i].sections}, {"triangles", still.now[i].indices / 3}};
-        why_still = {{"views", still.frames}, {"tries", still.tries}, {"refused", still.refused}, {"resets", named(StillLayer::FactNames, still.resets)}, {"changed", named(StillLayer::ChangeNames, still.changed)},
+        why_still = {{"views", still.frames}, {"tries", still.tries}, {"not_worth_a_copy", still.unworthy}, {"settled_again", still.settled}, {"alpha_changes", still.alpha_changes}, {"refused", still.refused}, {"resets", named(StillLayer::FactNames, still.resets)}, {"changed", named(StillLayer::ChangeNames, still.changed)},
                      {"changed_members", named(StillLayer::ChangeNames, still.changed_members)}, {"members_gone", still.gone}, {"members_rejected", still.rejected}, {"now", now}};
         const auto& n = s.hidden.Now();
         hidden = {{"holds", n.holds}, {"still", n.still}, {"hidden", n.hidden}, {"witnesses", n.witnesses}, {"measured", n.measured}, {"delivered", n.delivered}, {"dropped", n.dropped}, {"broken", n.broken}};
@@ -1073,7 +1094,7 @@ json Report() {
             {"parts", g_parts.load()}, {"taken", s.taken.load()}, {"lost_views", s.cleared.load()}, {"faults", g_faults.load()},
             {"recovery", {{"preparation_completed_in_the_frame", s.completed_refused.load()}, {"planned_again_for_other_values", s.replanned.load()}, {"planned_again_in_vain", s.replan_refused.load()}, {"slots_cleared", s.cleared.load()},
                           {"draws_left_out", s.draws_left_out.load()}, {"group_buffers_moved", s.groups_moved.load()}}},
-            {"first_unwatched", unwatched}, {"check_of_taken_views", {{"preparation_completed_behind_our_plan", s.completed_for_check.load()}, {"wanted_but_not_completed", s.checks_missed.load()}}},
+            {"group_records", groups}, {"first_unwatched", unwatched}, {"check_of_taken_views", {{"preparation_completed_behind_our_plan", s.completed_for_check.load()}, {"wanted_but_not_completed", s.checks_missed.load()}}},
             {"still", {{"holds", still.holds}, {"sections", still.members}, {"triangles", still.indices / 3}, {"layers_made", still.made}, {"lost_members", still.lost_members}, {"grown", still.grown}, {"forgotten", still.forgotten}, {"too_small", still.too_small}, {"asked_to_join", {{"joined", s.joined.load()}, {"kept_out", s.kept_out.load()}, {"not_there", s.unwatchable[0].load()}, {"a_texture", s.unwatchable[1].load()}, {"in_place_no_engine_buffer", s.unwatchable[2].load()}, {"in_place", s.unwatchable[3].load()}, {"written_by_the_gpu", s.unwatchable[4].load()}}},
                        {"copied", s.layer.n.copied.load()}, {"drawn_into_it", s.layer.n.made.load()}, {"drawn_only", s.layer.n.drawn.load()}, {"contents_changed", s.layer.n.rewritten.load()}, {"reads_changed", {{"another_object", s.layer.n.other_object.load()}, {"moved", s.layer.n.moved.load()}, {"buffer_written", s.layer.n.written_buffer.load()}, {"texture_written", s.layer.n.written_texture.load()}}}, {"members_sent_away", s.layer.n.rejected.load()}, {"sent_away_because", {{"it_kept_changing", s.layer.n.sent_changing.load()}, {"not_there", s.layer.n.sent_not_there.load()}, {"not_watchable", s.layer.n.sent_not_watchable.load()}}}, {"why", why_still},
                        {"unannounced_writes", s.layer.n.unannounced.load()}}},

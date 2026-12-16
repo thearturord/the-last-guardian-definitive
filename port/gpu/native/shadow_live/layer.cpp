@@ -64,7 +64,11 @@ void Layer::Changed(const DrawSet& set, const std::vector<u32>& which, bool at_o
     std::vector<u32> often;
     for (const u32 i : which) {
         const u64 name = asks_[i].view != 0 ? asks_[i].view : asks_[i].address;
-        if (++times_[name] >= Often || at_once) often.push_back(i), times_.erase(name);
+        const u64 id = at_once ? held_[i].id : now_[i].id;
+        Times& t = times_[name];
+        if (t.id != id || asked_ - t.last > Within) t = {.id = id};
+        t.last = asked_;
+        if (++t.n >= Often || at_once) often.push_back(i), times_.erase(name);
     }
     if (often.empty()) return;
     for (const DrawSet::Member& m : set.members) {
@@ -74,6 +78,7 @@ void Layer::Changed(const DrawSet& set, const std::vector<u32>& which, bool at_o
 shadow::LayerBook::Use Layer::Decide(u64 serial, u64 number, u64 label, const DrawSet& set, Fill& fill) {
     using Use = shadow::LayerBook::Use;
     const std::scoped_lock lock{m_};
+    asked_ = serial;
     std::vector<std::pair<u64, u64>> writes;
     {
         const std::scoped_lock seen{g_seen.m};
@@ -123,7 +128,7 @@ void Layer::Watch(Fill&& fill) {
     g_seen.fill.store(fill.number, std::memory_order_relaxed);
     VStream::WatchWrites(std::move(fill.handles), &SeenWrite);
 }
-std::vector<u64> Layer::TakeRejected() {
+std::vector<shadow::StillLayer::Name> Layer::TakeRejected() {
     const std::scoped_lock lock{m_};
     return std::exchange(rejected_, {});
 }

@@ -46,7 +46,9 @@ int main() {
     DrawSet set;
     for (u32 i = 0; i < 4; ++i) set.buffers.push_back({key(i), {0x1000 * (i + 1), 64, 4}, 4}), set.places.Put(key(i), i);
     set.textures.push_back({key(9), 77}), set.places.Put(key(9), 4);
-    set.members = {{100, {0, 1}}, {200, {2, 3}}, {300, {3, 4}}};
+    using Name = shadow::StillLayer::Name;
+    const Name n1{key(100), 0}, n2{key(200), 1}, n3{key(300), 2};
+    set.members = {{n1, {0, 1}}, {n2, {2, 3}}, {n3, {3, 4}}};
     shadow::ContentClock clock;
     for (u32 i = 0; i < 4; ++i) g_buffers[0x1000 * (i + 1)] = {.id = 10 + i, .handle = 0x50 + i, .there = true, .watchable = true};
     g_textures[77] = {.id = 20, .handle = 0x60, .there = true, .watchable = true};
@@ -75,7 +77,7 @@ int main() {
     CHECK(ask(2) == Use::Make && ask(2) == Use::Make); // (its label was before the write)
     clock.End(open);
     CHECK(ask(2) == Use::Make && ask(2) == Use::Copy);
-    CHECK(layer.TakeRejected() == (std::vector<u64>{200})); // (three times the same buffer: its section goes)
+    CHECK(layer.TakeRejected() == (std::vector<Name>{n2})); // (three times the same buffer: its section goes)
     // nobody announced it: the watch saw it recorded
     g_seen(0x51);
     CHECK(layer.n.unannounced == 0 && ask(2) == Use::Make && layer.n.unannounced == 1 && ask(2) == Use::Copy);
@@ -93,9 +95,24 @@ int main() {
     g_buffers[0x4000].watchable = false;
     CHECK(ask(2) == Use::Draw && ask(2) == Use::Draw);
     const auto out = layer.TakeRejected();
-    CHECK(std::find(out.begin(), out.end(), 200) != out.end() && std::find(out.begin(), out.end(), 300) != out.end() && std::find(out.begin(), out.end(), 100) == out.end());
+    CHECK(std::find(out.begin(), out.end(), n2) != out.end() && std::find(out.begin(), out.end(), n3) != out.end() && std::find(out.begin(), out.end(), n1) == out.end());
     g_buffers[0x4000].watchable = true;
     CHECK(ask(2) == Use::Make && ask(2) == Use::Copy);
+    { // changes are counted by object and only close together
+        (void)layer.TakeRejected();
+        for (u32 i = 0; i < 5; ++i) { // another buffer at the address each time (what loads does that): no one's fault
+            g_buffers[0x1000].id = 500 + i;
+            CHECK(ask(2) == Use::Make && ask(2) == Use::Copy);
+        }
+        CHECK(layer.TakeRejected().empty());
+        for (u32 i = 0; i < 5; ++i) { // seldom
+            write(g_buffers[0x3000]), serial += 700;
+            CHECK(ask(2) == Use::Make && ask(2) == Use::Copy);
+        }
+        CHECK(layer.TakeRejected().empty());
+        for (u32 i = 0; i < 2; ++i) write(g_buffers[0x3000]), (void)ask(2);
+        CHECK(layer.TakeRejected() == (std::vector<Name>{n2}));
+    }
     g_buffers.erase(0x4000);
     CHECK(ask(2) == Use::Draw);
     layer.Forget();

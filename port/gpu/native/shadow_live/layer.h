@@ -35,7 +35,7 @@ struct DrawSet {
         u64 view{};
     };
     struct Member {
-        u64 name{};             ///< StillLayer::NameOf
+        shadow::StillLayer::Name name{};
         std::vector<u32> reads; ///< places in `buffers`, then (after their number) in `textures`
     };
     std::vector<shadow::Command> commands;
@@ -70,21 +70,24 @@ public:
     /// The recording thread, as it records that fill: from here on every write to what the layer read is looked at
     static void Watch(Fill&& fill);
     /// The planner: sections whose bytes change again and again
-    [[nodiscard]] std::vector<u64> TakeRejected();
+    [[nodiscard]] std::vector<shadow::StillLayer::Name> TakeRejected();
     void Forget() { forget_.store(true, std::memory_order_relaxed); }
     struct Counts { std::atomic<u64> copied{0}, made{0}, drawn{0}, rewritten{0}, unannounced{0}, rejected{0}, other_object{0}, moved{0}, written_buffer{0}, written_texture{0}, sent_changing{0}, sent_not_there{0}, sent_not_watchable{0}; }; ///< the last four: reads that had changed, by cause. sent_*: why members were sent away
     Counts n;
 
 private:
-    static constexpr u32 Often = 3; ///< changes after which a member is not worth keeping
+    static constexpr u32 Often = 3;     ///< changes after which a member is not worth keeping
+    static constexpr u64 Within = 600;  ///< jobs: what changed longer ago does not count
+    struct Times { u64 id{}, last{}; u32 n{}; }; ///< of one object at that address: another one there starts anew
     void Changed(const DrawSet& set, const std::vector<u32>& which, bool at_once);
     std::mutex m_;
     shadow::LayerBook book_;
     std::vector<Core::Vkb::ContentAsk> asks_;
     std::vector<Core::Vkb::ContentFacts> held_, now_;
     u64 making_{};
-    std::unordered_map<u64, u32> times_; ///< by address or view
-    std::vector<u64> rejected_;
+    std::unordered_map<u64, Times> times_; ///< by address or view
+    u64 asked_{};                          ///< the job being decided
+    std::vector<shadow::StillLayer::Name> rejected_;
     std::atomic<bool> forget_{false};
 };
 } // namespace Core::ShadowOwn
