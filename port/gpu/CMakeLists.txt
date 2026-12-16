@@ -230,6 +230,8 @@ pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavut
 file(GLOB SHIM_SOURCES CONFIGURE_DEPENDS shim/*.cpp shim/*/*.cpp)
 # VKB: the engine-to-Vulkan backend (TLG_VKB=1) and the native layer it stands on, in native/ (included as "native/<name>.h").
 file(GLOB_RECURSE NATIVE_CORE CONFIGURE_DEPENDS native/*.cpp)
+# the offline shadow scene experiment is not part of the game library (tests/shadow_scene/build.sh builds it alone)
+list(FILTER NATIVE_CORE EXCLUDE REGEX "/native/shadow_scene/")
 find_package(absl REQUIRED) # VKB: native code uses absl::flat_hash_map
 # Windows: a DLL cannot leave the runtime_* symbols for tlg-probe.exe to resolve, so the
 # library is static there and linked into the executable.
