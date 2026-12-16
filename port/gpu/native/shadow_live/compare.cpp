@@ -102,6 +102,7 @@ struct State {
     std::condition_variable wake;
     std::deque<std::shared_ptr<Shot>> done; ///< (m) for the comparing thread
     bool thread{};
+    std::size_t dumped_sections{}; ///< the comparing thread
 };
 State& S() {
     static State* s = [] {
@@ -168,8 +169,14 @@ void CompareMain() {
         const DepthDiff same = CompareDepth(image[1], image[0], Size, 1.f);
         r["n"] = shot->number, r["result"] = same.differing == 0 ? "equal" : "different", r["drawn_sections"] = ToJson(same);
         if (image.size() > 2) r[shot->control ? "control" : "whole_plan"] = ToJson(CompareDepth(image[2], image[0], Size, 1.f));
-        if (same.differing != 0 && s.dumps != 0) {
-            --s.dumps;
+        json where = json::array(); // (the first differing texels: alone or in a patch)
+        for (std::size_t i = 0; i < image[0].size() && where.size() < 24 && same.differing != 0; ++i) {
+            if (std::memcmp(&image[0][i], &image[1][i], 4) != 0) where.push_back({i % Size, i / Size, image[0][i], image[1][i]});
+        }
+        r["texels_x_y_game_ours"] = where;
+        const std::size_t sections = shot->drawings[0].schedule->pass.packets.size(); // (one dump per kind of view)
+        if (same.differing != 0 && s.dumps != 0 && sections != s.dumped_sections) {
+            --s.dumps, s.dumped_sections = sections;
             for (std::size_t i = 0; i < image.size(); ++i) {
                 const std::string name = fmt::format("{}/shot_{:03}_{}.f32", s.folder, shot->number, i == 0 ? "game" : i == 1 ? "ours" : shot->control ? "control" : "whole");
                 if (std::FILE* f = std::fopen(name.c_str(), "wb"); f != nullptr) {
@@ -241,7 +248,7 @@ u32 HashOf(State& s, u64 shader) { // (s.m held; guarded by the caller)
 }
 bool Same(const MaterialFact& a, const MaterialFact& b) {
     return a.surface_code == b.surface_code && a.surface_sub == b.surface_sub && a.flags == b.flags && a.word_d0 == b.word_d0 && a.own_word == b.own_word && a.texture == b.texture &&
-           a.constants.has_value() == b.constants.has_value() && (!a.constants || std::memcmp(a.constants->data(), b.constants->data(), sizeof *a.constants) == 0);
+           a.columns == b.columns && a.constants.has_value() == b.constants.has_value() && (!a.constants || std::memcmp(a.constants->data(), b.constants->data(), sizeof *a.constants) == 0);
 }
 bool Same(const ModelFact& a, const ModelFact& b) {
     return a.render_data == b.render_data && a.vertices == b.vertices && a.indices == b.indices && a.streams == b.streams;
@@ -367,6 +374,9 @@ std::string Compare(const std::shared_ptr<Shot>& shot, u32 view_type, u64 pass_b
     std::map<std::string, u32> strides; // (the element sizes a refusal may come from)
     for (const auto& [id, m] : v.models) ++strides[fmt::format("{} bytes % 32 = {}", m.vertices.stride, m.vertices.bytes % VertexBytes)];
     r["vertex_elements"] = strides;
+    json columns = json::array();
+    for (const auto& [id, m] : v.materials) if (m.own_vertex_program == program::OwnCells) columns.push_back(m.columns ? json(*m.columns) : json(nullptr));
+    r["cell_columns"] = columns;
     r["planned"] = plan.planned.size(), r["skipped"] = plan.skipped, r["blocked"] = blockers;
 
     // the game's draws found in the plan, and what each side would do with them

@@ -43,6 +43,7 @@ struct MaterialFact {
     u32 word_d0{};                              ///< + 0xd0: bit 0 the second uv set
     u32 own_word{};                             ///< its object + 0x48, word + 0x28: bit 0 an own depth program (0 without the object)
     std::optional<std::array<float, 40>> constants{}; ///< the 160 bytes of its constant buffer of this frame
+    std::optional<float> columns{};             ///< OwnCells: + 0x18 of its second constant buffer (vertex slot 3; absent: it has none)
     u64 texture{};                              ///< the view its alpha comes from (pixel slot 0)
     u32 own_vertex_program{};                   ///< INHERITED: the hash of its own program, learned from the game's draws (0: not seen yet)
     [[nodiscard]] bool Own() const { return (own_word & 1) != 0 || (flags & 0x100) != 0; }

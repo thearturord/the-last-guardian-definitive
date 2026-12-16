@@ -121,7 +121,7 @@ void Import(const View& v, Layer layer, Replayed& sc) {
         if (const auto it = own_program.find(id); it != own_program.end()) r.own_vertex_program = it->second;
         if (all) {
             r.constants.emplace().fill(0.5f);
-            if (r.own_vertex_program == program::OwnCells) (*r.constants)[6] = 4; // (the count is a constant the census does not have)
+            if (r.own_vertex_program == program::OwnCells) r.columns = 4; // (the count is a constant the census does not have)
         }
     }
     for (const auto& [id, o] : v.objs) {

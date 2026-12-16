@@ -136,9 +136,10 @@ void Alpha() {
     CHECK(c.floor == 0.25f && c.reference == 0.5f && c.dither && c.uv_transform == shared.uv_transform && !own(program::OwnC, 0x10)->At().alpha_test.dither);
     CHECK(own(program::OwnA, 0, [](Facts& x) { x.v.second_reference = Nan; })->Blocked() == Code::CutoutInputMissing);
     const auto cells = [&](float n) {
-        return own(program::OwnCells, 0, [=](Facts& x) { (*x.Mat().constants)[6] = n, x.Mesh().At(Stream::CellIds) = {0x70000, 1600, 16}, x.Mesh().At(Stream::CellTable) = {0x71000, 64, 4}; });
+        return own(program::OwnCells, 0, [=](Facts& x) { x.Mat().columns = n, x.Mesh().At(Stream::CellIds) = {0x70000, 1600, 16}, x.Mesh().At(Stream::CellTable) = {0x71000, 64, 4}; });
     };
     const auto four = cells(4);
+    CHECK(own(program::OwnCells, 0, [](Facts& x) { (*x.Mat().constants)[6] = 4, x.Mesh().At(Stream::CellIds) = {0x70000, 1600, 16}, x.Mesh().At(Stream::CellTable) = {0x71000, 64, 4}; })->Blocked() == Code::CutoutInputMissing); // (not the first buffer's)
     CHECK(four->At().variant == DepthVariant::CutoutCells && four->At().alpha_test.cells == 4 && four->scene.buffers.at(four->At().cell_ids).address == 0x70000 && four->scene.buffers.at(four->At().cell_table).address == 0x71000);
     CHECK(cells(1)->At().alpha_test.cells == 1 && cells(4096)->At().alpha_test.cells == 4096);
     for (const float n : {0.f, -4.f, 3.5f, 4097.f, Nan}) CHECK(cells(n)->Blocked() == Code::CutoutInputMissing);

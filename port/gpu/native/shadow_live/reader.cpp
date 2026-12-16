@@ -123,9 +123,16 @@ bool ReadMaterial(u64 material, MaterialFact& m) {
     const u64 index = R<u64>(object + 0x440);
     const u64 buffer = R<u64>(object + 0xc0 + (index & 0xffffffffu) * 0xb0);
     if (const u64 view = R<u64>(object + 0x450); view != 0) m.texture = R<u64>(view + 0x10);
-    if (buffer == 0) return true;
+    // the second buffer (vertex and pixel slot 3) exists when the index word's high half is set
+    const u64 second = (index >> 32) != 0 ? R<u64>(object + 0x2d0 + (index & 0xffffffffu) * 0xb0) : 0;
+    if (second != 0) {
+        const BufferFact s = DecodeBuffer(R<std::array<u32, 4>>(second + 0x60));
+        if (s.address != 0 && s.bytes >= 0x1c) m.columns = R<float>(s.address + 0x18);
+        if (DecodeBuffer(R<std::array<u32, 4>>(second + 0x60)) != s) return false;
+    }
+    if (buffer == 0) return R<u64>(object + 0x440) == index;
     const BufferFact b = DecodeBuffer(R<std::array<u32, 4>>(buffer + 0x60));
-    if (b.address == 0 || b.bytes < sizeof(float) * 40) return true;
+    if (b.address == 0 || b.bytes < sizeof(float) * 40) return R<u64>(object + 0x440) == index;
     m.constants = Floats<40>(b.address);
     const BufferFact again = DecodeBuffer(R<std::array<u32, 4>>(buffer + 0x60));
     return R<u64>(object + 0x440) == index && again == b;

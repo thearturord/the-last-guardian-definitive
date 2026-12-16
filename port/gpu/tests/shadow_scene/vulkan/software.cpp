@@ -97,7 +97,7 @@ void Setup(Machine& m) {
     vk::PhysicalDeviceDepthClipEnableFeaturesEXT clip{.depthClipEnable = true};
     vk::PhysicalDeviceVulkan13Features v13{.pNext = &clip, .shaderDemoteToHelperInvocation = true, .synchronization2 = true, .dynamicRendering = true};
     vk::PhysicalDeviceVulkan11Features v11{.pNext = &v13, .shaderDrawParameters = true};
-    const vk::PhysicalDeviceFeatures2 features{.pNext = &v11, .features = {.depthClamp = true}};
+    const vk::PhysicalDeviceFeatures2 features{.pNext = &v11, .features = {.sampleRateShading = true, .depthClamp = true}};
     m.device = Vk(m.gpu.createDevice({.pNext = &features, .queueCreateInfoCount = 1, .pQueueCreateInfos = &q, .enabledExtensionCount = ext.size(), .ppEnabledExtensionNames = ext.data()}));
     VULKAN_HPP_DEFAULT_DISPATCHER.init(m.device);
     m.queue = m.device.getQueue(0, 0), m.pool = Vk(m.device.createCommandPool({.queueFamilyIndex = 0}));
@@ -315,7 +315,7 @@ void Cutouts(Machine& m) {
     {
         ViewFacts v = Empty();
         MaterialFact& x = v.materials[2];
-        x.flags |= 2, x.own_word = 1, x.own_vertex_program = program::OwnCells, (*x.constants)[6] = 4;
+        x.flags |= 2, x.own_word = 1, x.own_vertex_program = program::OwnCells, x.columns = 4;
         const std::vector<float> table{0.1f, 0.3f, 0.6f, 0.9f};
         std::vector<std::array<float, 4>> ids;
         auto by_hand = s;

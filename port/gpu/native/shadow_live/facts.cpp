@@ -14,7 +14,7 @@ DepthState MeasuredDepthState() {
 }
 
 namespace {
-/// Material constants: + 0x10 scale xy, + 0x18 offset xy (the cell program: + 0x18 the number of columns), + 0x34 the alpha reference
+/// Material constants: + 0x10 scale xy, + 0x18 offset xy, + 0x34 the alpha reference (the cell program's number of columns is in the second buffer)
 MaterialRec Convert(const MaterialFact& m, const ViewFacts& v, Key texture) {
     constexpr float unknown = std::numeric_limits<float>::quiet_NaN();
     const auto c = [&](u32 byte) { return m.constants ? (*m.constants)[byte / 4] : unknown; };
@@ -40,7 +40,7 @@ MaterialRec Convert(const MaterialFact& m, const ViewFacts& v, Key texture) {
     case program::OwnA:
     case program::OwnB: r.program = VertexProgram::SharedDepth, a.uv_transform = {1, 1, 0, 0}; break;
     case program::OwnCells: {
-        const float n = c(0x18);
+        const float n = m.columns.value_or(unknown);
         // (a count that is no whole number of columns is a misread or an unknown use: refused as missing)
         const bool whole = Finite(n) && n >= 1.f && n <= 4096.f && n == std::floor(n);
         r.program = VertexProgram::SharedDepth, a.cells = whole ? static_cast<u32>(n) : 1;
