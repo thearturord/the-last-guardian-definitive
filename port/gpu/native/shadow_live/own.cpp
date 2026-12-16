@@ -792,7 +792,7 @@ bool On() {
 }
 bool CheckOn() {
     static const bool on = On() && std::string_view{std::getenv("TLG_SHADOW_OWN")} == "check";
-    return on;
+    return on && !Core::C8::Verify::Paused();
 }
 bool Live() {
     return On() && g_live.load(std::memory_order_relaxed);
@@ -1070,7 +1070,7 @@ json Report() {
                           {"draws_left_out", s.draws_left_out.load()}, {"group_buffers_moved", s.groups_moved.load()}}},
             {"first_unwatched", unwatched}, {"check_of_taken_views", {{"preparation_completed_behind_our_plan", s.completed_for_check.load()}, {"wanted_but_not_completed", s.checks_missed.load()}}},
             {"still", {{"holds", still.holds}, {"sections", still.members}, {"triangles", still.indices / 3}, {"layers_made", still.made}, {"lost_members", still.lost_members}, {"grown", still.grown}, {"forgotten", still.forgotten}, {"too_small", still.too_small}, {"asked_to_join", {{"joined", s.joined.load()}, {"kept_out", s.kept_out.load()}, {"not_there", s.unwatchable[0].load()}, {"a_texture", s.unwatchable[1].load()}, {"in_place_no_engine_buffer", s.unwatchable[2].load()}, {"in_place", s.unwatchable[3].load()}, {"written_by_the_gpu", s.unwatchable[4].load()}}},
-                       {"copied", s.layer.n.copied.load()}, {"drawn_into_it", s.layer.n.made.load()}, {"drawn_only", s.layer.n.drawn.load()}, {"contents_changed", s.layer.n.rewritten.load()}, {"members_sent_away", s.layer.n.rejected.load()},
+                       {"copied", s.layer.n.copied.load()}, {"drawn_into_it", s.layer.n.made.load()}, {"drawn_only", s.layer.n.drawn.load()}, {"contents_changed", s.layer.n.rewritten.load()}, {"reads_changed", {{"another_object", s.layer.n.other_object.load()}, {"moved", s.layer.n.moved.load()}, {"buffer_written", s.layer.n.written_buffer.load()}, {"texture_written", s.layer.n.written_texture.load()}}}, {"members_sent_away", s.layer.n.rejected.load()},
                        {"unannounced_writes", s.layer.n.unannounced.load()}}},
             {"gpu_us", {{"the_games_slot_0", s.gpu[GameSlot0].Mean()}, {"the_games_second_light", s.gpu[GameSecondLight].Mean()}, {"ours_whole", s.gpu[OursWhole].Mean()}, {"ours_copy", s.gpu[OursCopy].Mean()}, {"ours_rest_after_copy", s.gpu[OursCopyRest].Mean()},
                         {"ours_layer_drawn", s.gpu[OursMake].Mean()}, {"ours_rest_after_layer", s.gpu[OursMakeRest].Mean()}}}, {"still_prepared_objects_per_taken_view", s.taken != 0 ? static_cast<double>(s.still_prepared) / static_cast<double>(s.taken) : 0.0},

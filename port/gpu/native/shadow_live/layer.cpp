@@ -89,6 +89,7 @@ shadow::LayerBook::Use Layer::Decide(u64 serial, u64 number, u64 label, const Dr
             const auto &was = held_[i], &is = now_[i];
             if (!is.there || !is.watchable || is.id != was.id || is.handle != was.handle || is.offset != was.offset || is.stamp > since) {
                 which.push_back(i);
+                (!is.there || is.id != was.id ? n.other_object : !is.watchable || is.handle != was.handle || is.offset != was.offset ? n.moved : asks_[i].view != 0 ? n.written_texture : n.written_buffer).fetch_add(1, std::memory_order_relaxed);
             } else if (std::any_of(writes.begin(), writes.end(), [&](const auto& w) { return w.first == making_ && w.second == is.handle; })) {
                 which.push_back(i), silent = true; // (recorded behind the fill, and nobody had announced it)
             }

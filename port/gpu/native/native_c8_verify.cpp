@@ -88,7 +88,11 @@ u64 Frame() {
 }
 /// The frame's role. Downstream: phase 0 of each period. Final image: phases 2 and 3 (a pair of consecutive frames).
 enum class Role : u8 { None, Downstream, FinalFirst, FinalSecond };
+std::atomic<bool> g_paused{false};
 Role RoleOf(u64 frame) {
+    if (g_paused.load(std::memory_order_relaxed)) {
+        return Role::None;
+    }
     const Config& c = Cfg();
     const u64 phase = frame % c.every;
     if (c.downstream && phase == 0) {
@@ -853,6 +857,12 @@ bool WantSlot(u32 slot) {
     }
     RegisterEndpoint();
     return RoleOf(Frame()) != Role::None;
+}
+void SetPaused(bool paused) {
+    g_paused.store(paused, std::memory_order_relaxed);
+}
+bool Paused() {
+    return g_paused.load(std::memory_order_relaxed);
 }
 bool WantSlotWithin(u32 frames) {
     if (!Cfg().downstream && !Cfg().final_image) {

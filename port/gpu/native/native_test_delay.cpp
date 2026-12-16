@@ -2,6 +2,7 @@
 // Sensitivity test switches: see native_test_delay.h. Test only, all off unless set.
 
 #include "native/native_c8.h"
+#include "native/native_c8_verify.h"
 #include "native/shadow_live/own.h"
 #include "native/native_test_delay.h"
 #include "native/native_frame.h"
@@ -611,6 +612,9 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     }
     if (const auto it = p.find("shadow_parts"); it != p.end()) { // 1 the game leaves the view's preparation out, 2 hidden sections are left out
         Core::ShadowOwn::SetParts(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)));
+    }
+    if (const auto it = p.find("shadow_check"); it != p.end()) { // 0: the check mode of the launch rests
+        Core::C8::Verify::SetPaused(it->second == "0");
     }
     if (const auto it = p.find("shadow_fault"); it != p.end()) { // tests: what is made to fail (shadow_live/own.h)
         Core::ShadowOwn::SetFaults(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)));

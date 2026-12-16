@@ -144,7 +144,10 @@ ModelFact ReadModel(u64 model) {
     m.vertices = View(R<u64>(R<u64>(R<u64>(inner + 0x48) + 0x38) + 0x28));
     if (const u64 holder = R<u64>(inner + 0x50); holder != 0) {
         if (const u64 view = R<u64>(R<u64>(holder + 0x38) + 0x20); view != 0) {
-            m.indices = {u64{R<u32>(view + 0x64) & 0xffu} << 32 | (R<u32>(view + 0x60) & 0xfffffffeu), u64{R<u32>(view + 0x68)} * 2, 2};
+            const u64 size = R<u32>(view + 0x180), most = u64{R<u32>(view + 0x68)} * 2; // (the buffer object's own size, as the port binds it)
+            // (+ 0x68 is in bytes, live own12: 5,112 for sections of 960 and 1,596 indices. Read as a count it made a range twice the buffer, which no
+            // buffer of the engine's holds: the indices were then read in place, not from the copy the game's path draws from)
+            m.indices = {u64{R<u32>(view + 0x64) & 0xffu} << 32 | (R<u32>(view + 0x60) & 0xfffffffeu), size != 0 ? std::min(size, most) : most, 2};
         }
     }
     const u64 none = R<u64>(R<u64>(R<u64>(Global(App)) + 0x38) + 0x20), entries = R<u64>(inner + 0x60); // (the default object fills a hole)

@@ -72,7 +72,7 @@ public:
     /// The planner: sections whose bytes change again and again
     [[nodiscard]] std::vector<u64> TakeRejected();
     void Forget() { forget_.store(true, std::memory_order_relaxed); }
-    struct Counts { std::atomic<u64> copied{0}, made{0}, drawn{0}, rewritten{0}, unannounced{0}, rejected{0}; };
+    struct Counts { std::atomic<u64> copied{0}, made{0}, drawn{0}, rewritten{0}, unannounced{0}, rejected{0}, other_object{0}, moved{0}, written_buffer{0}, written_texture{0}; }; ///< the last four: reads that had changed, by cause
     Counts n;
 
 private:
