@@ -122,9 +122,19 @@ json MaterialFacts(u64 m) {
     }
     return j;
 }
-/// The translation cache's name of a shader object's program (object + 0xb8: code address; the hash in the footer after the code), 0 when not found
+/// The translation cache's name of a shader object's program (object + 0xb8: the code's byte address, as ShaderClassCompile reads it; the hash in the footer
+/// after the code, found as VkbAmdGpu::SearchBinaryInfo does), 0 when not found
 u64 ShaderHash(u64 object) {
-    const u64 code = R<u64>(object + 0xb8) << 8;
+    const u64 code = R<u64>(object + 0xb8);
+    if (code == 0 || (code & 3) != 0) {
+        return 0;
+    }
+    if (R<u32>(code) == 0xBEEB03FF) {
+        const u64 at = code + (u64{R<u32>(code + 4)} + 1) * 8;
+        if (R<u32>(at) == 0x5362724f && (R<u32>(at + 4) & 0xffffff) == 0x726468) {
+            return R<u64>(at + 16);
+        }
+    }
     for (u32 i = 0; i < 16384; ++i) {
         if (R<u32>(code + 4ull * i) == 0x5362724f && (R<u32>(code + 4ull * i + 4) & 0xffffff) == 0x726468) { // "OrbShdr"
             return R<u64>(code + 4ull * i + 16);
@@ -332,32 +342,41 @@ void NoteCull(u64 scene) {
             if (full) {
                 o.full_views.fetch_add(1, std::memory_order_relaxed);
                 j["full"] = true;
-                json occ = json::array();
-                const u64 recs = R<u64>(w + 0x160);
-                for (u32 r = 0; r < nocc && r < 64; ++r) {
-                    const u64 rec = recs + 0x38ull * r;
-                    json one;
-                    const u32 np = R<u32>(rec + 8);
-                    one["planes"] = Floats(R<u64>(rec), 4 * std::min(np, 32u));
-                    json open = json::array();
-                    for (u32 si = 0, ns = R<u32>(rec + 0x20); si < ns && si < 32; ++si) {
-                        const u64 sub = R<u64>(rec + 0x18) + 0x20ull * si;
-                        open.push_back(Floats(R<u64>(sub), 4 * std::min(R<u32>(sub + 8), 32u)));
-                    }
-                    one["open"] = std::move(open);
-                    occ.push_back(std::move(one));
-                }
-                j["occ"] = std::move(occ);
-                json objs = json::array();
-                const u64 list = R<u64>(scene + 0x88);
-                for (u32 i = 0; i < cat0; ++i) {
-                    objs.push_back(ObjectFacts(R<u64>(list + 8ull * i), extra));
-                }
-                j["objs"] = std::move(objs);
             }
         });
         if (skip) {
             continue;
+        }
+        if (ok && call_full) { // (every occluder and object under its own guard: one bad read costs that one, and it is marked)
+            json occ = json::array();
+            for (u32 r = 0, nocc = j["nocc"].get<u32>(); r < nocc && r < 256; ++r) {
+                json one;
+                if (!Guarded([&] {
+                        const u64 rec = R<u64>(w + 0x160) + 0x38ull * r;
+                        const u32 np = R<u32>(rec + 8), ns = R<u32>(rec + 0x20);
+                        one["np"] = np, one["ns"] = ns;
+                        one["planes"] = Floats(R<u64>(rec), 4 * std::min(np, 64u));
+                        json open = json::array();
+                        for (u32 si = 0; si < ns && si < 64; ++si) {
+                            const u64 sub = R<u64>(rec + 0x18) + 0x20ull * si;
+                            open.push_back(Floats(R<u64>(sub), 4 * std::min(R<u32>(sub + 8), 64u)));
+                        }
+                        one["open"] = std::move(open);
+                    })) {
+                    one["fault"] = true;
+                }
+                occ.push_back(std::move(one));
+            }
+            j["occ"] = std::move(occ);
+            json objs = json::array();
+            for (u32 i = 0, cat0 = j["cat0"].get<u32>(); i < cat0; ++i) {
+                json one;
+                if (!Guarded([&] { one = ObjectFacts(R<u64>(R<u64>(scene + 0x88) + 8ull * i), extra); })) {
+                    one = json{{"fault", true}, {"i", i}};
+                }
+                objs.push_back(std::move(one));
+            }
+            j["objs"] = std::move(objs);
         }
         if (!ok) {
             Line(o.cull, json{{"t", "fault"}, {"view", w}});
@@ -404,28 +423,34 @@ void NoteSpot(u32 view, u32 slot, u32 coverage_kind, u32 view_type, u64 desc, co
     json j;
     json extra = json::array();
     std::scoped_lock lock{o.mutex};
-    const bool ok = Guarded([&] {
+    const char* at = ""; // what was being read when a draw's capture faulted
+    {
         j["t"] = "spot";
         j["seq"] = o.seq.fetch_add(1, std::memory_order_relaxed);
         j["pass"] = o.spot_passes.fetch_add(1, std::memory_order_relaxed);
         j["ns"] = Now();
         j["view"] = view, j["slot"] = slot, j["cov"] = coverage_kind, j["vt"] = view_type, j["desc"] = desc;
         json ds = json::array();
+        std::vector<u64> new_shaders;
         for (const Draw& d : draws) {
+            json x;
+            const bool draw_ok = Guarded([&] { // (per draw: one bad read costs that one, and it is marked)
+            at = "draw";
             const u64 obj = d.batch != 0 ? R<u64>(d.batch + 0x70) : 0;
             const u64 e = d.record != 0 ? R<u64>(d.record + 0x28) : 0;
-            json x = {{"k", d.kind}, {"obj", obj}, {"e", e}, {"mat", d.material}, {"fx", reinterpret_cast<u64>(d.fixed)}, {"vs", d.vs}, {"ps", d.ps},
+            x = {{"k", d.kind}, {"obj", obj}, {"e", e}, {"mat", d.material}, {"fx", reinterpret_cast<u64>(d.fixed)}, {"vs", d.vs}, {"ps", d.ps},
                       {"ix", d.index_view}, {"ixf", d.index_format}, {"ixt", d.index_type}, {"tri", d.triangles}};
             if (d.kind == 2) {
+                at = "group";
                 x["args"] = d.args, x["aoff"] = d.args_offset;
-                const u64 node = R<u64>(d.batch + 0x38);
+                const u64 node = d.batch != 0 ? R<u64>(d.batch + 0x38) : 0;
                 const u64 inner = node != 0 ? R<u64>(node + 8) : 0;
                 const u64 go = inner != 0 ? R<u64>(inner + 0x38) : 0;
                 x["go"] = go;
                 if (go != 0) {
                     const u64 g28 = R<u64>(go + 0x28);
                     x["go_inst"] = g28 != 0 ? R<u32>(g28 + 0x48) : 0u;
-                    if (!d.group_data.empty() && o.group_seen.insert(go).second && o.group_seen.size() <= 16) {
+                    if (!d.group_data.empty() && o.group_seen.insert(go).second && o.group_seen.size() <= 128) {
                         extra.push_back(json{{"t", "group"}, {"go", go}, {"bytes", Hex(d.group_data.data(), d.group_data.size())}, {"views", R<u32>(go + 0xe0)}});
                         // the group's shader resource views (instance data): descriptor words and the first bytes they name
                         const u64 arr = R<u64>(go + 0xd8);
@@ -444,6 +469,7 @@ void NoteSpot(u32 view, u32 slot, u32 coverage_kind, u32 view_type, u64 desc, co
             } else {
                 x["n"] = d.count, x["first"] = d.first;
             }
+            at = "srv";
             json srv = json::array();
             for (const auto& [s, obj_v] : d.srv0) {
                 srv.push_back(json::array({s, obj_v}));
@@ -493,19 +519,38 @@ void NoteSpot(u32 view, u32 slot, u32 coverage_kind, u32 view_type, u64 desc, co
                                      {"sc", json::array({sc.offset.x, sc.offset.y, sc.extent.width, sc.extent.height})},
                                      {"xf", json::array({f.transform.x_offset, f.transform.x_scale, f.transform.y_offset, f.transform.y_scale})}});
             }
-            for (const u64 sh : {d.vs, d.ps}) {
-                if (sh != 0 && o.shader_seen.insert(sh).second) {
-                    extra.push_back(json{{"t", "shader"}, {"obj", sh}, {"cls", Rel(R<u64>(sh))}, {"head", Hex(reinterpret_cast<const void*>(sh), 0x40)}, {"hash", ShaderHash(sh)}});
+            at = "material";
+            NoteMaterial(d.material, extra);
+            });
+            if (!draw_ok) {
+                x["fault"] = at;
+                if (!x.contains("vs")) {
+                    x["k"] = d.kind, x["mat"] = d.material, x["vs"] = d.vs, x["ps"] = d.ps;
                 }
             }
-            NoteMaterial(d.material, extra);
+            for (const u64 sh : {d.vs, d.ps}) {
+                if (sh != 0 && o.shader_seen.insert(sh).second) {
+                    new_shaders.push_back(sh);
+                }
+            }
             ds.push_back(std::move(x));
         }
         j["draws"] = std::move(ds);
-    });
-    if (!ok) {
-        Line(o.spot, json{{"t", "fault"}, {"view", view}});
-        return;
+        for (const u64 sh : new_shaders) {
+            json s = {{"t", "shader"}, {"obj", sh}};
+            if (!Guarded([&] {
+                    s["cls"] = Rel(R<u64>(sh));
+                    s["head"] = Hex(reinterpret_cast<const void*>(sh), 0x40);
+                    s["program"] = R<u64>(sh + 0xb8) >> 8; // (as /stats shader_names lists it)
+                })) {
+                s["fault"] = "object";
+            } else if (u64 hash = 0; Guarded([&] { hash = ShaderHash(sh); })) {
+                s["hash"] = hash;
+            } else {
+                s["fault"] = "code";
+            }
+            extra.push_back(std::move(s));
+        }
     }
     for (const auto& e : extra) {
         Line(o.spot, e);
