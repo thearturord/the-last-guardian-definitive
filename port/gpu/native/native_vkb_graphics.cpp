@@ -6673,13 +6673,20 @@ thread_local std::vector<u8> t_reuse_cat;
 std::array<std::atomic<u64>, 10> c_reuse_miss_by{};          ///< misses whose last same-shape identity differs first in this category
 std::array<std::atomic<u64>, 10> c_reuse_miss_object_same{}; ///< of those: the same object pointer with another id / generation
 std::atomic<u64> c_reuse_miss_new_shape{0};
-void ReuseIdentity(const DrawDesc& d, std::vector<u64>& w) {
+std::atomic<u64> c_reuse_id_lean_checked{0}, c_reuse_id_lean_mismatch{0}, c_port_distinct_refs{0}, c_port_units_closed{0};
+bool ReuseIdLean() { // rev 3.2 B (TLG_C8_REUSE_ID_LEAN=1): the identity without the miss-attribution categories (recomputed with them on a miss only)
+    static const bool on = [] { const char* e = std::getenv("TLG_C8_REUSE_ID_LEAN"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+void ReuseIdentity(const DrawDesc& d, std::vector<u64>& w, bool cats = true) {
     w.clear();
     t_reuse_cat.clear();
     u8 cat = 0;
     const auto push = [&](u64 x) {
         w.push_back(x);
-        t_reuse_cat.push_back(cat);
+        if (cats) {
+            t_reuse_cat.push_back(cat);
+        }
     };
     const auto ref = [&](const ObjectRef& r) { push(r.object), push(r.id ^ (u64{r.pointer_gen} << 48)); };
     push(u64{d.kind} | u64{d.rtv_count} << 8 | u64{d.vertex_count} << 16 | u64{d.index.format} << 24 | u64{d.index.type} << 40 | u64{d.args_offset & 3} << 48);
@@ -6754,12 +6761,17 @@ nlohmann::json PortReuseReport() {
                  j["new_shape"] = c_reuse_miss_new_shape.load();
                  return j;
              }()},
+            {"id_lean", {{"on", ReuseIdLean()}, {"checked_on_misses", v(c_reuse_id_lean_checked)}, {"word_mismatch_must_be_0", v(c_reuse_id_lean_mismatch)}}},
+            {"distinct_refs_per_resolver_unit", v(c_port_units_closed) ? static_cast<double>(v(c_port_distinct_refs)) / static_cast<double>(v(c_port_units_closed)) : 0.0},
+            {"sizeof_slot_binding", sizeof(SlotBinding)}, {"sizeof_draw_desc", sizeof(DrawDesc)},
             {"ms_identity", static_cast<double>(v(c_reuse_ticks[0])) * TscNsPerTick() / 1e6}, {"ms_lookup", static_cast<double>(v(c_reuse_ticks[1])) * TscNsPerTick() / 1e6},
             {"ms_validate", static_cast<double>(v(c_reuse_ticks[2])) * TscNsPerTick() / 1e6}, {"ms_insert", static_cast<double>(v(c_reuse_ticks[3])) * TscNsPerTick() / 1e6}};
 }
 PortResolver::PortResolver() : unit_(std::make_shared<PortUnit>()) {}
 PortResolver::~PortResolver() { // r3g14: this unit's counters and this thread's sub-counters, once
     c_port_resolved.fetch_add(unit_->resolved, std::memory_order_relaxed);
+    c_port_distinct_refs.fetch_add(unit_->ref_count, std::memory_order_relaxed); // rev 3.2 B: distinct references per resolver unit
+    c_port_units_closed.fetch_add(1, std::memory_order_relaxed);
     c_port_variant_hits.fetch_add(unit_->variant_hits, std::memory_order_relaxed);
     if (t_rt_draws == 0) {
         return;
@@ -6909,7 +6921,7 @@ bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
     u64 rhash = 0;
     if (PortReuseOn()) {
         u64 ta = Tsc();
-        ReuseIdentity(desc, rid);
+        ReuseIdentity(desc, rid, !ReuseIdLean());
         rhash = ReuseHash(rid);
         c_reuse_ticks[0].fetch_add(Tsc() - ta, std::memory_order_relaxed);
         ta = Tsc();
@@ -6986,6 +6998,14 @@ bool PortResolver::Resolve(DrawDesc& desc, NativeWhy* why_out) {
             return true;
         }
         c_reuse_misses.fetch_add(1, std::memory_order_relaxed);
+        if (ReuseIdLean()) { // (the categories for the attribution below; the words must be the same)
+            thread_local std::vector<u64> rid_cats;
+            ReuseIdentity(desc, rid_cats, true);
+            c_reuse_id_lean_checked.fetch_add(1, std::memory_order_relaxed);
+            if (rid_cats != rid) {
+                c_reuse_id_lean_mismatch.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
         { // miss attribution: the last identity of the same shape (word count and categories) and the category of the first word that differs
             u64 shape = 0xcbf29ce484222325ull ^ rid.size();
             for (const u8 c : t_reuse_cat) {

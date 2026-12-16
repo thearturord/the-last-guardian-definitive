@@ -14226,6 +14226,119 @@ void SpotViewResolve(Core::C8::View::ViewPlan& plan) {
                                      std::memory_order_relaxed);
     }
 }
+// ------------------------------------------------------------------------------------------- rev 3.2 B: recipe simulation (measurement only)
+// TLG_C8_RECIPE_SIM=1 (diagnostic, default off; output unchanged): per caster, the recipe key the design names (draw kind; per binding in order stage, kind,
+// slot, producer class, constant source class) compared with the previous unit this worker built: the same ordinal first, then the same exact layout
+// elsewhere in it. For compatible draws: how many bindings name another object (pointer, id or generation) or another block than there.
+struct RecipeSim {
+    std::atomic<u64> units{0}, units_with_prev{0}, draws{0}, same_ordinal{0}, elsewhere{0}, no_match{0}, no_match_count{0}, no_match_layout{0},
+        bindings{0}, bindings_matched{0}, object_changed{0}, block_changed{0}, kind_changed{0}, ns{0}, caster_count_changed{0}, frame_gap_sum{0};
+};
+RecipeSim& RSIM() {
+    static RecipeSim r;
+    return r;
+}
+bool RecipeSimOn() {
+    static const bool on = [] { const char* e = std::getenv("TLG_C8_RECIPE_SIM"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+void SpotRecipeSimulate(const Core::C8::View::SpotViewInput& in) {
+    namespace CV = Core::C8::View;
+    if (!RecipeSimOn()) {
+        return;
+    }
+    RecipeSim& rs = RSIM();
+    const auto t0 = std::chrono::steady_clock::now();
+    struct Prev {
+        std::vector<std::vector<u64>> layout, values; // per caster: layout words; per binding (object, id ^ gen << 40, block)
+        std::unordered_map<u64, std::vector<u32>> by_hash;
+        u64 frame{};
+        bool valid{};
+    };
+    thread_local Prev prev;
+    Prev cur;
+    cur.layout.resize(in.casters.size()), cur.values.resize(in.casters.size());
+    for (u32 i = 0; i < in.casters.size(); ++i) {
+        const CV::SpotCaster& c = in.casters[i];
+        auto& lw = cur.layout[i];
+        auto& vw = cur.values[i];
+        lw.push_back(u64{c.kind} | u64{c.bindings.size()} << 8);
+        for (const CV::Binding& b : c.bindings) {
+            const u64 cls = b.kind != 3 || b.block == CV::NoBlock ? 0 : (b.block < in.constants.size() && in.constants[b.block].shared != nullptr ? 2 : 1);
+            lw.push_back(u64{b.stage} | u64{b.kind} << 8 | u64{b.slot} << 16 | u64{static_cast<u8>(b.producer)} << 24 | cls << 32);
+            vw.push_back(b.object.object), vw.push_back(b.object.id ^ (u64{b.object.pointer_gen} << 40)), vw.push_back(b.block);
+        }
+        u64 h = 0xcbf29ce484222325ull;
+        for (const u64 x : lw) {
+            h = (h ^ x) * 0x100000001b3ull;
+        }
+        cur.by_hash[h].push_back(i);
+    }
+    cur.frame = in.version.frame;
+    rs.units.fetch_add(1, std::memory_order_relaxed);
+    if (prev.valid) {
+        rs.units_with_prev.fetch_add(1, std::memory_order_relaxed);
+        rs.frame_gap_sum.fetch_add(cur.frame - std::min(cur.frame, prev.frame), std::memory_order_relaxed);
+        rs.caster_count_changed.fetch_add(prev.layout.size() != cur.layout.size() ? 1 : 0, std::memory_order_relaxed);
+        for (u32 i = 0; i < cur.layout.size(); ++i) {
+            rs.draws.fetch_add(1, std::memory_order_relaxed);
+            const u64 nb = cur.values[i].size() / 3;
+            rs.bindings.fetch_add(nb, std::memory_order_relaxed);
+            u32 match = ~0u;
+            if (i < prev.layout.size() && prev.layout[i] == cur.layout[i]) {
+                match = i;
+                rs.same_ordinal.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                u64 h = 0xcbf29ce484222325ull;
+                for (const u64 x : cur.layout[i]) {
+                    h = (h ^ x) * 0x100000001b3ull;
+                }
+                if (const auto it = prev.by_hash.find(h); it != prev.by_hash.end()) {
+                    for (const u32 j : it->second) {
+                        if (prev.layout[j] == cur.layout[i]) { // (exact structural compare: a hash alone is not a match)
+                            match = j;
+                            break;
+                        }
+                    }
+                }
+                if (match != ~0u) {
+                    rs.elsewhere.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    rs.no_match.fetch_add(1, std::memory_order_relaxed);
+                    const bool same_count = i < prev.layout.size() && prev.layout[i][0] == cur.layout[i][0];
+                    (same_count ? rs.no_match_layout : rs.no_match_count).fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            if (match != ~0u) {
+                rs.bindings_matched.fetch_add(nb, std::memory_order_relaxed);
+                const auto& a = prev.values[match];
+                const auto& b = cur.values[i];
+                for (u64 k = 0; k < nb; ++k) {
+                    if (a[3 * k] != b[3 * k] || a[3 * k + 1] != b[3 * k + 1]) {
+                        rs.object_changed.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if (a[3 * k + 2] != b[3 * k + 2]) {
+                        rs.block_changed.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+        }
+    }
+    cur.valid = true;
+    prev = std::move(cur);
+    rs.ns.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
+                    std::memory_order_relaxed);
+}
+nlohmann::json RecipeSimReport() {
+    RecipeSim& r = RSIM();
+    const auto v = [](const std::atomic<u64>& a) { return a.load(std::memory_order_relaxed); };
+    return {{"on", RecipeSimOn()}, {"units", v(r.units)}, {"units_with_prev", v(r.units_with_prev)}, {"draws", v(r.draws)}, {"same_ordinal", v(r.same_ordinal)},
+            {"elsewhere", v(r.elsewhere)}, {"no_match", v(r.no_match)}, {"no_match_binding_count_or_kind", v(r.no_match_count)}, {"no_match_layout", v(r.no_match_layout)},
+            {"bindings", v(r.bindings)}, {"bindings_in_matched_draws", v(r.bindings_matched)}, {"matched_bindings_object_changed", v(r.object_changed)},
+            {"matched_bindings_block_changed", v(r.block_changed)}, {"caster_count_changed_units", v(r.caster_count_changed)},
+            {"mean_frame_gap", v(r.units_with_prev) ? static_cast<double>(v(r.frame_gap_sum)) / static_cast<double>(v(r.units_with_prev)) : 0.0},
+            {"diagnostic_ns_total", v(r.ns)}};
+}
 /// `resolve`: the port handles right after the build (the pilot, before Declare). Verify / outcheck resolve after their legacy reference run (r3p13): the
 /// resolver's time (6.9 ms a unit in ph1) before the reference let the live material ring advance under it (ph1ver: material_n1 294 draws, was 4-16).
 std::shared_ptr<Core::C8::View::ViewPlan> SpotViewBuild(const ParTask& task, bool resolve = true) {
@@ -14249,6 +14362,7 @@ std::shared_ptr<Core::C8::View::ViewPlan> SpotViewBuild(const ParTask& task, boo
     if (resolve) {
         SpotViewResolve(*vplan);
     }
+    SpotRecipeSimulate(*task.view_input);
     return vplan;
 }
 /// (r3p9) Pilot, on the worker that took the task: build, then declare to the graph (the plan and its accesses exist before any recording, as before;
@@ -15558,7 +15672,7 @@ nlohmann::json SpotViewBenchSection() {
                            {"admit_refused", v(sv.admit_refused)}, {"not_ready", v(sv.not_ready)}, {"fallback_legacy", v(sv.fallback_legacy)}}},
             {"guest_reads", v(sv.builder_guest_reads) + v(sv.recorder_guest_reads)},
             // (r3p9) the plan's build and declaration moved to the worker: their cost there (the bench phases kick_build / kick_declare stay 0)
-            {"worker", {{"split_resolves", v(sv.split_resolves)}, {"builds", v(sv.worker_builds)}, {"build_ns", v(sv.worker_build_ns)}, {"declare_ns", v(sv.worker_declare_ns)},
+            {"recipe_sim", RecipeSimReport()}, {"worker", {{"split_resolves", v(sv.split_resolves)}, {"builds", v(sv.worker_builds)}, {"build_ns", v(sv.worker_build_ns)}, {"declare_ns", v(sv.worker_declare_ns)},
                         {"requeued_to_chosen", v(sv.requeued_to_chosen)}, {"declared_and_kept", v(sv.declare_self_preferred)}}},
             {"cost", Core::C8::View::Report()["cost"]},
             {"port_handles", [&] {
