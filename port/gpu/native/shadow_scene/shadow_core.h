@@ -52,7 +52,7 @@ enum class Code : u8 {
     NoTarget, TargetMismatch, MissingProducer, PendingWriter, StorageRenamedWithoutLease, RangeOutOfLease, AliasConflict,
     AtlasOverlap, Cycle, MissingWriter,
     // record
-    Cancelled, AlreadyCommitted,
+    NotRecorded, Cancelled, AlreadyCommitted, SinkRefused,
     Count
 };
 const char* CodeName(Code c);

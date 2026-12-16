@@ -10,7 +10,7 @@ const char* CodeName(Code c) {
         "indirect_unimplemented", "instance_source_unimplemented", "unknown_material_mode", "invalid_range",
         "no_target", "target_mismatch", "missing_producer", "pending_writer", "storage_renamed_without_lease", "range_out_of_lease",
         "alias_conflict", "atlas_overlap", "cycle", "missing_writer",
-        "cancelled", "already_committed"};
+        "not_recorded", "cancelled", "already_committed", "sink_refused"};
     static_assert(std::size(names) == static_cast<std::size_t>(Code::Count));
     return c < Code::Count ? names[static_cast<std::size_t>(c)] : "?";
 }

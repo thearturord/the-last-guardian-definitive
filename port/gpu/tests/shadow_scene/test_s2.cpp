@@ -132,6 +132,16 @@ void Graph() {
         CHECK(s->uses[1].resource == c.w.vb && s->uses[1].bytes == 65536 && !s->uses[1].write);
         CHECK(s->uses[2].resource == c.w.atlas && s->uses[2].write && s->uses[2].bytes == 2048ull * 2048 * 4);
     }
+    {
+        // index ranges by hand: [108, 132) and [120, 144) bytes overlap into [108, 144); [200, 206) stays apart
+        Compiled c;
+        c.pass.packets.push_back(c.pass.packets[0]);
+        c.pass.packets[0].first_index = 54, c.pass.packets[0].index_count = 12;
+        c.pass.packets[1].first_index = 100, c.pass.packets[1].index_count = 3;
+        c.pass.packets[2].first_index = 60, c.pass.packets[2].index_count = 12;
+        const Schedule s = Ok(Compile(c.pass, c.table, c.opt));
+        CHECK(s->uses.size() == 4 && s->uses[0].offset == 108 && s->uses[0].bytes == 36 && s->uses[1].offset == 200 && s->uses[1].bytes == 6);
+    }
     const auto with = [](const std::function<void(Compiled&)>& edit) {
         Compiled c;
         edit(c);

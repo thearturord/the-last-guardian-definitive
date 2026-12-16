@@ -165,6 +165,13 @@ void OrderAndChanges() {
     const Selection sa = Ok(Select(a.Seal(), a.View())), sb = Ok(Select(b.Seal(), b.View()));
     CHECK(sa.casters == (std::vector<Key>{a1, a2, a3}) && sb.casters == (std::vector<Key>{b1, b2, b3}));
     CHECK(sa.d2 == sb.d2);
+    // every axis counts in the distance: the same x and y, another z; the same x and z, another y
+    World axes;
+    InstanceRec deep = World::Object(axes.mesh, 1), high = deep;
+    deep.bounds = {{1, 0, 3}, {2, 1, 4}}, high.bounds = {{1, 2, 0}, {2, 3, 1}};
+    const Key kd = Ok(axes.store.Create(deep)), kh = Ok(axes.store.Create(high)), kn = axes.Add(1);
+    const Selection sx = Ok(Select(axes.Seal(), axes.View()));
+    CHECK(sx.casters == (std::vector<Key>{kn, kh, kd}) && sx.d2 == (std::vector<float>{2.75f, 8.75f, 14.75f})); // 1.5^2 + 0.5^2 + {0.5, 2.5, 3.5}^2 + ...
     World t;
     const Key t1 = t.Add(1), t2 = t.Add(1), t3 = t.Add(1);
     const Selection st = Ok(Select(t.Seal(), t.View()));
@@ -244,6 +251,12 @@ void Occluders() {
     r.occluders = vols;
     const Selection hidden = Ok(Select(s, r));
     CHECK(VerdictOf(hidden, behind) == Verdict::Occluded && VerdictOf(hidden, clear) == Verdict::Selected);
+    // by hand: x in [1.5, 2.5] straddles the volume's x = 2 plane: only a box wholly inside the volume is hidden
+    World part;
+    const Key straddles = part.Add(1.5f);
+    ViewRequest rp = part.View();
+    rp.occluders = vols;
+    CHECK(VerdictOf(Ok(Select(part.Seal(), rp)), straddles) == Verdict::Selected);
     vols[0].openings = {{{{0, -1, 0}, 0.5f}, {{0, 1, 0}, -1.5f}}};
     const Selection seen = Ok(Select(s, r));
     CHECK(VerdictOf(seen, behind) == Verdict::Selected);

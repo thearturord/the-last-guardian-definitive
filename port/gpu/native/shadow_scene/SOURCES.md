@@ -15,6 +15,7 @@ the engine's code (checked there against the engine's own by its verify modes); 
 | Skin force-once bit is cleared by the engine when read | same | a side effect: reported, not performed |
 | Plane test: corner by the normal's sign, sum (y + x) + z, strict > | `OutsideAny` | contact is inside |
 | Frustum from the light's view-projection | `Planes` 127, `PlanesOurs` | the engine copies camera + 0x380 when there is a camera; equality with the derived planes is **unverified** |
+| object + 0xa0 is the instance group's owner | `BuildBatches` tail (head + 0x38), `ScanImpl` | so category 0 also holds the GPU-instanced casters |
 | Occluder volumes and openings | `CullRange` 955-993 | the volumes are still built by the engine (0x01d8fdc0) |
 | Distance of the box centre from the eye | `CullRange` 996-1004 | the engine's key is a host-dependent estimate |
 
@@ -37,6 +38,12 @@ returns equal, so its order of ties is unspecified. Depth of opaque casters does
 
 Owned difference: the engine skips primitives by occlusion query results of earlier frames (the visibility node, pass kind 3). Not consumed here: a hidden
 caster cannot change the nearest depth, so drawing it is correct and only costs time. A comparison must expect a superset.
+
+## What a live view also does (not done here, must not be lost at a cutover)
+
+- `BuildBatches` makes missing render objects (`MakeRenderObject`), allocates scene slots and fills per-object constants other passes may read.
+- The draw loop's E1-E3 effects (`SpotViewEffects`): triangle counts, use stamps, per-primitive variant stores. Skin bounds refresh and the force-once clear.
+- `ShadowAtlas` decompresses the depth after the pass; the light mask (0x01c6ed40) then reads rd + 0x4188 + 8 slot.
 
 ## Contradictions found in the notes
 
