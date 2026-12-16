@@ -59,20 +59,32 @@ void AlwaysTheWholeImage() {
     HiddenSections hidden{{.still = 3, .again = 25, .growth = 4}};
     struct Answer { u64 number; std::vector<u32> samples; u32 wait; };
     std::deque<Answer> late;
-    u32 different = 0, left_out = 0, measures = 0, same = 0;
+    u32 different = 0, left_out = 0, measures = 0, same = 0, rested = 0, again = 0;
     for (u32 frame = 0; frame < 500; ++frame) {
+        Key touched{};
         if (frame % 3 == 0 && frame % 100 > 40) { // (a quiet stretch, then edits)
             const std::size_t i = rng() % w.objects.size();
             if (const u32 what = rng() % 4; what == 0) {
                 (void)w.store.Remove<InstanceRec>(w.objects[i], Provenance::Fixture), w.objects[i] = Ok(w.store.Create(box(i < 5)));
             } else {
+                touched = w.objects[i];
                 CHECK(!w.store.Update(w.objects[i], box(i < 5)));
             }
         }
         const Pass whole = w.Whole();
         while (!late.empty() && late.front().wait-- == 0) hidden.Deliver(late.front().number, late.front().samples), late.pop_front();
         Pass ours = whole;
-        const auto o = hidden.Apply(ours, rng() % 5 != 0);
+        std::vector<Key> resting;
+        for (const auto& [i, k] : hidden.Resting()) {
+            const bool casts = std::any_of(whole.packets.begin(), whole.packets.end(), [&](const Packet& p) { return p.instance == k; });
+            if (casts && !(k == touched) && frame % 7 != 0) resting.push_back(k);
+        }
+        std::erase_if(ours.packets, [&](const Packet& p) { return std::find(resting.begin(), resting.end(), p.instance) != resting.end(); });
+        const bool can = rng() % 5 != 0;
+        auto o = hidden.Apply(ours, can, resting);
+        rested += static_cast<u32>(resting.size());
+        if (o.again) ours = whole, o = hidden.Apply(ours, can), ++again;
+        CHECK(!o.again);
         CHECK(whole.packets.size() + o.probes == ours.packets.size() + o.left_out && (o.measure == 0 || o.left_out == 0));
         const Raster full = w.Draw(whole), less = w.Draw(ours);
         different += full.depth != less.depth, left_out += o.left_out, same += o.left_out == 0;
@@ -85,6 +97,7 @@ void AlwaysTheWholeImage() {
         }
     }
     CHECK(different == 0);
+    CHECK(rested > 1000 && again > 2);
     CHECK(left_out > 2000 && measures > 10 && same > 20 && hidden.Now().broken > 5); // (it does leave sections out, and it does let go)
 }
 /// One wall, one box behind it: the answer holds exactly as long as both stay as they were

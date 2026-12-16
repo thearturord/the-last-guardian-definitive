@@ -18,9 +18,17 @@ void HiddenSections::Break() {
     for (auto& [name, s] : sections_) s.hidden = false;
     n_.broken += n_.holds ? 1 : 0;
     n_.holds = false, n_.hidden = 0, n_.witnesses = 0, witnesses_.clear(), broken_at_ = frame_;
+    resting_.clear(), resting_sections_.clear();
+}
+bool HiddenSections::Due(u32 still, u32 fresh) const {
+    return open_.number == 0 && still != 0 && (n_.holds ? frame_ - measured_at_ >= o_.again || fresh >= o_.growth : frame_ - broken_at_ >= o_.still);
+}
+const std::unordered_map<u32, Key>& HiddenSections::Resting() const {
+    static const std::unordered_map<u32, Key> none;
+    return n_.holds && !want_whole_ ? resting_ : none;
 }
 
-HiddenSections::Outcome HiddenSections::Apply(Pass& pass, bool can_measure) {
+HiddenSections::Outcome HiddenSections::Apply(Pass& pass, bool can_measure, std::span<const Key> resting) {
     ++frame_;
     Outcome out;
     if (!(viewport_ == pass.viewport) || !(light_ == pass.light)) { // (the light's matrix is in every packet)
@@ -30,9 +38,29 @@ HiddenSections::Outcome HiddenSections::Apply(Pass& pass, bool can_measure) {
     const auto is_still = [&](const Section& s) { return CanBeStill(s.packet) && frame_ - s.since >= o_.still; };
     for (const Packet& p : pass.packets) {
         Section& s = sections_[NameOf(p)];
-        if (s.seen + 1 != frame_ || !(s.packet == p)) s.packet = p, s.since = frame_, s.hidden = false;
+        if (s.seen + 1 != frame_ || !(s.packet == p)) {
+            if (s.hidden) resting_.erase(s.packet.instance.index), resting_sections_.erase(s.packet.instance.index);
+            s.packet = p, s.since = frame_, s.hidden = false;
+        }
         s.seen = frame_;
         if (is_still(s)) ++still, fresh += s.asked != s.since;
+    }
+    for (const Key& k : resting) {
+        const auto it = resting_.find(k.index);
+        const auto names = resting_sections_.find(k.index);
+        if (!n_.holds || it == resting_.end() || !(it->second == k) || names == resting_sections_.end()) {
+            out.again = true;
+            break;
+        }
+        for (const u64 name : names->second) {
+            const auto known = sections_.find(name);
+            if (known == sections_.end() || known->second.seen + 1 != frame_) { // (it was away: the caller cannot know that it is the same)
+                out.again = true;
+                break;
+            }
+            Section& s = known->second;
+            s.seen = frame_, ++still, ++out.left_out, out.left_out_indices += s.packet.index_count;
+        }
     }
     n_.still = still;
     if (n_.holds) {
@@ -43,10 +71,17 @@ HiddenSections::Outcome HiddenSections::Apply(Pass& pass, bool can_measure) {
             break;
         }
     }
+    if (out.again || (!resting.empty() && !n_.holds)) { // (the same frame once more: what was seen is not seen twice)
+        for (auto& [name, s] : sections_) if (s.seen == frame_) --s.seen;
+        --frame_;
+        out = {}, out.again = true;
+        return out;
+    }
     if (sections_.size() > 2 * pass.packets.size() + 64) std::erase_if(sections_, [&](const auto& x) { return x.second.seen != frame_; });
 
-    const bool due = n_.holds ? frame_ - measured_at_ >= o_.again || fresh >= o_.growth : frame_ - broken_at_ >= o_.still;
-    if (can_measure && open_.number == 0 && due && still != 0) {
+    want_whole_ = can_measure && Due(still, fresh);
+    if (want_whole_ && resting.empty()) {
+        want_whole_ = false;
         open_.number = out.measure = ++number_, open_.frame = measured_at_ = frame_, open_.sections.clear(), open_.opaque.clear();
         std::vector<Packet> order, rest;
         order.reserve(2 * pass.packets.size());
@@ -94,6 +129,15 @@ void HiddenSections::Deliver(u64 measure, std::span<const u32> samples) {
         if (it == sections_.end() || it->second.since > m.frame || it->second.seen != frame_) continue; // (it changed while the answer was on its way)
         it->second.hidden = true, ++n_.hidden;
     }
+    resting_.clear(), resting_sections_.clear();
+    std::unordered_map<u32, bool> all;
+    for (const auto& [name, s] : sections_) {
+        if (s.seen != frame_) continue;
+        const u32 i = s.packet.instance.index;
+        all.try_emplace(i, true).first->second &= s.hidden;
+        if (s.hidden) resting_[i] = s.packet.instance, resting_sections_[i].push_back(name);
+    }
+    for (const auto& [i, whole] : all) if (!whole) resting_.erase(i), resting_sections_.erase(i);
     n_.holds = true, n_.witnesses = static_cast<u32>(witnesses_.size()), held_from_ = m.frame; // (the next Apply checks the witnesses before anything is left out)
 }
 void HiddenSections::Drop(u64 measure) {

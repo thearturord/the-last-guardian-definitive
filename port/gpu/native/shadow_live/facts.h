@@ -70,6 +70,7 @@ struct ObjectFact {
     bool may_skip{}; ///< + 0x3a bit 0: the engine may leave sections out after an occlusion query
     u32 base_vertex{};
     u64 model{}, group{};
+    u64 section_list{}; u32 section_count{}; ///< where its sections are read (only to see that they are still the same ones)
     std::vector<SectionFact> sections;
     bool detailed{true}; ///< its sections, model, materials and group were read for this frame (a persistent importer keeps the rest as it was: they are not casters)
 };
@@ -117,6 +118,12 @@ public:
     std::optional<Refusal> Sync(const ViewFacts& facts);
     [[nodiscard]] const shadow::live::Scene& Get() const { return *scene_; }
     [[nodiscard]] shadow::live::Scene& Get() { return *scene_; }
+    /// The object's instance (invalid: not known)
+    [[nodiscard]] Key KeyOf(u64 object) const;
+    /// The facts its records were made from: the last detailed ones, moved along with its heads
+    [[nodiscard]] const ObjectFact* FactOf(u64 object) const;
+    /// `head` and the materials it was made with are what they were at the last Sync (a material not in `materials`: not known, false)
+    [[nodiscard]] bool Unchanged(const ObjectFact& head, const std::unordered_map<u64, MaterialFact>& materials) const;
     struct Edits { u32 instances{}, meshes{}, materials{}, groups{}, resources{}, removed{}, resets{}; };
     [[nodiscard]] const Edits& Last() const { return edits_; } ///< of the last Sync
 

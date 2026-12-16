@@ -28,11 +28,18 @@ public:
         u32 probes{};
         u32 left_out{}; ///< sections
         u64 left_out_indices{};
+        bool again{}; ///< a witness changed while instances rested: the pass is not whole. Describe it with nothing resting and call again
     };
+    /// The instances all of whose sections are hidden: while such a one is the same (the caller's check: transform, sections, materials) and cast by the
+    /// view, it need not be described. Empty when the next pass has to be whole (a measurement is due).
+    [[nodiscard]] const std::unordered_map<u32, Key>& Resting() const;
     /// Takes the hidden sections out of the pass, or turns it into a measuring one (only when `can_measure`: a set of queries is free). Once per frame.
-    Outcome Apply(Pass& pass, bool can_measure);
+    /// `resting`: casters of the view left out of `pass`, from Resting()
+    Outcome Apply(Pass& pass, bool can_measure, std::span<const Key> resting = {});
     /// samples[i] != 0: probe i + 1 had a sample that passed
     void Deliver(u64 measure, std::span<const u32> samples);
+    /// The caller lost track of what changed: nothing is left out until it is measured again
+    void Forget() { Break(); }
     /// The measurement was never drawn
     void Drop(u64 measure);
     struct Counts {
@@ -55,6 +62,9 @@ private:
         std::vector<bool> opaque;
     };
     void Break();
+    [[nodiscard]] bool Due(u32 still, u32 fresh) const;
+    std::unordered_map<u32, Key> resting_;                  ///< by instance index
+    std::unordered_map<u32, std::vector<u64>> resting_sections_;
     Options o_{};
     std::unordered_map<u64, Section> sections_;
     std::vector<u64> witnesses_;
@@ -62,6 +72,7 @@ private:
     Viewport viewport_{};
     Key light_{};
     u64 frame_{}, measured_at_{}, held_from_{}, broken_at_{}, number_{};
+    bool want_whole_{};
     Counts n_{};
 };
 } // namespace shadow

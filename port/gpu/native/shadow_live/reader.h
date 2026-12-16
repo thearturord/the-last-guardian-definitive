@@ -16,6 +16,9 @@ void ReadSections(u64 object, shadow::live::ObjectFact& out);
 bool SameObject(const shadow::live::ObjectFact& head);
 /// ReadView with object heads only; the vectors of `out` are reused
 void ReadViewHeads(u64 scene, u64 light_view, shadow::live::ViewFacts& out);
+/// Asks the cache for what a head is read from (never faults)
+void Prefetch(u64 at);
+void PrefetchObject(u64 object);
 /// The vertex shader object of the depth variant the engine chose for a primitive (its data + 0x48, + 8; kept there from draw to draw); 0: none yet
 u64 OwnVertexShader(u64 primitive);
 /// The engine's output list of the view (the oracle of our selection)

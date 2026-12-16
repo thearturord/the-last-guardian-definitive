@@ -10,6 +10,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -121,6 +122,7 @@ struct OwnState {
     std::shared_ptr<const std::vector<u64>> known_materials; ///< of the last plan: their values are copied with the frame
     std::shared_ptr<const Drawable> drawable;                ///< of the last plan
     std::vector<json> checks;                                ///< check mode's notes
+    std::atomic<bool> forget{false};                         ///< a view was refused half way: what is hidden is not known any more
     u32 streak{0};                                           ///< views drawn since the last one that was not
     std::map<std::string, u64> refused;
 
@@ -128,6 +130,7 @@ struct OwnState {
     Mirror mirror;
     u64 frame{0};
     std::unordered_set<u64> last_casters;
+    std::vector<std::pair<std::size_t, u64>> caster_places; ///< their places in the object list, and names
     std::unordered_map<u64, Signature> signatures; ///< of the objects read for this view
     std::unordered_map<u64, std::pair<u64, u32>> shader_hash; ///< shader object -> its id and program hash
     Gpu gpu;
@@ -137,7 +140,10 @@ struct OwnState {
     std::unordered_map<u32, std::pair<Key, BufferBinding>> places; ///< by resource index: where the device has had it
 
     Meter preparation_theirs, preparation_ours, hand_over_theirs, hand_over_ours, take;
-    std::atomic<u64> taken{0}, lost_views{0}, not_taken_new{0}, not_taken_changed{0}, not_taken_other{0}, still_prepared{0}, left_out{0}, left_out_triangles{0}, measuring{0};
+    std::atomic<u64> taken{0}, lost_views{0}, not_taken_new{0}, not_taken_changed{0}, not_taken_other{0}, still_prepared{0}, left_out{0}, rested{0}, woken{0}, edited_instances{0}, edited_meshes{0}, edited_materials{0}, left_out_triangles{0}, measuring{0};
+    Meter plan_lists, plan_describe, plan_hidden, plan_compile;
+    std::atomic<u64> rebuilt{0};
+    u64 late_then{~u64{0}}; ///< (worker) late_materials when the lists were made
     Meter publish, details, sync, plan, device, total, prepare, encode, original;
     std::atomic<u64> published{0}, not_published{0}, views{0}, draws{0}, second_selection{0}, late_materials{0}, lost_buffers{0}, host_buffers{0}, edits{0};
 };
@@ -320,88 +326,153 @@ std::string DrawView(OwnState& s, Input& in, const PassIn& pass, Drawn& drawn) {
     ViewFacts& v = in.facts;
     v.pass = pass.view_type, v.slot = 0, v.models.clear(), v.materials.clear(), v.groups.clear();
     s.signatures.clear(), s.probes.Poll(s.hidden);
-    auto t = Clock::now();
-    bool same = true;
-    std::unordered_set<u64> casters;
-    ViewFacts now;
-    if (!Guarded([&] {
-            ReadCamera(pass.frame_view, now);
-            for (std::size_t i = 0; i < v.objects.size() && same; ++i) if (s.last_casters.contains(v.objects[i].id)) same = ReadDetails(s, in, i);
-        })) {
-        return "a read faulted";
+    const bool hide = (g_parts.load(std::memory_order_relaxed) & PartHidden) != 0;
+    if (s.forget.exchange(false, std::memory_order_relaxed) || !hide) s.hidden.Forget();
+    std::shared_ptr<const Drawable> before;
+    {
+        const std::scoped_lock lock{s.m};
+        before = s.drawable;
     }
-    if (!now.camera || !v.camera || std::memcmp(&*now.camera, &*v.camera, sizeof *now.camera) != 0) return "the light view was set up again since the frame was published";
-    if (!same) return "an object was replaced since the frame was published";
     v.second_reference = pass.second_reference;
     v.sampler = pass.sampler_object != 0 ? 1 : 0; // (pixel sampler 5, the one the cutout programs read: the pass's own, live14: 12,156 of 12,156 draws)
-    s.details.Add(Since(t));
-
-    // the scene, and who casts. A caster that was none last frame is read now and the scene made again
-    Selection selection;
-    for (u32 round = 0;; ++round) {
-        t = Clock::now();
-        v.frame = ++s.frame;
-        if (const auto bad = s.mirror.Sync(v)) return "facts refused: " + Text(*bad);
-        const auto& e = s.mirror.Last();
-        s.edits.fetch_add(e.instances + e.meshes + e.materials, std::memory_order_relaxed);
-        auto sel = Select(s.mirror.Get().snap, RequestOf(v, s.mirror.Get()));
-        if (!ok(sel)) return "selection refused: " + Text(std::get<Refusal>(sel));
-        selection = std::get<Selection>(std::move(sel));
-        s.sync.Add(Since(t));
-        bool missing = false;
-        casters.clear();
-        if (!Guarded([&] {
-                for (const Key& k : selection.casters) {
-                    const std::size_t i = s.mirror.Get().ObjectOf(k);
-                    casters.insert(v.objects[i].id);
-                    if (!v.objects[i].detailed) missing = true, same = same && ReadDetails(s, in, i);
-                }
-            })) {
-            return "a read faulted";
-        }
-        if (!same) return "an object was replaced since the frame was published";
-        if (!missing) break;
-        if (round != 0) return "the selection does not settle";
-        s.second_selection.fetch_add(1, std::memory_order_relaxed);
-    }
-    s.last_casters = std::move(casters);
-    {
-        auto list = std::make_shared<std::vector<u64>>();
-        for (const auto& [id, m] : v.materials) list->push_back(id);
-        const std::scoped_lock lock{s.m};
-        s.known_materials = std::move(list);
-    }
-
-    t = Clock::now();
-    const shadow::live::Scene& scene = s.mirror.Get();
-    auto described = Describe(scene.snap, selection, scene.target); // (one section that cannot be drawn refuses the view)
-    if (!ok(described)) return "plan refused: " + Text(std::get<Refusal>(described));
-    Pass& drawing = std::get<Pass>(described);
-    if (pass.check != ~u64{0}) NoteCheck(s, in, pass, drawing);
-    auto drawable = std::make_shared<Drawable>();
-    for (const Key& k : selection.casters) {
-        const ObjectFact& o = v.objects[scene.ObjectOf(k)];
-        drawable->objects[o.id] = {s.signatures[o.id], o.group != 0};
-    }
-    for (const Skipped& x : drawing.skipped) drawable->objects[v.objects[scene.ObjectOf(x.instance)].id].prepare = true;
     struct Measuring { // (a measurement that is not drawn gives no answer)
         OwnState& s;
         u64 number{};
         ~Measuring() { if (number != 0) s.hidden.Drop(number); }
     } measuring{s};
     u32 probes = 0;
-    if ((g_parts.load(std::memory_order_relaxed) & PartHidden) != 0) {
-        const auto o = s.hidden.Apply(drawing, s.probes.Free() && !pass.leave_one_out);
+    Pass drawing;
+    std::shared_ptr<Drawable> drawable;
+    auto t = Clock::now();
+    for (bool may_rest = hide && before != nullptr;; may_rest = false) { // (the second time only when something in front of a resting caster changed)
+        t = Clock::now();
+        // casters all of whose sections are hidden, and which are what they were: not read, not described
+        const auto& hidden = s.hidden.Resting();
+        std::unordered_set<u64> rests;
+        bool same = true;
+        std::unordered_set<u64> casters;
+        ViewFacts now;
+        if (!Guarded([&] {
+                ReadCamera(pass.frame_view, now);
+                // (last frame's casters, by their places in the list; when the list changed, by name)
+                const bool placed = std::all_of(s.caster_places.begin(), s.caster_places.end(), [&](const auto& x) { return x.first < v.objects.size() && v.objects[x.first].id == x.second; });
+                if (!placed) {
+                    s.caster_places.clear();
+                    for (std::size_t i = 0; i < v.objects.size(); ++i) if (s.last_casters.contains(v.objects[i].id)) s.caster_places.emplace_back(i, v.objects[i].id);
+                }
+                for (std::size_t at = 0; at < s.caster_places.size() && same; ++at) {
+                    const std::size_t i = s.caster_places[at].first;
+                    const ObjectFact& o = v.objects[i];
+                    if (at + 8 < s.caster_places.size()) PrefetchObject(s.caster_places[at + 8].second), Prefetch(v.objects[s.caster_places[at + 8].first].section_list);
+                    if (o.detailed) continue;
+                    if (may_rest && !hidden.empty()) {
+                        const Key k = s.mirror.KeyOf(o.id);
+                        const auto it = hidden.find(k.index);
+                        if (it != hidden.end() && it->second == k && before->objects.contains(o.id) && s.mirror.Unchanged(o, in.materials)) {
+                            rests.insert(o.id);
+                            continue;
+                        }
+                    }
+                    same = ReadDetails(s, in, i);
+                }
+            })) {
+            return "a read faulted";
+        }
+        if (!now.camera || !v.camera || std::memcmp(&*now.camera, &*v.camera, sizeof *now.camera) != 0) return "the light view was set up again since the frame was published";
+        if (!same) return "an object was replaced since the frame was published";
+        s.details.Add(Since(t));
+
+        // the scene, and who casts. A caster that was none last frame is read now and the scene made again
+        Selection selection;
+        for (u32 round = 0;; ++round) {
+            t = Clock::now();
+            v.frame = ++s.frame;
+            if (const auto bad = s.mirror.Sync(v)) return "facts refused: " + Text(*bad);
+            const auto& e = s.mirror.Last();
+            s.edits.fetch_add(e.instances + e.meshes + e.materials, std::memory_order_relaxed);
+            s.edited_instances.fetch_add(e.instances, std::memory_order_relaxed), s.edited_meshes.fetch_add(e.meshes, std::memory_order_relaxed), s.edited_materials.fetch_add(e.materials, std::memory_order_relaxed);
+            auto sel = Select(s.mirror.Get().snap, RequestOf(v, s.mirror.Get()));
+            if (!ok(sel)) return "selection refused: " + Text(std::get<Refusal>(sel));
+            selection = std::get<Selection>(std::move(sel));
+            s.sync.Add(Since(t));
+            bool missing = false;
+            casters.clear(), s.caster_places.clear();
+            if (!Guarded([&] {
+                    for (const Key& k : selection.casters) {
+                        const std::size_t i = s.mirror.Get().ObjectOf(k);
+                        casters.insert(v.objects[i].id), s.caster_places.emplace_back(i, v.objects[i].id);
+                        if (!v.objects[i].detailed && !rests.contains(v.objects[i].id)) missing = true, same = same && ReadDetails(s, in, i);
+                    }
+                })) {
+                return "a read faulted";
+            }
+            if (!same) return "an object was replaced since the frame was published";
+            if (!missing) break;
+            if (round != 0) return "the selection does not settle";
+            s.second_selection.fetch_add(1, std::memory_order_relaxed);
+        }
+        s.last_casters = std::move(casters);
+
+        t = Clock::now();
+        const shadow::live::Scene& made = s.mirror.Get();
+        std::vector<Key> resting;
+        for (const Key& k : selection.casters) if (!rests.empty() && rests.contains(v.objects[made.ObjectOf(k)].id)) resting.push_back(k);
+        // what Take compares with, and which materials the next frame publishes: made again only when a caster is new, gone or another than it was
+        const bool known = before != nullptr && before->objects.size() == selection.casters.size() && s.late_materials.load(std::memory_order_relaxed) == s.late_then &&
+                           std::all_of(s.caster_places.begin(), s.caster_places.end(), [&](const auto& x) {
+                               const auto it = before->objects.find(x.second);
+                               return it != before->objects.end() && (rests.contains(x.second) || it->second.as == s.signatures[x.second]);
+                           });
+        if (!known) {
+            drawable = std::make_shared<Drawable>();
+            drawable->objects.reserve(selection.casters.size());
+            std::set<u64> materials;
+            for (const auto& [id, m] : v.materials) materials.insert(id);
+            for (const auto& [at, id] : s.caster_places) {
+                if (!rests.contains(id)) {
+                    drawable->objects[id] = {s.signatures[id], v.objects[at].group != 0};
+                    continue;
+                }
+                drawable->objects[id] = before->objects.at(id);
+                for (const SectionFact& x : s.mirror.FactOf(id)->sections) materials.insert(x.material);
+            }
+            s.late_then = s.late_materials.load(std::memory_order_relaxed), s.rebuilt.fetch_add(1, std::memory_order_relaxed);
+            auto list = std::make_shared<std::vector<u64>>(materials.begin(), materials.end());
+            const std::scoped_lock lock{s.m};
+            s.known_materials = std::move(list);
+        }
+        s.plan_lists.Add(Since(t));
+        auto part = Clock::now();
+        if (!resting.empty()) std::erase_if(selection.casters, [&](const Key& k) { return rests.contains(v.objects[made.ObjectOf(k)].id); });
+        auto described = Describe(made.snap, selection, made.target); // (one section that cannot be drawn refuses the view)
+        if (!ok(described)) return "plan refused: " + Text(std::get<Refusal>(described));
+        drawing = std::get<Pass>(std::move(described));
+        if (!known) for (const Skipped& x : drawing.skipped) drawable->objects[v.objects[made.ObjectOf(x.instance)].id].prepare = true;
+        s.plan_describe.Add(Since(part)), part = Clock::now();
+        if (pass.check != ~u64{0}) NoteCheck(s, in, pass, drawing);
+        if (!hide) break;
+        const auto o = s.hidden.Apply(drawing, s.probes.Free() && !pass.leave_one_out, resting);
+        if (o.again) {
+            s.woken.fetch_add(1, std::memory_order_relaxed);
+            if (!may_rest) return "the resting casters do not settle";
+            continue;
+        }
         measuring.number = o.measure, probes = o.probes;
         s.left_out.fetch_add(o.left_out, std::memory_order_relaxed), s.left_out_triangles.fetch_add(o.left_out_indices / 3, std::memory_order_relaxed), s.measuring.fetch_add(o.measure != 0, std::memory_order_relaxed);
+        s.rested.fetch_add(resting.size(), std::memory_order_relaxed);
+        s.plan_hidden.Add(Since(part));
+        break;
     }
+    const shadow::live::Scene& scene = s.mirror.Get();
     if (pass.leave_one_out && !drawing.packets.empty()) {
         drawing.packets.erase(std::max_element(drawing.packets.begin(), drawing.packets.end(), [](const Packet& a, const Packet& b) { return a.index_count < b.index_count; }));
     }
+    const auto compile = Clock::now();
     auto compiled = Compile(std::move(drawing), scene.table, {.packets_per_span = 4096});
     if (!ok(compiled)) return "unit refused: " + Text(std::get<Refusal>(compiled));
     // A job takes its game queue where it is made. Untagged, it would run ahead of what is held for the graphics queue's submit: the readers of the slot of the
     // frame before among it (own1 to own3 did: 449 untagged draws)
+    s.plan_compile.Add(Since(compile));
     const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue};
     auto job = std::make_unique<OwnJob>();
     job->schedule = std::get<Schedule>(std::move(compiled));
@@ -473,7 +544,7 @@ std::string DrawView(OwnState& s, Input& in, const PassIn& pass, Drawn& drawn) {
     VStream::Enqueue(std::move(job));
     {
         const std::scoped_lock lock{s.m};
-        s.drawable = std::move(drawable);
+        if (drawable != nullptr) s.drawable = std::move(drawable);
     }
     s.device.Add(Since(t));
     return {};
@@ -518,14 +589,16 @@ bool Take(u64 scene, u64 view, u64 frame_view, std::vector<u64>& rest) {
         if (s.streak < StreakToTake || s.drawable == nullptr) return false;
         known = s.drawable;
     }
-    bool mine = false;
+    bool mine = false, first = false;
     u32 fresh = 0, changed = 0;
     const bool read = Guarded([&] {
         using NativeGuest::R;
-        if (R<u64>(scene + 0x1bb38) != view || (R<u8>(R<u64>(R<u64>(view + 0x198)) + 0x238) & 8) != 0 || !ReadPlainView(frame_view)) return;
+        first = R<u64>(scene + 0x1bb38) == view;
+        if (!first || (R<u8>(R<u64>(R<u64>(view + 0x198)) + 0x238) & 8) != 0 || !ReadPlainView(frame_view)) return;
         const u64 list = R<u64>(view + 0x1b0);
         const u32 n = R<u32>(view + 0x1b8);
         for (u32 i = 0; i < n; ++i) {
+            if (i + 8 < n) PrefetchObject(R<u64>(list + 16ull * (i + 8)));
             const u64 o = R<u64>(list + 16ull * i);
             const auto it = known->objects.find(o);
             if (it == known->objects.end()) ++fresh;
@@ -535,6 +608,7 @@ bool Take(u64 scene, u64 view, u64 frame_view, std::vector<u64>& rest) {
         mine = fresh == 0 && changed == 0;
     });
     mine = mine && read;
+    if (read && !first) return false;
     (mine ? s.taken : fresh != 0 ? s.not_taken_new : changed != 0 ? s.not_taken_changed : s.not_taken_other).fetch_add(1, std::memory_order_relaxed);
     if (mine) s.still_prepared.fetch_add(rest.size(), std::memory_order_relaxed);
     s.take.Add(Since(t));
@@ -611,6 +685,7 @@ bool Draw(const PassIn& pass, Drawn& out) {
     if (!why.empty()) {
         if (in != nullptr && in->owned) s.lost_views.fetch_add(1, std::memory_order_relaxed), why = "LOST, the slot kept the frame before: " + why;
         ++s.refused[why], out = {}, s.streak = 0;
+        if (in != nullptr) s.forget.store(true, std::memory_order_relaxed);
         return false;
     }
     ++s.streak;
@@ -647,18 +722,18 @@ json Report() {
     }
     const auto per_view = [&](const std::atomic<u64>& a) { return s.views != 0 ? static_cast<double>(a) / static_cast<double>(s.views) : 0.0; };
     return {{"on", On()}, {"live", Live()}, {"check", CheckOn()}, {"published", s.published.load()}, {"not_published", s.not_published.load()}, {"views_drawn", s.views.load()},
-            {"views_left_to_the_game", refused}, {"draws_per_view", per_view(s.draws)}, {"second_selection", s.second_selection.load()}, {"late_materials", s.late_materials.load()},
-            {"lost_buffers", s.lost_buffers.load()}, {"host_buffers_per_view", per_view(s.host_buffers)}, {"records_edited_per_view", per_view(s.edits)},
+            {"views_left_to_the_game", refused}, {"draws_per_view", per_view(s.draws)}, {"second_selection", s.second_selection.load()}, {"late_materials", s.late_materials.load()}, {"lists_made", s.rebuilt.load()},
+            {"lost_buffers", s.lost_buffers.load()}, {"host_buffers_per_view", per_view(s.host_buffers)}, {"records_edited_per_view", {{"all", per_view(s.edits)}, {"instances", per_view(s.edited_instances)}, {"meshes", per_view(s.edited_meshes)}, {"materials", per_view(s.edited_materials)}}},
             {"parts", g_parts.load()}, {"taken", s.taken.load()}, {"lost_views", s.lost_views.load()}, {"still_prepared_objects_per_taken_view", s.taken != 0 ? static_cast<double>(s.still_prepared) / static_cast<double>(s.taken) : 0.0},
             {"not_taken", {{"a_new_caster", s.not_taken_new.load()}, {"a_changed_caster", s.not_taken_changed.load()}, {"the_view", s.not_taken_other.load()}}},
-            {"hidden", {{"left_out_per_view", per_view(s.left_out)}, {"triangles_left_out_per_view", per_view(s.left_out_triangles)}, {"measuring_views", s.measuring.load()}, {"left_out", s.left_out.load()}, {"now", hidden}}},
+            {"hidden", {{"left_out_per_view", per_view(s.left_out)}, {"triangles_left_out_per_view", per_view(s.left_out_triangles)}, {"measuring_views", s.measuring.load()}, {"resting_casters_per_view", per_view(s.rested)}, {"woken", s.woken.load()}, {"left_out", s.left_out.load()}, {"now", hidden}}},
             {"checks", std::move(checks)},
             {"us_per_view", {{"scene_thread_publish", s.publish.Mean()}, {"worker_details", s.details.Mean()}, {"worker_scene_and_selection", s.sync.Mean()}, {"worker_plan", s.plan.Mean()},
-                             {"worker_device", s.device.Mean()}, {"worker_total", s.total.Mean()}, {"resolver_buffers", s.prepare.Mean()}, {"recorder_encode", s.encode.Mean()},
+                             {"plan_lists", s.plan_lists.Mean()}, {"plan_describe", s.plan_describe.Mean()}, {"plan_hidden", s.plan_hidden.Mean()}, {"plan_compile", s.plan_compile.Mean()}, {"worker_device", s.device.Mean()}, {"worker_total", s.total.Mean()}, {"resolver_buffers", s.prepare.Mean()}, {"recorder_encode", s.encode.Mean()},
                              {"worker_total_of_the_games_own_path", s.original.Mean()},
                              {"preparation_by_the_game", s.preparation_theirs.Mean()}, {"preparation_when_taken", s.preparation_ours.Mean()}, {"take", s.take.Mean()},
                              {"hand_over_of_the_game", s.hand_over_theirs.Mean()}, {"hand_over_when_taken", s.hand_over_ours.Mean()}}},
-            {"totals", {{"publish", s.publish.Total()}, {"worker", s.total.Total()}, {"resolver", s.prepare.Total()}, {"encode", s.encode.Total()}, {"game_worker", s.original.Total()}, {"preparation_game", s.preparation_theirs.Total()}, {"preparation_taken", s.preparation_ours.Total()}, {"hand_over_game", s.hand_over_theirs.Total()},
+            {"totals", {{"publish", s.publish.Total()}, {"worker", s.total.Total()}, {"resolver", s.prepare.Total()}, {"encode", s.encode.Total()}, {"game_worker", s.original.Total()}, {"details", s.details.Total()}, {"sync", s.sync.Total()}, {"plan", s.plan.Total()}, {"plan_lists", s.plan_lists.Total()}, {"plan_describe", s.plan_describe.Total()}, {"plan_hidden", s.plan_hidden.Total()}, {"plan_compile", s.plan_compile.Total()}, {"device", s.device.Total()}, {"preparation_game", s.preparation_theirs.Total()}, {"preparation_taken", s.preparation_ours.Total()}, {"hand_over_game", s.hand_over_theirs.Total()},
                         {"hand_over_taken", s.hand_over_ours.Total()}}}};
 }
 } // namespace Core::ShadowOwn

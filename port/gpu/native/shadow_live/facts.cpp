@@ -70,9 +70,9 @@ bool Same(const ModelFact& a, const ModelFact& b) {
 bool SameBits(const std::optional<float>& a, const std::optional<float>& b) {
     return a.has_value() == b.has_value() && (!a || Bits(*a, *b));
 }
-bool Same(const MaterialFact& a, const MaterialFact& b) {
+bool Same(const MaterialFact& a, const MaterialFact& b, bool program = true) {
     return a.surface_code == b.surface_code && a.surface_sub == b.surface_sub && a.flags == b.flags && a.word_d0 == b.word_d0 && a.own_word == b.own_word && a.texture == b.texture &&
-           a.own_vertex_program == b.own_vertex_program && SameBits(a.columns, b.columns) && a.constants.has_value() == b.constants.has_value() && (!a.constants || Bits(*a.constants, *b.constants));
+           (!program || a.own_vertex_program == b.own_vertex_program) && SameBits(a.columns, b.columns) && a.constants.has_value() == b.constants.has_value() && (!a.constants || Bits(*a.constants, *b.constants));
 }
 /// What an instance record is made of
 bool SameInstance(const ObjectFact& a, const ObjectFact& b) {
@@ -156,6 +156,10 @@ std::optional<Refusal> Mirror::Edit(const ViewFacts& v, FrameStamp stamp) {
     if (out.objects.size() != v.objects.size()) out.objects.clear();
     for (std::size_t i = 0; i < v.objects.size(); ++i) {
         const ObjectFact& o = v.objects[i];
+        if (i + 6 < order_.size() && order_[i + 6] != nullptr) { // (a thousand records of which a few changed: the time goes into fetching them)
+            const auto* at = reinterpret_cast<const char*>(order_[i + 6]);
+            for (std::size_t line = 0; line < 5; ++line) __builtin_prefetch(at + 64 * line);
+        }
         Object* known = order_[i];
         if (known == nullptr || known->fact.id != o.id) known = order_[i] = &objects_[o.id];
         Object& e = *known;
@@ -223,6 +227,7 @@ std::optional<Refusal> Mirror::Edit(const ViewFacts& v, FrameStamp stamp) {
             const u64 model = e.fact.model;
             e.fact = o, e.fact.sections = std::move(sections), e.fact.path = path, e.fact.base_vertex = base, e.fact.model = model;
         }
+        e.fact.section_list = o.section_list, e.fact.section_count = o.section_count;
         out.objects[e.instance.index] = i;
     }
     if (objects_.size() != v.objects.size()) { // the list is complete: what is not in it any more is gone
@@ -255,6 +260,27 @@ std::optional<Refusal> Mirror::Edit(const ViewFacts& v, FrameStamp stamp) {
     t.lists = !v.list_owner ? ListMode::Unknown : *v.list_owner > 1 ? ListMode::Single : ListMode::Split;
     t.view_bits = v.view_bits;
     return std::nullopt;
+}
+Key Mirror::KeyOf(u64 object) const {
+    const auto it = objects_.find(object);
+    return it != objects_.end() ? it->second.instance : Key{};
+}
+const ObjectFact* Mirror::FactOf(u64 object) const {
+    const auto it = objects_.find(object);
+    return it != objects_.end() ? &it->second.fact : nullptr;
+}
+bool Mirror::Unchanged(const ObjectFact& o, const std::unordered_map<u64, MaterialFact>& materials) const {
+    const ObjectFact* f = FactOf(o.id);
+    if (f == nullptr || o.path == 1 || o.state_high == 1 || !SameInstance(*f, o) || f->path != o.path || f->base_vertex != o.base_vertex || f->model != o.model || f->section_list != o.section_list ||
+        f->section_count != o.section_count) {
+        return false;
+    }
+    return std::all_of(f->sections.begin(), f->sections.end(), [&](const SectionFact& s) {
+        const auto now = materials.find(s.material);
+        const auto then = materials_.find(s.material);
+        if (now == materials.end() || then == materials_.end()) return false;
+        return Same(then->second.fact, now->second, false); // (its own program is learned with the details, not published)
+    });
 }
 std::optional<Refusal> Import(const ViewFacts& v, Scene& out) {
     Mirror once;

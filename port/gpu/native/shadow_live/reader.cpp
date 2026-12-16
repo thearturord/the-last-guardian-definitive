@@ -55,6 +55,7 @@ void ReadObjectHead(u64 o, ObjectFact& f) {
     f.detail_lists = R<u32>(o + 0xe8) != 0 && R<u32>(o + 0xb0) >= 2;
     f.may_skip = (R<u8>(o + 0x3a) & 1) != 0;
     f.base_vertex = R<u32>(o + 0x50);
+    f.section_list = R<u64>(o + 0x68), f.section_count = R<u32>(o + 0x70);
 }
 void ReadSections(u64 o, ObjectFact& f) {
     f.sections.clear(), f.detailed = true;
@@ -101,13 +102,26 @@ void ReadView(u64 scene, u64 w, ViewFacts& out) {
     out.objects.reserve(n);
     for (u32 i = 0; i < n; ++i) out.objects.push_back(ReadObject(R<u64>(R<u64>(scene + 0x88) + 8ull * i)));
 }
+void Prefetch(u64 at) {
+    __builtin_prefetch(reinterpret_cast<const void*>(at));
+}
+void PrefetchObject(u64 o) {
+    for (const u32 at : {0x28u, 0x68u, 0xa8u, 0xe8u, 0x18cu}) Prefetch(o + at);
+}
 void ReadViewHeads(u64 scene, u64 w, ViewFacts& out) {
     out.occluders.clear();
     ReadLightView(w, out);
     const u32 n = R<u32>(scene + 0x90);
     const u64 list = R<u64>(scene + 0x88);
     out.objects.resize(n);
-    for (u32 i = 0; i < n; ++i) ReadObjectHead(R<u64>(list + 8ull * i), out.objects[i]);
+    // the objects lie apart in memory: most of the time here is waiting for them. Two are asked for ahead, then their components (a prefetch never faults)
+    for (u32 i = 0; i < n; ++i) {
+        if (i + 12 < n) PrefetchObject(R<u64>(list + 8ull * (i + 12)));
+        if (i + 6 < n) {
+            if (const u64 d = R<u64>(R<u64>(list + 8ull * (i + 6)) + 0x28); d != 0) for (const u32 at : {0x24u, 0x170u, 0x1b0u, 0x21cu}) Prefetch(d + at);
+        }
+        ReadObjectHead(R<u64>(list + 8ull * i), out.objects[i]);
+    }
 }
 std::vector<u64> ReadEngineSelection(u64 w) {
     std::vector<u64> v(std::min(R<u32>(w + 0x1b8), 65536u));
