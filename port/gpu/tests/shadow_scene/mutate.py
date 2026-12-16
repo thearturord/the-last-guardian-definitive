@@ -11,7 +11,7 @@ M=[('visibility.cpp',a,b) for a,b in [
  ("a.first < b.first : a.second < b.second","a.first > b.first : a.second < b.second"),("a.first < b.first : a.second < b.second","a.first < b.first : b.second < a.second"),
  ("p.d /= len;",";"),("out.force_once_consumed.push_back(k);",";"),("return (dx * dx + dz * dz) + dy * dy;","return dx * dx + dy * dy;"),
  ("(q.n[2] * cz + w * q.d);\n        const float r = (std::fabs(q.n[0])","(q.n[2] * cz + q.d);\n        const float r = (std::fabs(q.n[0])")]]
-M+=[('depth_planner.cpp',a,b) for a,b in [
+M+=[('depth_planner.cpp',a,b) for a,b in [("if (o.instance_group) { // (the instances","if (false) { // (the instances"),("light.camera ? light.camera->view_projection : light.clip_from_world","light.clip_from_world"),
  ("c[4 + row] * w[4 + col]","c[4 + row] * w[4 + row]"),("if (col == 3) v += c[12 + row];",""),("(mat->flags & 0x200) != 0","false"),("(mat->flags & 0x800) != 0 && (*target.view_bits & 0xc) != 0","false"),("(mat->flags & 0x800) != 0 && !target.view_bits","false"),
  ("(o->flags & 0x20) != 0","false"),("split && policy::SurfaceKind","policy::SurfaceKind"),("(mat.flags & 0x2e) != 0 ? 1 : 0","0"),("t.depth.front == FrontFace::Unknown","false"),
  ("p.base_vertex = sec.base_vertex","p.base_vertex = 0"),("t.light != sel.light","false"),("if (t.cached)","if (false)"),

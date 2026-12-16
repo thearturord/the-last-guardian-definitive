@@ -376,6 +376,7 @@ void Groups(Machine& m) {
         v.models[1] = Model(m, s, Count(s.size()));
         if (!weights.empty()) v.models[1].At(Stream::BlendWeights) = m.Put([&] { std::vector<std::array<float, 4>> w; for (const float f : weights) w.push_back({f, 5, 5, 5}); return w; }(), 16);
         Add(v, 1, material, static_cast<u32>(s.size())).group = 9;
+        v.objects.back().world = {0, 2, 0, 0, -2, 0, 0, 0, 0, 0, 2, 0, 3, -4, 5, 1}; // (not applied: the records are in the world)
         return Draw(m, v, want);
     };
     const auto fract = [](float f) { return f - std::floor(f); };
@@ -402,7 +403,9 @@ void Groups(Machine& m) {
             const Vertex& v = s[k];
             const float z = q[31], w = weights[k], a = q[27], part = 0.03125f * fract(std::fabs(32.f * a));
             const auto row = [&](std::size_t r) { return ((v.z * (q[4 * r + 2] * z)) + ((v.y * (q[4 * r + 1] * z)) + ((q[4 * r] * z) * v.x))) + q[4 * r + 3]; };
-            const auto p = [&](std::size_t r) { return ((1.f - w) * row(3 + r)) + (row(r) * w); };
+            // (10494634: the second matrix turns only; both halves take the first one's position, row r w. The records' own rows 3-5 w differ on purpose)
+            const auto turned = [&](std::size_t r) { return ((v.z * (q[4 * r + 14] * z)) + ((v.y * (q[4 * r + 13] * z)) + ((q[4 * r + 12] * z) * v.x))) + q[4 * r + 3]; };
+            const auto p = [&](std::size_t r) { return ((1.f - w) * turned(r)) + (row(r) * w); };
             placed.push_back({p(0), p(1), p(2), {}, (v.u * 1.f + (0.f + a)) - (0.f > a ? -part : part), v.v});
         }
     }

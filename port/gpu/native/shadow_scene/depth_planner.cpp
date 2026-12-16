@@ -108,7 +108,10 @@ Result<Packet> SectionPacket(const Snapshot& snap, const InstanceRec& o, Key k, 
     if (o.detail_lists) return refuse(Code::UnprovenFeature, "primitive lists by level of detail");
     if ((o.flags & 0x9e) != 0) return refuse(Code::UnprovenFeature, "object flags that give it constants of another kind"); // (BatchConstants: 0x10 and the billboards)
     if (!Finite(o.world_w)) return refuse(Code::InvalidRecord, "non-finite transform");
-    p.clip_from_object = light.camera ? policy::ClipFromObject(*light.camera, o.world, o.world_w) : policy::ClipFromObject(light.clip_from_world, o.world);
+    if (o.instance_group) { // (the instances stand in the world: the object's own transform is not applied)
+        const Mat44& c = light.camera ? light.camera->view_projection : light.clip_from_world;
+        for (std::size_t row = 0; row < 4; ++row) for (std::size_t col = 0; col < 4; ++col) p.clip_from_object[4 * row + col] = c[4 * col + row];
+    } else p.clip_from_object = light.camera ? policy::ClipFromObject(*light.camera, o.world, o.world_w) : policy::ClipFromObject(light.clip_from_world, o.world);
     if (!Finite(p.clip_from_object)) return refuse(Code::InvalidRecord, "non-finite constants");
     if (cutout) {
         const AlphaTest& a = mat.alpha_test;

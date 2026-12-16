@@ -75,6 +75,7 @@ struct Packet {
     Key cell_ids{}, cell_table{};    ///< CutoutCells
     Key alpha_texture{};
     AlphaTest alpha_test{};
+    /// Groups: clip from world (their records hold world positions). Else:
     /// clip = row r: m[4r] x + m[4r+1] y + m[4r+2] z + m[4r+3] (column vectors): made here from the frame's transform and the light's matrix
     std::array<float, 16> clip_from_object{};
 };

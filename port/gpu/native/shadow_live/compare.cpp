@@ -67,6 +67,10 @@ struct Shot {
     std::set<u64> material_faults;
     std::vector<Drawing> drawings;
     bool control{};
+    std::size_t plain{};      ///< of `drawings`: the comparison itself; the rest are probes
+    std::vector<json> probes; ///< what each probe drew
+    std::map<Key, std::pair<u64, u64>> copied; ///< probes: buffer -> where its bytes are in the last image's place, and how many
+    std::set<Key> on_device;
     std::map<Key, BufferBinding> buffers;
     std::map<Key, ImageBinding> images;
     vk::Sampler sampler{};
@@ -88,7 +92,7 @@ struct CollectSink final : CommandSink {
 struct State {
     std::mutex m;
     std::string folder;
-    u64 after{}, every{}, cap{}, dumps{};
+    u64 after{}, every{}, cap{}, dumps{}, probes{};
     std::atomic<u64> light_views{0}, cull_calls{0}, number{0};
     std::atomic<bool> busy{false}; ///< a sampled view is on its way, from the cull to its report
     std::shared_ptr<Shot> culled;  ///< (m) taken at the cull, waiting for its batches
@@ -98,6 +102,7 @@ struct State {
     std::chrono::steady_clock::time_point since{};
     std::unordered_map<u64, u32> own_program;  ///< (m) INHERITED: material -> the hash of its own vertex program, from the game's draws
     std::unordered_map<u64, u32> shader_hash;  ///< (m)
+    u32 gpu_images{3};
     Gpu gpu; ///< the spot worker that holds `busy`
     std::condition_variable wake;
     std::deque<std::shared_ptr<Shot>> done; ///< (m) for the comparing thread
@@ -111,7 +116,8 @@ State& S() {
         std::error_code ignored;
         std::filesystem::create_directories(n->folder, ignored);
         n->after = EnvU64("TLG_SHADOW_LIVE_AFTER", 150), n->every = std::max<u64>(EnvU64("TLG_SHADOW_LIVE_EVERY", 30), 1);
-        n->cap = EnvU64("TLG_SHADOW_LIVE_CAP", 12), n->dumps = EnvU64("TLG_SHADOW_LIVE_DUMP", 2);
+        n->cap = EnvU64("TLG_SHADOW_LIVE_CAP", 12), n->dumps = EnvU64("TLG_SHADOW_LIVE_DUMP", 2), n->probes = EnvU64("TLG_SHADOW_LIVE_PROBE", 0);
+        if (n->probes != 0) n->gpu_images = 56; // (16 MB each, only for a diagnosis)
         return n;
     }();
     return *s;
@@ -160,7 +166,7 @@ void CompareMain() {
             GiveUp(*shot, shot->refused);
             continue;
         }
-        std::vector<std::vector<float>> image(1 + shot->drawings.size());
+        std::vector<std::vector<float>> image(1 + (shot->plain != 0 ? shot->plain : shot->drawings.size()));
         for (std::size_t i = 0; i < image.size(); ++i) {
             const auto from = s.gpu.Read(static_cast<u32>(i));
             image[i].assign(from.begin(), from.end());
@@ -174,6 +180,63 @@ void CompareMain() {
             if (std::memcmp(&image[0][i], &image[1][i], 4) != 0) where.push_back({i % Size, i / Size, image[0][i], image[1][i]});
         }
         r["texels_x_y_game_ours"] = where;
+        if (!shot->probes.empty()) { // the groups' data as the device left it: arguments, and how many instances' positions are inside the light's view
+            json groups = json::array();
+            for (const Packet& p : shot->drawings[0].schedule->pass.packets) {
+                if (!p.records.valid()) continue;
+                const BufferFact records = shot->scene.buffers.at(p.records);
+                json g = {{"variant", static_cast<u32>(p.variant)}, {"instances", p.instances}, {"indices", p.index_count}};
+                // (as the device had it when our job began: copied out by it)
+                const auto words = [&](const Key& k) {
+                    const auto it = shot->copied.find(k);
+                    const std::span<const float> all = s.gpu.Read(s.gpu.Images() - 1);
+                    return it != shot->copied.end() ? all.subspan(it->second.first / 4, it->second.second / 4) : std::span<const float>{};
+                };
+                const auto ints = [](std::span<const float> w, std::size_t n) {
+                    json a = json::array();
+                    for (std::size_t i = 0; i < std::min(n, w.size()); ++i) a.push_back(std::bit_cast<u32>(w[i]));
+                    return a;
+                };
+                const auto rec = words(p.records);
+                u32 inside = 0, unscaled = 0;
+                for (std::size_t i = 0; i + 32 <= rec.size(); i += 32) {
+                    const float* q = &rec[i];
+                    std::array<float, 4> c{};
+                    for (std::size_t k = 0; k < 4; ++k) c[k] = p.clip_from_object[4 * k] * q[3] + p.clip_from_object[4 * k + 1] * q[7] + p.clip_from_object[4 * k + 2] * q[11] + p.clip_from_object[4 * k + 3];
+                    inside += c[3] > 0.f && std::fabs(c[0]) <= c[3] && std::fabs(c[1]) <= c[3] && c[2] >= 0.f && c[2] <= c[3];
+                    unscaled += q[p.variant == DepthVariant::GroupBlendCutout ? 31 : 16] == 0.f;
+                }
+                g["inside"] = inside, g["unscaled"] = unscaled, g["records"] = rec.size() / 32;
+                json first = json::array();
+                for (std::size_t i = 0; i < std::min<std::size_t>(32, rec.size()); ++i) first.push_back(rec[i]);
+                g["first"] = first, g["args"] = ints(words(p.args), 12), g["list"] = ints(words(p.list), 8);
+                json w = json::array();
+                for (const float f : words(p.blend_weights)) if (w.size() < 32) w.push_back(f);
+                g["weights"] = w;
+                if (const auto b = shot->buffers.find(p.records); b != shot->buffers.end()) g["on_device"] = shot->on_device.contains(p.records);
+                groups.push_back(std::move(g));
+            }
+            r["groups"] = groups;
+        }
+        if (!shot->probes.empty()) { // which piece, drawn alone without its alpha test, has the game's depth where ours lacks it
+            std::vector<std::size_t> at;
+            for (std::size_t i = 0; i < image[0].size(); ++i) if (std::memcmp(&image[0][i], &image[1][i], 4) != 0) at.push_back(i);
+            std::vector<bool> found(at.size());
+            json list = json::array();
+            for (std::size_t p = 0; p < shot->probes.size(); ++p) {
+                const auto probe = s.gpu.Read(static_cast<u32>(1 + shot->plain + p));
+                u32 hits = 0, drawn = 0;
+                const auto total = std::count_if(probe.begin(), probe.end(), [](float d) { return d != 1.f; });
+                for (std::size_t i = 0; i < at.size(); ++i) {
+                    drawn += probe[at[i]] != 1.f;
+                    if (std::memcmp(&image[0][at[i]], &probe[at[i]], 4) == 0) ++hits, found[i] = true;
+                }
+                json j = shot->probes[p];
+                j["the_games_depth"] = hits, j["covers"] = drawn, j["texels"] = total;
+                list.push_back(std::move(j));
+            }
+            r["probes"] = {{"drawn", shot->probes.size()}, {"texels", at.size()}, {"explained", std::count(found.begin(), found.end(), true)}, {"covering", list}};
+        }
         const std::size_t sections = shot->drawings[0].schedule->pass.packets.size(); // (one dump per kind of view)
         if (same.differing != 0 && s.dumps != 0 && sections != s.dumped_sections) {
             --s.dumps, s.dumped_sections = sections;
@@ -209,7 +272,10 @@ struct CompareJob final : VStream::Job {
                 if (u.stage == Stage::DepthTarget || u.stage == Stage::Pixel || shot->buffers.contains(u.resource)) continue;
                 const BufferFact& f = shot->scene.buffers.at(u.resource);
                 Core::Vkb::BufferWindow w;
-                if (Core::Vkb::FindBuffer(f.address, f.bytes, w)) shot->buffers[u.resource] = {w.buffer, w.offset, f.bytes};
+                if (Core::Vkb::FindBuffer(f.address, f.bytes, w)) {
+                    shot->buffers[u.resource] = {w.buffer, w.offset, f.bytes};
+                    if (w.device) shot->on_device.insert(u.resource);
+                }
             }
         }
     }
@@ -234,6 +300,18 @@ struct CompareJob final : VStream::Job {
         for (const auto& [k, x] : shot->images) uses.push_back(VStream::ImageUse(x.image, x.image == g.Target().image));
         VStream::BreakPass(cmd);
         (void)VStream::Hazard(cmd, uses);
+        if (!shot->probes.empty()) {
+            u64 at = 0;
+            for (const Packet& p : shot->drawings[0].schedule->pass.packets) {
+                if (!p.records.valid()) continue;
+                for (const Key& k : {p.records, p.list, p.args, p.blend_weights}) {
+                    const auto x = k.valid() && !shot->copied.contains(k) ? b.buffer(k) : std::nullopt;
+                    if (!x || at + x->bytes > Gpu::ImageBytes) continue;
+                    g.CopyOut(cmd, *x, g.Images() - 1, at);
+                    shot->copied[k] = {at, x->bytes}, at += (x->bytes + 15) & ~15ull;
+                }
+            }
+        }
         std::vector<std::span<const Command>> units;
         for (const Drawing& d : shot->drawings) units.emplace_back(d.commands);
         g.Record(cmd, {shot->slot.image, shot->slot.range.baseMipLevel, shot->slot.range.baseArrayLayer}, units, b);
@@ -285,6 +363,47 @@ Result<Drawing> MakeDrawing(const Scene& scene, Pass pass) {
 std::string Text(const Refusal& r) {
     return std::string(CodeName(r.code)) + ": " + r.detail;
 }
+/// Diagnosis of a difference (TLG_SHADOW_LIVE_PROBE: for how many views): pieces drawn alone with every texel kept. Nothing of it is compared as our view.
+void Probes(Shot& shot, const Pass& pass, std::vector<Packet> packets, const ViewFacts& v, u32 images) {
+    const auto add = [&](std::vector<Packet> some, json what) {
+        if (some.empty() || 2 + shot.drawings.size() >= images) return;
+        for (Packet& p : some) if (p.alpha_texture.valid()) p.alpha_test.reference = -1.f, p.alpha_test.floor = 0.f, p.alpha_test.dither = false;
+        Pass one = pass;
+        what["object"] = v.objects[shot.scene.objects.at(some[0].instance)].id, what["variant"] = static_cast<u32>(some[0].variant), what["packets"] = some.size();
+        one.packets = std::move(some);
+        auto d = MakeDrawing(shot.scene, std::move(one));
+        if (!ok(d)) {
+            shot.report["probe_refused"] = Text(std::get<Refusal>(d));
+            return;
+        }
+        shot.drawings.push_back(std::get<Drawing>(std::move(d))), shot.probes.push_back(std::move(what));
+    };
+    std::vector<Packet> rigid, packed, cutout;
+    for (const Packet& p : packets) {
+        if (p.records.valid()) {
+            add({p}, {{"what", p.source == DrawSource::AllInstances ? "group, all instances" : "group, the engine's list"}, {"instances", p.instances}});
+            if (p.source == DrawSource::ProducerList) {
+                Packet all = p;
+                all.source = DrawSource::AllInstances, all.list = {}, all.args = {}, all.args_offset = 0;
+                add({all}, {{"what", "group, all instead of the engine's list"}, {"instances", p.instances}});
+            } else if (const auto& g = v.groups.at(v.objects[shot.scene.objects.at(p.instance)].group); true) {
+                const auto key = [&](const BufferFact& f) {
+                    for (const auto& [k, b] : shot.scene.buffers) if (b == f) return k;
+                    return Key{};
+                };
+                Packet engine = p;
+                engine.source = DrawSource::ProducerList, engine.list = key(g.list), engine.args = key(g.args), engine.args_offset = (u64{p.section} * 9 + v.pass) * 0x18;
+                if (engine.list.valid() && engine.args.valid()) add({engine}, {{"what", "group, the engine's list instead of all"}, {"instances", p.instances}});
+            }
+        } else if (p.uv1_buffer.valid()) {
+            add({p}, {{"what", "second uv set"}});
+        } else {
+            (p.variant == DepthVariant::RigidOpaque ? rigid : p.variant == DepthVariant::PackedOpaque ? packed : cutout).push_back(p);
+        }
+    }
+    add(std::move(rigid), {{"what", "opaque"}}), add(std::move(packed), {{"what", "packed"}});
+    for (std::size_t i = 0; i < cutout.size(); i += 12) add({cutout.begin() + i, cutout.begin() + std::min(i + 12, cutout.size())}, {{"what", "cutouts"}, {"from", i}});
+}
 
 /// The whole comparison on the spot worker: plan, check against the game's draws, our units, the job. An answer: why not.
 std::string Compare(const std::shared_ptr<Shot>& shot, u32 view_type, u64 pass_block, u64 dsv_view, const std::vector<EngineDraw>& draws) {
@@ -308,6 +427,7 @@ std::string Compare(const std::shared_ptr<Shot>& shot, u32 view_type, u64 pass_b
     for (const u64 o : theirs) only_theirs += !ours.contains(o);
     r["casters"] = {{"ours", ours.size()}, {"game", theirs.size()}, {"only_ours", only_ours}, {"only_game", only_theirs}};
 
+    json moved_list = json::array();
     // the selected objects' models, materials and groups as they are now, beside the game's own reads; `moved`: they were different when the batches were made
     u32 moved_materials = 0, moved_models = 0, faults = 0, torn = 0;
     std::map<u64, MaterialFact> materials;
@@ -326,7 +446,16 @@ std::string Compare(const std::shared_ptr<Shot>& shot, u32 view_type, u64 pass_b
             bool whole = false;
             if (!Guarded([&] { for (u32 t = 0; t < 4 && !whole; ++t) m = {}, whole = ReadMaterial(sec.material, m); })) ++faults, m = {};
             if (!whole) ++torn, m.constants.reset();
-            if (const auto it = shot->materials_early.find(sec.material); it != shot->materials_early.end()) moved_materials += !Same(it->second, m);
+            if (const auto it = shot->materials_early.find(sec.material); it != shot->materials_early.end()) {
+                if (const MaterialFact& e = it->second; !Same(e, m)) { // (which values: an alpha edge that differs may come from here)
+                    ++moved_materials;
+                    json w = json::array();
+                    for (std::size_t i = 0; e.constants && m.constants && i < e.constants->size(); ++i) {
+                        if (std::memcmp(&(*e.constants)[i], &(*m.constants)[i], 4) != 0) w.push_back({i * 4, (*e.constants)[i], (*m.constants)[i]});
+                    }
+                    if (moved_list.size() < 16) moved_list.push_back({{"material", sec.material}, {"constants_then_now", w}, {"texture_moved", e.texture != m.texture}, {"columns_moved", e.columns != m.columns}});
+                }
+            }
             materials[sec.material] = m;
         }
         if (o.group != 0 && !v.groups.contains(o.group)) {
@@ -337,6 +466,7 @@ std::string Compare(const std::shared_ptr<Shot>& shot, u32 view_type, u64 pass_b
     }
     v.models = std::move(models), v.materials = std::move(materials);
     if (!Guarded([&] { v.second_reference = NativeGuest::R<float>(pass_block + 0x1a0); })) ++faults;
+    r["materials_moved"] = moved_list;
     r["read"] = {{"materials", v.materials.size()}, {"models", v.models.size()}, {"groups", v.groups.size()}, {"faults", faults}, {"materials_torn", torn},
                  {"materials_moved_since_batches", moved_materials}, {"models_moved_since_batches", moved_models}, {"second_reference", v.second_reference}};
 
@@ -387,15 +517,24 @@ std::string Compare(const std::shared_ptr<Shot>& shot, u32 view_type, u64 pass_b
     std::set<const Packet*> drawn;
     u32 missing_count = 0, matrices = 0, matrices_differ = 0, state_differs = 0, range_differs = 0, texture_differs = 0, texture_slot = 0, unread = 0;
     float matrix_gap = 0;
+    u32 buffers_differ = 0, base_differs = 0;
+    json buffer_list = json::array();
     std::map<std::string, u32> programs;
     for (const EngineDraw& d : draws) {
         u64 object = 0, primitive = 0;
         std::array<float, 16> matrix{};
-        if (!Guarded([&] { object = NativeGuest::R<u64>(d.batch + 0x70), primitive = NativeGuest::R<u64>(d.record + 0x28), matrix = ReadBatchMatrix(d.batch); })) {
+        u32 base = 0;
+        if (!Guarded([&] { object = NativeGuest::R<u64>(d.batch + 0x70), primitive = NativeGuest::R<u64>(d.record + 0x28), matrix = ReadBatchMatrix(d.batch), base = ReadBatchBase(d.batch); })) {
             ++unread;
             continue;
         }
         const auto [vs, ps] = hashes[d.record];
+        if (vs == program::GroupRigid || vs == program::GroupBlend) { // (their programs read the pass's constants + 0x10, not the batch's)
+            if (!Guarded([&] { for (std::size_t i = 0; i < 16; ++i) matrix[i] = NativeGuest::R<float>(pass_block + 0x10 + 4 * i); })) {
+                ++unread;
+                continue;
+            }
+        }
         if (vs == program::OwnCells) { // (the column count as the game bound it, which constant slots its program reads, and ours)
             const auto m = v.materials.find(d.material);
             const float mine = m != v.materials.end() ? m->second.columns.value_or(std::numeric_limits<float>::quiet_NaN()) : std::numeric_limits<float>::quiet_NaN();
@@ -428,7 +567,22 @@ std::string Compare(const std::shared_ptr<Shot>& shot, u32 view_type, u64 pass_b
             (void)Guarded([&] { view = NativeGuest::R<u64>(d.texture + 0x10); });
             texture = view != scene.textures.at(p.alpha_texture), texture_slot += d.texture_slot != 0;
         }
-        texture_differs += texture;
+        texture_differs += texture, base_differs += base != static_cast<u32>(p.base_vertex);
+        // the buffers: each of ours must be one the game's vertex shader reads, and the other way round
+        std::vector<std::pair<u32, BufferFact>> bound;
+        const bool views_read = Guarded([&] { for (const auto& [slot, view] : d.vertex_views) bound.emplace_back(slot, View(view)); });
+        std::vector<BufferFact> mine;
+        for (const Key& k : {p.vertex_buffer, p.records, p.list, p.uv1_buffer, p.packed_ids, p.packed_matrices, p.blend_weights, p.cell_ids, p.cell_table}) {
+            if (k.valid()) mine.push_back(scene.buffers.at(k));
+        }
+        const bool there = views_read && std::all_of(mine.begin(), mine.end(), [&](const BufferFact& b) { return std::any_of(bound.begin(), bound.end(), [&](const auto& g) { return g.second == b; }); });
+        buffers_differ += !there;
+        if ((!there || p.records.valid()) && buffer_list.size() < 40) {
+            json g = json::array(), o = json::array();
+            for (const auto& [slot, b] : bound) g.push_back({slot, b.address, b.bytes, b.stride});
+            for (const BufferFact& b : mine) o.push_back({b.address, b.bytes, b.stride});
+            buffer_list.push_back({{"object", object}, {"vs", fmt::format("{:08x}", vs)}, {"equal", there}, {"instances", p.instances}, {"args_offset", p.args_offset}, {"game_args_offset", d.args_offset}, {"base", p.base_vertex}, {"game_base", base}, {"indices", {p.first_index, p.index_count}}, {"section", p.section}, {"kind", d.kind}, {"game", g}, {"ours", o}});
+        }
         if ((!equal || state != nullptr || range || texture) && odd.size() < 12) {
             odd.push_back({{"object", object}, {"vs", fmt::format("{:08x}", vs)}, {"ps", fmt::format("{:08x}", ps)}, {"matrix_equal", equal}, {"state", state != nullptr ? state : "same"}, {"range_equal", !range}, {"texture_equal", !texture}, {"texture_slot", d.texture_slot}});
         }
@@ -441,7 +595,7 @@ std::string Compare(const std::shared_ptr<Shot>& shot, u32 view_type, u64 pass_b
     r["draws"] = {{"game", draws.size()}, {"in_plan", drawn.size()}, {"not_in_plan", missing_count}, {"unread", unread}, {"plan_only", extra}, {"plan_only_unexplained", extra_unexplained},
                   {"matrices", matrices}, {"matrices_differ", matrices_differ}, {"matrix_gap", matrix_gap}, {"state_differs", state_differs}, {"range_differs", range_differs},
                   {"texture_differs", texture_differs}, {"texture_not_slot_0", texture_slot}, {"programs", programs}, {"missing", missing}, {"odd", odd}};
-    r["cell_columns"] = cells;
+    r["cell_columns"] = cells, r["buffers_differ"] = buffers_differ, r["base_vertex_differs"] = base_differs, r["buffers"] = buffer_list;
     if (missing_count + unread != 0) r["note"] = "the plan lacks sections the game drew: the images cannot be equal";
     if (drawn.empty()) return "nothing of the game's draws is in the plan";
 
@@ -467,10 +621,16 @@ std::string Compare(const std::shared_ptr<Shot>& shot, u32 view_type, u64 pass_b
         shot->drawings.push_back(std::get<Drawing>(std::move(d)));
     }
 
+    shot->plain = shot->drawings.size();
+    if (const auto& drew = shot->drawings[0].schedule->pass.packets; s.probes != 0 && !shot->control && std::any_of(drew.begin(), drew.end(), [](const Packet& p) { return p.records.valid(); })) {
+        --s.probes;
+        Probes(*shot, pass, std::vector<Packet>(drew), v, s.gpu_images);
+    }
+
     // the device side
     if (!Core::Vkb::Device::Ready()) return "no device";
     const VkbVulkan::Instance& device = Core::Vkb::Device::Instance();
-    if (const char* why = s.gpu.Make({device.GetDevice(), device.GetAllocator(), device.IsDepthClipEnableSupported()})) return why;
+    if (const char* why = s.gpu.Make({device.GetDevice(), device.GetAllocator(), device.IsDepthClipEnableSupported(), s.gpu_images})) return why;
     if (!Core::Vkb::ViewImageFor(dsv_view, shot->slot)) return "the slot's depth view is not known";
     const auto& slot = shot->slot;
     if (slot.width != Size || slot.height != Size || slot.samples != 1 || (slot.format != vk::Format::eD32Sfloat && slot.format != vk::Format::eD32SfloatS8Uint)) return "the slot is not 2048 x 2048 D32";
@@ -603,6 +763,12 @@ void NoteSpot(u64 frame_view, u32 view_type, u64 pass_block, u64 dsv_view, const
     shot->report["game"] = {{"described", described}, {"issued", draws.size()}, {"described_not_issued", not_issued}, {"view_type", view_type}};
     if (faulted) {
         GiveUp(*shot, "the game's own run faulted");
+        return;
+    }
+    // the light's camera must still be the one the batches were made with: else this pass is another frame's and nothing of ours belongs to it
+    ViewFacts now;
+    if (!Guarded([&] { ReadCamera(frame_view, now); }) || !now.camera || !shot->facts.camera || std::memcmp(&*now.camera, &*shot->facts.camera, sizeof *now.camera) != 0) {
+        GiveUp(*shot, "the light view was set up again between its batches and this pass");
         return;
     }
     if (const std::string why = Compare(shot, view_type, pass_block, dsv_view, draws); !why.empty()) GiveUp(*shot, why);

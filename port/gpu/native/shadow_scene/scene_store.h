@@ -101,7 +101,7 @@ enum class GroupRule : u8 { Unknown, Sphere, SphereFacing };
 /// vertex * row 7 w, mixed by the vertex's weight. (The engine's own names for the two, in its shader list, suggest the opposite; the code decides.)
 enum class GroupShape : u8 { Unknown, Rigid, Blend };
 struct GroupRec {
-    /// rows 0-2: world from instance (3 x 4). Rigid: row 4 scale (x: xy, y: z). Blend: rows 3-5 the second matrix, row 6 w the u offset, row 7 w the scale.
+    /// rows 0-2: world from instance (3 x 4). Rigid: row 4 scale (x: xy, y: z). Blend: rows 3-5 the second rotation (their w is not used: the position is rows 0-2 w), row 6 w the u offset, row 7 w the scale.
     /// Row 7 w is also the culling sphere's radius.
     static constexpr u32 RecordBytes = 128;
     u32 instances{};
@@ -118,6 +118,9 @@ struct GroupRec {
 struct LightCamera {
     Mat44 view{}, projection{};
     Vec3 eye{};
+    /// Frame view + 0x40, as the engine copies it to its pass constants + 0x10: the matrix of instance groups, whose records are in world space already.
+    /// Not finite: not supplied (a group is refused)
+    Mat44 view_projection{std::numeric_limits<float>::quiet_NaN()};
 };
 struct LightRec {
     Vec3 eye{};                       ///< the light view's eye (shadow camera snapshot + 0x190)

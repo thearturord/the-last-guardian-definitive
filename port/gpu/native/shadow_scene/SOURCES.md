@@ -73,8 +73,9 @@ caster cannot change the nearest depth, so drawing it is correct and only costs 
 | `fa5b2213`, `cf160a2c`, `068633c9` materials' own | position exactly as `1368e5e0`; uv plain (`068633c9`: transformed) |
 | `5c9208f2` material's own | position as `1368e5e0`; u = (floor(N * table[per-vertex id]) + u) / N |
 | `678e1591`, `8fd8eb89`, `6f14820b`, `3d3f374d`, `3d9b374e` own alpha tests | discarded below material constants + 0x34 and / or another constant (dword 104 of its block); `8fd8eb89` and `6f14820b` scale the first, when below 1, by 0.1 + 0.9 * screen noise |
+| Matrix of both group programs | the pass's constants (slot 0, 688 bytes) + 0x10, a copy of frame view + 0x40: clip from world. The records hold world positions and the group object's own transform is not used. Dword 52 of the object constants is still their base vertex |
 | `e8d59226` instance group, alpha test | id = kept list[instance]; 128-byte record: rows 0-2 world from instance, row 4 scale (x: xy, y: z); u shifted by floor(8 fract(52.9829178 fract(0.0671105608 id + 0.00583714992))) / 8 |
-| `10494634` instance group, blended | two matrices (rows 0-2, rows 3-5) on position * row 7 w, mixed by the x of a 16-byte vertex stream; u + row 6 w cut to 32nds |
+| `10494634` instance group, blended | two matrices (rows 0-2, rows 3-5 turned only: both take the position of rows 0-2 w) on position * row 7 w, mixed by the x of a 16-byte vertex stream; u + row 6 w cut to 32nds |
 | `eb218825` instance cull | per pass: sphere (record translation, radius row 7 w) against six planes, dropped when n.c + d > 1 + radius; appends the id, counts in arguments [pass * 6 + 1]. No LOD, distance or occlusion test |
 | `a3c4525b` instance cull | the same after a facing test: n = the surface normal where the instance grows (three weights and vertex indices per instance, snorm8 normals at + 20 of 32-byte posed vertices); kept when normalize(n) . a > -threshold[id]. The axis a is made of two constant blocks (per-pass matrix at + 880 + 64 * pass, third column of another matrix): not captured, so the kept list is still the engine's |
 

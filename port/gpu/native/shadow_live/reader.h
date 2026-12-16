@@ -18,6 +18,10 @@ shadow::live::ModelFact ReadModel(u64 model);
 /// False: its constant buffer was being replaced while it was read (the reader takes no engine lock)
 bool ReadMaterial(u64 material, shadow::live::MaterialFact& out);
 shadow::live::GroupFact ReadGroup(u64 group, u32 view_type);
+/// A buffer view object's range (0: none)
+shadow::live::BufferFact View(u64 view);
 /// The engine's own constants of a batch: clip from object, 16 floats
 std::array<float, 16> ReadBatchMatrix(u64 batch);
+/// ... and the base vertex its programs add themselves (dword 52)
+u32 ReadBatchBase(u64 batch);
 } // namespace Core::ShadowLive

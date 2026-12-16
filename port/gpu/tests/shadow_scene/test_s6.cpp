@@ -162,6 +162,17 @@ void Meshes() {
         return std::pair{g->rule, g->shape};
     };
     CHECK(rule(7) == std::pair(GroupRule::Unknown, GroupShape::Unknown) && rule(0) == std::pair(GroupRule::Sphere, GroupShape::Blend) && rule(53) == std::pair(GroupRule::SphereFacing, GroupShape::Rigid));
+    // groups with a camera: the engine's own view-projection, bit for bit and whatever the object's transform is; refused without it
+    const auto placed = [](bool given) {
+        return With([=](Facts& x) {
+            x.Object().base_vertex = 0, x.Group(53), x.Object().world[12] = 77.f, x.v.camera = LightCamera{};
+            x.v.camera->view = x.v.camera->projection = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+            if (given) for (std::size_t i = 0; i < 16; ++i) x.v.camera->view_projection[i] = 0.1f * float(i) + 1.f;
+        });
+    };
+    const auto world = placed(true);
+    for (std::size_t r = 0; r < 4; ++r) for (std::size_t c = 0; c < 4; ++c) CHECK(world->At().clip_from_object[4 * r + c] == 0.1f * float(4 * c + r) + 1.f);
+    CHECK(placed(false)->audit.planned.empty());
     // the skinned path: drawn from the object's own model once its bounds are ready
     const auto posed = [](bool ready) { return With([=](Facts& x) { x.Object().state_high = x.Object().path = 1, x.Object().skin_ready = ready; }); };
     CHECK(posed(true)->audit.planned.size() == 1 && posed(true)->At().variant == DepthVariant::RigidOpaque && posed(false)->selected == 0);

@@ -13,6 +13,7 @@ struct DeviceFacts {
     vk::Device device{};
     VmaAllocator allocator{};
     bool depth_clip_enable{}; ///< VK_EXT_depth_clip_enable: then depth is clamped as well as clipped, as the game's spot pipelines do
+    u32 images{3};            ///< read back per comparison: the reference, then ours
 };
 /// The game's slot: one mip and layer of an image kept in the general layout
 struct SlotImage {
@@ -23,15 +24,19 @@ class Gpu {
 public:
     static constexpr u32 Size = 2048;
     static constexpr u64 ImageBytes = u64{Size} * Size * 4;
-    static constexpr u32 Images = 3; ///< the reference, then up to two of ours
     /// Once; null: made (later calls answer the same)
     const char* Make(const DeviceFacts& d);
     void MakePipeline(const PipelineKey& key);
     [[nodiscard]] vk::Pipeline Find(const PipelineKey& key) const; ///< null: not made
     [[nodiscard]] vk::PipelineLayout Layout() const { return layout_; }
+    [[nodiscard]] u32 Images() const { return d_.images; }
     [[nodiscard]] ImageBinding Target() const { return {vk::Image{image_}, view_, vk::ImageLayout::eGeneral}; }
     /// Outside a render pass: the slot to the host buffer, then each unit drawn into our image and copied behind it
     void Record(vk::CommandBuffer cmd, const SlotImage& slot, std::span<const std::span<const Command>> units, const Bindings& b) const;
+    /// Diagnosis: bytes of a buffer behind image `i`'s place in the host buffer (recorded before Record, whose last barrier covers it)
+    void CopyOut(vk::CommandBuffer cmd, const BufferBinding& from, u32 i, u64 at) const {
+        cmd.copyBuffer(from.buffer, vk::Buffer{host_}, vk::BufferCopy{.srcOffset = from.offset, .dstOffset = ImageBytes * i + at, .size = from.bytes});
+    }
     /// Once the device finished the recording
     [[nodiscard]] std::span<const float> Read(u32 i) const { return {mapped_ + std::size_t{i} * Size * Size, std::size_t{Size} * Size}; }
 

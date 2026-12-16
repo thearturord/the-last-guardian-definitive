@@ -114,19 +114,13 @@ void Groups() {
     bool differs = false;
     for (std::size_t i = 0; i < kept.size() && !differs; ++i) one_less = kept, one_less.erase(one_less.begin() + static_cast<std::ptrdiff_t>(i)), differs = all != g.Depth(s, listed, one_less).depth;
     CHECK(differs);
-    // the group object's own matrix applies around the instances
+    // the records are in the world: the group object's own matrix is not applied (e8d59226, 10494634 read the pass's matrix), the light's is
     InstanceRec moved = *g.store.Peek<InstanceRec>(g.owner);
-    moved.world[3] = 2.f;
+    moved.world = {0, -1.5f, 0, 2, 1.5f, 0, 0, -3, 0, 0, 1.5f, 1};
     CHECK(!g.store.Update(g.owner, moved));
     const Snapshot s2 = g.Seal();
-    Grove shifted;
-    for (Record& r : shifted.data) r[3] += 2.f;
-    shifted.frame = 1;
-    const Snapshot s3 = shifted.Seal();
-    const auto a = g.Depth(s2, g.PlanSmall(s2)).depth, b = shifted.Depth(s3, shifted.PlanSmall(s3)).depth;
-    float worst = 0;
-    for (std::size_t i = 0; i < a.size(); ++i) worst = std::max(worst, std::fabs(a[i] - b[i]));
-    CHECK(worst < 1e-5f && a != all);
+    const Pass p2 = g.PlanSmall(s2);
+    CHECK(p2.packets[0].clip_from_object == p.packets[0].clip_from_object && g.Depth(s2, p2).depth == all);
 }
 void Facing() {
     // an instance the facing rule drops would have been nearest: here all instances are NOT the engine's picture, so its list is required

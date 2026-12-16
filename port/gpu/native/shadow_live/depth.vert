@@ -65,7 +65,7 @@ void main() {
     const float s = r.row[7].w, k = weights[gl_VertexIndex].x;
     for (int i = 0; i < 3; ++i) {
         precise float a = ((position.z * (r.row[i].z * s)) + ((position.y * (r.row[i].y * s)) + ((r.row[i].x * s) * position.x))) + r.row[i].w;
-        precise float b = ((position.z * (r.row[i + 3].z * s)) + ((position.y * (r.row[i + 3].y * s)) + ((r.row[i + 3].x * s) * position.x))) + r.row[i + 3].w;
+        precise float b = ((position.z * (r.row[i + 3].z * s)) + ((position.y * (r.row[i + 3].y * s)) + ((r.row[i + 3].x * s) * position.x))) + r.row[i].w; // (the first matrix's position here too)
         p[i] = ((1.0 - k) * b) + (a * k);
     }
 #else

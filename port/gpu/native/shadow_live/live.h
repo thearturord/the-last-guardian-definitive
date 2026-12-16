@@ -28,6 +28,7 @@ struct EngineDraw {
     // reported only, against ours: the constant slots its vertex shader reads, and vector 1 z of slot 12 as the game's path bound it (NaN: not bound)
     u32 constant_slots{};
     float slot12_z1{std::numeric_limits<float>::quiet_NaN()};
+    std::vector<std::pair<u32, u64>> vertex_views; ///< the shader resource slots its vertex shader reads, with the views the game bound
 };
 /// The spot worker, inside the slot's place in the frame stream, after every draw of the game's own path: `frame_view` names the view (NoteBatches),
 /// `pass_block` the pass's constants (the render device copy + 0x2910), `dsv_view` the slot's depth view id

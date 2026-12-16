@@ -60,7 +60,7 @@ const char* Gpu::Objects() {
                                                     .subresourceRange = {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1}});
     if (vr != vk::Result::eSuccess) return "our depth view";
     view_ = view;
-    const VkBufferCreateInfo bci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = ImageBytes * Images, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    const VkBufferCreateInfo bci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = ImageBytes * d_.images, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     VmaAllocationCreateInfo readback{};
     readback.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
     readback.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;

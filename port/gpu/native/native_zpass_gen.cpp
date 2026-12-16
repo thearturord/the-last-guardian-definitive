@@ -5271,6 +5271,12 @@ void C8SpotLive(const Plan& plan, u64 desc, u64 render_device, const C8SpotPass&
         }
         if (d.vs != 0) {
             d.constant_slots = static_cast<u32>(NativeDraw::UsedSlotsOf(d.vs, 22)[0]);
+            const std::array<u64, 2> views = NativeDraw::UsedSlotsOf(d.vs, 19);
+            for (const auto& b : Core::Vkb::Graphics::SlotsOf(dd)) {
+                if (b.stage == 0 && b.kind == 1 && b.slot < 128 && (views[b.slot >> 6] >> (b.slot & 63) & 1) != 0) {
+                    d.vertex_views.emplace_back(b.slot, b.object.object);
+                }
+            }
         }
         if (dr.cb12_size >= 0x1c && dd.constants.size() >= 0x1c) {
             std::memcpy(&d.slot12_z1, dd.constants.data() + 0x18, 4);

@@ -23,10 +23,12 @@ std::vector<Plane> Planes(u64 at, u32 n) {
     }
     return v;
 }
+} // namespace
 /// A shader resource view object's buffer (its descriptor at + 0x78)
 BufferFact View(u64 view) {
     return view != 0 ? DecodeBuffer(R<std::array<u32, 4>>(view + 0x78)) : BufferFact{};
 }
+namespace {
 u64 ModelOf(u64 o) {
     return R<u64>(R<u64>(o + 0x88) != 0 ? o + 0x88 : o + 0x80);
 }
@@ -85,7 +87,7 @@ std::vector<u64> ReadEngineSelection(u64 w) {
     return v;
 }
 void ReadCamera(u64 v, ViewFacts& out) {
-    out.camera = LightCamera{Floats<16>(v), Floats<16>(v + 0x80), Floats<3>(v + 0x140)};
+    out.camera = LightCamera{Floats<16>(v), Floats<16>(v + 0x80), Floats<3>(v + 0x140), Floats<16>(v + 0x40)};
     if (const u64 owner = R<u64>(v + 0x290); owner != 0) out.list_owner = R<s32>(owner + 0x40);
     out.view_bits = R<u8>(v + 0xa40);
 }
@@ -152,5 +154,8 @@ GroupFact ReadGroup(u64 group, u32 view_type) {
 }
 std::array<float, 16> ReadBatchMatrix(u64 batch) {
     return Floats<16>(R<u64>(R<u64>(R<u64>(batch + 0x68) + 0x130) + 0x30) + 0x10);
+}
+u32 ReadBatchBase(u64 batch) {
+    return R<u32>(R<u64>(R<u64>(R<u64>(batch + 0x68) + 0x130) + 0x30) + 52 * 4);
 }
 } // namespace Core::ShadowLive
