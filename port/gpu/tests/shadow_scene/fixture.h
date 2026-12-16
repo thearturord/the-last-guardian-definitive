@@ -3,7 +3,7 @@
 #pragma once
 #include <cstdio>
 #include <string>
-#include "shadow_scene/visibility.h"
+#include "shadow_scene/pass_graph.h"
 
 namespace shadow::test {
 inline int g_checks = 0, g_failed = 0;
@@ -41,7 +41,7 @@ inline LightRec CubeLight(Vec3 eye = {0, 0, 0}) {
 
 struct World {
     SceneStore store{1};
-    Key ib, vb, opaque, mesh, light;
+    Key ib, vb, opaque, mesh, light, atlas;
     u64 frame{0};
     World() {
         ib = Ok(store.Create(ResourceRec{4096, Provenance::Asset}));
@@ -53,6 +53,7 @@ struct World {
         m.provenance = Provenance::Asset;
         mesh = Ok(store.Create(m));
         light = Ok(store.Create(CubeLight()));
+        atlas = Ok(store.Create(ResourceRec{2048ull * 2048 * 4, Provenance::EngineImport}));
     }
     static InstanceRec Object(Key mesh, float x, u32 flags = 0) {
         InstanceRec o;
@@ -78,5 +79,25 @@ struct World {
         r.light = light, r.scheduled = true, r.occluders_supplied = true;
         return r;
     }
+    TargetLease Target(const Snapshot& s) const {
+        TargetLease t;
+        t.stamp = s.Stamp(), t.light = light, t.atlas = atlas, t.slot = 0, t.size = 2048;
+        t.depth.compare = CompareOp::LessEqual, t.depth.provenance = Provenance::Fixture;
+        t.depth.raster = {RasterState{CullMode::Back, 0.f, 0.f}, RasterState{CullMode::None, 0.f, 0.f}};
+        t.lists = ListMode::Split, t.provenance = Provenance::Fixture;
+        return t;
+    }
+    static ResourceState State(Key k, u64 allocation, u64 bytes, bool image = false) {
+        ResourceState r;
+        r.resource = k, r.content = 1, r.storage = 1, r.image = image, r.provenance = Provenance::Fixture;
+        r.lease = std::make_shared<Backing>(Backing{allocation, 0, bytes, 1});
+        return r;
+    }
+    ResourceTable Resources(const Snapshot& s) const {
+        ResourceTable t{s.Stamp()};
+        t.Set(State(ib, 10, 4096)), t.Set(State(vb, 11, 65536)), t.Set(State(atlas, 12, 2048ull * 2048 * 4, true));
+        return t;
+    }
+    Result<Pass> Plan(const Snapshot& s) const { return Describe(s, Ok(Select(s, View())), Target(s)); }
 };
 } // namespace shadow::test

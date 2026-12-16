@@ -8,7 +8,7 @@ const char* CodeName(Code c) {
         "stale", "no_view", "cached_light", "border_light", "not_slot_zero", "invalid_light", "invalid_bounds", "unproven_feature", "missing_mesh",
         "missing_material", "skin_bounds_unpublished", "occluder_input_missing", "cutout_unimplemented", "skinned_unimplemented",
         "indirect_unimplemented", "instance_source_unimplemented", "unknown_material_mode", "invalid_range",
-        "no_target", "target_mismatch", "missing_producer", "pending_writer", "storage_renamed_without_lease", "stale_version", "range_out_of_lease",
+        "no_target", "target_mismatch", "missing_producer", "pending_writer", "storage_renamed_without_lease", "range_out_of_lease",
         "alias_conflict", "atlas_overlap", "cycle", "missing_writer",
         "cancelled", "already_committed"};
     static_assert(std::size(names) == static_cast<std::size_t>(Code::Count));

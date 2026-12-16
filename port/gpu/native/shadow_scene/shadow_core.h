@@ -49,7 +49,7 @@ enum class Code : u8 {
     SkinBoundsUnpublished, OccluderInputMissing, CutoutUnimplemented, SkinnedUnimplemented, IndirectUnimplemented, InstanceSourceUnimplemented,
     UnknownMaterialMode, InvalidRange,
     // resources / graph
-    NoTarget, TargetMismatch, MissingProducer, PendingWriter, StorageRenamedWithoutLease, StaleVersion, RangeOutOfLease, AliasConflict,
+    NoTarget, TargetMismatch, MissingProducer, PendingWriter, StorageRenamedWithoutLease, RangeOutOfLease, AliasConflict,
     AtlasOverlap, Cycle, MissingWriter,
     // record
     Cancelled, AlreadyCommitted,
