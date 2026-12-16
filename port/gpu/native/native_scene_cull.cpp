@@ -19,6 +19,7 @@
 #include "native/native_guest.h"
 #include "native/native_scene_cull.h"
 #include "native/native_shadow_census.h"
+#include "native/shadow_live/live.h"
 #include "native/native_vkb.h"
 #include "tlg_settings.h"
 #include "common/logging/log.h"
@@ -2138,6 +2139,9 @@ void CullViews(u64 p) {
     }
     if (Core::ShadowCensus::On()) [[unlikely]] {
         Core::ShadowCensus::NoteCull(p); // (exp-shadow-scene census, read-only: TLG_SHADOW_CENSUS_DIR)
+    }
+    if (Core::ShadowLive::On()) [[unlikely]] {
+        Core::ShadowLive::NoteCull(p); // (exp-shadow-scene comparison, reads only: TLG_SHADOW_LIVE)
     }
     SpinUnlock(p);
 }

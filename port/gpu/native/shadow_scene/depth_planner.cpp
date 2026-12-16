@@ -35,6 +35,23 @@ std::array<float, 16> ClipFromObject(const Mat44& c, const Mat34& w) {
     }
     return out;
 }
+std::array<float, 16> ClipFromObject(const LightCamera& cam, const Mat34& w, const std::array<float, 4>& ww) {
+    std::array<float, 16> out{};
+    for (std::size_t col = 0; col < 4; ++col) { // (a column here is a row of the engine's matrices)
+        const bool last = col == 3;
+        const float x = last ? w[col] - cam.eye[0] : w[col], y = last ? w[4 + col] - cam.eye[1] : w[4 + col], z = last ? w[8 + col] - cam.eye[2] : w[8 + col];
+        std::array<float, 4> t{};
+        for (std::size_t c = 0; c < 4; ++c) {
+            const float unit = c == 3 ? 1.f : 0.f; // (the engine's constant 0x069b1730)
+            t[c] = ((cam.view[4 + c] * y) + (cam.view[c] * x)) + ((cam.view[8 + c] * z) + (unit * ww[col]));
+        }
+        for (std::size_t row = 0; row < 4; ++row) {
+            const Mat44& p = cam.projection;
+            out[4 * row + col] = ((p[4 + row] * t[1]) + (p[row] * t[0])) + ((p[8 + row] * t[2]) + (p[12 + row] * t[3]));
+        }
+    }
+    return out;
+}
 } // namespace policy
 
 namespace {
@@ -73,6 +90,7 @@ Result<Packet> SectionPacket(const Snapshot& snap, const InstanceRec& o, Key k, 
     if ((o.state_high == 1) != mesh.skinned) return refuse(Code::PoseUnpublished, "a skinned object without a pose, or a pose on an object that has none");
     if (mesh.skinned && mesh.pose_frame != snap.Stamp().frame) return refuse(Code::PoseUnpublished, "no pose published for this frame");
     if (!mesh.render_data) return refuse(Code::MissingMesh, "render data not made yet");
+    if (!mesh.index_buffer.valid() || !mesh.vertex_buffer.valid()) return refuse(Code::MissingMesh, "index or vertex buffer not known");
     if (mesh.fetch == VertexFetch::Unknown) return refuse(Code::UnprovenFeature, "whether the mesh is a packed one is not known");
     if (mesh.position != PositionFormat::Float3 || mesh.index_bytes != 2 || sec.topology != Topology::TriangleList) {
         return refuse(Code::UnprovenFeature, "vertex format, index size or topology");
@@ -87,7 +105,10 @@ Result<Packet> SectionPacket(const Snapshot& snap, const InstanceRec& o, Key k, 
     p.topology = sec.topology, p.first_index = sec.first_index, p.index_count = sec.index_count, p.base_vertex = sec.base_vertex;
     p.index_buffer = mesh.index_buffer, p.vertex_buffer = mesh.vertex_buffer;
     p.index_bytes = mesh.index_bytes, p.vertex_stride = mesh.vertex_stride, p.position_offset = mesh.position_offset, p.position = mesh.position;
-    p.clip_from_object = policy::ClipFromObject(light.clip_from_world, o.world);
+    if (o.detail_lists) return refuse(Code::UnprovenFeature, "primitive lists by level of detail");
+    if ((o.flags & 0x9e) != 0) return refuse(Code::UnprovenFeature, "object flags that give it constants of another kind"); // (BatchConstants: 0x10 and the billboards)
+    if (!Finite(o.world_w)) return refuse(Code::InvalidRecord, "non-finite transform");
+    p.clip_from_object = light.camera ? policy::ClipFromObject(*light.camera, o.world, o.world_w) : policy::ClipFromObject(light.clip_from_world, o.world);
     if (!Finite(p.clip_from_object)) return refuse(Code::InvalidRecord, "non-finite constants");
     if (cutout) {
         const AlphaTest& a = mat.alpha_test;
@@ -104,8 +125,8 @@ Result<Packet> SectionPacket(const Snapshot& snap, const InstanceRec& o, Key k, 
     p.variant = cutout ? DepthVariant::Cutout : DepthVariant::RigidOpaque;
     if (cutout && mat.alpha_test.cells != 0) {
         if (o.instance_group || mat.alpha_test.uv != UvSet::First || sec.base_vertex != 0) return refuse(Code::UnprovenFeature, "texture cells with instances, the second uv set or a base vertex");
-        if (!mesh.cell_ids.valid() || !mat.cell_table.valid()) return refuse(Code::CutoutInputMissing, "cell ids or cell table");
-        p.variant = DepthVariant::CutoutCells, p.cell_ids = mesh.cell_ids, p.cell_table = mat.cell_table;
+        if (!mesh.cell_ids.valid() || !mesh.cell_table.valid()) return refuse(Code::CutoutInputMissing, "cell ids or cell table");
+        p.variant = DepthVariant::CutoutCells, p.cell_ids = mesh.cell_ids, p.cell_table = mesh.cell_table;
     }
     if (mesh.fetch == VertexFetch::Packed) {
         if (cutout || mesh.skinned || o.instance_group) return refuse(Code::UnprovenFeature, "a packed mesh with alpha test, a pose or instances");
@@ -116,6 +137,7 @@ Result<Packet> SectionPacket(const Snapshot& snap, const InstanceRec& o, Key k, 
         const GroupRec* g = snap.Get<GroupRec>(o.group);
         if (g == nullptr) return refuse(Code::MissingGroup, "the group's instances are not in this frame");
         if (g->rule == GroupRule::Unknown) return refuse(Code::GroupRuleUnproven, "which instances the engine keeps is not known");
+        if (sec.base_vertex != 0) return refuse(Code::UnprovenFeature, "instances with a base vertex"); // (the engine's arguments do not hold it)
         if (g->shape == GroupShape::Unknown) return refuse(Code::GroupRuleUnproven, "whether its vertices are bent is not known");
         if (cutout && mat.alpha_test.uv != UvSet::First) return refuse(Code::UnprovenFeature, "instances with the second uv set");
         if (mesh.sections.size() > 1 && g->rule == GroupRule::Sphere && !g->sections_share_instances) return refuse(Code::GroupRuleUnproven, "how many instances each further section draws is not known");

@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// facts: one spotlight view as plain values copied out of the running game, and their conversion into the shadow scene's own records. No engine pointer
+// is followed here: an id is only a name. The offline replay feeds captured facts through this same conversion (tests/shadow_scene/replay).
+// Where each field is read: shadow_live/reader.cpp; what each rule rests on: shadow_scene/SOURCES.md.
+#pragma once
+#include <map>
+#include <optional>
+#include <vector>
+#include "shadow_scene/depth_planner.h"
+#include "shadow_scene/resources.h"
+#include "shadow_scene/visibility.h"
+
+namespace shadow::live {
+/// The engine's depth programs (hash of the PS4 program), as measured
+namespace program {
+constexpr u32 Plain = 0x1368e5e0, Alpha = 0xf2a5da62, AlphaUv1 = 0x88d4f2fa, Packed = 0xea6c07aa, GroupRigid = 0xe8d59226, GroupBlend = 0x10494634;
+constexpr u32 OwnA = 0xfa5b2213, OwnB = 0xcf160a2c, OwnC = 0x068633c9, OwnCells = 0x5c9208f2; // materials' own: the shared position
+constexpr u32 PsNone = 0x26c53528, PsAlpha = 0x268b7235, PsFloorOnlyA = 0x3d3f374d, PsFloorOnlyB = 0x3d9b374e, PsFloor = 0x678e1591, PsDither = 0x8fd8eb89, PsDitherC = 0x6f14820b;
+} // namespace program
+
+struct BufferFact {
+    u64 address{}, bytes{}; ///< address 0: not there
+    u32 stride{};
+    bool operator==(const BufferFact&) const = default;
+};
+/// A GCN buffer descriptor (four words)
+BufferFact DecodeBuffer(const std::array<u32, 4>& v);
+
+/// The per-vertex streams a model may own, with their shader resource slots (40 + n)
+enum class Stream : u8 { PackedMatrices, PackedIds, SecondUv, BlendWeights, CellTable, CellIds, Count };
+constexpr std::array<u32, static_cast<std::size_t>(Stream::Count)> StreamEntry{0, 1, 6, 7, 8, 11};
+struct ModelFact {
+    bool render_data{};
+    bool streams_known{}; ///< the model's stream table was read: an empty entry then means the model has none
+    BufferFact vertices{}, indices{};
+    std::array<BufferFact, static_cast<std::size_t>(Stream::Count)> streams{};
+    [[nodiscard]] const BufferFact& At(Stream s) const { return streams[static_cast<std::size_t>(s)]; }
+    [[nodiscard]] BufferFact& At(Stream s) { return streams[static_cast<std::size_t>(s)]; }
+};
+struct MaterialFact {
+    u32 surface_code{}, surface_sub{}, flags{}; ///< material + 0x15c, + 0x158, + 0xd4
+    u32 word_d0{};                              ///< + 0xd0: bit 0 the second uv set
+    u32 own_word{};                             ///< its object + 0x48, word + 0x28: bit 0 an own depth program (0 without the object)
+    std::optional<std::array<float, 40>> constants{}; ///< the 160 bytes of its constant buffer of this frame
+    u64 texture{};                              ///< the view its alpha comes from (pixel slot 0)
+    u32 own_vertex_program{};                   ///< INHERITED: the hash of its own program, learned from the game's draws (0: not seen yet)
+    [[nodiscard]] bool Own() const { return (own_word & 1) != 0 || (flags & 0x100) != 0; }
+};
+struct GroupFact {
+    u32 instances{};
+    int cull{-1};                        ///< the cull the engine runs on it (group + 0xac): 0 sphere, 53 sphere and facing
+    BufferFact records{}, list{}, args{}; ///< list and args: this light pass, as the engine's cull leaves them
+};
+struct SectionFact {
+    u64 id{}; ///< the engine's primitive (reports only)
+    u64 material{};
+    u32 first{}, triangles{};
+};
+struct ObjectFact {
+    u64 id{};
+    u32 state_low{}, state_high{}, flags{}, path{}; ///< + 0x30, + 0x38, + 0x34
+    bool component{}, component_active{}, component_bypass{};
+    std::array<float, 8> box{};    ///< component + 0x170: lo xyz, -, hi xyz, occluder weight
+    std::array<float, 16> world{}; ///< component + 0x190, as the engine keeps it (row vectors)
+    bool skin_ready{}, skin_force{}, source{}, material_override{}, detail_lists{};
+    bool may_skip{}; ///< + 0x3a bit 0: the engine may leave sections out after an occlusion query
+    u32 base_vertex{};
+    u64 model{}, group{};
+    std::vector<SectionFact> sections;
+};
+struct ViewFacts {
+    u64 frame{1};
+    u32 slot{};                      ///< the atlas slot drawn (the planner takes 0 only)
+    u32 pass{1};                     ///< the light pass the engine culls the groups for (the light's place in the chain + 1)
+    bool cached{};
+    Vec3 eye{};
+    Mat44 clip_from_world{};
+    std::vector<OccluderVolume> occluders;
+    std::optional<LightCamera> camera{};
+    std::optional<int> list_owner{}; ///< the view owner's + 0x40
+    std::optional<u8> view_bits{};   ///< the frame view's byte + 0xa40
+    float second_reference{std::numeric_limits<float>::quiet_NaN()}; ///< the pass block + 0x1a0: the reference every own program also tests
+    u32 sampler{};                   ///< the pass's texture sampler, by the caller's number (0: not known)
+    std::vector<ObjectFact> objects; ///< category 0, in the engine's order
+    std::map<u64, ModelFact> models;
+    std::map<u64, MaterialFact> materials;
+    std::map<u64, GroupFact> groups;
+};
+
+/// The converted view, with the way back from our keys to the caller's names
+struct Scene {
+    SceneStore store{1};
+    Snapshot snap;
+    ResourceTable table{FrameStamp{}};
+    Key light{}, atlas{};
+    TargetLease target{};
+    std::map<Key, std::size_t> objects;  ///< instance -> ViewFacts::objects
+    std::map<Key, u64> materials;
+    std::map<Key, BufferFact> buffers;
+    std::map<Key, u64> textures;
+};
+/// The depth state every captured spot draw had (tests/shadow_scene: device.txt)
+DepthState MeasuredDepthState();
+/// Facts -> records. A fact that is missing stays missing (the planner refuses what needs it); a record the store refuses is reported.
+std::optional<Refusal> Import(const ViewFacts& facts, Scene& out);
+ViewRequest RequestOf(const ViewFacts& facts, const Scene& scene);
+} // namespace shadow::live

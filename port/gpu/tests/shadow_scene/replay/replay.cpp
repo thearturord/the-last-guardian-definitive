@@ -11,9 +11,10 @@
 #include <set>
 #include <sstream>
 #include <string>
-#include "shadow_scene/depth_planner.h"
+#include "shadow_live/facts.h"
 
 using namespace shadow;
+using namespace shadow::live;
 namespace {
 struct Obj {
     u32 lo{}, hi{}, f{}, d{}, d21c{}, d24{}, grp{}, go_inst{}, go_views{}, o18c{}, o188{}, src{}, matov{}, model_rd{}, o34{}, lods{}, base{}, grp40{}, grp_cull{}, o3a{};
@@ -87,12 +88,6 @@ View Load(const std::filesystem::path& path) {
 /// NotPacked: Inputs and one named assumption: a mesh the run never drew is not a packed one when its object may be skipped by occlusion queries (true for
 /// every mesh it did draw). The live importer reads the mesh's own word instead (mesh + 0x78), which the census did not record.
 enum class Layer { Strict, Inputs, NotPacked };
-/// The engine's depth programs (hash of the PS4 program) as measured: SOURCES.md
-namespace program {
-constexpr u32 Plain = 0x1368e5e0, Alpha = 0xf2a5da62, AlphaUv1 = 0x88d4f2fa, Packed = 0xea6c07aa, GroupRigid = 0xe8d59226, GroupBlend = 0x10494634;
-constexpr u32 OwnA = 0xfa5b2213, OwnB = 0xcf160a2c, OwnC = 0x068633c9, OwnCells = 0x5c9208f2; // materials' own: the shared position
-constexpr u32 PsNone = 0x26c53528, PsAlpha = 0x268b7235, PsFloor = 0x678e1591, PsDither = 0x8fd8eb89, PsDitherC = 0x6f14820b;
-} // namespace program
 struct Totals {
     u32 views{}, refused{}, exact_set{}, exact_order{}, missing{}, extra{}, selected{}, engine{}, ties{}, order_diff{};
     u32 sib_views{}, sib_missing{}, sib_extra{}, sib_engine{}, sib_exact{};
@@ -102,101 +97,66 @@ struct Totals {
     std::map<std::string, u32> verdicts, missing_why;
     struct Blocked { std::map<std::string, std::pair<u32, u32>> why; u32 views{}, complete{}, planned{}; } strict, inputs, not_packed;
 };
-struct Scene {
-    SceneStore store{1};
-    Key light, atlas;
+struct Replayed {
+    ViewFacts facts;
+    live::Scene s;
     std::map<Key, int> ids, mats;
-    Snapshot snap;
+    const Snapshot& snap = s.snap;
+    const Key& light = s.light;
 };
-void Import(const View& v, Layer layer, Scene& sc) {
-    const FrameStamp stamp{1, 1, 1};
-    SceneStore& store = sc.store;
-    const auto key = [](auto r) { return std::get<Key>(std::move(r)); };
+/// The captured facts as the live reader would hand them over, through the live conversion (shadow_live/facts.cpp)
+void Import(const View& v, Layer layer, Replayed& sc) {
     const bool all = layer != Layer::Strict;
-    const Key resource = all ? key(store.Create(ResourceRec{1u << 30, Provenance::Fixture})) : Key{}; // (stands for a buffer or texture the capture did not name)
-    std::map<int, Key> mats;
-    std::map<int, std::pair<u32, u32>> drawn_with; // material -> the programs its primitives are drawn with (the live importer reads the engine's variant)
+    const BufferFact any = all ? BufferFact{0x1000, 1u << 30, 32} : BufferFact{}; // (stands for a buffer the capture did not name)
+    const float value = all ? 0.5f : std::numeric_limits<float>::quiet_NaN();
+    ViewFacts& f = sc.facts;
+    std::map<int, u32> own_program; // material -> its own vertex program (the live side learns it the same way: from a described draw)
     for (const auto& [id, o] : v.objs) {
-        for (const auto& p : o.prims) if (p.vs != 0) drawn_with[p.mat] = {p.vs, p.ps};
+        for (const auto& p : o.prims) if (p.vs != 0) own_program[p.mat] = p.vs;
     }
-    constexpr float unknown = std::numeric_limits<float>::quiet_NaN();
     for (const auto& [id, m] : v.mats) {
-        MaterialRec r;
-        const bool own = (m.c28 & 1) != 0 || (m.flags & 0x100) != 0; // (346,715 of 346,715 described draws)
-        const auto it = drawn_with.find(id);
-        const u32 vs = it != drawn_with.end() ? it->second.first : 0, ps = it != drawn_with.end() ? it->second.second : 0;
-        const float value = all ? 0.5f : unknown;
-        r.alpha = own || (m.flags & 1) != 0 ? AlphaMode::Cutout : AlphaMode::Opaque;
-        r.surface_code = m.code, r.surface_sub = m.sub, r.flags = m.flags, r.provenance = Provenance::EngineImport;
-        r.alpha_texture = resource;
-        r.alpha_test.reference = value, r.alpha_test.uv_transform = {value, value, value, value}, r.alpha_test.sampler = all ? 1 : 0;
-        if (!own) {
-            r.program = VertexProgram::SharedDepth;
-            r.alpha_test.uv = (m.wd0 & 1) != 0 ? UvSet::Second : UvSet::First;
-        } else {
-            const bool same_position = vs == program::OwnA || vs == program::OwnB || vs == program::OwnC || vs == program::OwnCells;
-            r.program = vs == 0 ? VertexProgram::Unknown : same_position ? VertexProgram::SharedDepth : VertexProgram::Custom;
-            if (vs != program::OwnC) r.alpha_test.uv_transform = {1, 1, 0, 0};
-            r.alpha_test.dither = ps == program::PsDither || ps == program::PsDitherC;
-            if (r.alpha_test.dither || ps == program::PsFloor) r.alpha_test.floor = value;
-            if (vs == program::OwnCells) r.alpha_test.cells = 4, r.cell_table = resource; // (the count is a constant the census does not have)
+        MaterialFact& r = f.materials[u64(id) + 1];
+        r.surface_code = m.code, r.surface_sub = m.sub, r.flags = m.flags, r.word_d0 = m.wd0, r.own_word = m.c28;
+        r.texture = all ? 1 : 0;
+        if (const auto it = own_program.find(id); it != own_program.end()) r.own_vertex_program = it->second;
+        if (all) {
+            r.constants.emplace().fill(0.5f);
+            if (r.own_vertex_program == program::OwnCells) (*r.constants)[6] = 4; // (the count is a constant the census does not have)
         }
-        mats[id] = key(store.Create(r));
-        sc.mats[mats[id]] = id;
     }
     for (const auto& [id, o] : v.objs) {
-        MeshRec mesh;
-        mesh.skinned = o.o34 == 1, mesh.render_data = o.model_rd != 0, mesh.provenance = Provenance::EngineImport;
-        mesh.pose_frame = all ? stamp.frame : 0;
         u32 mesh_program = 0; // (all primitives of a mesh share the fetch; a mesh the run never drew stays unknown)
         for (const auto& p : o.prims) mesh_program = p.vs != 0 ? p.vs : mesh_program;
-        mesh.fetch = mesh_program == 0 ? (layer == Layer::NotPacked && (o.o3a & 1) != 0 ? VertexFetch::Plain : VertexFetch::Unknown) : mesh_program == program::Packed ? VertexFetch::Packed : VertexFetch::Plain;
-        mesh.packed_ids = mesh.packed_matrices = mesh.uv1_buffer = mesh.blend_weights = mesh.cell_ids = resource;
-        // the shared depth shader's fetch (position at 0, uv at 24, 32-byte vertices, 16-bit indices); it holds for sections drawn with that shader
-        mesh.vertex_stride = 32, mesh.position_offset = 0, mesh.uv_offset = 24, mesh.position = PositionFormat::Float3, mesh.index_bytes = 2;
-        mesh.index_buffer = mesh.vertex_buffer = resource;
-        for (const auto& p : o.prims) mesh.sections.push_back({Topology::TriangleList, p.first, p.tris * 3, static_cast<std::int32_t>(o.base), p.mat >= 0 ? mats.at(p.mat) : Key{}});
-        InstanceRec r;
-        r.mesh = key(store.Create(mesh));
-        for (std::size_t c = 0; c < 3; ++c) { // rows of the engine's row-vector matrix -> columns
-            for (std::size_t row = 0; row < 4; ++row) r.world[4 * c + row] = o.world[4 * row + c];
-        }
-        r.bounds = {{o.box[0], o.box[1], o.box[2]}, {o.box[4], o.box[5], o.box[6]}};
-        r.bounds_from = Provenance::EngineImport, r.bounds_frame = stamp.frame; // (read after the engine's own refresh in the same cull)
-        r.occluder_w = o.box[7];
-        r.categories = 1, r.state_low = o.lo, r.state_high = o.hi, r.flags = o.f;
-        r.component_present = o.d != 0, r.component_active = o.d21c != 0, r.component_bypass = (o.d24 & 0x10) != 0;
-        r.instance_group = o.grp != 0, r.skin_bounds_ready = o.o18c != 0, r.skin_force_once = (o.o188 >> 31) != 0;
-        r.has_instance_source = o.src != 0, r.material_override = o.matov != 0, r.provenance = Provenance::EngineImport;
+        ModelFact& m = f.models[u64(id) + 1];
+        m.render_data = o.model_rd != 0, m.vertices = any, m.indices = any, m.vertices.stride = 32;
+        m.streams_known = mesh_program != 0 || (layer == Layer::NotPacked && (o.o3a & 1) != 0);
+        m.streams.fill(any);
+        m.At(Stream::PackedMatrices) = mesh_program == program::Packed ? BufferFact{0x1000, 1u << 30, 64} : BufferFact{};
+        ObjectFact r;
+        r.id = u64(id) + 1, r.model = r.id;
+        r.state_low = o.lo, r.state_high = o.hi, r.flags = o.f, r.path = o.o34;
+        r.component = o.d != 0, r.component_active = o.d21c != 0, r.component_bypass = (o.d24 & 0x10) != 0;
+        std::copy(o.box.begin(), o.box.end(), r.box.begin()), std::copy(o.world.begin(), o.world.end(), r.world.begin());
+        r.skin_ready = o.o18c != 0, r.skin_force = (o.o188 >> 31) != 0, r.source = o.src != 0, r.material_override = o.matov != 0;
+        r.may_skip = (o.o3a & 1) != 0, r.base_vertex = o.base;
+        for (const auto& p : o.prims) r.sections.push_back({0, p.mat >= 0 ? u64(p.mat) + 1 : 0, p.first, p.tris});
         if (o.grp != 0) {
-            GroupRec g;
-            g.instances = o.go_inst, g.provenance = Provenance::EngineImport;
-            g.rule = o.grp_cull == 0 ? GroupRule::Sphere : o.grp_cull == 53 ? GroupRule::SphereFacing : GroupRule::Unknown; // (the cull's shader table index)
-            g.shape = mesh_program == program::GroupRigid ? GroupShape::Rigid : mesh_program == program::GroupBlend ? GroupShape::Blend : GroupShape::Unknown;
-            g.records = g.list = g.args = resource, g.list_frame = all ? stamp.frame : 0, g.pass = v.index + 1;
-            r.group = key(store.Create(g));
+            r.group = r.id;
+            f.groups[r.group] = {o.go_inst, int(o.grp_cull), any, any, any};
         }
-        sc.ids[key(store.Create(r))] = id;
+        f.objects.push_back(std::move(r));
     }
-    LightRec l;
-    l.eye = v.eye, l.clip_from_world = v.clip, l.provenance = Provenance::EngineImport;
-    sc.light = key(store.Create(l));
-    sc.atlas = key(store.Create(ResourceRec{2048ull * 2048 * 4, Provenance::EngineImport}));
-    sc.snap = std::get<Snapshot>(store.Seal(stamp));
+    f.eye = v.eye, f.clip_from_world = v.clip, f.slot = 0, f.pass = v.index + 1, f.occluders = v.occ;
+    f.second_reference = value, f.sampler = all ? 1 : 0;
+    if (v.owner40 != -1000) f.list_owner = v.owner40;
+    if (v.a40 >= 0) f.view_bits = static_cast<u8>(v.a40);
+    if (const auto bad = live::Import(f, sc.s)) std::fprintf(stderr, "%s: import refused: %s %s\n", v.name.c_str(), CodeName(bad->code), bad->detail.c_str()), std::exit(2);
+    for (const auto& [k, i] : sc.s.objects) sc.ids[k] = int(f.objects[i].id) - 1;
+    for (const auto& [k, id] : sc.s.materials) sc.mats[k] = int(id) - 1;
 }
-TargetLease Target(const View& v, const Scene& sc) {
-    TargetLease t;
-    t.stamp = sc.snap.Stamp(), t.light = sc.light, t.atlas = sc.atlas, t.slot = 0, t.size = 2048, t.provenance = Provenance::EngineImport;
-    // the device state as measured (device.txt): LESS_OR_EQUAL, write, no bias; raster 0 = back-face culling, raster 1 (material flags 0x2e) = none
-    t.depth.compare = CompareOp::LessEqual, t.depth.provenance = Provenance::EngineImport;
-    t.depth.front = FrontFace::Clockwise; // (both measured states, with the flipped viewport)
-    t.depth.raster = {RasterState{CullMode::Back, 0, 0}, RasterState{CullMode::None, 0, 0}};
-    t.lists = v.owner40 == -1000 ? ListMode::Unknown : v.owner40 > 1 ? ListMode::Single : ListMode::Split;
-    if (v.a40 >= 0) t.view_bits = static_cast<u8>(v.a40);
-    return t;
-}
+const TargetLease& Target(const View&, const Replayed& sc) { return sc.s.target; }
 void CountBlockers(const View& v, Layer layer, Totals::Blocked& b) {
-    Scene sc;
+    Replayed sc;
     Import(v, layer, sc);
     const auto sel = Select(sc.snap, {.light = sc.light, .scheduled = true, .occluders_supplied = true, .occluders = v.occ});
     const auto audit = ok(sel) ? AuditView(sc.snap, std::get<Selection>(sel), Target(v, sc)) : Result<Audit>{std::get<Refusal>(sel)};
@@ -213,16 +173,20 @@ void CountBlockers(const View& v, Layer layer, Totals::Blocked& b) {
     for (const auto& n : kinds) ++b.why[n].second;
     ++b.views, b.complete += a.blockers.empty(), b.planned += u32(a.planned.size());
 }
-/// The engine's program for a planned section, from the planner's own choice (own = the material's own program: named by its vertex stage only)
-bool Matches(const Packet& p, const Drawn& d) {
+/// The engine's programs for a planned section, from the planner's own choice (own = the material's own program: which of the plain three is inherited)
+bool Matches(const Packet& p, const Drawn& d, u32 material_flags) {
     using namespace program;
     const bool own = d.vs == OwnA || d.vs == OwnB || d.vs == OwnC || d.vs == OwnCells;
     switch (p.variant) {
     case DepthVariant::RigidOpaque: return d.vs == Plain && d.ps == PsNone;
     case DepthVariant::Cutout:
-        if (own) return d.vs != OwnCells && p.alpha_test.dither == (d.ps == PsDither || d.ps == PsDitherC) && (p.alpha_test.floor != 0.f) == (d.ps == PsDither || d.ps == PsDitherC || d.ps == PsFloor);
-        return d.vs == (p.uv1_buffer.valid() ? AlphaUv1 : Alpha) && d.ps == PsAlpha;
-    case DepthVariant::CutoutCells: return d.vs == OwnCells && d.ps == PsFloor;
+    case DepthVariant::CutoutCells:
+        if (own) {
+            const bool tested = (material_flags & 1) != 0;
+            const bool ps = p.alpha_test.dither ? d.ps == PsDither || d.ps == PsDitherC : tested ? d.ps == PsFloor : d.ps == PsFloorOnlyA || d.ps == PsFloorOnlyB;
+            return ps && (d.vs == OwnCells) == (p.variant == DepthVariant::CutoutCells) && (tested || p.alpha_test.reference == 0.f);
+        }
+        return p.variant == DepthVariant::Cutout && d.vs == (p.uv1_buffer.valid() ? AlphaUv1 : Alpha) && d.ps == PsAlpha;
     case DepthVariant::PackedOpaque: return d.vs == program::Packed && d.ps == PsNone;
     case DepthVariant::GroupCutout: return d.vs == GroupRigid && d.ps == PsAlpha;
     case DepthVariant::GroupBlendCutout: return d.vs == GroupBlend && d.ps == PsAlpha;
@@ -231,7 +195,7 @@ bool Matches(const Packet& p, const Drawn& d) {
 }
 void ComparePolicy(const View& v, Totals& t) {
     if (v.draws.empty()) return;
-    Scene sc;
+    Replayed sc;
     Import(v, Layer::NotPacked, sc);
     const auto sel = Select(sc.snap, {.light = sc.light, .scheduled = true, .occluders_supplied = true, .occluders = v.occ});
     const auto pass = AuditView(sc.snap, std::get<Selection>(sel), Target(v, sc)); // (what is blocked is counted apart)
@@ -250,7 +214,7 @@ void ComparePolicy(const View& v, Totals& t) {
         if (it == how.end()) continue;
         const Packet& p = *it->second;
         t.pol_cull += (p.raster == 1) != (d.cull == 0);
-        t.pol_program += !Matches(p, d) || sc.mats.at(p.material) != d.mat || p.first_index != d.first || p.index_count != d.tris * 3;
+        t.pol_program += !Matches(p, d, sc.facts.materials.at(u64(d.mat) + 1).flags) || sc.mats.at(p.material) != d.mat || p.first_index != d.first || p.index_count != d.tris * 3;
         ++t.pol_variant[std::to_string(int(p.variant))];
         if (d.kind != 2) t.pol_group += p.source != DrawSource::Single;
         else ++t.pol_groups, t.pol_group += p.source == DrawSource::Single || p.instances != d.instances || (p.source == DrawSource::ProducerList && p.args_offset != d.args_offset);
@@ -268,7 +232,7 @@ void ComparePolicy(const View& v, Totals& t) {
 }
 void Run(const View& v, Totals& t) {
     const bool sibling = v.name.ends_with("s");
-    Scene sc;
+    Replayed sc;
     Import(v, Layer::Strict, sc);
     std::array<Plane, 6> mine{};
     if (policy::Frustum(v.clip, mine)) {

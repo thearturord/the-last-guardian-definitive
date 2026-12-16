@@ -10,6 +10,8 @@
 
 namespace Core::ShadowCensus {
 [[nodiscard]] bool On();
+/// The translation cache's name of a shader object's program (reads the game's memory: under the guard); 0: not found
+[[nodiscard]] u64 ShaderHash(u64 object);
 /// End of CullViews (scene lock held, jobs done, lists sorted): every uncached light view of the scene's light chain (scene + 0x1bb38)
 void NoteCull(u64 scene);
 /// SceneSnapshot, after AddBatches of light view `view` into the frame view record `frame_view` (fd + 0x31e20)

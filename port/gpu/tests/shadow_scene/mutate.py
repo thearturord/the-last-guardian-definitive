@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Are the shadow scene's tests able to fail? Breaks one rule at a time in a temporary copy and runs the tests: every change must be caught.
-# Usage: mutate.py   (host g++; the sources themselves are never changed)
+# Usage: mutate.py [text]   (only the mutations whose file or text contains it; host g++; the sources themselves are never changed)
 import os,shutil,subprocess,sys,tempfile
 root=os.path.abspath(os.path.join(os.path.dirname(__file__),'../..')); tmp=tempfile.mkdtemp()
 M=[('visibility.cpp',a,b) for a,b in [
@@ -19,7 +19,7 @@ M+=[('depth_planner.cpp',a,b) for a,b in [
  ("g->list_frame != snap.Stamp().frame","false"),("mesh.sections.size() > 1 && g->rule == GroupRule::Sphere && !g->sections_share_instances","false"),("mesh.sections.size() > 1 && g->rule == GroupRule::Sphere","mesh.sections.size() > 1"),
  ("mesh.fetch == VertexFetch::Unknown","false"),("mesh.fetch == VertexFetch::Packed","false"),("cutout || mesh.skinned || o.instance_group","false"),("!mesh.packed_ids.valid() || !mesh.packed_matrices.valid()","!mesh.packed_ids.valid()"),
  ("!Finite(a.floor) || ",""),("a.uv == UvSet::Second","false"),("!mesh.uv1_buffer.valid()","false"),("p.uv_offset = 0, p.uv1_buffer","p.uv1_buffer"),("cutout && mat.alpha_test.cells != 0","false"),
- ("|| sec.base_vertex != 0",""),("!mesh.cell_ids.valid() || !mat.cell_table.valid()","!mesh.cell_ids.valid()"),("if (!cutout) return refuse(Code::GroupShapeUnimplemented","if (false) return refuse(Code::GroupShapeUnimplemented"),
+ ("|| sec.base_vertex != 0",""),("!mesh.cell_ids.valid() || !mesh.cell_table.valid()","!mesh.cell_ids.valid()"),("if (!cutout) return refuse(Code::GroupShapeUnimplemented","if (false) return refuse(Code::GroupShapeUnimplemented"),
  ("!mesh.blend_weights.valid()","false"),("cutout && mat.alpha_test.uv != UvSet::First) return refuse(Code::UnprovenFeature, \"instances","false) return refuse(Code::UnprovenFeature, \"instances"),("g->shape == GroupShape::Blend","false"),("g->rule == GroupRule::Sphere)","true)"),
  ("mesh.skinned && mesh.pose_frame != snap.Stamp().frame","false"),("(o.state_high == 1) != mesh.skinned","false"),("a.sampler == 0 ||",""),("!Finite(a.uv_transform)","false"),("mesh.uv_offset > mesh.vertex_stride - 8","false"),
  ("mat.program == VertexProgram::Custom","false"),("mat.program == VertexProgram::Unknown","false"),("p.source == DrawSource::AllInstances && p.instances == 0","false"),("if (collect == nullptr)","if (true)")]]
@@ -33,20 +33,34 @@ M+=[('record.cpp',a,b) for a,b in [("if (last == now) return;","if (last) return
 ("live.load != p.stamp.load || !(live.atlas == p.target.atlas)","live.load != p.stamp.load"),("live.load != p.stamp.load || !(live.atlas == p.target.atlas)","!(live.atlas == p.target.atlas)"),
 ("state_ = taken ? State::Committed : State::Failed;","state_ = taken ? State::Committed : State::Open;"),("if (state_ == State::Committed) schedule_.reset();",""),
 ("all.emplace_back(cmd::Clear{p.clear_depth});",""),("s->spans[span].first + i","i"),("bind(instances, cmd::Instances{p.records, p.list});","bind(instances, cmd::Instances{p.records, {}});"),("if (p.alpha_texture.valid()) bind(alpha, cmd::Alpha{p.alpha_texture, p.alpha_test});",""),("p.position_offset, p.uv_offset, pass","p.position_offset, ~0u, pass"),("!(x == cmd::Streams{})","false"),("if (vertex != cmd::Vertex{p.vertex_buffer}) streams.reset();",""),("pass.target.depth.front, p.uv1_buffer.valid()","pass.target.depth.front, false"),("for (const u32 w : schedule_->waits) all.emplace_back(cmd::Wait{w});","")]]
+M+=[('depth_planner.cpp',a,b) for a,b in [("if (o.detail_lists)","if (false)"),("!mesh.index_buffer.valid() ||","false ||"),("|| !mesh.vertex_buffer.valid()",""),("(o.flags & 0x9e) != 0","false"),("if (!Finite(o.world_w))","if (false)"),("light.camera ? policy","false ? policy"),("last ? w[col] - cam.eye[0] : w[col]","w[col] - cam.eye[0]"),
+ ("((cam.view[4 + c] * y) + (cam.view[c] * x)) + ((cam.view[8 + c] * z) + (unit * ww[col]))","(((cam.view[4 + c] * y) + (cam.view[c] * x)) + (cam.view[8 + c] * z)) + (unit * ww[col])"),("(unit * ww[col])","unit"),
+ ("((p[4 + row] * t[1]) + (p[row] * t[0])) + ((p[8 + row] * t[2]) + (p[12 + row] * t[3]))","(((p[4 + row] * t[1]) + (p[row] * t[0])) + (p[8 + row] * t[2])) + (p[12 + row] * t[3])")]]
+M+=[('shadow_live/facts.cpp',a,b) for a,b in [("& 0x3fffu","& 0xffffu"),("& 0xfffu}","& 0xffu}"),("(stride != 0 ? stride : 1u)","stride"),("own || tested ? AlphaMode::Cutout","tested ? AlphaMode::Cutout"),
+ ("{c(0x10), c(0x14), c(0x18), c(0x1c)}","{c(0x10), c(0x14), c(0x1c), c(0x18)}"),("a.reference = c(0x34);","a.reference = c(0x30);"),("(m.word_d0 & 1) != 0","false"),("a.floor = v.second_reference","a.floor = 0"),("a.reference = tested ? c(0x34) : 0.f","a.reference = c(0x34)"),
+ ("tested && (m.flags & 0x10) != 0","(m.flags & 0x10) != 0"),("case 0: r.program = VertexProgram::Unknown; break;",""),("r.program = VertexProgram::SharedDepth, a.uv_transform = {1, 1, 0, 0}; break;","r.program = VertexProgram::SharedDepth; break;"),
+ ("n <= 4096.f","n <= 4097.f"),("n >= 1.f","n >= -5.f"),("&& n == std::floor(n)",""),("g.cull == 53 ? GroupRule::SphereFacing : GroupRule::Unknown","GroupRule::SphereFacing"),("r.pass = v.pass","r.pass = 1"),
+ ("m.vertices.stride == 32 ? PositionFormat::Float3 : PositionFormat::Unknown","PositionFormat::Float3"),("if (m.streams_known) mesh.fetch","mesh.fetch"),("m.At(Stream::PackedMatrices).address != 0 ?","m.At(Stream::PackedIds).address != 0 ?"),
+ ("buffer(m.At(Stream::CellTable)), mesh.cell_ids = buffer(m.At(Stream::CellIds))","buffer(m.At(Stream::CellIds)), mesh.cell_ids = buffer(m.At(Stream::CellTable))"),("s.triangles * 3","s.triangles"),("static_cast<std::int32_t>(o.base_vertex)","0"),
+ ("r.world[4 * c + row] = o.world[4 * row + c]","r.world[4 * c + row] = o.world[4 * c + row]"),("o.world[4 * row + 3]","o.world[12 + row]"),("r.detail_lists = o.detail_lists;",""),("l.camera = v.camera, ",""),("l.cached = v.cached, ",""),
+ ("!v.list_owner ? ListMode::Unknown : ",""),("*v.list_owner > 1 ? ListMode::Single : ListMode::Split","ListMode::Split"),("t.slot = v.slot, ","t.slot = 0, "),("made.try_emplace({b.address, b.bytes})","made.try_emplace({b.address, made.size()})"),
+ ("r.skin_bounds_ready = o.skin_ready, ","r.skin_bounds_ready = true, "),("mesh.skinned = o.path == 1, ","")]]
+M+=[('shadow_live/depth_diff.cpp',a,b) for a,b in [("ba == bb","a == b"),("a < b, d.farther","a > b, d.farther"),("a == clear && b != clear","b != clear"),("!(gap <= d.max_abs)","gap > d.max_abs"),("x0 = std::min(x0, x)","x0 = x"),("ours.size() != theirs.size() || width == 0","width == 0")]]
 from concurrent.futures import ThreadPoolExecutor
 def run(i):
     f,a,b=M[i]; d=f'{tmp}/{i}'; shutil.rmtree(d,ignore_errors=True)
-    shutil.copytree(root+'/native/shadow_scene',d+'/native/shadow_scene'); shutil.copytree(root+'/tests/shadow_scene',d+'/tests/shadow_scene')
-    p=f'{d}/native/shadow_scene/{f}'; s=open(p).read()
+    shutil.copytree(root+'/native/shadow_scene',d+'/native/shadow_scene'); shutil.copytree(root+'/native/shadow_live',d+'/native/shadow_live'); shutil.copytree(root+'/tests/shadow_scene',d+'/tests/shadow_scene')
+    p=f'{d}/native/{f}' if '/' in f else f'{d}/native/shadow_scene/{f}'; s=open(p).read()
     if s.count(a)!=1: return i,'BADMUT %d'%s.count(a)
     open(p,'w').write(s.replace(a,b))
     defs=['-DSHADOW_S2','-DSHADOW_S3']
-    c=subprocess.run(f"g++ -std=c++20 -ffp-contract=off -w -O0 {' '.join(defs)} -I{d}/native -I{d}/tests/shadow_scene {d}/native/shadow_scene/*.cpp {d}/tests/shadow_scene/*.cpp -o {d}/t",shell=True,capture_output=True,text=True)
+    c=subprocess.run(f"g++ -std=c++20 -ffp-contract=off -w -O0 {' '.join(defs)} -I{d}/native -I{d}/tests/shadow_scene {d}/native/shadow_scene/*.cpp {d}/native/shadow_live/facts.cpp {d}/native/shadow_live/depth_diff.cpp {d}/tests/shadow_scene/*.cpp -o {d}/t",shell=True,capture_output=True,text=True)
     if c.returncode: return i,'NOCOMPILE '+c.stderr[:200]
     try: r=subprocess.run([d+'/t'],capture_output=True,timeout=20).returncode
     except subprocess.TimeoutExpired: r='hang'
     shutil.rmtree(d,ignore_errors=True)
     return i,'SURVIVED' if r==0 else 'caught'
+if len(sys.argv)>1: M=[m for m in M if sys.argv[1] in m[0] or sys.argv[1] in m[1]]
 M.append(('record.cpp','if (last == now) return;','if (last == now) return;')) # (baseline: nothing changed, must pass)
 if run(len(M)-1)[1]!='SURVIVED': sys.exit('the unchanged sources do not pass: '+run(len(M)-1)[1])
 M.pop()

@@ -164,6 +164,15 @@ add_host_shader(depth_resample.frag depth_resample_frag)
 add_host_shader(depth_resample.frag depth_stencil_resample_frag HAS_STENCIL=1)
 add_host_shader(depth_resample.frag depth_stencil_bits_frag STENCIL_BITS=1)
 add_host_shader(camera_motion.comp camera_motion_debug_comp DEBUG_OVERLAY=1)
+# the shadow scene's own depth shaders, one vertex shader per DepthVariant (native/shadow_live)
+add_host_shader(../../../native/shadow_live/depth.vert shadow_rigid_vert)
+add_host_shader(../../../native/shadow_live/depth.vert shadow_cutout_vert CUTOUT)
+add_host_shader(../../../native/shadow_live/depth.vert shadow_group_vert GROUP)
+add_host_shader(../../../native/shadow_live/depth.vert shadow_group_cutout_vert GROUP CUTOUT)
+add_host_shader(../../../native/shadow_live/depth.vert shadow_packed_vert PACKED)
+add_host_shader(../../../native/shadow_live/depth.vert shadow_group_blend_vert GROUP BLEND CUTOUT)
+add_host_shader(../../../native/shadow_live/depth.vert shadow_cells_vert CELLS CUTOUT)
+add_host_shader(../../../native/shadow_live/depth_cutout.frag shadow_cutout_frag)
 foreach(BPP IN ITEMS 8 16 32 64 96 128)
     add_host_shader(tiling.comp tiling_micro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=0)
     add_host_shader(tiling.comp tiling_macro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=1)
@@ -230,8 +239,9 @@ pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavut
 file(GLOB SHIM_SOURCES CONFIGURE_DEPENDS shim/*.cpp shim/*/*.cpp)
 # VKB: the engine-to-Vulkan backend (TLG_VKB=1) and the native layer it stands on, in native/ (included as "native/<name>.h").
 file(GLOB_RECURSE NATIVE_CORE CONFIGURE_DEPENDS native/*.cpp)
-# the offline shadow scene experiment is not part of the game library (tests/shadow_scene/build.sh builds it alone)
-list(FILTER NATIVE_CORE EXCLUDE REGEX "/native/shadow_scene/")
+# the shadow scene (native/shadow_scene, its live feed native/shadow_live; default off: TLG_SHADOW_LIVE) names its headers from native/
+file(GLOB SHADOW_SCENE CONFIGURE_DEPENDS native/shadow_scene/*.cpp native/shadow_live/*.cpp)
+set_source_files_properties(${SHADOW_SCENE} PROPERTIES INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/native COMPILE_OPTIONS -ffp-contract=off)
 find_package(absl REQUIRED) # VKB: native code uses absl::flat_hash_map
 # Windows: a DLL cannot leave the runtime_* symbols for tlg-probe.exe to resolve, so the
 # library is static there and linked into the executable.

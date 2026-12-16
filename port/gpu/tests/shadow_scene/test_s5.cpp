@@ -186,7 +186,7 @@ void OwnAlpha() {
     CHECK(covered([](MeshRec&, MaterialRec& a) { a.alpha_test.dither = true, a.alpha_test.floor = 0.5f; }, flat(0.275f)) == 0); // the floor is not dithered
     CHECK(covered([](MeshRec&, MaterialRec& a) { a.alpha_test.dither = true, a.alpha_test.reference = 1; }, flat(0.99f)) == 0);  // nor is a reference of 1
     // cells: every vertex of one card names a table entry; entry 0.6 of 4 columns is column 2: u in [0.5, 0.75]
-    const auto cells = [&](MeshRec& m, MaterialRec& a) { m.cell_ids = b.extra[0], a.cell_table = b.extra[1], a.alpha_test.cells = 4, a.alpha_test.uv_transform = {1, 1, 0, 0}; };
+    const auto cells = [&](MeshRec& m, MaterialRec& a) { m.cell_ids = b.extra[0], m.cell_table = b.extra[1], a.alpha_test.cells = 4, a.alpha_test.uv_transform = {1, 1, 0, 0}; };
     r.cell_ids[b.extra[0]] = std::vector<float>(8, 1.f), r.cell_tables[b.extra[1]] = {0.1f, 0.6f};
     CHECK(covered(cells, [](float u, float) { return u >= 0.374f && u <= 0.626f ? 1.f : 0.f; }) == solid); // (a fixture u is -0.5 .. 0.5: (2 + u) / 4)
     CHECK(covered(cells, [](float u, float) { return u < 0.5f ? 1.f : 0.f; }) < solid * 6 / 10);
@@ -215,7 +215,7 @@ void OwnAlpha() {
     CHECK(code([](MeshRec&, MaterialRec& a) { a.alpha_test.floor = std::nanf(""); }) == Code::CutoutInputMissing);
     CHECK(code([&](MeshRec& m, MaterialRec& a) { second(m, a), m.uv1_buffer = {}; }) == Code::CutoutInputMissing);
     CHECK(code([&](MeshRec& m, MaterialRec& a) { cells(m, a), m.cell_ids = {}; }) == Code::CutoutInputMissing);
-    CHECK(code([&](MeshRec& m, MaterialRec& a) { cells(m, a), a.cell_table = {}; }) == Code::CutoutInputMissing);
+    CHECK(code([&](MeshRec& m, MaterialRec& a) { cells(m, a), m.cell_table = {}; }) == Code::CutoutInputMissing);
     CHECK(code([&](MeshRec& m, MaterialRec& a) { cells(m, a), m.sections[0].base_vertex = 1; }) == Code::UnprovenFeature);
     CHECK(code([&](MeshRec& m, MaterialRec& a) { cells(m, a); }) == Code::Count);
 }

@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// live: feeds one running spotlight view into the shadow scene and compares our depth image of it with the game's (exp-shadow-scene S6).
+// Default off: TLG_SHADOW_LIVE=<output folder> (needs TLG_C8_MODE=verify TLG_C8_PASSES=spot, where the game's own path draws every slot). It reads game
+// memory under NativeDraw::GuardedCall, writes none of it, changes no decision and never touches an image of the game's: ours is drawn into its own.
+// One JSON line per comparison in <folder>/comparisons.jsonl.
+//   TLG_SHADOW_LIVE_AFTER (150) uncached light views seen before the first, _EVERY (30) sampled one in so many, _CAP (12) comparisons in all,
+//   TLG_SHADOW_LIVE_DUMP (2): that many differing comparisons also leave their three images (float32, 2048 x 2048)
+#pragma once
+#include <array>
+#include <vector>
+#include "common/types.h"
+
+namespace Core::ShadowLive {
+[[nodiscard]] bool On();
+/// End of CullViews (scene lock held, lists sorted): the sampled light view's objects, occluders and the engine's own selection
+void NoteCull(u64 scene);
+/// After AddBatches of light view `view` into the frame view record: the light camera, the list split, the transforms the engine's constants were made of
+void NoteBatches(u64 view, u64 frame_view);
+/// One draw the engine's path issued into the slot, as its description names it (addresses are names, except where read again under the guard)
+struct EngineDraw {
+    u32 kind{}, count{}, first{}, args_offset{};
+    u64 record{}, batch{}, material{}, vs{}, ps{};
+    u64 texture{};          ///< the view in the first pixel slot its shader reads (its object)
+    u32 texture_slot{~0u};
+    u64 sampler{};
+    const void* fixed{};    ///< VkbVulkan::FixedState
+};
+/// The spot worker, inside the slot's place in the frame stream, after every draw of the game's own path: `frame_view` names the view (NoteBatches),
+/// `pass_block` the pass's constants (the render device copy + 0x2910), `dsv_view` the slot's depth view id
+void NoteSpot(u64 frame_view, u32 view_type, u64 pass_block, u64 dsv_view, const std::vector<EngineDraw>& draws, u32 described, u32 not_issued, bool faulted);
+} // namespace Core::ShadowLive

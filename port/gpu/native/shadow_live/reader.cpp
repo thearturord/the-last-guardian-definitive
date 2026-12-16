@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include "shadow_live/reader.h"
+#include <algorithm>
+#include <cstring>
+#include "native/native_guest.h"
+
+namespace Core::ShadowLive {
+using namespace Core::NativeGuest;
+using namespace shadow;
+using namespace shadow::live;
+namespace {
+template <std::size_t N>
+std::array<float, N> Floats(u64 at) {
+    std::array<float, N> v;
+    std::memcpy(v.data(), reinterpret_cast<const void*>(at), sizeof v);
+    return v;
+}
+std::vector<Plane> Planes(u64 at, u32 n) {
+    std::vector<Plane> v(std::min(n, 64u));
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        const auto p = Floats<4>(at + 16 * i);
+        v[i] = {{p[0], p[1], p[2]}, p[3]};
+    }
+    return v;
+}
+/// A shader resource view object's buffer (its descriptor at + 0x78)
+BufferFact View(u64 view) {
+    return view != 0 ? DecodeBuffer(R<std::array<u32, 4>>(view + 0x78)) : BufferFact{};
+}
+u64 ModelOf(u64 o) {
+    return R<u64>(R<u64>(o + 0x88) != 0 ? o + 0x88 : o + 0x80);
+}
+} // namespace
+
+ObjectFact ReadObject(u64 o) {
+    ObjectFact f;
+    f.id = o;
+    f.state_low = R<u32>(o + 0x30), f.state_high = R<u32>(o + 0x34), f.path = f.state_high, f.flags = R<u32>(o + 0x38);
+    if (const u64 d = R<u64>(o + 0x28); d != 0) {
+        f.component = true, f.component_active = R<u32>(d + 0x21c) != 0, f.component_bypass = (R<u8>(d + 0x24) & 0x10) != 0;
+        f.box = Floats<8>(d + 0x170), f.world = Floats<16>(d + 0x190);
+    }
+    f.group = R<u64>(o + 0xa0);
+    f.skin_ready = R<u32>(o + 0x18c) != 0, f.skin_force = (R<u32>(o + 0x188) >> 31) != 0;
+    const u64 src = R<u64>(o + 0x98);
+    f.source = src != 0 && R<u64>(src + 0x38) == o;
+    f.model = ModelOf(o);
+    if (f.model != 0 && (f.flags & 0x40) == 0) {
+        const u64 p = R<u64>(o + 0xa8), id = R<u64>(f.model + 0x48);
+        f.material_override = p != 0 && id != 0 && R<u32>(p + 0x48) == R<u32>(id + 0x48);
+    }
+    f.detail_lists = R<u32>(o + 0xe8) != 0 && R<u32>(o + 0xb0) >= 2;
+    f.may_skip = (R<u8>(o + 0x3a) & 1) != 0;
+    f.base_vertex = R<u32>(o + 0x50);
+    if (f.source) return f; // (its primitives come from virtual calls: refused by the planner)
+    const u32 n = std::min(R<u32>(o + 0x70), 4096u);
+    for (u32 i = 0; i < n; ++i) {
+        const u64 e = R<u64>(R<u64>(o + 0x68) + 8ull * i), sub = R<u64>(e + 0x50);
+        u64 mat = R<u64>(R<u64>(e + 0x38) != 0 ? e + 0x38 : e + 0x28);
+        if (mat == 0 && sub != 0) mat = R<u64>(sub + 0x50);
+        f.sections.push_back({e, mat, R<u32>(e + 0x5c), R<u32>(e + 0x60)});
+    }
+    return f;
+}
+void ReadView(u64 scene, u64 w, ViewFacts& out) {
+    out.eye = Floats<3>(w + 0x150), out.clip_from_world = Floats<16>(w + 0x10);
+    out.cached = (R<u8>(R<u64>(R<u64>(w + 0x198)) + 0x238) & 8) != 0;
+    for (u32 r = 0, n = std::min(R<u32>(w + 0x190), 256u); r < n; ++r) {
+        const u64 rec = R<u64>(w + 0x160) + 0x38ull * r;
+        OccluderVolume v;
+        v.planes = Planes(R<u64>(rec), R<u32>(rec + 8));
+        for (u32 s = 0, ns = std::min(R<u32>(rec + 0x20), 64u); s < ns; ++s) {
+            const u64 sub = R<u64>(rec + 0x18) + 0x20ull * s;
+            v.openings.push_back(Planes(R<u64>(sub), R<u32>(sub + 8)));
+        }
+        out.occluders.push_back(std::move(v));
+    }
+    const u32 n = R<u32>(scene + 0x90);
+    out.objects.reserve(n);
+    for (u32 i = 0; i < n; ++i) out.objects.push_back(ReadObject(R<u64>(R<u64>(scene + 0x88) + 8ull * i)));
+}
+std::vector<u64> ReadEngineSelection(u64 w) {
+    std::vector<u64> v(std::min(R<u32>(w + 0x1b8), 65536u));
+    for (std::size_t i = 0; i < v.size(); ++i) v[i] = R<u64>(R<u64>(w + 0x1b0) + 16 * i);
+    return v;
+}
+void ReadCamera(u64 v, ViewFacts& out) {
+    out.camera = LightCamera{Floats<16>(v), Floats<16>(v + 0x80), Floats<3>(v + 0x140)};
+    if (const u64 owner = R<u64>(v + 0x290); owner != 0) out.list_owner = R<s32>(owner + 0x40);
+    out.view_bits = R<u8>(v + 0xa40);
+}
+std::array<float, 16> ReadWorld(u64 object) {
+    return Floats<16>(R<u64>(object + 0x28) + 0x190);
+}
+ModelFact ReadModel(u64 model) {
+    ModelFact m;
+    const u64 render = model != 0 ? R<u64>(model + 0x38) : 0, inner = render != 0 ? R<u64>(render + 0x20) : 0;
+    if (inner == 0) return m;
+    m.render_data = true;
+    m.vertices = View(R<u64>(R<u64>(R<u64>(inner + 0x48) + 0x38) + 0x28));
+    if (const u64 holder = R<u64>(inner + 0x50); holder != 0) {
+        if (const u64 view = R<u64>(R<u64>(holder + 0x38) + 0x20); view != 0) {
+            m.indices = {u64{R<u32>(view + 0x64) & 0xffu} << 32 | (R<u32>(view + 0x60) & 0xfffffffeu), u64{R<u32>(view + 0x68)} * 2, 2};
+        }
+    }
+    const u64 none = R<u64>(R<u64>(R<u64>(Global(App)) + 0x38) + 0x20), entries = R<u64>(inner + 0x60); // (the default object fills a hole)
+    const u32 count = std::min({R<u32>(inner + 0x68), R<u32>(model + 0x68), 16u});
+    for (std::size_t s = 0; s < StreamEntry.size(); ++s) {
+        if (StreamEntry[s] >= count) continue;
+        const u64 entry = R<u64>(entries + 8ull * StreamEntry[s]);
+        const u64 holder = entry != 0 && entry != none ? R<u64>(entry + 0x38) : 0;
+        if (holder != 0) m.streams[s] = View(R<u64>(holder + 0x28));
+    }
+    m.streams_known = true;
+    return m;
+}
+bool ReadMaterial(u64 material, MaterialFact& m) {
+    m.surface_code = R<u32>(material + 0x15c), m.surface_sub = R<u32>(material + 0x158), m.flags = R<u32>(material + 0xd4), m.word_d0 = R<u32>(material + 0xd0);
+    const u64 own = R<u64>(material + 0x48);
+    m.own_word = own != 0 ? R<u32>(own + 0x28) : 0;
+    const u64 object = R<u64>(material + 0x38);
+    if (object == 0) return true; // (no render object yet: no constants, no texture)
+    const u64 index = R<u64>(object + 0x440);
+    const u64 buffer = R<u64>(object + 0xc0 + (index & 0xffffffffu) * 0xb0);
+    if (const u64 view = R<u64>(object + 0x450); view != 0) m.texture = R<u64>(view + 0x10);
+    if (buffer == 0) return true;
+    const BufferFact b = DecodeBuffer(R<std::array<u32, 4>>(buffer + 0x60));
+    if (b.address == 0 || b.bytes < sizeof(float) * 40) return true;
+    m.constants = Floats<40>(b.address);
+    const BufferFact again = DecodeBuffer(R<std::array<u32, 4>>(buffer + 0x60));
+    return R<u64>(object + 0x440) == index && again == b;
+}
+GroupFact ReadGroup(u64 group, u32 view_type) {
+    GroupFact g;
+    g.cull = R<s32>(group + 0xac);
+    const u64 go = R<u64>(group + 0x38);
+    if (go == 0) return g;
+    const u64 count = R<u64>(go + 0x28);
+    g.instances = count != 0 ? R<u32>(count + 0x48) : 0;
+    const s32 ring = R<s32>(go + 0x20);
+    if (ring == 0 || ring == 1) g.records = View(R<u64>(go + 0x1f8 + 8ull * static_cast<u32>(ring)));
+    g.list = View(R<u64>(go + 0x1b0 + 8ull * view_type));
+    if (const u64 args = R<u64>(go + 0x110); args != 0) {
+        const u64 packed = R<u64>(args + 0x30);
+        g.args = {(packed & 0xfffffff8ull) | (packed >> 32 & 0xff) << 32, R<u32>(args + 0x180), 0};
+    }
+    return g;
+}
+std::array<float, 16> ReadBatchMatrix(u64 batch) {
+    return Floats<16>(R<u64>(R<u64>(R<u64>(batch + 0x68) + 0x130) + 0x30) + 0x10);
+}
+} // namespace Core::ShadowLive

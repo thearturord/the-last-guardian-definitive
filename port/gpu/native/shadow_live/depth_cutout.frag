@@ -11,11 +11,13 @@ layout(push_constant, row_major) uniform Constants {
     uint alpha_dither;
     uint cells;
     uint vertex_words;
+    uint position_word;
+    uint uv_word, uv_words;
 } pc;
 layout(location = 0) in vec2 alpha_uv;
-layout(set = 1, binding = 0) uniform sampler2D albedo;
+layout(set = 0, binding = 9) uniform sampler2D albedo;
 void main() {
-    float reference = pc.alpha_reference;
+    precise float reference = pc.alpha_reference;
     if (pc.alpha_dither != 0 && reference < 1.0) {
         reference *= fma(0.899999976, fract(52.9829178 * fract(gl_FragCoord.y * 0.00583714992 + 0.0671105608 * gl_FragCoord.x)), 0.100000001);
     }

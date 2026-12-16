@@ -126,6 +126,8 @@ struct DrawDesc {
 [[nodiscard]] inline const std::vector<SlotBinding>& SlotsOf(const DrawDesc& d) {
     return d.slot_set ? d.slot_set->slots : d.slots;
 }
+/// On the recording thread, by a job that bound graphics state of its own: the next draw sends everything again
+void ForgetDrawState();
 /// Refusal reasons of DrawNative / CanDrawNative (graphics report "native.refused")
 /// C8d (P-A7) FetchMissing: an input layout with no fetch shader for the vertex shader yet (the captured path's fetch gate: the engine makes it at a captured draw),
 /// or a fetch object other than the one the vertex shader has now (Core::NativeDraw::FetchObjectFor)

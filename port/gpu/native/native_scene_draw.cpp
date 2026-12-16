@@ -24,6 +24,7 @@
 #include "native/native_c_path.h"
 #include "native/native_guest.h"
 #include "native/native_shadow_census.h"
+#include "native/shadow_live/live.h"
 #include "native/native_hooks.h"
 #include "native/native_scene_draw.h"
 #include "native/vkb_core/vkb_reflex.h"
@@ -3452,6 +3453,9 @@ void SceneSnapshot(u64 scene, u64 fd) {
         AddBatches(fd, R<u64>(p + 0x1b0), R<u32>(p + 0x1b8));
         if (Core::ShadowCensus::On()) [[unlikely]] {
             Core::ShadowCensus::NoteBatches(p, R<u64>(fd + 0x31e20)); // (exp-shadow-scene census, read-only)
+        }
+        if (Core::ShadowLive::On()) [[unlikely]] {
+            Core::ShadowLive::NoteBatches(p, R<u64>(fd + 0x31e20)); // (exp-shadow-scene comparison, reads only)
         }
         if (const u64 extra = R<u64>(p + 0x5b0); extra != 0) {
             extra_views.fetch_add(1, std::memory_order_relaxed);

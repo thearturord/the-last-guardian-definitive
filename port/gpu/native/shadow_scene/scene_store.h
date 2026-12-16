@@ -40,7 +40,8 @@ struct MeshRec {
     Key packed_ids{}, packed_matrices{};  ///< Packed only: u32 each; 64 bytes each (four rows, row vector * matrix)
     Key uv1_buffer{};                     ///< the second uv set: two floats, 8 bytes apart (sections whose material asks for it)
     Key blend_weights{};                  ///< 16 bytes per vertex, x = the weight of an instance's first matrix (GroupShape::Blend)
-    Key cell_ids{};                       ///< 16 bytes per vertex, x = an index into the material's cell table (AlphaTest::cells)
+    Key cell_ids{};                       ///< 16 bytes per vertex, x = an index into cell_table (AlphaTest::cells)
+    Key cell_table{};                     ///< floats in [0, 1): AlphaTest::cells only
     std::vector<Section> sections; ///< the object's primitive list (object + 0x68), in order
     Provenance provenance{Provenance::Unknown};
 };
@@ -68,12 +69,12 @@ struct MaterialRec {
     Provenance provenance{Provenance::Unknown};
     VertexProgram program{VertexProgram::Unknown};
     AlphaTest alpha_test{}; ///< cutout only
-    Key cell_table{};       ///< floats in [0, 1): AlphaTest::cells only
 };
 /// One scene object as its producers published it (no per-frame visibility bit: selection is decided here)
 struct InstanceRec {
     Key mesh{};
     Mat34 world{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}; ///< world from object
+    std::array<float, 4> world_w{0, 0, 0, 1}; ///< the fourth row of the object's matrix (component + 0x19c, 0x1ac, 0x1bc, 0x1cc): measured (0, 0, 0, 1 or the float after it)
     Box bounds{};                    ///< world bounds (component + 0x170 .. + 0x188)
     Provenance bounds_from{Provenance::Unknown};
     u64 bounds_frame{};              ///< the frame its producer published the bounds for
@@ -88,6 +89,7 @@ struct InstanceRec {
     bool skin_bounds_ready{};        ///< object + 0x18c != 0 (skinned path; else skipped)
     bool skin_force_once{};          ///< object + 0x188 sign bit: forced in once (the engine clears the bit: an inherited side effect)
     bool has_instance_source{};      ///< object + 0x98 whose + 0x38 is the object: instances and model from virtual calls
+    bool detail_lists{};             ///< the view's detail bits may pick another primitive list (object + 0xb0, + 0xe8): never met, refused
     bool material_override{};        ///< object + 0xa8 taken (flags bit 0x40 clear, its id equal to the model's)
     Provenance provenance{Provenance::Unknown};
 };
@@ -112,9 +114,15 @@ struct GroupRec {
     u32 pass{~0u};                    ///< this light's pass (0 .. 8; the light's slot + 1): arguments at (section * 9 + pass) * 0x18
     Provenance provenance{Provenance::Unknown};
 };
+/// The light camera as the engine's object constants use it: rotation and projection apart, positions taken relative to the eye (frame view + 0, + 0x80, + 0x140)
+struct LightCamera {
+    Mat44 view{}, projection{};
+    Vec3 eye{};
+};
 struct LightRec {
     Vec3 eye{};                       ///< the light view's eye (shadow camera snapshot + 0x190)
     Mat44 clip_from_world{};          ///< the shadow camera's view-projection (camera + 0x280): the frustum is derived from it
+    std::optional<LightCamera> camera{}; ///< supplied: the object constants are made from it, in the engine's order (the same bits); else from clip_from_world
     bool cached{};                    ///< light + 0x238 bit 3: the cached path (refused)
     float viewport_scale{1.f};        ///< light view data + 0xc: the viewport is the target / scale, centred; above 1 the border step runs (refused)
     Provenance provenance{Provenance::Unknown};

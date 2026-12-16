@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds and runs the shadow scene's offline tests with the host compiler: C++20, warnings as errors, no fused multiply-add, then again with
-# address and undefined-behaviour sanitizers. Only shadow_scene sources are compiled and linked (the independence check).
+# address and undefined-behaviour sanitizers. Only shadow_scene and the pure parts of shadow_live are compiled
+# and linked (the independence check).
 # Usage: build.sh [out-dir]   (default: a temporary directory)
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -10,7 +11,7 @@ mkdir -p "$out"
 defs=()
 [ -f "$native/shadow_scene/depth_planner.cpp" ] && defs+=(-DSHADOW_S2)
 [ -f "$native/shadow_scene/record.cpp" ] && defs+=(-DSHADOW_S3)
-srcs=("$native"/shadow_scene/*.cpp "$here"/*.cpp)
+srcs=("$native"/shadow_scene/*.cpp "$native"/shadow_live/{facts,depth_diff}.cpp "$here"/*.cpp)
 flags=(-std=c++20 -ffp-contract=off -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion -Werror -I"$native" -I"$here" "${defs[@]}")
 g++ "${flags[@]}" -O2 "${srcs[@]}" -o "$out/shadow-scene-test"
 "$out/shadow-scene-test"

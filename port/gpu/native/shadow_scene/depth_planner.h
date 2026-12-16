@@ -110,5 +110,7 @@ u32 SurfaceKind(u32 code, u32 sub);
 /// The engine's per-instance test (compute eb218825): true = dropped. `planes` as policy::Frustum gives them (inside: n.p + d <= 0).
 bool InstanceOutside(const std::array<Plane, 6>& planes, const Vec3& centre, float radius);
 std::array<float, 16> ClipFromObject(const Mat44& clip_from_world, const Mat34& world);
+/// The same through the light camera, operation for operation as the engine's ObjectConstants (native_scene_draw.cpp): equal to its constants bit for bit
+std::array<float, 16> ClipFromObject(const LightCamera& camera, const Mat34& world, const std::array<float, 4>& world_w);
 } // namespace policy
 } // namespace shadow

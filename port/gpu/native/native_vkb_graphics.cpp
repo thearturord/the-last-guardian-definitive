@@ -7651,6 +7651,10 @@ bool DescribeNative(const DrawDesc& desc, Core::C8::DrawRecord& out) {
     return true;
 }
 
+void ForgetDrawState() {
+    t_draw_state = {};
+    t_global_cmd = VkCommandBuffer{}, t_global_generation = ~0ull;
+}
 void SetReferenceSink(Core::C8::PassRecord* sink) {
     t_reference_sink = sink;
 }

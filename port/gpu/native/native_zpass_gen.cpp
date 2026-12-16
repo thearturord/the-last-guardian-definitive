@@ -38,6 +38,7 @@
 #include <windows.h>
 #endif
 #include "native/native_shadow_census.h"
+#include "native/shadow_live/live.h"
 #include "native/native_test_delay.h"
 #include "native/native_linux.h" // Linux side of the Windows calls (empty on Windows)
 #include <fmt/format.h>
@@ -5236,6 +5237,55 @@ void C8SpotCensus(u32 view, u32 slot, u32 coverage_kind, const Plan& plan, u64 d
         }
     }
     Core::ShadowCensus::NoteSpot(view, slot, coverage_kind, plan.view_type, desc, draws);
+}
+/// exp-shadow-scene comparison (TLG_SHADOW_LIVE): the draws the legacy run above issued, named for our own drawing of the same view behind them
+void C8SpotLive(const Plan& plan, u64 desc, u64 render_device, const C8SpotPass& pass, const std::vector<std::pair<u32, u8>>& issued, bool faulted) {
+    if (pass.count == 0) {
+        return;
+    }
+    thread_local std::vector<u8> drawn;
+    drawn.assign(plan.steps.size(), 0);
+    for (const auto& [step, recorded] : issued) {
+        if (step < drawn.size() && recorded != 0) { // (0: the backend took no record of it)
+            drawn[step] = 1;
+        }
+    }
+    std::vector<Core::ShadowLive::EngineDraw> draws;
+    draws.reserve(pass.count);
+    u32 not_issued = 0;
+    for (u32 i = 0; i < pass.count; ++i) {
+        const C8SpotDraw& dr = pass.draws[i];
+        const auto& dd = dr.desc;
+        if (dr.step >= plan.steps.size() || drawn[dr.step] == 0) {
+            ++not_issued;
+            continue;
+        }
+        Core::ShadowLive::EngineDraw d{.kind = dd.kind, .count = dd.count, .first = dd.first, .args_offset = dd.args_offset, .record = plan.steps[dr.step].record,
+                                       .material = dr.material, .vs = dd.vs.object, .ps = dd.ps.object, .fixed = dd.fixed};
+        for (const BatchLevel& level : plan.batches) {
+            if (dr.step >= level.first_step && dr.step < level.first_step + level.step_count) {
+                d.batch = level.batch;
+                break;
+            }
+        }
+        if (d.ps != 0) {
+            const std::array<u64, 2> views = NativeDraw::UsedSlotsOf(d.ps, 19), samplers = NativeDraw::UsedSlotsOf(d.ps, 21);
+            for (const auto& b : Core::Vkb::Graphics::SlotsOf(dd)) {
+                const auto used = [&](const std::array<u64, 2>& mask) { return b.slot < 128 && (mask[b.slot >> 6] >> (b.slot & 63) & 1) != 0; };
+                if (b.stage == 1 && b.kind == 1 && used(views) && b.slot < d.texture_slot) {
+                    d.texture = b.object.object, d.texture_slot = b.slot;
+                } else if (b.stage == 1 && b.kind == 2 && used(samplers) && d.sampler == 0) {
+                    d.sampler = b.object.object;
+                }
+            }
+        }
+        draws.push_back(d);
+    }
+    struct Read {
+        u64 desc{}, frame_view{};
+    } read{.desc = desc};
+    (void)NativeDraw::GuardedCall([](void* p) { auto* r = static_cast<Read*>(p); r->frame_view = R<u64>(r->desc + 0x28); }, &read);
+    Core::ShadowLive::NoteSpot(read.frame_view, plan.view_type, render_device + 0x2910, pass.draws[0].desc.dsv.id, draws, pass.count, not_issued, faulted);
 }
 bool C8SpotCan(Core::Vkb::Graphics::DrawDesc& dd, Core::Vkb::Graphics::NativeWhy& why, u32 scope);
 bool C8RereadMaterialCb(C8SpotDraw& dr); // (C8d, below; unguarded engine reads as the in-step replay's: the build read the same material moments before)
@@ -15974,6 +16024,9 @@ void ParWork(ParTask& task, u32 index) {
     }
     if (c8_verify) {
         C8SpotVerifyDone(task, plan, c8p, t, c8_ref, c8_issued, reference_faulted, oc_native, oc_control);
+        if (Core::ShadowLive::On() && task.c8_mode == 1) [[unlikely]] {
+            C8SpotLive(plan, task.desc, rd, c8p, c8_issued, reference_faulted); // (still inside the slot's placeholder: behind its draws in the stream)
+        }
     }
 }
 std::array<std::atomic<u64>, 16> g_worker_ns_by{}, g_worker_tasks_by{}; ///< census: worker walk time and tasks by pass (view, 15 = G-buffer chunk)
