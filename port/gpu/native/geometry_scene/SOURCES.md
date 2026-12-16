@@ -24,3 +24,10 @@ Rules measured in the game and written anew here:
 * Stencil 0x20, with 0x40 for marked bodies; a surface whose colour comes later writes only bit 0x20.
 * `ViewBlock`, `BodyBlock`: the programs' interface. The inverse matrices are ours (cofactors in double precision) and differ from the engine's in the last places; no program
   of these passes reads them (checked by filling them with NaN).
+
+Measured since, with the persistent import and in the running game:
+* One look is enough: everything the cull used (body heads, cull camera, occluders) is unchanged behind the batches, so the whole frame is read there. Only the clusters'
+  rings move on: the GPU cull may swap records and previous records before the pass, so their places are read again at the pass.
+* Order: distance, then `BodyRec.rank` (when the world first learned of the body), then key. A freed place in the store must not decide it.
+* Instance groups are not tested against the view by the CPU's rule; the GPU culls them.
+* The anti-aliasing of the port shifts the viewport below a texel. Not done here: the live side refuses such frames.

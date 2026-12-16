@@ -87,6 +87,11 @@ void OutOfSight() {
     CHECK(w.Of(Wall) != nullptr && w.ModelOf(Wall) == nullptr); // (known, and impossible to draw with what it was)
     w.f.bodies[0].object.box = {-1, -1, 9, 0, 1, 1, 11, 1};
     CHECK(!MarkSeen(w.f, seen) && seen == 2 && !w.Next() && w.ModelOf(Wall) != nullptr && w.m.Last().models == 0);
+    const Mat44 ahead = w.f.camera.cull_clip;
+    for (const u32 i : {0u, 1u, 2u, 3u, 8u, 9u, 10u, 11u}) w.f.camera.cull_clip[i] = -ahead[i]; // the camera turns round, the bodies stay as they are (a group is the GPU's to cull)
+    CHECK(!MarkSeen(w.f, seen) && seen == 1 && !w.Next() && w.ModelOf(Wall) == nullptr && w.ModelOf(Crowd) != nullptr && w.m.Last().bodies == 1);
+    w.f.camera.cull_clip = ahead;
+    CHECK(!MarkSeen(w.f, seen) && seen == 2 && !w.Next() && w.ModelOf(Wall) != nullptr && w.m.Last().bodies == 1);
     w.f.camera.cull_clip = {};
     const auto no = MarkSeen(w.f, seen);
     CHECK(no && std::string{CodeName(no->code)} == "no_camera");

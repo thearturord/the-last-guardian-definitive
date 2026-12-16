@@ -694,6 +694,12 @@ struct LiveWay {
     }
     void Frame(const dataset::Set& set, const dataset::Frame& f, const Library& library, const Shelf& shelf, Device& device, const Reading& r, const Game& g, const std::string& at) {
         Planned plan;
+        {   // (was the camera moving while this was captured?)
+            const geometry::Camera& c = r.lean.camera;
+            float most = 0;
+            for (u32 i = 0; i < 16; ++i) most = std::max(most, std::fabs(c.clip[i] - c.previous_clip[i]));
+            std::printf("camera %s: clip against the previous one, largest difference %.7f; eye moved %.7f\n", at.c_str(), static_cast<double>(most), static_cast<double>(std::fabs(c.eye[0] - c.previous_eye[0]) + std::fabs(c.eye[1] - c.previous_eye[1]) + std::fabs(c.eye[2] - c.previous_eye[2])));
+        }
         std::string why = MakePlan(r.lean, mirror, shelf, device.width, device.height, &r.selection, 0, plan);
         if (!g_totals.Check("live way: planned", why.empty(), at + ": " + why)) return;
         g_totals.Check("live way: the game's order is ours but among bodies at one distance", plan.only_ties, at);

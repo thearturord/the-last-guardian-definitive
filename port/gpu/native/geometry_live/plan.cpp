@@ -29,9 +29,10 @@ std::string Finish(Passes&& p, const ResourceTable& table, Pair& out) {
     std::string why = Finish(std::move(p.depth), table, 1, out[0]);
     return why.empty() ? Finish(std::move(p.colour), table, 2, out[1]) : why;
 }
-void Wrong(Passes& p, u32 faults) {
-    if ((faults & fault::NearestDraw) != 0 && !p.colour.packets.empty()) p.colour.packets.erase(p.colour.packets.begin());
-    if ((faults & fault::Stencil) != 0 && !p.colour.packets.empty()) p.colour.packets.front().raster.stencil_reference ^= 0x40;
+void Wrong(Passes& p, u32 faults) { // (the draws of every eighth body: a single one may lie behind others, and then nothing would show; by body, so that it is the same in any order)
+    const auto chosen = [](const Packet& x) { return x.instance.index % 8 == 4; };
+    if ((faults & fault::Draws) != 0) std::erase_if(p.colour.packets, chosen);
+    if ((faults & fault::Stencil) != 0) for (Packet& x : p.colour.packets) if (chosen(x)) x.raster.stencil_reference ^= 0x40;
 }
 std::vector<Planned::Material> MaterialsOf(const Pair& pair, const Scene& scene, const Shelf& shelf) {
     std::vector<Planned::Material> all;

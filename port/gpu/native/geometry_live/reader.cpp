@@ -142,10 +142,13 @@ void ReadAtCull(u64 scene, u64 v, Facts& out) {
         out.bodies.push_back(std::move(b));
     }
 }
-void ReadAtBatches(u64 v, Facts& f) {
-    Camera& c = f.camera;
+void ReadCameraNow(u64 v, Camera& c) {
     c.view = Floats<16>(v), c.clip = Floats<16>(v + 0x40), c.projection = Floats<16>(v + 0x80), c.previous_clip = Floats<16>(v + 0xc0);
     c.eye = Floats<4>(v + 0x140), c.forward = Floats<4>(v + 0x2a0), c.previous_eye = Floats<4>(v + 0x130), c.previous_back = Floats<4>(v + 0x120);
+}
+void ReadAtBatches(u64 v, Facts& f) {
+    Camera& c = f.camera;
+    ReadCameraNow(v, c);
     c.flags = R<u32>(v + 0xa40);
     c.has_grid = c.has_sun = false, f.list_owner.reset();
     if (const u64 g = R<u64>(v + 0x458); g != 0) c.has_grid = true, c.grid_origin = Floats<3>(g + 0x120), c.grid_scale = R<float>(g + 0x100);

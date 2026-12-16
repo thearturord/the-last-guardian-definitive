@@ -44,7 +44,7 @@ struct Planned {
 };
 /// Deliberate errors (tests): each must be seen by a comparison
 namespace fault {
-constexpr u32 PreviousCamera = 1, Eye = 2, NearestDraw = 4, Stencil = 8;
+constexpr u32 PreviousCamera = 1, Eye = 2, Draws = 4, Stencil = 8;
 }
 /// Empty: planned. Otherwise why not: the frame is the game's
 std::string MakePlan(const Facts& facts, Mirror& mirror, const Shelf& shelf, u32 width, u32 height, const std::vector<u64>* engine_order, u32 faults, Planned& out);

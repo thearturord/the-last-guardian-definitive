@@ -1710,6 +1710,9 @@ u64 PS4_SYSV_ABI GBufferFirst(GuestHooks::MidContext* c) {
     if (Core::GeometryOwn::On() && !own) [[unlikely]] {
         Core::GeometryOwn::After();
     }
+    if (Core::GeometryOwn::On()) [[unlikely]] {
+        Core::GeometryOwn::NoteState(rd, own);
+    }
     if (Core::GeometryCapture::On()) [[unlikely]] {
         Core::GeometryCapture::After(rd, view);
     }

@@ -28,6 +28,7 @@
 #include "render_gpu/host_buffer.h"
 #include "render_gpu/timer.h"
 #include "shadow_live/reader.h"
+#include "native/native_capture.h"
 
 namespace Core::GeometryOwn {
 using namespace geometry;
@@ -152,7 +153,10 @@ bool Open() {
         s.alignment = std::max<u64>(d.StorageMinAlignment(), 64);
         s.timer.Make(d.GetDevice(), d.GetAllocator(), d.GetPhysicalDevice().getProperties().limits.timestampPeriod);
         s.device_ready = true;
-        Core::DebugServer::Register("/gbuffer_own", "the geometry scene's own G-buffer (TLG_GBUFFER_OWN): frames drawn and compared, refusals by reason, times", [](const auto&) { return Report().dump(2); });
+        Core::DebugServer::Register("/gbuffer_own", "the geometry scene's own G-buffer (TLG_GBUFFER_OWN): frames drawn and compared, refusals by reason, times; ?shot=<path>: the next presented picture", [](const auto& params) {
+            if (const auto it = params.find("shot"); it != params.end()) TlgCapture::RequestScreenshotTo(it->second);
+            return Report().dump(2);
+        });
         std::thread{PlannerThread}.detach();
         std::thread{JudgeThread}.detach();
     });
@@ -345,7 +349,7 @@ struct StartJob final : VStream::Job {
         Everything(cmd);
     }
 };
-constexpr u32 Pictures = 5; ///< the game's; ours as it is; its ties; its later materials; both
+constexpr u32 Pictures = 6; ///< the game's; ours as it is; its ties; its later materials; both; (dumped frames) the cleared targets all of ours start from
 struct Flight {
     std::shared_ptr<Planned> plan;
     json line;
@@ -355,6 +359,7 @@ struct Flight {
     std::array<bool, Pictures> there{};
     std::array<u32, 2> newer{};
     std::atomic<u64> value{0}; ///< the stream's value that has it
+    bool keep{};               ///< its pictures are written to TLG_GBUFFER_DUMP
     [[nodiscard]] std::array<u64, Colours + 2> Offsets(u32 picture) const {
         std::array<u64, Colours + 2> o;
         const u64 n = u64{width} * height, part = (n * 4 + 63) & ~u64{63};
@@ -426,15 +431,21 @@ struct CompareJob final : VStream::Job {
             for (u32 t = 0; t < TargetCount; ++t) Copy(cmd, 1 + v, t, work.at[t].image, {AspectOf(t), 0, 1, 0, 1});
             Everything(cmd);
         }
+        if (f->there[5]) for (u32 t = 0; t < TargetCount; ++t) Copy(cmd, 5, t, from.at[t].image, {AspectOf(t), 0, 1, 0, 1});
+        Everything(cmd);
         Core::Vkb::Graphics::ForgetDrawState();
         f->value.store(VStream::RecordingValue(), std::memory_order_release);
     }
 };
 void JudgeOne(const Flight& f) {
     OwnState& s = S();
+    if (f.keep) {
+        std::ofstream to{std::string{std::getenv("TLG_GBUFFER_DUMP")} + "/" + std::to_string(f.line["frame"].get<u64>()) + ".raw", std::ios::binary}; // (five pictures, each part as in Offsets)
+        to.write(f.host.As<char>(), static_cast<std::streamsize>(Pictures * f.stride));
+    }
     std::vector<Picture> causes;
     std::vector<u32> which;
-    for (u32 v = 2; v < Pictures; ++v) if (f.there[v]) causes.push_back(f.At(v)), which.push_back(v);
+    for (u32 v = 2; v < 5; ++v) if (f.there[v]) causes.push_back(f.At(v)), which.push_back(v);
     const Comparison c = Judge(f.At(0), f.At(1), causes, f.width, f.height);
     static constexpr const char* names[] = {"", "", "ties", "later_materials", "both"};
     json line = f.line, explained = json::object(), where = json::array();
@@ -523,6 +534,15 @@ std::string Findable(const Planned& p) {
     for (std::size_t i = 0; i < facts.size(); ++i) if (!facts[i].there) return i < p.used.buffers.size() ? "a buffer is not there" : "a texture is not there";
     return {};
 }
+/// A job of the pass. It takes its game queue where it is made, not where it is enqueued: one without a queue goes to the device at the next cut, ahead of the
+/// frame's held work (the first live comparisons saw the frame before that way)
+template <class J>
+std::unique_ptr<J> MakeJob(VStream::Work work) {
+    const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue};
+    auto job = std::make_unique<J>();
+    job->work = work;
+    return job;
+}
 void Defer(std::function<void(vk::CommandBuffer)> fn) {
     const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue};
     VStream::Defer(VStream::Work::Other, std::move(fn));
@@ -546,7 +566,7 @@ void Release() {
 }
 std::string MakeDrawJob(const std::shared_ptr<Planned>& plan) {
     OwnState& s = S();
-    auto job = std::make_unique<DrawJob>();
+    auto job = MakeJob<DrawJob>(VStream::Work::Draw);
     for (u32 t = 0; t < TargetCount; ++t) {
         Core::Vkb::Attachment a;
         if (!Core::Vkb::AttachmentFor(s.targets.view[t], s.targets.image[t].format, {}, a) || !a.view) return "a target cannot be drawn into";
@@ -556,7 +576,7 @@ std::string MakeDrawJob(const std::shared_ptr<Planned>& plan) {
     if (!FindImages(*plan, job->bound)) return "a texture is not there";
     job->bound.samplers = {s.samplers_depth, s.samplers_colour};
     for (u32 n = 0; n < 2; ++n) if (plan->ours[n].schedule != nullptr) job->blocks[n].Put(plan->ours[n].schedule->pass, s.alignment);
-    job->plan = plan, job->streams = StreamsOf(*plan), job->alignment = s.alignment, job->work = VStream::Work::Draw, job->weight = std::max(plan->draws, 1u);
+    job->plan = plan, job->streams = StreamsOf(*plan), job->alignment = s.alignment, job->weight = std::max(plan->draws, 1u);
     job->time = {s.timer.Take(OurDepth), s.timer.Take(OurColour)};
     s.ready = std::move(job);
     return {};
@@ -570,7 +590,7 @@ std::string MakeCompareJob(const Input& in) {
     OwnState& s = S();
     const std::shared_ptr<Planned>& plan = in.plan;
     auto f = std::make_shared<Flight>();
-    auto job = std::make_unique<CompareJob>();
+    auto job = MakeJob<CompareJob>(VStream::Work::Other);
     f->plan = plan, f->width = s.targets.width, f->height = s.targets.height, f->stride = Flight::StrideFor(f->width, f->height), f->faults = in.faults;
     f->there = {true, true, plan->ties.has_value(), false, false};
     if (!FindImages(*plan, job->bound)) return "a texture is not there";
@@ -582,12 +602,22 @@ std::string MakeCompareJob(const Input& in) {
     }
     f->line = {{"frame", in.facts.frame}, {"bodies", plan->bodies}, {"seen", plan->seen}, {"draws", plan->draws}, {"camera", Numbers(in.facts.camera)}, {"moved_among_equals", plan->moved}, {"only_among_equals", plan->only_ties},
                {"edited", {plan->edits.bodies, plan->edits.models, plan->edits.surfaces, plan->edits.clusters, plan->edits.resources, plan->edits.removed}}};
-    job->f = f, job->game = s.targets, job->streams = StreamsOf(*plan), job->alignment = s.alignment, job->work = VStream::Work::Other, job->no_prerecord = true;
+    {   // the same facts as they are behind the pass: anything that is no longer what the plan was made from is named
+        Facts now;
+        (void)Guarded([&] { ReadCameraNow(in.frame_view, now.camera); });
+        json changed = json::object();
+        const auto look = [&](const char* name, const auto& a, const auto& b) { if (!std::equal(a.begin(), a.end(), b.begin())) changed[name] = {a, b}; };
+        const Camera &a = in.facts.camera, &b = now.camera;
+        look("view", a.view, b.view), look("clip", a.clip, b.clip), look("projection", a.projection, b.projection), look("previous_clip", a.previous_clip, b.previous_clip), look("eye", a.eye, b.eye), look("previous_eye", a.previous_eye, b.previous_eye);
+        f->line["changed_behind_the_plan"] = changed, f->line["clip"] = a.clip;
+    }
+    static u32 kept = 0;
+    f->keep = std::getenv("TLG_GBUFFER_DUMP") != nullptr && plan->seen > 100 && kept < 24 && ++kept != 0, f->there[5] = f->keep;
+    job->f = f, job->game = s.targets, job->streams = StreamsOf(*plan), job->alignment = s.alignment, job->no_prerecord = true;
     {
         const std::scoped_lock lock{g_flights_m};
         g_flights.push_back(f);
     }
-    const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue};
     VStream::Enqueue(std::move(job));
     return {};
 }
@@ -708,6 +738,7 @@ bool Begin(u64 rd, u64 frame_view) {
         const std::scoped_lock lock{s.m};
         s.width = s.targets.width, s.height = s.targets.height;
     }
+    if (why.empty() && Core::Vkb::Aa::Running()) why = "anti-aliasing shifts the pass below a texel, which ours does not do yet";
     if (why.empty() && s.current == nullptr) why = "the frame was not published";
     if (why.empty()) why = s.current->why;
     if (why.empty() && (s.current->plan->targets.width != s.targets.width || s.current->plan->targets.height != s.targets.height)) why = "planned for targets of another size";
@@ -726,9 +757,8 @@ bool Begin(u64 rd, u64 frame_view) {
     const bool ours = mode == Mode::Own && why.empty();
     if (s.comparing) {
         Core::Vkb::Graphics::FlushBatch(); // (what is drawn so far goes into the stream first)
-        const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue};
-        auto job = std::make_unique<StartJob>();
-        job->from = s.targets, job->depth = true, job->work = VStream::Work::Other;
+        auto job = MakeJob<StartJob>(VStream::Work::Other);
+        job->from = s.targets, job->depth = true;
         VStream::Enqueue(std::move(job));
     }
     if (!ours) {
@@ -744,9 +774,8 @@ void BeforeColour() {
     StopGameTime();
     if (s.comparing) {
         Core::Vkb::Graphics::FlushBatch();
-        const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue};
-        auto job = std::make_unique<StartJob>();
-        job->from = s.targets, job->depth = false, job->work = VStream::Work::Other;
+        auto job = MakeJob<StartJob>(VStream::Work::Other);
+        job->from = s.targets, job->depth = false;
         VStream::Enqueue(std::move(job));
     }
     StartGameTime(GameColour);
@@ -762,14 +791,21 @@ void After() {
     if (!why.empty()) ++s.not_comparable, Refuse("not compared: " + why);
     Release();
 }
+void NoteState(u64 rd, bool ours) {
+    static const char* const to = std::getenv("TLG_GBUFFER_STATE");
+    static u32 n = 0;
+    if (to == nullptr || S().mode.load(std::memory_order_relaxed) == Mode::Off || ++n % 16 != 0) return;
+    static auto* out = new std::ofstream{to, std::ios::binary}; // (records: ours as u64, the context's address, 0x13100 bytes)
+    std::vector<char> bytes(0x13100);
+    u64 head[2]{ours, 0};
+    if (!Guarded([&] { head[1] = NativeGuest::R<u64>(rd + 0x2d8), std::memcpy(bytes.data(), reinterpret_cast<const void*>(head[1]), bytes.size()); })) return;
+    out->write(reinterpret_cast<const char*>(head), sizeof head), out->write(bytes.data(), static_cast<std::streamsize>(bytes.size())), out->flush();
+}
 Counted Draw() {
     OwnState& s = S();
     const Counted c{s.current->plan->draws, s.current->plan->triangles};
     Core::Vkb::Graphics::FlushBatch();
-    {
-        const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue};
-        VStream::Enqueue(std::move(s.ready));
-    }
+    VStream::Enqueue(std::move(s.ready));
     ++s.drawn;
     Release();
     return c;

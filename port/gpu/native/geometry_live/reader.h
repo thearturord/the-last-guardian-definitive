@@ -12,6 +12,8 @@ namespace Core::GeometryLive {
 std::optional<render::Refusal> ReadFrame(u64 scene, u64 cull_view, u64 frame_view, geometry::live::Facts& f, u32& seen);
 /// The GPU's cull may have stepped the clusters' rings since: the clusters as the pass finds them. False: one of them is another than the plan's
 struct RingNow { u64 cluster{}; geometry::live::BufferFact records{}, previous{}; };
+/// The camera's matrices and eyes only
+void ReadCameraNow(u64 frame_view, geometry::Camera& c);
 bool ReadRings(const std::map<u64, geometry::live::ClusterFact>& planned, std::vector<RingNow>& out);
 
 /// A surface as it is published now

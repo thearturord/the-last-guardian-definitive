@@ -46,4 +46,6 @@ struct Counted { u32 draws{}; u64 triangles{}; };
 Counted Draw(); ///< after Begin said true
 void BeforeColour();
 void After();
+/// Behind the pass, whoever drew it: the device context as it was left, every 16th frame into TLG_GBUFFER_STATE (a file; tests: the two paths must leave it alike)
+void NoteState(u64 render_device, bool ours);
 } // namespace Core::GeometryOwn
