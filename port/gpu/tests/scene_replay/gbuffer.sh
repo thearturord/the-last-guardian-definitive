@@ -5,7 +5,7 @@ here="$(cd "$(dirname "$0")" && pwd)"; gpu="$(cd "$here/../.." && pwd)"; out="$g
 mkdir -p "$out"
 if [ ! -x "$bin" ] || [ -n "$(find "$gpu/native/render_core" "$gpu/native/render_gpu" "$gpu/native/scene_replay" "$gpu/native/geometry_scene" "$gpu/native/geometry_live" "$gpu/native/shadow_live" "$gpu/tests/common" "$here" -newer "$bin" -type f | head -1)" ]; then
     rm -f "$bin"
-    live=(); for f in "$gpu"/native/geometry_live/*.cpp; do [ "$(basename "$f")" = capture.cpp ] || live+=("$f"); done
+    live=(); for f in "$gpu"/native/geometry_live/*.cpp; do [ "$(basename "$f")" = capture.cpp ] || [ "$(basename "$f")" = own.cpp ] || live+=("$f"); done
     clang++ -std=c++23 -O2 -g -fPIE -pie -ffp-contract=off -Wall -Wno-nullability-completeness ${SANITIZE:+-fsanitize=undefined -fno-sanitize=vptr -fno-sanitize-recover=all -D_GLIBCXX_ASSERTIONS} -DSHADOW_READER_OFFLINE -I"$gpu/tests" -I"$gpu/native" -I"$gpu" -I"$gpu/shadps4" \
         "$here/gbuffer.cpp" "${live[@]}" "$gpu"/native/shadow_live/{facts,reader}.cpp "$gpu"/native/shadow_scene/*.cpp "$gpu"/native/scene_replay/{pieces,memory}.cpp "$gpu"/native/geometry_scene/*.cpp "$gpu"/native/render_core/*.cpp "$gpu"/native/render_gpu/*.cpp \
         "$gpu/shadps4/video_core/renderer_vulkan/vk_common.cpp" -lzstd -lfmt -ldl -o "$bin"

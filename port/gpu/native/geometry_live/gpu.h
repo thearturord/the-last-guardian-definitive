@@ -5,6 +5,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <shared_mutex>
 #include <span>
 #include <vector>
 #include "render_gpu/bindings.h"
@@ -33,8 +34,8 @@ public:
     ~Gpu();
     /// Empty, or why not
     const char* Make(vk::Device device, bool subgroup64);
-    const char* AddProgram(u32 number, const ProgramCode& code);
-    [[nodiscard]] bool Has(u32 number) const { return programs_.contains(number); }
+    const char* AddProgram(u32 number, const ProgramCode& code); ///< any thread, also while another encodes
+    [[nodiscard]] bool Has(u32 number) const { const std::shared_lock lock{m_}; return programs_.contains(number); }
     /// Everything the schedule names is there
     [[nodiscard]] bool Resolves(const ScheduleData& s, const Bindings& b, std::string& why) const;
     /// Draws left out because something was missing (0 after Resolves)
@@ -44,6 +45,7 @@ private:
     struct Made { vk::DescriptorSetLayout set; vk::PipelineLayout layout; vk::Pipeline pipeline; std::array<u32, 2> buffers{}, images{}, samplers{}; };
     vk::Device device_;
     bool subgroup64_{};
+    mutable std::shared_mutex m_; ///< programs_
     std::map<u32, Made> programs_;
 };
 } // namespace geometry::live

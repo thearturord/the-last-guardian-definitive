@@ -17264,6 +17264,52 @@ void OwnShadowKick(u64 rd, u64 frame_view, u32 view_type) {
     Core::Vkb::Graphics::FlushBatch(); // (no place: on this thread, behind what it has recorded)
     (void)OwnShadowDrawIn(task.own_in);
 }
+void GBufferDrawnByOurs(u64 rd, u64 list, u64 flags, u32 draws, u64 triangles) {
+    struct Head {
+        u64 rd, list, flags, ctx, v68;
+        u32 last_flags;
+    } head{rd, list, flags, 0, 0, 0};
+    if (!NativeDraw::GuardedCall([](void* p) { // (what ParKickG takes from the list for the end state)
+            auto* h = static_cast<Head*>(p);
+            h->ctx = R<u64>(h->rd + 0x2d8), h->v68 = R<u64>(h->rd + 0x3d90), h->last_flags = static_cast<u32>(h->flags);
+            const u64 array = R<u64>(h->list);
+            const u32 count = std::min(R<u32>(h->list + 8), 100000u);
+            for (u32 b = count; b-- > 0;) {
+                const u64 batch = R<u64>(array + u64{b} * 8);
+                if (batch == 0) {
+                    continue;
+                }
+                if (b == count - 1) {
+                    h->last_flags = (static_cast<u32>(R<u16>(batch + 0x66) & 4) << 4) | static_cast<u32>(h->flags);
+                }
+                if (R<u64>(batch + 0x20) != 0) {
+                    h->v68 = R<u64>(batch + 0x38) != 0 ? (R<s32>(h->rd + 0x38e0) == 0 ? R<u64>(h->rd + 0x3da8) : R<u64>(h->rd + 0x3d90)) : 0;
+                    break;
+                }
+            }
+        }, &head) || head.ctx == 0) {
+        return;
+    }
+    const u64 ctx = head.ctx;
+    NativeDraw::HandOverTargets(ctx);
+    ParPublishGroups(list, R<u32>(ctx + 0x47ac));
+    if (R<u32>(ctx + 0x4480) != 4) {
+        W<u32>(ctx + 0x4480, 4);
+        W<u8>(ctx + 0x447c, R<u8>(ctx + 0x447c) | 1);
+    }
+    W<u64>(ctx + 0x68, head.v68);
+    std::memset(reinterpret_cast<void*>(ctx + 0x580), 0, 0x400);
+    std::memset(reinterpret_cast<void*>(ctx + 0x980), 0, 0x400);
+    if (const u64 raster = R<u64>(rd + 0x3bf0); R<u64>(ctx + 0x46c8) != raster) {
+        W<u64>(ctx + 0x46c8, raster);
+        W<u8>(ctx + 0x46d8, 1);
+    }
+    W<u64>(ctx + 0x46e0, R<u64>(rd + 0x3c28));
+    W<u32>(ctx + 0x46e8, flags != 0 ? head.last_flags : 0);
+    W<u8>(ctx + 0x46ec, 1);
+    PS().pend_draws.fetch_add(draws, std::memory_order_relaxed); // (the device's draw counters, as the original's)
+    PS().pend_triangles.fetch_add(static_cast<s64>(triangles), std::memory_order_relaxed);
+}
 void ArmSpotClear(u64 view_id, float depth) {
     t_spot_clear = {.pending = true, .view_id = view_id, .depth = depth};
     OCS().armed.fetch_add(1, std::memory_order_relaxed);

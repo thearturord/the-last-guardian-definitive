@@ -122,6 +122,7 @@ std::optional<Refusal> ReadFrame(u64 scene, u64 cull_view, u64 frame_view, Facts
     ReadAtBatches(frame_view, f), ReadAtPass(f);
     return std::nullopt;
 }
+SurfaceFact ReadSurfaceNow(u64 material) { return ReadSurface(material); }
 bool ReadRings(const std::map<u64, ClusterFact>& planned, std::vector<RingNow>& out) {
     out.clear();
     for (const auto& [id, then] : planned) {

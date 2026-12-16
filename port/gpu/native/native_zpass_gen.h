@@ -30,6 +30,8 @@ bool SpotClearOwnable();
 /// exp-shadow-scene: the hand-over of a light view the game has not prepared (ShadowOwn::Owns): ours draws it into slot view_type - 1, in this place of the frame
 void OwnShadowKick(u64 rd, u64 frame_view, u32 view_type);
 void ArmSpotClear(u64 view_id, float depth);
+/// The geometry scene drew the camera's depth lists and this main list itself: the device context and the group buffers as the game's own path leaves them
+void GBufferDrawnByOurs(u64 render_device, u64 list, u64 flags, u32 draws, u64 triangles);
 bool DisarmSpotClear(bool count_lost = true);
 bool HandlePass(u64 render_device, u64 desc, u64 original_loop);
 /// note 107 census (debug, TLG_VKB_ZPASS_CENSUS=1): the Z pass about to run, scanned read only; `draws` / `ns` the engine loop's draws and time (counted by the caller)

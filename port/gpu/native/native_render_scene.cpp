@@ -299,6 +299,7 @@
 #include "native/shadps4/core/guest_heap.h"
 #include "native/native_zpass_gen.h" // C8j: the Post family (C8PostBegin / C8PostDraw / C8PostEnd)
 #include "native/geometry_live/capture.h" // (offline cave dataset)
+#include "native/geometry_live/own.h"     // (the geometry scene, TLG_GBUFFER_OWN)
 #include "native/native_c8_verify.h"  // r3p11: the AO downstream consumer (G's r3g7)
 #include "tlg_settings.h"
 
@@ -1651,12 +1652,16 @@ u64 PS4_SYSV_ABI GBufferFirst(GuestHooks::MidContext* c) {
     if (Core::GeometryCapture::On()) [[unlikely]] {
         Core::GeometryCapture::BeforeDepth(rd, view); // (offline cave dataset, TLG_SCENE_CAPTURE)
     }
+    // (the geometry scene, TLG_GBUFFER_OWN: a frame it has planned it draws itself, both passes behind the clears below; this pass's states are set all the same)
+    const bool own = Core::GeometryOwn::On() && Core::GeometryOwn::Begin(rd, view);
     SetRasterizer(rd, 0x3c30, 0x20);
     reinterpret_cast<void(PS4_SYSV_ABI*)(u64)>(Global(ProOn))(rd);
     if (R<u32>(view + 0x708) != 0) {
         SetDefaultDepthStencil(rd);
         SetBlend(rd, 0x3ca8);
-        ZPass(rd, sp, view + 0x700, 0);
+        if (!own) [[likely]] {
+            ZPass(rd, sp, view + 0x700, 0);
+        }
     }
     W<u64>(sp + 0x50, view + 0x700);
     reinterpret_cast<void(PS4_SYSV_ABI*)(u64)>(Global(ProOff))(rd);
@@ -1665,7 +1670,9 @@ u64 PS4_SYSV_ABI GBufferFirst(GuestHooks::MidContext* c) {
         SetDefaultDepthStencil(rd);
         SetBlend(rd, 0x3ce0);
         SetRasterizer(rd, 0x3c28, 0x20);
-        ZPass(rd, sp, view + 0x478, 1);
+        if (!own) [[likely]] {
+            ZPass(rd, sp, view + 0x478, 1);
+        }
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64)>(Global(ProOff))(rd);
     }
     if (R<u32>(view + 0x6d8) != 0) {
@@ -1690,9 +1697,18 @@ u64 PS4_SYSV_ABI GBufferFirst(GuestHooks::MidContext* c) {
     if (Core::GeometryCapture::On()) [[unlikely]] {
         Core::GeometryCapture::BeforeColour(rd, view, env_texture, velocity_on != 0);
     }
-    if (R<u32>(view + 0x480) != 0) {
+    if (Core::GeometryOwn::On() && !own) [[unlikely]] {
+        Core::GeometryOwn::BeforeColour();
+    }
+    if (own) [[unlikely]] {
+        const auto drawn = Core::GeometryOwn::Draw();
+        Core::NativeZPassGen::GBufferDrawnByOurs(rd, view + 0x478, 0x20, drawn.draws, drawn.triangles);
+    } else if (R<u32>(view + 0x480) != 0) {
         reinterpret_cast<DrawGBufferFn>(Global(DrawGBufferPrimitives))(rd, 0, view + 0x478, R<u64>(view + 0x448), 0x20, 0, velocity_on);
         s5_gbuffer.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (Core::GeometryOwn::On() && !own) [[unlikely]] {
+        Core::GeometryOwn::After();
     }
     if (Core::GeometryCapture::On()) [[unlikely]] {
         Core::GeometryCapture::After(rd, view);

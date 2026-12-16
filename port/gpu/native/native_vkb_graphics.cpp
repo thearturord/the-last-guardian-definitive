@@ -6,6 +6,7 @@
 #include "native/native_vkb_dlss_glue.h"
 #include "native/native_vkb_postfx.h"
 #include "native/native_vkb_shader_dump.h"
+#include "native/geometry_live/own.h"
 #include "native/scene_replay/draw_tap.h"
 #include "native/scene_replay/tap.h"
 #include "native/native_framewalk.h"
@@ -296,6 +297,7 @@ struct Stage {
     std::vector<Source> buffers, images, samplers;
     u32 row_start{}; ///< R2 (record mode): the stage's first entry in the draw's row
     u32 kept{};      ///< its module's place in ShaderDump (a capture's program library names it)
+    std::vector<u32> spirv; ///< with the geometry scene on only (geometry_live/own.h): it makes a pipeline of its own from it
 };
 
 struct Variant {
@@ -318,6 +320,7 @@ struct Variant {
     s32 in_library{-1}; ///< its place in a capture's program library (scene_replay/draw_tap.h)
 };
 void NoteProgram(Variant& v, bool indirect); ///< (a capture only)
+void KeepForGeometry(Variant& v, bool indirect); ///< (with the geometry scene on only)
 } // namespace
 // r3g8 port handles (see PortResolver in the header)
 struct PortObject {
@@ -1082,6 +1085,9 @@ bool CompileStage(u64 ctx, u64 shader, u32 stage, u64 code_address, Stage& out, 
     }
     out.module = VkbVulkan::CompileSPV(spv, instance->GetDevice());
     out.kept = Core::Vkb::ShaderDump::Keep(stage == 0 ? Core::Vkb::ShaderDump::Stage::Vertex : Core::Vkb::ShaderDump::Stage::Pixel, out.info->pgm_hash, spv, params.code); // note 89
+    if (Core::GeometryOwn::On()) [[unlikely]] {
+        out.spirv = spv;
+    }
     // the slot map: the same layout with a tag per slot, flattened by the shader's own table walker
     Core::NativeDraw::UserLayout tagged;
     Nd::BuildUserLayout(ctx, stage, shader, inputs_offset, true, tagged);
@@ -1415,6 +1421,9 @@ void Compile(u64 ctx, u64 vs, u64 ps, u64 fetch_object, const VkbVulkan::FixedSt
     v.ok = true;
     if (!record && Core::SceneCapture::On()) [[unlikely]] {
         NoteProgram(v, indirect);
+    }
+    if (!record && Core::GeometryOwn::On()) [[unlikely]] {
+        KeepForGeometry(v, indirect);
     }
     c_compiled.fetch_add(1, std::memory_order_relaxed);
     if (record) {
@@ -3904,6 +3913,61 @@ void NoteProgram(Variant& v, bool indirect) {
     const std::scoped_lock lock{g_library_mutex};
     v.in_library = static_cast<s32>(g_library.size());
     g_library.push_back(std::move(j));
+}
+/// The program as the geometry scene's own encoder takes it: which of the engine's slots each binding reads, the modules, the raster setup. What that encoder
+/// does not know is refused by name there (tests/scene_replay/gbuffer.cpp Library::Unknown: the same rules over a capture)
+void KeepForGeometry(Variant& v, bool indirect) {
+    using Core::GeometryOwn::Program;
+    Program p;
+    const auto& k = v.key;
+    const char* why = !v.attributes.empty() ? "vertex attributes" : k.num_samples != 1 || k.logic_op_enable || static_cast<u32>(k.polygon_mode) != 0 || static_cast<u32>(k.prim_type) != 4 ? "a raster setup" : nullptr;
+    u32 binding = 0;
+    for (Stage* st : {&v.ps, &v.vs}) { // (one counter over both, the pixel stage first)
+        if (st == &v.ps && !v.has_ps) {
+            continue;
+        }
+        Program::Stage& to = st == &v.vs ? p.vertex : p.pixel;
+        if (st->start_in.unified != binding || st->has_flat) {
+            why = "flat user data or another layout";
+        }
+        for (u32 i = 0; i < st->buffers.size(); ++i) {
+            const Source& s = st->buffers[i];
+            const auto& b = st->info->buffers[i];
+            const bool slot = s.cls == Source::Class::Slot && (s.kind == 3 || s.kind == 1);
+            const bool unused = static_cast<u32>(s.cls) == 1 && static_cast<u32>(b.buffer_type) == 6;
+            if (b.is_written || (!slot && !unused)) {
+                why = "a buffer of another kind";
+            }
+            to.buffers.emplace_back(!slot ? Program::Reads::Nothing : s.kind == 3 ? Program::Reads::Constants : Program::Reads::Stream, s.slot);
+        }
+        for (u32 i = 0; i < st->images.size(); ++i) {
+            if (st->images[i].cls != Source::Class::Slot || st->image_types[i] != vk::ImageViewType::e2D || st->info->images[i].is_written || st->info->images[i].NumBindings(*st->info) != 1) {
+                why = "an image of another kind";
+            }
+            to.images.push_back(st->images[i].slot);
+        }
+        for (u32 i = 0; i < st->samplers.size(); ++i) {
+            if (st->samplers[i].cls != Source::Class::Slot || st->constant_samplers[i] != nullptr) {
+                why = "a sampler of another kind";
+            }
+            to.samplers.push_back(st->samplers[i].slot);
+        }
+        binding += static_cast<u32>(to.buffers.size() + to.images.size() + to.samplers.size());
+        to.hash = st->info->pgm_hash;
+        to.spirv = std::move(st->spirv), st->spirv = {};
+    }
+    for (u32 i = 0; i < k.num_color_attachments; ++i) {
+        if (static_cast<u32>(static_cast<VkColorComponentFlags>(k.write_masks[i])) != 15 || k.blend[i].enable) {
+            why = "blending or a colour mask";
+        }
+        p.colour_formats.push_back(static_cast<u32>(v.color_formats[i]));
+    }
+    if (why != nullptr) {
+        return Core::GeometryOwn::RefuseProgram(why);
+    }
+    p.instanced = indirect, p.depth_format = static_cast<u32>(v.depth_format), p.depth_clamp = k.depth_clamp_enable != 0, p.depth_clip = k.depth_clip_enable != 0;
+    p.negative_one_to_one = k.negative_one_to_one != 0, p.provoking_first = k.provoking_first != 0;
+    Core::GeometryOwn::KeepProgram(std::move(p));
 }
 TapJson SamplerText(vk::Sampler s) {
     vk::SamplerCreateInfo i{};

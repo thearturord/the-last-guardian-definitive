@@ -17,7 +17,7 @@ const char* Gpu::Make(vk::Device device, bool subgroup64) {
     return nullptr;
 }
 const char* Gpu::AddProgram(u32 number, const ProgramCode& c) {
-    if (programs_.contains(number)) return nullptr;
+    if (Has(number)) return nullptr;
     Made m{.buffers = c.buffers, .images = c.images, .samplers = c.samplers};
     std::vector<vk::DescriptorSetLayoutBinding> slots;
     for (const u32 stage : {1u, 0u}) {
@@ -64,10 +64,12 @@ const char* Gpu::AddProgram(u32 number, const ProgramCode& c) {
     for (u32 i = 0; i < count; ++i) device_.destroyShaderModule(made[i]);
     if (pipeline.result != vk::Result::eSuccess) return device_.destroyPipelineLayout(m.layout), device_.destroyDescriptorSetLayout(m.set), "a pipeline";
     m.pipeline = pipeline.value;
+    const std::scoped_lock lock{m_};
     programs_.emplace(number, m);
     return nullptr;
 }
 bool Gpu::Resolves(const ScheduleData& s, const Bindings& b, std::string& why) const {
+    const std::shared_lock lock{m_};
     const auto refuse = [&](const char* w) { return why = w, false; };
     for (const Use& u : s.uses) {
         const bool image = u.stage == Stage::Pixel || u.stage == Stage::DepthTarget || u.stage == Stage::ColorTarget;
@@ -83,6 +85,7 @@ bool Gpu::Resolves(const ScheduleData& s, const Bindings& b, std::string& why) c
     return true;
 }
 u32 Gpu::Encode(vk::CommandBuffer cb, std::span<const Command> unit, const Bindings& b) const {
+    const std::shared_lock lock{m_};
     u32 left_out = 0;
     const Made* program = nullptr;
     const cmd::Buffers* buffers = nullptr;

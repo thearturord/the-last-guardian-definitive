@@ -9,6 +9,8 @@
 #include <set>
 #include "content.h"
 #include "geometry_live/gpu.h"
+#include "geometry_live/plan.h"
+#include "geometry_live/verdict.h"
 #include "geometry_live/reader.h"
 #include "shadow_live/reader.h"
 #include "render_core/image_diff.h"
@@ -90,6 +92,13 @@ public:
     [[nodiscard]] ProgramName Name(u32 n) const {
         const auto hash = [&](const char* s) { return programs[n].contains(s) ? static_cast<u32>(std::stoull(programs[n][s]["hash"].get<std::string>(), nullptr, 16)) : 0u; };
         return {hash("vs"), hash("ps")};
+    }
+    /// As the running game's library (geometry_live/programs.h) holds them
+    [[nodiscard]] Shelf AsShelf() const {
+        Shelf s;
+        s.records = Records(), s.edition = 1;
+        for (u32 n = 0; n < programs.size(); ++n) if (Unknown(n).empty() && programs[n]["depth_format"] == TargetDepth && (programs[n]["colors"].empty() || programs[n]["colors"].size() == ColourTargets)) s.numbers.try_emplace({Name(n), programs[n]["indirect"], !programs[n]["colors"].empty()}, n);
+        return s;
     }
     [[nodiscard]] Catalogue Numbers() const {
         std::map<std::tuple<ProgramName, bool, bool>, u32> by;
@@ -662,14 +671,63 @@ u64 Texels(const Shot& a, const Shot& b) {
     return n;
 }
 /// Both passes from the cleared targets on, the second over what the first left: nothing of the game's drawing is under ours
-std::optional<Shot> Whole(const dataset::Set& set, const dataset::Frame& f, const Library& library, Device& device, const Ours& o, const std::array<Pass, 2>& p, const Game& g, std::string& why) {
-    const Names mine{o.scene, o.r.samplers};
+std::optional<Shot> Whole(const dataset::Set& set, const dataset::Frame& f, const Library& library, Device& device, const Names& mine, const std::array<Pass, 2>& p, const Game& g, std::string& why) {
     auto depth = Run(set, f, library, device, mine, p[0], g.text[0]["samplers"], g.cleared, why);
     if (!depth) return std::nullopt;
     Shot under = g.before; // (its colour targets: cleared by the game behind its depth passes)
     under.depth = depth->depth, under.stencil = depth->stencil;
     return Run(set, f, library, device, mine, p[1], g.text[1]["samplers"], under, why);
 }
+std::optional<Shot> Whole(const dataset::Set& set, const dataset::Frame& f, const Library& library, Device& device, const Ours& o, const std::array<Pass, 2>& p, const Game& g, std::string& why) {
+    return Whole(set, f, library, device, Names{o.scene, o.r.samplers}, p, g, why);
+}
+/// What the running game does on a compared frame, over the capture: the same reader, persistent scene, plan and verdict (geometry_live/own.cpp). Every texel in
+/// which the game's picture differs from ours as it is must be found in one of the pictures drawn with what the game left to chance
+struct LiveWay {
+    Mirror mirror;
+    u64 raw{}, unexplained{};
+    std::array<u64, 3> causes{};
+    static Picture Of(const Shot& s) {
+        Picture p;
+        for (u32 i = 0; i < ColourCount; ++i) p.colour[i] = s.colour[i].data();
+        return p.depth = s.depth.data(), p.stencil = s.stencil.data(), p;
+    }
+    void Frame(const dataset::Set& set, const dataset::Frame& f, const Library& library, const Shelf& shelf, Device& device, const Reading& r, const Game& g, const std::string& at) {
+        Planned plan;
+        std::string why = MakePlan(r.lean, mirror, shelf, device.width, device.height, &r.selection, 0, plan);
+        if (!g_totals.Check("live way: planned", why.empty(), at + ": " + why)) return;
+        g_totals.Check("live way: the game's order is ours but among bodies at one distance", plan.only_ties, at);
+        Names mine{mirror.Get(), r.samplers};
+        for (const auto& x : r.rings) if (const auto k = plan.rings.find(x.cluster); k != plan.rings.end())
+            for (const auto& [key, b] : {std::pair{k->second.records, x.records}, std::pair{k->second.previous, x.previous}}) if (key.valid()) mine.ranges[key] = {b.address, b.bytes};
+        const auto draw = [&](u32 which, bool newer) -> std::optional<Shot> {
+            const Pair& pair = which == 0 ? plan.ours : *plan.ties;
+            std::array<Pass, 2> p{pair[0].schedule->pass, pair[1].schedule->pass};
+            if (newer) {
+                const auto all = NewerMaterials(plan, which, r.later);
+                if (all.empty()) return std::nullopt;
+                for (const Newer& n : all) std::copy(n.bytes.begin(), n.bytes.end(), p[n.pass].constants.begin() + p[n.pass].blocks[n.block].at);
+            }
+            return Whole(set, f, library, device, mine, p, g, why);
+        };
+        const auto ours = draw(0, false);
+        if (!g_totals.Check("live way: drawn", ours.has_value(), at + ": " + why)) return;
+        std::array<std::optional<Shot>, 3> other{plan.ties ? draw(1, false) : std::nullopt, draw(0, true), plan.ties ? draw(1, true) : std::nullopt};
+        std::vector<Picture> pictures;
+        std::vector<u32> which;
+        for (u32 i = 0; i < 3; ++i) if (other[i]) pictures.push_back(Of(*other[i])), which.push_back(i);
+        const Comparison c = Judge(Of(g.after), Of(*ours), pictures, device.width, device.height);
+        raw += c.raw, unexplained += c.unexplained;
+        for (std::size_t i = 0; i < which.size(); ++i) causes[which[i]] += c.explained[i];
+        g_totals.Check("live way: every texel that differs has its cause", c.unexplained == 0, at + ": " + std::to_string(c.unexplained) + " of " + std::to_string(c.raw));
+        u64 edge = 0; // a picture wrong on purpose has no cause
+        Shot wrong = g.after;
+        wrong.colour[1][4 * 777] ^= 1, wrong.stencil[778] ^= 0x40;
+        const Comparison w = Judge(Of(wrong), Of(*ours), pictures, device.width, device.height);
+        edge = w.unexplained - c.unexplained;
+        g_totals.Check("live way: two texels changed by one bit are seen and not explained", edge == 2, at + ": " + std::to_string(edge));
+    }
+};
 /// Wrong on purpose: each must be seen. And the fields our own arithmetic rounds otherwise than the engine's: must not be
 void Controls(const dataset::Set& set, const dataset::Frame& f, const Library& library, std::span<const ProgramRec> records, Device& device, Ours& o, const Game& g, const std::string& at) {
     std::string why;
@@ -743,6 +801,8 @@ int main(int argc, char** argv) {
     }
     if (only_import) std::fflush(stdout), std::_Exit(g_totals.Failed() == 0 ? 0 : 1);
     u64 draws = 0, late_total = 0;
+    const Shelf shelf = library.AsShelf();
+    LiveWay live_way;
     bool controls = true;
     Cost cost;
     for (const dataset::Frame& f : set.passes) {
@@ -780,6 +840,7 @@ int main(int argc, char** argv) {
         const u64 other = Texels(*raw, g.after);
         ++g_raw.frames, g_raw.equal += other == 0, g_raw.texels += other;
         if (const auto again = Whole(set, f, library, device, o, {o.passes->depth, o.passes->colour}, g, why)) g_totals.Check("ours: the same picture twice", Texels(*raw, *again) == 0, at);
+        live_way.Frame(set, f, library, shelf, device, o.r, g, at);
         if (controls) Controls(set, f, library, records, device, o, g, at), controls = false;
         // explained: what the game left to chance in this frame, taken from it. Everything else stays ours, and no texel may differ
         u64 ties = 0, late = 0, unknown = 0, misplaced = 0;
@@ -800,6 +861,8 @@ int main(int argc, char** argv) {
     }
     std::printf("RAW ours as it is: %llu of %llu frames equal in every bit, %llu texels differ in the others together; %llu constant blocks of a later version in the game's draws\n", static_cast<unsigned long long>(g_raw.equal), static_cast<unsigned long long>(g_raw.frames),
                 static_cast<unsigned long long>(g_raw.texels), static_cast<unsigned long long>(late_total));
+    std::printf("LIVE WAY %llu texels differ as it is; cause: bodies at one distance %llu, later material version %llu, both %llu, none %llu\n", static_cast<unsigned long long>(live_way.raw), static_cast<unsigned long long>(live_way.causes[0]),
+                static_cast<unsigned long long>(live_way.causes[1]), static_cast<unsigned long long>(live_way.causes[2]), static_cast<unsigned long long>(live_way.unexplained));
     cost.Print();
     for (const auto& [slot, w] : g_words) {
         std::printf("constants b%u: %llu blocks, %llu differ\n", slot, static_cast<unsigned long long>(w.blocks), static_cast<unsigned long long>(w.differing));

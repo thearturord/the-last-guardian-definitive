@@ -3,6 +3,7 @@
 
 #include "native/native_c8.h"
 #include "native/native_c8_verify.h"
+#include "native/geometry_live/own.h"
 #include "native/shadow_live/own.h"
 #include "native/native_test_delay.h"
 #include "native/native_frame.h"
@@ -612,6 +613,12 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     }
     if (const auto it = p.find("shadow_parts"); it != p.end()) { // 1 the game leaves the view's preparation out, 2 hidden sections are left out
         Core::ShadowOwn::SetParts(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)));
+    }
+    if (const auto it = p.find("gbuffer_own"); it != p.end()) { // the geometry scene (TLG_GBUFFER_OWN): 0 the game's pass, 1 ours, check compares
+        Core::GeometryOwn::SetMode(it->second);
+    }
+    if (const auto it = p.find("gbuffer_fault"); it != p.end()) { // tests: what is made wrong (geometry_live/plan.h), 16: every frame is refused
+        Core::GeometryOwn::SetFaults(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)));
     }
     if (const auto it = p.find("shadow_check"); it != p.end()) { // 0: the check mode of the launch rests
         Core::C8::Verify::SetPaused(it->second == "0");

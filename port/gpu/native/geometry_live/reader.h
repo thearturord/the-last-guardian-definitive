@@ -14,6 +14,9 @@ std::optional<render::Refusal> ReadFrame(u64 scene, u64 cull_view, u64 frame_vie
 struct RingNow { u64 cluster{}; geometry::live::BufferFact records{}, previous{}; };
 bool ReadRings(const std::map<u64, geometry::live::ClusterFact>& planned, std::vector<RingNow>& out);
 
+/// A surface as it is published now
+geometry::live::SurfaceFact ReadSurfaceNow(u64 material);
+
 /// The same in the game's own three moments, for all bodies (the capture and its replay). The cull's end, scene locked: the camera's selection facts and the bodies of category 0
 void ReadAtCull(u64 scene, u64 cull_view, geometry::live::Facts& out);
 /// Behind the batches, scene locked: the drawing camera, the shown bodies' places, models, programs, and surfaces as published for this frame (the game goes on
