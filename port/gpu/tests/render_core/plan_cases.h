@@ -42,31 +42,45 @@ struct Case { ///< a frame to be planned
     }
     [[nodiscard]] const Thing& Of(const Key& k) const { return things[k.index - 1]; }
 };
-/// The lighting stage of the cave, as declared in the live trace barr2_20 (native plan/native-lighting-and-graph.md §3)
-inline Case Cave() {
+/// The cave from the skinning to the picture, as the live traces (two_two4_4c, barr2_20), the capture of the Vulkan commands and the recorded pixels (light1) show it: native
+/// plan/native-lighting-and-graph.md. The scene colour is the picture the frame before left: nothing in a frame fills it. The sky is drawn onto it where no surface is, the lighting leaves
+/// 1,188 to 2,432 texels of it alone, and the surfaces drawn after the lighting cover those
+enum CaveThing : int { Pose, Atlas, Depth, DepthCopy, Normals, Motion, ColorA, ColorB, Mask, Sky, Lights, Tiles, Args, Fog, Occlusion, Hdr, Final };
+inline Case Cave(u32 frames = 1) {
     Case f;
-    enum { Pose, Atlas, Depth, G0, G1, G2, Mask, Tiles, Args, Fog, Occlusion, Hdr, Final };
     const auto image = [&](const char* n, bool depth = false, bool filled = false, u32 layers = 1) { f.Add({.name = n, .image = true, .depth = depth, .layers = layers, .filled = filled}); };
-    f.Add({.name = "pose", .filled = false}), image("shadow atlas", true, false, 4), image("depth", true), image("g0"), image("g1"), image("g2"), image("mask"), f.Add({.name = "tile lists", .filled = false}), f.Add({.name = "tile arguments", .filled = false});
-    image("fog volume"), image("occlusion"), image("scene colour"), image("picture");
+    const auto buffer = [&](const char* n) { f.Add({.name = n, .filled = false}); };
+    buffer("pose"), image("shadow atlas", true, false, 4), image("depth", true), image("depth copy"), image("normals"), image("motion"), image("colour a"), image("colour b"), image("light mask"), image("sky");
+    buffer("light tables"), buffer("tile lists"), buffer("tile arguments"), image("fog volume"), image("occlusion"), image("scene colour", false, true), image("picture");
     const auto k = [&](int i) { return f.things[static_cast<std::size_t>(i)].key; };
     const auto r = [&](int i, Stage s) { return PassUse{k(i), s, false, {}}; };
     const auto w = [&](int i, Stage s) { return PassUse{k(i), s, true, {}}; };
-    const auto on = [&](int i, Stage s) { return PassUse{k(i), s, true, {}, true}; }; // (onto what is there. That the first lighting pass fills all of it is assumed here, not measured)
+    const auto on = [&](int i, Stage s) { return PassUse{k(i), s, true, {}, true}; }; // (onto what is there)
     using enum Stage;
-    const auto slice = [&](u32 l) { return PassUse{k(Atlas), DepthTarget, true, {.layer = l, .layer_end = l + 1}}; };
-    f.passes = {{"skinning", {w(Pose, Compute)}}, {"shadow, first light", {r(Pose, Vertex), slice(0)}}, {"shadow, second light", {r(Pose, Vertex), slice(1)}}, {"shadow, the others", {r(Pose, Vertex), {k(Atlas), DepthTarget, true, {.layer = 2, .layer_end = 4}}}},
-                {"g-buffer", {r(Pose, Vertex), w(Depth, DepthTarget), w(G0, ColorTarget), w(G1, ColorTarget), w(G2, ColorTarget)}},
-                {"light mask", {r(Depth, Pixel), r(G0, Pixel), r(Atlas, Pixel), w(Mask, ColorTarget)}},
-                {"tile cull", {r(Depth, Compute), r(G1, Compute), w(Tiles, Compute), w(Args, Compute)}},
-                {.name = "fog volume", .uses = {r(Atlas, Compute), w(Fog, Compute)}, .beside = true},
-                {"deferred A", {r(Depth, Compute), r(G0, Compute), r(G1, Compute), r(G2, Compute), r(Mask, Compute), r(Tiles, Compute), w(Hdr, Compute)}},
-                {"deferred B", {r(Depth, Compute), r(G0, Compute), r(G1, Compute), r(G2, Compute), r(Mask, Compute), r(Tiles, Compute), r(Args, Indirect), on(Hdr, Compute)}},
-                {"deferred C", {r(Depth, Compute), r(G0, Compute), r(G1, Compute), r(G2, Compute), on(Hdr, Compute)}},
-                {"occlusion", {r(Depth, Compute), w(Occlusion, Compute)}},
-                {"forward", {r(Depth, DepthTarget), r(Mask, Pixel), r(Occlusion, Pixel), on(Hdr, ColorTarget)}},
-                {"fog on it", {r(Depth, Compute), r(Fog, Compute), on(Hdr, Compute)}},
+    const auto slices = [&](u32 from, u32 to, Stage s, bool write) { return PassUse{k(Atlas), s, write, {.layer = from, .layer_end = to}}; };
+    const std::vector<PassUse> surface{r(DepthCopy, Compute), r(Normals, Compute), r(ColorA, Compute), r(ColorB, Compute), r(Mask, Compute), r(Lights, Compute)};
+    const auto lit = [&](std::vector<PassUse> more) { more.insert(more.begin(), surface.begin(), surface.end()); return more; };
+    const std::vector<PassDecl> one{{"skinning", {w(Pose, Compute)}},
+                {"shadow, first light", {r(Pose, Vertex), slices(0, 1, DepthTarget, true)}}, {"shadow, second light", {r(Pose, Vertex), slices(1, 2, DepthTarget, true)}}, {"shadow, the others", {r(Pose, Vertex), slices(2, 4, DepthTarget, true)}},
+                {"g-buffer", {r(Pose, Vertex), w(Depth, DepthTarget), w(Normals, ColorTarget), w(Motion, ColorTarget), w(ColorA, ColorTarget), w(ColorB, ColorTarget)}},
+                {"depth copy", {r(Depth, Copy), w(DepthCopy, Copy)}},
+                {"depth of blended surfaces", {r(Pose, Vertex), on(Depth, DepthTarget)}},
+                {"light mask", {r(DepthCopy, Pixel), slices(0, 2, Pixel, false), on(Depth, DepthTarget), w(Mask, ColorTarget)}}, // (its volumes mark the stencil)
+                {"sky picture", {w(Sky, Compute)}},
+                {"sky", {r(Sky, Pixel), r(Depth, DepthTarget), on(Hdr, ColorTarget), on(Normals, ColorTarget), on(Motion, ColorTarget)}},
+                {"mark class 8", {r(Pose, Vertex), on(Depth, DepthTarget)}},
+                {"fill class 8", {r(Depth, DepthTarget), on(ColorA, ColorTarget), on(ColorB, ColorTarget)}},
+                {"light tables", {w(Lights, Compute)}},
+                {"tile cull", {r(DepthCopy, Compute), r(ColorB, Compute), r(Depth, Compute), r(Lights, Compute), w(Tiles, Compute), w(Args, Compute)}},
+                {.name = "fog volume", .uses = {slices(0, 4, Compute, false), w(Fog, Compute)}, .beside = true},
+                {"deferred, first", lit({r(Tiles, Compute), r(Args, Indirect), on(Hdr, Compute)})},
+                {"deferred, second", lit({r(Tiles, Compute), r(Args, Indirect), on(Hdr, Compute)})},
+                {"deferred, ambient", lit({on(Hdr, Compute)})},
+                {"occlusion", {r(DepthCopy, Compute), w(Occlusion, Compute)}},
+                {"forward", {r(Pose, Vertex), r(Depth, DepthTarget), r(Mask, Pixel), r(Occlusion, Pixel), on(Hdr, ColorTarget)}},
+                {"fog on it", {r(DepthCopy, Pixel), r(Fog, Pixel), on(Hdr, ColorTarget)}},
                 {"post", {r(Hdr, Compute), w(Final, Compute)}}};
+    for (u32 i = 0; i < frames; ++i) f.passes.insert(f.passes.end(), one.begin(), one.end());
     return f;
 }
 /// The memory of a use, piece by piece: mip and layer of an image, unit of an allocation
@@ -307,5 +321,46 @@ inline void Print(const Case& f, const FramePlan& p) {
         }
         std::puts("");
     }
+}
+/// The frame cut into several, planned one after the other, each knowing only what the last plan handed on, and joined again: a judge of the whole has to find nothing missing
+struct Seams { u64 frames, handed, most; };
+inline FramePlan Joined(const Case& f, const std::vector<std::size_t>& cut, const PlanRules& rules, bool hand_over, std::string& no, bool finished = false, Seams* seams = nullptr) {
+    FramePlan whole;
+    Carried left;
+    std::map<std::pair<u64, Lane>, u32> last; // frame, queue -> the last step of it
+    std::array<u32, 2> waited{~0u, ~0u}; // per queue, the last step of the other one it waited for
+    std::size_t from = 0;
+    for (std::size_t k = 0; k <= cut.size(); ++k) {
+        const std::size_t to = k < cut.size() ? cut[k] : f.passes.size();
+        ResourceTable t = f.table;
+        t.Restamp({1, k + 1, 1});
+        for (const Thing& x : f.things) if (k != 0) { auto s = *t.Find(x.key); s.content = 1, s.provenance = Provenance::PassOutput, t.Set(s); } // (what earlier frames made is published to the later ones)
+        const auto made = PlanFrame(std::span{f.passes}.subspan(from, to - from), t, rules, hand_over ? left : Carried{});
+        if (!ok(made)) { no = std::get<Refusal>(made).detail; return whole; }
+        const FramePlan& p = std::get<FramePlan>(made);
+        const u32 base = static_cast<u32>(whole.steps.size());
+        for (PlanStep s : p.steps) {
+            s.pass += static_cast<u32>(from), whole.barriers += static_cast<u32>(s.before.size());
+            for (u32& w : s.waits) w += base;
+            if (s.waits_frame != 0) { // all of that frame on the other queue, or of the last one before it that had work there
+                u32 w = ~0u;
+                for (const auto& [at, step] : last) if (at.first <= s.waits_frame && at.second != s.lane) w = step;
+                if (w == ~0u) { no = "a wait for a frame that did nothing there"; return whole; }
+                s.waits.push_back(w);
+            }
+            u32& had = waited[static_cast<std::size_t>(s.lane)];
+            std::erase_if(s.waits, [&](u32 w) { return had != ~0u && had >= w; }); // (waited for already)
+            for (const u32 w : s.waits) had = w, ++whole.cuts;
+            whole.steps.push_back(std::move(s));
+        }
+        for (u32 s = base; s < whole.steps.size(); ++s) whole.steps[s].signals = false;
+        for (const PlanStep& s : whole.steps) for (const u32 w : s.waits) whole.steps[w].signals = true;
+        for (u32 s = base; s < whole.steps.size(); ++s) last[{k + 1, whole.steps[s].lane}] = s;
+        left = p.after;
+        if (finished) left.Finished(Lane::Graphics, k), left.Finished(Lane::Compute, k); // (the device is one frame behind)
+        if (seams != nullptr) seams->most = std::max<u64>(seams->most, left.uses.size()), seams->handed += left.uses.size(), ++seams->frames;
+        from = to;
+    }
+    return whole;
 }
 } // namespace cases

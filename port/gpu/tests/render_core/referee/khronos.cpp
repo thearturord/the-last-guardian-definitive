@@ -104,13 +104,17 @@ struct World {
     std::map<u64, vk::DeviceMemory> memory;
     std::vector<vk::ImageView> views;
     std::vector<vk::Semaphore> semaphores;
+    static constexpr u64 Aside = 16u << 20;
+    vk::Buffer aside; ///< where copies go, each to a place of its own
+    vk::DeviceMemory aside_memory;
+    u64 put{};
     std::vector<std::pair<std::size_t, vk::CommandBuffer>> commands;
     World(Gpu& gpu, const Case& c) : g(gpu), f(c) {
         const auto share = [&](auto& ci) { ci.sharingMode = vk::SharingMode::eConcurrent, ci.queueFamilyIndexCount = 2, ci.pQueueFamilyIndices = g.family.data(); };
         for (const Thing& t : f.things) {
             render::gpu::Home h;
             if (t.image) {
-                const auto use = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst | (t.depth ? vk::ImageUsageFlags{vk::ImageUsageFlagBits::eDepthStencilAttachment} : vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eStorage);
+                const auto use = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc | (t.depth ? vk::ImageUsageFlags{vk::ImageUsageFlagBits::eDepthStencilAttachment} : vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eStorage);
                 vk::ImageCreateInfo ci{.imageType = vk::ImageType::e2D, .format = t.depth ? Depth : Color, .extent = {16, 16, 1}, .mipLevels = t.mips, .arrayLayers = t.layers, .samples = vk::SampleCountFlagBits::e1, .usage = use};
                 share(ci), h.image = Vk(g.device.createImage(ci)), h.aspect = t.depth ? vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor;
                 const auto r = g.device.getImageMemoryRequirements(h.image);
@@ -118,7 +122,7 @@ struct World {
                 Vk(g.device.bindImageMemory(h.image, m, 0));
             } else {
                 using U = vk::BufferUsageFlagBits;
-                vk::BufferCreateInfo ci{.size = t.units * Unit, .usage = U::eStorageBuffer | U::eIndexBuffer | U::eIndirectBuffer | U::eTransferDst};
+                vk::BufferCreateInfo ci{.size = t.units * Unit, .usage = U::eStorageBuffer | U::eIndexBuffer | U::eIndirectBuffer | U::eTransferDst | U::eTransferSrc};
                 share(ci), h.buffer = Vk(g.device.createBuffer(ci));
                 const auto r = g.device.getBufferMemoryRequirements(h.buffer);
                 auto& m = memory[t.allocation]; // (windows over one piece of memory)
@@ -127,6 +131,11 @@ struct World {
             }
             homes.push_back(h);
         }
+        vk::BufferCreateInfo ci{.size = Aside, .usage = vk::BufferUsageFlagBits::eTransferDst};
+        share(ci), aside = Vk(g.device.createBuffer(ci));
+        const auto r = g.device.getBufferMemoryRequirements(aside);
+        aside_memory = Vk(g.device.allocateMemory({.allocationSize = r.size, .memoryTypeIndex = g.Memory(r.memoryTypeBits)}));
+        Vk(g.device.bindBufferMemory(aside, aside_memory, 0));
         const auto cb = Begin(0); // everything zero: an indirect read asks for nothing
         for (std::size_t i = 0; i < homes.size(); ++i) {
             if (homes[i].buffer) { cb.fillBuffer(homes[i].buffer, 0, VK_WHOLE_SIZE, 0), Everything(cb); continue; }
@@ -145,6 +154,7 @@ struct World {
         for (const auto s : semaphores) g.device.destroySemaphore(s);
         for (const auto& h : homes) { if (h.image) g.device.destroyImage(h.image); if (h.buffer) g.device.destroyBuffer(h.buffer); }
         for (const auto& [a, m] : memory) g.device.freeMemory(m);
+        g.device.destroyBuffer(aside), g.device.freeMemory(aside_memory);
         for (const auto& [l, c] : commands) g.device.freeCommandBuffers(g.pool[l], c);
     }
     static void Everything(vk::CommandBuffer cb) {
@@ -208,9 +218,19 @@ struct World {
                 else Draw(cb, u.keeps ? "blend" : "color", triangle, &a, nullptr, 16 >> m);
             }
             break;
-        default: break;
+        case Stage::Copy:
+            for (u32 m = p.mip; t.image && m < p.mip_end; ++m) {
+                const vk::ImageSubresourceRange part{homes[t.key.index - 1].aspect, m, 1, p.layer, p.layer_end - p.layer};
+                if (u.write && t.depth) cb.clearDepthStencilImage(homes[t.key.index - 1].image, vk::ImageLayout::eGeneral, vk::ClearDepthStencilValue{}, part);
+                else if (u.write) cb.clearColorImage(homes[t.key.index - 1].image, vk::ImageLayout::eGeneral, vk::ClearColorValue{}, part);
+                else cb.copyImageToBuffer(homes[t.key.index - 1].image, vk::ImageLayout::eGeneral, aside, vk::BufferImageCopy{.bufferOffset = Room(2048ull * part.layerCount), .imageSubresource = {part.aspectMask, m, p.layer, part.layerCount}, .imageExtent = {16u >> m, 16u >> m, 1}});
+            }
+            if (!t.image && u.write) cb.fillBuffer(buffer, p.begin, p.end - p.begin, 0);
+            if (!t.image && !u.write) cb.copyBuffer(buffer, aside, vk::BufferCopy{p.begin, Room(p.end - p.begin), p.end - p.begin});
+            break;
         }
     }
+    u64 Room(u64 bytes) { const u64 at = put; put += bytes; if (put > Aside) std::puts("FAIL no room for copies"), std::exit(1); return at; }
     void Run(const FramePlan& plan) {
         std::array<vk::CommandBuffer, 2> open{};
         std::array<vk::Semaphore, 2> wait{};
@@ -237,22 +257,63 @@ struct World {
         for (std::size_t l = 0; l < 2; ++l) if (open[l]) Submit(l, open[l], wait[l], {});
     }
 };
+/// Why this validation may stay silent although one barrier is gone, or null. These are its rules, not ours: plan.cpp's judge misses every one of them
+const char* Silent(const Case& f, const FramePlan& p, std::size_t s, std::size_t gone) {
+    const PlannedBarrier& x = p.steps[s].before[gone];
+    const WorkMask color = Work(Stage::ColorTarget, false) | Work(Stage::ColorTarget, true), depth = Work(Stage::DepthTarget, false) | Work(Stage::DepthTarget, true);
+    if (((x.from | x.to) & ~color) == 0 || ((x.from | x.to) & ~depth) == 0) return "a target behind the same kind of target: the order of drawing";
+    const auto others = [&](std::size_t from, auto&& good) { // a barrier of this queue that still stands, between step `from` and this one
+        for (std::size_t t = from; t <= s; ++t) if (p.steps[t].lane == p.steps[s].lane) for (std::size_t b = 0; b < p.steps[t].before.size(); ++b) if ((t != s || b != gone) && good(p.steps[t].before[b])) return true;
+        return false;
+    };
+    const auto last = [&](auto&& does) { std::size_t at = 0; for (std::size_t t = 0; t < s; ++t) if (p.steps[t].lane == p.steps[s].lane) for (const PassUse& u : f.passes[p.steps[t].pass].uses) if (does(u)) at = t + 1; return at; };
+    const WorkMask wrote = x.from & AllWrites;
+    if (wrote != 0) {
+        const std::size_t from = last([&](const PassUse& u) { return u.write && (!x.resource.valid() || u.resource == x.resource) && (Work(u.stage, true) & wrote) != 0; });
+        return others(from, [&](const PlannedBarrier& y) { return (!y.resource.valid() || y.resource == x.resource || !x.resource.valid()) && (y.from & wrote) == wrote; }) ? "the write was shown to somebody else already" : nullptr;
+    }
+    // reads only: an order. A barrier behind a later stage of the same pipeline waits for the earlier ones too
+    const auto rank = [](u32 bit) { constexpr std::array<int, 8> r{1, 2, 3, 0, 3, 4, 5, 6}; return r[bit / 2]; };
+    int most = -1;
+    for (u32 bit = 0; bit < 16; ++bit) if ((x.from >> bit & 1) != 0) most = std::max(most, rank(bit));
+    const std::size_t from = last([&](const PassUse& u) { return !u.write && (Work(u.stage, false) & x.from) != 0; });
+    return others(from, [&](const PlannedBarrier& y) { for (u32 bit = 0; bit < 16; ++bit) if ((y.from >> bit & 1) != 0 && rank(bit) >= most && rank(bit) < 6) return true; return false; }) ? "a barrier behind a later stage waits for this one too" : nullptr;
+}
 } // namespace
 int main(int argc, char** argv) {
     const u32 n = argc > 1 ? static_cast<u32>(std::atoi(argv[1])) : 1000, spoil = argc > 2 ? static_cast<u32>(std::atoi(argv[2])) : 15;
     Gpu g;
     g.Open();
     u64 plans = 0, bad = 0, barriers = 0, waits = 0, tried = 0, caught = 0, across = 0, across_caught = 0, spoiled = 0;
+    u64 joined = 0, blind = 0, blind_seen = 0, unexplained = 0, due = 0;
+    std::map<std::string, u64> silent;
     for (u32 seed = 0; seed <= n; ++seed) {
-        const Case f = seed == 0 ? Cave() : Random(seed);
-        for (const PlanRules rules : {PlanRules{true, false}, PlanRules{false, true}}) {
-            const auto made = PlanFrame(f.passes, f.table, rules);
-            if (!ok(made)) { ++bad; continue; }
+        const Case f = seed == 0 ? Cave(3) : Random(seed);
+        // in one plan, and cut into frames that know of each other only what is handed on
+        std::vector<std::size_t> cut;
+        for (std::size_t i = 1; i < f.passes.size(); ++i) if (seed == 0 ? i % (f.passes.size() / 3) == 0 : (seed * 7 + i) % 5 == 0) cut.push_back(i);
+        for (const PlanRules rules : {PlanRules{true, false}, PlanRules{false, true}}) for (const bool in_frames : {false, true}) {
+            if (in_frames && cut.empty()) continue;
+            std::string no;
+            const auto made = in_frames ? Result<FramePlan>{Joined(f, cut, rules, true, no)} : PlanFrame(f.passes, f.table, rules);
+            if (!ok(made) || !no.empty()) { ++bad; std::printf("seed %u: not planned %s\n", seed, no.c_str()); continue; }
             const FramePlan& p = std::get<FramePlan>(made);
+            joined += in_frames;
             const u32 before = g.hazards + g.others;
             { World w{g, f}; w.Run(p); }
             ++plans, barriers += p.barriers, waits += p.cuts;
-            if (g.hazards + g.others != before && ++bad <= 5) std::printf("^ seed %u, %s\n", seed, rules.second_queue ? "two queues" : "one queue");
+            if (g.hazards + g.others != before && ++bad <= 5) std::printf("^ seed %u, %s%s\n", seed, rules.second_queue ? "two queues" : "one queue", in_frames ? ", in frames" : "");
+            if (in_frames) { // and without the hand-over
+                if (seed > 100 || std::any_of(f.passes.begin(), f.passes.end(), [](const PassDecl& d) { return d.unknown; })) continue;
+                const FramePlan none = Joined(f, cut, rules, false, no);
+                if (Judge(f, none).empty()) continue;
+                const u32 had_h = g.hazards, had_o = g.others;
+                g.show = false;
+                { World w{g, f}; w.Run(none); }
+                ++blind, blind_seen += g.hazards != had_h;
+                g.hazards = had_h, g.others = had_o, g.show = true;
+                continue;
+            }
             // (an undeclared pass is played by a few commands only: what it would really touch is not there to be missed)
             if (spoiled >= 2 * spoil || std::any_of(f.passes.begin(), f.passes.end(), [](const PassDecl& d) { return d.unknown; })) continue;
             ++spoiled;
@@ -264,7 +325,12 @@ int main(int argc, char** argv) {
                     less.steps[s].before.erase(less.steps[s].before.begin() + static_cast<std::ptrdiff_t>(b));
                     const u32 h = g.hazards;
                     { World w{g, f}; w.Run(less); }
-                    ++tried, caught += g.hazards != h;
+                    const char* why = Silent(f, p, s, b);
+                    ++tried, caught += g.hazards != h, due += why == nullptr;
+                    if (g.hazards != h) continue;
+                    if (why != nullptr) { ++silent[why]; continue; }
+                    const PlannedBarrier& x = p.steps[s].before[b];
+                    if (++unexplained <= 8) std::printf("seed %u: nobody misses the barrier in front of %s on %s, %x -> %x\n", seed, f.passes[p.steps[s].pass].name.c_str(), x.resource.valid() ? f.Of(x.resource).name.c_str() : "all memory", x.from, x.to);
                 }
                 if (p.steps[s].waits.empty()) continue;
                 FramePlan less = p;
@@ -277,10 +343,13 @@ int main(int argc, char** argv) {
             g.hazards = keep_h, g.others = keep_o, g.show = true;
         }
     }
-    const bool good = bad == 0 && g.hazards == 0 && g.others == 0 && plans == 2ull * (n + 1) && caught * 100 >= tried * 70 && across_caught == across;
-    // (not all: a second reader at another stage is not reported once the write was shown to a first one. plan.cpp's judge sees those)
+    const bool good = bad == 0 && g.hazards == 0 && g.others == 0 && plans == 2ull * (n + 1) + joined && joined > n && blind > 20 && blind_seen * 100 >= blind * 90 && unexplained == 0 && due >= 100 && across_caught == across && across > 0;
+    // (each one that its rules let it see has to be seen. The others are listed with the rule; plan.cpp's judge sees those)
     std::printf("%llu plans recorded and run, %llu barriers, %llu waits across queues: %u hazards, %u other messages. One barrier out: seen %llu of %llu times; one wait out: %llu of %llu\n", static_cast<unsigned long long>(plans), static_cast<unsigned long long>(barriers),
                 static_cast<unsigned long long>(waits), g.hazards, g.others, static_cast<unsigned long long>(caught), static_cast<unsigned long long>(tried), static_cast<unsigned long long>(across_caught), static_cast<unsigned long long>(across));
+    std::printf("%llu of the plans are several frames in a row; without what a frame hands on: hazards in %llu of %llu\n", static_cast<unsigned long long>(joined), static_cast<unsigned long long>(blind_seen), static_cast<unsigned long long>(blind));
+    std::printf("one barrier out that has to be seen: %llu, not seen: %llu. Not seen because of its own rules:\n", static_cast<unsigned long long>(due), static_cast<unsigned long long>(unexplained));
+    for (const auto& [why, times] : silent) std::printf("  %llu: %s\n", static_cast<unsigned long long>(times), why.c_str());
     std::printf("%s Khronos as referee\n", good ? "PASS" : "FAIL");
     return good ? 0 : 1;
 }

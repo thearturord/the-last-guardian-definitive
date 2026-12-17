@@ -116,7 +116,7 @@ int main(int argc, char** argv) {
     if (rpsNullRuntimeDeviceCreate(&nc, &dev) != RPS_OK) return std::puts("FAIL no RPS device"), 1;
     u64 frames = 0, refused = 0, changes = 0, missing = 0, ours = 0, unseen = 0, control = 0, around = 0, same_uav = 0;
     for (u32 seed = 0; seed <= n; ++seed) {
-        g_case = seed == 0 ? Cave() : Random(seed, {.plain = true});
+        g_case = seed == 0 ? Cave(3) : Random(seed, {.plain = true}); // (three frames of the cave in a row: each starts from what the one before left)
         const auto made = PlanFrame(g_case.passes, g_case.table, {});
         const Theirs t = Plan(dev);
         if (!ok(made) || !t.ok || t.order.size() < g_case.passes.size()) { ++refused; std::printf("seed %u: %s, RPS %s (%zu of %zu passes)\n", seed, ok(made) ? "ours planned" : "ours refused", t.ok ? "planned" : "refused", t.order.size(), g_case.passes.size()); continue; }
