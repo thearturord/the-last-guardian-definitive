@@ -10,7 +10,7 @@ namespace {
 using namespace cases;
 template <class T> T Vk(vk::ResultValue<T> r) { if (r.result != vk::Result::eSuccess) std::printf("FAIL vulkan: %s\n", vk::to_string(r.result).c_str()), std::exit(1); return std::move(r.value); }
 void Vk(vk::Result r) { if (r != vk::Result::eSuccess) std::printf("FAIL vulkan: %s\n", vk::to_string(r).c_str()), std::exit(1); }
-constexpr vk::Format Color = vk::Format::eR16G16B16A16Sfloat, Depth = vk::Format::eD32Sfloat;
+constexpr vk::Format Color = vk::Format::eR16G16B16A16Sfloat, Depth = vk::Format::eD32SfloatS8Uint; // (with a stencil: a pass may count in it while it looks at the depth)
 struct Gpu {
     vk::Instance instance;
     vk::PhysicalDevice gpu;
@@ -23,11 +23,12 @@ struct Gpu {
     vk::Sampler sampler;
     std::map<std::string, vk::Pipeline> pipelines;
     u32 hazards{}, others{};
-    bool show{true};
+    bool show{true}; std::string now; ///< what is being recorded
+   
     static VKAPI_ATTR vk::Bool32 VKAPI_CALL Message(vk::DebugUtilsMessageSeverityFlagBitsEXT, vk::DebugUtilsMessageTypeFlagsEXT, const vk::DebugUtilsMessengerCallbackDataEXT* d, void* self) {
         auto& g = *static_cast<Gpu*>(self);
         const bool hazard = d->pMessageIdName != nullptr && std::strstr(d->pMessageIdName, "SYNC-HAZARD") != nullptr;
-        if ((hazard ? ++g.hazards : ++g.others) <= 3 && g.show) std::printf("%s\n", std::string(d->pMessage).substr(0, 600).c_str());
+        if ((hazard ? ++g.hazards : ++g.others) <= 3 && g.show) std::printf("[%s] %s\n", g.now.c_str(), std::string(d->pMessage).substr(0, 900).c_str());
         return VK_FALSE;
     }
     vk::ShaderModule Module(std::span<const u32> code) { return Vk(device.createShaderModule({.codeSize = code.size_bytes(), .pCode = code.data()})); }
@@ -69,27 +70,29 @@ struct Gpu {
             pipelines[name] = Vk(device.createComputePipeline({}, vk::ComputePipelineCreateInfo{.stage = {.stage = vk::ShaderStageFlagBits::eCompute, .module = Module(code), .pName = "main"}, .layout = layout}));
         };
         compute("none", none_comp), compute("buffer read", bufr_comp), compute("buffer write", bufw_comp), compute("buffer onto", bufo_comp), compute("image read", imgr_comp), compute("image write", imgw_comp), compute("image onto", imgo_comp);
-        const auto draw = [&](const char* name, std::span<const u32> v, std::span<const u32> p, vk::Format color, vk::Format depth, bool depth_write, bool blend) {
+        const auto draw = [&](const char* name, std::span<const u32> v, std::span<const u32> p, vk::Format color, vk::Format depth, bool depth_write, bool blend, bool counts = false) {
             const std::array<vk::PipelineShaderStageCreateInfo, 2> stages{{{.stage = vk::ShaderStageFlagBits::eVertex, .module = Module(v), .pName = "main"}, {.stage = vk::ShaderStageFlagBits::eFragment, .module = Module(p), .pName = "main"}}};
             const vk::PipelineVertexInputStateCreateInfo in;
             const vk::PipelineInputAssemblyStateCreateInfo ia{.topology = vk::PrimitiveTopology::eTriangleList};
             const vk::PipelineViewportStateCreateInfo vp{.viewportCount = 1, .scissorCount = 1};
             const vk::PipelineRasterizationStateCreateInfo rs{.lineWidth = 1.f};
             const vk::PipelineMultisampleStateCreateInfo ms;
-            const vk::PipelineDepthStencilStateCreateInfo ds{.depthTestEnable = depth != vk::Format::eUndefined, .depthWriteEnable = depth_write, .depthCompareOp = vk::CompareOp::eAlways};
+            const vk::PipelineDepthStencilStateCreateInfo ds{.depthTestEnable = depth != vk::Format::eUndefined, .depthWriteEnable = depth_write, .depthCompareOp = vk::CompareOp::eAlways, .stencilTestEnable = counts,
+                                                             .front = {.passOp = vk::StencilOp::eIncrementAndWrap, .compareOp = vk::CompareOp::eAlways, .compareMask = 255, .writeMask = 255}, .back = {.passOp = vk::StencilOp::eIncrementAndWrap, .compareOp = vk::CompareOp::eAlways, .compareMask = 255, .writeMask = 255}};
             const vk::PipelineColorBlendAttachmentState at{.blendEnable = blend, .srcColorBlendFactor = vk::BlendFactor::eOne, .dstColorBlendFactor = vk::BlendFactor::eOne, .srcAlphaBlendFactor = vk::BlendFactor::eOne, .dstAlphaBlendFactor = vk::BlendFactor::eOne,
                                                            .colorWriteMask = vk::FlagTraits<vk::ColorComponentFlagBits>::allFlags};
             const u32 colors = color != vk::Format::eUndefined ? 1 : 0;
             const vk::PipelineColorBlendStateCreateInfo cb{.attachmentCount = colors, .pAttachments = &at};
             const std::array<vk::DynamicState, 2> dyn{vk::DynamicState::eViewport, vk::DynamicState::eScissor};
             const vk::PipelineDynamicStateCreateInfo dy{.dynamicStateCount = 2, .pDynamicStates = dyn.data()};
-            const vk::PipelineRenderingCreateInfo r{.colorAttachmentCount = colors, .pColorAttachmentFormats = &color, .depthAttachmentFormat = depth};
+            const vk::PipelineRenderingCreateInfo r{.colorAttachmentCount = colors, .pColorAttachmentFormats = &color, .depthAttachmentFormat = depth, .stencilAttachmentFormat = counts ? depth : vk::Format::eUndefined};
             pipelines[name] = Vk(device.createGraphicsPipeline({}, vk::GraphicsPipelineCreateInfo{.pNext = &r, .stageCount = 2, .pStages = stages.data(), .pVertexInputState = &in, .pInputAssemblyState = &ia, .pViewportState = &vp, .pRasterizationState = &rs,
                                                                                                   .pMultisampleState = &ms, .pDepthStencilState = &ds, .pColorBlendState = &cb, .pDynamicState = &dy, .layout = layout}));
         };
         constexpr auto No = vk::Format::eUndefined;
         draw("draw", plain_vert, none_frag, No, No, false, false), draw("vertex buffer", bufr_vert, none_frag, No, No, false, false), draw("pixel buffer", plain_vert, bufr_frag, No, No, false, false), draw("pixel image", plain_vert, imgr_frag, No, No, false, false);
         draw("color", plain_vert, color_frag, Color, No, false, false), draw("blend", plain_vert, color_frag, Color, No, false, true), draw("depth write", plain_vert, none_frag, No, Depth, true, false), draw("depth read", plain_vert, none_frag, No, Depth, false, false);
+        draw("depth looked at", plain_vert, imgr_frag, No, Depth, false, false, true); // (PassUse::also: the stencil counts, the depth is tested and sampled)
     }
     u32 Memory(u32 bits) {
         const auto m = gpu.getMemoryProperties();
@@ -116,7 +119,7 @@ struct World {
             if (t.image) {
                 const auto use = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc | (t.depth ? vk::ImageUsageFlags{vk::ImageUsageFlagBits::eDepthStencilAttachment} : vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eStorage);
                 vk::ImageCreateInfo ci{.imageType = vk::ImageType::e2D, .format = t.depth ? Depth : Color, .extent = {16, 16, 1}, .mipLevels = t.mips, .arrayLayers = t.layers, .samples = vk::SampleCountFlagBits::e1, .usage = use};
-                share(ci), h.image = Vk(g.device.createImage(ci)), h.aspect = t.depth ? vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor;
+                share(ci), h.image = Vk(g.device.createImage(ci)), h.aspect = t.depth ? vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil : vk::ImageAspectFlagBits::eColor;
                 const auto r = g.device.getImageMemoryRequirements(h.image);
                 const auto m = memory[t.allocation] = Vk(g.device.allocateMemory({.allocationSize = r.size, .memoryTypeIndex = g.Memory(r.memoryTypeBits)}));
                 Vk(g.device.bindImageMemory(h.image, m, 0));
@@ -176,7 +179,7 @@ struct World {
     }
     vk::ImageView View(const Thing& t, const Part& p, bool one) {
         views.push_back(Vk(g.device.createImageView({.image = homes[t.key.index - 1].image, .viewType = one ? vk::ImageViewType::e2D : vk::ImageViewType::e2DArray, .format = t.depth ? Depth : Color,
-                                                     .subresourceRange = {homes[t.key.index - 1].aspect, p.mip, p.mip_end - p.mip, p.layer, p.layer_end - p.layer}})));
+                                                     .subresourceRange = {one || !t.depth ? homes[t.key.index - 1].aspect : vk::ImageAspectFlagBits::eDepth, p.mip, p.mip_end - p.mip, p.layer, p.layer_end - p.layer}}))); // (looked at: the depth alone)
         return views.back();
     }
     void Bind(vk::CommandBuffer cb, bool compute, const char* pipeline) { cb.bindPipeline(compute ? vk::PipelineBindPoint::eCompute : vk::PipelineBindPoint::eGraphics, g.pipelines.at(pipeline)); }
@@ -186,8 +189,8 @@ struct World {
         const vk::WriteDescriptorSet w{.dstBinding = t.image ? (storage ? 2u : 1u) : 0u, .descriptorCount = 1, .descriptorType = t.image ? (storage ? vk::DescriptorType::eStorageImage : vk::DescriptorType::eCombinedImageSampler) : vk::DescriptorType::eStorageBuffer, .pImageInfo = &i, .pBufferInfo = &b};
         cb.pushDescriptorSetKHR(compute ? vk::PipelineBindPoint::eCompute : vk::PipelineBindPoint::eGraphics, g.layout, 0, w);
     }
-    void Draw(vk::CommandBuffer cb, const char* pipeline, const std::function<void()>& what, const vk::RenderingAttachmentInfo* color = nullptr, const vk::RenderingAttachmentInfo* depth = nullptr, u32 size = 16) {
-        cb.beginRendering({.renderArea = {{0, 0}, {size, size}}, .layerCount = 1, .colorAttachmentCount = color != nullptr ? 1u : 0u, .pColorAttachments = color, .pDepthAttachment = depth});
+    void Draw(vk::CommandBuffer cb, const char* pipeline, const std::function<void()>& what, const vk::RenderingAttachmentInfo* color = nullptr, const vk::RenderingAttachmentInfo* depth = nullptr, u32 size = 16, const vk::RenderingAttachmentInfo* stencil = nullptr) {
+        cb.beginRendering({.renderArea = {{0, 0}, {size, size}}, .layerCount = 1, .colorAttachmentCount = color != nullptr ? 1u : 0u, .pColorAttachments = color, .pDepthAttachment = depth, .pStencilAttachment = stencil});
         Bind(cb, false, pipeline);
         cb.setViewport(0, vk::Viewport{0, 0, static_cast<float>(size), static_cast<float>(size), 0, 1}), cb.setScissor(0, vk::Rect2D{{0, 0}, {size, size}});
         what(), cb.endRendering();
@@ -214,7 +217,11 @@ struct World {
             for (u32 m = p.mip; m < p.mip_end; ++m) for (u32 l = p.layer; l < p.layer_end; ++l) {
                 const vk::RenderingAttachmentInfo a{.imageView = View(t, {.mip = m, .mip_end = m + 1, .layer = l, .layer_end = l + 1}, true), .imageLayout = vk::ImageLayout::eGeneral, .loadOp = u.write && !u.keeps ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad,
                                                     .storeOp = u.write ? vk::AttachmentStoreOp::eStore : vk::AttachmentStoreOp::eNone};
-                if (t.depth) Draw(cb, u.write ? "depth write" : "depth read", triangle, nullptr, &a, 16 >> m);
+                if (t.depth && u.also != 0) { // as the pass does it: one rendering, the depth left alone and sampled, the stencil written
+                    vk::RenderingAttachmentInfo still = a, counted = a;
+                    still.storeOp = vk::AttachmentStoreOp::eNone;
+                    Draw(cb, "depth looked at", [&] { Give(cb, false, t, {.mip = m, .mip_end = m + 1, .layer = l, .layer_end = l + 1}, false), triangle(); }, nullptr, &still, 16 >> m, &counted);
+                } else if (t.depth) Draw(cb, u.write ? "depth write" : "depth read", triangle, nullptr, &a, 16 >> m);
                 else Draw(cb, u.keeps ? "blend" : "color", triangle, &a, nullptr, 16 >> m);
             }
             break;
@@ -223,7 +230,7 @@ struct World {
                 const vk::ImageSubresourceRange part{homes[t.key.index - 1].aspect, m, 1, p.layer, p.layer_end - p.layer};
                 if (u.write && t.depth) cb.clearDepthStencilImage(homes[t.key.index - 1].image, vk::ImageLayout::eGeneral, vk::ClearDepthStencilValue{}, part);
                 else if (u.write) cb.clearColorImage(homes[t.key.index - 1].image, vk::ImageLayout::eGeneral, vk::ClearColorValue{}, part);
-                else cb.copyImageToBuffer(homes[t.key.index - 1].image, vk::ImageLayout::eGeneral, aside, vk::BufferImageCopy{.bufferOffset = Room(2048ull * part.layerCount), .imageSubresource = {part.aspectMask, m, p.layer, part.layerCount}, .imageExtent = {16u >> m, 16u >> m, 1}});
+                else cb.copyImageToBuffer(homes[t.key.index - 1].image, vk::ImageLayout::eGeneral, aside, vk::BufferImageCopy{.bufferOffset = Room(2048ull * part.layerCount), .imageSubresource = {t.depth ? vk::ImageAspectFlagBits::eDepth : part.aspectMask, m, p.layer, part.layerCount}, .imageExtent = {16u >> m, 16u >> m, 1}});
             }
             if (!t.image && u.write) cb.fillBuffer(buffer, p.begin, p.end - p.begin, 0);
             if (!t.image && !u.write) cb.copyBuffer(buffer, aside, vk::BufferCopy{p.begin, Room(p.end - p.begin), p.end - p.begin});
@@ -249,7 +256,7 @@ struct World {
             const PassDecl& p = f.passes[step.pass];
             const bool compute = std::all_of(p.uses.begin(), p.uses.end(), [](const PassUse& u) { return u.stage == Stage::Compute || u.stage == Stage::Indirect; });
             if (p.unknown) { std::set<u64> done; for (const Thing& t : f.things) if (done.insert(t.allocation).second) Do(open[l], {t.key, t.depth ? Stage::DepthTarget : Stage::Compute, true, {}}, true); }
-            for (const PassUse& u : p.uses) Do(open[l], u, compute);
+            for (const PassUse& u : p.uses) g.now = p.name + ", " + f.Of(u.resource).name, Do(open[l], u, compute);
             if (!step.signals) continue;
             semaphores.push_back(Vk(g.device.createSemaphore({})));
             signals[s] = semaphores.back(), Submit(l, open[l], std::exchange(wait[l], nullptr), semaphores.back()), open[l] = nullptr;
@@ -268,6 +275,11 @@ const char* Silent(const Case& f, const FramePlan& p, std::size_t s, std::size_t
     };
     const auto last = [&](auto&& does) { std::size_t at = 0; for (std::size_t t = 0; t < s; ++t) if (p.steps[t].lane == p.steps[s].lane) for (const PassUse& u : f.passes[p.steps[t].pass].uses) if (does(u)) at = t + 1; return at; };
     const WorkMask wrote = x.from & AllWrites;
+    if (x.resource.valid() && (x.from & ~depth) == 0 && (x.to & ~depth) == Work(Stage::Pixel, false)) { // the plan takes an image as one; the layer keeps its stencil and its depth apart
+        const PassUse* writer = nullptr;
+        for (std::size_t t = 0; t < s; ++t) if (p.steps[t].lane == p.steps[s].lane) for (const PassUse& u : f.passes[p.steps[t].pass].uses) if (u.write && u.resource == x.resource) writer = &u;
+        if (writer != nullptr && writer->also != 0) return "what was counted in the stencil is not the depth that is looked at";
+    }
     if (wrote != 0) {
         const std::size_t from = last([&](const PassUse& u) { return u.write && (!x.resource.valid() || u.resource == x.resource) && (Work(u.stage, true) & wrote) != 0; });
         return others(from, [&](const PlannedBarrier& y) { return (!y.resource.valid() || y.resource == x.resource || !x.resource.valid()) && (y.from & wrote) == wrote; }) ? "the write was shown to somebody else already" : nullptr;

@@ -31,6 +31,7 @@ struct PassUse {
     bool write{};
     Part part{};
     bool keeps{}; ///< a write that leaves some of it as it was (blending, a sparse or an indirect write): it needs what was there, and proves nothing about the rest
+    WorkMask also{}; ///< a write that keeps: the same part is looked at by these other kinds of reading at the same time (a depth target whose stencil counts while its depth is sampled)
 };
 enum class Lane : u8 { Graphics, Compute };
 struct PassDecl {
@@ -93,7 +94,7 @@ struct FramePlan {
 /// A resource that is not ready yet (ResourceState::ready) holds nothing a pass may build on but what this frame's passes declare to write into it. Its writer is a pass by number + 1:
 /// that pass must be in the list and declare the write (an undeclared one does not count), and a read it has to serve comes after it. A writer outside the list (0) is nothing the plan
 /// can order: whoever touches that memory, under this name or another, or does not say what it touches, is refused.
-/// Refused: a read not covered like that, an unknown resource, one without storage, a pass that writes a part it also names otherwise
+/// Refused: a read not covered like that, an unknown resource, one without storage, a pass that writes a part it also names otherwise (what one use can say, PassUse::also, is one use)
 /// `before`: what earlier frames left (the `after` of the last plan that was submitted: a plan that was not changes nothing). It orders, it fills nothing: contents from before the frame
 /// are what the table says is published
 [[nodiscard]] Result<FramePlan> PlanFrame(std::span<const PassDecl> passes, const ResourceTable& frame, const PlanRules& rules = {}, const Carried& before = {});

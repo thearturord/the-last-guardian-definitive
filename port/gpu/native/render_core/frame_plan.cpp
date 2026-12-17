@@ -22,6 +22,8 @@ bool Meet(const Placed& a, const Placed& b) {
     if (Same(a, b)) return a.part.Meets(b.part);
     return a.allocation == b.allocation && a.begin < b.end && b.begin < a.end;
 }
+/// A write's kinds of reading at other stages than where it writes
+WorkMask Besides(const Placed& a) { return a.write && !a.everything ? a.work & ~AllWrites & ~((a.work & AllWrites) >> 1) : 0; }
 /// What a barrier between the two has to name: what they share of one resource, or nothing (all memory)
 PlannedBarrier Between(const Placed& a, const Placed& b) {
     PlannedBarrier x{.from = a.write ? a.work & AllWrites : a.work, .to = b.work}; // (a write at a stage speaks for a read at the same one)
@@ -129,9 +131,10 @@ Result<FramePlan> PlanFrame(std::span<const PassDecl> passes, const ResourceTabl
         }
         for (const PassUse& u : p.uses) {
             const ResourceState* r = frame.Find(u.resource);
+            if (u.also != 0 && (!u.write || !u.keeps || (u.also & (AllWrites | ~AllWork)) != 0)) return Refusal{Code::AliasConflict, u.resource, "pass " + p.name + ": only a write that keeps can be looked at otherwise too, and only be looked at"};
             if (r == nullptr) return Refusal{Code::NoTarget, u.resource, "pass " + p.name + " names a resource the frame does not know"};
             if (r->lease == nullptr || r->lease->storage != r->storage) return Refusal{Code::StorageRenamedWithoutLease, u.resource, "pass " + p.name + ": no storage held for it"};
-            Placed x{.resource = u.resource, .image = r->image, .part = u.part, .work = Work(u.stage, u.write) | (u.write && u.keeps ? Work(u.stage, false) : 0), .write = u.write, .keeps = u.write && u.keeps, .allocation = r->lease->allocation, .begin = r->lease->base, .end = r->lease->base + r->lease->bytes, .storage = r->storage};
+            Placed x{.resource = u.resource, .image = r->image, .part = u.part, .work = Work(u.stage, u.write) | (u.write && u.keeps ? Work(u.stage, false) | (u.also & ~AllWrites) : 0), .write = u.write, .keeps = u.write && u.keeps, .allocation = r->lease->allocation, .begin = r->lease->base, .end = r->lease->base + r->lease->bytes, .storage = r->storage};
             if (r->image) {
                 x.part.begin = 0, x.part.end = ~0ull;
                 const auto clamp = [](u32& end, u32 most) { const bool in = end == ~0u || most == 0 || end <= most; if (end == ~0u && most != 0) end = most; return in; };
@@ -180,6 +183,10 @@ Result<FramePlan> PlanFrame(std::span<const PassDecl> passes, const ResourceTabl
                         if (Same(v, u)) need.part = Around(open, *part); // (no more than what is still open)
                     }
                     edges.push_back({i, j, need, i < m && !u.write && Same(v, u) ? origin[i][at] : nullptr}), all = all || v.everything;
+                    if (const WorkMask looked = Besides(v); looked != 0 && u.write) { // (the looking is done too before it is written again, or before a pass that does not say what it does: an order, at its own stages)
+                        PlannedBarrier order = need;
+                        order.from = looked, edges.push_back({i, j, order, nullptr});
+                    }
                     if (auto& a = out.needs[j].after; std::find(a.begin(), a.end(), i + 1) == a.end()) a.push_back(i + 1);
                 }
                 if (all && i >= m) break;     // (of earlier frames there may be one for each queue, and neither stands behind the other)

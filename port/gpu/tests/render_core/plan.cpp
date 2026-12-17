@@ -162,6 +162,32 @@ void Between() {
       Check(kept.size() < Carried::Most && std::count_if(kept.begin(), kept.end(), [](const CarriedUse& u) { return u.everything; }) == 2, "between: of 5,000 uses the early ones become one for each queue");
       if (ok(r)) { const std::vector<PassDecl> q{{"w", {{Key{1, 5001, 1, Kind::Resource}, Compute, true, {}}}}}; const auto s = PlanFrame(q, next, {}, std::get<FramePlan>(r).after);
         Check(ok(s) && std::get<FramePlan>(s).steps[0].before.size() == 1 && std::get<FramePlan>(s).steps[0].waits_frame == 1, "between: then everybody waits for both queues"); } }
+    { // one image, its stencil counted in while its depth is looked at
+      Case f;
+      f.Add({.name = "depth", .image = true, .depth = true, .filled = true});
+      const Key depth = f.things[0].key;
+      const PassUse both{.resource = depth, .stage = Stage::DepthTarget, .write = true, .keeps = true, .also = Work(Stage::Pixel, false)};
+      f.passes = {{"drawn", {{depth, Stage::DepthTarget, true}}}, {"looked at and counted in", {both}}, {"written anew", {{depth, Stage::Copy, true}}}};
+      const auto r = PlanFrame(f.passes, f.table);
+      Check(ok(r) && Judge(f, std::get<FramePlan>(r)).empty(), "looked at while written: planned, and nothing is missing");
+      if (ok(r)) {
+          const FramePlan& p = std::get<FramePlan>(r);
+          const auto to = [&](std::size_t s) { WorkMask m = 0; for (const PlannedBarrier& b : p.steps[s].before) m |= b.to; return m; };
+          const auto from = [&](std::size_t s) { WorkMask m = 0; for (const PlannedBarrier& b : p.steps[s].before) m |= b.from; return m; };
+          Check((to(1) & Work(Stage::Pixel, false)) != 0 && (to(1) & Work(Stage::DepthTarget, true)) != 0, "looked at while written: the write before it is shown to both");
+          Check((from(2) & Work(Stage::Pixel, false)) != 0 && (from(2) & Work(Stage::DepthTarget, true)) != 0, "looked at while written: the write behind it waits for both");
+          FramePlan blind = p;
+          for (PlanStep& s : blind.steps) for (PlannedBarrier& b : s.before) b.to &= ~Work(Stage::Pixel, false);
+          Check(!Judge(f, blind).empty(), "looked at while written: without the looking in the barrier it is caught");
+          blind = p;
+          for (PlannedBarrier& b : blind.steps[2].before) b.from &= ~Work(Stage::Pixel, false);
+          Check(!Judge(f, blind).empty(), "looked at while written: a later write that does not wait for the looking is caught");
+      }
+      for (const PassUse& wrong : {PassUse{.resource = depth, .stage = Stage::DepthTarget, .write = true, .also = Work(Stage::Pixel, false)}, PassUse{.resource = depth, .stage = Stage::DepthTarget, .also = Work(Stage::Pixel, false)},
+                                   PassUse{.resource = depth, .stage = Stage::DepthTarget, .write = true, .keeps = true, .also = Work(Stage::Compute, true)}}) {
+          f.passes[1].uses = {wrong};
+          Check(!ok(PlanFrame(f.passes, f.table)), "looked at while written: only by a write that keeps, and only looked at");
+      } }
     // the scene colour: the frame before is where it comes from (found in the live traces and the recorded pixels; this fixture had the first lighting pass fill it until then)
     const Case now = Cave();
     const Key scene = now.things[Hdr].key;
@@ -306,8 +332,8 @@ int main(int argc, char** argv) {
     One(cave, "cave");
     Refused(), Between();
     const u32 n = argc > 1 ? static_cast<u32>(std::atoi(argv[1])) : 1000;
-    for (u32 seed = 1; seed <= n; ++seed) One(Random(seed), "random " + std::to_string(seed));
-    for (u32 seed = 1; seed <= n; ++seed) Several(Random(seed), seed);
+    for (u32 seed = 1; seed <= n; ++seed) One(Random(seed, {.both = seed % 2 == 0}), "random " + std::to_string(seed));
+    for (u32 seed = 1; seed <= n; ++seed) Several(Random(seed, {.both = seed % 2 == 0}), seed);
     // (one that is not caught: what goes over the cut was ordered by chance, by a barrier for something else)
     Check(cuts.crossed > n && cuts.blind_seen * 100 >= cuts.blind * 98, "frames: plans that do not know the frames before them are caught");
     std::printf("several frames: %llu runs, %llu frames joined, up to %llu uses handed on; without the hand-over %llu of %llu caught; one barrier or wait out: seen %llu of %llu times\n", static_cast<unsigned long long>(cuts.frames), static_cast<unsigned long long>(g_seams.frames),

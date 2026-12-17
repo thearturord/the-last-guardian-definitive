@@ -51,13 +51,14 @@ inline Case Cave(u32 frames = 1) {
     Case f;
     const auto image = [&](const char* n, bool depth = false, bool filled = false, u32 layers = 1) { f.Add({.name = n, .image = true, .depth = depth, .layers = layers, .filled = filled}); };
     const auto buffer = [&](const char* n) { f.Add({.name = n, .filled = false}); };
-    buffer("pose"), image("shadow atlas", true, false, 4), image("depth", true), image("depth copy"), image("normals"), image("motion"), image("colour a"), image("colour b"), image("light mask"), image("sky");
+    buffer("pose"), image("shadow atlas", true, false, 4), image("depth", true), image("depth copy", true), image("normals"), image("motion"), image("colour a"), image("colour b"), image("light mask"), image("sky");
     buffer("light tables"), buffer("tile lists"), buffer("tile arguments"), image("fog volume"), image("occlusion"), image("scene colour", false, true), image("picture"), image("scattered light"), image("the rest of it"), buffer("tile depths"), buffer("tile lights"), buffer("tile probes"), buffer("tile marks");
     const auto k = [&](int i) { return f.things[static_cast<std::size_t>(i)].key; };
     const auto r = [&](int i, Stage s) { return PassUse{k(i), s, false, {}}; };
     const auto w = [&](int i, Stage s) { return PassUse{k(i), s, true, {}}; };
     const auto on = [&](int i, Stage s) { return PassUse{k(i), s, true, {}, true}; }; // (onto what is there)
     using enum Stage;
+    const auto sampled = [&](int i) { return PassUse{.resource = k(i), .stage = DepthTarget, .write = true, .keeps = true, .also = Work(Pixel, false)}; }; // (drawn onto and looked at in one)
     const auto slices = [&](u32 from, u32 to, Stage s, bool write) { return PassUse{k(Atlas), s, write, {.layer = from, .layer_end = to}}; };
     const std::vector<PassUse> surface{r(DepthCopy, Compute), r(Normals, Compute), r(ColorA, Compute), r(ColorB, Compute), r(Lights, Compute), on(Hdr, Compute)};
     const auto lit = [&](std::vector<PassUse> more) { more.insert(more.begin(), surface.begin(), surface.end()); return more; };
@@ -66,7 +67,7 @@ inline Case Cave(u32 frames = 1) {
                 {"g-buffer", {r(Pose, Vertex), w(Depth, DepthTarget), w(Normals, ColorTarget), w(Motion, ColorTarget), w(ColorA, ColorTarget), w(ColorB, ColorTarget)}},
                 {"depth copy", {r(Depth, Copy), w(DepthCopy, Copy)}},
                 {"depth of blended surfaces", {r(Pose, Vertex), on(Depth, DepthTarget)}},
-                {"light mask", {r(DepthCopy, Pixel), slices(0, 2, Pixel, false), on(Depth, DepthTarget), w(Mask, ColorTarget)}}, // (its volumes mark the stencil)
+                {"light mask", {slices(0, 2, Pixel, false), sampled(Depth), w(Mask, ColorTarget)}}, // (its volumes count in the stencil of the depth it looks at: the drawn one, not the copy)
                 {"sky picture", {w(Sky, Compute)}},
                 {"sky", {r(Sky, Pixel), r(Depth, DepthTarget), on(Hdr, ColorTarget), on(Normals, ColorTarget), on(Motion, ColorTarget)}},
                 {"mark class 8", {r(Pose, Vertex), on(Depth, DepthTarget)}},
@@ -80,10 +81,10 @@ inline Case Cave(u32 frames = 1) {
                 {"deferred, second", lit({r(Mask, Compute), r(Tiles, Compute), r(TileLights, Compute), r(Args, Indirect)})},
                 {"deferred, ambient", lit({r(TileProbes, Compute)})}, // (neither the mask nor the lists of tiles: 12 of 12 frames)
                 {"occlusion", {r(DepthCopy, Compute), w(Occlusion, Compute)}},
-                {"forward", {r(Pose, Vertex), r(Depth, DepthTarget), r(Mask, Pixel), r(Occlusion, Pixel), on(Hdr, ColorTarget), on(Normals, ColorTarget), on(Motion, ColorTarget), on(ColorA, ColorTarget), on(ColorB, ColorTarget)}}, // (onto the surfaces too)
-                {"scattering, taken apart", {r(DepthCopy, Pixel), r(Hdr, Pixel), w(Scatter, ColorTarget), w(ScatterRest, ColorTarget)}}, // (light under the skin: spread, and put back)
-                {"light mask, again", {r(DepthCopy, Pixel), slices(0, 2, Pixel, false), on(Depth, DepthTarget), w(Mask, ColorTarget)}}, // (cleared and drawn anew into the same image, for the skin alone: nobody else reads it)
-                {"forward, skin", {r(Pose, Vertex), r(Depth, DepthTarget), r(Mask, Pixel), on(Scatter, ColorTarget), on(Normals, ColorTarget), on(ColorA, ColorTarget), on(ColorB, ColorTarget)}},
+                {"forward", {r(Pose, Vertex), on(DepthCopy, DepthTarget), r(Mask, Pixel), r(Occlusion, Pixel), on(Hdr, ColorTarget), on(Normals, ColorTarget), on(Motion, ColorTarget), on(ColorA, ColorTarget), on(ColorB, ColorTarget)}}, // (onto the surfaces too)
+                {"scattering, taken apart", {r(DepthCopy, Pixel), r(Depth, Pixel), r(Hdr, Pixel), w(Scatter, ColorTarget), w(ScatterRest, ColorTarget)}}, // (light under the skin: spread, and put back)
+                {"light mask, again", {slices(0, 2, Pixel, false), sampled(Depth), w(Mask, ColorTarget)}}, // (cleared and drawn anew into the same image, for the skin alone: nobody else reads it)
+                {"forward, skin", {r(Pose, Vertex), sampled(Depth), r(Mask, Pixel), on(Scatter, ColorTarget), on(Normals, ColorTarget), on(ColorA, ColorTarget), on(ColorB, ColorTarget)}},
                 {"scattering, put back", {r(Normals, Pixel), r(DepthCopy, Pixel), r(Scatter, Pixel), r(ScatterRest, Pixel), r(Depth, DepthTarget), on(Hdr, ColorTarget)}},
                 {"fog on it", {r(DepthCopy, Pixel), r(Fog, Pixel), on(Hdr, ColorTarget)}},
                 {"post", {r(Hdr, Compute), w(Final, Compute)}}};
@@ -118,6 +119,7 @@ inline bool Meet(const Case& f, const PassUse& a, const PassUse& b) {
 struct Wild {
     bool plain{};        ///< whole buffers, no shared memory, no unknown pass: what any planner can be told
     u32 passes{20};
+    bool both{};         ///< depth targets that are looked at while they are written (PassUse::also)
     bool loose{};        ///< reads of anything, images in shared memory too: many of them are to be refused
 };
 /// A frame nobody thought of. Always a legal one: no read of nothing, no pass against itself
@@ -159,6 +161,7 @@ inline Case Random(u32 seed, const Wild& o = {}) {
                 u.part = {0, t.units * Unit};
                 if (!o.plain && roll(2) == 0) u.part.begin = roll(static_cast<u32>(t.units)) * Unit, u.part.end = u.part.begin + (1 + roll(static_cast<u32>(t.units - u.part.begin / Unit))) * Unit;
             }
+            if (o.both && u.write && u.stage == Stage::DepthTarget && (seed + 7 * p + k) % 2 == 0) u.keeps = true, u.also = Work(Stage::Pixel, false);
             const auto c = cells(u);
             const auto any = [&](const std::set<std::pair<u64, u64>>& s) { return std::any_of(c.begin(), c.end(), [&](const auto& x) { return s.contains(x); }); };
             if (any(written) || (u.write && any(read)) || (!o.loose && (!u.write || u.keeps) && !t.filled && !std::all_of(c.begin(), c.end(), [&](const auto& x) { return made.contains(x); }))) continue;
@@ -265,7 +268,7 @@ inline std::string Judge(const Case& f, const FramePlan& plan, const std::vector
         if (p.unknown) uses.push_back(nullptr);
         else for (const PassUse& u : p.uses) uses.push_back(&u);
         for (const PassUse* u : uses) {
-            const WorkMask work = u != nullptr ? Work(u->stage, u->write) | (u->keeps ? Work(u->stage, false) : 0) : AllWork;
+            const WorkMask work = u != nullptr ? Work(u->stage, u->write) | (u->keeps ? Work(u->stage, false) : 0) | u->also : AllWork;
             for (const Done& d : done) {
                 if (d.pass == step.pass || !((work | d.work) & AllWrites) || (u != nullptr && d.use != nullptr && !Meet(f, *u, *d.use))) continue;
                 if (d.pass > step.pass) return f.passes[step.pass].name + " runs after " + f.passes[d.pass].name + ", which was declared later";
@@ -299,6 +302,11 @@ inline std::string Judge(const Case& f, const FramePlan& plan, const std::vector
             Done d{s, step.pass, u, u != nullptr ? Work(u->stage, u->write) | (u->keeps ? Work(u->stage, false) : 0) : AllWork};
             d.since[here] = s;
             done.push_back(std::move(d));
+            if (u != nullptr && u->also != 0) { // (the looking is work of its own: whoever writes next has to come after it as well)
+                Done look{s, step.pass, u, u->also};
+                look.since[here] = s;
+                done.push_back(std::move(look));
+            }
         }
     }
     for (const int c : count) if (c != 1) return "a pass is missing";
