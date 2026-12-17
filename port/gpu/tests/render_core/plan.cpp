@@ -177,7 +177,9 @@ int main(int argc, char** argv) {
             if (rng() % 3 != 0 || f.passes.empty()) continue;
             std::vector<u32> writers;
             for (u32 p = 0; p < f.passes.size(); ++p) if (std::any_of(f.passes[p].uses.begin(), f.passes[p].uses.end(), [&](const PassUse& u) { return u.write && u.resource == k; })) writers.push_back(p + 1);
-            const u32 kind = static_cast<u32>(rng() % (seed % 4 < 2 ? 60 : 12)); // (one outside writer is enough to refuse a frame: in half of them they are rare)
+const bool kind_ones = seed % 4 < 2; // (one writer that cannot be waited for refuses a whole frame: in half of the frames there is none)
+            if (kind_ones && writers.empty()) continue;
+            const u32 kind = kind_ones ? 3 : static_cast<u32>(rng() % 12);
             f.Pend(k, kind == 0 ? 0 : kind == 1 ? static_cast<u32>(f.passes.size()) + 2 : kind == 2 || writers.empty() ? 1 + static_cast<u32>(rng() % f.passes.size()) : writers[rng() % writers.size()]);
         }
         const bool good = Contents(f);
