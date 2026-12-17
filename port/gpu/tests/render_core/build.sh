@@ -19,4 +19,10 @@ if command -v clang++ > /dev/null && echo 'int main(){}' | clang++ -x c++ - -fsa
     clang++ "${flags[@]}" -Wno-missing-designated-field-initializers -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all "$native"/render_core/*.cpp "$here/flight.cpp" -o "$out/san3"
     "$out/san3" 100 > /dev/null
     echo "sanitizers: ok"
+    # the frame, the writer and the device on threads, judged by ThreadSanitizer: it has to be silent, and to speak when the frame reserves too late
+    clang++ "${flags[@]}" -Wno-missing-designated-field-initializers -O1 -g -fsanitize=thread "$native"/render_core/*.cpp "$here/flight_race.cpp" -o "$out/race"
+    setarch -R "$out/race"
+    if setarch -R "$out/race" late > "$out/late" 2>&1; then echo "FAIL: reserved behind the submission, and nobody notices"; exit 1; fi
+    grep -q "ThreadSanitizer: data race" "$out/late" || { echo "FAIL: the thread sanitizer sees nothing when the frame reserves too late"; exit 1; }
+    echo "threads: ok, and a reservation behind the submission is a data race"
 fi

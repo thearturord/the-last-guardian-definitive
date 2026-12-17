@@ -3,7 +3,7 @@
 #include <algorithm>
 
 namespace render {
-Flights::Id Flights::Hold(std::span<const PassDecl> passes, const ResourceTable& frame) {
+Flights::Id Flights::Hold(std::span<const PassDecl> passes, const ResourceTable& frame, u64 mark) {
     Flight f{.stamp = frame.Stamp()};
     const auto hold = [&](const ResourceState& r, bool reads, bool writes) {
         if (r.lease == nullptr) return; // (no plan is made with it)
@@ -16,17 +16,20 @@ Flights::Id Flights::Hold(std::span<const PassDecl> passes, const ResourceTable&
         for (const PassUse& u : p.uses) if (const ResourceState* r = frame.Find(u.resource)) hold(*r, !u.write || u.keeps, u.write);
     }
     const std::scoped_lock l{m_};
+    // written while its facts were read, or after that: they may show the old version, the new one, or some of both
+    const auto touched = [&](const Range& c) { for (const Held& h : f.held) if (Meets(h, c)) f.written = h.resource; };
+    for (const Range& c : claims_) touched(c);
+    for (auto c = over_.rbegin(); c != over_.rend() && c->at > mark; ++c) touched(*c);
+    if (mark < forgotten_ && !f.held.empty()) f.written = f.held[0].resource;
     f.id = next_++, last_frame_ = std::max(last_frame_, f.stamp.frame);
     flights_.push_back(std::move(f));
     return flights_.back().id;
 }
-std::optional<Refusal> Flights::Current(Id id, const ResourceTable& now) const {
-    const std::scoped_lock l{m_};
-    const auto f = std::find_if(flights_.begin(), flights_.end(), [&](const Flight& x) { return x.id == id; });
-    if (f == flights_.end() || f->closed) return Refusal{Code::Cancelled, {}, "a frame that is closed"};
-    if (f->stamp.load != now.Stamp().load) return Refusal{Code::WrongEpoch, {}, "the level it was planned in is gone"};
-    if (f->written.valid()) return Refusal{Code::Stale, f->written, "its storage was written since the plan"};
-    for (const Held& h : f->held) {
+std::optional<Refusal> Flights::Look(const Flight& f, const ResourceTable& now) const {
+    if (f.closed || f.going) return Refusal{Code::Cancelled, {}, "a frame that went out or was given up"};
+    if (f.stamp.load != now.Stamp().load) return Refusal{Code::WrongEpoch, {}, "the level it was planned in is gone"};
+    if (f.written.valid()) return Refusal{Code::Stale, f.written, "its storage was written since the plan"};
+    for (const Held& h : f.held) {
         const ResourceState* r = now.Find(h.resource);
         const bool same = r != nullptr && r->storage == h.lease->storage && r->lease != nullptr && r->lease->allocation == h.lease->allocation;
         if (h.writes && !same) return Refusal{Code::Stale, h.resource, "it would write storage nobody reads any more"};
@@ -34,7 +37,21 @@ std::optional<Refusal> Flights::Current(Id id, const ResourceTable& now) const {
     }
     return std::nullopt;
 }
-void Flights::Submitted(Id id, Lane lane, u64 value) {
+std::optional<Refusal> Flights::Stale(Id id, const ResourceTable& now) const {
+    const std::scoped_lock l{m_};
+    for (const Flight& f : flights_) if (f.id == id) return Look(f, now);
+    return Refusal{Code::Cancelled, {}, "a frame that is gone"};
+}
+Result<Flights::Going> Flights::Reserve(Id id, const ResourceTable& now) {
+    const std::scoped_lock l{m_};
+    for (Flight& f : flights_) if (f.id == id) {
+        if (auto no = Look(f, now)) return std::move(*no);
+        f.going = true;
+        return Going{this, id};
+    }
+    return Refusal{Code::Cancelled, {}, "a frame that is gone"};
+}
+void Flights::Sent(Id id, Lane lane, u64 value) {
     const std::scoped_lock l{m_};
     for (Flight& f : flights_) if (f.id == id) { u64& u = f.until[static_cast<std::size_t>(lane)]; u = std::max(u, value); }
 }
@@ -42,6 +59,12 @@ void Flights::Close(Id id) {
     std::vector<Flight> gone; // (let go of outside the lock: the last holder of our own storage hands it back)
     const std::scoped_lock l{m_};
     for (Flight& f : flights_) if (f.id == id) f.closed = true;
+    Sweep(gone);
+}
+void Flights::Cancel(Id id) {
+    std::vector<Flight> gone;
+    const std::scoped_lock l{m_};
+    for (Flight& f : flights_) if (f.id == id && !f.going) f.closed = true; // (one that goes out is not taken back by somebody who only knows its number)
     Sweep(gone);
 }
 void Flights::Reached(Lane lane, u64 value) {
@@ -58,28 +81,43 @@ void Flights::Sweep(std::vector<Flight>& gone) {
     gone.insert(gone.end(), std::make_move_iterator(at), std::make_move_iterator(flights_.end()));
     flights_.erase(at, flights_.end());
 }
+std::optional<Flights::Claimed> Flights::Claim(u64 allocation, u64 begin, u64 end, For what) {
+    const std::scoped_lock l{m_};
+    const Range r{allocation, begin, end, 0};
+    const auto on = [&](const Held& h) { return Meets(h, r); };
+    const auto uses = [&](const Flight& f) { return what == For::Giving || f.going; }; // (one that is there and closed has work on a queue: `going` still says so)
+    for (const Flight& f : flights_) if (uses(f) && std::any_of(f.held.begin(), f.held.end(), on)) return std::nullopt;
+    for (Flight& f : flights_) if (const auto h = std::find_if(f.held.begin(), f.held.end(), on); h != f.held.end()) f.written = h->resource;
+    claims_.push_back({allocation, begin, end, ++clock_});
+    return Claimed{this, clock_};
+}
+void Flights::End(u64 claim) {
+    const std::scoped_lock l{m_};
+    const auto at = std::find_if(claims_.begin(), claims_.end(), [&](const Range& c) { return c.at == claim; });
+    if (at == claims_.end()) return;
+    over_.push_back(*at), over_.back().at = ++clock_;
+    claims_.erase(at);
+    if (over_.size() > Remembered) forgotten_ = over_.front().at, over_.pop_front();
+}
 Flights::Use Flights::Users(u64 allocation, u64 begin, u64 end) const {
     const std::scoped_lock l{m_};
     Use u;
     for (const Flight& f : flights_) for (const Held& h : f.held) {
-        if (h.lease->allocation != allocation || h.lease->base >= end || begin >= h.lease->base + h.lease->bytes) continue;
+        if (!Meets(h, {allocation, begin, end, 0})) continue;
         u.any = true, u.writes |= h.writes, u.open |= !f.closed;
         for (std::size_t i = 0; i < 2; ++i) u.until[i] = std::max(u.until[i], f.until[i]);
     }
     return u;
 }
-bool Flights::Write(u64 allocation, u64 begin, u64 end) {
-    const std::scoped_lock l{m_};
-    const auto on = [&](const Held& h) { return h.lease->allocation == allocation && h.lease->base < end && begin < h.lease->base + h.lease->bytes; };
-    for (const Flight& f : flights_) if ((f.until[0] > reached_[0] || f.until[1] > reached_[1]) && std::any_of(f.held.begin(), f.held.end(), on)) return false;
-    for (Flight& f : flights_) if (!f.closed) if (const auto h = std::find_if(f.held.begin(), f.held.end(), on); h != f.held.end()) f.written = h->resource;
-    return true;
-}
-u64 Flights::Until(Lane lane, u64 frame) const {
+std::optional<u64> Flights::Until(Lane lane, u64 frame) const {
     const std::scoped_lock l{m_};
     const std::size_t i = static_cast<std::size_t>(lane);
     u64 v = newest_[i];
-    for (const Flight& f : flights_) if (f.stamp.frame <= frame) v = std::max(v, f.until[i]);
+    for (const Flight& f : flights_) {
+        if (f.stamp.frame > frame) continue;
+        if (f.going && !f.closed) return std::nullopt;
+        v = std::max(v, f.until[i]);
+    }
     return v;
 }
 u64 Flights::Finished(Lane lane) const {
