@@ -27,6 +27,7 @@
 #include "native/native_framewalk.h"
 #include "native/native_timeline.h"
 #include "native/native_vkb_compute.h"
+#include "native/native_vkb_dlss_glue.h"
 #include "native/native_vkb_graphics.h"
 #include "native/native_vkb_upload.h"
 #include "native/native_vkb_objects.h"
@@ -36,6 +37,7 @@
 #include "native/native_query_trace.h"
 #include "native/native_frame.h"
 #include "native/native_coord_trace.h"
+#include "native/vkb_core/vkb_reflex.h"
 
 namespace Core::Vkb {
 
@@ -716,15 +718,44 @@ void SubmitCompute(u32 queue, u32 pipe_id) {
 
 namespace {
 void FlipNow(const NativeFlip::Request& request);
+bool FlipInTurn(const NativeFlip::Request& request);
 }
 
 void Flip(const NativeFlip::Request& request) {
     Core::TestDelay::AtFlip(); // sensitivity test only (TLG_TEST_DELAY_*, off unless set)
+    if (Core::TestDelay::FlipInTurn() && FlipInTurn(request)) {
+        return;
+    }
     Stream::Drain(); // V4g: the frame is submitted (by the recording thread) before the presenter takes its picture
     FlipNow(request);
 }
 
 namespace {
+/// The engine's thread goes on with the next frame; the picture is taken by the thread that puts the frame's last submission on the queue, right behind it and in front of
+/// the next one: the queue sees the same order as with the wait. The buffer is taken (lock, label) here, as the engine's next frame looks at it. False: not for this flip
+std::atomic<u64> c_flips_in_turn{0}, c_flips_in_turn_refused{0};
+bool FlipInTurn(const NativeFlip::Request& request) {
+    // only the plain flip (the one the game uses); not with frame generation or Reflex, which note what the engine's thread is at when the picture is taken
+    const bool plain = !request.has_label && !request.has_fence && OverlapOn() && Stream::Ready() && !DlssGlue::FgWanted() && !DlssGlue::FsrFgWanted() && VkbVulkan::Reflex::SubmitId() == 0;
+    if (plain) { // (before the step can run: it expects the label. Said again by FlipNow if the stream cannot take the step)
+        const u32 one = 1;
+        NativeDisplay::Lock(request.buffer_index);
+        if (request.display_label != 0) {
+            std::memcpy(reinterpret_cast<void*>(request.display_label), &one, sizeof(one));
+        }
+    }
+    const bool taken = plain && Stream::InTurn([] {
+        NativeFrameEvents::FlipReady();
+        c_flips.fetch_add(1, std::memory_order_relaxed);
+        Core::Vkb::CoordTrace::NoteFlip(); // COORD-1212 trace
+    });
+    if (!taken) {
+        c_flips_in_turn_refused.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    c_flips_in_turn.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
 void FlipNow(const NativeFlip::Request& request) {
     // the four things of the typed flip tail, in the order the command processor did them (native_executor_direct.cpp, EntryKind::Flip)
     const u32 one = 1;

@@ -20,6 +20,7 @@
 #include "native/native_c8.h"
 #include "native/native_c8_verify.h"
 #include "native/native_c8_view.h"
+#include "native/native_coord_trace.h"
 #include "native/native_debug_server.h"
 #include "native/native_draw.h"
 #include "native/native_guest.h"
@@ -56,8 +57,12 @@ bool Guarded(F&& fn) {
     return NativeDraw::GuardedCall([](void* p) { (*static_cast<std::remove_reference_t<F>*>(p))(); }, &fn);
 }
 struct Meter {
+    u32 task{}; ///< its number in /coord_trace (0: not there)
     std::atomic<u64> ns{0}, n{0};
-    void Add(u64 t) { ns.fetch_add(t, std::memory_order_relaxed), n.fetch_add(1, std::memory_order_relaxed); }
+    void Add(u64 t) {
+        ns.fetch_add(t, std::memory_order_relaxed), n.fetch_add(1, std::memory_order_relaxed);
+        if (task != 0) Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Task, task, t);
+    }
     [[nodiscard]] json Total() const { return {{"ns", ns.load()}, {"n", n.load()}}; } ///< (for windows: two reports subtracted)
     [[nodiscard]] json Mean() const { return n != 0 ? json(static_cast<double>(ns) / static_cast<double>(n) / 1000.0) : json(nullptr); }
 };
@@ -191,14 +196,14 @@ struct OwnState {
     std::atomic<u64> joined{0}, kept_out{0};
     std::array<std::atomic<u64>, 5> unwatchable{}; ///< what a section read that is: not there, a texture, in place and no engine buffer, in place, written by the GPU
 
-    Meter preparation_theirs, preparation_ours, hand_over_theirs, hand_over_ours, take;
-    Meter planner, settle, completion, late_plan;
+    Meter preparation_theirs, preparation_ours, hand_over_theirs, hand_over_ours, take{.task = 2};
+    Meter planner{.task = 4}, settle{.task = 3}, completion, late_plan{.task = 5};
     std::atomic<u64> completed_refused{0}, completed_for_check{0}, checks_missed{0}, replanned{0}, replan_refused{0}, cleared{0}, groups_moved{0}, draws_left_out{0};
     std::atomic<u64> taken{0}, not_taken_new{0}, not_taken_changed{0}, not_taken_other{0}, still_prepared{0}, left_out{0}, rested{0}, woken{0}, edited_instances{0}, edited_meshes{0}, edited_materials{0}, left_out_triangles{0}, measuring{0};
     Meter plan_lists, plan_describe, plan_hidden, plan_compile;
     std::atomic<u64> rebuilt{0}, game_cull_ns{0}, game_cull_views{0};
     u64 late_then{~u64{0}}; ///< (worker) late_materials when the lists were made
-    Meter publish, details, sync, plan, device, total, prepare, encode, original;
+    Meter publish{.task = 1}, details, sync, plan, device{.task = 6}, total, prepare{.task = 7}, encode{.task = 8}, original;
     std::atomic<u64> published{0}, not_published{0}, views{0}, draws{0}, second_selection{0}, late_materials{0}, lost_buffers{0}, lost_textures{0}, host_buffers{0}, edits{0};
 };
 OwnState& S() {
@@ -272,6 +277,7 @@ struct OwnJob final : VStream::Job {
         if (!prepared) Prepare();
         const auto t = Clock::now();
         OwnState& s = S();
+        Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Native, Core::Vkb::CoordTrace::Current(), 1);
         const auto depends = [&](std::initializer_list<std::pair<const DrawSet*, const Bound*>> sets) {
             std::vector<VStream::Use> uses{VStream::ImageUse(slot.image, true)};
             for (const auto& [set, b] : sets) {
@@ -768,7 +774,7 @@ std::string Submit(OwnState& s, const Input& in, const PassIn& pass, const PassV
         if (a != plan->rest.commands.end()) plan->rest.commands.erase(a);
     }
     drawn.draws = plan->rest.draws, drawn.triangles = plan->rest.triangles;
-    job->work = VStream::Work::Draw, job->weight = std::max(1u, drawn.draws);
+    job->work = VStream::Work::Draw, job->weight = std::max(1u, drawn.draws), job->native = 1;
     job->plan = std::move(plan);
     if (!pass.leave_one_out) job->time = s.timer.Take(OursWhole);
     VStream::Enqueue(std::move(job));

@@ -136,6 +136,15 @@ bool CutAfterPass();
 /// one submission owner sends consecutive ready values in one vkQueueSubmit2; pre-recorded segments are not cut at signal marks; buffer copies are recorded ahead
 /// unless fur tracing reads their timeline value
 [[nodiscard]] bool BatchSubmit();
+/// exp-shadow-scene (live /test_delay?release_cut=N, TLG_RELEASE_CUT; 0 off, the default): what the game's graphics submit releases is cut into a first submission of N jobs,
+/// then 2 N, 4 N, ... up to TLG_VKB_SPLIT, so that the GPU starts while the rest is recorded (render_core/release.h)
+[[nodiscard]] u32 ReleaseCut();
+/// exp-shadow-scene (live /test_delay?record_ahead=N, TLG_RECORD_AHEAD; 0 off, the default): the graphics queue's held work is recorded before the game's submit, which still
+/// decides when it is submitted (issue 74): 1 what is in front of the first native pass, 2 the native passes too (render_core/release.h). Not with prerecord=1 (all of it)
+[[nodiscard]] u32 RecordAhead();
+/// exp-shadow-scene (live /test_delay?flip_in_turn=1, TLG_FLIP_IN_TURN; 0 off, the default): the engine's thread does not wait at the flip until the frame is on the queue; the
+/// recording thread that puts it there takes the picture right behind it (render_core/release.h InTurn)
+[[nodiscard]] bool FlipInTurn();
 /// C3: a pre-recorded segment ends at this many draws (/test_delay?seg_cap=N; 0: the submission split's 512)
 [[nodiscard]] u32 SegCap();
 /// C3 kill experiment (/test_delay?seg_barrier_off=1, test only): pre-recorded segments start without the full barrier

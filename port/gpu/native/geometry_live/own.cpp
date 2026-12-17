@@ -18,6 +18,7 @@
 #include "geometry_live/verdict.h"
 #include "native/native_c8.h"
 #include "native/native_c8_view.h"
+#include "native/native_coord_trace.h"
 #include "native/native_debug_server.h"
 #include "native/native_draw.h"
 #include "native/native_guest.h"
@@ -51,8 +52,12 @@ bool Guarded(F&& fn) {
     return NativeDraw::GuardedCall([](void* p) { (*static_cast<std::remove_reference_t<F>*>(p))(); }, &fn);
 }
 struct Meter {
+    u32 task{}; ///< its number in /coord_trace (0: not there)
     std::atomic<u64> ns{0}, n{0};
-    void Add(u64 t) { ns.fetch_add(t, std::memory_order_relaxed), n.fetch_add(1, std::memory_order_relaxed); }
+    void Add(u64 t) {
+        ns.fetch_add(t, std::memory_order_relaxed), n.fetch_add(1, std::memory_order_relaxed);
+        if (task != 0) Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Task, task, t);
+    }
     [[nodiscard]] json Total() const { return {{"ns", ns.load()}, {"n", n.load()}}; } ///< (for windows: two reports subtracted)
 };
 constexpr u32 TargetCount = Colours + 1, DepthTarget = Colours;
@@ -146,12 +151,13 @@ struct OwnState {
     SamplerSet samplers_depth{}, samplers_colour{};
     std::unique_ptr<VStream::Job> ready;
     bool comparing{};
+    u32 off_frames{}; ///< with ours off: one in four is timed
     PassTimer::Ticket game_time;
 
     PassTimer timer;
     std::array<Meter, TimedCount> gpu;
-    Meter publish, plan, wait, begin, prepare, encode, rings;
-    Meter take, settle, complete, again, verdict;
+    Meter publish{.task = 11}, plan{.task = 12}, wait{.task = 16}, begin{.task = 15}, prepare{.task = 17}, encode{.task = 18}, rings;
+    Meter take{.task = 13}, settle{.task = 14}, complete, again, verdict;
     Moved moved_between; ///< (m) between the early reading and a second one at the gate
     u64 read_twice{};
     std::atomic<u64> taken{0}, objects_left{0}, objects_prepared{0}, completed_refused{0}, completed_for_check{0}, lost_frames{0}, unshifted{0}, dropped{0};
@@ -368,6 +374,7 @@ struct DrawJob final : VStream::Job {
         if (!prepared) Prepare();
         const auto t = Clock::now();
         OwnState& s = S();
+        Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Native, Core::Vkb::CoordTrace::Current(), 2);
         VStream::BreakPass(cmd);
         for (u32 n = 0; n < 2; ++n) {
             const Drawn& d = plan->ours[n];
@@ -676,6 +683,7 @@ void Release() {
 std::string MakeDrawJob(const std::shared_ptr<Planned>& plan, bool whatever) {
     OwnState& s = S();
     auto job = MakeJob<DrawJob>(VStream::Work::Draw);
+    job->native = 2;
     for (u32 t = 0; t < TargetCount; ++t) {
         Core::Vkb::Attachment a;
         if (!Core::Vkb::AttachmentFor(s.targets.view[t], s.targets.image[t].format, {}, a) || !a.view) return "a target cannot be drawn into";
@@ -970,7 +978,11 @@ bool Begin(u64 rd, u64 frame_view) {
         if (s.current != nullptr) s.current->state = Input::State::Taken;
     }
     const bool must = s.current != nullptr && s.current->owned; // (whatever the mode is by now: the game has not prepared the frame)
-    if (!must && (mode == Mode::Off || !Open())) return Release(), false;
+    if (!must && (mode == Mode::Off || !Open())) {
+        Release();
+        if (Open() && s.off_frames++ % 4 == 0) Core::Vkb::Graphics::FlushBatch(), StartGameTime(GameDepth); // (the game's own pass is timed here too, or there is nothing to compare with)
+        return false;
+    }
     const auto targets_from = Clock::now();
     const std::string no_targets = FindTargets(rd, s.targets);
     s.begin_targets.Add(Since(targets_from));

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // A second client of render_core, made up: a geometry pass into a color and a depth image, and a compute pass that lights it into a third. It has its own record
 // type, commands and rules, and links without the shadow code (build.sh). What it proves: a new pass needs no infrastructure of its own.
+#include <string>
+#include <functional>
+#include <atomic>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -8,13 +11,14 @@
 #include "render_core/content.h"
 #include "render_core/cull.h"
 #include "render_core/graph.h"
+#include "render_core/release.h"
 #include "render_core/image_diff.h"
 #include "render_core/record.h"
 #include "render_core/scene.h"
 
 using namespace render;
 namespace {
-int g_checks = 0, g_failed = 0;
+std::atomic<int> g_checks = 0, g_failed = 0;
 #define CHECK(c) do { ++g_checks; if (!(c)) { ++g_failed; std::printf("FAIL line %d: %s\n", __LINE__, #c); } } while (0)
 
 // ----- the client: its own record, its own refusal, its own commands
@@ -297,10 +301,156 @@ void Retained() {
 }
 } // namespace
 
+/// Units cut behind a release: the first is short, each one at least as long as the one before, nothing is lost, reordered or cut after the release is through
+void Release() {
+    const auto units = [](const std::vector<u32>& jobs, u32 first, u32 usual, std::size_t released, u32 open) {
+        ReleaseCuts cuts;
+        std::vector<u32> out;
+        cuts.Released(first, usual);
+        for (std::size_t i = 0; i < jobs.size(); ++i) {
+            if (i == released) cuts.Through();
+            open += jobs[i];
+            if (open >= usual || cuts.Cut(open)) out.push_back(open), open = 0;
+        }
+        out.push_back(open);
+        return out;
+    };
+    const std::vector<u32> ones(1000, 1);
+    CHECK((units(ones, 0, 512, 1000, 0) == std::vector<u32>{512, 488}));                     // off: the usual rule alone
+    CHECK((units(ones, 32, 512, 1000, 0) == std::vector<u32>{32, 64, 128, 256, 512, 8}));
+    CHECK((units(ones, 600, 512, 1000, 0) == std::vector<u32>{512, 488}));                   // no shorter than usual: off
+    CHECK((units(ones, 512, 512, 1000, 0) == std::vector<u32>{512, 488}));
+    CHECK((units(ones, 32, 512, 40, 0) == std::vector<u32>{32, 512, 456}));                  // what comes after the release is not cut early
+    CHECK((units(ones, 32, 512, 1000, 31) == std::vector<u32>{32, 64, 128, 256, 512, 39}));  // (older work in the open unit counts: it is recorded first too)
+    CHECK((units({1, 1, 125, 1, 1}, 2, 512, 5, 0) == std::vector<u32>{2, 125, 2}));          // a heavy job ends its unit, not the one before it
+    CHECK((units({}, 32, 512, 0, 0) == std::vector<u32>{0}));
+    u32 seed = 7;
+    for (u32 round = 0; round < 2000; ++round) {
+        const auto next = [&](u32 n) { return (seed = seed * 1664525u + 1013904223u) >> 8 & (n - 1); };
+        std::vector<u32> jobs(next(512));
+        u32 total = 0;
+        for (u32& j : jobs) j = next(8) == 0 ? 1 + next(256) : 1, total += j;
+        const u32 first = next(128), usual = 64u << next(4);
+        const auto with = units(jobs, first, usual, jobs.size(), 0), without = units(jobs, 0, usual, jobs.size(), 0);
+        u32 sum = 0;
+        for (const u32 u : with) sum += u;
+        CHECK(sum == total);
+        CHECK(with.size() <= without.size() + 8); // (at most one more each time the length doubles)
+        if (first != 0 && first < usual && with.size() > 1) CHECK(with[0] >= first && (with[0] < first + 256 || with[0] >= usual));
+    }
+    ReleaseCuts never;
+    CHECK(!never.Cut(~0u)); // (nothing was released)
+}
+
+void Turns() {
+    using Steps = InTurn<std::function<void()>>;
+    const auto run = [](std::function<void()>& f) { f(); };
+    {
+        Steps t;
+        std::string out;
+        std::function<void()> a = [&] { out += "a"; }, b = [&] { out += "b"; }, c = [&] { out += "c"; }, d = [&] { out += "d"; };
+        CHECK((!t.Behind(2, a) && !t.Behind(2, b) && !t.Behind(4, c))); // a step whose unit is not through waits
+        t.Through(1, run);
+        CHECK((out.empty())); // an earlier unit does not run it
+        t.Through(3, run); // (2 went with it)
+        CHECK((out == "ab")); // in order, and not the one behind a later unit
+        t.Through(4, run);
+        CHECK((out == "abc" && t.Behind(3, d) && d)); // the unit is through already: the caller does the step, which is still whole
+    }
+    // a producer that does not wait, against a thread that puts the units on the queue: each step runs once, behind its unit and in front of the next one
+    for (int round = 0; round < 20; ++round) {
+        Steps t;
+        std::atomic<std::uint64_t> on_queue{0}, closed{0};
+        std::atomic<int> early{0}, late{0}, ran{0};
+        std::thread queue([&] {
+            for (std::uint64_t v = 1; v <= 400; ++v) {
+                while (closed.load() < v) std::this_thread::yield();
+                on_queue = v;
+                t.Through(v, run);
+            }
+        });
+        for (std::uint64_t v = 1; v <= 400; ++v) {
+            closed = v;
+            if (v % 5 != 0) continue;
+            std::function<void()> step = [&, v] { early += on_queue.load() < v, late += on_queue.load() > v, ++ran; };
+            if (t.Behind(v, step)) early += on_queue.load() < v, ++ran; // (through already: the next unit may be there)
+        }
+        queue.join();
+        CHECK((ran == 80 && early == 0 && late == 0)); // each step once, behind its unit, in front of the next
+    }
+}
+/// What is recorded ahead, over streams of held work: units hold neighbours only (so a unit can stand at the place of its first piece), the head ends at the first
+/// native pass, and everything keeps its place
+void Ahead() {
+    struct Piece { u32 queue; bool native; };
+    struct Unit { bool ahead, native; std::vector<std::size_t> pieces; };
+    // (as the port's stream does it: a unit ends where anything else is held, at `cap` pieces, and around a native pass)
+    const auto run = [](const std::vector<Piece>& held, u32 level, std::size_t cap, RecordAhead& r) {
+        using Place = RecordAhead::Place;
+        std::vector<Unit> units;
+        bool open = false;
+        for (std::size_t i = 0; i < held.size(); ++i) {
+            const Place place = held[i].queue == 0 ? r.Of(level, held[i].native) : Place::Later;
+            if (place != Place::Head || (open && units.back().pieces.size() >= cap)) open = false;
+            if (place == Place::Later || (!open && place == Place::Head && !r.MayOpen())) {
+                open = false, units.push_back({false, false, {i}});
+                continue;
+            }
+            if (!open) units.push_back({true, held[i].native, {}});
+            units.back().pieces.push_back(i), open = place == Place::Head;
+        }
+        return units;
+    };
+    const Piece p{0, false}, other{5, false}, native{0, true};
+    const auto ahead = [](const std::vector<Unit>& u) {
+        std::vector<std::size_t> n;
+        for (const Unit& x : u) if (x.ahead) n.push_back(x.pieces.size());
+        return n;
+    };
+    RecordAhead r;
+    CHECK(ahead(run({p, p, native, p}, 2, 99, r)) == std::vector<std::size_t>{1}); // before the first release: the pass, but no head that began somewhere
+    r.Released();
+    CHECK(ahead(run({p, p, p, native, p, p}, 0, 99, r)).empty());
+    r.Released();
+    CHECK((ahead(run({p, p, p, native, p, p}, 1, 99, r)) == std::vector<std::size_t>{3}));
+    r.Released();
+    CHECK((ahead(run({p, p, p, native, p, p, native, p}, 2, 99, r)) == std::vector<std::size_t>{3, 1, 1}));
+    r.Released();
+    CHECK((ahead(run({p, p, other, p, native}, 1, 99, r)) == std::vector<std::size_t>{2, 1}));              // another queue's work in between ends the unit
+    r.Released();
+    CHECK((ahead(run(std::vector<Piece>(20, p), 1, 3, r)) == std::vector<std::size_t>{3, 3, 3, 3}));         // no native pass: the head is limited
+    r.Released();
+    CHECK((ahead(run({p, other, p, other, p, other, p, other, p, p, native}, 2, 99, r)) == std::vector<std::size_t>{1, 1, 1, 1, 1})); // ... and the pass is still ahead
+    u32 seed = 11;
+    for (u32 round = 0; round < 3000; ++round) {
+        const auto next = [&](u32 n) { return (seed = seed * 1664525u + 1013904223u) >> 8 & (n - 1); };
+        std::vector<Piece> held(next(64));
+        for (Piece& x : held) x = {next(8) == 0 ? 1 + next(4) : 0, false}, x.native = x.queue == 0 && next(16) == 0;
+        const u32 level = next(4) % 3;
+        r.Released();
+        const auto units = run(held, level, 1 + next(16), r);
+        std::size_t at = 0, opened = 0;
+        bool seen = false, kept = true;
+        for (const Unit& u : units) {
+            opened += u.ahead && !u.native, kept = kept && (u.ahead || u.pieces.size() == 1) && (!u.native || u.pieces.size() == 1);
+            for (const std::size_t i : u.pieces) {
+                kept = kept && i == at++;
+                kept = kept && (!u.ahead || (held[i].queue == 0 && (held[i].native ? level == 2 : !seen && level != 0)));
+                kept = kept && (u.ahead || !held[i].native || level < 2);
+                seen = seen || held[i].native;
+            }
+        }
+        CHECK(kept && at == held.size() && opened <= RecordAhead::MostUnits);
+    }
+}
+
 int main() {
+    Release();
+    Ahead();
+    Turns();
     TwoPasses();
     Refusals();
     Retained();
-    std::printf("%s render core, second client: %d checks, %d failed\n", g_failed == 0 ? "PASS" : "FAIL", g_checks, g_failed);
+    std::printf("%s render core, second client: %d checks, %d failed\n", g_failed == 0 ? "PASS" : "FAIL", g_checks.load(), g_failed.load());
     return g_failed == 0 ? 0 : 1;
 }

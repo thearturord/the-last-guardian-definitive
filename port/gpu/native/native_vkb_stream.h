@@ -121,6 +121,7 @@ struct Job {
     u8 g0_class{0xff}; ///< G0 census (TLG_G0_CENSUS=1): the pass class of the draw it was made for (0xff: none)
     u32 coord_id{0};   ///< COORD-1212 trace (armed /coord_trace): the job's id (0: not traced)
     bool no_prerecord{false}; ///< COORD-1212 C3: never recorded ahead of its release (its recording reads the submission's timeline value: readbacks, AA, dumps)
+    u8 native{};              ///< exp-shadow-scene: a native pass (1 the shadow slot, 2 the G-buffer): its inputs are its own from the moment it is made
     bool token{false};        ///< COORD-1212 C3: a held job's stand-in whose real job is recorded ahead (resolver internal)
     bool c8_guard{false};     ///< C8 rev3 r3g5 H1: enqueued inside a guarded unit (View::NoGuestReadScope): its Prepare / Run count guest reads (Reads::JobScope)
     u32 coord_frame{0};       ///< COORD-1212-bazzite C4: the frame (flips so far) it was made in; with queue, its batch and coord_index its stable identity
@@ -414,6 +415,13 @@ u64 RecordingValue();
 [[nodiscard]] bool PrerecordOn();
 u64 RecordingValueOrTicket();
 [[nodiscard]] u64 ResolveValue(u64 value);
+/// The calling engine thread does not wait (Drain) until everything it made is on the queue: `then` runs right behind that work and in front of any later submission, on the
+/// thread that submits. False: not possible on this path, the caller waits as before. WaitInTurn: until every `then` asked for has run (for who reads what Drain guaranteed)
+[[nodiscard]] bool InTurn(std::function<void()> then);
+void WaitInTurn();
+/// From a job's recording: `then(value)` with the timeline value the recording goes out with: now when it is known, otherwise (recorded ahead) after the release and
+/// before anything of it is submitted. For records that say when a copy is there: until then they say it is not
+void WhenValue(std::function<void(u64)> then);
 /// The next job this thread enqueues is never recorded ahead (its recording reads the exact timeline value)
 void NoPrerecordNext();
 /// Waits until the GPU has passed `value`

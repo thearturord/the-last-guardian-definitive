@@ -42,6 +42,7 @@
 #include "native/native_query_trace.h"
 #include "native/native_g0_census.h"
 #include "native/native_coord_trace.h"
+#include "render_core/release.h"
 #include "native/native_coord.h"
 #include "native/native_coord_frame.h"
 #include "native/native_coord_late.h"
@@ -631,6 +632,7 @@ struct Rec {
     u64 value = 0; ///< R4a: the timeline value of the submission this thread records (0: the shared recorder, which takes the next value at its submit)
     u64 ticket = 0; ///< COORD-1212 C3: a pre-recorded segment's ticket while its value is not known (0: none)
     std::vector<u64> ticket_regions; ///< C3: seq of the staging regions registered with that ticket (given the value at the release)
+    std::vector<std::function<void(u64)>> at_value; ///< what its jobs do once its value is known (WhenValue), before it is submitted
     u32 chunk_index = 0;  ///< C4: parts of this submission already handed to the owner (a part never goes twice)
     u32 chunk_weight = 0; ///< C4: draws recorded since the last part
     bool chunk_held_noted = false; ///< C4: the not-released hold was counted for this part
@@ -720,6 +722,24 @@ std::array<std::atomic<u64>, 6> c_prerec_old_by{}; ///< C3: held the old way bec
 thread_local bool t_no_prerecord_next = false;
 void PrerecClose(std::atomic<u64>& why); ///< C3 (resolver): the open segment ends
 void PrerecFlush(); ///< C3 (resolver): posted items go to their lanes now
+render::InTurn<std::function<void()>> in_turn; ///< what runs right behind a submission (InTurn)
+std::atomic<u64> c_turns_asked{0}, c_turns_done{0}, c_turns_at_once{0}, c_turns_us{0}, c_turns_waited{0}, c_turns_waited_us{0};
+thread_local u64 t_through = 0; ///< while such a step runs: the submission it runs behind (it is on the queue, the next one is not let on yet)
+void RunInTurn(const std::function<void()>& then) {
+    const auto t0 = std::chrono::steady_clock::now();
+    then();
+    c_turns_us.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()), std::memory_order_relaxed);
+    c_turns_done.fetch_add(1, std::memory_order_release);
+    c_turns_done.notify_all();
+}
+/// The submissions up to `value` are on the queue: what belongs right behind them runs, then the next one may go
+void PublishThrough(u64 value) {
+    t_through = value;
+    in_turn.Through(value, RunInTurn);
+    t_through = 0;
+    last_value.store(value, std::memory_order_release);
+    last_value.notify_all();
+}
 /// the timeline value the command buffer being recorded will signal
 u64 RecValue() {
     if (t_rec->value == 0 && t_rec->ticket != 0) [[unlikely]] { // C3: recorded ahead, its value comes at the release
@@ -1463,7 +1483,7 @@ bool Hazard(vk::CommandBuffer cmd, std::span<const Use> uses, Agent agent) {
     }
     if (Core::Vkb::CoordTrace::Armed()) [[unlikely]] {
         for (const Use& u : uses) {
-            Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Use, Core::Vkb::CoordTrace::Current(), u.handle, u.begin, u.end | (u.write ? 1ull << 63 : 0ull));
+            Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Use, Core::Vkb::CoordTrace::Current(), u.handle, u.begin | (u.write ? 1ull << 63 : 0ull) | (u.image ? 1ull << 62 : 0ull), u.end | (u.write ? 1ull << 63 : 0ull));
         }
     }
     if (LegacyBarriers()) {
@@ -1639,7 +1659,7 @@ void NotePassDraw(u32 flags, u64 ps_hash, u32 format, const vk::Viewport& viewpo
 bool UsePass(vk::CommandBuffer cmd, const Pass& pass, std::span<const Use> attachments) {
     if (Core::Vkb::CoordTrace::Armed()) [[unlikely]] {
         for (const Use& u : attachments) {
-            Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Use, Core::Vkb::CoordTrace::Current(), u.handle, u.begin, u.end | (u.write ? 1ull << 63 : 0ull));
+            Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Use, Core::Vkb::CoordTrace::Current(), u.handle, u.begin | (u.write ? 1ull << 63 : 0ull) | (u.image ? 1ull << 62 : 0ull), u.end | (u.write ? 1ull << 63 : 0ull));
         }
     }
     if (FootprintsOn()) [[unlikely]] {
@@ -1723,6 +1743,9 @@ u32 SplitJobs() {
 } // namespace
 
 namespace {
+render::RecordAhead record_ahead; ///< (resolver) which held work is recorded ahead when not all of it is (TLG_RECORD_AHEAD)
+render::ReleaseCuts release_cuts; ///< (resolver) where the released work of a graphics submit is cut early
+std::atomic<u64> c_release_cuts{0};
 std::vector<std::unique_ptr<Job>> TakeReleased(u32 queue);
 void AddToSubmission(std::unique_ptr<Job> job);
 void RunJob(Job& job, bool lock_held = false);
@@ -1747,8 +1770,15 @@ u64 SubmitImpl(u32 queue, Snapshot* snap) {
         if (const u32 trace_seq = Core::QueryTrace::CurrentSubmit(); trace_seq != 0) {
             TraceQueryUnit(trace_seq, released); // query round trip trace (TLG_QUERY_TRACE=1, off): this submission's content
         }
+        if (queue == Core::Vkb::GraphicsQueue && !Core::Vkb::Coord::Graph::On()) {
+            release_cuts.Released(Core::TestDelay::ReleaseCut(), SplitJobs()); // (the GPU may have nothing to do by now: a short submission first)
+        }
         for (std::unique_ptr<Job>& job : released) { // issue 74: the queue's held jobs, in stream order (their Prepare ran in stream order)
             AddToSubmission(std::move(job));
+        }
+        release_cuts.Through();
+        if (queue == Core::Vkb::GraphicsQueue) {
+            record_ahead.Released();
         }
         if (snap != nullptr) {
             FillSnapshot(snap);
@@ -2288,8 +2318,7 @@ void SubmitterThread() {
         }
         c_submits.fetch_add(run.size(), std::memory_order_relaxed);
         if (signaled != 0) {
-            last_value.store(signaled, std::memory_order_release);
-            last_value.notify_all();
+            PublishThrough(signaled);
             Core::Vkb::Coord::Graph::NoteSubmittedUpTo(signaled); // C5e: execution readiness of what depends on them
         }
         if (const u64 now = RecNs(); now - owner_graph_retire_ns > 2'000'000) { // C5d: frame data of completed work goes (every 2 ms at most)
@@ -2482,8 +2511,7 @@ u64 SubmitLocked(bool partial) {
     t_rec->current = vk::CommandBuffer{};
     t_rec->current_has_work = false;
     t_rec->fp.Clear();
-    last_value.store(value, std::memory_order_release);
-    last_value.notify_all();
+    PublishThrough(value);
     if (submitter_started) {
         SubmitterPoke(); // C3b: the owner may wait for this value
     }
@@ -2493,7 +2521,7 @@ u64 SubmitLocked(bool partial) {
 } // namespace
 
 u64 LastValue() {
-    return last_value.load(std::memory_order_relaxed);
+    return std::max(last_value.load(std::memory_order_relaxed), t_through);
 }
 u64 RecordingValue() {
     return RecValue();
@@ -2547,6 +2575,13 @@ u64 RecordingValueOrTicket() {
 }
 u64 ResolveValue(u64 value) {
     return ResolveTicket(value);
+}
+void WhenValue(std::function<void(u64)> then) {
+    if (t_rec->value == 0 && t_rec->ticket != 0) {
+        t_rec->at_value.push_back(std::move(then));
+    } else {
+        then(RecValue());
+    }
 }
 void NoPrerecordNext() {
     t_no_prerecord_next = true;
@@ -3014,7 +3049,9 @@ bool PublishJob(const Job& job, Core::Vkb::Coord::Footprint& decl) {
     }
     return true;
 }
-bool PrerecTake(std::unique_ptr<Job>& job) {
+std::atomic<u64> c_ahead_units{0}, c_ahead_later{0};
+/// `level` != 0: only where record_ahead lets a command buffer begin, on as many lanes
+bool PrerecTake(std::unique_ptr<Job>& job, u32 level = 0, bool alone = false) {
     const u8 q = job->queue;
     if (job->mark != 0) {
         // a wait stops its queue's release there (Pump): a segment must end at it. A signal does not stop it (C3b no_signal_cut: the segment goes on; the signal
@@ -3045,13 +3082,19 @@ bool PrerecTake(std::unique_ptr<Job>& job) {
     } else if (open_seg != nullptr && (open_seg->jobs >= SegmentCap || open_seg->weight >= (Core::TestDelay::SegCap() != 0 ? Core::TestDelay::SegCap() : std::max(SplitJobs(), 1u)))) {
         PrerecClose(c_prerec_cut_cap);
     }
+    if (open_seg == nullptr && level != 0) {
+        if (!alone && !record_ahead.MayOpen()) {
+            return false;
+        }
+        c_ahead_units.fetch_add(1, std::memory_order_relaxed);
+    }
     if (open_seg == nullptr) {
         open_seg = new PrerecSegment;
         open_seg->id = ++next_segment;
         open_seg->queue = q;
         open_seg->rec.route = route; // C5b: recorded for the compute queue
         open_seg->rec.game_queue = q;
-        const u32 active = ActiveLanes();
+        const u32 active = level != 0 ? std::min(level, 2u) : ActiveLanes();
         open_seg->lane = next_lane++ % active;
         if (Core::Vkb::Coord::Graph::On()) { // C5h: a task of the frame graph; the graph sends it to the least loaded lane
             open_seg->gid = Core::Vkb::Coord::Graph::Open(0, q, true);
@@ -3170,6 +3213,12 @@ void PrerecRelease(Job* token) {
     }
 }
 std::atomic<u64> c_prerec_fix_us{0}, c_prerec_fix_regions{0}, c_prerec_collect_us{0};
+/// (lane) what its jobs left to do with its value (WhenValue)
+void PrerecSayValue(PrerecSegment* seg, u64 value) {
+    for (const auto& then : std::exchange(seg->rec.at_value, {})) {
+        then(value);
+    }
+}
 /// (lane) the segment's staging regions registered so far carry its value now (found by their seq: the list is in seq order)
 void PrerecFixTickets(PrerecSegment* seg, u64 value) {
     const u64 f0 = RecNs();
@@ -3201,6 +3250,7 @@ void PrerecDeclare(PrerecSegment* seg, u64 value) {
 void PrerecSubmit(Lane& l, PrerecSegment* seg, u64 value) {
     PrerecDeclare(seg, value);
     PrerecFixTickets(seg, value);
+    PrerecSayValue(seg, value);
     t_rec = &seg->rec;
     t_rec->value = value;
     const u64 w0 = RecNs();
@@ -3226,6 +3276,7 @@ void PrerecSubmit(Lane& l, PrerecSegment* seg, u64 value) {
 void PrerecSubmitPart(Lane& l, PrerecSegment* seg, u64 value) {
     PrerecDeclare(seg, value);
     PrerecFixTickets(seg, value);
+    PrerecSayValue(seg, value);
     t_rec = &seg->rec;
     t_rec->value = value; // (what it records from here on reads the real value)
     const u32 weight = t_rec->chunk_weight;
@@ -3562,6 +3613,24 @@ bool Hold(std::unique_ptr<Job>& job, Emit&& emit) {
     if (Recorders() > 1 && t_rec == &shared_rec) {
         if (PrerecordOn()) { // COORD-1212 C3: recorded ahead by a lane, a token held in its place
             (void)PrerecTake(job);
+        } else if (const u32 level = Core::TestDelay::RecordAhead(); level != 0) {
+            using Place = render::RecordAhead::Place;
+            const bool native = job->native != 0;
+            if (job->mark != 0) { // (no work. A signal says that the work in front of it is done: later is right too. A wait of the graphics queue may stop its release there)
+                if (job->mark == MarkWait && job->queue == Core::Vkb::GraphicsQueue) {
+                    PrerecClose(c_prerec_cut_mark);
+                }
+            } else {
+                const Place place = job->queue == Core::Vkb::GraphicsQueue ? record_ahead.Of(level, native) : Place::Later;
+                if (place != Place::Head) {
+                    PrerecClose(c_prerec_cut_old); // (a command buffer holds neighbours only: what it holds goes to the GPU at one place of the stream)
+                }
+                if (place == Place::Later || !PrerecTake(job, level, native)) {
+                    c_ahead_later.fetch_add(1, std::memory_order_relaxed);
+                } else if (native) {
+                    PrerecClose(c_prerec_cut_old);
+                }
+            }
         } else if (open_seg != nullptr) {
             PrerecClose(c_prerec_cut_old); // (switched off live: the open segment ends before this job)
         }
@@ -4008,6 +4077,9 @@ void AddToSubmission(std::unique_ptr<Job> job) {
         (void)CloseSubmission();
         c_splits.fetch_add(1, std::memory_order_relaxed);
         c_held_at_split.fetch_add(held.size(), std::memory_order_relaxed); // issue 74: held work stays out of a split
+    } else if (counts && !open_query && release_cuts.Cut(open_jobs)) {
+        (void)CloseSubmission();
+        c_release_cuts.fetch_add(1, std::memory_order_relaxed);
     } else if (batch.size() >= 32) {
         FlushBatch();
     }
@@ -4872,6 +4944,39 @@ void Drain() {
         g_trace_frame_ns.store(RecNs(), std::memory_order_relaxed);
     }
     c_drain_us.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()), std::memory_order_relaxed);
+}
+
+bool InTurn(std::function<void()> then) {
+    if (!RecorderOn() || on_recorder || Recorders() < 2) {
+        return false;
+    }
+    c_turns_asked.fetch_add(1, std::memory_order_relaxed);
+    DeferUnlocked([then = std::move(then)](vk::CommandBuffer) mutable { // (after every job this thread made: the submissions they went to are closed, as Drain takes it)
+        if (graphics_waiting.load(std::memory_order_acquire)) {
+            c_flip_graphics_waiting.fetch_add(1, std::memory_order_relaxed); // issue 74: the flip's frame still has device context work behind a wait (counted)
+        }
+        if (in_turn.Behind(closed_value.load(std::memory_order_acquire), then)) {
+            c_turns_at_once.fetch_add(1, std::memory_order_relaxed);
+            RunInTurn(then);
+        }
+    });
+    return true;
+}
+void WaitInTurn() {
+    if (t_through != 0) {
+        return;
+    }
+    const u64 asked = c_turns_asked.load(std::memory_order_relaxed);
+    u64 done = c_turns_done.load(std::memory_order_acquire);
+    if (done >= asked || on_recorder) {
+        return;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    for (; done < asked; done = c_turns_done.load(std::memory_order_acquire)) {
+        c_turns_done.wait(done, std::memory_order_acquire);
+    }
+    c_turns_waited.fetch_add(1, std::memory_order_relaxed);
+    c_turns_waited_us.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()), std::memory_order_relaxed);
 }
 
 void Wait(u64 value) {
@@ -5983,8 +6088,10 @@ nlohmann::json Report() {
                                t["enqueue_on_producers"] = c_enqueue_ns.load() / 1000000;
                                return t;
                            }()}, {"most_queued", c_jobs_most.load()}, {"producer_waits_queue_full", c_job_waits_full.load()},
-                          {"overlap_census", OverlapCensus::On() ? OverlapCensus::Report() : nlohmann::json{}}, {"hoisted_uploads", {{"on", HoistOn()}, {"hoisted", c_hoisted.load()}, {"mb", c_hoisted_bytes.load() >> 20}, {"in_place", c_hoist_in_place.load()}}}, {"drains", c_drains.load()}, {"splices", c_splices.load()}, {"splice_jobs", c_splice_jobs.load()}, {"splice_waits", c_splice_waits.load()}, {"splice_wait_us", c_splice_wait_us.load()}, {"ahead", {{"on", Core::TestDelay::SpliceAhead()}, {"splices", c_ahead_splices.load()}, {"no_runner", c_ahead_no_runner.load()}, {"query_open", c_ahead_query_open.load()}, {"held_work", c_ahead_held_work.load()}, {"held_jobs", c_ahead_held_jobs.load()}, {"held_us", c_ahead_held_us.load()}, {"runner_wait_us", c_ahead_runner_wait_us.load()}, {"jobs", c_ahead_jobs.load()}, {"unlocked", c_ahead_unlocked.load()}}}, {"splice_wait_us_by_label", [] { nlohmann::json j = nlohmann::json::array(); for (u32 i = 0; i < 16; ++i) { j.push_back({c_splice_by[i].load(), c_splice_wait_us_by[i].load()}); } return j; }()}, {"split_submits", c_splits.load()},
+                          {"overlap_census", OverlapCensus::On() ? OverlapCensus::Report() : nlohmann::json{}}, {"hoisted_uploads", {{"on", HoistOn()}, {"hoisted", c_hoisted.load()}, {"mb", c_hoisted_bytes.load() >> 20}, {"in_place", c_hoist_in_place.load()}}}, {"drains", c_drains.load()}, {"splices", c_splices.load()}, {"splice_jobs", c_splice_jobs.load()}, {"splice_waits", c_splice_waits.load()}, {"splice_wait_us", c_splice_wait_us.load()}, {"ahead", {{"on", Core::TestDelay::SpliceAhead()}, {"splices", c_ahead_splices.load()}, {"no_runner", c_ahead_no_runner.load()}, {"query_open", c_ahead_query_open.load()}, {"held_work", c_ahead_held_work.load()}, {"held_jobs", c_ahead_held_jobs.load()}, {"held_us", c_ahead_held_us.load()}, {"runner_wait_us", c_ahead_runner_wait_us.load()}, {"jobs", c_ahead_jobs.load()}, {"unlocked", c_ahead_unlocked.load()}}}, {"splice_wait_us_by_label", [] { nlohmann::json j = nlohmann::json::array(); for (u32 i = 0; i < 16; ++i) { j.push_back({c_splice_by[i].load(), c_splice_wait_us_by[i].load()}); } return j; }()}, {"split_submits", c_splits.load()}, {"record_ahead", {{"level", Core::TestDelay::RecordAhead()}, {"command_buffers", c_ahead_units.load()}, {"recorded_at_the_release", c_ahead_later.load()}}}, {"release_cuts", {{"first", Core::TestDelay::ReleaseCut()}, {"cuts", c_release_cuts.load()}}},
                           {"release_at_submit", ReleaseReport()},
+                          {"in_turn", {{"asked", c_turns_asked.load()}, {"done", c_turns_done.load()}, {"at_once", c_turns_at_once.load()}, {"us", c_turns_us.load()},
+                                       {"readers_that_waited", c_turns_waited.load()}, {"waited_us", c_turns_waited_us.load()}}},
                           {"r4a_recorders_submissions_jobs_transition_jobs_worker_waits_batches", {Recorders(), c_r4a_submissions.load(), c_r4a_jobs.load(), c_r4a_transition_jobs.load(), c_r4a_worker_waits.load(), c_r4a_batches.load()}},
                           {"stage_own_overlap", c_stage_own_overlap.load()},
                           {"drain_wait_ms_mean", c_drains.load() ? static_cast<double>(c_drain_us.load()) / 1e3 / static_cast<double>(c_drains.load()) : 0.0}}},

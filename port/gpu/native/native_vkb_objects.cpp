@@ -4410,7 +4410,9 @@ void StagingCopied(u64 texture_id, u32 sub) {
         slot.value = ~0ull, slot.serial = serial;
         buffer = slot.buffer;
     }
-    Stream::NoPrerecordNext(); // COORD-1212 C3: its recording reads the exact timeline value (readback / copy slot)
+    if (Core::TestDelay::RecordAhead() == 0) {
+        Stream::NoPrerecordNext(); // COORD-1212 C3: its recording reads the exact timeline value (readback / copy slot)
+    }
     Stream::DeferDeclared(Stream::Work::Copy, Stream::DeclareIf({Stream::ImageUse(image, false), Stream::BufferUse(vk::Buffer{buffer}, 0, VK_WHOLE_SIZE, true)}),
                           [image, buffer, width, height, depth, mip, layer, index, serial, key = std::pair<u64, u32>{texture_id, sub}](vk::CommandBuffer cmd) {
         Stream::Hazard(cmd, {Stream::ImageUse(image, false)});
@@ -4419,10 +4421,12 @@ void StagingCopied(u64 texture_id, u32 sub) {
         const vk::MemoryBarrier2 to_host{.srcStageMask = vk::PipelineStageFlagBits2::eCopy, .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
                                          .dstStageMask = vk::PipelineStageFlagBits2::eHost, .dstAccessMask = vk::AccessFlagBits2::eHostRead};
         cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &to_host});
-        std::scoped_lock lock{staging_mutex};
-        if (const auto it = staging_copies.find(key); it != staging_copies.end() && it->second.copies[index].serial == serial) {
-            it->second.copies[index].value = Stream::RecordingValue(); // this command buffer goes out with that submission
-        }
+        Stream::WhenValue([key, index, serial](u64 value) { // this command buffer goes out with that submission
+            std::scoped_lock lock{staging_mutex};
+            if (const auto it = staging_copies.find(key); it != staging_copies.end() && it->second.copies[index].serial == serial) {
+                it->second.copies[index].value = value;
+            }
+        });
     });
     c_staging_copies.fetch_add(1, std::memory_order_relaxed);
 }
@@ -4433,6 +4437,7 @@ bool StagingRead(u64 texture_id, u32 sub, u8* out, u32 row_pitch, u32 depth_pitc
     u32 width = 0, height = 0, depth = 1, texel = 0;
     vk::Format format{};
     bool newest = true;
+    Stream::WaitInTurn(); // (the newest submitted copy is the one the flip's wait would have left here, not one a frame older)
     {
         std::scoped_lock lock{staging_mutex};
         const auto it = staging_copies.find({texture_id, sub});
@@ -5678,7 +5683,7 @@ bool CopyBuffer(u64 destination, u64 source, u64 bytes) {
         return false;
     }
     Stream::NoteBytes(Stream::Work::CopyBuffer, bytes);
-    if (fur_traced || !Core::TestDelay::FurEarly()) {
+    if (fur_traced || !(Core::TestDelay::FurEarly() || Core::TestDelay::RecordAhead() != 0)) {
         Stream::NoPrerecordNext(); // COORD-1212 C3: its recording reads the exact timeline value when fur tracing is on (C3b fur_early: only then)
     }
     std::shared_ptr<std::atomic<u64>> rb0_value;

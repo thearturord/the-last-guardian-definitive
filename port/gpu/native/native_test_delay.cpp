@@ -129,6 +129,12 @@ std::atomic<bool> prerecord{prerecord_default}; ///< COORD-1212 C3 (live: /test_
 bool EnvOn(const char* name) { const char* e = std::getenv(name); return e != nullptr && e[0] == '1'; }
 const bool batch_submit_default = EnvOn("TLG_COORD_BATCH_SUBMIT"), no_signal_cut_default = EnvOn("TLG_COORD_NO_SIGNAL_CUT"), fur_early_default = EnvOn("TLG_COORD_FUR_EARLY");
 std::atomic<bool> batch_submit{batch_submit_default}, no_signal_cut{no_signal_cut_default}, fur_early{fur_early_default};
+const u32 release_cut_default = [] { const char* e = std::getenv("TLG_RELEASE_CUT"); return e != nullptr ? static_cast<u32>(std::strtoul(e, nullptr, 10)) : 0u; }();
+std::atomic<u32> release_cut{release_cut_default};
+const u32 record_ahead_default = [] { const char* e = std::getenv("TLG_RECORD_AHEAD"); return e != nullptr ? static_cast<u32>(std::strtoul(e, nullptr, 10)) : 0u; }();
+std::atomic<u32> record_ahead{record_ahead_default};
+const bool flip_in_turn_default = EnvOn("TLG_FLIP_IN_TURN");
+std::atomic<bool> flip_in_turn{flip_in_turn_default};
 std::atomic<bool> seg_barrier_off{false}; ///< C3 kill experiment (test only)
 std::atomic<bool> freeze_sim{false}; ///< equivalence test: extra frames of the same tick until cleared (test only)
 std::atomic<u32> seg_cap{0}; ///< C3: a segment ends at this many draws (weight; 0: the default, TLG_VKB_SPLIT's 512)
@@ -540,6 +546,9 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
         ahead_past_hold.store(false, std::memory_order_relaxed);
         prerecord.store(prerecord_default, std::memory_order_relaxed);
         batch_submit.store(batch_submit_default, std::memory_order_relaxed);
+        release_cut.store(release_cut_default, std::memory_order_relaxed);
+        record_ahead.store(record_ahead_default, std::memory_order_relaxed);
+        flip_in_turn.store(flip_in_turn_default, std::memory_order_relaxed);
         seg_cap.store(0, std::memory_order_relaxed);
         seg_barrier_off.store(false, std::memory_order_relaxed);
         freeze_sim.store(false, std::memory_order_relaxed);
@@ -674,6 +683,15 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     }
     if (const auto it = p.find("seg_cap"); it != p.end()) {
         seg_cap.store(static_cast<u32>(std::atoi(it->second.c_str())), std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("record_ahead"); it != p.end()) {
+        record_ahead.store(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)), std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("flip_in_turn"); it != p.end()) {
+        flip_in_turn.store(it->second == "1", std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("release_cut"); it != p.end()) {
+        release_cut.store(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)), std::memory_order_relaxed);
     }
     if (const auto it = p.find("batch_submit"); it != p.end()) {
         batch_submit.store(it->second == "1", std::memory_order_relaxed);
@@ -1353,6 +1371,15 @@ bool SegBarrierOff() {
 }
 u32 SegCap() {
     return seg_cap.load(std::memory_order_relaxed);
+}
+u32 RecordAhead() {
+    return record_ahead.load(std::memory_order_relaxed);
+}
+bool FlipInTurn() {
+    return flip_in_turn.load(std::memory_order_relaxed);
+}
+u32 ReleaseCut() {
+    return release_cut.load(std::memory_order_relaxed);
 }
 bool BatchSubmit() {
     return batch_submit.load(std::memory_order_relaxed);
