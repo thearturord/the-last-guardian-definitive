@@ -152,6 +152,18 @@ public:
         });
         return {back.As<u8>(), back.As<u8>() + Bytes(x)};
     }
+    /// How many bytes an image's kept parts take, and the copies between them and it
+    static u64 Bytes(const json& x) {
+        const json& r = x["parts"].back();
+        const auto f = static_cast<vk::Format>(x["format"].get<u32>());
+        const auto e = vk::blockExtent(f);
+        return u64{r[0]} + (u64{r[4]} + e[0] - 1) / e[0] * ((u64{r[5]} + e[1] - 1) / e[1]) * u64{r[6]} * vk::blockSize(f); // (a depth format's size is at least its parts')
+    }
+    static std::vector<vk::BufferImageCopy> Regions(const json& x, u64 base) {
+        std::vector<vk::BufferImageCopy> v;
+        for (const json& r : x["parts"]) v.push_back({.bufferOffset = base + u64{r[0]}, .imageSubresource = {static_cast<vk::ImageAspectFlagBits>(r[1].get<u32>()), r[2], r[3], 1}, .imageExtent = {r[4], r[5], r[6]}});
+        return v;
+    }
 
 private:
     struct Program { vk::Pipeline pipeline; vk::PipelineLayout layout; };
@@ -182,17 +194,6 @@ private:
         for (const char* n : {"format", "view_format", "size", "depth", "dimensions", "written", "texture"}) k[n] = x[n];
         k["cube"] = static_cast<vk::ImageViewType>(x["as"].get<u32>()) == vk::ImageViewType::eCube || static_cast<vk::ImageViewType>(x["as"].get<u32>()) == vk::ImageViewType::eCubeArray;
         return k.dump();
-    }
-    static u64 Bytes(const json& x) {
-        const json& r = x["parts"].back();
-        const auto f = static_cast<vk::Format>(x["format"].get<u32>());
-        const auto e = vk::blockExtent(f);
-        return u64{r[0]} + (u64{r[4]} + e[0] - 1) / e[0] * ((u64{r[5]} + e[1] - 1) / e[1]) * u64{r[6]} * vk::blockSize(f); // (a depth format's size is at least its parts')
-    }
-    static std::vector<vk::BufferImageCopy> Regions(const json& x, u64 base) {
-        std::vector<vk::BufferImageCopy> v;
-        for (const json& r : x["parts"]) v.push_back({.bufferOffset = base + u64{r[0]}, .imageSubresource = {static_cast<vk::ImageAspectFlagBits>(r[1].get<u32>()), r[2], r[3], 1}, .imageExtent = {r[4], r[5], r[6]}});
-        return v;
     }
     const Picture* Image(const json& x, bool target, bool blank, bool storage, const std::vector<u8>* given) {
         const std::string key = target ? Key(x) : x["before"].get<std::string>() + Key(x) + (blank ? "blank" : "");

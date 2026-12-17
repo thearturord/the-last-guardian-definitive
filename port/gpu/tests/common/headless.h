@@ -84,6 +84,14 @@ struct Device {
         ai.physicalDevice = gpu, ai.device = device, ai.instance = instance, ai.vulkanApiVersion = VK_API_VERSION_1_3, ai.pVulkanFunctions = &fn;
         if (vmaCreateAllocator(&ai, &vma) != VK_SUCCESS) std::exit(1);
     }
+    /// Records only. The validation layer judges what is in one command buffer while it is recorded: for commands that are wrong on purpose, which no device should be given
+    void Rehearse(const std::function<void(vk::CommandBuffer)>& record) {
+        const auto cb = Vk(device.allocateCommandBuffers({.commandPool = pool, .level = vk::CommandBufferLevel::ePrimary, .commandBufferCount = 1}))[0];
+        Vk(cb.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit}));
+        record(cb);
+        Vk(cb.end());
+        device.freeCommandBuffers(pool, cb);
+    }
     /// Records, submits and waits
     void Run(const std::function<void(vk::CommandBuffer)>& record) {
         const auto cb = Vk(device.allocateCommandBuffers({.commandPool = pool, .level = vk::CommandBufferLevel::ePrimary, .commandBufferCount = 1}))[0];
