@@ -135,8 +135,7 @@ const u32 record_ahead_default = [] { const char* e = std::getenv("TLG_RECORD_AH
 std::atomic<u32> record_ahead{record_ahead_default};
 const bool flip_in_turn_default = EnvOn("TLG_FLIP_IN_TURN");
 std::atomic<bool> flip_in_turn{flip_in_turn_default};
-const bool query_lane_default = EnvOn("TLG_QUERY_LANE");
-std::atomic<bool> query_lane{query_lane_default};
+std::atomic<bool> query_lane{false}; ///< (never from the environment: TLG_QUERY_LANE only makes the queue)
 std::atomic<bool> seg_barrier_off{false}; ///< C3 kill experiment (test only)
 std::atomic<bool> freeze_sim{false}; ///< equivalence test: extra frames of the same tick until cleared (test only)
 std::atomic<u32> seg_cap{0}; ///< C3: a segment ends at this many draws (weight; 0: the default, TLG_VKB_SPLIT's 512)
@@ -551,7 +550,7 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
         release_cut.store(release_cut_default, std::memory_order_relaxed);
         record_ahead.store(record_ahead_default, std::memory_order_relaxed);
         flip_in_turn.store(flip_in_turn_default, std::memory_order_relaxed);
-        query_lane.store(query_lane_default, std::memory_order_relaxed);
+        query_lane.store(false, std::memory_order_relaxed);
         seg_cap.store(0, std::memory_order_relaxed);
         seg_barrier_off.store(false, std::memory_order_relaxed);
         freeze_sim.store(false, std::memory_order_relaxed);

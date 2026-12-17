@@ -124,18 +124,25 @@ u64 ComputeNeededFor(u64 value) {
 // exp-shadow-scene: the query lane. A submission of it keeps its stream value (lifetimes: routed_pending, as any routed unit's) and runs on the compute queue; its value
 // on the graphics queue is an empty submission
 constexpr u8 LaneQueue = 1, LaneTestQueue = 55; ///< the game's queue of the physics queries; the self-test's
-bool lane_started = false;  ///< (Init) the switch was on at the start and there is a compute queue
+bool lane_started = false;  ///< (Init) TLG_QUERY_LANE=1 at the start and there is a compute queue: the lane could be used. Whether it is: lane_gate
+render::LaneGate lane_gate;
+std::atomic<u32> lane_unsent{0}; ///< lane units opened by the resolver and not yet on the queue (from then on route_active says it)
 render::Watch lane_watch;
 std::condition_variable lane_sent;
 std::array<std::pair<u64, u64>, 64> lane_values{}; ///< (route_mutex) the newest submissions of the lane: stream value, compute value (0: not on the queue yet)
 u32 lane_values_next = 0;
 std::atomic<u64> lane_last_ticket{0};
-std::atomic<u64> c_lane_units{0}, c_lane_waits[3]{}, c_lane_joins{0}, c_lane_joins_free{0}, c_lane_images{0}, c_lane_behind_upload{0};
+std::atomic<u64> c_lane_units{0}, c_lane_game_units{0}, c_lane_waits[3]{}, c_lane_joins{0}, c_lane_joins_free{0}, c_lane_images{0}, c_lane_behind_upload{0};
 std::array<std::atomic<u64>, 6> c_lane_refused{};
 std::array<std::atomic<u64>, 16> c_lane_undeclared{};
 u32 Recorders();
+/// Submissions note what they touch (the self-test runs, or it passed and the switch is on)
 bool LaneOn() {
-    return lane_started && Core::TestDelay::QueryLane();
+    return lane_started && lane_gate.Notes(Core::TestDelay::QueryLane());
+}
+/// The game's (or the self-test's) submit of `queue` may go to the lane
+bool LaneMayTake(u32 queue) {
+    return lane_started && (queue == LaneQueue || queue == LaneTestQueue) && lane_gate.Takes(queue == LaneTestQueue, Core::TestDelay::QueryLane());
 }
 std::atomic<u64> recording_generation{0}; ///< note 60: one per command buffer begun (a recycled handle is a new recording)
 std::atomic<u64> next_value{0}; ///< R4a: the last timeline value handed out (a submission closed); last_value: the last one submitted
@@ -1545,12 +1552,17 @@ bool WaitLane(u64 value) {
         ticket = it->second;
     }
     const vk::Device device = instance->GetDevice();
-    while (ComputeDone() < ticket) {
+    for (u32 tenths = 0; ComputeDone() < ticket; ++tenths) {
         const vk::SemaphoreWaitInfo wait{.semaphoreCount = 1, .pSemaphores = &compute_timeline, .pValues = &ticket};
         if (device.waitSemaphores(wait, 100'000'000ull) == vk::Result::eErrorDeviceLost) {
             LOG_ERROR(Render_Vulkan, "vkb: device lost while waiting for the query lane");
+            lane_gate.Fault();
             route_failed.store(true);
             break;
+        }
+        if (tenths == 10) {
+            LOG_ERROR(Render_Vulkan, "vkb: a unit of the query lane took more than a second (value {}): the lane is closed", value);
+            lane_gate.Fault(); // (this unit is still waited for)
         }
     }
     return true;
@@ -1879,7 +1891,7 @@ u64 SubmitImpl(u32 queue, Snapshot* snap) {
         if (queue == Core::Vkb::GraphicsQueue && !Core::Vkb::Coord::Graph::On()) {
             release_cuts.Released(Core::TestDelay::ReleaseCut(), SplitJobs()); // (the GPU may have nothing to do by now: a short submission first)
         }
-        const bool lane = (queue == LaneQueue || queue == LaneTestQueue) && LaneOn() && LaneOpen(released, static_cast<u8>(queue));
+        const bool lane = LaneMayTake(queue) && LaneOpen(released, static_cast<u8>(queue));
         for (std::unique_ptr<Job>& job : released) { // issue 74: the queue's held jobs, in stream order (their Prepare ran in stream order)
             AddToSubmission(std::move(job));
         }
@@ -2303,6 +2315,7 @@ void LaneSent(u64 value) {
     }
     lane_last_ticket.store(ticket, std::memory_order_release);
     lane_sent.notify_all();
+    lane_unsent.fetch_sub(1, std::memory_order_acq_rel); // (route_active is set)
 }
 u64 owner_graph_retire_ns = 0;
 
@@ -2449,6 +2462,7 @@ void SubmitterThread() {
                     LOG_ERROR(Render_Vulkan, "COORD-1212-bazzite: compute queue submit ({} submissions) failed: {}; the compute route is off from here on", rq_submits.size(),
                               vk::to_string(result));
                     route_failed.store(true);
+                    lane_gate.Fault();
                     Core::Vkb::Coord::NoteRouteFallback(Core::Vkb::Coord::RouteFallback::Failed);
                     // C6 (D11): graphics may already wait for these compute values: unless the device is gone, let the compute queue drain and signal its timeline
                     // from the host up to the last value handed out, so no graphics wait and no recycler (SafeCompleted) waits forever. The failed units' work is lost
@@ -2566,7 +2580,8 @@ u64 SubmitLocked(bool partial) {
     }
     // C3b: the submission owner sends it (in value order, batched). C4/C5: any coordination path needs it; a part (partial) always goes through it.
     const bool batched = worker && (Core::TestDelay::BatchSubmit() || Core::Vkb::Coord::NeedsOwner() || partial || t_rec->route ||
-                                    LaneOn() || route_active.load(std::memory_order_acquire)); // (C5b: joins are the owner's)
+                                    LaneOn() || lane_unsent.load(std::memory_order_acquire) != 0 || // (the lane may be switched off between a unit of it and this one)
+                                    route_active.load(std::memory_order_acquire)); // (C5b: joins are the owner's)
     if (!batched && route_active.load(std::memory_order_acquire)) [[unlikely]] {
         Core::Vkb::Coord::NoteRouteFallback(Core::Vkb::Coord::RouteFallback::DirectPathActive); // a direct submit while compute work is not joined (counted)
     }
@@ -4233,6 +4248,7 @@ bool LaneOpen(const std::vector<std::unique_ptr<Job>>& released, u8 queue) {
         std::thread{WorkerThread, MaxWorkers}.detach();
     });
     (void)CloseSubmission(); // (what is in front of it ends here)
+    lane_unsent.fetch_add(1, std::memory_order_acq_rel); // (before anything behind it can be recorded)
     open_lane = true;
     return true;
 }
@@ -4241,6 +4257,7 @@ void LaneClose() {
     std::scoped_lock lock{route_mutex}; // (before its end goes out: the owner looks for it)
     lane_values[lane_values_next++ % lane_values.size()] = {open_value, 0};
     c_lane_units.fetch_add(1, std::memory_order_relaxed);
+    c_lane_game_units.fetch_add(!lane_gate.Takes(true, false), std::memory_order_relaxed);
 }
 void AddToSubmission(std::unique_ptr<Job> job) {
     if (job->token) [[unlikely]] { // COORD-1212 C3: a released token: its segment (recorded ahead) gets its place and value here
@@ -6249,7 +6266,9 @@ nlohmann::json LaneReport() { // exp-shadow-scene: the query lane
             undeclared[WorkNames[k]] = n;
         }
     }
-    return {{"started", lane_started}, {"on", LaneOn()}, {"units", c_lane_units.load()},
+    static constexpr const char* states[] = {"untested", "testing", "passed", "failed"};
+    return {{"queue_made", lane_started}, {"gate", states[static_cast<size_t>(lane_gate.Now())]}, {"asked_for", Core::TestDelay::QueryLane()}, {"takes_the_games_queries", LaneMayTake(LaneQueue)},
+            {"units", c_lane_units.load()}, {"units_of_the_game", c_lane_game_units.load()},
             {"waited_for", {{"nothing_running", c_lane_waits[0].load()}, {"a_conflict", c_lane_waits[1].load()}, {"work_not_described", c_lane_waits[2].load()}, {"an_upload_batch", c_lane_behind_upload.load()}}},
             {"frame_waited_for_it", c_lane_joins.load()}, {"frame_found_it_done", c_lane_joins_free.load()}, {"with_an_image", c_lane_images.load()},
             {"refused", {{"route", c_lane_refused[0].load()}, {"empty", c_lane_refused[1].load()}, {"query_open", c_lane_refused[2].load()}, {"waits_for_a_label", c_lane_refused[3].load()},
@@ -6666,80 +6685,6 @@ nlohmann::json SelfTest(const Core::DebugServer::Params& params) {
         DropTestBuffer(dev);
         DropTestBuffer(host);
     }
-    // ---- exp-shadow-scene: the query lane
-    {
-        nlohmann::json t;
-        OwnedBuffer a, b, big, host;
-        constexpr u64 Bytes = 4096, BigBytes = 32ull << 20;
-        if (!LaneOn()) {
-            t["skipped"] = "TLG_QUERY_LANE is off";
-        } else if (MakeTestBuffer(Bytes, false, a) && MakeTestBuffer(Bytes, false, b) && MakeTestBuffer(BigBytes, false, big) && MakeTestBuffer(Bytes, true, host)) {
-            const auto fill = [](const OwnedBuffer& to, u32 word) {
-                TestJob(Work::Fill, 1, {}, [buf = to.buffer, word](vk::CommandBuffer cmd) {
-                    (void)Hazard(cmd, {BufferUse(vk::Buffer{buf}, 0, Bytes, true)}, Agent::Transfer);
-                    cmd.fillBuffer(vk::Buffer{buf}, 0, Bytes, word);
-                });
-            };
-            const auto copy = [](const OwnedBuffer& from, const OwnedBuffer& to) {
-                TestJob(Work::CopyBuffer, 1, {}, [src = from.buffer, dst = to.buffer](vk::CommandBuffer cmd) {
-                    (void)Hazard(cmd, {BufferUse(vk::Buffer{src}, 0, Bytes, false), BufferUse(vk::Buffer{dst}, 0, Bytes, true)}, Agent::Transfer);
-                    cmd.copyBuffer(vk::Buffer{src}, vk::Buffer{dst}, vk::BufferCopy{0, 0, Bytes});
-                });
-            };
-            const auto load = [&big] { // (a few ms on the graphics queue, with memory of its own)
-                TestJob(Work::Fill, 1, {}, [buf = big.buffer](vk::CommandBuffer cmd) {
-                    for (u32 i = 0; i < 6; ++i) {
-                        (void)Hazard(cmd, {BufferUse(vk::Buffer{buf}, 0, BigBytes, true)}, Agent::Transfer);
-                        cmd.fillBuffer(vk::Buffer{buf}, 0, BigBytes, i);
-                    }
-                });
-            };
-            // in order: the frame writes a, the lane copies it to b, the frame changes a and copies b out. Every word must be this round's
-            u32 bad = 0, rounds = 0, lanes = 0, before_graphics = 0, free_rounds = 0;
-            for (; rounds < 24; ++rounds) {
-                const u32 word = 0x1A4E0000u | rounds;
-                load();
-                fill(a, word);
-                {
-                    Core::Vkb::QueueScope scope(LaneTestQueue);
-                    copy(a, b);
-                }
-                const u64 v = TestSubmit({LaneTestQueue})[0];
-                lanes += OnLane(v);
-                fill(a, ~word);
-                copy(b, host);
-                Wait(TestSubmit({59})[0]); // (the next cut)
-                for (const u32 x : ReadBack(host, Bytes)) {
-                    bad += x != word;
-                }
-            }
-            // independent: the lane's unit is done while the graphics queue still runs what came before it
-            for (; free_rounds < 8; ++free_rounds) {
-                load();
-                {
-                    Core::Vkb::QueueScope scope(LaneTestQueue);
-                    fill(b, free_rounds);
-                }
-                const u64 v = TestSubmit({LaneTestQueue})[0];
-                if (WaitLane(v)) {
-                    before_graphics += instance->GetDevice().getSemaphoreCounterValue(timeline).value < v - 1;
-                }
-                Wait(LastValue());
-            }
-            t = {{"rounds", rounds}, {"on_the_lane", lanes}, {"bad_words", bad}, {"independent_rounds", free_rounds}, {"done_before_the_graphics_queue", before_graphics}};
-            t["pass"] = bad == 0 && lanes == rounds && before_graphics != 0;
-        }
-        out["lane"] = t;
-        Wait(LastValue());
-        const auto t0 = std::chrono::steady_clock::now(); // (no wait may still name the buffers when they go)
-        while (route_active.load(std::memory_order_acquire) && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(3)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        }
-        Wait(LastValue());
-        for (OwnedBuffer* x : {&a, &b, &big, &host}) {
-            DropTestBuffer(*x);
-        }
-    }
     out["late_write"] = Core::Vkb::Coord::LateWrite::Probe(); // ---- C6a: the late-write audit's own controls
     // ---- C6a (D24): the host ring never overwrites data an owner still needs. A slice is held by an owner that is never submitted (a job not recorded yet,
     // as issue 74 holds them) while more than the whole ring is handed out after it: its bytes must be intact and its section skipped. Control: the same
@@ -6815,7 +6760,115 @@ nlohmann::json SelfTest(const Core::DebugServer::Params& params) {
     return out;
 }
 } // namespace
+/// exp-shadow-scene, /query_lane: the report; ?selftest=1: the one self-test of the run, which opens the gate (synthetic work only; the game's queries go the old way
+/// meanwhile); ?control=1: a race made on purpose (the frame writes memory and declares other memory): the test must see wrong words, and validation must report it
+nlohmann::json LaneEndpoint(const Core::DebugServer::Params& params) {
+    const bool control = params.contains("control"), test = params.contains("selftest");
+    nlohmann::json out = {{"lane", LaneReport()}};
+    if (!control && !test) {
+        return out;
+    }
+    if (!lane_started || !Ready()) {
+        out["error"] = !lane_started ? "TLG_QUERY_LANE=1 at the start is needed (and a compute queue)" : "the stream is not ready yet";
+        return out;
+    }
+    if (!lane_gate.Begin()) {
+        out["error"] = "the self-test or a control ran already, or there was a fault";
+        return out;
+    }
+    constexpr u64 Bytes = 4096, BigBytes = 32ull << 20;
+    const u32 ordered = control ? 4 : 24, independent = control ? 0 : 8;
+    OwnedBuffer a, b, big, host;
+    const auto sent = [] { return c_lane_waits[0].load() + c_lane_waits[1].load() + c_lane_waits[2].load(); };
+    const u64 units0 = c_lane_units.load(), sent0 = sent(), conflicts0 = c_lane_waits[1].load(), joins0 = c_lane_joins.load() + c_lane_joins_free.load();
+    u32 bad = 0, rounds = 0, free_rounds = 0, on_lane = 0, before_graphics = 0, timeouts = 0;
+    const bool made = MakeTestBuffer(Bytes, false, a) && MakeTestBuffer(Bytes, false, b) && MakeTestBuffer(BigBytes, false, big) && MakeTestBuffer(Bytes, true, host);
+    if (made) {
+        const auto fill = [&](const OwnedBuffer& to, u32 word, const OwnedBuffer& says) {
+            TestJob(Work::Fill, 1, {}, [buf = to.buffer, said = says.buffer, word](vk::CommandBuffer cmd) {
+                (void)Hazard(cmd, {BufferUse(vk::Buffer{said}, 0, Bytes, true)}, Agent::Transfer);
+                cmd.fillBuffer(vk::Buffer{buf}, 0, Bytes, word);
+            });
+        };
+        const auto copy = [](const OwnedBuffer& from, const OwnedBuffer& to) {
+            TestJob(Work::CopyBuffer, 1, {}, [src = from.buffer, dst = to.buffer](vk::CommandBuffer cmd) {
+                (void)Hazard(cmd, {BufferUse(vk::Buffer{src}, 0, Bytes, false), BufferUse(vk::Buffer{dst}, 0, Bytes, true)}, Agent::Transfer);
+                cmd.copyBuffer(vk::Buffer{src}, vk::Buffer{dst}, vk::BufferCopy{0, 0, Bytes});
+            });
+        };
+        const auto load = [&big] { // (some ms on the graphics queue, with memory of its own)
+            TestJob(Work::Fill, 1, {}, [buf = big.buffer](vk::CommandBuffer cmd) {
+                for (u32 i = 0; i < 6; ++i) {
+                    (void)Hazard(cmd, {BufferUse(vk::Buffer{buf}, 0, BigBytes, true)}, Agent::Transfer);
+                    cmd.fillBuffer(vk::Buffer{buf}, 0, BigBytes, i);
+                }
+            });
+        };
+        const auto submit = [&timeouts](u32 queue) {
+            const u64 v = TestSubmit({queue})[0];
+            timeouts += v == 0;
+            return v;
+        };
+        const auto check = [&](u32 word) {
+            copy(b, host);
+            Wait(submit(59)); // (the next cut)
+            for (const u32 x : ReadBack(host, Bytes)) {
+                bad += x != word;
+            }
+        };
+        // in order: the frame writes a, the lane copies it to b, the frame changes a and copies b out. Every word must be this round's
+        for (; rounds < ordered && timeouts == 0; ++rounds) {
+            const u32 word = (control ? 0xC0170000u : 0x1A4E0000u) | rounds;
+            load();
+            fill(a, word, control ? big : a);
+            {
+                Core::Vkb::QueueScope scope(LaneTestQueue);
+                copy(a, b);
+            }
+            on_lane += OnLane(submit(LaneTestQueue));
+            fill(a, ~word, control ? big : a);
+            check(word);
+        }
+        // independent: the lane's unit is done while the graphics queue still runs what came before it
+        for (; free_rounds < independent && timeouts == 0; ++free_rounds) {
+            const u32 word = 0xF4EE0000u | free_rounds;
+            load();
+            {
+                Core::Vkb::QueueScope scope(LaneTestQueue);
+                fill(b, word, b);
+            }
+            const u64 v = submit(LaneTestQueue);
+            if (WaitLane(v)) {
+                ++on_lane;
+                before_graphics += instance->GetDevice().getSemaphoreCounterValue(timeline).value < v - 1;
+            }
+            check(word);
+        }
+    }
+    const u64 expected = ordered + independent, units = c_lane_units.load() - units0, went = sent() - sent0;
+    const bool ran = made && timeouts == 0 && rounds + free_rounds == expected && on_lane == expected && units == expected && went == expected;
+    const bool right = ran && bad == 0 && before_graphics != 0;
+    lane_gate.End(ran && !control, right && !control); // (a control opens nothing)
+    out["test"] = {{"ran", ran}, {"right", right}, {"control", control}, {"expected_units", expected}, {"units_released_to_the_lane", units}, {"units_put_on_the_compute_queue", went},
+                   {"found_on_the_lane", on_lane}, {"waited_for_a_conflict", c_lane_waits[1].load() - conflicts0}, {"frame_joined", c_lane_joins.load() + c_lane_joins_free.load() - joins0},
+                   {"wrong_words", bad}, {"done_before_the_graphics_queue", before_graphics}, {"independent_units", independent}, {"timeouts", timeouts},
+                   {"raced_buffer", control ? reinterpret_cast<u64>(a.buffer) : 0}};
+    out["lane"] = LaneReport();
+    Wait(LastValue());
+    const auto t0 = std::chrono::steady_clock::now(); // (no wait may still name the buffers when they go)
+    while (route_active.load(std::memory_order_acquire) && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(3)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    Wait(LastValue());
+    if (timeouts == 0) { // (otherwise jobs may still name them)
+        for (OwnedBuffer* x : {&a, &b, &big, &host}) {
+            DropTestBuffer(*x);
+        }
+    }
+    return out;
+}
 void RegisterCoordSelfTest() {
+    Core::DebugServer::Register("/query_lane", "the physics queries' own GPU queue: report; ?selftest=1 opens it (bytes checked); ?control=1 a race on purpose", LaneEndpoint);
     Core::DebugServer::Register("/coord_selftest", "COORD-1212-bazzite: synthetic jobs through C4 parts, C5a issue-ahead / conflict, C5b compute route (bytes checked)", SelfTest);
 }
 

@@ -449,6 +449,30 @@ void Ahead() {
 /// A lane beside the frame: with made-up units over made-up memory, every pair that really touches the same bytes (one of them writing) is in order, whatever was
 /// recorded before what, whatever the device has finished, and with two buffers over the same memory; and what is not related does not wait
 void Lane() {
+    { // the gate: nothing of the program before a self-test that ran and passed, nothing after a fault
+        using S = LaneGate::State;
+        LaneGate g;
+        CHECK(g.Now() == S::Untested && !g.Takes(false, true) && !g.Takes(true, true) && !g.Notes(true));
+        g.End(true, true); // (no test began)
+        CHECK(g.Now() == S::Untested && !g.Takes(false, true));
+        CHECK(g.Begin() && !g.Begin() && g.Takes(true, false) && !g.Takes(false, true) && g.Notes(false));
+        g.End(true, true);
+        CHECK(g.Now() == S::Passed && g.Takes(false, true) && !g.Takes(false, false) && !g.Takes(true, true) && !g.Notes(false) && !g.Begin());
+        g.Fault();
+        CHECK(!g.Takes(false, true) && !g.Notes(true) && !g.Begin());
+        g.End(true, true);
+        CHECK(g.Now() == S::Failed);
+        for (const auto& [ran, right] : {std::pair{false, true}, std::pair{true, false}, std::pair{false, false}}) {
+            LaneGate h;
+            CHECK(h.Begin());
+            h.End(ran, right);
+            CHECK(h.Now() == S::Failed && !h.Takes(false, true) && !h.Begin());
+        }
+        LaneGate f;
+        CHECK(f.Begin());
+        f.Fault(), f.End(true, true);
+        CHECK(f.Now() == S::Failed); // (a fault during the test is not forgotten)
+    }
     { // the ordinary case
         Watch watch;
         SideLane lane;

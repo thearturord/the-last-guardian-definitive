@@ -5,6 +5,7 @@
 //   Watch    the watched memory. Two buffers can be windows over the same memory: what is compared is the place in the memory, never the buffer
 //   Touches  what one unit does to watched memory
 //   SideLane the order: what a lane unit waits for, and which unit of the frame has to wait for the lane
+//   LaneGate whether the lane is used at all: that the second queue exists opens nothing
 #pragma once
 #include <algorithm>
 #include <array>
@@ -161,6 +162,34 @@ private:
     std::atomic<std::uint32_t> places_{};
     std::atomic<bool> any_window_{}, full_{};
     std::uint32_t windows_used_{};
+};
+
+/// Closed from the start. Opened only by a self-test that ran on this device in this run and was right, and then only while it is wanted. A fault closes it for good
+class LaneGate {
+public:
+    enum class State : std::uint8_t { Untested, Testing, Passed, Failed };
+    /// The one self-test of the run begins. False: there was one, or a fault
+    [[nodiscard]] bool Begin() {
+        State from = State::Untested;
+        return state_.compare_exchange_strong(from, State::Testing, std::memory_order_acq_rel);
+    }
+    /// `ran`: it really put units on the lane (a test that was skipped proves nothing); `right`: and they did what they should
+    void End(bool ran, bool right) {
+        State from = State::Testing; // (a fault meanwhile stands)
+        state_.compare_exchange_strong(from, ran && right ? State::Passed : State::Failed, std::memory_order_acq_rel);
+    }
+    void Fault() { state_.store(State::Failed, std::memory_order_release); }
+    [[nodiscard]] State Now() const { return state_.load(std::memory_order_acquire); }
+    /// A unit may go to the lane: the self-test's own while it runs, the program's after it passed
+    [[nodiscard]] bool Takes(bool of_the_test, bool wanted) const {
+        const State s = Now();
+        return of_the_test ? s == State::Testing : s == State::Passed && wanted;
+    }
+    /// The frame's units have to note what they touch
+    [[nodiscard]] bool Notes(bool wanted) const { return Takes(true, wanted) || Takes(false, wanted); }
+
+private:
+    std::atomic<State> state_{State::Untested};
 };
 
 /// Used by the one thread that hands units to the device, in their order. Units carry rising numbers
