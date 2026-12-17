@@ -34,6 +34,7 @@ if kind == "input_lost": lines[0]["whole"]["missing"] = "image 2 is not there"
 if kind == "never_came": lines, about["whole_came_by"] = [], {"0000000000001234": 0}
 if kind == "other_frame": about["whole_frames"][1]["came_by"]["0000000000001234"] = 3; about["whole_frames"][0]["came_by"] = {}
 if kind == "no_frames": del about["whole_frames"]
+if kind == "other_subgroup": lines[0]["whole"]["subgroup"] = 16
 if kind == "two_programs": about["whole_came_by"]["0000000000001235"] = 0
 open(d + "/dispatches.jsonl", "w").write("".join(json.dumps(l) + "\n" for l in lines))
 json.dump(about, open(d + "/dataset.json", "w"))
@@ -43,7 +44,7 @@ CUT=1 record "$user/cut"
 try 3 last_frame_cut_off "$user/cut" --expect 1234
 try 0 as_it_is "$user/whole" --expect 1234
 try 3 the_six_are_not_there "$user/whole"
-for k in one_lost no_counts input_lost never_came other_frame no_frames; do copy $k; try 3 $k "$user/$k" --expect 1234; done
+for k in one_lost no_counts input_lost never_came other_frame no_frames other_subgroup; do copy $k; try 3 $k "$user/$k" --expect 1234; done
 copy two_programs; try 3 two_programs "$user/two_programs" --expect 1234,1235
 copy other_result; try 1 other_result "$user/other_result" --expect 1234
 [ $bad = 0 ] && echo "PASS whole dispatches: recorder, replay and its verdicts" || { echo "FAIL whole dispatches"; exit 1; }

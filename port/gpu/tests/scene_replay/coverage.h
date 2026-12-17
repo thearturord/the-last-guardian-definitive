@@ -11,13 +11,14 @@
 namespace coverage {
 struct Seen { ///< of one program
     u64 captured{}, refused{}, equal{}, differ{}; ///< dispatches
+    u64 reordered{};                              ///< of them: not bit-equal, shown to be the same but for an order nothing depends on (tile_lists.h); neither equal nor differ
     u64 changed{};                                ///< texels and bytes its dispatches changed in the game: 0: nothing was there to be compared
     std::set<std::string> felt, unfelt, zero;     ///< its inputs, by name: made zeros the result differs; it does not; they were zeros already (no control)
 };
 struct InFrame { ///< one program in one frame
     std::string frame;          ///< its name, for the reader
     bool whole{};               ///< the recorder saw the frame to its end
-    u64 came{}, kept{}, equal{};
+    u64 came{}, kept{}, equal{}; ///< (equal: the reordered ones too)
 };
 enum class Verdict : u8 { Validated, Failed, Unavailable };
 struct Judgement {
@@ -31,13 +32,13 @@ inline Judgement Judge(std::optional<u64> came, const Seen& s, const std::vector
     const auto n = [](u64 v) { return std::to_string(v); };
     if (s.differ != 0) j.why.push_back(n(s.differ) + " of " + n(s.captured) + " differ");
     if (came && s.captured > *came) j.why.push_back("more kept (" + n(s.captured) + ") than came by (" + n(*came) + "): the counts cannot be right");
-    if (s.equal + s.differ + s.refused != s.captured) j.why.push_back("not every kept dispatch was run");
+    if (s.equal + s.reordered + s.differ + s.refused != s.captured) j.why.push_back("not every kept dispatch was run");
     if (!j.why.empty()) return j.verdict = Verdict::Failed, j;
     if (!came) j.why.push_back("the capture does not say how many came by");
     else if (*came == 0) j.why.push_back("none came by while the capture ran");
     else if (s.captured < *came) j.why.push_back(n(*came - s.captured) + " of " + n(*came) + " that came by were not kept");
     if (s.refused != 0) j.why.push_back(n(s.refused) + " could not be run again");
-    if (s.captured != 0 && s.equal != 0) {
+    if (s.captured != 0 && s.equal + s.reordered != 0) {
         if (s.changed == 0) j.why.push_back("its dispatches changed nothing: equal says nothing");
         if (s.felt.empty()) j.why.push_back(s.unfelt.empty() ? "no control: all its inputs were zeros already" : "no input made zeros was noticed: the comparison is not shown to see anything");
     }

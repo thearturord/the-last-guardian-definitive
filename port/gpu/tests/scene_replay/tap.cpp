@@ -141,7 +141,7 @@ int main(int, char** argv) {
     for (u32 n = 0; n < 3; ++n) {
         if (n < 2) lit(&recorder(), n + 7);
         const bool indirect = n == 2;
-        S::TapRest rest{.images = images, .samplers = samplers, .push = {reinterpret_cast<const u8*>(&push), sizeof push}, .push_offsets_at = 16, .push_offsets = 56, .module = module, .subgroup = 0, .args = indirect ? args.buffer : vk::Buffer{}, .args_at = 16};
+        S::TapRest rest{.images = images, .samplers = samplers, .push = {reinterpret_cast<const u8*>(&push), sizeof push}, .push_offsets_at = 16, .push_offsets = 56, .module = module, .subgroup = 64 /* as the game's programs */, .args = indirect ? args.buffer : vk::Buffer{}, .args_at = 16};
         auto t = tap(Hash, (W + 7) / 8, (H + 7) / 8, 1, false, bindings, buffers, &rest);
         Check(t && t.before, "dispatch " + std::to_string(n) + " is kept");
         defer(V::Work::Dispatch, std::function<void(vk::CommandBuffer)>{[&, n, indirect, t](vk::CommandBuffer cb) {

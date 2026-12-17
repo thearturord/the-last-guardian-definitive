@@ -9,6 +9,8 @@ namespace dataset {
 struct Change { ///< for controls: what is not as it was kept
     bool blank_targets{};      ///< written images start as zeros
     int image{-1}, buffer{-1}; ///< this read one is zeros
+    std::map<int, std::vector<u8>> buffers{};  ///< or this read one is these bytes: what another replayed dispatch left
+    std::map<u64, std::vector<u8>> textures{}; ///< a written texture starts as these bytes (as Outcome::left)
 };
 class Again {
 public:
@@ -18,8 +20,10 @@ public:
         u64 bytes{}, bytes_differ{}, bytes_changed{}; ///< of the written buffers
         std::string first;                 ///< the first difference
         std::map<u64, std::vector<u8>> left; ///< texture -> what its view holds behind it (parts as kept)
+        std::map<std::size_t, std::vector<u8>> wrote; ///< written buffer, by its place -> what it holds behind it
     };
-    Again(const Set& set, Content& content, u32 subgroup) : set_(set), c_(content), subgroup_(subgroup) {}
+    /// `subgroup`: the size programs run with here; `asks`: because it is asked for (otherwise the device has no other)
+    Again(const Set& set, Content& content, u32 subgroup, bool asks) : set_(set), c_(content), subgroup_(subgroup), asks_(asks) {}
 
     Outcome Run(const Dispatch& d, const Change& change = {}) {
         Outcome o;
@@ -42,6 +46,12 @@ public:
                 if (!written[i]->Make(c_.d.vma, bytes.size(), render::gpu::HostBuffer::For::Shaders)) return o.refused = "no memory", o;
                 std::memcpy(written[i]->As<u8>(), bytes.data(), bytes.size());
                 buffers.push_back({written[i]->Handle(), 0, bytes.size()});
+            } else if (const auto given = change.buffers.find(static_cast<int>(i)); given != change.buffers.end()) {
+                if (given->second.size() != b.bytes) return o.refused = "the buffer given is of another size", o;
+                written[i] = std::make_unique<render::gpu::HostBuffer>();
+                if (!written[i]->Make(c_.d.vma, b.bytes, render::gpu::HostBuffer::For::Shaders)) return o.refused = "no memory", o;
+                std::memcpy(written[i]->As<u8>(), given->second.data(), b.bytes);
+                buffers.push_back({written[i]->Handle(), 0, b.bytes});
             } else if (change.buffer == static_cast<int>(i)) {
                 buffers.push_back({c_.Blank(b.bytes).buffer, 0, b.bytes});
             } else {
@@ -63,7 +73,7 @@ public:
         for (std::size_t i = 0; i < images.size(); ++i) {
             const json& x = images[i];
             const bool target = targets.contains(x["texture"]);
-            const Picture* q = Image(x, target, (target && change.blank_targets) || change.image == static_cast<int>(i), target);
+            const Picture* q = Image(x, target, (target && change.blank_targets) || change.image == static_cast<int>(i), target, target && change.textures.contains(x["texture"]) ? &change.textures.at(x["texture"]) : nullptr);
             if (q == nullptr) return o.refused = "image " + std::to_string(i) + " could not be made", o;
             infos.push_back({{}, q->View(c_.d.device, x), vk::ImageLayout::eGeneral});
         }
@@ -113,9 +123,10 @@ public:
             o.left[texture] = {ours, ours + Bytes(*x)};
         }
         for (std::size_t i = 0; i < written.size(); ++i) {
-            if (written[i] == nullptr) continue;
+            if (written[i] == nullptr || !d.bindings[i].written) continue;
             const auto after = set_.Bytes(d.bindings[i].piece), before = set_.Bytes(Set::Of(w["written_before"][i]));
             const u8* ours = written[i]->As<u8>();
+            o.wrote[i] = {ours, ours + after.size()};
             for (u64 k = 0; k < after.size(); ++k) {
                 ++o.bytes, o.bytes_changed += before[k] != after[k];
                 if (ours[k] != after[k] && o.bytes_differ++ == 0 && o.first.empty()) o.first = "buffer " + std::to_string(i) + " byte " + std::to_string(k);
@@ -143,6 +154,7 @@ private:
     const Set& set_;
     Content& c_;
     u32 subgroup_;
+    bool asks_;
     std::map<std::string, Program> programs_;
     std::map<std::string, Picture> kept_, targets_; ///< read ones by content; written ones by shape, filled anew each time
     std::map<std::string, vk::Sampler> samplers_;
@@ -164,7 +176,7 @@ private:
         for (const json& r : x["parts"]) v.push_back({.bufferOffset = base + u64{r[0]}, .imageSubresource = {static_cast<vk::ImageAspectFlagBits>(r[1].get<u32>()), r[2], r[3], 1}, .imageExtent = {r[4], r[5], r[6]}});
         return v;
     }
-    const Picture* Image(const json& x, bool target, bool blank, bool storage) {
+    const Picture* Image(const json& x, bool target, bool blank, bool storage, const std::vector<u8>* given) {
         const std::string key = target ? Key(x) : x["before"].get<std::string>() + Key(x) + (blank ? "blank" : "");
         auto& kind = target ? targets_ : kept_;
         const auto [it, fresh] = kind.try_emplace(key);
@@ -173,6 +185,7 @@ private:
         const auto format = static_cast<vk::Format>(x["format"].get<u32>());
         auto bytes = set_.Bytes(Set::Of(x["before"]));
         if (blank) std::fill(bytes.begin(), bytes.end(), u8{0});
+        if (given != nullptr) std::copy_n(given->begin(), std::min(given->size(), bytes.size()), bytes.begin());
         const auto aspects = format == vk::Format::eD32SfloatS8Uint || format == vk::Format::eD16UnormS8Uint ? vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil
                              : format == vk::Format::eD32Sfloat || format == vk::Format::eD16Unorm          ? vk::ImageAspectFlags{vk::ImageAspectFlagBits::eDepth}
                                                                                                             : vk::ImageAspectFlags{vk::ImageAspectFlagBits::eColor};
@@ -217,7 +230,7 @@ private:
         const vk::PushConstantRange push{.stageFlags = vk::ShaderStageFlagBits::eCompute, .size = static_cast<u32>(w["push"].size())};
         p.layout = headless::Vk(c_.d.device.createPipelineLayout({.setLayoutCount = 1, .pSetLayouts = &set, .pushConstantRangeCount = 1, .pPushConstantRanges = &push}));
         const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo size{.requiredSubgroupSize = w["subgroup"]};
-        const auto [result, pipeline] = c_.d.device.createComputePipeline({}, {.stage = {.pNext = size.requiredSubgroupSize != 0 ? &size : nullptr, .stage = vk::ShaderStageFlagBits::eCompute, .module = module, .pName = "main"}, .layout = p.layout});
+        const auto [result, pipeline] = c_.d.device.createComputePipeline({}, {.stage = {.pNext = size.requiredSubgroupSize != 0 && asks_ ? &size : nullptr, .stage = vk::ShaderStageFlagBits::eCompute, .module = module, .pName = "main"}, .layout = p.layout});
         if (result != vk::Result::eSuccess) return why = "the program makes no pipeline here", programs_.erase(it), nullptr;
         p.pipeline = pipeline;
         return &p;

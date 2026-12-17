@@ -2,12 +2,17 @@
 // M3, L0: the dispatches that light a frame, kept whole in a cave dataset, run again without the game by the game's own programs. lighting DATASET [--cpu] [--expect HASH[,HASH...]] [--programs]
 // Every texel and byte they wrote has to come out the same. Each expected program is judged for itself (coverage.h): were all its dispatches kept, do they come out equal, and does the
 // comparison notice when ITS inputs are spoiled. Exit: 0 PASS all of them; 1 FAIL something differs; 3 UNAVAILABLE nothing differs, but not everything was there to be looked at.
+// One program, the tile cull, cannot be bit-equal even to itself (tile_lists.h). It is accepted only if the passes that read its lists leave the game's picture, bit for bit, with OUR lists;
+// its raw differences are printed all the same.
+// Then the frames connected: cull -> first -> indirect -> ambient, each on what OUR replay of the one before it left, not on the game's copy. Each step is compared.
 // Then what is needed to own them: which of them stands on what was there before, and which takes up where the last one left off.
 #include "dispatch.h"
 #include <algorithm>
 #include <cinttypes>
+#include <functional>
 #include <sstream>
 #include "coverage.h"
+#include "tile_lists.h"
 #include "scene_replay/lighting_programs.h"
 using dataset::u32, dataset::u64, dataset::u8;
 namespace {
@@ -17,8 +22,23 @@ struct Sum {
     coverage::Seen seen;
     u64 texels{}, texels_changed{}, texels_differ{}, bytes{}, bytes_changed{}, bytes_differ{}, idle{}, controlled{}, keeps{}, keeps_texels{};
     std::map<std::string, u64> refusals, modules; ///< module -> its dispatches run
+    u64 readers{}, lost{}, lost_seen{};            ///< reordered: readers run on our lists; on lists with one tile lost, and how many of those showed it
     std::map<u64, std::array<u64, 2>> in_frame;   ///< place in whole_frames -> kept, equal
 };
+constexpr char Cull[] = "00000000d3bcee20", First[] = "00000000c7bc26c4", Indirect[] = "00000000f3d1253d", Ambient[] = "00000000775d0654";
+constexpr std::size_t Args = 0, Lists = 1; ///< of the cull's buffers
+bool Equal(const dataset::Again::Outcome& o) { return o.refused.empty() && o.differ == 0 && o.bytes_differ == 0; }
+/// The cull only: empty when its lists are the same but for the order and everything else is the game's
+std::string ButForOrder(const dataset::Set& set, const dataset::Dispatch& d, const dataset::Again::Outcome& o) {
+    if (d.program != Cull || d.bindings.size() <= Lists || !o.refused.empty() || o.differ != 0) return "not the cull, or no result";
+    for (const auto& [i, ours] : o.wrote) if (i != Lists && ours != set.Bytes(d.bindings[i].piece)) return "buffer " + std::to_string(i) + " is another";
+    return tile_lists::ButForOrder(set.Bytes(d.bindings[Args].piece), set.Bytes(d.bindings[Lists].piece), o.wrote.at(Lists));
+}
+/// Where `reader` reads what `writer` left in its buffer `from`; -1: it does not
+int Reads(const dataset::Dispatch& writer, std::size_t from, const dataset::Dispatch& reader) {
+    for (std::size_t i = 0; i < reader.bindings.size(); ++i) if (const auto &r = reader.bindings[i], &w = writer.bindings[from]; !r.written && r.address == w.address && r.piece.Text() == w.piece.Text()) return static_cast<int>(i);
+    return -1;
+}
 } // namespace
 int main(int argc, char** argv) {
     bool cpu = false, programs = false;
@@ -37,7 +57,9 @@ int main(int argc, char** argv) {
     dataset::Content content;
     content.d.Open(cpu ? headless::Pick::Cpu : headless::Pick::Gpu, true, headless::Programs::Materials);
     const auto size = content.d.gpu.getProperties2<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceSubgroupSizeControlProperties>().get<vk::PhysicalDeviceSubgroupSizeControlProperties>();
-    dataset::Again again(set, content, size.maxSubgroupSize >= 64 && (size.requiredSubgroupSizeStages & vk::ShaderStageFlagBits::eCompute) ? 64 : 0);
+    const bool asks = size.maxSubgroupSize >= 64 && (size.requiredSubgroupSizeStages & vk::ShaderStageFlagBits::eCompute);
+    const bool always = size.minSubgroupSize == 64 && size.maxSubgroupSize == 64; // (this machine's GPU: no other size exists, and none can be asked for)
+    dataset::Again again(set, content, asks || always ? 64 : 0, asks);
     const auto zeros = [&](const std::string& piece) { const auto b = set.Bytes(dataset::Set::Of(piece)); return std::all_of(b.begin(), b.end(), [](u8 v) { return v == 0; }); };
     if (programs) { // before a launch: does this device take the programs at all? Their modules out of any capture, under validation. Says nothing about a dispatch
         const auto text = set.Bytes(dataset::Set::Of(set.about["programs"]["piece"]));
@@ -69,20 +91,43 @@ int main(int argc, char** argv) {
         if (frame) ++s.in_frame[*frame][0];
         const auto o = again.Run(d);
         if (!o.refused.empty()) { ++s.seen.refused, ++s.refusals[o.refused]; continue; }
-        const bool same = o.differ == 0 && o.bytes_differ == 0;
-        ++(same ? s.seen.equal : s.seen.differ);
-        if (frame && same) ++s.in_frame[*frame][1];
+        const bool same = Equal(o);
+        const std::string more = same ? "" : ButForOrder(set, d, o);
+        bool reordered = !same && more.empty() && frame;
+        if (reordered) { // its readers decide
+            u64 readers = 0;
+            for (const auto& e : set.whole) {
+                const int at = e.order > d.order && e.whole.contains("frame") && e.whole["frame"] == *frame ? Reads(d, Lists, e) : -1;
+                if (at < 0) continue;
+                const auto& ours = o.wrote.at(Lists);
+                u64 seen = 0; // (each reader draws one of the two lists, and has to notice for itself)
+                ++readers, reordered &= Equal(again.Run(e, {.buffers = {{at, ours}}}));
+                u32 n[4];
+                std::memcpy(n, set.Bytes(d.bindings[Args].piece).data(), sizeof n);
+                for (const u64 first : {u64{0}, ours.size() / 8}) for (const u32 quarter : {1, 2, 3}) {
+                    const u32 length = n[first == 0 ? 0 : 3], place = length * quarter / 4;
+                    if (length < 2) continue;
+                    auto lost = ours; // one tile gives way to its neighbour: lit twice, or not at all
+                    std::memcpy(&lost[(first + place) * 4], &ours[(first + (place + 1) % length) * 4], 4);
+                    ++s.lost, seen += !Equal(again.Run(e, {.buffers = {{at, lost}}}));
+                }
+                s.lost_seen += seen, reordered &= seen != 0;
+            }
+            s.readers += readers, reordered &= readers != 0;
+        }
+        ++(same ? s.seen.equal : reordered ? s.seen.reordered : s.seen.differ);
+        if (frame && (same || reordered)) ++s.in_frame[*frame][1];
         s.seen.changed += o.changed + o.bytes_changed, s.idle += o.changed + o.bytes_changed == 0;
         s.texels += o.texels, s.texels_changed += o.changed, s.texels_differ += o.differ, s.bytes += o.bytes, s.bytes_changed += o.bytes_changed, s.bytes_differ += o.bytes_differ;
-        if (!same) std::printf("DIFFERS %s, order %" PRIu64 ": %" PRIu64 " of %" PRIu64 " texels, %" PRIu64 " of %" PRIu64 " bytes; first %s\n", d.program.c_str(), d.order, o.differ, o.texels, o.bytes_differ, o.bytes, o.first.c_str());
-        if (same && s.modules[d.whole["module"]]++ < 3) { // controls, on the first equal runs of each of its modules: each input once as zeros
+        if (!same) std::printf("%s %s, order %" PRIu64 ": %" PRIu64 " of %" PRIu64 " texels, %" PRIu64 " of %" PRIu64 " bytes; first %s\n", reordered ? "order only" : "DIFFERS   ", d.program.c_str(), d.order, o.differ, o.texels, o.bytes_differ, o.bytes, o.first.c_str());
+        if ((same || reordered) && s.modules[d.whole["module"]]++ < 3) { // controls, on the first equal runs of each of its modules: each input once as zeros
             ++s.controlled;
             const auto blank = again.Run(d, {.blank_targets = true});
             s.keeps += blank.differ != 0, s.keeps_texels += blank.differ;
             const auto control = [&](const std::string& name, const std::string& piece, const dataset::Change& c) {
                 if (zeros(piece)) { s.seen.zero.insert(name); return; }
                 const auto x = again.Run(d, c);
-                (x.refused.empty() && x.differ + x.bytes_differ != 0 ? s.seen.felt : s.seen.unfelt).insert(name);
+                (x.refused.empty() && !Equal(x) && !(reordered && ButForOrder(set, d, x).empty()) ? s.seen.felt : s.seen.unfelt).insert(name);
             };
             for (int i = 0; i < static_cast<int>(d.whole["images"].size()); ++i) if (!d.whole["images"][i]["written"].get<bool>()) control("image " + std::to_string(i), d.whole["images"][i]["before"], {.image = i});
             for (int i = 0; i < static_cast<int>(d.bindings.size()); ++i) if (!d.bindings[i].written) control("buffer " + std::to_string(i), d.bindings[i].piece.Text(), {.buffer = i});
@@ -93,6 +138,62 @@ int main(int argc, char** argv) {
             if (!who.empty()) ++chain[who + " -> " + d.program][left != set.Bytes(dataset::Set::Of(x["before"]))];
             who = d.program, left = set.Bytes(dataset::Set::Of(x["after"]));
         }
+    }
+    // the frames connected
+    struct { u64 frames{}, steps{}, wrong{}, texels{}, differ{}, blank{}, blank_differ{}, blank_last{}, spoiled{}, spoiled_seen{}; } con;
+    std::map<std::string, std::map<std::string, u64>> comes_from; ///< "program input" -> whose picture it is, how often
+    const u64 all_frames = set.about.contains("whole_frames") ? set.about["whole_frames"].size() : 0;
+    for (u64 f = 0; f < all_frames; ++f) {
+        std::map<std::string, const dataset::Dispatch*> of;
+        for (const auto& d : set.whole) if (d.whole.contains("frame") && d.whole["frame"] == f) of[d.program] = &d;
+        std::map<std::string, std::string> whose; // piece -> the pass of this frame that left it
+        const auto leaves = [&](const std::vector<dataset::Frame>& list) {
+            for (const auto& x : list) {
+                if (x.line["n"] != set.about["whole_frames"][f]["n"]) continue;
+                const std::string pass = x.line.value("pass", "first");
+                if (x.line.contains("snapshots")) for (const auto& a : x.line["snapshots"]["after"]) if (a["view"] != 0) whose.try_emplace(a["piece"], pass == "gbuffer" ? "the G-buffer" : pass);
+                if (x.line.contains("reference") && x.line["reference"].contains("piece")) whose.try_emplace(x.line["reference"]["piece"], pass + " light's shadows");
+            }
+        };
+        leaves(set.frames), leaves(set.passes);
+        for (const auto& [program, d] : of) for (std::size_t i = 0; i < d->whole["images"].size(); ++i) {
+            const auto& x = d->whole["images"][i];
+            const auto w = whose.find(x["before"]);
+            ++comes_from[program + " image " + std::to_string(i)][x["written"].get<bool>() ? "(its target)" : w != whose.end() ? w->second : "IMPORTED"];
+        }
+        if (!of.contains(Cull) || !of.contains(First) || !of.contains(Indirect) || !of.contains(Ambient)) continue;
+        const auto cull = again.Run(*of[Cull]);
+        if (!Equal(cull) && !ButForOrder(set, *of[Cull], cull).empty()) { ++con.wrong; continue; }
+        u64 colour = 0;
+        for (const auto& x : of[First]->whole["images"]) if (x["written"].get<bool>()) colour = x["texture"];
+        // the three that light, each on the last one's colour; true: refused nowhere
+        const auto light = [&](const std::vector<u8>& lists, dataset::Change start, const std::function<void(const std::string&, dataset::Again::Outcome&)>& step) {
+            auto change = std::move(start);
+            for (const char* p : {First, Indirect, Ambient}) {
+                if (const int at = Reads(*of[Cull], Lists, *of[p]); at >= 0) change.buffers = {{at, lists}};
+                else if (p != Ambient) return false;
+                auto o = again.Run(*of[p], change);
+                if (!o.refused.empty() || !o.left.contains(colour)) return false;
+                step(p, o);
+                change = {.textures = {{colour, o.left[colour]}}};
+            }
+            return true;
+        };
+        ++con.frames;
+        const auto& ours = cull.wrote.at(Lists);
+        if (!light(ours, {}, [&](const std::string& p, auto& o) {
+                ++con.steps, con.texels += o.texels, con.differ += o.differ, con.wrong += !Equal(o);
+                if (!Equal(o)) std::printf("CONNECTED frame %" PRIu64 ", %s: %" PRIu64 " texels differ; first %s\n", f, p.c_str(), o.differ, o.first.c_str());
+            })) ++con.wrong;
+        u64 last_differ = 0, first_two = 0;
+        const auto see = [&](const std::string& p, auto& o) { last_differ = o.differ; if (p == Indirect) first_two = o.differ; };
+        if (light(ours, {.blank_targets = true}, see)) ++con.blank, con.blank_differ += first_two, con.blank_last += last_differ;
+        auto lost = ours;
+        std::memcpy(lost.data(), &ours[4], 4); // one tile of the first list lost
+        if (light(lost, {}, see)) ++con.spoiled, con.spoiled_seen += last_differ != 0;
+        if (light(ours, {.image = 0}, see)) ++con.spoiled, con.spoiled_seen += last_differ != 0; // the first pass reads a blank G-buffer picture
+        bool done = false;
+        if (light(ours, {}, [&](const std::string& p, auto& o) { if (p == First) { auto& b = o.left[colour]; std::fill(b.begin() + b.size() / 2, b.begin() + b.size() / 2 + 64, u8{0xff}), done = true; } last_differ = o.differ; }) && done) ++con.spoiled, con.spoiled_seen += last_differ != 0;
     }
     std::set<std::string> names;
     std::map<std::string, coverage::Judgement> judged;
@@ -111,21 +212,28 @@ int main(int argc, char** argv) {
         for (u64 i = 0; i < list.size(); ++i) if (const auto& f = list[i]; f["n"].is_number()) frames.push_back({"frame " + std::to_string(f["n"].get<u64>()), f["seen_to_the_end"], f["came_by"].value(program, 0ull), s.in_frame[i][0], s.in_frame[i][1]});
         const auto& j = judged[program] = coverage::Judge(came, s.seen, frames);
         validated += wanted && j.verdict == coverage::Verdict::Validated;
-        std::printf("%-11s %s (%s): came by %s, kept %" PRIu64 ", run again %" PRIu64 ", bit-equal %" PRIu64 "\n", j.verdict == coverage::Verdict::Validated ? "VALIDATED" : j.verdict == coverage::Verdict::Failed ? "FAILED" : "UNAVAILABLE",
-                    program.c_str(), wanted ? expected[program].c_str() : "not one of the expected", came ? std::to_string(*came).c_str() : "unknown", s.seen.captured, s.seen.equal + s.seen.differ, s.seen.equal);
+        std::printf("%-11s %s (%s): came by %s, kept %" PRIu64 ", run again %" PRIu64 ", bit-equal %" PRIu64 "%s\n", j.verdict == coverage::Verdict::Validated ? "VALIDATED" : j.verdict == coverage::Verdict::Failed ? "FAILED" : "UNAVAILABLE",
+                    program.c_str(), wanted ? expected[program].c_str() : "not one of the expected", came ? std::to_string(*came).c_str() : "unknown", s.seen.captured, s.seen.equal + s.seen.reordered + s.seen.differ, s.seen.equal,
+                    s.seen.reordered != 0 ? (", the same but for the order in its lists " + std::to_string(s.seen.reordered)).c_str() : "");
         std::string row;
         for (const auto& f : frames) row += (row.empty() ? "" : ", ") + f.frame.substr(6) + ": " + std::to_string(f.came) + "/" + std::to_string(f.kept) + "/" + std::to_string(f.equal) + (f.whole ? "" : " (cut off)");
-        std::printf("    by frame, came by/kept/bit-equal: %s\n", row.empty() ? "not recorded" : row.c_str());
+        std::printf("    by frame, came by/kept/equal: %s\n", row.empty() ? "not recorded" : row.c_str());
         for (const auto& why : j.why) std::printf("    %s\n", why.c_str());
         for (const auto& [why, n] : s.refusals) std::printf("    refused %" PRIu64 " times: %s\n", n, why.c_str());
-        if (s.seen.equal + s.seen.differ == 0) continue;
+        if (s.seen.equal + s.seen.reordered + s.seen.differ == 0) continue;
+        if (s.lost != 0) std::printf("    its readers on our lists: %" PRIu64 " dispatches, the game's picture each time unless said above; on lists with one tile lost: %" PRIu64 " of %" PRIu64 " seen (each reads one of the two lists: half at most)\n", s.readers, s.lost_seen, s.lost);
         std::printf("    texels %" PRIu64 ", %" PRIu64 " changed by it, %" PRIu64 " differ; bytes %" PRIu64 ", %" PRIu64 " changed, %" PRIu64 " differ; %" PRIu64 " dispatches changed nothing; %zu modules\n", s.texels, s.texels_changed, s.texels_differ, s.bytes,
                     s.bytes_changed, s.bytes_differ, s.idle, s.modules.size());
         std::printf("    inputs made zeros: noticed %zu (%s); not noticed %zu (%s); zeros already, no control %zu (%s)\n", s.seen.felt.size(), Join(s.seen.felt).c_str(), s.seen.unfelt.size(), Join(s.seen.unfelt).c_str(), s.seen.zero.size(), Join(s.seen.zero).c_str());
         std::printf("    what was there before matters in %" PRIu64 " of %" PRIu64 " looked at (%" PRIu64 " texels)\n", s.keeps, s.controlled, s.keeps_texels);
     }
     for (const auto& [pair, n] : chain) std::printf("%s: takes up what it left %" PRIu64 " times, something came between %" PRIu64 " times\n", pair.c_str(), n[0], n[1]);
+    for (const auto& [input, from] : comes_from) for (const auto& [who, n] : from) std::printf("%s: %s (%" PRIu64 ")\n", input.c_str(), who.c_str(), n);
     auto verdict = coverage::Whole(names, judged);
+    std::printf("%s connected, cull -> first -> indirect -> ambient on our own results: %" PRIu64 " of %" PRIu64 " frames, %" PRIu64 " steps, %" PRIu64 " texels, %" PRIu64 " differ; spoiled on the way: %" PRIu64 " of %" PRIu64 " seen in the last colour\n",
+                con.wrong != 0 ? "FAILED" : con.frames == 0 || con.frames != all_frames || con.spoiled_seen != con.spoiled ? "UNAVAILABLE" : "SHOWN", con.frames, all_frames, con.steps, con.texels, con.differ, con.spoiled_seen, con.spoiled);
+    std::printf("    scene colour made zeros before the first pass: %" PRIu64 " texels are others after the first two, %" PRIu64 " after all three, in %" PRIu64 " frames\n", con.blank_differ, con.blank_last, con.blank);
+    if (con.wrong != 0) verdict = coverage::Verdict::Failed;
     if (content.d.validation != 0) std::printf("%d messages of the validation layer\n", content.d.validation), verdict = coverage::Verdict::Failed;
     const bool good = verdict == coverage::Verdict::Validated, bad = verdict == coverage::Verdict::Failed;
     std::printf("%s lighting again: %" PRIu64 " of %zu expected programs validated, %zu dispatches kept\n", good ? "PASS" : bad ? "FAIL" : "UNAVAILABLE (this is not a pass)", validated, names.size(), set.whole.size());
