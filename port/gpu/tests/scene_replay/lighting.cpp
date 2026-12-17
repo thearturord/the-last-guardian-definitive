@@ -12,9 +12,10 @@
 #include <functional>
 #include <sstream>
 #include "coverage.h"
+#include "survivors.h"
 #include "tile_lists.h"
 #include "scene_replay/lighting_programs.h"
-using dataset::u32, dataset::u64, dataset::u8;
+using dataset::json, dataset::u32, dataset::u64, dataset::u8;
 namespace {
 std::string Hex(u64 hash) { char t[24]; std::snprintf(t, sizeof t, "%016" PRIx64, hash); return t; }
 std::string Join(const std::set<std::string>& s) { std::string t; for (const auto& x : s) t += (t.empty() ? "" : ", ") + x; return t; }
@@ -140,7 +141,7 @@ int main(int argc, char** argv) {
         }
     }
     // the frames connected
-    struct { u64 frames{}, steps{}, wrong{}, texels{}, differ{}, blank{}, blank_differ{}, blank_last{}, spoiled{}, spoiled_seen{}; } con;
+    struct { u64 frames{}, steps{}, wrong{}, texels{}, differ{}, blank{}, blank_differ{}, blank_last{}, spoiled{}, spoiled_seen{}; dataset::Survivors through; } con;
     std::map<std::string, std::map<std::string, u64>> comes_from; ///< "program input" -> whose picture it is, how often
     const u64 all_frames = set.about.contains("whole_frames") ? set.about["whole_frames"].size() : 0;
     for (u64 f = 0; f < all_frames; ++f) {
@@ -185,6 +186,17 @@ int main(int argc, char** argv) {
                 ++con.steps, con.texels += o.texels, con.differ += o.differ, con.wrong += !Equal(o);
                 if (!Equal(o)) std::printf("CONNECTED frame %" PRIu64 ", %s: %" PRIu64 " texels differ; first %s\n", f, p.c_str(), o.differ, o.first.c_str());
             })) ++con.wrong;
+        { // the picture of the frame before, another one where the lighting leaves it alone: what reads the last colour has to find it
+            const json *start{}, *end{};
+            con.wrong += of[First]->whole["images"][0]["format"] != dataset::NormalsFormat;
+            for (const auto& x : of[First]->whole["images"]) if (x["written"].get<bool>()) start = &x;
+            for (const auto& x : of[Ambient]->whole["images"]) if (x["written"].get<bool>()) end = &x;
+            const std::size_t texel = vk::blockSize(static_cast<vk::Format>((*start)["format"].get<u32>()));
+            const auto was = set.Bytes(dataset::Set::Of((*start)["before"])), its = set.Bytes(dataset::Set::Of((*end)["after"]));
+            std::vector<u8> got;
+            if (light(ours, {.textures = {{colour, dataset::OtherBefore(was, its, texel)}}}, [&](const std::string& p, auto& o) { if (p == Ambient) got = o.left[colour]; }))
+                con.through += dataset::Follow(was, its, got, set.Bytes(dataset::Set::Of(of[First]->whole["images"][0]["before"])), texel);
+        }
         u64 last_differ = 0, first_two = 0;
         const auto see = [&](const std::string& p, auto& o) { last_differ = o.differ; if (p == Indirect) first_two = o.differ; };
         if (light(ours, {.blank_targets = true}, see)) ++con.blank, con.blank_differ += first_two, con.blank_last += last_differ;
@@ -231,9 +243,12 @@ int main(int argc, char** argv) {
     for (const auto& [input, from] : comes_from) for (const auto& [who, n] : from) std::printf("%s: %s (%" PRIu64 ")\n", input.c_str(), who.c_str(), n);
     auto verdict = coverage::Whole(names, judged);
     std::printf("%s connected, cull -> first -> indirect -> ambient on our own results: %" PRIu64 " of %" PRIu64 " frames, %" PRIu64 " steps, %" PRIu64 " texels, %" PRIu64 " differ; spoiled on the way: %" PRIu64 " of %" PRIu64 " seen in the last colour\n",
-                con.wrong != 0 ? "FAILED" : con.frames == 0 || con.frames != all_frames || con.spoiled_seen != con.spoiled ? "UNAVAILABLE" : "SHOWN", con.frames, all_frames, con.steps, con.texels, con.differ, con.spoiled_seen, con.spoiled);
+                con.wrong != 0 ? "FAILED" : con.frames == 0 || con.frames != all_frames || con.spoiled_seen != con.spoiled || !con.through.Good() ? "UNAVAILABLE" : "SHOWN", con.frames, all_frames, con.steps, con.texels, con.differ, con.spoiled_seen, con.spoiled);
     std::printf("    scene colour made zeros before the first pass: %" PRIu64 " texels are others after the first two, %" PRIu64 " after all three, in %" PRIu64 " frames\n", con.blank_differ, con.blank_last, con.blank);
+    std::printf("    the texels the lighting leaves alone: %" PRIu64 " changed beforehand, %" PRIu64 " of them seen in the last colour; %" PRIu64 " lit to the value they had, %" PRIu64 " of those changed; %" PRIu64 " others changed\n", con.through.left, con.through.followed,
+                con.through.lit, con.through.lit_changed, con.through.elsewhere);
     if (con.wrong != 0) verdict = coverage::Verdict::Failed;
+    if (con.frames != 0 && !con.through.Good()) verdict = coverage::Verdict::Failed; // (its input from the frame before goes wrong, or goes by unseen)
     if (content.d.validation != 0) std::printf("%d messages of the validation layer\n", content.d.validation), verdict = coverage::Verdict::Failed;
     const bool good = verdict == coverage::Verdict::Validated, bad = verdict == coverage::Verdict::Failed;
     std::printf("%s lighting again: %" PRIu64 " of %zu expected programs validated, %zu dispatches kept\n", good ? "PASS" : bad ? "FAIL" : "UNAVAILABLE (this is not a pass)", validated, names.size(), set.whole.size());

@@ -135,6 +135,24 @@ public:
         return o;
     }
 
+    /// For a pass of our own on the kept content: an image of a kept dispatch as its program takes it; a written one holds what was there before, or `given`
+    render::gpu::ImageBinding Bind(const json& x, const std::vector<u8>* given = nullptr) {
+        const Picture* p = Image(x, x["written"], false, x["written"], given);
+        return p != nullptr ? render::gpu::ImageBinding{p->image, p->View(c_.d.device, x)} : render::gpu::ImageBinding{};
+    }
+    vk::Sampler SamplerOf(const json& s) { return Sampler(s); }
+    /// What an image holds now, in the order of its kept parts
+    std::vector<u8> Read(vk::Image image, const json& x) {
+        render::gpu::HostBuffer back;
+        if (!back.Make(c_.d.vma, Bytes(x), render::gpu::HostBuffer::For::Reading)) return {};
+        c_.d.Run([&](vk::CommandBuffer cb) {
+            headless::Device::Everything(cb);
+            cb.copyImageToBuffer(image, vk::ImageLayout::eGeneral, back.Handle(), Regions(x, 0));
+            headless::Device::Everything(cb);
+        });
+        return {back.As<u8>(), back.As<u8>() + Bytes(x)};
+    }
+
 private:
     struct Program { vk::Pipeline pipeline; vk::PipelineLayout layout; };
     struct Picture {
