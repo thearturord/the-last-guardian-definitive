@@ -43,15 +43,16 @@ struct Case { ///< a frame to be planned
     [[nodiscard]] const Thing& Of(const Key& k) const { return things[k.index - 1]; }
 };
 /// The cave from the skinning to the picture, as the live traces (two_two4_4c, barr2_20), the capture of the Vulkan commands and the recorded pixels (light1) show it: native
-/// plan/native-lighting-and-graph.md. The scene colour is the picture the frame before left: nothing in a frame fills it. The sky is drawn onto it where no surface is, the lighting leaves
+/// plan/native-lighting-and-graph.md. The scene colour is the picture the frame before left, its fog draw the last to write it (19 of 19 frame changes in the commands, 10 of 10 in the
+/// pixels: testdata/tick/scene_colour_frames.py, scene_colour_content.py): nothing in a frame fills it. The sky is drawn onto it where no surface is, the lighting leaves
 /// 1,188 to 2,432 texels of it alone, and the surfaces drawn after the lighting cover those
-enum CaveThing : int { Pose, Atlas, Depth, DepthCopy, Normals, Motion, ColorA, ColorB, Mask, Sky, Lights, Tiles, Args, Fog, Occlusion, Hdr, Final };
+enum CaveThing : int { Pose, Atlas, Depth, DepthCopy, Normals, Motion, ColorA, ColorB, Mask, Sky, Lights, Tiles, Args, Fog, Occlusion, Hdr, Final, Scatter, ScatterRest };
 inline Case Cave(u32 frames = 1) {
     Case f;
     const auto image = [&](const char* n, bool depth = false, bool filled = false, u32 layers = 1) { f.Add({.name = n, .image = true, .depth = depth, .layers = layers, .filled = filled}); };
     const auto buffer = [&](const char* n) { f.Add({.name = n, .filled = false}); };
     buffer("pose"), image("shadow atlas", true, false, 4), image("depth", true), image("depth copy"), image("normals"), image("motion"), image("colour a"), image("colour b"), image("light mask"), image("sky");
-    buffer("light tables"), buffer("tile lists"), buffer("tile arguments"), image("fog volume"), image("occlusion"), image("scene colour", false, true), image("picture");
+    buffer("light tables"), buffer("tile lists"), buffer("tile arguments"), image("fog volume"), image("occlusion"), image("scene colour", false, true), image("picture"), image("scattered light"), image("the rest of it");
     const auto k = [&](int i) { return f.things[static_cast<std::size_t>(i)].key; };
     const auto r = [&](int i, Stage s) { return PassUse{k(i), s, false, {}}; };
     const auto w = [&](int i, Stage s) { return PassUse{k(i), s, true, {}}; };
@@ -78,6 +79,8 @@ inline Case Cave(u32 frames = 1) {
                 {"deferred, ambient", lit({on(Hdr, Compute)})},
                 {"occlusion", {r(DepthCopy, Compute), w(Occlusion, Compute)}},
                 {"forward", {r(Pose, Vertex), r(Depth, DepthTarget), r(Mask, Pixel), r(Occlusion, Pixel), on(Hdr, ColorTarget)}},
+                {"scattering, taken apart", {r(DepthCopy, Pixel), r(Hdr, Pixel), w(Scatter, ColorTarget), w(ScatterRest, ColorTarget)}}, // (light under the skin: spread, and put back)
+                {"scattering, put back", {r(Normals, Pixel), r(DepthCopy, Pixel), r(Scatter, Pixel), r(ScatterRest, Pixel), r(Depth, DepthTarget), on(Hdr, ColorTarget)}},
                 {"fog on it", {r(DepthCopy, Pixel), r(Fog, Pixel), on(Hdr, ColorTarget)}},
                 {"post", {r(Hdr, Compute), w(Final, Compute)}}};
     for (u32 i = 0; i < frames; ++i) f.passes.insert(f.passes.end(), one.begin(), one.end());
