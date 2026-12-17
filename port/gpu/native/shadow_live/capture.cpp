@@ -45,6 +45,7 @@ struct Shot {
 struct State {
     const u64 after = EnvU64("TLG_SCENE_CAPTURE_AFTER", 60), casters = EnvU64("TLG_SCENE_CAPTURE_CASTERS", 200), frames = EnvU64("TLG_SCENE_CAPTURE_FRAMES", 6), bursts = EnvU64("TLG_SCENE_CAPTURE_BURSTS", 3),
               gap = EnvU64("TLG_SCENE_CAPTURE_GAP", 90);
+    const bool loading = EnvU64("TLG_SCENE_CAPTURE_LOADING", 0) != 0; ///< the memory's first image is taken while the level loads, so the very first views of the scene can be had
     std::atomic<u64> views{0};
     u64 next{}, in_burst{}, burst{}, taken{}, populated{}; ///< the scene thread (NoteCull)
     bool started{};
@@ -102,7 +103,7 @@ void NoteCull(u64 scene) {
     }
     const u64 seen = s.views.fetch_add(1, std::memory_order_relaxed) + 1;
     Recorder& r = Recorder::Instance();
-    if (seen >= s.after && selected >= s.casters && ++s.populated >= 30) r.PrepareBase(); // (once the scene is there for a while: sooner, most of the memory would be kept twice)
+    if (seen >= s.after && (s.loading || (selected >= s.casters && ++s.populated >= 30))) r.PrepareBase(); // (once the scene is there for a while: sooner, most of the memory would be kept twice)
     if (s.burst >= s.bursts || !r.BaseReady()) return;
     if (!s.started) {
         if (selected < s.casters) return;
