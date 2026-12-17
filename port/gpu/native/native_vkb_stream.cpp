@@ -133,7 +133,7 @@ std::array<std::pair<u64, u64>, 64> lane_values{}; ///< (route_mutex) the newest
 u32 lane_values_next = 0;
 std::atomic<u64> lane_last_ticket{0};
 std::atomic<u64> c_lane_units{0}, c_lane_game_units{0}, c_lane_waits[3]{}, c_lane_joins{0}, c_lane_joins_free{0}, c_lane_images{0}, c_lane_behind_upload{0};
-std::array<std::atomic<u64>, 6> c_lane_refused{};
+std::array<std::atomic<u64>, 10> c_lane_refused{};
 std::array<std::atomic<u64>, 16> c_lane_undeclared{};
 u32 Recorders();
 /// Submissions note what they touch (the self-test runs, or it passed and the switch is on)
@@ -748,7 +748,7 @@ std::atomic<u64> c_prerec_jobs{0}, c_prerec_segments{0}, c_prerec_old_way{0}, c_
     c_prerec_cut_cap{0}, c_prerec_released{0}, c_prerec_submit_wait_us{0}, c_prerec_open_query_at_release{0}, c_prerec_rec_us{0};
 std::atomic<u64> c_prerec_cut_route{0}; ///< C5b: a segment ended where the compute route changes (routable work and other work are never in one segment)
 std::array<std::atomic<u64>, 6> c_prerec_old_by{}; ///< C3: held the old way because: 0 query job, 1 inside an open query, 2 no_prerecord, 3 not locked / placeholder / token, 4 debugger mode, 5 other
-thread_local bool t_no_prerecord_next = false;
+thread_local bool t_no_prerecord_next = false, t_order_only_next = false;
 void PrerecClose(std::atomic<u64>& why); ///< C3 (resolver): the open segment ends
 void PrerecFlush(); ///< C3 (resolver): posted items go to their lanes now
 render::InTurn<std::function<void()>> in_turn; ///< what runs right behind a submission (InTurn)
@@ -2792,8 +2792,8 @@ void WhenValue(std::function<void(u64)> then) {
         then(RecValue());
     }
 }
-void NoPrerecordNext() {
-    t_no_prerecord_next = true;
+void NoPrerecordNext(bool reads_value) {
+    t_no_prerecord_next = true, t_order_only_next = !reads_value;
 }
 
 u64 CompletedValue() {
@@ -4232,8 +4232,20 @@ bool LaneOpen(const std::vector<std::unique_ptr<Job>>& released, u8 queue) {
     }
     for (const std::unique_ptr<Job>& job : released) {
         const bool kind = job->work == Work::Dispatch || job->work == Work::CopyBuffer || job->work == Work::Fill || job->work == Work::CopyGds;
-        if (job->queue != queue || job->token || job->splice || job->no_prerecord || job->query != 0 || !job->transitions.empty()) {
+        if (job->queue != queue) {
             return no(4);
+        }
+        if (job->token || job->splice) {
+            return no(6);
+        }
+        if (job->no_prerecord && !job->order_only) {
+            return no(7); // (somebody may wait for the submission by its number alone)
+        }
+        if (job->query != 0) {
+            return no(8);
+        }
+        if (!job->transitions.empty()) {
+            return no(9);
         }
         if (!kind) {
             return no(5);
@@ -4922,8 +4934,8 @@ void EnqueueImpl(std::unique_ptr<Job> job) {
     c_jobs.fetch_add(1, std::memory_order_relaxed);
     TagQueue(*job); // issue 74 (before a splice takes it: its queue was taken where it was made)
     if (t_no_prerecord_next) [[unlikely]] { // C3
-        job->no_prerecord = true;
-        t_no_prerecord_next = false;
+        job->no_prerecord = true, job->order_only = t_order_only_next;
+        t_no_prerecord_next = t_order_only_next = false;
     }
     job->coord_frame = Core::Vkb::Coord::CurrentFrame(); // C4: the frame of its identity
     if (Core::Vkb::CoordTrace::Armed()) [[unlikely]] { // COORD-1212 trace: the job enters the stream
@@ -6272,7 +6284,8 @@ nlohmann::json LaneReport() { // exp-shadow-scene: the query lane
             {"waited_for", {{"nothing_running", c_lane_waits[0].load()}, {"a_conflict", c_lane_waits[1].load()}, {"work_not_described", c_lane_waits[2].load()}, {"an_upload_batch", c_lane_behind_upload.load()}}},
             {"frame_waited_for_it", c_lane_joins.load()}, {"frame_found_it_done", c_lane_joins_free.load()}, {"with_an_image", c_lane_images.load()},
             {"refused", {{"route", c_lane_refused[0].load()}, {"empty", c_lane_refused[1].load()}, {"query_open", c_lane_refused[2].load()}, {"waits_for_a_label", c_lane_refused[3].load()},
-                         {"job", c_lane_refused[4].load()}, {"kind", c_lane_refused[5].load()}}},
+                         {"job_of_another_queue", c_lane_refused[4].load()}, {"work_kind", c_lane_refused[5].load()}, {"recorded_elsewhere", c_lane_refused[6].load()},
+                         {"reads_the_value", c_lane_refused[7].load()}, {"occlusion_query", c_lane_refused[8].load()}, {"layout_change", c_lane_refused[9].load()}}},
             {"undeclared_jobs", undeclared}, {"watched", lane_watch.Places()}, {"watch_full", lane_watch.Full()}};
 }
 nlohmann::json ReleaseReport() {

@@ -5696,7 +5696,7 @@ bool CopyBuffer(u64 destination, u64 source, u64 bytes) {
     }
     Stream::NoteBytes(Stream::Work::CopyBuffer, bytes);
     if (fur_traced || !(Core::TestDelay::FurEarly() || Core::TestDelay::RecordAhead() != 0)) {
-        Stream::NoPrerecordNext(); // COORD-1212 C3: its recording reads the exact timeline value when fur tracing is on (C3b fur_early: only then)
+        Stream::NoPrerecordNext(fur_traced || Rb0On()); // COORD-1212 C3: its recording reads the exact timeline value when fur tracing is on (C3b fur_early: only then)
     }
     std::shared_ptr<std::atomic<u64>> rb0_value;
     if (Rb0On()) [[unlikely]] { // RB0 census (debug): this copy, by its caller, until the first engine Map READ of its destination
