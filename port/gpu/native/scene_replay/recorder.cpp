@@ -182,6 +182,7 @@ struct Recorder::State {
     json base_facts;
     std::FILE* dispatches{};
     std::vector<u64> tapped;             ///< (m) programs
+    u64 tap_most_read{~0ull};            ///< (m)
     std::atomic<u64> tap_bytes{0};       ///< in copies on their way
     u64 taps{}, taps_left{};             ///< (m)
     void Fly(std::shared_ptr<Flight> f); ///< (m)
@@ -210,8 +211,9 @@ Recorder::Recorder() : s_(new State) {
         struct Copy { u64 address, bytes; u8* to; } c{address, bytes, to};
         return NativeDraw::GuardedCall([](void* p) { const auto& x = *static_cast<Copy*>(p); std::memcpy(x.to, reinterpret_cast<const void*>(x.address), x.bytes); }, &c);
     };
-    Core::Vkb::TrackContents(); // (stamps: else every resource looks unchanged for ever)
-    s_->folder = std::getenv("TLG_SCENE_CAPTURE");
+    if (On()) Core::Vkb::TrackContents(); // (stamps: else every resource looks unchanged for ever)
+    const char* const folder = std::getenv(On() ? "TLG_SCENE_CAPTURE" : "TLG_WET_CENSUS"); // (without frames: the census of the wetness pass, wetness/live.h)
+    s_->folder = folder != nullptr ? folder : "";
     std::error_code ignored;
     std::filesystem::create_directories(s_->folder, ignored);
     if (!s_->pieces.Open(s_->folder + "/pieces", 4)) s_->base_facts["failed"] = "the piece file could not be made (a capture is there already?)";
@@ -338,8 +340,9 @@ void Recorder::State::Fly(std::shared_ptr<Flight> f) {
     wake.notify_one();
 }
 std::atomic<bool> g_tapping{false};
-void Recorder::Tap(std::span<const u64> programs) {
+void Recorder::Tap(std::span<const u64> programs, u64 most_read) {
     const std::scoped_lock lock{s_->m};
+    s_->tap_most_read = most_read;
     s_->tapped.assign(programs.begin(), programs.end());
     g_tapping.store(!programs.empty() && s_->frames != nullptr && !s_->ending, std::memory_order_release);
 }
@@ -351,7 +354,9 @@ TapCopy TapDispatch(u64 hash, u32 x, u32 y, u32 z, bool async, std::span<const T
     f->dispatch = std::make_unique<Tapped>(Tapped{hash, x, y, z, async, {bindings.begin(), bindings.end()}, {}});
     u64 used = 0;
     for (std::size_t i = 0; i < infos.size(); ++i) {
-        const u64 skip = i < bindings.size() ? bindings[i].offset : 0, n = infos[i].range != VK_WHOLE_SIZE && infos[i].range > skip ? infos[i].range - skip : 0;
+        const u64 skip = i < bindings.size() ? bindings[i].offset : 0;
+        u64 n = infos[i].range != VK_WHOLE_SIZE && infos[i].range > skip ? infos[i].range - skip : 0;
+        if (n > s.tap_most_read && !(i < bindings.size() && bindings[i].written)) n = 0;
         f->dispatch->at.emplace_back(used, n & ~u64{3}), used += (n + 63) & ~u64{63};
     }
     if (used == 0 || s.tap_bytes.load(std::memory_order_relaxed) + used > (u64{1536} << 20) || !f->host.Make(Core::Vkb::Device::Instance().GetAllocator(), used, render::gpu::HostBuffer::For::Reading)) {

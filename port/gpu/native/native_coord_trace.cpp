@@ -13,6 +13,7 @@
 #include "common/path_util.h"
 #include "native/native_debug_server.h"
 #include "native/native_gpu_costs.h"
+#include "native/wetness/live.h"
 
 namespace Core::Vkb::CoordTrace {
 
@@ -89,6 +90,7 @@ struct Registrar {
     Registrar() {
         Core::DebugServer::Register("/coord_trace", "COORD-1212 C1 event trace: ?frames=N[&events=M] arms, ?dump=1[&name=x] writes log/<name>.bin, ?reset=1", Endpoint);
         GpuCosts::Register();
+        Wet::Register();
     }
 };
 

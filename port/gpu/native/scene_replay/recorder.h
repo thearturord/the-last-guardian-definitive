@@ -54,7 +54,8 @@ public:
     /// Puts the copies into the frame stream behind what is in it now; the frame is written when they are done
     std::string Finish(std::shared_ptr<Frame> f, Wanted wanted);
     /// Dispatches of these programs are kept from now on, inputs and results (dispatches.jsonl; tap.h), or no longer. A frame names the last one before its copies
-    void Tap(std::span<const u64> programs);
+    /// `most_read`: what they only read is left out where it is larger
+    void Tap(std::span<const u64> programs, u64 most_read = ~0ull);
     void GiveUp(std::shared_ptr<Frame> f, const std::string& why);
     /// No more frames: shaders, totals, dataset.json. Waits for the frames on their way, on the recorder's thread
     void End(json about);
