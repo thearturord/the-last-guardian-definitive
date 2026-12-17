@@ -214,7 +214,8 @@ private:
             if (json::parse(Key(x))["cube"].get<bool>()) flags |= vk::ImageCreateFlagBits::eCubeCompatible;
             p.image = c_.d.MakeImage({.flags = flags, .imageType = static_cast<vk::ImageType>(x["dimensions"].get<u32>()), .format = format, .extent = {x["size"][0], x["size"][1], x["depth"]}, .mipLevels = x["size"][2],
                                       .arrayLayers = x["depth"].get<u32>() > 1 ? 1u : x["size"][3].get<u32>(), .samples = vk::SampleCountFlagBits::e1,
-                                      .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc | (storage ? vk::ImageUsageFlagBits::eStorage : vk::ImageUsageFlags{})});
+                                      .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc | (storage ? vk::ImageUsageFlagBits::eStorage : vk::ImageUsageFlags{}) |
+                                               (format == vk::Format::eD32SfloatS8Uint ? vk::ImageUsageFlagBits::eDepthStencilAttachment : format == vk::Format::eR8G8B8A8Unorm && !storage ? vk::ImageUsageFlagBits::eColorAttachment : vk::ImageUsageFlags{})});
         }
         render::gpu::HostBuffer host;
         if (!host.Make(c_.d.vma, bytes.size(), render::gpu::HostBuffer::For::Writing)) return nullptr;

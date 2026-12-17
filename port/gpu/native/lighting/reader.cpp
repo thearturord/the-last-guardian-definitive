@@ -100,6 +100,30 @@ void ReadFacts(u64 rd, u64 view, u64 targets, lighting::Facts& f) {
     }
     f.samplers = R<std::array<u64, 16>>(rd + 0x3ba0);
 }
+void ReadFacts(u64 rd, u64 view, u64 targets, lighting::MaskFacts& f) {
+    const u64 mask = R<u64>(targets + 0x20), drawn = R<u64>(rd + 0x3a8);
+    f.width = R<u32>(mask + 0x84), f.height = R<u32>(mask + 0x88), f.cascades = R<u8>(view + 0xa49) != 0;
+    f.target = Named(Writing(mask)), f.depth = Named(Reading(R<u64>(drawn + 0x50)));
+    f.camera = Whole(R<u64>(rd + 0x2bc0), 0x180), f.volumes = Whole(R<u64>(rd + 0x3ff8), 0x180);
+    f.camera_world = R<lighting::Matrix>(view + 0x210), f.camera_unprojected = R<lighting::Matrix>(view + 0x250), f.shadow_size = R<u32>(rd + 0x4118);
+    constexpr u32 programs[] = {0x7a8, 0x7b8, 0xbf8};
+    for (u32 i = 0; i < 3; ++i) if (const u64 p = R<u64>(rd + programs[i]); p != 0) f.programs[i] = static_cast<u32>(ShadowLive::ReadShaderHash(p));
+    for (u32 i = 0; i < 2; ++i) if (const u64 s = R<u64>(rd + (i == 0 ? 0x3c70 : 0x3c78)); s != 0) f.states[i] = R<lighting::DepthStencilWords>(s + 0x30);
+    if (const u64 r = R<u64>(rd + 0x3bf8); r != 0) f.raster = {R<u32>(r + 0x30), R<u32>(r + 0x34), R<u8>(r + 0x38), R<u8>(r + 0x48)};
+    f.sampler = R<u64>(rd + 0x3ba0 + 8 * 9); // (the engine's pass finds it bound already: the one that compares)
+    f.count = R<u32>(rd + 0x4400);
+    for (u32 i = 0; i < std::min(f.count, lighting::MaskLights); ++i) {
+        lighting::SpotFact& s = f.spots[i];
+        s.slot = R<u32>(rd + 0x43f0 + 4ull * i);
+        if (s.slot >= lighting::MaskLights) return; // (refused by the plan; nothing is known of its place in the tables)
+        const u64 entry = rd + 0x41f0 + 16ull * s.slot, light_view = R<u64>(entry), light = light_view != 0 ? R<u64>(light_view + 0x2c8) : 0, map = R<u32>(entry + 8);
+        s.first = R<u32>(entry + 12);
+        if (const u64 b = R<u64>(rd + 0x3ca8 + 8ull * (8 + s.slot)); b != 0) s.write_mask = R<u8>(b + 0x31) == 0 && R<u8>(b + 0x34) == 0 ? R<u8>(b + 0x50) & 15u : 0;
+        if (light == 0 || map >= 4) continue;
+        s.shadow = Named(R<u64>(rd + 0x4188 + 8ull * map)), s.world = R<lighting::Matrix>(light + 0x90), s.projection = R<lighting::Matrix>(light + 0xd0);
+        s.bias = R<u32>(light + 4), s.strength = R<u32>(light + 8);
+    }
+}
 std::vector<render::u8> ReadConstants(const lighting::BufferFact& b) {
     std::vector<render::u8> v(b.address != 0 && b.bytes <= 4096 ? b.bytes : 0);
     for (u64 i = 0; i + 4 <= v.size(); i += 4) {

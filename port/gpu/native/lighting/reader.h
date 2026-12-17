@@ -3,11 +3,15 @@
 // native_render_scene.cpp DeferredLighting) takes its inputs from; no device context, no draw list. Under NativeDraw::GuardedCall in the game, replay::Mapped::Guarded offline
 #pragma once
 #include "lighting/deferred.h"
+#include "lighting/mask.h"
 
 namespace Core::Lighting {
 using render::u64;
 /// `view`: of the frame being rendered; `targets`: its set of targets (RenderDev_GetDefaultEnvTexture of the view's render object). After the tile cull has been set up
 void ReadFacts(u64 render_device, u64 view, u64 targets, lighting::Facts& out);
+/// The light mask of the same view. Once the engine has given the frame's light views their shadow maps; the engine's own pass: native_render_scene.cpp ShadowMasks, native_pass_loops.cpp
+/// ShadowedLightMask
+void ReadFacts(u64 render_device, u64 view, u64 targets, lighting::MaskFacts& out);
 /// A constant buffer's bytes as they are now. Empty: torn, or none
 std::vector<render::u8> ReadConstants(const lighting::BufferFact& b);
 } // namespace Core::Lighting
