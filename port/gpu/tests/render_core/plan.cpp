@@ -181,8 +181,10 @@ void Between() {
       Check(ok(r) && Judge(f, std::get<FramePlan>(r)).empty(), "scene colour: pending, and its writer is in the plan");
       const auto& after = ok(r) ? std::get<FramePlan>(r).needs[10].after : std::vector<u32>{};
       Check(f.passes[10].name == "sky" && std::find(after.begin(), after.end(), 1u) != after.end(), "scene colour: the sky waits for that writer"); }
-    { Case f = now; f.passes[15].uses.back().keeps = false; // (as it was declared before)
-      auto s = *f.table.Find(scene); s.content = 0, f.table.Set(s); f.passes.erase(f.passes.begin() + 9);
+    { Case f = now; // (as the first lighting pass was declared before)
+      const auto pass = [&](const char* name) { return std::find_if(f.passes.begin(), f.passes.end(), [&](const PassDecl& p) { return p.name == name; }); };
+      for (PassUse& u : pass("deferred, first")->uses) if (u.resource == scene) u.keeps = false;
+      auto s = *f.table.Find(scene); s.content = 0, f.table.Set(s); f.passes.erase(pass("sky"));
       Check(ok(PlanFrame(f.passes, f.table)), "scene colour: a pass said to fill it hides that nobody made it: the declaration has to be measured"); }
     // frame behind frame, on one queue and two
     const Case thrice = Cave(3);

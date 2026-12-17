@@ -46,20 +46,20 @@ struct Case { ///< a frame to be planned
 /// plan/native-lighting-and-graph.md. The scene colour is the picture the frame before left, its fog draw the last to write it (19 of 19 frame changes in the commands, 10 of 10 in the
 /// pixels: testdata/tick/scene_colour_frames.py, scene_colour_content.py): nothing in a frame fills it. The sky is drawn onto it where no surface is, the lighting leaves
 /// 1,188 to 2,432 texels of it alone, and the surfaces drawn after the lighting cover those
-enum CaveThing : int { Pose, Atlas, Depth, DepthCopy, Normals, Motion, ColorA, ColorB, Mask, Sky, Lights, Tiles, Args, Fog, Occlusion, Hdr, Final, Scatter, ScatterRest };
+enum CaveThing : int { Pose, Atlas, Depth, DepthCopy, Normals, Motion, ColorA, ColorB, Mask, Sky, Lights, Tiles, Args, Fog, Occlusion, Hdr, Final, Scatter, ScatterRest, TileDepths, TileLights, TileProbes, TileMarks };
 inline Case Cave(u32 frames = 1) {
     Case f;
     const auto image = [&](const char* n, bool depth = false, bool filled = false, u32 layers = 1) { f.Add({.name = n, .image = true, .depth = depth, .layers = layers, .filled = filled}); };
     const auto buffer = [&](const char* n) { f.Add({.name = n, .filled = false}); };
     buffer("pose"), image("shadow atlas", true, false, 4), image("depth", true), image("depth copy"), image("normals"), image("motion"), image("colour a"), image("colour b"), image("light mask"), image("sky");
-    buffer("light tables"), buffer("tile lists"), buffer("tile arguments"), image("fog volume"), image("occlusion"), image("scene colour", false, true), image("picture"), image("scattered light"), image("the rest of it");
+    buffer("light tables"), buffer("tile lists"), buffer("tile arguments"), image("fog volume"), image("occlusion"), image("scene colour", false, true), image("picture"), image("scattered light"), image("the rest of it"), buffer("tile depths"), buffer("tile lights"), buffer("tile probes"), buffer("tile marks");
     const auto k = [&](int i) { return f.things[static_cast<std::size_t>(i)].key; };
     const auto r = [&](int i, Stage s) { return PassUse{k(i), s, false, {}}; };
     const auto w = [&](int i, Stage s) { return PassUse{k(i), s, true, {}}; };
     const auto on = [&](int i, Stage s) { return PassUse{k(i), s, true, {}, true}; }; // (onto what is there)
     using enum Stage;
     const auto slices = [&](u32 from, u32 to, Stage s, bool write) { return PassUse{k(Atlas), s, write, {.layer = from, .layer_end = to}}; };
-    const std::vector<PassUse> surface{r(DepthCopy, Compute), r(Normals, Compute), r(ColorA, Compute), r(ColorB, Compute), r(Mask, Compute), r(Lights, Compute)};
+    const std::vector<PassUse> surface{r(DepthCopy, Compute), r(Normals, Compute), r(ColorA, Compute), r(ColorB, Compute), r(Lights, Compute), on(Hdr, Compute)};
     const auto lit = [&](std::vector<PassUse> more) { more.insert(more.begin(), surface.begin(), surface.end()); return more; };
     const std::vector<PassDecl> one{{"skinning", {w(Pose, Compute)}},
                 {"shadow, first light", {r(Pose, Vertex), slices(0, 1, DepthTarget, true)}}, {"shadow, second light", {r(Pose, Vertex), slices(1, 2, DepthTarget, true)}}, {"shadow, the others", {r(Pose, Vertex), slices(2, 4, DepthTarget, true)}},
@@ -72,14 +72,18 @@ inline Case Cave(u32 frames = 1) {
                 {"mark class 8", {r(Pose, Vertex), on(Depth, DepthTarget)}},
                 {"fill class 8", {r(Depth, DepthTarget), on(ColorA, ColorTarget), on(ColorB, ColorTarget)}},
                 {"light tables", {w(Lights, Compute)}},
-                {"tile cull", {r(DepthCopy, Compute), r(ColorB, Compute), r(Depth, Compute), r(Lights, Compute), w(Tiles, Compute), w(Args, Compute)}},
+                {"tiles, clear", {w(Args, Compute)}},
+                {"tiles, depth and kind", {r(DepthCopy, Compute), r(ColorB, Compute), r(Depth, Compute), on(Args, Compute), w(Tiles, Compute), w(TileDepths, Compute)}},
+                {"tiles, lists", {r(TileDepths, Compute), r(Lights, Compute), w(TileLights, Compute), w(TileProbes, Compute), w(TileMarks, Compute)}},
                 {.name = "fog volume", .uses = {slices(0, 4, Compute, false), w(Fog, Compute)}, .beside = true},
-                {"deferred, first", lit({r(Tiles, Compute), r(Args, Indirect), on(Hdr, Compute)})},
-                {"deferred, second", lit({r(Tiles, Compute), r(Args, Indirect), on(Hdr, Compute)})},
-                {"deferred, ambient", lit({on(Hdr, Compute)})},
+                {"deferred, first", lit({r(Mask, Compute), r(Tiles, Compute), r(TileLights, Compute), r(Args, Indirect)})},
+                {"deferred, second", lit({r(Mask, Compute), r(Tiles, Compute), r(TileLights, Compute), r(Args, Indirect)})},
+                {"deferred, ambient", lit({r(TileProbes, Compute)})}, // (neither the mask nor the lists of tiles: 12 of 12 frames)
                 {"occlusion", {r(DepthCopy, Compute), w(Occlusion, Compute)}},
-                {"forward", {r(Pose, Vertex), r(Depth, DepthTarget), r(Mask, Pixel), r(Occlusion, Pixel), on(Hdr, ColorTarget)}},
+                {"forward", {r(Pose, Vertex), r(Depth, DepthTarget), r(Mask, Pixel), r(Occlusion, Pixel), on(Hdr, ColorTarget), on(Normals, ColorTarget), on(Motion, ColorTarget), on(ColorA, ColorTarget), on(ColorB, ColorTarget)}}, // (onto the surfaces too)
                 {"scattering, taken apart", {r(DepthCopy, Pixel), r(Hdr, Pixel), w(Scatter, ColorTarget), w(ScatterRest, ColorTarget)}}, // (light under the skin: spread, and put back)
+                {"light mask, again", {r(DepthCopy, Pixel), slices(0, 2, Pixel, false), on(Depth, DepthTarget), w(Mask, ColorTarget)}}, // (cleared and drawn anew into the same image, for the skin alone: nobody else reads it)
+                {"forward, skin", {r(Pose, Vertex), r(Depth, DepthTarget), r(Mask, Pixel), on(Scatter, ColorTarget), on(Normals, ColorTarget), on(ColorA, ColorTarget), on(ColorB, ColorTarget)}},
                 {"scattering, put back", {r(Normals, Pixel), r(DepthCopy, Pixel), r(Scatter, Pixel), r(ScatterRest, Pixel), r(Depth, DepthTarget), on(Hdr, ColorTarget)}},
                 {"fog on it", {r(DepthCopy, Pixel), r(Fog, Pixel), on(Hdr, ColorTarget)}},
                 {"post", {r(Hdr, Compute), w(Final, Compute)}}};
