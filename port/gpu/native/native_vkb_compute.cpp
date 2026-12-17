@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "native/native_gpu_costs.h"
-#include "native/wetness/live.h"
 #include "native/native_vkb_aa.h"
 #include "native/native_vkb_shader_dump.h"
 #include "native/scene_replay/tap.h"
@@ -1416,13 +1415,6 @@ bool Submit(const Decoded& d, Variant& v) {
         declared.assign(uses.begin(), uses.end());
         if (!gds_inits.empty()) {
             declared.push_back(Stream::BufferUse(Stream::GdsBuffer(), 0, VK_WHOLE_SIZE, true));
-        }
-    }
-    if (v.info && Core::Vkb::Wet::Asked(v.info->pgm_hash)) [[unlikely]] { // (default off: the wetness pass's force step when no force can act)
-        boost::container::small_vector<u32, 16> offsets(buffer_infos.size(), 0);
-        for (u32 i = 0; i < offsets.size() && i < v.info->buffers.size(); ++i) offsets[i] = push.buf_offsets[i];
-        if (Core::Vkb::Wet::LeaveOut(args_buffer || indirect_address != 0 || !gds_inits.empty(), x, guest_of, buffer_infos, offsets)) {
-            return true;
         }
     }
     Core::SceneCapture::TapCopy tap; // (offline cave dataset, TLG_SCENE_CAPTURE: what the skinning read and wrote)
