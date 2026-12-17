@@ -7,7 +7,8 @@ int main() {
     int checks = 0, failed = 0;
     const auto check = [&](bool ok, const char* what) { ++checks; if (!ok) ++failed, std::printf("FAIL %s\n", what); };
     const Seen good{.captured = 12, .equal = 12, .changed = 900, .felt = {"image 0"}, .unfelt = {"image 4"}, .zero = {"buffer 2"}};
-    const auto is = [&](std::optional<u64> came, const Seen& s, Verdict v, const char* what) { const auto j = Judge(came, s); check(j.verdict == v && j.why.empty() == (v == Verdict::Validated), what); };
+    const std::vector<InFrame> two{{"frame 0", true, 6, 6, 6}, {"frame 1", true, 6, 6, 6}};
+    const auto is = [&](std::optional<u64> came, const Seen& s, Verdict v, const char* what) { const auto j = Judge(came, s, two); check(j.verdict == v && j.why.empty() == (v == Verdict::Validated), what); };
     const auto with = [&](auto&& f) { Seen s = good; f(s); return s; };
     is(12, good, Verdict::Validated, "all there, equal and sensitive: validated");
     is(0, {}, Verdict::Unavailable, "none came by: unavailable");
@@ -23,7 +24,13 @@ int main() {
     is(12, with([](Seen& s) { s.changed = 0; }), Verdict::Unavailable, "nothing changed: unavailable");
     is(12, with([](Seen& s) { s.felt.clear(); }), Verdict::Unavailable, "no control noticed: unavailable");
     is(12, with([](Seen& s) { s.felt.clear(), s.unfelt.clear(); }), Verdict::Unavailable, "no control possible: unavailable");
-    const auto v = Judge(12, good), gone = Judge(0, {}), bad = Judge(12, with([](Seen& s) { s.equal = 0, s.differ = 12; })), blind = Judge(12, with([](Seen& s) { s.felt.clear(); }));
+    const auto frames = [&](auto&& f, const char* what) { auto x = two; f(x); check(Judge(12, good, x).verdict == Verdict::Unavailable, what); };
+    frames([](auto& x) { x.clear(); }, "no frames: unavailable");
+    frames([](auto& x) { x[1].whole = false; }, "a frame not seen to its end: unavailable");
+    frames([](auto& x) { x[0].came = x[0].kept = x[0].equal = 12, x[1].came = x[1].kept = x[1].equal = 0; }, "all of them in one frame, none in the other: unavailable");
+    frames([](auto& x) { x[1].kept = x[1].equal = 5; }, "one missing in one frame: unavailable");
+    frames([](auto& x) { x[1].equal = 5; }, "one in one frame not run again: unavailable");
+    const auto v = Judge(12, good, two), gone = Judge(0, {}, two), bad = Judge(12, with([](Seen& s) { s.equal = 0, s.differ = 12; }), two), blind = Judge(12, with([](Seen& s) { s.felt.clear(); }), two);
     check(Whole({"a", "b"}, {{"a", v}, {"b", v}}) == Verdict::Validated, "all expected validated");
     check(Whole({"a", "b"}, {{"a", v}}) == Verdict::Unavailable, "an expected one that is not even mentioned");
     check(Whole({"a", "b"}, {{"a", v}, {"b", gone}}) == Verdict::Unavailable, "an expected one that never came");

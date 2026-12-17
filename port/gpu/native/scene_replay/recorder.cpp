@@ -240,6 +240,9 @@ struct Recorder::State {
     std::vector<u64> tapped_whole;       ///< (m) programs
     u64 whole{}, whole_missing{};        ///< (m)
     std::map<u64, u64> came;             ///< (m) every program ever asked for whole -> its dispatches that came by meanwhile, kept or not
+    struct Lit { std::optional<u64> number; bool seen_to_the_end{}; std::map<u64, u64> came; };
+    std::vector<Lit> lit;                ///< (m) the same frame by frame (FrameLit); what came by in front of the first or between two bursts is in `came` only
+    bool in_frame{}, no_more_whole{}, end_wanted{}; ///< (m) the last of `lit` is the current frame; TapWhole({}) was called; End was, and waits for that frame
     std::atomic<u64> tap_bytes{0};       ///< in copies on their way
     u64 taps{}, taps_left{};             ///< (m)
     void Fly(std::shared_ptr<Flight> f); ///< (m)
@@ -410,9 +413,26 @@ bool WholeOn() {
 void Recorder::TapWhole(std::span<const u64> programs) {
     if (!WholeOn()) return;
     const std::scoped_lock lock{s_->m};
+    s_->no_more_whole = programs.empty(); // (FrameLit ends it)
+    if (programs.empty()) return;
     s_->tapped_whole.assign(programs.begin(), programs.end());
     for (const u64 p : programs) s_->came.try_emplace(p);
     g_tapping.store(!(s_->tapped.empty() && s_->tapped_whole.empty()) && s_->frames != nullptr && !s_->ending, std::memory_order_release);
+}
+void Recorder::FrameLit(std::optional<u64> number) {
+    if (!WholeOn()) return;
+    const std::scoped_lock lock{s_->m};
+    State& s = *s_;
+    if (s.in_frame && !s.ending) s.lit.back().seen_to_the_end = true;
+    s.in_frame = false;
+    if (s.tapped_whole.empty() || s.ending) return;
+    if (s.no_more_whole && !number) {
+        s.tapped_whole.clear(), s.no_more_whole = false;
+        g_tapping.store(!s.tapped.empty() && s.frames != nullptr, std::memory_order_release);
+        if (s.end_wanted) s.ending = true, g_tapping.store(false, std::memory_order_release), s.wake.notify_one();
+        return;
+    }
+    s.lit.push_back({.number = number}), s.in_frame = true;
 }
 bool WantsWhole(u64 hash) {
     if (!WholeOn()) return false;
@@ -430,7 +450,10 @@ TapCopy TapDispatch(u64 hash, u32 x, u32 y, u32 z, bool async, std::span<const T
     Recorder::State& s = *Recorder::Instance().s_;
     const std::scoped_lock lock{s.m};
     if (s.ending || (rest == nullptr && std::find(s.tapped.begin(), s.tapped.end(), hash) == s.tapped.end())) return {};
-    if (rest != nullptr) ++s.came[hash]; // (before anything can go wrong with it)
+    if (rest != nullptr) { // (before anything can go wrong with it)
+        ++s.came[hash];
+        if (s.in_frame) ++s.lit.back().came[hash];
+    }
     auto f = std::make_shared<Flight>();
     f->dispatch = std::make_unique<Tapped>();
     Tapped& t = *f->dispatch;
@@ -466,7 +489,7 @@ TapCopy TapDispatch(u64 hash, u32 x, u32 y, u32 z, bool async, std::span<const T
         t.args = rest->args, t.args_at = rest->args_at, t.args_to = used = (used + 63) & ~u64{63};
         used += 64;
         t.rest = {{"samplers", std::move(samplers)}, {"push", std::vector<u32>(rest->push.begin(), rest->push.end())}, {"push_offsets", {rest->push_offsets_at, rest->push_offsets}}, {"module", rest->module},
-                  {"subgroup", rest->subgroup}, {"indirect", static_cast<bool>(rest->args)}};
+                  {"subgroup", rest->subgroup}, {"frame", s.in_frame ? json(s.lit.size() - 1) : json()}, {"indirect", static_cast<bool>(rest->args)}};
         ++s.whole, s.whole_missing += !t.missing.empty();
     }
     if (used == 0 || s.tap_bytes.load(std::memory_order_relaxed) + used > (u64{1536} << 20) || !f->host.Make(Core::Vkb::Device::Instance().GetAllocator(), used, render::gpu::HostBuffer::For::Reading)) {
@@ -534,8 +557,9 @@ void Recorder::State::WriteDispatch(Flight& f) {
 void Recorder::End(json about) {
     const std::scoped_lock lock{s_->m};
     if (s_->ending || s_->frames == nullptr) return;
-    g_tapping.store(false, std::memory_order_release);
-    s_->ending = true, s_->about = std::move(about);
+    s_->about = std::move(about);
+    if (!s_->tapped_whole.empty() && s_->in_frame) s_->no_more_whole = s_->end_wanted = true; // (FrameLit or, if no frame comes any more, Main)
+    else g_tapping.store(false, std::memory_order_release), s_->ending = true;
     if (!s_->thread) s_->thread = true, std::thread([s = s_] { s->Main(); }).detach();
     s_->wake.notify_one();
 }
@@ -545,7 +569,12 @@ void Recorder::State::Main() {
         std::shared_ptr<Flight> f;
         {
             std::unique_lock lock{m};
-            wake.wait(lock, [&] { return !flying.empty() || ending; });
+            const auto more = [&] { return !flying.empty() || ending; };
+            while (!more()) {
+                const bool waits = end_wanted;
+                if (!waits) wake.wait(lock, [&] { return more() || end_wanted; });
+                else if (!wake.wait_for(lock, std::chrono::seconds{5}, more)) ending = true, g_tapping.store(false, std::memory_order_release); // (the frame stays marked as not seen to its end)
+            }
             if (flying.empty()) break;
             f = flying.front();
         }
@@ -641,6 +670,13 @@ void Recorder::State::Close() {
     json came_by = json::object();
     for (const auto& [program, n] : came) came_by[fmt::format("{:016x}", program)] = n;
     j["whole_came_by"] = std::move(came_by);
+    json by_frame = json::array(); // ("whole": {"frame"} of a dispatch is the place in this list)
+    for (const Lit& f : lit) {
+        json in = json::object();
+        for (const auto& [program, n] : f.came) in[fmt::format("{:016x}", program)] = n;
+        by_frame.push_back({{"n", f.number ? json(*f.number) : json()}, {"seen_to_the_end", f.seen_to_the_end}, {"came_by", std::move(in)}});
+    }
+    j["whole_frames"] = std::move(by_frame);
     j["dispatches"] = {{"kept", taps}, {"left_out", taps_left}, {"whole", whole}, {"whole_missing_something", whole_missing}};
     if (dispatches != nullptr) std::fclose(dispatches), dispatches = nullptr;
     const bool good = pieces.Close();

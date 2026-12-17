@@ -29,6 +29,7 @@ int main(int, char** argv) {
     auto* recorder = Find<S::Recorder&()>(lib, "_ZN4Core12SceneCapture8Recorder8InstanceEv");
     auto* keep = Find<std::string(std::span<const u32>)>(lib, "_ZN4Core12SceneCapture10KeepModuleB5cxx11ESt4spanIKjLm18446744073709551615EE");
     auto* wants = Find<bool(u64)>(lib, "_ZN4Core12SceneCapture10WantsWholeEm");
+    auto* lit = Find<void(S::Recorder*, std::optional<u64>)>(lib, "_ZN4Core12SceneCapture8Recorder8FrameLitESt8optionalImE");
     auto* whole = Find<void(S::Recorder*, std::span<const u64>)>(lib, "_ZN4Core12SceneCapture8Recorder8TapWholeESt4spanIKmLm18446744073709551615EE");
     auto* tap = Find<S::TapCopy(u64, u32, u32, u32, bool, std::span<const S::TapBinding>, std::span<const vk::DescriptorBufferInfo>, const S::TapRest*)>(
         lib, "_ZN4Core12SceneCapture11TapDispatchEmjjjbSt4spanIKNS0_10TapBindingELm18446744073709551615EES1_IKN2vk20DescriptorBufferInfoELm18446744073709551615EEPKNS0_7TapRestE");
@@ -136,7 +137,9 @@ int main(int, char** argv) {
     // (as the game's dispatches: on its graphics queue)
     alignas(16) std::array<u8, 64> scope{};
     Find<void(void*, u32)>(lib, "_ZN4Core3Vkb10QueueScopeC1Ej")(scope.data(), 0);
+    // two captured frames, with one and two of them; the second ends only behind the recorder's End, as the last one of a launch does
     for (u32 n = 0; n < 3; ++n) {
+        if (n < 2) lit(&recorder(), n + 7);
         const bool indirect = n == 2;
         S::TapRest rest{.images = images, .samplers = samplers, .push = {reinterpret_cast<const u8*>(&push), sizeof push}, .push_offsets_at = 16, .push_offsets = 56, .module = module, .subgroup = 0, .args = indirect ? args.buffer : vk::Buffer{}, .args_at = 16};
         auto t = tap(Hash, (W + 7) / 8, (H + 7) / 8, 1, false, bindings, buffers, &rest);
@@ -156,8 +159,12 @@ int main(int, char** argv) {
         t.queued();
         port.Submit();
     }
+    whole(&recorder(), {});
     end(&recorder(), {{"scene", "none: the recorder's test"}});
     const std::string done = std::string{argv[4]} + "/dataset.json";
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    Check(!std::filesystem::exists(done), "the end waits for the last frame's light");
+    if (std::getenv("CUT") == nullptr) lit(&recorder(), std::nullopt); // (the next frame, which is not captured. CUT=1: it never comes)
     for (u32 i = 0; i < 3000 && !std::filesystem::exists(done); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     Check(keep(spv).empty(), "a program compiled after the end writes nothing");
@@ -173,6 +180,11 @@ int main(int, char** argv) {
         Check(std::memcmp(after.data(), own[n + 1].As<u8>(), W * H * 8) == 0 && before != after, "dispatch " + std::to_string(n) + ": its target behind it");
         Check(w.whole["images"][1]["parts"].size() == 9 && w.whole["images"][2]["depth"] == 5 && w.whole["images"][3]["parts"].size() == 2, "every mip, layer, slice and aspect");
     }
+    const bool cut = std::getenv("CUT") != nullptr;
+    const auto& frames = out.about["whole_frames"];
+    const auto frame = [&](u64 i, u64 number, u64 came, bool to_the_end) { return frames[i]["n"] == number && frames[i]["came_by"] == nlohmann::json{{"0000000000001234", came}} && frames[i]["seen_to_the_end"] == to_the_end; };
+    Check(frames.size() == 2 && frame(0, 7, 1, true) && frame(1, 8, 2, !cut), "and in which frame: " + frames.dump());
+    Check(out.whole[0].whole["frame"] == 0 && out.whole[1].whole["frame"] == 1 && out.whole[2].whole["frame"] == 1, "every dispatch names its frame");
     Check(out.about["whole_came_by"] == nlohmann::json{{"0000000000001234", 3}}, "how many came by is in the dataset");
     std::printf("%s recorder of whole dispatches: %u checks, %u failed\n", failed == 0 ? "PASS" : "FAIL", checks, failed), std::fflush(stdout);
     std::_Exit(failed == 0 ? 0 : 1);

@@ -17,6 +17,7 @@ struct Sum {
     coverage::Seen seen;
     u64 texels{}, texels_changed{}, texels_differ{}, bytes{}, bytes_changed{}, bytes_differ{}, idle{}, controlled{}, keeps{}, keeps_texels{};
     std::map<std::string, u64> refusals, modules; ///< module -> its dispatches run
+    std::map<u64, std::array<u64, 2>> in_frame;   ///< place in whole_frames -> kept, equal
 };
 } // namespace
 int main(int argc, char** argv) {
@@ -64,10 +65,13 @@ int main(int argc, char** argv) {
     for (const dataset::Dispatch& d : set.whole) {
         Sum& s = by[d.program];
         ++s.seen.captured;
+        const auto frame = d.whole.contains("frame") && d.whole["frame"].is_number() ? std::optional<u64>{d.whole["frame"].get<u64>()} : std::nullopt;
+        if (frame) ++s.in_frame[*frame][0];
         const auto o = again.Run(d);
         if (!o.refused.empty()) { ++s.seen.refused, ++s.refusals[o.refused]; continue; }
         const bool same = o.differ == 0 && o.bytes_differ == 0;
         ++(same ? s.seen.equal : s.seen.differ);
+        if (frame && same) ++s.in_frame[*frame][1];
         s.seen.changed += o.changed + o.bytes_changed, s.idle += o.changed + o.bytes_changed == 0;
         s.texels += o.texels, s.texels_changed += o.changed, s.texels_differ += o.differ, s.bytes += o.bytes, s.bytes_changed += o.bytes_changed, s.bytes_differ += o.bytes_differ;
         if (!same) std::printf("DIFFERS %s, order %" PRIu64 ": %" PRIu64 " of %" PRIu64 " texels, %" PRIu64 " of %" PRIu64 " bytes; first %s\n", d.program.c_str(), d.order, o.differ, o.texels, o.bytes_differ, o.bytes, o.first.c_str());
@@ -101,10 +105,17 @@ int main(int argc, char** argv) {
         // (felt once is felt: in another frame the same input may not have mattered)
         for (const auto& f : s.seen.felt) s.seen.unfelt.erase(f), s.seen.zero.erase(f);
         for (const auto& f : s.seen.unfelt) s.seen.zero.erase(f);
-        const auto& j = judged[program] = coverage::Judge(came, s.seen);
+        std::vector<coverage::InFrame> frames; // (the captured ones; what lies between two of them was kept too, and counts in the sums)
+        const auto none = dataset::json::array();
+        const auto& list = set.about.contains("whole_frames") ? set.about["whole_frames"] : none;
+        for (u64 i = 0; i < list.size(); ++i) if (const auto& f = list[i]; f["n"].is_number()) frames.push_back({"frame " + std::to_string(f["n"].get<u64>()), f["seen_to_the_end"], f["came_by"].value(program, 0ull), s.in_frame[i][0], s.in_frame[i][1]});
+        const auto& j = judged[program] = coverage::Judge(came, s.seen, frames);
         validated += wanted && j.verdict == coverage::Verdict::Validated;
         std::printf("%-11s %s (%s): came by %s, kept %" PRIu64 ", run again %" PRIu64 ", bit-equal %" PRIu64 "\n", j.verdict == coverage::Verdict::Validated ? "VALIDATED" : j.verdict == coverage::Verdict::Failed ? "FAILED" : "UNAVAILABLE",
                     program.c_str(), wanted ? expected[program].c_str() : "not one of the expected", came ? std::to_string(*came).c_str() : "unknown", s.seen.captured, s.seen.equal + s.seen.differ, s.seen.equal);
+        std::string row;
+        for (const auto& f : frames) row += (row.empty() ? "" : ", ") + f.frame.substr(6) + ": " + std::to_string(f.came) + "/" + std::to_string(f.kept) + "/" + std::to_string(f.equal) + (f.whole ? "" : " (cut off)");
+        std::printf("    by frame, came by/kept/bit-equal: %s\n", row.empty() ? "not recorded" : row.c_str());
         for (const auto& why : j.why) std::printf("    %s\n", why.c_str());
         for (const auto& [why, n] : s.refusals) std::printf("    refused %" PRIu64 " times: %s\n", n, why.c_str());
         if (s.seen.equal + s.seen.differ == 0) continue;

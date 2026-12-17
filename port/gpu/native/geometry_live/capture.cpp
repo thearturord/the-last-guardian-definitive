@@ -91,6 +91,7 @@ void NoteBatches(u64 view, u64 frame_view) {
 }
 void BeforeDepth(u64 rd, u64 frame_view) {
     g_drawing = Take(g_batched, &Shot::frame_view, frame_view);
+    Recorder::Instance().FrameLit(g_drawing != nullptr ? std::optional<u64>{g_drawing->frame->line["n"].get<u64>()} : std::nullopt);
     if (g_drawing == nullptr) return;
     Snapshot(*g_drawing, rd, "cleared");
     Open(g_drawing->depth);

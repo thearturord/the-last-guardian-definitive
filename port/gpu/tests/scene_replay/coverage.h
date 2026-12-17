@@ -14,13 +14,19 @@ struct Seen { ///< of one program
     u64 changed{};                                ///< texels and bytes its dispatches changed in the game: 0: nothing was there to be compared
     std::set<std::string> felt, unfelt, zero;     ///< its inputs, by name: made zeros the result differs; it does not; they were zeros already (no control)
 };
+struct InFrame { ///< one program in one frame
+    std::string frame;          ///< its name, for the reader
+    bool whole{};               ///< the recorder saw the frame to its end
+    u64 came{}, kept{}, equal{};
+};
 enum class Verdict : u8 { Validated, Failed, Unavailable };
 struct Judgement {
     Verdict verdict{};
     std::vector<std::string> why; ///< empty only for Validated
 };
 /// `came`: how many the recorder saw come by while it was asked for them; none: the capture does not say
-inline Judgement Judge(std::optional<u64> came, const Seen& s) {
+/// `frames`: the captured frames, each with what this program did in it; a frame is lit only when all of its dispatches are there, so a sum over frames says too little
+inline Judgement Judge(std::optional<u64> came, const Seen& s, const std::vector<InFrame>& frames) {
     Judgement j;
     const auto n = [](u64 v) { return std::to_string(v); };
     if (s.differ != 0) j.why.push_back(n(s.differ) + " of " + n(s.captured) + " differ");
@@ -34,6 +40,12 @@ inline Judgement Judge(std::optional<u64> came, const Seen& s) {
     if (s.captured != 0 && s.equal != 0) {
         if (s.changed == 0) j.why.push_back("its dispatches changed nothing: equal says nothing");
         if (s.felt.empty()) j.why.push_back(s.unfelt.empty() ? "no control: all its inputs were zeros already" : "no input made zeros was noticed: the comparison is not shown to see anything");
+    }
+    if (frames.empty()) j.why.push_back("the capture does not say what came by in which frame");
+    for (const InFrame& f : frames) {
+        if (!f.whole) j.why.push_back(f.frame + " was not seen to its end");
+        else if (f.came == 0) j.why.push_back(f.frame + " has none");
+        else if (f.kept != f.came || f.equal != f.came) j.why.push_back(f.frame + ": " + n(f.came) + " came by, " + n(f.kept) + " kept, " + n(f.equal) + " equal");
     }
     j.verdict = j.why.empty() ? Verdict::Validated : Verdict::Unavailable;
     return j;
