@@ -33,6 +33,7 @@ public:
     std::vector<Frame> frames; ///< the whole ones, in order
     std::vector<Frame> passes; ///< further passes of those frames ("pass" in their line), in order
     std::vector<std::string> given_up;
+    u64 twins{}; ///< textures found under the frame's other pass (Open)
     std::map<u64, std::string> memory; ///< every change of the whole memory, the given-up frames' too, by Order: each builds on those before
     std::vector<Dispatch> dispatches;
     PieceReader pieces;
@@ -64,6 +65,19 @@ public:
             j.erase("device");
             x.line = std::move(j);
             (x.line.contains("pass") ? passes : frames).push_back(std::move(x));
+        }
+        // (two passes of a frame may be written in the other order than they asked: a texture one of them only names as kept is then under the other, the same content by the
+        // device's own label - id, stamp and handle, and watched for writes. Nothing else is taken: without such a twin it stays missing.)
+        for (Frame& x : passes) {
+            const auto f = std::find_if(frames.begin(), frames.end(), [&](const Frame& y) { return y.Number() == x.Number(); });
+            if (f == frames.end()) continue;
+            for (auto& [view, t] : x.textures) {
+                const auto twin = f->textures.find(view);
+                if (t.piece.valid() || twin == f->textures.end() || !twin->second.piece.valid()) continue;
+                const TextureCopy& o = twin->second;
+                if (!t.watchable || !o.watchable || t.id != o.id || t.stamp != o.stamp || t.handle != o.handle) continue;
+                t = o, t.kept = true, ++twins;
+            }
         }
         for (auto* list : {&frames, &passes}) std::sort(list->begin(), list->end(), [](const Frame& p, const Frame& q) { return p.Number() < q.Number(); });
         std::ifstream d{folder + "/dispatches.jsonl"};

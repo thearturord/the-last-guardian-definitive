@@ -158,6 +158,8 @@ struct Probes {
 struct OwnState {
     std::mutex m; ///< the inputs' states, the material list, the refusals
     std::array<Input, 4> inputs;
+    std::array<u64, 4> records{}; ///< the frame's view records this light was published under last (LightOf: whoever has one, its pass is this light's)
+    u32 next_record{};
     u64 serial{0};
     std::shared_ptr<const std::vector<u64>> known_materials; ///< of the last plan: their values are copied with the frame
     std::shared_ptr<const Drawable> drawable;                ///< of the last plan
@@ -226,7 +228,8 @@ std::atomic<u32> g_parts{[] { const char* e = std::getenv("TLG_SHADOW_PARTS"); r
 std::atomic<u32> g_faults{[] { const char* e = std::getenv("TLG_SHADOW_FAULT"); return e != nullptr ? static_cast<u32>(std::strtoul(e, nullptr, 10)) : 0u; }()};
 bool Fault(u32 bit) {
     static std::array<std::atomic<u32>, 4> n{};
-    return (g_faults.load(std::memory_order_relaxed) & bit) != 0 && n[static_cast<std::size_t>(std::countr_zero(bit))].fetch_add(1, std::memory_order_relaxed) % (bit == 8 ? 64 : 16) == 7;
+    const u32 now = g_faults.load(std::memory_order_relaxed), every = (now & 16) != 0 ? 3 : bit == 8 ? 64 : 16;
+    return (now & bit) != 0 && n[static_cast<std::size_t>(std::countr_zero(bit))].fetch_add(1, std::memory_order_relaxed) % every == std::min(7u, every - 1);
 }
 using render::StreakToTake; ///< views drawn in a row before the game stops preparing them
 /// The passes timed on the GPU. Ours with the layer: first what the layer takes, then the rest
@@ -775,7 +778,9 @@ std::string Submit(OwnState& s, const Input& in, const PassIn& pass, const PassV
     MakeTimer(s);
     job->slot = {target.image, target.view, vk::ImageLayout::eGeneral}, job->slot_place = {slot.image, slot.range.baseMipLevel, slot.range.baseArrayLayer};
     job->layout = s.gpu_objects.Layout(), job->sampler = vk::Sampler{now.sampler}, job->alignment = device.StorageMinAlignment(), job->serial = in.serial, job->label = in.label, job->control = pass.leave_one_out;
-    if (pass.leave_one_out) { // (the largest section, wherever it is)
+    // (the control: the largest section. The second light's largest one stands behind others and its absence shows nowhere: there the four largest, of which the second and
+    // the fourth are seen by some 290,000 and 390,000 texels in the cave - tests/scene_replay --light 2 --pieces, dataset two1)
+    for (u32 n = pass.leave_one_out ? (&s == &S(0) ? 1 : 4) : 0; n != 0; --n) {
         const auto largest = [](std::vector<Command>& c) {
             auto best = c.end();
             for (auto it = c.begin(); it != c.end(); ++it) {
@@ -908,6 +913,13 @@ std::optional<u32> LightOf(u64 frame_view) {
         const std::scoped_lock lock{s.m};
         if (std::any_of(s.inputs.begin(), s.inputs.end(), [&](const Input& i) { return i.state == Input::State::Published && i.frame_view == frame_view; })) return light;
     }
+    // (a frame whose plan was refused is not published any more, and its pass is the light's all the same: the first pass of a light shows the values without which
+    // no plan is made. Launch two1: the second light was never attempted)
+    for (u32 light = 0; light < MostLights; ++light) {
+        OwnState& s = S(light);
+        const std::scoped_lock lock{s.m};
+        if (frame_view != 0 && std::find(s.records.begin(), s.records.end(), frame_view) != s.records.end()) return light;
+    }
     return std::nullopt;
 }
 bool Owns(u64 frame_view) {
@@ -962,6 +974,12 @@ bool Publish(u64 scene, u64 view, u64 frame_view, bool taken) {
         return false;
     }
     OwnState& s = S(*light);
+    for (u32 other = 0; other < MostLights; ++other) { // (whose view this record is from now on)
+        OwnState& o = S(other);
+        const std::scoped_lock lock{o.m};
+        if (const auto it = std::find(o.records.begin(), o.records.end(), frame_view); other != *light && it != o.records.end()) *it = 0;
+        else if (other == *light && it == o.records.end()) o.records[o.next_record++ % o.records.size()] = frame_view;
+    }
     Input* in = nullptr;
     std::shared_ptr<const std::vector<u64>> known;
     {

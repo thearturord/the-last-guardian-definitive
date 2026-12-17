@@ -2,7 +2,7 @@
 // The spotlight shadow of every captured frame, made again without the game: the capture's memory at its own addresses -> the same readers -> facts -> scene ->
 // plan -> commands -> picture on this machine's device. Each step is held against what the running game had. A read of memory the capture lacks ends the frame
 // with the address; nothing is made up. Output: one line per check that says something, then totals; two runs print the same.
-//   replay DATASET [--cpu] [--frames A-B] [--json FILE] [--pairing] [--explain FRAME] [--late FRAME]
+//   replay DATASET [--cpu] [--frames A-B] [--json FILE] [--pairing] [--explain FRAME] [--late FRAME] [--light 2] [--pieces]
 #include <cmath>
 #include <set>
 #include "content.h"
@@ -493,12 +493,14 @@ int main(int argc, char** argv) {
     std::string out;
     bool pairing = false, second = false;
     std::optional<u64> explain, late;
+    bool pieces = false; // (which of the largest pieces the light sees)
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--cpu") pick = headless::Pick::Cpu;
         else if (a == "--frames" && i + 1 < argc) (void)std::sscanf(argv[++i], "%llu-%llu", reinterpret_cast<unsigned long long*>(&first), reinterpret_cast<unsigned long long*>(&last));
         else if (a == "--light" && i + 1 < argc) second = std::string_view{argv[++i]} == "2";
         else if (a == "--pairing") pairing = true;
+        else if (a == "--pieces") pieces = true;
         else if (a == "--late" && i + 1 < argc) late = std::strtoull(argv[++i], nullptr, 0);
         else if (a == "--explain" && i + 1 < argc) explain = std::strtoull(argv[++i], nullptr, 0);
         else if (a == "--json" && i + 1 < argc) out = argv[++i];
@@ -674,12 +676,24 @@ int main(int argc, char** argv) {
         // controls, once a burst: each must show
         if (const std::size_t b = f.line["burst"]; b != burst && !picture.empty()) {
             burst = b;
-            const Packet& most = *std::max_element(fresh.schedule->pass.packets.begin(), fresh.schedule->pass.packets.end(), [](const Packet& x, const Packet& y) { return x.index_count < y.index_count; });
-            ViewFacts less = v;
-            less.objects.erase(less.objects.begin() + static_cast<std::ptrdiff_t>(fresh.scene->ObjectOf(most.instance)));
-            OfflineView without;
-            const std::string no = without.Make(less);
-            const auto hole = no.empty() ? device.Draw(set, f, without, *without.scene, why) : std::vector<float>{};
+            // the largest piece the light sees at all: the one whose absence changes our own picture (the second light's largest one stands behind others). What is
+            // checked below is that the comparison with the game's picture notices it
+            std::vector<const Packet*> by_size;
+            for (const Packet& p : fresh.schedule->pass.packets) by_size.push_back(&p);
+            std::stable_sort(by_size.begin(), by_size.end(), [](const Packet* x, const Packet* y) { return x->index_count > y->index_count; });
+            const Packet* seen_one = by_size.front();
+            std::vector<float> hole;
+            for (std::size_t i = 0, found = 0; i < std::min<std::size_t>(by_size.size(), 60) && found < (pieces ? 60u : 1u); ++i) {
+                ViewFacts less = v;
+                less.objects.erase(less.objects.begin() + static_cast<std::ptrdiff_t>(fresh.scene->ObjectOf(by_size[i]->instance)));
+                OfflineView without;
+                if (!without.Make(less).empty()) continue;
+                auto h = device.Draw(set, f, without, *without.scene, why);
+                const u64 n = h.empty() ? 0 : CompareDepth(h, picture, N, 1.f).differing;
+                if (pieces) std::printf("  piece %zu: %u indices, its object's absence changes %llu texels\n", i, by_size[i]->index_count, static_cast<unsigned long long>(n));
+                if (n != 0 && found++ == 0) seen_one = by_size[i], hole = std::move(h), std::printf("%s: the controls use piece %zu by size, object of %llu texels\n", at.c_str(), i, static_cast<unsigned long long>(n));
+            }
+            const Packet& most = *seen_one;
             g_totals.Check("control: one object less shows", !hole.empty() && CompareDepth(hole, reference, N, 1.f).differing != 0, at);
             const auto moved = device.Draw(set, f, fresh, *fresh.scene, why, std::pair{most.vertex_buffer, std::function<void(std::vector<u8>&)>{[](std::vector<u8>& b2) {
                                                                                  for (std::size_t i = 0; i + 32 <= b2.size(); i += 32) { float x; std::memcpy(&x, &b2[i], 4), x += 0.01f, std::memcpy(&b2[i], &x, 4); }
