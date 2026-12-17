@@ -2,7 +2,7 @@
 // The spotlight shadow of every captured frame, made again without the game: the capture's memory at its own addresses -> the same readers -> facts -> scene ->
 // plan -> commands -> picture on this machine's device. Each step is held against what the running game had. A read of memory the capture lacks ends the frame
 // with the address; nothing is made up. Output: one line per check that says something, then totals; two runs print the same.
-//   replay DATASET [--cpu] [--frames A-B] [--json FILE] [--pairing] [--explain FRAME] [--late FRAME] [--light 2] [--pieces] [--texel X,Y] [--probes RUNS]
+//   replay DATASET [--cpu] [--frames A-B] [--json FILE] [--pairing] [--explain FRAME] [--late FRAME [--from FRAME]] [--light 2] [--pieces] [--texel X,Y] [--probes RUNS]
 #include <cmath>
 #include <set>
 #include "content.h"
@@ -270,6 +270,40 @@ Mixed MixedVersions(const dataset::Set& set, const dataset::Frame& f, const View
     out.in_order = out.late != 0 && std::all_of(edge.begin(), edge.end(), [](const auto& e) { return e.second[0] < e.second[1]; });
     return out;
 }
+/// Meshes made of pieces: their matrices stand in one buffer that is written in place every frame. Does the game's picture have some pieces as they were in frame g? Each piece of
+/// f's that brings the picture nearer takes g's matrix and keeps it. `left` 0: the picture is exactly f with those pieces of g
+struct Pieces { u64 before{~0ull}, left{~0ull}; std::string taken; };
+Pieces PiecesOf(const dataset::Set& set, const dataset::Frame& f, const dataset::Frame& g, const OfflineView& whole, std::span<const float> game, Device& device) {
+    Pieces out;
+    std::string why;
+    const auto left = [&](const Change& c) {
+        const auto p = device.Draw(set, f, whole, *whole.scene, why, c);
+        return p.empty() ? ~0ull : CompareDepth(p, game, N, 1.f).differing;
+    };
+    out.before = out.left = left({});
+    std::set<Key> tried;
+    for (const Packet& p : whole.schedule->pass.packets) {
+        const Key k = p.packed_matrices;
+        if (!k.valid() || !tried.insert(k).second) continue;
+        const BufferFact& b = whole.scene->buffers.at(k);
+        const auto a = f.buffers.find({b.address, b.bytes}), c = g.buffers.find({b.address, b.bytes});
+        if (a == f.buffers.end() || c == g.buffers.end() || a->second.piece == c->second.piece) continue;
+        const auto other = set.Bytes(c->second.piece);
+        std::vector<u8> mixed = set.Bytes(a->second.piece);
+        // runs of neighbours too: links that stand over the same texels bring the picture nearer only together
+        for (bool better = out.left != 0; better && out.left != 0;) {
+            better = false;
+            for (const std::size_t run : {1, 2, 3, 4, 6, 8}) for (std::size_t m = 0; out.left != 0 && (m + run) * 48 <= mixed.size(); ++m) {
+                if (std::memcmp(mixed.data() + m * 48, other.data() + m * 48, run * 48) == 0) continue;
+                auto t = mixed;
+                std::memcpy(t.data() + m * 48, other.data() + m * 48, run * 48);
+                const u64 n = left(Change{std::pair{k, std::function<void(std::vector<u8>&)>{[&](std::vector<u8>& to) { to = t; }}}});
+                if (n < out.left) better = true, out.left = n, mixed = std::move(t), out.taken += " " + Hex(b.address) + "[" + std::to_string(m) + (run > 1 ? ".." + std::to_string(m + run - 1) : "") + "]";
+            }
+        }
+    }
+    return out;
+}
 /// A picture that is not the game's: which packets, each drawn alone, own the differing texels, here and in the game
 void Explain(const dataset::Set& set, const dataset::Frame& f, replay::Mapped& memory, Device& device) {
     const Read r = ReadFrame(set, f, memory);
@@ -300,6 +334,8 @@ void Explain(const dataset::Set& set, const dataset::Frame& f, replay::Mapped& m
         if (!(why = w.Make(v)).empty()) continue;
         const auto with = device.Draw(set, f, w, *w.scene, why);
         std::printf("  with the values of frame %llu in %llu materials (%s ): %llu texels differ\n", static_cast<unsigned long long>(g.Number()), static_cast<unsigned long long>(changed), which.c_str(), static_cast<unsigned long long>(CompareDepth(with, game, N, 1.f).differing));
+        const Pieces pieces = PiecesOf(set, f, g, whole, game, device);
+        std::printf("  with single pieces as in frame %llu: %llu -> %llu texels differ,%s\n", static_cast<unsigned long long>(g.Number()), static_cast<unsigned long long>(pieces.before), static_cast<unsigned long long>(pieces.left), pieces.taken.empty() ? " none of them" : pieces.taken.c_str());
         // one by one: a material whose neighbour value brings the picture nearer keeps it
         if (g.Number() == f.Number() + 1 || g.Number() + 1 == f.Number()) {
             ViewFacts best = r.facts;
@@ -343,6 +379,30 @@ void Explain(const dataset::Set& set, const dataset::Frame& f, replay::Mapped& m
     std::printf("  of the differing texels %lld are some packet's here, %lld are some packet's in the game\n", static_cast<long long>(std::count(here.begin(), here.end(), true)), static_cast<long long>(std::count(there.begin(), there.end(), true)));
 }
 
+/// Can PiecesOf tell? A picture with pieces 4 to 8 of every such mesh taken from the next frame on purpose must be found again, and the frame's own picture must need none
+void PiecesControl(const dataset::Set& set, const dataset::Frame& f, const dataset::Frame& g, replay::Mapped& memory, Device& device) {
+    const Read r = ReadFrame(set, f, memory);
+    OfflineView whole;
+    std::string why;
+    if (r.missing || !whole.Make(r.facts).empty()) return;
+    const auto own = device.Draw(set, f, whole, *whole.scene, why);
+    for (const Packet& p : whole.schedule->pass.packets) {
+        const Key k = p.packed_matrices;
+        if (!k.valid()) continue;
+        const BufferFact& b = whole.scene->buffers.at(k);
+        const auto a = f.buffers.find({b.address, b.bytes}), c = g.buffers.find({b.address, b.bytes});
+        if (b.bytes < 9 * 48 || a == f.buffers.end() || c == g.buffers.end() || a->second.piece == c->second.piece) continue;
+        const auto mixed = device.Draw(set, f, whole, *whole.scene, why, Change{std::pair{k, std::function<void(std::vector<u8>&)>{[&](std::vector<u8>& to) {
+            const auto other = set.Bytes(c->second.piece);
+            std::memcpy(to.data() + 4 * 48, other.data() + 4 * 48, 5 * 48);
+        }}}});
+        const Pieces found = PiecesOf(set, f, g, whole, mixed, device), none = PiecesOf(set, f, g, whole, own, device);
+        std::printf("%s, pieces 4 to 8 of %s as in frame %llu on purpose: %llu texels, then %llu with%s\n", At(f).c_str(), Hex(b.address).c_str(), static_cast<unsigned long long>(g.Number()), static_cast<unsigned long long>(found.before), static_cast<unsigned long long>(found.left), found.taken.c_str());
+        g_totals.Check("control: pieces mixed on purpose are found again, exactly", found.before != 0 && found.left == 0 && found.before != ~0ull, At(f));
+        g_totals.Check("control: the frame's own picture needs no other piece", none.before == 0 && none.taken.empty(), At(f));
+        return;
+    }
+}
 /// What one input taken from the next frame does to this frame's picture: one line per animated material and per posed buffer (to recognise a difference seen live)
 void Late(const dataset::Set& set, const dataset::Frame& f, const dataset::Frame& g, replay::Mapped& memory, Device& device) {
     const Read r = ReadFrame(set, f, memory), next = ReadFrame(set, g, memory);
@@ -364,13 +424,21 @@ void Late(const dataset::Set& set, const dataset::Frame& f, const dataset::Frame
         OfflineView x;
         if (x.Make(v).empty()) say("material " + Hex(id), device.Draw(set, f, x, *x.scene, why));
     }
-    std::set<Key> tried;
+    std::set<Key> tried; // (every buffer whose contents are others in the next frame: poses, and the matrices of meshes made of pieces, which are written in place)
     for (const Packet& p : whole.schedule->pass.packets) {
-        if (!p.posed || !tried.insert(p.vertex_buffer).second) continue;
-        const BufferFact& b = whole.scene->buffers.at(p.vertex_buffer);
-        const auto a = f.buffers.find({b.address, b.bytes}), c = g.buffers.find({b.address, b.bytes});
-        if (a == f.buffers.end() || c == g.buffers.end() || a->second.piece == c->second.piece) continue;
-        say("pose of " + Hex(r.facts.objects[whole.scene->ObjectOf(p.instance)].id), device.Draw(set, f, whole, *whole.scene, why, Change{std::pair{p.vertex_buffer, std::function<void(std::vector<u8>&)>{[&](std::vector<u8>& to) { to = set.Bytes(c->second.piece); }}}}));
+        for (const auto& [what, k] : {std::pair{"pose", p.vertex_buffer}, {"matrices", p.packed_matrices}, {"ids", p.packed_ids}, {"cell table", p.cell_table}, {"records", p.records}}) {
+            if (!k.valid() || !tried.insert(k).second) continue;
+            const BufferFact& b = whole.scene->buffers.at(k);
+            const auto a = f.buffers.find({b.address, b.bytes}), c = g.buffers.find({b.address, b.bytes});
+            if (a == f.buffers.end() || c == g.buffers.end() || a->second.piece == c->second.piece) continue;
+            if (k == p.packed_matrices) for (std::size_t m = 0, all = b.bytes / 48; m < all; ++m) { // (one piece alone: a write that was only partly there)
+                say("  matrix " + std::to_string(m) + " of " + std::to_string(all) + " of " + Hex(r.facts.objects[whole.scene->ObjectOf(p.instance)].id), device.Draw(set, f, whole, *whole.scene, why, Change{std::pair{k, std::function<void(std::vector<u8>&)>{[&, m](std::vector<u8>& to) {
+                    const auto other = set.Bytes(c->second.piece);
+                    std::memcpy(to.data() + m * 48, other.data() + m * 48, 48);
+                }}}}));
+            }
+            say(std::string(what) + " of " + Hex(r.facts.objects[whole.scene->ObjectOf(p.instance)].id), device.Draw(set, f, whole, *whole.scene, why, Change{std::pair{k, std::function<void(std::vector<u8>&)>{[&](std::vector<u8>& to) { to = set.Bytes(c->second.piece); }}}}));
+        }
     }
 }
 
@@ -500,10 +568,11 @@ int main(int argc, char** argv) {
     u64 first = 0, last = ~0ull;
     std::string out;
     bool pairing = false, second = false;
-    std::optional<u64> explain, late;
+    std::optional<u64> explain, late, from; // (from: the frame the late input comes from, when it is not the next)
     u32 probe_runs = 0; // (the culling's own measurement, this often, against the pictures)
     bool texel = false; // (what lies behind one texel of the slot, layer by layer)
     std::array<u32, 2> texel_at{};
+    u64 object = 0; // (one object's movement: its transform at each moment, the game's draw of it, whether the live check can see it)
     bool pieces = false; // (which of the largest pieces the light sees)
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -512,9 +581,11 @@ int main(int argc, char** argv) {
         else if (a == "--light" && i + 1 < argc) second = std::string_view{argv[++i]} == "2";
         else if (a == "--pairing") pairing = true;
         else if (a == "--pieces") pieces = true;
+        else if (a == "--object" && i + 1 < argc) object = std::strtoull(argv[++i], nullptr, 0);
         else if (a == "--probes" && i + 1 < argc) probe_runs = static_cast<u32>(std::strtoul(argv[++i], nullptr, 0));
         else if (a == "--texel" && i + 1 < argc) texel = std::sscanf(argv[++i], "%u,%u", &texel_at[0], &texel_at[1]) == 2;
         else if (a == "--late" && i + 1 < argc) late = std::strtoull(argv[++i], nullptr, 0);
+        else if (a == "--from" && i + 1 < argc) from = std::strtoull(argv[++i], nullptr, 0);
         else if (a == "--explain" && i + 1 < argc) explain = std::strtoull(argv[++i], nullptr, 0);
         else if (a == "--json" && i + 1 < argc) out = argv[++i];
     }
@@ -552,9 +623,11 @@ int main(int argc, char** argv) {
     device.Open(pick);
     if (late) {
         for (std::size_t i = 0; i + 1 < set.frames.size(); ++i) if (set.frames[i].Number() == *late) Late(set, set.frames[i], set.frames[i + 1], memory, device);
+        if (from) for (const dataset::Frame& f : set.frames) for (const dataset::Frame& g : set.frames) if (f.Number() == *late && g.Number() == *from) Late(set, f, g, memory, device);
         std::fflush(stdout), std::_Exit(0);
     }
     if (explain) {
+        for (std::size_t i = 0; i + 1 < set.frames.size(); ++i) if (set.frames[i].Number() == *explain) PiecesControl(set, set.frames[i], set.frames[i + 1], memory, device);
         for (const dataset::Frame& f : set.frames) if (f.Number() == *explain) Explain(set, f, memory, device);
         std::fflush(stdout), std::_Exit(0);
     }
@@ -599,6 +672,26 @@ int main(int argc, char** argv) {
         const ViewFacts& v = r.facts;
         const auto same_facts = CompareTexts(FactsText(v), set.Text(f, "facts"));
         g_totals.Check("facts as the running game had them", same_facts.same, at + " line " + std::to_string(same_facts.line) + "\n  here " + same_facts.ours.substr(0, 300) + "\n  game " + same_facts.theirs.substr(0, 300));
+        if (object != 0) {
+            const auto show = [&](const char* when) {
+                memory.Clear();
+                if (const std::string why = memory.Put(set.Moment(f, when), set.pieces); !why.empty()) return std::printf("FAIL %s\n", why.c_str()), void();
+                std::array<float, 16> w{};
+                u32 listed = 0, length = 0, there = 0;
+                const bool known = !memory.Guarded([&] { w = Core::ShadowLive::ReadObject(object).world; });
+                const bool lists = !memory.Guarded([&] {
+                    using Core::NativeGuest::R;
+                    const u64 view = f.line["frame_view"], list = R<u64>(view + 0x478);
+                    length = R<u32>(view + 0x480);
+                    for (u32 i = 0; i < std::min(length, 16384u); ++i) listed += R<u64>(R<u64>(list + 8ull * i) + 0x70) == object, ++there;
+                });
+                std::printf("  %-7s world %s", when, known ? "" : "not recorded");
+                if (known) for (std::size_t i = 0; i < 16; ++i) std::printf("%.5f ", double(w[i]));
+                std::printf("| main list %s: %u entries, %u of them it\n", lists ? "read" : "not recorded whole", length, listed);
+            };
+            std::printf("%s object %s\n", at.c_str(), Hex(object).c_str());
+            for (const char* when : {"cull", "batches", "pass"}) show(when);
+        }
         // plan and commands: from nothing, and over the scene kept from frame to frame
         OfflineView fresh, over;
         const std::string refused = fresh.Make(v);
@@ -662,6 +755,28 @@ int main(int argc, char** argv) {
                 g_totals.Check("the picture is the game's, bit for bit, or an exact mix of two versions", is, at + ": " + std::to_string(diff.differing) + " texels differ (largest " + std::to_string(diff.max_abs) + "), " + std::to_string(m.left) + " with the next frame's values in the draws they help");
                 if (is) ++mixes, std::printf("%s: %llu texels are not the game's: its pass read a material while it was replaced, %llu of its later draws used the next frame's values. With just these drawn so: 0 differ\n", at.c_str(), static_cast<unsigned long long>(diff.differing), static_cast<unsigned long long>(m.late));
             }
+        }
+        if (object != 0) {
+            for (const Packet& p : fresh.schedule->pass.packets) {
+                const ObjectFact& o = v.objects[fresh.scene->ObjectOf(p.instance)];
+                if (o.id != object) continue;
+                const auto& b = fresh.scene->buffers.at(p.vertex_buffer);
+                const auto copy = f.buffers.find({b.address, b.bytes});
+                std::printf("  drawn: vertices %s + %llu (stride %u, base %d, piece %s), indices %u at %u, source %u, posed %d, box %.4f %.4f %.4f .. %.4f %.4f %.4f, clip", Hex(b.address).c_str(), static_cast<unsigned long long>(b.bytes), p.vertex_stride, p.base_vertex,
+                            copy != f.buffers.end() ? Hex(std::hash<std::string>{}(std::string(reinterpret_cast<const char*>(&copy->second.piece), sizeof copy->second.piece))).c_str() : "none", p.index_count, p.first_index, static_cast<u32>(p.source), int(p.posed),
+                            double(o.box[0]), double(o.box[1]), double(o.box[2]), double(o.box[4]), double(o.box[5]), double(o.box[6]));
+                for (const float m : p.clip_from_object) std::printf(" %.6f", double(m));
+                std::printf("\n");
+                for (const auto& [what, k] : {std::pair{"packed ids", p.packed_ids}, {"packed matrices", p.packed_matrices}, {"cell ids", p.cell_ids}, {"cell table", p.cell_table}, {"blend weights", p.blend_weights}, {"indices", p.index_buffer}}) {
+                    if (!k.valid()) continue;
+                    const auto& x = fresh.scene->buffers.at(k);
+                    const auto c = f.buffers.find({x.address, x.bytes});
+                    std::printf("  %s %s + %llu", what, Hex(x.address).c_str(), static_cast<unsigned long long>(x.bytes));
+                    if (c != f.buffers.end()) std::printf(", stamp %llu, handle %llu, piece %016llx", static_cast<unsigned long long>(c->second.stamp), static_cast<unsigned long long>(c->second.handle), static_cast<unsigned long long>(*reinterpret_cast<const u64*>(&c->second.piece)));
+                    std::printf("\n");
+                }
+            }
+            for (const json& d : game_draws) if (d[0] == object) std::printf("  the game draws it: %s\n", d.dump().substr(0, 400).c_str());
         }
         if (texel && !picture.empty() && texel_at[0] < N && texel_at[1] < N) {
             const std::size_t k = std::size_t{texel_at[1]} * N + texel_at[0];
