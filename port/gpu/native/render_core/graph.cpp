@@ -5,7 +5,7 @@
 
 namespace render {
 const char* StageName(Stage s) {
-    static constexpr const char* n[] = {"index", "vertex", "depth", "indirect", "pixel", "color", "compute"};
+    static constexpr const char* n[] = {"index", "vertex", "depth", "indirect", "pixel", "color", "compute", "copy"};
     return static_cast<std::size_t>(s) < std::size(n) ? n[static_cast<std::size_t>(s)] : "?";
 }
 namespace {

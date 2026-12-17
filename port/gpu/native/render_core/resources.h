@@ -23,6 +23,7 @@ struct ResourceState {
     u32 writer{};                          ///< the graph node that writes this version (0: written before this frame's graph)
     bool image{};
     Provenance provenance{Provenance::Unknown};
+    u32 mips{}, layers{}; ///< an image's extent (0: not said; then "all of it" is only covered by a write of "all of it")
 };
 /// A frame's resource facts, sealed with the same stamp as the scene snapshot
 class ResourceTable {

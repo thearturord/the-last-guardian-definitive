@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// plan_cases: frames for the planner (the cave's lighting chain, random ones) and a judge that shares no code with it: what is touched as a set of cells, what a barrier does as a
+// walk over the recorded steps.
+#pragma once
+#include <algorithm>
+#include <cstdio>
+#include <map>
+#include <random>
+#include <set>
+#include <string>
+#include "render_core/frame_plan.h"
+
+namespace cases {
+using namespace render;
+inline constexpr u64 Unit = 256;
+struct Thing {
+    Key key{};
+    std::string name;
+    bool image{}, depth{};
+    u64 allocation{}, base{}, units{4}; ///< in Unit bytes
+    u32 mips{1}, layers{1};
+    bool filled{true}; ///< it holds something before the frame
+};
+struct Case { ///< a frame to be planned
+    std::vector<Thing> things;
+    std::vector<PassDecl> passes;
+    ResourceTable table{FrameStamp{1, 1, 1}};
+    Thing& Add(Thing t) {
+        t.key = {1, static_cast<u32>(things.size()) + 1, 1, Kind::Resource};
+        if (t.allocation == 0) t.allocation = 1000 + t.key.index;
+        table.Set({.resource = t.key, .content = t.filled ? 1ull : 0ull, .storage = 1, .lease = std::make_shared<Backing>(Backing{t.allocation, t.base * Unit, t.units * Unit, 1}), .image = t.image, .provenance = t.filled ? Provenance::Fixture : Provenance::Unknown, .mips = t.image ? t.mips : 0, .layers = t.image ? t.layers : 0});
+        things.push_back(std::move(t));
+        return things.back();
+    }
+    [[nodiscard]] const Thing& Of(const Key& k) const { return things[k.index - 1]; }
+};
+/// The lighting stage of the cave, as declared in the live trace barr2_20 (native plan/native-lighting-and-graph.md §3)
+inline Case Cave() {
+    Case f;
+    enum { Pose, Atlas, Depth, G0, G1, G2, Mask, Tiles, Args, Fog, Occlusion, Hdr, Final };
+    const auto image = [&](const char* n, bool depth = false, bool filled = false, u32 layers = 1) { f.Add({.name = n, .image = true, .depth = depth, .layers = layers, .filled = filled}); };
+    f.Add({.name = "pose", .filled = false}), image("shadow atlas", true, false, 4), image("depth", true), image("g0"), image("g1"), image("g2"), image("mask"), f.Add({.name = "tile lists", .filled = false}), f.Add({.name = "tile arguments", .filled = false});
+    image("fog volume"), image("occlusion"), image("scene colour"), image("picture");
+    const auto k = [&](int i) { return f.things[static_cast<std::size_t>(i)].key; };
+    const auto r = [&](int i, Stage s) { return PassUse{k(i), s, false, {}}; };
+    const auto w = [&](int i, Stage s) { return PassUse{k(i), s, true, {}}; };
+    const auto on = [&](int i, Stage s) { return PassUse{k(i), s, true, {}, true}; }; // (onto what is there. That the first lighting pass fills all of it is assumed here, not measured)
+    using enum Stage;
+    const auto slice = [&](u32 l) { return PassUse{k(Atlas), DepthTarget, true, {.layer = l, .layer_end = l + 1}}; };
+    f.passes = {{"skinning", {w(Pose, Compute)}}, {"shadow, first light", {r(Pose, Vertex), slice(0)}}, {"shadow, second light", {r(Pose, Vertex), slice(1)}}, {"shadow, the others", {r(Pose, Vertex), {k(Atlas), DepthTarget, true, {.layer = 2, .layer_end = 4}}}},
+                {"g-buffer", {r(Pose, Vertex), w(Depth, DepthTarget), w(G0, ColorTarget), w(G1, ColorTarget), w(G2, ColorTarget)}},
+                {"light mask", {r(Depth, Pixel), r(G0, Pixel), r(Atlas, Pixel), w(Mask, ColorTarget)}},
+                {"tile cull", {r(Depth, Compute), r(G1, Compute), w(Tiles, Compute), w(Args, Compute)}},
+                {.name = "fog volume", .uses = {r(Atlas, Compute), w(Fog, Compute)}, .beside = true},
+                {"deferred A", {r(Depth, Compute), r(G0, Compute), r(G1, Compute), r(G2, Compute), r(Mask, Compute), r(Tiles, Compute), w(Hdr, Compute)}},
+                {"deferred B", {r(Depth, Compute), r(G0, Compute), r(G1, Compute), r(G2, Compute), r(Mask, Compute), r(Tiles, Compute), r(Args, Indirect), on(Hdr, Compute)}},
+                {"deferred C", {r(Depth, Compute), r(G0, Compute), r(G1, Compute), r(G2, Compute), on(Hdr, Compute)}},
+                {"occlusion", {r(Depth, Compute), w(Occlusion, Compute)}},
+                {"forward", {r(Depth, DepthTarget), r(Mask, Pixel), r(Occlusion, Pixel), on(Hdr, ColorTarget)}},
+                {"fog on it", {r(Depth, Compute), r(Fog, Compute), on(Hdr, Compute)}},
+                {"post", {r(Hdr, Compute), w(Final, Compute)}}};
+    return f;
+}
+/// The memory of a use, piece by piece: mip and layer of an image, unit of an allocation
+inline std::set<std::pair<u64, u64>> Cells(const Case& f, const PassUse& u) {
+    std::set<std::pair<u64, u64>> c;
+    const Thing& t = f.Of(u.resource);
+    if (t.image) { for (u32 m = u.part.mip; m < std::min(u.part.mip_end, t.mips); ++m) for (u32 l = u.part.layer; l < std::min(u.part.layer_end, t.layers); ++l) c.insert({t.key.index, m * 16 + l}); }
+    else for (u64 b = u.part.begin / Unit; b < std::min((std::min(u.part.end, 64 * Unit) + Unit - 1) / Unit, t.units); ++b) c.insert({1000000 + t.allocation, t.base + b});
+    return c;
+}
+/// Two uses meet, cell by cell
+inline bool Meet(const Case& f, const PassUse& a, const PassUse& b) {
+    const Thing &s = f.Of(a.resource), &t = f.Of(b.resource);
+    if (s.key == t.key && s.image) {
+        for (u32 m = 0; m < s.mips; ++m) for (u32 l = 0; l < s.layers; ++l) {
+            const auto in = [&](const Part& p) { return m >= p.mip && m < p.mip_end && l >= p.layer && l < p.layer_end; };
+            if (in(a.part) && in(b.part)) return true;
+        }
+        return false;
+    }
+    if (s.allocation != t.allocation) return false;
+    for (u64 u = 0; u < 64; ++u) {
+        const auto in = [&](const Thing& x, const Part& p) { return u >= x.base && u < x.base + x.units && (x.image || ((u - x.base) * Unit < p.end && (u - x.base + 1) * Unit > p.begin)); };
+        if (in(s, a.part) && in(t, b.part)) return true;
+    }
+    return false;
+}
+struct Wild {
+    bool plain{};        ///< whole buffers, no shared memory, no unknown pass: what any planner can be told
+    u32 passes{20};
+    bool loose{};        ///< reads of anything, images in shared memory too: many of them are to be refused
+};
+/// A frame nobody thought of. Always a legal one: no read of nothing, no pass against itself
+inline Case Random(u32 seed, const Wild& o = {}) {
+    std::mt19937 rng{seed};
+    const auto roll = [&](u32 n) { return static_cast<u32>(rng() % n); };
+    Case f;
+    for (u32 i = 0, n = 4 + roll(10); i < n; ++i) {
+        Thing t{.name = "r" + std::to_string(i), .filled = roll(3) != 0};
+        t.image = roll(2) == 0;
+        if (t.image) t.depth = roll(3) == 0, t.mips = t.depth ? 1 : 1 + roll(3), t.layers = 1 + roll(3);
+        else if (!o.plain && roll(3) == 0) t.allocation = 7, t.base = roll(6), t.units = 1 + roll(5); // (windows over one piece of memory)
+        if (o.loose && t.image && roll(3) == 0) t.allocation = 7, t.base = roll(6), t.units = 1 + roll(5);
+        f.Add(std::move(t));
+    }
+    const u32 n = 3 + roll(o.passes);
+    std::set<std::pair<u64, u64>> made; // cells written in this frame
+    const auto cells = [&](const PassUse& u) { return Cells(f, u); };
+    for (u32 p = 0; p < n; ++p) {
+        PassDecl d{.name = "p" + std::to_string(p)};
+        if (!o.plain && roll(16) == 0) { d.unknown = true, f.passes.push_back(std::move(d)); continue; }
+        const bool compute = roll(2) == 0;
+        d.beside = compute && roll(2) == 0;
+        std::set<std::pair<u64, u64>> read, written;
+        for (u32 k = 0, m = 1 + roll(5); k < m; ++k) {
+            const Thing& t = f.things[roll(static_cast<u32>(f.things.size()))];
+            PassUse u{.resource = t.key, .write = roll(5) < 2};
+            u.keeps = u.write && roll(4) == 0;
+            if (t.image) {
+                if (!compute && u.write) u.stage = t.depth ? Stage::DepthTarget : Stage::ColorTarget;
+                else u.stage = compute ? Stage::Compute : t.depth && roll(2) == 0 ? Stage::DepthTarget : Stage::Pixel;
+                if (t.depth && compute) u.write = false;
+                if (roll(2) == 0 || u.stage == Stage::DepthTarget || u.stage == Stage::ColorTarget) u.part.mip = roll(t.mips), u.part.mip_end = u.part.mip + 1, u.part.layer = roll(t.layers), u.part.layer_end = u.part.layer + 1;
+                else u.part.mip_end = t.mips, u.part.layer_end = t.layers;
+            } else {
+                static constexpr Stage Reads[]{Stage::Vertex, Stage::Index, Stage::Indirect, Stage::Pixel};
+                if (!compute && u.write) continue;
+                u.stage = compute ? (!u.write && roll(4) == 0 ? Stage::Indirect : Stage::Compute) : Reads[roll(4)];
+                u.part = {0, t.units * Unit};
+                if (!o.plain && roll(2) == 0) u.part.begin = roll(static_cast<u32>(t.units)) * Unit, u.part.end = u.part.begin + (1 + roll(static_cast<u32>(t.units - u.part.begin / Unit))) * Unit;
+            }
+            const auto c = cells(u);
+            const auto any = [&](const std::set<std::pair<u64, u64>>& s) { return std::any_of(c.begin(), c.end(), [&](const auto& x) { return s.contains(x); }); };
+            if (any(written) || (u.write && any(read)) || (!o.loose && (!u.write || u.keeps) && !t.filled && !std::all_of(c.begin(), c.end(), [&](const auto& x) { return made.contains(x); }))) continue;
+            if (o.loose && std::any_of(d.uses.begin(), d.uses.end(), [&](const PassUse& x) { return (x.write || u.write) && Meet(f, x, u); })) continue;
+            (u.write ? written : read).insert(c.begin(), c.end());
+            d.uses.push_back(u);
+        }
+        if (d.uses.empty()) continue;
+        for (const PassUse& u : d.uses) if (u.write && !u.keeps) { const auto c = cells(u); made.insert(c.begin(), c.end()); }
+        f.passes.push_back(std::move(d));
+    }
+    return f;
+}
+
+/// Every read finds contents, forward through the frame, name by name: which mips and layers of each image, which units of each buffer hold something
+inline bool Contents(const Case& f) {
+    std::vector<std::set<u64>> holds(f.things.size());
+    const auto all = [](const Thing& t) { std::set<u64> c; if (t.image) { for (u32 m = 0; m < t.mips; ++m) for (u32 l = 0; l < t.layers; ++l) c.insert(m * 16 + l); } else for (u64 b = 0; b < t.units; ++b) c.insert(b); return c; };
+    const auto of = [&](const PassUse& u) { std::set<u64> c; const Thing& t = f.Of(u.resource); for (const auto& x : Cells(f, u)) c.insert(t.image ? x.second : x.second - t.base); return c; };
+    for (std::size_t i = 0; i < f.things.size(); ++i) if (f.things[i].filled) holds[i] = all(f.things[i]);
+    for (const PassDecl& p : f.passes) {
+        for (const PassUse& u : p.uses) if (!u.write || u.keeps) for (const u64 c : of(u)) if (!holds[u.resource.index - 1].contains(c)) return false;
+        for (const PassUse& u : p.uses) if (u.write) {
+            const Thing& t = f.Of(u.resource);
+            const auto cells = of(u);
+            if (!u.keeps) holds[u.resource.index - 1].insert(cells.begin(), cells.end());
+            for (std::size_t i = 0; i < f.things.size(); ++i) {
+                const Thing& o = f.things[i];
+                if (o.key == t.key || o.allocation != t.allocation || o.base >= t.base + t.units || t.base >= o.base + o.units) continue;
+                if (t.image) { if (o.image) holds[i].clear(); else for (u64 b = t.base; b < t.base + t.units; ++b) if (b >= o.base) holds[i].erase(b - o.base); }
+                else for (const u64 c : cells) if (const u64 at = c + t.base; at >= o.base && at < o.base + o.units) { if (o.image) holds[i].clear(); else if (!u.keeps) holds[i].insert(at - o.base); }
+            }
+        }
+    }
+    return true;
+}
+/// What two parts of a thing share, no further than the thing goes
+inline Part Both(const Case& f, const Key& k, const Part& a, const Part& b) {
+    const Thing& t = f.Of(k);
+    Part x{std::max(a.begin, b.begin), std::min(a.end, b.end), std::max(a.mip, b.mip), std::min(a.mip_end, b.mip_end), std::max(a.layer, b.layer), std::min(a.layer_end, b.layer_end)};
+    if (t.image) x.begin = 0, x.end = ~0ull, x.mip_end = std::min(x.mip_end, t.mips), x.layer_end = std::min(x.layer_end, t.layers);
+    else x.end = std::min(x.end, t.units * Unit);
+    return x;
+}
+/// Walks the plan as the device would. Empty: every pair that has to be ordered is, and every write is visible where it is used
+inline std::string Judge(const Case& f, const FramePlan& plan) {
+    const auto stages = [](WorkMask m) { return (m | m >> 1) & 0x55555555u; };
+    struct Seen { bool image; Key key; Part part; WorkMask to; };
+    struct Done {
+        u32 step, pass;
+        const PassUse* use; ///< nothing: an unknown pass
+        WorkMask work;
+        std::array<WorkMask, 2> chain{}; ///< per queue: the stages of later work that come after it
+        std::array<WorkMask, 2> chain_own{}; ///< the same through barriers for this resource or for all memory: the way its contents may take
+        std::array<u32, 2> since{~0u, ~0u};
+        bool flushed{};                  ///< its writes left the caches, all of them
+        std::vector<std::pair<Key, Part>> flushed_parts; ///< or these
+        std::vector<Seen> seen[2];
+    };
+    std::vector<Done> done;
+    std::vector<int> count(f.passes.size());
+    for (u32 s = 0; s < plan.steps.size(); ++s) {
+        const PlanStep& step = plan.steps[s];
+        const std::size_t here = static_cast<std::size_t>(step.lane), there = 1 - here;
+        if (step.pass >= f.passes.size() || ++count[step.pass] != 1) return "a pass twice, or one that is not there";
+        for (const u32 w : step.waits) {
+            if (w >= s || plan.steps[w].lane == step.lane || !plan.steps[w].signals) return "a wait for nothing";
+            for (Done& d : done) if (d.since[there] <= w) {
+                d.chain[here] = d.chain_own[here] = stages(AllWork), d.since[here] = std::min(d.since[here], s), d.flushed = true;
+                d.seen[here].push_back({false, {}, {}, AllWork});
+            }
+        }
+        struct Add { Done* to; const PlannedBarrier* b; bool flush, shows; };
+        std::vector<Add> add; // (one batch: no barrier of it sees another)
+        for (const PlannedBarrier& b : step.before) for (Done& d : done) {
+            const bool own = plan.steps[d.step].lane == step.lane && (stages(d.work) & stages(b.from)) != 0;
+            if (own || (d.chain[here] & stages(b.from)) != 0) add.push_back({&d, &b, own && (d.work & b.from & AllWrites) != 0, own || (d.chain_own[here] & stages(b.from)) != 0});
+        }
+        for (const Add& a : add) {
+            const bool named = a.b->resource.valid(), its = a.shows && (a.b->from & AllWrites) != 0 && (!named || (a.to->use != nullptr && a.to->use->resource == a.b->resource)); // (an undeclared pass may have written under any name)
+            // (a barrier that only orders is not counted on to show anything, though Vulkan would let it)
+            a.to->chain[here] |= stages(a.b->to);
+            if (a.shows && (!named || (a.to->use != nullptr && a.to->use->resource == a.b->resource))) a.to->chain_own[here] |= stages(a.b->to);
+            // (what left the caches before is shown by any later barrier over it: how a blend's untouched texels reach the next reader)
+            if (its && (a.flush || a.to->flushed)) a.to->seen[here].push_back({named, a.b->resource, a.b->part, a.b->to});
+            else if (its) for (const auto& x : a.to->flushed_parts) if (!named || (x.first == a.b->resource && x.second.Meets(a.b->part))) a.to->seen[here].push_back({true, x.first, named ? Both(f, x.first, x.second, a.b->part) : x.second, a.b->to});
+            if (!named && a.flush) a.to->flushed = true;
+            if (named && its && a.flush) a.to->flushed_parts.push_back({a.b->resource, a.b->part});
+        }
+        const PassDecl& p = f.passes[step.pass];
+        std::vector<const PassUse*> uses;
+        if (p.unknown) uses.push_back(nullptr);
+        else for (const PassUse& u : p.uses) uses.push_back(&u);
+        for (const PassUse* u : uses) {
+            const WorkMask work = u != nullptr ? Work(u->stage, u->write) | (u->keeps ? Work(u->stage, false) : 0) : AllWork;
+            for (const Done& d : done) {
+                if (d.pass == step.pass || !((work | d.work) & AllWrites) || (u != nullptr && d.use != nullptr && !Meet(f, *u, *d.use))) continue;
+                if (d.pass > step.pass) return f.passes[step.pass].name + " runs after " + f.passes[d.pass].name + ", which was declared later";
+                const std::string who = p.name + " after " + f.passes[d.pass].name + (u != nullptr ? " on " + f.Of(u->resource).name : "");
+                if ((stages(work) & ~d.chain[here]) != 0) return who + ": no order";
+                if ((d.work & AllWrites) == 0) continue;
+                if (u == nullptr && d.use == nullptr) {
+                    WorkMask sees = 0;
+                    for (const Seen& x : d.seen[here]) if (!x.image) sees |= x.to;
+                    if ((work & ~sees) != 0) return who + ": the write is not visible";
+                    continue;
+                }
+                // cell by cell: what was written again since needs an order only, nobody sees it
+                const PassUse& one = u != nullptr ? *u : *d.use;
+                std::set<std::pair<u64, u64>> both = Cells(f, one);
+                if (u != nullptr && d.use != nullptr) { const auto b = Cells(f, *d.use); std::erase_if(both, [&](const auto& x) { return !b.contains(x); }); }
+                for (u32 k = d.pass + 1; k < step.pass; ++k) for (const PassUse& w : f.passes[k].uses) if (w.write && !w.keeps) for (const auto& x : Cells(f, w)) both.erase(x);
+                for (const auto& cell : both) {
+                    WorkMask sees = 0; // (kind by kind: two barriers may each bring one)
+                    for (const Seen& x : d.seen[here]) {
+                        if (x.image && !(x.key == one.resource)) continue;
+                        if (!x.image || Cells(f, {.resource = x.key, .part = x.part}).contains(cell)) sees |= x.to;
+                    }
+                    if ((work & ~sees) != 0) return who + ": the write is not visible";
+                }
+            }
+        }
+        for (const PassUse* u : uses) {
+            Done d{s, step.pass, u, u != nullptr ? Work(u->stage, u->write) | (u->keeps ? Work(u->stage, false) : 0) : AllWork};
+            d.since[here] = s;
+            done.push_back(std::move(d));
+        }
+    }
+    for (const int c : count) if (c != 1) return "a pass is missing";
+    return {};
+}
+/// Which pass has to come after which, straight from the cells: [later][earlier]
+inline std::vector<std::vector<bool>> Must(const Case& f, bool closed) {
+    const std::size_t n = f.passes.size();
+    std::vector<std::vector<bool>> m(n, std::vector<bool>(n));
+    for (std::size_t j = 0; j < n; ++j) for (std::size_t i = 0; i < j; ++i) {
+        bool hit = f.passes[i].unknown || f.passes[j].unknown;
+        for (const PassUse& a : f.passes[j].uses) for (const PassUse& b : f.passes[i].uses) hit = hit || ((a.write || b.write) && Meet(f, a, b));
+        m[j][i] = hit;
+    }
+    if (closed) for (std::size_t j = 0; j < n; ++j) for (std::size_t i = j; i-- > 0;) if (m[j][i]) for (std::size_t k = 0; k < i; ++k) if (m[i][k]) m[j][k] = true;
+    return m;
+}
+inline void Print(const Case& f, const FramePlan& p) {
+    for (const PlanStep& s : p.steps) {
+        std::printf("  %s level %u  %-22s", s.lane == Lane::Compute ? "queue 2" : "queue 1", s.level, f.passes[s.pass].name.c_str());
+        for (const u32 w : s.waits) std::printf(" waits for '%s'", f.passes[p.steps[w].pass].name.c_str());
+        if (!s.before.empty()) std::printf(" %zu barriers:", s.before.size());
+        for (const PlannedBarrier& b : s.before) {
+            std::printf(" [%s", b.resource.valid() ? f.Of(b.resource).name.c_str() : "all memory");
+            for (const bool to : {false, true}) {
+                std::printf(to ? " ->" : "");
+                for (u32 i = 0; i < 16; ++i) if (((to ? b.to : b.from) >> i & 1) != 0) std::printf(" %s%s", StageName(static_cast<Stage>(i / 2)), i % 2 != 0 ? "*" : "");
+            }
+            std::printf("]");
+        }
+        std::puts("");
+    }
+}
+} // namespace cases
