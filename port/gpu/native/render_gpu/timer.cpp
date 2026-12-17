@@ -53,8 +53,9 @@ void PassTimer::Poll(const std::function<void(u32, std::span<const u64>)>& got) 
     for (u32 i = 0; i < Places; ++i) {
         Place& p = places_[i];
         const u64 number = p.number.load(std::memory_order_acquire);
-        const u32 marks = p.marks.load(std::memory_order_acquire);
+        u32 marks = p.marks.load(std::memory_order_acquire);
         if (number == 0 || marks < 2 || std::atomic_ref<const u64>(Host(i)[Marks]).load(std::memory_order_acquire) != number) continue;
+        if (!p.marks.compare_exchange_strong(marks, 0, std::memory_order_acq_rel)) continue; // (another thread asks at the same time: each answer is given once)
         std::array<u64, Marks> ns{};
         for (u32 m = 1; m < marks; ++m) ns[m - 1] = static_cast<u64>(static_cast<double>(Host(i)[m] - Host(i)[m - 1]) * static_cast<double>(ns_per_tick_));
         got(p.kind, {ns.data(), marks - 1});

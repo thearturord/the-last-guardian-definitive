@@ -15,50 +15,74 @@ bool CanBeStill(const Packet& p) {
 } // namespace
 
 void HiddenSections::Break() {
-    for (auto& [name, s] : sections_) s.hidden = false;
+    for (auto& [name, s] : sections_) s.hidden = false, s.unseen = 0;
     n_.broken += n_.holds ? 1 : 0;
-    n_.holds = false, n_.hidden = 0, n_.witnesses = 0, witnesses_.clear(), broken_at_ = frame_;
+    n_.holds = false, n_.hidden = 0, n_.witnesses = 0, witnesses_.clear(), broken_at_ = frame_, unsure_ = false;
     resting_.clear(), resting_sections_.clear();
 }
 bool HiddenSections::Due(u32 still, u32 fresh) const {
-    return open_.number == 0 && still != 0 && (n_.holds ? frame_ - measured_at_ >= o_.again || fresh >= o_.growth : frame_ - broken_at_ >= o_.still);
+    const u64 ago = frame_ - measured_at_;
+    return open_.number == 0 && n_.contradicted == 0 && still != 0 && (n_.holds ? ago >= o_.again || fresh >= o_.growth || (unsure_ && ago >= o_.confirm) : frame_ - broken_at_ >= o_.still);
 }
 const std::unordered_map<u32, Key>& HiddenSections::Resting() const {
     static const std::unordered_map<u32, Key> none;
     return n_.holds && !want_whole_ ? resting_ : none;
 }
 
-HiddenSections::Outcome HiddenSections::Apply(Pass& pass, bool can_measure, std::span<const Key> resting) {
+HiddenSections::Outcome HiddenSections::Apply(Pass& pass, bool can_measure, std::span<const Key> resting, const Contents& contents) {
     ++frame_;
     Outcome out;
     if (!(viewport_ == pass.viewport) || !(light_ == pass.light)) { // (the light's matrix is in every packet)
         sections_.clear(), Break(), open_ = {}, viewport_ = pass.viewport, light_ = pass.light;
     }
     u32 still = 0, fresh = 0;
-    const auto is_still = [&](const Section& s) { return CanBeStill(s.packet) && frame_ - s.since >= o_.still; };
+    // the contents: of what can be still in the pass, then of what rests
+    asked_.clear();
+    for (const Packet& p : pass.packets) if (CanBeStill(p)) asked_.push_back(&p);
+    for (const Key& k : resting) {
+        if (const auto names = resting_sections_.find(k.index); names != resting_sections_.end()) {
+            for (const u64 name : names->second) if (const auto it = sections_.find(name); it != sections_.end()) asked_.push_back(&it->second.packet);
+        }
+    }
+    answers_.assign(asked_.size(), 1);
+    if (contents) contents(asked_, answers_);
+    std::size_t next = 0;
+    const auto is_still = [&](const Section& s) { return s.content != 0 && CanBeStill(s.packet) && frame_ - s.since >= o_.still; };
+    const auto another = [&](Section& s) {
+        if (s.hidden) resting_.erase(s.packet.instance.index), resting_sections_.erase(s.packet.instance.index);
+        s.since = frame_, s.hidden = false, s.unseen = 0;
+    };
     for (const Packet& p : pass.packets) {
         Section& s = sections_[NameOf(p)];
+        const u64 content = CanBeStill(p) ? answers_[next++] : 0;
         if (s.seen + 1 != frame_ || !(s.packet == p)) {
-            if (s.hidden) resting_.erase(s.packet.instance.index), resting_sections_.erase(s.packet.instance.index);
-            s.packet = p, s.since = frame_, s.hidden = false;
+            another(s), s.packet = p, s.content = content;
+        } else if (s.content != content) {
+            another(s), s.content = content, ++n_.rewritten;
         }
         s.seen = frame_;
         if (is_still(s)) ++still, fresh += s.asked != s.since;
     }
     for (const Key& k : resting) {
+        if (out.again) break;
         const auto it = resting_.find(k.index);
         const auto names = resting_sections_.find(k.index);
         if (!n_.holds || it == resting_.end() || !(it->second == k) || names == resting_sections_.end()) {
             out.again = true;
             break;
         }
-        for (const u64 name : names->second) {
+        const std::vector<u64> all = names->second; // (one whose contents changed takes the entry away)
+        for (const u64 name : all) {
             const auto known = sections_.find(name);
             if (known == sections_.end() || known->second.seen + 1 != frame_) { // (it was away: the caller cannot know that it is the same)
                 out.again = true;
                 break;
             }
             Section& s = known->second;
+            if (const u64 content = answers_[next++]; s.content != content) {
+                another(s), s.content = content, ++n_.rewritten, out.again = true;
+                break;
+            }
             s.seen = frame_, ++still, ++out.left_out, out.left_out_indices += s.packet.index_count;
         }
     }
@@ -85,9 +109,11 @@ HiddenSections::Outcome HiddenSections::Apply(Pass& pass, bool can_measure, std:
         open_.number = out.measure = ++number_, open_.frame = measured_at_ = frame_, open_.sections.clear(), open_.opaque.clear();
         std::vector<Packet> order, rest;
         order.reserve(2 * pass.packets.size());
-        for (Packet& p : pass.packets) {
-            const bool opaque = !IsCutout(p.variant) && is_still(sections_.at(NameOf(p)));
-            (opaque ? order : rest).push_back(p);
+        u32 room = o_.probes;
+        for (Packet& p : pass.packets) { // (one there is no query for is no witness, so it may hide nothing either: it is drawn with the rest)
+            const bool asked = is_still(sections_.at(NameOf(p))) && room != 0;
+            room -= asked;
+            (asked && !IsCutout(p.variant) ? order : rest).push_back(p);
         }
         for (const Packet& p : pass.packets) {
             if (!is_still(sections_.at(NameOf(p))) || open_.sections.size() >= o_.probes) continue;
@@ -119,16 +145,20 @@ void HiddenSections::Deliver(u64 measure, std::span<const u32> samples) {
     }
     ++n_.delivered;
     for (auto& [name, s] : sections_) s.hidden = false;
-    witnesses_.clear(), n_.hidden = 0;
+    witnesses_.clear(), n_.hidden = 0, unsure_ = false;
     for (std::size_t i = 0; i < m.sections.size(); ++i) {
+        const auto it = sections_.find(m.sections[i]);
+        const bool same = it != sections_.end() && it->second.since <= m.frame && it->second.seen == frame_; // (it did not change while the answer was on its way)
         if (samples[i] != 0) {
             if (m.opaque[i]) witnesses_.push_back(m.sections[i]);
+            if (same && std::exchange(it->second.unseen, 0) != 0 && n_.contradicted++ == 0) n_.contradiction = it->second.packet.instance;
             continue;
         }
-        const auto it = sections_.find(m.sections[i]);
-        if (it == sections_.end() || it->second.since > m.frame || it->second.seen != frame_) continue; // (it changed while the answer was on its way)
-        it->second.hidden = true, ++n_.hidden;
+        if (!same) continue;
+        Section& s = it->second;
+        s.hidden = ++s.unseen > (o_.confirm != 0 ? 1u : 0u), n_.hidden += s.hidden, unsure_ = unsure_ || !s.hidden;
     }
+    if (n_.contradicted != 0) return Break(), resting_.clear(), resting_sections_.clear();
     resting_.clear(), resting_sections_.clear();
     std::unordered_map<u32, bool> all;
     for (const auto& [name, s] : sections_) {

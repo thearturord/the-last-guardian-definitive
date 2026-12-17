@@ -185,6 +185,13 @@ struct OwnState {
     Gpu gpu_objects;
     vk::Format format{}; ///< of the slot: they are made for it
     HiddenSections hidden;
+    struct { ///< ContentsOf's room, kept
+        std::map<Key, u32> places;
+        std::vector<Core::Vkb::ContentAsk> asks;
+        std::vector<Core::Vkb::ContentFacts> facts;
+        std::vector<u32> reads;
+    } contents;
+    std::atomic<u32> contents_unknown{0}, contents_asked{0};
     Probes probes;
     /// A copy of the slot takes 1.03 ms at 180p's full clock and the layer's draws about 1.35 ns a triangle (cached1: 1.41 M, 1.9 ms): 0.8 M to be even
     StillLayer still{{.worth = 2'400'000}};
@@ -206,7 +213,7 @@ struct OwnState {
     Meter planner{.task = 4}, settle{.task = 3}, completion, late_plan{.task = 5};
     std::atomic<u64> completed_refused{0}, completed_for_check{0}, checks_missed{0}, replanned{0}, replan_refused{0}, cleared{0}, groups_moved{0}, draws_left_out{0};
     std::atomic<u64> taken{0}, not_taken_new{0}, not_taken_changed{0}, not_taken_other{0}, still_prepared{0}, left_out{0}, rested{0}, woken{0}, edited_instances{0}, edited_meshes{0}, edited_materials{0}, left_out_triangles{0}, measuring{0};
-    Meter plan_lists, plan_describe, plan_hidden, plan_compile;
+    Meter plan_lists, plan_describe, plan_hidden, plan_contents, plan_compile;
     std::atomic<u64> rebuilt{0}, game_cull_ns{0}, game_cull_views{0};
     u64 late_then{~u64{0}}; ///< (worker) late_materials when the lists were made
     Meter publish{.task = 1}, details, sync, plan, device{.task = 6}, total, prepare{.task = 7}, encode{.task = 8}, original;
@@ -491,6 +498,44 @@ std::vector<Key> ReadsOf(const Packet& p) {
     return k;
 }
 
+/// One number per packet for everything it reads: another one once any of it was written, 0 when that cannot be told (a write that is on its way, memory read in place).
+/// `label`: the content clock when the view was published
+void ContentsOf(OwnState& s, const shadow::live::Scene& scene, u64 label, std::span<const Packet* const> packets, std::span<u64> out) {
+    const auto t = Clock::now();
+    auto& c = s.contents;
+    c.places.clear(), c.asks.clear(), c.reads.clear();
+    for (const Packet* p : packets) {
+        for (const Key& k : {p->vertex_buffer, p->index_buffer, p->uv1_buffer, p->packed_ids, p->packed_matrices, p->cell_ids, p->cell_table, p->blend_weights, p->records, p->list, p->args, p->alpha_texture}) {
+            if (!k.valid()) continue;
+            const auto [it, fresh] = c.places.try_emplace(k, static_cast<u32>(c.asks.size()));
+            if (fresh) {
+                if (const auto x = scene.textures.find(k); x != scene.textures.end()) c.asks.push_back({.view = x->second});
+                else if (const auto y = scene.buffers.find(k); y != scene.buffers.end()) c.asks.push_back({.address = y->second.address, .size = y->second.bytes});
+                else c.asks.push_back({}); // (nothing is there under no name: 0)
+            }
+            c.reads.push_back(it->second);
+        }
+        c.reads.push_back(~0u);
+    }
+    c.facts.assign(c.asks.size(), {});
+    for (std::size_t i = 0; i < c.asks.size(); i += 64) { // (in parts: the lock is the one every lookup takes)
+        const std::size_t n = std::min<std::size_t>(64, c.asks.size() - i);
+        Core::Vkb::PeekContents({&c.asks[i], n}, {&c.facts[i], n});
+    }
+    std::size_t at = 0;
+    u32 unknown = 0;
+    for (u64& x : out) {
+        bool known = true;
+        x = 0x9e3779b97f4a7c15ull;
+        for (; c.reads[at] != ~0u; ++at) {
+            const Core::Vkb::ContentFacts& f = c.facts[c.reads[at]];
+            known = known && f.there && f.watchable && f.stamp <= label;
+            for (const u64 v : {f.id, f.handle, f.offset, f.stamp}) x = (x ^ v) * 0x100000001b3ull + (x >> 29);
+        }
+        ++at, x = known ? x | 1 : 0, unknown += !known;
+    }
+    s.contents_unknown.store(unknown, std::memory_order_relaxed), s.contents_asked.store(static_cast<u32>(c.asks.size()), std::memory_order_relaxed), s.plan_contents.Add(Since(t));
+}
 struct ReadsFound { bool there{true}, watchable{true}; u64 content{}; };
 ReadsFound Reads(OwnState& s, const shadow::live::Scene& scene, const Packet& p, bool joins = false) {
     std::array<Core::Vkb::ContentAsk, 12> asks{};
@@ -696,7 +741,7 @@ std::string PlanView(OwnState& s, Input& in, const PassValues& with, Planned& ou
             break;
         }
         if (!hide) break;
-        const auto o = s.hidden.Apply(drawing, s.probes.Free(), resting);
+        const auto o = s.hidden.Apply(drawing, s.probes.Free(), resting, [&](std::span<const Packet* const> p, std::span<u64> c) { ContentsOf(s, s.mirror.Get(), in.label, p, c); });
         if (o.again) {
             s.woken.fetch_add(1, std::memory_order_relaxed);
             if (!may_rest) return "the resting casters do not settle";
@@ -1146,7 +1191,7 @@ json ReportOf(OwnState& s) {
         why_still = {{"views", still.frames}, {"tries", still.tries}, {"not_worth_a_copy", still.unworthy}, {"settled_again", still.settled}, {"alpha_changes", still.alpha_changes}, {"refused", still.refused}, {"resets", named(StillLayer::FactNames, still.resets)}, {"changed", named(StillLayer::ChangeNames, still.changed)},
                      {"changed_members", named(StillLayer::ChangeNames, still.changed_members)}, {"members_gone", still.gone}, {"members_rejected", still.rejected}, {"now", now}};
         const auto& n = s.hidden.Now();
-        hidden = {{"holds", n.holds}, {"still", n.still}, {"hidden", n.hidden}, {"witnesses", n.witnesses}, {"measured", n.measured}, {"delivered", n.delivered}, {"dropped", n.dropped}, {"broken", n.broken}};
+        hidden = {{"holds", n.holds}, {"still", n.still}, {"hidden", n.hidden}, {"witnesses", n.witnesses}, {"measured", n.measured}, {"delivered", n.delivered}, {"dropped", n.dropped}, {"broken", n.broken}, {"rewritten", n.rewritten}, {"contradicted", n.contradicted}, {"contents_unknown", s.contents_unknown.load()}, {"contents_asked", s.contents_asked.load()}};
     }
     json checks = json::array(), unwatched = json::array();
     {
@@ -1170,7 +1215,7 @@ json ReportOf(OwnState& s) {
             {"hidden", {{"left_out_per_view", per_view(s.left_out)}, {"triangles_left_out_per_view", per_view(s.left_out_triangles)}, {"measuring_views", s.measuring.load()}, {"resting_casters_per_view", per_view(s.rested)}, {"woken", s.woken.load()}, {"left_out", s.left_out.load()}, {"now", hidden}}},
             {"checks", std::move(checks)},
             {"us_per_view", {{"scene_thread_publish", s.publish.Mean()}, {"planner_thread", s.planner.Mean()}, {"scene_thread_waits_for_it", s.settle.Mean()}, {"completing_the_games_preparation", s.completion.Mean()}, {"worker_details", s.details.Mean()}, {"worker_scene_and_selection", s.sync.Mean()}, {"worker_plan", s.plan.Mean()},
-                             {"cull_by_the_game", s.game_cull_views.load() != 0 ? static_cast<double>(s.game_cull_ns.load()) / 1e3 / static_cast<double>(s.game_cull_views.load()) : 0.0}, {"plan_lists", s.plan_lists.Mean()}, {"plan_describe", s.plan_describe.Mean()}, {"plan_hidden", s.plan_hidden.Mean()}, {"plan_compile", s.plan_compile.Mean()}, {"worker_device", s.device.Mean()}, {"worker_total", s.total.Mean()}, {"resolver_buffers", s.prepare.Mean()}, {"recorder_encode", s.encode.Mean()},
+                             {"cull_by_the_game", s.game_cull_views.load() != 0 ? static_cast<double>(s.game_cull_ns.load()) / 1e3 / static_cast<double>(s.game_cull_views.load()) : 0.0}, {"plan_lists", s.plan_lists.Mean()}, {"plan_describe", s.plan_describe.Mean()}, {"plan_hidden", s.plan_hidden.Mean()}, {"plan_contents", s.plan_contents.Mean()}, {"plan_compile", s.plan_compile.Mean()}, {"worker_device", s.device.Mean()}, {"worker_total", s.total.Mean()}, {"resolver_buffers", s.prepare.Mean()}, {"recorder_encode", s.encode.Mean()},
                              {"worker_total_of_the_games_own_path", s.original.Mean()},
                              {"preparation_by_the_game", s.preparation_theirs.Mean()}, {"preparation_when_taken", s.preparation_ours.Mean()}, {"take", s.take.Mean()},
                              {"hand_over_of_the_game", s.hand_over_theirs.Mean()}, {"hand_over_when_taken", s.hand_over_ours.Mean()}}},

@@ -6926,7 +6926,7 @@ std::atomic<u64> c_volume_targets{0}; ///< r3g9: 3D targets described (all slice
 namespace {
 constexpr u32 PoolMax = 16;
 constexpr u32 PendingMax = 4; ///< checks between Begin and their compare
-constexpr u32 FirstDiffs = 8;
+constexpr u32 FirstDiffs = 96; // (each one is evidence: launch two3 had 22 and kept 8)
 
 u64 BudgetBytes() {
     static const u64 bytes = [] {
@@ -6996,6 +6996,7 @@ struct Shadow {
 };
 struct Diff {
     Meta meta;
+    u64 texels{}; ///< of the whole check
     u64 view_id{};
     vk::Format format{};
     bool stencil{};
@@ -7638,6 +7639,7 @@ void Compare(Check& c) {
                 s.diff_texels[format] += n;
             }
             if (have_first && s.first.size() < FirstDiffs) {
+                for (const auto& [format, n] : texels) first.texels += n;
                 s.first.push_back(first);
             }
         }
@@ -8028,6 +8030,7 @@ nlohmann::json Report() {
                          {"format", vk::to_string(d.format) + (d.stencil ? ".stencil" : "")},
                          {"extent", fmt::format("{}x{}", d.width, d.height)},
                          {"layer", d.layer},
+                         {"texels", d.texels},
                          {"x", d.x},
                          {"y", d.y},
                          {"ref", HexBytes(d.ref.data(), d.texel)},

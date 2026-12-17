@@ -178,6 +178,9 @@ OwnState& S() {
     static auto* s = new OwnState; // (threads of the port outlive static storage)
     return *s;
 }
+void PollTimes(OwnState& s) {
+    s.timer.Poll([&](u32 kind, std::span<const u64> ns) { if (kind < s.gpu.size() && !ns.empty()) s.gpu[kind].Add(ns[0]); });
+}
 void Refuse(const std::string& why) {
     OwnState& s = S();
     const std::scoped_lock lock{s.m};
@@ -711,6 +714,7 @@ std::string MakeDrawJob(const std::shared_ptr<Planned>& plan, bool whatever) {
     for (u32 n = 0; n < 2; ++n) if (plan->ours[n].schedule != nullptr) job->blocks[n].Put(plan->ours[n].schedule->pass, s.alignment);
     s.begin_blocks.Add(Since(t));
     job->plan = plan, job->alignment = s.alignment, job->weight = std::max(plan->draws, 1u);
+    PollTimes(s); // (every frame: with the places full, frames were drawn that the GPU's count never showed, 8 of 50 in launch two3)
     job->time = {s.timer.Take(OurDepth), s.timer.Take(OurColour)};
     s.ready = std::move(job);
     return {};
@@ -757,7 +761,7 @@ std::string MakeCompareJob(const Input& in) {
 }
 json Report() {
     OwnState& s = S();
-    s.timer.Poll([&](u32 kind, std::span<const u64> ns) { if (kind < s.gpu.size() && !ns.empty()) s.gpu[kind].Add(ns[0]); });
+    PollTimes(s);
     json refused, programs, not_taken, completed, late;
     Moved between;
     u64 twice = 0;

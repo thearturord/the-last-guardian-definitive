@@ -394,7 +394,7 @@ void Hidden(Machine& m) {
         return std::vector<float>{image.begin(), image.end()};
     };
     const auto full = draw(whole);
-    HiddenSections h{{.still = 2, .again = 1000, .growth = 8}};
+    HiddenSections h{{.still = 2, .again = 1000, .growth = 8, .confirm = 0}};
     u32 left_out = 0, measured = 0;
     for (u32 frame = 0; frame < 8; ++frame) {
         Pass p = whole;

@@ -2,12 +2,13 @@
 // The spotlight shadow of every captured frame, made again without the game: the capture's memory at its own addresses -> the same readers -> facts -> scene ->
 // plan -> commands -> picture on this machine's device. Each step is held against what the running game had. A read of memory the capture lacks ends the frame
 // with the address; nothing is made up. Output: one line per check that says something, then totals; two runs print the same.
-//   replay DATASET [--cpu] [--frames A-B] [--json FILE] [--pairing] [--explain FRAME] [--late FRAME] [--light 2] [--pieces]
+//   replay DATASET [--cpu] [--frames A-B] [--json FILE] [--pairing] [--explain FRAME] [--late FRAME] [--light 2] [--pieces] [--texel X,Y] [--probes RUNS]
 #include <cmath>
 #include <set>
 #include "content.h"
 #include "common/headless.h"
 #include "native/native_skin_cpu.h"
+#include "shadow_scene/hidden.h"
 #include "render_core/image_diff.h"
 #include "scene_replay/guest.h"
 #include "shadow_live/facts_text.h"
@@ -44,6 +45,8 @@ std::string Hex(u64 v) {
 class Device : public dataset::Content {
 public:
     Gpu ours;
+    vk::QueryPool probes{}; ///< for a measuring pass
+    u32 probe_count{};
     void Open(headless::Pick pick) {
         d.Open(pick, true);
         if (const char* why = ours.Make({d.device, d.vma, true, 2}); why != nullptr) std::printf("FAIL device objects: %s\n", why), std::exit(1);
@@ -83,10 +86,13 @@ public:
                          .sampler = [&](u32) { return f.line.contains("sampler") ? Sampler(f.line["sampler"]) : vk::Sampler{}; },
                          .pipeline = [&](const PipelineKey& k) { return ours.Find(k); },
                          .layout = ours.Layout(),
-                         .storage_alignment = d.gpu.getProperties().limits.minStorageBufferOffsetAlignment};
+                         .storage_alignment = d.gpu.getProperties().limits.minStorageBufferOffsetAlignment, .probes = probes};
         if (!Resolves(*plan.schedule, b, why)) return {};
         const std::array<std::span<const Command>, 1> unit{plan.commands};
-        d.Run([&](vk::CommandBuffer cb) { ours.Record(cb, {slot_, 0, 0}, unit, b); });
+        d.Run([&](vk::CommandBuffer cb) {
+            if (probes) cb.resetQueryPool(probes, 0, probe_count);
+            ours.Record(cb, {slot_, 0, 0}, unit, b);
+        });
         const auto out = ours.Read(1);
         return {out.begin(), out.end()};
     }
@@ -486,6 +492,8 @@ void Skinning(const dataset::Set& set) {
 }
 } // namespace
 
+/// A box whose corners are all in front of the light (otherwise its place says nothing)
+bool clip_free(const std::array<float, 4>& b) { return b[0] > -1e5f && b[2] < 1e5f && b[1] > -1e5f && b[3] < 1e5f; }
 int main(int argc, char** argv) {
     if (argc < 2) return std::puts("replay DATASET [--light 2] [--cpu] [--frames A-B] [--json FILE]"), 2;
     headless::Pick pick = headless::Pick::Gpu;
@@ -493,6 +501,9 @@ int main(int argc, char** argv) {
     std::string out;
     bool pairing = false, second = false;
     std::optional<u64> explain, late;
+    u32 probe_runs = 0; // (the culling's own measurement, this often, against the pictures)
+    bool texel = false; // (what lies behind one texel of the slot, layer by layer)
+    std::array<u32, 2> texel_at{};
     bool pieces = false; // (which of the largest pieces the light sees)
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -501,6 +512,8 @@ int main(int argc, char** argv) {
         else if (a == "--light" && i + 1 < argc) second = std::string_view{argv[++i]} == "2";
         else if (a == "--pairing") pairing = true;
         else if (a == "--pieces") pieces = true;
+        else if (a == "--probes" && i + 1 < argc) probe_runs = static_cast<u32>(std::strtoul(argv[++i], nullptr, 0));
+        else if (a == "--texel" && i + 1 < argc) texel = std::sscanf(argv[++i], "%u,%u", &texel_at[0], &texel_at[1]) == 2;
         else if (a == "--late" && i + 1 < argc) late = std::strtoull(argv[++i], nullptr, 0);
         else if (a == "--explain" && i + 1 < argc) explain = std::strtoull(argv[++i], nullptr, 0);
         else if (a == "--json" && i + 1 < argc) out = argv[++i];
@@ -648,6 +661,90 @@ int main(int argc, char** argv) {
                 const bool is = m.left == 0 && m.in_order;
                 g_totals.Check("the picture is the game's, bit for bit, or an exact mix of two versions", is, at + ": " + std::to_string(diff.differing) + " texels differ (largest " + std::to_string(diff.max_abs) + "), " + std::to_string(m.left) + " with the next frame's values in the draws they help");
                 if (is) ++mixes, std::printf("%s: %llu texels are not the game's: its pass read a material while it was replaced, %llu of its later draws used the next frame's values. With just these drawn so: 0 differ\n", at.c_str(), static_cast<unsigned long long>(diff.differing), static_cast<unsigned long long>(m.late));
+            }
+        }
+        if (texel && !picture.empty() && texel_at[0] < N && texel_at[1] < N) {
+            const std::size_t k = std::size_t{texel_at[1]} * N + texel_at[0];
+            std::printf("%s texel %u,%u: ours %.6f, the game's %.6f\n", at.c_str(), texel_at[0], texel_at[1], double(picture[k]), double(reference[k]));
+            ViewFacts less = v;
+            float front = picture[k];
+            for (u32 layer = 0; layer < 6 && front < 1.f; ++layer) {
+                OfflineView now;
+                if (!now.Make(less).empty()) break;
+                std::set<u64> tried;
+                bool found = false;
+                for (const Packet& p : now.schedule->pass.packets) {
+                    const ObjectFact o = less.objects[now.scene->ObjectOf(p.instance)];
+                    if (!tried.insert(o.id).second) continue;
+                    if (o.group == 0 && o.component) { // (its box, as the live check places it)
+                        std::array<float, 4> b{1e9f, 1e9f, -1e9f, -1e9f};
+                        for (u32 c = 0; c < 8; ++c) {
+                            const float x = o.box[(c & 1) != 0 ? 4 : 0], y = o.box[(c & 2) != 0 ? 5 : 1], z = o.box[(c & 4) != 0 ? 6 : 2];
+                            const auto clip = [&](std::size_t q) { return x * v.clip_from_world[q] + y * v.clip_from_world[4 + q] + z * v.clip_from_world[8 + q] + v.clip_from_world[12 + q]; };
+                            const float px = (clip(0) / clip(3) * .5f + .5f) * N, py = (.5f - clip(1) / clip(3) * .5f) * N;
+                            b = {std::min(b[0], px), std::min(b[1], py), std::max(b[2], px), std::max(b[3], py)};
+                        }
+                        if (clip_free(b) && (texel_at[0] + 2.f < b[0] || texel_at[0] > b[2] + 2.f || texel_at[1] + 2.f < b[1] || texel_at[1] > b[3] + 2.f)) continue;
+                    }
+                    ViewFacts one = less;
+                    std::erase_if(one.objects, [&](const ObjectFact& x) { return x.id == o.id; });
+                    OfflineView without;
+                    if (!without.Make(one).empty()) continue;
+                    const auto h = device.Draw(set, f, without, *without.scene, why);
+                    if (h.empty() || h[k] == front) continue;
+                    if (layer == 0) std::printf("  its absence changes %llu texels\n", static_cast<unsigned long long>(CompareDepth(h, picture, N, 1.f).differing));
+                    std::printf("  layer %u: depth %.6f, object %s model %s path %u group %s flags %x sections %zu cutout %d skinned %d may_skip %d component %d, box %.2f %.2f %.2f .. %.2f %.2f %.2f, behind it %.6f, vertices %s\n", layer, double(front), Hex(o.id).c_str(), Hex(o.model).c_str(), o.path, Hex(o.group).c_str(), o.flags,
+                                o.sections.size(), int(p.alpha_texture.valid()), int(p.posed), int(o.may_skip), int(o.component), double(o.box[0]), double(o.box[1]), double(o.box[2]), double(o.box[4]), double(o.box[5]), double(o.box[6]), double(h[k]), Hex(v.models.contains(o.model) ? v.models.at(o.model).vertices.address : 0).c_str());
+                    front = h[k], less = std::move(one), found = true;
+                    break;
+                }
+                if (!found) { std::printf("  layer %u: depth %.6f, no single object\n", layer, double(front)); break; }
+            }
+        }
+        // what the culling leaves out must show nowhere, however often it measures
+        if (probe_runs != 0 && !picture.empty()) {
+            HiddenSections hidden;
+            Pass pass;
+            HiddenSections::Outcome o;
+            for (u32 n = 0; n < 64 && o.measure == 0; ++n) pass = fresh.schedule->pass, o = hidden.Apply(pass, true);
+            std::vector<std::string> names;
+            std::vector<u32> never(o.probes), count(o.probes), most(o.probes);
+            names.resize(o.probes);
+            for (const Packet& p : pass.packets) if (p.probe != 0) names[p.probe - 1] = Hex(v.objects[fresh.scene->ObjectOf(p.instance)].id) + " section " + std::to_string(p.section) + (p.alpha_texture.valid() ? " cutout" : "");
+            OfflineView measuring;
+            if (g_totals.Check("a measuring pass", o.measure != 0 && o.probes != 0 && measuring.Finish(Pass{pass}, *fresh.scene).empty(), at)) {
+                const auto [r, pool] = device.d.device.createQueryPool({.queryType = vk::QueryType::eOcclusion, .queryCount = o.probes});
+                device.probes = pool, device.probe_count = o.probes;
+                u32 wrong = 0;
+                std::map<u32, u32> sizes;
+                for (u32 run = 0; run < probe_runs; ++run) {
+                    const auto same = device.Draw(set, f, measuring, *fresh.scene, why);
+                    std::vector<u32> samples(o.probes);
+                    headless::Vk(device.d.device.getQueryPoolResults(pool, 0, o.probes, samples.size() * 4, samples.data(), 4, vk::QueryResultFlagBits::eWait));
+                    if (run == 0) g_totals.Check("a measuring pass draws the same picture", same == picture, at);
+                    u32 none = 0;
+                    for (u32 i = 0; i < o.probes; ++i) never[i] += samples[i] == 0, none += samples[i] == 0, most[i] = std::max(most[i], samples[i]);
+                    ++sizes[none];
+                    // without them
+                    Pass left = fresh.schedule->pass;
+                    std::set<std::pair<u64, u32>> gone;
+                    for (const Packet& p : pass.packets) if (p.probe != 0 && samples[p.probe - 1] == 0) gone.insert({p.instance.index, p.section});
+                    std::erase_if(left.packets, [&](const Packet& p) { return gone.contains({p.instance.index, p.section}); });
+                    OfflineView rest;
+                    device.probes = vk::QueryPool{};
+                    const auto after = rest.Finish(std::move(left), *fresh.scene).empty() ? device.Draw(set, f, rest, *fresh.scene, why) : std::vector<float>{};
+                    device.probes = pool;
+                    const u64 lost = after.empty() ? ~0ull : CompareDepth(after, picture, N, 1.f).differing;
+                    if (lost != 0 && ++wrong <= 5) std::printf("  run %u: %u left out, %llu texels wrong\n", run, none, static_cast<unsigned long long>(lost));
+                }
+                device.probes = vk::QueryPool{}, device.d.device.destroyQueryPool(pool);
+                std::printf("%s: %u sections measured %u times; left out:", at.c_str(), o.probes, probe_runs);
+                for (const auto& [n, times] : sizes) std::printf(" %u (%u times)", n, times);
+                std::printf("\n");
+                for (u32 i = 0; i < o.probes; ++i) {
+                    if ((never[i] != 0 && never[i] != probe_runs) || (most[i] != 0 && most[i] <= 4)) std::printf("  probe %u, %s: no sample in %u of %u, at most %u samples\n", i + 1, names[i].c_str(), never[i], probe_runs, most[i]);
+                }
+                g_totals.Check("what the culling leaves out shows nowhere", wrong == 0, at + ": " + std::to_string(wrong) + " of " + std::to_string(probe_runs));
             }
         }
         // changes of the device's resources: is a stamp to be believed?

@@ -3,137 +3,25 @@
 // Both lights, frame after frame, with the calls the game's frame makes, in their order: Take, Publish, Plan, Settle, the pass (Draw), the submission. What has to hold is what a launch's guard
 // asks for: ours recorded, run by the GPU (its timer says so) and the game's not needed; then the same with every failure that can be asked for, and recovery after it.
 // Launches two1 and two2 were each lost to state that only one light had; the replay starts behind it and a stand-in game cannot show it.
-#include <algorithm>
-#include <cstdio>
-#include <cstdlib>
-#include <dlfcn.h>
-#include <optional>
-#include <string>
-#include "shim/sdl_window.h"
-#include "content.h"
-#include "dataset.h"
-#include "native/native_vkb_objects.h"
-#include "native/shadps4/video_core/renderer_vulkan/vk_instance.h"
-#include "render_core/image_diff.h"
-#include "scene_replay/guest.h"
+#include "library.h"
 #include "shadow_live/own.h"
-extern "C" { __thread void* runtime_fault_recover = nullptr; }
-namespace {
-using dataset::u32, dataset::u64, dataset::u8;
-using Core::NativeGuest::R;
-template <class T> T* Find(void* lib, const char* name) { auto* p = reinterpret_cast<T*>(dlsym(lib, name)); if (p == nullptr) std::printf("FAIL the library has no %s\n", name), std::exit(1); return p; }
-u32 checks = 0, failed = 0;
-void Check(bool ok, const std::string& what) { ++checks; if (!ok) ++failed, std::printf("FAIL %s\n", what.c_str()); }
-dataset::Content* g_content = nullptr;
-const dataset::Set* g_set = nullptr;
-std::array<const dataset::Frame*, 2> g_now{};
-std::atomic<u64> g_not_there{0};
-const dataset::BufferCopy* BufferIn(std::span<const dataset::Frame* const> frames, u64 address, u64 size) {
-    for (const dataset::Frame* f : frames) {
-        if (f == nullptr) continue;
-        for (auto it = f->buffers.upper_bound({address, ~0ull}); it != f->buffers.begin();) { // (the copy that holds the range; they start at or before it)
-            --it;
-            if (it->second.piece.valid() && address + size <= it->first.first + it->first.second) return &it->second;
-            if (address - it->first.first > (64u << 20)) break;
-        }
-    }
-    return nullptr;
-}
-const dataset::BufferCopy* BufferHeld(u64 address, u64 size) { return BufferIn(g_now, address, size); }
-/// Is there such a buffer at all? An engine object stays from frame to frame: a plan is made while the groups' rings still stand on the slot of the frame before, and the pass
-/// reads them again as it draws (own.cpp, Submit). The bytes are always the frame's own (FindBuffer)
-bool BufferExists(u64 address, u64 size) {
-    static std::map<std::pair<u64, u64>, bool> known;
-    static std::mutex m;
-    const std::scoped_lock lock{m};
-    const auto [it, fresh] = known.try_emplace({address, size});
-    if (fresh) for (const auto* list : {&g_set->frames, &g_set->passes}) for (const dataset::Frame& f : *list) { const dataset::Frame* one = &f; it->second = it->second || BufferIn({&one, 1}, address, size) != nullptr; }
-    return it->second;
-}
-const dataset::TextureCopy* TextureHeld(u64 view) {
-    for (const dataset::Frame* f : g_now) if (f != nullptr) if (const auto t = f->textures.find(view); t != f->textures.end() && t->second.piece.valid()) return &t->second;
-    return nullptr;
-}
-std::mutex g_lookup;
-} // namespace
-// The library's three questions about the game's buffers and textures, answered from the dataset (it asks through its symbol table, and the program's come first). In the game the engine's
-// objects are registered as they are made; everything else in this test is the library's own.
-namespace Core::Vkb {
-void PeekContents(std::span<const ContentAsk> asks, std::span<ContentFacts> out) {
-    for (std::size_t i = 0; i < asks.size(); ++i) {
-        const bool there = asks[i].view != 0 ? TextureHeld(asks[i].view) != nullptr : asks[i].size != 0 && BufferExists(asks[i].address, asks[i].size);
-        out[i] = {.id = there ? (asks[i].view != 0 ? asks[i].view : asks[i].address) : 0, .stamp = 1, .handle = 1, .there = there, .watchable = there};
-        g_not_there.fetch_add(!there);
-    }
-}
-bool FindBuffer(u64 address, u64 size, BufferWindow& out) {
-    const std::scoped_lock lock{g_lookup};
-    const auto* b = BufferHeld(address, size);
-    if (b == nullptr) return g_not_there.fetch_add(1), false;
-    const auto x = g_content->Buffer(*g_set, b->piece);
-    out = {x.buffer, x.offset + (address - b->address), true};
-    return true;
-}
-bool ViewForCompute(u64 view_id, vk::ImageViewType, vk::CommandBuffer, vk::ImageView& out, vk::Image* image) {
-    const std::scoped_lock lock{g_lookup};
-    const auto* t = TextureHeld(view_id);
-    const auto x = t != nullptr ? g_content->Texture(*g_set, *t) : std::nullopt;
-    if (!x) return g_not_there.fetch_add(1), false;
-    out = x->view;
-    if (image != nullptr) *image = x->image;
-    return true;
-}
-} // namespace Core::Vkb
 int main(int, char** argv) {
     setenv("TLG_SHADOW_OWN", "1", 1), setenv("TLG_SHADOW_LIGHTS", "2", 1), setenv("TLG_VKB", "1", 1);
-    dataset::Set set;
-    if (const std::string why = set.Open(argv[2]); !why.empty()) return std::printf("FAIL %s\n", why.c_str()), 1;
-    replay::Mapped memory;
-    const std::array<replay::Range, 2> places{{{0x8'0000'0000ull, 0x8'4000'0000ull}, {0x10'0000'0000ull, 0x20'0000'0000ull}}};
-    if (const std::string why = memory.Reserve(places); !why.empty()) return std::printf("FAIL %s\n", why.c_str()), 1;
-    void* lib = dlopen(argv[1], RTLD_LAZY | RTLD_GLOBAL);
-    if (lib == nullptr) return std::printf("FAIL %s\n", dlerror()), 1;
+    static Library port;
+    port.Open(argv[1], argv[2]);
+    auto &set = port.set;
+    auto &memory = port.memory;
+    void* const lib = port.lib;
     namespace O = Core::ShadowOwn;
-    Find<void(u64)>(lib, "_ZN4Core10NativeDraw12SetImageBaseEm")(set.about["image_base"].get<u64>()), Core::NativeGuest::g_image_base = set.about["image_base"];
     auto* take = Find<bool(u64, u64, u64, std::vector<u64>&)>(lib, "_ZN4Core9ShadowOwn4TakeEmmmRSt6vectorImSaImEE");
     auto* publish = Find<bool(u64, u64, u64, bool)>(lib, "_ZN4Core9ShadowOwn7PublishEmmmb"); auto* plan = Find<void(u32)>(lib, "_ZN4Core9ShadowOwn4PlanEj"); auto* settle = Find<bool(u32)>(lib, "_ZN4Core9ShadowOwn6SettleEj");
     auto* owns = Find<bool(u64)>(lib, "_ZN4Core9ShadowOwn4OwnsEm"); auto* draw = Find<bool(const O::PassIn&, O::Drawn&)>(lib, "_ZN4Core9ShadowOwn4DrawERKNS0_6PassInERNS0_5DrawnE");
     auto* report = Find<nlohmann::json()>(lib, "_ZN4Core9ShadowOwn6ReportB5cxx11Ev"); auto* faults = Find<void(u32)>(lib, "_ZN4Core9ShadowOwn9SetFaultsEj");
-    auto* note_view = Find<void(int, u64, u64)>(lib, "_ZN4Core12NativeDevice8NoteViewENS0_4KindEmm"); auto* submit = Find<void()>(lib, "_ZN4Core3Vkb14SubmitGraphicsEv"); auto* drain = Find<void()>(lib, "_ZN4Core3Vkb6Stream5DrainEv"); auto* value = Find<u64()>(lib, "_ZN4Core3Vkb6Stream9LastValueEv"); auto* wait = Find<void(u64)>(lib, "_ZN4Core3Vkb6Stream4WaitEm");
+    auto* note_view = Find<void(int, u64, u64)>(lib, "_ZN4Core12NativeDevice8NoteViewENS0_4KindEmm");
     auto* begin_timer = Find<void(void*, u32)>(lib, "_ZN4Core9ShadowOwn9GameTimerC1Ej"); auto* end_timer = Find<void(void*)>(lib, "_ZN4Core9ShadowOwn9GameTimerD1Ev");
-    const auto put = [&](const std::string& runs) { if (const std::string why = memory.Put(set.Runs(runs), set.pieces); !why.empty()) std::printf("FAIL %s\n", why.c_str()), std::exit(1); };
-    put(set.about["base"]["runs"]);
-    // the device, as the presenter makes it, without a window
-    alignas(64) static u8 no_window[sizeof(Frontend::WindowSDL)]{}; // (only its window_info is read: all zero is Headless)
-    auto& window = reinterpret_cast<Frontend::WindowSDL&>(no_window);
-    static void* instance = ::operator new(1 << 16, std::align_val_t{64}); static void* scheduler = ::operator new(1 << 16, std::align_val_t{64});
-    std::memset(instance, 0, 1 << 16), std::memset(scheduler, 0, 1 << 16);
-    Find<void(void*, Frontend::WindowSDL&, int, bool, bool)>(lib, "_ZN9VkbVulkan8InstanceC1ERN8Frontend9WindowSDLEibb")(instance, window, -1, false, false);
-    Find<void(void*, const void*)>(lib, "_ZN9VkbVulkan9SchedulerC1ERKNS_8InstanceE")(scheduler, instance);
-    Find<void(const void*, void*)>(lib, "_ZN4Core3Vkb6Device4InitERKN9VkbVulkan8InstanceERNS2_9SchedulerE")(instance, scheduler);
-    dataset::Content content;
-    const auto& made = *static_cast<const VkbVulkan::Instance*>(instance);
-    content.d.gpu = made.GetPhysicalDevice(), content.d.device = made.GetDevice(), content.d.queue = made.GetGraphicsQueue(), content.d.vma = made.GetAllocator();
-    content.d.pool = headless::Vk(content.d.device.createCommandPool({.queueFamilyIndex = made.GetGraphicsQueueFamilyIndex()}));
-    g_content = &content, g_set = &set;
     std::puts("device made"), std::fflush(stdout);
-    auto* view_image = Find<bool(u64, Core::Vkb::ViewImage&)>(lib, "_ZN4Core3Vkb12ViewImageForEmRNS0_9ViewImageE");
     constexpr u32 N = 2048, RunUp = 34; // (views in a row before the game stops preparing one: render::StreakToTake, 30)
-    const auto picture = [&](u64 dsv) { // (the atlas slot as the library left it)
-        std::vector<float> out(std::size_t{N} * N);
-        Core::Vkb::ViewImage v;
-        if (!view_image(dsv, v) || v.width != N || v.height != N) return std::vector<float>{};
-        render::gpu::HostBuffer host;
-        if (!host.Make(content.d.vma, out.size() * 4, render::gpu::HostBuffer::For::Reading)) return std::vector<float>{};
-        content.d.Run([&](vk::CommandBuffer cb) {
-            headless::Device::Everything(cb);
-            const vk::BufferImageCopy part{.imageSubresource = {vk::ImageAspectFlagBits::eDepth, v.range.baseMipLevel, v.range.baseArrayLayer, 1}, .imageExtent = {N, N, 1}};
-            cb.copyImageToBuffer(v.image, vk::ImageLayout::eGeneral, host.Handle(), part);
-            headless::Device::Everything(cb);
-        });
-        std::memcpy(out.data(), host.As<u8>(), out.size() * 4);
-        return out;
-    };
+    const auto picture = [&](u64 dsv) { return port.Depth(dsv, N); }; // (the atlas slot as the library left it)
     u64 same = 0, differ = 0;
     struct Light { u64 view{}, record{}, dsv{}, sampler{}; u32 type{}; float reference{}; };
     u32 frames = 0, rounds = 0;
@@ -141,7 +29,7 @@ int main(int, char** argv) {
     const auto of = [](const nlohmann::json& r, u32 n) -> const nlohmann::json& { return n == 0 ? r : r["second_light"]; };
     const auto gpu = [](const nlohmann::json& x) { return x["totals"]["gpu_ours_whole"]["n"].get<u64>(); };
     for (const auto& [order, runs] : set.memory) {
-        put(runs);
+        port.Put(runs);
         for (const auto& f : set.frames) {
             if (dataset::Set::Order(f.line) != order) continue;
             const std::string at = "frame " + std::to_string(f.Number());
@@ -150,14 +38,14 @@ int main(int, char** argv) {
             if (other == set.passes.end()) { Check(false, at + ": no second light"); continue; }
             std::array<Light, 2> lights;
             g_now = {&f, &*other};
-            std::array<bool, 2> held{}, done{};
-            const auto lay = [&](const char* moment) {
-                for (const dataset::Frame* p : g_now) {
-                    auto runs = set.Moment(*p, moment);
-                    std::erase_if(runs, [&](const replay::Run& r) { return r.address < places[0].from; }); // (the pass's block, in the port's own heap: what is read there is handed to Draw)
-                    if (const std::string why = memory.Overlay(runs, set.pieces); !why.empty()) std::printf("FAIL %s\n", why.c_str()), std::fflush(stdout), std::_Exit(1);
-                }
+            const auto reference = [&](u32 n) {
+                const auto ref = set.Bytes(dataset::Set::Of(g_now[n]->line["reference"]["piece"]));
+                std::vector<float> x(ref.size() / 4);
+                std::memcpy(x.data(), ref.data(), x.size() * 4);
+                return x;
             };
+            std::array<bool, 2> held{}, done{};
+            const auto lay = [&](const char* moment) { port.Lay(moment); };
             const auto step = [&] { // one frame of the game: Take at the cull, Publish once the groups' lists and records are written (the dataset's later moment), the pass, the submit
                 std::array<std::vector<u64>, 2> rest;
                 std::array<bool, 2> taken{};
@@ -173,7 +61,7 @@ int main(int, char** argv) {
                     done[n] = draw({.frame_view = lights[n].record, .sampler_object = lights[n].sampler, .second_reference = lights[n].reference, .dsv_view = lights[n].dsv, .view_type = lights[n].type, .only_ours = held[n]}, out);
                 }
                 { alignas(16) u8 timer[64]{}; begin_timer(timer, 1), end_timer(timer); } // (the game's second pass is timed by the first light's: both must go on working)
-                submit(), drain(), wait(value()); // (the game's graphics submit, all of it on the queue, and done)
+                port.Submit(); // (the game's graphics submit, all of it on the queue, and done)
                 memory.Lift();
             };
             const auto round = [&](const char* what, bool must_draw) {
@@ -194,16 +82,25 @@ int main(int, char** argv) {
                     if (frames == 0) note_view(VIEW_KIND, dsv, dsv + 0x40);
                 }
                 if (frames == 0) std::printf("samplers %llx %llx, views %llu %llu\n", static_cast<unsigned long long>(lights[0].sampler), static_cast<unsigned long long>(lights[1].sampler), static_cast<unsigned long long>(lights[0].dsv), static_cast<unsigned long long>(lights[1].dsv));
-                if (frames == 0) for (u32 i = 0; i < RunUp; ++i) round("at the start", false); // (a streak before the game stops preparing a view)
+                if (frames == 0) { // the start after a load: the culling measures while contents are still on their way, and nothing it left out then may be missing once they are there
+                    g_loading = true;
+                    for (u32 i = 0; i < 60; ++i) round("while loading", false);
+                    g_loading = false;
+                    u64 wrong[2]{};
+                    for (u32 i = 0; i < 4; ++i) {
+                        round("loaded", false);
+                        for (u32 n = 0; n < 2; ++n) {
+                            const auto mine = picture(lights[n].dsv);
+                            const auto d = mine.empty() ? render::DepthDiff{.differing = ~0ull} : render::CompareDepth(mine, reference(n), N, 1.f);
+                            wrong[n] = std::max<u64>(wrong[n], d.differing);
+                            if (const char* at_texel = std::getenv("TEXEL"); at_texel != nullptr && !mine.empty()) { u32 x = 0, y = 0; std::sscanf(at_texel, "%u,%u", &x, &y); std::printf("  loaded +%u, light %u, texel %u,%u: ours %.6f, the game's %.6f, %llu texels differ\n", i, n, x, y, double(mine[y * N + x]), double(reference(n)[y * N + x]), static_cast<unsigned long long>(d.differing)); }
+                        }
+                    }
+                    for (u32 n = 0; n < 2; ++n) Check(wrong[n] == 0, at + ": contents that arrived after a measurement are drawn, light " + std::to_string(n) + ": " + std::to_string(wrong[n]) + " texels wrong");
+                } // (a streak before the game stops preparing a view)
                 for (u32 i = 0; i < 3; ++i) round("taken over", i != 0); // (the jump to another frame may bring an object the last plan did not have: that view is the game's)
             });
             if (missing) { char hex[32]; std::snprintf(hex, sizeof hex, "%llx", static_cast<unsigned long long>(*missing)); Check(false, at + ": memory that is not in the dataset was read: " + hex); break; }
-            const auto reference = [&](u32 n) {
-                const auto ref = set.Bytes(dataset::Set::Of(g_now[n]->line["reference"]["piece"]));
-                std::vector<float> x(ref.size() / 4);
-                std::memcpy(x.data(), ref.data(), x.size() * 4);
-                return x;
-            };
             if (frames == 0) {
                 for (const u32 bits : {0u, 1u, 2u, 4u, 8u, 15u}) {
                     (void)memory.Guarded([&] { for (u32 i = 0; i < RunUp; ++i) step(); last = report(); });
@@ -262,6 +159,12 @@ int main(int, char** argv) {
         std::printf("light %u: %llu views drawn, %llu timed by the GPU (mean %.2f ms), %.0f draws a view, taken %llu, buffers not found %llu, refused %s\n", n, static_cast<unsigned long long>(drawn), static_cast<unsigned long long>(timed), timed != 0 ? double(ns) / 1e6 / double(timed) : 0.,
                     x["draws_per_view"].get<double>(), static_cast<unsigned long long>(x["taken"].get<u64>()), static_cast<unsigned long long>(x["lost_buffers"].get<u64>()), x["views_left_to_the_game"].dump().c_str());
         Check(drawn != 0 && timed + 8 >= drawn, "light " + std::to_string(n) + ": the GPU reports what was recorded, " + std::to_string(timed) + " of " + std::to_string(drawn));
+    }
+    for (u32 n = 0; n < 2; ++n) {
+        const auto &x = of(last, n)["hidden"], &us = of(last, n)["us_per_view"];
+        std::printf("light %u, culling: %s, left out a view %.1f; planner's part of it %.0f us, of that the contents %.0f us\n", n, x["now"].dump().c_str(), x["left_out_per_view"].get<double>(), us.value("plan_hidden", 0.), us.value("plan_contents", 0.));
+        if (x["now"].contains("contradicted")) Check(x["now"]["contradicted"] == 0, "light " + std::to_string(n) + ": no measurement contradicts another");
+        Check(x["left_out_per_view"].get<double>() > 1, "light " + std::to_string(n) + ": the culling leaves something out"); // (otherwise nothing above speaks for it)
     }
     std::printf("pictures: %llu the game's bit for bit, %llu not; lookups not in the dataset: %llu\n", static_cast<unsigned long long>(same), static_cast<unsigned long long>(differ), static_cast<unsigned long long>(g_not_there.load()));
     Check(last["totals"]["gpu_game_second"]["n"].get<u64>() != 0, "the game's second pass is timed too");
