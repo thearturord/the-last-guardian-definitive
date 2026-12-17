@@ -94,9 +94,19 @@ struct Edge {
 Result<FramePlan> PlanFrame(std::span<const PassDecl> passes, const ResourceTable& frame, const PlanRules& rules) {
     const u32 n = static_cast<u32>(passes.size());
     std::vector<std::vector<Placed>> uses(n);
+    // what is still being written by somebody this plan cannot order
+    struct Open { const ResourceState* r; Code code; const char* why; };
+    std::vector<Open> outside;
+    for (const ResourceState& r : frame.All()) {
+        if (r.ready != Readiness::Pending) continue;
+        if (r.writer == 0) { outside.push_back({&r, Code::PendingWriter, "is being written outside the plan"}); continue; }
+        const bool there = r.writer <= n && !passes[r.writer - 1].unknown && std::any_of(passes[r.writer - 1].uses.begin(), passes[r.writer - 1].uses.end(), [&](const PassUse& u) { return u.write && u.resource == r.resource; });
+        if (!there) outside.push_back({&r, Code::MissingWriter, "waits for a writer that is not in the plan, or does not declare the write"});
+    }
     for (u32 j = 0; j < n; ++j) {
         const PassDecl& p = passes[j];
         if (p.unknown) {
+            if (!outside.empty()) return Refusal{outside[0].code, outside[0].r->resource, "pass " + p.name + " does not say what it touches, and something " + outside[0].why};
             uses[j].push_back({.work = AllWork, .write = true, .everything = true});
             continue;
         }
@@ -115,8 +125,18 @@ Result<FramePlan> PlanFrame(std::span<const PassDecl> passes, const ResourceTabl
                 if (x.part.begin >= x.part.end || (u.part.end != ~0ull && u.part.end > r->lease->bytes)) return Refusal{Code::RangeOutOfLease, u.resource, "pass " + p.name + ": a range outside the storage"};
                 x.begin = r->lease->base + x.part.begin, x.end = r->lease->base + x.part.end;
             }
+            for (const Open& o : outside) {
+                const Backing* l = o.r->lease.get();
+                const bool same = o.r->resource == u.resource, shared = l != nullptr && l->allocation == x.allocation && x.begin < l->base + l->bytes && l->base < x.end;
+                if (same || shared) return Refusal{o.code, u.resource, "pass " + p.name + ": what it touches " + o.why};
+            }
             for (const Placed& o : uses[j]) if ((o.write || x.write) && Meet(o, x)) return Refusal{Code::AliasConflict, u.resource, "pass " + p.name + " writes a part it also names otherwise"};
-            if ((!u.write || u.keeps) && !Filled(uses, j, x, r->content != 0 && r->provenance != Provenance::Unknown)) return Refusal{Code::MissingProducer, u.resource, "pass " + p.name + " reads what nobody has written, at least in part"};
+            const bool pending = r->ready == Readiness::Pending;
+            if ((!u.write || u.keeps) && !Filled(uses, j, x, !pending && r->content != 0 && r->provenance != Provenance::Unknown)) {
+                if (pending && r->writer == j + 1) return Refusal{Code::Cycle, u.resource, "pass " + p.name + " would wait for itself"};
+                if (pending && r->writer > j + 1) return Refusal{Code::Cycle, u.resource, "pass " + p.name + " reads what a pass behind it writes"};
+                return Refusal{Code::MissingProducer, u.resource, "pass " + p.name + " reads what nobody has written, at least in part"};
+            }
             uses[j].push_back(x);
         }
     }

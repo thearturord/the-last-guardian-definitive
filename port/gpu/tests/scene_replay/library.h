@@ -134,6 +134,7 @@ public:
         content.d.gpu = made.GetPhysicalDevice(), content.d.device = made.GetDevice(), content.d.queue = made.GetGraphicsQueue(), content.d.vma = made.GetAllocator();
         content.d.pool = headless::Vk(content.d.device.createCommandPool({.queueFamilyIndex = made.GetGraphicsQueueFamilyIndex()}));
         g_content = &content, g_set = &set;
+        made_ = &made;
         std::puts("device made"), std::fflush(stdout);
         view_image_ = Find<bool(u64, Core::Vkb::ViewImage&)>(lib, "_ZN4Core3Vkb12ViewImageForEmRNS0_9ViewImageE");
         submit_ = Find<void()>(lib, "_ZN4Core3Vkb14SubmitGraphicsEv"), drain_ = Find<void()>(lib, "_ZN4Core3Vkb6Stream5DrainEv");
@@ -152,6 +153,8 @@ public:
             if (const std::string why = memory.Overlay(runs, set.pieces); !why.empty()) End(why);
         }
     }
+    /// The frame stream, for a case that makes jobs before the library makes its first object (which starts it)
+    void StartStream() const { Find<void(const VkbVulkan::Instance&)>(lib, "_ZN4Core3Vkb6Stream4InitERKN9VkbVulkan8InstanceE")(*made_); }
     /// The game's graphics submit: all of it on the queue, and done
     void Submit() const { submit_(), drain_(), wait_(value_()); }
     /// A depth target of N x N as the library left it, by its engine view. Empty: not known
@@ -172,6 +175,7 @@ public:
     [[noreturn]] static void End(const std::string& why) { std::printf("FAIL %s\n", why.c_str()), std::fflush(stdout), std::_Exit(1); }
 
 private:
+    const VkbVulkan::Instance* made_{};
     std::array<replay::Range, 2> places_{{{0x8'0000'0000ull, 0x8'4000'0000ull}, {0x10'0000'0000ull, 0x20'0000'0000ull}}};
     bool (*view_image_)(u64, Core::Vkb::ViewImage&){};
     void (*submit_)(){};

@@ -8195,6 +8195,9 @@ DrawResult LastDrawResult() {
 } // namespace Core::Vkb::Graphics
 
 namespace Core::SceneCapture {
+std::string SamplerJson(vk::Sampler s) {
+    return Core::Vkb::Graphics::SamplerText(s).dump();
+}
 nlohmann::json ProgramLibrary() {
     const std::scoped_lock lock{Core::Vkb::Graphics::g_library_mutex};
     return Core::Vkb::Graphics::g_library;

@@ -19,5 +19,9 @@ for own in "$gpu"/native/*_live/own.cpp; do
     elif [ -n "${missing[$pass]:-}" ]; then echo "OPEN  $pass has no case: ${missing[$pass]}"; said+="$pass OPEN ${missing[$pass]}"$'\n'
     else bad=1; echo "FAIL  $pass is a native pass without a case: write one over scene_replay/library.h"; fi
 done
+# the recorder of whole dispatches, through this library: a launch that is to bring the lighting home must not find out then that it does not work
+rc=0; bash "$here/scene_replay/tap.sh" "$data" "$lib" > "$out/tap.txt" 2>&1 || rc=$?
+last="$(grep -E '^(PASS|FAIL) whole' "$out/tap.txt" | tail -1)"; said+="recorder $last"$'\n'
+if [ "$rc" = 0 ] && [[ "$last" == PASS* ]]; then echo "ok    recorder: $last"; else bad=1; echo "FAIL  recorder (rc $rc): $(grep -m5 -E '^FAIL|error:' "$out/tap.txt" | tr '\n' ';')"; fi
 [ "$bad" = 0 ] || { echo "FAIL native replay of ${sum:0:8}"; exit 1; }
 printf '%s' "$said" > "$mark"; echo "PASS native replay of ${sum:0:8}"

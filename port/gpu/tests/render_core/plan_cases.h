@@ -20,6 +20,8 @@ struct Thing {
     u64 allocation{}, base{}, units{4}; ///< in Unit bytes
     u32 mips{1}, layers{1};
     bool filled{true}; ///< it holds something before the frame
+    bool pending{};    ///< not ready: its contents are still to come, from pass `writer` - 1 (0: from outside)
+    u32 writer{};
 };
 struct Case { ///< a frame to be planned
     std::vector<Thing> things;
@@ -31,6 +33,12 @@ struct Case { ///< a frame to be planned
         table.Set({.resource = t.key, .content = t.filled ? 1ull : 0ull, .storage = 1, .lease = std::make_shared<Backing>(Backing{t.allocation, t.base * Unit, t.units * Unit, 1}), .image = t.image, .provenance = t.filled ? Provenance::Fixture : Provenance::Unknown, .mips = t.image ? t.mips : 0, .layers = t.image ? t.layers : 0});
         things.push_back(std::move(t));
         return things.back();
+    }
+    void Pend(const Key& k, u32 writer) {
+        Thing& t = things[k.index - 1];
+        t.pending = true, t.writer = writer;
+        ResourceState s = *table.Find(k);
+        s.ready = Readiness::Pending, s.writer = writer, table.Set(s);
     }
     [[nodiscard]] const Thing& Of(const Key& k) const { return things[k.index - 1]; }
 };
@@ -146,10 +154,21 @@ inline Case Random(u32 seed, const Wild& o = {}) {
 
 /// Every read finds contents, forward through the frame, name by name: which mips and layers of each image, which units of each buffer hold something
 inline bool Contents(const Case& f) {
+    // what somebody else is still writing: nobody may come near it, and a pass that does not say where it goes might
+    for (const Thing& t : f.things) {
+        if (!t.pending) continue;
+        bool here = false;
+        if (t.writer != 0 && t.writer <= f.passes.size()) for (const PassUse& u : f.passes[t.writer - 1].uses) here = here || (u.resource == t.key && u.write);
+        if (here) continue;
+        for (const PassDecl& p : f.passes) {
+            if (p.unknown) return false;
+            for (const PassUse& u : p.uses) if (u.resource == t.key || Meet(f, u, PassUse{.resource = t.key})) return false;
+        }
+    }
     std::vector<std::set<u64>> holds(f.things.size());
     const auto all = [](const Thing& t) { std::set<u64> c; if (t.image) { for (u32 m = 0; m < t.mips; ++m) for (u32 l = 0; l < t.layers; ++l) c.insert(m * 16 + l); } else for (u64 b = 0; b < t.units; ++b) c.insert(b); return c; };
     const auto of = [&](const PassUse& u) { std::set<u64> c; const Thing& t = f.Of(u.resource); for (const auto& x : Cells(f, u)) c.insert(t.image ? x.second : x.second - t.base); return c; };
-    for (std::size_t i = 0; i < f.things.size(); ++i) if (f.things[i].filled) holds[i] = all(f.things[i]);
+    for (std::size_t i = 0; i < f.things.size(); ++i) if (f.things[i].filled && !f.things[i].pending) holds[i] = all(f.things[i]);
     for (const PassDecl& p : f.passes) {
         for (const PassUse& u : p.uses) if (!u.write || u.keeps) for (const u64 c : of(u)) if (!holds[u.resource.index - 1].contains(c)) return false;
         for (const PassUse& u : p.uses) if (u.write) {

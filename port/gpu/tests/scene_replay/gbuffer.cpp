@@ -867,6 +867,7 @@ int main(int argc, char** argv) {
     }
     dataset::Set set;
     if (const std::string why = set.Open(argv[1]); !why.empty()) return std::printf("FAIL %s\n", why.c_str()), 1;
+    std::erase_if(set.passes, [](const dataset::Frame& f) { return f.line.value("pass", "") != "gbuffer"; }); // (the second light's passes stand there too)
     if (set.passes.empty()) return std::puts("FAIL the set has no G-buffer pass"), 1;
     Device device;
     if (!device.Open(pick)) return std::puts("FAIL device objects"), 1;

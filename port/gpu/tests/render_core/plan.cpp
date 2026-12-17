@@ -113,6 +113,33 @@ void Refused() {
     refused({wr(empty, {}, true), rd(empty)}, "a blend onto nothing");
     refused({wr(empty, bytes(0, 2)), wr(empty, {}, true)}, "a blend onto half of it");
     taken({wr(empty), wr(empty, {}, true), rd(empty)}, "a blend onto what was filled");
+    // readiness: who still has to write it, and is that somebody the plan can wait for (the L2.5 audit, 17 December 2026)
+    const auto when = [&](Key k, u32 writer, std::vector<PassDecl> p, Code want, const char* what) {
+        Case c = f;
+        c.Pend(k, writer);
+        const Code got = CodeOf(PlanFrame(p, c.table));
+        c.passes = p;
+        Check(got == want && Contents(c) == (want == Code::None), std::string("readiness: ") + what + ": " + std::string(got.name));
+    };
+    when(held, 1, {wr(held), rd(held)}, Code::None, "its writer comes before the reader and writes all of it");
+    when(empty, 1, {wr(empty), wr(empty, bytes(0, 1), true), rd(empty)}, Code::None, "and a blend onto it");
+    when(held, 1, {wr(held, bytes(0, 3)), rd(held)}, Code::MissingProducer, "its writer leaves a part: what it held before is not promised any more");
+    when(held, 0, {rd(held)}, Code::PendingWriter, "written outside, read here");
+    when(held, 0, {wr(held), rd(held)}, Code::PendingWriter, "written outside, and here too");
+    when(held, 0, {rd(low)}, Code::PendingWriter, "written outside, touched here under another name");
+    when(held, 0, {wr(low)}, Code::PendingWriter, "written outside, written here under another name");
+    when(over, 0, {rd(held, bytes(1, 2))}, Code::PendingWriter, "an image written outside, a buffer over its memory");
+    when(over, 0, {rd(held, bytes(2, 6))}, Code::None, "the part of the buffer beside that image");
+    when(held, 0, {rd(buffer)}, Code::None, "written outside, and nobody here comes near it");
+    when(held, 0, {rd(buffer), {.name = "?", .unknown = true}}, Code::PendingWriter, "written outside, and one here does not say what it touches");
+    when(held, 7, {rd(held)}, Code::MissingWriter, "a writer that is not in the plan");
+    when(held, 1, {rd(buffer), rd(held)}, Code::MissingWriter, "a writer that does not declare the write");
+    when(held, 1, {{.name = "?", .unknown = true}, rd(held)}, Code::MissingWriter, "an undeclared pass said to be the writer");
+    when(held, 1, {wr(held, {}, true)}, Code::Cycle, "a pass that builds on its own result");
+    when(held, 2, {wr(held), wr(held, {}, true), rd(held)}, Code::None, "a pass that builds on an earlier one, and is the last writer");
+    when(held, 2, {rd(held), wr(held)}, Code::Cycle, "a writer behind its reader");
+    when(held, 3, {wr(held), rd(held), wr(held)}, Code::None, "a writer behind a reader that an earlier pass served");
+    when(painted, 1, {wr(painted), rd(painted)}, Code::None, "an image");
     const auto quiet = [&](std::vector<PassDecl> p) { return CodeOf(PlanFrame(p, silent)); };
     const Code some = quiet({wr(blank, box(0, 2, 0, 2)), rd(blank)}), whole = quiet({wr(blank), rd(blank)});
     Check(some == Code::MissingProducer && whole == Code::None, "an image of unknown extent: all of it only by all of it");
@@ -140,6 +167,28 @@ int main(int argc, char** argv) {
         if (ok(p)) { const std::string bad = Judge(f, std::get<FramePlan>(p)); Check(bad.empty(), "contents, random " + std::to_string(seed) + ": " + bad); }
     }
     Check(legal > n / 4 && illegal > n / 4, "both kinds are there");
+    // the same with resources that are not ready: written outside, by a pass of the frame, by one that does not write it, by none that is there
+    u32 taken = 0, left = 0, served = 0;
+    for (u32 seed = 1; seed <= 4 * n; ++seed) {
+        Case f = Random(seed + 100000, {.passes = 6, .loose = seed % 2 == 0});
+        std::mt19937 rng{seed};
+        for (std::size_t i = 0; i < f.things.size(); ++i) {
+            const Key k = f.things[i].key;
+            if (rng() % 3 != 0 || f.passes.empty()) continue;
+            std::vector<u32> writers;
+            for (u32 p = 0; p < f.passes.size(); ++p) if (std::any_of(f.passes[p].uses.begin(), f.passes[p].uses.end(), [&](const PassUse& u) { return u.write && u.resource == k; })) writers.push_back(p + 1);
+            const u32 kind = static_cast<u32>(rng() % (seed % 4 < 2 ? 60 : 12)); // (one outside writer is enough to refuse a frame: in half of them they are rare)
+            f.Pend(k, kind == 0 ? 0 : kind == 1 ? static_cast<u32>(f.passes.size()) + 2 : kind == 2 || writers.empty() ? 1 + static_cast<u32>(rng() % f.passes.size()) : writers[rng() % writers.size()]);
+        }
+        const bool good = Contents(f);
+        const auto p = PlanFrame(f.passes, f.table, {.keep_order = false, .second_queue = true});
+        ++(good ? taken : left);
+        served += good && std::any_of(f.things.begin(), f.things.end(), [&](const Thing& t) { return t.pending && std::any_of(f.passes.begin(), f.passes.end(), [&](const PassDecl& d) { return std::any_of(d.uses.begin(), d.uses.end(), [&](const PassUse& u) { return u.resource == t.key && !u.write; }); }); });
+        Check(good == ok(p), "readiness, random " + std::to_string(seed) + (good ? ": refused though it can be proven: " + (ok(p) ? std::string{} : std::get<Refusal>(p).detail) : ": taken without proof"));
+        if (ok(p)) { const std::string bad = Judge(f, std::get<FramePlan>(p)); Check(bad.empty(), "readiness, random " + std::to_string(seed) + ": " + bad); }
+    }
+    Check(taken > n / 4 && left > n / 4 && served > n / 10, "readiness: both kinds are there, and reads of what a pass makes ready");
+    std::printf("readiness: %u frames taken (%u of them read something a pass first has to make), %u refused\n", taken, served, left);
     std::printf("contents: %u frames with all reads covered, %u with one that is not\n", legal, illegal);
     std::printf("%llu plans: %llu steps, %llu levels, %llu barriers, %llu waits across, %llu steps on the second queue; one taken away %llu times, seen %llu times\n", static_cast<unsigned long long>(g.frames), static_cast<unsigned long long>(g.steps),
                 static_cast<unsigned long long>(g.levels), static_cast<unsigned long long>(g.barriers), static_cast<unsigned long long>(g.waits), static_cast<unsigned long long>(g.beside), static_cast<unsigned long long>(g.dropped), static_cast<unsigned long long>(g.caught));

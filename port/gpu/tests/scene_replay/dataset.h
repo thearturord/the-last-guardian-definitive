@@ -26,6 +26,7 @@ struct Dispatch {
     bool async{};
     struct Binding { u64 address{}, bytes{}; bool written{}; Name piece; };
     std::vector<Binding> bindings;
+    json whole; ///< all it takes to run it again (recorder.h TapWhole); null: only its buffers
 };
 class Set {
 public:
@@ -36,6 +37,7 @@ public:
     u64 twins{}; ///< textures found under the frame's other pass (Open)
     std::map<u64, std::string> memory; ///< every change of the whole memory, the given-up frames' too, by Order: each builds on those before
     std::vector<Dispatch> dispatches;
+    std::vector<Dispatch> whole; ///< those with `whole`, apart: their orders count among the others'
     PieceReader pieces;
     /// Empty: open
     std::string Open(const std::string& folder) {
@@ -85,9 +87,10 @@ public:
             const json j = json::parse(l);
             Dispatch x{j["order"], j["program"], j["groups"], j["async"], {}};
             for (const json& b : j["bindings"]) x.bindings.push_back({b[0], b[1], b[2], Of(b[3])});
-            dispatches.push_back(std::move(x));
+            if (j.contains("whole")) x.whole = j["whole"];
+            (x.whole.is_null() ? dispatches : whole).push_back(std::move(x));
         }
-        std::sort(dispatches.begin(), dispatches.end(), [](const Dispatch& p, const Dispatch& q) { return p.order < q.order; });
+        for (auto* list : {&dispatches, &whole}) std::sort(list->begin(), list->end(), [](const Dispatch& p, const Dispatch& q) { return p.order < q.order; });
         return {};
     }
     /// The place of a frame's look at the whole memory among all of them ("memory", "memory_batches", "memory_pass"; older captures: one a frame, by its number)

@@ -13,6 +13,7 @@
 #include "native/native_vkb_aa.h"
 #include "native/native_vkb_objects.h"
 #include "geometry_live/capture.h"
+#include "scene_replay/lighting_programs.h"
 #include "scene_replay/recorder.h"
 #include "shadow_live/facts_text.h"
 #include "shadow_live/offline.h"
@@ -127,6 +128,9 @@ void NoteCull(u64 scene) {
     if (s.in_burst == 0) { // the skinning of the burst: the poses of its second frame and later are made from dispatches that are in the set
         static constexpr std::array<u64, 2> skinning{NativeSkinCpu::ShaderHash, NativeSkinCpu::ShaderHashWide};
         r.Tap(skinning);
+        // the light the frame is lit with (M3, L0; only with TLG_SCENE_CAPTURE_WHOLE=1): tile cull, the three deferred passes, occlusion, fog volume
+        static constexpr auto lighting = [] { std::array<u64, Core::SceneCapture::LightingPrograms.size()> h{}; for (std::size_t i = 0; i < h.size(); ++i) h[i] = Core::SceneCapture::LightingPrograms[i].hash; return h; }();
+        r.TapWhole(lighting);
     }
     {
         const std::scoped_lock lock{s.m};
@@ -307,7 +311,7 @@ void NoteSpot(u64 frame_view, u32 view_type, u64 pass_block, u64 dsv_view, const
     w.once_buffers.insert(w.once_buffers.end(), shot->others.begin(), shot->others.end());
     w.reference_view = dsv_view, w.all_textures = shot->last;
     if (const std::string why = r.Finish(shot->frame, std::move(w)); !why.empty()) return GiveUp(s, shot, why);
-    if (shot->last) r.Tap({});
+    if (shot->last) r.Tap({}), r.TapWhole({});
     const std::scoped_lock lock{s.m};
     Done(s);
 }

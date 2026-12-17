@@ -64,6 +64,9 @@ struct FramePlan {
 };
 /// What a read finds must be there, all of it: written in this frame by declared writes (together, mip by mip, layer by layer, through other buffers of the same memory too), or
 /// the resource's own published contents for what they left. An undeclared pass proves nothing. Memory written through an image, or under one, is lost for the other name.
+/// A resource that is not ready yet (ResourceState::ready) holds nothing a pass may build on but what this frame's passes declare to write into it. Its writer is a pass by number + 1:
+/// that pass must be in the list and declare the write (an undeclared one does not count), and a read it has to serve comes after it. A writer outside the list (0) is nothing the plan
+/// can order: whoever touches that memory, under this name or another, or does not say what it touches, is refused.
 /// Refused: a read not covered like that, an unknown resource, one without storage, a pass that writes a part it also names otherwise
 [[nodiscard]] Result<FramePlan> PlanFrame(std::span<const PassDecl> passes, const ResourceTable& frame, const PlanRules& rules = {});
 } // namespace render
