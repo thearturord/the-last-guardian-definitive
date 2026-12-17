@@ -52,8 +52,8 @@ struct PlanStep {
     u32 pass{}; ///< its number in the list, from 0 on
     Lane lane{Lane::Graphics};
     u32 level{};
-    std::vector<PlannedBarrier> before; ///< one batch, recorded in front of it
-    std::vector<u32> waits;             ///< steps of the other queue that must be finished (at most one: later ones cover earlier ones)
+    std::vector<PlannedBarrier> before{}; ///< one batch, recorded in front of it
+    std::vector<u32> waits{};             ///< steps of the other queue that must be finished (at most one: later ones cover earlier ones)
     bool signals{};                     ///< a step of the other queue waits for it: its queue's work is cut behind it
 };
 struct FramePlan {
