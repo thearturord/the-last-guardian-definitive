@@ -7,7 +7,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"; gpu="$(cd "$here/.." && pwd)"; lib="${1:-$gpu/../out/gpu/libtlggpu.so}"; out="$gpu/../out/native-replay"; mkdir -p "$out"
 data="${DATASET:-$(cd "$gpu/../../../.." && pwd)/testdata/scene-replay/two1}"
-declare -A cases=([shadow_live]="scene_replay/live.sh") missing=([geometry_live]="the G-buffer: picture and plan offline (scene_replay/gbuffer.sh), its path in the library only in a launch")
+declare -A cases=([shadow_live]="scene_replay/live.sh") spoils=([shadow_live]="1 2") missing=([geometry_live]="the G-buffer: picture and plan offline (scene_replay/gbuffer.sh), its path in the library only in a launch")
 sum="$(sha256sum "$lib" | cut -d' ' -f1)"; mark="$out/$sum"; rm -f "$mark"; bad=0; said=""
 for own in "$gpu"/native/*_live/own.cpp; do
     pass="$(basename "$(dirname "$own")")"
@@ -16,6 +16,13 @@ for own in "$gpu"/native/*_live/own.cpp; do
         last="$(grep -E '^(PASS|FAIL) ' "$out/$pass.txt" | tail -1)"
         if [ "$rc" = 0 ] && [[ "$last" == PASS* ]]; then echo "ok    $pass: $last"; else bad=1; echo "FAIL  $pass (rc $rc): $(grep -m5 '^FAIL' "$out/$pass.txt" | tr '\n' ';')"; fi
         said+="$pass $last"$'\n'
+        # and is this check able to say no: each picture spoiled on purpose has to end it, at the picture and nowhere else
+        for spoil in ${spoils[$pass]:-}; do
+            rc=0; CORRUPT=$spoil bash "$here/${cases[$pass]}" "$data" "$lib" > "$out/$pass-spoiled-$spoil.txt" 2>&1 || rc=$?
+            at="$(grep -E '^FAIL the picture, ' "$out/$pass-spoiled-$spoil.txt" | head -1)"; other="$(grep -E '^FAIL ' "$out/$pass-spoiled-$spoil.txt" | grep -vcE '^FAIL (the picture, |with )' || true)"
+            if [ "$rc" = 1 ] && [ -n "$at" ] && [ "$other" = 0 ]; then echo "ok    $pass spoiled ($spoil) is refused: ${at#FAIL }"; said+="$pass spoiled $spoil refused"$'\n'
+            else bad=1; echo "FAIL  $pass spoiled ($spoil) was not refused for its picture (rc $rc, other failures $other)"; fi
+        done
     elif [ -n "${missing[$pass]:-}" ]; then echo "OPEN  $pass has no case: ${missing[$pass]}"; said+="$pass OPEN ${missing[$pass]}"$'\n'
     else bad=1; echo "FAIL  $pass is a native pass without a case: write one over scene_replay/library.h"; fi
 done

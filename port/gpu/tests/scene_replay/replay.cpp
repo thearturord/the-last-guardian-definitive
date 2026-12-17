@@ -15,6 +15,7 @@
 #include "shadow_live/gpu.h"
 #include "shadow_live/offline.h"
 #include "shadow_live/reader.h"
+#include "verdicts.h"
 
 using namespace shadow;
 using namespace shadow::live;
@@ -683,6 +684,7 @@ int main(int argc, char** argv) {
     u64 first = 0, last = ~0ull;
     std::string out;
     bool pairing = false, second = false;
+    std::ofstream told; // (--verdicts FILE: the word on every frame's picture, for live.cpp)
     std::optional<u64> explain, late, earlier, from;
     u64 history{}; // (from: the frame the late input comes from, when it is not the next)
     u32 probe_runs = 0; // (the culling's own measurement, this often, against the pictures)
@@ -694,6 +696,7 @@ int main(int argc, char** argv) {
         const std::string a = argv[i];
         if (a == "--cpu") pick = headless::Pick::Cpu;
         else if (a == "--frames" && i + 1 < argc) (void)std::sscanf(argv[++i], "%llu-%llu", reinterpret_cast<unsigned long long*>(&first), reinterpret_cast<unsigned long long*>(&last));
+        else if (a == "--verdicts" && i + 1 < argc) told.open(argv[++i], std::ios::trunc);
         else if (a == "--light" && i + 1 < argc) second = std::string_view{argv[++i]} == "2";
         else if (a == "--pairing") pairing = true;
         else if (a == "--pieces") pieces = true;
@@ -875,6 +878,8 @@ int main(int argc, char** argv) {
         DepthDiff diff{};
         if (g_totals.Check("drawn from the capture alone", !picture.empty() && reference.size() == u64{N} * N, at + " " + why)) {
             diff = CompareDepth(picture, reference, N, 1.f);
+            verdicts::One said{verdicts::Kind::Unexplained, verdicts::Print(picture), verdicts::Print(reference), diff.differing};
+            if (pick != headless::Pick::Cpu && diff.differing == 0 && diff.drawn_theirs != 0) said.kind = verdicts::Kind::Equal;
             if (pick == headless::Pick::Cpu) another += 1, same_texels += diff.texels - diff.differing, near_texels += Near(picture, reference);
             else if (diff.differing == 0 && diff.drawn_theirs != 0) ++exact, g_totals.Check("the picture is the game's, bit for bit, or an exact mix of two versions", true);
             else {
@@ -883,8 +888,10 @@ int main(int argc, char** argv) {
                 if (next != set.frames.end()) m = MixedVersions(set, f, v, ReadFrame(set, *next, memory).facts, reference, device);
                 const bool is = m.left == 0 && m.in_order;
                 g_totals.Check("the picture is the game's, bit for bit, or an exact mix of two versions", is, at + ": " + std::to_string(diff.differing) + " texels differ (largest " + std::to_string(diff.max_abs) + "), " + std::to_string(m.left) + " with the next frame's values in the draws they help");
+                if (is) said.kind = verdicts::Kind::Mix;
                 if (is) ++mixes, std::printf("%s: %llu texels are not the game's: its pass read a material while it was replaced, %llu of its later draws used the next frame's values. With just these drawn so: 0 differ\n", at.c_str(), static_cast<unsigned long long>(diff.differing), static_cast<unsigned long long>(m.late));
             }
+            if (told.is_open()) told << verdicts::Line(f.Number(), said) << std::endl;
         }
         if (object != 0) {
             for (const Packet& p : fresh.schedule->pass.packets) {

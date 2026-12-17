@@ -5,7 +5,12 @@
 // Launches two1 and two2 were each lost to state that only one light had; the replay starts behind it and a stand-in game cannot show it.
 #include "library.h"
 #include "shadow_live/own.h"
-int main(int, char** argv) {
+#include "verdicts.h"
+// live LIB DATASET VERDICTS-1 VERDICTS-2: the replay's word on each light's frames (replay.cpp --verdicts). A picture that is not the game's passes only as the one the replay explains.
+// CORRUPT=1: one frame, with draws left out on purpose: has to end with FAIL at that same comparison (native_replay.sh asks for it)
+int main(int argc, char** argv) {
+    const bool corrupt = std::getenv("CORRUPT") != nullptr;
+    const std::array<std::map<u64, verdicts::One>, 2> told{verdicts::Read(argc > 3 ? argv[3] : ""), verdicts::Read(argc > 4 ? argv[4] : "")};
     setenv("TLG_SHADOW_OWN", "1", 1), setenv("TLG_SHADOW_LIGHTS", "2", 1), setenv("TLG_VKB", "1", 1);
     static Library port;
     port.Open(argv[1], argv[2]);
@@ -22,7 +27,7 @@ int main(int, char** argv) {
     std::puts("device made"), std::fflush(stdout);
     constexpr u32 N = 2048, RunUp = 34; // (views in a row before the game stops preparing one: render::StreakToTake, 30)
     const auto picture = [&](u64 dsv) { return port.Depth(dsv, N); }; // (the atlas slot as the library left it)
-    u64 same = 0, differ = 0;
+    u64 same = 0, differ = 0, explained = 0;
     struct Light { u64 view{}, record{}, dsv{}, sampler{}; u32 type{}; float reference{}; };
     u32 frames = 0, rounds = 0;
     nlohmann::json last;
@@ -82,7 +87,7 @@ int main(int, char** argv) {
                     if (frames == 0) note_view(VIEW_KIND, dsv, dsv + 0x40);
                 }
                 if (frames == 0) std::printf("samplers %llx %llx, views %llu %llu\n", static_cast<unsigned long long>(lights[0].sampler), static_cast<unsigned long long>(lights[1].sampler), static_cast<unsigned long long>(lights[0].dsv), static_cast<unsigned long long>(lights[1].dsv));
-                if (frames == 0) { // the start after a load: the culling measures while contents are still on their way, and nothing it left out then may be missing once they are there
+                if (frames == 0 && !corrupt) { // the start after a load: the culling measures while contents are still on their way, and nothing it left out then may be missing once they are there
                     g_loading = true;
                     for (u32 i = 0; i < 60; ++i) round("while loading", false);
                     g_loading = false;
@@ -98,10 +103,17 @@ int main(int, char** argv) {
                     }
                     for (u32 n = 0; n < 2; ++n) Check(wrong[n] == 0, at + ": contents that arrived after a measurement are drawn, light " + std::to_string(n) + ": " + std::to_string(wrong[n]) + " texels wrong");
                 } // (a streak before the game stops preparing a view)
+                if (corrupt) for (u32 i = 0; i < RunUp; ++i) step();
                 for (u32 i = 0; i < 3; ++i) round("taken over", i != 0); // (the jump to another frame may bring an object the last plan did not have: that view is the game's)
             });
             if (missing) { char hex[32]; std::snprintf(hex, sizeof hex, "%llx", static_cast<unsigned long long>(*missing)); Check(false, at + ": memory that is not in the dataset was read: " + hex); break; }
-            if (frames == 0) {
+            if (corrupt) (void)memory.Guarded([&] { // (the failure comes every few views, each light for itself: CORRUPT=1 or 2 says whose; the last pass is the one with the hole)
+                const u32 n = std::getenv("CORRUPT")[0] == '2' ? 1 : 0;
+                faults(4 | 16);
+                for (u32 i = 0; i < 40; ++i) { step(); if (render::CompareDepth(picture(lights[n].dsv), reference(n), N, 1.f).differing != 0) break; }
+                faults(0);
+            });
+            if (frames == 0 && !corrupt) {
                 for (const u32 bits : {0u, 1u, 2u, 4u, 8u, 15u}) {
                     (void)memory.Guarded([&] { for (u32 i = 0; i < RunUp; ++i) step(); last = report(); });
                     for (u32 n = 0; n < 2; ++n) Check(held[n] && done[n], at + ": ours ahead of failures " + std::to_string(bits) + ", light " + std::to_string(n));
@@ -148,11 +160,18 @@ int main(int, char** argv) {
                 if (mine.size() != theirs.size() || mine.empty()) { Check(false, at + ": no picture of light " + std::to_string(n)); continue; }
                 const auto d = render::CompareDepth(mine, theirs, N, 1.f);
                 ++(d.differing == 0 ? same : differ);
+                const auto word = told[n].find(f.Number());
+                const std::string wrong = verdicts::Wrong(d.differing, verdicts::Print(mine), verdicts::Print(theirs), word != told[n].end() ? &word->second : nullptr);
+                Check(wrong.empty(), "the picture, " + at + " light " + std::to_string(n) + ": " + wrong);
+                explained += d.differing != 0 && wrong.empty();
                 std::printf("%s light %u: %llu texels drawn, %llu differ from the game's (largest %.4f)\n", at.c_str(), n, static_cast<unsigned long long>(d.drawn_ours), static_cast<unsigned long long>(d.differing), double(d.max_abs));
             }
             ++frames;
+            if (corrupt) break;
         }
+        if (corrupt && frames != 0) break;
     }
+    if (corrupt) std::printf("%s with draws left out on purpose: %u checks, %u failed\n", failed != 0 ? "FAIL" : "PASS", checks, failed), std::fflush(stdout), std::_Exit(failed != 0);
     for (u32 n = 0; n < 2; ++n) {
         const auto& x = of(last, n);
         const u64 drawn = x["views_drawn"], timed = gpu(x), ns = x["totals"]["gpu_ours_whole"]["ns"];
@@ -166,7 +185,7 @@ int main(int, char** argv) {
         if (x["now"].contains("contradicted")) Check(x["now"]["contradicted"] == 0, "light " + std::to_string(n) + ": no measurement contradicts another");
         Check(x["left_out_per_view"].get<double>() > 1, "light " + std::to_string(n) + ": the culling leaves something out"); // (otherwise nothing above speaks for it)
     }
-    std::printf("pictures: %llu the game's bit for bit, %llu not; lookups not in the dataset: %llu\n", static_cast<unsigned long long>(same), static_cast<unsigned long long>(differ), static_cast<unsigned long long>(g_not_there.load()));
+    std::printf("pictures: %llu the game's bit for bit, %llu not (%llu of them exactly the ones the replay shows to be another material version); lookups not in the dataset: %llu\n", static_cast<unsigned long long>(same), static_cast<unsigned long long>(differ), static_cast<unsigned long long>(explained), static_cast<unsigned long long>(g_not_there.load()));
     Check(last["totals"]["gpu_game_second"]["n"].get<u64>() != 0, "the game's second pass is timed too");
     std::printf("%s the running game's path over a dataset: %u frames, %u checks, %u failed\n", failed == 0 && frames != 0 ? "PASS" : "FAIL", frames, checks, failed);
     std::fflush(stdout), std::_Exit(failed != 0 || frames == 0);
