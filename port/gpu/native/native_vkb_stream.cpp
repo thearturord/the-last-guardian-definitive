@@ -42,6 +42,7 @@
 #include "native/native_query_trace.h"
 #include "native/native_g0_census.h"
 #include "native/native_coord_trace.h"
+#include "native/native_gpu_costs.h"
 #include "render_core/hazards.h"
 #include "render_core/release.h"
 #include "render_core/side_lane.h"
@@ -571,6 +572,7 @@ struct PassStamp {
     u32 flags{}, format{};
     u64 ps{};
     u32 colors{};
+    u64 target{}; ///< its depth image, or its first colour image without one
     vk::Viewport viewport{};
     vk::Rect2D scissor{};
     u32 stat{~0u}; ///< R5 TLG_VKB_PASS_STATS=1: its pipeline statistics query in the pool of its command buffer
@@ -608,6 +610,8 @@ struct Rec {
     Work current_work = Work::Count;
     std::vector<PassStamp> pass_stamps; ///< the current command buffer's
     std::vector<DrawStamp> draw_stamps; ///< note 91: the current command buffer's (debugger mode)
+    u32 cost_level = 0;                         ///< exp-shadow-scene: GPU costs (native_gpu_costs.h), decided at its begin
+    std::vector<Core::Vkb::GpuCosts::Label> costs; ///< ... one per timestamp
     u32 last_stamp = ~0u;               ///< note 91: the newest stamp written in the current command buffer
     std::vector<vk::Image> pass_images; ///< note 91: the open pass's attachments (colours, then depth)
     u32 capture_pass = ~0u;             ///< note 91: the open pass's index in the frame capture (~0: no captured draw in it yet)
@@ -825,6 +829,8 @@ struct Submitted {
     std::vector<PassStamp> passes;
     bool lean = true;
     std::vector<DrawStamp> draws;
+    u32 cost_level = 0;
+    std::vector<Core::Vkb::GpuCosts::Label> costs;
 };
 constexpr u32 WorkKinds = static_cast<u32>(Work::Count);
 constexpr const char* WorkNames[WorkKinds] = {"draws", "dispatches", "copies_texture", "clears", "other", "uploads_first_bind", "copies_buffer", "copies_gds", "fills",
@@ -903,7 +909,9 @@ vk::CommandBuffer Begin() {
                 t_rec->current.resetQueryPool(stat_pools[pool], 0, MaxPassStats);
             }
         }
-        t_rec->lean = !StampsForcedFull() && !Core::FrameWalk::DebuggerMode(); // note 87: debugger mode records full GPU stamps (one relaxed load otherwise)
+        t_rec->cost_level = t_rec->stamping ? Core::Vkb::GpuCosts::Level() : 0;
+        t_rec->costs.clear();
+        t_rec->lean = !StampsForcedFull() && !Core::FrameWalk::DebuggerMode() && t_rec->cost_level == 0; // note 87: debugger mode records full GPU stamps (one relaxed load otherwise)
         t_rec->stamp_count = 0;
         t_rec->stat_count = 0;
         t_rec->stat_open = false;
@@ -1791,6 +1799,7 @@ bool UsePass(vk::CommandBuffer cmd, const Pass& pass, std::span<const Use> attac
         ps.width = pass.extent.width, ps.height = pass.extent.height, ps.draws = 1;
         ps.kind = pass.color_count == 0 ? 0 : pass.color_count >= 4 ? 2 : 1;
         ps.colors = pass.color_count;
+        ps.target = attachments.empty() ? 0 : pass.depth ? attachments.back().handle : attachments.front().handle;
         if (ps.begin != ~0u) {
             if (const vk::QueryPool sp = stat_pools[t_rec->generation % StampPools]; sp && t_rec->stat_count < MaxPassStats) {
                 ps.stat = t_rec->stat_count++;
@@ -2647,7 +2656,7 @@ u64 SubmitLocked(bool partial) {
             const u32 pool = static_cast<u32>(t_rec->generation % StampPools);
             std::scoped_lock stamp_lock{stamp_mutex};
             if (t_rec->stamp_count != 0) {
-                stamped.push_back({value, t_rec->generation, pool, t_rec->stamp_count, std::move(t_rec->segments), std::move(t_rec->pass_stamps), t_rec->lean, std::move(t_rec->draw_stamps)});
+                stamped.push_back({value, t_rec->generation, pool, t_rec->stamp_count, std::move(t_rec->segments), std::move(t_rec->pass_stamps), t_rec->lean, std::move(t_rec->draw_stamps), t_rec->cost_level, std::move(t_rec->costs)});
             } else {
                 pool_busy[pool] = false;
             }
@@ -2684,7 +2693,7 @@ u64 SubmitLocked(bool partial) {
         const u32 pool = static_cast<u32>(t_rec->generation % StampPools);
         std::scoped_lock stamp_lock{stamp_mutex};
         if (t_rec->stamp_count != 0) {
-            stamped.push_back({value, t_rec->generation, pool, t_rec->stamp_count, std::move(t_rec->segments), std::move(t_rec->pass_stamps), t_rec->lean, std::move(t_rec->draw_stamps)}); // its pool is freed once read
+            stamped.push_back({value, t_rec->generation, pool, t_rec->stamp_count, std::move(t_rec->segments), std::move(t_rec->pass_stamps), t_rec->lean, std::move(t_rec->draw_stamps), t_rec->cost_level, std::move(t_rec->costs)}); // its pool is freed once read
         } else {
             pool_busy[pool] = false;
         }
@@ -2911,6 +2920,9 @@ void RunJobBody(Job& job, bool lock_held) {
             t_recorded_nothing = false;
             job.Run(cmd);
             t_in_locked_run = false;
+            if (t_rec->cost_level != 0 && t_rec->current) [[unlikely]] {
+                CostStamp(t_rec->current, Core::Vkb::GpuCosts::Job, 0);
+            }
             if (lane_started && t_rec->touch_calls == touches_before && job.query == 0 && !t_recorded_nothing) { // (GPU work that declared nothing: it may touch anything)
                 t_rec->touches.unknown = true;
                 c_lane_undeclared[static_cast<size_t>(job.work) % c_lane_undeclared.size()].fetch_add(1, std::memory_order_relaxed);
@@ -5783,7 +5795,19 @@ namespace {
 u32 StampLocked(vk::CommandBuffer cmd) {
     // mutex held by the caller (Record)
     if (!t_rec->stamping || t_rec->stamp_count >= MaxStamps) {
+        if (t_rec->cost_level != 0) {
+            Core::Vkb::GpuCosts::NoteFull();
+        }
         return ~0u;
+    }
+    if (t_rec->cost_level != 0) [[unlikely]] {
+        Core::Vkb::GpuCosts::Label& l = t_rec->costs.emplace_back();
+        l.job = Core::Vkb::CoordTrace::Current(), l.work = static_cast<u8>(t_rec->current_work);
+        if (t_rec->pass_open && !t_rec->pass_stamps.empty() && t_rec->pass_stamps.back().end == ~0u) { // (its begin was written before it opened, its end while it was still open)
+            const PassStamp& p = t_rec->pass_stamps.back();
+            l.pass = static_cast<u32>(t_rec->pass_stamps.size() - 1), l.target = p.target, l.width = static_cast<u16>(p.width), l.height = static_cast<u16>(p.height);
+            l.colours = static_cast<u8>(p.colors), l.b = p.ps, l.what = Core::Vkb::GpuCosts::Pass;
+        }
     }
     cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, stamp_pools[t_rec->generation % StampPools], t_rec->stamp_count);
     t_rec->last_stamp = t_rec->stamp_count;
@@ -5793,6 +5817,26 @@ u32 StampLocked(vk::CommandBuffer cmd) {
 
 u64 Generation() {
     return t_rec->generation;
+}
+u32 Costing() {
+    return t_rec->cost_level;
+}
+void CostLabel(u8 what, u64 a, u64 b, u32 count) {
+    if (t_rec->cost_level != 0 && !t_rec->costs.empty()) {
+        Core::Vkb::GpuCosts::Label& l = t_rec->costs.back();
+        l.what = what, l.a = a, l.b = b != 0 ? b : l.b, l.count = count;
+    }
+}
+void CostStamp(vk::CommandBuffer cmd, u8 what, u64 a, u64 b, u32 count) {
+    if (t_rec->cost_level != 0 && StampLocked(cmd) != ~0u) {
+        CostLabel(what, a, b, count);
+    }
+}
+const u8* HostBytes(vk::Buffer buffer, u64 offset, u64 size) {
+    if (static_cast<VkBuffer>(buffer) == ring_buffer.buffer && ring_buffer.mapped != nullptr) {
+        return static_cast<const u8*>(ring_buffer.mapped) + offset;
+    }
+    return Core::Vkb::InPlaceBytes(reinterpret_cast<u64>(static_cast<VkBuffer>(buffer)), offset, size);
 }
 
 namespace {
@@ -6126,7 +6170,7 @@ std::vector<Stamps> FinishedStamps() {
     }
     const u64 done = instance->GetDevice().getSemaphoreCounterValue(timeline).value;
     const bool capture = FrameTimeline::capture_active.load(std::memory_order_relaxed);
-    if (capture || Core::QueryTrace::On() || Core::Vkb::CoordTrace::Armed()) { // (COORD-1212 trace: calibrated GPU stamps)
+    if (capture || Core::QueryTrace::On() || Core::Vkb::CoordTrace::Armed() || Core::Vkb::GpuCosts::Level() != 0) { // (COORD-1212 trace: calibrated GPU stamps)
         CalibrateGpuClockLocked();
     }
     std::unique_lock stage_lock{stage_mutex};
@@ -6163,6 +6207,11 @@ std::vector<Stamps> FinishedStamps() {
         }
         if (capture) {
             TimelineSubmissionLocked(s, r.ns);
+        }
+        if (s.cost_level != 0 && gpu_clock.valid) [[unlikely]] {
+            std::vector<u64> at(r.ns.size());
+            std::ranges::transform(r.ns, at.begin(), GpuToCpuNs);
+            Core::Vkb::GpuCosts::Done(s.value, s.cost_level, at, s.costs);
         }
         NoteGpuPassesLocked(s, r.ns);
         static const bool dump = [] { const char* e = std::getenv("TLG_VKB_PASS_DUMP"); return e != nullptr && e[0] == '1'; }();

@@ -516,6 +516,12 @@ constexpr u64 HostCacheBytes = 2048ull << 20;
 
 /// GPU timestamps (diagnostic): a timestamp written into `cmd` (the recording's, lock held), its index in the current command buffer, or ~0u when there is no room
 u32 Stamp(vk::CommandBuffer cmd);
+/// exp-shadow-scene (native_gpu_costs.h): the armed level of the current command buffer (0: none), a timestamp that says what ran up to it, and the same said of the last one
+[[nodiscard]] u32 Costing();
+void CostStamp(vk::CommandBuffer cmd, u8 what, u64 a, u64 b = 0, u32 count = 0);
+void CostLabel(u8 what, u64 a, u64 b = 0, u32 count = 0);
+/// The bytes under a buffer range when the CPU can see them, else null
+[[nodiscard]] const u8* HostBytes(vk::Buffer buffer, u64 offset, u64 size);
 /// R5: one timestamp at each submission's start and end only (the default); TLG_VKB_STAMPS=1 adds the per-kind, per-pass and per-dispatch ones
 bool StampsLean();
 /// The current command buffer's generation (lock held: the recording's)

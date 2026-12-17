@@ -78,7 +78,7 @@ u32 Encode(vk::CommandBuffer cb, std::span<const Command> unit, const Bindings& 
     const auto write = [&](bool on) {
         if (writes_depth != on) cb.setDepthWriteEnable(on), writes_depth = on;
     };
-    const auto drawing = [&](const auto& draw) {
+    const auto drawing = [&](u32 indices, const auto& draw) {
         if (no_index || no_pipeline || (missing & BindingMask(variant)) != 0) {
             ++left_out, probe.reset();
             return;
@@ -88,6 +88,7 @@ u32 Encode(vk::CommandBuffer cb, std::span<const Command> unit, const Bindings& 
         if (probe) cb.beginQuery(b.probes, *probe, {});
         draw();
         if (probe) cb.endQuery(b.probes, *probe);
+        if (b.behind_draw) b.behind_draw(cb, BindingMask(variant), indices);
         probe.reset();
     };
     for (const Command& c : unit) {
@@ -135,11 +136,11 @@ u32 Encode(vk::CommandBuffer cb, std::span<const Command> unit, const Bindings& 
             missing = i ? missing & ~(1u << AlphaTexture) : missing | 1u << AlphaTexture;
             if (i) texture = {.sampler = b.sampler(alpha->test.sampler), .imageView = i->view, .imageLayout = i->layout}, dirty = true;
         } else if (const auto* draw = std::get_if<cmd::Draw>(&c)) {
-            drawing([&] { cb.drawIndexed(draw->count, 1, draw->first, draw->base, 0); });
+            drawing(draw->count, [&] { cb.drawIndexed(draw->count, 1, draw->first, draw->base, 0); });
         } else if (const auto* group = std::get_if<cmd::DrawGroup>(&c)) {
-            drawing([&] { cb.drawIndexed(group->count, group->instances, group->first, group->base, 0); });
+            drawing(group->count * group->instances, [&] { cb.drawIndexed(group->count, group->instances, group->first, group->base, 0); });
         } else if (const auto* indirect = std::get_if<cmd::DrawIndirect>(&c)) {
-            if (const auto a = b.buffer(indirect->args)) drawing([&] { cb.drawIndexedIndirect(a->buffer, a->offset + indirect->offset, 1, 0x18); });
+            if (const auto a = b.buffer(indirect->args)) drawing(0, [&] { cb.drawIndexedIndirect(a->buffer, a->offset + indirect->offset, 1, 0x18); });
             else ++left_out, probe.reset();
         } else if (const auto* p = std::get_if<cmd::Probe>(&c)) {
             probe = p->index;

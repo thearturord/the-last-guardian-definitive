@@ -17,6 +17,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <nlohmann/json.hpp>
+#include "native/native_gpu_costs.h"
 #include "native/native_c8.h"
 #include "native/native_c8_verify.h"
 #include "native/native_c8_view.h"
@@ -47,6 +48,7 @@ using namespace shadow::live;
 using namespace Core::ShadowLive;
 using json = nlohmann::json;
 namespace VStream = Core::Vkb::Stream;
+namespace Costs = Core::Vkb::GpuCosts;
 namespace {
 using Clock = std::chrono::steady_clock;
 u64 Since(Clock::time_point t) {
@@ -291,9 +293,12 @@ struct OwnJob final : VStream::Job {
         };
         const auto draw = [&](const DrawSet& set, const Bound& b) {
             depends({{&set, &b}});
-            s.draws_left_out.fetch_add(Encode(cmd, set.commands, BindingsOf(set, b, plan->atlas, slot, sampler, layout, alignment, s.probes.pool)), std::memory_order_relaxed);
+            auto names = BindingsOf(set, b, plan->atlas, slot, sampler, layout, alignment, s.probes.pool);
+            if (VStream::Costing() > 1) names.behind_draw = [](vk::CommandBuffer c, u64 variant, u32 indices) { VStream::CostStamp(c, Costs::Native, Costs::ShadowDraws, variant, indices); };
+            s.draws_left_out.fetch_add(Encode(cmd, set.commands, names), std::memory_order_relaxed);
         };
         VStream::BreakPass(cmd);
+        VStream::CostStamp(cmd, Costs::Native, Costs::PartBefore);
         s.timer.Start(cmd, time);
         if (plan->layer != 0) {
             if (use == LayerBook::Use::Copy) {
@@ -303,13 +308,16 @@ struct OwnJob final : VStream::Job {
                 if (use == LayerBook::Use::Make) moves(true), s.layer.image.Take(cmd, slot_place), Layer::Watch(std::move(fill));
             }
             s.timer.Mark(cmd, time, 1);
+            VStream::CostStamp(cmd, Costs::Native, use == LayerBook::Use::Copy ? Costs::ShadowCopy : Costs::ShadowStill);
         }
         if (plan->measure != 0) cmd.resetQueryPool(s.probes.pool, 0, plan->probes);
         draw(plan->rest, rest);
         if (plan->measure != 0) s.probes.Answer(cmd, plan->probes, plan->measure);
+        VStream::CostStamp(cmd, Costs::Native, Costs::ShadowDraws);
         const u32 marks = plan->layer != 0 ? 3 : 2;
         s.timer.Say(time, plan->layer == 0 ? OursWhole : use == LayerBook::Use::Copy ? OursCopy : OursMake);
         s.timer.Mark(cmd, time, marks - 1), s.timer.Finish(cmd, time, marks);
+        VStream::CostStamp(cmd, Costs::Native, Costs::ShadowTimer);
         Core::Vkb::Graphics::ForgetDrawState(); // (the next draw of this recording sends its pipeline, state and set again)
         s.encode.Add(Since(t));
     }

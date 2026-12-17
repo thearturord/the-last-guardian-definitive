@@ -42,6 +42,7 @@ enum Type : u8 {
     Native,       ///< id: the job being recorded is a native pass; a: 1 the shadow slot, 2 the G-buffer
     Checked,      ///< id: the barrier rule decided (Hazard): a: waited for | serves << 8 (kinds; 0: no barrier) | the command's kind << 16 | lantern << 24 | begin of a command buffer << 25; b: how many of the
                   ///< Use events before it, on this thread, are its command's; c: the program. The barrier is in front of that command
+    Input,        ///< id: a dispatch; a: which of its buffers it only reads, b: a hash of the bytes (0: the CPU cannot see them, or too many), c: how many (native_gpu_costs.h)
 };
 
 extern std::atomic<bool> g_armed;

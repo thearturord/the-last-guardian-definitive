@@ -16,6 +16,7 @@
 #include "geometry_live/programs.h"
 #include "geometry_live/reader.h"
 #include "geometry_live/verdict.h"
+#include "native/native_gpu_costs.h"
 #include "native/native_c8.h"
 #include "native/native_c8_view.h"
 #include "native/native_coord_trace.h"
@@ -44,6 +45,7 @@ using json = nlohmann::json;
 using render::gpu::HostBuffer;
 using render::gpu::PassTimer;
 namespace VStream = Core::Vkb::Stream;
+namespace Costs = Core::Vkb::GpuCosts;
 namespace {
 using Clock = std::chrono::steady_clock;
 u64 Since(Clock::time_point t) { return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t).count()); }
@@ -376,7 +378,9 @@ struct DrawJob final : VStream::Job {
         OwnState& s = S();
         Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Native, Core::Vkb::CoordTrace::Current(), 2);
         VStream::BreakPass(cmd);
+        VStream::CostStamp(cmd, Costs::Native, Costs::PartBefore);
         for (u32 n = 0; n < 2; ++n) {
+            const auto part = n == 0 ? Costs::GeometryDepth : Costs::GeometryColour;
             const Drawn& d = plan->ours[n];
             if (d.schedule != nullptr) {
                 auto uses = ReadsOf(bound);
@@ -385,8 +389,14 @@ struct DrawJob final : VStream::Job {
                 (void)VStream::Hazard(cmd, uses, VStream::Agent::Graphics);
             }
             s.timer.Start(cmd, time[n]);
-            if (d.schedule != nullptr) s.left_out += s.programs.Backend().Encode(cmd, d.commands, BindingsOf(*plan, bound, n, d.schedule->pass, blocks[n], targets));
+            if (d.schedule != nullptr) {
+                auto names = BindingsOf(*plan, bound, n, d.schedule->pass, blocks[n], targets);
+                if (VStream::Costing() > 1) names.behind_draw = [part](vk::CommandBuffer c, u64 program, u32 indices) { VStream::CostStamp(c, Costs::Native, part, program, indices); };
+                s.left_out += s.programs.Backend().Encode(cmd, d.commands, names);
+            }
+            VStream::CostStamp(cmd, Costs::Native, part);
             s.timer.Mark(cmd, time[n], 1), s.timer.Finish(cmd, time[n], 2);
+            VStream::CostStamp(cmd, Costs::Native, Costs::GeometryTimer);
         }
         Core::Vkb::Graphics::ForgetDrawState(); // (the next draw of this recording sends its pipeline, state and set again)
         s.encode.Add(Since(t));
