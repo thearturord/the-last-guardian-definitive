@@ -145,6 +145,9 @@ bool CutAfterPass();
 /// exp-shadow-scene (live /test_delay?flip_in_turn=1, TLG_FLIP_IN_TURN; 0 off, the default): the engine's thread does not wait at the flip until the frame is on the queue; the
 /// recording thread that puts it there takes the picture right behind it (render_core/release.h InTurn)
 [[nodiscard]] bool FlipInTurn();
+/// exp-shadow-scene (live /test_delay?narrow_barriers=1, TLG_NARROW_BARRIERS; 0 off, the default): a barrier between dispatches serves dispatches and copies only; draws get
+/// their own when they need one (render_core/hazards.h)
+[[nodiscard]] bool NarrowBarriers();
 /// exp-shadow-scene (live /test_delay?query_lane=0/1; off at every start). It takes effect only with TLG_QUERY_LANE=1 at the start (which makes the second queue and does
 /// nothing else) and after /query_lane?selftest=1 passed in this run: the game's physics queries (its asynchronous compute queue 1) run on a
 /// compute queue of their own beside the frame, as on the console, and wait only for work that touched their memory (render_core/side_lane.h)

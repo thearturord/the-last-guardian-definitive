@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <memory>
 #include <thread>
+#include "render_core/hazards.h"
 #include "render_core/content.h"
 #include "render_core/cull.h"
 #include "render_core/graph.h"
@@ -448,6 +449,54 @@ void Ahead() {
 
 /// A lane beside the frame: with made-up units over made-up memory, every pair that really touches the same bytes (one of them writing) is in order, whatever was
 /// recorded before what, whatever the device has finished, and with two buffers over the same memory; and what is not related does not wait
+/// Barriers that serve only some kinds of work: random work, every pair compared. `forget`: the wrong rule (a barrier settles what it covered for everybody)
+std::pair<int, int> PairsWithoutABarrier(std::uint32_t seed, bool narrow, bool forget) {
+    struct Did { std::uint64_t handle, b, e; bool write; std::uint8_t kind; int at; };
+    struct Wall { int at; std::uint8_t from, to; };
+    Outstanding w, r; std::vector<Did> did; std::vector<Wall> walls; int missing = 0;
+    const auto next = [&seed] { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; };
+    for (int at = 0; at < 160; ++at) {
+        const std::uint8_t kind = next() % 8 < 5 ? 2 : next() % 2 ? 1 : 4; std::vector<Did> uses;
+        for (std::uint32_t n = 1 + next() % 3; n != 0; --n) {
+            const std::uint64_t b = next() % 60, len = 1 + next() % 12; const bool all = next() % 9 == 0;
+            uses.push_back({1 + next() % 4, all ? 0 : b, all ? ~0ull : b + len, next() % 2 == 0, kind, at});
+        }
+        std::uint8_t from = 0;
+        for (const Did& u : uses) from = static_cast<std::uint8_t>(from | w.Touching(u.handle, u.b, u.e, kind) | (u.write ? r.Touching(u.handle, u.b, u.e, kind) : 0));
+        if (from != 0) {
+            const std::uint8_t to = narrow && from == 2 && kind == 2 ? 6 : 7;
+            walls.push_back({at, from, to}); w.Barrier(from, forget ? 7 : to, 7), r.Barrier(from, forget ? 7 : to, 7);
+        }
+        for (const Did& u : uses) {
+            for (const Did& d : did) {
+                if (d.handle != u.handle || !(d.write || u.write) || d.b >= u.e || u.b >= d.e) continue;
+                std::uint8_t reach = d.kind; bool ok = false;
+                for (const Wall& x : walls) if (x.at > d.at && (x.from & reach) != 0) { if ((x.to & kind) != 0) { ok = true; break; } reach = static_cast<std::uint8_t>(reach | x.to); }
+                missing += !ok;
+            }
+        }
+        for (const Did& u : uses) (u.write ? w : r).Note(u.handle, u.b, u.e, kind), did.push_back(u);
+    }
+    int wide = 0;
+    for (const Wall& x : walls) wide += x.to == 7;
+    return {missing, wide};
+}
+void Hazards() {
+    int wide = 0, narrow = 0, caught = 0;
+    for (std::uint32_t s = 1; s <= 300; ++s) {
+        const auto a = PairsWithoutABarrier(s * 2654435761u, false, false), b = PairsWithoutABarrier(s * 2654435761u, true, false);
+        CHECK(a.first == 0); CHECK(b.first == 0);
+        wide += a.second, narrow += b.second, caught += PairsWithoutABarrier(s * 2654435761u, true, true).first != 0;
+    }
+    CHECK(narrow < wide); CHECK(caught > 200); // (the wrong rule is seen)
+    Outstanding o; o.Note(1, 0, 10, 2); o.Barrier(2, 6, 7);
+    CHECK(o.Touching(1, 0, 4, 2) == 0 && o.Touching(1, 0, 4, 4) == 0 && o.Touching(1, 0, 4, 1) == 2 && o.Touching(1, 0, 4, 7) == 2 && o.Touching(1, 10, 12, 1) == 0);
+    o.Note(1, 2, 3, 2); // (a newer one inside: owed to everybody again)
+    CHECK(o.Touching(1, 0, 4, 2) == 2); o.Barrier(2, 7, 7); CHECK(o.Of(1) == nullptr);
+    o.Note(2, 0, 4, 1), o.Note(2, 0, 4, 2); o.Barrier(2, 6, 7); CHECK(o.Touching(2, 0, 1, 2) == 3); // (a draw touched it too: not served)
+    for (std::uint64_t i = 0; i < 40; ++i) o.Note(3, i * 10, i * 10 + 1, 2);
+    CHECK(o.Of(3)->size() <= Outstanding::MostRanges && o.Touching(3, 5, 6, 1) == 2);
+}
 void Lane() {
     { // the gate: nothing of the program before a self-test that ran and passed, nothing after a fault
         using S = LaneGate::State;
@@ -594,6 +643,7 @@ void Lane() {
 
 int main() {
     Lane();
+    Hazards();
     Release();
     Ahead();
     Turns();

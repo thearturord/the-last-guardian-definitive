@@ -1445,7 +1445,9 @@ bool Submit(const Decoded& d, Variant& v) {
             Stream::SetHazardTag(hash);
             Stream::SetLanternFootprint(lantern.known || Stream::IsLanternShader(hash) ? &lantern : nullptr);
             Stream::SetJobAsync(job_async);
-            Stream::Hazard(cmd, std::span<const Stream::Use>{uses.data(), uses.size()});
+            // (one dispatch and nothing else follows, except where native AA, a capture or a dump adds work of its own)
+            const bool only_a_dispatch = hash != Core::Vkb::Aa::CombineCs && !tap && dump_views.empty() && !dump_buffers;
+            Stream::Hazard(cmd, std::span<const Stream::Use>{uses.data(), uses.size()}, only_a_dispatch ? Stream::Agent::Compute : Stream::Agent::Current);
             Stream::SetJobAsync(false);
             Stream::SetLanternFootprint(nullptr);
         }

@@ -40,6 +40,8 @@ enum Type : u8 {
     // exp-shadow-scene. Use: bit 63 of b a write, bit 62 an image (the end of a whole range has bit 63 set by itself)
     Task,         ///< id: which piece of the native passes' CPU work (shadow_live/own.cpp, geometry_live/own.cpp: the meters' numbers), a: how long it took until now, ns
     Native,       ///< id: the job being recorded is a native pass; a: 1 the shadow slot, 2 the G-buffer
+    Checked,      ///< id: the barrier rule decided (Hazard): a: waited for | serves << 8 (kinds; 0: no barrier) | the command's kind << 16 | lantern << 24 | begin of a command buffer << 25; b: how many of the
+                  ///< Use events before it, on this thread, are its command's; c: the program. The barrier is in front of that command
 };
 
 extern std::atomic<bool> g_armed;

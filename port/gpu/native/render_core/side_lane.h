@@ -78,6 +78,14 @@ public:
         windows_[s].buffer.store(buffer, std::memory_order_release);
         any_window_.store(true, std::memory_order_release);
     }
+    /// f(buffer, memory, base, bytes) for each
+    template <class F>
+    void Windows(F&& f) {
+        std::scoped_lock lock{mutex_};
+        for (const auto& w : windows_) {
+            if (const std::uint64_t b = w.buffer.load(std::memory_order_relaxed); b != 0) f(b, w.memory, w.base, w.bytes);
+        }
+    }
     [[nodiscard]] std::uint32_t Places() const { return places_.load(std::memory_order_acquire); }
     [[nodiscard]] bool Full() const { return full_.load(std::memory_order_acquire); }
     /// A unit of the frame does this to `buffer` (`end` ~0: all of it)

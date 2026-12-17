@@ -42,6 +42,7 @@
 #include "native/native_query_trace.h"
 #include "native/native_g0_census.h"
 #include "native/native_coord_trace.h"
+#include "render_core/hazards.h"
 #include "render_core/release.h"
 #include "render_core/side_lane.h"
 #include "native/native_vkb_upload.h"
@@ -269,11 +270,8 @@ std::atomic<u64> c_ring_skips{0}, c_ring_value_waits{0}, c_ring_full_waits{0}, c
 u64 ring_head = 0;
 u64 frame_ring_bytes = 0;
 /// V4d: what the commands since the last barrier wrote and read, by handle (ranges; more than 32 ranges of one handle merge into one)
-struct Range {
-    u64 b, e;
-    u8 cls; ///< V4h: the kinds of work (Agent bits) that touched it
-};
-using RangeSet = std::unordered_map<u64, std::vector<Range>>;
+using RangeSet = render::Outstanding; ///< (kinds of work: Agent bits; exp-shadow-scene: render_core/hazards.h)
+constexpr u8 EveryKind = 7;
 RangeSet frame_written; ///< V4i: engine memory our GPU work wrote in place this frame
 std::mutex frame_written_mutex; ///< R4a: noted by the recording threads
 std::mutex ring_mutex; ///< V4g: the host ring (filled where calls are resolved, reset at the submit)
@@ -512,49 +510,12 @@ bool LegacyBarriers() {
     static const bool on = [] { const char* e = std::getenv("TLG_LEGACY_VKB_BARRIERS"); return e != nullptr && e[0] == '1'; }(); // LEGACY(vkb_barriers)
     return on;
 }
-/// The kinds of work that touched a range overlapping `u` (0: none)
-u8 Touches(const RangeSet& set, const Use& u) {
-    const auto it = set.find(u.handle);
-    if (it == set.end()) {
-        return 0;
-    }
-    u8 cls = 0;
-    for (const Range& r : it->second) {
-        if (u.begin < r.e && r.b < u.end) {
-            cls |= r.cls;
-        }
-    }
-    return cls;
+/// The kinds of work that touched a range overlapping `u` and that work of kind `kind` does not wait for yet (0: none)
+u8 Touches(const RangeSet& set, const Use& u, u8 kind = EveryKind) {
+    return set.Touching(u.handle, u.begin, u.end, kind);
 }
 void Note(RangeSet& set, const Use& u, u8 cls) {
-    auto& ranges = set[u.handle];
-    for (Range& r : ranges) {
-        if (r.b <= u.begin && u.end <= r.e) {
-            r.cls |= cls;
-            return;
-        }
-    }
-    if (ranges.size() >= 32) {
-        u64 b = u.begin, e = u.end;
-        u8 all = cls;
-        for (const Range& r : ranges) {
-            b = std::min(b, r.b), e = std::max(e, r.e), all |= r.cls;
-        }
-        ranges.assign(1, Range{b, e, all});
-        return;
-    }
-    ranges.push_back(Range{u.begin, u.end, cls});
-}
-/// After a barrier that waited for the kinds `covered`: what only they touched is synchronized
-void Release(RangeSet& set, u8 covered) {
-    for (auto it = set.begin(); it != set.end();) {
-        auto& ranges = it->second;
-        std::erase_if(ranges, [covered](Range& r) {
-            r.cls &= static_cast<u8>(~covered);
-            return r.cls == 0;
-        });
-        it = ranges.empty() ? set.erase(it) : std::next(it);
-    }
+    set.Note(u.handle, u.begin, u.end, cls);
 }
 vk::PipelineStageFlags2 StagesOf(u8 cls) {
     vk::PipelineStageFlags2 stages{};
@@ -573,6 +534,7 @@ bool FullBarriers() {
     static const bool on = [] { const char* e = std::getenv("TLG_VKB_FULL_BARRIERS"); return e != nullptr && e[0] == '1'; }();
     return on;
 }
+std::atomic<u64> c_narrow_barriers{0}; ///< exp-shadow-scene: of them, those that serve dispatches and copies only
 std::atomic<u64> c_barrier_src[8]{}; ///< barriers by the kinds they waited for
 std::atomic<u64> c_passes{0}; ///< used since the last submit (the frame before it has finished: SubmitGraphics waits for it)
 VkImage null_image{};
@@ -832,8 +794,11 @@ void FullBarrierLocked(vk::CommandBuffer cmd) {
     const vk::MemoryBarrier2 barrier{.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands, .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
                                      .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands, .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite};
     cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
-    t_rec->written_since.clear();
-    t_rec->read_since.clear();
+    if (Core::Vkb::CoordTrace::Armed()) [[unlikely]] {
+        Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Checked, Core::Vkb::CoordTrace::Current(), 7u | 7u << 8 | 1u << 25);
+    }
+    t_rec->written_since.Clear();
+    t_rec->read_since.Clear();
     t_rec->quiet_chain = true; // nothing is outstanding
     t_rec->chain_records.clear();
     t_rec->chain_slots.clear();
@@ -947,13 +912,13 @@ vk::CommandBuffer Begin() {
         t_rec->draw_stamps.clear();
         t_rec->last_stamp = ~0u;
         t_rec->current_work = Work::Count;
-        t_rec->cmd_written.clear();
+        t_rec->cmd_written.Clear();
         // V4d: what earlier submissions (the upload batch, the frame before) wrote is visible to this one
         if (t_rec->ticket != 0 && Core::TestDelay::SegBarrierOff()) [[unlikely]] {
             // KILL EXPERIMENT only (/test_delay?seg_barrier_off=1, never a default, results may be wrong): a pre-recorded segment starts without the full barrier;
             // only the tracking is reset (as the barrier would), so its own hazards are still covered inside it. Bounds the GPU cost of those barriers.
-            t_rec->written_since.clear();
-            t_rec->read_since.clear();
+            t_rec->written_since.Clear();
+            t_rec->read_since.Clear();
             t_rec->quiet_chain = true;
             t_rec->chain_records.clear();
             t_rec->chain_slots.clear();
@@ -1429,10 +1394,10 @@ void LogHazard(std::span<const Use> uses) {
     std::string text = fmt::format("{} {} tag {:#x}:", n, kinds[std::min<u32>(static_cast<u32>(t_rec->current_work), 11)], hazard_tag);
     const auto ranges_of = [](const RangeSet& set, const Use& u) {
         std::string t;
-        if (const auto it = set.find(u.handle); it != set.end()) {
-            for (const Range& r : it->second) {
+        if (const auto* ranges = set.Of(u.handle); ranges != nullptr) {
+            for (const RangeSet::Range& r : *ranges) {
                 if (u.begin < r.e && r.b < u.end) {
-                    t += fmt::format(" [{:#x},{:#x}) cls{}", r.b, r.e == ~0ull ? 0ull : r.e, r.cls);
+                    t += fmt::format(" [{:#x},{:#x}) cls{}", r.b, r.e == ~0ull ? 0ull : r.e, r.by);
                 }
             }
         }
@@ -1659,8 +1624,8 @@ bool Hazard(vk::CommandBuffer cmd, std::span<const Use> uses, Agent agent) {
         if (u.handle == 0) {
             continue;
         }
-        const u8 after_write = Touches(t_rec->written_since, u);
-        const u8 after_read = u.write ? Touches(t_rec->read_since, u) : 0;
+        const u8 after_write = Touches(t_rec->written_since, u, cls);
+        const u8 after_read = u.write ? Touches(t_rec->read_since, u, cls) : 0;
         src |= after_write | after_read;
         if ((after_write | after_read) != 0 &&
             (after_read != 0 || !u.write || after_write != 2 || u.end == ~0ull || u.handle == reinterpret_cast<u64>(gds_buffer.buffer))) {
@@ -1677,7 +1642,7 @@ bool Hazard(vk::CommandBuffer cmd, std::span<const Use> uses, Agent agent) {
         u32 how = 3;
         for (const Use& u : uses) {
             if (u.handle != 0 && how == 3) {
-                const u8 w = Touches(t_rec->written_since, u), r = u.write ? Touches(t_rec->read_since, u) : 0;
+                const u8 w = Touches(t_rec->written_since, u, cls), r = u.write ? Touches(t_rec->read_since, u, cls) : 0;
                 how = w ? (u.write ? 1 : 0) : r ? 2 : 3;
             }
         }
@@ -1708,10 +1673,16 @@ bool Hazard(vk::CommandBuffer cmd, std::span<const Use> uses, Agent agent) {
             c_quiet_skipped.fetch_add(1, std::memory_order_relaxed);
         }
     }
-    if (src != 0 && quiet) {
+    // exp-shadow-scene (TLG_NARROW_BARRIERS, /test_delay?narrow_barriers=1): what waits is one dispatch (its caller says so: Agent::Compute) and what it waits for were
+    // dispatches: the barrier serves dispatches and copies only, and the draws are still owed theirs (Outstanding::Barrier). Why it pays: on RADV / GFX9 a barrier that
+    // serves draws too writes back the colour and depth caches and waits for the graphics pipe to run empty (radv_dst_access_flush, radv_cs_emit_cache_flush)
+    const bool narrow = src == 2 && agent == Agent::Compute && !t_rec->route && !FullBarriers() && Core::TestDelay::NarrowBarriers();
+    const u8 serves = narrow ? 6 : EveryKind;
+    if (src != 0 && quiet && !narrow) {
         src = 7; // the wait it keeps releases everything, so only lantern writes stay outstanding after it
     }
-    const bool released_all = src == 7;
+    // (narrow: the same for dispatches. What dispatches wrote is settled for this one; what a draw or a copy wrote never passes the lantern's check, which wants 2 alone)
+    const bool released_all = src == 7 || narrow;
     if (src != 0) {
         LogHazard(uses);
         EndPassLocked(EndWhy::Barrier);
@@ -1722,7 +1693,8 @@ bool Hazard(vk::CommandBuffer cmd, std::span<const Use> uses, Agent agent) {
             // note 70 bound test only (TLG_VKB_TEST_NARROW_DST=1): the barrier waits only in the stages of the command that conflicts, so later work of other kinds can
             // overlap; NOT correct as it stands (the release below assumes every later command saw the writes), never a default
             static const bool narrow_dst = [] { const char* e = std::getenv("TLG_VKB_TEST_NARROW_DST"); return e != nullptr && e[0] == '1'; }();
-            const vk::PipelineStageFlags2 dst_stages = !narrow_dst ? vk::PipelineStageFlagBits2::eAllCommands
+            const vk::PipelineStageFlags2 dst_stages = narrow ? StagesOf(serves)
+                                                       : !narrow_dst ? vk::PipelineStageFlagBits2::eAllCommands
                                                        : cls == 2 ? vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eDrawIndirect
                                                        : cls == 1 ? vk::PipelineStageFlagBits2::eAllGraphics
                                                                   : vk::PipelineStageFlagBits2::eAllCommands;
@@ -1731,11 +1703,17 @@ bool Hazard(vk::CommandBuffer cmd, std::span<const Use> uses, Agent agent) {
                                              .dstStageMask = on_compute ? vk::PipelineStageFlagBits2::eAllCommands : dst_stages,
                                              .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite};
             cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
-            Release(t_rec->written_since, src);
-            Release(t_rec->read_since, src);
+            t_rec->written_since.Barrier(src, serves, EveryKind);
+            t_rec->read_since.Barrier(src, serves, EveryKind);
+        }
+        if (narrow) {
+            c_narrow_barriers.fetch_add(1, std::memory_order_relaxed);
         }
         c_barrier_src[src & 7].fetch_add(1, std::memory_order_relaxed);
         c_hazard_barriers.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (Core::Vkb::CoordTrace::Armed()) [[unlikely]] { // (what was decided for the uses just traced: checked offline against every pair, testdata/tick/check_barriers.py)
+        Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Checked, Core::Vkb::CoordTrace::Current(), u64{src} | u64{src != 0 ? serves : u8{0}} << 8 | u64{cls} << 16 | u64{quiet} << 24, uses.size(), hazard_tag);
     }
     t_rec->quiet_chain = quiet && (t_rec->quiet_chain || released_all) && t_lantern != nullptr && t_lantern->known;
     if (released_all) { // the full release: only this dispatch's writes are outstanding now
@@ -5532,7 +5510,7 @@ void NewFrame() {
     t_rec->stage_map.clear();
     t_rec->stage_regions.clear();
     std::scoped_lock written_lock{frame_written_mutex};
-    frame_written.clear();
+    frame_written.Clear();
 }
 
 void FirstAnswer(u64 address, u32 pairs) {
@@ -6435,7 +6413,7 @@ nlohmann::json Report() {
                  }
                  return j;
              }()},
-            {"barriers", {{"legacy_rule", LegacyBarriers()}, {"full_barriers", FullBarriers()}, {"commands_checked", c_hazard_checks.load()}, {"barriers_for_a_hazard", c_hazard_barriers.load()}, {"lantern_waits_skipped_overlap_unknown", {c_quiet_skipped.load(), c_quiet_overlap.load(), c_quiet_unknown.load()}},
+            {"barriers", {{"legacy_rule", LegacyBarriers()}, {"full_barriers", FullBarriers()}, {"commands_checked", c_hazard_checks.load()}, {"barriers_for_a_hazard", c_hazard_barriers.load()}, {"of_them_for_compute_only", c_narrow_barriers.load()}, {"lantern_waits_skipped_overlap_unknown", {c_quiet_skipped.load(), c_quiet_overlap.load(), c_quiet_unknown.load()}},
                           {"barriers_at_command_buffer_begin", c_begin_barriers.load()}}},
             {"submits", c_submits.load()},
             {"submits_with_nothing_recorded", c_empty_submits.load()},
@@ -6778,6 +6756,10 @@ nlohmann::json SelfTest(const Core::DebugServer::Params& params) {
 nlohmann::json LaneEndpoint(const Core::DebugServer::Params& params) {
     const bool control = params.contains("control"), test = params.contains("selftest");
     nlohmann::json out = {{"lane", LaneReport()}};
+    if (params.contains("windows")) { // (which buffers show which memory: the offline barrier check compares places, not buffers)
+        auto& list = out["windows"] = nlohmann::json::array();
+        lane_watch.Windows([&](u64 buffer, u64 memory, u64 base, u64 bytes) { list.push_back({buffer, memory, base, bytes}); });
+    }
     if (!control && !test) {
         return out;
     }
