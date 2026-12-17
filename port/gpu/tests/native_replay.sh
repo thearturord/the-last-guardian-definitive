@@ -2,33 +2,52 @@
 # The permanent check of the native passes (tlg-dev distrobox): native_replay.sh [LIBRARY]. Runs the built library itself over recorded cave data, with the GPU and without the game:
 # takeover, the GPU's own count, every injected failure and the return from it, contents that arrive late, the picture against the game's. Where it passes it leaves
 # out/native-replay/<sha256 of the library>; testdata/gbuffer-own/run.sh starts no game with a library that has none.
-# A native pass is a folder native/*_live with an own.cpp. Each needs a case here, or stands in `missing` with what is not covered. A new pass without either fails.
+# A native pass is a folder native/*_live with an own.cpp. Each needs a case here. One without a case is OPEN, and then there is no stamp: what was not tried has not passed.
+# native_replay.sh --accepted LIBRARY (anywhere, at once): may a launch load it? Only with a stamp of these very tests that says PASS for every pass and the recorder and `refused` for every
+# picture spoiled on purpose. An older gate's stamp does not count: until ac9adba5 it let pictures pass that were not the game's.
 # DATASET: another dataset than scene-replay/two1 (proprietary data: it stays in testdata, outside the repository).
 set -euo pipefail
+accepted=""; [ "${1:-}" = --accepted ] && { accepted=1; shift; }
 here="$(cd "$(dirname "$0")" && pwd)"; gpu="$(cd "$here/.." && pwd)"; lib="${1:-$gpu/../out/gpu/libtlggpu.so}"; out="$gpu/../out/native-replay"; mkdir -p "$out"
 data="${DATASET:-$(cd "$gpu/../../../.." && pwd)/testdata/scene-replay/two1}"
-declare -A cases=([shadow_live]="scene_replay/live.sh") spoils=([shadow_live]="1 2") missing=([geometry_live]="the G-buffer: picture and plan offline (scene_replay/gbuffer.sh), its path in the library only in a launch")
-sum="$(sha256sum "$lib" | cut -d' ' -f1)"; mark="$out/$sum"; rm -f "$mark"; bad=0; said=""
+declare -A cases=([shadow_live]="live" [geometry_live]="gbuffer_live")
+declare -A spoils=([shadow_live]="1 2" [geometry_live]="1 2 4 8") # (what CORRUPT means is the case's: a light; the faults of geometry_live/plan.h, which reach all seven targets between them)
+sum="$(sha256sum "$lib" | cut -d' ' -f1)"; mark="$out/$sum"
+tests="$(cd "$here" && cat native_replay.sh scene_replay/* common/* | sha256sum | cut -d' ' -f1)"
+wanted() { # the stamp's lines, each at its start
+    echo "tests $tests"; echo "recorder PASS"
+    for own in "$gpu"/native/*_live/own.cpp; do
+        p="$(basename "$(dirname "$own")")"; echo "$p PASS"
+        [ -n "${spoils[$p]:-}" ] || echo "$p has nothing spoiled on purpose"
+        for s in ${spoils[$p]:-}; do echo "$p spoiled $s refused"; done
+    done
+}
+if [ -n "$accepted" ]; then
+    [ -s "$mark" ] || { echo "library ${sum:0:8} has not passed the offline replay: tests/native_replay.sh in tlg-dev first"; exit 1; }
+    while read -r line; do grep -q "^$line" "$mark" || { echo "library ${sum:0:8}: its offline replay does not say \"$line\" (older tests, or something not covered): tests/native_replay.sh in tlg-dev again"; exit 1; }; done < <(wanted)
+    exit 0
+fi
+rm -f "$mark"; bad=0; open=0; said="tests $tests"$'\n'"dataset $(basename "$data") $(cat "$data"/{dataset.json,frames.jsonl,dispatches.jsonl} | sha256sum | cut -d' ' -f1)"$'\n'
 for own in "$gpu"/native/*_live/own.cpp; do
     pass="$(basename "$(dirname "$own")")"
     if [ -n "${cases[$pass]:-}" ]; then
-        rc=0; bash "$here/${cases[$pass]}" "$data" "$lib" > "$out/$pass.txt" 2>&1 || rc=$?
+        rc=0; CASE="${cases[$pass]}" bash "$here/scene_replay/live.sh" "$data" "$lib" > "$out/$pass.txt" 2>&1 || rc=$?
         last="$(grep -E '^(PASS|FAIL) ' "$out/$pass.txt" | tail -1)"
         if [ "$rc" = 0 ] && [[ "$last" == PASS* ]]; then echo "ok    $pass: $last"; else bad=1; echo "FAIL  $pass (rc $rc): $(grep -m5 '^FAIL' "$out/$pass.txt" | tr '\n' ';')"; fi
         said+="$pass $last"$'\n'
         # and is this check able to say no: each picture spoiled on purpose has to end it, at the picture and nowhere else
         for spoil in ${spoils[$pass]:-}; do
-            rc=0; CORRUPT=$spoil bash "$here/${cases[$pass]}" "$data" "$lib" > "$out/$pass-spoiled-$spoil.txt" 2>&1 || rc=$?
+            rc=0; CASE="${cases[$pass]}" BUILT=1 CORRUPT=$spoil bash "$here/scene_replay/live.sh" "$data" "$lib" > "$out/$pass-spoiled-$spoil.txt" 2>&1 || rc=$?
             at="$(grep -E '^FAIL the picture, ' "$out/$pass-spoiled-$spoil.txt" | head -1)"; other="$(grep -E '^FAIL ' "$out/$pass-spoiled-$spoil.txt" | grep -vcE '^FAIL (the picture, |with )' || true)"
             if [ "$rc" = 1 ] && [ -n "$at" ] && [ "$other" = 0 ]; then echo "ok    $pass spoiled ($spoil) is refused: ${at#FAIL }"; said+="$pass spoiled $spoil refused"$'\n'
             else bad=1; echo "FAIL  $pass spoiled ($spoil) was not refused for its picture (rc $rc, other failures $other)"; fi
         done
-    elif [ -n "${missing[$pass]:-}" ]; then echo "OPEN  $pass has no case: ${missing[$pass]}"; said+="$pass OPEN ${missing[$pass]}"$'\n'
-    else bad=1; echo "FAIL  $pass is a native pass without a case: write one over scene_replay/library.h"; fi
+    else open=1; echo "OPEN  $pass is a native pass without a case: write one over scene_replay/library.h"; fi
 done
 # the recorder of whole dispatches, through this library: a launch that is to bring the lighting home must not find out then that it does not work
 rc=0; bash "$here/scene_replay/tap.sh" "$data" "$lib" > "$out/tap.txt" 2>&1 || rc=$?
 last="$(grep -E '^(PASS|FAIL) whole' "$out/tap.txt" | tail -1)"; said+="recorder $last"$'\n'
 if [ "$rc" = 0 ] && [[ "$last" == PASS* ]]; then echo "ok    recorder: $last"; else bad=1; echo "FAIL  recorder (rc $rc): $(grep -m5 -E '^FAIL|error:' "$out/tap.txt" | tr '\n' ';')"; fi
 [ "$bad" = 0 ] || { echo "FAIL native replay of ${sum:0:8}"; exit 1; }
+[ "$open" = 0 ] || { echo "OPEN native replay of ${sum:0:8}: not everything is covered, no stamp"; exit 3; }
 printf '%s' "$said" > "$mark"; echo "PASS native replay of ${sum:0:8}"

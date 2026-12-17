@@ -10,13 +10,14 @@
 #include "common/types.h"
 
 namespace verdicts {
-enum class Kind : u8 { Equal, Mix, Unexplained }; ///< the game's bit for bit; exactly the game's once some later draws take the next material version; neither
+enum class Kind : u8 { Equal, Mix, Unexplained }; ///< the game's bit for bit; exactly the game's once what it leaves to chance is taken from it (later draws with the next material version; the G-buffer: bodies at one distance too); neither
 struct One { Kind kind{Kind::Unexplained}; u64 ours{}, game{}, differing{}; }; ///< the two pictures' content, and how many texels differ as they are
-inline u64 Print(std::span<const float> picture) { // (FNV-1a over the bytes)
-    u64 h = 0xcbf29ce484222325ull;
-    for (const u8 b : std::span<const u8>{reinterpret_cast<const u8*>(picture.data()), picture.size_bytes()}) h = (h ^ b) * 0x100000001b3ull;
+constexpr u64 Start = 0xcbf29ce484222325ull; // (FNV-1a over the bytes; a picture of several targets goes on from one to the next)
+inline u64 Print(std::span<const u8> bytes, u64 h) {
+    for (const u8 b : bytes) h = (h ^ b) * 0x100000001b3ull;
     return h;
 }
+inline u64 Print(std::span<const float> picture) { return Print({reinterpret_cast<const u8*>(picture.data()), picture.size_bytes()}, Start); }
 inline std::string Line(u64 frame, const One& v) {
     std::ostringstream o;
     o << frame << ' ' << (v.kind == Kind::Equal ? "equal" : v.kind == Kind::Mix ? "mix" : "unexplained") << ' ' << v.ours << ' ' << v.game << ' ' << v.differing;
