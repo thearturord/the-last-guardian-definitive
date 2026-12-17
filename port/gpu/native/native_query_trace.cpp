@@ -156,9 +156,15 @@ void WaiterThread() {
             waiter_queue.pop_front();
         }
         // the submission before this one on our single queue (every submission starts with a barrier over the ones before it): queue wait vs own GPU time
-        Core::Vkb::Stream::Wait(item.second - 1);
-        Set(item.first, PrevDone, Now());
-        Core::Vkb::Stream::Wait(item.second);
+        if (Core::Vkb::Stream::OnLane(item.second)) { // (the query lane: nothing is in front of it on its queue)
+            Set(item.first, PrevDone, Now());
+        } else {
+            Core::Vkb::Stream::Wait(item.second - 1);
+            Set(item.first, PrevDone, Now());
+        }
+        if (!Core::Vkb::Stream::WaitLane(item.second)) {
+            Core::Vkb::Stream::Wait(item.second);
+        }
         Set(item.first, GpuDone, Now());
     }
 }

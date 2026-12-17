@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <memory>
 #include <thread>
 #include "render_core/content.h"
 #include "render_core/cull.h"
@@ -14,6 +15,7 @@
 #include "render_core/release.h"
 #include "render_core/image_diff.h"
 #include "render_core/record.h"
+#include "render_core/side_lane.h"
 #include "render_core/scene.h"
 
 using namespace render;
@@ -444,7 +446,130 @@ void Ahead() {
     }
 }
 
+/// A lane beside the frame: with made-up units over made-up memory, every pair that really touches the same bytes (one of them writing) is in order, whatever was
+/// recorded before what, whatever the device has finished, and with two buffers over the same memory; and what is not related does not wait
+void Lane() {
+    { // the ordinary case
+        Watch watch;
+        SideLane lane;
+        const auto unit = [&](u64 buffer, u64 b, u64 e, bool w) { Touches t; t.Open(watch.Places()); watch.Note(t, buffer, b, e, w); t.Seal(); return t; };
+        const auto mine = [&](u64 b, u64 e, bool w) { Touches t; t.Open(watch.Places()); watch.NoteLane(t, 100, b, e, w); t.Seal(); return t; };
+        lane.Frame(1, unit(100, 0, 64, true));
+        Touches l = mine(0, 64, false);
+        SideLane::Wait w = lane.Before(l, 2, 0);
+        CHECK(w.unit == 1 && w.why == SideLane::Why::Conflict); // (unit 1 was recorded before the buffer was watched: it may have touched it, and did)
+        lane.Sent(2, 1, l);
+        const Touches other = unit(200, 0, 64, true), reads = unit(100, 0, 64, false), writes = unit(100, 60, 64, true), beside = unit(100, 64, 99, true);
+        CHECK(lane.Join(&other, 0) == 0 && lane.Join(&reads, 0) == 0 && lane.Join(&beside, 0) == 0 && lane.Out());
+        lane.Frame(3, other), lane.Frame(4, beside);
+        CHECK(lane.Join(&writes, 0) == 1 && !lane.Out() && lane.Join(&writes, 0) == 0);
+        lane.Frame(5, unit(200, 0, 64, true));
+        w = lane.Before(mine(0, 64, false), 6, 0);
+        CHECK(w.unit == 1 && w.why == SideLane::Why::Conflict); // (3 to 5 have nothing to do with it)
+        w = lane.Before(mine(0, 64, false), 6, 4);
+        CHECK(w.unit == 4 && w.why == SideLane::Why::Nothing);  // (done already: for its writes to be seen)
+        w = lane.Before(mine(0, 64, false), 8, 4);
+        CHECK(w.unit == 7 && w.why == SideLane::Why::Unseen);   // (nobody described 6 and 7)
+        Touches odd = unit(200, 0, 64, false);
+        odd.unknown = true;
+        lane.Sent(8, 2, mine(0, 64, true));
+        CHECK(lane.Join(nullptr, 0) == 2);
+        lane.Sent(9, 3, mine(0, 64, true));
+        CHECK(lane.Join(&odd, 0) == 3);
+        lane.Sent(10, 4, mine(0, 64, true));
+        CHECK(lane.Join(&other, 4) == 4); // (finished: taken when it costs nothing)
+        CHECK(lane.Join(&writes, 3) == 0);
+    }
+    { // too much to watch: everything waits
+        auto watch = std::make_unique<Watch>();
+        Touches t;
+        for (u64 b = 1; b <= Watch::MostPlaces; ++b) watch->NoteLane(t, b * 16, 0, 1, true);
+        CHECK(!t.unknown && !watch->Full());
+        watch->NoteLane(t, 16 * (Watch::MostPlaces + 1), 0, 1, true);
+        CHECK(t.unknown && watch->Full());
+        Touches f;
+        f.Open(watch->Places());
+        watch->Note(f, 5, 0, 1, false);
+        CHECK(f.unknown);
+    }
+    u32 seed = 20261217;
+    const auto next = [&](u32 n) { seed = seed * 1664525u + 1013904223u; return (seed >> 8) % n; };
+    u64 pairs = 0, free_lane = 0, lanes = 0;
+    for (u32 round = 0; round < 400; ++round) {
+        struct Use { u64 buffer, begin, end; bool write; };
+        struct Unit { bool lane{}; std::vector<Use> uses; u64 waits{}; u64 joined{}; u64 ticket{}; };
+        auto watch = std::make_unique<Watch>();
+        SideLane lane;
+        // buffers 16..96: 16 and 32 are windows that overlap in one memory
+        watch->Window(16, 4096, 0, 80), watch->Window(32, 4096, 64, 80);
+        const auto place = [](const Use& u) { return u.buffer == 16 ? std::pair{u64{1}, u.begin} : u.buffer == 32 ? std::pair{u64{1}, 64 + u.begin} : std::pair{u.buffer, u.begin}; };
+        const auto clash = [&](const Unit& a, const Unit& b) {
+            for (const Use& x : a.uses) for (const Use& y : b.uses) {
+                const auto [m, p] = place(x);
+                const auto [n, q] = place(y);
+                if (m == n && (x.write || y.write) && p < q + (y.end - y.begin) && q < p + (x.end - x.begin)) return true;
+            }
+            return false;
+        };
+        std::vector<Unit> units(1);
+        std::vector<std::pair<u64, Touches>> recorded; ///< recorded ahead, handed on later
+        u64 done = 0, ticket = 0, lane_done = 0;
+        const u32 spread = 1 + next(6);
+        const auto make = [&](bool is_lane) {
+            Unit u{is_lane, {}, 0, 0, 0};
+            for (u32 i = next(4) + is_lane; i != 0; --i) {
+                const u64 b = next(70);
+                u.uses.push_back({16ull * (1 + next(spread)), b, b + 1 + next(10), next(2) == 0});
+            }
+            return u;
+        };
+        for (u32 step = 0; step < 60; ++step) {
+            // one to three units are recorded side by side: the frame's begin first, the lane's unit among them watches new memory meanwhile
+            const u32 n = 1 + next(3), lane_at = next(2) == 0 ? next(n) : n;
+            std::vector<Unit> group;
+            std::vector<Touches> notes(n);
+            for (u32 i = 0; i < n; ++i) group.push_back(make(i == lane_at));
+            for (u32 i = 0; i < n; ++i) if (i != lane_at && !group[i].uses.empty()) notes[i].Open(watch->Places());
+            const auto record = [&](u32 i) {
+                for (const Use& u : group[i].uses) i == lane_at ? watch->NoteLane(notes[i], u.buffer, u.begin, u.end, u.write) : watch->Note(notes[i], u.buffer, u.begin, u.end, u.write);
+                notes[i].Seal();
+            };
+            const bool lane_first = next(2) == 0;
+            if (lane_first && lane_at < n) record(lane_at);
+            for (u32 i = 0; i < n; ++i) if (i != lane_at) record(i);
+            if (!lane_first && lane_at < n) record(lane_at);
+            for (u32 i = 0; i < n; ++i) {
+                const u64 number = units.size();
+                Unit& u = group[i];
+                if (u.lane) {
+                    const SideLane::Wait w = lane.Before(notes[i], number, done);
+                    CHECK(w.unit < number);
+                    u.waits = w.unit, u.ticket = ++ticket, ++lanes, free_lane += w.why == SideLane::Why::Nothing;
+                    lane.Sent(number, u.ticket, notes[i]);
+                } else {
+                    const bool described = next(16) != 0;
+                    u.joined = lane.Join(described ? &notes[i] : nullptr, lane_done);
+                    if (described) lane.Frame(number, notes[i]);
+                }
+                units.push_back(u);
+            }
+            done = std::min<u64>(units.size() - 1, done + next(4)), lane_done = std::min<u64>(ticket, lane_done + next(2));
+        }
+        for (std::size_t a = 1; a < units.size(); ++a) {
+            u64 joined = 0;
+            for (std::size_t b = a + 1; b < units.size(); ++b) {
+                joined = std::max(joined, units[b].joined);
+                if (units[a].lane == units[b].lane || !clash(units[a], units[b])) continue;
+                ++pairs;
+                CHECK(units[a].lane ? joined >= units[a].ticket : units[b].waits >= a);
+            }
+        }
+    }
+    CHECK(pairs > 1000 && free_lane * 10 > lanes); // (the orders were needed, and the lane was often free)
+}
+
 int main() {
+    Lane();
     Release();
     Ahead();
     Turns();

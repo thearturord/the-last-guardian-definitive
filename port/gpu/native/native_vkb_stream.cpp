@@ -43,6 +43,8 @@
 #include "native/native_g0_census.h"
 #include "native/native_coord_trace.h"
 #include "render_core/release.h"
+#include "render_core/side_lane.h"
+#include "native/native_vkb_upload.h"
 #include "native/native_coord.h"
 #include "native/native_coord_frame.h"
 #include "native/native_coord_late.h"
@@ -118,6 +120,22 @@ u64 ComputeNeededFor(u64 value) {
         }
     }
     return need;
+}
+// exp-shadow-scene: the query lane. A submission of it keeps its stream value (lifetimes: routed_pending, as any routed unit's) and runs on the compute queue; its value
+// on the graphics queue is an empty submission
+constexpr u8 LaneQueue = 1, LaneTestQueue = 55; ///< the game's queue of the physics queries; the self-test's
+bool lane_started = false;  ///< (Init) the switch was on at the start and there is a compute queue
+render::Watch lane_watch;
+std::condition_variable lane_sent;
+std::array<std::pair<u64, u64>, 64> lane_values{}; ///< (route_mutex) the newest submissions of the lane: stream value, compute value (0: not on the queue yet)
+u32 lane_values_next = 0;
+std::atomic<u64> lane_last_ticket{0};
+std::atomic<u64> c_lane_units{0}, c_lane_waits[3]{}, c_lane_joins{0}, c_lane_joins_free{0}, c_lane_images{0}, c_lane_behind_upload{0};
+std::array<std::atomic<u64>, 6> c_lane_refused{};
+std::array<std::atomic<u64>, 16> c_lane_undeclared{};
+u32 Recorders();
+bool LaneOn() {
+    return lane_started && Core::TestDelay::QueryLane();
 }
 std::atomic<u64> recording_generation{0}; ///< note 60: one per command buffer begun (a recycled handle is a new recording)
 std::atomic<u64> next_value{0}; ///< R4a: the last timeline value handed out (a submission closed); last_value: the last one submitted
@@ -639,6 +657,10 @@ struct Rec {
     Core::Vkb::Coord::Footprint fp; ///< C5a: what this submission's GPU work declared so far (all its parts), while footprints are on
     bool route = false; ///< C5b: recorded for the compute queue (its pool is of the compute queue's family; no stamps; barriers in compute / transfer stages)
     u8 game_queue = 0xff; ///< C5b: a pre-recorded segment's game queue
+    bool lane = false;         ///< exp-shadow-scene: the query lane's recording (route and pool_compute with it): what it touches is watched from now on
+    bool lane_image = false;   ///< ... and it used an image: it goes the routed units' way (ownership transfer, behind everything)
+    render::Touches touches;   ///< exp-shadow-scene: what it did to memory the lane uses
+    u32 touch_calls = 0;
     bool pool_compute = false; ///< C5b: `pool` is of the compute queue's family (its command buffers may go to the compute queue only, and only they may)
 };
 Rec shared_rec;
@@ -774,6 +796,31 @@ void NoteFootprint(std::span<const Use> uses, u8 agents) {
         c_fp_calls.fetch_add(64, std::memory_order_relaxed), c_fp_uses.fetch_add(uses.size() * 64, std::memory_order_relaxed);
     }
 }
+/// exp-shadow-scene: every place where recorded GPU work says what it uses (Hazard, UsePass, StageRead)
+void NoteTouches(std::span<const Use> uses) {
+    if (!lane_started) {
+        return;
+    }
+    Rec& r = *t_rec;
+    ++r.touch_calls;
+    if (!r.lane && !LaneOn()) {
+        r.touches.unknown = true; // (switched off live: nothing is noted)
+        return;
+    }
+    r.touches.Open(lane_watch.Places());
+    for (const Use& u : uses) {
+        if (u.handle == 0) {
+            continue;
+        }
+        if (u.image) {
+            r.lane_image |= r.lane;
+        } else if (r.lane) {
+            lane_watch.NoteLane(r.touches, u.handle, u.begin, u.end, u.write);
+        } else {
+            lane_watch.Note(r.touches, u.handle, u.begin, u.end, u.write);
+        }
+    }
+}
 void FullBarrierLocked(vk::CommandBuffer cmd) {
     const vk::MemoryBarrier2 barrier{.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands, .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
                                      .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands, .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite};
@@ -837,7 +884,8 @@ u64 stage_gpu_ns_total = 0, stage_gpu_timed = 0;
 std::atomic<u64> c_submits{0}, c_empty_submits{0}, c_waits{0}, c_wait_us_total{0}, c_ring_bytes{0}, c_ring_wraps{0}, c_ring_overrun{0}, c_wait_ms_max{0};
 
 bool MakeBuffer(u64 size, VkBufferUsageFlags usage, bool host, OwnedBuffer& out) {
-    const VkBufferCreateInfo ci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .usage = usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+    VkBufferCreateInfo ci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .usage = usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+    instance->ShareBuffer(ci);
     VmaAllocationCreateInfo alloc{};
     alloc.usage = host ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
     if (host) {
@@ -864,6 +912,9 @@ vk::CommandBuffer Begin() {
         t_rec->current = instance->GetDevice().allocateCommandBuffers(ai).value[0];
         (void)t_rec->current.begin(vk::CommandBufferBeginInfo{.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
         recording_generation.fetch_add(1, std::memory_order_relaxed); // note 60: the draw state cache starts over
+        if (lane_started) {
+            t_rec->touches.Open(lane_watch.Places());
+        }
         t_rec->generation = generations.fetch_add(1, std::memory_order_relaxed) + 1;
         const u32 pool = static_cast<u32>(t_rec->generation % StampPools);
         static const bool no_stamps = [] { const char* e = std::getenv("TLG_VKB_NO_STAMPS"); return e != nullptr && e[0] == '1'; }(); // kill-experiment: no GPU timestamps
@@ -974,6 +1025,8 @@ void Init(const VkbVulkan::Instance& instance_) {
         route_family = instance->GetCoordComputeFamily();
         route_same_family = route_family == instance->GetGraphicsQueueFamilyIndex();
         route_ready = true;
+        const char* e = std::getenv("TLG_QUERY_LANE");
+        lane_started = e != nullptr && e[0] == '1' && Recorders() > 1;
     }
     Core::Vkb::Coord::SetComputeQueue(route_ready, route_family, route_same_family);
     RegisterCoordSelfTest();
@@ -1453,6 +1506,55 @@ bool HoistCopy(vk::Buffer src, u64 src_offset, vk::Buffer dst, u64 dst_offset, u
     return true;
 }
 thread_local u64 t_job_census_tag = 0, t_job_census_program = 0; ///< owner-2 census: the job being recorded on this thread
+thread_local bool t_recorded_nothing = false;
+void RecordedNothing() {
+    t_recorded_nothing = true;
+}
+void NoteWindow(vk::Buffer buffer, u64 memory, u64 base, u64 bytes) {
+    lane_watch.Window(reinterpret_cast<u64>(static_cast<VkBuffer>(buffer)), memory, base, bytes);
+}
+bool OnLane(u64 value) {
+    if (!lane_started) {
+        return false;
+    }
+    std::scoped_lock lock{route_mutex};
+    return std::ranges::any_of(lane_values, [&](const auto& v) { return v.first == value; });
+}
+bool LaneStillRuns(vk::Semaphore& semaphore, u64& value) {
+    if (!lane_started) {
+        return false;
+    }
+    semaphore = compute_timeline, value = lane_last_ticket.load(std::memory_order_acquire);
+    return value != 0 && ComputeDone() < value;
+}
+bool WaitLane(u64 value) {
+    if (!lane_started) {
+        return false;
+    }
+    u64 ticket = 0;
+    {
+        std::unique_lock lock{route_mutex};
+        const auto it = std::ranges::find_if(lane_values, [&](const auto& v) { return v.first == value; });
+        if (it == lane_values.end()) {
+            return false;
+        }
+        lane_sent.wait(lock, [&] { return it->second != 0 || it->first != value; });
+        if (it->first != value) {
+            return false; // (64 newer ones: long done)
+        }
+        ticket = it->second;
+    }
+    const vk::Device device = instance->GetDevice();
+    while (ComputeDone() < ticket) {
+        const vk::SemaphoreWaitInfo wait{.semaphoreCount = 1, .pSemaphores = &compute_timeline, .pValues = &ticket};
+        if (device.waitSemaphores(wait, 100'000'000ull) == vk::Result::eErrorDeviceLost) {
+            LOG_ERROR(Render_Vulkan, "vkb: device lost while waiting for the query lane");
+            route_failed.store(true);
+            break;
+        }
+    }
+    return true;
+}
 namespace {
 struct WriteWatch {
     std::vector<u64> handles;
@@ -1474,6 +1576,7 @@ void WatchWrites(std::vector<u64> handles, void (*seen)(u64 handle)) {
     kept[next++ % kept.size()] = std::move(w);
 }
 bool Hazard(vk::CommandBuffer cmd, std::span<const Use> uses, Agent agent) {
+    NoteTouches(uses);
     if (const WriteWatch* w = write_watch.load(std::memory_order_acquire); w != nullptr) [[unlikely]] {
         for (const Use& u : uses) {
             if (u.write && std::binary_search(w->handles.begin(), w->handles.end(), u.handle)) {
@@ -1657,6 +1760,7 @@ void NotePassDraw(u32 flags, u64 ps_hash, u32 format, const vk::Viewport& viewpo
 }
 
 bool UsePass(vk::CommandBuffer cmd, const Pass& pass, std::span<const Use> attachments) {
+    NoteTouches(attachments);
     if (Core::Vkb::CoordTrace::Armed()) [[unlikely]] {
         for (const Use& u : attachments) {
             Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Use, Core::Vkb::CoordTrace::Current(), u.handle, u.begin | (u.write ? 1ull << 63 : 0ull) | (u.image ? 1ull << 62 : 0ull), u.end | (u.write ? 1ull << 63 : 0ull));
@@ -1757,6 +1861,8 @@ thread_local u32 t_submit_source = 0; ///< D4-10 counts: who asked for the submi
 namespace {
 struct Snapshot;
 void FillSnapshot(Snapshot* out);
+bool LaneOpen(const std::vector<std::unique_ptr<Job>>& released, u8 queue);
+void LaneClose();
 u64 SubmitImpl(u32 queue, Snapshot* snap) {
     t_submit_source = queue == 0 ? 1u : (queue <= 64 ? 2u : 0u); // D4-10 counts: 1 graphics submit, 2 async compute submit, 0 other
     if (auto* hook = g_before_enqueue.load(std::memory_order_acquire)) {
@@ -1773,8 +1879,12 @@ u64 SubmitImpl(u32 queue, Snapshot* snap) {
         if (queue == Core::Vkb::GraphicsQueue && !Core::Vkb::Coord::Graph::On()) {
             release_cuts.Released(Core::TestDelay::ReleaseCut(), SplitJobs()); // (the GPU may have nothing to do by now: a short submission first)
         }
+        const bool lane = (queue == LaneQueue || queue == LaneTestQueue) && LaneOn() && LaneOpen(released, static_cast<u8>(queue));
         for (std::unique_ptr<Job>& job : released) { // issue 74: the queue's held jobs, in stream order (their Prepare ran in stream order)
             AddToSubmission(std::move(job));
+        }
+        if (lane) {
+            LaneClose();
         }
         release_cuts.Through();
         if (queue == Core::Vkb::GraphicsQueue) {
@@ -1817,6 +1927,8 @@ struct SubmitItem {
     std::shared_ptr<Core::Vkb::Coord::Footprint> fp; ///< C5a: the whole submission's footprint (the last part; sealed), footprints on
     bool route{};    ///< C5b: recorded for the compute queue (a whole segment, never parts, never sent ahead)
     u8 game_queue{0xff}; ///< C5b: the game queue of a pre-recorded segment (collection pairs its results with the compute value)
+    bool lane{};     ///< exp-shadow-scene: a submission of the query lane
+    std::shared_ptr<render::Touches> touches; ///< exp-shadow-scene: what it did to memory the lane uses (none: nobody knows)
     bool audit{};    ///< C6d: the submitter audits fp against the value's declaration after the queue submit (off the recording thread)
 };
 std::mutex submitter_mutex;
@@ -1931,6 +2043,7 @@ void SubmitterPoke() {
 // it waits for the compute timeline and takes the resources back. Lifetimes stay on the graphics value: SafeCompleted holds every reader below a routed value
 // until its compute work is done.
 std::vector<vk::CommandBufferSubmitInfo> rq_cmd_infos;
+render::SideLane lane_order; ///< (owner)
 std::vector<vk::SemaphoreSubmitInfo> rq_waits, rq_signals;
 std::vector<vk::SubmitInfo2> rq_submits;
 u64 owner_compute_next = 0;                 ///< (owner) the last compute timeline value handed out
@@ -1944,7 +2057,7 @@ std::vector<Core::Vkb::Coord::Range> OwnershipRanges(const Core::Vkb::Coord::Foo
     std::vector<Core::Vkb::Coord::Range> r;
     r.reserve(fp.ranges.size());
     for (Core::Vkb::Coord::Range x : fp.ranges) {
-        if (x.handle == 0 || Core::Vkb::Coord::Generation(x.handle) != x.generation) {
+        if (x.handle == 0 || Core::Vkb::Coord::Generation(x.handle) != x.generation || (!x.image && instance->SharesBuffers())) {
             continue;
         }
         x.write = false;
@@ -2030,7 +2143,7 @@ void RouteOwnerCollect() {
         device.freeCommandBuffers(owner_comp_pool, owner_comp_inflight.front().second);
         owner_comp_inflight.pop_front();
     }
-    if (owner_outstanding_cv == 0) {
+    if (owner_outstanding_cv == 0 && !lane_order.Out()) {
         route_join_request.store(false, std::memory_order_relaxed);
         std::scoped_lock lock{route_mutex};
         if (routed_pending.empty()) {
@@ -2139,6 +2252,58 @@ void RouteUnit(const SubmitItem& item, std::vector<vk::CommandBufferSubmitInfo>&
     Core::Vkb::Coord::NoteRouted(item.value, cv, static_cast<u32>(transfer.size()));
     Core::Vkb::Coord::NoteCollection(item.game_queue, item.value, cv);
 }
+u64 lane_seen_upload = 0;    ///< (owner) the upload batch the lane waited for last
+/// (owner) a submission of the query lane: an empty one of its value on the graphics queue, and its work on the compute queue, behind the newest submission it depends on
+void LaneUnit(const SubmitItem& item, std::vector<vk::SemaphoreSubmitInfo>& signals, std::vector<vk::SubmitInfo2>& submits) {
+    const u64 done = instance->GetDevice().getSemaphoreCounterValue(timeline).value;
+    const render::SideLane::Wait wait = lane_order.Before(*item.touches, item.value, done);
+    const u64 cv = ++owner_compute_next;
+    signals.push_back({.semaphore = timeline, .value = item.value, .stageMask = vk::PipelineStageFlagBits2::eAllCommands});
+    submits.push_back({.signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &signals.back()});
+    const u32 first_wait = static_cast<u32>(rq_waits.size()), first = static_cast<u32>(rq_cmd_infos.size());
+    if (wait.unit != 0) {
+        rq_waits.push_back({.semaphore = timeline, .value = wait.unit, .stageMask = vk::PipelineStageFlagBits2::eAllCommands});
+    }
+    vk::Semaphore uploads{};
+    if (const u64 batch = Core::Vkb::Upload::LastBufferBatch(uploads); batch != lane_seen_upload) { // (the upload batches have a timeline of their own)
+        lane_seen_upload = batch;
+        rq_waits.push_back({.semaphore = uploads, .value = batch, .stageMask = vk::PipelineStageFlagBits2::eAllCommands});
+        c_lane_behind_upload.fetch_add(1, std::memory_order_relaxed);
+    }
+    for (u32 i = 0; i < item.count; ++i) {
+        rq_cmd_infos.push_back(vk::CommandBufferSubmitInfo{.commandBuffer = item.cmds[i]});
+    }
+    rq_signals.push_back({.semaphore = compute_timeline, .value = cv, .stageMask = vk::PipelineStageFlagBits2::eAllCommands});
+    const u32 waits = static_cast<u32>(rq_waits.size()) - first_wait;
+    rq_submits.push_back({.waitSemaphoreInfoCount = waits, .pWaitSemaphoreInfos = waits != 0 ? &rq_waits[first_wait] : nullptr,
+                         .commandBufferInfoCount = static_cast<u32>(rq_cmd_infos.size()) - first, .pCommandBufferInfos = &rq_cmd_infos[first],
+                         .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &rq_signals.back()});
+    {
+        std::scoped_lock lock{route_mutex};
+        routed_pending.emplace_back(item.value, cv);
+    }
+    route_active.store(true, std::memory_order_release);
+    lane_order.Sent(item.value, cv, *item.touches);
+    c_lane_waits[static_cast<size_t>(wait.why)].fetch_add(1, std::memory_order_relaxed);
+}
+/// (owner, its work is on the queue) who waits for the submission knows now what to wait for
+void LaneSent(u64 value) {
+    u64 ticket = 0;
+    {
+        std::scoped_lock lock{route_mutex};
+        for (const auto& [v, cv] : routed_pending) {
+            ticket = v == value ? cv : ticket;
+        }
+        if (ticket == 0) {
+            ticket = std::max<u64>(owner_compute_next, 1); // (done already, and taken off the list by a reader)
+        }
+        if (const auto it = std::ranges::find_if(lane_values, [&](const auto& v) { return v.first == value; }); it != lane_values.end()) {
+            it->second = ticket;
+        }
+    }
+    lane_last_ticket.store(ticket, std::memory_order_release);
+    lane_sent.notify_all();
+}
 u64 owner_graph_retire_ns = 0;
 
 void SubmitterThread() {
@@ -2216,7 +2381,13 @@ void SubmitterThread() {
             rq_submits.reserve(run.size() * 2 + 2);
         RouteOwnerCollect();
         u64 signaled = 0;
+        const u64 lane_done = lane_order.Out() ? ComputeDone() : 0;
         for (const SubmitItem& item : run) {
+            if (item.lane && item.touches) {
+                LaneUnit(item, signals, submits);
+                signaled = item.value;
+                continue;
+            }
             if (item.route) [[unlikely]] { // C5b: a routed unit: its value's graphics submission hands its resources over; its work runs on the compute queue
                 RouteUnit(item, cmd_infos, signals, submits);
                 if (item.last) {
@@ -2228,6 +2399,15 @@ void SubmitterThread() {
             u64 join_cv = 0;
             if (owner_outstanding_cv != 0 && NeedsJoin(item)) { // C5b: it may touch what the compute queue does: wait for it (and take the resources back)
                 join_cv = RouteJoin(item.value, acquire);
+            }
+            if (lane_order.Out()) {
+                if (const u64 ticket = lane_order.Join(item.last ? item.touches.get() : nullptr, lane_done); ticket != 0) {
+                    join_cv = std::max(join_cv, ticket);
+                    (ticket <= lane_done ? c_lane_joins_free : c_lane_joins).fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            if (item.last && item.touches) {
+                lane_order.Frame(item.value, *item.touches);
             }
             const u32 first = static_cast<u32>(cmd_infos.size());
             if (acquire) {
@@ -2295,6 +2475,9 @@ void SubmitterThread() {
             }
             TraceSubmitted(item.value);
             Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::QueueSubmit, 0, item.value);
+            if (item.lane) {
+                LaneSent(item.value);
+            }
             if (item.batch != 0) {
                 Core::Vkb::Coord::NoteBatchStep(item.batch, Core::Vkb::Coord::Step::Submitted);
                 submitted_batches.emplace_back(item.value, item.batch);
@@ -2383,7 +2566,7 @@ u64 SubmitLocked(bool partial) {
     }
     // C3b: the submission owner sends it (in value order, batched). C4/C5: any coordination path needs it; a part (partial) always goes through it.
     const bool batched = worker && (Core::TestDelay::BatchSubmit() || Core::Vkb::Coord::NeedsOwner() || partial || t_rec->route ||
-                                    route_active.load(std::memory_order_acquire)); // (C5b: joins are the owner's)
+                                    LaneOn() || route_active.load(std::memory_order_acquire)); // (C5b: joins are the owner's)
     if (!batched && route_active.load(std::memory_order_acquire)) [[unlikely]] {
         Core::Vkb::Coord::NoteRouteFallback(Core::Vkb::Coord::RouteFallback::DirectPathActive); // a direct submit while compute work is not joined (counted)
     }
@@ -2434,6 +2617,16 @@ u64 SubmitLocked(bool partial) {
             Core::Vkb::Coord::NoteRouteFallback(Core::Vkb::Coord::RouteFallback::Failed);
         }
         item.game_queue = t_rec->game_queue;
+        if (lane_started && !partial) {
+            item.lane = t_rec->lane;
+            if (t_rec->lane_image) { // (not seen so far: no query pass uses one)
+                c_lane_images.fetch_add(1, std::memory_order_relaxed);
+            } else if (t_rec->touches.open || cmd_count == 0) {
+                t_rec->touches.Seal();
+                item.touches = std::make_shared<render::Touches>(std::move(t_rec->touches));
+            }
+            t_rec->touches = {}, t_rec->lane_image = false;
+        }
         if (!partial && FootprintsOn()) {
             const u64 t0 = RecNs();
             item.fp = std::make_shared<Core::Vkb::Coord::Footprint>(std::move(t_rec->fp));
@@ -2511,6 +2704,7 @@ u64 SubmitLocked(bool partial) {
     t_rec->current = vk::CommandBuffer{};
     t_rec->current_has_work = false;
     t_rec->fp.Clear();
+    t_rec->touches = {};
     PublishThrough(value);
     if (submitter_started) {
         SubmitterPoke(); // C3b: the owner may wait for this value
@@ -2720,9 +2914,14 @@ void RunJobBody(Job& job, bool lock_held) {
             MarkWork(cmd, job.work);
             t_rec->current_has_work = true;
             t_in_locked_run = true;
-            const u32 uses_before = t_rec->fp.uses;
+            const u32 uses_before = t_rec->fp.uses, touches_before = t_rec->touch_calls;
+            t_recorded_nothing = false;
             job.Run(cmd);
             t_in_locked_run = false;
+            if (lane_started && t_rec->touch_calls == touches_before && job.query == 0 && !t_recorded_nothing) { // (GPU work that declared nothing: it may touch anything)
+                t_rec->touches.unknown = true;
+                c_lane_undeclared[static_cast<size_t>(job.work) % c_lane_undeclared.size()].fetch_add(1, std::memory_order_relaxed);
+            }
             if (FootprintsOn()) [[unlikely]] { // C5a: what the footprint cannot vouch for
                 if (job.query != 0) {
                     t_rec->fp.unknown |= Core::Vkb::Coord::UnknownQuery;
@@ -2769,7 +2968,9 @@ struct Worker {
     bool waiting = false;
     Rec rec;
 };
-std::array<Worker, 4> workers;
+constexpr u32 MaxWorkers = 4;
+std::array<Worker, MaxWorkers> workers;
+void WorkerThread(u32 index);
 std::atomic<u64> closed_value{0}; ///< the last submission the resolver closed (Drain waits until it is on the queue)
 // run-ahead placeholders (2026-12-02, TLG_VKB_SPLICE_AHEAD): runners that prepare and record a worker pass's submission while the resolver goes on
 std::atomic<u32> g_ahead_open{0};   ///< runners still preparing (the resolver's in-order jobs wait until 0)
@@ -2778,6 +2979,8 @@ thread_local u64 t_ahead_seq = 0;   ///< a runner: its number
 std::atomic<u64> c_ahead_splices{0}, c_ahead_no_runner{0}, c_ahead_query_open{0}, c_ahead_held_jobs{0}, c_ahead_held_us{0}, c_ahead_runner_wait_us{0},
     c_ahead_jobs{0}, c_ahead_unlocked{0}, c_ahead_held_work{0};
 Worker* open_worker = nullptr;    ///< the resolver's open submission (none: null)
+Worker lane_worker;               ///< exp-shadow-scene: records the query lane's submissions (its command pool is of the compute family)
+bool open_lane = false;           ///< (resolver) what is added now belongs to one
 u64 open_value = 0;
 u32 open_jobs = 0;
 bool open_query = false;
@@ -3994,6 +4197,51 @@ void PoolThread(u32 index) {
         RunPoolTask(t, index, stole, preferred, nullptr, nullptr);
     }
 }
+/// exp-shadow-scene (resolver): a submit of the game goes to the query lane: all of it, and only it. False: it cannot
+bool LaneOpen(const std::vector<std::unique_ptr<Job>>& released, u8 queue) {
+    const auto no = [](u32 why) {
+        c_lane_refused[why].fetch_add(1, std::memory_order_relaxed);
+        return false;
+    };
+    if (route_failed.load(std::memory_order_relaxed) || Core::Vkb::Coord::ComputeRoute()) {
+        return no(0);
+    }
+    if (released.empty()) {
+        return no(1);
+    }
+    if (open_query || resume_query) {
+        return no(2); // (an occlusion query of the frame is open across this submit)
+    }
+    if (snapshot.oldest_waiting[queue] != ~0ull) {
+        return no(3); // (part of it waits for a label of another queue)
+    }
+    for (const std::unique_ptr<Job>& job : released) {
+        const bool kind = job->work == Work::Dispatch || job->work == Work::CopyBuffer || job->work == Work::Fill || job->work == Work::CopyGds;
+        if (job->queue != queue || job->token || job->splice || job->no_prerecord || job->query != 0 || !job->transitions.empty()) {
+            return no(4);
+        }
+        if (!kind) {
+            return no(5);
+        }
+    }
+    static std::once_flag started;
+    std::call_once(started, [] {
+        lane_worker.rec.lane = lane_worker.rec.route = true;
+        lane_worker.rec.game_queue = LaneQueue;
+        lane_worker.rec.pool_compute = !route_same_family;
+        lane_worker.rec.pool = instance->GetDevice().createCommandPool({.flags = vk::CommandPoolCreateFlagBits::eResetCommandBuffer, .queueFamilyIndex = route_family}).value;
+        std::thread{WorkerThread, MaxWorkers}.detach();
+    });
+    (void)CloseSubmission(); // (what is in front of it ends here)
+    open_lane = true;
+    return true;
+}
+void LaneClose() {
+    open_lane = false;
+    std::scoped_lock lock{route_mutex}; // (before its end goes out: the owner looks for it)
+    lane_values[lane_values_next++ % lane_values.size()] = {open_value, 0};
+    c_lane_units.fetch_add(1, std::memory_order_relaxed);
+}
 void AddToSubmission(std::unique_ptr<Job> job) {
     if (job->token) [[unlikely]] { // COORD-1212 C3: a released token: its segment (recorded ahead) gets its place and value here
         PrerecRelease(job.get());
@@ -4006,8 +4254,8 @@ void AddToSubmission(std::unique_ptr<Job> job) {
     }
     if (open_worker == nullptr) {
         open_value = next_value.fetch_add(1, std::memory_order_relaxed) + 1;
-        open_worker = &workers[open_value % Recorders()];
-        if (Core::Vkb::Coord::Graph::On() && Recorders() > 1) { // C5f: a task of the frame graph, recorded by the pool
+        open_worker = open_lane ? &lane_worker : &workers[open_value % Recorders()];
+        if (!open_lane && Core::Vkb::Coord::Graph::On() && Recorders() > 1) { // C5f: a task of the frame graph, recorded by the pool
             open_worker = &graph_sentinel;
             open_task = new PoolTask;
             open_task->value = open_value;
@@ -4073,11 +4321,11 @@ void AddToSubmission(std::unique_ptr<Job> job) {
     Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Add, job->coord_id, open_value);
     batch.push_back({job.release(), open_value});
     c_r4a_jobs.fetch_add(1, std::memory_order_relaxed);
-    if (const u32 split = SplitJobs(); counts && split != 0 && (open_jobs += weight) >= split && !open_query) {
+    if (const u32 split = SplitJobs(); counts && split != 0 && (open_jobs += weight) >= split && !open_query && !open_lane) {
         (void)CloseSubmission();
         c_splits.fetch_add(1, std::memory_order_relaxed);
         c_held_at_split.fetch_add(held.size(), std::memory_order_relaxed); // issue 74: held work stays out of a split
-    } else if (counts && !open_query && release_cuts.Cut(open_jobs)) {
+    } else if (counts && !open_query && !open_lane && release_cuts.Cut(open_jobs)) {
         (void)CloseSubmission();
         c_release_cuts.fetch_add(1, std::memory_order_relaxed);
     } else if (batch.size() >= 32) {
@@ -4145,9 +4393,9 @@ void ResolveBody(std::unique_ptr<Job> job) {
     AddToSubmission(std::move(job));
 }
 void WorkerThread(u32 index) {
-    Common::SetCurrentThreadName(index == 0 ? "vkb:Record1" : index == 1 ? "vkb:Record2" : index == 2 ? "vkb:Record3" : "vkb:Record4");
+    Common::SetCurrentThreadName(index == MaxWorkers ? "vkb:Queries" : index == 0 ? "vkb:Record1" : index == 1 ? "vkb:Record2" : index == 2 ? "vkb:Record3" : "vkb:Record4");
     on_recorder = true;
-    Worker& w = workers[index];
+    Worker& w = index == MaxWorkers ? lane_worker : workers[index];
     t_rec = &w.rec;
     std::vector<Item> mine;
     for (;;) {
@@ -5377,6 +5625,7 @@ bool StageRead(vk::Buffer& buffer, u64& offset, u64 size) {
         return false;
     }
     const Use u = BufferUse(buffer, offset, size, false);
+    NoteTouches(std::span<const Use>{&u, 1});
     if (FootprintsOn()) [[unlikely]] {
         t_rec->fp.Add(u.handle, u.begin, u.end, false, Core::Vkb::Coord::AgentTransfer);
     }
@@ -5993,6 +6242,20 @@ std::vector<Stamps> FinishedStamps() {
 
 namespace {
 /// Issue 74: stats.json `stream.release_at_submit`
+nlohmann::json LaneReport() { // exp-shadow-scene: the query lane
+    nlohmann::json undeclared = nlohmann::json::object();
+    for (u32 k = 0; k < WorkKinds; ++k) {
+        if (const u64 n = c_lane_undeclared[k].load(); n != 0) {
+            undeclared[WorkNames[k]] = n;
+        }
+    }
+    return {{"started", lane_started}, {"on", LaneOn()}, {"units", c_lane_units.load()},
+            {"waited_for", {{"nothing_running", c_lane_waits[0].load()}, {"a_conflict", c_lane_waits[1].load()}, {"work_not_described", c_lane_waits[2].load()}, {"an_upload_batch", c_lane_behind_upload.load()}}},
+            {"frame_waited_for_it", c_lane_joins.load()}, {"frame_found_it_done", c_lane_joins_free.load()}, {"with_an_image", c_lane_images.load()},
+            {"refused", {{"route", c_lane_refused[0].load()}, {"empty", c_lane_refused[1].load()}, {"query_open", c_lane_refused[2].load()}, {"waits_for_a_label", c_lane_refused[3].load()},
+                         {"job", c_lane_refused[4].load()}, {"kind", c_lane_refused[5].load()}}},
+            {"undeclared_jobs", undeclared}, {"watched", lane_watch.Places()}, {"watch_full", lane_watch.Full()}};
+}
 nlohmann::json ReleaseReport() {
     static constexpr std::array<const char*, static_cast<u32>(Work::Count) + 1> kinds{"draw", "dispatch", "copy", "clear", "other", "upload", "copy_buffer", "copy_gds",
                                                                                      "fill", "upload_initial", "upload_cpu_written", "query"};
@@ -6090,6 +6353,7 @@ nlohmann::json Report() {
                            }()}, {"most_queued", c_jobs_most.load()}, {"producer_waits_queue_full", c_job_waits_full.load()},
                           {"overlap_census", OverlapCensus::On() ? OverlapCensus::Report() : nlohmann::json{}}, {"hoisted_uploads", {{"on", HoistOn()}, {"hoisted", c_hoisted.load()}, {"mb", c_hoisted_bytes.load() >> 20}, {"in_place", c_hoist_in_place.load()}}}, {"drains", c_drains.load()}, {"splices", c_splices.load()}, {"splice_jobs", c_splice_jobs.load()}, {"splice_waits", c_splice_waits.load()}, {"splice_wait_us", c_splice_wait_us.load()}, {"ahead", {{"on", Core::TestDelay::SpliceAhead()}, {"splices", c_ahead_splices.load()}, {"no_runner", c_ahead_no_runner.load()}, {"query_open", c_ahead_query_open.load()}, {"held_work", c_ahead_held_work.load()}, {"held_jobs", c_ahead_held_jobs.load()}, {"held_us", c_ahead_held_us.load()}, {"runner_wait_us", c_ahead_runner_wait_us.load()}, {"jobs", c_ahead_jobs.load()}, {"unlocked", c_ahead_unlocked.load()}}}, {"splice_wait_us_by_label", [] { nlohmann::json j = nlohmann::json::array(); for (u32 i = 0; i < 16; ++i) { j.push_back({c_splice_by[i].load(), c_splice_wait_us_by[i].load()}); } return j; }()}, {"split_submits", c_splits.load()}, {"record_ahead", {{"level", Core::TestDelay::RecordAhead()}, {"command_buffers", c_ahead_units.load()}, {"recorded_at_the_release", c_ahead_later.load()}}}, {"release_cuts", {{"first", Core::TestDelay::ReleaseCut()}, {"cuts", c_release_cuts.load()}}},
                           {"release_at_submit", ReleaseReport()},
+                          {"query_lane", LaneReport()},
                           {"in_turn", {{"asked", c_turns_asked.load()}, {"done", c_turns_done.load()}, {"at_once", c_turns_at_once.load()}, {"us", c_turns_us.load()},
                                        {"readers_that_waited", c_turns_waited.load()}, {"waited_us", c_turns_waited_us.load()}}},
                           {"r4a_recorders_submissions_jobs_transition_jobs_worker_waits_batches", {Recorders(), c_r4a_submissions.load(), c_r4a_jobs.load(), c_r4a_transition_jobs.load(), c_r4a_worker_waits.load(), c_r4a_batches.load()}},
@@ -6401,6 +6665,80 @@ nlohmann::json SelfTest(const Core::DebugServer::Params& params) {
         Wait(LastValue());
         DropTestBuffer(dev);
         DropTestBuffer(host);
+    }
+    // ---- exp-shadow-scene: the query lane
+    {
+        nlohmann::json t;
+        OwnedBuffer a, b, big, host;
+        constexpr u64 Bytes = 4096, BigBytes = 32ull << 20;
+        if (!LaneOn()) {
+            t["skipped"] = "TLG_QUERY_LANE is off";
+        } else if (MakeTestBuffer(Bytes, false, a) && MakeTestBuffer(Bytes, false, b) && MakeTestBuffer(BigBytes, false, big) && MakeTestBuffer(Bytes, true, host)) {
+            const auto fill = [](const OwnedBuffer& to, u32 word) {
+                TestJob(Work::Fill, 1, {}, [buf = to.buffer, word](vk::CommandBuffer cmd) {
+                    (void)Hazard(cmd, {BufferUse(vk::Buffer{buf}, 0, Bytes, true)}, Agent::Transfer);
+                    cmd.fillBuffer(vk::Buffer{buf}, 0, Bytes, word);
+                });
+            };
+            const auto copy = [](const OwnedBuffer& from, const OwnedBuffer& to) {
+                TestJob(Work::CopyBuffer, 1, {}, [src = from.buffer, dst = to.buffer](vk::CommandBuffer cmd) {
+                    (void)Hazard(cmd, {BufferUse(vk::Buffer{src}, 0, Bytes, false), BufferUse(vk::Buffer{dst}, 0, Bytes, true)}, Agent::Transfer);
+                    cmd.copyBuffer(vk::Buffer{src}, vk::Buffer{dst}, vk::BufferCopy{0, 0, Bytes});
+                });
+            };
+            const auto load = [&big] { // (a few ms on the graphics queue, with memory of its own)
+                TestJob(Work::Fill, 1, {}, [buf = big.buffer](vk::CommandBuffer cmd) {
+                    for (u32 i = 0; i < 6; ++i) {
+                        (void)Hazard(cmd, {BufferUse(vk::Buffer{buf}, 0, BigBytes, true)}, Agent::Transfer);
+                        cmd.fillBuffer(vk::Buffer{buf}, 0, BigBytes, i);
+                    }
+                });
+            };
+            // in order: the frame writes a, the lane copies it to b, the frame changes a and copies b out. Every word must be this round's
+            u32 bad = 0, rounds = 0, lanes = 0, before_graphics = 0, free_rounds = 0;
+            for (; rounds < 24; ++rounds) {
+                const u32 word = 0x1A4E0000u | rounds;
+                load();
+                fill(a, word);
+                {
+                    Core::Vkb::QueueScope scope(LaneTestQueue);
+                    copy(a, b);
+                }
+                const u64 v = TestSubmit({LaneTestQueue})[0];
+                lanes += OnLane(v);
+                fill(a, ~word);
+                copy(b, host);
+                Wait(TestSubmit({59})[0]); // (the next cut)
+                for (const u32 x : ReadBack(host, Bytes)) {
+                    bad += x != word;
+                }
+            }
+            // independent: the lane's unit is done while the graphics queue still runs what came before it
+            for (; free_rounds < 8; ++free_rounds) {
+                load();
+                {
+                    Core::Vkb::QueueScope scope(LaneTestQueue);
+                    fill(b, free_rounds);
+                }
+                const u64 v = TestSubmit({LaneTestQueue})[0];
+                if (WaitLane(v)) {
+                    before_graphics += instance->GetDevice().getSemaphoreCounterValue(timeline).value < v - 1;
+                }
+                Wait(LastValue());
+            }
+            t = {{"rounds", rounds}, {"on_the_lane", lanes}, {"bad_words", bad}, {"independent_rounds", free_rounds}, {"done_before_the_graphics_queue", before_graphics}};
+            t["pass"] = bad == 0 && lanes == rounds && before_graphics != 0;
+        }
+        out["lane"] = t;
+        Wait(LastValue());
+        const auto t0 = std::chrono::steady_clock::now(); // (no wait may still name the buffers when they go)
+        while (route_active.load(std::memory_order_acquire) && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(3)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        Wait(LastValue());
+        for (OwnedBuffer* x : {&a, &b, &big, &host}) {
+            DropTestBuffer(*x);
+        }
     }
     out["late_write"] = Core::Vkb::Coord::LateWrite::Probe(); // ---- C6a: the late-write audit's own controls
     // ---- C6a (D24): the host ring never overwrites data an owner still needs. A slice is held by an owner that is never submitted (a job not recorded yet,
@@ -7491,8 +7829,9 @@ Check* Begin(std::span<const Target> targets, const Meta& meta, const char*& why
     c->half = at;
     const bool any_buffer = std::any_of(c->targets.begin(), c->targets.end(), [](const Saved& t) { return t.is_buffer; });
     c->bytes = (any_buffer ? 4 : 3) * at; // R, N, S0 (C8f: S1, the buffer targets' saved copy)
-    const VkBufferCreateInfo bci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = c->bytes,
+    VkBufferCreateInfo bci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = c->bytes,
                                  .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+    instance->ShareBuffer(bci);
     std::unique_lock lock{s.mutex};
     if (s.in_flight >= PendingMax) {
         lock.unlock();
@@ -8090,7 +8429,8 @@ bool ImageFillDepthRect(u64 view_id, float depth, u32 rx, u32 ry, u32 rw, u32 rh
                 ++it;
             }
         }
-        const VkBufferCreateInfo bci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
+        VkBufferCreateInfo bci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
+        instance->ShareBuffer(bci);
         VmaAllocationCreateInfo alloc{};
         alloc.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
         alloc.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
@@ -8196,7 +8536,8 @@ u64 ProbeTexelImpl(u64 view_id, u32 fx, u32 fy, bool absolute, u32 queue, const 
     {
         std::scoped_lock lock{s.mutex};
         if (probes.buffer == VK_NULL_HANDLE) {
-            const VkBufferCreateInfo bci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = ProbeSlots * 16, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+            VkBufferCreateInfo bci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = ProbeSlots * 16, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+            instance->ShareBuffer(bci);
             VmaAllocationCreateInfo alloc{};
             alloc.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
             alloc.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
@@ -8330,7 +8671,8 @@ u64 SnapshotDiffRect(u64 a, u64 b, u32 rx, u32 ry, u32 rw, u32 rh, u32 queue, co
             e.texel = 4; // (the depth aspect alone reads back as 4 bytes a texel)
         }
         e.bytes = u64{e.width} * e.height * e.layers * e.texel;
-        const VkBufferCreateInfo bci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = e.bytes * 2, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        VkBufferCreateInfo bci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = e.bytes * 2, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        instance->ShareBuffer(bci);
         VmaAllocationCreateInfo alloc{};
         alloc.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
         alloc.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;

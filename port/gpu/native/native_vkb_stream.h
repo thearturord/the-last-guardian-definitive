@@ -351,6 +351,17 @@ bool Hazard(vk::CommandBuffer cmd, std::span<const Use> uses, Agent agent = Agen
 /// exp-shadow-scene S9: `seen(handle)` is called on the recording thread for every declared write to one of these buffers or images (`handles` sorted). The check
 /// behind the announcements of ContentFacts: a write that was not announced must not stay unseen. Empty: off. One watcher.
 void WatchWrites(std::vector<u64> handles, void (*seen)(u64 handle));
+// ---- exp-shadow-scene: the query lane (TLG_QUERY_LANE=1 at start; render_core/side_lane.h). The game's submits of its asynchronous compute queue 1 (the physics queries)
+// go to a compute queue of their own and wait only for submissions that touched their memory
+/// `buffer` shows `bytes` bytes of `memory` from `base` on: said when it is made (two windows can show the same bytes)
+void NoteWindow(vk::Buffer buffer, u64 memory, u64 base, u64 bytes);
+/// (inside a job's Run) it found nothing to do and recorded nothing: it needs no declaration
+void RecordedNothing();
+/// `value` is a submission on the lane: waits until it is done there (and not for the graphics queue's work before it) and returns true. False at once: it is not
+bool WaitLane(u64 value);
+[[nodiscard]] bool OnLane(u64 value);
+/// The lane's newest submission, for GPU work that is submitted beside the stream (the upload batches): it waits for it. False: there is none, or it is done
+[[nodiscard]] bool LaneStillRuns(vk::Semaphore& semaphore, u64& value);
 /// R5 census TLG_VKB_HAZARD_LOG=1: the shader hash the next Hazard calls belong to (recording thread), for log/vkb_hazards.txt
 void SetHazardTag(u64 tag);
 /// census (TLG_VKB_OVERLAP_CENSUS=1): the job being recorded is a dispatch of the engine's async compute context

@@ -145,6 +145,9 @@ bool CutAfterPass();
 /// exp-shadow-scene (live /test_delay?flip_in_turn=1, TLG_FLIP_IN_TURN; 0 off, the default): the engine's thread does not wait at the flip until the frame is on the queue; the
 /// recording thread that puts it there takes the picture right behind it (render_core/release.h InTurn)
 [[nodiscard]] bool FlipInTurn();
+/// exp-shadow-scene (TLG_QUERY_LANE=1 at start, then live /test_delay?query_lane=0/1; off by default): the game's physics queries (its asynchronous compute queue 1) run on a
+/// compute queue of their own beside the frame, as on the console, and wait only for work that touched their memory (render_core/side_lane.h)
+[[nodiscard]] bool QueryLane();
 /// C3: a pre-recorded segment ends at this many draws (/test_delay?seg_cap=N; 0: the submission split's 512)
 [[nodiscard]] u32 SegCap();
 /// C3 kill experiment (/test_delay?seg_barrier_off=1, test only): pre-recorded segments start without the full barrier

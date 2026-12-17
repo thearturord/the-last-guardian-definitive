@@ -524,21 +524,28 @@ void NoteQueued(u32 k, std::chrono::steady_clock::time_point made) {
 std::mutex pending_mutex;
 std::condition_variable pending_changed;
 std::deque<Pending> pending;
+std::condition_variable pending_lane_changed;
+std::deque<Pending> pending_lane; ///< exp-shadow-scene: the query lane's submits
 std::array<u64, 2> frame_values{}; ///< the values of the last two graphics submits
 std::atomic<u64> c_overlap_waits{0}, c_overlap_wait_us{0}, c_overlap_most_pending{0}, c_completion_runs{0};
 
-void CompletionThread() {
-    Common::SetCurrentThreadName("vkb:Completion");
+/// `lane` (exp-shadow-scene): the query lane's submits have a thread of their own: the graphics queue's records, in front of them in the list, wait for the GPU's frame
+void CompletionThread(bool lane) {
+    Common::SetCurrentThreadName(lane ? "vkb:QueryDone" : "vkb:Completion");
+    std::deque<Pending>& mine = lane ? pending_lane : pending;
+    std::condition_variable& changed = lane ? pending_lane_changed : pending_changed;
     for (;;) {
         Pending job;
         {
             std::unique_lock lock{pending_mutex};
-            pending_changed.wait(lock, [] { return !pending.empty(); });
-            job = std::move(pending.front());
-            pending.pop_front();
+            changed.wait(lock, [&] { return !mine.empty(); });
+            job = std::move(mine.front());
+            mine.pop_front();
         }
         Core::QueryTrace::NotePopped(job.query_seq);
-        Stream::Wait(job.value);
+        if (!lane || !Stream::WaitLane(job.value)) {
+            Stream::Wait(job.value);
+        }
         Core::QueryTrace::NoteWaited(job.query_seq);
         // sensitivity experiment: TLG_VKB_COMPUTE_DELAY_US=N runs the records of a compute submit N us later (is the compute round trip on the frame's critical path)
         static const u64 compute_delay_us = [] { const char* e = std::getenv("TLG_VKB_COMPUTE_DELAY_US"); return e != nullptr ? std::strtoull(e, nullptr, 10) : 0ull; }();
@@ -566,7 +573,15 @@ void CompletionThread() {
 
 void Complete(u64 value, std::vector<Entry>&& entries, bool graphics, u32 pipe_id, std::chrono::steady_clock::time_point made = {}, u32 query_seq = 0) {
     static std::once_flag started;
-    std::call_once(started, [] { std::thread{CompletionThread}.detach(); });
+    std::call_once(started, [] { std::thread{CompletionThread, false}.detach(); });
+    if (!graphics && Stream::OnLane(value)) {
+        static std::once_flag lane_started;
+        std::call_once(lane_started, [] { std::thread{CompletionThread, true}.detach(); });
+        std::scoped_lock lock{pending_mutex};
+        pending_lane.push_back({value, std::move(entries), graphics, pipe_id, made, query_seq});
+        pending_lane_changed.notify_one();
+        return;
+    }
     std::scoped_lock lock{pending_mutex};
     pending.push_back({value, std::move(entries), graphics, pipe_id, made, query_seq});
     c_overlap_most_pending.store(std::max<u64>(c_overlap_most_pending.load(std::memory_order_relaxed), pending.size()), std::memory_order_relaxed);

@@ -419,7 +419,9 @@ bool Instance::CreateDevice() {
     // COORD-1212-bazzite C5b (TLG_COORD_COMPUTE_QUEUE=1, off): one more queue for the coordination compute route. A spare queue of the graphics family first
     // (command buffers and resources need no ownership transfer), else a family with compute and without graphics (queue 0; transfers needed), else none.
     const char* coord_env = std::getenv("TLG_COORD_COMPUTE_QUEUE");
-    const bool want_coord_compute = coord_env != nullptr && coord_env[0] == '1';
+    const char* lane_env = std::getenv("TLG_QUERY_LANE"); // exp-shadow-scene: the query lane runs on it too
+    const bool want_lane = lane_env != nullptr && lane_env[0] == '1';
+    const bool want_coord_compute = want_lane || (coord_env != nullptr && coord_env[0] == '1');
     const u32 graphics_used = has_async_queue ? 2u : 1u;
     if (want_coord_compute) {
         if (family_properties[queue_family_index].queueCount > graphics_used) {
@@ -436,6 +438,8 @@ bool Instance::CreateDevice() {
         LOG_INFO(Render_Vulkan, "COORD-1212-bazzite compute queue: {}", has_coord_compute ? fmt::format("family {} queue {} ({})", coord_compute_family, coord_compute_index,
                  coord_compute_family == queue_family_index ? "graphics family, no ownership transfers" : "compute family, ownership transfers") : std::string("none (single-queue path)"));
     }
+    shares_buffers = want_lane && has_coord_compute && coord_compute_family != queue_family_index;
+    shared_families = {queue_family_index, coord_compute_family};
     static constexpr std::array queue_priorities = {1.0f, 1.0f, 1.0f};
     const bool coord_same_family = has_coord_compute && coord_compute_family == queue_family_index;
     const std::array<vk::DeviceQueueCreateInfo, 2> queue_infos = {{

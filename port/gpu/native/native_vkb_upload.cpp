@@ -66,6 +66,7 @@ struct Batch {
     u64 value{};
     std::vector<OwnedBuffer> buffers;
     u32 uploads{};
+    bool to_buffer{}; ///< it copies into a buffer
 };
 
 std::mutex mutex;
@@ -74,6 +75,7 @@ VkbVulkan::HostImport* host_import = nullptr;
 vk::CommandPool pool{};
 vk::Semaphore timeline{};
 u64 next_value = 0;
+std::atomic<u64> last_buffer_batch{0};
 Batch current;
 std::deque<Batch> in_flight;
 vk::DescriptorSetLayout set_layout{};
@@ -97,12 +99,13 @@ u64 NowNs() {
 }
 
 bool MakeBuffer(u64 size, vk::BufferUsageFlags usage, bool host, OwnedBuffer& out, void** mapped = nullptr) {
-    const VkBufferCreateInfo ci{
+    VkBufferCreateInfo ci{
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = size,
         .usage = static_cast<VkBufferUsageFlags>(usage),
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
     };
+    instance->ShareBuffer(ci);
     VmaAllocationCreateInfo alloc{};
     alloc.usage = host ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
     if (host) {
@@ -609,6 +612,11 @@ void CopyBuffer(vk::Buffer source, u64 source_offset, vk::Buffer destination, u6
         return;
     }
     Cmd().copyBuffer(source, destination, vk::BufferCopy{source_offset, destination_offset, bytes});
+    current.to_buffer = true;
+}
+u64 LastBufferBatch(vk::Semaphore& semaphore) {
+    semaphore = timeline;
+    return last_buffer_batch.load(std::memory_order_acquire);
 }
 
 bool PictureContents(vk::Image image, std::span<const u8> data, std::span<const vk::BufferImageCopy> copies) {
@@ -679,7 +687,10 @@ void Submit() {
     current.value = ++next_value;
     const vk::CommandBufferSubmitInfo cmd_info{.commandBuffer = current.cmd};
     const vk::SemaphoreSubmitInfo signal{.semaphore = timeline, .value = current.value, .stageMask = vk::PipelineStageFlagBits2::eAllCommands};
-    const vk::SubmitInfo2 submit{.commandBufferInfoCount = 1, .pCommandBufferInfos = &cmd_info, .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &signal};
+    vk::SemaphoreSubmitInfo lane{.stageMask = vk::PipelineStageFlagBits2::eAllCommands};
+    const bool behind_lane = Stream::LaneStillRuns(lane.semaphore, lane.value); // (the query lane may still use what this batch writes)
+    const vk::SubmitInfo2 submit{.waitSemaphoreInfoCount = behind_lane ? 1u : 0u, .pWaitSemaphoreInfos = behind_lane ? &lane : nullptr, .commandBufferInfoCount = 1,
+                                 .pCommandBufferInfos = &cmd_info, .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &signal};
     {
         std::scoped_lock queue_lock{VkbVulkan::Scheduler::submit_mutex};
         Core::Flight::Add(Core::Flight::Kind::QueueSubmit, 0, current.value, 2); // flight recorder: an upload batch (b = 2: the upload stream)
@@ -689,6 +700,9 @@ void Submit() {
         }
     }
     c_batches.fetch_add(1, std::memory_order_relaxed);
+    if (current.to_buffer) {
+        last_buffer_batch.store(current.value, std::memory_order_release);
+    }
     in_flight.push_back(std::move(current));
     current = {};
 }

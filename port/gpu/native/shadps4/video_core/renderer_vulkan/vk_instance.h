@@ -95,6 +95,19 @@ public:
         return coord_compute_family;
     }
 
+    /// exp-shadow-scene (TLG_QUERY_LANE=1 at start): buffers belong to both queue families (no ownership transfers); without it nothing changes. Said of every buffer the
+    /// game's work can reach, before it is created
+    [[nodiscard]] bool SharesBuffers() const {
+        return shares_buffers;
+    }
+    void ShareBuffer(VkBufferCreateInfo& ci) const {
+        if (shares_buffers) {
+            ci.sharingMode = VK_SHARING_MODE_CONCURRENT;
+            ci.queueFamilyIndexCount = static_cast<u32>(shared_families.size());
+            ci.pQueueFamilyIndices = shared_families.data();
+        }
+    }
+
     TracyVkCtx GetProfilerContext() const {
         return profiler_context;
     }
@@ -590,6 +603,8 @@ private:
     u32 coord_compute_family{~0u};
     u32 coord_compute_index{0};
     bool has_coord_compute{};
+    bool shares_buffers{};
+    std::array<u32, 2> shared_families{};
     std::vector<vk::PhysicalDevice> physical_devices;
     std::vector<std::string> available_extensions;
     std::unordered_map<vk::Format, vk::FormatProperties3> format_properties;

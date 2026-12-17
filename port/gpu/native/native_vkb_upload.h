@@ -50,6 +50,8 @@ void CopyBuffer(vk::Buffer source, u64 source_offset, vk::Buffer destination, u6
 /// False when staging fails.
 bool PictureContents(vk::Image image, std::span<const u8> data, std::span<const vk::BufferImageCopy> copies);
 
+/// The newest submitted batch with buffer copies in it (0: none) and the batches' timeline: a queue that does not run behind the graphics queue waits for it
+[[nodiscard]] u64 LastBufferBatch(vk::Semaphore& semaphore);
 /// Submits the recorded batch (graphics submit) and frees what finished batches used
 void Submit();
 /// note 66: an image whose contents can come through this batch (a colour texture that is not a render target) gets its one layout, GENERAL, here: in order with its uploads;

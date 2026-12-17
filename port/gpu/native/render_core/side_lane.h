@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// side_lane: a small unit of work that runs on a second queue beside the frame, and waits only for the work in front of it that it really depends on.
+// To know that, the memory the lane's units touch is watched: every unit of the frame notes what it does to watched memory, and nothing else (a handful of notes a
+// frame, not all of its uses). What cannot be vouched for is a dependency: memory the lane touches for the first time, a unit that did not note, a unit not known here.
+//   Watch    the watched memory. Two buffers can be windows over the same memory: what is compared is the place in the memory, never the buffer
+//   Touches  what one unit does to watched memory
+//   SideLane the order: what a lane unit waits for, and which unit of the frame has to wait for the lane
+#pragma once
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <deque>
+#include <mutex>
+#include <utility>
+#include <vector>
+
+namespace render {
+struct Touch {
+    std::uint32_t place{}; ///< Watch's number
+    bool write{};
+    std::uint64_t begin{}, end{};
+};
+struct Touches {
+    std::vector<Touch> list;
+    std::uint32_t known{};  ///< the places watched when the unit's recording began: it noted these, and may have missed every later one
+    bool open{};            ///< it recorded something
+    bool unknown{};         ///< it did something it did not declare
+    void Open(std::uint32_t watched) {
+        if (!open) open = true, known = watched;
+    }
+    /// Sorted, touching ranges of one kind merged
+    void Seal() {
+        std::sort(list.begin(), list.end(), [](const Touch& a, const Touch& b) {
+            return a.place != b.place ? a.place < b.place : a.write != b.write ? b.write : a.begin < b.begin;
+        });
+        std::size_t out = 0;
+        for (const Touch& t : list) {
+            if (out != 0 && list[out - 1].place == t.place && list[out - 1].write == t.write && t.begin <= list[out - 1].end) {
+                list[out - 1].end = std::max(list[out - 1].end, t.end);
+            } else {
+                list[out++] = t;
+            }
+        }
+        list.resize(out);
+    }
+};
+/// The frame's unit `frame` and the lane's unit `lane` need an order between them
+[[nodiscard]] inline bool Depends(const Touches& frame, const Touches& lane) {
+    if (frame.unknown || lane.unknown) return true;
+    if (!frame.open) return false; // (no work at all)
+    for (const Touch& l : lane.list) {
+        if (l.place >= frame.known) return true;
+        for (const Touch& f : frame.list) {
+            if (f.place == l.place && (f.write || l.write) && f.begin < l.end && l.begin < f.end) return true;
+        }
+    }
+    return false;
+}
+
+/// Readers (every recording thread) take no lock. Places are never given back: a buffer made later at a watched handle is compared as if it were the old one (a
+/// wait too many, never one too few)
+class Watch {
+public:
+    static constexpr std::uint32_t Slots = 4096, MostPlaces = Slots / 4, MostWindows = Slots / 4, None = ~0u;
+    /// `buffer` shows `bytes` bytes of the memory `memory` from `base` on. Said before its first use
+    void Window(std::uint64_t buffer, std::uint64_t memory, std::uint64_t base, std::uint64_t bytes) {
+        std::scoped_lock lock{mutex_};
+        if (buffer == 0) return;
+        std::uint32_t s = Home(buffer);
+        while (windows_[s].buffer.load(std::memory_order_relaxed) != 0 && windows_[s].buffer.load(std::memory_order_relaxed) != buffer) s = (s + 1) % Slots;
+        if (windows_[s].buffer.load(std::memory_order_relaxed) == 0 && ++windows_used_ > MostWindows) {
+            full_.store(true, std::memory_order_release); // (nothing is known from here on)
+            return;
+        }
+        windows_[s].memory = memory, windows_[s].base = base, windows_[s].bytes = bytes;
+        windows_[s].buffer.store(buffer, std::memory_order_release);
+        any_window_.store(true, std::memory_order_release);
+    }
+    [[nodiscard]] std::uint32_t Places() const { return places_.load(std::memory_order_acquire); }
+    [[nodiscard]] bool Full() const { return full_.load(std::memory_order_acquire); }
+    /// A unit of the frame does this to `buffer` (`end` ~0: all of it)
+    void Note(Touches& to, std::uint64_t buffer, std::uint64_t begin, std::uint64_t end, bool write) const {
+        if (Full()) {
+            to.unknown = true;
+            return;
+        }
+        const std::uint64_t key = Resolve(buffer, begin, end);
+        if (const std::uint32_t place = Find(key); place != None) Add(to, {place, write, begin, end});
+    }
+    /// A unit of the lane does it: the memory is watched from now on
+    void NoteLane(Touches& to, std::uint64_t buffer, std::uint64_t begin, std::uint64_t end, bool write) {
+        const std::uint64_t key = Resolve(buffer, begin, end);
+        std::uint32_t place = Full() ? None : Find(key);
+        if (place == None && !Full()) place = Insert(key);
+        if (place == None) {
+            to.unknown = true;
+            return;
+        }
+        Add(to, {place, write, begin, end});
+    }
+
+private:
+    struct WindowSlot {
+        std::atomic<std::uint64_t> buffer{};
+        std::uint64_t memory{}, base{}, bytes{}; ///< (written before `buffer`)
+    };
+    struct PlaceSlot {
+        std::atomic<std::uint64_t> key{};
+        std::uint32_t place{}; ///< (written before `key`)
+    };
+    static std::uint32_t Home(std::uint64_t key) { return static_cast<std::uint32_t>((key * 0x9E3779B97F4A7C15ull) >> 52) % Slots; }
+    static void Add(Touches& to, const Touch& t) {
+        if (!to.list.empty()) { // (the same range again and again is the usual case)
+            Touch& last = to.list.back();
+            if (last.place == t.place && last.write == t.write && t.begin <= last.end && last.begin <= t.end) {
+                last.begin = std::min(last.begin, t.begin), last.end = std::max(last.end, t.end);
+                return;
+            }
+        }
+        to.list.push_back(t);
+    }
+    std::uint64_t Resolve(std::uint64_t buffer, std::uint64_t& begin, std::uint64_t& end) const {
+        if (!any_window_.load(std::memory_order_acquire)) return buffer;
+        for (std::uint32_t s = Home(buffer);; s = (s + 1) % Slots) {
+            const std::uint64_t b = windows_[s].buffer.load(std::memory_order_acquire);
+            if (b == 0) return buffer;
+            if (b == buffer) {
+                const WindowSlot& w = windows_[s];
+                end = w.base + std::min(end, w.bytes), begin = w.base + begin;
+                return w.memory | 1; // (no handle and no address of ours is odd)
+            }
+        }
+    }
+    std::uint32_t Find(std::uint64_t key) const {
+        for (std::uint32_t s = Home(key);; s = (s + 1) % Slots) {
+            const std::uint64_t k = slots_[s].key.load(std::memory_order_acquire);
+            if (k == 0) return None;
+            if (k == key) return slots_[s].place;
+        }
+    }
+    std::uint32_t Insert(std::uint64_t key) {
+        std::scoped_lock lock{mutex_};
+        std::uint32_t s = Home(key);
+        for (; slots_[s].key.load(std::memory_order_relaxed) != 0; s = (s + 1) % Slots) {
+            if (slots_[s].key.load(std::memory_order_relaxed) == key) return slots_[s].place;
+        }
+        const std::uint32_t place = places_.load(std::memory_order_relaxed);
+        if (place == MostPlaces) {
+            full_.store(true, std::memory_order_release);
+            return None;
+        }
+        slots_[s].place = place;
+        slots_[s].key.store(key, std::memory_order_release);
+        places_.store(place + 1, std::memory_order_release); // (after the key: who sees this number finds the place)
+        return place;
+    }
+    std::mutex mutex_;
+    std::array<WindowSlot, Slots> windows_{};
+    std::array<PlaceSlot, Slots> slots_{};
+    std::atomic<std::uint32_t> places_{};
+    std::atomic<bool> any_window_{}, full_{};
+    std::uint32_t windows_used_{};
+};
+
+/// Used by the one thread that hands units to the device, in their order. Units carry rising numbers
+class SideLane {
+public:
+    enum class Why : std::uint8_t { Nothing, Conflict, Unseen }; ///< what a lane unit waits for: nothing that still runs; work it depends on; work nobody described here
+    struct Wait {
+        std::uint64_t unit{}; ///< the newest unit to wait for (0: none was ever handed on)
+        Why why{};
+    };
+    /// Unit `unit` of the frame goes to the device
+    void Frame(std::uint64_t unit, Touches touches) { frame_.emplace_back(unit, std::move(touches)); }
+    /// The lane's unit takes number `unit`; the device has finished the frame's units up to `done`. What finished is waited for too: that costs nothing and makes its
+    /// writes visible to the other queue
+    [[nodiscard]] Wait Before(const Touches& lane, std::uint64_t unit, std::uint64_t done) {
+        while (!frame_.empty() && frame_.front().first <= done) frame_.pop_front();
+        std::uint64_t expect = unit - 1;
+        for (auto it = frame_.rbegin(); it != frame_.rend() && expect > done; ++it) {
+            if (it->first > expect) continue;
+            if (it->first != expect) return {expect, Why::Unseen};
+            if (Depends(it->second, lane)) return {expect, Why::Conflict};
+            --expect;
+        }
+        return expect > done ? Wait{expect, Why::Unseen} : Wait{std::min(done, unit - 1), Why::Nothing};
+    }
+    /// The lane's unit went out; it is finished at `ticket` of the lane's own count. Its number is an empty unit of the frame
+    void Sent(std::uint64_t unit, std::uint64_t ticket, const Touches& touches) {
+        frame_.emplace_back(unit, Touches{});
+        out_.list.insert(out_.list.end(), touches.list.begin(), touches.list.end());
+        out_.unknown |= touches.unknown, out_.open = true;
+        out_.Seal();
+        ticket_ = ticket;
+    }
+    [[nodiscard]] bool Out() const { return ticket_ != 0; }
+    /// A unit of the frame is about to go out (null: nobody described it). The ticket it has to wait for, 0 none. The lane is finished up to `lane_done`: then the
+    /// wait costs nothing, and the lane starts over
+    [[nodiscard]] std::uint64_t Join(const Touches* frame, std::uint64_t lane_done) {
+        if (ticket_ == 0 || (ticket_ > lane_done && frame != nullptr && !Depends(*frame, out_))) return 0;
+        out_ = {};
+        return std::exchange(ticket_, 0);
+    }
+
+private:
+    std::deque<std::pair<std::uint64_t, Touches>> frame_; ///< the frame's units the device may still run
+    Touches out_;                                         ///< the lane's units since the last wait of the frame for them
+    std::uint64_t ticket_{};
+};
+} // namespace render
