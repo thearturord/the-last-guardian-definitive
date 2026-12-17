@@ -30,6 +30,9 @@ int main(int argc, char** argv) {
     u64 same = 0, differ = 0, explained = 0;
     struct Light { u64 view{}, record{}, dsv{}, sampler{}; u32 type{}; float reference{}; };
     u32 frames = 0, rounds = 0;
+    std::ofstream asked;
+    if (const char* to = std::getenv("ASKED"); to != nullptr && !corrupt) asked.open(to, std::ios::trunc);
+    bool asking = false;
     nlohmann::json last;
     const auto of = [](const nlohmann::json& r, u32 n) -> const nlohmann::json& { return n == 0 ? r : r["second_light"]; };
     const auto gpu = [](const nlohmann::json& x) { return x["totals"]["gpu_ours_whole"]["n"].get<u64>(); };
@@ -60,10 +63,18 @@ int main(int argc, char** argv) {
                 for (u32 n = 0; n < 2; ++n) publish(scene, lights[n].view, lights[n].record, taken[n]), plan(n);
                 for (u32 n = 0; n < 2; ++n) settle(n);
                 memory.Lift(), lay("pass");
+                if (asking) port.Submit(); // (each pass's look-ups for itself)
                 for (u32 n = 0; n < 2; ++n) {
+                    std::set<std::tuple<bool, u64, u64>> looked;
+                    if (asking) { const std::scoped_lock lock{g_lookup}; g_asked = &looked; }
                     held[n] = owns(lights[n].record);
                     O::Drawn out;
                     done[n] = draw({.frame_view = lights[n].record, .sampler_object = lights[n].sampler, .second_reference = lights[n].reference, .dsv_view = lights[n].dsv, .view_type = lights[n].type, .only_ours = held[n]}, out);
+                    if (asking) {
+                        port.Submit();
+                        { const std::scoped_lock lock{g_lookup}; g_asked = nullptr; }
+                        Told(asked, f.Number(), n == 0 ? "light 1" : "light 2", looked);
+                    }
                 }
                 { alignas(16) u8 timer[64]{}; begin_timer(timer, 1), end_timer(timer); } // (the game's second pass is timed by the first light's: both must go on working)
                 port.Submit(); // (the game's graphics submit, all of it on the queue, and done)
@@ -154,6 +165,7 @@ int main(int argc, char** argv) {
 (void)memory.Guarded([&] { for (u32 i = 0; i < RunUp; ++i) step(); last = report(); });
                 for (u32 n = 0; n < 2; ++n) Check(held[n] && done[n], at + ": ours again after the failures, light " + std::to_string(n));
             }
+            if (asked.is_open()) (void)memory.Guarded([&] { asking = true, step(), asking = false; });
             for (u32 n = 0; n < 2; ++n) { // the slot against the game's own picture of this frame
                 const auto theirs = reference(n);
                 const auto mine = picture(lights[n].dsv);

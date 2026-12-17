@@ -15,6 +15,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include "shim/sdl_window.h"
@@ -62,12 +63,19 @@ const dataset::TextureCopy* TextureHeld(u64 view) {
     return nullptr;
 }
 std::mutex g_lookup;
+std::set<std::tuple<bool, u64, u64>>* g_asked = nullptr; ///< (g_lookup) ASKED=FILE: what a pass looks up while it is recorded (chain.cpp): image, address or view, bytes
 /// Contents that arrive after a load: while `g_loading`, these buffers are there, under their final address, and hold nothing yet; then they are written, which the device says (stamp).
 /// LATE=ADDRESS: just the buffer that holds it; otherwise one in four
 std::atomic<bool> g_loading{false};
 bool Late(u64 address, u64 size) {
     static const u64 only = [] { const char* e = std::getenv("LATE"); return e != nullptr ? std::strtoull(e, nullptr, 0) : 0ull; }();
     return only != 0 ? address <= only && only < address + size : (address >> 6) * 0x9e3779b97f4a7c15ull >> 62 == 0;
+}
+/// One pass's line for chain.cpp. Between two of them the stream has to be empty (Submit): a job looks its buffers up when it is recorded
+void Told(std::ofstream& to, u64 frame, const char* pass, const std::set<std::tuple<bool, u64, u64>>& asked) {
+    auto list = nlohmann::json::array();
+    for (const auto& [image, at, bytes] : asked) list.push_back({image, at, bytes, 1, false}); // (the stage is not known here)
+    to << nlohmann::json{{"frame", frame}, {"pass", pass}, {"all", std::move(list)}}.dump() << std::endl;
 }
 } // namespace library_test
 // The library's three questions about the game's buffers and textures, answered from the dataset (it asks through its symbol table, and the program's come first). In the game the engine's
@@ -83,6 +91,7 @@ void PeekContents(std::span<const ContentAsk> asks, std::span<ContentFacts> out)
 }
 bool FindBuffer(u64 address, u64 size, BufferWindow& out) {
     const std::scoped_lock lock{g_lookup};
+    if (g_asked != nullptr) g_asked->insert({false, address, size});
     const auto* b = BufferHeld(address, size);
     if (b == nullptr) return g_not_there.fetch_add(1), false;
     if (g_loading.load() && Late(address, size)) {
@@ -99,6 +108,7 @@ bool FindBuffer(u64 address, u64 size, BufferWindow& out) {
 }
 bool ViewForCompute(u64 view_id, vk::ImageViewType, vk::CommandBuffer, vk::ImageView& out, vk::Image* image) {
     const std::scoped_lock lock{g_lookup};
+    if (g_asked != nullptr) g_asked->insert({true, view_id, 1});
     const auto* t = TextureHeld(view_id);
     const auto x = t != nullptr ? g_content->Texture(*g_set, *t) : std::nullopt;
     if (!x) return g_not_there.fetch_add(1), false;

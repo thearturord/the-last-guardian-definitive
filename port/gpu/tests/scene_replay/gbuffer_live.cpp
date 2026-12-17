@@ -136,6 +136,9 @@ int main(int argc, char** argv) {
     };
 
     constexpr u32 RunUp = 34; // (frames in a row before the game stops preparing what only this pass reads: render::StreakToTake, 30)
+    std::ofstream asked;
+    if (const char* to = std::getenv("ASKED"); to != nullptr && corrupt == 0) asked.open(to, std::ios::trunc);
+    bool asking = false;
     u32 frames = 0;
     u64 same = 0, explained = 0, differ = 0;
     for (const auto& [order, runs] : set.memory) {
@@ -159,10 +162,14 @@ int main(int argc, char** argv) {
             if (up.Handle()) write(start);
             look(scene, view), taken = take(rest), ready(scene, view, record, false), returned = settle(complete);
             at_the_pass();
+            std::set<std::tuple<bool, u64, u64>> looked;
+            if (asking) { const std::scoped_lock lock{g_lookup}; g_asked = &looked; }
             ours = begin(rd, record);
             if (ours) drawn = draw();
             else before_colour(), after(); // (here the game draws)
             port.Submit();
+            if (asking) { const std::scoped_lock lock{g_lookup}; g_asked = nullptr; }
+            if (asking) Told(asked, f.Number(), "g-buffer", looked);
             memory.Lift();
         };
         const auto missing = memory.Guarded([&] {
@@ -224,6 +231,7 @@ int main(int argc, char** argv) {
             Check(ours && taken && !returned, at + ": ours again after the faults");
         }
         if (corrupt != 0) (void)memory.Guarded([&] { faults(corrupt), step(), faults(0); });
+        if (asked.is_open()) (void)memory.Guarded([&] { asking = true, step(), asking = false; });
         const Shot mine = read();
         const Diff w = Compare(mine, theirs);
         const auto word = told.find(f.Number());

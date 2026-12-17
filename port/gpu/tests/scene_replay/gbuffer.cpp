@@ -18,6 +18,7 @@
 #include "scene_replay/guest.h"
 #include "recompiled.h"
 #include "verdicts.h"
+#include "accesses.h"
 
 using namespace geometry;
 using namespace geometry::live;
@@ -652,6 +653,7 @@ std::optional<Shot> Whole(const dataset::Set& set, const dataset::Frame& f, cons
 /// which the game's picture differs from ours as it is must be found in one of the pictures drawn with what the game left to chance
 struct LiveWay {
     Mirror mirror;
+    std::ofstream uses; ///< (--uses FILE: what every frame's two passes declare, for chain.cpp)
     std::ofstream told; ///< (--verdicts FILE: the word on every frame's picture, for gbuffer_live.cpp)
     u64 raw{}, unexplained{};
     static u64 Print(const Shot& s) {
@@ -715,6 +717,18 @@ struct LiveWay {
         Names mine{mirror.Get(), r.samplers};
         for (const auto& x : r.rings) if (const auto k = plan.rings.find(x.cluster); k != plan.rings.end())
             for (const auto& [key, b] : {std::pair{k->second.records, x.records}, std::pair{k->second.previous, x.previous}}) if (key.valid()) mine.ranges[key] = {b.address, b.bytes};
+        if (uses.is_open()) for (const u32 n : {0u, 1u}) {
+            accesses::Pass p{f.Number(), n == 0 ? "g-buffer depth" : "g-buffer colour", {}};
+            const auto targets = Device::Views(f.line["snapshots"]["after"]);
+            const auto& scene = mirror.Get();
+            for (const Use& u : plan.ours[n].schedule->uses) {
+                if (u.stage == Stage::DepthTarget) p.all.insert({true, (*targets[ColourCount])["view"], 1, u.stage, u.write});
+                else if (u.stage == Stage::ColorTarget) p.all.insert({true, (*targets[std::find(scene.targets.colour.begin(), scene.targets.colour.end(), u.resource) - scene.targets.colour.begin()])["view"], 1, u.stage, u.write});
+                else if (u.stage == Stage::Pixel && scene.textures.contains(u.resource)) p.all.insert({true, mine.views.at(u.resource), 1, u.stage, u.write});
+                else p.all.insert({false, mine.ranges.at(u.resource).first + u.offset, u.bytes, u.stage, u.write});
+            }
+            accesses::Write(uses, p);
+        }
         const auto draw = [&](u32 which, bool newer) -> std::optional<Shot> {
             const Pair& pair = which == 0 ? plan.ours : *plan.ties;
             std::array<Pass, 2> p{pair[0].schedule->pass, pair[1].schedule->pass};
@@ -795,6 +809,7 @@ int main(int argc, char** argv) {
         if (a == "--import") only_import = true;
         else if (a == "--bench" && i + 1 < argc) g_bench = static_cast<u32>(std::atoi(argv[++i]));
         else if (a == "--cpu") pick = headless::Pick::Cpu;
+        else if (a == "--uses" && i + 1 < argc) live_way.uses.open(argv[++i], std::ios::trunc);
         else if (a == "--verdicts" && i + 1 < argc) live_way.told.open(argv[++i], std::ios::trunc);
         else if (a == "--frames" && i + 1 < argc) { if (std::sscanf(argv[++i], "%lu-%lu", &first, &last) < 1) return 2; }
         else return std::printf("unknown: %s\n", a.c_str()), 2;

@@ -16,6 +16,7 @@
 #include "shadow_live/offline.h"
 #include "shadow_live/reader.h"
 #include "verdicts.h"
+#include "accesses.h"
 
 using namespace shadow;
 using namespace shadow::live;
@@ -684,6 +685,7 @@ int main(int argc, char** argv) {
     u64 first = 0, last = ~0ull;
     std::string out;
     bool pairing = false, second = false;
+    std::ofstream uses; // (--uses FILE: what every frame's pass declares, for chain.cpp)
     std::ofstream told; // (--verdicts FILE: the word on every frame's picture, for live.cpp)
     std::optional<u64> explain, late, earlier, from;
     u64 history{}; // (from: the frame the late input comes from, when it is not the next)
@@ -696,6 +698,7 @@ int main(int argc, char** argv) {
         const std::string a = argv[i];
         if (a == "--cpu") pick = headless::Pick::Cpu;
         else if (a == "--frames" && i + 1 < argc) (void)std::sscanf(argv[++i], "%llu-%llu", reinterpret_cast<unsigned long long*>(&first), reinterpret_cast<unsigned long long*>(&last));
+        else if (a == "--uses" && i + 1 < argc) uses.open(argv[++i], std::ios::trunc);
         else if (a == "--verdicts" && i + 1 < argc) told.open(argv[++i], std::ios::trunc);
         else if (a == "--light" && i + 1 < argc) second = std::string_view{argv[++i]} == "2";
         else if (a == "--pairing") pairing = true;
@@ -837,6 +840,15 @@ int main(int argc, char** argv) {
         if (!g_totals.Check("a plan", refused.empty(), at + " " + refused)) continue;
         const auto same_commands = CompareTexts(CommandsText(fresh.commands), set.Text(f, "commands"));
         g_totals.Check("commands as made in the running game", same_commands.same, at + " line " + std::to_string(same_commands.line) + ": " + same_commands.ours + " | " + same_commands.theirs);
+        if (uses.is_open()) {
+            accesses::Pass p{f.Number(), second ? "light 2" : "light 1", {}};
+            for (const Use& u : fresh.schedule->uses) {
+                if (u.stage == Stage::DepthTarget) p.all.insert({true, 0xa7'0000'0000ull + (second ? 2 : 1), 1, u.stage, u.write}); // (the light's own slice of the atlas)
+                else if (u.stage == Stage::Pixel) p.all.insert({true, fresh.scene->textures.at(u.resource), 1, u.stage, u.write});
+                else p.all.insert({false, fresh.scene->buffers.at(u.resource).address + u.offset, u.bytes, u.stage, u.write});
+            }
+            accesses::Write(uses, p);
+        }
         const auto bad = kept.Sync(v);
         const std::string over_refused = bad ? bad->detail : over.MakeOver(v, kept.Get());
         if (g_totals.Check("a plan over the kept scene", over_refused.empty(), at + " " + over_refused)) {
