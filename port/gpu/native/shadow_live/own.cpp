@@ -196,6 +196,7 @@ struct OwnState {
 
     Layer layer; ///< (its own lock)
     PassTimer timer;
+    std::once_flag timer_made;
     std::mutex polling;
     std::array<Meter, 7> gpu; ///< by Timed
     std::atomic<u64> joined{0}, kept_out{0};
@@ -240,8 +241,7 @@ void PollTimes(OwnState& s) {
     s.timer.Poll([&](u32 kind, std::span<const u64> ns) { for (std::size_t i = 0; i < ns.size() && kind + i < s.gpu.size(); ++i) s.gpu[kind + i].Add(ns[i]); });
 }
 void MakeTimer(OwnState& s) { // (the device is there)
-    static std::once_flag once;
-    std::call_once(once, [&] {
+    std::call_once(s.timer_made, [&] { // (each light's own: launch two2, one flag for both left the second light without a timer)
         const VkbVulkan::Instance& device = Core::Vkb::Device::Instance();
         s.timer.Make(device.GetDevice(), device.GetAllocator(), device.GetPhysicalDevice().getProperties().limits.timestampPeriod);
     });
