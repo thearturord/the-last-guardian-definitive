@@ -62,7 +62,7 @@ std::optional<Refusal> CheckTarget(const Snapshot& snap, const Selection& sel, c
     if (t.provenance == Provenance::Unknown || !t.atlas.valid() || t.atlas.kind != Kind::Resource) return Refusal{Code::NoTarget, t.atlas, "no slot lease"};
     if (t.stamp != snap.Stamp() || t.light != sel.light) return Refusal{Code::TargetMismatch, t.atlas, "lease of another frame or light"};
     if (snap.Get<ResourceRec>(t.atlas) == nullptr) return Refusal{Code::TargetMismatch, t.atlas, "the slot view was replaced (atlas generation)"};
-    if (t.slot != 0) return Refusal{Code::NotSlotZero, t.atlas, {}};
+    if (t.slot >= AtlasSlots) return Refusal{Code::NoSuchSlot, t.atlas, {}};
     if (t.cached) return Refusal{Code::CachedLight, t.atlas, "the slot holds a cached shadow: neither cleared nor drawn"};
     if (t.size == 0 || light.viewport_scale != 1.f) return Refusal{Code::InvalidRecord, t.atlas, "slot size or viewport scale"};
     // nearest depth wins with a clear of 1 and near = 0: only these compares agree with the light's matrix

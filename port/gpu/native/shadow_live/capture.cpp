@@ -60,7 +60,7 @@ State& S() {
 }
 void Done(State& s) { // (s.m)
     if (--s.open == 0 && s.over) {
-        Recorder::Instance().End({{"scene", "cave"}, {"category", "spotlight shadow, atlas slot 0, first uncached light"}, {"bursts", s.bursts}, {"frames_a_burst", s.frames}, {"gap", s.gap}});
+        Recorder::Instance().End({{"scene", "cave"}, {"category", "spotlight shadows: the scene's first light view, and the second as a further pass of the frame"}, {"bursts", s.bursts}, {"frames_a_burst", s.frames}, {"gap", s.gap}});
     }
 }
 void GiveUp(State& s, const std::shared_ptr<Shot>& shot, const std::string& why) {
@@ -113,6 +113,15 @@ void NoteCull(u64 scene) {
     shot->view = view, shot->last = s.in_burst + 1 == s.frames;
     shot->facts.frame = s.taken + 1;
     shot->frame->line = {{"n", s.taken}, {"burst", s.burst}, {"light_view_number", seen}, {"scene", scene}, {"view", view}};
+    // the scene's second light view of the same frame (M2), the same way: one more pass of the frame, with its own facts, draws, buffers and picture
+    std::shared_ptr<Shot> second;
+    (void)Guarded([&] {
+        const u64 next = R<u64>(view);
+        if (next == 0 || (R<u8>(R<u64>(R<u64>(next + 0x198)) + 0x238) & 8) != 0) return;
+        second = std::make_shared<Shot>();
+        second->view = next, second->facts.frame = shot->facts.frame;
+        second->frame->line = {{"n", s.taken}, {"pass", "second_light"}, {"burst", s.burst}, {"scene", scene}, {"view", next}};
+    });
     ++s.taken;
     if (s.in_burst == 0) { // the skinning of the burst: the poses of its second frame and later are made from dispatches that are in the set
         static constexpr std::array<u64, 2> skinning{NativeSkinCpu::ShaderHash, NativeSkinCpu::ShaderHashWide};
@@ -120,17 +129,21 @@ void NoteCull(u64 scene) {
     }
     {
         const std::scoped_lock lock{s.m};
-        ++s.open;
+        s.open += second != nullptr ? 2 : 1;
         if (++s.in_burst == s.frames) s.in_burst = 0, ++s.burst, s.next = seen + s.gap;
         s.over = s.burst >= s.bursts;
     }
-    replay::TracedMemory memory;
-    bool read = false;
-    {
-        const traced::Through through{memory};
-        read = Guarded([&] { traced::ReadAtCull(scene, view, shot->facts, shot->selection); });
-    }
-    r.KeepMoment(*shot->frame, "cull", memory);
+    const auto look = [&](Shot& x) {
+        replay::TracedMemory memory;
+        bool read = false;
+        {
+            const traced::Through through{memory};
+            read = Guarded([&] { traced::ReadAtCull(scene, x.view, x.facts, x.selection); });
+        }
+        r.KeepMoment(*x.frame, "cull", memory);
+        return read;
+    };
+    const bool read = look(*shot), read_second = second != nullptr && look(*second);
     if (s.taken % s.frames == 1 || s.frames == 1) {
         constexpr u64 Categories = 13; // (native_scene_cull.cpp: scene + 0x88 + 0x18 a category; 0 is the shot's own)
         for (u64 c = 1; c < Categories; ++c) {
@@ -147,14 +160,18 @@ void NoteCull(u64 scene) {
     }
     r.TakeMemory(*shot->frame); // (the scene is locked: the engine's objects stand still)
     Core::GeometryCapture::NoteCull(scene, shot->frame->line["n"], shot->frame->line["burst"]);
-    if (!read) return GiveUp(s, shot, "a read faulted at the cull");
-    std::vector<std::shared_ptr<Shot>> never;
-    {
-        const std::scoped_lock lock{s.m};
-        TakeOut(s.culled, never, [&](const Shot& x) { return x.view == view; });
-        s.culled.push_back(std::move(shot));
-    }
-    for (const auto& x : never) GiveUp(s, x, "its batches never came here");
+    const auto keep = [&](std::shared_ptr<Shot> x, bool whole) {
+        if (!whole) return GiveUp(s, x, "a read faulted at the cull");
+        std::vector<std::shared_ptr<Shot>> never;
+        {
+            const std::scoped_lock lock{s.m};
+            TakeOut(s.culled, never, [&](const Shot& y) { return y.view == x->view; });
+            s.culled.push_back(std::move(x));
+        }
+        for (const auto& y : never) GiveUp(s, y, "its batches never came here");
+    };
+    keep(std::move(shot), read);
+    if (second != nullptr) keep(std::move(second), read_second);
 }
 void NoteBatches(u64 view, u64 frame_view) {
     State& s = S();

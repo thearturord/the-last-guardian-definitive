@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// own: the shadow scene draws atlas slot 0 itself, instead of the game's spot pass (exp-shadow-scene S7 to S9). Default off.
+// own: the shadow scene draws the scene's light views itself, instead of the game's spot pass (exp-shadow-scene S7 to S9; M2: the second light). Default off.
+//   TLG_SHADOW_LIGHTS=2   the first two light views of the scene's chain (1, the default: the first). Each has its own state, plan thread, fallback and counters;
+//     one that is refused goes back to the game's path in the same frame, the other stays ours. A view is known by its place in the chain, never by its atlas slot
+//     /test_delay?shadow_lights=1|2 switches it while the game runs
 //   TLG_SHADOW_OWN=1      ours replaces the pass: the game's scan, its draw descriptions and its draws do not run for the view
 //   TLG_SHADOW_OWN=check  the same, part 1 included; on the frames the downstream check asks for (TLG_C8_VERIFY=downstream) the game's preparation is completed
 //     behind our plan, its pass runs first, then ours over the slot as it was: what is compared is what the takeover draws
@@ -18,6 +21,7 @@
 // Part 2, still sections that add nothing to the slot are left out (shadow_scene/hidden.h).
 // Part 4, still sections are kept in an image of our own and copied (shadow_scene/still.h, layer.h). It stands in for part 2. Default off.
 #pragma once
+#include <optional>
 #include <vector>
 #include <nlohmann/json_fwd.hpp>
 #include "common/types.h"
@@ -28,21 +32,26 @@ namespace Core::ShadowOwn {
 [[nodiscard]] bool Live(); ///< On and not switched off
 void SetLive(bool on);
 inline constexpr u32 PartPreparation = 1, PartHidden = 2, PartStill = 4;
+inline constexpr u32 MostLights = 2;
+void SetLights(u32 n);
+[[nodiscard]] u32 Lights(); ///< how many of the scene's light views are ours to take (0: not live)
 void SetParts(u32 bits);
 /// Tests only (TLG_SHADOW_FAULT): every 16th time 1 a plan is refused, 2 the pass's values count as others, 4 a buffer is gone; 8 every 64th view cannot be drawn at all
 void SetFaults(u32 bits);
 /// The scene thread, scene lock held, before the game prepares light view `view` (its record `frame_view` is set up): true: ours takes the view, and only
 /// the objects in `rest` are still to be prepared.
 [[nodiscard]] bool Take(u64 scene, u64 view, u64 frame_view, std::vector<u64>& rest);
-/// The same thread: what the frame shows, copied out. Only the first light view. `taken`: Take said so; false then: the frame is not ours, prepare it whole.
+/// The same thread: what the frame shows, copied out. Only the first light views (Lights). `taken`: Take said so; false then: the frame is not ours, prepare it whole.
 bool Publish(u64 scene, u64 view, u64 frame_view, bool taken);
 /// The same thread, what is to be prepared now is: the plan of what Publish copied starts on our own thread
-void Plan();
+void Plan(u32 light);
 /// The same thread, before the scene lock goes: the plan is finished. True: the game's preparation is to be completed now (the plan was refused, or the check
 /// wants both): every object of the view that was not in `rest`
-[[nodiscard]] bool Settle();
+[[nodiscard]] bool Settle(u32 light);
 /// The render thread: ours draws this frame's view, the game's path must not
 [[nodiscard]] bool Owns(u64 frame_view);
+/// The render thread: the light whose facts of this frame are there, drawn by ours or not (its place in the chain)
+[[nodiscard]] std::optional<u32> LightOf(u64 frame_view);
 struct PassIn {
     u64 frame_view{};
     u64 sampler_object{};     ///< the cutout programs' sampler (context, pixel slot 5)
@@ -61,8 +70,8 @@ struct Drawn {
 [[nodiscard]] bool Draw(const PassIn& in, Drawn& out);
 /// The times of the same view's other parts, for the report: the game's own worker; the preparation; the render thread's hand-over
 void NoteOriginal(u64 ns);
-void NotePreparation(u64 ns, bool taken);
-void NoteCompletion(u64 ns); ///< the game's preparation made whole after Settle
+void NotePreparation(u32 light, u64 ns, bool taken);
+void NoteCompletion(u32 light, u64 ns); ///< the game's preparation made whole after Settle
 /// GPU time of a pass of the game's (slot 0; the second light's, which nothing here changes): from here in the stream to the end of the object
 class GameTimer {
 public:
@@ -77,6 +86,6 @@ private:
 };
 /// Measuring only: processor time the game's cull of slot 0's view took (`views` 1 once a frame)
 void AddGameCull(u64 ns, u64 views);
-void NoteHandOver(u64 ns, bool taken);
+void NoteHandOver(u32 light, u64 ns, bool taken);
 [[nodiscard]] nlohmann::json Report();
 } // namespace Core::ShadowOwn

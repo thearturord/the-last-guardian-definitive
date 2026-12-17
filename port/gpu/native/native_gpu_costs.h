@@ -21,6 +21,7 @@ enum What : u8 {
     Submit,
 };
 enum Part : u64 { PartBefore = 1, ShadowCopy, ShadowStill, ShadowDraws, ShadowTimer, GeometryDepth, GeometryColour, GeometryTimer };
+constexpr u64 OfLight(u64 part, u64 light) { return part | light << 8; } ///< a shadow part of another light view than the first
 struct Label {
     u64 a{}, b{}, target{};   ///< target: the pass's depth image, or its first colour image without one
     u32 job{}, count{}, pass{~0u};

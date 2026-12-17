@@ -91,7 +91,9 @@ void Refusals() {
     CHECK(PlanCode({}, [](TargetLease& t) { t.depth.front = FrontFace::Unknown; }) == Code::UnprovenFeature);
     CHECK(PlanCode({}, [](TargetLease& t) { t.depth.front = FrontFace::Unknown, t.depth.raster[0].cull = CullMode::None; }) == Code::Count);
     // the target lease
-    CHECK(PlanCode({}, [](TargetLease& t) { t.slot = 1; }) == Code::NotSlotZero);
+    CHECK(PlanCode({}, [](TargetLease& t) { t.slot = 3; }) == Code::Count); // (any slot of the atlas)
+    CHECK(PlanCode({}, [](TargetLease& t) { t.slot = AtlasSlots; }) == Code::NoSuchSlot);
+    CHECK(PlanCode({}, [](TargetLease& t) { t.slot = ~0u; }) == Code::NoSuchSlot);
     CHECK(PlanCode({}, [](TargetLease& t) { t.cached = true; }) == Code::CachedLight);
     CHECK(PlanCode({}, [](TargetLease& t) { t.stamp.frame++; }) == Code::TargetMismatch);
     CHECK(PlanCode({}, [](TargetLease& t) { t.stamp.material++; }) == Code::TargetMismatch);

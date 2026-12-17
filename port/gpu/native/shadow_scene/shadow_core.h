@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Shadow scene experiment (exp-shadow-scene): the PC renderer's own spotlight shadow, one uncached light, atlas slot 0.
+// Shadow scene experiment (exp-shadow-scene): the PC renderer's own spotlight shadow, uncached lights, one atlas slot each.
 // Pure C++20: no guest memory, game state, Vulkan, shader binaries or singletons. Converters from engine data live outside this directory.
 // What other passes need as well is in render_core/ (names, store, scene records, graph, recording); here are the rules of the light view only.
 // Design: native plan/shadow-scene-offline.md. Provenance of every engine-derived rule: shadow_scene/SOURCES.md.
@@ -13,10 +13,10 @@ using namespace render;
 struct Code : render::Code {
     static constexpr const render::Code& Count = render::Code::None; ///< (none)
     static constexpr const render::Code& AtlasOverlap = render::Code::ImageOverlap;
-    static const render::Code NoView, CachedLight, BorderLight, NotSlotZero, InvalidLight, InvalidBounds, MissingMesh, MissingMaterial, SkinBoundsUnpublished, OccluderInputMissing,
+    static const render::Code NoView, CachedLight, BorderLight, NoSuchSlot, InvalidLight, InvalidBounds, MissingMesh, MissingMaterial, SkinBoundsUnpublished, OccluderInputMissing,
         CutoutInputMissing, PoseUnpublished, MissingGroup, GroupRuleUnproven, GroupShapeUnimplemented, GroupListUnpublished, CustomShaderUnimplemented, InstanceSourceUnimplemented, UnknownMaterialMode;
 };
-inline constexpr render::Code Code::NoView{"no_view"}, Code::CachedLight{"cached_light"}, Code::BorderLight{"border_light"}, Code::NotSlotZero{"not_slot_zero"}, Code::InvalidLight{"invalid_light"},
+inline constexpr render::Code Code::NoView{"no_view"}, Code::CachedLight{"cached_light"}, Code::BorderLight{"border_light"}, Code::NoSuchSlot{"no_such_slot"}, Code::InvalidLight{"invalid_light"},
     Code::InvalidBounds{"invalid_bounds"}, Code::MissingMesh{"missing_mesh"}, Code::MissingMaterial{"missing_material"}, Code::SkinBoundsUnpublished{"skin_bounds_unpublished"},
     Code::OccluderInputMissing{"occluder_input_missing"}, Code::CutoutInputMissing{"cutout_input_missing"}, Code::PoseUnpublished{"pose_unpublished"}, Code::MissingGroup{"missing_group"},
     Code::GroupRuleUnproven{"group_rule_unproven"}, Code::GroupShapeUnimplemented{"group_shape_unimplemented"}, Code::GroupListUnpublished{"group_list_unpublished"},

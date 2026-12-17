@@ -14,7 +14,7 @@ M=[('visibility.cpp',a,b) for a,b in [
 M+=[('depth_planner.cpp',a,b) for a,b in [("if (o.instance_group) { // (the instances","if (false) { // (the instances"),("light.camera ? light.camera->view_projection : light.clip_from_world","light.clip_from_world"),
  ("c[4 + row] * w[4 + col]","c[4 + row] * w[4 + row]"),("if (col == 3) v += c[12 + row];",""),("(mat->flags & 0x200) != 0","false"),("(mat->flags & 0x800) != 0 && (*target.view_bits & 0xc) != 0","false"),("(mat->flags & 0x800) != 0 && !target.view_bits","false"),
  ("(o->flags & 0x20) != 0","false"),("split && policy::SurfaceKind","policy::SurfaceKind"),("(mat.flags & 0x2e) != 0 ? 1 : 0","0"),("t.depth.front == FrontFace::Unknown","false"),
- ("p.base_vertex = sec.base_vertex","p.base_vertex = 0"),("t.light != sel.light","false"),("if (t.cached)","if (false)"),
+ ("p.base_vertex = sec.base_vertex","p.base_vertex = 0"),("t.light != sel.light","false"),("t.slot >= AtlasSlots","false"),("t.slot >= AtlasSlots","t.slot != 0"),("if (t.cached)","if (false)"),
  ("> 1.f + radius","> radius"),("> 1.f + radius","> 1.f"),("p.source = DrawSource::AllInstances;","p.source = DrawSource::AllInstances, p.instances /= 2;"),("(u64{s} * 9 + g->pass) * 0x18","(u64{s} + g->pass) * 0x18"),
  ("g->list_frame != snap.Stamp().frame","false"),("mesh.sections.size() > 1 && g->rule == GroupRule::Sphere && !g->sections_share_instances","false"),("mesh.sections.size() > 1 && g->rule == GroupRule::Sphere","mesh.sections.size() > 1"),
  ("mesh.fetch == VertexFetch::Unknown","false"),("mesh.fetch == VertexFetch::Packed","false"),("cutout || mesh.skinned || o.instance_group","false"),("!mesh.packed_ids.valid() || !mesh.packed_matrices.valid()","!mesh.packed_ids.valid()"),
@@ -43,7 +43,7 @@ M+=[('shadow_live/facts.cpp',a,b) for a,b in [("& 0x3fffu","& 0xffffu"),("& 0xff
  ("m.vertices.stride == 4 && ",""),("&& m.vertices.bytes % VertexBytes == 0",""),("mesh.vertex_stride = VertexBytes","mesh.vertex_stride = m.vertices.stride"),("if (m.streams_known) mesh.fetch","mesh.fetch"),("m.At(Stream::PackedMatrices).address != 0 ?","m.At(Stream::PackedIds).address != 0 ?"),
  ("buffer(m.At(Stream::CellTable)), mesh.cell_ids = buffer(m.At(Stream::CellIds))","buffer(m.At(Stream::CellIds)), mesh.cell_ids = buffer(m.At(Stream::CellTable))"),("s.triangles * 3","s.triangles"),("static_cast<std::int32_t>(o.base_vertex)","0"),
  ("r.world[4 * c + row] = o.world[4 * row + c]","r.world[4 * c + row] = o.world[4 * c + row]"),("o.world[4 * row + 3]","o.world[12 + row]"),("r.detail_lists = o.detail_lists;",""),("l.camera = v.camera, ",""),("l.cached = v.cached, ",""),
- ("!v.list_owner ? ListMode::Unknown : ",""),("*v.list_owner > 1 ? ListMode::Single : ListMode::Split","ListMode::Split"),("t.slot = v.slot, ","t.slot = 0, "),("ranges_.try_emplace({b.address, b.bytes})","ranges_.try_emplace({b.address, 64})"),
+ ("!v.list_owner ? ListMode::Unknown : ",""),("*v.list_owner > 1 ? ListMode::Single : ListMode::Split","ListMode::Split"),("t.slot = v.slot, ","t.slot = 0, "),
  ("r.skin_bounds_ready = o.skin_ready, ","r.skin_bounds_ready = true, "),("mesh.skinned = o.path == 1, ","")]]
 M+=[('shadow_live/depth_diff.cpp',a,b) for a,b in [("ba == bb","a == b"),("a < b, d.farther","a > b, d.farther"),("a == clear && b != clear","b != clear"),("!(gap <= d.max_abs)","gap > d.max_abs"),("if (a != clear && b != clear) d.max_steps","if (a != clear) d.max_steps"),("ours.size() != theirs.size() || width == 0","width == 0")]]
 M+=[('hidden.cpp',a,b) for a,b in [("!p.posed && ",""),(" && p.source == DrawSource::Single",""),("n_.holds ? frame_ - measured_at_ >= o_.again || fresh >= o_.growth","n_.holds ? fresh >= o_.growth"),(" || fresh >= o_.growth",""),
@@ -70,6 +70,7 @@ M+=[('render_core/graph.cpp',a,b) for a,b in [("bytes > r->lease->bytes - offset
  ("&u != &target && u.resource == target.resource","false && u.resource == target.resource"),("out.uses.back().write == u.write && ",""),
  ("after.insert(w->second);\n            } else if","; \n            } else if"),("if (const auto w = writer.find(k); w != writer.end()) after.insert(w->second);",""),("if (reader != id) after.insert(reader);",";"),("writer[k] = id, readers[k].clear();","writer.try_emplace(k, id), readers[k].clear();"),
  ("out.level[a - 1] + 1","out.level[a - 1]"),("id < node && id","id <= node && id"),("++s.content, s.ready = Readiness::Pending","s.ready = Readiness::Pending"),("u.write ? !has(p.writes) : ","false ? false : "),("frame.Find(k) == nullptr","false")]]
+M+=[('render_core/importer.h',"ranges_.try_emplace({address, bytes})","ranges_.try_emplace({address, 64})")]
 M+=[('render_core/image_diff.cpp',a,b) for a,b in [("d.x0 = x0, d.y0 = y0;\n    return d;\n}\n}","return d;\n}\n}"),("ours.size() % row != 0","false")]]
 from concurrent.futures import ThreadPoolExecutor
 import glob

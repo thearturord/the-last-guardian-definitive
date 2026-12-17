@@ -487,16 +487,17 @@ void Skinning(const dataset::Set& set) {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 2) return std::puts("replay DATASET [--cpu] [--frames A-B] [--json FILE]"), 2;
+    if (argc < 2) return std::puts("replay DATASET [--light 2] [--cpu] [--frames A-B] [--json FILE]"), 2;
     headless::Pick pick = headless::Pick::Gpu;
     u64 first = 0, last = ~0ull;
     std::string out;
-    bool pairing = false;
+    bool pairing = false, second = false;
     std::optional<u64> explain, late;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--cpu") pick = headless::Pick::Cpu;
         else if (a == "--frames" && i + 1 < argc) (void)std::sscanf(argv[++i], "%llu-%llu", reinterpret_cast<unsigned long long*>(&first), reinterpret_cast<unsigned long long*>(&last));
+        else if (a == "--light" && i + 1 < argc) second = std::string_view{argv[++i]} == "2";
         else if (a == "--pairing") pairing = true;
         else if (a == "--late" && i + 1 < argc) late = std::strtoull(argv[++i], nullptr, 0);
         else if (a == "--explain" && i + 1 < argc) explain = std::strtoull(argv[++i], nullptr, 0);
@@ -504,6 +505,17 @@ int main(int argc, char** argv) {
     }
     dataset::Set set;
     if (const std::string why = set.Open(argv[1]); !why.empty()) return std::printf("FAIL %s\n", why.c_str()), 1;
+    if (second) { // the second light's passes instead of the first's: the same replay, the same checks; the look at the whole memory is the frame's
+        std::vector<dataset::Frame> its;
+        for (dataset::Frame& p : set.passes) {
+            if (p.line["pass"] != "second_light") continue;
+            const auto f = std::find_if(set.frames.begin(), set.frames.end(), [&](const auto& x) { return x.Number() == p.Number(); });
+            if (f == set.frames.end()) { std::printf("second light of frame %llu: its frame was given up\n", static_cast<unsigned long long>(p.Number())); continue; }
+            p.line["memory"] = f->line["memory"], its.push_back(std::move(p));
+        }
+        set.frames = std::move(its);
+        if (set.frames.empty()) return std::puts("FAIL the dataset has no pass of the second light"), 1;
+    }
     Core::NativeGuest::g_image_base = set.about["image_base"];
     replay::Mapped memory; // the readers' moments alone: what they need and the capture lacks faults
     std::vector<replay::Range> places{{0x8'0000'0000ull, 0x8'4000'0000ull}, {0x10'0000'0000ull, 0x20'0000'0000ull}}; // the game's module, its memory

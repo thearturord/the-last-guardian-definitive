@@ -625,6 +625,9 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     if (const auto it = p.find("shadow_own"); it != p.end()) { // exp-shadow-scene S7 (TLG_SHADOW_OWN): 0 the game's own pass, 1 ours
         Core::ShadowOwn::SetLive(it->second != "0");
     }
+    if (const auto it = p.find("shadow_lights"); it != p.end()) { // how many of the scene's light views are ours to take (1, 2)
+        Core::ShadowOwn::SetLights(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)));
+    }
     if (const auto it = p.find("shadow_parts"); it != p.end()) { // 1 the game leaves the view's preparation out, 2 hidden sections are left out
         Core::ShadowOwn::SetParts(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)));
     }
