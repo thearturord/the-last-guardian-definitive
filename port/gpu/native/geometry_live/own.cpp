@@ -11,13 +11,19 @@
 #include <thread>
 #include <nlohmann/json.hpp>
 #include "common/thread.h"
+#include "geometry_live/capture.h"
 #include "geometry_live/plan.h"
 #include "geometry_live/programs.h"
 #include "geometry_live/reader.h"
 #include "geometry_live/verdict.h"
+#include "native/native_gpu_costs.h"
+#include "native/native_c8.h"
+#include "native/native_c8_view.h"
+#include "native/native_coord_trace.h"
 #include "native/native_debug_server.h"
 #include "native/native_draw.h"
 #include "native/native_guest.h"
+#include "native/native_test_delay.h"
 #include "native/native_vkb.h"
 #include "native/native_vkb_aa.h"
 #include "native/native_vkb_graphics.h"
@@ -25,9 +31,11 @@
 #include "native/native_vkb_stream.h"
 #include "native/shadps4/video_core/renderer_vulkan/vk_instance.h"
 #include "native/vkb_core/vkb_device.h"
+#include "render_core/takeover.h"
 #include "render_gpu/host_buffer.h"
 #include "render_gpu/timer.h"
 #include "shadow_live/reader.h"
+#include "native/native_capture.h"
 
 namespace Core::GeometryOwn {
 using namespace geometry;
@@ -37,6 +45,7 @@ using json = nlohmann::json;
 using render::gpu::HostBuffer;
 using render::gpu::PassTimer;
 namespace VStream = Core::Vkb::Stream;
+namespace Costs = Core::Vkb::GpuCosts;
 namespace {
 using Clock = std::chrono::steady_clock;
 u64 Since(Clock::time_point t) { return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t).count()); }
@@ -45,19 +54,36 @@ bool Guarded(F&& fn) {
     return NativeDraw::GuardedCall([](void* p) { (*static_cast<std::remove_reference_t<F>*>(p))(); }, &fn);
 }
 struct Meter {
+    u32 task{}; ///< its number in /coord_trace (0: not there)
     std::atomic<u64> ns{0}, n{0};
-    void Add(u64 t) { ns.fetch_add(t, std::memory_order_relaxed), n.fetch_add(1, std::memory_order_relaxed); }
+    void Add(u64 t) {
+        ns.fetch_add(t, std::memory_order_relaxed), n.fetch_add(1, std::memory_order_relaxed);
+        if (task != 0) Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Task, task, t);
+    }
     [[nodiscard]] json Total() const { return {{"ns", ns.load()}, {"n", n.load()}}; } ///< (for windows: two reports subtracted)
 };
 constexpr u32 TargetCount = Colours + 1, DepthTarget = Colours;
-constexpr u32 RefuseFault = 16;
-enum class Mode : u8 { Off, Check, Own };
+enum class Mode : u8 { Off, Check, Own, Verify };
+constexpr u32 PartTake = 1, PartRead = 2, PartTwice = 4; ///< TLG_GBUFFER_PARTS
 enum Timed : u32 { GameDepth, GameColour, OurDepth, OurColour, TimedCount };
 
 struct Input {
-    enum class State : u8 { Free, Writing, Pending, Planned, Taken };
+    enum class State : u8 { Free, Writing, Reading, Pending, Planned, Taken };
     State state{State::Free};
     u64 frame_view{}, serial{};
+    // read on the planner's thread while the scene thread works on under the same lock
+    enum Gate : u32 { Closed, Open, Abandoned };
+    u64 scene{}, cull_view{};
+    std::atomic<u32> gate{Closed};
+    bool foreign{};             ///< another list of the view left batches in ours
+    bool read{};                ///< (OwnState::m) the scene is not looked at any more, and `owned` is final
+    bool asked{};               ///< the game has not prepared `left`
+    u32 listed{};
+    std::vector<u32> rest, left; ///< places in the camera's first list
+    bool twice{};
+    std::vector<ShadowLive::Signature> states;
+    bool owned{};               ///< ours must draw: the game cannot any more
+    bool bypassed{};            ///< planned while the game's preparation was missing
     bool compare{};
     Facts facts;
     std::vector<u64> engine_order; ///< compared frames only
@@ -78,6 +104,12 @@ struct Bound {
     std::vector<ImageBinding> images;
     std::array<SamplerSet, 2> samplers{};
 };
+/// What was planned once: the game need not prepare it as long as it is this
+struct KnownBody {
+    ShadowLive::Signature as;
+    bool prepare{}; ///< other passes read what the game prepares of it
+    u64 shape{};
+};
 /// A pass's constant blocks in the host ring
 struct Blocks {
     VStream::Slice slice;
@@ -94,7 +126,7 @@ using PairBlocks = std::array<Blocks, 2>;
 
 struct OwnState {
     std::atomic<Mode> mode{Mode::Off};
-    std::atomic<u32> faults{0}, every{8};
+    std::atomic<u32> faults{0}, every{8}, parts{PartTake | PartRead}, streak{0};
     std::string log;
     Programs programs;
     std::once_flag opened;
@@ -108,6 +140,10 @@ struct OwnState {
     u64 serial{};
     bool runs{};
     u32 width{}, height{}; ///< of the targets the last pass had
+    std::map<std::string, u64> not_taken, completed, late;
+    std::mutex known_m;
+    std::unordered_map<u64, KnownBody> known; ///< (known_m) bodies of plans that held
+    Input* on_scene{};                        ///< the scene thread's: the frame whose snapshot is being made
     std::map<std::string, u64> refused, programs_refused;
     Mirror mirror; ///< the planner thread's
 
@@ -117,11 +153,19 @@ struct OwnState {
     SamplerSet samplers_depth{}, samplers_colour{};
     std::unique_ptr<VStream::Job> ready;
     bool comparing{};
+    u32 off_frames{}; ///< with ours off: one in four is timed
     PassTimer::Ticket game_time;
 
     PassTimer timer;
     std::array<Meter, TimedCount> gpu;
-    Meter publish, plan, wait, begin, prepare, encode, rings;
+    Meter publish{.task = 11}, plan{.task = 12}, wait{.task = 16}, begin{.task = 15}, prepare{.task = 17}, encode{.task = 18}, rings;
+    Meter take{.task = 13}, settle{.task = 14}, complete, again, verdict;
+    Moved moved_between; ///< (m) between the early reading and a second one at the gate
+    u64 read_twice{};
+    std::atomic<u64> taken{0}, objects_left{0}, objects_prepared{0}, completed_refused{0}, completed_for_check{0}, lost_frames{0}, unshifted{0}, dropped{0};
+    std::array<Meter, static_cast<std::size_t>(Part::Count)> scene; ///< the game's own work on the view
+    PlanTimes plan_parts;
+    Meter begin_targets, begin_samplers, begin_findable, begin_images, begin_blocks;
     std::atomic<u64> published{0}, no_place{0}, drawn{0}, left_to_game{0}, lost_buffers{0}, left_out{0}, programs_kept{0}, not_comparable{0};
     std::atomic<u64> edits_bodies{0}, edits_models{0}, edits_surfaces{0}, edits_clusters{0}, edits_resources{0}, edits_removed{0}, edits_resets{0}, bodies{0}, seen{0}, draws{0}, elsewhere{0};
 
@@ -140,6 +184,8 @@ void Refuse(const std::string& why) {
     ++s.refused[why];
 }
 json Report();
+bool ReadHere(Input& in);
+void Learn(const Input& in);
 void PlannerThread();
 void JudgeThread();
 /// Once there is a device
@@ -152,7 +198,10 @@ bool Open() {
         s.alignment = std::max<u64>(d.StorageMinAlignment(), 64);
         s.timer.Make(d.GetDevice(), d.GetAllocator(), d.GetPhysicalDevice().getProperties().limits.timestampPeriod);
         s.device_ready = true;
-        Core::DebugServer::Register("/gbuffer_own", "the geometry scene's own G-buffer (TLG_GBUFFER_OWN): frames drawn and compared, refusals by reason, times", [](const auto&) { return Report().dump(2); });
+        Core::DebugServer::Register("/gbuffer_own", "the geometry scene's own G-buffer (TLG_GBUFFER_OWN): frames drawn and compared, refusals by reason, times; ?shot=<path>: the next presented picture", [](const auto& params) {
+            if (const auto it = params.find("shot"); it != params.end()) TlgCapture::RequestScreenshotTo(it->second);
+            return Report().dump(2);
+        });
         std::thread{PlannerThread}.detach();
         std::thread{JudgeThread}.detach();
     });
@@ -170,14 +219,16 @@ void PlannerThread() {
             s.wanted.wait(lock, [&] { return !s.to_plan.empty(); });
             in = s.to_plan.front(), s.to_plan.pop_front(), width = s.width, height = s.height;
         }
+        if (in->state == Input::State::Reading && !ReadHere(*in)) continue; // (its state is this thread's until it is Pending)
         const auto t = Clock::now();
         auto plan = std::make_shared<Planned>();
         const auto shelf = s.programs.Now();
-        const std::string why = width == 0 ? "no pass has shown its targets yet" : (in->faults & RefuseFault) != 0 ? "a fault was asked for" : MakePlan(in->facts, s.mirror, *shelf, width, height, in->compare ? &in->engine_order : nullptr, in->faults, *plan);
+        const std::string why = width == 0 ? "no pass has shown its targets yet" : (in->faults & fault::Refuse) != 0 ? "a fault was asked for" : MakePlan(in->facts, s.mirror, *shelf, width, height, in->compare ? &in->engine_order : nullptr, in->faults, *plan, &s.plan_parts);
         s.plan.Add(Since(t));
         if (why.empty()) {
             const auto& e = plan->edits;
             s.edits_bodies += e.bodies, s.edits_models += e.models, s.edits_surfaces += e.surfaces, s.edits_clusters += e.clusters, s.edits_resources += e.resources, s.edits_removed += e.removed, s.edits_resets += e.resets;
+            if (!in->owned && !in->states.empty()) Learn(*in); // (an owned frame holds nothing but what is known)
             s.bodies += plan->bodies, s.seen += plan->seen, s.draws += plan->draws, s.elsewhere += plan->elsewhere;
         }
         {
@@ -188,14 +239,91 @@ void PlannerThread() {
     }
 }
 
+/// The frame's facts, read here: the heads at once, the rest when the gate opens. The scene thread lets go of the scene only when this is done (Settle). False: no frame
+bool ReadHere(Input& in) {
+    OwnState& s = S();
+    std::optional<Refusal> bad;
+    std::string why;
+    u32 seen = 0;
+    auto t = Clock::now();
+    auto bodies = [&] { ReadBodies(in.facts, &in.states); };
+    if (!Guarded([&] { bad = ReadFirst(in.scene, in.cull_view, in.facts, seen); })) why = "the frame cannot be read";
+    else if (bad) why = "the frame's facts: " + bad->detail;
+    // a frame that was asked for holds known bodies only, of which the engine makes nothing new: read on. Otherwise its batches come first
+    const bool early = in.asked;
+    if (early && why.empty() && !Guarded(bodies)) why = "the frame cannot be read";
+    u64 spent = Since(t);
+    in.gate.wait(Input::Closed, std::memory_order_acquire);
+    t = Clock::now();
+    if (why.empty() && in.gate.load(std::memory_order_acquire) != Input::Open) why = "the view was not drawn";
+    if (!early && why.empty() && !Guarded(bodies)) why = "the frame cannot be read";
+    if (why.empty() && !Guarded([&] {
+            ReadView(in.frame_view, in.facts);
+            if (in.compare) in.engine_order = ShadowLive::ReadEngineSelection(in.cull_view);
+        })) {
+        why = "the frame cannot be read";
+    }
+    s.publish.Add(spent + Since(t));
+    if (early && in.twice && why.empty()) { // (tests: the same once more, now that the scene thread is through with the view)
+        auto again = std::make_unique<Facts>();
+        std::vector<ShadowLive::Signature> states;
+        u32 n = 0;
+        if (Guarded([&] { (void)ReadFirst(in.scene, in.cull_view, *again, n), ReadBodies(*again, &states); })) {
+            const Moved m = Compare(in.facts, *again);
+            const std::scoped_lock lock{s.m};
+            Moved& all = s.moved_between;
+            ++s.read_twice, all.heads += m.heads + (states != in.states), all.sections += m.sections, all.worlds += m.worlds, all.poses += m.poses, all.programs += m.programs, all.models += m.models, all.surfaces += m.surfaces, all.constants += m.constants;
+        }
+    }
+    if (why.empty() && in.foreign) why = "another list's batches are in ours";
+    t = Clock::now();
+    std::string no = why;
+    if (in.asked && no.empty()) { // may the game let go of it? Only when nothing can refuse the plan any more: everything seen was planned in this very shape
+        if ((in.faults & fault::Refuse) != 0) no = "a fault was asked for";
+        else if (in.facts.list_owner && *in.facts.list_owner > 1) no = "a view whose batches are not split by surface";
+        else if (!MakeViewBlock(in.facts.camera)) no = "a camera of a kind whose constants are not known";
+        else if (seen != in.listed) no = "ours sees other bodies than the game";
+        const std::scoped_lock lock{s.known_m};
+        if (no.empty()) for (const BodyFact& b : in.facts.bodies) {
+            if (!b.object.detailed) continue;
+            const auto it = s.known.find(b.object.id);
+            if (it == s.known.end() || it->second.shape != StandingOf(b, in.facts).shape) { no = it == s.known.end() ? "a body nobody planned" : "a body in another shape than it was planned in"; break; }
+        }
+        s.verdict.Add(Since(t));
+    }
+    {
+        const std::scoped_lock lock{s.m};
+        in.owned = in.bypassed = in.asked && no.empty(), in.read = true, in.why = why;
+        if (in.asked && !no.empty()) ++s.completed[no];
+        in.state = why.empty() ? Input::State::Pending : Input::State::Planned;
+        s.published += why.empty();
+    }
+    s.planned.notify_all();
+    return why.empty();
+}
+/// The bodies of a plan that held
+void Learn(const Input& in) {
+    OwnState& s = S();
+    const std::scoped_lock lock{s.known_m};
+    if (s.known.size() > 16384) s.known.clear();
+    std::size_t n = 0;
+    for (const BodyFact& b : in.facts.bodies) {
+        if (!b.object.detailed || n >= in.states.size()) continue;
+        const Standing is = StandingOf(b, in.facts);
+        s.known[b.object.id] = {in.states[n++], !is.ours, is.shape};
+    }
+}
+
 // ----- resolving
-bool FindImages(const Planned& p, Bound& b) {
+/// How many are not there: their draws are left out
+u32 FindImages(const Planned& p, Bound& b) {
+    u32 missing = 0;
     for (const auto& [k, view] : p.used.images) {
         ImageBinding i{.layout = vk::ImageLayout::eGeneral};
-        if (!Core::Vkb::ViewForCompute(view, vk::ImageViewType::e2D, vk::CommandBuffer{}, i.view, &i.image)) return false;
+        if (!Core::Vkb::ViewForCompute(view, vk::ImageViewType::e2D, vk::CommandBuffer{}, i.view, &i.image)) i = {}, ++missing;
         b.images.push_back(i);
     }
-    return true;
+    return missing;
 }
 /// Where the job is resolved
 u32 FindBuffers(const Planned& p, u64 alignment, const std::set<Key>& streams, Bound& b) {
@@ -208,12 +336,6 @@ u32 FindBuffers(const Planned& p, u64 alignment, const std::set<Key>& streams, B
     }
     return missing;
 }
-/// Buffers bound as storage, which the device wants aligned
-std::set<Key> StreamsOf(const Planned& p) {
-    std::set<Key> k;
-    for (const Drawn& d : p.ours) if (d.schedule != nullptr) for (const render::Use& u : d.schedule->uses) if (u.stage == render::Stage::Vertex) k.insert(u.resource);
-    return k;
-}
 Bindings BindingsOf(const Planned& p, const Bound& b, u32 pass, const Pass& described, const Blocks& blocks, std::span<const ImageBinding> targets) {
     return {.buffer = [&](const Key& k) -> std::optional<BufferBinding> {
                 const u32 i = p.used.Place(k);
@@ -224,14 +346,14 @@ Bindings BindingsOf(const Planned& p, const Bound& b, u32 pass, const Pass& desc
                 if (k == p.targets.depth) return targets[DepthTarget];
                 for (u32 t = 0; t < Colours; ++t) if (k == p.targets.colour[t]) return targets[t];
                 const u32 i = p.used.Place(k);
-                return i != ~0u && i >= b.buffers.size() && i - b.buffers.size() < b.images.size() ? std::optional{b.images[i - b.buffers.size()]} : std::nullopt;
+                return i != ~0u && i >= b.buffers.size() && i - b.buffers.size() < b.images.size() && b.images[i - b.buffers.size()].view ? std::optional{b.images[i - b.buffers.size()]} : std::nullopt;
             },
             .sampler = [&, pass](u32 n) { return n < 16 ? b.samplers[pass][n] : vk::Sampler{}; }};
 }
 std::vector<VStream::Use> ReadsOf(const Bound& b) {
     std::vector<VStream::Use> uses;
     for (const BufferBinding& x : b.buffers) if (x.buffer) uses.push_back(VStream::BufferUse(x.buffer, x.offset, x.bytes, false));
-    for (const ImageBinding& x : b.images) uses.push_back(VStream::ImageUse(x.image, false));
+    for (const ImageBinding& x : b.images) if (x.image) uses.push_back(VStream::ImageUse(x.image, false));
     return uses;
 }
 
@@ -241,7 +363,6 @@ struct DrawJob final : VStream::Job {
     Bound bound;
     std::array<ImageBinding, TargetCount> targets;
     PairBlocks blocks;
-    std::set<Key> streams;
     u64 alignment{};
     std::array<PassTimer::Ticket, 2> time;
     bool prepared{};
@@ -249,14 +370,17 @@ struct DrawJob final : VStream::Job {
     [[nodiscard]] u8 PassKind() const override { return 1; }
     void Prepare() override {
         const auto t = Clock::now();
-        prepared = true, S().lost_buffers += FindBuffers(*plan, alignment, streams, bound), S().prepare.Add(Since(t));
+        prepared = true, S().lost_buffers += FindBuffers(*plan, alignment, plan->streams, bound), S().prepare.Add(Since(t));
     }
     void Run(vk::CommandBuffer cmd) override {
         if (!prepared) Prepare();
         const auto t = Clock::now();
         OwnState& s = S();
+        Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Native, Core::Vkb::CoordTrace::Current(), 2);
         VStream::BreakPass(cmd);
+        VStream::CostStamp(cmd, Costs::Native, Costs::PartBefore);
         for (u32 n = 0; n < 2; ++n) {
+            const auto part = n == 0 ? Costs::GeometryDepth : Costs::GeometryColour;
             const Drawn& d = plan->ours[n];
             if (d.schedule != nullptr) {
                 auto uses = ReadsOf(bound);
@@ -265,8 +389,14 @@ struct DrawJob final : VStream::Job {
                 (void)VStream::Hazard(cmd, uses, VStream::Agent::Graphics);
             }
             s.timer.Start(cmd, time[n]);
-            if (d.schedule != nullptr) s.left_out += s.programs.Backend().Encode(cmd, d.commands, BindingsOf(*plan, bound, n, d.schedule->pass, blocks[n], targets));
+            if (d.schedule != nullptr) {
+                auto names = BindingsOf(*plan, bound, n, d.schedule->pass, blocks[n], targets);
+                if (VStream::Costing() > 1) names.behind_draw = [part](vk::CommandBuffer c, u64 program, u32 indices) { VStream::CostStamp(c, Costs::Native, part, program, indices); };
+                s.left_out += s.programs.Backend().Encode(cmd, d.commands, names);
+            }
+            VStream::CostStamp(cmd, Costs::Native, part);
             s.timer.Mark(cmd, time[n], 1), s.timer.Finish(cmd, time[n], 2);
+            VStream::CostStamp(cmd, Costs::Native, Costs::GeometryTimer);
         }
         Core::Vkb::Graphics::ForgetDrawState(); // (the next draw of this recording sends its pipeline, state and set again)
         s.encode.Add(Since(t));
@@ -345,7 +475,7 @@ struct StartJob final : VStream::Job {
         Everything(cmd);
     }
 };
-constexpr u32 Pictures = 5; ///< the game's; ours as it is; its ties; its later materials; both
+constexpr u32 Pictures = 6; ///< the game's; ours as it is; its ties; its later materials; both; (dumped frames) the cleared targets all of ours start from
 struct Flight {
     std::shared_ptr<Planned> plan;
     json line;
@@ -355,6 +485,7 @@ struct Flight {
     std::array<bool, Pictures> there{};
     std::array<u32, 2> newer{};
     std::atomic<u64> value{0}; ///< the stream's value that has it
+    bool keep{};               ///< its pictures are written to TLG_GBUFFER_DUMP
     [[nodiscard]] std::array<u64, Colours + 2> Offsets(u32 picture) const {
         std::array<u64, Colours + 2> o;
         const u64 n = u64{width} * height, part = (n * 4 + 63) & ~u64{63};
@@ -376,13 +507,12 @@ struct CompareJob final : VStream::Job {
     Bound bound;
     TargetSet game;
     std::array<PairBlocks, 4> blocks; ///< per picture of ours
-    std::set<Key> streams;
     u64 alignment{};
     bool prepared{};
     /// In stream order, so behind the game's pass: whatever version of a material its draws took, it is published by now
     void Prepare() override {
         prepared = true;
-        S().lost_buffers += FindBuffers(*f->plan, alignment, streams, bound);
+        S().lost_buffers += FindBuffers(*f->plan, alignment, f->plan->streams, bound);
         std::map<u64, SurfaceFact> now;
         (void)Guarded([&] { for (const auto& m : f->plan->materials[0]) if (!now.contains(m.surface)) now[m.surface] = ReadSurfaceNow(m.surface); });
         for (const u32 which : {0u, 1u}) {
@@ -426,15 +556,21 @@ struct CompareJob final : VStream::Job {
             for (u32 t = 0; t < TargetCount; ++t) Copy(cmd, 1 + v, t, work.at[t].image, {AspectOf(t), 0, 1, 0, 1});
             Everything(cmd);
         }
+        if (f->there[5]) for (u32 t = 0; t < TargetCount; ++t) Copy(cmd, 5, t, from.at[t].image, {AspectOf(t), 0, 1, 0, 1});
+        Everything(cmd);
         Core::Vkb::Graphics::ForgetDrawState();
         f->value.store(VStream::RecordingValue(), std::memory_order_release);
     }
 };
 void JudgeOne(const Flight& f) {
     OwnState& s = S();
+    if (f.keep) {
+        std::ofstream to{std::string{std::getenv("TLG_GBUFFER_DUMP")} + "/" + std::to_string(f.line["frame"].get<u64>()) + ".raw", std::ios::binary}; // (five pictures, each part as in Offsets)
+        to.write(f.host.As<char>(), static_cast<std::streamsize>(Pictures * f.stride));
+    }
     std::vector<Picture> causes;
     std::vector<u32> which;
-    for (u32 v = 2; v < Pictures; ++v) if (f.there[v]) causes.push_back(f.At(v)), which.push_back(v);
+    for (u32 v = 2; v < 5; ++v) if (f.there[v]) causes.push_back(f.At(v)), which.push_back(v);
     const Comparison c = Judge(f.At(0), f.At(1), causes, f.width, f.height);
     static constexpr const char* names[] = {"", "", "ties", "later_materials", "both"};
     json line = f.line, explained = json::object(), where = json::array();
@@ -523,6 +659,15 @@ std::string Findable(const Planned& p) {
     for (std::size_t i = 0; i < facts.size(); ++i) if (!facts[i].there) return i < p.used.buffers.size() ? "a buffer is not there" : "a texture is not there";
     return {};
 }
+/// A job of the pass. It takes its game queue where it is made, not where it is enqueued: one without a queue goes to the device at the next cut, ahead of the
+/// frame's held work (the first live comparisons saw the frame before that way)
+template <class J>
+std::unique_ptr<J> MakeJob(VStream::Work work) {
+    const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue};
+    auto job = std::make_unique<J>();
+    job->work = work;
+    return job;
+}
 void Defer(std::function<void(vk::CommandBuffer)> fn) {
     const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue};
     VStream::Defer(VStream::Work::Other, std::move(fn));
@@ -544,19 +689,28 @@ void Release() {
     const std::scoped_lock lock{s.m};
     s.current->state = Input::State::Free, s.current->plan = nullptr, s.current = nullptr;
 }
-std::string MakeDrawJob(const std::shared_ptr<Planned>& plan) {
+/// `whatever`: nobody else can draw the frame, so what is not there is left out and counted
+std::string MakeDrawJob(const std::shared_ptr<Planned>& plan, bool whatever) {
     OwnState& s = S();
-    auto job = std::make_unique<DrawJob>();
+    auto job = MakeJob<DrawJob>(VStream::Work::Draw);
+    job->native = 2;
     for (u32 t = 0; t < TargetCount; ++t) {
         Core::Vkb::Attachment a;
         if (!Core::Vkb::AttachmentFor(s.targets.view[t], s.targets.image[t].format, {}, a) || !a.view) return "a target cannot be drawn into";
         job->targets[t] = {a.image, a.view, vk::ImageLayout::eGeneral};
     }
-    if (std::string why = Findable(*plan); !why.empty()) return why;
-    if (!FindImages(*plan, job->bound)) return "a texture is not there";
+    auto t = Clock::now();
+    if (std::string why = whatever ? "" : Findable(*plan); !why.empty()) return why;
+    s.begin_findable.Add(Since(t)), t = Clock::now();
+    if (const u32 missing = FindImages(*plan, job->bound); missing != 0) {
+        if (!whatever) return "a texture is not there";
+        s.lost_buffers += missing;
+    }
+    s.begin_images.Add(Since(t)), t = Clock::now();
     job->bound.samplers = {s.samplers_depth, s.samplers_colour};
     for (u32 n = 0; n < 2; ++n) if (plan->ours[n].schedule != nullptr) job->blocks[n].Put(plan->ours[n].schedule->pass, s.alignment);
-    job->plan = plan, job->streams = StreamsOf(*plan), job->alignment = s.alignment, job->work = VStream::Work::Draw, job->weight = std::max(plan->draws, 1u);
+    s.begin_blocks.Add(Since(t));
+    job->plan = plan, job->alignment = s.alignment, job->weight = std::max(plan->draws, 1u);
     job->time = {s.timer.Take(OurDepth), s.timer.Take(OurColour)};
     s.ready = std::move(job);
     return {};
@@ -570,46 +724,65 @@ std::string MakeCompareJob(const Input& in) {
     OwnState& s = S();
     const std::shared_ptr<Planned>& plan = in.plan;
     auto f = std::make_shared<Flight>();
-    auto job = std::make_unique<CompareJob>();
-    f->plan = plan, f->width = s.targets.width, f->height = s.targets.height, f->stride = Flight::StrideFor(f->width, f->height), f->faults = in.faults;
+    auto job = MakeJob<CompareJob>(VStream::Work::Other);
+    f->plan = plan, f->width = s.targets.width, f->height = s.targets.height, f->stride = Flight::StrideFor(f->width, f->height), f->faults = in.faults & ~(fault::Refuse | fault::Late);
     f->there = {true, true, plan->ties.has_value(), false, false};
-    if (!FindImages(*plan, job->bound)) return "a texture is not there";
+    if (FindImages(*plan, job->bound) != 0) return "a texture is not there";
     if (!f->host.Make(Core::Vkb::Device::Instance().GetAllocator(), Pictures * f->stride, HostBuffer::For::Reading)) return "no memory for the copies";
     job->bound.samplers = {s.samplers_depth, s.samplers_colour};
     for (u32 v = 0; v < 4; ++v) {
         const Pair* pair = (v & 1) == 0 ? &plan->ours : plan->ties ? &*plan->ties : nullptr;
         if (pair != nullptr) for (u32 n = 0; n < 2; ++n) if ((*pair)[n].schedule != nullptr) job->blocks[v][n].Put((*pair)[n].schedule->pass, s.alignment);
     }
-    f->line = {{"frame", in.facts.frame}, {"bodies", plan->bodies}, {"seen", plan->seen}, {"draws", plan->draws}, {"camera", Numbers(in.facts.camera)}, {"moved_among_equals", plan->moved}, {"only_among_equals", plan->only_ties},
+    f->line = {{"frame", in.facts.frame}, {"bypassed", in.bypassed}, {"bodies", plan->bodies}, {"seen", plan->seen}, {"draws", plan->draws}, {"camera", Numbers(in.facts.camera)}, {"moved_among_equals", plan->moved}, {"only_among_equals", plan->only_ties},
                {"edited", {plan->edits.bodies, plan->edits.models, plan->edits.surfaces, plan->edits.clusters, plan->edits.resources, plan->edits.removed}}};
-    job->f = f, job->game = s.targets, job->streams = StreamsOf(*plan), job->alignment = s.alignment, job->work = VStream::Work::Other, job->no_prerecord = true;
+    {   // the same facts as they are behind the pass: anything that is no longer what the plan was made from is named
+        Facts now;
+        (void)Guarded([&] { ReadCameraNow(in.frame_view, now.camera); });
+        json changed = json::object();
+        const auto look = [&](const char* name, const auto& a, const auto& b) { if (!std::equal(a.begin(), a.end(), b.begin())) changed[name] = {a, b}; };
+        const Camera &a = in.facts.camera, &b = now.camera;
+        look("view", a.view, b.view), look("clip", a.clip, b.clip), look("projection", a.projection, b.projection), look("previous_clip", a.previous_clip, b.previous_clip), look("eye", a.eye, b.eye), look("previous_eye", a.previous_eye, b.previous_eye);
+        f->line["changed_behind_the_plan"] = changed, f->line["clip"] = a.clip;
+    }
+    static u32 kept = 0;
+    f->keep = std::getenv("TLG_GBUFFER_DUMP") != nullptr && plan->seen > 100 && kept < 24 && ++kept != 0, f->there[5] = f->keep;
+    job->f = f, job->game = s.targets, job->alignment = s.alignment, job->no_prerecord = true;
     {
         const std::scoped_lock lock{g_flights_m};
         g_flights.push_back(f);
     }
-    const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue};
     VStream::Enqueue(std::move(job));
     return {};
 }
 json Report() {
     OwnState& s = S();
     s.timer.Poll([&](u32 kind, std::span<const u64> ns) { if (kind < s.gpu.size() && !ns.empty()) s.gpu[kind].Add(ns[0]); });
-    json refused, programs;
+    json refused, programs, not_taken, completed, late;
+    Moved between;
+    u64 twice = 0;
     {
         const std::scoped_lock lock{s.m};
-        refused = s.refused, programs = s.programs_refused;
+        between = s.moved_between, twice = s.read_twice;
+        refused = s.refused, programs = s.programs_refused, not_taken = s.not_taken, completed = s.completed, late = s.late;
     }
     const std::scoped_lock lock{s.judge_m};
-    static constexpr const char* modes[] = {"off", "check", "own"};
+    static constexpr const char* modes[] = {"off", "check", "own", "verify"};
     return {{"mode", modes[static_cast<u32>(s.mode.load())]},
             {"frames", {{"published", s.published.load()}, {"no_place", s.no_place.load()}, {"drawn_by_ours", s.drawn.load()}, {"left_to_the_game", s.left_to_game.load()}}},
             {"refused", refused},
+            {"bypass", {{"parts", s.parts.load()}, {"streak", s.streak.load()}, {"taken", s.taken.load()}, {"objects_not_prepared", s.objects_left.load()}, {"objects_still_prepared", s.objects_prepared.load()}, {"not_taken", not_taken},
+                        {"completed_refused", s.completed_refused.load()}, {"completed", completed}, {"completed_for_comparison", s.completed_for_check.load()}, {"planned_again", late}, {"lost_frames", s.lost_frames.load()}, {"drawn_unshifted", s.unshifted.load()}, {"dropped", s.dropped.load()}}},
+            {"read_twice", {{"frames", twice}, {"heads", between.heads}, {"sections", between.sections}, {"worlds", between.worlds}, {"poses", between.poses}, {"programs", between.programs}, {"models", between.models}, {"surfaces", between.surfaces}, {"constants", between.constants}}},
             {"lost", {{"buffers", s.lost_buffers.load()}, {"draws_left_out", s.left_out.load()}}},
             {"programs", {{"kept", s.programs_kept.load()}, {"on_the_shelf", s.programs.Now()->records.size()}, {"not_for_this_pass", programs}}},
             {"planned", {{"bodies", s.bodies.load()}, {"seen", s.seen.load()}, {"draws", s.draws.load()}, {"sections_of_other_passes", s.elsewhere.load()}}},
             {"edited", {{"bodies", s.edits_bodies.load()}, {"models", s.edits_models.load()}, {"surfaces", s.edits_surfaces.load()}, {"clusters", s.edits_clusters.load()}, {"resources", s.edits_resources.load()}, {"removed", s.edits_removed.load()}, {"started_again", s.edits_resets.load()}}},
             {"compared", {{"frames", s.compared.load()}, {"equal_in_every_bit", s.equal.load()}, {"texels_that_differ", s.texels.load()}, {"of_ties", s.ties.load()}, {"of_later_materials", s.newer.load()}, {"of_both", s.both.load()}, {"unexplained", s.unexplained.load()},
                           {"frames_with_unexplained", s.frames_unexplained.load()}, {"controls", s.controls.load()}, {"controls_seen", s.controls_seen.load()}, {"not_comparable", s.not_comparable.load()}}},
+            {"scene_thread", {{"view_and_lights", s.scene[0].Total()}, {"main_list", s.scene[1].Total()}, {"other_lists", s.scene[2].Total()}, {"behind_lists", s.scene[3].Total()}, {"tail", s.scene[4].Total()}, {"before", s.scene[5].Total()}, {"take", s.take.Total()}, {"settle", s.settle.Total()}, {"complete", s.complete.Total()}}},
+            {"plan_parts", {{"sync", s.plan_parts.sync.load()}, {"select", s.plan_parts.select.load()}, {"plan", s.plan_parts.plan.load()}, {"finish", s.plan_parts.finish.load()}, {"names", s.plan_parts.names.load()}, {"verdict", s.verdict.ns.load()}, {"again", s.again.ns.load()}, {"heads", ReadTimes().heads.load()}, {"mark", ReadTimes().mark.load()}, {"sections", ReadTimes().sections.load()}, {"batches", ReadTimes().batches.load()}, {"clusters", ReadTimes().clusters.load()}, {"states", ReadTimes().states.load()}}},
+            {"begin_parts", {{"targets", s.begin_targets.Total()}, {"samplers", s.begin_samplers.Total()}, {"findable", s.begin_findable.Total()}, {"images", s.begin_images.Total()}, {"blocks", s.begin_blocks.Total()}}},
             {"cpu", {{"publish", s.publish.Total()}, {"plan", s.plan.Total()}, {"wait_for_plan", s.wait.Total()}, {"begin", s.begin.Total()}, {"rings", s.rings.Total()}, {"prepare", s.prepare.Total()}, {"encode", s.encode.Total()}}},
             {"gpu", {{"game_depth", s.gpu[GameDepth].Total()}, {"game_colour", s.gpu[GameColour].Total()}, {"our_depth", s.gpu[OurDepth].Total()}, {"our_colour", s.gpu[OurColour].Total()}}},
             {"last", s.last}};
@@ -623,13 +796,17 @@ bool On() {
         OwnState& s = S();
         if (const char* n = std::getenv("TLG_GBUFFER_EVERY"); n != nullptr && std::atoi(n) > 0) s.every = static_cast<u32>(std::atoi(n));
         if (const char* l = std::getenv("TLG_GBUFFER_LOG"); l != nullptr) s.log = l;
+        if (const char* n = std::getenv("TLG_GBUFFER_PARTS"); n != nullptr) SetParts(static_cast<u32>(std::atoi(n)));
         SetMode(e);
         return true;
     }();
     return on;
 }
 void SetMode(std::string_view mode) {
-    S().mode.store(mode == "check" ? Mode::Check : mode == "1" ? Mode::Own : Mode::Off, std::memory_order_relaxed);
+    S().mode.store(mode == "check" ? Mode::Check : mode == "1" ? Mode::Own : mode == "verify" ? Mode::Verify : Mode::Off, std::memory_order_relaxed);
+}
+void SetParts(u32 bits) {
+    S().parts.store(bits, std::memory_order_relaxed);
 }
 void SetFaults(u32 bits) {
     S().faults.store(bits, std::memory_order_relaxed);
@@ -656,22 +833,96 @@ void RefuseProgram(const char* why) {
     const std::scoped_lock lock{s.m};
     ++s.programs_refused[why];
 }
-void Publish(u64 scene, u64 cull_view, u64 frame_view) {
-    OwnState& s = S();
-    const Mode mode = s.mode.load(std::memory_order_relaxed);
-    if (mode == Mode::Off || !Open()) return;
-    const auto t = Clock::now();
+namespace {
+/// A place for a frame, for this thread to fill. Frames whose pass never came give theirs up, the oldest first. Null: every place is in use
+Input* Place(OwnState& s) {
+    const std::scoped_lock lock{s.m};
     Input* in = nullptr;
+    for (Input& i : s.inputs) if (in == nullptr && i.state == Input::State::Free) in = &i;
+    for (Input& i : s.inputs) if (i.state == Input::State::Planned && (in == nullptr || (in->state == Input::State::Planned && i.serial < in->serial))) in = &i;
+    if (in == nullptr) return ++s.no_place, nullptr;
+    s.dropped += in->state == Input::State::Planned && in->owned;
+    in->state = Input::State::Writing, in->plan = nullptr, in->why.clear(), in->serial = ++s.serial, in->frame_view = 0;
+    in->read = in->asked = in->owned = in->bypassed = in->foreign = false, in->left.clear(), in->states.clear();
+    const Mode mode = s.mode.load(std::memory_order_relaxed);
+    in->facts.frame = in->serial, in->faults = s.faults.load(std::memory_order_relaxed);
+    in->compare = (mode == Mode::Check || mode == Mode::Verify) && in->serial % s.every.load(std::memory_order_relaxed) == 0;
+    return in;
+}
+/// The record is another frame's now: no pass may find an older one under it
+void Forget(OwnState& s, u64 frame_view, const Input* but) {
+    const std::scoped_lock lock{s.m};
+    for (Input& i : s.inputs) if (&i != but && i.frame_view == frame_view && (i.state == Input::State::Planned || i.state == Input::State::Pending)) {
+        i.frame_view = 0; // (a plan still being made frees its place when it is Planned: the oldest goes first)
+        s.dropped += i.owned;
+    }
+}
+void NotTaken(const char* why) {
+    OwnState& s = S();
+    const std::scoped_lock lock{s.m};
+    ++s.not_taken[why];
+}
+/// May the game leave out what only this pass reads? The camera's list is as the cull left it, at any time before its batches
+bool Decide(Input* in, u64 cull_view) {
+    OwnState& s = S();
+    std::vector<u32>& prepare = in->rest;
+    const Mode mode = s.mode.load(std::memory_order_relaxed);
+    if ((mode != Mode::Own && mode != Mode::Verify) || (s.parts.load(std::memory_order_relaxed) & PartTake) == 0) return false;
+    if (Core::Vkb::Aa::On()) return NotTaken("anti-aliasing"), false;
+    if (s.streak.load(std::memory_order_relaxed) < render::StreakToTake) return NotTaken("not enough frames in a row"), false;
+    if (Core::TestDelay::ExtraFrames() != 0 || Core::GeometryCapture::On() || Core::C8::View::On() || Core::C8::PassOn(Core::C8::Pass::GBuffer) || Core::C8::PassOn(Core::C8::Pass::ZPass)) return NotTaken("somebody else needs the game's preparation"), false;
+    const auto t = Clock::now();
+    render::Asked a;
+    bool debug = false;
+    std::unique_lock known{s.known_m}; // (outside the guard, which leaves a fault without unwinding)
+    const bool read = Guarded([&] {
+        using NativeGuest::R;
+        debug = R<u32>(R<u64>(NativeGuest::Global(NativeGuest::App)) + 0x1f4) != 0; // (batches of the engine's debug views, for any list)
+        const u64 list = R<u64>(cull_view + 0x1b0);
+        in->listed = R<u32>(cull_view + 0x1b8);
+        a = render::Ask(s.known, in->listed, [&](u32 i) { return R<u64>(list + 16ull * i); }, [&](u32 i) { ShadowLive::PrefetchObject(R<u64>(list + 16ull * i)); }, ShadowLive::ReadSignature, prepare, in->left);
+    });
+    known.unlock();
+    render::KeepLast(prepare, in->left); // (the lighting pass asks whether the list is empty, the pass's end state comes from its last batch)
+    const char* why = !read ? "the list cannot be read" : debug ? "debug batches" : a.fresh != 0 ? "a new body" : a.changed != 0 ? "a body changed" : in->left.empty() ? "nothing to leave out" : nullptr;
+    s.take.Add(Since(t));
+    if (why != nullptr) return in->left.clear(), NotTaken(why), false;
+    ++s.taken, s.objects_left += in->left.size(), s.objects_prepared += prepare.size();
+    return true;
+}
+} // namespace
+void Look(u64 scene, u64 cull_view) {
+    OwnState& s = S();
+    s.on_scene = nullptr;
+    if (s.mode.load(std::memory_order_relaxed) == Mode::Off || !Open() || (s.parts.load(std::memory_order_relaxed) & PartRead) == 0) return;
+    Input* in = Place(s);
+    if (in == nullptr) return;
+    in->scene = scene, in->cull_view = cull_view, in->gate.store(Input::Closed, std::memory_order_relaxed);
+    in->asked = Decide(in, cull_view), in->twice = (s.parts.load(std::memory_order_relaxed) & PartTwice) != 0;
     {
         const std::scoped_lock lock{s.m};
-        for (Input& i : s.inputs) if (i.state == Input::State::Planned && i.frame_view == frame_view) in = &i; // (its pass never came)
-        for (Input& i : s.inputs) if (in == nullptr && i.state == Input::State::Free) in = &i;
-        for (Input& i : s.inputs) if (i.state == Input::State::Planned && (in == nullptr || (in->state == Input::State::Planned && in->frame_view != frame_view && i.serial < in->serial))) in = &i;
-        if (in == nullptr) { ++s.no_place; return; }
-        in->state = Input::State::Writing, in->plan = nullptr, in->serial = ++s.serial;
+        in->state = Input::State::Reading, s.to_plan.push_back(in);
     }
-    in->frame_view = frame_view, in->facts.frame = in->serial, in->faults = s.faults.load(std::memory_order_relaxed);
-    in->compare = mode == Mode::Check && in->serial % s.every.load(std::memory_order_relaxed) == 0;
+    s.wanted.notify_one(), s.on_scene = in;
+}
+bool Take(std::vector<u32>& prepare) {
+    const Input* const in = S().on_scene;
+    if (in == nullptr || !in->asked) return false;
+    return prepare = in->rest, true;
+}
+void Ready(u64 scene, u64 cull_view, u64 frame_view, bool foreign) {
+    OwnState& s = S();
+    Forget(s, frame_view, nullptr);
+    if (Input* const in = s.on_scene; in != nullptr) {
+        in->frame_view = frame_view, in->foreign = foreign;
+        in->gate.store(Input::Open, std::memory_order_release), in->gate.notify_one();
+        return;
+    }
+    if (s.mode.load(std::memory_order_relaxed) == Mode::Off || !Open()) return;
+    const auto t = Clock::now(); // (read here: TLG_GBUFFER_PARTS without 2)
+    Input* const in = Place(s);
+    if (in == nullptr) return;
+    in->frame_view = frame_view;
     std::optional<Refusal> bad;
     u32 seen = 0;
     const bool read = Guarded([&] {
@@ -680,17 +931,50 @@ void Publish(u64 scene, u64 cull_view, u64 frame_view) {
     });
     {
         const std::scoped_lock lock{s.m};
-        if (read && !bad) in->state = Input::State::Pending, s.to_plan.push_back(in), ++s.published;
-        else in->state = Input::State::Planned, in->why = read ? "the frame's facts: " + bad->detail : "the frame cannot be read";
+        if (read && !bad && !foreign) in->state = Input::State::Pending, s.to_plan.push_back(in), ++s.published;
+        else in->state = Input::State::Planned, in->why = !read ? "the frame cannot be read" : bad ? "the frame's facts: " + bad->detail : "another list's batches are in ours";
     }
     s.wanted.notify_one();
     s.publish.Add(Since(t));
 }
+bool Settle(std::vector<u32>& complete) {
+    OwnState& s = S();
+    complete.clear();
+    Input* const in = std::exchange(s.on_scene, nullptr);
+    if (in == nullptr) return false;
+    const auto t = Clock::now();
+    if (in->gate.load(std::memory_order_relaxed) == Input::Closed) in->gate.store(Input::Abandoned, std::memory_order_release), in->gate.notify_one();
+    std::unique_lock lock{s.m};
+    s.planned.wait(lock, [&] { return in->read; });
+    s.settle.Add(Since(t));
+    if (!in->asked) return false;
+    const bool refused = !in->owned;
+    if (!refused && !in->compare) return false;
+    if (refused) ++s.completed_refused, s.streak.store(0, std::memory_order_relaxed);
+    else ++s.completed_for_check;
+    in->owned = false, complete = in->left; // (nobody reads `left` again: `read` is set)
+    return true;
+}
+void NoteCompletion(u64 ns) { S().complete.Add(ns); }
+namespace {
+/// A frame the game cannot draw any more and whose plan cannot be used: planned again from its own facts, for the targets and clusters there are now
+std::string Again(Input& in) {
+    OwnState& s = S();
+    const auto t = Clock::now();
+    if (!Guarded([&] { ReadClustersAgain(in.facts); })) return "the clusters cannot be read";
+    Mirror fresh; // (the planner's own scene is at a later frame by now)
+    auto plan = std::make_shared<Planned>();
+    std::string why = MakePlan(in.facts, fresh, *s.programs.Now(), s.targets.width, s.targets.height, nullptr, 0, *plan);
+    if (why.empty()) why = MakeDrawJob(plan, true);
+    if (why.empty()) in.plan = std::move(plan);
+    s.again.Add(Since(t));
+    return why;
+}
+} // namespace
 bool Begin(u64 rd, u64 frame_view) {
     OwnState& s = S();
     Release(), s.comparing = false, s.ready = nullptr;
     const Mode mode = s.mode.load(std::memory_order_relaxed);
-    if (mode == Mode::Off || !Open()) return false;
     const auto t = Clock::now();
     {
         std::unique_lock lock{s.m};
@@ -703,32 +987,59 @@ bool Begin(u64 rd, u64 frame_view) {
         }
         if (s.current != nullptr) s.current->state = Input::State::Taken;
     }
-    std::string why = FindTargets(rd, s.targets);
+    const bool must = s.current != nullptr && s.current->owned; // (whatever the mode is by now: the game has not prepared the frame)
+    if (!must && (mode == Mode::Off || !Open())) {
+        Release();
+        if (Open() && s.off_frames++ % 4 == 0) Core::Vkb::Graphics::FlushBatch(), StartGameTime(GameDepth); // (the game's own pass is timed here too, or there is nothing to compare with)
+        return false;
+    }
+    const auto targets_from = Clock::now();
+    const std::string no_targets = FindTargets(rd, s.targets);
+    s.begin_targets.Add(Since(targets_from));
+    std::string why = no_targets;
     if (why.empty()) {
         const std::scoped_lock lock{s.m};
         s.width = s.targets.width, s.height = s.targets.height;
     }
+    if (why.empty() && Core::Vkb::Aa::Running()) {
+        if (must) ++s.unshifted; // (it was switched on behind Take: one frame without its offset, not one without its geometry)
+        else why = "anti-aliasing shifts the pass below a texel, which ours does not do yet";
+    }
     if (why.empty() && s.current == nullptr) why = "the frame was not published";
     if (why.empty()) why = s.current->why;
+    const bool planned = s.current != nullptr && s.current->why.empty(); // (a plan refused for a body says nothing against the others: that body is not known, so no frame with it is taken)
+    if (why.empty() && must && (s.faults.load(std::memory_order_relaxed) & fault::Late) != 0) why = "a fault was asked for";
     if (why.empty() && (s.current->plan->targets.width != s.targets.width || s.current->plan->targets.height != s.targets.height)) why = "planned for targets of another size";
-    if (why.empty()) why = FindSamplers(rd, s.samplers_depth, s.samplers_colour);
-    const bool compare = mode == Mode::Check && why.empty() && s.current->compare;
-    if (why.empty() && mode == Mode::Own) {
+    const auto samplers_from = Clock::now();
+    if (no_targets.empty() && (why.empty() || must)) {
+        const std::string no = FindSamplers(rd, s.samplers_depth, s.samplers_colour);
+        s.begin_samplers.Add(Since(samplers_from));
+        if (why.empty() && !must) why = no; // (must: what could be made, and the last pass's for the rest)
+    }
+    const bool compare = !must && (mode == Mode::Check || mode == Mode::Verify) && why.empty() && s.current->compare;
+    const bool own = must || ((mode == Mode::Own || mode == Mode::Verify) && !compare);
+    if (why.empty() && own) {
         const auto r = Clock::now();
         why = StepRings(*s.current->plan), s.rings.Add(Since(r));
-        if (why.empty()) why = MakeDrawJob(s.current->plan);
+        if (why.empty()) why = MakeDrawJob(s.current->plan, must);
+    }
+    if (must && !why.empty() && no_targets.empty()) {
+        const std::string first = why;
+        why = Again(*s.current);
+        const std::scoped_lock lock{s.m};
+        ++s.late[why.empty() ? first : first + "; then: " + why];
     }
     if (compare) {
         for (Copies* c : {&CT().cleared, &CT().work}) if (const char* no = c->Make(s.targets); no != nullptr) why = no;
     }
-    if (!why.empty()) Refuse(why);
+    if (!why.empty()) Refuse(why), s.lost_frames += must;
+    if (!why.empty() && (must || planned)) s.streak.store(0, std::memory_order_relaxed);
     s.comparing = compare && why.empty();
-    const bool ours = mode == Mode::Own && why.empty();
+    const bool ours = own && why.empty();
     if (s.comparing) {
         Core::Vkb::Graphics::FlushBatch(); // (what is drawn so far goes into the stream first)
-        const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue};
-        auto job = std::make_unique<StartJob>();
-        job->from = s.targets, job->depth = true, job->work = VStream::Work::Other;
+        auto job = MakeJob<StartJob>(VStream::Work::Other);
+        job->from = s.targets, job->depth = true;
         VStream::Enqueue(std::move(job));
     }
     if (!ours) {
@@ -744,9 +1055,8 @@ void BeforeColour() {
     StopGameTime();
     if (s.comparing) {
         Core::Vkb::Graphics::FlushBatch();
-        const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue};
-        auto job = std::make_unique<StartJob>();
-        job->from = s.targets, job->depth = false, job->work = VStream::Work::Other;
+        auto job = MakeJob<StartJob>(VStream::Work::Other);
+        job->from = s.targets, job->depth = false;
         VStream::Enqueue(std::move(job));
     }
     StartGameTime(GameColour);
@@ -760,17 +1070,26 @@ void After() {
     std::string why = StepRings(*s.current->plan);
     if (why.empty()) why = MakeCompareJob(*s.current);
     if (!why.empty()) ++s.not_comparable, Refuse("not compared: " + why);
+    else ++s.streak;
     Release();
+}
+void NotePart(Part part, u64 ns) { S().scene[static_cast<u32>(part)].Add(ns); }
+void NoteState(u64 rd, bool ours) {
+    static const char* const to = std::getenv("TLG_GBUFFER_STATE");
+    static u32 n = 0;
+    if (to == nullptr || S().mode.load(std::memory_order_relaxed) == Mode::Off || ++n % 16 != 0) return;
+    static auto* out = new std::ofstream{to, std::ios::binary}; // (records: ours as u64, the context's address, 0x13100 bytes)
+    std::vector<char> bytes(0x13100);
+    u64 head[2]{ours, 0};
+    if (!Guarded([&] { head[1] = NativeGuest::R<u64>(rd + 0x2d8), std::memcpy(bytes.data(), reinterpret_cast<const void*>(head[1]), bytes.size()); })) return;
+    out->write(reinterpret_cast<const char*>(head), sizeof head), out->write(bytes.data(), static_cast<std::streamsize>(bytes.size())), out->flush();
 }
 Counted Draw() {
     OwnState& s = S();
     const Counted c{s.current->plan->draws, s.current->plan->triangles};
     Core::Vkb::Graphics::FlushBatch();
-    {
-        const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue};
-        VStream::Enqueue(std::move(s.ready));
-    }
-    ++s.drawn;
+    VStream::Enqueue(std::move(s.ready));
+    ++s.drawn, ++s.streak;
     Release();
     return c;
 }

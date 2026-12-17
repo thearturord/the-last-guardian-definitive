@@ -28,6 +28,7 @@ struct Bindings {
     std::function<BufferBinding(u32)> block; ///< the pass's constant block
     std::function<std::optional<ImageBinding>(const Key&)> image; ///< sampled views and targets
     std::function<vk::Sampler(u32)> sampler;
+    std::function<void(vk::CommandBuffer, u64 program, u32 indices)> behind_draw{}; ///< measuring only
 };
 class Gpu {
 public:

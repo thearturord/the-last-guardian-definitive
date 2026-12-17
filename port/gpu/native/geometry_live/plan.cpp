@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "geometry_live/plan.h"
 #include <algorithm>
+#include <chrono>
 
 namespace geometry::live {
 namespace {
@@ -29,9 +30,10 @@ std::string Finish(Passes&& p, const ResourceTable& table, Pair& out) {
     std::string why = Finish(std::move(p.depth), table, 1, out[0]);
     return why.empty() ? Finish(std::move(p.colour), table, 2, out[1]) : why;
 }
-void Wrong(Passes& p, u32 faults) {
-    if ((faults & fault::NearestDraw) != 0 && !p.colour.packets.empty()) p.colour.packets.erase(p.colour.packets.begin());
-    if ((faults & fault::Stencil) != 0 && !p.colour.packets.empty()) p.colour.packets.front().raster.stencil_reference ^= 0x40;
+void Wrong(Passes& p, u32 faults) { // (the draws of every eighth body: a single one may lie behind others, and then nothing would show; by body, so that it is the same in any order)
+    const auto chosen = [](const Packet& x) { return x.instance.index % 8 == 4; };
+    if ((faults & fault::Draws) != 0) std::erase_if(p.colour.packets, chosen);
+    if ((faults & fault::Stencil) != 0) for (Packet& x : p.colour.packets) if (chosen(x)) x.raster.stencil_reference ^= 0x40;
 }
 std::vector<Planned::Material> MaterialsOf(const Pair& pair, const Scene& scene, const Shelf& shelf) {
     std::vector<Planned::Material> all;
@@ -60,8 +62,15 @@ std::vector<Planned::Material> MaterialsOf(const Pair& pair, const Scene& scene,
 Catalogue Shelf::Numbers() const {
     return {[this](const ProgramName& p, bool instanced, bool coloured) { const auto it = numbers.find({p, instanced, coloured}); return it != numbers.end() ? it->second : NoProgram; }, edition};
 }
-std::string MakePlan(const Facts& f, Mirror& mirror, const Shelf& shelf, u32 width, u32 height, const std::vector<u64>* engine_order, u32 faults, Planned& out) {
+std::string MakePlan(const Facts& f, Mirror& mirror, const Shelf& shelf, u32 width, u32 height, const std::vector<u64>* engine_order, u32 faults, Planned& out, PlanTimes* times) {
+    auto since = std::chrono::steady_clock::now();
+    const auto spent = [&](std::atomic<u64> PlanTimes::* part) {
+        const auto now = std::chrono::steady_clock::now();
+        if (times != nullptr) (times->*part).fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - since).count()), std::memory_order_relaxed);
+        since = now;
+    };
     if (const auto bad = mirror.Sync(f, shelf.Numbers(), width, height)) return Text(*bad);
+    spent(&PlanTimes::sync);
     const Scene& scene = mirror.Get();
     Camera camera = f.camera;
     if ((faults & fault::PreviousCamera) != 0) camera.previous_clip[12] += 0.01f;
@@ -69,10 +78,12 @@ std::string MakePlan(const Facts& f, Mirror& mirror, const Shelf& shelf, u32 wid
     auto selected = Select(scene.frame, camera, 0);
     if (!ok(selected)) return Text(std::get<Refusal>(selected));
     Selection& selection = std::get<Selection>(selected);
+    spent(&PlanTimes::select);
     auto planned = Plan(scene.frame, camera, selection, shelf.records, scene.targets);
     if (!ok(planned)) return Text(std::get<Refusal>(planned));
     Passes& passes = std::get<Passes>(planned);
     Wrong(passes, faults);
+    spent(&PlanTimes::plan);
     out.stamp = scene.frame.Stamp(), out.targets = scene.targets, out.edits = mirror.Last(), out.clusters = f.clusters;
     out.bodies = static_cast<u32>(f.bodies.size()), out.seen = static_cast<u32>(selection.bodies.size()), out.elsewhere = passes.elsewhere;
     for (const Pass* p : {&passes.depth, &passes.colour}) {
@@ -81,6 +92,7 @@ std::string MakePlan(const Facts& f, Mirror& mirror, const Shelf& shelf, u32 wid
     }
     for (const auto& [id, c] : f.clusters) if (const auto* r = mirror.RingOf(id); r != nullptr) out.rings[id] = *r;
     if (const std::string why = Finish(std::move(passes), scene.table, out.ours); !why.empty()) return why;
+    spent(&PlanTimes::finish);
 
     for (const bool images : {false, true}) for (const Drawn& d : out.ours) {
         if (d.schedule == nullptr) continue;
@@ -93,6 +105,8 @@ std::string MakePlan(const Facts& f, Mirror& mirror, const Shelf& shelf, u32 wid
             out.used.at[u.resource.index] = static_cast<u32>(out.used.buffers.size() + out.used.images.size());
         }
     }
+    for (const Drawn& d : out.ours) if (d.schedule != nullptr) for (const Use& u : d.schedule->uses) if (u.stage == Stage::Vertex) out.streams.insert(u.resource);
+    spent(&PlanTimes::names);
     if (engine_order == nullptr) return {};
     out.materials[0] = MaterialsOf(out.ours, scene, shelf);
     std::unordered_map<u64, std::size_t> place;

@@ -36,7 +36,13 @@ enum Type : u8 {
     Chunk,        ///< C4: a part of a submission went to the queue: a: value, b: part index, c: 1 when it is the last part (carries the signal)
     Proposal,     ///< C5a: the scheduler proposed a unit ahead of an unready predecessor: a: its value, b: the predecessor's value, c: 1 issued, 0 held (why in /coord)
     Route,        ///< C5b: a unit went to the compute queue: a: its value, b: the compute timeline value it signals
-    Join,         ///< C5b: the graphics queue waits for the compute queue: a: the graphics value that waits, b: the compute value
+    Join,    ///< C5b: the graphics queue waits for the compute queue: a: the graphics value that waits, b: the compute value
+    // exp-shadow-scene. Use: bit 63 of b a write, bit 62 an image (the end of a whole range has bit 63 set by itself)
+    Task,         ///< id: which piece of the native passes' CPU work (shadow_live/own.cpp, geometry_live/own.cpp: the meters' numbers), a: how long it took until now, ns
+    Native,       ///< id: the job being recorded is a native pass; a: 1 the shadow slot, 2 the G-buffer
+    Checked,      ///< id: the barrier rule decided (Hazard): a: waited for | serves << 8 (kinds; 0: no barrier) | the command's kind << 16 | lantern << 24 | begin of a command buffer << 25; b: how many of the
+                  ///< Use events before it, on this thread, are its command's; c: the program. The barrier is in front of that command
+    Input,        ///< id: a dispatch; a: which of its buffers it only reads, b: a hash of the bytes (0: the CPU cannot see them, or too many), c: how many (native_gpu_costs.h)
 };
 
 extern std::atomic<bool> g_armed;

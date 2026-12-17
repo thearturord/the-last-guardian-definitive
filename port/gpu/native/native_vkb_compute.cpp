@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "native/native_gpu_costs.h"
 #include "native/native_vkb_aa.h"
 #include "native/native_vkb_shader_dump.h"
 #include "native/scene_replay/tap.h"
@@ -1428,10 +1429,18 @@ bool Submit(const Decoded& d, Variant& v) {
         }
     }
     const auto tap_queued = tap.queued;
+    std::vector<std::array<u32, 2>> inputs; // (GPU costs armed: which buffers it only reads, and how many bytes of each are the program's)
+    if (Core::Vkb::GpuCosts::Level() != 0) [[unlikely]] {
+        for (u32 i = 0; i < buffer_infos.size() && i < v.info->buffers.size() && i < guest_of.size(); ++i) {
+            if (!v.info->buffers[i].is_written) {
+                inputs.push_back({i, static_cast<u32>(std::min<u64>(guest_of[i].second, ~0u))});
+            }
+        }
+    }
     Stream::DeferDeclared(Stream::Work::Dispatch, std::move(declared), [tap = std::move(tap.copy), aa_jitter, aa_cut, fg_camera = std::move(fg_camera), dump_views = std::move(dump_views), dump_buffers, uses = std::move(uses), gds_inits = std::move(gds_inits), buffer_infos = std::move(buffer_infos), image_infos = std::move(image_infos),
                                            sampler_infos = std::move(sampler_infos), image_types = std::move(image_types), pipeline = v.pipeline, layout = v.pipeline_layout, push,
                                            args_buffer, args_offset, x, y, z, sid = Rd<u64>(shader, 0x10), hash = v.info->pgm_hash,
-                                           stageable = std::move(stageable), lantern, job_async = v.async](vk::CommandBuffer cmd) mutable {
+                                           stageable = std::move(stageable), lantern, job_async = v.async, inputs = std::move(inputs)](vk::CommandBuffer cmd) mutable {
         // the async context's append / consume counters that start at a value: our GDS gets it in front of the dispatch (the engine's DMA packet on the console)
         for (const auto& [offset, init] : gds_inits) {
             Stream::Hazard(cmd, {Stream::BufferUse(Stream::GdsBuffer(), offset, 4, true)}, Stream::Agent::Transfer);
@@ -1445,7 +1454,9 @@ bool Submit(const Decoded& d, Variant& v) {
             Stream::SetHazardTag(hash);
             Stream::SetLanternFootprint(lantern.known || Stream::IsLanternShader(hash) ? &lantern : nullptr);
             Stream::SetJobAsync(job_async);
-            Stream::Hazard(cmd, std::span<const Stream::Use>{uses.data(), uses.size()});
+            // (one dispatch and nothing else follows, except where native AA, a capture or a dump adds work of its own)
+            const bool only_a_dispatch = hash != Core::Vkb::Aa::CombineCs && !tap && dump_views.empty() && !dump_buffers;
+            Stream::Hazard(cmd, std::span<const Stream::Use>{uses.data(), uses.size()}, only_a_dispatch ? Stream::Agent::Compute : Stream::Agent::Current);
             Stream::SetJobAsync(false);
             Stream::SetLanternFootprint(nullptr);
         }
@@ -1492,6 +1503,13 @@ bool Submit(const Decoded& d, Variant& v) {
         if (stamp != ~0u && Stream::Stamp(cmd) == stamp + 1) {
             std::scoped_lock timed_lock{timed_mutex};
             frame_timed.push_back({Stream::Generation(), sid, hash, stamp, x, y, z, args_buffer ? true : false});
+            if (Stream::Costing() != 0) [[unlikely]] {
+                Stream::CostLabel(Core::Vkb::GpuCosts::Dispatch, hash, args_buffer ? 0 : u64{x} | u64{y} << 20 | u64{z} << 40, static_cast<u32>(sid));
+                for (const auto& [i, bytes] : inputs) {
+                    const vk::DeviceSize at = buffer_infos[i].offset + push.buf_offsets[i];
+                    Core::Vkb::GpuCosts::NoteInput(i, bytes <= 16384 ? Stream::HostBytes(buffer_infos[i].buffer, at, bytes) : nullptr, bytes);
+                }
+            }
         }
     });
     if (tap_queued) [[unlikely]] {

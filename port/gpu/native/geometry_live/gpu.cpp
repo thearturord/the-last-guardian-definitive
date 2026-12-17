@@ -88,6 +88,7 @@ u32 Gpu::Encode(vk::CommandBuffer cb, std::span<const Command> unit, const Bindi
     const std::shared_lock lock{m_};
     u32 left_out = 0;
     const Made* program = nullptr;
+    u32 number = 0;
     const cmd::Buffers* buffers = nullptr;
     const cmd::Images* images = nullptr;
     Push push{};
@@ -150,7 +151,7 @@ u32 Gpu::Encode(vk::CommandBuffer cb, std::span<const Command> unit, const Bindi
             cb.setStencilCompareMask(vk::StencilFaceFlagBits::eFrontAndBack, 0xff);
         } else if (const auto* x = std::get_if<cmd::Program>(&c)) {
             const auto it = programs_.find(x->program);
-            program = it != programs_.end() ? &it->second : nullptr;
+            program = it != programs_.end() ? &it->second : nullptr, number = x->program;
             if (program != nullptr) cb.bindPipeline(vk::PipelineBindPoint::eGraphics, program->pipeline);
             buffers = nullptr, images = nullptr, dirty = true;
         } else if (const auto* x = std::get_if<cmd::Raster>(&c)) {
@@ -165,10 +166,12 @@ u32 Gpu::Encode(vk::CommandBuffer cb, std::span<const Command> unit, const Bindi
         } else if (const auto* x = std::get_if<cmd::Draw>(&c)) {
             if (flush() && indexed) cb.drawIndexed(x->count, 1, x->first, 0, 0);
             else ++left_out;
+            if (b.behind_draw) b.behind_draw(cb, number, x->count);
         } else if (const auto* x = std::get_if<cmd::DrawIndirect>(&c)) {
             const auto a = b.buffer(x->args);
             if (a && a->buffer && flush() && indexed) cb.drawIndexedIndirect(a->buffer, a->offset + x->offset, 1, IndirectBytes);
             else ++left_out;
+            if (b.behind_draw) b.behind_draw(cb, number, 0);
         } else if (std::holds_alternative<cmd::End>(c)) cb.endRendering();
     }
     return left_out;

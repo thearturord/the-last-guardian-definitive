@@ -12,6 +12,7 @@
 #endif
 
 #include "common/logging/log.h"
+#include "native/native_vkb_stream.h"
 #include "native/shadps4/video_core/renderer_vulkan/vk_host_import.h"
 #include "native/shadps4/video_core/renderer_vulkan/vk_instance.h"
 
@@ -355,12 +356,14 @@ HostImport::~HostImport() {
 bool HostImport::BindPoolChunk(u32 index, Chunk& chunk, u64 begin, vk::DeviceMemory memory) {
     const auto device = instance.GetDevice();
     const vk::ExternalMemoryBufferCreateInfo external_info{.handleTypes = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT};
-    auto buffer = device.createBuffer(vk::BufferCreateInfo{
+    vk::BufferCreateInfo buffer_info{
         .pNext = &external_info,
         .size = chunk.bytes,
         .usage = vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst | vk::BufferUsageFlagBits::eIndirectBuffer,
         .sharingMode = vk::SharingMode::eExclusive,
-    });
+    };
+    instance.ShareBuffer(static_cast<VkBufferCreateInfo&>(buffer_info));
+    auto buffer = device.createBuffer(buffer_info);
     if (buffer.result != vk::Result::eSuccess) {
         LOG_ERROR(Render_Vulkan, "in place buffers: pool chunk {}: buffer creation failed ({})", index, vk::to_string(buffer.result));
         return false;
@@ -377,6 +380,7 @@ bool HostImport::BindPoolChunk(u32 index, Chunk& chunk, u64 begin, vk::DeviceMem
         device.destroyBuffer(buffer.value);
         return false;
     }
+    Core::Vkb::Stream::NoteWindow(buffer.value, reinterpret_cast<u64>(static_cast<VkDeviceMemory>(memory)), begin, chunk.bytes); // (the chunks overlap)
     chunk.buffer = buffer.value; // chunk.memory stays null: the pool's (and the arena's) memory lives for the whole run
     imported_bytes.fetch_add(chunk.bytes, std::memory_order_relaxed);
     imported_chunks.fetch_add(1, std::memory_order_relaxed);
@@ -408,12 +412,13 @@ bool HostImport::ImportChunk(u32 index, Chunk& chunk, u8* backing_base, u64 sect
     const vk::ExternalMemoryBufferCreateInfo external_info{
         .handleTypes = vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT,
     };
-    const vk::BufferCreateInfo buffer_info{
+    vk::BufferCreateInfo buffer_info{
         .pNext = &external_info,
         .size = chunk.bytes,
         .usage = vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst | vk::BufferUsageFlagBits::eIndirectBuffer,
         .sharingMode = vk::SharingMode::eExclusive,
     };
+    instance.ShareBuffer(static_cast<VkBufferCreateInfo&>(buffer_info));
     auto buffer = device.createBuffer(buffer_info);
     if (buffer.result != vk::Result::eSuccess) {
         LOG_ERROR(Render_Vulkan, "in place buffers: chunk {}: buffer creation failed ({})", index, vk::to_string(buffer.result));
@@ -454,6 +459,7 @@ bool HostImport::ImportChunk(u32 index, Chunk& chunk, u8* backing_base, u64 sect
         device.freeMemory(memory.value);
         return false;
     }
+    Core::Vkb::Stream::NoteWindow(buffer.value, reinterpret_cast<u64>(backing_base), begin, chunk.bytes); // (the chunks overlap)
     chunk.buffer = buffer.value;
     chunk.memory = memory.value;
     imported_bytes.fetch_add(chunk.bytes, std::memory_order_relaxed);

@@ -121,6 +121,8 @@ struct Job {
     u8 g0_class{0xff}; ///< G0 census (TLG_G0_CENSUS=1): the pass class of the draw it was made for (0xff: none)
     u32 coord_id{0};   ///< COORD-1212 trace (armed /coord_trace): the job's id (0: not traced)
     bool no_prerecord{false}; ///< COORD-1212 C3: never recorded ahead of its release (its recording reads the submission's timeline value: readbacks, AA, dumps)
+    bool order_only{false};   ///< exp-shadow-scene: no_prerecord by policy alone: its recording does not read that value and nobody waits for it by it
+    u8 native{};              ///< exp-shadow-scene: a native pass (1 the shadow slot, 2 the G-buffer): its inputs are its own from the moment it is made
     bool token{false};        ///< COORD-1212 C3: a held job's stand-in whose real job is recorded ahead (resolver internal)
     bool c8_guard{false};     ///< C8 rev3 r3g5 H1: enqueued inside a guarded unit (View::NoGuestReadScope): its Prepare / Run count guest reads (Reads::JobScope)
     u32 coord_frame{0};       ///< COORD-1212-bazzite C4: the frame (flips so far) it was made in; with queue, its batch and coord_index its stable identity
@@ -350,6 +352,17 @@ bool Hazard(vk::CommandBuffer cmd, std::span<const Use> uses, Agent agent = Agen
 /// exp-shadow-scene S9: `seen(handle)` is called on the recording thread for every declared write to one of these buffers or images (`handles` sorted). The check
 /// behind the announcements of ContentFacts: a write that was not announced must not stay unseen. Empty: off. One watcher.
 void WatchWrites(std::vector<u64> handles, void (*seen)(u64 handle));
+// ---- exp-shadow-scene: the query lane (TLG_QUERY_LANE=1 at start; render_core/side_lane.h). The game's submits of its asynchronous compute queue 1 (the physics queries)
+// go to a compute queue of their own and wait only for submissions that touched their memory
+/// `buffer` shows `bytes` bytes of `memory` from `base` on: said when it is made (two windows can show the same bytes)
+void NoteWindow(vk::Buffer buffer, u64 memory, u64 base, u64 bytes);
+/// (inside a job's Run) it found nothing to do and recorded nothing: it needs no declaration
+void RecordedNothing();
+/// `value` is a submission on the lane: waits until it is done there (and not for the graphics queue's work before it) and returns true. False at once: it is not
+bool WaitLane(u64 value);
+[[nodiscard]] bool OnLane(u64 value);
+/// The lane's newest submission, for GPU work that is submitted beside the stream (the upload batches): it waits for it. False: there is none, or it is done
+[[nodiscard]] bool LaneStillRuns(vk::Semaphore& semaphore, u64& value);
 /// R5 census TLG_VKB_HAZARD_LOG=1: the shader hash the next Hazard calls belong to (recording thread), for log/vkb_hazards.txt
 void SetHazardTag(u64 tag);
 /// census (TLG_VKB_OVERLAP_CENSUS=1): the job being recorded is a dispatch of the engine's async compute context
@@ -414,8 +427,15 @@ u64 RecordingValue();
 [[nodiscard]] bool PrerecordOn();
 u64 RecordingValueOrTicket();
 [[nodiscard]] u64 ResolveValue(u64 value);
-/// The next job this thread enqueues is never recorded ahead (its recording reads the exact timeline value)
-void NoPrerecordNext();
+/// The calling engine thread does not wait (Drain) until everything it made is on the queue: `then` runs right behind that work and in front of any later submission, on the
+/// thread that submits. False: not possible on this path, the caller waits as before. WaitInTurn: until every `then` asked for has run (for who reads what Drain guaranteed)
+[[nodiscard]] bool InTurn(std::function<void()> then);
+void WaitInTurn();
+/// From a job's recording: `then(value)` with the timeline value the recording goes out with: now when it is known, otherwise (recorded ahead) after the release and
+/// before anything of it is submitted. For records that say when a copy is there: until then they say it is not
+void WhenValue(std::function<void(u64)> then);
+/// The next job this thread enqueues is never recorded ahead (its recording reads the exact timeline value; false: it does not, only its place is kept)
+void NoPrerecordNext(bool reads_value = true);
 /// Waits until the GPU has passed `value`
 void Wait(u64 value);
 
@@ -496,6 +516,12 @@ constexpr u64 HostCacheBytes = 2048ull << 20;
 
 /// GPU timestamps (diagnostic): a timestamp written into `cmd` (the recording's, lock held), its index in the current command buffer, or ~0u when there is no room
 u32 Stamp(vk::CommandBuffer cmd);
+/// exp-shadow-scene (native_gpu_costs.h): the armed level of the current command buffer (0: none), a timestamp that says what ran up to it, and the same said of the last one
+[[nodiscard]] u32 Costing();
+void CostStamp(vk::CommandBuffer cmd, u8 what, u64 a, u64 b = 0, u32 count = 0);
+void CostLabel(u8 what, u64 a, u64 b = 0, u32 count = 0);
+/// The bytes under a buffer range when the CPU can see them, else null
+[[nodiscard]] const u8* HostBytes(vk::Buffer buffer, u64 offset, u64 size);
 /// R5: one timestamp at each submission's start and end only (the default); TLG_VKB_STAMPS=1 adds the per-kind, per-pass and per-dispatch ones
 bool StampsLean();
 /// The current command buffer's generation (lock held: the recording's)

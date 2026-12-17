@@ -50,6 +50,80 @@ std::optional<Refusal> MarkSeen(Facts& f, u32& seen) {
     return std::nullopt;
 }
 
+namespace {
+struct Mixer {
+    u64 h{0x9e3779b97f4a7c15ull};
+    void operator()(u64 x) { h = (h ^ x) * 0xff51afd7ed558ccdull, h ^= h >> 32; }
+    template <class All>
+    void There(const All& all) { ///< which of them are there
+        u64 bits = 1;
+        for (const auto& x : all) {
+            bool there;
+            if constexpr (std::is_integral_v<std::remove_cvref_t<decltype(x)>>) there = x != 0;
+            else there = x.address != 0 && x.bytes != 0;
+            if (bits >> 63 != 0) (*this)(bits), bits = 1;
+            bits = bits << 1 | there;
+        }
+        (*this)(bits);
+    }
+};
+} // namespace
+u64 ShapeOf(const SurfaceFact& s) {
+    Mixer m;
+    const SurfaceRec& v = s.values;
+    m(u64{v.code} << 32 | v.sub), m(u64{v.flags} << 8 | u64{v.has_set} << 4 | v.set_stages), m(u64{v.constants.size()} << 32 | v.second.size());
+    m.There(s.textures), m.There(s.more), m.There(s.set), m.There(s.vertex_textures), m.There(s.extra);
+    return m.h;
+}
+Standing StandingOf(const BodyFact& b, const Facts& f) {
+    const ObjectFact& o = b.object;
+    Standing out;
+    Mixer m;
+    const bool there = o.component && o.state_low != 0, plain = (o.flags & 0x101020) == 0;
+    m(u64{there} | u64{plain} << 1 | u64{o.source} << 2 | u64{o.material_override} << 3 | u64{o.detail_lists} << 4 | u64{o.group != 0} << 5 | u64{o.path == 1} << 6);
+    const auto buffers = [](const ModelFact& x) { return std::array{x.vertices, x.indices}; };
+    if (const auto it = f.models.find(o.model); it != f.models.end()) m(it->second.render_data), m.There(buffers(it->second)), m.There(it->second.streams);
+    if (const auto it = b.previous_pose != 0 ? f.models.find(b.previous_pose) : f.models.end(); it != f.models.end()) m.There(std::array{it->second.vertices});
+    if (const auto it = o.group != 0 ? f.clusters.find(o.group) : f.clusters.end(); it != f.clusters.end()) {
+        const ClusterFact& c = it->second;
+        m(u64{c.instances == 0} | u64{c.parameters.size()} << 1), m.There(std::array{c.kept, c.records, c.previous_records, c.args}), m.There(c.views);
+    }
+    u32 solid = 0;
+    bool others = false;
+    for (std::size_t i = 0; i < o.sections.size(); ++i) {
+        const auto it = f.surfaces.find(o.sections[i].material);
+        if (it == f.surfaces.end()) { m(0), others = true; continue; }
+        const SectionExtra p = i < b.programs.size() ? b.programs[i] : SectionExtra{};
+        m(it->second.shape), m(u64{p.colour.vertex} << 32 | p.colour.pixel), m(u64{p.depth.vertex} << 32 | p.depth.pixel);
+        const Layer layer = LayerOf(it->second.values);
+        solid += layer == Layer::Solid, others = others || (layer != Layer::Solid && layer != Layer::Never) || (it->second.values.flags & 0x800) != 0; // (0x800: left out in some views by the engine's batches)
+    }
+    out.shape = m.h;
+    out.ours = there && plain && !o.source && !o.material_override && !o.detail_lists && o.group == 0 && solid != 0 && !others;
+    return out;
+}
+
+Moved Compare(const Facts& a, const Facts& b) {
+    Moved m;
+    if (a.bodies.size() != b.bodies.size()) return m.heads = 1, m;
+    for (std::size_t i = 0; i < a.bodies.size(); ++i) {
+        const BodyFact &x = a.bodies[i], &y = b.bodies[i];
+        m.heads += x.object.id != y.object.id || x.object.detailed != y.object.detailed || x.object.model != y.object.model || x.object.path != y.object.path || !SamePlaced(x.object, y.object);
+        if (!x.object.detailed || !y.object.detailed) continue;
+        m.sections += !SameSections(x.object, y.object), m.worlds += !SameDrawn(x, y), m.poses += x.previous_pose != y.previous_pose, m.programs += x.programs != y.programs;
+    }
+    m.models = a.models != b.models;
+    for (const auto& [id, s] : a.surfaces) {
+        const auto it = b.surfaces.find(id);
+        if (it == b.surfaces.end()) { ++m.surfaces; continue; }
+        SurfaceFact other = it->second;
+        const bool bytes = other.values.constants != s.values.constants || other.values.second != s.values.second || !Bits(other.values.parameters, s.values.parameters);
+        other.values.constants = s.values.constants, other.values.second = s.values.second, other.values.parameters = s.values.parameters;
+        m.constants += bytes, m.surfaces += !Same(other, s);
+    }
+    return m.surfaces += a.surfaces.size() != b.surfaces.size(), m;
+}
+
 std::optional<Refusal> Mirror::Sync(const Facts& f, const Catalogue& programs, u32 width, u32 height) {
     edits_ = {};
     if (f.list_owner && *f.list_owner > 1) return Refusal{Code::UnprovenFeature, {}, "a view whose batches are not split by surface"};

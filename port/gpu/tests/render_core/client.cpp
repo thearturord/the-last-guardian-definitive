@@ -1,20 +1,27 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // A second client of render_core, made up: a geometry pass into a color and a depth image, and a compute pass that lights it into a third. It has its own record
 // type, commands and rules, and links without the shadow code (build.sh). What it proves: a new pass needs no infrastructure of its own.
+#include <string>
+#include <functional>
+#include <atomic>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <memory>
 #include <thread>
+#include "render_core/hazards.h"
 #include "render_core/content.h"
 #include "render_core/cull.h"
 #include "render_core/graph.h"
+#include "render_core/release.h"
 #include "render_core/image_diff.h"
 #include "render_core/record.h"
+#include "render_core/side_lane.h"
 #include "render_core/scene.h"
 
 using namespace render;
 namespace {
-int g_checks = 0, g_failed = 0;
+std::atomic<int> g_checks = 0, g_failed = 0;
 #define CHECK(c) do { ++g_checks; if (!(c)) { ++g_failed; std::printf("FAIL line %d: %s\n", __LINE__, #c); } } while (0)
 
 // ----- the client: its own record, its own refusal, its own commands
@@ -297,10 +304,352 @@ void Retained() {
 }
 } // namespace
 
+/// Units cut behind a release: the first is short, each one at least as long as the one before, nothing is lost, reordered or cut after the release is through
+void Release() {
+    const auto units = [](const std::vector<u32>& jobs, u32 first, u32 usual, std::size_t released, u32 open) {
+        ReleaseCuts cuts;
+        std::vector<u32> out;
+        cuts.Released(first, usual);
+        for (std::size_t i = 0; i < jobs.size(); ++i) {
+            if (i == released) cuts.Through();
+            open += jobs[i];
+            if (open >= usual || cuts.Cut(open)) out.push_back(open), open = 0;
+        }
+        out.push_back(open);
+        return out;
+    };
+    const std::vector<u32> ones(1000, 1);
+    CHECK((units(ones, 0, 512, 1000, 0) == std::vector<u32>{512, 488}));                     // off: the usual rule alone
+    CHECK((units(ones, 32, 512, 1000, 0) == std::vector<u32>{32, 64, 128, 256, 512, 8}));
+    CHECK((units(ones, 600, 512, 1000, 0) == std::vector<u32>{512, 488}));                   // no shorter than usual: off
+    CHECK((units(ones, 512, 512, 1000, 0) == std::vector<u32>{512, 488}));
+    CHECK((units(ones, 32, 512, 40, 0) == std::vector<u32>{32, 512, 456}));                  // what comes after the release is not cut early
+    CHECK((units(ones, 32, 512, 1000, 31) == std::vector<u32>{32, 64, 128, 256, 512, 39}));  // (older work in the open unit counts: it is recorded first too)
+    CHECK((units({1, 1, 125, 1, 1}, 2, 512, 5, 0) == std::vector<u32>{2, 125, 2}));          // a heavy job ends its unit, not the one before it
+    CHECK((units({}, 32, 512, 0, 0) == std::vector<u32>{0}));
+    u32 seed = 7;
+    for (u32 round = 0; round < 2000; ++round) {
+        const auto next = [&](u32 n) { return (seed = seed * 1664525u + 1013904223u) >> 8 & (n - 1); };
+        std::vector<u32> jobs(next(512));
+        u32 total = 0;
+        for (u32& j : jobs) j = next(8) == 0 ? 1 + next(256) : 1, total += j;
+        const u32 first = next(128), usual = 64u << next(4);
+        const auto with = units(jobs, first, usual, jobs.size(), 0), without = units(jobs, 0, usual, jobs.size(), 0);
+        u32 sum = 0;
+        for (const u32 u : with) sum += u;
+        CHECK(sum == total);
+        CHECK(with.size() <= without.size() + 8); // (at most one more each time the length doubles)
+        if (first != 0 && first < usual && with.size() > 1) CHECK(with[0] >= first && (with[0] < first + 256 || with[0] >= usual));
+    }
+    ReleaseCuts never;
+    CHECK(!never.Cut(~0u)); // (nothing was released)
+}
+
+void Turns() {
+    using Steps = InTurn<std::function<void()>>;
+    const auto run = [](std::function<void()>& f) { f(); };
+    {
+        Steps t;
+        std::string out;
+        std::function<void()> a = [&] { out += "a"; }, b = [&] { out += "b"; }, c = [&] { out += "c"; }, d = [&] { out += "d"; };
+        CHECK((!t.Behind(2, a) && !t.Behind(2, b) && !t.Behind(4, c))); // a step whose unit is not through waits
+        t.Through(1, run);
+        CHECK((out.empty())); // an earlier unit does not run it
+        t.Through(3, run); // (2 went with it)
+        CHECK((out == "ab")); // in order, and not the one behind a later unit
+        t.Through(4, run);
+        CHECK((out == "abc" && t.Behind(3, d) && d)); // the unit is through already: the caller does the step, which is still whole
+    }
+    // a producer that does not wait, against a thread that puts the units on the queue: each step runs once, behind its unit and in front of the next one
+    for (int round = 0; round < 20; ++round) {
+        Steps t;
+        std::atomic<std::uint64_t> on_queue{0}, closed{0};
+        std::atomic<int> early{0}, late{0}, ran{0};
+        std::thread queue([&] {
+            for (std::uint64_t v = 1; v <= 400; ++v) {
+                while (closed.load() < v) std::this_thread::yield();
+                on_queue = v;
+                t.Through(v, run);
+            }
+        });
+        for (std::uint64_t v = 1; v <= 400; ++v) {
+            closed = v;
+            if (v % 5 != 0) continue;
+            std::function<void()> step = [&, v] { early += on_queue.load() < v, late += on_queue.load() > v, ++ran; };
+            if (t.Behind(v, step)) early += on_queue.load() < v, ++ran; // (through already: the next unit may be there)
+        }
+        queue.join();
+        CHECK((ran == 80 && early == 0 && late == 0)); // each step once, behind its unit, in front of the next
+    }
+}
+/// What is recorded ahead, over streams of held work: units hold neighbours only (so a unit can stand at the place of its first piece), the head ends at the first
+/// native pass, and everything keeps its place
+void Ahead() {
+    struct Piece { u32 queue; bool native; };
+    struct Unit { bool ahead, native; std::vector<std::size_t> pieces; };
+    // (as the port's stream does it: a unit ends where anything else is held, at `cap` pieces, and around a native pass)
+    const auto run = [](const std::vector<Piece>& held, u32 level, std::size_t cap, RecordAhead& r) {
+        using Place = RecordAhead::Place;
+        std::vector<Unit> units;
+        bool open = false;
+        for (std::size_t i = 0; i < held.size(); ++i) {
+            const Place place = held[i].queue == 0 ? r.Of(level, held[i].native) : Place::Later;
+            if (place != Place::Head || (open && units.back().pieces.size() >= cap)) open = false;
+            if (place == Place::Later || (!open && place == Place::Head && !r.MayOpen())) {
+                open = false, units.push_back({false, false, {i}});
+                continue;
+            }
+            if (!open) units.push_back({true, held[i].native, {}});
+            units.back().pieces.push_back(i), open = place == Place::Head;
+        }
+        return units;
+    };
+    const Piece p{0, false}, other{5, false}, native{0, true};
+    const auto ahead = [](const std::vector<Unit>& u) {
+        std::vector<std::size_t> n;
+        for (const Unit& x : u) if (x.ahead) n.push_back(x.pieces.size());
+        return n;
+    };
+    RecordAhead r;
+    CHECK(ahead(run({p, p, native, p}, 2, 99, r)) == std::vector<std::size_t>{1}); // before the first release: the pass, but no head that began somewhere
+    r.Released();
+    CHECK(ahead(run({p, p, p, native, p, p}, 0, 99, r)).empty());
+    r.Released();
+    CHECK((ahead(run({p, p, p, native, p, p}, 1, 99, r)) == std::vector<std::size_t>{3}));
+    r.Released();
+    CHECK((ahead(run({p, p, p, native, p, p, native, p}, 2, 99, r)) == std::vector<std::size_t>{3, 1, 1}));
+    r.Released();
+    CHECK((ahead(run({p, p, other, p, native}, 1, 99, r)) == std::vector<std::size_t>{2, 1}));              // another queue's work in between ends the unit
+    r.Released();
+    CHECK((ahead(run(std::vector<Piece>(20, p), 1, 3, r)) == std::vector<std::size_t>{3, 3, 3, 3}));         // no native pass: the head is limited
+    r.Released();
+    CHECK((ahead(run({p, other, p, other, p, other, p, other, p, p, native}, 2, 99, r)) == std::vector<std::size_t>{1, 1, 1, 1, 1})); // ... and the pass is still ahead
+    u32 seed = 11;
+    for (u32 round = 0; round < 3000; ++round) {
+        const auto next = [&](u32 n) { return (seed = seed * 1664525u + 1013904223u) >> 8 & (n - 1); };
+        std::vector<Piece> held(next(64));
+        for (Piece& x : held) x = {next(8) == 0 ? 1 + next(4) : 0, false}, x.native = x.queue == 0 && next(16) == 0;
+        const u32 level = next(4) % 3;
+        r.Released();
+        const auto units = run(held, level, 1 + next(16), r);
+        std::size_t at = 0, opened = 0;
+        bool seen = false, kept = true;
+        for (const Unit& u : units) {
+            opened += u.ahead && !u.native, kept = kept && (u.ahead || u.pieces.size() == 1) && (!u.native || u.pieces.size() == 1);
+            for (const std::size_t i : u.pieces) {
+                kept = kept && i == at++;
+                kept = kept && (!u.ahead || (held[i].queue == 0 && (held[i].native ? level == 2 : !seen && level != 0)));
+                kept = kept && (u.ahead || !held[i].native || level < 2);
+                seen = seen || held[i].native;
+            }
+        }
+        CHECK(kept && at == held.size() && opened <= RecordAhead::MostUnits);
+    }
+}
+
+/// A lane beside the frame: with made-up units over made-up memory, every pair that really touches the same bytes (one of them writing) is in order, whatever was
+/// recorded before what, whatever the device has finished, and with two buffers over the same memory; and what is not related does not wait
+/// Barriers that serve only some kinds of work: random work, every pair compared. `forget`: the wrong rule (a barrier settles what it covered for everybody)
+std::pair<int, int> PairsWithoutABarrier(std::uint32_t seed, bool narrow, bool forget) {
+    struct Did { std::uint64_t handle, b, e; bool write; std::uint8_t kind; int at; };
+    struct Wall { int at; std::uint8_t from, to; };
+    Outstanding w, r; std::vector<Did> did; std::vector<Wall> walls; int missing = 0;
+    const auto next = [&seed] { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; };
+    for (int at = 0; at < 160; ++at) {
+        const std::uint8_t kind = next() % 8 < 5 ? 2 : next() % 2 ? 1 : 4; std::vector<Did> uses;
+        for (std::uint32_t n = 1 + next() % 3; n != 0; --n) {
+            const std::uint64_t b = next() % 60, len = 1 + next() % 12; const bool all = next() % 9 == 0;
+            uses.push_back({1 + next() % 4, all ? 0 : b, all ? ~0ull : b + len, next() % 2 == 0, kind, at});
+        }
+        std::uint8_t from = 0;
+        for (const Did& u : uses) from = static_cast<std::uint8_t>(from | w.Touching(u.handle, u.b, u.e, kind) | (u.write ? r.Touching(u.handle, u.b, u.e, kind) : 0));
+        if (from != 0) {
+            const std::uint8_t to = narrow && from == 2 && kind == 2 ? 6 : 7;
+            walls.push_back({at, from, to}); w.Barrier(from, forget ? 7 : to, 7), r.Barrier(from, forget ? 7 : to, 7);
+        }
+        for (const Did& u : uses) {
+            for (const Did& d : did) {
+                if (d.handle != u.handle || !(d.write || u.write) || d.b >= u.e || u.b >= d.e) continue;
+                std::uint8_t reach = d.kind; bool ok = false;
+                for (const Wall& x : walls) if (x.at > d.at && (x.from & reach) != 0) { if ((x.to & kind) != 0) { ok = true; break; } reach = static_cast<std::uint8_t>(reach | x.to); }
+                missing += !ok;
+            }
+        }
+        for (const Did& u : uses) (u.write ? w : r).Note(u.handle, u.b, u.e, kind), did.push_back(u);
+    }
+    int wide = 0;
+    for (const Wall& x : walls) wide += x.to == 7;
+    return {missing, wide};
+}
+void Hazards() {
+    int wide = 0, narrow = 0, caught = 0;
+    for (std::uint32_t s = 1; s <= 300; ++s) {
+        const auto a = PairsWithoutABarrier(s * 2654435761u, false, false), b = PairsWithoutABarrier(s * 2654435761u, true, false);
+        CHECK(a.first == 0); CHECK(b.first == 0);
+        wide += a.second, narrow += b.second, caught += PairsWithoutABarrier(s * 2654435761u, true, true).first != 0;
+    }
+    CHECK(narrow < wide); CHECK(caught > 200); // (the wrong rule is seen)
+    Outstanding o; o.Note(1, 0, 10, 2); o.Barrier(2, 6, 7);
+    CHECK(o.Touching(1, 0, 4, 2) == 0 && o.Touching(1, 0, 4, 4) == 0 && o.Touching(1, 0, 4, 1) == 2 && o.Touching(1, 0, 4, 7) == 2 && o.Touching(1, 10, 12, 1) == 0);
+    o.Note(1, 2, 3, 2); // (a newer one inside: owed to everybody again)
+    CHECK(o.Touching(1, 0, 4, 2) == 2); o.Barrier(2, 7, 7); CHECK(o.Of(1) == nullptr);
+    o.Note(2, 0, 4, 1), o.Note(2, 0, 4, 2); o.Barrier(2, 6, 7); CHECK(o.Touching(2, 0, 1, 2) == 3); // (a draw touched it too: not served)
+    for (std::uint64_t i = 0; i < 40; ++i) o.Note(3, i * 10, i * 10 + 1, 2);
+    CHECK(o.Of(3)->size() <= Outstanding::MostRanges && o.Touching(3, 5, 6, 1) == 2);
+}
+void Lane() {
+    { // the gate: nothing of the program before a self-test that ran and passed, nothing after a fault
+        using S = LaneGate::State;
+        LaneGate g;
+        CHECK(g.Now() == S::Untested && !g.Takes(false, true) && !g.Takes(true, true) && !g.Notes(true));
+        g.End(true, true); // (no test began)
+        CHECK(g.Now() == S::Untested && !g.Takes(false, true));
+        CHECK(g.Begin() && !g.Begin() && g.Takes(true, false) && !g.Takes(false, true) && g.Notes(false));
+        g.End(true, true);
+        CHECK(g.Now() == S::Passed && g.Takes(false, true) && !g.Takes(false, false) && !g.Takes(true, true) && !g.Notes(false) && !g.Begin());
+        g.Fault();
+        CHECK(!g.Takes(false, true) && !g.Notes(true) && !g.Begin());
+        g.End(true, true);
+        CHECK(g.Now() == S::Failed);
+        for (const auto& [ran, right] : {std::pair{false, true}, std::pair{true, false}, std::pair{false, false}}) {
+            LaneGate h;
+            CHECK(h.Begin());
+            h.End(ran, right);
+            CHECK(h.Now() == S::Failed && !h.Takes(false, true) && !h.Begin());
+        }
+        LaneGate f;
+        CHECK(f.Begin());
+        f.Fault(), f.End(true, true);
+        CHECK(f.Now() == S::Failed); // (a fault during the test is not forgotten)
+    }
+    { // the ordinary case
+        Watch watch;
+        SideLane lane;
+        const auto unit = [&](u64 buffer, u64 b, u64 e, bool w) { Touches t; t.Open(watch.Places()); watch.Note(t, buffer, b, e, w); t.Seal(); return t; };
+        const auto mine = [&](u64 b, u64 e, bool w) { Touches t; t.Open(watch.Places()); watch.NoteLane(t, 100, b, e, w); t.Seal(); return t; };
+        lane.Frame(1, unit(100, 0, 64, true));
+        Touches l = mine(0, 64, false);
+        SideLane::Wait w = lane.Before(l, 2, 0);
+        CHECK(w.unit == 1 && w.why == SideLane::Why::Conflict); // (unit 1 was recorded before the buffer was watched: it may have touched it, and did)
+        lane.Sent(2, 1, l);
+        const Touches other = unit(200, 0, 64, true), reads = unit(100, 0, 64, false), writes = unit(100, 60, 64, true), beside = unit(100, 64, 99, true);
+        CHECK(lane.Join(&other, 0) == 0 && lane.Join(&reads, 0) == 0 && lane.Join(&beside, 0) == 0 && lane.Out());
+        lane.Frame(3, other), lane.Frame(4, beside);
+        CHECK(lane.Join(&writes, 0) == 1 && !lane.Out() && lane.Join(&writes, 0) == 0);
+        lane.Frame(5, unit(200, 0, 64, true));
+        w = lane.Before(mine(0, 64, false), 6, 0);
+        CHECK(w.unit == 1 && w.why == SideLane::Why::Conflict); // (3 to 5 have nothing to do with it)
+        w = lane.Before(mine(0, 64, false), 6, 4);
+        CHECK(w.unit == 4 && w.why == SideLane::Why::Nothing);  // (done already: for its writes to be seen)
+        w = lane.Before(mine(0, 64, false), 8, 4);
+        CHECK(w.unit == 7 && w.why == SideLane::Why::Unseen);   // (nobody described 6 and 7)
+        Touches odd = unit(200, 0, 64, false);
+        odd.unknown = true;
+        lane.Sent(8, 2, mine(0, 64, true));
+        CHECK(lane.Join(nullptr, 0) == 2);
+        lane.Sent(9, 3, mine(0, 64, true));
+        CHECK(lane.Join(&odd, 0) == 3);
+        lane.Sent(10, 4, mine(0, 64, true));
+        CHECK(lane.Join(&other, 4) == 4); // (finished: taken when it costs nothing)
+        CHECK(lane.Join(&writes, 3) == 0);
+    }
+    { // too much to watch: everything waits
+        auto watch = std::make_unique<Watch>();
+        Touches t;
+        for (u64 b = 1; b <= Watch::MostPlaces; ++b) watch->NoteLane(t, b * 16, 0, 1, true);
+        CHECK(!t.unknown && !watch->Full());
+        watch->NoteLane(t, 16 * (Watch::MostPlaces + 1), 0, 1, true);
+        CHECK(t.unknown && watch->Full());
+        Touches f;
+        f.Open(watch->Places());
+        watch->Note(f, 5, 0, 1, false);
+        CHECK(f.unknown);
+    }
+    u32 seed = 20261217;
+    const auto next = [&](u32 n) { seed = seed * 1664525u + 1013904223u; return (seed >> 8) % n; };
+    u64 pairs = 0, free_lane = 0, lanes = 0;
+    for (u32 round = 0; round < 400; ++round) {
+        struct Use { u64 buffer, begin, end; bool write; };
+        struct Unit { bool lane{}; std::vector<Use> uses; u64 waits{}; u64 joined{}; u64 ticket{}; };
+        auto watch = std::make_unique<Watch>();
+        SideLane lane;
+        // buffers 16..96: 16 and 32 are windows that overlap in one memory
+        watch->Window(16, 4096, 0, 80), watch->Window(32, 4096, 64, 80);
+        const auto place = [](const Use& u) { return u.buffer == 16 ? std::pair{u64{1}, u.begin} : u.buffer == 32 ? std::pair{u64{1}, 64 + u.begin} : std::pair{u.buffer, u.begin}; };
+        const auto clash = [&](const Unit& a, const Unit& b) {
+            for (const Use& x : a.uses) for (const Use& y : b.uses) {
+                const auto [m, p] = place(x);
+                const auto [n, q] = place(y);
+                if (m == n && (x.write || y.write) && p < q + (y.end - y.begin) && q < p + (x.end - x.begin)) return true;
+            }
+            return false;
+        };
+        std::vector<Unit> units(1);
+        std::vector<std::pair<u64, Touches>> recorded; ///< recorded ahead, handed on later
+        u64 done = 0, ticket = 0, lane_done = 0;
+        const u32 spread = 1 + next(6);
+        const auto make = [&](bool is_lane) {
+            Unit u{is_lane, {}, 0, 0, 0};
+            for (u32 i = next(4) + is_lane; i != 0; --i) {
+                const u64 b = next(70);
+                u.uses.push_back({16ull * (1 + next(spread)), b, b + 1 + next(10), next(2) == 0});
+            }
+            return u;
+        };
+        for (u32 step = 0; step < 60; ++step) {
+            // one to three units are recorded side by side: the frame's begin first, the lane's unit among them watches new memory meanwhile
+            const u32 n = 1 + next(3), lane_at = next(2) == 0 ? next(n) : n;
+            std::vector<Unit> group;
+            std::vector<Touches> notes(n);
+            for (u32 i = 0; i < n; ++i) group.push_back(make(i == lane_at));
+            for (u32 i = 0; i < n; ++i) if (i != lane_at && !group[i].uses.empty()) notes[i].Open(watch->Places());
+            const auto record = [&](u32 i) {
+                for (const Use& u : group[i].uses) i == lane_at ? watch->NoteLane(notes[i], u.buffer, u.begin, u.end, u.write) : watch->Note(notes[i], u.buffer, u.begin, u.end, u.write);
+                notes[i].Seal();
+            };
+            const bool lane_first = next(2) == 0;
+            if (lane_first && lane_at < n) record(lane_at);
+            for (u32 i = 0; i < n; ++i) if (i != lane_at) record(i);
+            if (!lane_first && lane_at < n) record(lane_at);
+            for (u32 i = 0; i < n; ++i) {
+                const u64 number = units.size();
+                Unit& u = group[i];
+                if (u.lane) {
+                    const SideLane::Wait w = lane.Before(notes[i], number, done);
+                    CHECK(w.unit < number);
+                    u.waits = w.unit, u.ticket = ++ticket, ++lanes, free_lane += w.why == SideLane::Why::Nothing;
+                    lane.Sent(number, u.ticket, notes[i]);
+                } else {
+                    const bool described = next(16) != 0;
+                    u.joined = lane.Join(described ? &notes[i] : nullptr, lane_done);
+                    if (described) lane.Frame(number, notes[i]);
+                }
+                units.push_back(u);
+            }
+            done = std::min<u64>(units.size() - 1, done + next(4)), lane_done = std::min<u64>(ticket, lane_done + next(2));
+        }
+        for (std::size_t a = 1; a < units.size(); ++a) {
+            u64 joined = 0;
+            for (std::size_t b = a + 1; b < units.size(); ++b) {
+                joined = std::max(joined, units[b].joined);
+                if (units[a].lane == units[b].lane || !clash(units[a], units[b])) continue;
+                ++pairs;
+                CHECK(units[a].lane ? joined >= units[a].ticket : units[b].waits >= a);
+            }
+        }
+    }
+    CHECK(pairs > 1000 && free_lane * 10 > lanes); // (the orders were needed, and the lane was often free)
+}
+
 int main() {
+    Lane();
+    Hazards();
+    Release();
+    Ahead();
+    Turns();
     TwoPasses();
     Refusals();
     Retained();
-    std::printf("%s render core, second client: %d checks, %d failed\n", g_failed == 0 ? "PASS" : "FAIL", g_checks, g_failed);
+    std::printf("%s render core, second client: %d checks, %d failed\n", g_failed == 0 ? "PASS" : "FAIL", g_checks.load(), g_failed.load());
     return g_failed == 0 ? 0 : 1;
 }

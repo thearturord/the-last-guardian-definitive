@@ -17,9 +17,11 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <nlohmann/json.hpp>
+#include "native/native_gpu_costs.h"
 #include "native/native_c8.h"
 #include "native/native_c8_verify.h"
 #include "native/native_c8_view.h"
+#include "native/native_coord_trace.h"
 #include "native/native_debug_server.h"
 #include "native/native_draw.h"
 #include "native/native_guest.h"
@@ -33,6 +35,7 @@
 #include "common/thread.h"
 #include "native/shadps4/video_core/renderer_vulkan/vk_instance.h"
 #include "native/vkb_core/vkb_device.h"
+#include "render_core/takeover.h"
 #include "shadow_live/gpu.h"
 #include "shadow_live/layer.h"
 #include "shadow_live/live.h"
@@ -45,6 +48,7 @@ using namespace shadow::live;
 using namespace Core::ShadowLive;
 using json = nlohmann::json;
 namespace VStream = Core::Vkb::Stream;
+namespace Costs = Core::Vkb::GpuCosts;
 namespace {
 using Clock = std::chrono::steady_clock;
 u64 Since(Clock::time_point t) {
@@ -55,8 +59,12 @@ bool Guarded(F&& fn) {
     return NativeDraw::GuardedCall([](void* p) { (*static_cast<std::remove_reference_t<F>*>(p))(); }, &fn);
 }
 struct Meter {
+    u32 task{}; ///< its number in /coord_trace (0: not there)
     std::atomic<u64> ns{0}, n{0};
-    void Add(u64 t) { ns.fetch_add(t, std::memory_order_relaxed), n.fetch_add(1, std::memory_order_relaxed); }
+    void Add(u64 t) {
+        ns.fetch_add(t, std::memory_order_relaxed), n.fetch_add(1, std::memory_order_relaxed);
+        if (task != 0) Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Task, task, t);
+    }
     [[nodiscard]] json Total() const { return {{"ns", ns.load()}, {"n", n.load()}}; } ///< (for windows: two reports subtracted)
     [[nodiscard]] json Mean() const { return n != 0 ? json(static_cast<double>(ns) / static_cast<double>(n) / 1000.0) : json(nullptr); }
 };
@@ -190,14 +198,14 @@ struct OwnState {
     std::atomic<u64> joined{0}, kept_out{0};
     std::array<std::atomic<u64>, 5> unwatchable{}; ///< what a section read that is: not there, a texture, in place and no engine buffer, in place, written by the GPU
 
-    Meter preparation_theirs, preparation_ours, hand_over_theirs, hand_over_ours, take;
-    Meter planner, settle, completion, late_plan;
+    Meter preparation_theirs, preparation_ours, hand_over_theirs, hand_over_ours, take{.task = 2};
+    Meter planner{.task = 4}, settle{.task = 3}, completion, late_plan{.task = 5};
     std::atomic<u64> completed_refused{0}, completed_for_check{0}, checks_missed{0}, replanned{0}, replan_refused{0}, cleared{0}, groups_moved{0}, draws_left_out{0};
     std::atomic<u64> taken{0}, not_taken_new{0}, not_taken_changed{0}, not_taken_other{0}, still_prepared{0}, left_out{0}, rested{0}, woken{0}, edited_instances{0}, edited_meshes{0}, edited_materials{0}, left_out_triangles{0}, measuring{0};
     Meter plan_lists, plan_describe, plan_hidden, plan_compile;
     std::atomic<u64> rebuilt{0}, game_cull_ns{0}, game_cull_views{0};
     u64 late_then{~u64{0}}; ///< (worker) late_materials when the lists were made
-    Meter publish, details, sync, plan, device, total, prepare, encode, original;
+    Meter publish{.task = 1}, details, sync, plan, device{.task = 6}, total, prepare{.task = 7}, encode{.task = 8}, original;
     std::atomic<u64> published{0}, not_published{0}, views{0}, draws{0}, second_selection{0}, late_materials{0}, lost_buffers{0}, lost_textures{0}, host_buffers{0}, edits{0};
 };
 OwnState& S() {
@@ -211,7 +219,7 @@ bool Fault(u32 bit) {
     static std::array<std::atomic<u32>, 4> n{};
     return (g_faults.load(std::memory_order_relaxed) & bit) != 0 && n[static_cast<std::size_t>(std::countr_zero(bit))].fetch_add(1, std::memory_order_relaxed) % (bit == 8 ? 64 : 16) == 7;
 }
-constexpr u32 StreakToTake = 30; ///< views drawn in a row before the game stops preparing them
+using render::StreakToTake; ///< views drawn in a row before the game stops preparing them
 /// The passes timed on the GPU. Ours with the layer: first what the layer takes, then the rest
 enum Timed : u32 { GameSlot0, GameSecondLight, OursWhole, OursCopy, OursCopyRest, OursMake, OursMakeRest };
 void PollTimes(OwnState& s) {
@@ -271,6 +279,7 @@ struct OwnJob final : VStream::Job {
         if (!prepared) Prepare();
         const auto t = Clock::now();
         OwnState& s = S();
+        Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Native, Core::Vkb::CoordTrace::Current(), 1);
         const auto depends = [&](std::initializer_list<std::pair<const DrawSet*, const Bound*>> sets) {
             std::vector<VStream::Use> uses{VStream::ImageUse(slot.image, true)};
             for (const auto& [set, b] : sets) {
@@ -284,9 +293,12 @@ struct OwnJob final : VStream::Job {
         };
         const auto draw = [&](const DrawSet& set, const Bound& b) {
             depends({{&set, &b}});
-            s.draws_left_out.fetch_add(Encode(cmd, set.commands, BindingsOf(set, b, plan->atlas, slot, sampler, layout, alignment, s.probes.pool)), std::memory_order_relaxed);
+            auto names = BindingsOf(set, b, plan->atlas, slot, sampler, layout, alignment, s.probes.pool);
+            if (VStream::Costing() > 1) names.behind_draw = [](vk::CommandBuffer c, u64 variant, u32 indices) { VStream::CostStamp(c, Costs::Native, Costs::ShadowDraws, variant, indices); };
+            s.draws_left_out.fetch_add(Encode(cmd, set.commands, names), std::memory_order_relaxed);
         };
         VStream::BreakPass(cmd);
+        VStream::CostStamp(cmd, Costs::Native, Costs::PartBefore);
         s.timer.Start(cmd, time);
         if (plan->layer != 0) {
             if (use == LayerBook::Use::Copy) {
@@ -296,13 +308,16 @@ struct OwnJob final : VStream::Job {
                 if (use == LayerBook::Use::Make) moves(true), s.layer.image.Take(cmd, slot_place), Layer::Watch(std::move(fill));
             }
             s.timer.Mark(cmd, time, 1);
+            VStream::CostStamp(cmd, Costs::Native, use == LayerBook::Use::Copy ? Costs::ShadowCopy : Costs::ShadowStill);
         }
         if (plan->measure != 0) cmd.resetQueryPool(s.probes.pool, 0, plan->probes);
         draw(plan->rest, rest);
         if (plan->measure != 0) s.probes.Answer(cmd, plan->probes, plan->measure);
+        VStream::CostStamp(cmd, Costs::Native, Costs::ShadowDraws);
         const u32 marks = plan->layer != 0 ? 3 : 2;
         s.timer.Say(time, plan->layer == 0 ? OursWhole : use == LayerBook::Use::Copy ? OursCopy : OursMake);
         s.timer.Mark(cmd, time, marks - 1), s.timer.Finish(cmd, time, marks);
+        VStream::CostStamp(cmd, Costs::Native, Costs::ShadowTimer);
         Core::Vkb::Graphics::ForgetDrawState(); // (the next draw of this recording sends its pipeline, state and set again)
         s.encode.Add(Since(t));
     }
@@ -767,7 +782,7 @@ std::string Submit(OwnState& s, const Input& in, const PassIn& pass, const PassV
         if (a != plan->rest.commands.end()) plan->rest.commands.erase(a);
     }
     drawn.draws = plan->rest.draws, drawn.triangles = plan->rest.triangles;
-    job->work = VStream::Work::Draw, job->weight = std::max(1u, drawn.draws);
+    job->work = VStream::Work::Draw, job->weight = std::max(1u, drawn.draws), job->native = 1;
     job->plan = std::move(plan);
     if (!pass.leave_one_out) job->time = s.timer.Take(OursWhole);
     VStream::Enqueue(std::move(job));
@@ -857,15 +872,10 @@ bool Take(u64 scene, u64 view, u64 frame_view, std::vector<u64>& rest) {
         first = R<u64>(scene + 0x1bb38) == view;
         if (!first || (R<u8>(R<u64>(R<u64>(view + 0x198)) + 0x238) & 8) != 0 || !ReadPlainView(frame_view)) return;
         const u64 list = R<u64>(view + 0x1b0);
-        const u32 n = R<u32>(view + 0x1b8);
-        for (u32 i = 0; i < n; ++i) {
-            if (i + 8 < n) PrefetchObject(R<u64>(list + 16ull * (i + 8)));
-            const u64 o = R<u64>(list + 16ull * i);
-            const auto it = known->objects.find(o);
-            if (it == known->objects.end()) ++fresh;
-            else if (!(it->second.as == ReadSignature(o))) ++changed;
-            else if (it->second.prepare) rest.push_back(o);
-        }
+        static thread_local std::vector<u32> prepared, left;
+        const auto a = render::Ask(known->objects, R<u32>(view + 0x1b8), [&](u32 i) { return R<u64>(list + 16ull * i); }, [&](u32 i) { PrefetchObject(R<u64>(list + 16ull * i)); }, ReadSignature, prepared, left);
+        fresh = a.fresh, changed = a.changed;
+        for (const u32 i : prepared) rest.push_back(R<u64>(list + 16ull * i));
         mine = fresh == 0 && changed == 0;
     });
     mine = mine && read;

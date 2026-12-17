@@ -2,16 +2,31 @@
 // reader: the game's objects -> geometry_live/facts.h. Read only; every call under NativeDraw::GuardedCall (offline: replay::Mapped::Guarded). It follows
 // objects, models, materials and views; no draw list, batch or device context (those are the comparison's, tests/scene_replay/gbuffer.cpp).
 #pragma once
+#include <atomic>
 #include "common/types.h"
 #include "geometry_live/facts.h"
+#include "shadow_live/reader.h"
 
 namespace Core::GeometryLive {
 /// All of one frame that the scene knows, in one look behind the batches, scene locked: the heads of all bodies, then the rest of those the camera will draw
 /// (geometry::live::MarkSeen). What the cull used is still there then, unchanged (held over every captured frame). `f` keeps its storage from frame to frame.
 /// Empty, or why the frame cannot be read
 std::optional<render::Refusal> ReadFrame(u64 scene, u64 cull_view, u64 frame_view, geometry::live::Facts& f, u32& seen);
+/// The same in parts, for a reader on a thread of its own while the scene stays locked. First: the heads and the sections of the shown ones, any time behind the
+/// cull. Bodies: their models, programs and surfaces, with the states a later frame is compared with; once the engine has made what it makes of them on first use.
+/// View: the drawing camera's record is written; the clusters too
+std::optional<render::Refusal> ReadFirst(u64 scene, u64 cull_view, geometry::live::Facts& f, u32& seen);
+void ReadBodies(geometry::live::Facts& f, std::vector<ShadowLive::Signature>* states);
+void ReadView(u64 frame_view, geometry::live::Facts& f);
+/// The clusters again, as they are now
+void ReadClustersAgain(geometry::live::Facts& f);
+/// Where its time goes, summed, in nanoseconds
+struct ReadSpent { std::atomic<u64> heads{0}, mark{0}, sections{0}, batches{0}, clusters{0}, states{0}; };
+ReadSpent& ReadTimes();
 /// The GPU's cull may have stepped the clusters' rings since: the clusters as the pass finds them. False: one of them is another than the plan's
 struct RingNow { u64 cluster{}; geometry::live::BufferFact records{}, previous{}; };
+/// The camera's matrices and eyes only
+void ReadCameraNow(u64 frame_view, geometry::Camera& c);
 bool ReadRings(const std::map<u64, geometry::live::ClusterFact>& planned, std::vector<RingNow>& out);
 
 /// A surface as it is published now

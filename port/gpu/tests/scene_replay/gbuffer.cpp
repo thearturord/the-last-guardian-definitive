@@ -8,6 +8,7 @@
 #include <cmath>
 #include <set>
 #include "content.h"
+#include "render_core/takeover.h"
 #include "geometry_live/gpu.h"
 #include "geometry_live/plan.h"
 #include "geometry_live/verdict.h"
@@ -428,9 +429,11 @@ void Compare(const std::string& pass, const std::string& at, const Pass& ours, c
     std::printf("%s %s: %zu draws, %llu at another place in the order than the game's\n", at.c_str(), pass.c_str(), a.size(), static_cast<unsigned long long>(moved));
 }
 
+static u32 g_bench = 0;
 // ----- the frame as our reader saw it
 struct Reading { Facts facts, lean; /* what the live reader takes: one look behind the batches, details of seen bodies only */ std::vector<Core::GeometryLive::RingNow> rings; bool same_clusters{}; std::optional<Refusal> unread;
-                 std::map<u64, SurfaceFact> later; /* the surfaces as they are behind the pass */ std::vector<u64> selection; std::array<u64, 16> samplers{}; std::string missing; bool whole{}; };
+                 std::map<u64, SurfaceFact> later; /* the surfaces as they are behind the pass */ std::vector<u64> selection; std::array<u64, 16> samplers{}; std::string missing; bool whole{};
+                 std::map<u64, std::set<u32>> filed; /* the engine's batches: object -> the view lists they are in */ std::vector<u64> main_order; std::string unfiled; };
 void Read(const dataset::Set& set, replay::Mapped& memory, std::map<u64, Reading>& out) {
     std::map<u64, std::pair<const dataset::Frame*, int>> at;
     for (const dataset::Frame& f : set.passes) {
@@ -462,6 +465,45 @@ void Read(const dataset::Set& set, replay::Mapped& memory, std::map<u64, Reading
                 r.later = std::move(again.surfaces);
             }
         });
+        if (it->second.second == 1 && g_bench != 0) { // --bench N: the live reading alone, warm
+            using namespace Core::GeometryLive;
+            Facts f;
+            f.frame = 1;
+            std::vector<Core::ShadowLive::Signature> states;
+            std::vector<u64> sweep(48u << 17, 1); // 48 MB: more than every cache
+            for (const bool cold : {false, true}) {
+                std::array<std::vector<double>, 2> took;
+                u64 sum = 0;
+                (void)memory.Guarded([&] {
+                    for (u32 i = 0; i < g_bench; ++i) {
+                        if (cold) for (std::size_t k = 0; k < sweep.size(); k += 8) sum += ++sweep[k];
+                        u32 seen = 0;
+                        const auto t0 = std::chrono::steady_clock::now();
+                        (void)ReadFirst(line["scene"], line["view"], f, seen);
+                        const auto t1 = std::chrono::steady_clock::now();
+                        ReadBodies(f, &states);
+                        const auto t2 = std::chrono::steady_clock::now();
+                        const auto us = [](auto a, auto b) { return std::chrono::duration<double, std::micro>(b - a).count(); };
+                        took[0].push_back(us(t0, t1)), took[1].push_back(us(t1, t2));
+                    }
+                });
+                for (auto& v : took) std::ranges::sort(v);
+                std::printf("bench %s: heads and sections %.0f us, bodies %.0f us (medians)%s\n", cold ? "cold" : "warm", took[0][took[0].size() / 2], took[1][took[1].size() / 2], sum == 1 ? " " : "");
+            }
+        }
+        if (it->second.second == 1) {
+            const u64 record = line["frame_view"];
+            for (const u32 list : {0x478u, 0x610u, 0x628u, 0x640u, 0x6b8u, 0x6d0u, 0x6e8u, 0x700u, 0x718u, 0x760u, 0x778u}) {
+                const auto lost = memory.Guarded([&] {
+                    for (u32 i = 0, n = *reinterpret_cast<const u32*>(record + list + 8); i < n; ++i) {
+                        const u64 head = reinterpret_cast<const u64*>(*reinterpret_cast<const u64*>(record + list))[i], object = *reinterpret_cast<const u64*>(head + 0x70);
+                        r.filed[object].insert(list);
+                        if (list == 0x478) r.main_order.push_back(object);
+                    }
+                });
+                if (lost) r.unfiled += " " + Hex(list);
+            }
+        }
         if (no) r.missing = "moment " + std::to_string(it->second.second) + " wanted " + Hex(*no);
     }
 }
@@ -692,11 +734,53 @@ struct LiveWay {
         for (u32 i = 0; i < ColourCount; ++i) p.colour[i] = s.colour[i].data();
         return p.depth = s.depth.data(), p.stencil = s.stencil.data(), p;
     }
+    /// What the game need not prepare any more (own.cpp Take), against the lists it filed this frame's batches in
+    std::map<u64, u64> shapes;
+    void Bypass(const Reading& r, const std::string& at) {
+        if (!g_totals.Check("bypass: the game's lists are in the capture", r.unfiled.empty() && !r.main_order.empty(), at + r.unfiled)) return;
+        std::map<u64, u32> place;
+        for (u32 i = 0; i < r.selection.size(); ++i) place[r.selection[i]] = i;
+        std::vector<u32> rest, left;
+        std::map<u64, Standing> standing;
+        for (const BodyFact& b : r.lean.bodies) if (b.object.detailed) standing[b.object.id] = StandingOf(b, r.lean);
+        g_totals.Check("bypass: ours sees the bodies the game listed", standing.size() == r.selection.size() && std::ranges::all_of(r.selection, [&](u64 id) { return standing.contains(id); }), at);
+        std::string wrong;
+        u32 elsewhere = 0;
+        for (u32 i = 0; i < r.selection.size(); ++i) {
+            const u64 id = r.selection[i];
+            const auto it = r.filed.find(id);
+            const bool main_only = it != r.filed.end() && it->second == std::set<u32>{0x478};
+            (standing[id].ours ? left : rest).push_back(i);
+            if (standing[id].ours && !main_only) wrong += " " + Hex(id);
+            elsewhere += it != r.filed.end() && !main_only;
+        }
+        g_totals.Check("bypass: what is left out was filed in the main list and in no other", wrong.empty(), at + wrong);
+        render::KeepLast(rest, left);
+        const std::set<u32> kept(rest.begin(), rest.end());
+        std::vector<u32> order, shortened;
+        for (const u64 id : r.main_order) order.push_back(place.contains(id) ? place[id] : ~0u);
+        for (const u32 i : order) if (kept.contains(i)) shortened.push_back(i);
+        g_totals.Check("bypass: the main list is in the first list's order", std::ranges::is_sorted(order) && !order.empty() && order.back() != ~0u, at);
+        g_totals.Check("bypass: the shortened list is not empty and ends with the same batch", !shortened.empty() && shortened.back() == order.back(), at);
+        u32 changed = 0, fresh = 0;
+        for (const auto& [id, x] : standing) {
+            const auto it = shapes.find(id);
+            fresh += it == shapes.end(), changed += it != shapes.end() && it->second != x.shape, shapes[id] = x.shape;
+        }
+        std::printf("%s bypass: %zu bodies listed, %zu need no preparation, %zu still prepared (%u of them in other lists); %u new, %u in another shape than last time\n", at.c_str(), r.selection.size(), left.size(), rest.size(), elsewhere, fresh, changed);
+    }
     void Frame(const dataset::Set& set, const dataset::Frame& f, const Library& library, const Shelf& shelf, Device& device, const Reading& r, const Game& g, const std::string& at) {
         Planned plan;
+        {   // (was the camera moving while this was captured?)
+            const geometry::Camera& c = r.lean.camera;
+            float most = 0;
+            for (u32 i = 0; i < 16; ++i) most = std::max(most, std::fabs(c.clip[i] - c.previous_clip[i]));
+            std::printf("camera %s: clip against the previous one, largest difference %.7f; eye moved %.7f\n", at.c_str(), static_cast<double>(most), static_cast<double>(std::fabs(c.eye[0] - c.previous_eye[0]) + std::fabs(c.eye[1] - c.previous_eye[1]) + std::fabs(c.eye[2] - c.previous_eye[2])));
+        }
         std::string why = MakePlan(r.lean, mirror, shelf, device.width, device.height, &r.selection, 0, plan);
         if (!g_totals.Check("live way: planned", why.empty(), at + ": " + why)) return;
         g_totals.Check("live way: the game's order is ours but among bodies at one distance", plan.only_ties, at);
+        Bypass(r, at);
         Names mine{mirror.Get(), r.samplers};
         for (const auto& x : r.rings) if (const auto k = plan.rings.find(x.cluster); k != plan.rings.end())
             for (const auto& [key, b] : {std::pair{k->second.records, x.records}, std::pair{k->second.previous, x.previous}}) if (key.valid()) mine.ranges[key] = {b.address, b.bytes};
@@ -776,6 +860,7 @@ int main(int argc, char** argv) {
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--import") only_import = true;
+        else if (a == "--bench" && i + 1 < argc) g_bench = static_cast<u32>(std::atoi(argv[++i]));
         else if (a == "--cpu") pick = headless::Pick::Cpu;
         else if (a == "--frames" && i + 1 < argc) { if (std::sscanf(argv[++i], "%lu-%lu", &first, &last) < 1) return 2; }
         else return std::printf("unknown: %s\n", a.c_str()), 2;

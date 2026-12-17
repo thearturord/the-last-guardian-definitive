@@ -44,6 +44,7 @@ struct Bindings {
     vk::PipelineLayout layout{};
     vk::DeviceSize storage_alignment{1};
     vk::QueryPool probes{}; ///< reset by the caller; null: a unit with probes must not come here
+    std::function<void(vk::CommandBuffer, u64 variant, u32 indices)> behind_draw{}; ///< measuring only
 };
 /// Everything the unit names resolves and can be bound (no side effect)
 bool Resolves(const ScheduleData& s, const Bindings& b, std::string& why);

@@ -27,6 +27,7 @@
 #include "native/native_framewalk.h"
 #include "native/native_timeline.h"
 #include "native/native_vkb_compute.h"
+#include "native/native_vkb_dlss_glue.h"
 #include "native/native_vkb_graphics.h"
 #include "native/native_vkb_upload.h"
 #include "native/native_vkb_objects.h"
@@ -36,6 +37,7 @@
 #include "native/native_query_trace.h"
 #include "native/native_frame.h"
 #include "native/native_coord_trace.h"
+#include "native/vkb_core/vkb_reflex.h"
 
 namespace Core::Vkb {
 
@@ -522,21 +524,28 @@ void NoteQueued(u32 k, std::chrono::steady_clock::time_point made) {
 std::mutex pending_mutex;
 std::condition_variable pending_changed;
 std::deque<Pending> pending;
+std::condition_variable pending_lane_changed;
+std::deque<Pending> pending_lane; ///< exp-shadow-scene: the query lane's submits
 std::array<u64, 2> frame_values{}; ///< the values of the last two graphics submits
 std::atomic<u64> c_overlap_waits{0}, c_overlap_wait_us{0}, c_overlap_most_pending{0}, c_completion_runs{0};
 
-void CompletionThread() {
-    Common::SetCurrentThreadName("vkb:Completion");
+/// `lane` (exp-shadow-scene): the query lane's submits have a thread of their own: the graphics queue's records, in front of them in the list, wait for the GPU's frame
+void CompletionThread(bool lane) {
+    Common::SetCurrentThreadName(lane ? "vkb:QueryDone" : "vkb:Completion");
+    std::deque<Pending>& mine = lane ? pending_lane : pending;
+    std::condition_variable& changed = lane ? pending_lane_changed : pending_changed;
     for (;;) {
         Pending job;
         {
             std::unique_lock lock{pending_mutex};
-            pending_changed.wait(lock, [] { return !pending.empty(); });
-            job = std::move(pending.front());
-            pending.pop_front();
+            changed.wait(lock, [&] { return !mine.empty(); });
+            job = std::move(mine.front());
+            mine.pop_front();
         }
         Core::QueryTrace::NotePopped(job.query_seq);
-        Stream::Wait(job.value);
+        if (!lane || !Stream::WaitLane(job.value)) {
+            Stream::Wait(job.value);
+        }
         Core::QueryTrace::NoteWaited(job.query_seq);
         // sensitivity experiment: TLG_VKB_COMPUTE_DELAY_US=N runs the records of a compute submit N us later (is the compute round trip on the frame's critical path)
         static const u64 compute_delay_us = [] { const char* e = std::getenv("TLG_VKB_COMPUTE_DELAY_US"); return e != nullptr ? std::strtoull(e, nullptr, 10) : 0ull; }();
@@ -564,7 +573,15 @@ void CompletionThread() {
 
 void Complete(u64 value, std::vector<Entry>&& entries, bool graphics, u32 pipe_id, std::chrono::steady_clock::time_point made = {}, u32 query_seq = 0) {
     static std::once_flag started;
-    std::call_once(started, [] { std::thread{CompletionThread}.detach(); });
+    std::call_once(started, [] { std::thread{CompletionThread, false}.detach(); });
+    if (!graphics && Stream::OnLane(value)) {
+        static std::once_flag lane_started;
+        std::call_once(lane_started, [] { std::thread{CompletionThread, true}.detach(); });
+        std::scoped_lock lock{pending_mutex};
+        pending_lane.push_back({value, std::move(entries), graphics, pipe_id, made, query_seq});
+        pending_lane_changed.notify_one();
+        return;
+    }
     std::scoped_lock lock{pending_mutex};
     pending.push_back({value, std::move(entries), graphics, pipe_id, made, query_seq});
     c_overlap_most_pending.store(std::max<u64>(c_overlap_most_pending.load(std::memory_order_relaxed), pending.size()), std::memory_order_relaxed);
@@ -716,15 +733,44 @@ void SubmitCompute(u32 queue, u32 pipe_id) {
 
 namespace {
 void FlipNow(const NativeFlip::Request& request);
+bool FlipInTurn(const NativeFlip::Request& request);
 }
 
 void Flip(const NativeFlip::Request& request) {
     Core::TestDelay::AtFlip(); // sensitivity test only (TLG_TEST_DELAY_*, off unless set)
+    if (Core::TestDelay::FlipInTurn() && FlipInTurn(request)) {
+        return;
+    }
     Stream::Drain(); // V4g: the frame is submitted (by the recording thread) before the presenter takes its picture
     FlipNow(request);
 }
 
 namespace {
+/// The engine's thread goes on with the next frame; the picture is taken by the thread that puts the frame's last submission on the queue, right behind it and in front of
+/// the next one: the queue sees the same order as with the wait. The buffer is taken (lock, label) here, as the engine's next frame looks at it. False: not for this flip
+std::atomic<u64> c_flips_in_turn{0}, c_flips_in_turn_refused{0};
+bool FlipInTurn(const NativeFlip::Request& request) {
+    // only the plain flip (the one the game uses); not with frame generation or Reflex, which note what the engine's thread is at when the picture is taken
+    const bool plain = !request.has_label && !request.has_fence && OverlapOn() && Stream::Ready() && !DlssGlue::FgWanted() && !DlssGlue::FsrFgWanted() && VkbVulkan::Reflex::SubmitId() == 0;
+    if (plain) { // (before the step can run: it expects the label. Said again by FlipNow if the stream cannot take the step)
+        const u32 one = 1;
+        NativeDisplay::Lock(request.buffer_index);
+        if (request.display_label != 0) {
+            std::memcpy(reinterpret_cast<void*>(request.display_label), &one, sizeof(one));
+        }
+    }
+    const bool taken = plain && Stream::InTurn([] {
+        NativeFrameEvents::FlipReady();
+        c_flips.fetch_add(1, std::memory_order_relaxed);
+        Core::Vkb::CoordTrace::NoteFlip(); // COORD-1212 trace
+    });
+    if (!taken) {
+        c_flips_in_turn_refused.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    c_flips_in_turn.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
 void FlipNow(const NativeFlip::Request& request) {
     // the four things of the typed flip tail, in the order the command processor did them (native_executor_direct.cpp, EntryKind::Flip)
     const u32 one = 1;

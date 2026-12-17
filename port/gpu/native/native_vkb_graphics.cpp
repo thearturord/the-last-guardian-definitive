@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "native/native_gpu_costs.h"
 #include "native/native_vkb_aa.h"
 #include "native/native_guest.h"
 #include "native/native_vkb_dlss_glue.h"
@@ -4389,6 +4390,10 @@ struct BatchDraw {
 std::atomic<u64> c_batches{0}, c_batch_draws{0};
 std::atomic<u64> c_flush_by[3]{}; ///< R3b: batches cut by another job / submit (0), by a pass change (1), at the pass's end (2)
 thread_local u32 t_flush_reason = 0;
+/// GPU costs: the same mesh has the same number in every frame
+u64 MeshOf(vk::Buffer indices, u64 offset, u32 first) {
+    return (reinterpret_cast<u64>(static_cast<VkBuffer>(indices)) * 0x9e3779b97f4a7c15ull ^ offset) * 0x100000001b3ull ^ first;
+}
 struct BatchJob final : Stream::Job {
     Stream::Pass pass{};
     u64 engine_dsv{}, engine_rtv0{}; ///< R7 step C: the engine views the pass was made from
@@ -4465,6 +4470,9 @@ struct BatchJob final : Stream::Job {
             } else {
                 cmd.drawIndexed(d.count, d.instances, d.first, d.vertex_offset, 0);
             }
+            if (Stream::Costing() > 1) [[unlikely]] {
+                Stream::CostStamp(cmd, Core::Vkb::GpuCosts::Draw, MeshOf(d.index_buffer, d.index_offset, d.first), reinterpret_cast<u64>(static_cast<VkPipeline>(d.pipeline)), d.args_buffer ? 0 : d.count * d.instances);
+            }
         };
         const auto draw_planned = [&] { // G2: one indirect draw per group, then the draws that go alone
             for (const Core::Vkb::Indirect::Group& g : plan.groups) {
@@ -4475,6 +4483,9 @@ struct BatchJob final : Stream::Job {
                     index_buffer = d.index_buffer, index_offset = 0, index_type = d.index_type;
                 }
                 cmd.drawIndexedIndirect(plan.args, g.args_offset, g.count, 20);
+                if (Stream::Costing() > 1) [[unlikely]] {
+                    Stream::CostStamp(cmd, Core::Vkb::GpuCosts::Draw, 0, reinterpret_cast<u64>(static_cast<VkPipeline>(d.pipeline_row)), g.count);
+                }
             }
             for (const u32 i : plan.alone) {
                 draw_one(draws[i]);
@@ -5580,6 +5591,9 @@ void DrawJob::Run(vk::CommandBuffer cmd) {
     if (ps_hash == Core::Vkb::Aa::UpscalePs && pass.color_count == 1 && !attachment_uses.empty()) [[unlikely]] {
         // F2b G3: the game's final quad (S25) drew the finished frame into the display target; the interface draws over it next
         Core::Vkb::Aa::NoteFinalQuad(cmd, vk::Image{reinterpret_cast<VkImage>(attachment_uses[0].handle)});
+    }
+    if (Stream::Costing() > 1) [[unlikely]] {
+        Stream::CostStamp(cmd, Core::Vkb::GpuCosts::Draw, MeshOf(index_buffer, index_offset, kind == 0 ? static_cast<u32>(a2) : 0), ps_hash != 0 ? ps_hash : vs_hash, kind == 2 ? 0u : static_cast<u32>(a1) * instances);
     }
     if (debug_id != 0) [[unlikely]] { // note 91: the draw's GPU time, and its row in the frame capture
         Stream::StampDraw(debug_id, vs_hash, ps_hash, kind == 2 ? 0u : static_cast<u32>(a1), instances);

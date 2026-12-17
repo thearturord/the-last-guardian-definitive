@@ -2,6 +2,7 @@
 // Compiled in the game (memory as it is) and in the replay over a capture at the same addresses (SHADOW_READER_OFFLINE).
 #include "geometry_live/reader.h"
 #include <algorithm>
+#include <chrono>
 #include "shadow_live/reader.h"
 #ifdef SHADOW_READER_OFFLINE
 #include "scene_replay/guest.h"
@@ -79,7 +80,7 @@ SurfaceFact ReadSurface(u64 material) {
         }
     }
     const u64 object = R<u64>(material + 0x38);
-    if (object == 0) return s; // (no render object yet: no constants, no textures)
+    if (object == 0) return s.shape = ShapeOf(s), s; // (no render object yet: no constants, no textures)
     const u64 index = R<u64>(object + 0x440), slot = (index & 0xffffffffu) * 0xb0;
     v.constants = ConstantBytes(R<u64>(object + 0xc0 + slot), 160);
     if (index >> 32 != 0) v.second = ConstantBytes(R<u64>(object + 0x2d0 + slot), 160);
@@ -90,6 +91,7 @@ SurfaceFact ReadSurface(u64 material) {
         for (u32 i = 0, n = views != 0 ? std::min(R<u32>(object + at + 8), 64u) : 0; i < n; ++i) to.push_back(ViewOf(R<u64>(views + 8ull * i)));
     };
     list(0x4f0, s.vertex_textures), list(0x4e0, s.extra);
+    s.shape = ShapeOf(s);
     return s;
 }
 ClusterFact ReadCluster(u64 group) {
@@ -113,15 +115,79 @@ void ReadCullCamera(u64 v, Camera& c) {
     c.cull_clip = Floats<16>(v + 0x10), c.cull_eye = Floats<3>(v + 0x150), c.occluders = ShadowLive::ReadOccluders(v);
 }
 } // namespace
-std::optional<Refusal> ReadFrame(u64 scene, u64 cull_view, u64 frame_view, Facts& f, u32& seen) {
+ReadSpent& ReadTimes() {
+    static ReadSpent s;
+    return s;
+}
+namespace {
+struct Spent {
+    std::chrono::steady_clock::time_point since{std::chrono::steady_clock::now()};
+    void operator()(std::atomic<u64>& part) {
+        const auto now = std::chrono::steady_clock::now();
+        part.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - since).count()), std::memory_order_relaxed), since = now;
+    }
+};
+} // namespace
+namespace {
+void ReadDrawingCamera(u64 v, Facts& f) {
+    Camera& c = f.camera;
+    ReadCameraNow(v, c);
+    c.flags = R<u32>(v + 0xa40);
+    c.has_grid = c.has_sun = false, f.list_owner.reset();
+    if (const u64 g = R<u64>(v + 0x458); g != 0) c.has_grid = true, c.grid_origin = Floats<3>(g + 0x120), c.grid_scale = R<float>(g + 0x100);
+    if (const u64 s = R<u64>(v + 0x448); s != 0) {
+        const u64 w = R<u64>(s + 0x2d0);
+        c.has_sun = true, c.sun = Floats<3>(s + 0x268), c.haze = Floats<4>(s + 0x280), c.wind = {R<float>(w + 0x24), R<float>(w + 0x2c), R<float>(w + 0x28)}, c.wind_rate = R<float>(R<u64>(s + 0x2c8) + 0x30);
+    }
+    if (const u64 owner = R<u64>(v + 0x290); owner != 0) f.list_owner = R<s32>(owner + 0x40);
+}
+void ReadShown(Facts& f) {
+    std::map<u64, u32> shaders;
+    const auto model = [&](u64 id) { if (id != 0 && !f.models.contains(id)) f.models[id] = ReadModel(id); };
+    for (BodyFact& b : f.bodies) {
+        ObjectFact& o = b.object;
+        if (!o.detailed) continue;
+        b.programs.assign(o.sections.size(), {}), b.previous_pose = 0;
+        if (!o.component || o.state_low == 0) continue;
+        const u64 d = R<u64>(o.id + 0x28);
+        o.world = Floats<16>(d + 0x190), b.previous_world = Floats<16>(d + 0x1d0);
+        b.tag = R<float>(o.id + 0x64), b.mark = R<u8>(o.id + 0x40), b.shade = R<u32>(o.id + 0x160);
+        if (o.path == 1) b.previous_pose = R<u64>(o.id + 0x1e0 + 8ull * (R<u32>(o.id + 0x1f0) ^ 1)), model(b.previous_pose);
+        model(o.model);
+        for (std::size_t i = 0; i < o.sections.size(); ++i) b.programs[i] = {ReadPrograms(R<u64>(o.sections[i].id + 0x40), shaders), ReadPrograms(R<u64>(o.sections[i].id + 0x48), shaders)};
+        for (const auto& s : o.sections) if (s.material != 0 && !f.surfaces.contains(s.material)) f.surfaces[s.material] = ReadSurface(s.material);
+    }
+}
+} // namespace
+std::optional<Refusal> ReadFirst(u64 scene, u64 cull_view, Facts& f, u32& seen) {
+    Spent spent;
     f.models.clear(), f.surfaces.clear(), f.clusters.clear();
     ReadCullCamera(cull_view, f.camera);
     ShadowLive::ReadHeads(scene, [&](u32 n) { f.bodies.resize(n); }, [&](u32 i) -> ObjectFact& { return f.bodies[i].object; });
+    spent(ReadTimes().heads);
     if (auto bad = MarkSeen(f, seen)) return bad;
+    spent(ReadTimes().mark);
     for (BodyFact& b : f.bodies) if (b.object.detailed) ShadowLive::ReadSections(b.object.id, b.object);
-    ReadAtBatches(frame_view, f), ReadAtPass(f);
+    spent(ReadTimes().sections);
     return std::nullopt;
 }
+void ReadBodies(Facts& f, std::vector<ShadowLive::Signature>* states) {
+    Spent spent;
+    ReadShown(f), spent(ReadTimes().batches);
+    if (states == nullptr) return;
+    states->clear();
+    for (const BodyFact& b : f.bodies) if (b.object.detailed) states->push_back(ShadowLive::ReadSignature(b.object.id));
+    spent(ReadTimes().states);
+}
+void ReadView(u64 frame_view, Facts& f) {
+    Spent spent;
+    ReadDrawingCamera(frame_view, f), ReadAtPass(f), spent(ReadTimes().clusters);
+}
+std::optional<Refusal> ReadFrame(u64 scene, u64 cull_view, u64 frame_view, Facts& f, u32& seen) {
+    if (auto bad = ReadFirst(scene, cull_view, f, seen)) return bad;
+    return ReadBodies(f, nullptr), ReadView(frame_view, f), std::nullopt;
+}
+void ReadClustersAgain(Facts& f) { f.clusters.clear(), ReadAtPass(f); }
 SurfaceFact ReadSurfaceNow(u64 material) { return ReadSurface(material); }
 bool ReadRings(const std::map<u64, ClusterFact>& planned, std::vector<RingNow>& out) {
     out.clear();
@@ -142,34 +208,11 @@ void ReadAtCull(u64 scene, u64 v, Facts& out) {
         out.bodies.push_back(std::move(b));
     }
 }
-void ReadAtBatches(u64 v, Facts& f) {
-    Camera& c = f.camera;
+void ReadCameraNow(u64 v, Camera& c) {
     c.view = Floats<16>(v), c.clip = Floats<16>(v + 0x40), c.projection = Floats<16>(v + 0x80), c.previous_clip = Floats<16>(v + 0xc0);
     c.eye = Floats<4>(v + 0x140), c.forward = Floats<4>(v + 0x2a0), c.previous_eye = Floats<4>(v + 0x130), c.previous_back = Floats<4>(v + 0x120);
-    c.flags = R<u32>(v + 0xa40);
-    c.has_grid = c.has_sun = false, f.list_owner.reset();
-    if (const u64 g = R<u64>(v + 0x458); g != 0) c.has_grid = true, c.grid_origin = Floats<3>(g + 0x120), c.grid_scale = R<float>(g + 0x100);
-    if (const u64 s = R<u64>(v + 0x448); s != 0) {
-        const u64 w = R<u64>(s + 0x2d0);
-        c.has_sun = true, c.sun = Floats<3>(s + 0x268), c.haze = Floats<4>(s + 0x280), c.wind = {R<float>(w + 0x24), R<float>(w + 0x2c), R<float>(w + 0x28)}, c.wind_rate = R<float>(R<u64>(s + 0x2c8) + 0x30);
-    }
-    if (const u64 owner = R<u64>(v + 0x290); owner != 0) f.list_owner = R<s32>(owner + 0x40);
-    std::map<u64, u32> shaders;
-    const auto model = [&](u64 id) { if (id != 0 && !f.models.contains(id)) f.models[id] = ReadModel(id); };
-    for (BodyFact& b : f.bodies) {
-        ObjectFact& o = b.object;
-        if (!o.detailed) continue;
-        b.programs.assign(o.sections.size(), {}), b.previous_pose = 0;
-        if (!o.component || o.state_low == 0) continue;
-        const u64 d = R<u64>(o.id + 0x28);
-        o.world = Floats<16>(d + 0x190), b.previous_world = Floats<16>(d + 0x1d0);
-        b.tag = R<float>(o.id + 0x64), b.mark = R<u8>(o.id + 0x40), b.shade = R<u32>(o.id + 0x160);
-        if (o.path == 1) b.previous_pose = R<u64>(o.id + 0x1e0 + 8ull * (R<u32>(o.id + 0x1f0) ^ 1)), model(b.previous_pose);
-        model(o.model);
-        for (std::size_t i = 0; i < o.sections.size(); ++i) b.programs[i] = {ReadPrograms(R<u64>(o.sections[i].id + 0x40), shaders), ReadPrograms(R<u64>(o.sections[i].id + 0x48), shaders)};
-        for (const auto& s : o.sections) if (s.material != 0 && !f.surfaces.contains(s.material)) f.surfaces[s.material] = ReadSurface(s.material);
-    }
 }
+void ReadAtBatches(u64 v, Facts& f) { ReadDrawingCamera(v, f), ReadShown(f); }
 void ReadAtPass(Facts& f) {
     for (const BodyFact& b : f.bodies) {
         if (!b.object.detailed || !b.object.component || b.object.state_low == 0) continue;
