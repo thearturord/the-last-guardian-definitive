@@ -149,6 +149,19 @@ void Between() {
     // a plan that was never submitted leaves no trace: the next one is made from what the last submitted one left
     (void)plan(second, Compute, true, reads.after);
     Check(orders(plan(second, Compute, true, reads.after)) == 1, "between: after a cancelled plan the reads are still there");
+    // too many to remember: one use of everything for each queue that had any, and both are waited for
+    { ResourceTable t{{1, 1, 1}}, next{{1, 2, 1}};
+      std::vector<PassDecl> p{{"here", {}}, {.name = "beside", .uses = {}, .beside = true}};
+      for (u32 i = 1; i <= 2 * 2500 + 1; ++i) {
+          const Key k{1, i, 1, Kind::Resource};
+          for (ResourceTable* x : {&t, &next}) x->Set({.resource = k, .content = 1, .storage = 1, .lease = std::make_shared<Backing>(Backing{i, 0, 256, 1}), .provenance = Provenance::EngineImport});
+          if (i <= 5000) p[i % 2].uses.push_back({k, i % 2 == 0 ? Vertex : Compute, false, {}});
+      }
+      const auto r = PlanFrame(p, t, {.keep_order = false, .second_queue = true});
+      const auto& kept = ok(r) ? std::get<FramePlan>(r).after.uses : std::vector<CarriedUse>{};
+      Check(kept.size() < Carried::Most && std::count_if(kept.begin(), kept.end(), [](const CarriedUse& u) { return u.everything; }) == 2, "between: of 5,000 uses the early ones become one for each queue");
+      if (ok(r)) { const std::vector<PassDecl> q{{"w", {{Key{1, 5001, 1, Kind::Resource}, Compute, true, {}}}}}; const auto s = PlanFrame(q, next, {}, std::get<FramePlan>(r).after);
+        Check(ok(s) && std::get<FramePlan>(s).steps[0].before.size() == 1 && std::get<FramePlan>(s).steps[0].waits_frame == 1, "between: then everybody waits for both queues"); } }
     // the scene colour: the frame before is where it comes from (found in the live traces and the recorded pixels; this fixture had the first lighting pass fill it until then)
     const Case now = Cave();
     const Key scene = now.things[Hdr].key;

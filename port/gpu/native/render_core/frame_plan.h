@@ -67,6 +67,8 @@ struct Carried {
     static constexpr std::size_t Most = 4096; ///< more than this become one use of everything: one wait too many, never one too few
     std::vector<CarriedUse> uses;
     /// The device finished frame `frame` on this queue. Nobody has to wait for a read of it any more. A write stays: that it is done does not show it to anybody
+    /// One more use, behind all the others. What a write of all of it stands in front of for everybody is forgotten
+    void Add(const CarriedUse& u);
     void Finished(Lane lane, u64 frame) { std::erase_if(uses, [&](const CarriedUse& u) { return !u.write && !u.everything && u.lane == lane && u.frame <= frame; }); }
 };
 struct PlanStep {
@@ -83,7 +85,8 @@ struct FramePlan {
     std::vector<Node> needs;      ///< per pass (number + 1): the passes it directly depends on
     std::vector<Key> on_both;     ///< resources both queues touch: their memory must be made for both, or the plan is not used
     u32 levels{}, barriers{}, cuts{};
-    Carried after; ///< for the next frame's plan, once this one is on the queues
+    std::vector<std::vector<CarriedUse>> uses; ///< per pass, with its queue
+    Carried after; ///< for the next frame's plan, once this one is on the queues, all of it
 };
 /// What a read finds must be there, all of it: written in this frame by declared writes (together, mip by mip, layer by layer, through other buffers of the same memory too), or
 /// the resource's own published contents for what they left. An undeclared pass proves nothing. Memory written through an image, or under one, is lost for the other name.
@@ -94,4 +97,6 @@ struct FramePlan {
 /// `before`: what earlier frames left (the `after` of the last plan that was submitted: a plan that was not changes nothing). It orders, it fills nothing: contents from before the frame
 /// are what the table says is published
 [[nodiscard]] Result<FramePlan> PlanFrame(std::span<const PassDecl> passes, const ResourceTable& frame, const PlanRules& rules = {}, const Carried& before = {});
+/// The same when only the first `steps` steps went out and the rest was given up. (`after` would be wrong then: a write that never ran must not hide the ones before it.)
+[[nodiscard]] Carried Left(const FramePlan& plan, const Carried& before, std::size_t steps);
 } // namespace render

@@ -182,8 +182,8 @@ Result<FramePlan> PlanFrame(std::span<const PassDecl> passes, const ResourceTabl
                     edges.push_back({i, j, need, i < m && !u.write && Same(v, u) ? origin[i][at] : nullptr}), all = all || v.everything;
                     if (auto& a = out.needs[j].after; std::find(a.begin(), a.end(), i + 1) == a.end()) a.push_back(i + 1);
                 }
-                if (all) break;
-                if (u.everything) continue;
+                if (all && i >= m) break;     // (of earlier frames there may be one for each queue, and neither stands behind the other)
+                if (u.everything || all) continue;
                 for (const Placed& w : uses[i]) {
                     if (!w.write || (!Same(w, u) && (w.image || u.image))) continue;
                     const auto part = Seen(w, u);
@@ -233,7 +233,6 @@ Result<FramePlan> PlanFrame(std::span<const PassDecl> passes, const ResourceTabl
     std::vector<std::array<u32, 2>> first(out.levels, {None, None});
     for (u32 s = n; s-- > 0;) first[out.steps[s].level][static_cast<std::size_t>(out.steps[s].lane)] = s;
     // Across queues first: what a step waits for, and which steps of its own queue that brings with it (there and back again)
-    std::vector<CarriedUse> all_of;
     std::vector<u32> other(n, None), own(n, None); // per step, with what the steps before it on its queue already have
     for (u32 s = m; s < n; ++s) {
         PlanStep& step = out.steps[s];
@@ -309,29 +308,10 @@ Result<FramePlan> PlanFrame(std::span<const PassDecl> passes, const ResourceTabl
         }
         tidy(here, half, to, true);
     }
-    // what the next frame has to know: the newest use of each kind of each part, unless a later write of all of it stands in front of everything that could follow
-    const auto add = [&](const Placed& u, Lane on, u64 when) {
-        auto& left = out.after.uses;
-        const auto placed = [](const CarriedUse& c) { return Placed{.resource = c.resource, .image = c.image, .part = c.part, .write = c.write, .everything = c.everything, .allocation = c.allocation, .begin = c.begin, .end = c.end, .storage = c.storage}; };
-        if (u.everything) left.clear();
-        else if (u.write && !u.keeps) std::erase_if(left, [&](const CarriedUse& c) {
-            return !c.everything && ((Same(placed(c), u) && u.part.Holds(c.part)) || (!u.image && !c.image && u.allocation == c.allocation && u.begin <= c.begin && c.end <= u.end));
-        });
-        else if (!u.write) for (CarriedUse& c : left) if (c.write && Same(placed(c), u) && u.part.Holds(c.part)) c.shown[static_cast<std::size_t>(on)] |= on == c.lane ? u.work : AllWork; // (a wait shows everything)
-        const auto same = std::find_if(left.begin(), left.end(), [&](const CarriedUse& c) { return !c.everything && !u.everything && c.lane == on && c.work == u.work && Same(placed(c), u) && c.part == u.part; }); // (two stages never become one use: a barrier behind one of them says nothing of the other)
-        if (same != left.end()) {
-            CarriedUse c = *same;
-            left.erase(same), c.frame = when, c.shown = {}, left.push_back(c); // (the newest place: later than it was can only wait for more)
-            return;
-        }
-        left.push_back({.resource = u.resource, .image = u.image, .write = u.write, .keeps = u.keeps, .everything = u.everything, .part = u.part, .work = u.work, .allocation = u.allocation, .begin = u.begin, .end = u.end, .lane = on, .frame = when, .storage = u.storage});
-    };
-    out.after = before;
-    for (u32 j = m; j < n; ++j) for (const Placed& u : uses[j]) add(u, lane[j], frame.Stamp().frame);
-    if (out.after.uses.size() > Carried::Most) {
-        for (const Lane l : {Lane::Graphics, Lane::Compute}) if (l == Lane::Graphics || std::any_of(out.after.uses.begin(), out.after.uses.end(), [](const CarriedUse& c) { return c.lane == Lane::Compute; })) all_of.push_back({.write = true, .everything = true, .work = AllWork, .lane = l, .frame = frame.Stamp().frame});
-        out.after.uses = std::move(all_of);
-    }
+    // what the next frame has to know
+    out.uses.resize(count);
+    for (u32 j = m; j < n; ++j) for (const Placed& u : uses[j])
+        out.uses[j - m].push_back({.resource = u.resource, .image = u.image, .write = u.write, .keeps = u.keeps, .everything = u.everything, .part = u.part, .work = u.work, .allocation = u.allocation, .begin = u.begin, .end = u.end, .lane = lane[j], .frame = frame.Stamp().frame, .storage = u.storage});
     // the early ones go out again
     out.steps.erase(out.steps.begin(), out.steps.begin() + m), out.needs.erase(out.needs.begin(), out.needs.begin() + m), out.levels -= ground;
     for (Node& x : out.needs) {
@@ -350,6 +330,29 @@ Result<FramePlan> PlanFrame(std::span<const PassDecl> passes, const ResourceTabl
         for (u32 j = 0; j < n; ++j) for (const Placed& u : uses[j]) if (!u.everything && (j >= m || (frame.Find(u.resource) != nullptr && frame.Find(u.resource)->storage == u.storage))) by[u.resource] |= 1u << static_cast<u32>(lane[j]);
         for (const auto& [k, queues] : by) if (queues == 3) out.on_both.push_back(k);
     }
+    out.after = Left(out, before, out.steps.size());
     return out;
+}
+void Carried::Add(const CarriedUse& u) {
+    const auto same = [&](const CarriedUse& c) { return c.resource == u.resource && c.allocation == u.allocation && c.storage == u.storage; };
+    if (u.everything) uses.clear();
+    else if (u.write && !u.keeps) std::erase_if(uses, [&](const CarriedUse& c) {
+        return !c.everything && ((same(c) && u.part.Holds(c.part)) || (!u.image && !c.image && u.allocation == c.allocation && u.begin <= c.begin && c.end <= u.end));
+    });
+    else if (!u.write) for (CarriedUse& c : uses) if (c.write && same(c) && u.part.Holds(c.part)) c.shown[static_cast<std::size_t>(u.lane)] |= u.lane == c.lane ? u.work : AllWork; // (a wait shows everything)
+    // (the same again takes the newest place: later than it was can only wait for more. Two stages never become one use: a barrier behind one of them says nothing of the other)
+    std::erase_if(uses, [&](const CarriedUse& c) { return !c.everything && !u.everything && c.lane == u.lane && c.work == u.work && same(c) && c.part == u.part; });
+    uses.push_back(u);
+    if (uses.size() <= Most) return;
+    const bool both = std::any_of(uses.begin(), uses.end(), [](const CarriedUse& c) { return c.lane == Lane::Compute; });
+    uses.assign(both ? 2 : 1, {.write = true, .everything = true, .work = AllWork, .lane = Lane::Graphics, .frame = u.frame});
+    if (both) uses[0].lane = Lane::Compute;
+}
+Carried Left(const FramePlan& plan, const Carried& before, std::size_t steps) {
+    std::vector<bool> ran(plan.uses.size());
+    for (std::size_t s = 0; s < std::min(steps, plan.steps.size()); ++s) ran[plan.steps[s].pass] = true;
+    Carried c = before;
+    for (std::size_t p = 0; p < plan.uses.size(); ++p) if (ran[p]) for (const CarriedUse& u : plan.uses[p]) c.Add(u);
+    return c;
 }
 } // namespace render

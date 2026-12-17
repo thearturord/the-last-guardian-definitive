@@ -9,9 +9,14 @@ g++ "${flags[@]}" -O2 "$native"/render_core/*.cpp "$here/client.cpp" -o "$out/cl
     "$out/client"
 g++ "${flags[@]}" -O2 "$native"/render_core/*.cpp "$here/plan.cpp" -o "$out/plan"
     "$out/plan"
+g++ "${flags[@]}" -O2 "$native"/render_core/*.cpp "$here/flight.cpp" -o "$out/flight"
+    "$out/flight"
 if command -v clang++ > /dev/null && echo 'int main(){}' | clang++ -x c++ - -fsanitize=address,undefined -o "$out/probe" 2> /dev/null; then
     clang++ "${flags[@]}" -Wno-missing-designated-field-initializers -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all "$native"/render_core/*.cpp "$here/client.cpp" -o "$out/san"
     "$out/san"
     clang++ "${flags[@]}" -Wno-missing-designated-field-initializers -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all "$native"/render_core/*.cpp "$here/plan.cpp" -o "$out/san2"
-    "$out/san2" 100 > /dev/null && echo "sanitizers: ok"
+    "$out/san2" 100 > /dev/null
+    clang++ "${flags[@]}" -Wno-missing-designated-field-initializers -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all "$native"/render_core/*.cpp "$here/flight.cpp" -o "$out/san3"
+    "$out/san3" 100 > /dev/null
+    echo "sanitizers: ok"
 fi

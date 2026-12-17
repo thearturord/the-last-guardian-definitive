@@ -15,6 +15,12 @@ struct Backing {
     u64 storage{};    ///< storage generation of the resource this backing was made for
 };
 enum class Readiness : u8 { Ready, Pending };
+/// Whose storage it is
+enum class Owner : u8 {
+    Borrowed,   ///< the game's: it is never freed, reused or given other contents by us
+    Persistent, ///< ours, and its contents are read by later frames (history, caches)
+    Scratch,    ///< ours, for one frame
+};
 struct ResourceState {
     Key resource{};
     u64 content{}, storage{};              ///< current content version and storage generation
@@ -23,6 +29,8 @@ struct ResourceState {
     u32 writer{};                          ///< the graph node that writes this version (0: written before this frame's graph)
     bool image{};
     Provenance provenance{Provenance::Unknown};
+    Owner owner{Owner::Borrowed};
+    u32 width{}, height{}, format{}; ///< an image's; `format`: the backend's number (0: not said)
     u32 mips{}, layers{}; ///< an image's extent (0: not said; then "all of it" is only covered by a write of "all of it")
 };
 /// A frame's resource facts, sealed with the same stamp as the scene snapshot

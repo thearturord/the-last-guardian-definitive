@@ -208,7 +208,8 @@ inline Part Both(const Case& f, const Key& k, const Part& a, const Part& b) {
     return x;
 }
 /// Walks the plan as the device would. Empty: every pair that has to be ordered is, and every write is visible where it is used
-inline std::string Judge(const Case& f, const FramePlan& plan) {
+/// `known`: per step, the last step of each queue the device was done with when it went out: no read of those has to be waited for
+inline std::string Judge(const Case& f, const FramePlan& plan, const std::vector<std::array<u32, 2>>* known = nullptr) {
     const auto stages = [](WorkMask m) { return (m | m >> 1) & 0x55555555u; };
     struct Seen { bool image; Key key; Part part; WorkMask to; };
     struct Done {
@@ -262,7 +263,9 @@ inline std::string Judge(const Case& f, const FramePlan& plan) {
                 if (d.pass == step.pass || !((work | d.work) & AllWrites) || (u != nullptr && d.use != nullptr && !Meet(f, *u, *d.use))) continue;
                 if (d.pass > step.pass) return f.passes[step.pass].name + " runs after " + f.passes[d.pass].name + ", which was declared later";
                 const std::string who = p.name + " after " + f.passes[d.pass].name + (u != nullptr ? " on " + f.Of(u->resource).name : "");
-                if ((stages(work) & ~d.chain[here]) != 0) return who + ": no order";
+                const std::size_t its_lane = static_cast<std::size_t>(plan.steps[d.step].lane);
+                const bool over = known != nullptr && (*known)[s][its_lane] != ~0u && (*known)[s][its_lane] >= d.step;
+                if (!(over && (d.work & AllWrites) == 0) && (stages(work) & ~d.chain[here]) != 0) return who + ": no order";
                 if ((d.work & AllWrites) == 0) continue;
                 if (u == nullptr && d.use == nullptr) {
                     WorkMask sees = 0;
