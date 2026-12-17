@@ -2,7 +2,7 @@
 // The spotlight shadow of every captured frame, made again without the game: the capture's memory at its own addresses -> the same readers -> facts -> scene ->
 // plan -> commands -> picture on this machine's device. Each step is held against what the running game had. A read of memory the capture lacks ends the frame
 // with the address; nothing is made up. Output: one line per check that says something, then totals; two runs print the same.
-//   replay DATASET [--cpu] [--frames A-B] [--json FILE] [--pairing] [--explain FRAME] [--late FRAME [--from FRAME]] [--light 2] [--pieces] [--texel X,Y] [--probes RUNS]
+//   replay DATASET [--cpu] [--frames A-B] [--json FILE] [--pairing] [--explain FRAME] [--earlier FRAME] [--late FRAME [--from FRAME]] [--light 2] [--pieces] [--texel X,Y] [--probes RUNS]
 #include <cmath>
 #include <set>
 #include "content.h"
@@ -379,6 +379,121 @@ void Explain(const dataset::Set& set, const dataset::Frame& f, replay::Mapped& m
     std::printf("  of the differing texels %lld are some packet's here, %lld are some packet's in the game\n", static_cast<long long>(std::count(here.begin(), here.end(), true)), static_cast<long long>(std::count(there.begin(), there.end(), true)));
 }
 
+/// The frame with the matrices of piece meshes as they were in every other frame of the set (any pass of that frame holds them): what the named texels become, and how many change
+void Earlier(const dataset::Set& set, const dataset::Frame& f, replay::Mapped& memory, Device& device, std::span<const std::array<u32, 2>> texels) {
+    const Read r = ReadFrame(set, f, memory);
+    OfflineView whole;
+    std::string why;
+    if (r.missing || !whole.Make(r.facts).empty()) return;
+    const auto own = device.Draw(set, f, whole, *whole.scene, why);
+    std::set<Key> tried;
+    for (const Packet& p : whole.schedule->pass.packets) {
+        const Key k = p.packed_matrices;
+        if (!k.valid() || !tried.insert(k).second) continue;
+        const BufferFact& b = whole.scene->buffers.at(k);
+        std::map<std::pair<u64, u64>, std::pair<std::string, replay::Name>> versions; // (stamp, frame) -> where from
+        for (const auto* list : {&set.frames, &set.passes}) for (const dataset::Frame& g : *list) if (const auto c = g.buffers.find({b.address, b.bytes}); c != g.buffers.end() && c->second.piece.valid()) versions.try_emplace({c->second.stamp, 0}, At(g), c->second.piece);
+        std::printf("%s, matrices %s of object %s, %zu versions\n", At(f).c_str(), Hex(b.address).c_str(), Hex(r.facts.objects[whole.scene->ObjectOf(p.instance)].id).c_str(), versions.size());
+        std::vector<float> last, alone_before;
+        std::vector<u8> before;
+        for (const auto& [at, from] : versions) {
+            const auto bytes = set.Bytes(from.second);
+            const auto x = device.Draw(set, f, whole, *whole.scene, why, Change{std::pair{k, std::function<void(std::vector<u8>&)>{[&](std::vector<u8>& to) { to = bytes; }}}});
+            u32 moved = 0;
+            for (std::size_t m = 0; !before.empty() && m + 48 <= bytes.size(); m += 48) moved += std::memcmp(bytes.data() + m, before.data() + m, 48) != 0;
+            std::printf("  written %llu (%s): %llu texels from this frame's, %llu from the version before, %u pieces moved;", static_cast<unsigned long long>(at.first), from.first.c_str(), static_cast<unsigned long long>(CompareDepth(x, own, N, 1.f).differing),
+                        static_cast<unsigned long long>(last.empty() ? 0 : CompareDepth(x, last, N, 1.f).differing), moved);
+            for (const auto& t : texels) std::printf(" (%u,%u) %.6f", t[0], t[1], double(x[std::size_t{t[1]} * N + t[0]]));
+            Pass one = whole.schedule->pass; // (and the object alone: what stands in front of it moves too)
+            std::erase_if(one.packets, [&](const Packet& q) { return !(q.packed_matrices == k); });
+            OfflineView alone;
+            if (alone.Finish(std::move(one), *whole.scene).empty()) {
+                const auto y = device.Draw(set, f, alone, *whole.scene, why, Change{std::pair{k, std::function<void(std::vector<u8>&)>{[&](std::vector<u8>& to) { to = bytes; }}}});
+                std::printf(" | alone (change %llu):", static_cast<unsigned long long>(alone_before.empty() ? 0 : CompareDepth(y, alone_before, N, 1.f).differing));
+                for (const auto& t : texels) std::printf(" %.6f", double(y[std::size_t{t[1]} * N + t[0]]));
+                alone_before = y;
+            }
+            std::printf("\n");
+            last = x, before = bytes;
+        }
+    }
+}
+/// One object away, over its poses (every version of its matrices in the set) and over the values the see-through materials have in every frame of the set: how many texels show it,
+/// the first in scan order (what a live check names), the largest gap. And the same with its matrices all zero, as a buffer holds before its first write
+void Away(const dataset::Set& set, const dataset::Frame& f, u64 object, replay::Mapped& memory, Device& device) {
+    const Read r = ReadFrame(set, f, memory);
+    if (r.missing) return;
+    for (const dataset::Frame& g : set.frames) {
+        ViewFacts v = r.facts;
+        if (const Read other = ReadFrame(set, g, memory); !other.missing) for (auto& [id, m] : v.materials) if (const auto it = other.facts.materials.find(id); it != other.facts.materials.end() && m.constants && it->second.constants) m.constants = it->second.constants;
+        OfflineView with, without;
+        std::string why;
+        if (!with.Make(v).empty()) continue;
+        Pass less = with.schedule->pass;
+        Key matrices;
+        std::erase_if(less.packets, [&](const Packet& p) { const bool it = v.objects[with.scene->ObjectOf(p.instance)].id == object; if (it) matrices = p.packed_matrices; return it; });
+        if (!without.Finish(std::move(less), *with.scene).empty()) continue;
+        const auto b = device.Draw(set, f, without, *with.scene, why);
+        const auto say = [&](const char* what, const std::vector<float>& a) {
+            const DepthDiff d = CompareDepth(a, b, N, 1.f);
+            std::size_t first = 0;
+            while (first < a.size() && std::memcmp(&a[first], &b[first], 4) == 0) ++first;
+            std::printf("  materials of frame %llu, %s: seen in %llu texels, box %u,%u .. %u,%u, largest %.4f", static_cast<unsigned long long>(g.Number()), what, static_cast<unsigned long long>(d.differing), d.x0, d.y0, d.x1, d.y1, double(d.max_abs));
+            if (first < a.size()) std::printf(", first (%zu,%zu) %.6f, behind it %.6f", first % N, first / N, double(a[first]), double(b[first]));
+            std::printf("\n");
+        };
+        std::set<replay::Name> seen;
+        const auto& at = with.scene->buffers.at(matrices);
+        for (const auto* list : {&set.frames, &set.passes}) for (const dataset::Frame& h : *list) if (const auto c = h.buffers.find({at.address, at.bytes}); c != h.buffers.end() && c->second.piece.valid() && seen.insert(c->second.piece).second) {
+            const auto bytes = set.Bytes(c->second.piece);
+            say(("pose of " + At(h)).c_str(), device.Draw(set, f, with, *with.scene, why, Change{std::pair{matrices, std::function<void(std::vector<u8>&)>{[&](std::vector<u8>& to) { to = bytes; }}}}));
+        }
+        say("matrices all zero", device.Draw(set, f, with, *with.scene, why, Change{std::pair{matrices, std::function<void(std::vector<u8>&)>{[&](std::vector<u8>& to) { std::fill(to.begin(), to.end(), u8{0}); }}}}));
+    }
+}
+/// One object alone with a version of its matrices taken from a look at the memory: the bits at the launches' texels
+void AloneAt(const dataset::Set& set, const dataset::Frame& f, u64 object, replay::Mapped& memory, Device& device, u64 address, u64 look, std::span<const std::array<u32, 2>> texels) {
+    std::vector<u8> bytes(1920);
+    std::map<u64, std::string> looks = set.memory;
+    looks.emplace(0, set.about["base"]["runs"].get<std::string>());
+    for (const auto& [order, name] : looks) if (order <= look) for (const dataset::Run& run : set.Runs(name)) {
+        if (run.address + (u64{1} << 24) <= address || run.address >= address + bytes.size()) continue;
+        const auto b = set.Bytes(run.name);
+        for (u64 k = std::max(run.address, address); k < std::min(run.address + b.size(), address + bytes.size()); ++k) bytes[k - address] = b[k - run.address];
+    }
+    const Read r = ReadFrame(set, f, memory);
+    OfflineView whole, alone;
+    std::string why;
+    if (r.missing || !whole.Make(r.facts).empty()) return;
+    Pass one = whole.schedule->pass;
+    Key matrices;
+    std::erase_if(one.packets, [&](const Packet& p) { const bool it = r.facts.objects[whole.scene->ObjectOf(p.instance)].id == object; if (it) matrices = p.packed_matrices; return !it; });
+    if (!alone.Finish(std::move(one), *whole.scene).empty()) return;
+    const auto y = device.Draw(set, f, alone, *whole.scene, why, Change{std::pair{matrices, std::function<void(std::vector<u8>&)>{[&](std::vector<u8>& to) { to = bytes; }}}});
+    std::printf("  matrices of look %llu (%s), the object alone:", static_cast<unsigned long long>(look), replay::NameOf(bytes).Text().substr(0, 8).c_str());
+    for (const auto& t : texels) { const float v = y[std::size_t{t[1]} * N + t[0]]; std::printf(" (%u,%u) %.7f %08x", t[0], t[1], double(v), std::bit_cast<u32>(v)); }
+    std::printf("\n");
+}
+/// Memory at one address in every look at the whole memory the set has, frames that were given up included
+void History(const dataset::Set& set, u64 address, u64 bytes) {
+    std::map<u64, std::vector<u8>> pages;
+    std::map<u64, std::string> looks = set.memory;
+    looks.emplace(0, set.about["base"]["runs"].get<std::string>()); // (before the first frame)
+    for (const auto& [order, name] : looks) {
+        for (const dataset::Run& run : set.Runs(name)) {
+            if (run.address + (u64{1} << 24) <= address || run.address >= address + bytes) continue;
+            const auto b = set.Bytes(run.name);
+            if (run.address + b.size() <= address) continue;
+            pages[run.address] = b;
+        }
+        std::vector<u8> at(bytes);
+        u64 held = 0;
+        for (const auto& [from, b] : pages) for (u64 k = std::max(from, address); k < std::min(from + b.size(), address + bytes); ++k) at[k - address] = b[k - from], ++held;
+        std::printf("  look %llu: %llu of %llu bytes held, %s, first matrix", static_cast<unsigned long long>(order), static_cast<unsigned long long>(held), static_cast<unsigned long long>(bytes), std::all_of(at.begin(), at.end(), [](u8 x) { return x == 0; }) ? "ALL ZERO" : replay::NameOf(at).Text().substr(0, 8).c_str());
+        for (u32 k = 0; k < 12; ++k) { float x; std::memcpy(&x, at.data() + 4 * k, 4); std::printf(" %.3f", double(x)); }
+        std::printf("\n");
+    }
+}
 /// Can PiecesOf tell? A picture with pieces 4 to 8 of every such mesh taken from the next frame on purpose must be found again, and the frame's own picture must need none
 void PiecesControl(const dataset::Set& set, const dataset::Frame& f, const dataset::Frame& g, replay::Mapped& memory, Device& device) {
     const Read r = ReadFrame(set, f, memory);
@@ -568,7 +683,8 @@ int main(int argc, char** argv) {
     u64 first = 0, last = ~0ull;
     std::string out;
     bool pairing = false, second = false;
-    std::optional<u64> explain, late, from; // (from: the frame the late input comes from, when it is not the next)
+    std::optional<u64> explain, late, earlier, from;
+    u64 history{}; // (from: the frame the late input comes from, when it is not the next)
     u32 probe_runs = 0; // (the culling's own measurement, this often, against the pictures)
     bool texel = false; // (what lies behind one texel of the slot, layer by layer)
     std::array<u32, 2> texel_at{};
@@ -585,6 +701,8 @@ int main(int argc, char** argv) {
         else if (a == "--probes" && i + 1 < argc) probe_runs = static_cast<u32>(std::strtoul(argv[++i], nullptr, 0));
         else if (a == "--texel" && i + 1 < argc) texel = std::sscanf(argv[++i], "%u,%u", &texel_at[0], &texel_at[1]) == 2;
         else if (a == "--late" && i + 1 < argc) late = std::strtoull(argv[++i], nullptr, 0);
+        else if (a == "--history" && i + 1 < argc) history = std::strtoull(argv[++i], nullptr, 0);
+        else if (a == "--earlier" && i + 1 < argc) earlier = std::strtoull(argv[++i], nullptr, 0);
         else if (a == "--from" && i + 1 < argc) from = std::strtoull(argv[++i], nullptr, 0);
         else if (a == "--explain" && i + 1 < argc) explain = std::strtoull(argv[++i], nullptr, 0);
         else if (a == "--json" && i + 1 < argc) out = argv[++i];
@@ -625,6 +743,18 @@ int main(int argc, char** argv) {
         for (std::size_t i = 0; i + 1 < set.frames.size(); ++i) if (set.frames[i].Number() == *late) Late(set, set.frames[i], set.frames[i + 1], memory, device);
         if (from) for (const dataset::Frame& f : set.frames) for (const dataset::Frame& g : set.frames) if (f.Number() == *late && g.Number() == *from) Late(set, f, g, memory, device);
         std::fflush(stdout), std::_Exit(0);
+    }
+    if (history != 0 && object == 0) { History(set, history, 1920); return 0; }
+    if (earlier) {
+        if (object != 0) {
+            static constexpr std::array<std::array<u32, 2>, 3> seen{{{382, 518}, {382, 520}, {393, 517}}}; // (launches two1, two3, two4)
+            if (history != 0) { for (const u64 look : {1, 6, 9, 27, 33, 36}) for (const dataset::Frame& f : set.frames) if (f.Number() == *earlier) AloneAt(set, f, object, memory, device, history, look, seen); return 0; }
+            for (const dataset::Frame& f : set.frames) if (f.Number() == *earlier) Away(set, f, object, memory, device);
+            return 0;
+        }
+        static constexpr std::array<std::array<u32, 2>, 3> seen{{{382, 518}, {382, 520}, {393, 517}}}; // (launches two1, two3, two4)
+        for (const dataset::Frame& f : set.frames) if (f.Number() == *earlier) Earlier(set, f, memory, device, seen);
+        return 0;
     }
     if (explain) {
         for (std::size_t i = 0; i + 1 < set.frames.size(); ++i) if (set.frames[i].Number() == *explain) PiecesControl(set, set.frames[i], set.frames[i + 1], memory, device);

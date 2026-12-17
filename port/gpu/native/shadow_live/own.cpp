@@ -441,11 +441,13 @@ void NoteCheck(OwnState& s, const Input& in, const PassIn& pass, const Planned& 
         }
     });
     json matrices = json::array(), materials = json::array();
-    std::unordered_set<u64> seen;
+    std::unordered_set<u64> seen, missing; // (planned, but not in the game's list: nothing else would say so)
+    json not_in_the_games_list = json::array();
     u32 compared = 0;
     for (const auto& p : plan.notes) {
         if (const auto it = moved.find(p.material); it != moved.end() && it->second) materials.push_back(p.place);
         const auto it = theirs.find(p.object);
+        if (p.compared && it == theirs.end() && missing.insert(p.object).second && not_in_the_games_list.size() < 64) not_in_the_games_list.push_back({{"object", p.object}, {"place", p.place}});
         if (!p.compared || it == theirs.end() || !seen.insert(p.object).second) continue;
         ++compared;
         float gap = 0;
@@ -453,7 +455,7 @@ void NoteCheck(OwnState& s, const Input& in, const PassIn& pass, const Planned& 
         if (gap != 0) matrices.push_back({{"place", p.place}, {"gap", gap}, {"posed", p.posed}});
     }
     const std::scoped_lock lock{s.m};
-    s.checks.push_back({{"seq", pass.check}, {"read", read}, {"control", pass.leave_one_out}, {"objects_compared", compared}, {"planned_without_the_games_preparation", in.owned}, {"layer", plan.layer}, {"pieces", std::move(pieces)}, {"moved_in_the_games_constants", std::move(matrices)}, {"materials_moved", std::move(materials)}, {"meshes_elsewhere", std::move(meshes)}});
+    s.checks.push_back({{"seq", pass.check}, {"read", read}, {"control", pass.leave_one_out}, {"objects_compared", compared}, {"planned_without_the_games_preparation", in.owned}, {"layer", plan.layer}, {"pieces", std::move(pieces)}, {"published", in.label}, {"not_in_the_games_list", std::move(not_in_the_games_list)}, {"moved_in_the_games_constants", std::move(matrices)}, {"materials_moved", std::move(materials)}, {"meshes_elsewhere", std::move(meshes)}});
     if (s.checks.size() > 96) s.checks.erase(s.checks.begin());
 }
 
