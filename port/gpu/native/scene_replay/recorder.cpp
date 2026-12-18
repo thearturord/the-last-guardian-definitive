@@ -686,6 +686,7 @@ TapCopy TapDispatch(u64 hash, u32 x, u32 y, u32 z, bool async, std::span<const T
         used += 64;
         t.rest = {{"samplers", std::move(samplers)}, {"push", std::vector<u32>(rest->push.begin(), rest->push.end())}, {"push_offsets", {rest->push_offsets_at, rest->push_offsets}}, {"module", rest->module},
                   {"subgroup", rest->subgroup}, {"frame", s.in_frame ? json(s.lit.size() - 1) : json()}, {"indirect", static_cast<bool>(rest->args)}};
+        if (!rest->reference_module.empty()) t.rest["reference_module"] = rest->reference_module;
         if (uploads::Enabled()) {
             using namespace Core::Vkb;
             TrackContents();

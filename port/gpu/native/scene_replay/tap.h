@@ -32,6 +32,7 @@ struct TapRest {
     vk::Buffer args;                       ///< indirect: three counts
     u64 args_at{};
     u64 args_address{};
+    std::string reference_module; // original when the recorded dispatch ran a replacement
 };
 struct TapCopy {
     std::function<void(vk::CommandBuffer, std::span<const vk::DescriptorBufferInfo>)> before; ///< empty but for such a one: right in front of the dispatch, in its job

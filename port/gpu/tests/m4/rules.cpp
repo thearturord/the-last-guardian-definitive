@@ -25,6 +25,23 @@ constexpr bool Cases() {
     constexpr Image scene{320,180,122},area{160,560,16},search{64,16,9};
     if(!Smaa(2,scene,area,search,scene) || Smaa(3,scene,area,search,scene) ||
        Smaa(2,scene,search,area,scene) || Smaa(2,scene,area,search,{640,360,122}))return false;
+    FinishInputs f{scene,area,search,scene,scene,{320,180,37},{1,2,3,4,5,6},
+        {0x0ea3ec8b,0x0a449aef,0x0811cca2},{0x248ce988,0xf485cf34,0x9337244f}};
+    auto finish=PlanFinish(2,f);
+    if(!finish || ContextSlot(finish->draws[2],0)!=1 || ContextSlot(finish->draws[1],1)!=1)return false;
+    for(unsigned i=0;i<6;++i) {
+        auto wrong=f;
+        wrong.storage[i]=0;
+        if(PlanFinish(2,wrong))return false;
+        wrong=f;
+        wrong.storage[i]=wrong.storage[(i+1)%6];
+        if(PlanFinish(2,wrong))return false;
+        wrong=f;
+        (i<3 ? wrong.vertex : wrong.fragment)[i%3]^=1;
+        if(PlanFinish(2,wrong))return false;
+    }
+    f.weights.format=122;
+    if(PlanFinish(2,f))return false;
     std::array<Image,2> post{scene,Image{16,16,100}};
     if(!Plan(0x252f2091,{},post))return false;
     post[0].depth=2;

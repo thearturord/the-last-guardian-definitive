@@ -27,6 +27,13 @@ public:
     /// `subgroup`: the size programs run with here; `asks`: because it is asked for (otherwise the device has no other)
     Again(const Set& set, Content& content, u32 subgroup, bool asks) : set_(set), c_(content), subgroup_(subgroup), asks_(asks) {}
 
+    // A separate replay instance for one replacement program. Never reuse
+    // a reference pipeline cache entry as an implementation under test.
+    Again(const Set& set, Content& content, u32 subgroup, bool asks, std::string program, std::span<const u32> words)
+        : Again(set, content, subgroup, asks) {
+        replacement_ = std::move(program);
+        words_ = words;
+    }
     Outcome Run(const Dispatch& d, const Change& change = {}) {
         Outcome o;
         const json& w = d.whole;
@@ -240,13 +247,21 @@ private:
                                                                   .maxAnisotropy = s[8], .compareEnable = s[11].get<bool>(), .compareOp = s[12], .minLod = s[9], .maxLod = s[10], .borderColor = s[13]}));
         return made;
     }
+    std::string replacement_;
+    std::span<const u32> words_;
     const Program* Make(const Dispatch& d, std::string& why) {
+        if (!replacement_.empty() && (d.program != replacement_ || words_.empty())) {
+            why = "replacement shader does not cover this dispatch";
+            return nullptr;
+        }
         const json& w = d.whole;
         const auto [it, fresh] = programs_.try_emplace(w["module"].get<std::string>());
         Program& p = it->second;
         if (!fresh) return &p;
-        const auto code = set_.Bytes(Set::Of(w["module"]));
-        const auto module = headless::Vk(c_.d.device.createShaderModule({.codeSize = code.size(), .pCode = reinterpret_cast<const u32*>(code.data())}));
+        const auto code = replacement_.empty() ? set_.Bytes(Set::Of(w["module"])) : std::vector<u8>{};
+        const auto module = headless::Vk(c_.d.device.createShaderModule({
+            .codeSize = replacement_.empty() ? code.size() : words_.size_bytes(),
+            .pCode = replacement_.empty() ? reinterpret_cast<const u32*>(code.data()) : words_.data()}));
         std::vector<vk::DescriptorSetLayoutBinding> b;
         const auto add = [&](vk::DescriptorType t) { b.push_back({.binding = static_cast<u32>(b.size()), .descriptorType = t, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute}); };
         for (std::size_t i = 0; i < d.bindings.size(); ++i) add(vk::DescriptorType::eStorageBuffer);

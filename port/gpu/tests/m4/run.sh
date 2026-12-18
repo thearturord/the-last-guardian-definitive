@@ -3,11 +3,34 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 out=$(mktemp -d)
-trap 'rm -f "$out/replay" "$out/rules"; rmdir "$out"' EXIT
+trap 'rm -rf -- "$out"' EXIT
 clang++ -std=c++23 -O1 -Wall -Inative tests/m4/rules.cpp native/render_core/frame_plan.cpp -o "$out/rules"
 "$out/rules"
 if [[ ${1:-} == --rules ]]; then exit 0; fi
-clang++ -std=c++23 -O1 -fPIE -pie -Wall -Wno-nullability-completeness -Wno-missing-designated-field-initializers -Itests -Inative -I. -Ishadps4 tests/m4/replay.cpp native/render_core/frame_plan.cpp native/scene_replay/{pieces,memory}.cpp native/render_gpu/host_buffer.cpp shadps4/video_core/renderer_vulkan/vk_common.cpp -lzstd -lfmt -ldl -o "$out/replay"
+glslangValidator --target-env vulkan1.3 --vn M4_SPHERE -o "$out/sphere.h" native/frame_passes/sphere.comp
+# When checking a build, refuse to test a different copy of the shader.
+link=()
+if [[ -n ${M4_LIBRARY:-} ]]; then
+    export M4_LIBRARY="$(realpath -e "$M4_LIBRARY")"
+    export TLG_USER_DIR="$out/user" GLIBC_TUNABLES=glibc.rtld.optional_static_tls=4000000
+    mkdir "$TLG_USER_DIR"
+    stubs=${STUBS:-../../../../testdata/gbuffer-own/rehearse/stubs.c}
+    clang -Druntime_fault_recover=not_this_one -c "$stubs" -o "$out/stubs.o"
+    echo '__thread void* runtime_fault_recover;' | clang -x c -c - -o "$out/tls.o"
+    echo '{ global: runtime_*; tlg_*; local: *; };' > "$out/guest.map"
+    link=("$out/stubs.o" "$out/tls.o" -rdynamic "-Wl,--version-script=$out/guest.map")
+    python3 - "$M4_LIBRARY" "$out/sphere.h" <<'SHADER'
+import mmap, re, struct, sys
+from pathlib import Path
+words = [int(x, 16) for x in re.findall(r'0x[0-9a-fA-F]+', Path(sys.argv[2]).read_text())]
+binary = struct.pack("<%dI" % len(words), *words)
+with open(sys.argv[1], "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as lib:
+    if not words or words[0] != 0x07230203 or lib.find(binary) < 0:
+        raise SystemExit("Library does not contain the tested sphere shader")
+print("Confirmed sphere module in", sys.argv[1])
+SHADER
+fi
+clang++ -I"$out" -std=c++23 -O1 -fPIE -pie -Wall -Wno-nullability-completeness -Wno-missing-designated-field-initializers -Itests -Inative -I. -Ishadps4 tests/m4/replay.cpp native/render_core/frame_plan.cpp native/scene_replay/{pieces,memory}.cpp native/render_gpu/host_buffer.cpp shadps4/video_core/renderer_vulkan/vk_common.cpp "${link[@]}" -lzstd -lfmt -ldl -o "$out/replay"
 export VK_LOADER_LAYERS_DISABLE='~implicit~'
 [ "$#" -gt 0 ] || { echo "usage: tests/m4/run.sh DATASET [DATASET ...]" >&2; exit 2; }
 for dataset do

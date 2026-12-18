@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "native/native_gpu_costs.h"
+#include "native/frame_passes/work.h"
+#include "video_core/host_shaders/m4_sphere.h"
 #include "native/lighting_live/check.h"
 #include "native/native_vkb_aa.h"
 #include "native/native_vkb_shader_dump.h"
@@ -84,6 +86,8 @@ struct Variant {
     vk::DescriptorSetLayout set_layout{};
     vk::PipelineLayout pipeline_layout{};
     vk::Pipeline pipeline{};
+    vk::Pipeline sphere{}; // same descriptor layout and lifetime as the reference
+    std::string sphere_module;
     std::vector<Source> buffers, images, samplers;
     std::vector<vk::ImageViewType> image_types; ///< the view type the module declares for each image
     Core::NativeDraw::UserLayout live;            ///< the user data of the current dispatch (the flat user data buffer only)
@@ -117,6 +121,12 @@ constexpr std::array<u64, 1> WideLoopShaders{0xa3c4525b}; ///< the culling loop 
 /// the patched loop steps by local size * the dispatch's group count (NumWorkgroups), so a 1x1x1 dispatch of it is the game's loop: the live switch
 /// (/test_delay?wide_cull2=0/1) picks 64 groups or the game's 1 per dispatch.
 constexpr u64 WideLoopShader2 = 0xeb218825;
+static_assert(offsetof(VkbShader::PushData, buf_offsets) == 16);
+bool SphereOn() {
+    static const bool on = [] { const char* e = std::getenv("TLG_M4_SPHERE"); return e && e[0] == '1'; }();
+    return on;
+}
+std::atomic<u64> sphere_recorded{}, sphere_fallback{};
 bool WideCull2Patch() {
     static const bool on = [] { const char* e = std::getenv("TLG_VKB_WIDE_CULL2"); return e != nullptr && e[0] == '1'; }();
     return on;
@@ -644,6 +654,20 @@ void Compile(u64 ctx, u64 shader, Variant& v) {
         return;
     }
     v.pipeline = pipeline;
+    if (SphereOn() && v.info->pgm_hash == WideLoopShader2 && !v.wide2 && !v.async &&
+        v.info->buffers.size() == 6 && v.info->images.empty() && v.info->samplers.empty()) {
+        auto [status, module] = device.createShaderModule({.codeSize = sizeof(M4_SPHERE), .pCode = M4_SPHERE});
+        if (status == vk::Result::eSuccess) {
+            auto native = ci;
+            native.stage.module = module;
+            auto made = device.createComputePipeline({}, native);
+            device.destroyShaderModule(module);
+            if (made.result == vk::Result::eSuccess) {
+                v.sphere = made.value;
+                v.sphere_module = Core::SceneCapture::KeepModule(M4_SPHERE);
+            }
+        }
+    }
     // the slot map: the same layout with a tag per slot, flattened by the shader's own table walker
     Core::NativeDraw::UserLayout tagged;
     BuildLayout(ctx, shader, v.async, true, tagged);
@@ -1421,6 +1445,23 @@ bool Submit(const Decoded& d, Variant& v) {
             declared.push_back(Stream::BufferUse(Stream::GdsBuffer(), 0, VK_WHOLE_SIZE, true));
         }
     }
+    bool sphere = false;
+    if (SphereOn() && v.info->pgm_hash == WideLoopShader2 && !no_dispatch) {
+        if (v.sphere && !indirect_address && !args_buffer && buffer_infos.size()==6 &&
+            image_infos.empty() && sampler_infos.empty() && gds_inits.empty()) {
+            std::array<frame_passes::u64,6> sizes{};
+            u32 writes=0;
+            for (unsigned i=0;i<sizes.size();++i) {
+                const auto offset=push.buf_offsets[i];
+                const auto& b=buffer_infos[i];
+                if (b.buffer && b.range>offset && !(offset%4)) sizes[i]=b.range-offset;
+                if (v.info->buffers[i].is_written) writes|=1u<<i;
+            }
+            const auto planned=frame_passes::Plan(WideLoopShader2,sizes,{});
+            sphere=planned && planned->groups==std::array<u32,3>{x,y,z} && planned->writeBuffers==writes;
+        }
+        if (!sphere) sphere_fallback.fetch_add(1,std::memory_order_relaxed);
+    }
     Core::SceneCapture::TapCopy tap; // (offline cave dataset, TLG_SCENE_CAPTURE: what the skinning read and wrote)
     if (Core::SceneCapture::g_tapping.load(std::memory_order_relaxed)) [[unlikely]] {
         boost::container::small_vector<Core::SceneCapture::TapBinding, 16> bindings;
@@ -1436,7 +1477,7 @@ bool Submit(const Decoded& d, Variant& v) {
             for (u32 i = 0; i < v.images.size(); ++i) tap_images.push_back({Rd<u64>(ObjectOf(d, v, d.images, i, v.images[i]), 0x10), static_cast<u32>(v.image_types[i]), v.info->images[i].is_written, i<image_infos.size() ? image_infos[i].imageView : vk::ImageView{}});
             for (const auto& s : sampler_infos) tap_samplers.push_back(Core::SceneCapture::SamplerJson(s.sampler));
             rest = {.images = tap_images, .samplers = tap_samplers, .push = {reinterpret_cast<const u8*>(&push), sizeof push}, .push_offsets_at = offsetof(VkbShader::PushData, buf_offsets),
-                    .push_offsets = static_cast<u32>(sizeof push.buf_offsets), .module = v.tap_module, .subgroup = instance->IsSubgroupSize64Supported() ? 64u : 0u, .args = args_buffer, .args_at = args_offset, .args_address = indirect_address};
+                    .push_offsets = static_cast<u32>(sizeof push.buf_offsets), .module = sphere ? v.sphere_module : v.tap_module, .subgroup = instance->IsSubgroupSize64Supported() ? 64u : 0u, .args = args_buffer, .args_at = args_offset, .args_address = indirect_address, .reference_module = sphere ? v.tap_module : std::string{}};
         }
         if (tap = Core::SceneCapture::TapDispatch(v.info->pgm_hash, x, y, z, v.async, bindings, buffer_infos, whole ? &rest : nullptr); tap) {
             Stream::NoPrerecordNext();
@@ -1463,7 +1504,7 @@ bool Submit(const Decoded& d, Variant& v) {
         }
     }
     Stream::DeferDeclared(Stream::Work::Dispatch, std::move(declared), [trial=std::move(trial), tap_before = std::move(tap.before), tap = std::move(tap.copy), aa_jitter, aa_cut, fg_camera = std::move(fg_camera), dump_views = std::move(dump_views), dump_buffers, uses = std::move(uses), gds_inits = std::move(gds_inits), buffer_infos = std::move(buffer_infos), image_infos = std::move(image_infos),
-                                           sampler_infos = std::move(sampler_infos), image_types = std::move(image_types), pipeline = v.pipeline, layout = v.pipeline_layout, push,
+                                           sampler_infos = std::move(sampler_infos), image_types = std::move(image_types), sphere, pipeline = sphere ? v.sphere : v.pipeline, layout = v.pipeline_layout, push,
                                            args_buffer, args_offset, x, y, z, sid = Rd<u64>(shader, 0x10), hash = v.info->pgm_hash,
                                            stageable = std::move(stageable), lantern, job_async = v.async, inputs = std::move(inputs)](vk::CommandBuffer cmd) mutable {
         // the async context's append / consume counters that start at a value: our GDS gets it in front of the dispatch (the engine's DMA packet on the console)
@@ -1520,6 +1561,7 @@ bool Submit(const Decoded& d, Variant& v) {
                 c_indirect.fetch_add(1, std::memory_order_relaxed);
             } else {
                 cmd.dispatch(x, y, z);
+                if (sphere) sphere_recorded.fetch_add(1,std::memory_order_relaxed);
             }
         }
         if (trial.run) trial.After(cmd);
@@ -2322,6 +2364,7 @@ nlohmann::json Report() {
             {"recorded", c_recorded.load()},
             {"recorded_indirect", c_indirect.load()},
             {"write_windows", {{"on", WriteWindowsOn()}, {"narrowed", c_window_narrowed.load()}, {"kept_whole", c_window_whole.load()}, {"empty", c_window_empty.load()}, {"variants_with_a_window", VariantsWithAWindow()}}},
+            {"m4_sphere", {{"on",SphereOn()},{"recorded",sphere_recorded.load()},{"fallback",sphere_fallback.load()}}},
             {"async_census", Core::Vkb::Census::Report()},
             {"async", {{"dispatches", c_async_dispatches.load()}, {"recorded", c_async_recorded.load()}, {"layouts_not_known", c_async_unsupported.load()},
                        {"gds_counter_inits", c_gds_inits.load()}}},

@@ -297,6 +297,9 @@
 #include "native/native_vkb_graphics.h"
 #include "native/native_vkb_compute.h" // C8p: DispatchNative
 #include "native/native_vkb_objects.h"
+#include "native/native_vkb_aa.h"
+#include "native/native_shadow_census.h"
+#include "native/frame_passes/finish.h"
 #include "native/lighting_live/camera_depth.h"
 #include "native/native_vkb_stream.h"
 #include "native/shadps4/core/guest_heap.h"
@@ -5623,7 +5626,8 @@ u64 PS4_SYSV_ABI PostFilters(GuestHooks::MidContext* c) {
 }
 
 namespace {
-void Smaa(u64 rd, u64 sp, u64 e, u64 target, u64 source) {
+std::atomic<u64> s24_planned{}, s24_fallback{};
+bool Smaa(u64 rd, u64 sp, u64 e, u64 target, u64 source,u32 mode) {
     const u64 g = R<u64>(rd + 0x2d8);
     const bool c8 = Core::NativeZPassGen::C8PostBegin(Core::NativeZPassGen::C8PostSmaa); // (C8j: the draws below through the Post family)
     const u64 s = R<u64>(e + 0x48);
@@ -5661,6 +5665,51 @@ void Smaa(u64 rd, u64 sp, u64 e, u64 target, u64 source) {
     W<s64>(sp + 0x270, index);
     W<s64>(sp + 0x340, k);
     const auto edges = [&](s32 n) { return R<u64>(s + 0x90 + 8ll * n); };
+    const auto table = [&](u64 base) { return R<u32>(Global(base) + 4ull * q); };
+    static const bool choose=[] { const char* p=std::getenv("TLG_M4_SMAA"); return p && p[0]=='1'; }();
+    std::array<u64,6> inputs{},outputs{};
+    std::array<u64,3> vertex{},pixel{};
+    std::optional<frame_passes::Finish> planned;
+    // Decide before either clear. Keep the port's context changes, clears,
+    // uploads and DrawVertices bridge on both paths.
+    if (choose && !c8 && mode==2 && kind==2 && (k==0 || k==1) && q>=0 && q<3 &&
+        R<u64>(s+0x100)==(320ull | (180ull<<32)) && !Core::Vkb::Aa::WouldClearGameSmaa()) {
+        frame_passes::FinishInputs facts{};
+        std::array<u64,8> views{};
+        auto read=[&] {
+            inputs={source,R<u64>(s+0x80),R<u64>(s+0x88),R<u64>(edges(k)+0x48),weights_view,0};
+            outputs={0,0,0,R<u64>(edges(k)+0x60),weights_target,target};
+            vertex={R<u64>(rd+0x888),R<u64>(rd+0x3f8+0x10ull*table(0x025dd76c)),R<u64>(rd+0x898)};
+            pixel={R<u64>(rd+0x8e8+0x10ull*table(0x025dd760)),R<u64>(rd+0x8e8+0x10ull*table(0x025dd778)),R<u64>(rd+0xf48)};
+            for (unsigned i=0;i<3;++i) {
+                if (vertex[i]) facts.vertex[i]=static_cast<u32>(Core::ShadowCensus::ShaderHash(vertex[i]));
+                if (pixel[i]) facts.fragment[i]=static_cast<u32>(Core::ShadowCensus::ShaderHash(pixel[i]));
+            }
+            for (unsigned i=0;i<8;++i) {
+                const u64 object=i<5 ? inputs[i] : outputs[i==5 ? 5 : i-3];
+                if (object) views[i]=R<u64>(object+0x10);
+            }
+        };
+        auto prepare=[&]() -> std::optional<frame_passes::Finish> {
+            if (!Core::NativeDraw::GuardedCall([](void* p){ (*static_cast<decltype(read)*>(p))(); },&read))return {};
+            std::array<frame_passes::Image*,6> images{&facts.scene,&facts.area,&facts.search,&facts.edges,&facts.weights,&facts.target};
+            for (unsigned i=0;i<8;++i) {
+                Core::Vkb::ViewImage image;
+                if (!views[i] || !Core::Vkb::ViewImageFor(views[i],image) || image.samples!=1 ||
+                    image.range.levelCount!=1 || image.range.layerCount!=1 || image.format!=image.view_format) return {};
+                if (i>=6) {
+                    if (image.texture_id!=facts.storage[i-3] || image.range.baseMipLevel || image.range.baseArrayLayer) return {};
+                } else {
+                    if (image.range.baseMipLevel || image.range.baseArrayLayer) return {};
+                    facts.storage[i]=image.texture_id;
+                    *images[i]={image.width,image.height,static_cast<u32>(image.format),image.depth};
+                }
+            }
+            return frame_passes::PlanFinish(mode,facts);
+        };
+        planned=prepare();
+    }
+    if (choose && !planned) s24_fallback.fetch_add(1,std::memory_order_relaxed);
     using ClearFn = void(PS4_SYSV_ABI*)(u64, u64, u64);
     reinterpret_cast<ClearFn>(Global(ClearRtv))(g, R<u64>(edges(k) + 0x60), sp + 0x860);
     reinterpret_cast<ClearFn>(Global(ClearRtv))(g, weights_target, sp + 0x860);
@@ -5684,14 +5733,16 @@ void Smaa(u64 rd, u64 sp, u64 e, u64 target, u64 source) {
     };
     viewport();
     const u64 cb = R<u64>(s + 0xd0);
-    if (kind == 3) {
+    if (planned) {
+        std::memcpy(reinterpret_cast<void*>(s+0xb0),planned->constants.data(),sizeof(planned->constants));
+    } else if (kind == 3) {
         const bool bit = (R<u32>(sp + 0x368) & 2) != 0;
         const bool flag = bit ? (k != 0) : (k == 0);
         std::memcpy(reinterpret_cast<void*>(s + 0xb0), reinterpret_cast<const void*>(Global(flag ? 0x025239c0 : 0x025239b0)), 0x10);
     } else {
         std::memset(reinterpret_cast<void*>(s + 0xb0), 0, 0x10);
     }
-    {
+    if (!planned) {
         const u64 size = R<u64>(s + 0x100);
         const float w = static_cast<float>(static_cast<u32>(size)), h = static_cast<float>(static_cast<u32>(size >> 32));
         const float one = R<float>(Global(0x024f151c));
@@ -5714,55 +5765,76 @@ void Smaa(u64 rd, u64 sp, u64 e, u64 target, u64 source) {
         W<u64>(g + 0x44d0, 0);
         W<u8>(g + 0x44d8, 1);
     };
-    const auto table = [&](u64 base) { return R<u32>(Global(base) + 4ull * q); };
     const auto draw = [&] { Core::NativeZPassGen::C8PostDraw(g, 3, 0, 0x01c69359, Global(DrawVertices)); }; // (C8j; the family off: DrawVertices as before)
-    // edges
-    bind(R<u64>(edges(k) + 0x60));
-    SetShader(g, 0x4698, R<u64>(rd + 0x888), 1);
-    SetShader(g, 0x4690, R<u64>(rd + 0x8e8 + 0x10ull * table(0x025dd760)), 2);
-    W<u64>(g + 0x980, source);
-    draw();
-    // blend weights
-    bind(weights_target);
-    SetShader(g, 0x4698, R<u64>(rd + 0x3f8 + 0x10ull * table(0x025dd76c)), 1);
-    SetShader(g, 0x4690, R<u64>(rd + 0x8e8 + 0x10ull * table(0x025dd778)), 2);
-    W<u64>(g + 0x980, R<u64>(edges(k) + 0x48));
-    std::memcpy(reinterpret_cast<void*>(g + 0x988), reinterpret_cast<const void*>(s + 0x80), 0x10);
-    draw();
-    // neighbourhood blend
-    if (kind == 3) {
-        bind(R<u64>(edges(k) + 0x60));
-        SetShader(g, 0x4698, R<u64>(rd + 0x898), 1);
-        SetShader(g, 0x4690, R<u64>(rd + 0xfb8), 2);
-        W<u64>(s + 0x108, frame);
+    if (planned) {
+        for (unsigned i=0;i<planned->draws.size();++i) {
+            const auto& step=planned->draws[i];
+            bind(outputs[static_cast<unsigned>(step.target)]);
+            const bool final=step.target==frame_passes::Surface::Colour;
+            if (final) viewport();
+            SetShader(g,0x4698,vertex[i],1);
+            SetShader(g,0x4690,pixel[i],2);
+            for (unsigned j=0;j<step.count;++j) {
+                W<u64>(g+0x980+8*frame_passes::ContextSlot(step,j),inputs[static_cast<unsigned>(step.read[j])]);
+            }
+            if (final) {
+                W<u64>(g+0x990,velocity); // preserve the context for the next pass
+                W<u64>(g+0x46e0,R<u64>(s+0xe8));
+                W<u32>(g+0x46e8,0);
+                W<u8>(g+0x46ec,1);
+            }
+            draw();
+        }
+        s24_planned.fetch_add(1,std::memory_order_relaxed);
     } else {
-        bind(target);
-        viewport();
-        SetShader(g, 0x4698, R<u64>(rd + 0x898), 1);
-        SetShader(g, 0x4690, R<u64>(rd + 0xf48), 2);
-    }
-    W<u64>(g + 0x980, source);
-    W<u64>(g + 0x988, weights_view);
-    W<u64>(g + 0x990, velocity);
-    W<u64>(g + 0x46e0, R<u64>(s + 0xe8));
-    W<u32>(g + 0x46e8, 0);
-    W<u8>(g + 0x46ec, 1);
-    draw();
-    if (kind == 3) {
-        bind(target);
-        viewport();
-        SetShader(g, 0x4698, R<u64>(rd + 0x898), 1);
-        SetShader(g, 0x4690, R<u64>(rd + 0xfc8), 2);
-        const u64 now = R<u64>(edges(k) + 0x48);
-        const u64 before = previous_counter + 1 == frame ? R<u64>(edges(index) + 0x48) : now;
-        W<u64>(g + 0x980, now);
-        W<u64>(g + 0x988, before);
+        // edges
+        bind(R<u64>(edges(k) + 0x60));
+        SetShader(g, 0x4698, R<u64>(rd + 0x888), 1);
+        SetShader(g, 0x4690, R<u64>(rd + 0x8e8 + 0x10ull * table(0x025dd760)), 2);
+        W<u64>(g + 0x980, source);
+        draw();
+        // blend weights
+        bind(weights_target);
+        SetShader(g, 0x4698, R<u64>(rd + 0x3f8 + 0x10ull * table(0x025dd76c)), 1);
+        SetShader(g, 0x4690, R<u64>(rd + 0x8e8 + 0x10ull * table(0x025dd778)), 2);
+        W<u64>(g + 0x980, R<u64>(edges(k) + 0x48));
+        std::memcpy(reinterpret_cast<void*>(g + 0x988), reinterpret_cast<const void*>(s + 0x80), 0x10);
+        draw();
+        // neighbourhood blend
+        if (kind == 3) {
+            bind(R<u64>(edges(k) + 0x60));
+            SetShader(g, 0x4698, R<u64>(rd + 0x898), 1);
+            SetShader(g, 0x4690, R<u64>(rd + 0xfb8), 2);
+            W<u64>(s + 0x108, frame);
+        } else {
+            bind(target);
+            viewport();
+            SetShader(g, 0x4698, R<u64>(rd + 0x898), 1);
+            SetShader(g, 0x4690, R<u64>(rd + 0xf48), 2);
+        }
+        W<u64>(g + 0x980, source);
+        W<u64>(g + 0x988, weights_view);
         W<u64>(g + 0x990, velocity);
         W<u64>(g + 0x46e0, R<u64>(s + 0xe8));
         W<u32>(g + 0x46e8, 0);
         W<u8>(g + 0x46ec, 1);
         draw();
-        s24_temporal.fetch_add(1, std::memory_order_relaxed);
+        if (kind == 3) {
+            bind(target);
+            viewport();
+            SetShader(g, 0x4698, R<u64>(rd + 0x898), 1);
+            SetShader(g, 0x4690, R<u64>(rd + 0xfc8), 2);
+            const u64 now = R<u64>(edges(k) + 0x48);
+            const u64 before = previous_counter + 1 == frame ? R<u64>(edges(index) + 0x48) : now;
+            W<u64>(g + 0x980, now);
+            W<u64>(g + 0x988, before);
+            W<u64>(g + 0x990, velocity);
+            W<u64>(g + 0x46e0, R<u64>(s + 0xe8));
+            W<u32>(g + 0x46e8, 0);
+            W<u8>(g + 0x46ec, 1);
+            draw();
+            s24_temporal.fetch_add(1, std::memory_order_relaxed);
+        }
     }
     W<u32>(g + 0x4484, 1);
     W<u64>(g + 0x4488, target);
@@ -5775,6 +5847,7 @@ void Smaa(u64 rd, u64 sp, u64 e, u64 target, u64 source) {
     W<u64>(g + 0x290, R<u64>(rd + 0x2db0));
     W<u64>(g + 0x310, R<u64>(rd + 0x2db0));
     Core::NativeZPassGen::C8PostEnd();
+    return planned.has_value();
 }
 } // namespace
 
@@ -5813,15 +5886,16 @@ u64 PS4_SYSV_ABI FinalAa(GuestHooks::MidContext* c) {
     }
     if (Core::GeometryCapture::GroupsOn())
         Core::GeometryCapture::Late(view,"before24",source,mode,Core::GeometryCapture::Tap::Start);
+    bool planned=false;
     if (mode == 2 || mode == 3) {
-        Smaa(rd, sp, e, target, source);
+        planned=Smaa(rd, sp, e, target, source,mode);
         s24_smaa.fetch_add(1, std::memory_order_relaxed);
     } else if (mode <= 4) {
         const u32 shader = mode == 0 ? 0x50 : (mode == 1 ? 0x5f : 0x4e);
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u32, u64, u64, u64, u64)>(Global(0x01c71500))(rd, shader, source, 0, 0, 0);
     }
     if (Core::GeometryCapture::GroupsOn())
-        Core::GeometryCapture::Late(view,"after24",target,mode,Core::GeometryCapture::Tap::Finish);
+        Core::GeometryCapture::Late(view,"after24",target,mode,Core::GeometryCapture::Tap::Finish,false,planned);
     c->r10 = view;
     c->r12 = e;
     c->r13 = rd;
@@ -6647,7 +6721,7 @@ nlohmann::json Report() {
                                 {"hdr_skip", s25_hdr_skip.load()}, {"pro", s25_pro.load()}, {"out", s25_out.load()}, {"out_engine", s25_out_engine.load()}}},
             {"s24_final_aa", {{"frames", s24_frames.load()}, {"pro", s24_pro.load()}, {"mode0", s24_modes[0].load()}, {"mode1", s24_modes[1].load()},
                               {"mode2", s24_modes[2].load()}, {"mode3", s24_modes[3].load()}, {"mode4", s24_modes[4].load()}, {"other", s24_modes[5].load()},
-                              {"smaa", s24_smaa.load()}, {"temporal", s24_temporal.load()}}},
+                              {"smaa", s24_smaa.load()}, {"planned",s24_planned.load()}, {"fallback",s24_fallback.load()}, {"temporal", s24_temporal.load()}}},
             {"s23_post_filters", {{"frames", s23_frames.load()}, {"filters", s23_filters.load()}}},
             {"s22_bent_normals", {{"frames", s22_frames.load()}, {"pixel", s22_pixel.load()}, {"compute", s22_compute.load()}, {"cleared", s22_cleared.load()},
                                   {"resized", s22_resized.load()}}},

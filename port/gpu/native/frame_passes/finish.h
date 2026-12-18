@@ -30,4 +30,31 @@ constexpr std::optional<Finish> Smaa(u32 mode,Image scene,Image area,Image searc
         {0x0811cca2,0x9337244f,Colour,{Weights,Scene},2,true}
     }}};
 }
+// Hardware descriptor order is not the render context's texture slot order.
+// In particular the blend program reads weights first, from context slot 1.
+struct FinishInputs {
+    Image scene, area, search, target, edges, weights;
+    std::array<u64,6> storage;
+    std::array<u32,3> vertex, fragment;
+};
+constexpr std::optional<Finish> PlanFinish(u32 mode,const FinishInputs& f) {
+    auto plan=Smaa(mode,f.scene,f.area,f.search,f.target);
+    if (!plan || f.edges.format!=122 || f.weights.format!=37) return {};
+    for (const Image& image:{f.edges,f.weights}) {
+        if (image.width!=f.scene.width || image.height!=f.scene.height) return {};
+    }
+    for (auto v:{f.scene,f.area,f.search,f.target,f.edges,f.weights}) if (v.depth!=1) return {};
+    for (unsigned i=0;i<f.storage.size();++i) {
+        if (!f.storage[i]) return {};
+        for(unsigned j=0;j<i;++j) if(f.storage[i]==f.storage[j]) return {};
+    }
+    for (unsigned i=0;i<plan->draws.size();++i) {
+        const auto& d=plan->draws[i];
+        if (d.vertex!=f.vertex[i] || d.fragment!=f.fragment[i]) return {};
+    }
+    return plan;
+}
+constexpr unsigned ContextSlot(const FullScreen& step,unsigned descriptor) {
+    return step.target==Surface::Colour ? 1-descriptor : descriptor;
+}
 } // namespace frame_passes

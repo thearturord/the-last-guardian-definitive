@@ -4,6 +4,7 @@
 #include <iostream>
 #include <set>
 #include "finish.h"
+#include "sphere.h"
 
 namespace {
 using namespace frame_passes;
@@ -20,7 +21,7 @@ std::optional<Work> Derive(const Dispatch& d) {
         if(s.at(2)!=1 || s.at(3)!=1 || v.at("format")!=v.at("view_format"))return {};
         shapes.push_back({s.at(0),s.at(1),v.at("format"),v.at("depth")});
     }
-    return Plan(std::stoull(d.program,nullptr,16),amounts,shapes);
+    return m4_test::selectWork(std::stoull(d.program,nullptr,16),amounts,shapes);
 }
 bool Conforms(const Dispatch& d,Work p) {
     if(p.groups!=d.groups || p.buffers!=d.bindings.size()) return false;
@@ -53,23 +54,32 @@ bool Permuted(const dataset::Set& set,const Dispatch& d,const dataset::Again::Ou
 }
 int main(int argc,char** argv) try {
     if(argc!=3) throw std::runtime_error("expected a dataset and a private output directory");
+    m4_test::LoadSelectors();
     const std::string overlay=argv[2];
     replay::PieceWriter extra;
     if(!extra.Open(overlay+"/extra",1))throw std::runtime_error("private piece file");
     std::ofstream changes(overlay+"/lists.jsonl");
     if(!changes)throw std::runtime_error("private list map");
+    dataset::Set set;
     auto emit=[&](const Dispatch& d,const dataset::Again::Outcome& out){
         // Only a candidate for use in the next frame. The consumer must
         // independently identify its matching recorded device buffer.
-        const auto& b=d.bindings.at(8);
-        const auto& bytes=out.wrote.at(8);
+        const bool simple=d.program=="00000000eb218825";
+        if(simple){
+            const auto select=set.Bytes(d.bindings.at(0).piece);
+            u32 view{};
+            std::memcpy(&view,select.data()+8,4);
+            if(view!=0)return; // other cameras do not feed the main G-buffer
+        }
+        const unsigned slot=simple ? 4 : 8;
+        const auto& b=d.bindings.at(slot);
+        const auto& bytes=out.wrote.at(slot);
         const auto name=extra.Put(bytes);
         auto wrong=bytes;
         std::fill(wrong.begin(),wrong.end(),0);
         const auto broken=extra.Put(std::move(wrong));
-        changes<<dataset::json::array({d.whole.at("frame"),b.address,b.bytes,b.piece.Text(),name.Text(),broken.Text()})<<'\n';
+        changes<<dataset::json::array({d.whole.at("frame"),b.address,b.bytes,b.piece.Text(),name.Text(),broken.Text(),simple ? "sphere" : "facing"})<<'\n';
     };
-    dataset::Set set;
     if(auto why=set.Open(argv[1]);!why.empty())throw std::runtime_error(why);
     dataset::Content content;
     content.d.Open(headless::Pick::Gpu,true,headless::Programs::Materials);
@@ -77,6 +87,8 @@ int main(int argc,char** argv) try {
     const bool asks=size.maxSubgroupSize>=64 && (size.requiredSubgroupSizeStages & vk::ShaderStageFlagBits::eCompute);
     const bool always=size.minSubgroupSize==64 && size.maxSubgroupSize==64;
     dataset::Again again(set,content,asks || always ? 64 : 0, asks);
+    dataset::Again sphere(set,content,asks || always ? 64 : 0, asks,"00000000eb218825",M4_SPHERE);
+    unsigned sphereChecks=0,liveSphere=0;
     bool failedFinal=false;
     unsigned finalFrames=0;
     try{
@@ -125,6 +137,47 @@ int main(int argc,char** argv) try {
         auto native=d;
         native.groups=p->groups;
         const auto out=again.Run(native);
+        if(d.program=="00000000eb218825"){
+            if(d.whole.at("push_offsets").at(0)!=16)throw std::runtime_error("sphere push offset");
+            auto mine=sphere.Run(native);
+            if(!mine.refused.empty() || !mine.bytes || mine.bytes_differ || mine.wrote!=out.wrote)
+                throw std::runtime_error("native sphere discrepancy "+std::to_string(d.order)+" "+mine.refused+" "+mine.first);
+            if(d.whole.contains("reference_module")){
+                const auto code=set.Bytes(dataset::Set::Of(native.whole.at("module")));
+                if(code.size()!=sizeof(M4_SPHERE) || std::memcmp(code.data(),M4_SPHERE,sizeof(M4_SPHERE)))
+                    throw std::runtime_error("live sphere module differs from tested program");
+                auto original=native;
+                original.whole["module"]=d.whole.at("reference_module");
+                if(original.whole["module"]==native.whole["module"])throw std::runtime_error("identical sphere modules");
+                auto ref=again.Run(original);
+                if(!ref.refused.empty() || !ref.bytes || ref.bytes_differ || ref.wrote!=out.wrote)
+                    throw std::runtime_error("live sphere differs from game shader: "+ref.first);
+                ++liveSphere;
+            }
+            if(!sphereChecks){
+                // Exercise both extremes of visibility using the same inputs.
+                auto ref=native;
+                if(d.whole.contains("reference_module"))ref.whole["module"]=d.whole.at("reference_module");
+                std::vector<std::uint8_t> planes(d.bindings.at(1).bytes);
+                const auto meta=set.Bytes(d.bindings.at(0).piece);
+                u32 camera{};
+                std::memcpy(&camera,meta.data()+8,4);
+                if(camera>8)throw std::runtime_error("unexpected culling camera");
+                for(float distance : {-100000.0f,100000.0f}){
+                    for(unsigned i=0;i<6;++i)std::memcpy(planes.data()+16+96*camera+16*i+12,&distance,4);
+                    dataset::Change moved{.buffers={{1,planes}}};
+                    auto trial=sphere.Run(native,moved);
+                    auto want=again.Run(ref,moved);
+                    if(!trial.refused.empty() || !want.refused.empty() || !trial.bytes_differ || trial.wrote!=want.wrote)
+                        throw std::runtime_error("sphere camera control failed");
+                    u32 count{};
+                    std::memcpy(&count,trial.wrote.at(3).data()+4+24*camera,4);
+                    if(count!=(distance<0 ? d.bindings.at(4).bytes/4 : 0))throw std::runtime_error("sphere camera count");
+                }
+            }
+            emit(d,mine);
+            ++sphereChecks;
+        }
         if(Permuted(set,d,out)){
             ++s.reordered;
             emit(d,out);
@@ -182,6 +235,8 @@ int main(int argc,char** argv) try {
         unsigned n=f.at("n");
         if(!numbers.insert(n).second || !f.at("seen_to_the_end").get<bool>())++errors;
         ++frames;
+        if(std::getenv("M4_REQUIRE_LIVE") && !f.at("late").at("inputs").at("after24").at("reference").value("planned_smaa",false))
+            throw std::runtime_error("SMAA was on fallback");
         auto& observed=f.at("observed");
         for(auto& [key,count]:observed.items())observedTotals[key]+=count.get<unsigned>();
         auto require=[&](const std::string& id,unsigned cap){
@@ -196,6 +251,9 @@ int main(int argc,char** argv) try {
         for(auto id:{"cdb2ad36","07d8296d","08d09057","3cc5f11c"})require(std::string("00000000")+id,3);
         if(n==0)for(auto id:{"1171c360","a4f2ed2d","82c47ba4","7a83ef95"})require(std::string("00000000")+id,1);
     }
+    std::cout<<"Native sphere visibility: "<<sphereChecks<<" full argument and list comparisons\n";
+    std::cout<<"Live native sphere dispatches compared to original shader: "<<liveSphere<<"\n";
+    if(!sphereChecks || (std::getenv("M4_REQUIRE_LIVE") && liveSphere!=sphereChecks))++errors;
     const unsigned planned=set.about.at("bursts").get<unsigned>()*set.about.at("frames_a_burst").get<unsigned>();
     if(planned<6 || frames!=planned || !numbers.contains(0) || *numbers.rbegin()!=frames-1 ||
        set.about.at("given_up")!=0 || finalFrames!=frames ||

@@ -110,7 +110,7 @@ void MaskStep(u64 view,u64 target,u64 depth,u32 slot,bool shade) {
 }
 void MaskBoundary(u64 view, u64 attachment, bool before) { Recorder::Instance().MaskBoundary(view, attachment, before); }
 bool GroupsOn() { return Core::SceneCapture::GroupsOn(); }
-void Late(u64 view,const char* name,u64 object,u32 mode,Tap tap,bool list) {
+void Late(u64 view,const char* name,u64 object,u32 mode,Tap tap,bool list,bool planned) {
     if(!Core::SceneCapture::GroupsOn()) return;
     static thread_local std::unique_ptr<DrawSink> sink;
     if(tap==Tap::Finish && sink) Core::SceneCapture::t_draws=nullptr;
@@ -132,6 +132,7 @@ void Late(u64 view,const char* name,u64 object,u32 mode,Tap tap,bool list) {
         w.textures.assign(done->textures.begin(),done->textures.end());
         auto ref=json::parse(SinkText(*done));
         ref["unread"]=done->unread;
+        if (planned) ref["planned_smaa"]=true;
         r.LateInputs(view,name,std::move(ref),std::move(w));
     }
 }

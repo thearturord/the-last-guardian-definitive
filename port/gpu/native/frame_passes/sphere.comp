@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#version 460
+// One group per list. Keep the order of the input even on wave32 devices.
+// The port aligns buffer views down and passes the byte excess in its push block.
+layout(local_size_x=64) in;
+layout(push_constant) uniform Offsets { layout(offset=16) uint packedOffsets[2]; };
+layout(binding=0,std430) readonly buffer Selection { uint selectWords[]; };
+layout(binding=1,std430) readonly buffer Cameras { float planes[]; };
+layout(binding=2,std430) readonly buffer Instances { float records[]; };
+layout(binding=3,std430) buffer Draws { uint args[]; };
+layout(binding=4,std430) writeonly buffer Visible { uint ids[]; };
+
+uint start(uint bindingId) {
+    return bitfieldExtract(packedOffsets[bindingId/4],int(8*(bindingId%4)),8)/4;
+}
+bool inside(uint i, uint camera) {
+    uint r=start(2)+32*i;
+    vec3 centre=vec3(records[r+3],records[r+7],records[r+11]);
+    float limit=1.0+records[r+31];
+    for(uint p=0;p<6;++p) {
+        uint at=start(1)+4+24*camera+4*p;
+        vec3 n=vec3(planes[at],planes[at+1],planes[at+2]);
+        if(dot(n,centre)+planes[at+3]>limit) return false;
+    }
+    return true;
+}
+shared uint ranks[64];
+shared uint total;
+void main(){
+    uint lane=gl_LocalInvocationIndex;
+    uint first=selectWords[start(0)];
+    uint last=selectWords[start(0)+1];
+    uint camera=selectWords[start(0)+2];
+    uint capacity=ids.length()-start(4);
+    if(camera>=9 || first>last || last>=capacity) return;
+    uint countIndex=start(3)+camera*6+1;
+    if(lane==0) total=args[countIndex];
+    barrier();
+    for(uint base=first;base<=last;base+=64){
+        uint i=base+lane;
+        bool keep=i<=last && inside(i,camera);
+        ranks[lane]=keep ? 1 : 0;
+        barrier();
+        // Inclusive parallel prefix, then compact the surviving indices.
+        for(uint step=1;step<64;step*=2){
+            uint addend=lane>=step ? ranks[lane-step] : 0;
+            barrier();
+            ranks[lane]+=addend;
+            barrier();
+        }
+        uint end=total+ranks[lane];
+        if(keep && end<=capacity) ids[start(4)+end-1]=i;
+        barrier();
+        if(lane==63) total=end;
+        barrier();
+    }
+    if(lane==0) args[countIndex]=min(total,capacity);
+}

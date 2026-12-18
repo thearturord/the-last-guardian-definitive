@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "frame_passes/declare.h"
+#include "selectors.h"
 #include "render_gpu/plan_barriers.h"
 #include "scene_replay/dispatch.h"
 #include <iostream>
@@ -201,8 +202,18 @@ void Test::Frame(const json& late){
         return frame_passes::Image{x.at("size").at(0),x.at("size").at(1),x.at("format")};
     };
     need(inputs.at(Surface::Scene).at("piece")==shot.at("before24").at(0).at("piece"),"late AA source");
-    const auto plan=frame_passes::Smaa(late.at("modes").at("before24"),shape(Surface::Scene),
-            shape(Surface::Area),shape(Surface::Search),shape(Surface::Colour));
+    frame_passes::FinishInputs info{shape(Surface::Scene),shape(Surface::Area),shape(Surface::Search),
+        shape(Surface::Colour),shape(Surface::Edges),shape(Surface::Weights)};
+    // Snapshots only give view identity for the final target.
+    // The live selector also checks underlying storage before it accepts.
+    for(const auto& [role,x]:inputs)info.storage.at(unsigned(role))=x.at("view");
+    for(unsigned i=0;i<3;++i){
+        auto id=ref.at("draws").at(i).at("program").get<unsigned>();
+        const auto& spec=library.at(id);
+        info.vertex[i]=std::stoull(spec.at("vs").at("hash").get<std::string>(),nullptr,16);
+        info.fragment[i]=std::stoull(spec.at("ps").at("hash").get<std::string>(),nullptr,16);
+    }
+    const auto plan=m4_test::selectFinish(late.at("modes").at("before24"),info);
     need(plan.has_value(),"unsupported AA");
     const auto batches=Schedule(*plan,outputs,late.at("n"));
     const auto clip=c.Blank(256);
