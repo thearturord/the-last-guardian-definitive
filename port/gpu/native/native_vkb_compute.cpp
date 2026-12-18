@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "native/native_gpu_costs.h"
+#include "native/lighting_live/check.h"
 #include "native/native_vkb_aa.h"
 #include "native/native_vkb_shader_dump.h"
 #include "native/scene_replay/tap.h"
@@ -600,6 +601,7 @@ void Compile(u64 ctx, u64 shader, Variant& v) {
         }
     }
     const vk::Device device = instance->GetDevice();
+    Core::LightingOwn::ProgramSeen(static_cast<u32>(v.info->pgm_hash),spv);
     v.module = VkbVulkan::CompileSPV(spv, device);
     v.tap_module = Core::SceneCapture::KeepModule(spv);
     Core::Vkb::ShaderDump::Keep(v.async ? Core::Vkb::ShaderDump::Stage::AsyncCompute : Core::Vkb::ShaderDump::Stage::Compute, v.info->pgm_hash, spv, params.code); // note 89
@@ -1449,7 +1451,16 @@ bool Submit(const Decoded& d, Variant& v) {
             }
         }
     }
-    Stream::DeferDeclared(Stream::Work::Dispatch, std::move(declared), [tap_before = std::move(tap.before), tap = std::move(tap.copy), aa_jitter, aa_cut, fg_camera = std::move(fg_camera), dump_views = std::move(dump_views), dump_buffers, uses = std::move(uses), gds_inits = std::move(gds_inits), buffer_infos = std::move(buffer_infos), image_infos = std::move(image_infos),
+    Core::LightingOwn::Pair trial;
+    if (Core::LightingOwn::Checking() && !no_dispatch) [[unlikely]] {
+        trial=Core::LightingOwn::Attach(static_cast<u32>(v.info->pgm_hash),v.async,
+            {image_infos.data(),image_infos.size()},args_buffer,args_offset);
+        if (trial.run) {
+            Stream::NoPrerecordNext();
+            declared.clear(); // opaque composite, including transfer and readback
+        }
+    }
+    Stream::DeferDeclared(Stream::Work::Dispatch, std::move(declared), [trial=std::move(trial), tap_before = std::move(tap.before), tap = std::move(tap.copy), aa_jitter, aa_cut, fg_camera = std::move(fg_camera), dump_views = std::move(dump_views), dump_buffers, uses = std::move(uses), gds_inits = std::move(gds_inits), buffer_infos = std::move(buffer_infos), image_infos = std::move(image_infos),
                                            sampler_infos = std::move(sampler_infos), image_types = std::move(image_types), pipeline = v.pipeline, layout = v.pipeline_layout, push,
                                            args_buffer, args_offset, x, y, z, sid = Rd<u64>(shader, 0x10), hash = v.info->pgm_hash,
                                            stageable = std::move(stageable), lantern, job_async = v.async, inputs = std::move(inputs)](vk::CommandBuffer cmd) mutable {
@@ -1467,11 +1478,12 @@ bool Submit(const Decoded& d, Variant& v) {
             Stream::SetLanternFootprint(lantern.known || Stream::IsLanternShader(hash) ? &lantern : nullptr);
             Stream::SetJobAsync(job_async);
             // (one dispatch and nothing else follows, except where native AA, a capture or a dump adds work of its own)
-            const bool only_a_dispatch = hash != Core::Vkb::Aa::CombineCs && !tap && dump_views.empty() && !dump_buffers;
+            const bool only_a_dispatch = !trial.run && hash != Core::Vkb::Aa::CombineCs && !tap && dump_views.empty() && !dump_buffers;
             Stream::Hazard(cmd, std::span<const Stream::Use>{uses.data(), uses.size()}, only_a_dispatch ? Stream::Agent::Compute : Stream::Agent::Current);
             Stream::SetJobAsync(false);
             Stream::SetLanternFootprint(nullptr);
         }
+        if (trial.run) trial.Before(cmd);
         if (tap_before) [[unlikely]] {
             tap_before(cmd, buffer_infos);
         }
@@ -1504,6 +1516,7 @@ bool Submit(const Decoded& d, Variant& v) {
         } else {
             cmd.dispatch(x, y, z);
         }
+        if (trial.run) trial.After(cmd);
         if (tap) [[unlikely]] {
             tap(cmd, buffer_infos);
         }

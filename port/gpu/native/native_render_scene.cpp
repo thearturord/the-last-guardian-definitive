@@ -265,6 +265,7 @@
 // after: r13 = the render device, rcx = rbx = the view.
 
 #include "native/native_intrin.h"
+#include "native/lighting_live/check.h"
 // the engine computes in plain float multiplies and adds (no fused multiply-add): keep ours the same, bit for bit
 #pragma clang fp contract(off)
 #include <algorithm>
@@ -4344,6 +4345,7 @@ u64 PS4_SYSV_ABI DeferredLighting(GuestHooks::MidContext* c) {
                                     R<u64>(R<u64>(R<u64>(env_texture + 0x20) + 0x20) + 0x48), R<u64>(rd + 0x4448), R<u64>(rd + 0x4458), R<u64>(holder7 + 0x18),
                                     R<u64>(holder7 + 0x90), 0, 0, R<u64>(rd + 0x4060)};
             if (compute) {
+                Core::LightingOwn::Start(rd,view,env_texture);
                 const u32 shader = b0 * 2 + (second_list != 0 ? 4 : 0);
                 const u64 buffers[10] = {R<u64>(rd + 0x2bc0), R<u64>(rd + 0x2d00), R<u64>(rd + 0x2db0), 0, R<u64>(rd + 0x2e10), R<u64>(rd + 0x3170),
                                          R<u64>(rd + 0x3240), R<u64>(rd + 0x34b0), R<u64>(rd + 0x3500), R<u64>(rd + 0x3640)};
@@ -4412,6 +4414,7 @@ u64 PS4_SYSV_ABI DeferredLighting(GuestHooks::MidContext* c) {
                                                                                           (R<u32>(lights + 0x88) + 7) >> 3, 1);
             W<u64>(R<u64>(rd + 0x2d8) + 0x2098, 0);
             SetTargetList(rd, lights, R<u64>(R<u64>(rd + 0x3a8) + 0x48));
+            Core::LightingOwn::Finish();
             s14_second_compute.fetch_add(1, std::memory_order_relaxed);
         } else {
             SetShader(R<u64>(rd + 0x2d8), 0x4698, R<u64>(rd + 0x6a8), 1);
