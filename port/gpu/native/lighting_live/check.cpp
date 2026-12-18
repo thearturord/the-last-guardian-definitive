@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "lighting_live/check.h"
+#include "shadow_live/serial.h"
 #include "lighting_live/own.h"
 #include "lighting/reader.h"
 #include "native/native_draw.h"
@@ -141,6 +142,9 @@ void Poll() {
 void Start(u64 rd,u64 camera,u64 targets) {
     if (!Checking()) return;
     Poll();
+    // In the two-light cave comparison wait for both shadow producers.
+    // A one-light loading window must not exhaust the comparison budget.
+    if (On("TLG_LIGHT_CHECK_TWO") && !ShadowOwn::BothStarted()) return;
     current.reset();
     next=0;
     if (issued.load()>=32 || pending.size()>=3) return;

@@ -2,6 +2,7 @@
 // own: see own.h. Scene thread: object heads, camera and material values of the frame -> Input. Planner thread, the scene still locked: the casters' details,
 // the persistent scene, selection, plan, commands -> Planned. Spot worker: one job. Resolver: the buffers, the still layer's state. Recording thread: the draws.
 #include "shadow_live/own.h"
+#include "shadow_live/serial.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -981,6 +982,12 @@ std::string Submit(OwnState& s, const Input& in, const PassIn& pass, const PassV
             VStream::Outcheck::Finish(std::exchange(pass.packed_probe[slot],nullptr));
         }
     }
+    // Abort restores the diagnostic reference. That must happen BEFORE
+    // the real candidate, or it would replace the result being judged.
+    // The caller handles any refusal before reaching this point.
+    for (u32 slot=0; pass.packed_probe && slot<pass.probe_count; ++slot)
+        if (auto* unused=std::exchange(pass.packed_probe[slot],nullptr))
+            VStream::Outcheck::Abort(unused,"unused shadow diagnostic");
     drawn.draws = plan->rest.draws, drawn.triangles = plan->rest.triangles;
     job->work = VStream::Work::Draw, job->weight = std::max(1u, drawn.draws), job->native = 1;
     job->plan = std::move(plan);
@@ -1195,6 +1202,9 @@ bool Publish(u64 scene, u64 view, u64 frame_view, bool taken) {
     (read ? s.published : s.not_published).fetch_add(1, std::memory_order_relaxed);
     s.publish.Add(Since(t));
     return read;
+}
+bool BothStarted() {
+    return Live() && S(0).views.load()>=32 && S(1).views.load()>=32;
 }
 bool PublishedFor(u32 light, u64 frame_view) {
     OwnState& s = S(light);

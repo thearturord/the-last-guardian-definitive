@@ -50,6 +50,7 @@
 #include "common/thread.h"
 #include "common/logging/log.h"
 #include "native/native_draw.h"
+#include "shadow_live/serial.h"
 #include "native/native_log.h"
 #include "native/native_zpass_gen.h"
 #include "native/shadow_live/packed_check.h"
@@ -17542,7 +17543,13 @@ static bool SerialSpotReference(u64 rd,u64 desc,u64 original) {
     const char* why=nullptr;
     auto* check=compare ? O::Begin({&target,1},meta,why) : nullptr;
     using Loop=void(PS4_SYSV_ABI*)(u64,u64);
+    std::vector<ShadowOwn::SerialBinding> bound;
+    if (check && !fallback && !control && observation.scanned) {
+        bound.reserve(observation.steps.size());
+        ShadowOwn::serialBindings=&bound;
+    }
     reinterpret_cast<Loop>(original)(rd,desc);
+    ShadowOwn::serialBindings=nullptr;
     G::FlushBatch();
     if (observation.scanned && !observation.steps.empty()) {
         std::scoped_lock lock{state.mutex};
@@ -17555,9 +17562,44 @@ static bool SerialSpotReference(u64 rd,u64 desc,u64 original) {
     if (!compare) return true;
     bool drew=false;
     if (check) {
+        O::Check* extra{};
+        std::vector<ShadowOwn::BoundVersion> versions;
+        auto join=std::tie(observation,bound,versions);
+        if (!bound.empty() && NativeDraw::GuardedCall([](void* arg) {
+            auto& [plan,records,out]=*static_cast<std::tuple<Plan&,decltype(bound)&,decltype(versions)&>*>(arg);
+            for (const auto& batch:plan.batches) if (!batch.group) {
+                for (u32 j=0;j<batch.step_count;++j) {
+                    const auto& step=plan.steps[batch.first_step+j];
+                    const u32 first=R<u32>(step.record+0x10), count=R<u32>(step.record+0x14)*3u;
+                    const u64 owner=R<u64>(step.material+0x38);
+                    if (!owner) continue;
+                    for (const auto& b:records) {
+                        if (b.object!=batch.pass_object_288 || !b.vertex || b.vertex!=b.pixel ||
+                            b.count!=count || b.first!=first) continue;
+                        for (unsigned slot=0;slot<3;++slot) if (b.vertex==R<u64>(owner+0xc0+slot*0xb0)) {
+                            out.push_back({R<u64>(batch.batch+0x70),step.material,b.vertex,first,count});
+                            break;
+                        }
+                    }
+                }
+            }
+        },&join) && !versions.empty()) {
+            O::Meta side{.frame=meta.frame,.view=0x6e000u+*light,.seq=seq,.control=true,
+                .tolerant=[](const O::PlaneView& v) {
+                    if (!v.stencil) std::fprintf(stderr,"serial-version light=%u seq=%llu exact=%d\n",
+                        unsigned(v.meta->view-0x6e000u),(unsigned long long)v.meta->seq,int(v.exact_equal));
+                },.keep_reference=true};
+            extra=O::Begin({&target,1},side,why);
+            if (extra) {
+                O::Reference(extra);
+                pass.packed_probe=&extra;
+                pass.versions=&versions;
+            }
+        }
         O::Reference(check);
         Core::ShadowOwn::Drawn result;
         drew=!fallback && Core::ShadowOwn::Draw(pass,result);
+        if (extra) O::Abort(extra,"declined serial material diagnostic");
         if (drew) O::Finish(check);
         else O::Abort(check,fallback?"serial_unplanned":"serial_native_refused");
     }

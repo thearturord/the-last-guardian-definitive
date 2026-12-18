@@ -38,6 +38,7 @@
 #include "native/native_linux.h" // Linux side of the Windows calls (empty on Windows)
 #include "native/shadps4/core/guest_heap.h"
 #include "native/native_primitive.h"
+#include "shadow_live/serial.h"
 #include "native/native_log.h"
 #include "native/native_config.h"
 #include "common/logging/log.h"
@@ -7781,6 +7782,9 @@ u64 PS4_SYSV_ABI RingDiscover(u64 allocator, u64 a1, u64 a2, u64 a3, u64 a4, u64
 }
 
 u64 PS4_SYSV_ABI TagIndexed(u64 ctx, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 ret) {
+    if (auto* capture=ShadowOwn::serialBindings) [[unlikely]]
+        capture->push_back({Rd<u64>(ctx,0x288),Rd<u64>(ctx,0x290),Rd<u64>(ctx,0x310),
+                            static_cast<u32>(a1),static_cast<u32>(a2)});
     if (NativePassLoops::engine_recording) { // A5b verify: the engine's draw
         if (NativePassLoops::EngineDraw(ctx, 0, a1 & 0xffffffffu, a2 & 0xffffffffu, a3 & 0xffffffffu)) {
             return 1ull << 63;

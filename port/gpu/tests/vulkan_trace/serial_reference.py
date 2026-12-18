@@ -8,13 +8,24 @@ import sys
 
 
 def review(lines):
-    calls, images = {}, {}
+    calls, images, versions, probes, changes = {}, {}, {}, {}, {}
     for line in lines:
         if 'Fault: exception' in line or 'VUID-' in line or 'device lost' in line.lower():
             raise ValueError('fault in launch')
         if not line.strip():
             continue
         tag, *fields = line.split()
+        if tag in ('serial-version','version-test','version-draw'):
+            item = dict(f.split('=',1) for f in fields)
+            key = int(item['light']), int(item['seq'])
+            if tag == 'version-draw':
+                changes.setdefault(key,[]).append(item)
+            else:
+                dst = versions if tag == 'serial-version' else probes
+                if key in dst:
+                    raise ValueError('duplicate material evidence')
+                dst[key] = item
+            continue
         if tag not in ('serial-engine', 'serial-depth'):
             continue
         row = dict(f.split('=', 1) for f in fields)
@@ -31,6 +42,7 @@ def review(lines):
     for light in (0, 1):
         refused, pending, diff, failed, cold = [], [], [], [], []
         ordinary = controls = restored = 0
+        explained = []
         unscanned = []
         unknown = {}
         for key, r in sorted(calls.items()):
@@ -78,12 +90,22 @@ def review(lines):
                 if r['scanned'] == '1' and kinds[0]:
                     cold.append(dict(seq=seq,frame=int(r['frame']),unknown=kinds[0],pixels=pixels))
                 if pixels:
-                    diff.append([seq,int(r['frame']),pixels])
+                    draws = changes.get(key, [])
+                    p = probes.get(key, {})
+                    distinct = {(x['object'], x['material'], x['section']) for x in draws}
+                    ok = (versions.get(key,{}).get('exact') == '1' and
+                          p.get('ambiguous') == '0' and
+                          int(p['examined']) >= int(p['changed']) == len(draws) == len(distinct) > 0 and
+                          all(int(x['to'],16) and int(x['from'],16) != int(x['to'],16) for x in draws))
+                    if ok:
+                        explained.append([seq,int(r['frame']),pixels,len(draws)])
+                    else:
+                        diff.append([seq,int(r['frame']),pixels])
         # Do not let a warm exact match substitute for a first-use sample.
         status = ('FAIL' if failed or diff else 'OPEN' if not cold or not controls
                   or pending or refused or unscanned else 'PASS')
         results.append(dict(light=light,status=status,ordinary=ordinary,controls=controls,
-                            restored=restored,failed_controls=failed,cold=cold,differences=diff,
+                            material_reproduced=explained,restored=restored,failed_controls=failed,cold=cold,differences=diff,
                             pending=pending,refusals=refused,unknown_steps=unknown,unscanned=unscanned))
     return results
 

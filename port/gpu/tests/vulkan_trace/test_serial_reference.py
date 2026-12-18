@@ -40,6 +40,17 @@ class SerialTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             review([s.replace('observed=1','observed=0') for s in self.rows])
 
+    def test_versions(self):
+        self.rows[1]=self.rows[1].replace('exact=1 pixels=0','exact=0 pixels=1')
+        self.rows.extend(['version-draw seq=1 object=a material=b section=1 from=10 to=20 light=0',
+                          'version-test seq=1 examined=3 changed=1 ambiguous=0 light=0',
+                          'serial-version light=0 seq=1 exact=1'])
+        self.assertEqual(review(self.rows)[0]['material_reproduced'],[[1,12,1,1]])
+        for i in (-1,-2,-3):
+            broken=self.rows.copy()
+            del broken[i]
+            self.assertEqual(review(broken)[0]['status'],'FAIL')
+
     def test_control(self):
         self.rows[3]=self.rows[3].replace('exact=0 pixels=1','exact=1 pixels=0')
         self.assertEqual(review(self.rows)[0]['status'],'FAIL')
