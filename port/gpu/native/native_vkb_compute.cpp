@@ -1454,7 +1454,9 @@ bool Submit(const Decoded& d, Variant& v) {
     Core::LightingOwn::Pair trial;
     if (Core::LightingOwn::Checking() && !no_dispatch) [[unlikely]] {
         trial=Core::LightingOwn::Attach(static_cast<u32>(v.info->pgm_hash),v.async,
-            {image_infos.data(),image_infos.size()},args_buffer,args_offset);
+            {image_infos.data(),image_infos.size()},args_buffer,args_offset,
+            {buffer_infos.data(),buffer_infos.size()},{sampler_infos.data(),sampler_infos.size()},
+            &push.buf_offsets[0],x,y,z);
         if (trial.run) {
             Stream::NoPrerecordNext();
             declared.clear(); // opaque composite, including transfer and readback
@@ -1483,38 +1485,42 @@ bool Submit(const Decoded& d, Variant& v) {
             Stream::SetJobAsync(false);
             Stream::SetLanternFootprint(nullptr);
         }
-        if (trial.run) trial.Before(cmd);
-        if (tap_before) [[unlikely]] {
-            tap_before(cmd, buffer_infos);
-        }
-        cmd.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
-        for (u32 i = 0; i < buffer_infos.size() && i < stageable.size(); ++i) {
-            if (stageable[i] != 0) {
-                (void)Stream::StageRead(buffer_infos[i].buffer, buffer_infos[i].offset, buffer_infos[i].range);
+        u32 stamp=~0u;
+        const bool replaced=trial.run && trial.Replace(cmd,stamp);
+        if (!replaced) {
+            if (trial.run) trial.Before(cmd);
+            if (tap_before) [[unlikely]] {
+                tap_before(cmd, buffer_infos);
             }
-        }
-        boost::container::small_vector<vk::WriteDescriptorSet, 32> writes;
-        u32 binding = 0;
-        for (u32 i = 0; i < buffer_infos.size(); ++i) {
-            writes.push_back({.dstBinding = binding++, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &buffer_infos[i]});
-        }
-        for (u32 i = 0; i < image_infos.size(); ++i) {
-            writes.push_back({.dstBinding = binding++, .descriptorCount = 1, .descriptorType = image_types[i], .pImageInfo = &image_infos[i]});
-        }
-        for (u32 i = 0; i < sampler_infos.size(); ++i) {
-            writes.push_back({.dstBinding = binding++, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampler, .pImageInfo = &sampler_infos[i]});
-        }
-        if (!writes.empty()) {
-            cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes);
-        }
-        cmd.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
-        const u32 stamp = Stream::Stamp(cmd);
-        if (no_dispatch) {
-        } else if (args_buffer) {
-            cmd.dispatchIndirect(args_buffer, args_offset);
-            c_indirect.fetch_add(1, std::memory_order_relaxed);
-        } else {
-            cmd.dispatch(x, y, z);
+            cmd.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+            for (u32 i = 0; i < buffer_infos.size() && i < stageable.size(); ++i) {
+                if (stageable[i] != 0) {
+                    (void)Stream::StageRead(buffer_infos[i].buffer, buffer_infos[i].offset, buffer_infos[i].range);
+                }
+            }
+            boost::container::small_vector<vk::WriteDescriptorSet, 32> writes;
+            u32 binding = 0;
+            for (u32 i = 0; i < buffer_infos.size(); ++i) {
+                writes.push_back({.dstBinding = binding++, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &buffer_infos[i]});
+            }
+            for (u32 i = 0; i < image_infos.size(); ++i) {
+                writes.push_back({.dstBinding = binding++, .descriptorCount = 1, .descriptorType = image_types[i], .pImageInfo = &image_infos[i]});
+            }
+            for (u32 i = 0; i < sampler_infos.size(); ++i) {
+                writes.push_back({.dstBinding = binding++, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampler, .pImageInfo = &sampler_infos[i]});
+            }
+            if (!writes.empty()) {
+                cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes);
+            }
+            cmd.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
+            stamp = Stream::Stamp(cmd);
+            if (no_dispatch) {
+            } else if (args_buffer) {
+                cmd.dispatchIndirect(args_buffer, args_offset);
+                c_indirect.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                cmd.dispatch(x, y, z);
+            }
         }
         if (trial.run) trial.After(cmd);
         if (tap) [[unlikely]] {

@@ -128,6 +128,7 @@
 #include "native/native_vkb_objects.h"
 #include "native/native_vkb_work_census.h"
 #include "native/shadow_live/own.h"
+#include "native/lighting_live/check.h"
 #include "native/native_zpass_gen.h"
 
 namespace Core::NativeRenderFrame {
@@ -1104,6 +1105,7 @@ u64 PS4_SYSV_ABI ComputeList(GuestHooks::MidContext* c) {
 }
 
 u64 PS4_SYSV_ABI ShadowAtlas(GuestHooks::MidContext* c) {
+    if (Core::LightingOwn::Checking()) Core::LightingOwn::BeginAtlas();
     if (LegacyOn()) {
         return 0;
     }

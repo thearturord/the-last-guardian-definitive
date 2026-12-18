@@ -8,8 +8,12 @@
 #include "native/native_vkb_aa.h"
 #include "native/native_vkb_stream.h"
 #include "native/native_vkb_lighting.h"
+#include "native/native_vkb_objects.h"
 #include "native/shadps4/video_core/renderer_vulkan/vk_instance.h"
 #include "native/vkb_core/vkb_device.h"
+#include "native/native_debug_server.h"
+#include "render_gpu/timer.h"
+#include <nlohmann/json.hpp>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -48,9 +52,51 @@ void Barrier(vk::CommandBuffer cb) {
     cb.pipelineBarrier2({.memoryBarrierCount=1,.pMemoryBarriers=&m});
 }
 std::atomic<u64> attempted{},issued{};
+bool On(const char* key);
+enum Mode : unsigned { Game, Compare, Own, Early, Late };
+constexpr const char* names[]={"game","check","own","early","late"};
+std::atomic<Mode> request{Game};
+std::atomic<u64> frameReads{},publications{},refused{},early{},late{},raced{},unready{};
+thread_local std::shared_ptr<Producers> publication;
+struct Count {
+    std::atomic<u64> calls{}, gpu{}, ticks{};
+};
+enum Path : unsigned { Original, Replacement, Recovery };
+Count stats[3];
+gpu::PassTimer& timer() {
+    static auto* p=new gpu::PassTimer;
+    return *p;
+}
+bool CanReplace() {
+    static const bool enabled=On("TLG_LIGHT_OWN");
+    return enabled;
+}
+void Register() {
+    static const bool init=[] {
+        request=On("TLG_LIGHT_CHECK")?Compare:Own;
+        auto& d=Vkb::Device::Instance();
+        timer().Make(d.GetDevice(),d.GetAllocator(),d.GetPhysicalDevice().getProperties().limits.timestampPeriod);
+        DebugServer::Register("/light_own","S14 three dispatches, ?mode=game|check|own|early|late",
+            [](const auto& args) {
+                if (auto it=args.find("mode");it!=args.end() && CanReplace()) {
+                    for (unsigned i=0;i<5;++i) if (it->second==names[i]) request=Mode(i);
+                }
+                nlohmann::json result={{"mode",names[request.load()]},{"attempted",attempted.load()},
+                    {"frame_reads",frameReads.load()},{"checks",issued.load()},{"refused",refused.load()},{"early",early.load()},
+                    {"late",late.load()},{"raced",raced.load()},{"unready",unready.load()}};
+                unsigned i=0;
+                for (auto k:{"game","native","recovery"}) {
+                    auto& s=stats[i++];
+                    result[k]={{"dispatches",s.calls.load()},{"gpu",s.gpu.load()},{"ns",s.ticks.load()}};
+                }
+                return result;
+            });
+        return true;
+    }();
+    (void)init;
+}
 void Refuse(const char* reason) {
-    static std::atomic<u64> n{};
-    const auto k=++n;
+    const auto k=++refused;
     if (k<10 || k%30==0) std::fprintf(stderr,"light-check refused=%llu reason=%s\n",(unsigned long long)k,reason);
 }
 bool On(const char* key) {const auto* e=std::getenv(key);return e && e[0]=='1';}
@@ -59,8 +105,17 @@ template <typename F> bool Guard(F&& fn) {
 }
 } // namespace
 
+void BeginAtlas() {
+    publication=std::make_shared<Producers>();
+    publication->id=++publications;
+}
+std::shared_ptr<Producers> Atlas() { return publication; }
+void Geometry(u64 camera) {
+    if (publication) publication->Geometry(camera);
+}
+
 bool Checking() {
-    static const bool enabled=On("TLG_LIGHT_CHECK") && On("TLG_LIGHT_PUBLISH");
+    static const bool enabled=(On("TLG_LIGHT_CHECK") || CanReplace()) && On("TLG_LIGHT_PUBLISH");
     return enabled;
 }
 void ProgramSeen(u32 hash,std::span<const u32> module) {
@@ -87,9 +142,19 @@ public:
     gpu::HostBuffer read;
     u64 serial{},release{};
     bool spoil{};
+    Mode mode{};
+    Decision choice;
+    std::shared_ptr<Producers> producers;
+    u64 camera{};
+    std::array<std::vector<u8>,2> constants;
+    std::array<u64,2> addresses{};
+    std::array<u32,3> groups{};
+    gpu::PassTimer::Ticket time;
+    bool Ready() const { return producers && producers->Ready(camera); }
     std::atomic<unsigned> recorded{};
     std::array<std::atomic<u64>,3> clock{};
     ~Trial() {
+        if (time) timer().Give(time);
         auto& d=Vkb::Device::Instance();
         if (view) d.GetDevice().destroyImageView(view);
         if (scratch) vmaDestroyImage(d.GetAllocator(),static_cast<VkImage>(scratch),allocation);
@@ -118,9 +183,10 @@ public:
             if (data[(2*j)*Pixels+i]!=data[(2*j+1)*Pixels+i]) {
                 if (!diff[j]++) first[j]=i;
             }
-        std::fprintf(stderr,"light-check serial=%llu control=%d stages=%u,%u,%u first=%u,%u,%u timeline=%llu,%llu,%llu\n",
+        std::fprintf(stderr,"light-check serial=%llu control=%d stages=%u,%u,%u first=%u,%u,%u timeline=%llu,%llu,%llu atlas=%llu producers=%u camera=%d\n",
             (unsigned long long)serial,int(spoil),diff[0],diff[1],diff[2],first[0],first[1],first[2],
-            (unsigned long long)clock[0].load(),(unsigned long long)clock[1].load(),(unsigned long long)clock[2].load());
+            (unsigned long long)clock[0].load(),(unsigned long long)clock[1].load(),(unsigned long long)clock[2].load(),
+            (unsigned long long)(producers?producers->id:0),producers?producers->mask.load():0,Ready());
     }
 };
 namespace {
@@ -141,13 +207,34 @@ void Poll() {
 
 void Start(u64 rd,u64 camera,u64 targets) {
     if (!Checking()) return;
+    Register();
+    timer().Poll([](u32 path,std::span<const u64> ns){
+        if (path<3 && !ns.empty()) {
+            stats[path].ticks+=ns[0];
+            ++stats[path].gpu;
+        }
+    });
     Poll();
+    current.reset();
+    next=0;
+    auto sourcesThisFrame=std::move(publication);
     // In the two-light cave comparison wait for both shadow producers.
     // A one-light loading window must not exhaust the comparison budget.
     if (On("TLG_LIGHT_CHECK_TWO") && !ShadowOwn::BothStarted()) return;
-    current.reset();
-    next=0;
-    if (issued.load()>=32 || pending.size()>=3) return;
+    const Mode mode=request.load();
+    if (mode==Compare && (issued.load()>=32 || pending.size()>=3)) return;
+    const auto id=++attempted;
+    const auto release=S::GameReleaseSeq(Vkb::GraphicsQueue)+1;
+    auto t=std::make_shared<Trial>();
+    t->serial=id;
+    t->release=release;
+    t->mode=mode;
+    t->producers=std::move(sourcesThisFrame);
+    t->camera=camera;
+    if (mode==Game || mode==Early) {
+        current=std::move(t);
+        return;
+    }
     Vkb::TrackContents();
     auto& p=shaders();
     std::shared_ptr<Encoder> encoder;
@@ -163,8 +250,6 @@ void Start(u64 rd,u64 camera,u64 targets) {
         }
         encoder=p.encoder;
     }
-    const auto id=++attempted;
-    const auto release=S::GameReleaseSeq(Vkb::GraphicsQueue)+1;
     // This graph is confined to this publication. No key carries over
     // between frames, even if the same guest addresses reappear.
     Facts facts{};
@@ -212,15 +297,17 @@ void Start(u64 rd,u64 camera,u64 targets) {
     auto h=std::move(sources).Seal({facts.stamp,S::GameReleaseSeq(Vkb::GraphicsQueue)+1,id},
                                    std::move(constants),samplers);
     if (!h.pins || image.image!=h.images[colour].image) return Refuse("owner changed");
-    auto t=std::make_shared<Trial>();
-    t->serial=id;
-    t->release=release;
     t->encoder=std::move(encoder);
+    t->constants=h.constants;
+    t->addresses={facts.buffers[0].address,facts.buffers[1].address};
+    t->groups=d.passes.back().groups;
     t->actual=h.bound;
     t->original=image.image;
-    if (!t->Make()) return Refuse("private target allocation");
-    h.images[colour].image=t->scratch;
-    h.bound.images[colour]=t->view;
+    if (mode==Compare) {
+        if (!t->Make()) return Refuse("private target allocation");
+        h.images[colour].image=t->scratch;
+        h.bound.images[colour]=t->view;
+    }
     std::string why;
     t->packet=t->encoder->Prepare(facts,std::move(h),why);
     if (!t->packet) return Refuse(why.c_str());
@@ -230,21 +317,68 @@ void Start(u64 rd,u64 camera,u64 targets) {
 void Finish() {
     if (current) {
         if (next==3) {
-            pending.push_back(current);
-            ++issued;
+            if (current->mode==Compare) {
+                pending.push_back(current);
+                ++issued;
+            } else {
+                if (current->mode==Early) ++early;
+                if (current->mode==Late) ++late;
+                const bool commit=current->mode==Own &&
+                    current->release==S::GameReleaseSeq(Vkb::GraphicsQueue)+1;
+                if (!current->choice.Seal(commit) && commit) ++raced;
+            }
         } else Refuse("incomplete dispatch sequence");
         current.reset();
     }
 }
 
 Pair Attach(u32 program,bool async,std::span<const vk::DescriptorImageInfo> images,
-            vk::Buffer arguments,u64 offset) {
+            vk::Buffer arguments,u64 offset,std::span<const vk::DescriptorBufferInfo> buffers,
+            std::span<const vk::DescriptorImageInfo> samplers,
+            const u8* offsets,u32 x,u32 y,u32 z) {
     if (!current) return {};
     const auto stop=[](const char* why){Refuse(why);current.reset();return Pair{};};
     if (next>=3 || program!=ids[next] || async || Vkb::CurrentQueue()!=Vkb::GraphicsQueue ||
         S::GameReleaseSeq(Vkb::GraphicsQueue)+1!=current->release)
         return stop("different program, queue or release");
-    const auto& roles=Find(program)->images;
+    if (current->mode==Game || current->mode==Early) return {current,next++};
+    const auto& spec=*Find(program);
+    const auto& roles=spec.images;
+    if (buffers.size()!=spec.buffers.size()+(spec.descriptor_words?1:0)) return stop("buffer count");
+    for (unsigned i=0;i<spec.buffers.size();++i) {
+        const auto j=At(spec.buffers[i]);
+        const auto& b=buffers[i];
+        if (offsets[i]>b.range || b.offset>~u64{}-offsets[i]) return stop("buffer offset");
+        const auto begin=b.offset+offsets[i], bytes=b.range-offsets[i];
+        if (j<2) {
+            const auto& saved=current->constants[j];
+            if (bytes!=saved.size()) return stop("constant size");
+            const auto* words=S::HostBytes(b.buffer,begin,bytes);
+            // HostBytes sees the stream upload ring and imported memory.
+            // R7 can instead bind the renderer's mapped frame ring. Only
+            // read the published address if the actual descriptor proves
+            // it is the very same window, including the pushed offset.
+            if (!words) {
+                const auto address=current->addresses[j];
+                Vkb::BufferWindow w{};
+                if (!address || !bytes || address>~u64{}-bytes ||
+                    Vkb::ConstantHostRange(address,bytes)!=Vkb::HostRange::FrameRing ||
+                    !Vkb::ConstantInRing(address,bytes,w) || w.buffer!=b.buffer || w.offset!=begin)
+                    return stop(j?"light constants not mapped":"view constants not mapped");
+                words=reinterpret_cast<const u8*>(address);
+                ++frameReads;
+            }
+            if (std::memcmp(words,saved.data(),bytes)) return stop(j?"changed light constants":"changed view constants");
+        } else {
+            const auto& expected=current->actual.buffers[j];
+            if (b.buffer!=expected.buffer || begin!=expected.offset || bytes!=expected.bytes)
+                return stop(NameOf(spec.buffers[i]));
+        }
+    }
+    if (samplers.size()!=spec.samplers.size()) return stop("sampler count");
+    for (unsigned i=0;i<samplers.size();++i)
+        if (samplers[i].sampler!=current->actual.samplers[spec.samplers[i]]) return stop("sampler");
+    if (next==2 && current->groups!=std::array<u32,3>{x,y,z}) return stop("dispatch grid");
     if (roles.size()!=images.size()) return stop("image count");
     for (unsigned i=0;i<images.size();++i)
         if (images[i].imageView!=current->actual.images[At(roles[i])])
@@ -255,7 +389,27 @@ Pair Attach(u32 program,bool async,std::span<const vk::DescriptorImageInfo> imag
     return {current,next++};
 }
 
+bool Pair::Replace(vk::CommandBuffer cb,u32& stamp) const {
+    if (run->mode==Compare) return false;
+    S::KeepForCommand(run);
+    const bool ready=run->Ready();
+    const bool own=run->choice.Record(ready);
+    const auto path=own?Replacement:run->mode==Game?Original:Recovery;
+    if (stage==0) {
+        if (!ready && run->mode==Own) ++unready;
+        run->time=timer().Take(path);
+        timer().Start(cb,run->time);
+    }
+    ++stats[path].calls;
+    if (own) {
+        stamp=S::Stamp(cb);
+        run->encoder->RecordStage(cb,*run->packet,stage);
+    }
+    return own;
+}
+
 void Pair::Before(vk::CommandBuffer cb) const {
+    if (run->mode!=Compare) return;
     S::KeepForCommand(run);
     if (stage) return;
     Barrier(cb);
@@ -272,6 +426,14 @@ void Pair::Before(vk::CommandBuffer cb) const {
     Barrier(cb);
 }
 void Pair::After(vk::CommandBuffer cb) const {
+    if (run->mode!=Compare) {
+        if (stage==2) {
+            timer().Mark(cb,run->time,1);
+            timer().Finish(cb,run->time,2);
+            run->time={};
+        }
+        return;
+    }
     Barrier(cb);
     run->encoder->RecordStage(cb,*run->packet,stage);
     Barrier(cb);

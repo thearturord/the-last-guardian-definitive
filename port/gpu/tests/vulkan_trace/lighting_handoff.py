@@ -1,0 +1,146 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Check L3 takeover, separately from image agreement or FPS."""
+import json
+import math
+from pathlib import Path
+import sys
+from private_lighting import review
+
+
+def require(condition, why):
+    if not condition:
+        raise ValueError(why)
+
+
+def trial(lines):
+    evidence = review(lines)
+    require(evidence['status'] == 'PASS' and evidence['ordinary'] == 24
+            and evidence['controls'] == 8, 'incomplete private reference')
+    frames = [dict(p.split('=', 1) for p in line.split()[1:])
+              for line in lines if line.startswith('light-check serial=')]
+    require({int(f['serial']) for f in frames} == set(range(1, 33)), 'missing serial')
+    selected = [f for f in frames if f['camera'] == '1' and f['producers'] == '7']
+    require(len({int(f['atlas']) for f in selected}) == len(selected)
+            and all(int(f['atlas']) > 0 for f in selected), 'reused or absent atlas')
+    for f in frames:
+        require(int(f['control']) == int(int(f['serial']) % 4 == 0), 'wrong control schedule')
+    ordinary = [int(f['serial']) for f in selected if f['control'] == '0']
+    controls = [int(f['serial']) for f in selected if f['control'] == '1']
+    require(len(selected) >= 8 and ordinary and controls, 'no fully native comparison or control')
+    return dict(raw=evidence, ordinary=ordinary, controls=controls)
+
+
+def window(w, check=True):
+    mode = w['mode']
+    path = dict(game='game', own='native', early='recovery', late='recovery')[mode]
+    a, b = w['before'], w['after']
+    require(a['mode'] == b['mode'] == mode, 'wrong arm')
+    require(a['refused'] == b['refused'], 'refusal in window')
+    for p in ('shadow', 'second', 'geometry'):
+        d = w['passes'][p]
+        require(d['live'] and d['ours_gpu'] >= 5 and d['ours'] >= 5
+                and d['game'] == d['game_gpu'] == 0, 'producer fallback or no work')
+    for p in ('game', 'native', 'recovery'):
+        diff = {k: b[p][k]-a[p][k] for k in ('gpu', 'dispatches', 'ns')}
+        require(w[p] == diff, 'counter transcription')
+        if p != path:
+            require(not any(diff.values()), 'mixed lighting')
+    r = w[path]
+    n = r['gpu']
+    # Asynchronous timer answers can cross the polling boundary. Each
+    # successful answer spans all three commands. Reject an unbounded gap.
+    require(n >= 5 and r['ns'] > 0 and r['dispatches'] >= 15 and
+            abs(r['dispatches'] - 3*n) <= 9, 'GPU and CPU counts disagree')
+    if mode in ('early', 'late'):
+        require(b[mode] - a[mode] >= 5, 'fault not exercised')
+    if check:
+        q = w['query']
+        require(q['closed'] and q['matches'] and not q['unknown'] and q['delivery']['checked']
+                and not q['errors'], 'query delivery unproven')
+    return dict(mode=mode, samples=n, us=r['ns']/n/1000)
+
+
+def await_reports(snapshot, mode, read, sleep):
+    """Wait only for timers for commands already counted at the switch.
+    Never retry a measured window or wait for a clean run of frames.
+    """
+    path = dict(game='game', own='native', early='recovery', late='recovery')[mode]
+    targets = {p: (snapshot[p]['dispatches'] + 2)//3
+               for p in ('native','game','recovery') if p != path}
+    state = snapshot
+    for attempt in range(9):
+        require(state['mode'] == mode, 'mode changed during settle')
+        if all(state[p]['gpu'] >= n for p, n in targets.items()):
+            return dict(targets=targets, polls=attempt)
+        if attempt < 8:
+            sleep(.05)
+            state = read()
+    raise ValueError('prior GPU results incomplete')
+
+
+def timer_only(w):
+    # A pass generates at most one GPU result per three commands. The
+    # counters are polled asynchronously. Never turn this into a pass.
+    out = {}
+    for path in ('native', 'game', 'recovery'):
+        a, b = w['before'][path], w['after'][path]
+        reported = b['gpu'] - a['gpu']
+        if (b['dispatches'] == a['dispatches'] and a['dispatches'] % 3 == 0
+                and 0 < reported <= a['dispatches']//3 - a['gpu']
+                and b['ns'] > a['ns']):
+            out[path] = reported
+    return out
+
+
+def paired(windows, rows, order):
+    # Freeze pairs before excluding windows. A missing interval must not
+    # cause a later one to move up and stand in for it.
+    good = {w['index'] for w in rows}
+    pairs = []
+    require(len(windows) <= len(order), 'unexpected timing window')
+    for i, w in enumerate(windows):
+        require((order[i], w['mode']) in {('a','own'), ('g','game')}, 'wrong timing order')
+        ms = w['ms']
+        require(len(ms) == w['n'] >= 6 and all(math.isfinite(x) and x > 0 for x in ms),
+                'invalid frame intervals')
+        if i%2 and {i-1, i} <= good:
+            require(order[i-1] != order[i], 'same arm twice')
+            pairs.append([i-1, i])
+    return pairs
+
+
+def inspect(root):
+    data = json.loads((root/'lighting.json').read_text())
+    lines = (root/(root.name+'.log')).read_text(errors='replace').splitlines()
+    require('error' not in data, str(data.get('error')))
+    require(not any(s in line for s in ('VUID-', 'Fault: exception', 'DeviceLost',
+                                         'device lost', 'GPU reset', 'Assertion failed')
+                    for line in lines), 'launch fault')
+    bench = bool(data['bench'])
+    pictures = None if bench else trial(lines)
+    rows, refused, delayed = [], [], {}
+    for i, w in enumerate(data['windows']):
+        try:
+            rows.append(dict(index=i, **window(w, not bench)))
+        except ValueError as exc:
+            refused.append([i, str(exc)])
+            old = timer_only(w)
+            if old:
+                delayed[i] = old
+    modes = [w['mode'] for w in rows]
+    pairs = paired(data['windows'], rows, data['bench']) if bench else []
+    if bench:
+        ok = bool(pairs)
+    else:
+        ok = (not refused and modes == ['game', 'own', 'early', 'late', 'own', 'game'])
+    return dict(status='PASS' if ok else 'OPEN', pictures=pictures,
+                windows=rows, excluded=refused, timer_only=delayed, pairs=pairs)
+
+
+if __name__ == '__main__':
+    try:
+        verdict = inspect(Path(sys.argv[1]))
+    except (OSError, KeyError, ValueError, TypeError) as exc:
+        verdict = dict(status='FAIL', reason=str(exc))
+    print(json.dumps(verdict))
+    sys.exit(0 if verdict['status']=='PASS' else 1)

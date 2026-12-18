@@ -1710,6 +1710,7 @@ u64 PS4_SYSV_ABI GBufferFirst(GuestHooks::MidContext* c) {
     }
     if (own) [[unlikely]] {
         const auto drawn = Core::GeometryOwn::Draw();
+        if (drawn.draws && Core::LightingOwn::Checking()) Core::LightingOwn::Geometry(view);
         Core::NativeZPassGen::GBufferDrawnByOurs(rd, view + 0x478, 0x20, drawn.draws, drawn.triangles);
     } else if (R<u32>(view + 0x480) != 0) {
         reinterpret_cast<DrawGBufferFn>(Global(DrawGBufferPrimitives))(rd, 0, view + 0x478, R<u64>(view + 0x448), 0x20, 0, velocity_on);

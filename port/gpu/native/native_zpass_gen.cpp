@@ -43,6 +43,7 @@
 #include "native/scene_replay/draw_tap.h"
 #include "native/shadow_live/live.h"
 #include "native/shadow_live/own.h"
+#include "native/lighting_live/check.h"
 #include "native/native_test_delay.h"
 #include "native/native_linux.h" // Linux side of the Windows calls (empty on Windows)
 #include <fmt/format.h>
@@ -13555,6 +13556,7 @@ struct ParTask {
     bool view_oc_verify_frame{false}; ///< the check was forced by a C8v downstream / final-image frame (Meta.view carries 0x40000 then)
     Core::C8::Verify::SpotDecision view_verify{}; ///< C8v (revision after sv4ds): decided at the kick (want, control, keep_legacy, the snapshot reservation)
     bool own_taken{false};  ///< exp-shadow-scene: the game has not prepared the view: nothing of it is copied, only ours can draw it
+    std::shared_ptr<Core::LightingOwn::Producers> lighting_frame;
     u32 own_light{};                   ///< exp-shadow-scene: which of the scene's light views (own_shadow)
     Core::ShadowOwn::PassIn own_in{}; ///< what ours takes from the pass then
     u64 own_seq{0};         ///< its number in check mode (the downstream check joins on it)
@@ -15915,10 +15917,11 @@ void ParWork(ParTask& task, u32 index) {
         return;
     }
     if (task.own_taken) { // (what ours cannot draw after all is cleared and counted there)
-        (void)OwnShadowDrawIn(task.own_in);
+        if (OwnShadowDrawIn(task.own_in) && task.lighting_frame) task.lighting_frame->Shadow(task.own_light);
         return;
     }
     if (task.own_shadow && !task.view_verify.want && OwnShadowDraw(task)) {
+        if (task.lighting_frame) task.lighting_frame->Shadow(task.own_light);
         return;
     }
     struct OriginalTime { // (only with the experiment on: what the same view costs its own path)
@@ -17333,6 +17336,7 @@ bool ParKick(u64 rd, u64 desc, u32 view) {
         (void)C8SpotKind(desc, view, &scale, &cache_bits);
         task.own_shadow = cache_bits == 0 && scale <= 1.0f;
         task.own_light = *own_light;
+        if (Core::LightingOwn::Checking()) task.lighting_frame=Core::LightingOwn::Atlas();
         if (task.own_shadow && Core::ShadowOwn::CheckOn()) {
             static std::array<std::atomic<u64>, Core::ShadowOwn::MostLights> seq{};
             task.own_seq = seq[*own_light].fetch_add(1, std::memory_order_relaxed);
@@ -17369,6 +17373,10 @@ void OwnShadowKick(u64 rd, u64 frame_view, u32 view_type) {
     ParState& ps = PS();
     ParTask task;
     task.rd = rd, task.desc = 0, task.kind = 0, task.view = view_type, task.own_taken = true;
+    if (Core::LightingOwn::Checking()) {
+        task.lighting_frame=Core::LightingOwn::Atlas();
+        task.own_light=Core::ShadowOwn::LightOf(frame_view).value_or(~0u);
+    }
     task.own_in = {.frame_view = frame_view, .view_type = view_type, .only_ours = true};
     const u64 ctx = R<u64>(rd + 0x2d8);
     OwnShadowInputs(task.own_in, ctx, rd);
@@ -17390,7 +17398,7 @@ void OwnShadowKick(u64 rd, u64 frame_view, u32 view_type) {
     }
     ps.no_slot.fetch_add(1, std::memory_order_relaxed);
     Core::Vkb::Graphics::FlushBatch(); // (no place: on this thread, behind what it has recorded)
-    (void)OwnShadowDrawIn(task.own_in);
+    if (OwnShadowDrawIn(task.own_in) && task.lighting_frame) task.lighting_frame->Shadow(task.own_light);
 }
 void GBufferDrawnByOurs(u64 rd, u64 list, u64 flags, u32 draws, u64 triangles) {
     struct Head {
