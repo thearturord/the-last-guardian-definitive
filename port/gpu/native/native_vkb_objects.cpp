@@ -1849,13 +1849,18 @@ static void Unmapped(u64 memory, u64 bytes, bool freeze) {
     c_dyn_unmaps.fetch_add(1, std::memory_order_relaxed);
     c_dyn_unmap_mb.fetch_add(bytes, std::memory_order_relaxed);
     PageCensus(memory, bytes);
-    if (Changed::Unmapped(memory, bytes)) {
-        return;
-    }
+    // A changed-page job reads the source later, after the producer
+    // may have reused it. Keep normal maps of these sizes out of the
+    // same page cache while publication is enabled, too. Otherwise the
+    // cache may compare against a version preceding a frozen update.
+    static const bool light_publish = [] {
+        const auto* e = std::getenv("TLG_LIGHT_PUBLISH");
+        return e && e[0] == '1';
+    }();
+    const bool direct = freeze || (light_publish && (bytes == 16384 || bytes == 94208));
+    if (!direct && Changed::Unmapped(memory, bytes)) return;
 #ifdef _WIN32
-    if (Dirty::Unmapped(memory, bytes)) {
-        return;
-    }
+    if (!direct && Dirty::Unmapped(memory, bytes)) return;
 #endif
     t_cpu_write_kind = 0;
     CpuWritten(memory, bytes, freeze);
@@ -3957,8 +3962,12 @@ static void CpuWritten(u64 address, u64 size, bool freeze) {
         device_buffer = d->buffer, offset = address - start;
         devbuf_hash.erase(start); // Y7 census: an announced write
     }
-    const BufferWindow w = SourceWindow(address, size);
-    if (!w.buffer) {
+    // DetachLightMap verified the in-place CPU mapping and FinishLightMap
+    // runs before returning it to the producer. No imported Vulkan window
+    // is required to copy these bytes into the inline command payload.
+    const bool snapshot = freeze && !(offset & 3) && (size == 16384 || size == 94208);
+    const BufferWindow w = snapshot ? BufferWindow{} : SourceWindow(address, size);
+    if (!snapshot && !w.buffer) {
         c_copy_unresolved.fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -3971,9 +3980,10 @@ static void CpuWritten(u64 address, u64 size, bool freeze) {
     Stream::NoteBytes(Stream::Work::UploadCpuWritten, size);
     const bool observe = replay::uploads::Enabled() && (size==16384 || size==94208);
     const auto src = reinterpret_cast<u64>(static_cast<VkBuffer>(w.buffer));
-    const auto* host = (observe || freeze) ? InPlaceBytes(src,w.offset,size) : nullptr;
+    const auto* host = snapshot ? reinterpret_cast<const u8*>(address) :
+                       observe ? InPlaceBytes(src,w.offset,size) : nullptr;
     auto sample = observe ? replay::uploads::Publish(address,host,size) : replay::uploads::Sample{};
-    if (freeze && host && !(offset & 3) && (size==16384 || size==94208)) {
+    if (snapshot) {
         // Copy now, before the next scene can edit the mapped allocation.
         // Vulkan copies updateBuffer data into the command buffer at record.
         std::vector<u8> bytes(host,host+size);

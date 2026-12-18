@@ -224,6 +224,79 @@ int main(int argc, char** argv) {
     Check(!imageLife.expired(),"pending plan holds retired texture");
     flight.Cancel(queued);
     Check(imageLife.expired() && flight.Open()==0,"no reservations leaked across level change");
+    // The light producer owns its CPU pointer only until publication.
+    // The headless host has no imported window for this memory. Exercise
+    // both the single and split inline updates, with the original buffer
+    // still bound when a later frame attempts to overwrite it.
+    auto* publish=Find<void(u64,u64)>(port.lib,"_ZN4Core3Vkb15PublishLightMapEmm");
+    alignas(4096) static std::array<u32,94208/4> source{};
+    for (u64 size : {16384u,94208u}) {
+        ++obj.id;
+        obj.address=reinterpret_cast<u64>(source.data());
+        obj.bytes=size;
+        create(obj);
+        port.Submit();
+        auto binding=sample();
+        if (!binding.expected.handle) Library::End("missing table allocation");
+        const auto allocation=binding.expected.handle;
+        const auto offset=binding.expected.offset;
+        const auto buffer=vk::Buffer{reinterpret_cast<VkBuffer>(allocation)};
+        render::gpu::HostBuffer result;
+        if (!result.Make(port.content.d.vma,size,render::gpu::HostBuffer::For::Reading))
+            Library::End("table readback");
+        auto send=[&](u32 value) {
+            auto guard=flight.Claim(allocation,offset,offset+size);
+            if (!guard) return false;
+            for (u32 j=0;j<size/4;++j) source[j]=value+j;
+            publish(obj.address,size);
+            source.fill(0xdeadbeef);
+            port.Submit(); // keep the claim until the real upload completes
+            return true;
+        };
+        auto verify=[&](u32 value) {
+            port.content.d.Run([&](vk::CommandBuffer cb) {
+                headless::Device::Everything(cb);
+                cb.copyBuffer(buffer,result.Handle(),vk::BufferCopy{offset,0,size});
+                headless::Device::Everything(cb);
+            });
+            for (u32 j=0;j<size/4;++j) if (result.As<u32>()[j]!=value+j) return false;
+            return true;
+        };
+        Check(send(7000) && verify(7000),"published bytes survive immediate CPU reuse");
+        const auto mark=flight.Mark();
+        auto current=sample();
+        ResourceTable inputs{{1,2,1}};
+        Key tableKey{1,1,1,Kind::Resource};
+        inputs.Set({.resource=tableKey,.content=1,.storage=1,
+                    .lease=std::make_shared<Backing>(Backing{allocation,offset,size,1}),
+                    .provenance=Provenance::EngineImport});
+        if (!Retain(inputs,tableKey,pin({&current,1}))) Library::End("pin uploaded table");
+        std::vector<PassDecl> plan{{"read published lighting table"}};
+        plan[0].uses.push_back({tableKey,Stage::Copy,false,{}});
+        auto heldId=flight.Hold(plan,inputs,mark);
+        auto ticket=flight.Reserve(heldId,inputs);
+        if (!ok(ticket)) Library::End("table read reservation");
+        auto release=AtRelease(std::move(std::get<Flights::Going>(ticket)),Lane::Graphics);
+        Check(!send(9000),"writer blocked before release");
+        released.store(0);
+        defer(S::Work::CopyBuffer,[&,release](vk::CommandBuffer cb) {
+            headless::Device::Everything(cb);
+            cb.copyBuffer(buffer,result.Handle(),vk::BufferCopy{offset,0,size});
+            headless::Device::Everything(cb);
+            when([&,release](u64 value){ release(value); released.store(value); });
+        });
+        port.Submit();
+        const auto value=released.load();
+        if (!value || value>completed()) Library::End("table release missing");
+        Check(!send(9000),"writer blocked before completion delivery");
+        bool same=true;
+        for (u32 j=0;j<size/4;++j) same &= result.As<u32>()[j]==7000+j;
+        Check(same,"pending reader got published bytes");
+        flight.Reached(Lane::Graphics,value);
+        Check(send(9000) && verify(9000),"writer succeeds after completion");
+        drop(obj.id);
+        port.Submit();
+    }
     Find<void(void*)>(port.lib,"_ZN4Core3Vkb10QueueScopeD1Ev")(scope);
     std::printf("%s registry %u checks, %u failed\n",failed?"FAIL":"PASS",checks,failed);
     std::fflush(stdout);
