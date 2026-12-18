@@ -24,6 +24,21 @@ int main(int argc,char** argv) try {
     for(const auto& f:set.passes) if(f.line.value("pass","")=="gbuffer") {
         if(!at.emplace(Set::Order(f.line,"memory_batches"),&f).second) throw std::runtime_error("duplicate camera moment");
     }
+    // A previous capture has camera lists but no earlier draw tap. Keep
+    // its selection-only result distinct from proof of the bound programs.
+    std::map<u64,const nlohmann::json*> taps;
+    const auto library=nlohmann::json::parse(set.Bytes(Set::Of(set.about.at("library").at("piece"))));
+    for(const auto& frame:set.about.at("whole_frames")) {
+        if(!frame.contains("s16") || !frame.at("s16").contains("leading_inputs")) continue;
+        const auto& s=frame.at("s16");
+        const auto& data=s.at("leading_inputs");
+        if(!frame.at("seen_to_the_end").get<bool>() || s.contains("error") || data.contains("error") ||
+           s.at("n")!=frame.at("n") || data.at("n")!=s.at("n") || data.at("view")!=s.at("view") ||
+           data.at("list")!="700" || data.at("reference").at("unread")!=0 ||
+           !taps.emplace(s.at("n").get<u64>(),&data.at("reference").at("draws")).second)
+            throw std::runtime_error("unpaired earlier draws");
+    }
+    u32 actual{},controls{};
     Mirror mirror;
     const Catalogue stub{[](ProgramName,bool,bool){return 0u;},1};
     using Range=std::tuple<u64,u64,u32,u32>;
@@ -54,6 +69,7 @@ int main(int argc,char** argv) try {
                 ours.emplace_back(s.bodies.at(item.body),s.surfaces.at(section.surface),section.first,section.count);
             }
         }
+        std::vector<ForwardVariant> chosen;
         if(memory.Guarded([&]{
             for(const auto& [id,m,first,n]:ours) {
                 const auto body=std::find_if(facts.bodies.begin(),facts.bodies.end(),[&](const auto& b){return b.object.id==id;});
@@ -74,6 +90,7 @@ int main(int argc,char** argv) try {
                 const ColourKey expected{R<u32>(m+0x164),0x10000080u|(body->previous_pose?0x80000000u:0u)|
                     (extra?0x100u:0u)|(special?0x200u:0u),R<u32>(o.model+0x78)&0xffffu,name};
                 if(auto v=Core::GeometryLive::ReadCachedForward(m,expected)) {
+                    chosen.push_back(*v);
                     ++variants;
                     ++programs[v->program];
                 } else if(!frames) {
@@ -96,6 +113,28 @@ int main(int argc,char** argv) try {
                 }
             }
         })) throw std::runtime_error("missing batch pages");
+        if(!taps.empty()) {
+            const auto& recorded=*taps.at(f.Number());
+            if(!recorded.is_array() || recorded.size()!=ours.size() || chosen.size()!=ours.size())
+                throw std::runtime_error("incomplete leading draw reference");
+            for(u32 i=0;i<ours.size();++i) {
+                const auto& d=recorded.at(i);
+                const auto& program=library.at(d.at("program").get<u32>());
+                const auto name=[&](const char* stage) {
+                    return std::stoull(program.at(stage).at("hash").get<std::string>(),nullptr,16);
+                };
+                const auto same=[&](const ForwardVariant& v) {
+                    return d.at("submitted")==true && d.at("vs_object")==v.vertex && d.at("ps_object")==v.pixel &&
+                        name("vs")==v.program.vertex && name("ps")==v.program.pixel &&
+                        std::get<2>(ours.at(i))==d.at("a").at(1) && std::get<3>(ours.at(i))==d.at("a").at(0);
+                };
+                if(!same(chosen.at(i))) throw std::runtime_error("draw identity mismatch at "+std::to_string(i));
+                ++actual;
+                auto changed=chosen.at(i);
+                changed.program.pixel^=1;
+                if(!same(changed)) ++controls;
+            }
+        }
         ++frames;
         draws+=reference.size();
         ordered+=ours==reference;
@@ -108,5 +147,10 @@ int main(int argc,char** argv) try {
         std::cout<<"pair "<<std::hex<<name.vertex<<"/"<<name.pixel<<std::dec<<" draws "<<n<<'\n';
     std::cout<<"keys "<<variants<<"/"<<draws<<'\n';
     std::cout<<"frames "<<frames<<" ordered "<<ordered<<" matched "<<matched<<" draws "<<draws<<" material cache present "<<keys<<std::endl;
+    if(taps.empty()) std::cout<<"Selection only, no leading draw tap"<<std::endl;
+    else {
+        std::cout<<"recorded shader identities and ranges "<<actual<<", corruptions caught "<<controls<<std::endl;
+        if(frames!=taps.size() || actual!=draws || controls!=actual) return 1;
+    }
     return frames && draws && matched==frames && ordered==frames && variants==draws ? 0 : 1;
 } catch(const std::exception& e) {std::cerr<<"FAIL "<<e.what()<<std::endl;return 1;}

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// S16 second list. First validate the recording with its own draws. Then use
+// S16. First validate the recording with its own draws. Then use
 // scene-planned ranges, state and bindings over the same private targets.
 // GPU payloads and the sampler and shader catalogues are fixture inputs.
 #include <iostream>
@@ -68,6 +68,8 @@ struct Draw {
     vk::Buffer indices;
     u32 count,first,cull;
     bool dynamic{};
+    std::vector<vk::Buffer> vertices;
+    std::vector<vk::DeviceSize> offsets;
 };
 struct Replay {
     Set set;
@@ -77,17 +79,17 @@ struct Replay {
     Targets targets;
     json library;
     std::map<std::pair<std::string,std::string>,std::vector<std::string>> modules;
-    std::map<std::tuple<u32,u32,bool>,Program> programs;
+    std::map<std::tuple<u32,u32,bool,std::vector<std::pair<u32,u32>>>,Program> programs;
     vk::DescriptorPool pool;
-    bool request64{};
+    bool request64{},leading{};
     geometry::live::Gpu backend;
     void Init(const char* path) {
         if(auto why=set.Open(path);!why.empty()) throw std::runtime_error(why);
         const auto text=[&](const char* name){return json::parse(set.Bytes(Set::Of(set.about.at(name).at("piece"))));};
         for(const auto& f:set.about.at("whole_frames")) if(f.contains("s16")) {
-            require(f.at("s16").contains("inputs"),"no forward inputs in this recording");
+            require(f.at("s16").contains(leading?"leading_inputs":"inputs"),"no forward inputs in this recording");
         }
-        plans=forward_scene::Make(set);
+        if(!leading) plans=forward_scene::Make(set);
         library=text("library");
         for(const auto& dispatch:set.whole) if(dispatch.program=="00000000775d0654") {
             const auto& frame=set.about.at("whole_frames").at(dispatch.whole.at("frame").get<u32>());
@@ -107,9 +109,9 @@ struct Replay {
         const std::array sizes{vk::DescriptorPoolSize{T::eStorageBuffer,1024},vk::DescriptorPoolSize{T::eSampledImage,1024},vk::DescriptorPoolSize{T::eSampler,1024}};
         pool=Vk(d.device.createDescriptorPool({.maxSets=64,.poolSizeCount=3,.pPoolSizes=sizes.data()}));
     }
-    static void CheckState(const json& state) {
+    void CheckState(const json& state) {
         require(state.at("scissor")==json::array({0,0,W,H}) && state.at("viewport")==json::array({0,H,W,-int(H),0,1}) &&
-                state.at("depth")==json::array({true,true,true,false,3,false}) && state.at("bias").at(0)==false &&
+                state.at("depth")==json::array({true,true,!leading,false,3,false}) && state.at("bias").at(0)==false &&
                 state.at("discard")==false && state.at("clip_disabled")==false && state.at("stencil")==json::array({true,true,false}) &&
                 state.at("front")==json::array({0,0,0,7}) && state.at("back")==state.at("front") && state.at("restart")==false &&
                 state.at("color_enabled")==true && state.at("front_face")==1 && state.at("viewports")==1 && state.at("transform")==json::array({160,90,160,-90}),"unsupported state "+state.dump());
@@ -138,11 +140,17 @@ struct Replay {
         auto h=backend.Pipeline(index);
         return {h.set,h.layout,h.pipeline};
     }
-    Program Pipeline(u32 index,u32 cull,bool wrong_blend) {
-        auto [it,fresh]=programs.try_emplace({index,cull,wrong_blend});
+    Program Pipeline(u32 index,u32 cull,bool wrong_blend,const json& streams) {
+        std::vector<std::pair<u32,u32>> layout;
+        for(const auto& v:streams) {
+            require(leading && v.size()==7 && v.at(0)==true && v.at(6)==0 && v.at(4).get<u32>()>0,
+                    "unsupported vertex stream");
+            layout.emplace_back(v.at(4).get<u32>(),v.at(5).get<u32>());
+        }
+        auto [it,fresh]=programs.try_emplace({index,cull,wrong_blend,layout});
         if (!fresh) return it->second;
         const auto& p=library.at(index);
-        require(p.at("attributes").empty() && p.at("colors").size()==6 && p.at("depth_format")==130 &&
+        require(p.at("attributes").size()==layout.size() && p.at("colors").size()==6 && p.at("depth_format")==130 &&
                 p.at("topology")==4 && p.at("samples")==1 && p.at("polygon")==0 && !p.at("logic_op").get<bool>(),"unsupported pipeline");
         require(p.at("depth_clamp")==true && p.at("depth_clip")==true && p.at("negative_one_to_one")==false &&
                 p.at("provoking_first")==true && p.at("indirect")==false && p.at("has_depth")==true && p.at("has_stencil")==true,
@@ -174,7 +182,8 @@ struct Replay {
         std::array<vk::Format,6> colours{};
         for(u32 i=0;i<6;++i) {
             const auto& b=p.at("colors").at(i);
-            require(b==json::array({formats[i],15,i==0,i==0?6:0,i==0?7:0,0,i==0?1:0,0,0}),"unexpected attachment or blend");
+            const bool alpha=!leading && i==0;
+            require(b==json::array({formats[i],15,alpha,alpha?6:0,alpha?7:0,0,alpha?1:0,0,0}),"unexpected attachment or blend");
             colours[i]=static_cast<vk::Format>(formats[i]);
             blend[i]=vk::PipelineColorBlendAttachmentState{.blendEnable=b.at(2).get<bool>(),.srcColorBlendFactor=b.at(3),
                 .dstColorBlendFactor=b.at(4),.colorBlendOp=b.at(5),.srcAlphaBlendFactor=b.at(6),.dstAlphaBlendFactor=b.at(7),
@@ -184,7 +193,16 @@ struct Replay {
         const vk::PipelineColorBlendStateCreateInfo colour{.attachmentCount=6,.pAttachments=blend.data()};
         const vk::PipelineRenderingCreateInfo info{.colorAttachmentCount=6,.pColorAttachmentFormats=colours.data(),
             .depthAttachmentFormat=vk::Format::eD32SfloatS8Uint,.stencilAttachmentFormat=vk::Format::eD32SfloatS8Uint};
-        const vk::PipelineVertexInputStateCreateInfo vertex{};
+        std::vector<vk::VertexInputBindingDescription> vb;
+        std::vector<vk::VertexInputAttributeDescription> va;
+        for(u32 i=0;i<layout.size();++i) {
+            const auto [stride,format]=layout.at(i);
+            vb.push_back({i,stride,vk::VertexInputRate::eVertex});
+            va.push_back({i,i,static_cast<vk::Format>(format),0});
+        }
+        const vk::PipelineVertexInputStateCreateInfo vertex{
+            .vertexBindingDescriptionCount=u32(vb.size()),.pVertexBindingDescriptions=vb.data(),
+            .vertexAttributeDescriptionCount=u32(va.size()),.pVertexAttributeDescriptions=va.data()};
         const vk::PipelineInputAssemblyStateCreateInfo assembly{.topology=vk::PrimitiveTopology::eTriangleList};
         const vk::Viewport viewport{0,H,W,-float(H),0,1};
         const vk::Rect2D rect{{0,0},{W,H}};
@@ -196,7 +214,7 @@ struct Replay {
             .cullMode=vk::CullModeFlags{cull},.frontFace=vk::FrontFace::eClockwise,.lineWidth=1};
         const vk::PipelineMultisampleStateCreateInfo ms{.rasterizationSamples=vk::SampleCountFlagBits::e1};
         const vk::StencilOpState keep{.compareOp=vk::CompareOp::eAlways,.compareMask=255,.writeMask=255};
-        const vk::PipelineDepthStencilStateCreateInfo depth{.depthTestEnable=true,.depthWriteEnable=true,.depthCompareOp=vk::CompareOp::eLessOrEqual,
+        const vk::PipelineDepthStencilStateCreateInfo depth{.depthTestEnable=true,.depthWriteEnable=!leading,.depthCompareOp=vk::CompareOp::eLessOrEqual,
             .stencilTestEnable=true,.front=keep,.back=keep};
         out.pipeline=Vk(dev.createGraphicsPipeline({}, {.pNext=&info,.stageCount=2,.pStages=shaders.data(),.pVertexInputState=&vertex,.pInputAssemblyState=&assembly,
             .pViewportState=&vp,.pRasterizationState=&raster,.pMultisampleState=&ms,.pDepthStencilState=&depth,.pColorBlendState=&colour,.layout=out.layout}));
@@ -205,14 +223,14 @@ struct Replay {
     }
     enum class Mode { Reference, Scene, PoisonInverses, BadBlend };
     std::map<u64,Published> lighting;
-    std::map<replay::Name,std::unique_ptr<HostBuffer>> blocks;
+    std::map<replay::Name,std::unique_ptr<HostBuffer>> blocks,vertices;
 
-    render::gpu::BufferBinding Upload(const Published& bytes) {
+    render::gpu::BufferBinding Upload(const Published& bytes, bool vertex=false) {
         require(!bytes.empty(),"empty scene constants");
-        auto& b=blocks[replay::NameOf(bytes)];
+        auto& b=(vertex?vertices:blocks)[replay::NameOf(bytes)];
         if(!b) {
             b=std::make_unique<HostBuffer>();
-            require(b->Make(content.d.vma,bytes.size(),HostBuffer::For::Shaders),"constant allocation");
+            require(b->Make(content.d.vma,bytes.size(),vertex?HostBuffer::For::Drawing:HostBuffer::For::Shaders),"constant allocation");
             std::memcpy(b->As<u8>(),bytes.data(),bytes.size());
         }
         return {b->Handle(),0,bytes.size()};
@@ -239,8 +257,9 @@ struct Replay {
         const auto& device=input.at("device");
         const auto number=input.at("n").get<u64>();
         const bool scene=mode!=Mode::Reference;
-        const auto& plan=plans.at(number);
-        require(ref.at("unread")==0 && plan.size()==12 && plan.size()==ref.at("draws").size(),"incomplete draw set");
+        require(!leading || (!scene && input.at("list")=="700"),"need leading references");
+        const auto n=ref.at("draws").size();
+        require(ref.at("unread")==0 && (leading ? n==15 : n==12 && plans.at(number).size()==n),"incomplete draw set");
         std::map<std::pair<u64,u64>,std::string> buffers;
         for(const auto& b:device.at("buffers")) {
             require(b.at(3)==true && b.at(2)!="" && buffers.emplace(
@@ -254,21 +273,23 @@ struct Replay {
         auto dev=content.d.device;
         Vk(dev.resetDescriptorPool(pool));
         std::vector<Draw> list;
-        for(const auto& section:plan) {
+        for(std::size_t k=0;k<n;++k) {
+            const forward_scene::Section empty{};
+            const auto& section=leading ? empty : plans.at(number).at(k);
             const auto& d=ref.at("draws").at(list.size());
             require(d.at("submitted")==true && d.at("kind")==0 && d.at("instances")==1 && d.at("first_vertex")==0 &&
-                    d.at("index").at(6)==57 && d.at("vertex").empty(),"unknown draw");
+                    d.at("index").at(6)==57 && (leading || d.at("vertex").empty()),"unknown draw");
             const auto& state=ref.at("states").at(d.at("state").get<u32>());
             const auto id=scene?Choose(section):d.at("program").get<u32>();
             const auto& prog=library.at(id);
-            require(section.vs==d.at("vs_object") && section.ps==d.at("ps_object") &&
+            if(!leading) require(section.vs==d.at("vs_object") && section.ps==d.at("ps_object") &&
                     prog==library.at(d.at("program").get<u32>()) && section.cull==state.at("cull") &&
                     section.first==d.at("a").at(1) && section.count==d.at("a").at(0),"plan and reference disagree");
             Draw draw{};
             CheckState(state);
             draw.cull=scene?section.cull:state.at("cull").get<u32>();
             draw.dynamic=scene && mode!=Mode::BadBlend;
-            draw.program=draw.dynamic?Native(id):Pipeline(id,draw.cull,mode==Mode::BadBlend);
+            draw.program=draw.dynamic?Native(id):Pipeline(id,draw.cull,mode==Mode::BadBlend,d.at("vertex"));
             draw.set=Vk(dev.allocateDescriptorSets({.descriptorPool=pool,.descriptorSetCount=1,.pSetLayouts=&draw.program.set})).front();
             const auto load=[&](const std::string& id,u64 length) {
                 require(!id.empty() && length>0,"empty buffer");
@@ -277,13 +298,21 @@ struct Replay {
                 return b;
             };
             const auto& idx=d.at("index");
-            require(idx.at(1)==section.index.address && idx.at(2)==section.index.bytes,"wrong index resource");
+            if(!leading) require(idx.at(1)==section.index.address && idx.at(2)==section.index.bytes,"wrong index resource");
             const auto range=scene?std::pair{section.index.address,section.index.bytes}:
                 std::pair{idx.at(1).get<u64>(),idx.at(2).get<u64>()};
             draw.indices=load(buffers.at(range),range.second).buffer;
             draw.count=scene?section.count:d.at("a").at(0).get<u32>();
             draw.first=scene?section.first:d.at("a").at(1).get<u32>();
             require(draw.count && (u64(draw.first)+draw.count)*2<=idx.at(2).get<u64>(),"draw outside indices");
+            for(const auto& v:d.at("vertex")) {
+                const auto bytes=v.at(2).get<u64>(),offset=v.at(3).get<u64>();
+                require(offset<bytes,"vertex offset");
+                auto data=set.Bytes(Set::Of(buffers.at({v.at(1),bytes})));
+                require(data.size()==bytes,"vertex buffer truncated");
+                draw.vertices.push_back(Upload(data,true).buffer);
+                draw.offsets.push_back(offset);
+            }
             u32 binding=0;
             const auto put=[&](vk::DescriptorType type,const vk::DescriptorBufferInfo* b,const vk::DescriptorImageInfo* i){
                 dev.updateDescriptorSets(vk::WriteDescriptorSet{.dstSet=draw.set,.dstBinding=binding++,.descriptorCount=1,.descriptorType=type,.pImageInfo=i,.pBufferInfo=b},{});
@@ -298,7 +327,13 @@ struct Replay {
                     const auto& declared=schema.at("buffers").at(bufferSlot++);
                     require(declared.at(6)==false,"buffer write");
                     render::gpu::BufferBinding value;
-                    if(declared.at(0)==1) {
+                    if(leading && b.at(0)=="flat") {
+                        require(declared==json::array({1,0,0,0,0,1,false}),"unexpected flat buffer");
+                        value=load(b.at(4),b.at(3));
+                    } else if(leading && b.at(0)=="program") {
+                        require(declared.at(0)==2 && b.at(2)==declared.at(3) && b.at(3)==declared.at(4),"program constant");
+                        value=load(b.at(4),b.at(3));
+                    } else if(declared.at(0)==1) {
                         // Only the recompiler's dummy ClipPlanes binding maps to NullBuffer.
                         require(b.at(0)=="none" && declared==json::array({1,0,0,0,0,6,false}),"unresolved binding");
                         value=content.Blank(256);
@@ -371,8 +406,8 @@ struct Replay {
     std::array<u32,8> Run(const json& s,const std::vector<Draw>& list,int omit=-1,const json* stale=nullptr) {
         std::vector<u8> expected;
         for(u32 i=0;i<7;++i) {
-            const auto& a=(stale && i==0?*stale:s).at("snapshots").at("before760").at(i);
-            const auto& b=s.at("snapshots").at("after760").at(i);
+            const auto& a=(stale && i==0?*stale:s).at("snapshots").at(leading?"before700":"before760").at(i);
+            const auto& b=s.at("snapshots").at(leading?"after700":"after760").at(i);
             const auto before=set.Bytes(Set::Of(a.at("piece"))),after=set.Bytes(Set::Of(b.at("piece")));
             require(a.at("format")==formats[i] && b.at("format")==formats[i] && before.size()==(i==6?5:4)*N &&
                     after.size()==before.size(),"target size or format");
@@ -397,6 +432,7 @@ struct Replay {
                 cb.bindPipeline(vk::PipelineBindPoint::eGraphics,d.program.pipeline);
                 cb.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,d.program.layout,0,d.set,{});
                 cb.pushConstants(d.program.layout,stages,0,sizeof(push),push.data());
+                if(!d.vertices.empty()) cb.bindVertexBuffers(0,d.vertices,d.offsets);
                 cb.bindIndexBuffer(d.indices,0,vk::IndexType::eUint16);
                 cb.drawIndexed(d.count,1,d.first,0,0);
             }
@@ -416,17 +452,27 @@ struct Replay {
         std::set<u64> seen;
         for(auto& f:set.about.at("whole_frames")) if(f.contains("s16")) {
             const auto& s=f.at("s16");
-            const auto& input=s.at("inputs");
+            const auto& input=s.at(leading?"leading_inputs":"inputs");
             require(f.at("seen_to_the_end")==true && !s.contains("error") && !input.contains("error") &&
                     s.at("n")==f.at("n") && s.at("view")==f.at("s11").at("view") && input.at("n")==f.at("n") && input.at("view")==s.at("view") &&
                     seen.insert(f.at("n").get<u64>()).second,"unpaired frame");
             for(const auto& draw:input.at("reference").at("draws")) {
-                const auto& before=s.at("snapshots").at("before760");
+                const auto& before=s.at("snapshots").at(leading?"before700":"before760");
                 for(u32 i=0;i<6;++i) require(draw.at("targets").at(i)==before.at(i).at("view"),"wrong colour target");
                 require(draw.at("depth")==before.at(6).at("view"),"wrong depth target");
             }
-            auto oracle=Run(s,Bind(input,Mode::Reference));
+            auto reference=Bind(input,Mode::Reference);
+            auto oracle=Run(s,reference);
+            if(oracle!=decltype(oracle){}) std::cerr<<"frame "<<f.at("n")<<" reference differences "<<json(oracle)<<std::endl;
             require(oracle==decltype(oracle){},"reference did not reproduce the original");
+            if(leading) {
+                ++count;
+                ++exact;
+                for(int i=0;i<int(reference.size());++i) if(Run(s,reference,i)!=oracle) {++omitted;break;}
+                if(prev && Run(s,reference,-1,prev)!=oracle) ++stale;
+                prev=&s;
+                continue;
+            }
             auto list=Bind(input,Mode::Scene);
             auto delta=Run(s,list);
             std::cout<<"frame "<<f.at("n")<<" differences "<<json(delta)<<std::endl;
@@ -441,6 +487,13 @@ struct Replay {
             prev=&s;
         }
         require(count==12 && exact==count,"incomplete or unequal pictures");
+        if(leading) {
+            std::cout<<"leading S16 reference "<<exact<<" frames, omitted "<<omitted<<", stale scene "<<stale<<std::endl;
+            require(omitted==count && stale==count-1,"unseen controls");
+            require(!content.d.validation,"Vulkan validation");
+            std::cout<<"PASS S16 leading reference only"<<std::endl;
+            return;
+        }
         require(omitted==count && blend==count && stale==count-1,"unseen controls");
         // Refuse gaps in the captured resources, even when skipping the
         // draw might happen to leave this particular picture unchanged.
@@ -456,8 +509,9 @@ struct Replay {
 };
 }
 int main(int argc,char** argv) try {
-    require(argc==2,"expected dataset");
+    require(argc==2 || (argc==3 && std::string_view(argv[2])=="--leading-reference"),"expected dataset [--leading-reference]");
     Replay replay;
+    replay.leading=argc==3;
     replay.Init(argv[1]);
     replay.Check();
 } catch(const std::exception& e) {

@@ -112,17 +112,19 @@ void MaskBoundary(u64 view, u64 attachment, bool before) { Recorder::Instance().
 void ForwardBoundary(u64 rd, u64 view, bool second, bool after) {
     static const int enabled=[] {
         const auto* p=std::getenv("TLG_SCENE_CAPTURE_FORWARD");
-        return p && (p[0]=='1' || p[0]=='2') && !p[1] && Core::SceneCapture::WholeOn() ? p[0]-'0' : 0;
+        // 1 snapshots only, 2 sorted list bindings, 3 leading list bindings.
+        return p && (p[0]=='1' || p[0]=='2' || p[0]=='3') && !p[1] && Core::SceneCapture::WholeOn() ? p[0]-'0' : 0;
     }();
     if (!enabled) return;
     static thread_local std::unique_ptr<DrawSink> sink;
-    if (second && after && sink) Core::SceneCapture::t_draws=nullptr;
+    const bool record = second ? enabled == 2 : enabled == 3;
+    if (record && after && sink) Core::SceneCapture::t_draws=nullptr;
     auto ids=Targets(rd);
     ids[6]=ids[7]; // six colours, then depth with stencil
     const bool paired=Recorder::Instance().ForwardBoundary(view,
         second ? (after ? "after760" : "before760") : (after ? "after700" : "before700"),
         std::span<const u64>{ids.data(),7});
-    if (enabled!=2 || !second) return;
+    if (!record) return;
     if (!after) {
         if (paired && !Core::SceneCapture::t_draws) {
             sink=std::make_unique<DrawSink>();
@@ -134,7 +136,7 @@ void ForwardBoundary(u64 rd, u64 view, bool second, bool after) {
         w.textures.assign(done->textures.begin(),done->textures.end());
         auto ref=json::parse(SinkText(*done));
         ref["unread"]=done->unread;
-        Recorder::Instance().ForwardInputs(view,std::move(ref),std::move(w));
+        Recorder::Instance().ForwardInputs(view,second,std::move(ref),std::move(w));
     }
 }
 void After(u64 rd, u64) {

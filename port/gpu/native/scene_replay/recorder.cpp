@@ -523,7 +523,7 @@ bool Recorder::ForwardBoundary(u64 view, const char* name, std::span<const u64> 
 // Keep draw evidence separate from all published data used to derive the plan.
 // Its final copy follows the list in stream order. The writer attaches it to
 // this camera only, without adding a frame to frames.jsonl.
-void Recorder::ForwardInputs(u64 view,json reference,Wanted inputs) {
+void Recorder::ForwardInputs(u64 view,bool second,json reference,Wanted inputs) {
     auto evidence=std::make_shared<Frame>();
     {
         const std::scoped_lock lock{s_->m};
@@ -531,7 +531,12 @@ void Recorder::ForwardInputs(u64 view,json reference,Wanted inputs) {
         auto& current=s_->lit.back();
         if (!current.forward || !current.number || current.inputs ||
             current.forward->line.at("view")!=view || current.forward->line.contains("error")) return;
-        evidence->line={{"n",*current.number},{"view",view},{"reference",std::move(reference)}};
+        const auto& steps=current.forward->line.at("steps");
+        if (steps.size()!=(second ? 4u : 2u) || steps.back()!=(second ? "after760" : "after700")) {
+            current.forward->line["error"]="S16 inputs at wrong boundary";
+            return;
+        }
+        evidence->line={{"n",*current.number},{"view",view},{"list",second ? "760" : "700"},{"reference",std::move(reference)}};
         current.inputs=evidence;
     }
     inputs.forward_inputs=true;
@@ -853,7 +858,7 @@ void Recorder::State::Close() {
             auto& out=by_frame.back()["s16"];
             out=f.forward->line;
             out["snapshots"]=f.forward->snapshots;
-            if (f.inputs) out["inputs"]=f.inputs->line;
+            if (f.inputs) out[f.inputs->line.at("list")=="700" ? "leading_inputs" : "inputs"]=f.inputs->line;
             if (out["steps"].size()!=4 || out["snapshots"].size()!=4)
                 out["error"]="incomplete S16 boundaries";
         }

@@ -67,7 +67,7 @@ public:
     void MaskStep(u64 view, u64 target, u64 depth, u32 slot, bool shade);
     void MaskBoundary(u64 view, u64 attachment, bool before);
     bool ForwardBoundary(u64 view, const char* name, std::span<const u64> targets);
-    void ForwardInputs(u64 view, json reference, Wanted inputs);
+    void ForwardInputs(u64 view,bool second, json reference, Wanted inputs);
     void FrameLit(std::optional<u64> number);
     void GiveUp(std::shared_ptr<Frame> f, const std::string& why);
     /// No more frames: shaders, totals, dataset.json. Waits for the frames on their way, on the recorder's thread, and for the last one's light (TapWhole)
