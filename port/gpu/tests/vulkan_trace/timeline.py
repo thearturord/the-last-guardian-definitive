@@ -15,10 +15,52 @@ def match(b,signal):
     require(b['completed']>=signal,'early completion')
 
 
+def uninterrupted(rows,memory,target,uses):
+    # tables.py checks the producer to first consumer. Continue through
+    # every later use, including a change of submission. No sampling.
+    def span(k,off,size):
+        alloc,start,n=memory[str(k)]
+        if size==2**64-1:
+            size=n-off
+        require(alloc and 0<=off<off+size<=n,'invalid buffer span')
+        return alloc,start+off,start+off+size
+    m,lo,hi=span(*target)
+    def exclude(k,off,n):
+        mm,a,b=span(k,off,n)
+        require(mm!=m or a>=hi or b<=lo,'intervening table access')
+    first,last=min(uses),max(uses)
+    require(rows[last][0]-rows[first][0]==last-first,'missing table history')
+    for j in range(first,last+1):
+        op,a=rows[j][3:]
+        if op=='UpdateBuffer':
+            exclude(a['dstBuffer'],a['dstOffset'],a['dataSize'])
+        elif op=='FillBuffer':
+            exclude(a['dstBuffer'],a['dstOffset'],a['size'])
+        elif op=='CopyBuffer':
+            for r in a['pRegions']:
+                exclude(a['dstBuffer'],r['dstOffset'],r['size'])
+        elif op=='CopyImageToBuffer':
+            exclude(a['dstBuffer'],0,2**64-1)
+        elif op.startswith(('Draw','Dispatch')):
+            require(not a['sets'],'unresolved late descriptor')
+            buffers=[x for x in a['descriptors'] if 'BUFFER' in x[0]]
+            for slot,x in enumerate(buffers):
+                require(x[0]=='STORAGE_BUFFER','unexpected late binding')
+                if j in uses and slot==uses[j]:
+                    require(tuple(x[1:])==target,'wrong table range')
+                else:
+                    exclude(*x[1:])
+        else:
+            require(op in ('BeginRendering','EndRendering','ClearDepthStencilImage',
+                           'ClearColorImage','CopyImage','CopyBufferToImage','BlitImage'),
+                    'unknown late command '+op)
+
+
 def run(dataset,root):
     submitted=events(root)[0]
     rows=list(map(json.loads,(root/'resolved.jsonl').open()))
-    require(len(rows.pop()['queues'])==1,'multiple queues')
+    meta=rows.pop()
+    require(len(meta['queues'])==1,'multiple queues')
     frames=defaultdict(list)
     for d in map(json.loads,(dataset/'dispatches.jsonl').open()):
         if 'whole' in d:
@@ -46,6 +88,7 @@ def run(dataset,root):
         values=[value(j) for j in jobs]
         require(values==sorted(values),'timeline regressed')
         versions={}
+        consumers=defaultdict(dict)
         for j,d in zip(jobs,frames[frame][:6],strict=True):
             whole=d['whole']
             b=whole['device_borrow']
@@ -68,13 +111,40 @@ def run(dataset,root):
                 require(n==size and not w and pub==rec==actual and private,'unfrozen input')
                 identity=(address,held[slot],key,off,n,actual)
                 require(versions.setdefault(serial,identity)==identity,'table identity changed')
+                require(j not in consumers[serial],'duplicate consumer')
+                consumers[serial][j]=slot
                 totals['reads']+=1
             totals['dispatches']+=1
         require(len(versions)==4 and not seen.intersection(versions),'stale table')
+        for serial,uses in consumers.items():
+            target=versions[serial][2:5]
+            uninterrupted(rows,meta['memory'],target,uses)
+            if len(uses)<2:
+                continue
+            totals['reused']+=1
+            totals['cross release']+=value(min(uses))!=value(max(uses))
+            # Insert a word write via a distinct handle, keeping both consumers.
+            key,off,n=target
+            alloc,start,_=meta['memory'][str(key)]
+            altered=dict(meta['memory'],alias=(alloc,start+off,n))
+            first,last=min(uses),max(uses)
+            injected=[x.copy() for x in rows[first:last+1]]
+            injected.insert(1,rows[first][:3]+['UpdateBuffer',dict(dstBuffer='alias',dstOffset=n-4,dataSize=4)])
+            for seq,x in enumerate(injected):
+                x[0]=seq
+            shifted={j-first+int(j>first):slot for j,slot in uses.items()}
+            try:
+                uninterrupted(injected,altered,target,shifted)
+            except ValueError as e:
+                require(str(e)=='intervening table access','wrong alias rejection')
+                totals['aliases refused']+=1
+            else:
+                raise ValueError('late alias escaped')
         seen.update(versions)
         totals['deferred spans multiple releases']+=values[3]!=values[5]
         totals['frames']+=1
     require(len(sem)==1 and totals['frames']==12 and totals['reads']==96,'missing coverage')
+    require(totals['reused']==totals['aliases refused']==36,'repeated table coverage')
     print('PASS physical table identities and dispatch releases',dict(totals))
 
 
