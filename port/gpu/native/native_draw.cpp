@@ -53,6 +53,7 @@
 #include "native/native_image_desc.h"
 #include "native/native_view_table.h"
 #include "native/native_draw.h"
+#include "native/native_light_publish.h"
 #include "native/native_hook_diff.h"
 #include "native/native_flight.h"
 #include "native/native_invariant.h"
@@ -15605,6 +15606,23 @@ u64 NextSeq() {
 } // namespace Core::NativeDraw
 
 namespace Core::NativeDraw {
+u64 DetachLightMap(u64 resource, u64 pointer, u64 bytes) {
+    static const bool enabled = [] {
+        const auto* e=std::getenv("TLG_LIGHT_PUBLISH");
+        return e && e[0]=='1';
+    }();
+    if (!enabled || !resource || !pointer || t_dyn_map.resource!=resource ||
+        t_dyn_map.memory!=pointer || t_dyn_map.bytes!=bytes) return 0;
+    t_dyn_map={};
+    ::tlg_ptrtrace_pending_caller=0;
+    return pointer;
+}
+void FinishLightMap(u64 memory, u64 bytes) {
+    if (!memory) return;
+    Core::Vkb::DynamicCheck(memory,bytes,true);
+    Core::Vkb::PublishLightMap(memory,bytes);
+}
+
 bool GraphicsLabelFence(u64 address) {
     if (!Core::Vkb::On()) {
         return false;

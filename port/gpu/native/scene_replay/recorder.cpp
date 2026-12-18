@@ -536,7 +536,7 @@ TapCopy TapDispatch(u64 hash, u32 x, u32 y, u32 z, bool async, std::span<const T
                 if (t.bindings[i].written || (n!=16384 && n!=94208)) continue;
                 const auto buffer=reinterpret_cast<u64>(static_cast<VkBuffer>(now[i].buffer));
                 const auto v=uploads::Lookup({buffer,now[i].offset+t.bindings[i].offset,n},t.bindings[i].address);
-                if (v.serial) versions.push_back({i,v.serial,v.published.Text(),v.recorded.Text()});
+                if (v.serial) versions.push_back({i,v.serial,v.published.Text(),v.recorded.Text(),v.frozen});
             }
         }
         Before(cmd);

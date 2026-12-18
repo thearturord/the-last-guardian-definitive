@@ -298,7 +298,9 @@ public:
                 m.b.buffers[i] = {a->buffer, b.address - a->begin, b.bytes}, m.homes[names.buffers[i]] = {.buffer = a->buffer, .offset = b.base - a->begin};
                 if (const auto fill = buffers.find(static_cast<Buffer>(i)); fill != buffers.end()) {
                     const Buffer blockId = static_cast<Buffer>(i);
-                    if (blockId == Buffer::ViewConstants || blockId == Buffer::LightConstants) {
+                    if (blockId == Buffer::ViewConstants || blockId == Buffer::LightConstants ||
+                        blockId == Buffer::Lights || blockId == Buffer::Probes ||
+                        blockId == Buffer::MoreProbes || blockId == Buffer::Table) {
                         if (fill->second.by != Uploads || !ConstantCopy::Valid(blockId, m.b.buffers[i], fill->second.bytes))
                             return refusal = "invalid private constant destination", std::vector<Outcome>{};
                         m.decls[Uploads].uses.push_back({names.buffers[i], render::Stage::Copy, true, names.parts[i]});
@@ -433,7 +435,8 @@ public:
                 // Replace the CPU version before submission. The full image
                 // comparison must still see the published values.
                 for (volatile u8& byte : source) byte = 0xa5;
-                ++frozen;
+                if (x.bytes >= 16384) ++privateTables;
+                else ++frozen;
             } else if (x.image) cb.copyBufferToImage(in.Handle(), x.image, vk::ImageLayout::eGeneral, dataset::Again::Regions(*x.picture, x.from));
             else { const vk::BufferCopy r{x.from, x.to, x.bytes}; cb.copyBuffer(in.Handle(), x.buffer, r); }
         };
@@ -558,7 +561,7 @@ public:
     std::size_t left_out{};
     std::size_t owners{}, places{}, memories{}, overlapping{}, resources{}, steps{};
     u64 claims{}, refused_claims{}, done_claims{}, granted_claims{};
-    u64 accesses{}, pending{}, completed{}, frozen{};
+    u64 accesses{}, pending{}, completed{}, frozen{}, privateTables{};
     u64 lease_buffers{}, lease_images{}, lease_checks{};
     std::map<Buffer, u64> uploads;
     std::string refusal;
@@ -738,6 +741,9 @@ int main(int argc, char** argv) {
     std::printf("GPU submissions fenced %zu, still pending after claim checks %zu\n",std::size_t(ours.completed),std::size_t(ours.pending));
     if (!ours.completed) Fail("no GPU completion");
     std::printf("private constant updates %zu\n",std::size_t(ours.frozen));
+    std::printf("private table updates %zu\n",std::size_t(ours.privateTables));
+    // Three tables for deferred alone. Tile-list generation needs a fourth.
+    if (ours.privateTables != 7*frames.size()) Fail("missing private table transfers");
     if (ours.frozen != 4*frames.size()) Fail("missing private constants");
     std::printf("lease tests: %zu buffer and %zu image uses, %zu checks\n", std::size_t(ours.lease_buffers), std::size_t(ours.lease_images), std::size_t(ours.lease_checks));
     std::printf("dispatch ranges checked against capture and reversed individually: %zu\n",std::size_t(ours.accesses));

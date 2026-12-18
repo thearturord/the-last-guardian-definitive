@@ -7,6 +7,7 @@
 #include "render_core/content.h"
 #include "native/native_vkb_objects.h"
 #include "native/native_vkb_pins.h"
+#include "native/native_light_publish.h"
 #include "scene_replay/upload_versions.h"
 #include "render_core/device_pins.h"
 #include "native/native_content.h"
@@ -1842,7 +1843,8 @@ nlohmann::json Report() {
             {"runs_per_job", c_runs.load() / j}, {"compare_us_per_job", c_compare_ns.load() / j / 1000.0}};
 }
 } // namespace Changed
-void DynamicUnmapped(u64 memory, u64 bytes) {
+static void CpuWritten(u64 address, u64 size, bool freeze);
+static void Unmapped(u64 memory, u64 bytes, bool freeze) {
     const Rewrite rewrite{memory, bytes};
     c_dyn_unmaps.fetch_add(1, std::memory_order_relaxed);
     c_dyn_unmap_mb.fetch_add(bytes, std::memory_order_relaxed);
@@ -1856,9 +1858,11 @@ void DynamicUnmapped(u64 memory, u64 bytes) {
     }
 #endif
     t_cpu_write_kind = 0;
-    BufferCpuWritten(memory, bytes);
+    CpuWritten(memory, bytes, freeze);
     t_cpu_write_kind = 2;
 }
+void DynamicUnmapped(u64 memory, u64 bytes) { Unmapped(memory,bytes,false); }
+void PublishLightMap(u64 memory, u64 bytes) { Unmapped(memory,bytes,true); }
 void SetCpuWriteKind(u32 kind) {
     t_cpu_write_kind = kind;
 }
@@ -3878,7 +3882,8 @@ bool BufferHasDeviceCopy(u64 address, u64 size) {
     const Watched* w = WatchedAt(address, size);
     return w != nullptr && w->state == Watched::State::Device;
 }
-void BufferCpuWritten(u64 address, u64 size) {
+void BufferCpuWritten(u64 address, u64 size) { CpuWritten(address,size,false); }
+static void CpuWritten(u64 address, u64 size, bool freeze) {
     R3dTrace("UpdateSubresource", address, size);
     if (!On() || !device_ready || size == 0) {
         return;
@@ -3963,25 +3968,40 @@ void BufferCpuWritten(u64 address, u64 size) {
         return;
     }
     census_at_end.copied = true;
-    replay::uploads::Sample sample;
-    if (replay::uploads::Enabled() && (size==16384 || size==94208)) {
-        const auto src = reinterpret_cast<u64>(static_cast<VkBuffer>(w.buffer));
-        sample = replay::uploads::Publish(address,InPlaceBytes(src,w.offset,size),size);
-    }
     Stream::NoteBytes(Stream::Work::UploadCpuWritten, size);
-    Stream::DeferDeclared(Stream::Work::UploadCpuWritten,
-                          Stream::DeclareIf({Stream::BufferUse(w.buffer, w.offset, size, false), Stream::BufferUse(vk::Buffer{device_buffer}, offset, size, true)}),
-                          [w, device_buffer, offset, size, sample](vk::CommandBuffer cmd) {
+    const bool observe = replay::uploads::Enabled() && (size==16384 || size==94208);
+    const auto src = reinterpret_cast<u64>(static_cast<VkBuffer>(w.buffer));
+    const auto* host = (observe || freeze) ? InPlaceBytes(src,w.offset,size) : nullptr;
+    auto sample = observe ? replay::uploads::Publish(address,host,size) : replay::uploads::Sample{};
+    if (freeze && host && !(offset & 3) && (size==16384 || size==94208)) {
+        // Copy now, before the next scene can edit the mapped allocation.
+        // Vulkan copies updateBuffer data into the command buffer at record.
+        std::vector<u8> bytes(host,host+size);
+        sample.frozen=true;
+        Stream::DeferDeclared(Stream::Work::UploadCpuWritten,
+            Stream::DeclareIf({Stream::BufferUse(vk::Buffer{device_buffer}, offset, size, true)}),
+            [bytes=std::move(bytes), device_buffer, offset, size, sample](vk::CommandBuffer cmd) {
+                if (sample.serial)
+                    replay::uploads::Record({reinterpret_cast<u64>(device_buffer),offset,size},sample,bytes.data());
+                Stream::Hazard(cmd,{Stream::BufferUse(vk::Buffer{device_buffer}, offset, size, true)});
+                for (u64 at=0; at<size; at+=65536)
+                    cmd.updateBuffer(vk::Buffer{device_buffer}, offset+at, std::min<u64>(65536,size-at),bytes.data()+at);
+            });
+    } else {
+        const auto copy = [w, device_buffer, offset, size](vk::CommandBuffer cmd) {
+            if (Stream::HoistCopy(w.buffer, w.offset, vk::Buffer{device_buffer}, offset, size)) return;
+            Stream::Hazard(cmd, {Stream::BufferUse(w.buffer, w.offset, size, false), Stream::BufferUse(vk::Buffer{device_buffer}, offset, size, true)});
+            cmd.copyBuffer(w.buffer, vk::Buffer{device_buffer}, vk::BufferCopy{w.offset, offset, size});
+        };
+        auto uses = Stream::DeclareIf({Stream::BufferUse(w.buffer, w.offset, size, false), Stream::BufferUse(vk::Buffer{device_buffer}, offset, size, true)});
         if (sample.serial) {
-            const auto src = reinterpret_cast<u64>(static_cast<VkBuffer>(w.buffer));
-            replay::uploads::Record({reinterpret_cast<u64>(device_buffer),offset,size},sample,InPlaceBytes(src,w.offset,size));
-        }
-        if (Stream::HoistCopy(w.buffer, w.offset, vk::Buffer{device_buffer}, offset, size)) {
-            return;
-        }
-        Stream::Hazard(cmd, {Stream::BufferUse(w.buffer, w.offset, size, false), Stream::BufferUse(vk::Buffer{device_buffer}, offset, size, true)});
-        cmd.copyBuffer(w.buffer, vk::Buffer{device_buffer}, vk::BufferCopy{w.offset, offset, size});
-    });
+            Stream::DeferDeclared(Stream::Work::UploadCpuWritten, std::move(uses),
+                [copy, device_buffer, offset, size, sample, host](vk::CommandBuffer cmd) {
+                    replay::uploads::Record({reinterpret_cast<u64>(device_buffer),offset,size},sample,host);
+                    copy(cmd);
+                });
+        } else Stream::DeferDeclared(Stream::Work::UploadCpuWritten, std::move(uses), copy);
+    }
     c_cpu_writes.fetch_add(1, std::memory_order_relaxed);
     c_cpu_write_bytes.fetch_add(size, std::memory_order_relaxed);
 }

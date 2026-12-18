@@ -285,6 +285,7 @@
 #include "common/logging/log.h"
 #include "native/native_c_path.h"
 #include "native/native_draw.h"
+#include "native/native_light_publish.h"
 #include "native/native_hooks.h"
 #include "native/native_render_scene.h"
 #include "native/native_test_delay.h"
@@ -1059,6 +1060,9 @@ u64 PS4_SYSV_ABI LightRecords(GuestHooks::MidContext* c) {
     if (count != 0) {
         const u64 ctx = R<u64>(rd + 0x2d8);
         const s32 a = reinterpret_cast<MapFn>(Global(0x0247f990))(ctx, R<u64>(rd + 0x4418), 0, 4, 0, count * 0x170, sp + 0x550);
+        // A second Map normally publishes the first. Here LightLoop has
+        // not written a single record yet. Keep that map local until it has.
+        const u64 held = a>=0 ? NativeDraw::DetachLightMap(R<u64>(rd + 0x4418), R<u64>(sp + 0x550), 94208) : 0;
         const s32 b = reinterpret_cast<MapFn>(Global(0x0247f990))(R<u64>(rd + 0x2d8), R<u64>(rd + 0x4420), 0, 4, 0, 0, sp + 0x540);
         W<u64>(sp + 0x3c8, rd);
         if ((a | b) >= 0) {
@@ -1069,6 +1073,7 @@ u64 PS4_SYSV_ABI LightRecords(GuestHooks::MidContext* c) {
             s3_lights.fetch_add(count, std::memory_order_relaxed);
             s3_second.fetch_add(second, std::memory_order_relaxed);
         }
+        NativeDraw::FinishLightMap(held,94208);
     }
     c->r11 = view;
     c->r13 = rd;
@@ -1180,6 +1185,7 @@ void BuildSceneRecords(u64 rd, u64 view, u64 sp, S4Out& o) {
                 std::memcpy(reinterpret_cast<void*>(out + 0x20), reinterpret_cast<const void*>(src + 0x20), 0x40);
                 std::memset(reinterpret_cast<void*>(out + 0x60), 0, 0x20);
             }
+            if (o.live) NativeDraw::FinishLightMap(NativeDraw::DetachLightMap(R<u64>(rd+0x4428),o.probes,16384),16384);
             s4_probes.fetch_add(o.live ? probes : 0, std::memory_order_relaxed);
         }
     }
@@ -1239,6 +1245,7 @@ void BuildSceneRecords(u64 rd, u64 view, u64 sp, S4Out& o) {
                 }
                 ++n;
             }
+            if (o.live) NativeDraw::FinishLightMap(NativeDraw::DetachLightMap(R<u64>(rd+0x4430+8*pass),o.items[pass],16384),16384);
             o.item_count[pass] = n;
             s4_items.fetch_add(o.live ? n : 0, std::memory_order_relaxed);
         }

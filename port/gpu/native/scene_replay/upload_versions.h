@@ -20,6 +20,7 @@ using Slot=std::tuple<u64,u64,u64>;
 struct Sample {
     u64 address{}, serial{};
     Name published{}, recorded{};
+    bool frozen{};
 };
 struct Registry {
     std::mutex lock;

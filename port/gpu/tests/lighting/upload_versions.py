@@ -23,7 +23,7 @@ def check(obs):
         if not v:
             errors.append(('missing',label))
             continue
-        _,serial,pub,rec=v
+        _,serial,pub,rec=v[:4]
         if not isinstance(serial,int) or serial<=0 or not address or size!=(94208 if table==0 else 16384):
             errors.append(('identity',label))
         if not re.fullmatch('[a-f0-9]{32}',actual) or int(actual,16)==0:
@@ -94,4 +94,8 @@ if __name__=='__main__':
         print('OPEN',collections.Counter(x[0] for x in errors),errors[:4])
         sys.exit(3)
     controls(obs)
+    frozen=collections.Counter(o[3] for o in obs if o[-1][4:]==[True])
+    print("Private snapshot uses by table",dict(frozen))
+    if "--frozen" in sys.argv and sum(frozen.values())!=len(obs):
+        raise SystemExit("OPEN missing private table copies")
     print('PASS 48 distinct uploads, 96 matching consumer hashes, 5 controls rejected')

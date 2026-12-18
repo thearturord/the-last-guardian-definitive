@@ -113,6 +113,7 @@
 #include "native/native_c_path.h"
 #include "native/native_device.h"
 #include "native/native_draw.h"
+#include "native/native_light_publish.h"
 #include "native/native_guest.h"
 #include "native/native_hooks.h"
 #include "native/native_render_frame.h"
@@ -424,6 +425,7 @@ u64 PS4_SYSV_ABI LightRecords(GuestHooks::MidContext* c) {
             WriteLight(data + 0x40ull * i, R<u64>(Global(LightTable) + 8ull * i), scale);
         }
         lock.Give();
+        NativeDraw::FinishLightMap(NativeDraw::DetachLightMap(buffer,data,16384),16384);
         light_records.fetch_add(i, std::memory_order_relaxed);
     } else {
         light_map_failed.fetch_add(1, std::memory_order_relaxed);
