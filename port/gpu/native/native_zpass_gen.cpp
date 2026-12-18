@@ -383,6 +383,7 @@ struct Mark {
 
 /// Where the generator writes: the live device context, or a private copy of it that logs every write (the verify run).
 struct Target {
+    u64 trace_packed_seq{~u64{0}}; // only the matched check's reference worker
     bool live{true};
     bool worker{false}; // P1: the worker's run (a private copy of the context; lanes 1 and 2; no engine-visible side effects but its draws)
     bool split{false};  // P1: the engine's thread's run of a handed-over pass (lanes 0 and 2's state)
@@ -1140,7 +1141,15 @@ void Generate(Target& t, const Plan& plan) {
             if (t.split && step.lane == 1) {
                 continue; // P1: the other thread's primitive
             }
+            const bool packed_probe=t.trace_packed_seq!=~u64{0} && !level.group &&
+                R<u32>(step.record+0x14)==16440 && R<u32>(step.record+0x10)==0;
+            if (packed_probe) {
+                std::fprintf(stderr,"packed-reference seq=%llu object=%llx key=%llx variant=%llx visibility=%d\n",
+                    (unsigned long long)t.trace_packed_seq,(unsigned long long)R<u64>(level.batch+0x70),
+                    (unsigned long long)step.key,(unsigned long long)step.variant,int(level.visibility));
+            }
             if (t.worker && (step.variant == 0 || R<u64>(step.variant + 8) == 0 || R<u64>(step.variant + 0x18) == 0)) {
+                if (packed_probe) std::fprintf(stderr,"packed-reference seq=%llu skipped=unlearned\n",(unsigned long long)t.trace_packed_seq);
                 ++t.unlearned; // P1b: the scan has no variant for it (first use: the engine's loop runs the next frame of this view and learns it)
                 continue;
             }
@@ -1208,6 +1217,7 @@ void Generate(Target& t, const Plan& plan) {
                 IssueDraw(t, 1, level.indirect_buffer, (u64{step.index} * 9 + plan.view_type) * 0x18);
             } else {
                 IssueDraw(t, 0, static_cast<u32>(triangles * 3), R<u32>(step.record + 0x10));
+                if (packed_probe) std::fprintf(stderr,"packed-reference seq=%llu issued=1\n",(unsigned long long)t.trace_packed_seq);
             }
             if (t.live) {
                 Core::Vkb::Graphics::ClearStepHint();
@@ -16034,6 +16044,11 @@ void ParWork(ParTask& task, u32 index) {
     } args{};
     Target& t = args.t;
     ParArenaLazy(task); // (C8 owned arena: a native instance's legacy run)
+    static const bool trace_packed = [] {
+        const char* p = std::getenv("TLG_SHADOW_PACKED_PROBE");
+        return p && p[0]=='1';
+    }();
+    if (trace_packed && own_check && !own_control && task.own_light==0) t.trace_packed_seq=task.own_seq;
     ParTarget(t, task, index);
     args.plan = &plan;
     args.rd = rd;
@@ -16103,10 +16118,6 @@ void ParWork(ParTask& task, u32 index) {
         namespace O = Core::Vkb::Stream::Outcheck;
         Core::Vkb::Graphics::FlushBatch(); // (the game's last draws go into the stream before the copy)
         O::Check* extra = nullptr;
-        static const bool trace_packed = [] {
-            const char* p = std::getenv("TLG_SHADOW_PACKED_PROBE");
-            return p && p[0]=='1';
-        }();
         if (trace_packed && own_check && !reference_faulted && !own_control &&
             task.own_light==0 && plan.steps.size()>200) {
             // R is still in the slot. Take a second copy, independent of
