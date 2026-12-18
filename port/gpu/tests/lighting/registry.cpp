@@ -84,6 +84,10 @@ int main(int argc, char** argv) {
     std::weak_ptr<const void> lifetime=held;
     std::atomic<u64> released{};
     const u64 before=completed();
+    std::function<void(u64)> lastRelease;
+    render::gpu::HostBuffer lastRead;
+    if (!lastRead.Make(port.content.d.vma,obj.bytes,render::gpu::HostBuffer::For::Reading))
+        Library::End("split readback");
     {
         ResourceTable table{{1,1,1}};
         const Key key{1,1,1,Kind::Resource};
@@ -96,6 +100,12 @@ int main(int argc, char** argv) {
         auto id=flight.Hold(plan,table,flight.Mark());
         auto use=flight.Reserve(id,table);
         if (!ok(use)) Library::End("reservation");
+        // light9 splits consumers of one imported table across game releases.
+        // Reserve both before either command can go out.
+        auto lastId=flight.Hold(plan,table,flight.Mark());
+        auto last=flight.Reserve(lastId,table);
+        if (!ok(last)) Library::End("second reservation");
+        lastRelease=AtRelease(std::move(std::get<Flights::Going>(last)),Lane::Graphics);
         auto release=AtRelease(std::move(std::get<Flights::Going>(use)),Lane::Graphics);
         defer(S::Work::CopyBuffer,[&,release](vk::CommandBuffer cb) {
             headless::Device::Everything(cb);
@@ -114,8 +124,31 @@ int main(int argc, char** argv) {
     if (released.load()<=before || released.load()>done) Library::End("unmatched release");
     Check(!flight.Claim(mem,0,1,Flights::For::Giving),"retained until completion delivered");
     flight.Reached(Lane::Graphics,done);
-    Check(lifetime.expired() && flight.Claim(mem,0,1),"confirmed completion releases storage");
-    std::printf("timeline before %llu released %llu completed %llu\n",
+    Check(!lifetime.expired() && flight.Open()==1,"first completion leaves second consumer pending");
+    Check(!flight.Claim(mem,obj.bytes-1,obj.bytes),"later frame cannot overwrite last byte");
+    Check(!flight.Claim(mem,0,obj.bytes,Flights::For::Giving),"cannot recycle between releases");
+    Check(bool(flight.Claim(mem,obj.bytes,obj.bytes+1)),"adjacent write still permitted");
+    defer(S::Work::CopyBuffer,[&,release=std::move(lastRelease)](vk::CommandBuffer cb) {
+        headless::Device::Everything(cb);
+        cb.copyBuffer(handle,lastRead.Handle(),vk::BufferCopy{0,0,obj.bytes});
+        headless::Device::Everything(cb);
+        when([&,release](u64 value) {
+            release(value);
+            released.store(value);
+        });
+    });
+    port.Submit();
+    const u64 lastDone=completed();
+    if (released.load()<=done || released.load()>lastDone) Library::End("unmatched last release");
+    flight.Reached(Lane::Graphics,done);
+    Check(!lifetime.expired() && !flight.Claim(mem,0,1),"stale completion cannot release later read");
+    flight.Reached(Lane::Graphics,lastDone);
+    Check(lifetime.expired() && flight.Open()==0 && flight.Claim(mem,0,1),"last completion releases storage");
+    Check(std::all_of(lastRead.As<u32>(),lastRead.As<u32>()+bytes.size(),[](u32 n){return n==marker;}),
+          "second consumer read original allocation");
+    std::printf("first completion %llu, last release %llu, last completion %llu\n",
+                (unsigned long long)done,(unsigned long long)released.load(),(unsigned long long)lastDone);
+    std::printf("timeline before %llu last release %llu first completion %llu\n",
                 (unsigned long long)before,(unsigned long long)released.load(),(unsigned long long)done);
     Check(std::all_of(read.As<u32>(),read.As<u32>()+bytes.size(),[](u32 n){return n==marker;}),"old data survived replacement");
     held.reset();
