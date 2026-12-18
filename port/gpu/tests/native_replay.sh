@@ -13,7 +13,7 @@ data="${DATASET:-$(cd "$gpu/../../../.." && pwd)/testdata/scene-replay/two1}"
 declare -A cases=([shadow_live]="live" [geometry_live]="gbuffer_live" [lighting_live]="lighting_live")
 declare -A spoils=([shadow_live]="1 2" [geometry_live]="1 2 4 8" [lighting_live]="1") # (what CORRUPT means is the case's: a light; the faults of geometry_live/plan.h, which reach all seven targets between them)
 sum="$(sha256sum "$lib" | cut -d' ' -f1)"; mark="$out/$sum"
-tests="$(cd "$here" && cat native_replay.sh scene_replay/* common/* lighting/{port.cpp,deferred.cpp,access_check.h,shots.h,forward_draws.cpp,forward_scene.h,forward_draws.sh} vulkan_trace/lighting_push.h | sha256sum | cut -d' ' -f1)"
+tests="$(cd "$here" && cat native_replay.sh scene_replay/* common/* lighting/{port.cpp,deferred.cpp,access_check.h,shots.h,forward_draws.cpp,forward_scene.h,leading_scene.h,forward_draws.sh} vulkan_trace/lighting_push.h | sha256sum | cut -d' ' -f1)"
 wanted() { # the stamp's lines, each at its start
     echo "tests $tests"; echo "recorder PASS"
     if [[ "${TLG_FORWARD_COLOUR:-0}" == 1 || "${TLG_FORWARD_COLOUR:-0}" == check ]]; then echo "sorted_colour PASS"; fi

@@ -74,6 +74,8 @@ struct Draw {
 struct Replay {
     Set set;
     forward_scene::Plans plans;
+    forward_scene::LeadingEvidence late;
+    std::set<std::pair<u64,u64>> changed,unconfirmed;
     Content content;
     Again io{set,content,0,false};
     Targets targets;
@@ -81,7 +83,7 @@ struct Replay {
     std::map<std::pair<std::string,std::string>,std::vector<std::string>> modules;
     std::map<std::tuple<u32,u32,bool,std::vector<std::pair<u32,u32>>>,Program> programs;
     vk::DescriptorPool pool;
-    bool request64{},leading{};
+    bool request64{},leading{},planned{}; // planned selects the extra leading scene test
     geometry::live::Gpu backend;
     void Init(const char* path) {
         if(auto why=set.Open(path);!why.empty()) throw std::runtime_error(why);
@@ -89,8 +91,21 @@ struct Replay {
         for(const auto& f:set.about.at("whole_frames")) if(f.contains("s16")) {
             require(f.at("s16").contains(leading?"leading_inputs":"inputs"),"no forward inputs in this recording");
         }
-        if(!leading) plans=forward_scene::Make(set);
         library=text("library");
+        if(planned) {
+            for(const auto& p:library) {
+                if(p.at("colors").size()!=6 || !p.contains("ps") ||
+                   p.at("ps").at("hash")!="0000000033cc8957") continue;
+                for(const auto& b:p.at("ps").at("buffers")) if(b.at(0)==2) {
+                    const auto address=b.at(3).get<u64>();
+                    require(b.at(4)==12288 && address && (!late.programAddress || address==late.programAddress),
+                            "ambiguous program constant");
+                    late.programAddress=address;
+                }
+            }
+            require(late.programAddress!=0,"missing program constant");
+        }
+        if(!leading || planned) plans=forward_scene::Make(set,leading,planned?&late:nullptr);
         for(const auto& dispatch:set.whole) if(dispatch.program=="00000000775d0654") {
             const auto& frame=set.about.at("whole_frames").at(dispatch.whole.at("frame").get<u32>());
             const auto& b=dispatch.bindings.at(2);
@@ -221,7 +236,7 @@ struct Replay {
         for(auto& s:shaders) dev.destroyShaderModule(s.module);
         return out;
     }
-    enum class Mode { Reference, Scene, PoisonInverses, BadBlend };
+    enum class Mode { Reference, Scene, PoisonInverses, BadBlend, ZeroFlat };
     std::map<u64,Published> lighting;
     std::map<replay::Name,std::unique_ptr<HostBuffer>> blocks,vertices;
 
@@ -257,9 +272,9 @@ struct Replay {
         const auto& device=input.at("device");
         const auto number=input.at("n").get<u64>();
         const bool scene=mode!=Mode::Reference;
-        require(!leading || (!scene && input.at("list")=="700"),"need leading references");
+        require(!leading || ((!scene || planned) && input.at("list")=="700"),"need leading references");
         const auto n=ref.at("draws").size();
-        require(ref.at("unread")==0 && (leading ? n==15 : n==12 && plans.at(number).size()==n),"incomplete draw set");
+        require(ref.at("unread")==0 && (leading ? n==15 && (!planned || plans.at(number).size()==n) : n==12 && plans.at(number).size()==n),"incomplete draw set");
         std::map<std::pair<u64,u64>,std::string> buffers;
         for(const auto& b:device.at("buffers")) {
             require(b.at(3)==true && b.at(2)!="" && buffers.emplace(
@@ -275,21 +290,29 @@ struct Replay {
         std::vector<Draw> list;
         for(std::size_t k=0;k<n;++k) {
             const forward_scene::Section empty{};
-            const auto& section=leading ? empty : plans.at(number).at(k);
+            const auto& section=leading && !planned ? empty : plans.at(number).at(k);
             const auto& d=ref.at("draws").at(list.size());
             require(d.at("submitted")==true && d.at("kind")==0 && d.at("instances")==1 && d.at("first_vertex")==0 &&
                     d.at("index").at(6)==57 && (leading || d.at("vertex").empty()),"unknown draw");
             const auto& state=ref.at("states").at(d.at("state").get<u32>());
             const auto id=scene?Choose(section):d.at("program").get<u32>();
             const auto& prog=library.at(id);
-            if(!leading) require(section.vs==d.at("vs_object") && section.ps==d.at("ps_object") &&
+            if(!leading || planned) require(section.vs==d.at("vs_object") && section.ps==d.at("ps_object") &&
                     prog==library.at(d.at("program").get<u32>()) && section.cull==state.at("cull") &&
-                    section.first==d.at("a").at(1) && section.count==d.at("a").at(0),"plan and reference disagree");
+                    section.first==d.at("a").at(1) && section.count==d.at("a").at(0),"plan and reference disagree "+std::to_string(k));
             Draw draw{};
             CheckState(state);
             draw.cull=scene?section.cull:state.at("cull").get<u32>();
-            draw.dynamic=scene && mode!=Mode::BadBlend;
-            draw.program=draw.dynamic?Native(id):Pipeline(id,draw.cull,mode==Mode::BadBlend,d.at("vertex"));
+            draw.dynamic=scene && !leading && mode!=Mode::BadBlend;
+            json streams=json::array();
+            if(scene && !prog.at("attributes").empty()) {
+                require(planned && section.vertex==0x69e47a1d && section.pixel==0xdc052640,"unsupported vertex fetch");
+                const auto& source=section.streams.at(0);
+                for(const auto [offset,format]:{std::pair{0,106}, {12,38}, {20,38}, {24,103}})
+                    streams.push_back({true,source.address,source.bytes,offset,32,format,0});
+                require(streams==d.at("vertex"),"vertex stream differs from model");
+            } else if(!scene) streams=d.at("vertex");
+            draw.program=draw.dynamic?Native(id):Pipeline(id,draw.cull,mode==Mode::BadBlend,streams);
             draw.set=Vk(dev.allocateDescriptorSets({.descriptorPool=pool,.descriptorSetCount=1,.pSetLayouts=&draw.program.set})).front();
             const auto load=[&](const std::string& id,u64 length) {
                 require(!id.empty() && length>0,"empty buffer");
@@ -298,14 +321,14 @@ struct Replay {
                 return b;
             };
             const auto& idx=d.at("index");
-            if(!leading) require(idx.at(1)==section.index.address && idx.at(2)==section.index.bytes,"wrong index resource");
+            if(!leading || planned) require(idx.at(1)==section.index.address && idx.at(2)==section.index.bytes,"wrong index resource");
             const auto range=scene?std::pair{section.index.address,section.index.bytes}:
                 std::pair{idx.at(1).get<u64>(),idx.at(2).get<u64>()};
             draw.indices=load(buffers.at(range),range.second).buffer;
             draw.count=scene?section.count:d.at("a").at(0).get<u32>();
             draw.first=scene?section.first:d.at("a").at(1).get<u32>();
             require(draw.count && (u64(draw.first)+draw.count)*2<=idx.at(2).get<u64>(),"draw outside indices");
-            for(const auto& v:d.at("vertex")) {
+            for(const auto& v:streams) {
                 const auto bytes=v.at(2).get<u64>(),offset=v.at(3).get<u64>();
                 require(offset<bytes,"vertex offset");
                 auto data=set.Bytes(Set::Of(buffers.at({v.at(1),bytes})));
@@ -327,12 +350,16 @@ struct Replay {
                     const auto& declared=schema.at("buffers").at(bufferSlot++);
                     require(declared.at(6)==false,"buffer write");
                     render::gpu::BufferBinding value;
-                    if(leading && b.at(0)=="flat") {
-                        require(declared==json::array({1,0,0,0,0,1,false}),"unexpected flat buffer");
-                        value=load(b.at(4),b.at(3));
-                    } else if(leading && b.at(0)=="program") {
-                        require(declared.at(0)==2 && b.at(2)==declared.at(3) && b.at(3)==declared.at(4),"program constant");
-                        value=load(b.at(4),b.at(3));
+                    if(leading && declared==json::array({1,0,0,0,0,1,false})) {
+                        require(b.at(0)=="flat" && b.at(3)==816,"unexpected flat buffer");
+                        value=mode==Mode::ZeroFlat?content.Blank(b.at(3)):load(b.at(4),b.at(3));
+                    } else if(leading && declared.at(0)==2) {
+                        require(b.at(0)=="program" && b.at(3)==12288 && b.at(2)==declared.at(3) && b.at(3)==declared.at(4),"program constant");
+                        if(scene) {
+                            const auto& data=late.constants.at(number);
+                            require(late.programAddress==b.at(2) && data==set.Bytes(Set::Of(b.at(4))),"program bytes differ");
+                            value=Upload(data);
+                        } else value=load(b.at(4),b.at(3));
                     } else if(declared.at(0)==1) {
                         // Only the recompiler's dummy ClipPlanes binding maps to NullBuffer.
                         require(b.at(0)=="none" && declared==json::array({1,0,0,0,0,6,false}),"unresolved binding");
@@ -365,7 +392,24 @@ struct Replay {
                                 require(!std::memcmp(data.data(),reference.data(),offsetof(ViewBlock,view_from_clip)) &&
                                         !std::memcmp(data.data()+offsetof(ViewBlock,eye),reference.data()+offsetof(ViewBlock,eye),
                                             offsetof(ViewBlock,previous_from_clip)-offsetof(ViewBlock,eye)),"camera outside inverse matrices");
-                            } else require(reference==data,"wrong constant block "+std::to_string(slot));
+                            } else if(reference!=data) {
+                                const auto key=std::pair{number,section.material};
+                                require(planned && slot==2 && (section.pixel==0x324f4b2c || section.pixel==0xf4d41dd5),
+                                        "unexpected constant change on draw "+std::to_string(k));
+                                // The S16 draw follows both camera snapshots. Track
+                                // identity and bytes, preserving the original plan.
+                                const auto match=[&](const forward_scene::LateMaterial& sample) {
+                                    return sample.constantBuffer==b.at(1) && sample.bytes==reference;
+                                };
+                                changed.insert(key);
+                                const auto& pass=late.pass.at(key);
+                                const auto next=late.publication.find({number+1,section.material});
+                                if(!match(pass) && (next==late.publication.end() || !match(next->second))) {
+                                    require(pass.constantBuffer==b.at(1) && plans.upper_bound(number)==plans.end(),
+                                            "unexplained material buffer or contents");
+                                    unconfirmed.insert(key);
+                                }
+                            }
                             value=Upload(data);
                         }
                     }
@@ -447,7 +491,7 @@ struct Replay {
         return delta;
     }
     void Check() {
-        u32 count=0,exact=0,omitted=0,blend=0,stale=0;
+        u32 count=0,exact=0,omitted=0,blend=0,stale=0,flatChanges=0;
         const json* prev=nullptr;
         std::set<u64> seen;
         for(auto& f:set.about.at("whole_frames")) if(f.contains("s16")) {
@@ -466,10 +510,16 @@ struct Replay {
             if(oracle!=decltype(oracle){}) std::cerr<<"frame "<<f.at("n")<<" reference differences "<<json(oracle)<<std::endl;
             require(oracle==decltype(oracle){},"reference did not reproduce the original");
             if(leading) {
+                if(planned) {
+                    reference=Bind(input,Mode::Scene);
+                    const auto diff=Run(s,reference);
+                    require(diff==oracle,"planned image differs "+json(diff).dump());
+                }
                 ++count;
                 ++exact;
                 for(int i=0;i<int(reference.size());++i) if(Run(s,reference,i)!=oracle) {++omitted;break;}
                 if(prev && Run(s,reference,-1,prev)!=oracle) ++stale;
+                if(planned && Run(s,Bind(input,Mode::ZeroFlat))!=oracle) ++flatChanges;
                 prev=&s;
                 continue;
             }
@@ -491,7 +541,13 @@ struct Replay {
             std::cout<<"leading S16 reference "<<exact<<" frames, omitted "<<omitted<<", stale scene "<<stale<<std::endl;
             require(omitted==count && stale==count-1,"unseen controls");
             require(!content.d.validation,"Vulkan validation");
-            std::cout<<"PASS S16 leading reference only"<<std::endl;
+            if(planned) {
+                std::cout<<"PASS S16 leading scene pixels only, zero-flat changes "<<flatChanges
+                         <<", late materials "<<changed.size()<<", later bytes unconfirmed "<<unconfirmed.size()<<std::endl;
+                for(auto [frame,material]:unconfirmed)
+                    std::cout<<"OPEN later bytes for frame "<<frame<<" material "<<std::hex<<material<<std::dec<<std::endl;
+            }
+            else std::cout<<"PASS S16 leading reference only"<<std::endl;
             return;
         }
         require(omitted==count && blend==count && stale==count-1,"unseen controls");
@@ -509,9 +565,10 @@ struct Replay {
 };
 }
 int main(int argc,char** argv) try {
-    require(argc==2 || (argc==3 && std::string_view(argv[2])=="--leading-reference"),"expected dataset [--leading-reference]");
+    require(argc==2 || (argc==3 && (std::string_view(argv[2])=="--leading-reference" || std::string_view(argv[2])=="--leading-scene")),"expected dataset [--leading-reference|--leading-scene]");
     Replay replay;
     replay.leading=argc==3;
+    replay.planned=replay.leading && std::string_view(argv[2])=="--leading-scene";
     replay.Init(argv[1]);
     replay.Check();
 } catch(const std::exception& e) {
