@@ -18,6 +18,7 @@
 #include "render_core/release_value.h"
 #include "render_core/retained.h"
 #include "lighting/gpu.h"
+#include "lighting/packet.h"
 #include "lighting/constants.h"
 #include "render_gpu/published_buffer.h"
 #include "render_gpu/plan_barriers.h"
@@ -121,6 +122,7 @@ struct Spec {
     int silent{-1};                          ///< this pass of ours does not say what it writes
     std::function<void(Deferred&)> change{}; ///< other storage behind a plan
     std::function<void(Deferred&)> behind{}; ///< the same, and the planner is not told
+    bool packet{};
     bool sharedAliasTest{};
     bool omitPrivateBarrier{};
     bool rehearse{};                         ///< record it, and do not give it to the device: for all that is wrong on purpose
@@ -183,7 +185,7 @@ public:
         refusal.clear();
         struct CopyIn { u64 from{}, bytes{}; vk::Buffer buffer; u64 to{}; vk::Image image; const json* picture{}; std::vector<u8> frozen{}; };
         struct CopyOut { vk::Buffer buffer; u64 from{}, bytes{}, to{}; vk::Image image; const json* picture{}; std::size_t frame{}; int tile{-1}; };
-        struct Made { Deferred plan; Bindings b; std::vector<render::PassDecl> decls; render::FramePlan planned; std::vector<std::vector<CopyIn>> in; std::map<u32, std::vector<CopyOut>> out; std::map<render::Key, render::gpu::Home> homes; u32 first_own{}; std::vector<int> own; };
+        struct Made { std::weak_ptr<const Packet> packet; Deferred plan; Bindings b; std::vector<render::PassDecl> decls; render::FramePlan planned; std::vector<std::vector<CopyIn>> in; std::map<u32, std::vector<CopyOut>> out; std::map<render::Key, render::gpu::Home> homes; u32 first_own{}; std::vector<int> own; };
         std::vector<Made> made(q.count);
         std::vector<u8> staged;
         std::vector<CopyIn> ahead;
@@ -204,7 +206,7 @@ public:
         render::Flights flights;
         std::vector<render::Flights::Going> going;
         std::vector<render::Backing> checked;
-        const bool isolate = !q.sharedAliasTest && std::getenv("TLG_TEST_PRIVATE_LIGHTING") != nullptr;
+        const bool isolate = !q.packet && !q.sharedAliasTest && std::getenv("TLG_TEST_PRIVATE_LIGHTING") != nullptr;
         std::vector<std::weak_ptr<const render::Backing>> versions;
         std::vector<render::Backing> privateRanges;
         const bool audit = isolate && q.looks && !q.rehearse &&
@@ -486,6 +488,37 @@ public:
             // Retain the block pool for all consumers, including the last one.
             if (!render::Retain(table, names.images[At(Image::SceneColour)], retained))
                 return refusal = "missing scene colour lifetime", std::vector<Outcome>{};
+            if (q.packet) {
+                Handoff input{.stamp=f.facts.stamp,.pins=retained,.bound=m.b};
+                for (std::size_t i=0;i<Images;++i) if (auto key=names.images[i];key.valid()) {
+                    input.images[i]=m.homes.at(key);
+                    input.imageVersions[i]=table.Find(key)->content;
+                }
+                for (std::size_t i=0;i<Buffers;++i) if (auto key=names.buffers[i];key.valid())
+                    input.bufferVersions[i]=table.Find(key)->content;
+                for (std::size_t i=0;i<2;++i) input.constants[i]=Contents(f,static_cast<Buffer>(i));
+                if (!k) {
+                    const auto rejected=[&](auto change) {
+                        auto broken=input;
+                        change(broken);
+                        std::string reason;
+                        if (Packet::Prepare(c_.d.vma,gpu_,f.facts,std::move(broken),reason) || reason.empty())
+                            Fail("lighting packet accepted invalid handoff");
+                    };
+                    rejected([](auto& h){h.pins.reset();});
+                    rejected([](auto& h){++h.stamp.load;});
+                    rejected([](auto& h){++h.stamp.material;});
+                    rejected([](auto& h){h.imageVersions[At(Image::SceneColour)]=0;});
+                    rejected([](auto& h){h.images[At(Image::Mask)]=h.images[At(Image::SceneColour)];});
+                    rejected([](auto& h){h.bufferVersions[At(Buffer::Spots)]=0;});
+                    rejected([](auto& h){h.bound.buffers[At(Buffer::Arguments)].bytes=12;});
+                    rejected([](auto& h){h.constants[0].pop_back();});
+                }
+                auto packet=Packet::Prepare(c_.d.vma,gpu_,f.facts,std::move(input),why);
+                if (!packet || !render::Retain(table,names.images[At(Image::SceneColour)],packet))
+                    return refusal="packet: "+why,std::vector<Outcome>{};
+                m.packet=packet;
+            }
             const auto held = flights.Hold(m.decls, table, mark);
             if (q.looks && !q.rehearse) {
                 std::set<render::Key> seen;
@@ -542,6 +575,14 @@ public:
                 const Made& m = made[k];
                 pushed::Scope scope{audit ? &traces[k] : nullptr};
                 for (const auto& step : m.planned.steps) {
+                    if (q.packet && m.own[step.pass]>=0) {
+                        if (!m.own[step.pass]) {
+                            auto packet=m.packet.lock();
+                            if (!packet) Fail("lighting packet lost before recording");
+                            else packet->Record(cb,gpu_);
+                        }
+                        continue;
+                    }
                     render::gpu::BarrierBatch batch;
                     for (const auto& x : step.before) {
                         if (q.rehearse && q.omitPrivateBarrier && !x.image &&
@@ -601,6 +642,8 @@ public:
             for (const auto& r:privateRanges)
                 if (flights.Claim(r.allocation,r.base,r.base+r.bytes).has_value()!=done)
                     Fail("private range reservation disagrees with completion");
+            if (q.packet) for (const auto& m:made)
+                if (m.packet.expired()!=done) Fail("lighting packet lost through queue lifetime");
             if (probe.expired()!=done) Fail("private block lifetime disagrees with queue completion");
             for (const auto& b : checked) {
                 try_claim(b, render::Flights::For::Writing, done);
@@ -907,6 +950,18 @@ int main(int argc, char** argv) {
     if (bad != 0) return std::puts("FAIL deferred lighting: not the game's picture"), std::fflush(stdout), std::_Exit(1), 1;
     if (content.d.validation != 0) Fail(std::to_string(content.d.validation) + " messages of the validation layer");
 
+    if (std::getenv("TLG_TEST_LIGHT_PACKET")) {
+        u64 exact=0;
+        for (const auto& [first,count]:bursts) {
+            const auto got=ours.Run({.first=first,.count=count,.reach=Reach::Lighting,.packet=true});
+            if (got.size()!=count) { Fail("lighting packet: "+ours.refusal); continue; }
+            for (std::size_t k=0;k<count;++k)
+                if (got[k].colours.size()==1 && got[k].colours[0]==picture(first+k,2)) ++exact;
+        }
+        if (exact!=n || content.d.validation) Fail("ordered packet output or synchronization");
+        std::printf("ordered packet exact %zu/%zu, invalid handoffs checked %zu, validation %d\n",
+                    std::size_t(exact),n,bursts.size()*8,content.d.validation);
+    }
     // 3. inputs as zeros: felt in the last picture (or, for the tile passes, in what they leave), in any of the frames looked at
     const std::size_t some[] = {0, n / 2, n - 1};
     const auto last = [&](std::size_t i) { return picture(i, 2); };
