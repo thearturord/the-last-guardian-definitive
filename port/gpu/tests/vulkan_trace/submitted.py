@@ -31,7 +31,7 @@ def lines(source, dynamic=False):
                 yield doc['index'],doc
 
 
-def extract(source, output, dynamic, mode='lighting'):
+def extract(source, output, dynamic, mode='lighting', observe=None):
     if mode not in ('lighting','shadow'):
         raise ValueError('unknown trace mode')
     views, sizes, memory, jobs, states = {}, {}, {}, {}, {}
@@ -84,6 +84,8 @@ def extract(source, output, dynamic, mode='lighting'):
                         raise ValueError('unexpected pushed set')
                     state.pop('sets'+a['pipelineBindPoint'],None)
                     state[a['pipelineBindPoint']] = descriptors(a['pDescriptorWrites'], views)
+                    if observe and a['pipelineBindPoint']=='VK_PIPELINE_BIND_POINT_COMPUTE':
+                        state['push']=a['pDescriptorWrites']
                     continue
                 if op == 'BindDescriptorSets':
                     # The indexed table replaces the previous pushed set at
@@ -113,6 +115,8 @@ def extract(source, output, dynamic, mode='lighting'):
                     a['descriptors'] = state.get(point, [])
                     a['pipeline'] = state.get('pipeline'+point)
                     a['sets'] = state.get('sets'+point, [])
+                    if observe and not graphics and not a['sets']:
+                        a['push']=state.get('push',[])
                     if graphics:
                         a['targets'] = state.get('targets')
                         a['dynamic'] = {k:v for k,v in state.items() if k in ('color','depth') or k.startswith('stencil')}
@@ -137,6 +141,8 @@ def extract(source, output, dynamic, mode='lighting'):
                         for index, op, args in jobs[c]:
                             sequence += 1
                             item = [sequence, f['sub_index'], index, op, args]
+                            if observe is not None:
+                                observe(item)
                             recent.append(item)
                             if mode=='shadow' and op=='CopyImageToBuffer' and any(
                                     r['imageExtent']['width']==2048 and r['imageExtent']['height']==2048
