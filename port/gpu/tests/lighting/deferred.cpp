@@ -19,6 +19,7 @@
 #include "render_core/retained.h"
 #include "lighting/gpu.h"
 #include "lighting/constants.h"
+#include "render_gpu/published_buffer.h"
 #include "render_gpu/plan_barriers.h"
 #include "scene_replay/dispatch.h"
 #include "scene_replay/survivors.h"
@@ -27,6 +28,7 @@
 using namespace lighting;
 namespace {
 #include "access_check.h"
+#include "vulkan_trace/lighting_push.h"
 /// 1. Everything our plan says against everything the game did
 struct Agreed { u64 images{}, buffers{}, groups{}, samplers{}, words{}, constants{}, constants_later{}, tile_constants{}, tile_constants_later{}, unrecorded{}; };
 void Compare(const Set& set, const Shot& f, const Deferred& plan, Agreed& a) {
@@ -119,6 +121,8 @@ struct Spec {
     int silent{-1};                          ///< this pass of ours does not say what it writes
     std::function<void(Deferred&)> change{}; ///< other storage behind a plan
     std::function<void(Deferred&)> behind{}; ///< the same, and the planner is not told
+    bool sharedAliasTest{};
+    bool omitPrivateBarrier{};
     bool rehearse{};                         ///< record it, and do not give it to the device: for all that is wrong on purpose
     bool show{};                             ///< say what is planned
 };
@@ -200,6 +204,13 @@ public:
         render::Flights flights;
         std::vector<render::Flights::Going> going;
         std::vector<render::Backing> checked;
+        const bool isolate = !q.sharedAliasTest && std::getenv("TLG_TEST_PRIVATE_LIGHTING") != nullptr;
+        std::vector<std::weak_ptr<const render::Backing>> versions;
+        std::vector<render::Backing> privateRanges;
+        const bool audit = isolate && q.reach==Reach::Tiles && q.looks && !q.rehearse &&
+            !q.change && !q.behind && q.buffer<0 && q.image<0 &&
+            frames_[q.first].clear && frames_[q.first].populate;
+        std::vector<pushed::Capture> traces(audit ? q.count : 0);
         const auto try_claim = [&](const render::Backing& b, render::Flights::For mode, bool allow) {
             const bool got = flights.Claim(b.allocation, b.base, b.base+b.bytes, mode).has_value();
             if (got != allow) Fail("lease check on allocation " + std::to_string(b.allocation));
@@ -261,7 +272,7 @@ public:
                 const u64 now = token ^ place * 0x9e3779b97f4a7c15ull;
                 // A transfer can rewrite identical bytes. Keep repeated table uploads
                 // and private constant updates visible to the barrier planner.
-                const bool tableCopy = b == Buffer::Lights || b == Buffer::Probes ||
+                const bool tableCopy = (isolate && b == Buffer::Spots) || b == Buffer::Lights || b == Buffer::Probes ||
                                        b == Buffer::MoreProbes || b == Buffer::Table;
                 const bool perFrame = tableCopy || b == Buffer::ViewConstants || b == Buffer::LightConstants;
                 const bool same = !perFrame && was == now;
@@ -298,7 +309,7 @@ public:
                 m.b.buffers[i] = {a->buffer, b.address - a->begin, b.bytes}, m.homes[names.buffers[i]] = {.buffer = a->buffer, .offset = b.base - a->begin};
                 if (const auto fill = buffers.find(static_cast<Buffer>(i)); fill != buffers.end()) {
                     const Buffer blockId = static_cast<Buffer>(i);
-                    if (blockId == Buffer::ViewConstants || blockId == Buffer::LightConstants ||
+                    if ((isolate && blockId == Buffer::Spots) || blockId == Buffer::ViewConstants || blockId == Buffer::LightConstants ||
                         blockId == Buffer::Lights || blockId == Buffer::Probes ||
                         blockId == Buffer::MoreProbes || blockId == Buffer::Table) {
                         if (fill->second.by != Uploads || !ConstantCopy::Valid(blockId, m.b.buffers[i], fill->second.bytes))
@@ -346,7 +357,10 @@ public:
                         }
                     }
                     for (const auto& use : m.decls[Uploads].uses) {
-                        if (use.resource == names.buffers[At(Buffer::ViewConstants)] ||
+                        // This line reports original host transfers only. The spot table
+                        // comes from the device and has no corresponding host upload.
+                        if (use.resource == names.buffers[At(Buffer::Spots)] ||
+                            use.resource == names.buffers[At(Buffer::ViewConstants)] ||
                             use.resource == names.buffers[At(Buffer::LightConstants)]) continue;
                         const auto* r = table.Find(use.resource);
                         if (!r || !r->lease || use.stage != render::Stage::Copy || !use.write) {
@@ -411,6 +425,57 @@ public:
                 look({CopyOut{.bytes = dataset::Again::Bytes(x), .to = back, .image = m.homes.at(key).image, .picture = &x, .frame = k}}, {key});
                 back += (dataset::Again::Bytes(x) + 255) & ~u64{255};
             }
+            // The comparison above checks original guest ranges before remapping.
+            // Keep each complete upload as a graph producer, then make its
+            // destination, every descriptor and the barriers use the same lease.
+            if (isolate) {
+                // Refuse an inconsistent source plan before remapping. Splitting
+                // destinations must not conceal a read/write alias in one pass.
+                auto sourcePlan=render::PlanFrame(m.decls,table,{},{});
+                if (!render::ok(sourcePlan))
+                    return refusal="source contract: "+std::get<render::Refusal>(sourcePlan).detail,
+                           std::vector<Outcome>{};
+                for (auto role : {Buffer::ViewConstants,Buffer::LightConstants,Buffer::Lights,
+                                  Buffer::Probes,Buffer::MoreProbes,Buffer::Table,Buffer::Spots}) {
+                    const auto i=At(role);
+                    const auto key=names.buffers[i];
+                    if (!key.valid()) continue;
+                    auto& bound=m.b.buffers[i];
+                    const auto* original=table.Find(key);
+                    if (!original || original->writer!=Uploads+1 || !bound.bytes)
+                        return refusal="missing private upload source",std::vector<Outcome>{};
+                    const auto copy=render::gpu::PublishedBuffer::Destination(c_.d.vma,table.Stamp(),
+                        key,original->content,1+k*Buffers+i,bound.bytes,Uploads+1);
+                    if (!copy.state.lease) return refusal="private allocation failed",std::vector<Outcome>{};
+                    unsigned writes=0,reads=0,transfers=0;
+                    for (auto& x : m.in[Uploads]) {
+                        if (x.buffer!=bound.buffer || x.to!=bound.offset || x.bytes!=bound.bytes) continue;
+                        if (!ConstantCopy::Valid(role,copy.binding,x.frozen))
+                            return refusal="invalid private source",std::vector<Outcome>{};
+                        x.buffer=copy.binding.buffer;
+                        x.to=0;
+                        ++transfers;
+                    }
+                    for (auto& pass:m.decls) for (auto& use:pass.uses) if (use.resource==key) {
+                        if (!(use.part==names.parts[i]) || (use.write && &pass!=&m.decls[Uploads]))
+                            return refusal="unexpected private access",std::vector<Outcome>{};
+                        use.part={0,bound.bytes};
+                        if (use.write) ++writes; else ++reads;
+                    }
+                    if (writes!=1 || !reads || transfers!=1)
+                        return refusal="ambiguous private transfer",std::vector<Outcome>{};
+                    if (audit && !traces[k].versions.emplace(static_cast<VkBuffer>(copy.binding.buffer),
+                            pushed::Version{m.plan.buffers[i].address,bound.bytes}).second)
+                        Fail("duplicate private handle");
+                    bound=copy.binding;
+                    m.homes[key]={.buffer=bound.buffer};
+                    table.Set(copy.state);
+                    versions.push_back(copy.state.lease);
+                    privateRanges.push_back(*copy.state.lease);
+                }
+                if (!gpu_.Resolves(m.plan,m.b,why))
+                    return refusal="private binding: "+why,std::vector<Outcome>{};
+            }
             auto planned = render::PlanFrame(m.decls, table, {}, q.handed_on ? carried : render::Carried{});
             if (!render::ok(planned)) return refusal = std::get<render::Refusal>(planned).detail, std::vector<Outcome>{};
             m.planned = std::move(std::get<render::FramePlan>(planned)), carried = m.planned.after;
@@ -451,7 +516,8 @@ public:
                 // Replace the CPU version before submission. The full image
                 // comparison must still see the published values.
                 for (volatile u8& byte : source) byte = 0xa5;
-                if (x.bytes >= 16384) ++privateTables;
+                if (x.bytes==32768) ++privateSpots;
+                else if (x.bytes >= 16384) ++privateTables;
                 else ++frozen;
             } else if (x.image) cb.copyBufferToImage(in.Handle(), x.image, vk::ImageLayout::eGeneral, dataset::Again::Regions(*x.picture, x.from));
             else { const vk::BufferCopy r{x.from, x.to, x.bytes}; cb.copyBuffer(in.Handle(), x.buffer, r); }
@@ -474,9 +540,17 @@ public:
         const auto all = [&](vk::CommandBuffer cb) {
             for (std::size_t k = 0; k < made.size(); ++k) {
                 const Made& m = made[k];
+                pushed::Scope scope{audit ? &traces[k] : nullptr};
                 for (const auto& step : m.planned.steps) {
                     render::gpu::BarrierBatch batch;
-                    for (const auto& x : step.before) batch.Add(x, [&](const render::Key& key) { return m.homes.at(key); });
+                    for (const auto& x : step.before) {
+                        if (q.rehearse && q.omitPrivateBarrier && !x.image &&
+                            m.homes.at(x.resource).buffer==m.b.buffers[At(Buffer::Table)].buffer) {
+                            ++left_out;
+                            continue;
+                        }
+                        batch.Add(x, [&](const render::Key& key) { return m.homes.at(key); });
+                    }
                     if (static_cast<int>(k) != q.without[0] || static_cast<int>(step.pass) != q.without[1]) batch.Record(cb);
                     else left_out = step.before.size();
                     if (step.pass < Producers) for (const CopyIn& x : m.in[step.pass]) copy(cb, x);
@@ -492,7 +566,7 @@ public:
             // A whole burst shares one submission, including the last frame.
             for (auto& ticket : going) render::AtRelease(std::move(ticket), render::Lane::Graphics)(1);
             going.clear();
-            for (const Made& m : made) for (const Buffer b : {Buffer::Lights, Buffer::ViewConstants, Buffer::TileLights}) ++claims, refused_claims += !flights.Claim(render::ResourceNames::Memory, m.plan.buffers[At(b)].address, m.plan.buffers[At(b)].address + 16);
+            for (const Made& m : made) for (const Buffer b : {Buffer::Lights, Buffer::ViewConstants, Buffer::TileLights}) if (!isolate || b==Buffer::TileLights) ++claims, refused_claims += !flights.Claim(render::ResourceNames::Memory, m.plan.buffers[At(b)].address, m.plan.buffers[At(b)].address + 16);
             for (const Made& m : made) for (const Image i : {Image::SceneColour, Image::Depth}) ++claims, refused_claims += !flights.Claim(1ull << 63 | m.plan.images[At(i)].texture, 0, 1);
         };
         if (q.rehearse) {
@@ -523,6 +597,10 @@ public:
         // queue reports it. Check every declared allocation on both sides.
         for (const bool done : {false,true}) {
             if (done) flights.Reached(render::Lane::Graphics, 1);
+            for (const auto& v:versions) if (v.expired()!=done) Fail("private input released at wrong time");
+            for (const auto& r:privateRanges)
+                if (flights.Claim(r.allocation,r.base,r.base+r.bytes).has_value()!=done)
+                    Fail("private range reservation disagrees with completion");
             if (probe.expired()!=done) Fail("private block lifetime disagrees with queue completion");
             for (const auto& b : checked) {
                 try_claim(b, render::Flights::For::Writing, done);
@@ -530,6 +608,9 @@ public:
             }
         }
         for (const Made& m : made) ++done_claims, granted_claims += flights.Claim(render::ResourceNames::Memory, m.plan.buffers[At(Buffer::Lights)].address, m.plan.buffers[At(Buffer::Lights)].address + 16).has_value();
+        if (audit) for (std::size_t k=0;k<q.count;++k)
+            pushedInputs += pushed::Judge(traces[k],set_,frames_[q.first+k]);
+        isolated += versions.size();
         steps = 0;
         for (const Made& m : made) steps += m.planned.steps.size();
         resources = imports.Size();
@@ -576,6 +657,7 @@ public:
     u8 more_probes{};
     std::size_t left_out{};
     std::size_t owners{}, places{}, memories{}, overlapping{}, resources{}, steps{};
+    u64 isolated{}, pushedInputs{}, privateSpots{};
     u64 claims{}, refused_claims{}, done_claims{}, granted_claims{};
     u64 accesses{}, pending{}, completed{}, frozen{}, privateTables{};
     u64 lease_buffers{}, lease_images{}, lease_checks{};
@@ -798,6 +880,14 @@ int main(int argc, char** argv) {
     std::printf("private constant updates %zu\n",std::size_t(ours.frozen));
     std::printf("private table updates %zu\n",std::size_t(ours.privateTables));
     // Three tables for deferred alone. Tile-list generation needs a fourth.
+    if (std::getenv("TLG_TEST_PRIVATE_LIGHTING")) {
+        std::printf("private destinations %zu\n",std::size_t(ours.isolated));
+        std::printf("private descriptors matched to recorded bytes %zu\n",std::size_t(ours.pushedInputs));
+        if (frames.front().populate && ours.pushedInputs!=17*frames.size()) Fail("missing descriptor trace");
+        std::printf("private spot copies %zu\n",std::size_t(ours.privateSpots));
+        if (ours.privateSpots!=2*frames.size()) Fail("missing spot copies");
+        if (ours.isolated!=ours.frozen+ours.privateTables+ours.privateSpots) Fail("uncovered private destination");
+    }
     if (ours.privateTables != 7*frames.size()) Fail("missing private table transfers");
     if (ours.frozen != 4*frames.size()) Fail("missing private constants");
     std::printf("lease tests: %zu buffer and %zu image uses, %zu checks\n", std::size_t(ours.lease_buffers), std::size_t(ours.lease_images), std::size_t(ours.lease_checks));
@@ -878,8 +968,16 @@ int main(int argc, char** argv) {
     no_plan("a pass writing over what it reads, under another name", {.change = [](Deferred& d) { auto &x = d.buffers[At(Buffer::TileMarks)], &y = d.buffers[At(Buffer::Spots)]; x.address = x.base = y.base; }});
     // two owners on the same memory: what the lists leave lies where the second lighting pass looks its table up. The planner has to see it by the memory, the names are two
     const auto same_memory = [](Deferred& d) { auto &x = d.buffers[At(Buffer::TileMarks)], &y = d.buffers[At(Buffer::Table)]; x.address = x.base = y.base; };
-    const bool told = heard({.change = same_memory, .rehearse = true}) != 0, untold = heard({.behind = same_memory, .rehearse = true}) != 0;
+    const bool told = heard({.change = same_memory, .sharedAliasTest=true, .rehearse = true}) != 0, untold = heard({.behind = same_memory, .sharedAliasTest=true, .rehearse = true}) != 0;
     std::printf("storage that does not hold: %" PRIu64 " of %" PRIu64 " refused; two owners on the same memory: %s, and when the planner is not told: %s\n", refused_plans, asked_plans, told ? "HAZARD" : "kept apart", untold ? "caught" : "NOT caught");
+    if (std::getenv("TLG_TEST_PRIVATE_LIGHTING")) {
+        // With isolated destinations the same guest alias must disappear.
+        if (heard({.behind=same_memory, .rehearse=true})) Fail("private table still aliases the guest");
+        ours.left_out=0;
+        if (!heard({.omitPrivateBarrier=true, .rehearse=true}) || !ours.left_out)
+            Fail("missing private transfer barrier went unnoticed");
+        else std::puts("private table separated from alias, missing transfer barrier caught");
+    }
     if (told || !untold) Fail("two owners on the same memory");
 
     // 4. refusals

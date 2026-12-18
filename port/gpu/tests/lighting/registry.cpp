@@ -320,7 +320,7 @@ int main(int argc, char** argv) {
     // still bound when a later frame attempts to overwrite it.
     auto* publish=Find<void(u64,u64)>(port.lib,"_ZN4Core3Vkb15PublishLightMapEmm");
     alignas(4096) static std::array<u32,94208/4> source{};
-    for (u64 size : {16384u,94208u}) {
+    for (u64 size : {16384u,32768u,94208u}) {
         ++obj.id;
         obj.address=reinterpret_cast<u64>(source.data());
         obj.bytes=size;
@@ -334,12 +334,28 @@ int main(int argc, char** argv) {
         render::gpu::HostBuffer result;
         if (!result.Make(port.content.d.vma,size,render::gpu::HostBuffer::For::Reading))
             Library::End("table readback");
+        // A 32 KiB spot table has no CPU publication contract. Exercise it
+        // as a device producer. Keep the CPU mirror poisoned throughout.
+        const auto produce=[&](u32 value) {
+            if (size==32768) {
+                source.fill(0xdeadbeef);
+                defer(S::Work::CopyBuffer,[=](vk::CommandBuffer cb) {
+                    std::array<u32,32768/4> words;
+                    for (u32 j=0;j<words.size();++j) words[j]=value+j;
+                    headless::Device::Everything(cb);
+                    cb.updateBuffer(buffer,offset,size,words.data());
+                    headless::Device::Everything(cb);
+                });
+            } else {
+                for (u32 j=0;j<size/4;++j) source[j]=value+j;
+                publish(obj.address,size);
+                source.fill(0xdeadbeef);
+            }
+        };
         auto send=[&](u32 value) {
             auto guard=flight.Claim(allocation,offset,offset+size);
             if (!guard) return false;
-            for (u32 j=0;j<size/4;++j) source[j]=value+j;
-            publish(obj.address,size);
-            source.fill(0xdeadbeef);
+            produce(value);
             port.Submit(); // keep the claim until the real upload completes
             return true;
         };
@@ -391,50 +407,79 @@ int main(int argc, char** argv) {
         auto pinned=pin({&beforeReuse,1});
         if (!pinned || beforeReuse.expected.handle!=allocation || beforeReuse.expected.offset!=offset)
             Library::End("moved before overwrite test");
-        const VkBufferCreateInfo info=vk::BufferCreateInfo{.size=size,
-            .usage=vk::BufferUsageFlagBits::eTransferDst|vk::BufferUsageFlagBits::eTransferSrc|
-                   vk::BufferUsageFlagBits::eStorageBuffer};
-        VmaAllocationCreateInfo how{};
-        how.usage=VMA_MEMORY_USAGE_AUTO;
-        VkBuffer privateHandle{};
-        VmaAllocation backing{};
-        const auto allocator=port.content.d.vma;
-        if (vmaCreateBuffer(allocator,&info,&how,&privateHandle,&backing,nullptr)!=VK_SUCCESS)
-            Library::End("cannot reserve private table");
-        std::shared_ptr<const void> reserved(privateHandle,[=](const void*){
-            vmaDestroyBuffer(allocator,privateHandle,backing);
-        });
-        std::weak_ptr<const void> owned=reserved;
-        VmaAllocationInfo storage{};
-        vmaGetAllocationInfo(allocator,backing,&storage);
-        const auto memoryId=reinterpret_cast<u64>(storage.deviceMemory);
-        const auto begin=storage.offset;
+        std::weak_ptr<const Backing> owned;
         std::function<void(u64)> last;
-        const auto saved=vk::Buffer{privateHandle};
+        vk::Buffer saved;
+        u64 memoryId{},begin{};
         {
             ResourceTable snapshot{{1,2,1}};
-            snapshot.Set({.resource=tableKey,.content=1,.storage=1,
-                .lease=std::make_shared<Backing>(Backing{memoryId,begin,size,1}),
-                .provenance=Provenance::PassOutput});
-            if (!Retain(snapshot,tableKey,std::move(reserved))) Library::End("private table lifetime");
+            const auto reserve=[&](u32 producer) {
+                return gpu::PublishedBuffer::Destination(port.content.d.vma,snapshot.Stamp(),
+                                                          tableKey,1,1,size,producer);
+            };
+            Check(!reserve(0).state.lease,"private destination rejects absent producer");
+            auto dst=reserve(1);
+            if (!dst.state.lease) Library::End("cannot reserve private table");
+            Check(dst.state.ready==Readiness::Pending && dst.state.owner==Owner::Scratch,
+                  "private device snapshot starts pending");
+            saved=dst.binding.buffer;
+            owned=dst.state.lease;
+            memoryId=dst.state.lease->allocation;
+            begin=dst.state.lease->base;
+            snapshot.Set(dst.state);
+            // The retained reader is reserved while its separate copy is still pending.
+            // A level change or a renamed destination must invalidate a pending WRITE.
+            // A sealed reader may keep the old allocation across a rename.
+            auto copyPlan=plan;
+            copyPlan[0].uses[0].write=true;
+            for (const FrameStamp next : {FrameStamp{2,2,1},FrameStamp{1,3,1}}) {
+                auto cancelled=flight.Hold(copyPlan,snapshot,flight.Mark());
+                ResourceTable changed=snapshot;
+                changed.Restamp(next);
+                if (next.load==1) {
+                    const auto renamed=gpu::PublishedBuffer::Destination(port.content.d.vma,
+                        next,tableKey,2,2,size+16,1);
+                    if (!renamed.state.lease) Library::End("rename failed");
+                    changed.Set(renamed.state);
+                    auto readId=flight.Hold(plan,snapshot,flight.Mark());
+                    auto readOld=flight.Reserve(readId,changed);
+                    Check(ok(readOld),"rename preserves sealed reader");
+                }
+                Check(!ok(flight.Reserve(cancelled,changed)),"reject stale destination");
+                flight.Cancel(cancelled);
+            }
             auto id=flight.Hold(plan,snapshot,flight.Mark());
             auto reader=flight.Reserve(id,snapshot);
             if (!ok(reader)) Library::End("private table reservation");
             last=AtRelease(std::move(std::get<Flights::Going>(reader)),Lane::Graphics);
         }
+        const auto resultHandle=result.Handle();
         defer(S::Work::CopyBuffer,[=](vk::CommandBuffer cb) {
             headless::Device::Everything(cb);
             cb.copyBuffer(buffer,saved,vk::BufferCopy{offset,0,size});
             headless::Device::Everything(cb);
+            // The spot-table capture has no useful last-write stamp. Model a
+            // device overwrite without a CPU notification in the SAME submit.
+            if (size==32768) {
+                cb.fillBuffer(buffer,offset,size,0x76543210u);
+                headless::Device::Everything(cb);
+                cb.copyBuffer(buffer,resultHandle,vk::BufferCopy{offset,0,size});
+                headless::Device::Everything(cb);
+            }
         });
         port.Submit();
         const auto copied=completed();
+        if (size==32768) {
+            const auto* words=result.As<u32>();
+            Check(std::all_of(words,words+size/4,[](u32 v){return v==0x76543210u;}),
+                  "device changed the shared spot buffer in the copy submission");
+            Check(sample().expected.stamp==beforeReuse.expected.stamp,
+                  "unannounced device write cannot be detected from the stamp");
+        }
         flight.Reached(Lane::Graphics,copied);
         Check(!owned.expired() && !flight.Claim(memoryId,begin,begin+size),
               "private table held across releases");
-        for (u32 j=0;j<size/4;++j) source[j]=11000+j;
-        publish(obj.address,size); // no cooperation with Flights
-        source.fill(0xdeadbeef);
+        produce(11000); // no cooperation with Flights
         port.Submit();
         auto reused=sample();
         Check(reused.expected.handle==allocation && reused.expected.offset==offset &&

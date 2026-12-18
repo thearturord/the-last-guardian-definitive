@@ -15,7 +15,7 @@ public:
         // Only the observed layout. A larger table needs several Vulkan
         // updates but remains one contiguous graph write.
         const u64 n = block == Buffer::ViewConstants ? 688 : block == Buffer::LightConstants ? 192 :
-                      block == Buffer::Lights ? 94208 :
+                      block == Buffer::Lights ? 94208 : block == Buffer::Spots ? 32768 :
                       (block == Buffer::Probes || block == Buffer::MoreProbes || block == Buffer::Table) ? 16384 : 0;
         return n && destination.buffer && !(destination.offset & 3) && destination.bytes == n &&
                destination.offset <= ~u64{} - n && bytes.size() == n;
