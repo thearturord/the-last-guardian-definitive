@@ -68,19 +68,28 @@ public:
             x.line = std::move(j);
             (x.line.contains("pass") ? passes : frames).push_back(std::move(x));
         }
-        // (two passes of a frame may be written in the other order than they asked: a texture one of them only names as kept is then under the other, the same content by the
-        // device's own label - id, stamp and handle, and watched for writes. Nothing else is taken: without such a twin it stays missing.)
-        for (Frame& x : passes) {
-            const auto f = std::find_if(frames.begin(), frames.end(), [&](const Frame& y) { return y.Number() == x.Number(); });
-            if (f == frames.end()) continue;
-            for (auto& [view, t] : x.textures) {
-                const auto twin = f->textures.find(view);
-                if (t.piece.valid() || twin == f->textures.end() || !twin->second.piece.valid()) continue;
-                const TextureCopy& o = twin->second;
-                if (!t.watchable || !o.watchable || t.id != o.id || t.stamp != o.stamp || t.handle != o.handle) continue;
-                t = o, t.kept = true, ++twins;
+        // A kept texture may have arrived through any pass in this frame.
+        // Index original captures only. Never infer contents from a later frame.
+        using Identity=std::array<u64,5>;
+        std::map<Identity,const TextureCopy*> saved;
+        const auto key=[](u64 n,const TextureCopy& t) {
+            return Identity{n,t.view,t.id,t.stamp,t.handle};
+        };
+        for (const auto* list : {&frames,&passes}) for (const Frame& x : *list)
+            for (const auto& [view,t] : x.textures) {
+                if (!t.piece.valid() || !t.watchable || !t.id || !t.handle) continue;
+                auto [it,first]=saved.emplace(key(x.Number(),t),&t);
+                if (!first && it->second->piece!=t.piece) return "conflicting same-frame texture contents";
             }
-        }
+        for (auto* list : {&frames,&passes}) for (Frame& x : *list)
+            for (auto& [view,t] : x.textures) {
+                if (t.piece.valid() || !t.kept || !t.watchable) continue;
+                auto it=saved.find(key(x.Number(),t));
+                if (it==saved.end()) continue;
+                t=*it->second;
+                t.kept=true;
+                ++twins;
+            }
         for (auto* list : {&frames, &passes}) std::sort(list->begin(), list->end(), [](const Frame& p, const Frame& q) { return p.Number() < q.Number(); });
         std::ifstream d{folder + "/dispatches.jsonl"};
         for (std::string l; std::getline(d, l);) {
