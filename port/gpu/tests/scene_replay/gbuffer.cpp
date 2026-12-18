@@ -359,7 +359,7 @@ static u32 g_bench = 0;
 // ----- the frame as our reader saw it
 struct Reading { Facts facts, lean; /* what the live reader takes: one look behind the batches, details of seen bodies only */ std::vector<Core::GeometryLive::RingNow> rings; bool same_clusters{}; std::optional<Refusal> unread;
                  std::map<u64, SurfaceFact> later; /* the surfaces as they are behind the pass */ std::vector<u64> selection; std::array<u64, 16> samplers{}; std::string missing; bool whole{};
-                 std::map<u64, std::set<u32>> filed; /* the engine's batches: object -> the view lists they are in */ std::vector<u64> main_order; std::string unfiled; };
+                 std::map<u64, std::set<u32>> filed; /* the engine's batches: object -> the view lists they are in */ std::vector<u64> main_order; std::vector<std::tuple<u64,u32,u32,u64>> sorted; std::string unfiled; };
 void Read(const dataset::Set& set, replay::Mapped& memory, std::map<u64, Reading>& out) {
     std::map<u64, std::pair<const dataset::Frame*, int>> at;
     for (const dataset::Frame& f : set.passes) {
@@ -443,6 +443,11 @@ void Read(const dataset::Set& set, replay::Mapped& memory, std::map<u64, Reading
                     for (u32 i = 0, n = *reinterpret_cast<const u32*>(record + list + 8); i < n; ++i) {
                         const u64 head = reinterpret_cast<const u64*>(*reinterpret_cast<const u64*>(record + list))[i], object = *reinterpret_cast<const u64*>(head + 0x70);
                         r.filed[object].insert(list);
+                        if (list==0x760 && std::getenv("TLG_TEST_FORWARD_DEPTH")) {
+                            using Core::NativeGuest::R;
+                            const u64 group=R<u64>(head+0x58);
+                            r.sorted.emplace_back(object,R<u32>(group+0x10),3*R<u32>(group+0x14),R<u64>(group+0x18));
+                        }
                         if (list == 0x478) r.main_order.push_back(object);
                     }
                 });
@@ -852,6 +857,70 @@ int main(int argc, char** argv) {
     {
         const auto v = Device::Views(set.passes.front().line["snapshots"]["before"]);
         Persistent{}.Over(readings, records, catalogue, (*v[0])["size"][0], (*v[0])["size"][1]);
+    }
+    // A structural test only. No reference shaders, textures or pixels are
+    // inferred from a missing capture. Compare independently published bodies
+    // and section geometry with the real list, including duplicate sections.
+    if (std::getenv("TLG_TEST_FORWARD_DEPTH")) {
+        u32 complete=0, draws=0;
+        Mirror sorted_mirror;
+        ForwardProof evidence;
+        for (auto& [n,r] : readings) {
+            Catalogue stub{[](ProgramName, bool, bool){return 0u;},1};
+            const std::array<ProgramRec,1> empty{};
+            if (!r.unfiled.empty() || !r.whole || r.unread || sorted_mirror.Sync(r.lean,stub,320,180)) continue;
+            const auto& scene=sorted_mirror.Get();
+            Planned sorted_plan;
+            sorted_plan.generation=sorted_mirror.Generation();
+            auto selection=Select(scene.frame,r.lean.camera,0);
+            if (!ok(selection)) continue;
+            auto plan=ForwardDepth(scene.frame,r.lean.camera,std::get<Selection>(selection),empty,scene.targets);
+            if (!ok(plan)) {
+                std::printf("sorted refusal: %s\n",std::get<Refusal>(plan).detail.c_str());
+                continue;
+            }
+            decltype(r.sorted) actual;
+            for (const auto& packet:std::get<Pass>(plan).packets) {
+                const auto& b=*scene.frame.Get<BodyRec>(packet.instance);
+                const auto& m=*scene.frame.Get<ModelRec>(b.placed.mesh);
+                sorted_plan.sections.push_back({scene.bodies.at(packet.instance),
+                    scene.surfaces.at(m.sections.at(packet.section).surface),packet.first_index,
+                    packet.index_count,packet.program,packet.raster.cull});
+                actual.emplace_back(scene.bodies.at(packet.instance),packet.first_index,packet.index_count,
+                                    scene.surfaces.at(m.sections.at(packet.section).surface));
+            }
+            evidence.Observe(sorted_plan);
+            ++evidence.equal;
+            if (complete<5) ++evidence.controls; // simulated visibility for the readiness test only
+            if (sorted_plan.sections.size()>1) {
+                auto& s=sorted_plan.sections;
+                const auto before=s;
+                ++s.front().count;
+                g_totals.Check("range resets evidence",!evidence.Same(sorted_plan));
+                s=before;
+                s.front()=s.back();
+                g_totals.Check("duplicate resets evidence",!evidence.Same(sorted_plan));
+                s=before;
+                ++s.front().program;
+                g_totals.Check("new shader resets evidence",!evidence.Same(sorted_plan));
+                s=before;
+                sorted_plan.generation=std::make_shared<const u8>(0);
+                g_totals.Check("new import resets evidence",!evidence.Same(sorted_plan));
+            }
+            const bool exact=actual==r.sorted;
+            g_totals.Check("sorted depth order",exact,"frame "+std::to_string(n));
+            auto broken=actual;
+            if (!broken.empty()) ++std::get<1>(broken.front());
+            g_totals.Check("changed range must fail",broken!=r.sorted);
+            std::ranges::sort(actual); std::ranges::sort(r.sorted);
+            const bool equal=actual==r.sorted && !actual.empty();
+            g_totals.Check("sorted depth membership",equal,"frame "+std::to_string(n));
+            std::printf("sorted frame %llu planned %zu original %zu order %s membership %d\n",
+                static_cast<unsigned long long>(n),actual.size(),r.sorted.size(),exact?"same":"different",equal);
+            ++complete; draws+=actual.size();
+        }
+        g_totals.Check("sorted depth frames",complete==set.passes.size() && draws!=0);
+        g_totals.Check("sorted depth cohort",evidence.Ready());
     }
     if (only_import) std::fflush(stdout), std::_Exit(g_totals.Failed() == 0 ? 0 : 1);
     u64 draws = 0, late_total = 0;

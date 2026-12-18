@@ -24,6 +24,10 @@
 namespace Core::GeometryOwn {
 /// The module was asked for at the start (programs are kept as they are made). One relaxed look
 [[nodiscard]] bool On();
+// S6 after the early depth copy. Only a fully prepared real draw returns true.
+// EndForwardDepth follows the original pass when doing a private comparison.
+bool BeginForwardDepth(u64 rd, u64 camera, u64 dsv);
+void EndForwardDepth();
 // Render thread only. Bound to a single invocation of Begin and reset at
 // the next camera, even if the game reuses the same address.
 const lighting::GeometryExit* ExitFor(u64 frame_view);

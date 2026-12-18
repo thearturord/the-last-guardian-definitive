@@ -1816,7 +1816,8 @@ u64 PS4_SYSV_ABI GBufferSecond(GuestHooks::MidContext* c) {
     }
     W<u64>(sp + 0x80, view + 0x760);
     if (R<u32>(view + 0x768) != 0) {
-        if (const u64 d = depth(); d != 0) {
+        const u64 forward_depth=depth();
+        if (const u64 d = forward_depth; d != 0) {
             const u64 ctx = R<u64>(rd + 0x2d8);
             W<u32>(ctx + 0x4484, 5);
             std::memset(reinterpret_cast<void*>(ctx + 0x4488), 0, 0x40);
@@ -1826,7 +1827,10 @@ u64 PS4_SYSV_ABI GBufferSecond(GuestHooks::MidContext* c) {
         }
         SetDefaultDepthStencil(rd);
         SetBlend(rd, 0x3ca8);
-        ZPass(rd, sp, view + 0x760, 0);
+        if (!Core::GeometryOwn::BeginForwardDepth(rd,view,forward_depth)) {
+            ZPass(rd, sp, view + 0x760, 0);
+            Core::GeometryOwn::EndForwardDepth();
+        }
         s6_zpasses.fetch_add(1, std::memory_order_relaxed);
     }
     reinterpret_cast<void(PS4_SYSV_ABI*)(u64)>(Global(ProOff))(rd);

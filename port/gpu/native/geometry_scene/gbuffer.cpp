@@ -138,6 +138,51 @@ private:
 };
 } // namespace
 
+Result<Pass> ForwardDepth(const SceneFrame& frame, const Camera& camera, const Selection& selection,
+                          std::span<const ProgramRec> programs, const Targets& targets) {
+    if (!MakeViewBlock(camera)) return Refusal{code::NoCamera, {}, "unsupported depth camera"};
+    struct Section { Key key; u32 index, priority; };
+    std::vector<Section> sections;
+    for (const Seen& seen : selection.bodies) {
+        const auto* body = frame.Get<BodyRec>(seen.body);
+        if (!body) return Refusal{code::MissingInput, seen.body, "missing body"};
+        if (body->placed.flags & 0x101020) continue;
+        const auto* m = frame.Get<ModelRec>(body->placed.mesh);
+        if (!m) return Refusal{code::MissingModel, seen.body, "missing model"};
+        std::optional<u32> first;
+        for (u32 i=0; i<m->sections.size(); ++i) {
+            const auto& s=m->sections[i];
+            const auto* surface=frame.Get<SurfaceRec>(s.surface);
+            if (!surface) return Refusal{code::MissingInput, seen.body, "missing material"};
+            if (surface->code!=2 || !surface->sub || (surface->flags & 0x200)) continue;
+            if (body->special || body->placed.instance_group || body->placed.detail_lists ||
+                body->placed.material_override || (surface->flags & 0x800))
+                return Refusal{Code::UnprovenFeature, seen.body, "unsupported sorted surface"};
+            if (!first) first=surface->sort_key;
+            sections.push_back({seen.body,i,*first});
+        }
+    }
+    // Insert-before-equal in BuildBatches. The first eligible material sets
+    // the key for all of a body's sections. Compare as unsigned.
+    std::reverse(sections.begin(),sections.end());
+    std::stable_sort(sections.begin(),sections.end(),[](auto a,auto b){return a.priority<b.priority;});
+    Pass p;
+    p.stamp=frame.Stamp(); p.depth=targets.depth; p.width=targets.width; p.height=targets.height;
+    Builder builder(camera,p);
+    for (auto [key,i,priority]:sections) {
+        const auto& body=*frame.Get<BodyRec>(key);
+        const auto& model=*frame.Get<ModelRec>(body.placed.mesh);
+        const auto& section=model.sections[i];
+        const auto& surface=*frame.Get<SurfaceRec>(section.surface);
+        const u32 n=section.depth;
+        if (n>=programs.size() || programs[n].instanced)
+            return Refusal{code::NoProgramYet,key,"sorted depth shader"};
+        const auto c=(surface.flags & 0x2e) ? Cull::None : Cull::Back;
+        if (auto bad=builder.Draw(key,body,model,i,surface,nullptr,n,programs[n],{c,0x20,0x20})) return *bad;
+    }
+    return p;
+}
+
 Result<Passes> Plan(const SceneFrame& frame, const Camera& camera, const Selection& selection, std::span<const ProgramRec> programs, const Targets& targets) {
     if (!MakeViewBlock(camera)) return Refusal{code::NoCamera, {}, "a camera of a kind whose constants are not known"};
     Passes out;

@@ -17401,6 +17401,51 @@ void OwnShadowKick(u64 rd, u64 frame_view, u32 view_type) {
     Core::Vkb::Graphics::FlushBatch(); // (no place: on this thread, behind what it has recorded)
     if (OwnShadowDrawIn(task.own_in) && task.lighting_frame) task.lighting_frame->Shadow(task.own_light);
 }
+bool ForwardDepthState(u64 rd, u64 camera, u32 draws, const ForwardMatch& matches, bool apply) {
+    // The camera loop is serial. Reuse its exact per-draw CPU effects, including
+    // material bindings, shader references, variant stores and statistics.
+    // The +760 list stays live for S16 and is a veto, never the source of our plan.
+    if (!Enabled() || !draws) return false;
+    const std::array<u64,6> desc{camera+0x760,0,0,0,3,0};
+    auto& s=S();
+    Plan plan;
+    struct Check {
+        ScanArgs scan;
+        u32 draws;
+        const ForwardMatch& match;
+        bool valid{};
+    } check{{&plan,rd,reinterpret_cast<u64>(desc.data()),&s.table},draws,matches};
+    {
+        std::scoped_lock lock{s.mutex};
+        if (!NativeDraw::GuardedCall([](void* data){
+            auto& c=*static_cast<Check*>(data);
+            ScanImpl(c.scan);
+            const auto& p=*c.scan.plan;
+            if (!p.Ok() || p.batches.size()!=c.draws || p.steps.size()!=c.draws ||
+                p.group_batches || p.group_batches_skipped) return;
+            for (u32 i=0;i<c.draws;++i) {
+                const auto& b=p.batches[i];
+                const auto& step=p.steps[i];
+                if (b.only_580 || b.group || b.special || b.visibility || b.first_step!=i || b.step_count!=1 ||
+                    !step.variant || step.variant!=R<u64>(R<u64>(step.record+0x28)+0x48) ||
+                    !c.match(i,R<u64>(b.batch+0x70),step.material,R<u32>(step.record+0x10),
+                             R<u32>(step.record+0x14)*3u,(R<u32>(step.material+0xd4)&0x2e)!=0)) return;
+            }
+            c.valid=true;
+        },&check) || !check.valid) return false;
+    }
+    if (!apply) return true;
+    NativeDraw::TargetSideEffects(0,nullptr,R<u64>(plan.ctx+0x44d0),R<u32>(plan.ctx+0x47ac));
+    Target live;
+    live.live=true;
+    live.base=reinterpret_cast<u8*>(plan.ctx);
+    live.c8_z_fn=[](void*,Target& t,u32,u32,u64 count,u64 first,u64 a3) {
+        NativeDraw::DrawContextEffects(reinterpret_cast<u64>(t.base),0,count,first,a3,true);
+        return true;
+    };
+    Generate(live,plan);
+    return true;
+}
 void GBufferDrawnByOurs(u64 rd, u64 list, u64 flags, u32 draws, u64 triangles) {
     struct Head {
         u64 rd, list, flags, ctx, v68;

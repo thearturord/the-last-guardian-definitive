@@ -3,6 +3,7 @@
 // in the game (own.cpp) and over a capture (tests/scene_replay/gbuffer.cpp).
 #pragma once
 #include <atomic>
+#include <algorithm>
 #include <set>
 #include "geometry_live/facts.h"
 
@@ -31,6 +32,16 @@ struct Planned {
     Targets targets;
     Pair ours;
     Used used;
+    std::shared_ptr<Planned> forward; ///< independent S6 job with its own inputs, no back reference
+    struct Section {
+        u64 object, material;
+        u32 first, count, program;
+        Cull cull;
+        bool operator==(const Section&) const = default;
+    };
+    std::vector<Section> sections; ///< validate the residual CPU state path before retiring GPU draws
+    std::shared_ptr<const u8> generation;
+    std::string forward_refusal;
     std::set<Key> streams;                 ///< buffers bound as storage, which the device wants aligned
     std::map<u64, ClusterFact> clusters;   ///< as planned; their rings may step until the pass (reader.h ReadRings)
     std::map<u64, Mirror::Ring> rings;
@@ -44,6 +55,29 @@ struct Planned {
     struct Material { u32 pass{}, block{}; u64 surface{}; bool second{}; };
     std::array<std::vector<Material>, 2> materials; ///< the blocks of `ours` and `ties` that hold a surface's published constants
 };
+/// Only evidence may cross permutations within one material run.
+/// Recording and CPU handover still require the exact current order.
+struct ForwardProof {
+    std::shared_ptr<const u8> generation;
+    std::vector<Planned::Section> sections;
+    u32 equal{}, controls{};
+    bool Same(const Planned& p) const {
+        if (!generation || generation!=p.generation || sections.size()!=p.sections.size()) return false;
+        const auto group=[](const auto& a) { return std::tuple{a.material,a.program,a.cull}; };
+        for (std::size_t first=0; first<sections.size();) {
+            std::size_t end=first+1;
+            while (end<sections.size() && group(sections[end])==group(sections[first])) ++end;
+            if (!std::is_permutation(sections.begin()+first,sections.begin()+end,p.sections.begin()+first)) return false;
+            first=end;
+        }
+        return true;
+    }
+    void Observe(const Planned& p) {
+        if (!Same(p)) *this={p.generation,p.sections};
+    }
+    bool Ready() const { return equal>=12 && controls>=5; }
+};
+
 /// Deliberate errors (tests): each must be seen by a comparison
 namespace fault {
 constexpr u32 PreviousCamera = 1, Eye = 2, Draws = 4, Stencil = 8;
@@ -52,7 +86,7 @@ constexpr u32 Refuse = 16, Late = 32; ///< not errors: every plan is refused, or
 /// Where a plan's time goes, summed, in nanoseconds
 struct PlanTimes { std::atomic<u64> sync{0}, select{0}, plan{0}, finish{0}, names{0}; };
 /// Empty: planned. Otherwise why not: the frame is the game's
-std::string MakePlan(const Facts& facts, Mirror& mirror, const Shelf& shelf, u32 width, u32 height, const std::vector<u64>* engine_order, u32 faults, Planned& out, PlanTimes* times = nullptr);
+std::string MakePlan(const Facts& facts, Mirror& mirror, const Shelf& shelf, u32 width, u32 height, const std::vector<u64>* engine_order, u32 faults, Planned& out, PlanTimes* times = nullptr, bool forward = false);
 /// The blocks whose surface has another version by now
 struct Newer { u32 pass{}, block{}; Published bytes; };
 std::vector<Newer> NewerMaterials(const Planned& plan, u32 which, const std::map<u64, SurfaceFact>& now);

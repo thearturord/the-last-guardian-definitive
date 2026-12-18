@@ -98,6 +98,7 @@ public:
     /// Where a cluster's two rings of records are: the GPU's cull may step them between the import and the pass, which sets them again
     struct Ring { Key records{}, previous{}; };
     [[nodiscard]] const Ring* RingOf(u64 cluster) const;
+    std::shared_ptr<const u8> Generation() const { return generation_; }
     struct Edits { u32 bodies{}, models{}, surfaces{}, clusters{}, resources{}, removed{}, resets{}; };
     [[nodiscard]] const Edits& Last() const { return edits_; } ///< of the last Sync
 
@@ -107,6 +108,7 @@ private:
     struct Cluster { Key key{}; ClusterFact fact; Ring ring; };
     std::optional<Refusal> Edit(const Facts& facts, const Catalogue& programs, u32 width, u32 height, FrameStamp stamp);
     std::unique_ptr<Scene> scene_;
+    std::shared_ptr<const u8> generation_;
     std::unordered_map<u64, Body> bodies_;
     std::vector<Body*> order_; ///< by the last Sync's place in the list
     std::unordered_map<u64, Surface> surfaces_;

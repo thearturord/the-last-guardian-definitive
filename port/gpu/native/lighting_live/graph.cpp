@@ -282,7 +282,6 @@ thread_local std::vector<std::shared_ptr<Probe>> pending;
 thread_local std::shared_ptr<Probe> probe;
 } // namespace
 
-int GraphMode(); // Same switch and mode as the deferred pass.
 bool GraphOn() {
     static const bool enabled=[] {
         auto p=std::getenv("TLG_LIGHT_GRAPH");
@@ -299,6 +298,13 @@ bool DepthMatches(u64 publication,u64 camera,const Facts& f) {
     const auto dst=Observe({.view=to.view});
     return src.there && dst.there && src.id==from.texture && dst.id==to.texture &&
         cameraCopy.Fits(publication,camera,src.id,dst.id,src.handle,dst.handle,dst.stamp);
+}
+bool CameraSource(u64 camera,u64 texture,u64 image) {
+    if (!CopyOn()) return false;
+    auto frame=Atlas();
+    return frame && frame->id==cameraCopy.publication && frame->camera.load()==camera &&
+        cameraCopy.camera==camera && (frame->mask.load()&12)==4 && cameraCopy.source==texture &&
+        cameraCopy.srcImage==image && cameraCopy.version;
 }
 bool TryCameraDepth(u64 view,u64 ctx,u64 dst,u64 src) {
     if (!CopyOn()) return false;

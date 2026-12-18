@@ -70,6 +70,7 @@ ProgramName ReadPrograms(u64 variant, std::map<u64, u32>& known) {
 SurfaceFact ReadSurface(u64 material) {
     SurfaceFact s;
     SurfaceRec& v = s.values;
+    v.sort_key = R<u32>(material + 0x160);
     v.code = R<u32>(material + 0x15c), v.sub = R<u32>(material + 0x158), v.flags = R<u32>(material + 0xd4);
     v.has_set = R<u32>(material + 0x1bc) != 0 || R<u64>(material + 0x48) != 0;
     if (v.has_set) {

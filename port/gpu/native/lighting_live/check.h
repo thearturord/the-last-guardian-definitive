@@ -13,6 +13,7 @@ std::shared_ptr<Producers> Atlas();
 void Geometry(render::u64 camera);
 bool Checking();
 bool GraphOn();
+int GraphMode();
 void MaskPairSeen(render::u32 vs,render::u32 ps,std::span<const render::u32> vertex,
                   std::span<const render::u32> pixel);
 bool BeginMask(render::u64 rd,render::u64 camera,render::u64 targets,render::u64 depth,render::u64 depthView);

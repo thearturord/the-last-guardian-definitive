@@ -48,6 +48,41 @@ def depth_copy(mode, start, end, samples):
     return counts
 
 
+def forward_comparison(end):
+    keys=('equal','changed','control','wrong','failed','issued','recorded')
+    counts={k:end[k] for k in keys}
+    require(end['mode'] in (1,2) and end['equal']>=12 and
+            5<=end['control']==end['changed']<=end['equal']
+            and end['wrong']==end['failed']==0, 'unproven S6 extra draws')
+    require(end['mode']==2 or end['issued']==end['recorded']==0,'check replaced a pass')
+    return counts
+
+
+def forward_depth(w, samples):
+    """S6 has its own CPU and stream counters independent of the early copy."""
+    a, b = (s['forward_depth'] for s in w['geometry'])
+    mode = w['mode']
+    require(a['mode']==b['mode']==2, 'S6 extra draws not enabled for replacement')
+    for s in (a, b):
+        forward_comparison(s)
+    counts = {k:b[k]-a[k] for k in ('issued','recorded','early','late','refused')}
+    active = dict(game=(),own=('issued','recorded'),early=('early',),late=('late',))[mode]
+    for key,n in counts.items():
+        if key in active:
+            require(n>=5 and abs(samples-n)<=3, 'missing S6 '+key)
+        else:
+            require(n==0, 'unexpected S6 '+key)
+    if mode=='own':
+        require(b['last']>a['last'] and b['completed']>=a['last']
+                and b['completed']>a['completed'], 'S6 timeline stalled')
+    return counts
+
+
+def forward_drained(end):
+    require(end['issued']==end['recorded']>0 and end['completed']>=end['last']>0
+            and not end['failed'] and not end['wrong'], 'unfinished S6 extra draws')
+
+
 def drained(camera):
     # The final original-path interval issues no more native copies. Unlike
     # per-window deltas, these totals cannot hide work still on the CPU or GPU.
@@ -166,7 +201,8 @@ def paired(windows, rows, order):
     return pairs
 
 
-def inspect(root, camera=False):
+def inspect(root, camera=False, forward=False, comparison=False):
+    camera = camera or forward or comparison
     data = json.loads((root/'lighting.json').read_text())
     lines = (root/(root.name+'.log')).read_text(errors='replace').splitlines()
     require('error' not in data, str(data.get('error')))
@@ -181,7 +217,10 @@ def inspect(root, camera=False):
             require(all('camera_depth' in w[k] and 'mask' in w[k] for k in ('before','after')),
                     'missing camera depth report')
         try:
-            rows.append(dict(index=i, **window(w, not bench)))
+            row = dict(index=i, **window(w, not bench))
+            if forward:
+                row['forward_depth'] = forward_depth(w,row['samples'])
+            rows.append(row)
         except ValueError as exc:
             refused.append([i, str(exc)])
             old = timer_only(w)
@@ -196,14 +235,22 @@ def inspect(root, camera=False):
         if ok and (camera or any('depth' in row for row in rows)):
             require(all('depth' in row for row in rows), 'incomplete camera evidence')
             drained(data['windows'][-1]['after']['camera_depth'])
-    return dict(status='PASS' if ok else 'OPEN', pictures=pictures,
+            if forward:
+                forward_drained(data['windows'][-1]['geometry'][1]['forward_depth'])
+    result=dict(status='PASS' if ok else 'OPEN', pictures=pictures,
                 windows=rows, excluded=refused, timer_only=delayed, pairs=pairs)
+    if comparison or forward:
+        end=data['windows'][-1]['geometry'][1]['forward_depth']
+        result['forward_comparison']=forward_comparison(end)
+        result['forward_replacement']='PASS' if forward and ok else 'OPEN'
+    return result
 
 
 if __name__ == '__main__':
     try:
-        verdict = inspect(Path(sys.argv[1]), '--camera-depth' in sys.argv[2:])
-    except (OSError, KeyError, ValueError, TypeError) as exc:
+        verdict = inspect(Path(sys.argv[1]), '--camera-depth' in sys.argv[2:],
+                          '--forward-depth' in sys.argv[2:], '--forward-check' in sys.argv[2:])
+    except (OSError, KeyError, ValueError, TypeError, IndexError) as exc:
         verdict = dict(status='FAIL', reason=str(exc))
     print(json.dumps(verdict))
     sys.exit(0 if verdict['status']=='PASS' else 1)

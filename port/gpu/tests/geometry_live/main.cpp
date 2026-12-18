@@ -129,12 +129,53 @@ void ComeAndGo() {
     --w.f.frame;
     CHECK(w.m.Sync(w.f, w.programs, 320, 180).has_value()); // a frame that is not later
 }
+void SortedEvidence() {
+    World w;
+    CHECK(!w.Next());
+    Planned p;
+    p.generation=w.m.Generation();
+    p.sections={{10,Stone,0,3,7,Cull::None},{11,Stone,3,3,7,Cull::None},
+                {12,Stone,6,3,8,Cull::Back},{13,Stone,9,3,7,Cull::None}};
+    ForwardProof proof;
+    proof.Observe(p);
+    for (unsigned i=0;i<12;++i) {
+        std::swap(p.sections[0],p.sections[1]);
+        CHECK(!proof.Ready());
+        proof.Observe(p);
+        ++proof.equal;
+    }
+    proof.controls=4;
+    CHECK(!proof.Ready());
+    proof.controls=5;
+    CHECK(proof.Ready());
+    const auto original=p.sections;
+    for (int i=0;i<7;++i) {
+        auto& x=p.sections.front();
+        if (i==0) ++x.material;
+        if (i==1) ++x.program;
+        if (i==2) x.cull=Cull::Back;
+        if (i==3) ++x.first;
+        if (i==4) ++x.count;
+        if (i==5) x=p.sections[1];
+        if (i==6) std::swap(x,p.sections.back()); // same material but across another program
+        CHECK(!proof.Same(p));
+        p.sections=original;
+    }
+    CHECK(!w.Next() && w.m.Generation()==p.generation);
+    Planned next;
+    next.generation=std::make_shared<const u8>(0);
+    next.sections=p.sections;
+    proof.Observe(next);
+    CHECK(!proof.Ready() && !proof.Same(p) && proof.equal==0 && proof.controls==0);
+}
 void StartsAgain() {
     World w;
+    std::shared_ptr<const u8> generation;
     for (u32 i = 0; i < 9000; ++i) {
         w.f.surfaces[Stone].textures[0] = 1000 + i;
         if (w.Next()) { CHECK(false); return; }
-        if (w.m.Last().resets != 0) { CHECK(i > 8000 && w.m.Last().bodies == 2 && w.m.Get().frame.Get<SurfaceRec>(w.ModelOf(Wall)->sections[0].surface)->textures[0].valid()); return; }
+        if (!generation) generation=w.m.Generation();
+        if (w.m.Last().resets != 0) { CHECK(generation!=w.m.Generation()); CHECK(i > 8000 && w.m.Last().bodies == 2 && w.m.Get().frame.Get<SurfaceRec>(w.ModelOf(Wall)->sections[0].surface)->textures[0].valid()); return; }
     }
     CHECK(false);
 }
@@ -351,6 +392,7 @@ void FirstColour() {
 
 int main() {
     FirstColour();
+    SortedEvidence();
     ShapesDecide(), WhoPrepares(), EditsOnlyWhatChanged(), RingsStep(), OutOfSight(), LatePrograms(), ComeAndGo(), StartsAgain();
     std::printf("%s persistent geometry scene: %d checks, %d failed\n", g_failed == 0 ? "PASS" : "FAIL", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;

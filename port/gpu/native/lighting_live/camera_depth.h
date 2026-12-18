@@ -17,6 +17,8 @@ struct DepthCopy {
 struct DepthCount {
     std::atomic<u64> recorded{}, submitted{}, last{};
 };
+// Only the camera copy's source may receive the subsequent Z pass.
+bool CameraSource(u64 camera,u64 texture,u64 image);
 bool TryCameraDepth(u64 view,u64 context,u64 destination,u64 source);
 } // namespace Core::LightingOwn
 namespace Core::Vkb {

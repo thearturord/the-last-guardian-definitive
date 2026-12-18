@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "geometry_live/own.h"
 #include "geometry_live/exit.h"
+#include "native/native_vkb_pins.h"
+#include "native/native_zpass_gen.h"
+#include "lighting_live/camera_depth.h"
+#include "lighting_live/check.h"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -63,6 +67,18 @@ struct Meter {
     }
     [[nodiscard]] json Total() const { return {{"ns", ns.load()}, {"n", n.load()}}; } ///< (for windows: two reports subtracted)
 };
+int ForwardMode() {
+    static const int mode=[] {
+        auto p=std::getenv("TLG_FORWARD_DEPTH");
+        return p && !std::strcmp(p,"check") ? 1 : p && !std::strcmp(p,"1") ? 2 : 0;
+    }();
+    return mode;
+}
+thread_local std::shared_ptr<Planned> forwardPlan;
+struct ForwardStats {
+    std::atomic<u64> checks{}, wrong{}, controls{}, effect{}, issued{}, recorded{}, completedValue{}, refused{}, failed{}, early{}, late{};
+};
+ForwardStats& FS() { static auto* f=new ForwardStats; return *f; }
 constexpr u32 TargetCount = Colours + 1, DepthTarget = Colours;
 enum class Mode : u8 { Off, Check, Own, Verify };
 constexpr u32 PartTake = 1, PartRead = 2, PartTwice = 4; ///< TLG_GBUFFER_PARTS
@@ -246,7 +262,7 @@ void PlannerThread() {
         const auto t = Clock::now();
         auto plan = std::make_shared<Planned>();
         const auto shelf = s.programs.Now();
-        const std::string why = width == 0 ? "no pass has shown its targets yet" : (in->faults & fault::Refuse) != 0 ? "a fault was asked for" : MakePlan(in->facts, s.mirror, *shelf, width, height, in->compare ? &in->engine_order : nullptr, in->faults, *plan, &s.plan_parts);
+        const std::string why = width == 0 ? "no pass has shown its targets yet" : (in->faults & fault::Refuse) != 0 ? "a fault was asked for" : MakePlan(in->facts, s.mirror, *shelf, width, height, in->compare ? &in->engine_order : nullptr, in->faults, *plan, &s.plan_parts, ForwardMode()!=0);
         s.plan.Add(Since(t));
         if (why.empty()) {
             const auto& e = plan->edits;
@@ -800,7 +816,12 @@ json Report() {
     }
     const std::scoped_lock lock{s.judge_m};
     static constexpr const char* modes[] = {"off", "check", "own", "verify"};
+    auto& z=FS();
     return {{"mode", modes[static_cast<u32>(s.mode.load())]},
+            {"forward_depth",{{"mode",ForwardMode()},{"equal",z.checks.load()},{"wrong",z.wrong.load()},
+              {"control",z.controls.load()},{"changed",z.effect.load()},{"issued",z.issued.load()},
+              {"recorded",z.recorded.load()},{"last",z.completedValue.load()},{"completed",ForwardMode()?VStream::CompletedValue():0},
+              {"refused",z.refused.load()},{"failed",z.failed.load()},{"early",z.early.load()},{"late",z.late.load()}}},
             {"frames", {{"published", s.published.load()}, {"no_place", s.no_place.load()}, {"drawn_by_ours", s.drawn.load()}, {"left_to_the_game", s.left_to_game.load()}}},
             {"refused", refused},
             {"bypass", {{"parts", s.parts.load()}, {"streak", s.streak.load()}, {"taken", s.taken.load()}, {"native_exits",s.native_exits.load()}, {"exit_refusals",s.exit_refusals.load()}, {"objects_not_prepared", s.objects_left.load()}, {"objects_still_prepared", s.objects_prepared.load()}, {"not_taken", not_taken},
@@ -1021,7 +1042,7 @@ std::string Again(Input& in) {
     if (!Guarded([&] { ReadClustersAgain(in.facts); })) return "the clusters cannot be read";
     Mirror fresh; // (the planner's own scene is at a later frame by now)
     auto plan = std::make_shared<Planned>();
-    std::string why = MakePlan(in.facts, fresh, *s.programs.Now(), s.targets.width, s.targets.height, nullptr, 0, *plan);
+    std::string why = MakePlan(in.facts, fresh, *s.programs.Now(), s.targets.width, s.targets.height, nullptr, 0, *plan, nullptr, ForwardMode()!=0);
     if (why.empty()) why = MakeDrawJob(plan, true);
     if (why.empty()) in.plan = std::move(plan);
     s.again.Add(Since(t));
@@ -1032,6 +1053,7 @@ const lighting::GeometryExit* ExitFor(u64 view) {
     return view && view==exitView && publishedExit ? &*publishedExit : nullptr;
 }
 bool Begin(u64 rd, u64 frame_view) {
+    forwardPlan.reset();
     exitView=0;
     publishedExit.reset();
     OwnState& s = S();
@@ -1151,8 +1173,228 @@ void NoteState(u64 rd, bool ours) {
     if (!Guarded([&] { head[1] = NativeGuest::R<u64>(rd + 0x2d8), std::memcpy(bytes.data(), reinterpret_cast<const void*>(head[1]), bytes.size()); })) return;
     out->write(reinterpret_cast<const char*>(head), sizeof head), out->write(bytes.data(), static_cast<std::streamsize>(bytes.size())), out->flush();
 }
+namespace {
+// Reference and probe use the same camera. Copies of the initial and final
+// depth/stencil also prove that the additional geometry actually changed it.
+struct ForwardJob {
+    static constexpr u64 pixels=320*180;
+    std::shared_ptr<Planned> plan;
+    std::array<ImageBinding,TargetCount> targets{};
+    Bound bound;
+    Blocks blocks;
+    std::shared_ptr<const void> pins;
+    vk::Image copy{};
+    vk::ImageView view{};
+    VmaAllocation allocation{};
+    HostBuffer read;
+    std::atomic<u64> done{};
+    bool missing{};
+    ~ForwardJob() {
+        if (view) Vkb::Device::Instance().GetDevice().destroyImageView(view);
+        if (copy) vmaDestroyImage(Vkb::Device::Instance().GetAllocator(),static_cast<VkImage>(copy),allocation);
+    }
+    bool Private() {
+        auto& d=Vkb::Device::Instance();
+        if (!read.Make(d.GetAllocator(),15*pixels,HostBuffer::For::Reading)) return false;
+        using U=vk::ImageUsageFlagBits;
+        const vk::ImageCreateInfo ci{.imageType=vk::ImageType::e2D,.format=vk::Format::eD32SfloatS8Uint,
+            .extent={320,180,1},.mipLevels=1,.arrayLayers=1,.samples=vk::SampleCountFlagBits::e1,
+            .usage=U::eTransferDst|U::eTransferSrc|U::eDepthStencilAttachment};
+        VkImage image{};
+        VmaAllocationCreateInfo alloc{};
+        alloc.usage=VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+        if (vmaCreateImage(d.GetAllocator(),reinterpret_cast<const VkImageCreateInfo*>(&ci),&alloc,&image,&allocation,nullptr)!=VK_SUCCESS) return false;
+        copy=image;
+        auto v=d.GetDevice().createImageView({.image=copy,.viewType=vk::ImageViewType::e2D,
+            .format=ci.format,.subresourceRange={Both,0,1,0,1}});
+        if (v.result!=vk::Result::eSuccess) return false;
+        view=v.value;
+        return true;
+    }
+    void Read(vk::CommandBuffer cb,vk::Image image,u64 index) {
+        for (auto a:{vk::ImageAspectFlagBits::eDepth,vk::ImageAspectFlagBits::eStencil})
+            cb.copyImageToBuffer(image,vk::ImageLayout::eGeneral,read.Handle(),
+                vk::BufferImageCopy{.bufferOffset=pixels*(5*index+(a==vk::ImageAspectFlagBits::eDepth?0:4)),
+                     .imageSubresource={a,0,0,1},.imageExtent={320,180,1}});
+    }
+    void Encode(vk::CommandBuffer cmd) {
+        VStream::BreakPass(cmd);
+        auto uses=ReadsOf(bound);
+        auto target=targets[DepthTarget];
+        uses.push_back(VStream::ImageUse(target.image,!copy));
+        VStream::Hazard(cmd,uses,copy?VStream::Agent::Transfer:VStream::Agent::Graphics);
+        auto output=targets;
+        if (copy) {
+            const vk::ImageMemoryBarrier2 b{.srcStageMask=vk::PipelineStageFlagBits2::eAllCommands,
+                .dstStageMask=vk::PipelineStageFlagBits2::eAllCommands,.dstAccessMask=vk::AccessFlagBits2::eMemoryWrite,
+                .oldLayout=vk::ImageLayout::eUndefined,.newLayout=vk::ImageLayout::eGeneral,
+                .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
+                .image=copy,.subresourceRange={Both,0,1,0,1}};
+            cmd.pipelineBarrier2({.imageMemoryBarrierCount=1,.pImageMemoryBarriers=&b});
+            Everything(cmd);
+            CopyImage(cmd,target.image,{Both,0,1,0,1},copy,DepthTarget,320,180);
+            Read(cmd,target.image,0);
+            Everything(cmd);
+            output[DepthTarget]={copy,view,vk::ImageLayout::eGeneral};
+        }
+        auto& job=plan->ours[0];
+        auto names=BindingsOf(*plan,bound,0,job.schedule->pass,blocks,output);
+        missing=S().programs.Backend().Encode(cmd,job.commands,names)!=0;
+        Vkb::Graphics::ForgetDrawState();
+        if (missing) ++FS().failed;
+        if (copy) {
+            Everything(cmd);
+            Read(cmd,copy,1);
+            Everything(cmd);
+        } else {
+            ++FS().recorded;
+            VStream::WhenValue([](u64 v){FS().completedValue=v;});
+        }
+    }
+};
+thread_local ForwardProof proof;
+thread_local std::shared_ptr<ForwardJob> compareForward;
+thread_local std::vector<std::shared_ptr<ForwardJob>> pendingForward;
+void PollForward() {
+    const auto reached=VStream::CompletedValue();
+    std::erase_if(pendingForward,[&](const auto& job) {
+        const auto v=job->done.load();
+        if (!v || v>reached) return false;
+        constexpr auto n=ForwardJob::pixels;
+        const auto* initial=job->read.template As<u8>();
+        const auto* ours=initial+5*n;
+        const auto* game=ours+5*n;
+        auto& stats=FS();
+        const bool changed=std::memcmp(initial,game,5*n)!=0;
+        if (changed) ++stats.effect;
+        if (!job->missing && !std::memcmp(ours,game,5*n)) {
+            ++stats.checks;
+            if (proof.Same(*job->plan)) {
+                ++proof.equal;
+                if (changed) ++proof.controls;
+            }
+            // Deliberately omit the entire private pass. It must differ
+            // from the original in frames with a visible contribution.
+            if (changed) ++stats.controls;
+        } else {
+            ++stats.wrong;
+            u32 depth=0,stencil=0;
+            for (u32 i=0;i<n;++i) {
+                depth+=std::memcmp(ours+4*i,game+4*i,4)!=0;
+                stencil+=ours[4*n+i]!=game[4*n+i];
+            }
+            std::fprintf(stderr,"forward-depth mismatch depth=%u stencil=%u missing=%d\n",depth,stencil,int(job->missing));
+        }
+        return true;
+    });
+}
+} // namespace
+bool BeginForwardDepth(u64 rd,u64 camera,u64 dsv) {
+    if (!ForwardMode() || !LightingOwn::GraphOn()) return false;
+    PollForward();
+    auto p=std::exchange(forwardPlan,{});
+    auto& z=FS();
+    const int mode=LightingOwn::GraphMode();
+    if (mode==0) return false;
+    if (mode==3) { ++z.early; return false; }
+    if (!p || !camera || !dsv || z.wrong || z.failed || Vkb::Aa::On()) return false;
+    const auto refuse=[&](const char* reason) {
+        auto k=++z.refused;
+        if (k<10 || k%100==0) std::fprintf(stderr,"forward-depth refusal %s\n",reason);
+        return false;
+    };
+    proof.Observe(*p);
+    const bool ready=proof.Ready();
+    const bool take=ForwardMode()==2 && mode==2 && ready && pendingForward.empty();
+    if (!take && mode!=4 && (ready || pendingForward.size()>=3)) return false;
+    if (!p->ours[0].schedule || !p->draws || p->targets.width!=320 || p->targets.height!=180)
+        return refuse("shape");
+    using NativeGuest::R;
+    u64 dst{};
+    bool ok=false;
+    if (!Guarded([&]{
+        dst=R<u64>(dsv+0x10);
+        ok=!R<u64>(rd+0x8930) && R<u32>(camera+0x768)==p->draws;
+    }) || !ok) return refuse("camera");
+    auto j=std::make_shared<ForwardJob>();
+    j->plan=p;
+    Vkb::Attachment a;
+    if (!Vkb::AttachmentFor(dst,vk::Format::eD32SfloatS8Uint,{},a) || !a.has_stencil) return refuse("depth");
+    j->targets[DepthTarget]={a.image,a.view,vk::ImageLayout::eGeneral};
+    std::vector<Vkb::DeviceBorrow> refs;
+    auto observe=[&](Vkb::ContentAsk ask,vk::ImageView v={}) {
+        Vkb::ContentFacts c{};
+        Vkb::PeekContents({&ask,1},{&c,1});
+        refs.push_back({ask,c,v});
+        return c;
+    };
+    auto target=observe({.view=dst},a.view);
+    if (!LightingOwn::CameraSource(camera,target.id,target.handle) ||
+        target.handle!=reinterpret_cast<u64>(static_cast<VkImage>(a.image))) return refuse("unpublished source");
+    auto& s=S();
+    auto& d=*p->ours[0].schedule;
+    if (FindImages(*p,j->bound) || FindBuffers(*p,s.alignment,p->streams,j->bound)) return refuse("binding");
+    for (u32 i=0;i<p->used.images.size();++i) {
+        auto& image=j->bound.images[i];
+        auto actual=observe({.view=p->used.images[i].second},image.view);
+        if (image.image==a.image || actual.handle!=reinterpret_cast<u64>(static_cast<VkImage>(image.image))) return refuse("sampled view");
+    }
+    for (u32 i=0;i<p->used.buffers.size();++i) {
+        auto& buf=j->bound.buffers[i];
+        auto& fact=p->used.buffers[i].second;
+        auto current=observe({fact.address,fact.bytes});
+        if (current.handle!=reinterpret_cast<u64>(static_cast<VkBuffer>(buf.buffer)) || current.offset!=buf.offset) return refuse("buffer owner");
+    }
+    j->bound.samplers[0]=s.samplers_depth;
+    if (!(j->pins=Vkb::PinDeviceObjects(refs)) || !j->blocks.Put(d.pass,s.alignment)) return refuse("lease");
+    std::string why;
+    if (!s.programs.Backend().Resolves(d,BindingsOf(*p,j->bound,0,d.pass,j->blocks,j->targets),why)) return refuse(why.c_str());
+    if (take || mode==4) {
+        const auto matches=[&](u32 i,u64 object,u64 material,u32 first,u32 count,bool twoSided) {
+            if (i>=p->sections.size()) return false;
+            const auto& x=p->sections[i];
+            return x.object==object && x.material==material && x.first==first &&
+                   x.count==count && (x.cull==Cull::None)==twoSided;
+        };
+        if (!NativeZPassGen::ForwardDepthState(rd,camera,p->draws,matches,take)) return refuse("CPU state");
+        if (mode==4) { ++z.late; return false; }
+    }
+    if (!take && !j->Private()) return refuse("private image");
+    Vkb::Graphics::FlushBatch();
+    VStream::NoPrerecordNext();
+    Defer([j](vk::CommandBuffer cb){ VStream::KeepForCommand(j); j->Encode(cb); });
+    if (take) ++z.issued;
+    else compareForward=j;
+    return take;
+}
+void EndForwardDepth() {
+    if (!compareForward) return;
+    auto j=std::exchange(compareForward,{});
+    Vkb::Graphics::FlushBatch();
+    VStream::NoPrerecordNext();
+    Defer([j](vk::CommandBuffer cb) {
+        VStream::KeepForCommand(j);
+        VStream::BreakPass(cb);
+        auto image=j->targets[DepthTarget].image;
+        VStream::Hazard(cb,{VStream::ImageUse(image,false)},VStream::Agent::Transfer);
+        Everything(cb);
+        j->Read(cb,image,2);
+        Everything(cb);
+        VStream::WhenValue([j](u64 v){j->done=v;});
+    });
+    pendingForward.push_back(std::move(j));
+}
+
 Counted Draw() {
     OwnState& s = S();
+    if (ForwardMode()) {
+        const auto& p=*s.current->plan;
+        forwardPlan=p.forward;
+        if (!forwardPlan && !p.forward_refusal.empty()) {
+            auto k=++FS().refused;
+            if (k<5 || k%100==0) std::fprintf(stderr,"forward-depth plan %s\n",p.forward_refusal.c_str());
+        }
+    }
     const Counted c{s.current->plan->draws, s.current->plan->triangles};
     Core::Vkb::Graphics::FlushBatch();
     VStream::Enqueue(std::move(s.ready));
