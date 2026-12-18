@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import sys
 from handoffs import history
+from camera_roles import pipelines
 from rows import bind, events, parse, require, resolve
 
 
@@ -91,6 +92,45 @@ def selection(record, draw, trace, mask):
     resolved = bind(record, draw, trace)
     return [[binding,slot] for binding,slot,_,value in resolved['uses']
             if value == ['IMAGE',mask]]
+
+
+def forward_blend(attachments,dynamic):
+    require(not any('BLEND_EQUATION' in k or 'BLEND_ENABLE' in k for k in dynamic),
+            'dynamic forward blend needs command state')
+    require([a['blendEnable'] for a in attachments]==[True]+[False]*5,'forward scene blend')
+    first=attachments[0]
+    for lane,src,dst in [('Color','SRC_ALPHA','ONE_MINUS_SRC_ALPHA'),('Alpha','ONE','ZERO')]:
+        require(first['src'+lane+'BlendFactor']=='VK_BLEND_FACTOR_'+src and
+                first['dst'+lane+'BlendFactor']=='VK_BLEND_FACTOR_'+dst and
+                first[lane.lower()+'BlendOp']=='VK_BLEND_OP_ADD','unexpected forward blend factors')
+
+
+def forward_resources(draws,roles,trace,extra,unique):
+    # S16 shading of the exact +760 sections selected by S6. Do not mix in
+    # the earlier forward list. Resolve only the descriptors each draw selects.
+    a,early,b,c,d,scene,mask,depth,velocity,overlay=roles
+    targets=[scene,a,b,c,d,velocity,early,early]
+    result=[]
+    for event in draws:
+        seq,sub,_,op,args=event
+        require(op=='DrawIndexed' and args['instanceCount']==1, 'unknown forward draw')
+        require(args['targets']==[[k,'LOAD','STORE'] for k in targets], 'unexpected forward targets')
+        dyn=args['dynamic']
+        require(dyn['depth'] and dyn['stencil'] and dyn['color']==[15]*6 and
+                all(dyn['stencilOp'+face]==['KEEP']*3 for face in ('0x00000001','0x00000002')),
+                'unrecognised forward depth/stencil or colour lanes')
+        key=(trace[0][sub][2],(320,180,6,0,args['firstIndex'],args['indexCount']))
+        rows=extra.get(key,())
+        require(len(rows)==1 and key not in unique, ('ambiguous forward row',key))
+        unique.add(key)
+        selected=bind(rows[0],event,trace)
+        images=[value[1] for _,_,_,value in selected['uses'] if value[0]=='IMAGE']
+        require(mask in images,'forward pass missing its light mask')
+        result.append(dict(event=seq,pipeline=args['pipeline'],images=images,
+                           mask=mask in images,depth=depth in images,
+                           buffers=[value[1:] for _,_,_,value in selected['uses']
+                                    if value[0]=='STORAGE_BUFFER']))
+    return result
 
 
 def inventory(root, sidecar=None):
@@ -188,25 +228,29 @@ def inventory(root, sidecar=None):
         def signature(a):
             return tuple(a[k] for k in ('index','firstIndex','indexCount','vertexOffset',
                                          'firstInstance','instanceCount'))
-        forward=[x[4] for x in data[i:first] if x[3]=='DrawIndexed' and
+        forward=[x for x in data[i:first] if x[3]=='DrawIndexed' and
                  len(x[4]['targets'])==8 and [t[0] for t in x[4]['targets'][-2:]]==[dst,dst]]
         original=[signature(x[4]) for x in draws]
-        matches=[[j for j,b in enumerate(forward) if signature(b)==sig] for sig in original]
+        matches=[[j for j,b in enumerate(forward) if signature(b[4])==sig] for sig in original]
         require(all(len(row)==1 for row in matches), 'missing or ambiguous S16 reader')
         order=[row[0] for row in matches]
         require(order==list(range(order[0],order[0]+len(draws))), 'S16 reader order changed')
+        shading=forward_resources([forward[j] for j in order],r,trace,extra,unique) if sidecar else None
         reuse=uses(data[first:end],sidecar is not None)
         if sidecar:
             require(reuse['unknown']==reuse['ambiguous']==0 and
                     len(reuse['selections'])==reuse['current']==3,'incomplete mask reader history')
         out.append(dict(entry=entry_loads(data,copy,src),forward_indices=order,
-                        storage=footprint(r,memory),images=r,anchor=data[i][0],copy=[src,dst],mask=mask,
+                        storage=footprint(r,memory),images=r,shading=shading,anchor=data[i][0],copy=[src,dst],mask=mask,
                         depth_draws=len(draws),depth_pipelines=sorted({x[4]['pipeline'] for x in draws}),
                         before=uses(data[i:first]),reuse=reuse))
     require(len(out)==12,'expected twelve complete camera frames')
     # Both velocity images recur. Keep their two allocations live across scene
     # updates and distinguish one handle changing role from two aliased handles.
     all_images={image for row in out for image in row['images']}
+    if sidecar:
+        wanted={s['pipeline'] for frame in out for s in frame['shading']}
+        pipelines(root/'states.jsonl',wanted,check_blend=forward_blend)
     combined=footprint(all_images,memory)
     for row in out:
         row['all_frames_storage']=combined

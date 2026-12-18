@@ -29,7 +29,7 @@ roles = [
 ]
 
 
-def pipelines(path, wanted):
+def pipelines(path, wanted, *, check_blend=None):
     result = {}
     with path.open() as stream:
         for line in stream:
@@ -46,6 +46,8 @@ def pipelines(path, wanted):
                 for field in ('DEPTH_WRITE_ENABLE','STENCIL_TEST_ENABLE','STENCIL_WRITE_MASK',
                               'STENCIL_OP','COLOR_WRITE_MASK_EXT'):
                     require('VK_DYNAMIC_STATE_'+field in dynamic, 'unexpected static state')
+                if check_blend is not None:
+                    check_blend(blend['pAttachments'],dynamic)
                 result[key] = tuple(x['blendEnable'] for x in blend['pAttachments'] or [])
     require(result.keys() == wanted, 'missing camera pipeline')
     return result

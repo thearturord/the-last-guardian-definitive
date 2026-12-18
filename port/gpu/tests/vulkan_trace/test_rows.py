@@ -2,7 +2,7 @@
 """Run with python3 -B tests/vulkan_trace/test_rows.py. No game or driver."""
 import unittest
 
-from camera_reuse import entry_loads, footprint, selection
+from camera_reuse import entry_loads, footprint, selection, forward_resources, forward_blend
 from rows import parse, bind, intervening, ordinary
 from row_memory import spans
 from tables import latest
@@ -48,6 +48,43 @@ class Mapping(unittest.TestCase):
             if i==3: bad[3][-1]['pColor']['uint32'][2]=1
             if i==4: bad[4][-1][0][1]='CLEAR'
             with self.assertRaises(ValueError): entry_loads(bad,5,5)
+
+    def test_forward_blend(self):
+        first=dict(blendEnable=True,srcColorBlendFactor='VK_BLEND_FACTOR_SRC_ALPHA',
+                   dstColorBlendFactor='VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA',colorBlendOp='VK_BLEND_OP_ADD',
+                   srcAlphaBlendFactor='VK_BLEND_FACTOR_ONE',dstAlphaBlendFactor='VK_BLEND_FACTOR_ZERO',
+                   alphaBlendOp='VK_BLEND_OP_ADD')
+        states=[first]+[dict(blendEnable=False)]*5
+        forward_blend(states,set())
+        with self.assertRaises(ValueError): forward_blend(states,{'VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT'})
+        for k in first:
+            with self.assertRaises(ValueError): forward_blend([dict(first,**{k:False})]+states[1:],set())
+
+    def test_forward_resources(self):
+        roles=[10,20,30,40,50,60,808,70,80,90]
+        self.draw[4].update(targets=[[n,'LOAD','STORE'] for n in (60,10,30,40,50,80,20,20)],
+                            instanceCount=1,pipeline=111,
+                            dynamic=dict(depth=True,stencil=True,color=[15]*6,
+                                         stencilOp0x00000001=['KEEP']*3,stencilOp0x00000002=['KEEP']*3))
+        row=parse(self.row.replace('320 180 0','320 180 6'))
+        key=row[:2]
+        extra={key:[row]}
+        def read(unique=None):
+            return forward_resources([self.draw],roles,self.trace,extra,set() if unique is None else unique)
+        seen=set()
+        found=read(seen)
+        self.assertEqual(found[0]['images'],[808])
+        self.assertTrue(found[0]['mask'])
+        self.assertFalse(found[0]['depth'])
+        with self.assertRaises(ValueError): read(seen)
+        extra[key]=[row,row]
+        with self.assertRaises(ValueError): read()
+        extra[key]=[row]
+        roles[6]=909
+        with self.assertRaises(ValueError): read()
+        roles[6]=808
+        self.draw[4]['targets'][-1][0]=70
+        with self.assertRaises(ValueError): read()
 
     def test_mask_selection(self):
         # Both descriptors are installed throughout, only one is named by the row.
