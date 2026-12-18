@@ -384,6 +384,7 @@ struct Mark {
 
 /// Where the generator writes: the live device context, or a private copy of it that logs every write (the verify run).
 struct Target {
+    std::vector<ShadowOwn::BoundVersion>* versions{};
     std::vector<ShadowOwn::MissingDraw>* missing{};
     bool trace_sections{};
     u32 probe_indices{49320};
@@ -1184,6 +1185,10 @@ void Generate(Target& t, const Plan& plan) {
                 Timed(CallId::ResourceSet, [&] { ResourceSetStep(t, rd, step.material, level.special, pure_pass); });
             }
             BindMaterial(t, step.material);
+            if (t.versions && !level.group) {
+                t.versions->push_back({R<u64>(level.batch+0x70), step.material, t.Get<u64>(0x290),
+                                       R<u32>(step.record+0x10), R<u32>(step.record+0x14)*3u});
+            }
             t.slot_material = 0;
             if (t.live) {
                 W<u64>(R<u64>(step.record + 0x28) + 0x48, step.variant); // the loop stores the variant it chose behind the primitive record
@@ -15859,7 +15864,8 @@ void OwnShadowInputs(Core::ShadowOwn::PassIn& in, u64 ctx, u64 rd) {
 }
 /// The pass from its copies (handed over as the game's). False: the caller draws the view as before
 bool OwnShadowDraw(const ParTask& task, Core::Vkb::Stream::Outcheck::Check** packed_probe = nullptr, u32 count = 1,
-                   const std::vector<ShadowOwn::MissingDraw>* missing = nullptr) {
+                   const std::vector<ShadowOwn::MissingDraw>* missing = nullptr,
+                   const std::vector<ShadowOwn::BoundVersion>* versions = nullptr) {
     ParState& ps = PS();
     Core::ShadowOwn::PassIn in{.view_type = task.view, .leave_one_out = task.view_verify.want && task.view_verify.control == Core::C8::Verify::SpotControl::RemoveCaster};
     struct A { u64 desc, frame_view; } a{ParListFor(task.slot, true), 0};
@@ -15871,6 +15877,7 @@ bool OwnShadowDraw(const ParTask& task, Core::Vkb::Stream::Outcheck::Check** pac
     in.probe_count = count;
     in.probe_indices = task.own_light == 1 ? 13536 : 49320;
     in.missing=missing;
+    in.versions=versions;
     if (missing && task.own_light==1) in.probe_indices=990;
     if (task.view_verify.want) {
         in.check = task.own_seq;
@@ -15951,7 +15958,11 @@ void ParWork(ParTask& task, u32 index) {
         const char* p=std::getenv("TLG_SHADOW_PACKED_PROBE");
         return p && std::strcmp(p,"unlearned")==0;
     }();
-    const bool trace_packed = trace_missing || (probe_light >= 0 && task.own_light == static_cast<u32>(probe_light));
+    static const bool trace_versions=[] {
+        const char* p=std::getenv("TLG_SHADOW_PACKED_PROBE");
+        return p && std::strcmp(p,"versions")==0;
+    }();
+    const bool trace_packed = trace_versions || trace_missing || (probe_light >= 0 && task.own_light == static_cast<u32>(probe_light));
     if (own_dsv != 0) {
         namespace O = Core::Vkb::Stream::Outcheck;
         const std::array<O::Target, 1> targets = {O::Target{.view_id = own_dsv, .depth = true}};
@@ -16094,11 +16105,13 @@ void ParWork(ParTask& task, u32 index) {
     Target& t = args.t;
     ParArenaLazy(task); // (C8 owned arena: a native instance's legacy run)
     std::vector<ShadowOwn::MissingDraw> missing;
+    std::vector<ShadowOwn::BoundVersion> versions;
     if (trace_packed && own_check && !own_control) {
         t.trace_packed_seq=task.own_seq;
         t.trace_sections=trace_sections;
         t.probe_indices=task.own_light == 1 ? 13536 : 49320;
-        if (trace_missing) {
+        if (trace_versions) t.versions=&versions;
+        if (trace_versions || trace_missing) {
             t.missing=&missing;
             t.trace_sections=true;
             if (task.own_light==1) t.probe_indices=990;
@@ -16175,15 +16188,15 @@ void ParWork(ParTask& task, u32 index) {
         O::Check* extra[3]{};
         const u32 probes = trace_sections && trace_packed ? 3 : 1;
         for (u32 slot=0; slot<probes; ++slot) if (trace_packed && own_check && !reference_faulted && !own_control &&
-            plan.steps.size()>200) {
+            (trace_versions || plan.steps.size()>200)) {
             // R is still in the slot. Take a second copy, independent of
             // the normal R vs N comparison, for an omission control only.
             const std::array<O::Target,1> target{O::Target{.view_id=own_dsv,.depth=true}};
             O::Meta meta{.frame=Core::DebugServer::PresentCount(),.view=0x6f001u + task.own_light + slot,
                          .seq=task.own_seq,.control=true,.tolerant=[](const O::PlaneView& v){
                 PackedRegion(v);
-                if (!v.stencil) std::fprintf(stderr,"packed-probe seq=%llu equal_without=%d\n",
-                    (unsigned long long)v.meta->seq,int(v.exact_equal));
+                if (!v.stencil) std::fprintf(stderr,"packed-probe seq=%llu equal_without=%d view=%x\n",
+                    (unsigned long long)v.meta->seq,int(v.exact_equal),unsigned(v.meta->view));
             },.keep_reference=true};
             const char* why=nullptr;
             extra[slot]=O::Begin(target,meta,why);
@@ -16196,7 +16209,7 @@ void ParWork(ParTask& task, u32 index) {
         if (t.missing) std::fprintf(stderr,"unlearned-pass light=%u seq=%llu total=%u named=%zu\n",
             task.own_light,(unsigned long long)task.own_seq,t.unlearned,missing.size());
         const bool complete=!t.missing || missing.size()==t.unlearned;
-        const bool drew = OwnShadowDraw(task, trace_packed && complete ? extra : nullptr,probes,t.missing);
+        const bool drew = OwnShadowDraw(task, trace_packed && complete ? extra : nullptr,probes,t.missing,t.versions);
         for (auto* check : extra) if (check) O::Abort(check,"no unique packed draw");
         if (own_check != nullptr) {
             if (drew && !reference_faulted) {

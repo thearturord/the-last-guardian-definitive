@@ -87,7 +87,7 @@ struct Planned {
     u64 measure{};                       ///< with `probes` queries
     u32 probes{};
     std::vector<std::pair<u64, GroupFact>> groups; ///< as planned: their buffers change places until the pass comes
-    struct Note { Key instance{}; u64 object{}, material{}; bool compared{}, posed{}; std::array<float, 16> clip_from_object{}; json place; std::optional<std::array<float, 40>> constants; u64 model{}; BufferFact vertices, indices, pieces; };
+    struct Note { Key instance{}; u64 object{}, material{}; bool compared{}, posed{}; std::array<float, 16> clip_from_object{}; json place; std::optional<std::array<float, 40>> constants; u64 model{}; BufferFact vertices, indices, pieces; u32 section{}; MaterialFact fact{}; };
     std::vector<Note> notes; ///< check mode: what NoteCheck compares
 };
 /// One frame's light view as the scene thread saw it
@@ -403,11 +403,66 @@ void KeepNotes(Planned& to, const ViewFacts& v, const shadow::live::Scene& scene
     for (const Packet& p : drawing.packets) {
         const ObjectFact& o = v.objects[scene.ObjectOf(p.instance)];
         Planned::Note n{.instance = p.instance, .object = o.id, .material = p.alpha_texture.valid() ? scene.materials.at(p.material) : 0, .compared = o.group == 0, .posed = p.posed, .clip_from_object = p.clip_from_object, .place = place(o)};
-        if (const auto m = v.materials.find(n.material); m != v.materials.end()) n.constants = m->second.constants;
+        n.section = p.section;
+        if (const auto m = v.materials.find(n.material); m != v.materials.end()) {
+            n.constants = m->second.constants;
+            n.fact = m->second;
+        }
         if (o.group == 0) n.model = o.model, n.vertices = scene.buffers.at(p.vertex_buffer), n.indices = scene.buffers.at(p.index_buffer), n.pieces = p.packed_matrices.valid() ? scene.buffers.at(p.packed_matrices) : BufferFact{};
         to.notes.push_back(std::move(n));
     }
 }
+// Only on a diagnostic copy. Use the buffer object actually bound by this
+// worker for this primitive. Re-reading a material's current index would miss
+// switches halfway through the pass. Restore even a coalesced alpha binding.
+static bool ProbeVersions(std::vector<Command>& commands, const Planned& plan, const PassIn& pass) {
+    std::vector<Command> out;
+    std::optional<cmd::Alpha> published;
+    unsigned changes=0, ambiguous=0, examined=0;
+    for (const auto& c : commands) {
+        if (const auto* a=std::get_if<cmd::Alpha>(&c)) published=*a;
+        const auto* d=std::get_if<cmd::Draw>(&c);
+        if (!d || !published) { out.push_back(c); continue; }
+        const auto n=std::find_if(plan.notes.begin(),plan.notes.end(),[&](const auto& note){
+            return note.instance==d->instance && note.section==d->section;
+        });
+        if (n==plan.notes.end() || !n->constants) { out.push_back(c); continue; }
+        u64 buffer=0;
+        for (const auto& b:*pass.versions) {
+            if (n->object!=b.object || n->material!=b.material || d->first!=b.first || d->count!=b.count) continue;
+            if (buffer && buffer!=b.buffer) { buffer=0; ++ambiguous; break; }
+            buffer=b.buffer;
+        }
+        if (!buffer) { out.push_back(c); continue; }
+        auto fact=n->fact;
+        bool valid=false;
+        if (!Guarded([&]{
+            using NativeGuest::R;
+            const auto v=DecodeBuffer(R<std::array<u32,4>>(buffer+0x60));
+            if (!v.address || v.bytes<sizeof(*fact.constants)) return;
+            fact.constants=R<std::array<float,40>>(v.address);
+            valid=v==DecodeBuffer(R<std::array<u32,4>>(buffer+0x60));
+        }) || !valid) return false;
+        ++examined;
+        const auto a=BoundAlpha(fact,published->test);
+        if (a==published->test) { out.push_back(c); continue; }
+        if (!std::isfinite(a.reference) || !std::all_of(a.uv_transform.begin(),a.uv_transform.end(),
+            [](float f){ return std::isfinite(f); })) return false;
+        out.emplace_back(cmd::Alpha{published->texture,a});
+        out.push_back(c);
+        out.emplace_back(*published);
+        ++changes;
+        std::fprintf(stderr,"version-draw seq=%llu object=%llx material=%llx section=%u from=%llx to=%llx\n",
+            (unsigned long long)pass.check,(unsigned long long)n->object,(unsigned long long)n->material,
+            d->section,(unsigned long long)n->fact.constants_from,(unsigned long long)buffer);
+    }
+    std::fprintf(stderr,"version-test seq=%llu examined=%u changed=%u ambiguous=%u\n",
+        (unsigned long long)pass.check,examined,changes,ambiguous);
+    if (!changes || ambiguous) return false;
+    commands.swap(out);
+    return true;
+}
+
 /// The spot worker: where the game's own inputs, read now that its pass has run, are not the planned ones
 void NoteCheck(OwnState& s, const Input& in, const PassIn& pass, const Planned& plan) {
     std::unordered_map<u64, std::array<float, 16>> theirs;
@@ -895,11 +950,12 @@ std::string Submit(OwnState& s, const Input& in, const PassIn& pass, const PassV
                 }
                 return false;
             }
+            if (pass.versions) return false;
             if (slot) return d && d->first==48 && d->count==1527 && d->instance==targets[slot-1];
             return d && d->count==pass.probe_indices && d->first==0;
         });
         const bool matched=byObject ? removed==hits.size() &&
-            std::all_of(hits.begin(),hits.end(),[](unsigned n){return n==1;}) : removed==1;
+            std::all_of(hits.begin(),hits.end(),[](unsigned n){return n==1;}) : pass.versions ? ProbeVersions(commands,*plan,pass) : removed==1;
         if (pass.missing) std::fprintf(stderr,"unlearned-test seq=%llu named=%zu removed=%zu matched=%d\n",
             (unsigned long long)pass.check,hits.size(),std::size_t(removed),int(matched));
         if (matched && std::any_of(commands.begin(),commands.end(),[](const Command& c){

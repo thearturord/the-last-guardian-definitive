@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Report whole-map worker omissions. Never change the ordinary verdict.
-Use TLG_SHADOW_PACKED_PROBE=unlearned. Sequence numbers are local to a light.
+Use TLG_SHADOW_PACKED_PROBE=unlearned or versions. Sequence numbers are local to a light.
 """
 from collections import defaultdict
 import json
@@ -13,7 +13,9 @@ def review(data, lines):
     events=defaultdict(list)
     for line in lines:
         tag=line.split(' ',1)[0]
-        if tag not in ('unlearned-draw','unlearned-pass','unlearned-test','packed-region','section-depth'):
+        if tag not in ('unlearned-draw','unlearned-pass','unlearned-test','packed-region','section-depth','version-test','version-draw','packed-probe'):
+            continue
+        if tag=='packed-probe' and 'view=' not in line:
             continue
         row=dict(re.findall(r'(\w+)=(\w+)',line))
         if tag in ('packed-region','section-depth'):
@@ -48,9 +50,26 @@ def review(data, lines):
                      and len(ordinary)==len(copied)==1 and ordinary[0]['exact']=='0'
                      and copied[0]['exact']=='1' and len(checks)==1
                      and (not light or ordinary[0]['ref']==copied[0]['ref']))
+            # No omitted draw may be combined with a material intervention.
+            # Older reports have no light key on the internal test. Ambiguous
+            # sequence numbers must remain unresolved.
+            versions=events['version-test',seq]
+            changes=events['version-draw',seq]
+            side_reports=[r for r in events['packed-probe',seq] if r.get('view')==f'{0x6f001+light:x}']
+            unique={(r['object'],r['section']) for r in changes}
+            version_match=(not n and len(passes)==len(events['unlearned-pass',seq])==1
+                    and passes[0]['total']==passes[0]['named']=='0'
+                    and len(versions)==len(tests)==len(checks)==len(side_reports)==1
+                    and versions[0]['ambiguous']=='0'
+                    and int(versions[0]['examined'])>=int(versions[0]['changed'])==len(changes)==len(unique)>0
+                    and all(r['from']!=r['to'] for r in changes)
+                    and tests[0]['matched']=='1' and tests[0]['removed']==tests[0]['named']=='0'
+                    and side_reports[0]['equal_without']=='1'
+                    and len(ordinary)==len(copied)==1 and ordinary[0]['exact']=='0'
+                    and copied[0]['exact']=='1' and (not light or ordinary[0]['ref']==copied[0]['ref']))
             yield dict(light=light,seq=seq,frame=raw['frame'],texels=raw['texels'],
                        material_changes=len(checks[0]['materials_moved']) if len(checks)==1 else None,
-                       skipped=n,whole_map_restored=matched)
+                       skipped=n,changed_bindings=len(changes),version_match=version_match,whole_map_restored=matched or version_match)
 
 
 if __name__=='__main__':
@@ -61,4 +80,4 @@ if __name__=='__main__':
         print(json.dumps(r))
     if not rows or any(not r['whole_map_restored'] for r in rows):
         raise SystemExit('OPEN missing evidence or further differences')
-    print('All observed raw differences reproduced by worker omissions in this sample')
+    print('All observed raw differences reproduced by worker omissions or bound versions in this sample')

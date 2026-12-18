@@ -25,3 +25,23 @@ for token in ('unlearned-draw light=1 seq=8 ', 'unlearned-pass light=1 seq=8 ',
 check(log+['unlearned-pass light=0 seq=8 total=0 named=0'],{(0,69)})
 check([line.replace('exact=1','exact=0') for line in log],set())
 print('PASS omissions, incomplete check 4 stays open, 12 bad traces rejected')
+
+# A changed material flag alone is insufficient. Require a primitve-specific
+# bound version, both image comparisons and a unique join on this light.
+evidence=[
+    'unlearned-pass light=0 seq=69 total=0 named=0',
+    'version-draw seq=69 object=abc material=def section=12 from=8 to=9',
+    'version-test seq=69 examined=4 changed=1 ambiguous=0',
+    'unlearned-test seq=69 named=0 removed=0 matched=1',
+    'packed-region seq=69 omitted=0 exact=0',
+    'packed-region seq=69 omitted=1 exact=1',
+    'packed-probe seq=69 equal_without=1 view=6f001',
+]
+check(evidence,{(0,69)})
+for i in range(len(evidence)):
+    check(evidence[:i]+evidence[i+1:],set())
+    check(evidence+[evidence[i]],set())
+for a,b in [('to=9','to=8'),('view=6f001','view=6f002'),('ambiguous=0','ambiguous=1'),
+            ('changed=1','changed=2'),('equal_without=1','equal_without=0')]:
+    check([s.replace(a,b) for s in evidence],set())
+print('PASS changed version, 19 incomplete, duplicated or false explanations rejected')
