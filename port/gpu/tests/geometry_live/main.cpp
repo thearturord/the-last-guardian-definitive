@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <functional>
 #include "geometry_live/plan.h"
+#include "geometry_live/colour.h"
 #include "render_core/takeover.h"
 
 using namespace geometry;
@@ -178,6 +179,36 @@ void ShapesDecide() {
     const auto before = shapes(base.f);
     const std::string good = plan(base);
     CHECK(good.empty());
+    // An unknown program must refuse the entire view. Look up the exact
+    // role again on publication, even when only the catalogue has changed.
+    for (const bool cluster_depth : {false, true}) {
+        World w;
+        whole(w);
+        Shelf online = shelf;
+        const auto key = std::tuple{ProgramName{1, 7}, cluster_depth, !cluster_depth};
+        CHECK(online.numbers.erase(key) == 1);
+        PlanTimes times;
+        Mirror mirror;
+        auto step = [&]() {
+            ++w.f.frame;
+            Planned out;
+            auto why = MakePlan(w.f, mirror, online, 320, 180, nullptr, 0, out, &times);
+            if (!why.empty()) CHECK(out.ours[0].commands.empty() && out.ours[1].commands.empty());
+            return why;
+        };
+        CHECK(step() == "no_program: section 0");
+        ++online.edition; // unrelated program added
+        CHECK(step() == "no_program: section 0");
+        online.numbers.emplace(key, shelf.numbers.at(key));
+        ++online.edition;
+        CHECK(step().empty());
+        auto& programs = w.f.bodies[cluster_depth ? 1 : 0].programs[0];
+        auto& pair = cluster_depth ? programs.depth : programs.colour;
+        pair = {};
+        CHECK(step() == "no_program: section 0");
+        pair = {1, 7};
+        CHECK(step().empty());
+    }
     u32 seen = 0;
     CHECK(!MarkSeen(base.f, seen) && seen == 3); // (all three are in the plan: a change of one nobody sees would prove nothing)
     if (!good.empty()) std::printf("  %s\n", good.c_str());
@@ -256,9 +287,45 @@ void WhoPrepares() {
     CHECK(a.fresh == 1 && a.changed == 1 && !a.AllKnown());
     CHECK(ask({}).AllKnown() && rest.empty() && left.empty());
 }
+void FirstColour() {
+    ObjectFact o;
+    SurfaceRec s;
+    const ColourKey expected{15, 0x10000100, 67, 0};
+    const ProgramName good{9, 12};
+    ColourChoices index;
+    CHECK(StaticColour(o, s, 15, 0x10043, true, false) == expected);
+    CHECK(StaticColour(o, s, 15, 67, false, false) != expected);
+    CHECK(StaticColour(o, s, 15, 67, true, true) != expected);
+    const auto allowed = [&] { return StaticColour(o, s, 15, 67, true, false).has_value(); };
+    o.group = 1; CHECK(!allowed()); o.group = 0;
+    o.path = 1; CHECK(!allowed()); o.path = 0;
+    o.flags = 1; CHECK(!allowed()); o.flags = 0;
+    o.source = true; CHECK(!allowed()); o.source = false;
+    o.material_override = true; CHECK(!allowed()); o.material_override = false;
+    s.has_set = true; CHECK(!allowed()); s.has_set = false;
+    s.code = 2; CHECK(!allowed()); s.code = 0;
+    s.sub = 1; CHECK(!allowed()); s.sub = 0;
+    s.flags = 0x200; CHECK(!allowed());
+    index.See(expected, {0, 12});
+    index.See(expected, {9, 0});
+    CHECK(index.Lookup(expected) == ProgramName{});
+    index.See(expected, good);
+    index.See(expected, good);
+    CHECK(index.Lookup(expected) == good);
+    for (u32 i = 0; i < 4; ++i) {
+        auto wrong = expected;
+        wrong[i] ^= 1;
+        CHECK(index.Lookup(wrong) == ProgramName{});
+    }
+    index.See(expected, {9, 13});
+    index.See(expected, good);
+    CHECK(index.Lookup(expected) == ProgramName{});
+    CHECK(ColourChoices{}.Lookup(expected) == ProgramName{});
+}
 } // namespace
 
 int main() {
+    FirstColour();
     ShapesDecide(), WhoPrepares(), EditsOnlyWhatChanged(), RingsStep(), OutOfSight(), LatePrograms(), ComeAndGo(), StartsAgain();
     std::printf("%s persistent geometry scene: %d checks, %d failed\n", g_failed == 0 ? "PASS" : "FAIL", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;

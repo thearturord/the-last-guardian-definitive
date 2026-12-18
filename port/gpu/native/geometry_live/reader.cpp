@@ -3,6 +3,9 @@
 #include "geometry_live/reader.h"
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include "geometry_live/colour.h"
 #include "shadow_live/reader.h"
 #ifdef SHADOW_READER_OFFLINE
 #include "scene_replay/guest.h"
@@ -171,9 +174,70 @@ std::optional<Refusal> ReadFirst(u64 scene, u64 cull_view, Facts& f, u32& seen) 
     spent(ReadTimes().sections);
     return std::nullopt;
 }
+ColourAudit ResolveColours(Facts& f, int withheld) {
+    ColourAudit stats;
+    ColourChoices choices;
+    struct Request { ColourKey key; ProgramName* destination; };
+    std::vector<Request> requests;
+    std::map<u64, u32> shaders;
+    const auto special = R<u64>(Global(0x069ae968));
+    for (BodyFact& b : f.bodies) {
+        const auto& o = b.object;
+        if (!o.detailed || !o.component || !o.state_low || o.path || o.group || !o.model) continue;
+        const auto model = f.models.find(o.model);
+        if (model == f.models.end() || !model->second.render_data) continue;
+        const auto layout = R<u32>(o.model + 0x78);
+        // 01c76dc9 sets the extra-stream bit on holder presence. A
+        // holder whose view is not ready cannot prove a plain layout.
+        const u64 inner = R<u64>(R<u64>(o.model + 0x38) + 0x20);
+        const u64 first = R<u32>(inner + 0x68) ? R<u64>(R<u64>(inner + 0x60)) : 0;
+        const bool extra = first && first != R<u64>(R<u64>(R<u64>(Global(App)) + 0x38) + 0x20) && R<u64>(first + 0x38);
+        if (extra != (model->second.streams[0].address != 0)) continue;
+        for (std::size_t i = 0; i < o.sections.size(); ++i) {
+            const auto& section = o.sections[i];
+            const auto material = section.material;
+            if (!material) continue;
+            const auto key = StaticColour(o, f.surfaces.at(material).values, R<u32>(material + 0x164),
+                                          layout, extra, R<u64>(material + 0x18) == special);
+            if (!key) continue;
+            const u64 slot = section.id + 0x40, variant = R<u64>(slot);
+            auto& pair = b.programs[i].colour;
+            if (withheld >= 0 && int((section.id >> 6) & 1) == withheld) {
+                if (pair.vertex && pair.pixel) requests.push_back({*key, &pair});
+            } else if (variant && pair.vertex && pair.pixel) {
+                // Refuse a stale selection, a changed pointer or an incomplete pair.
+                if (R<ColourKey>(variant + 0x20) == *key && ReadPrograms(variant, shaders) == pair && R<u64>(slot) == variant)
+                    choices.See(*key, pair);
+            } else if (withheld < 0 && !variant && pair == ProgramName{}) {
+                requests.push_back({*key, &pair});
+            }
+        }
+    }
+    for (const auto& r : requests) {
+        const auto found = choices.Lookup(r.key);
+        if (!found.vertex) ++stats.unresolved;
+        else if (withheld >= 0) ++stats.compared, stats.different += found != *r.destination;
+        else *r.destination = found, ++stats.filled;
+    }
+    return stats;
+}
 void ReadBodies(Facts& f, std::vector<ShadowLive::Signature>* states) {
     Spent spent;
-    ReadShown(f), spent(ReadTimes().batches);
+    ReadShown(f);
+    static const bool resolve = [] { const auto* p = std::getenv("TLG_GBUFFER_VARIANTS"); return p && *p == '1'; }();
+    if (resolve) {
+        const bool missing = std::any_of(f.bodies.begin(), f.bodies.end(), [](const BodyFact& b) {
+            return b.object.detailed && !b.object.path && !b.object.group &&
+                   std::any_of(b.programs.begin(), b.programs.end(), [](const SectionExtra& p) { return p.colour == ProgramName{}; });
+        });
+        if (missing) {
+            const auto report = ResolveColours(f);
+            static const bool trace = [] { const auto* p = std::getenv("TLG_GBUFFER_MISSES"); return p && *p == '1'; }();
+            if (trace && (report.filled || report.unresolved))
+                std::fprintf(stderr, "gb-colour frame=%llu filled=%u unresolved=%u\n", (unsigned long long)f.frame, report.filled, report.unresolved);
+        }
+    }
+    spent(ReadTimes().batches);
     if (states == nullptr) return;
     states->clear();
     for (const BodyFact& b : f.bodies) if (b.object.detailed) states->push_back(ShadowLive::ReadSignature(b.object.id));

@@ -2,6 +2,8 @@
 #include "geometry_live/plan.h"
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 
 namespace geometry::live {
 namespace {
@@ -80,7 +82,38 @@ std::string MakePlan(const Facts& f, Mirror& mirror, const Shelf& shelf, u32 wid
     Selection& selection = std::get<Selection>(selected);
     spent(&PlanTimes::select);
     auto planned = Plan(scene.frame, camera, selection, shelf.records, scene.targets);
-    if (!ok(planned)) return Text(std::get<Refusal>(planned));
+    if (!ok(planned)) {
+        const auto& bad = std::get<Refusal>(planned);
+        // TLG_GBUFFER_MISSES=1 diagnoses program lookup failures against the
+        // same publication. Never consult a later scene or substitute a shader.
+        static const bool trace = [] { const auto* p = std::getenv("TLG_GBUFFER_MISSES"); return p && *p == '1'; }();
+        if (trace && times && bad.code == code::NoProgramYet && scene.bodies.contains(bad.subject)) {
+            const auto id = scene.bodies.at(bad.subject);
+            Mirror fresh;
+            Planned rebuilt;
+            const auto reason = MakePlan(f, fresh, shelf, width, height, nullptr, 0, rebuilt, nullptr);
+            const auto* body = scene.frame.Get<BodyRec>(bad.subject);
+            const auto* mesh = body ? scene.frame.Get<ModelRec>(body->placed.mesh) : nullptr;
+            for (const auto& b : f.bodies) if (b.object.id == id && mesh) {
+                for (u32 i = 0; i < b.object.sections.size() && i < mesh->sections.size(); ++i) {
+                    if (bad.detail != "section " + std::to_string(i)) continue;
+                    const auto& s = b.object.sections[i];
+                    const auto& m = mesh->sections[i];
+                    const auto p = i < b.programs.size() ? b.programs[i] : SectionExtra{};
+                    const auto* surface = scene.frame.Get<SurfaceRec>(m.surface);
+                    const bool inst = b.object.group != 0;
+                    const auto names = shelf.Numbers();
+                    std::fprintf(stderr, "gb-miss frame=%llu body=%llx model=%llx primitive=%llx material=%llx section=%u layer=%u group=%d colour=%08x/%08x:%u/%u depth=%08x/%08x:%u/%u shelf=%llu fresh=%s\n",
+                        (unsigned long long)f.frame, (unsigned long long)id, (unsigned long long)b.object.model,
+                        (unsigned long long)s.id, (unsigned long long)s.material, i, surface ? unsigned(LayerOf(*surface)) : ~0u, int(inst),
+                        p.colour.vertex, p.colour.pixel, m.colour, names.number(p.colour, inst, true),
+                        p.depth.vertex, p.depth.pixel, m.depth, names.number(p.depth, inst, false),
+                        (unsigned long long)shelf.edition, reason.empty() ? "ok" : reason.c_str());
+                }
+            }
+        }
+        return Text(bad);
+    }
     Passes& passes = std::get<Passes>(planned);
     Wrong(passes, faults);
     spent(&PlanTimes::plan);

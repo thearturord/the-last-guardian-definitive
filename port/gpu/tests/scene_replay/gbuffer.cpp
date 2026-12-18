@@ -383,6 +383,14 @@ void Read(const dataset::Set& set, replay::Mapped& memory, std::map<u64, Reading
                 ReadAtBatches(line["frame_view"], r.facts);
                 u32 seen = 0;
                 r.lean.frame = r.facts.frame, r.unread = ReadFrame(line["scene"], line["view"], line["frame_view"], r.lean, seen);
+                if (!r.unread) {
+                    const auto a = ResolveColours(r.lean, 0), b = ResolveColours(r.lean, 1);
+                    const auto compared = a.compared + b.compared;
+                    std::printf("gb-colour held out: %u compared, %u different, %u unavailable\n",
+                                compared, a.different + b.different, a.unresolved + b.unresolved);
+                    g_totals.Check("colour choices from disjoint primitives", a.different + b.different == 0,
+                                   "frame " + std::to_string(r.lean.frame));
+                }
             } else {
                 r.same_clusters = ReadRings(r.lean.clusters, r.rings);
                 ReadAtPass(r.facts), r.samplers = ReadSamplers(line["rd"]), r.whole = true;
