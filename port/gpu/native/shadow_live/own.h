@@ -78,6 +78,9 @@ struct Drawn {
 };
 /// The spot worker, inside the pass's place in the stream. True: the slot is drawn by one job. False: it is not (only_ours: it is cleared).
 [[nodiscard]] bool Draw(const PassIn& in, Drawn& out);
+// A declined plan leaves the full list available for serial fallback.
+[[nodiscard]] bool PublishedFor(u32 light, u64 frame_view);
+[[nodiscard]] bool ObserveFallback(u32 light, const PassIn& pass);
 /// The times of the same view's other parts, for the report: the game's own worker; the preparation; the render thread's hand-over
 void NoteOriginal(u64 ns);
 void NotePreparation(u32 light, u64 ns, bool taken);

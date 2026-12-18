@@ -620,6 +620,9 @@ struct Meta {
     bool restore_after{};
     /// C8 rev. 3: Finish copies N and then puts R back into the targets (the frame keeps the reference run's output, e.g. the legacy slot contents)
     bool keep_reference{};
+    // Image-only fallback audit. On Abort, read the restored engine output
+    // for the observer. Never promote an abort to a native match.
+    bool verify_restored{};
 };
 struct Check;
 /// Resolves `targets` and saves them (S0). Null: skipped, `why` set (static storage, counted).

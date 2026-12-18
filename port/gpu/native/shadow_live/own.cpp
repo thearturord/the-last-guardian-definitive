@@ -1196,6 +1196,42 @@ bool Publish(u64 scene, u64 view, u64 frame_view, bool taken) {
     s.publish.Add(Since(t));
     return read;
 }
+bool PublishedFor(u32 light, u64 frame_view) {
+    OwnState& s = S(light);
+    const std::scoped_lock lock{s.m};
+    return std::any_of(s.inputs.begin(), s.inputs.end(), [&](const Input& i) {
+        return i.state == Input::State::Published && i.frame_view == frame_view;
+    });
+}
+static void ReadPass(OwnState& s, const PassIn& pass, PassValues& now, Core::Vkb::ViewImage& slot,
+                     Core::Vkb::Attachment& target, std::string& why) {
+    if (!Core::Vkb::ViewImageFor(pass.dsv_view, slot) || !Core::Vkb::AttachmentFor(pass.dsv_view, vk::Format::eUndefined, {}, target) || !target.view) {
+        why = "the slot's depth view is not known";
+    } else if (slot.width != Gpu::Size || slot.height != Gpu::Size || slot.samples != 1 || (slot.format != vk::Format::eD32Sfloat && slot.format != vk::Format::eD32SfloatS8Uint)) {
+        why = "the slot is not 2048 x 2048 D32";
+    } else {
+        now.format = slot.format;
+        const auto look = Core::Vkb::Aa::LookFor(0);
+        if (pass.sampler_object != 0 && !Guarded([&] { now.sampler = static_cast<VkSampler>(Core::Vkb::SamplerFor(pass.sampler_object, false, look.bias_q, look.aniso)); })) {
+            why = "the sampler could not be made";
+        } else {
+            const std::scoped_lock lock{s.m};
+            s.values = now;
+        }
+    }
+}
+bool ObserveFallback(u32 light, const PassIn& pass) {
+    OwnState& s = S(light);
+    PassValues now{.view_type=pass.view_type,.second_reference=pass.second_reference};
+    Core::Vkb::ViewImage slot;
+    Core::Vkb::Attachment target;
+    std::string why;
+    ReadPass(s,pass,now,slot,target,why);
+    const std::scoped_lock lock{s.m};
+    ++s.refused[why.empty() ? "serial engine fallback before worker handoff" : why];
+    s.streak=0;
+    return why.empty();
+}
 bool Draw(const PassIn& pass, Drawn& out) {
     OwnState& s = S(LightOf(pass.frame_view).value_or(0)); // (a view nobody planned: counted with the first light's refusals)
     const auto t = Clock::now();
@@ -1221,20 +1257,7 @@ bool Draw(const PassIn& pass, Drawn& out) {
     Core::Vkb::Attachment target;
     std::string why = in == nullptr ? "the frame was not planned" : "";
     u64 measure = in != nullptr && in->plan != nullptr ? in->plan->measure : 0;
-    if (!Core::Vkb::ViewImageFor(pass.dsv_view, slot) || !Core::Vkb::AttachmentFor(pass.dsv_view, vk::Format::eUndefined, {}, target) || !target.view) {
-        why = "the slot's depth view is not known";
-    } else if (slot.width != Gpu::Size || slot.height != Gpu::Size || slot.samples != 1 || (slot.format != vk::Format::eD32Sfloat && slot.format != vk::Format::eD32SfloatS8Uint)) {
-        why = "the slot is not 2048 x 2048 D32";
-    } else {
-        now.format = slot.format;
-        const auto look = Core::Vkb::Aa::LookFor(0);
-        if (pass.sampler_object != 0 && !Guarded([&] { now.sampler = static_cast<VkSampler>(Core::Vkb::SamplerFor(pass.sampler_object, false, look.bias_q, look.aniso)); })) {
-            why = "the sampler could not be made";
-        } else {
-            const std::scoped_lock lock{s.m};
-            s.values = now;
-        }
-    }
+    ReadPass(s,pass,now,slot,target,why);
     if (why.empty() && pass.only_ours && Fault(8)) why = "a fault was asked for";
     if (why.empty()) {
         std::unique_ptr<Planned> plan = std::move(in->plan);

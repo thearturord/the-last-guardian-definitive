@@ -17451,7 +17451,7 @@ bool DisarmSpotClear(bool count_lost) {
     }
     return true;
 }
-// Diagnostic only. P1b can omit an unknown StepKey until a later serial
+// P1b can omit an unknown StepKey until a later serial
 // call learns it. Invoke the original entry on the render thread *before*
 // ParKick, when the complete camera list is still available. Keep R in
 // the game, including on an aborted check or a deliberately damaged N.
@@ -17462,8 +17462,8 @@ static bool SerialSpotReference(u64 rd,u64 desc,u64 original) {
         const auto* e=std::getenv("TLG_SHADOW_SERIAL_REFERENCE");
         return e && e[0]=='1';
     }();
-    if (!enabled || !Core::ShadowOwn::On() || !Core::ShadowOwn::CheckOn() ||
-        Core::SceneCapture::t_draws) return false;
+    if (!Core::ShadowOwn::On() || !Core::ShadowOwn::Live() || Core::SceneCapture::t_draws) return false;
+    const bool compare=enabled && Core::ShadowOwn::CheckOn();
     struct Read {
         u64 rd,desc,ctx{},camera{};
         u32 view{};
@@ -17482,13 +17482,16 @@ static bool SerialSpotReference(u64 rd,u64 desc,u64 original) {
     if (cache_bits || !(scale<=1.0f)) return false;
     const auto light=Core::ShadowOwn::LightOf(a.camera);
     if (!light || *light>=2 || Core::ShadowOwn::Owns(a.camera)) return false;
+    // If the planner declined, the scene thread kept the original list.
+    // Send it through the complete loop even outside the diagnostic.
+    const bool fallback=!Core::ShadowOwn::PublishedFor(*light,a.camera);
+    if (!compare && !fallback) return false;
     static std::array<std::atomic<u64>,2> counters{};
     const u64 seq=++counters[*light];
-    bool control=(seq%4)==0;
+    bool control=!fallback && (seq%16)==0;
     Core::ShadowOwn::PassIn pass{.frame_view=a.camera,.view_type=a.view,.check=seq,.leave_one_out=control};
     OwnShadowInputs(pass,a.ctx,rd);
     if (!pass.dsv_view) return false;
-    SpotClearNow();
     // Query only. Never use the scan to supply the reference or candidate.
     State& state=S();
     Plan observation;
@@ -17515,6 +17518,8 @@ static bool SerialSpotReference(u64 rd,u64 desc,u64 original) {
     const size_t missing=tally.unknown+tally.ambiguous+tally.incomplete;
     // Keep first-use samples intact. Controls belong on warm frames.
     if (missing) pass.leave_one_out=control=false;
+    if (compare && !fallback && !missing && observation.scanned && seq%4) return false;
+    SpotClearNow();
     G::FlushBatch();
     const O::Target target{.view_id=pass.dsv_view,.depth=true};
     const O::Meta meta{.frame=Core::DebugServer::PresentCount(),.view=0x6d000u+*light,
@@ -17533,9 +17538,9 @@ static bool SerialSpotReference(u64 rd,u64 desc,u64 original) {
             std::fprintf(stderr,"serial-depth light=%u seq=%llu control=%d exact=%d pixels=%zu active=%zu\n",
                 unsigned(v.meta->view-0x6d000u),(unsigned long long)v.meta->seq,int(v.meta->control),
                 int(v.exact_equal),diff,active);
-        },.keep_reference=true};
+        },.tag=missing||fallback ? 1u : 0u,.keep_reference=true,.verify_restored=true};
     const char* why=nullptr;
-    auto* check=O::Begin({&target,1},meta,why);
+    auto* check=compare ? O::Begin({&target,1},meta,why) : nullptr;
     using Loop=void(PS4_SYSV_ABI*)(u64,u64);
     reinterpret_cast<Loop>(original)(rd,desc);
     G::FlushBatch();
@@ -17546,19 +17551,21 @@ static bool SerialSpotReference(u64 rd,u64 desc,u64 original) {
         if (NativeDraw::GuardedCall([](void* p){CheckCacheImpl(*static_cast<CacheArgs*>(p));},&cache))
             (void)NativeDraw::GuardedCall([](void* p){LearnImpl(*static_cast<LearnArgs*>(p));},&learn);
     }
+    const bool learned=fallback && Core::ShadowOwn::ObserveFallback(*light,pass);
+    if (!compare) return true;
     bool drew=false;
     if (check) {
         O::Reference(check);
         Core::ShadowOwn::Drawn result;
-        drew=Core::ShadowOwn::Draw(pass,result);
+        drew=!fallback && Core::ShadowOwn::Draw(pass,result);
         if (drew) O::Finish(check);
-        else O::Abort(check,"serial_native_refused");
+        else O::Abort(check,fallback?"serial_unplanned":"serial_native_refused");
     }
-    std::fprintf(stderr,"serial-engine entry=01c74a00 light=%u seq=%llu frame=%llu control=%d scanned=%d steps=%zu missing=%zu unknown=%zu ambiguous=%zu incomplete=%zu compared=%d reason=%s\n",
+    std::fprintf(stderr,"serial-engine entry=01c74a00 light=%u seq=%llu frame=%llu control=%d scanned=%d steps=%zu missing=%zu unknown=%zu ambiguous=%zu incomplete=%zu fallback=%d observed=%d compared=%d reason=%s\n",
         unsigned(*light),(unsigned long long)seq,(unsigned long long)meta.frame,int(control),
         int(observation.scanned),observation.steps.size(),missing,
-        tally.unknown,tally.ambiguous,tally.incomplete,int(drew),
-        check?(drew?"none":"native-refused"):(why?why:"no-check"));
+        tally.unknown,tally.ambiguous,tally.incomplete,int(fallback),int(learned),int(drew),
+        check?(drew?"none":fallback?"unplanned":"native-refused"):(why?why:"no-check"));
     return true;
 }
 bool HandlePass(u64 render_device, u64 desc, u64 original_loop) {

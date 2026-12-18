@@ -7157,6 +7157,7 @@ std::vector<Use> UsesOf(const Check& c, Step step) {
             uses.push_back(ImageUse(t.image, true));
             for (u32 i = 0; i < t.plane_count; ++i) {
                 buffer(t.planes[i], 0, false);
+                if (c.meta.verify_restored) buffer(t.planes[i], 1, true);
             }
             break;
         }
@@ -7357,11 +7358,20 @@ void RecordStep(vk::CommandBuffer cmd, Check& c, Step step) {
                 cmd.copyBufferToImage(buffer, t.image, vk::ImageLayout::eGeneral, PlaneCopy(t, t.planes[k], 0));
             }
             bytes += target_bytes;
+            if (c.meta.verify_restored) {
+                std::array<Use, 3> read{ImageUse(t.image,false)};
+                for (u32 k=0;k<t.plane_count;++k)
+                    read[k+1]=BufferUse(buffer,c.half+t.planes[k].offset,t.planes[k].bytes,true);
+                Hazard(cmd,std::span<const Use>{read.data(),1u+t.plane_count});
+                for (u32 k=0;k<t.plane_count;++k)
+                    cmd.copyImageToBuffer(t.image,vk::ImageLayout::eGeneral,buffer,PlaneCopy(t,t.planes[k],c.half));
+                bytes+=target_bytes;
+            }
             break;
         }
         }
     }
-    if (step == Step::Save || step == Step::Reference || step == Step::Finish) {
+    if (step == Step::Save || step == Step::Reference || step == Step::Finish || c.meta.verify_restored) {
         HostBarrier(cmd);
     }
     s.bytes_copied.fetch_add(bytes, std::memory_order_relaxed);
@@ -7673,6 +7683,18 @@ void CompareLoop() {
         }
         Wait(c->value);
         if (c->aborted) {
+            if (c->meta.verify_restored && c->meta.tolerant && c->value) {
+                vmaInvalidateAllocation(instance->GetAllocator(),c->allocation,0,VK_WHOLE_SIZE);
+                const auto* base=static_cast<const u8*>(c->mapped);
+                for (const Saved& t:c->targets) if (!t.is_buffer) for (u32 k=0;k<t.plane_count;++k) {
+                    const auto& p=t.planes[k];
+                    const auto* r=base+p.offset;
+                    c->meta.tolerant(PlaneView{.meta=&c->meta,.view_id=t.view_id,.format=static_cast<u32>(t.format),
+                        .stencil=p.aspect==vk::ImageAspectFlagBits::eStencil,.width=t.width,.height=t.height,
+                        .layers=t.layers,.texel=p.texel,.ref=r,.native=r+c->half,.before=r+2*c->half,
+                        .exact_equal=std::memcmp(r,r+c->half,p.bytes)==0});
+                }
+            }
             std::scoped_lock lock{s.mutex};
             ++s.dropped[c->why != nullptr ? c->why : "aborted"];
         } else {
@@ -7952,7 +7974,11 @@ Check* Begin(std::span<const Target> targets, const Meta& meta, const char*& why
     }();
     const bool section = c->meta.control && (c->meta.view==0x6f003u || c->meta.view==0x6f004u ||
         (worker_omissions && (c->meta.view==0x6f001u || c->meta.view==0x6f002u)));
-    if (s.in_flight >= PendingMax + (section ? 2u : 0u)) {
+    // Bound first-use comparisons separately. PoolMax and the byte limit
+    // still apply to every image, including concurrent light views.
+    const bool priority = meta.verify_restored && meta.keep_reference && meta.tag &&
+                          (meta.view==0x6d000u || meta.view==0x6d001u);
+    if (s.in_flight >= PendingMax + (priority ? 4u : section ? 2u : 0u)) {
         lock.unlock();
         return skip("checks_in_flight");
     }

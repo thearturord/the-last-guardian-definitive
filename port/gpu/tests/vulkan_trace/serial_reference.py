@@ -30,7 +30,7 @@ def review(lines):
     results = []
     for light in (0, 1):
         refused, pending, diff, failed, cold = [], [], [], [], []
-        ordinary = controls = 0
+        ordinary = controls = restored = 0
         unscanned = []
         unknown = {}
         for key, r in sorted(calls.items()):
@@ -48,7 +48,11 @@ def review(lines):
                 unknown[r['reason']] = unknown.get(r['reason'],0) + kinds[0]
             if (r['compared'] == '1') != (r['reason'] == 'none'):
                 raise ValueError('inconsistent reference outcome')
-            if r['compared'] == '0':
+            recovery = (r.get('fallback') == '1' and r.get('observed') == '1'
+                        and r['control'] == '0' and r['reason'] == 'unplanned')
+            if r['compared'] == '1' and r.get('fallback','0') != '0':
+                raise ValueError('fallback credited as native')
+            if r['compared'] == '0' and not recovery:
                 if key in images:
                     raise ValueError('refused with depth')
                 refused.append([seq,r['reason']])
@@ -61,7 +65,11 @@ def review(lines):
             if (r['control'] != d['control'] or d['exact'] != str(int(pixels == 0))
                     or not 0 <= pixels <= 2048**2 or not 0 < int(d['active']) <= 2048**2):
                 raise ValueError(f'invalid depth {key}')
-            if r['control'] == '1':
+            if recovery:
+                restored += 1
+                if pixels:
+                    diff.append([seq,int(r['frame']),pixels])
+            elif r['control'] == '1':
                 controls += 1
                 if not pixels:
                     failed.append(seq)
@@ -75,7 +83,7 @@ def review(lines):
         status = ('FAIL' if failed or diff else 'OPEN' if not cold or not controls
                   or pending or refused or unscanned else 'PASS')
         results.append(dict(light=light,status=status,ordinary=ordinary,controls=controls,
-                            failed_controls=failed,cold=cold,differences=diff,
+                            restored=restored,failed_controls=failed,cold=cold,differences=diff,
                             pending=pending,refusals=refused,unknown_steps=unknown,unscanned=unscanned))
     return results
 

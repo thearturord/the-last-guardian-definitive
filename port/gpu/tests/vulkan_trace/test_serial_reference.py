@@ -30,6 +30,16 @@ class SerialTest(unittest.TestCase):
         self.rows[1]=self.rows[1].replace('exact=1 pixels=0','exact=0 pixels=1')
         self.assertEqual(review(self.rows)[0]['status'],'FAIL')
 
+    def test_unplanned(self):
+        self.rows[0]=self.rows[0].replace('compared=1 reason=none',
+            'fallback=1 observed=1 compared=0 reason=unplanned')
+        r=review(self.rows)[0]
+        self.assertEqual((r['status'],r['ordinary'],r['restored']),('OPEN',0,1))
+        self.rows[1]=self.rows[1].replace('exact=1 pixels=0','exact=0 pixels=2')
+        self.assertEqual(review(self.rows)[0]['status'],'FAIL')
+        with self.assertRaises(ValueError):
+            review([s.replace('observed=1','observed=0') for s in self.rows])
+
     def test_control(self):
         self.rows[3]=self.rows[3].replace('exact=0 pixels=1','exact=1 pixels=0')
         self.assertEqual(review(self.rows)[0]['status'],'FAIL')
