@@ -7932,10 +7932,15 @@ Check* Begin(std::span<const Target> targets, const Meta& meta, const char*& why
                                  .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     instance->ShareBuffer(bci);
     std::unique_lock lock{s.mutex};
-    // Two additional standalone omission images for the two distinct
-    // 48/1527 draws. Do not let ordinary checks consume their allowance.
+    // Two additional standalone omission images for the distinct 48/1527
+    // draws or the worker omissions from two simultaneous light views.
     // PoolMax and the byte budget still guard every allocation below.
-    const bool section = c->meta.control && (c->meta.view==0x6f003u || c->meta.view==0x6f004u);
+    static const bool worker_omissions = [] {
+        const char* mode = std::getenv("TLG_SHADOW_PACKED_PROBE");
+        return mode && std::strcmp(mode, "unlearned") == 0;
+    }();
+    const bool section = c->meta.control && (c->meta.view==0x6f003u || c->meta.view==0x6f004u ||
+        (worker_omissions && (c->meta.view==0x6f001u || c->meta.view==0x6f002u)));
     if (s.in_flight >= PendingMax + (section ? 2u : 0u)) {
         lock.unlock();
         return skip("checks_in_flight");
