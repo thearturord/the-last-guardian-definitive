@@ -87,7 +87,7 @@ struct Planned {
     u64 measure{};                       ///< with `probes` queries
     u32 probes{};
     std::vector<std::pair<u64, GroupFact>> groups; ///< as planned: their buffers change places until the pass comes
-    struct Note { u64 object{}, material{}; bool compared{}, posed{}; std::array<float, 16> clip_from_object{}; json place; std::optional<std::array<float, 40>> constants; u64 model{}; BufferFact vertices, indices, pieces; };
+    struct Note { Key instance{}; u64 object{}, material{}; bool compared{}, posed{}; std::array<float, 16> clip_from_object{}; json place; std::optional<std::array<float, 40>> constants; u64 model{}; BufferFact vertices, indices, pieces; };
     std::vector<Note> notes; ///< check mode: what NoteCheck compares
 };
 /// One frame's light view as the scene thread saw it
@@ -402,7 +402,7 @@ void KeepNotes(Planned& to, const ViewFacts& v, const shadow::live::Scene& scene
     };
     for (const Packet& p : drawing.packets) {
         const ObjectFact& o = v.objects[scene.ObjectOf(p.instance)];
-        Planned::Note n{.object = o.id, .material = p.alpha_texture.valid() ? scene.materials.at(p.material) : 0, .compared = o.group == 0, .posed = p.posed, .clip_from_object = p.clip_from_object, .place = place(o)};
+        Planned::Note n{.instance = p.instance, .object = o.id, .material = p.alpha_texture.valid() ? scene.materials.at(p.material) : 0, .compared = o.group == 0, .posed = p.posed, .clip_from_object = p.clip_from_object, .place = place(o)};
         if (const auto m = v.materials.find(n.material); m != v.materials.end()) n.constants = m->second.constants;
         if (o.group == 0) n.model = o.model, n.vertices = scene.buffers.at(p.vertex_buffer), n.indices = scene.buffers.at(p.index_buffer), n.pieces = p.packed_matrices.valid() ? scene.buffers.at(p.packed_matrices) : BufferFact{};
         to.notes.push_back(std::move(n));
@@ -852,15 +852,32 @@ std::string Submit(OwnState& s, const Input& in, const PassIn& pass, const PassV
         }
         if (a != plan->rest.commands.end()) plan->rest.commands.erase(a);
     }
-    if (pass.packed_probe && *pass.packed_probe && !pass.only_ours && !pass.leave_one_out &&
-        !plan->layer && rest && pass.check!=~u64{}) {
+    for (u32 slot=0; pass.packed_probe && slot<pass.probe_count; ++slot) {
+        if (!pass.packed_probe[slot] || pass.only_ours || pass.leave_one_out ||
+            plan->layer || !rest || pass.check==~u64{}) continue;
         // rope2: the one draw using the otherwise absent index buffer.
         // Never mutate the ordinary plan or issue its occlusion queries twice.
         auto side=std::make_unique<Planned>(*plan);
         auto& commands=side->rest.commands;
         std::erase_if(commands,[](const Command& c){return std::holds_alternative<cmd::Probe>(c);});
+        // The two moving sections share an index range. Use distinct instance
+        // keys within THIS plan and trace their game IDs, never a saved address.
+        std::vector<Key> targets;
+        for (const Command& c : commands) {
+            const auto* d=std::get_if<cmd::Draw>(&c);
+            if (d && d->first==48 && d->count==1527) targets.push_back(d->instance);
+        }
+        if (slot && (targets.size()<slot || targets.size()>2)) continue;
+        if (slot) {
+            const auto note=std::find_if(plan->notes.begin(),plan->notes.end(),
+                [&](const auto& n){ return n.instance==targets[slot-1]; });
+            if (note==plan->notes.end()) continue;
+            std::fprintf(stderr,"section-object seq=%llu slot=%u object=%llx box=%s\n",
+                (unsigned long long)pass.check,slot,(unsigned long long)note->object,note->place.dump().c_str());
+        }
         const auto removed=std::erase_if(commands,[&](const Command& c){
             const auto* d=std::get_if<cmd::Draw>(&c);
+            if (slot) return d && d->first==48 && d->count==1527 && d->instance==targets[slot-1];
             return d && d->count==pass.probe_indices && d->first==0;
         });
         if (removed==1 && std::any_of(commands.begin(),commands.end(),[](const Command& c){
@@ -883,7 +900,7 @@ std::string Submit(OwnState& s, const Input& in, const PassIn& pass, const PassV
             test->native=1;
             test->plan=std::move(side);
             VStream::Enqueue(std::move(test));
-            VStream::Outcheck::Finish(std::exchange(*pass.packed_probe,nullptr));
+            VStream::Outcheck::Finish(std::exchange(pass.packed_probe[slot],nullptr));
         }
     }
     drawn.draws = plan->rest.draws, drawn.triangles = plan->rest.triangles;
