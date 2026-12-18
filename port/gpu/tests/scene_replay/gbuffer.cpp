@@ -386,11 +386,22 @@ void Read(const dataset::Set& set, replay::Mapped& memory, std::map<u64, Reading
             } else {
                 r.same_clusters = ReadRings(r.lean.clusters, r.rings);
                 ReadAtPass(r.facts), r.samplers = ReadSamplers(line["rd"]), r.whole = true;
-                Facts again = r.facts;
-                again.surfaces.clear(), again.models.clear(), ReadAtBatches(line["frame_view"], again);
-                r.later = std::move(again.surfaces);
             }
         });
+        if (!no && it->second.second == 2) {
+            // Diagnostics only. An unavailable *later* version cannot explain
+            // any difference. VersionsOfTheGame still rejects every differing
+            // constant that lacks a byte-exact late match. Keep the published
+            // read and all seven picture checks mandatory.
+            for (const auto& entry : r.facts.surfaces) {
+                SurfaceFact late;
+                const auto absent = memory.Guarded([&] { late = Core::GeometryLive::ReadSurfaceNow(entry.first); });
+                if (absent) {
+                    std::printf("frame %llu optional late material %s unavailable at %s\n",
+                                static_cast<unsigned long long>(it->second.first->Number()), Hex(entry.first).c_str(), Hex(*absent).c_str());
+                } else r.later.emplace(entry.first, std::move(late));
+            }
+        }
         if (it->second.second == 1 && g_bench != 0) { // --bench N: the live reading alone, warm
             using namespace Core::GeometryLive;
             Facts f;
@@ -430,7 +441,7 @@ void Read(const dataset::Set& set, replay::Mapped& memory, std::map<u64, Reading
                 if (lost) r.unfiled += " " + Hex(list);
             }
         }
-        if (no) r.missing = "moment " + std::to_string(it->second.second) + " wanted " + Hex(*no);
+        if (no) r.missing = "moment " + std::to_string(it->second.second) + (r.whole ? " late materials wanted " : " wanted ") + Hex(*no);
     }
 }
 } // namespace

@@ -104,6 +104,7 @@ void BeforeColour(u64 rd, u64, u64 env_texture, bool velocity) {
     line["rd"] = rd, line["env_texture"] = env_texture, line["velocity"] = velocity, line["ctx"] = R<u64>(rd + 0x2d8);
     Open(g_drawing->colour);
 }
+void MaskBoundary(u64 view, u64 attachment, bool before) { Recorder::Instance().MaskBoundary(view, attachment, before); }
 void After(u64 rd, u64) {
     Core::SceneCapture::t_draws = nullptr;
     if (g_drawing == nullptr) return;

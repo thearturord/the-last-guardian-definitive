@@ -240,7 +240,7 @@ struct Recorder::State {
     std::vector<u64> tapped_whole;       ///< (m) programs
     u64 whole{}, whole_missing{};        ///< (m)
     std::map<u64, u64> came;             ///< (m) every program ever asked for whole -> its dispatches that came by meanwhile, kept or not
-    struct Lit { std::optional<u64> number; bool seen_to_the_end{}; std::map<u64, u64> came; };
+    struct Lit { std::optional<u64> number; bool seen_to_the_end{}; std::map<u64, u64> came; std::shared_ptr<Frame> mask; };
     std::vector<Lit> lit;                ///< (m) the same frame by frame (FrameLit); what came by in front of the first or between two bursts is in `came` only
     bool in_frame{}, no_more_whole{}, end_wanted{}; ///< (m) the last of `lit` is the current frame; TapWhole({}) was called; End was, and waits for that frame
     std::atomic<u64> tap_bytes{0};       ///< in copies on their way
@@ -418,6 +418,32 @@ void Recorder::TapWhole(std::span<const u64> programs) {
     s_->tapped_whole.assign(programs.begin(), programs.end());
     for (const u64 p : programs) s_->came.try_emplace(p);
     g_tapping.store(!(s_->tapped.empty() && s_->tapped_whole.empty()) && s_->frames != nullptr && !s_->ending, std::memory_order_release);
+}
+// Pair both S11 snapshots with the active camera frame. The writer drains
+// the ordered copies before Close serializes the frame index.
+void Recorder::MaskBoundary(u64 view, u64 attachment, bool before) {
+    if (!WholeOn()) return;
+    std::shared_ptr<Frame> shot;
+    {
+        const std::scoped_lock lock{s_->m};
+        if (!s_->in_frame || s_->ending || !s_->lit.back().number) return;
+        auto& current = s_->lit.back();
+        if (!current.mask) {
+            current.mask = std::make_shared<Frame>();
+            current.mask->line = {{"n", *current.number}, {"view", view}};
+        }
+        shot = current.mask;
+        const char* key = before ? "depth_view" : "mask_view";
+        if (!attachment || shot->line.contains(key) || shot->line["view"] != view ||
+            (!before && !shot->line.contains("depth_view"))) {
+            shot->line["error"] = "missing, duplicate or unpaired S11";
+            return;
+        }
+        shot->line[key] = attachment;
+    }
+    const std::array<u64, 1> targets{attachment};
+    const auto why = Snapshot(shot, before ? "depth" : "mask", targets);
+    if (!why.empty()) shot->line["error"] = why;
 }
 void Recorder::FrameLit(std::optional<u64> number) {
     if (!WholeOn()) return;
@@ -675,6 +701,10 @@ void Recorder::State::Close() {
         json in = json::object();
         for (const auto& [program, n] : f.came) in[fmt::format("{:016x}", program)] = n;
         by_frame.push_back({{"n", f.number ? json(*f.number) : json()}, {"seen_to_the_end", f.seen_to_the_end}, {"came_by", std::move(in)}});
+        if (f.mask) {
+            by_frame.back()["s11"] = f.mask->line;
+            by_frame.back()["s11"]["snapshots"] = f.mask->snapshots;
+        }
     }
     j["whole_frames"] = std::move(by_frame);
     j["dispatches"] = {{"kept", taps}, {"left_out", taps_left}, {"whole", whole}, {"whole_missing_something", whole_missing}};

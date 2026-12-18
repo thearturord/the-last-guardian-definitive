@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <cmath>
 
 namespace lighting {
 namespace {
@@ -54,7 +55,7 @@ Result<Mask> Plan(const MaskFacts& f) {
     if (f.target.width != f.width || f.target.height != f.height || f.depth.width != f.width || f.depth.height != f.height) return no("a mask or a depth of another size than the picture");
     if (f.cascades) return no("the sun's shadow in the light mask");
     if (f.count > MaskLights) return no("more shadowed lights than the mask has components");
-    Mask m{.stamp = f.stamp, .width = f.width, .height = f.height, .depth = f.depth, .target = f.target, .camera = f.camera, .volumes = f.volumes, .sampler = f.sampler};
+    Mask m{.stamp = f.stamp, .width = f.width, .height = f.height, .depth = f.depth, .target = f.target, .camera = f.camera, .sampler = f.sampler};
     if (f.count == 0) return m; // (cleared, and that is all)
     if (f.programs != MaskPrograms) return no("other programs of the light mask");
     if (f.states[0] != Volume || f.states[1] != Strip || f.raster != std::array<u32, 4>{3, 1, 0, 1}) return no("another depth, stencil or raster state of the light mask");
@@ -69,7 +70,26 @@ Result<Mask> Plan(const MaskFacts& f) {
         if (s.write_mask != 1u << s.slot) return no("a shadowed light that writes another component than its own");
         if (s.shadow.texture == 0 || s.shadow.view == 0) return Refusal{Code::MissingProducer, {}, "a shadowed light without a shadow map"};
         if (s.shadow.width != f.shadow_size || s.shadow.height != f.shadow_size) return no("a shadow map of another size than the engine says");
-        if (f.volumes.address == 0 || (u64{s.first} + 36) * 16 > f.volumes.bytes) return Refusal{Code::RangeOutOfLease, {}, "a light's volume lies outside its buffer"};
+        // Unproject the eight corners of the light's clip box. A shared upload may have
+        // a different view order by the time the scene snapshot is read.
+        std::array<std::array<float, 4>, 8> corners{};
+        const auto& t = s.clip_to_world;
+        for (u32 j = 0; j < corners.size(); ++j) {
+            const float x = j & 1 ? 1.f : -1.f, y = j & 2 ? 1.f : -1.f, z = j & 4 ? 1.f : 0.f;
+            auto& p = corners[j];
+            for (u32 a = 0; a < 4; ++a) p[a] = ((x * t[a] + y * t[4+a]) + z * t[8+a]) + t[12+a];
+            if (!std::isfinite(p[3]) || p[3] <= 0.f) return no("invalid light volume W");
+            const float scale = 1.f / p[3];
+            for (u32 a = 0; a < 3; ++a) {
+                p[a] *= scale;
+                if (!std::isfinite(p[a])) return no("invalid light volume coordinate");
+            }
+            p[3] = 1.f;
+        }
+        constexpr u8 faces[36] = {0,1,2, 1,3,2, 6,5,4, 7,5,6, 5,3,1, 3,5,7,
+                                  6,4,0, 6,0,2, 5,1,0, 0,4,5, 3,7,6, 6,2,3};
+        auto& volume = m.volumes.emplace_back();
+        for (u32 j = 0; j < volume.size(); ++j) volume[j] = corners[faces[j]];
         m.spots.push_back(s), m.constants.push_back(ConstantsOf(s, f.camera_world, f.camera_unprojected, f.shadow_size));
     }
     return m;
@@ -78,20 +98,17 @@ std::vector<u8> BlockOf(const Mask& plan) {
     std::vector<u8> b(MaskBlock);
     for (std::size_t i = 0; i < plan.constants.size(); ++i) std::memcpy(&b[i * SpotStride], plan.constants[i].data(), sizeof(SpotConstants));
     std::memcpy(&b[Corners], Corner.data(), sizeof Corner);
+    for (std::size_t i = 0; i < plan.volumes.size(); ++i)
+        std::memcpy(&b[VolumeStart + i * 36 * 16], plan.volumes[i].data(), 36 * 16);
     return b;
 }
 Result<MaskNames> Import(const Mask& plan, Imports& imports, ResourceTable& table, const Imports::Content& target, const std::function<Imports::Content(MaskImage, u32)>& image, const std::function<Imports::Content(MaskBuffer)>& buffer) {
     MaskNames n;
     n.target = imports.Put(table, StorageOf(plan.target), target);
     if (plan.spots.empty()) return n;
-    for (const BufferFact* f : {&plan.camera, &plan.volumes}) if (f->address < f->base || f->address + f->bytes > f->base + f->whole) return Refusal{Code::RangeOutOfLease, {}, "the light mask's buffers reach out of their storage"};
+    for (const BufferFact* f : {&plan.camera}) if (f->address < f->base || f->address + f->bytes > f->base + f->whole) return Refusal{Code::RangeOutOfLease, {}, "the light mask's buffers reach out of their storage"};
     n.depth = imports.Put(table, StorageOf(plan.depth), image(MaskImage::Depth, 0));
     n.camera = imports.Put(table, StorageOf(plan.camera), buffer(MaskBuffer::Camera)), n.camera_part = {plan.camera.address - plan.camera.base, plan.camera.address - plan.camera.base + plan.camera.bytes};
-    n.volumes = imports.Put(table, StorageOf(plan.volumes), buffer(MaskBuffer::Volumes));
-    u32 from = ~0u, to = 0;
-    for (const SpotFact& s : plan.spots) from = std::min(from, s.first), to = std::max(to, s.first + 36);
-    const u64 at = plan.volumes.address - plan.volumes.base;
-    n.volumes_part = {at + u64{from} * 16, at + u64{to} * 16};
     n.block = imports.Own(table, 0x100, MaskBlock);
     for (u32 i = 0; i < plan.spots.size(); ++i) n.shadows.push_back(imports.Put(table, StorageOf(plan.spots[i].shadow), image(MaskImage::Shadow, i)));
     return n;
@@ -102,7 +119,6 @@ PassDecl Declare(const Mask& plan, const MaskNames& n) {
     if (plan.spots.empty()) return d;
     d.uses.push_back({.resource = n.depth, .stage = Stage::DepthTarget, .write = true, .keeps = true, .also = Work(Stage::Pixel, false)}); // (its stencil counts while its depth is looked at)
     d.uses.push_back({n.camera, Stage::Vertex, false, n.camera_part});
-    d.uses.push_back({n.volumes, Stage::Vertex, false, n.volumes_part});
     d.uses.push_back({n.block, Stage::Vertex, false, {Corners, MaskBlock}});
     d.uses.push_back({n.block, Stage::Pixel, false, {0, Corners}});
     for (std::size_t i = 0; i < n.shadows.size(); ++i) if (std::find(n.shadows.begin(), n.shadows.begin() + static_cast<std::ptrdiff_t>(i), n.shadows[i]) == n.shadows.begin() + static_cast<std::ptrdiff_t>(i)) d.uses.push_back({n.shadows[i], Stage::Pixel, false});

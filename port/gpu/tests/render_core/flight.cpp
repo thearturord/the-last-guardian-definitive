@@ -312,6 +312,27 @@ void Rules() {
     const auto id = f.Hold(p, table(1, 5, 1, 1), f.Mark());
     const auto now = [&](const ResourceTable& x) { const auto r = f.Stale(id, x); return r ? r->code : Code::None; };
     Check(now(table(1, 5, 1, 1)) == Code::None, "nothing changed");
+    {
+        auto altered = table(1, 5, 1, 1);
+        auto out = *altered.Find(t);
+        out.lease = std::make_shared<Backing>(Backing{101, 128, 1024, 1});
+        altered.Set(out);
+        Check(now(altered) == Code::Stale, "output moved inside the allocation without a generation change");
+        out.lease = std::make_shared<Backing>(Backing{101, 0, 512, 1});
+        altered.Set(out);
+        Check(now(altered) == Code::Stale, "output shrank at the same address");
+        out.lease = lease(101, 1);
+        out.image = true;
+        out.width = 32;
+        altered.Set(out);
+        Check(now(altered) == Code::Stale, "same backing reused for a different target");
+        Flights writers;
+        auto first = writers.Claim(1, 128, 256);
+        Check(first && !writers.Claim(1, 255, 257) && !writers.Claim(1, 0, 1024, Flights::For::Giving),
+              "in-place write excludes other writers and retirement");
+        Check(writers.Claim(1, 256, 400) && writers.Claim(2, 128, 256), "adjacent and independent writes");
+        Check(!writers.Claim(1, 0, 0) && !writers.Claim(1, 500, 300), "empty and reversed claims refused");
+    }
     Check(now(table(1, 6, 2, 1)) == Code::None, "renamed: the old version is held");
     Check(now(table(1, 0, 0, 1, false)) == Code::None, "deleted: the old version is held");
     Check(now(table(1, 6, 1, 1)) == Code::Stale && code(f.Reserve(id, table(1, 6, 1, 1))) == Code::Stale, "written in place: plan again");

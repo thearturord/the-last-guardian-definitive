@@ -76,7 +76,7 @@ bool MaskGpu::Resolves(const Mask& plan, const MaskBindings& b, std::string& why
     if (!volume_) return no("its pipelines");
     if (!b.stencil || !b.depth) return no("the depth");
     if (!b.sampler) return no("the sampler");
-    if (!b.camera.buffer || b.camera.bytes < plan.camera.bytes || !b.volumes.buffer || b.volumes.bytes < plan.volumes.bytes || !b.block.buffer || b.block.bytes < MaskBlock) return no("a buffer");
+    if (!b.camera.buffer || b.camera.bytes < plan.camera.bytes || plan.volumes.size() != plan.spots.size() || !b.block.buffer || b.block.bytes < MaskBlock) return no("a buffer");
     if (b.shadows.size() != plan.spots.size()) return no("a shadow map");
     for (const vk::ImageView s : b.shadows) if (!s) return no("a shadow map");
     return true;
@@ -102,8 +102,8 @@ void MaskGpu::Encode(vk::CommandBuffer cb, const Mask& plan, const MaskBindings&
         cb.bindPipeline(vk::PipelineBindPoint::eGraphics, volume_);
         cb.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, volume_layout_, 0, volume);
         cb.pushConstants(volume_layout_, Both, 0, sizeof Push, Push.data());
-        cb.bindVertexBuffers(0, b.volumes.buffer, b.volumes.offset);
-        cb.draw(36, 1, s.first, 0);
+        cb.bindVertexBuffers(0, b.block.buffer, b.block.offset + VolumeStart);
+        cb.draw(36, 1, static_cast<u32>(36 * i), 0);
         const vk::DescriptorImageInfo picture{{}, b.depth, General}, shadow{{}, b.shadows[i], General}, compares{b.sampler, {}, vk::ImageLayout::eUndefined};
         const std::array<vk::WriteDescriptorSet, 4> strip{{{.dstBinding = 0, .descriptorCount = 1, .descriptorType = T::eStorageBuffer, .pBufferInfo = &constants}, {.dstBinding = 1, .descriptorCount = 1, .descriptorType = T::eSampledImage, .pImageInfo = &picture},
                                                            {.dstBinding = 2, .descriptorCount = 1, .descriptorType = T::eSampledImage, .pImageInfo = &shadow}, {.dstBinding = 3, .descriptorCount = 1, .descriptorType = T::eSampler, .pImageInfo = &compares}}};

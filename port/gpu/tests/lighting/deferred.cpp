@@ -13,6 +13,7 @@
 #include <functional>
 #include <memory>
 #include <set>
+#include <tuple>
 #include "render_core/flights.h"
 #include "lighting/gpu.h"
 #include "render_gpu/plan_barriers.h"
@@ -22,12 +23,18 @@
 #include "shots.h"
 using namespace lighting;
 namespace {
+#include "access_check.h"
 /// 1. Everything our plan says against everything the game did
 struct Agreed { u64 images{}, buffers{}, groups{}, samplers{}, words{}, constants{}, constants_later{}, tile_constants{}, tile_constants_later{}, unrecorded{}; };
 void Compare(const Set& set, const Shot& f, const Deferred& plan, Agreed& a) {
     const std::string where = "frame " + std::to_string(f.n) + " ";
-    std::vector<const dataset::Dispatch*> its{f.cull};
+    std::vector<const dataset::Dispatch*> its;
+    if (f.clear) its.push_back(f.clear);
+    its.push_back(f.cull);
+    if (f.populate) its.push_back(f.populate);
+    if (connected::Directory() && (!f.clear || !f.populate)) Fail(where + "missing tile stage");
     its.insert(its.end(), f.game.begin(), f.game.end());
+    for (std::size_t j=1; j<its.size(); ++j) if (its[j-1]->order >= its[j]->order) Fail(where + "dispatch order");
     std::size_t next = 0;
     for (const Pass& p : plan.passes) {
         const std::string at = where + p.program->name + ": ";
@@ -118,11 +125,15 @@ struct Outcome {
 };
 constexpr Buffer TileMade[] = {Buffer::Arguments, Buffer::TileLists, Buffer::TileDepths, Buffer::TileLights, Buffer::TileProbes, Buffer::TileMarks};
 constexpr u8 Poison = 0x01; ///< the rubbish that stands where nobody has written: as a count it is 257 and no more (0xcd.. lost the device: every texel went through 52,685 lights)
-enum Producer : int { Uploads, GBuffer, MaskPass, Before, Tiles, Producers, Nobody = -1 }; ///< who makes what we take, in the frame's order
-constexpr const char* ProducerNames[] = {"the CPU's uploads (recorded)", "G-buffer and depth (recorded)", "light mask (recorded)", "the frame before and the sky (recorded)", "tile passes (recorded)"};
+enum Producer : int { Uploads, GBuffer, MaskPass, Before, LaterDraws, Tiles, Producers, Nobody = -1 }; ///< who makes what we take, in the frame's order
+constexpr const char* ProducerNames[] = {"the CPU's uploads (recorded)", "G-buffer and depth (recorded)", "light mask (recorded)", "pre-lighting overlay and prior scene colour (import)", "later depth and material draws (import)", "tile passes (recorded)"};
 Producer MadeBy(Image i) {
     switch (i) {
-    case Image::Depth: case Image::DepthDrawn: case Image::Surface0: case Image::Surface1: case Image::Surface2: case Image::Surface3: return GBuffer;
+    case Image::Depth: case Image::Surface1: return GBuffer;
+    // The full-screen pass has colour writes enabled on both targets. The
+    // recorded Surface0 survives here, but the live graph must wait for it.
+    case Image::Surface0: return Before;
+    case Image::DepthDrawn: case Image::Surface2: case Image::Surface3: return LaterDraws;
     case Image::Mask: return MaskPass;
     case Image::SceneColour: return Before;
     default: return Nobody; // (the level's)
@@ -182,6 +193,12 @@ public:
         render::Carried carried;
         render::Flights flights;
         std::vector<render::Flights::Going> going;
+        std::vector<render::Backing> checked;
+        const auto try_claim = [&](const render::Backing& b, render::Flights::For mode, bool allow) {
+            const bool got = flights.Claim(b.allocation, b.base, b.base+b.bytes, mode).has_value();
+            if (got != allow) Fail("lease check on allocation " + std::to_string(b.allocation));
+            ++lease_checks;
+        };
         std::map<u64, u64> stood; ///< a texture's contents in the frame before
         std::array<u64, Buffers> stood_buffers{};
         for (std::size_t k = 0; k < q.count; ++k) {
@@ -206,14 +223,25 @@ public:
                 if (x == nullptr) return {};
                 const bool zero = static_cast<int>(At(i)) == q.image, given = i == Image::SceneColour && q.colour != nullptr;
                 const Producer by = MadeBy(i);
-                const u64 token = Token((*x)["before"].get<std::string>() + (zero ? "zeros" : given ? "given" : ""));
+                u64 token = Token((*x)["before"].get<std::string>() + (zero ? "zeros" : given ? "given" : ""));
                 u64& was = stood[(*x)["texture"]];
                 if (by == Nobody) {
                     if (was != 0 && was != token) Fail("frame " + std::to_string(f.n) + ": " + NameOf(i) + " is not what it was, and nobody is known to write it");
                     return was = token, render::Imports::Content{.token = token};
                 }
                 auto bytes = given ? *q.colour : set_.Bytes(Set::Of((*x)["before"]));
+                // Only unchanged producer roles can come straight from the private replay.
+                // Later draws own the other material surfaces and the modified depth.
+                if (connected::Directory()) {
+                    const char* role = i==Image::Mask ? "mask" : i==Image::Depth ? "depth" :
+                                       i==Image::Surface0 || i==Image::Surface1 ? "surface" : nullptr;
+                    // The early depth copy has a different identity. Its source is
+                    // the geometry target before the intervening stencil writes.
+                    const Image source = i == Image::Depth ? Image::DepthDrawn : i;
+                    if (role) bytes = connected::Read(f.n, role, f.facts.images[At(source)].texture, bytes.size());
+                }
                 if (zero) std::fill(bytes.begin(), bytes.end(), u8{0});
+                if (connected::Directory()) token = Token(std::string{bytes.begin(), bytes.end()});
                 images[i] = {by, std::move(bytes), x};
                 return was = token, render::Imports::Content{.token = token, .pending = true, .writer = static_cast<u32>(by) + 1};
             };
@@ -273,6 +301,21 @@ public:
             // our passes, and the looks
             m.own.assign(Producers, -1);
             auto ours = Declare(m.plan, names);
+            if (q.reach==Reach::Tiles && q.looks && !q.rehearse && !q.change && !q.behind &&
+                q.buffer<0 && q.image<0 && f.clear && f.populate) {
+                if (ours.size()!=6) Fail("unexpected tile and lighting pass count");
+                for (std::size_t j=0; j<std::min<std::size_t>(6,ours.size()); ++j) {
+                    const auto actual=access_check::Observed(f,j);
+                    if (access_check::Declared(ours[j],table)!=actual)
+                        Fail("frame "+std::to_string(f.n)+" declared ranges vs capture: "+ours[j].name);
+                    for (auto& use : ours[j].uses) {
+                        ++accesses;
+                        use.write=!use.write;
+                        if (access_check::Declared(ours[j],table)==actual) Fail("a reversed access slipped through");
+                        use.write=!use.write;
+                    }
+                }
+            }
             const auto look = [&](std::vector<CopyOut> what, const std::vector<render::Key>& keys) {
                 render::PassDecl d{.name = "a look"};
                 for (const auto& key : keys) d.uses.push_back({key, render::Stage::Copy, false});
@@ -318,7 +361,19 @@ public:
             barriers = 0;
             for (const auto& s : m.planned.steps) if (const int p = m.own[s.pass]; p >= 0) barriers += static_cast<u32>(s.before.size());
             // the frame holds its storage from here to the end of its work on the device
-            auto reserved = flights.Reserve(flights.Hold(m.decls, table, mark), table);
+            const auto held = flights.Hold(m.decls, table, mark);
+            if (q.looks && !q.rehearse) {
+                std::set<render::Key> seen;
+                for (const auto& pass : m.decls) for (const auto& use : pass.uses) {
+                    if (!seen.insert(use.resource).second) continue;
+                    const auto* r = table.Find(use.resource);
+                    if (!r || !r->lease || !r->lease->bytes) { Fail("declared use without a lease"); continue; }
+                    checked.push_back(*r->lease);
+                    try_claim(checked.back(), render::Flights::For::Giving, false);
+                    ++(r->image ? lease_images : lease_buffers);
+                }
+            }
+            auto reserved = flights.Reserve(held, table);
             if (!render::ok(reserved)) return refusal = "the lifetime of its storage: " + std::get<render::Refusal>(reserved).detail, std::vector<Outcome>{};
             going.push_back(std::move(std::get<render::Flights::Going>(reserved)));
         }
@@ -366,7 +421,16 @@ public:
             for (const Made& m : made) for (const Image i : {Image::SceneColour, Image::Depth}) ++claims, refused_claims += !flights.Claim(1ull << 63 | m.plan.images[At(i)].texture, 0, 1);
         };
         if (q.rehearse) c_.d.Rehearse(all); else c_.d.Run(all);
-        going.clear(), flights.Reached(render::Lane::Graphics, q.count);
+        going.clear();
+        // Device completion alone cannot retire a version until the owning
+        // queue reports it. Check every declared allocation on both sides.
+        for (const bool done : {false,true}) {
+            if (done) flights.Reached(render::Lane::Graphics, q.count);
+            for (const auto& b : checked) {
+                try_claim(b, render::Flights::For::Writing, done);
+                try_claim(b, render::Flights::For::Giving, done);
+            }
+        }
         for (const Made& m : made) ++done_claims, granted_claims += flights.Claim(render::ResourceNames::Memory, m.plan.buffers[At(Buffer::Lights)].address, m.plan.buffers[At(Buffer::Lights)].address + 16).has_value();
         steps = 0;
         for (const Made& m : made) steps += m.planned.steps.size();
@@ -383,6 +447,17 @@ public:
     static constexpr int Own = Producers;
     /// A buffer's contents as the frame's lighting or tile passes found them (of what the cull writes: as it left them)
     [[nodiscard]] std::vector<u8> Contents(const Shot& f, Buffer b) const {
+        // Freeze both blocks when reading the published scene. Only the
+        // independent comparison above may consult their dispatch readbacks.
+        if (connected::Directory()) {
+            if (b == Buffer::ViewConstants) return f.view_constants;
+            if (b == Buffer::LightConstants) return f.light_constants;
+        }
+        if (f.populate && (b == Buffer::MoreProbes || b == Buffer::TileMarks)) {
+            const auto* p = Find(0x63375a84);
+            for (std::size_t i=0; i<p->buffers.size(); ++i)
+                if (p->buffers[i] == b) return set_.Bytes(f.populate->bindings.at(i).piece);
+        }
         if (b == Buffer::MoreProbes) return std::vector<u8>(f.facts.buffers[At(b)].bytes, more_probes); // NOT RECORDED: made up. They may only reach the marks, which are held against nothing (main)
         if (b == Buffer::Arguments) return set_.Bytes(f.cull->bindings[0].piece);
         for (const auto* d : f.game) if (const auto p = Find(static_cast<u32>(std::stoull(d->program, nullptr, 16)))) for (std::size_t i = 0; i < p->buffers.size(); ++i) if (p->buffers[i] == b) return set_.Bytes(d->bindings[i].piece);
@@ -404,6 +479,8 @@ public:
     std::size_t left_out{};
     std::size_t owners{}, places{}, memories{}, overlapping{}, resources{}, steps{};
     u64 claims{}, refused_claims{}, done_claims{}, granted_claims{};
+    u64 accesses{};
+    u64 lease_buffers{}, lease_images{}, lease_checks{};
     std::map<Buffer, u64> uploads;
     std::string refusal;
 
@@ -463,6 +540,10 @@ int main(int argc, char** argv) {
     std::printf("%s the engine's objects against the game's bindings, %zu frames: %" PRIu64 " images with texture and size, %" PRIu64 " buffers inside theirs, %" PRIu64 " group counts, %" PRIu64 " samplers, %" PRIu64 " descriptor words the same; constants: %" PRIu64 " final by then, %" PRIu64 " written later; the tile passes': %" PRIu64 " and %" PRIu64 "; passes the recording names but does not hold: %" PRIu64 "\n",
                 bad == 0 ? "ok  " : "FAIL", n, agreed.images, agreed.buffers, agreed.groups, agreed.samplers, agreed.words, agreed.constants, agreed.constants_later, agreed.tile_constants, agreed.tile_constants_later, agreed.unrecorded);
     if (bad != 0) return std::puts("FAIL deferred lighting: the plan is not the game's"), 1;
+    if (connected::Directory() && (agreed.constants != 6*n || agreed.constants_later ||
+                                   agreed.tile_constants != 2*n || agreed.tile_constants_later ||
+                                   agreed.unrecorded))
+        return std::puts("FAIL missing or changed constants between publication and dispatch"), 1;
     // bursts: frames that follow each other without a gap. The texture that is left is found again in the next one
     std::vector<std::pair<std::size_t, std::size_t>> bursts;
     const std::size_t a_burst = set.about.value("frames_a_burst", 1u);
@@ -475,8 +556,46 @@ int main(int argc, char** argv) {
     dataset::Again again(set, content, 64, false);
     World ours(set, content, again, frames, plans);
     if (ours.programs != 6) Fail("the recording holds " + std::to_string(ours.programs) + " modules of our six programs");
-    const auto picture = [&](std::size_t i, std::size_t k) { return set.Bytes(Set::Of(Colour(*frames[i].game[k])["after"])); };
+    const auto recorded = [&](std::size_t i, std::size_t k) { return set.Bytes(Set::Of(Colour(*frames[i].game[k])["after"])); };
     const auto differing = [&](const std::vector<u8>& x, const std::vector<u8>& y) { u64 d = x.size() != y.size(); for (std::size_t b = 0; b < std::min(x.size(), y.size()); b += Texel) d += std::memcmp(&x[b], &y[b], Texel) != 0; return d; };
+    // Independent counterfactual. Run the captured dispatches with their original
+    // descriptors, arguments and lists. Only the two verified surface exports may
+    // differ. Never accept a change to the mask, depth, or original replay here.
+    std::vector<std::array<std::vector<u8>, 3>> reference(n);
+    if (connected::Directory()) {
+        u64 changed[2]{}, raw[3]{};
+        for (std::size_t i = 0; i < n; ++i) {
+            const Shot& f = frames[i];
+            dataset::Change incoming;
+            std::set<u64> seen;
+            for (std::size_t k = 0; k < 3; ++k) {
+                const auto& d = *f.game[k];
+                const auto colour = Colour(d).at("texture").get<u64>();
+                const auto actual = recorded(i,k);
+                const auto clean = again.Run(d);
+                if (!clean.refused.empty() || !clean.left.contains(colour) || clean.left.at(colour) != actual)
+                    return std::puts("FAIL recorded dispatch on its original inputs"), 1;
+                for (const auto& x : d.whole["images"]) {
+                    const u64 id = x.at("texture");
+                    if (id == f.facts.images[At(Image::Surface0)].texture || id == f.facts.images[At(Image::Surface1)].texture) {
+                        auto original = set.Bytes(Set::Of(x.at("before")));
+                        auto bytes = connected::Read(f.n, "surface", id, original.size());
+                        if (seen.insert(id).second) changed[id == f.facts.images[At(Image::Surface0)].texture ? 0 : 1] += bytes != original;
+                        incoming.textures[id] = std::move(bytes);
+                    }
+                }
+                const auto other = again.Run(d, incoming);
+                if (!other.refused.empty() || !other.left.contains(colour)) return std::puts("FAIL surface substitution refused"), 1;
+                reference[i][k] = other.left.at(colour);
+                raw[k] += differing(reference[i][k], actual);
+                incoming.textures[colour] = reference[i][k];
+            }
+            if (seen.size()!=2) return std::puts("FAIL missing geometry inputs"), 1;
+        }
+        std::printf("Recorded commands with only native geometry surfaces changed (%zu and %zu frames): raw differences %zu, %zu, %zu pixels\n",
+            std::size_t(changed[0]),std::size_t(changed[1]),std::size_t(raw[0]),std::size_t(raw[1]),std::size_t(raw[2]));
+    }
+    const auto picture = [&](std::size_t i, std::size_t k) { return connected::Directory() ? reference[i][k] : recorded(i,k); };
     // what the tile passes left against what the game's lighting found. Unsaid words: never written by us since the rubbish the stretch began with, and the game's are from earlier frames
     struct { u64 args{}, lists{}, reordered{}, tails{}, depths{}, words{}, unsaid{}, differ{}; } tiles;
     const auto judge = [&](std::size_t i, const Outcome& left, bool count) {
@@ -537,12 +656,18 @@ int main(int argc, char** argv) {
     std::printf("storage: %zu buffers in %zu places of %zu stretches of memory, %zu pairs of them overlap over the recording; %zu resources a burst; uploads:", ours.owners, ours.places, ours.memories, ours.overlapping, ours.resources);
     for (const auto& [b, times] : ours.uploads) std::printf(" %s %" PRIu64 "x", NameOf(b), times);
     std::printf("\nlifetime: %" PRIu64 " of %" PRIu64 " writers refused while the frames were on their way, %" PRIu64 " of %" PRIu64 " let in behind them\n", ours.refused_claims, ours.claims, ours.granted_claims, ours.done_claims);
+    std::printf("lease tests: %zu buffer and %zu image uses, %zu checks\n", std::size_t(ours.lease_buffers), std::size_t(ours.lease_images), std::size_t(ours.lease_checks));
+    std::printf("dispatch ranges checked against capture and reversed individually: %zu\n",std::size_t(ours.accesses));
+    if (connected::Directory() && !ours.accesses) Fail("no declared ranges checked");
+    if (!ours.lease_buffers || !ours.lease_images || ours.lease_checks != 5*(ours.lease_buffers+ours.lease_images)) Fail("incomplete lease checks");
     if (ours.refused_claims != ours.claims || ours.granted_claims != ours.done_claims || ours.claims == 0) Fail("the lifetime contract");
+    if (!frames.front().populate) {
     ours.more_probes = 0x3f; // (the made-up table otherwise: many small probes in front of the camera instead of none)
     const auto otherwise = ours.Run({.count = 2, .looks = true});
     if (otherwise.size() != 2 || judge(0, otherwise[0], false) + judge(1, otherwise[1], false) != 0 || otherwise[1].colours.back() != picture(1, 2)) Fail("the table nobody recorded reaches what is compared");
     else std::puts("missing in the recording: the second table of probes. Made up two ways, it changes nothing of the above");
     ours.more_probes = 0;
+    }
     if (bad != 0) return std::puts("FAIL deferred lighting: not the game's picture"), std::fflush(stdout), std::_Exit(1), 1;
     if (content.d.validation != 0) Fail(std::to_string(content.d.validation) + " messages of the validation layer");
 

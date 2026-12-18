@@ -84,7 +84,15 @@ public:
     static constexpr std::size_t Remembered = 4096; ///< claims that are over. A plan from facts older than the oldest of them is made again: one too many, never one too few
 
 private:
-    struct Held { Key resource; u64 content{}; std::shared_ptr<const Backing> lease; bool reads{}, writes{}; Owner owner{}; };
+    struct Held {
+        Key resource;
+        u64 content{};
+        std::shared_ptr<const Backing> lease;
+        bool reads{}, writes{};
+        Owner owner{};
+        bool image{};
+        u32 width{}, height{}, format{}, mips{}, layers{};
+    };
     struct Flight { Id id{}; FrameStamp stamp; std::vector<Held> held; std::array<u64, 2> until{}; bool going{}, closed{}; Key written{}; };
     struct Range { u64 allocation{}, begin{}, end{}, at{}; }; ///< at: an open claim's number; the clock when it was over
     static bool Meets(const Held& h, const Range& r) { return h.lease->allocation == r.allocation && h.lease->base < r.end && r.begin < h.lease->base + h.lease->bytes; }

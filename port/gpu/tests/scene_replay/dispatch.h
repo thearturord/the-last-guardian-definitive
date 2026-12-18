@@ -7,10 +7,12 @@
 
 namespace dataset {
 struct Change { ///< for controls: what is not as it was kept
+    int dirty_word{-1}; ///< overwrite the first word of this write-only binding
+    bool omit{}; ///< deliberately leave the destination untouched
     bool blank_targets{};      ///< written images start as zeros
     int image{-1}, buffer{-1}; ///< this read one is zeros
     std::map<int, std::vector<u8>> buffers{};  ///< or this read one is these bytes: what another replayed dispatch left
-    std::map<u64, std::vector<u8>> textures{}; ///< a written texture starts as these bytes (as Outcome::left)
+    std::map<u64, std::vector<u8>> textures{}; ///< supplied input or prior target contents
 };
 class Again {
 public:
@@ -45,6 +47,10 @@ public:
                 written[i] = std::make_unique<render::gpu::HostBuffer>();
                 if (!written[i]->Make(c_.d.vma, bytes.size(), render::gpu::HostBuffer::For::Shaders)) return o.refused = "no memory", o;
                 std::memcpy(written[i]->As<u8>(), bytes.data(), bytes.size());
+                if (change.dirty_word == static_cast<int>(i)) {
+                    if (bytes.size() < 4) return o.refused = "short control target", o;
+                    for (int j = 0; j < 4; ++j) written[i]->As<u8>()[j] ^= 0xff;
+                }
                 buffers.push_back({written[i]->Handle(), 0, bytes.size()});
             } else if (const auto given = change.buffers.find(static_cast<int>(i)); given != change.buffers.end()) {
                 if (given->second.size() != b.bytes) return o.refused = "the buffer given is of another size", o;
@@ -73,7 +79,7 @@ public:
         for (std::size_t i = 0; i < images.size(); ++i) {
             const json& x = images[i];
             const bool target = targets.contains(x["texture"]);
-            const Picture* q = Image(x, target, (target && change.blank_targets) || change.image == static_cast<int>(i), target, target && change.textures.contains(x["texture"]) ? &change.textures.at(x["texture"]) : nullptr);
+            const Picture* q = Image(x, target, (target && change.blank_targets) || change.image == static_cast<int>(i), target, change.textures.contains(x["texture"]) ? &change.textures.at(x["texture"]) : nullptr);
             if (q == nullptr) return o.refused = "image " + std::to_string(i) + " could not be made", o;
             infos.push_back({{}, q->View(c_.d.device, x), vk::ImageLayout::eGeneral});
         }
@@ -98,7 +104,7 @@ public:
             cb.bindPipeline(vk::PipelineBindPoint::eCompute, p->pipeline);
             cb.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, p->layout, 0, writes);
             cb.pushConstants(p->layout, vk::ShaderStageFlagBits::eCompute, 0, static_cast<u32>(push.size()), push.data());
-            cb.dispatch(d.groups[0], d.groups[1], d.groups[2]);
+            if (!change.omit) cb.dispatch(d.groups[0], d.groups[1], d.groups[2]);
             headless::Device::Everything(cb);
             u64 to = 0;
             for (const auto& [texture, x] : targets) {
@@ -196,7 +202,7 @@ private:
         return k.dump();
     }
     const Picture* Image(const json& x, bool target, bool blank, bool storage, const std::vector<u8>* given) {
-        const std::string key = target ? Key(x) : x["before"].get<std::string>() + Key(x) + (blank ? "blank" : "");
+        const std::string key = target ? Key(x) : (given ? replay::NameOf(*given).Text() : x["before"].get<std::string>()) + Key(x) + (blank ? "blank" : "");
         auto& kind = target ? targets_ : kept_;
         const auto [it, fresh] = kind.try_emplace(key);
         Picture& p = it->second;

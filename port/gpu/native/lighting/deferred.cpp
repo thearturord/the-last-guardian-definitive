@@ -23,7 +23,7 @@ constexpr Word ListWords[] = {{26, Buffer::TileLights, 2}, {30, Buffer::TileProb
 constexpr Program Known[] = {
     {.hash = 0x9c667237, .name = "tiles, clear", .images = {}, .buffers = ClearBuffers, .writes = 1},
     {.hash = 0xd3bcee20, .name = "tiles, depth and kind", .images = TileImages, .buffers = TileBuffers, .writes = 0b1011, .keeps = 0b0001, .descriptor_words = 44, .words = TileWords}, // (counts up from the zeros. What is behind the end of a list is whatever it was: nobody reads there, deferred.cpp proves it)
-    {.hash = 0x63375a84, .name = "tiles, lists", .images = {}, .buffers = ListBuffers, .writes = 0b101001000, .descriptor_words = 36, .words = ListWords}, // (the same behind a tile's last light)
+    {.hash = 0x63375a84, .name = "tiles, lists", .images = {}, .buffers = ListBuffers, .writes = 0b101001000, .descriptor_words = 40, .words = ListWords}, // (the same behind a tile's last light)
     {.hash = 0xc7bc26c4, .name = "deferred, first list", .images = DirectImages, .buffers = DirectBuffers, .descriptor_words = 88, .words = DirectWords},
     {.hash = 0xf3d1253d, .name = "deferred, second list", .images = MaterialImages, .buffers = MaterialBuffers},
     {.hash = 0x775d0654, .name = "deferred, ambient", .images = AmbientImages, .buffers = AmbientBuffers, .samplers = AmbientSamplers},

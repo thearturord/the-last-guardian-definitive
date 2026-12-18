@@ -10,7 +10,7 @@ struct MaskBindings {
     vk::ImageView stencil; ///< both aspects of the depth target
     vk::ImageView depth;   ///< its depth, to look at
     std::vector<vk::ImageView> shadows; ///< by light, as in the plan
-    gpu::BufferBinding camera, volumes, block;
+    gpu::BufferBinding camera, block;
     vk::Sampler sampler;
 };
 class MaskGpu {

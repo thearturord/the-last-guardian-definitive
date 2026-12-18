@@ -4,6 +4,7 @@
 // asks for: ours recorded, run by the GPU (its timer says so) and the game's not needed; then the same with every failure that can be asked for, and recovery after it.
 // Launches two1 and two2 were each lost to state that only one light had; the replay starts behind it and a stand-in game cannot show it.
 #include "library.h"
+#include "connected.h"
 #include "shadow_live/own.h"
 #include "verdicts.h"
 // live LIB DATASET VERDICTS-1 VERDICTS-2: the replay's word on each light's frames (replay.cpp --verdicts). A picture that is not the game's passes only as the one the replay explains.
@@ -28,7 +29,7 @@ int main(int argc, char** argv) {
     constexpr u32 N = 2048, RunUp = 34; // (views in a row before the game stops preparing one: render::StreakToTake, 30)
     const auto picture = [&](u64 dsv) { return port.Depth(dsv, N); }; // (the atlas slot as the library left it)
     u64 same = 0, differ = 0, explained = 0;
-    struct Light { u64 view{}, record{}, dsv{}, sampler{}; u32 type{}; float reference{}; };
+    struct Light { u64 view{}, record{}, texture{}, dsv{}, sampler{}; u32 type{}; float reference{}; };
     u32 frames = 0, rounds = 0;
     std::ofstream asked;
     if (const char* to = std::getenv("ASKED"); to != nullptr && !corrupt) asked.open(to, std::ios::trunc);
@@ -94,6 +95,7 @@ int main(int argc, char** argv) {
                     for (const replay::Run& r : set.Moment(p, "pass")) if (const auto bytes = r.address <= at_value ? set.Bytes(r.name) : std::vector<u8>{}; at_value - r.address + 4 <= bytes.size()) std::memcpy(&l.reference, &bytes[at_value - r.address], 4);
                     const u64 rd = R<u64>(Core::NativeGuest::Global(0x0689eed8)), dsv = R<u64>(rd + 0x4168 + 8ull * (l.type - 1)); // (the slot's depth view: native_render_frame.cpp)
                     l.sampler = R<u64>(R<u64>(rd + 0x2d8) + 0x1e28); // (where OwnShadowInputs takes it; as the context stood at the cull)
+                    l.texture = R<u64>(R<u64>(dsv + 0x30) + 0x10);
                     l.dsv = R<u64>(dsv + 0x10);
                     if (frames == 0) note_view(VIEW_KIND, dsv, dsv + 0x40);
                 }
@@ -175,6 +177,7 @@ int main(int argc, char** argv) {
                 const auto word = told[n].find(f.Number());
                 const std::string wrong = verdicts::Wrong(d.differing, verdicts::Print(mine), verdicts::Print(theirs), word != told[n].end() ? &word->second : nullptr);
                 Check(wrong.empty(), "the picture, " + at + " light " + std::to_string(n) + ": " + wrong);
+                if (!corrupt && wrong.empty()) connected::Write(f.Number(), "shadow", lights[n].texture, mine);
                 explained += d.differing != 0 && wrong.empty();
                 std::printf("%s light %u: %llu texels drawn, %llu differ from the game's (largest %.4f)\n", at.c_str(), n, static_cast<unsigned long long>(d.drawn_ours), static_cast<unsigned long long>(d.differing), double(d.max_abs));
             }

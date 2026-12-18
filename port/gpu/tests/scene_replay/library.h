@@ -84,8 +84,21 @@ namespace Core::Vkb {
 u64 ContentLabel() { return g_loading.load() ? 1 : 2; } // (the device's clock: 1 while loading, 2 once the late contents are written)
 void PeekContents(std::span<const ContentAsk> asks, std::span<ContentFacts> out) {
     for (std::size_t i = 0; i < asks.size(); ++i) {
-        const bool there = asks[i].view != 0 ? TextureHeld(asks[i].view) != nullptr : asks[i].size != 0 && BufferExists(asks[i].address, asks[i].size);
-        out[i] = {.id = there ? (asks[i].view != 0 ? asks[i].view : asks[i].address) : 0, .stamp = asks[i].view == 0 && !g_loading.load() && Late(asks[i].address, asks[i].size) ? 2u : 1u, .handle = 1, .there = there, .watchable = there};
+        // FindBuffer and the texture lookup use a distinct allocation per
+        // recorded piece. A guest address alone cannot identify that storage.
+        const auto& q = asks[i];
+        const auto* t = q.view ? TextureHeld(q.view) : nullptr;
+        const auto* b = !q.view && q.size ? BufferHeld(q.address, q.size) : nullptr;
+        const bool there = t || b || (!q.view && q.size && BufferExists(q.address, q.size));
+        const auto piece = t ? t->piece : b ? b->piece : dataset::Name{};
+        static std::mutex guard;
+        static std::map<dataset::Name, u64> handles;
+        const std::scoped_lock lock{guard};
+        const auto handle = piece.valid() ? handles.try_emplace(piece, handles.size()+1).first->second : 0;
+        out[i] = {.id = there ? (q.view ? q.view : q.address) : 0,
+                  .stamp = !q.view && !g_loading.load() && Late(q.address, q.size) ? 2u : 1u,
+                  .handle = handle, .offset = b ? q.address - b->address : 0,
+                  .there = there, .watchable = piece.valid()};
         g_not_there.fetch_add(!there);
     }
 }

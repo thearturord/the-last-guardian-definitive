@@ -38,7 +38,7 @@ struct Declared {
                 auto& k = keys[{a.image, a.at, a.bytes}];
                 if (!k.valid()) {
                     k = Key{1, ++next, 1, Kind::Resource}, places[k] = {a.image, a.at, a.bytes};
-                    table.Set({k, 1, 1, std::make_shared<const Backing>(Backing{a.image ? 1'000'000 + a.at : 1, a.image ? 0 : a.at, a.bytes, 1}), Readiness::Ready, 0, a.image, Provenance::EngineImport, a.image ? 1u : 0u, a.image ? 1u : 0u});
+                    table.Set({k, 1, 1, std::make_shared<const Backing>(Backing{a.image ? 1'000'000 + a.at : 1, a.image ? 0 : a.at, a.bytes, 1}), Readiness::Ready, 0, a.image, Provenance::EngineImport, Owner::Borrowed, 0, 0, 0, a.image ? 1u : 0u, a.image ? 1u : 0u});
                 }
                 d.uses.push_back({k, a.stage, a.write, {}});
             }
@@ -186,7 +186,7 @@ int main(int argc, char** argv) {
         const FramePlan& plan = std::get<FramePlan>(made);
         barriers += plan.barriers, pending += d.pending;
         // 3
-        const Left l = Judge(f, plan, d, &Step::observed);
+        const auto l = Judge(f, plan, d, &Step::observed);
         orders += l.pairs;
         Check(l.pairs != 0 && l.bare == 0, at + std::to_string(l.bare) + " of " + std::to_string(l.pairs) + " observed pairs without an order: " + l.first);
         for (const Step& n : f.nodes) if (!n.import) for (const Access& a : n.observed) { // the frame before

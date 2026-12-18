@@ -129,7 +129,7 @@ void NoteCull(u64 scene) {
         static constexpr std::array<u64, 2> skinning{NativeSkinCpu::ShaderHash, NativeSkinCpu::ShaderHashWide};
         r.Tap(skinning);
         // the light the frame is lit with (M3, L0; only with TLG_SCENE_CAPTURE_WHOLE=1): tile cull, the three deferred passes, occlusion, fog volume
-        static constexpr auto lighting = [] { std::array<u64, Core::SceneCapture::LightingPrograms.size()> h{}; for (std::size_t i = 0; i < h.size(); ++i) h[i] = Core::SceneCapture::LightingPrograms[i].hash; return h; }();
+        static constexpr auto lighting = [] { std::array<u64, Core::SceneCapture::LightingPrograms.size() + 2> h{0x9c667237, 0x63375a84}; for (std::size_t i = 0; i < Core::SceneCapture::LightingPrograms.size(); ++i) h[i + 2] = Core::SceneCapture::LightingPrograms[i].hash; return h; }();
         r.TapWhole(lighting);
     }
     {

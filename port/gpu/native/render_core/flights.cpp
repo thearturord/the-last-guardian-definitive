@@ -9,7 +9,8 @@ Flights::Id Flights::Hold(std::span<const PassDecl> passes, const ResourceTable&
         if (r.lease == nullptr) return; // (no plan is made with it)
         const auto it = std::find_if(f.held.begin(), f.held.end(), [&](const Held& h) { return h.resource == r.resource; });
         if (it != f.held.end()) it->reads |= reads, it->writes |= writes;
-        else f.held.push_back({r.resource, r.content, r.lease, reads, writes, r.owner});
+        else f.held.push_back({r.resource, r.content, r.lease, reads, writes, r.owner,
+                               r.image, r.width, r.height, r.format, r.mips, r.layers});
     };
     for (const PassDecl& p : passes) {
         if (p.unknown) { for (const ResourceState& r : frame.All()) hold(r, true, true); continue; }
@@ -33,6 +34,13 @@ std::optional<Refusal> Flights::Look(const Flight& f, const ResourceTable& now) 
         const ResourceState* r = now.Find(h.resource);
         const bool same = r != nullptr && r->storage == h.lease->storage && r->lease != nullptr && r->lease->allocation == h.lease->allocation;
         if (h.writes && !same) return Refusal{Code::Stale, h.resource, "it would write storage nobody reads any more"};
+        // A genuine rename can retain the sealed read version. Reusing the
+        // same generation for a different suballocation is ambiguous.
+        if (same && (r->lease->storage != r->storage || r->lease->base != h.lease->base ||
+                     r->lease->bytes != h.lease->bytes || r->owner != h.owner || r->image != h.image ||
+                     r->width != h.width || r->height != h.height || r->format != h.format ||
+                     r->mips != h.mips || r->layers != h.layers))
+            return Refusal{Code::Stale, h.resource, "storage range or description changed without a rename"};
         if (same && r->content != h.content) return Refusal{Code::Stale, h.resource, "its contents changed in place since the plan"};
     }
     return std::nullopt;
@@ -82,7 +90,10 @@ void Flights::Sweep(std::vector<Flight>& gone) {
     flights_.erase(at, flights_.end());
 }
 std::optional<Flights::Claimed> Flights::Claim(u64 allocation, u64 begin, u64 end, For what) {
+    if (begin >= end) return std::nullopt;
     const std::scoped_lock l{m_};
+    for (const auto& active : claims_)
+        if (active.allocation == allocation && active.begin < end && begin < active.end) return std::nullopt;
     const Range r{allocation, begin, end, 0};
     const auto on = [&](const Held& h) { return Meets(h, r); };
     const auto uses = [&](const Flight& f) { return what == For::Giving || f.going; }; // (one that is there and closed has work on a queue: `going` still says so)

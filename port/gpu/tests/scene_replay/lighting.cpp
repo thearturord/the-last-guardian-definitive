@@ -92,6 +92,19 @@ int main(int argc, char** argv) {
         if (frame) ++s.in_frame[*frame][0];
         const auto o = again.Run(d);
         if (!o.refused.empty()) { ++s.seen.refused, ++s.refusals[o.refused]; continue; }
+        // The clear has no read input. The list writer can reproduce the
+        // previous frame's result. Seed one word in the counts or tile marks,
+        // then require both restoration and a visible failure on omission.
+        if (d.program == Hex(0x9c667237) || d.program == Hex(0x63375a84)) {
+            const int output = d.program == Hex(0x9c667237) ? 0 : 8;
+            const auto restored = again.Run(d, {.dirty_word = output});
+            const auto absent = again.Run(d, {.dirty_word = output, .omit = true});
+            ++s.seen.trials;
+            if (Equal(restored) && absent.refused.empty() && absent.bytes_differ >= 4 &&
+                restored.wrote.contains(output) && absent.wrote.contains(output) &&
+                std::memcmp(restored.wrote.at(output).data(), absent.wrote.at(output).data(), 4) != 0)
+                ++s.seen.restored;
+        }
         const bool same = Equal(o);
         const std::string more = same ? "" : ButForOrder(set, d, o);
         bool reordered = !same && more.empty() && frame;
@@ -222,6 +235,7 @@ int main(int argc, char** argv) {
         const auto none = dataset::json::array();
         const auto& list = set.about.contains("whole_frames") ? set.about["whole_frames"] : none;
         for (u64 i = 0; i < list.size(); ++i) if (const auto& f = list[i]; f["n"].is_number()) frames.push_back({"frame " + std::to_string(f["n"].get<u64>()), f["seen_to_the_end"], f["came_by"].value(program, 0ull), s.in_frame[i][0], s.in_frame[i][1]});
+        if (s.seen.trials) std::printf("%s restores a dirty word and catches omission: %" PRIu64 " of %" PRIu64 "\n", program.c_str(), s.seen.restored, s.seen.trials);
         const auto& j = judged[program] = coverage::Judge(came, s.seen, frames);
         validated += wanted && j.verdict == coverage::Verdict::Validated;
         std::printf("%-11s %s (%s): came by %s, kept %" PRIu64 ", run again %" PRIu64 ", bit-equal %" PRIu64 "%s\n", j.verdict == coverage::Verdict::Validated ? "VALIDATED" : j.verdict == coverage::Verdict::Failed ? "FAILED" : "UNAVAILABLE",

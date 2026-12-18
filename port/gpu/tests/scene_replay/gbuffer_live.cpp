@@ -4,6 +4,7 @@
 // All seven targets (five colours, depth, stencil) are read back and held against the game's bit for bit; one that differs passes only as the very picture the replay explains (gbuffer.cpp --verdicts).
 // CORRUPT=BITS (geometry_live/plan.h fault): one frame wrong on purpose, has to end with FAIL at that same comparison.
 #include "library.h"
+#include "connected.h"
 #include "geometry_live/own.h"
 #include "native/native_debug_server.h"
 #include "recompiled.h"
@@ -154,6 +155,7 @@ int main(int argc, char** argv) {
         };
         Shot start = recorded(f, "before");
         { Shot cleared = recorded(f, "cleared"); start[Colours] = cleared[Colours], start[Colours + 1] = cleared[Colours + 1]; } // (the colours are cleared behind the game's depth passes, the depth ahead of them)
+        std::array<u64, Views> texture{};
         const Shot theirs = recorded(f, "after");
         bool taken = false, returned = false, ours = false;
         G::Counted drawn;
@@ -178,6 +180,7 @@ int main(int argc, char** argv) {
                 const u64 ctx = R<u64>(rd + 0x2d8);
                 for (u32 v = 0; v < Views; ++v) {
                     const u64 object = R<u64>(v < Colours ? ctx + 0x4488 + 8ull * v : ctx + 0x44d0);
+                    texture[v] = R<u64>(R<u64>(object + 0x30) + 0x10);
                     const auto& was = f.line["snapshots"]["after"][v < Colours ? v : 7];
                     note_view(v < Colours ? COLOUR_KIND : VIEW_KIND, object, object + 0x40);
                     const u64 id = R<u64>(object + 0x10);
@@ -237,6 +240,12 @@ int main(int argc, char** argv) {
         const auto word = told.find(f.Number());
         const std::string wrong = verdicts::Wrong(w.texels, Print(mine), Print(theirs), word != told.end() ? &word->second : nullptr);
         Check(wrong.empty(), "the picture, " + at + ": " + wrong + (wrong.empty() ? "" : " (" + Text(w) + ")"));
+        if (!corrupt && wrong.empty() && connected::Directory()) {
+            for (u32 t = 0; t < Colours; ++t) connected::Write(f.Number(), "surface", texture[t], mine[t]);
+            auto z = mine[Colours];
+            z.insert(z.end(), mine.back().begin(), mine.back().end());
+            connected::Write(f.Number(), "depth", texture[Colours], z);
+        }
         ++(w.texels == 0 ? same : wrong.empty() ? explained : differ);
         std::printf("%s: %u draws, %llu texels differ from the game's: %s\n", at.c_str(), drawn.draws, static_cast<unsigned long long>(w.texels), Text(w).c_str());
         ++frames;
