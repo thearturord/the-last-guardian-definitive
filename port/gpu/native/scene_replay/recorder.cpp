@@ -2,6 +2,8 @@
 #include "native/shadps4/video_core/renderer_vulkan/vk_common.h"
 #include "scene_replay/recorder.h"
 #include "scene_replay/upload_versions.h"
+#include <algorithm>
+#include <string_view>
 #include <bit>
 #include <atomic>
 #include <chrono>
@@ -19,6 +21,7 @@
 #include "common/thread.h"
 #include "native/native_draw.h"
 #include "native/native_vkb.h"
+#include "native/native_vkb_graphics.h"
 #include "native/native_vkb_objects.h"
 #include "native/native_vkb_pins.h"
 #include "native/native_vkb_shader_dump.h"
@@ -246,7 +249,7 @@ struct Recorder::State {
     std::vector<u64> tapped_whole;       ///< (m) programs
     u64 whole{}, whole_missing{};        ///< (m)
     std::map<u64, u64> came;             ///< (m) every program ever asked for whole -> its dispatches that came by meanwhile, kept or not
-    struct Lit { std::optional<u64> number; bool seen_to_the_end{}; std::map<u64, u64> came; std::shared_ptr<Frame> mask; };
+    struct Lit { std::optional<u64> number; bool seen_to_the_end{}; std::map<u64, u64> came; std::shared_ptr<Frame> mask, forward; };
     std::vector<Lit> lit;                ///< (m) the same frame by frame (FrameLit); what came by in front of the first or between two bursts is in `came` only
     bool in_frame{}, no_more_whole{}, end_wanted{}; ///< (m) the last of `lit` is the current frame; TapWhole({}) was called; End was, and waits for that frame
     std::atomic<u64> tap_bytes{0};       ///< in copies on their way
@@ -474,6 +477,36 @@ void Recorder::MaskStep(u64 view,u64 target,u64 depth,u32 slot,bool shade) {
     const auto why=Snapshot(shot,name.c_str(),targets);
     if (!why.empty()) shot->line["error"]=why;
 }
+// The same camera can have two depth views of a single image. Save both
+// boundaries separately so a change of attachment cannot masquerade as a write.
+void Recorder::ForwardBoundary(u64 view, const char* name, std::span<const u64> targets) {
+    if (!WholeOn()) return;
+    std::shared_ptr<Frame> shot;
+    {
+        const std::scoped_lock lock{s_->m};
+        if (!s_->in_frame || s_->ending || s_->lit.empty() || !s_->lit.back().number) return;
+        auto& current=s_->lit.back();
+        if (!current.forward) {
+            current.forward=std::make_shared<Frame>();
+            current.forward->line={{"n",*current.number},{"view",view},{"steps",json::array()}};
+        }
+        shot=current.forward;
+        auto& steps=shot->line["steps"];
+        static constexpr const char* order[]={"before700","after700","before760","after760"};
+        if (!current.mask || current.mask->line.value("view",0ull)!=view ||
+            !view || shot->line["view"]!=view || steps.size()>=4 ||
+            std::string_view{name}!=order[steps.size()] || targets.size()!=7 ||
+            std::find(targets.begin(),targets.end(),0)!=targets.end()) {
+            shot->line["error"]="incomplete, duplicate or unpaired S16";
+            return;
+        }
+        steps.push_back(name);
+    }
+    Core::Vkb::Graphics::FlushBatch();
+    const auto why=Snapshot(shot,name,targets);
+    if (!why.empty()) shot->line["error"]=why;
+}
+
 void Recorder::FrameLit(std::optional<u64> number) {
     if (!WholeOn()) return;
     const std::scoped_lock lock{s_->m};
@@ -783,6 +816,13 @@ void Recorder::State::Close() {
         json in = json::object();
         for (const auto& [program, n] : f.came) in[fmt::format("{:016x}", program)] = n;
         by_frame.push_back({{"n", f.number ? json(*f.number) : json()}, {"seen_to_the_end", f.seen_to_the_end}, {"came_by", std::move(in)}});
+        if (f.forward) {
+            auto& out=by_frame.back()["s16"];
+            out=f.forward->line;
+            out["snapshots"]=f.forward->snapshots;
+            if (out["steps"].size()!=4 || out["snapshots"].size()!=4)
+                out["error"]="incomplete S16 boundaries";
+        }
         if (f.mask) {
             by_frame.back()["s11"] = f.mask->line;
             by_frame.back()["s11"]["snapshots"] = f.mask->snapshots;

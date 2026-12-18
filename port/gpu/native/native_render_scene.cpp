@@ -4620,7 +4620,10 @@ u64 PS4_SYSV_ABI ForwardPasses(GuestHooks::MidContext* c) {
         W<u8>(ctx + 0x44c8, 1);
         W<u64>(ctx + 0x44d0, R<u64>(R<u64>(rd + 0x3b0) + depth_field));
         W<u8>(ctx + 0x44d8, 1);
+        const bool capture=Core::GeometryCapture::On();
+        if (capture) Core::GeometryCapture::ForwardBoundary(rd,view,depth_field==0x30,false);
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u32)>(Global(0x01c779a0))(rd, env_texture, view, list, 0);
+        if (capture) Core::GeometryCapture::ForwardBoundary(rd,view,depth_field==0x30,true);
         s16_forward.fetch_add(1, std::memory_order_relaxed);
     };
     if (R<u32>(view + 0x708) != 0) {

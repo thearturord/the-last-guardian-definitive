@@ -19,6 +19,7 @@
 namespace Core::SceneCapture {
 using json = nlohmann::json;
 [[nodiscard]] bool On();
+[[nodiscard]] bool WholeOn();
 
 /// Device resources to copy at one place of the command stream
 struct Wanted {
@@ -64,6 +65,7 @@ public:
     /// The render thread, at the G-buffer of every frame, captured or not: what comes by from here to the next call lights this frame. `number`: the captured frame's "n"
     void MaskStep(u64 view, u64 target, u64 depth, u32 slot, bool shade);
     void MaskBoundary(u64 view, u64 attachment, bool before);
+    void ForwardBoundary(u64 view, const char* name, std::span<const u64> targets);
     void FrameLit(std::optional<u64> number);
     void GiveUp(std::shared_ptr<Frame> f, const std::string& why);
     /// No more frames: shaders, totals, dataset.json. Waits for the frames on their way, on the recorder's thread, and for the last one's light (TapWhole)
