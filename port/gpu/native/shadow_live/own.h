@@ -62,6 +62,7 @@ struct PassIn {
     // Check-only, borrowed for synchronous Draw. Null the caller's slot
     // when the secondary comparison is enqueued. Never copied into a job.
     Core::Vkb::Stream::Outcheck::Check** packed_probe{};
+    u32 probe_indices{49320}; // cave rope or second light posed section
     u64 check{~u64{0}};   ///< check mode: this frame's number; the game's pass ran before ours
     bool leave_one_out{}; ///< the downstream check's control: our largest section is not drawn (it must show)
     bool only_ours{};     ///< the game's path cannot draw the view: a slot ours cannot draw is cleared

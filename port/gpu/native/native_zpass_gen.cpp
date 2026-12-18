@@ -384,6 +384,7 @@ struct Mark {
 
 /// Where the generator writes: the live device context, or a private copy of it that logs every write (the verify run).
 struct Target {
+    u32 probe_indices{49320};
     u64 trace_packed_seq{~u64{0}}; // only the matched check's reference worker
     bool live{true};
     bool worker{false}; // P1: the worker's run (a private copy of the context; lanes 1 and 2; no engine-visible side effects but its draws)
@@ -1143,7 +1144,7 @@ void Generate(Target& t, const Plan& plan) {
                 continue; // P1: the other thread's primitive
             }
             const bool packed_probe=t.trace_packed_seq!=~u64{0} && !level.group &&
-                R<u32>(step.record+0x14)==16440 && R<u32>(step.record+0x10)==0;
+                R<u32>(step.record+0x14)==t.probe_indices/3 && R<u32>(step.record+0x10)==0;
             if (packed_probe) {
                 std::fprintf(stderr,"packed-reference seq=%llu object=%llx key=%llx variant=%llx visibility=%d\n",
                     (unsigned long long)t.trace_packed_seq,(unsigned long long)R<u64>(level.batch+0x70),
@@ -15856,6 +15857,7 @@ bool OwnShadowDraw(const ParTask& task, Core::Vkb::Stream::Outcheck::Check** pac
     }
     in.frame_view = a.frame_view;
     in.packed_probe = packed_probe;
+    in.probe_indices = task.own_light == 1 ? 13536 : 49320;
     if (task.view_verify.want) {
         in.check = task.own_seq;
     }
@@ -15869,6 +15871,16 @@ u64 OwnShadowSlotView(const ParTask& task) {
 }
 static void PackedRegion(const Core::Vkb::Stream::Outcheck::PlaneView& v) {
     if (v.stencil) return;
+    if (v.meta->view == 0x60001 || v.meta->view == 0x6f002) {
+        if (v.width != 2048 || v.height != 2048 || v.layers != 1 || v.texel != 4) return;
+        constexpr u32 at = (1052 * 2048 + 1030) * 4;
+        u32 ref{}, candidate{};
+        std::memcpy(&ref, v.ref + at, 4);
+        std::memcpy(&candidate, v.native + at, 4);
+        std::fprintf(stderr,"section-depth seq=%llu omitted=%d ref=%08x candidate=%08x exact=%d\n",
+                     (unsigned long long)v.meta->seq,int(v.meta->control),ref,candidate,int(v.exact_equal));
+        return;
+    }
     const auto c = packed_check::Compare(v.ref, v.native, v.width, v.height, v.layers, v.texel);
     std::fprintf(stderr, "packed-region seq=%llu omitted=%d available=%d inside=%u outside=%u exact=%d\n",
                  (unsigned long long)v.meta->seq, int(v.meta->control), int(c.available),
@@ -15913,15 +15925,16 @@ void ParWork(ParTask& task, u32 index) {
     Core::Vkb::Stream::Outcheck::Check* own_check = nullptr;
     const u64 own_dsv = task.own_shadow && task.view_verify.want ? OwnShadowSlotView(task) : 0;
     const bool own_control = task.view_verify.control == Core::C8::Verify::SpotControl::RemoveCaster;
-    static const bool trace_packed = [] {
+    static const int probe_light = [] {
         const char* p = std::getenv("TLG_SHADOW_PACKED_PROBE");
-        return p && p[0]=='1';
+        return p && p[0]=='1' ? 0 : p && p[0]=='2' ? 1 : -1;
     }();
+    const bool trace_packed = probe_light >= 0 && task.own_light == static_cast<u32>(probe_light);
     if (own_dsv != 0) {
         namespace O = Core::Vkb::Stream::Outcheck;
         const std::array<O::Target, 1> targets = {O::Target{.view_id = own_dsv, .depth = true}};
         O::Meta meta{.frame = Core::DebugServer::PresentCount(), .view = 0x60000u | task.own_light, .seq = task.own_seq, .control = own_control}; // (0x60000: the key native_c8_verify joins on, the first light)
-        if (trace_packed && task.own_light == 0 && !own_control) meta.tolerant = PackedRegion;
+        if (trace_packed && !own_control) meta.tolerant = PackedRegion;
         const char* why = nullptr;
         own_check = O::Begin(std::span<const O::Target>{targets.data(), targets.size()}, meta, why);
         if (own_check == nullptr || !Core::C8::Verify::AttachToCheck(task.view_verify, own_check)) {
@@ -16058,7 +16071,10 @@ void ParWork(ParTask& task, u32 index) {
     } args{};
     Target& t = args.t;
     ParArenaLazy(task); // (C8 owned arena: a native instance's legacy run)
-    if (trace_packed && own_check && !own_control && task.own_light==0) t.trace_packed_seq=task.own_seq;
+    if (trace_packed && own_check && !own_control) {
+        t.trace_packed_seq=task.own_seq;
+        t.probe_indices=task.own_light == 1 ? 13536 : 49320;
+    }
     ParTarget(t, task, index);
     args.plan = &plan;
     args.rd = rd;
@@ -16129,11 +16145,11 @@ void ParWork(ParTask& task, u32 index) {
         Core::Vkb::Graphics::FlushBatch(); // (the game's last draws go into the stream before the copy)
         O::Check* extra = nullptr;
         if (trace_packed && own_check && !reference_faulted && !own_control &&
-            task.own_light==0 && plan.steps.size()>200) {
+            plan.steps.size()>200) {
             // R is still in the slot. Take a second copy, independent of
             // the normal R vs N comparison, for an omission control only.
             const std::array<O::Target,1> target{O::Target{.view_id=own_dsv,.depth=true}};
-            O::Meta meta{.frame=Core::DebugServer::PresentCount(),.view=0x6f001,
+            O::Meta meta{.frame=Core::DebugServer::PresentCount(),.view=0x6f001u + task.own_light,
                          .seq=task.own_seq,.control=true,.tolerant=[](const O::PlaneView& v){
                 PackedRegion(v);
                 if (!v.stencil) std::fprintf(stderr,"packed-probe seq=%llu equal_without=%d\n",

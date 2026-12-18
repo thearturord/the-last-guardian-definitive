@@ -859,9 +859,9 @@ std::string Submit(OwnState& s, const Input& in, const PassIn& pass, const PassV
         auto side=std::make_unique<Planned>(*plan);
         auto& commands=side->rest.commands;
         std::erase_if(commands,[](const Command& c){return std::holds_alternative<cmd::Probe>(c);});
-        const auto removed=std::erase_if(commands,[](const Command& c){
+        const auto removed=std::erase_if(commands,[&](const Command& c){
             const auto* d=std::get_if<cmd::Draw>(&c);
-            return d && d->count==49320 && d->first==0;
+            return d && d->count==pass.probe_indices && d->first==0;
         });
         if (removed==1 && std::any_of(commands.begin(),commands.end(),[](const Command& c){
                 return std::holds_alternative<cmd::Clear>(c);
