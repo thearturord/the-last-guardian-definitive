@@ -15,7 +15,13 @@ struct Call {
     VkDeviceSize offset{};
     std::array<u32,3> groups{};
 };
+struct Move {
+    VkBuffer src,dst;
+    VkBufferCopy region;
+};
 struct Capture {
+    bool packet{};
+    std::vector<Move> moves;
     std::vector<std::map<u32,Other>> images;
     std::vector<Call> calls;
     std::map<VkBuffer,Version> versions;
@@ -23,6 +29,15 @@ struct Capture {
     bool invalid{};
 };
 inline Capture* active{};
+inline PFN_vkCmdCopyBuffer copy{};
+inline VKAPI_ATTR void VKAPI_CALL Copy(VkCommandBuffer cb,VkBuffer src,VkBuffer dst,
+                                      u32 n,const VkBufferCopy* regions) {
+    if (active->packet) {
+        if (n!=1 || !active->pushes.empty()) active->invalid=true;
+        for (u32 j=0;j<n;++j) active->moves.push_back({src,dst,regions[j]});
+    }
+    copy(cb,src,dst,n,regions);
+}
 inline PFN_vkCmdUpdateBuffer update{};
 inline PFN_vkCmdDispatch direct{};
 inline PFN_vkCmdDispatchIndirect indirect{};
@@ -40,6 +55,8 @@ inline PFN_vkCmdPushDescriptorSetKHR push{};
 
 inline VKAPI_ATTR void VKAPI_CALL Update(VkCommandBuffer cb,VkBuffer dst,VkDeviceSize offset,
                                          VkDeviceSize n,const void* bytes) {
+    if (active->packet && (!active->pushes.empty() ||
+        !active->versions.emplace(dst,Version{0,n}).second)) active->invalid=true;
     auto it=active->versions.find(dst);
     if (it!=active->versions.end()) {
         auto& v=it->second;
@@ -76,6 +93,7 @@ struct Scope {
         active=c;
         direct=std::exchange(api.vkCmdDispatch,Direct);
         indirect=std::exchange(api.vkCmdDispatchIndirect,Indirect);
+        copy=std::exchange(api.vkCmdCopyBuffer,Copy);
         update=std::exchange(api.vkCmdUpdateBuffer,Update);
         push=std::exchange(api.vkCmdPushDescriptorSetKHR,Push);
     }
@@ -85,6 +103,7 @@ struct Scope {
         auto& api=VULKAN_HPP_DEFAULT_DISPATCHER;
         api.vkCmdDispatch=direct;
         api.vkCmdDispatchIndirect=indirect;
+        api.vkCmdCopyBuffer=copy;
         api.vkCmdUpdateBuffer=update;
         api.vkCmdPushDescriptorSetKHR=push;
         active=nullptr;
@@ -208,5 +227,41 @@ inline u64 Judge(const Capture& c,const Set& set,const Shot& frame,const Deferre
     }
     if (used.size()!=versions || count!=(n==6 ? 17u : 13u)) Fail("unexpected private input coverage");
     return count;
+}
+// Independently identify each actual source in the outer resource table.
+// A correct picture by itself can miss an unused wrong table or late copy.
+inline bool Ordered(const Capture& c,const Shot& frame,const Deferred& plan,Bindings outer,
+                    const render::gpu::HostBuffer& words,dataset::Again& replay) {
+    if (c.invalid || c.moves.size()!=4 || c.versions.size()!=2 || plan.passes.size()!=3)
+        return false;
+    const auto& program=*plan.passes[0].program;
+    const auto expected=DescriptorWords(program,plan);
+    if (words.Bytes()!=expected.size()*4 ||
+        std::memcmp(words.As<const u8>(),expected.data(),words.Bytes())) return false;
+    outer.words[program.hash]={words.Handle(),0,words.Bytes()};
+    std::set<VkBuffer> forbidden{static_cast<VkBuffer>(words.Handle())};
+    for (const auto& b:outer.buffers) if (b.buffer) forbidden.insert(static_cast<VkBuffer>(b.buffer));
+    std::set<Buffer> found;
+    for (const auto& m:c.moves) {
+        if (m.region.dstOffset || !m.dst || !forbidden.insert(m.dst).second) return false;
+        unsigned n=0;
+        for (auto role:{Buffer::Lights,Buffer::Table,Buffer::Probes,Buffer::Spots}) {
+            auto& b=outer.buffers[At(role)];
+            if (m.src!=static_cast<VkBuffer>(b.buffer) || m.region.srcOffset!=b.offset ||
+                m.region.size!=b.bytes) continue;
+            if (!found.insert(role).second) return false;
+            b={vk::Buffer(m.dst),0,m.region.size};
+            ++n;
+        }
+        if (n!=1) return false;
+    }
+    for (const auto& [dst,v]:c.versions) {
+        if (!dst || !forbidden.insert(dst).second) return false;
+        const auto role=v.size==688 ? Buffer::ViewConstants : Buffer::LightConstants;
+        const auto& published=role==Buffer::ViewConstants ? frame.view_constants : frame.light_constants;
+        if (v.data!=published || v.size!=published.size() || !found.insert(role).second) return false;
+        outer.buffers[At(role)]={vk::Buffer(dst),0,v.size};
+    }
+    return found.size()==6 && Ports(c,frame,plan,outer,replay);
 }
 } // namespace pushed

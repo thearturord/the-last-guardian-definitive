@@ -139,6 +139,10 @@ public:
         return p;
     }
 
+    // The encoder owns this storage. The command observer checks both
+    // the actual descriptor and the words in its host allocation.
+    [[nodiscard]] const gpu::HostBuffer& DescriptorBlock() const { return words_; }
+
     void Record(vk::CommandBuffer cb,const Gpu& gpu) const {
         Boundary(cb);
         barriers_[0].Record(cb);

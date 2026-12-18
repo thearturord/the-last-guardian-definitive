@@ -579,7 +579,34 @@ public:
                         if (!m.own[step.pass]) {
                             auto packet=m.packet.lock();
                             if (!packet) Fail("lighting packet lost before recording");
-                            else packet->Record(cb,gpu_);
+                            else {
+                                pushed::Capture observed;
+                                observed.packet=true;
+                                {
+                                    pushed::Scope watch(&observed);
+                                    packet->Record(cb,gpu_);
+                                }
+                                const auto accepts=[&] {
+                                    return pushed::Ordered(observed,frames_[q.first+k],m.plan,m.b,
+                                                           packet->DescriptorBlock(),again_);
+                                };
+                                if (!accepts()) Fail("packet source, dispatch or consumer binding");
+                                else {
+                                    for (auto& x:observed.moves) {
+                                        x.region.srcOffset^=4;
+                                        if (accepts()) Fail("shifted packet copy passed");
+                                        x.region.srcOffset^=4;
+                                    }
+                                    for (auto& [dst,v]:observed.versions) {
+                                        v.data.back()^=1;
+                                        if (accepts()) Fail("incorrect packet update passed");
+                                        v.data.back()^=1;
+                                    }
+                                    std::swap(observed.moves[2].dst,observed.moves[3].dst);
+                                    if (accepts()) Fail("exchanged packet destinations passed");
+                                    ++packetChecks;
+                                }
+                            }
                         }
                         continue;
                     }
@@ -700,7 +727,7 @@ public:
     u8 more_probes{};
     std::size_t left_out{};
     std::size_t owners{}, places{}, memories{}, overlapping{}, resources{}, steps{};
-    u64 isolated{}, pushedInputs{}, deferredInputs{}, privateSpots{};
+    u64 packetChecks{}, isolated{}, pushedInputs{}, deferredInputs{}, privateSpots{};
     u64 claims{}, refused_claims{}, done_claims{}, granted_claims{};
     u64 accesses{}, pending{}, completed{}, frozen{}, privateTables{};
     u64 lease_buffers{}, lease_images{}, lease_checks{};
@@ -958,6 +985,9 @@ int main(int argc, char** argv) {
             for (std::size_t k=0;k<count;++k)
                 if (got[k].colours.size()==1 && got[k].colours[0]==picture(first+k,2)) ++exact;
         }
+        if (ours.packetChecks!=n) Fail("incomplete packet observations");
+        std::printf("packet Vulkan observations %zu, damaged transfers rejected %zu\n",
+                    std::size_t(ours.packetChecks),std::size_t(ours.packetChecks*7));
         if (exact!=n || content.d.validation) Fail("ordered packet output or synchronization");
         std::printf("ordered packet exact %zu/%zu, invalid handoffs checked %zu, validation %d\n",
                     std::size_t(exact),n,bursts.size()*8,content.d.validation);
