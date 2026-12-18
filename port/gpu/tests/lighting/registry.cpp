@@ -7,6 +7,7 @@
 #include "native/native_vkb.h"
 #include "render_core/release_value.h"
 #include "render_core/retained.h"
+#include "render_gpu/published_buffer.h"
 #include "native/native_vkb_pins.h"
 
 int main(int argc, char** argv) {
@@ -270,6 +271,49 @@ int main(int argc, char** argv) {
     Check(!imageLife.expired(),"pending plan holds retired texture");
     flight.Cancel(queued);
     Check(imageLife.expired() && flight.Open()==0,"no reservations leaked across level change");
+    // Snapshot while the CPU owner still guarantees a stable source. The
+    // raw binding in the queued command must be kept alive by Flights alone.
+    for (u32 size : {160u,192u,688u,16384u,94208u}) {
+        const FrameStamp stamp{1,2,1};
+        const Key key{1,1,1,Kind::Resource};
+        std::vector<std::byte> data(size,std::byte{0x73});
+        auto takeVersion=[&](FrameStamp frame) {
+            return gpu::PublishedBuffer::Copy(port.content.d.vma,frame,key,7,9,data);
+        };
+        Check(!takeVersion({2,2,1}).state.lease,"reject other load");
+        gpu::HostBuffer result;
+        if (!result.Make(port.content.d.vma,size,gpu::HostBuffer::For::Reading)) Library::End("readback");
+        std::weak_ptr<const Backing> life;
+        released.store(0);
+        {
+            auto version=takeVersion(stamp);
+            if (!version.state.lease) Library::End("CPU publication");
+            life=version.state.lease;
+            const auto binding=version.binding;
+            ResourceTable table{stamp};
+            table.Set(version.state);
+            std::vector<PassDecl> plan{{"read CPU snapshot"}};
+            plan[0].uses.push_back({key,Stage::Copy,false,{}});
+            auto ticket=flight.Reserve(flight.Hold(plan,table,flight.Mark()),table);
+            if (!ok(ticket)) Library::End("CPU snapshot reservation");
+            auto release=AtRelease(std::move(std::get<Flights::Going>(ticket)),Lane::Graphics);
+            std::fill(data.begin(),data.end(),std::byte{0xcc});
+            defer(S::Work::CopyBuffer,[&,binding,release](vk::CommandBuffer cb) {
+                headless::Device::Everything(cb);
+                cb.copyBuffer(binding.buffer,result.Handle(),vk::BufferCopy{0,0,binding.bytes});
+                headless::Device::Everything(cb);
+                when([&,release](u64 value){release(value); released.store(value);});
+            });
+        }
+        if (life.expired()) Library::End("CPU version retired before submit");
+        port.Submit();
+        auto value=released.load();
+        if (!value || value>completed()) Library::End("CPU snapshot submission");
+        Check(!life.expired() && std::all_of(result.As<u8>(),result.As<u8>()+size,
+            [](u8 b){return b==0x73;}),"CPU version unchanged after immediate reuse");
+        flight.Reached(Lane::Graphics,value);
+        Check(life.expired() && !flight.Open(),"CPU version retired after completion");
+    }
     // The light producer owns its CPU pointer only until publication.
     // The headless host has no imported window for this memory. Exercise
     // both the single and split inline updates, with the original buffer
