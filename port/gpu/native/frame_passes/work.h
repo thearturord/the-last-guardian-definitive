@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#pragma once
+#include <array>
+#include <cstdint>
+#include <optional>
+#include <span>
+
+// Compute shapes for the cave. A slot identifies a role, never an address.
+// The producer supplies the buffers and views. Dispatch dimensions and access
+// mode are outputs of the plan. Unsupported layouts must stay with their owner.
+namespace frame_passes {
+using u32=std::uint32_t;
+using u64=std::uint64_t;
+struct Image { u32 width{},height{},format{},depth{1}; };
+struct Work {
+    std::array<u32,3> groups;
+    u32 buffers{}, images{}, samplers{}, writeBuffers{}, writeImages{};
+    constexpr bool WritesBuffer(unsigned i) const { return i<buffers && (writeBuffers & (1u<<i)); }
+    constexpr bool WritesImage(unsigned i) const { return i<images && (writeImages & (1u<<i)); }
+    constexpr bool operator==(const Work&) const=default;
+};
+constexpr std::optional<Work> Plan(u64 program, std::span<const u64> bytes, std::span<const Image> images) {
+    // Limits are intentionally narrower than Vulkan's. Don't dispatch
+    // unknown work on a merely plausible allocation size.
+    if(bytes.size()>31 || images.size()>31) return {};
+    for(auto n:bytes) if(!n || n>(1ull<<30)) return {};
+    for(unsigned i=0;i<images.size();++i) {
+        auto v=images[i];
+        if(!v.width || !v.height || !v.format || v.depth!=(program==0x572b61b9 && i>=8 ? 128u:1u)) return {};
+    }
+    auto linear=[&](u64 count,u32 width,u32 writes)->std::optional<Work> {
+        if(!images.empty() || !count || count>65535ull*width) return {};
+        return Work{{u32((count+width-1)/width),1,1},u32(bytes.size()),0,0,writes,0};
+    };
+    auto exact=[&](unsigned i,u32 format,u32 w,u32 h){
+        return i<images.size() && images[i].format==format && images[i].width==w && images[i].height==h;
+    };
+    switch(program) {
+    // The two culls use different programs. The facing variant has a
+    // persistent wide grid. It cannot inherit the sphere grid.
+    case 0xeb218825:
+        if(bytes.size()!=6 || bytes[0]!=32 || bytes[1]!=1456 || bytes[3]!=216 ||
+           bytes[4]%4 || bytes[2]!=bytes[4]*32 || bytes[5]!=96) return {};
+        return linear(1,1,0x18);
+    case 0xa3c4525b:
+        if(bytes.size()!=10 || bytes[0]!=32 || bytes[1]!=64 || bytes[2]!=1456 ||
+           bytes[4]!=135200 || bytes[5]!=270400 || (bytes[7]!=216 && bytes[7]!=432) ||
+           bytes[8]%4 || bytes[3]!=20*bytes[8] || bytes[6]!=32*bytes[8] || bytes[9]!=160) return {};
+        return linear(64,1,0x180);
+    // Per-emitter variants. Optional streams sit between the common
+    // simulation records and the final output arrays.
+    case 0x1171c360: case 0xa4f2ed2d: case 0x82c47ba4: case 0x7a83ef95: {
+        const bool extra=program==0xa4f2ed2d || program==0x7a83ef95;
+        const bool second=program==0x1171c360 || program==0xa4f2ed2d;
+        const unsigned tail=5+(extra?4:0)+(second?2:0);
+        if(bytes.size()!=tail+5 || bytes[0]!=496 || bytes[1]!=4915200 || bytes[2]!=96 ||
+           bytes[3]!=144 || bytes[4]!=5242880 || bytes[tail]!=1966080 || bytes[tail+1]!=80 ||
+           bytes[tail+2]!=288 || bytes[tail+3]!=6881280 || bytes[tail+4]!=144+(tail-5)*16) return {};
+        if(extra && (bytes[5]!=655360 || bytes[6]!=1310720 || bytes[7]!=48 || bytes[8]!=8192))return {};
+        if(second && (bytes[tail-2]!=2621440 || bytes[tail-1]!=1310720))return {};
+        return linear(1,1,(1u<<4)|(extra?1u<<6:0)|(second?1u<<(tail-1):0)|(9u<<tail));
+    }
+    case 0x252f2091:
+        if(!bytes.empty() || images.size()!=2 || !exact(0,122,320,180) || !exact(1,100,16,16))return {};
+        return Work{{images[1].width,images[1].height,1},0,2,1,0,2};
+
+    case 0xb5a91460: case 0xbdcd8c92: {
+        const bool wide=program==0xbdcd8c92;
+        const u32 first=wide?6:4;
+        if(bytes.size()!=(wide?13:7) || bytes[wide?0:1]!=384 ||
+           bytes[first]!=bytes[first+1] || bytes[first]%32) return {};
+        auto vertices=bytes[first]/32;
+        if(wide) {
+            if(bytes[1]!=vertices*16 || bytes[2]!=256 || bytes[3]!=vertices*64 || bytes[4]!=1798912 ||
+               bytes[5]!=4194304 || bytes[8]!=vertices*24 || bytes[9]!=bytes[first] ||
+               bytes[10]!=vertices/4*4 || bytes[11]!=bytes[first] || bytes[12]!=208)return {};
+        }else if(bytes[0]!=bytes[first] || bytes[2]<bytes[0] || bytes[3]!=4194304 || bytes[6]!=112)return {};
+        return linear(vertices,64,wide?0xcc0u:0x30u);
+    }
+    case 0xcdb2ad36: case 0x07d8296d: case 0x08d09057: case 0x3cc5f11c: {
+        const bool paint=program==0x3cc5f11c,force=paint || program==0x08d09057;
+        const u32 wet=force?3:program==0xcdb2ad36?1:2;
+        if(bytes.size()!=(paint?6:force?5:4) || bytes[0]%32) return {};
+        // Each Wet step works on one half per vertex. Keep even a dry
+        // destination. A byte count is never proof a force cannot act.
+        // The descriptor reports complete 4-byte words. In particular
+        // N=39 has only 76 bytes reported in the packed-half descriptor.
+        const auto count=bytes[0]/32;
+        if(bytes[paint?4:wet]!=(count/2)*4 || (paint && bytes[3]!=count*4))return {};
+        if(force && (bytes[1]!=96 || bytes[2]!=8192 || bytes.back()!=(paint?96:64)))return {};
+        if(program==0x07d8296d) {
+            if(bytes[1]!=192 || bytes[3]!=112 || images.size()!=1 || !exact(0,100,4,4))return {};
+            return Work{{u32((count+255)/256),1,1},4,1,1,4,0};
+        }
+        if(!force && (bytes[2]!=16 || bytes[3]!=64))return {};
+        return linear(count,256,paint?0x18u:1u<<wet);
+    }
+    case 0x1930bb5e: {
+        if(images.size()!=5 || bytes.size()!=3 || bytes[1]!=4416 || bytes[2]!=32) return {};
+        const auto dst=images[0];
+        if(dst.format!=9 || dst.width!=160 || dst.height!=90 ||
+           images[2].width!=dst.width*2 || images[2].height!=dst.height*2 ||
+           images[2].format!=64 || !exact(1,130,160,90) || !exact(3,103,90,1) || !exact(4,103,128,1)) return {};
+        const u32 x=(dst.width+15)/16,y=(dst.height+15)/16;
+        if(bytes[0]!=u64(x)*y*8) return {};
+        return Work{{x,y,1},3,5,2,0,1};
+    }
+    case 0x572b61b9: {
+        if(images.size()!=10 || bytes.size()!=6 || bytes[0]!=688 || bytes[1]!=608 ||
+           bytes[2]!=16 || bytes[3]!=192 || bytes[4]!=1472 || bytes[5]!=94208) return {};
+        for(unsigned i=0;i<4;i++) if(images[i].format!=126 || images[i].width!=2048 || images[i].height!=2048) return {};
+        for(unsigned i=4;i<7;i++) if(!exact(i,44,8,8))return {};
+        if(!exact(7,139,512,512))return {};
+        for(unsigned i=8;i<10;i++) if(images[i].width!=128 || images[i].height!=72 || images[i].format!=97) return {};
+        return Work{{images[9].width/8,images[9].height/8,1},6,10,2,0,1u<<9};
+    }
+    default: return {};
+    }
+}
+} // namespace frame_passes
