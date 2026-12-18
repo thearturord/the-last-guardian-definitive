@@ -79,6 +79,38 @@ int main(int argc, char** argv) {
         port.lib,"_ZN4Core3Vkb6Stream5DeferISt8functionIFvN2vk13CommandBufferEEEEEvNS1_4WorkEOT_");
     auto* when=Find<decltype(S::WhenValue)>(port.lib,"_ZN4Core3Vkb6Stream9WhenValueESt8functionIFvmEE");
     auto* completed=Find<decltype(S::CompletedValue)>(port.lib,"_ZN4Core3Vkb6Stream14CompletedValueEv");
+    // Geometry prepares constants before FlushBatch can enqueue unrelated
+    // work. Force that release, wrap the real ring, and read the kept bytes
+    // with an actual command. The unowned control must lose its marker.
+    auto* take=Find<decltype(S::HostRingFor)>(port.lib,
+        "_ZN4Core3Vkb6Stream11HostRingForERNS1_8RingPinsEmm");
+    auto* implicit=Find<decltype(S::HostRing)>(port.lib,"_ZN4Core3Vkb6Stream8HostRingEmm");
+    auto* releasePins=Find<void(S::RingPins*)>(port.lib,"_ZN4Core3Vkb6Stream8RingPinsD1Ev");
+    for (bool explicitOwner : {false,true}) {
+        alignas(S::RingPins) std::byte holder[sizeof(S::RingPins)];
+        auto* pins=new(holder) S::RingPins();
+        auto kept=explicitOwner ? take(*pins,160,256) : implicit(160,256);
+        std::memset(kept.data,0x5a,160);
+        defer(S::Work::CopyBuffer,[](vk::CommandBuffer cb){headless::Device::Everything(cb);});
+        port.Submit();
+        for (int j=0;j<68;++j) {
+            alignas(S::RingPins) std::byte transient[sizeof(S::RingPins)];
+            auto* scratch=new(transient) S::RingPins();
+            auto span=take(*scratch,1u<<20,1u<<20);
+            std::memset(span.data,0xa5,1u<<20);
+            releasePins(scratch);
+        }
+        defer(S::Work::CopyBuffer,[&,kept](vk::CommandBuffer cb) {
+            headless::Device::Everything(cb);
+            cb.copyBuffer(kept.buffer,read.Handle(),vk::BufferCopy{kept.offset,0,160});
+            headless::Device::Everything(cb);
+        });
+        port.Submit();
+        auto* data=read.As<u8>();
+        Check(std::all_of(data,data+160,[&](u8 v){return v==(explicitOwner?0x5a:0xa5);}),
+              explicitOwner?"held geometry survives unrelated submit and wrap":"implicit control overwritten by wrap");
+        releasePins(pins);
+    }
     Flights flight;
     const auto mem=old.expected.handle;
     std::weak_ptr<const void> lifetime=held;

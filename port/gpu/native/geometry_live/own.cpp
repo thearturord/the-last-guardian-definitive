@@ -114,10 +114,10 @@ struct KnownBody {
 struct Blocks {
     VStream::Slice slice;
     std::vector<u64> at;
-    void Put(const Pass& p, u64 align) {
+    void Put(VStream::RingPins& pins, const Pass& p, u64 align) {
         u64 used = 0;
         for (const auto& b : p.blocks) at.push_back(used), used += (b.bytes + align - 1) & ~(align - 1);
-        slice = VStream::HostRing(std::max<u64>(used, align), align);
+        slice = VStream::HostRingFor(pins, std::max<u64>(used, align), align);
         for (u32 i = 0; i < p.blocks.size(); ++i) Write(i, p.Bytes(i));
     }
     void Write(u32 block, std::span<const u8> bytes) const { std::memcpy(static_cast<u8*>(slice.data) + at[block], bytes.data(), bytes.size()); }
@@ -711,7 +711,7 @@ std::string MakeDrawJob(const std::shared_ptr<Planned>& plan, bool whatever) {
     }
     s.begin_images.Add(Since(t)), t = Clock::now();
     job->bound.samplers = {s.samplers_depth, s.samplers_colour};
-    for (u32 n = 0; n < 2; ++n) if (plan->ours[n].schedule != nullptr) job->blocks[n].Put(plan->ours[n].schedule->pass, s.alignment);
+    for (u32 n = 0; n < 2; ++n) if (plan->ours[n].schedule != nullptr) job->blocks[n].Put(job->ring_pins, plan->ours[n].schedule->pass, s.alignment);
     s.begin_blocks.Add(Since(t));
     job->plan = plan, job->alignment = s.alignment, job->weight = std::max(plan->draws, 1u);
     PollTimes(s); // (every frame: with the places full, frames were drawn that the GPU's count never showed, 8 of 50 in launch two3)
@@ -736,7 +736,7 @@ std::string MakeCompareJob(const Input& in) {
     job->bound.samplers = {s.samplers_depth, s.samplers_colour};
     for (u32 v = 0; v < 4; ++v) {
         const Pair* pair = (v & 1) == 0 ? &plan->ours : plan->ties ? &*plan->ties : nullptr;
-        if (pair != nullptr) for (u32 n = 0; n < 2; ++n) if ((*pair)[n].schedule != nullptr) job->blocks[v][n].Put((*pair)[n].schedule->pass, s.alignment);
+        if (pair != nullptr) for (u32 n = 0; n < 2; ++n) if ((*pair)[n].schedule != nullptr) job->blocks[v][n].Put(job->ring_pins, (*pair)[n].schedule->pass, s.alignment);
     }
     f->line = {{"frame", in.facts.frame}, {"bypassed", in.bypassed}, {"bodies", plan->bodies}, {"seen", plan->seen}, {"draws", plan->draws}, {"camera", Numbers(in.facts.camera)}, {"moved_among_equals", plan->moved}, {"only_among_equals", plan->only_ties},
                {"edited", {plan->edits.bodies, plan->edits.models, plan->edits.surfaces, plan->edits.clusters, plan->edits.resources, plan->edits.removed}}};

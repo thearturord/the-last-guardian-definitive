@@ -5314,6 +5314,9 @@ bool RingSectionFree(u32 s) {
     return false;
 }
 Slice HostRing(u64 size, u64 alignment) {
+    return HostRingFor(RingOwner(), size, alignment);
+}
+Slice HostRingFor(RingPins& owner, u64 size, u64 alignment) {
     std::unique_lock lock{ring_mutex};
     alignment = std::max<u64>(alignment, 16);
     const auto t0 = std::chrono::steady_clock::now();
@@ -5379,7 +5382,6 @@ Slice HostRing(u64 size, u64 alignment) {
     }
     ring_head = at + size;
     c_ring_bytes.fetch_add(size, std::memory_order_relaxed);
-    RingPins& owner = RingOwner();
     for (u32 sec = first; sec <= last; ++sec) {
         PinSection(owner, sec);
     }

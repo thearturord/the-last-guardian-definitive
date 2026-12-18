@@ -446,6 +446,9 @@ struct Slice {
     void* data{};
 };
 [[nodiscard]] Slice HostRing(u64 size, u64 alignment);
+/// For prepared jobs that may be enqueued after other work. Attach the
+/// allocation directly to that job, independent of the next enqueue.
+[[nodiscard]] Slice HostRingFor(RingPins& owner, u64 size, u64 alignment);
 /// Scene on the GPU R1: the host ring's buffer (the record-mode row table)
 vk::Buffer HostRingBuffer();
 /// R3c: changes when the host ring wraps or skips a section (a per-thread chunk taken before is not used further)
