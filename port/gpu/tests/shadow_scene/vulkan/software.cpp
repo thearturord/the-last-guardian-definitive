@@ -14,6 +14,8 @@
 #include "shadow_live/facts.h"
 #include "shadow_live/gpu.h"
 #include "common/headless.h"
+#include "render_gpu/depth_pair.h"
+#include "video_core/host_shaders/depth_diff_comp.h"
 
 using namespace shadow;
 using namespace shadow::live;
@@ -32,6 +34,8 @@ struct Machine : headless::Device {
     vk::ImageView texture_view;
     vk::Sampler sampler;
     Gpu ours;
+    render::gpu::DepthCompare compare;
+    render::gpu::DepthPair pair;
     /// Data into the test's "game memory"; its place is named by an address, as in the game
     template <typename T>
     BufferFact Put(const std::vector<T>& v, u32 stride) {
@@ -77,6 +81,10 @@ void Setup(Machine& m) {
     m.sampler = Vk(m.device.createSampler({.magFilter = vk::Filter::eLinear, .minFilter = vk::Filter::eLinear, .addressModeU = vk::SamplerAddressMode::eRepeat, .addressModeV = vk::SamplerAddressMode::eRepeat}));
     const char* why = m.ours.Make({m.device, m.vma, true});
     if (why != nullptr) { std::printf("Gpu::Make: %s\n", why); std::exit(1); }
+    if (!m.compare.Make(m.device, DEPTH_DIFF_COMP) || !m.pair.Make(m.vma, N, N)) {
+        std::puts("FAIL shadow comparison resources");
+        std::exit(1);
+    }
     CHECK(m.ours.Make({}) == nullptr); // (once)
 }
 
@@ -179,8 +187,30 @@ std::vector<float> Draw(Machine& m, const ViewFacts& v, DepthVariant expected) {
     std::string why;
     if (!Resolves(*x.schedule, b, why)) std::printf("does not resolve: %s\n", why.c_str()), std::exit(1);
     const std::array<std::span<const Command>, 2> twice{x.commands, x.commands};
-    m.Run([&](vk::CommandBuffer cb) { m.ours.Record(cb, {m.slot, 0, 2}, twice, b); });
+    m.pair.Begin();
+    m.Run([&](vk::CommandBuffer cb) {
+        m.ours.Record(cb, {m.slot, 0, 2}, twice, b);
+        m.Everything(cb);
+        CHECK(m.pair.Capture(cb, {m.slot, 0, 2}, false));
+        CHECK(m.pair.Capture(cb, {m.ours.Target().image, 0, 0}, true));
+        CHECK(m.pair.Compare(cb, m.compare));
+    });
     const auto slot = m.ours.Read(0), one = m.ours.Read(1), two = m.ours.Read(2);
+    const auto cpu = CompareDepth(two, slot, N, 1.f);
+    const auto* gpu = m.pair.Result();
+    CHECK(gpu && gpu->different == cpu.differing && gpu->MaxAbs() == cpu.max_abs);
+    // Compare the freshly rendered depth to a second rendering of the same view.
+    m.pair.Begin();
+    m.Run([&](vk::CommandBuffer cb) {
+        m.Everything(cb);
+        CHECK(m.pair.Capture(cb, {m.ours.Target().image, 0, 0}, false));
+        m.Everything(cb);
+        m.ours.Record(cb, {m.slot, 0, 2}, twice, b);
+        m.Everything(cb);
+        CHECK(m.pair.Capture(cb, {m.ours.Target().image, 0, 0}, true));
+        CHECK(m.pair.Compare(cb, m.compare));
+    });
+    CHECK(m.pair.Result() && m.pair.Result()->different == 0);
     CHECK(std::all_of(slot.begin(), slot.end(), [](float f) { return f == 0.75f; })); // (the third layer)
     CHECK(CompareDepth(two, one, N, 1.f).differing == 0);                              // (the second unit starts from a cleared image)
     return {one.begin(), one.end()};

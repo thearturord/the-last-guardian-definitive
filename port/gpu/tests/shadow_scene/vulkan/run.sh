@@ -14,6 +14,7 @@ shader() { # file, name, defines
     local f="$1" n="$2"; shift 2
     glslangValidator -V --quiet --target-env vulkan1.3 "$@" --vn "${n^^}" "$live/$f" -o "$shaders/$n.h" > /dev/null
 }
+shader ../render_gpu/depth_diff.comp depth_diff_comp
 shader depth.vert shadow_rigid_vert; shader depth.vert shadow_cutout_vert -DCUTOUT; shader depth.vert shadow_group_vert -DGROUP
 shader depth.vert shadow_group_cutout_vert -DGROUP -DCUTOUT; shader depth.vert shadow_packed_vert -DPACKED
 shader depth.vert shadow_group_blend_vert -DGROUP -DBLEND -DCUTOUT; shader depth.vert shadow_cells_vert -DCELLS -DCUTOUT; shader depth_cutout.frag shadow_cutout_frag
