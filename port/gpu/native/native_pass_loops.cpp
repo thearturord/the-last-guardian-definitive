@@ -2138,6 +2138,17 @@ u64 PS4_SYSV_ABI TransparentListHook(u64 rd, u64 set, u64 lights, u64 env_a, u64
 }
 } // namespace
 
+bool CanPublishMask() {
+    return !Off("light_mask") && !Verify("light_mask") && !engine_recording &&
+        !C8::PassOn(C8::Pass::LightMask) && !C8::Verify::DownstreamOn();
+}
+void PublishMask(u64 rd,u64 view,u64 mask,u64 depth,u64 depth_view,u32 slot,const void* constants) {
+    C8LightMask state;
+    std::memcpy(state.cb.data(),constants,state.cb.size());
+    C8LmBoundary boundary;
+    C8LightMaskEnd({rd,view,mask,depth,depth_view,slot,0},state,R<u64>(rd+0x2d8),false,boundary);
+}
+
 bool EngineDraw(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
     if (dry_snaps != nullptr) {
         dry_snaps->push_back(TakeSnap(ctx, kind, a1, a2, a3));

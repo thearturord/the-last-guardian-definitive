@@ -43,6 +43,7 @@
 #include "native/scene_replay/draw_tap.h"
 #include "native/shadow_live/live.h"
 #include "native/shadow_live/own.h"
+#include "native/geometry_live/own.h"
 #include "native/lighting_live/check.h"
 #include "native/native_test_delay.h"
 #include "native/native_linux.h" // Linux side of the Windows calls (empty on Windows)
@@ -17408,6 +17409,16 @@ void GBufferDrawnByOurs(u64 rd, u64 list, u64 flags, u32 draws, u64 triangles) {
     if (!NativeDraw::GuardedCall([](void* p) { // (what ParKickG takes from the list for the end state)
             auto* h = static_cast<Head*>(p);
             h->ctx = R<u64>(h->rd + 0x2d8), h->v68 = R<u64>(h->rd + 0x3d90), h->last_flags = static_cast<u32>(h->flags);
+            if (const auto* end=Core::GeometryOwn::ExitFor(h->list-0x478)) {
+                using Slot=lighting::GeometryExit::Slot;
+                h->last_flags=end->Stencil(h->last_flags);
+                switch (end->Binding(R<s32>(h->rd+0x38e0)==0)) {
+                case Slot::Clear: h->v68=0; break;
+                case Slot::Group: h->v68=R<u64>(h->rd+0x3da8); break;
+                case Slot::Default: break;
+                }
+                return;
+            }
             const u64 array = R<u64>(h->list);
             const u32 count = std::min(R<u32>(h->list + 8), 100000u);
             for (u32 b = count; b-- > 0;) {

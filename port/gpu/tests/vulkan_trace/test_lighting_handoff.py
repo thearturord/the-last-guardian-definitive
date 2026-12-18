@@ -19,6 +19,27 @@ def sample(mode):
 
 
 class HandoffTest(unittest.TestCase):
+    def test_graph(self):
+        for mode in ('game','own','early','late'):
+            w=sample(mode)
+            path='native' if mode=='own' else 'game'
+            for i,k in enumerate(('before','after')):
+                x=w[k]
+                x['tiles']={p:dict(x[p]) for p in ('native','recovery','game')}
+                x['mask']=dict(game=0,native=0,game_gpu=0,native_gpu=0,
+                               native_ns=0,game_ns=0,checks=32,wrong=0,refused=0)
+                x['mask'].update({path:20*i,path+'_gpu':20*i,path+'_ns':2000*i})
+                if mode in ('early','late'):
+                    x['mask'][mode]=20*i
+                    x['tile_'+mode]=20*i
+            w['geometry']=[dict(bypass=dict(native_exits=i*20,exit_refusals=0)) for i in range(2)]
+            self.assertGreater(window(w)['total_us'],window(w)['us'])
+            for counter, key in [(x['mask'],'wrong'), (x['mask'],path+'_gpu'),
+                                 (x['tiles']['game'],'dispatches'), (w['geometry'][1]['bypass'],'native_exits')]:
+                counter[key]+=40
+                with self.assertRaises(ValueError): window(w)
+                counter[key]-=40
+
     def test_windows(self):
         for mode in ('own', 'game','early','late'):
             self.assertEqual(window(sample(mode))['samples'],20)

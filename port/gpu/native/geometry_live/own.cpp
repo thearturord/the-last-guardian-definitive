@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "geometry_live/own.h"
+#include "geometry_live/exit.h"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -67,7 +68,21 @@ enum class Mode : u8 { Off, Check, Own, Verify };
 constexpr u32 PartTake = 1, PartRead = 2, PartTwice = 4; ///< TLG_GBUFFER_PARTS
 enum Timed : u32 { GameDepth, GameColour, OurDepth, OurColour, TimedCount };
 
+thread_local u64 exitView{};
+thread_local std::optional<lighting::GeometryExit> publishedExit;
+bool NativeExit() {
+    static const bool enabled=[] {
+        const auto* key=std::getenv("TLG_LIGHT_EXIT");
+        return key && key[0]=='1';
+    }();
+    return enabled;
+}
 struct Input {
+    std::vector<u64> order;
+    std::vector<SharedBatch> shared;
+    std::optional<lighting::GeometryExit> exit;
+    bool secondary{};
+
     enum class State : u8 { Free, Writing, Reading, Pending, Planned, Taken };
     State state{State::Free};
     u64 frame_view{}, serial{};
@@ -166,6 +181,7 @@ struct OwnState {
     Meter take{.task = 13}, settle{.task = 14}, complete, again, verdict;
     Moved moved_between; ///< (m) between the early reading and a second one at the gate
     u64 read_twice{};
+    std::atomic<u64> native_exits{0}, exit_refusals{0};
     std::atomic<u64> taken{0}, objects_left{0}, objects_prepared{0}, completed_refused{0}, completed_for_check{0}, lost_frames{0}, unshifted{0}, dropped{0};
     std::array<Meter, static_cast<std::size_t>(Part::Count)> scene; ///< the game's own work on the view
     PlanTimes plan_parts;
@@ -290,6 +306,10 @@ bool ReadHere(Input& in) {
         else if (in.facts.list_owner && *in.facts.list_owner > 1) no = "a view whose batches are not split by surface";
         else if (!MakeViewBlock(in.facts.camera)) no = "a camera of a kind whose constants are not known";
         else if (seen != in.listed) no = "ours sees other bodies than the game";
+        else if (NativeExit()) {
+            in.exit=ResolveExit(in.facts,in.order,in.left,in.shared,in.secondary);
+            if (!in.exit) { no="unresolved geometry exit"; ++s.exit_refusals; }
+        }
         const std::scoped_lock lock{s.known_m};
         if (no.empty()) for (const BodyFact& b : in.facts.bodies) {
             if (!b.object.detailed) continue;
@@ -783,7 +803,7 @@ json Report() {
     return {{"mode", modes[static_cast<u32>(s.mode.load())]},
             {"frames", {{"published", s.published.load()}, {"no_place", s.no_place.load()}, {"drawn_by_ours", s.drawn.load()}, {"left_to_the_game", s.left_to_game.load()}}},
             {"refused", refused},
-            {"bypass", {{"parts", s.parts.load()}, {"streak", s.streak.load()}, {"taken", s.taken.load()}, {"objects_not_prepared", s.objects_left.load()}, {"objects_still_prepared", s.objects_prepared.load()}, {"not_taken", not_taken},
+            {"bypass", {{"parts", s.parts.load()}, {"streak", s.streak.load()}, {"taken", s.taken.load()}, {"native_exits",s.native_exits.load()}, {"exit_refusals",s.exit_refusals.load()}, {"objects_not_prepared", s.objects_left.load()}, {"objects_still_prepared", s.objects_prepared.load()}, {"not_taken", not_taken},
                         {"completed_refused", s.completed_refused.load()}, {"completed", completed}, {"completed_for_comparison", s.completed_for_check.load()}, {"planned_again", late}, {"lost_frames", s.lost_frames.load()}, {"drawn_unshifted", s.unshifted.load()}, {"dropped", s.dropped.load()}}},
             {"read_twice", {{"frames", twice}, {"heads", between.heads}, {"sections", between.sections}, {"worlds", between.worlds}, {"poses", between.poses}, {"programs", between.programs}, {"models", between.models}, {"surfaces", between.surfaces}, {"constants", between.constants}}},
             {"lost", {{"buffers", s.lost_buffers.load()}, {"draws_left_out", s.left_out.load()}}},
@@ -895,7 +915,7 @@ bool Decide(Input* in, u64 cull_view) {
         a = render::Ask(s.known, in->listed, [&](u32 i) { return R<u64>(list + 16ull * i); }, [&](u32 i) { ShadowLive::PrefetchObject(R<u64>(list + 16ull * i)); }, ShadowLive::ReadSignature, prepare, in->left);
     });
     known.unlock();
-    render::KeepLast(prepare, in->left); // (the lighting pass asks whether the list is empty, the pass's end state comes from its last batch)
+    if (!NativeExit()) render::KeepLast(prepare, in->left); // (the lighting pass asks whether the list is empty, the pass's end state comes from its last batch)
     const char* why = !read ? "the list cannot be read" : debug ? "debug batches" : a.fresh != 0 ? "a new body" : a.changed != 0 ? "a body changed" : in->left.empty() ? "nothing to leave out" : nullptr;
     s.take.Add(Since(t));
     if (why != nullptr) return in->left.clear(), NotTaken(why), false;
@@ -910,6 +930,7 @@ void Look(u64 scene, u64 cull_view) {
     Input* in = Place(s);
     if (in == nullptr) return;
     in->scene = scene, in->cull_view = cull_view, in->gate.store(Input::Closed, std::memory_order_relaxed);
+    in->exit.reset();
     in->asked = Decide(in, cull_view), in->twice = (s.parts.load(std::memory_order_relaxed) & PartTwice) != 0;
     {
         const std::scoped_lock lock{s.m};
@@ -927,6 +948,30 @@ void Ready(u64 scene, u64 cull_view, u64 frame_view, bool foreign) {
     Forget(s, frame_view, nullptr);
     if (Input* const in = s.on_scene; in != nullptr) {
         in->frame_view = frame_view, in->foreign = foreign;
+        if (in->asked && NativeExit()) {
+            // Snapshot residual batches on their writer thread, before
+            // opening the planner gate. No guest pointers leave this scope.
+            in->order.clear();
+            in->shared.clear();
+            bool valid=false;
+            const bool read=Guarded([&]{
+                using NativeGuest::R;
+                const auto n=R<u32>(frame_view+0x480);
+                if (n>100000 || in->listed>100000 || in->listed!=R<u32>(cull_view+0x1b8)) return;
+                const auto list=R<u64>(cull_view+0x1b0);
+                for (u32 j=0;j<in->listed;++j) in->order.push_back(R<u64>(list+16ull*j));
+                const auto heads=R<u64>(frame_view+0x478);
+                for (u32 j=0;j<n;++j) {
+                    const auto b=R<u64>(heads+8ull*j);
+                    if (!b) return;
+                    in->shared.push_back({R<u64>(b+0x70),(R<u16>(b+0x66)&4)!=0,
+                        R<u64>(b+0x20)!=0,R<u64>(b+0x38)!=0});
+                }
+                in->secondary=R<u32>(frame_view+0x6d8)!=0;
+                valid=true;
+            });
+            if (!read || !valid) in->foreign=true;
+        }
         in->gate.store(Input::Open, std::memory_order_release), in->gate.notify_one();
         return;
     }
@@ -983,7 +1028,12 @@ std::string Again(Input& in) {
     return why;
 }
 } // namespace
+const lighting::GeometryExit* ExitFor(u64 view) {
+    return view && view==exitView && publishedExit ? &*publishedExit : nullptr;
+}
 bool Begin(u64 rd, u64 frame_view) {
+    exitView=0;
+    publishedExit.reset();
     OwnState& s = S();
     Release(), s.comparing = false, s.ready = nullptr;
     const Mode mode = s.mode.load(std::memory_order_relaxed);
@@ -1048,6 +1098,11 @@ bool Begin(u64 rd, u64 frame_view) {
     if (!why.empty() && (must || planned)) s.streak.store(0, std::memory_order_relaxed);
     s.comparing = compare && why.empty();
     const bool ours = own && why.empty();
+    if (ours && must && s.current->exit) {
+        exitView=frame_view;
+        publishedExit=s.current->exit;
+        ++s.native_exits;
+    }
     if (s.comparing) {
         Core::Vkb::Graphics::FlushBatch(); // (what is drawn so far goes into the stream first)
         auto job = MakeJob<StartJob>(VStream::Work::Other);

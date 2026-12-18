@@ -1673,7 +1673,8 @@ u64 PS4_SYSV_ABI GBufferFirst(GuestHooks::MidContext* c) {
     }
     W<u64>(sp + 0x50, view + 0x700);
     reinterpret_cast<void(PS4_SYSV_ABI*)(u64)>(Global(ProOff))(rd);
-    if (R<u32>(view + 0x480) != 0) {
+    const auto* exit=own ? Core::GeometryOwn::ExitFor(view) : nullptr;
+    if (exit ? exit->last.has_value() : R<u32>(view + 0x480) != 0) {
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64)>(Global(ProOn))(rd);
         SetDefaultDepthStencil(rd);
         SetBlend(rd, 0x3ce0);
@@ -2956,7 +2957,9 @@ u64 PS4_SYSV_ABI ShadowMasks(GuestHooks::MidContext* c) {
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64, float)>(Global(ProLodBias))(R<u64>(rd + 0x2d8), bias);
     }
     std::memset(reinterpret_cast<void*>(sp + 0x860), 0, 0x10); // the clear color: zero, as the engine writes it right before
-    Clear(rd, R<u64>(R<u64>(env_texture + 0x20) + 0x50), sp + 0x860);
+    const bool graph=Core::LightingOwn::GraphOn() && !Core::GeometryCapture::On();
+    const bool native=graph && Core::LightingOwn::BeginMask(rd,view,env_texture,depth,depth_view);
+    if (!native) Clear(rd, R<u64>(R<u64>(env_texture + 0x20) + 0x50), sp + 0x860);
     const u64 mask = R<u64>(env_texture + 0x20);
     if (Core::GeometryCapture::On()) [[unlikely]] {
         Core::Vkb::Graphics::FlushBatch();
@@ -2967,10 +2970,11 @@ u64 PS4_SYSV_ABI ShadowMasks(GuestHooks::MidContext* c) {
     if (R<u8>(view + 0xa49) != 0) {
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64)>(Global(0x01c6eaa0))(rd, mask, depth, depth_view, view); // 5 arguments: r8 = the view (the engine loads it right before)
     }
-    for (u32 i = 0; i < R<u32>(rd + 0x4400); ++i) {
+    if (!native) for (u32 i = 0; i < R<u32>(rd + 0x4400); ++i) {
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u32, u32)>(Global(0x01c6ed40))(rd, view, mask, depth, depth_view, R<u32>(rd + 0x43f0 + 4ull * i), 0);
         s11_spot_boxes.fetch_add(1, std::memory_order_relaxed);
     }
+    if (graph) Core::LightingOwn::EndMask();
     if (Core::GeometryCapture::On()) [[unlikely]] {
         Core::Vkb::Graphics::FlushBatch();
         const u64 target = R<u64>(mask + 0x50);
@@ -4275,8 +4279,10 @@ u64 PS4_SYSV_ABI LightCull(GuestHooks::MidContext* c) {
     const u64 env_texture = R<u64>(sp + 0xd0);
     const u64 current_depth = R<u64>(R<u64>(R<u64>(rd + 0x3b0) + 0x50) + 0x48), prior_depth = R<u64>(R<u64>(R<u64>(rd + 0x3a8) + 0x50) + 0x48);
     UnbindTargets(rd, 0);
+    if (Core::LightingOwn::GraphOn()) Core::LightingOwn::StartTiles(rd,view,env_texture);
     reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u64, u64)>(Global(0x01c98c50))(R<u64>(env_texture + 0x38), R<u64>(rd + 0x2d8), current_depth, prior_depth,
                                                                                          R<u64>(R<u64>(R<u64>(sp + 0xa0) + 0x38) + 0x48), R<u64>(sp + 0x60), view);
+    if (Core::LightingOwn::GraphOn()) Core::LightingOwn::FinishTiles();
     {
         const u64 object = R<u64>(sp + 0x68);
         Viewport(rd, R<u32>(object + 0x4c), R<u32>(object + 0x50));
@@ -4331,7 +4337,8 @@ u64 PS4_SYSV_ABI DeferredLighting(GuestHooks::MidContext* c) {
     W<u64>(R<u64>(rd + 0x2d8) + 0x68, 0);
     Topology(rd, 5);
     const u32 second_list = R<u32>(view + 0x6d8);
-    if ((R<u32>(view + 0x480) | second_list) != 0) {
+    const auto* publishedExit=Core::GeometryOwn::On() ? Core::GeometryOwn::ExitFor(view) : nullptr;
+    if (publishedExit ? publishedExit->Lit() : (R<u32>(view + 0x480) | second_list) != 0) {
         s14_lit.fetch_add(1, std::memory_order_relaxed);
         const u32 flags = R<u32>(scene + 0x300);
         const u32 b0 = flags & 1, b1 = flags & 2;

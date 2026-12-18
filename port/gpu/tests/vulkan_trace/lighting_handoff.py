@@ -57,7 +57,36 @@ def window(w, check=True):
         q = w['query']
         require(q['closed'] and q['matches'] and not q['unknown'] and q['delivery']['checked']
                 and not q['errors'], 'query delivery unproven')
-    return dict(mode=mode, samples=n, us=r['ns']/n/1000)
+    row = dict(mode=mode, samples=n, us=r['ns']/n/1000)
+    if 'mask' in a or 'mask' in b or 'graph_ok' in w:
+        mask = {k: v-a['mask'][k] for k,v in b['mask'].items()}
+        require(not b['mask']['wrong'] and not mask['refused'], 'mask refusal or mismatch')
+        if check:
+            require(b['mask']['checks']==32, 'private mask check incomplete')
+        m = 'native' if path=='native' else 'game'
+        other = 'game' if m=='native' else 'native'
+        count = mask[m+'_gpu']
+        require(count>=5 and mask[m]>=5 and abs(count-mask[m])<=3 and mask[m+'_ns']>0
+                and not (mask[other] or mask[other+'_gpu'] or mask[other+'_ns']), 'mixed or absent mask')
+        if path=='recovery':
+            require(mask[mode]>=5, 'mask fault not exercised')
+            fault='tile_'+mode
+            require(b[fault]-a[fault]>=5, 'tile fault not exercised')
+        row['mask_us']=mask[m+'_ns']/count/1000
+        for p in ('game','native','recovery'):
+            d={k:b['tiles'][p][k]-a['tiles'][p][k] for k in ('gpu','ns','dispatches')}
+            if p==path:
+                require(d['gpu']>=5 and d['dispatches']>=15 and d['ns']>0 and
+                        abs(3*d['gpu']-d['dispatches'])<=9, 'missing tile work')
+                row['tile_us']=d['ns']/d['gpu']/1000
+            else:
+                require(not any(d.values()), 'mixed tiles')
+        start, end = [entry['bypass'] for entry in w['geometry']]
+        exits=end['native_exits']-start['native_exits']
+        require(exits>=5 and abs(exits-w['passes']['geometry']['ours'])<=3 and
+                end['exit_refusals']==start['exit_refusals'], 'geometry exit missing')
+        row['total_us']=row['us']+row['mask_us']+row['tile_us']
+    return row
 
 
 def await_reports(snapshot, mode, read, sleep):

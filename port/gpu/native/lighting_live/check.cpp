@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "lighting_live/check.h"
+#include "lighting_live/graph.h"
+#include "native/native_guest.h"
+#include "geometry_live/own.h"
 #include "shadow_live/serial.h"
 #include "lighting_live/own.h"
 #include "lighting/reader.h"
@@ -62,7 +65,12 @@ struct Count {
     std::atomic<u64> calls{}, gpu{}, ticks{};
 };
 enum Path : unsigned { Original, Replacement, Recovery };
-Count stats[3];
+Count stats[3], tileStats[3];
+std::atomic<u64> tileEarly{},tileLate{};
+gpu::PassTimer& tileTimer() {
+    static auto* p=new gpu::PassTimer;
+    return *p;
+}
 gpu::PassTimer& timer() {
     static auto* p=new gpu::PassTimer;
     return *p;
@@ -75,6 +83,7 @@ void Register() {
     static const bool init=[] {
         request=On("TLG_LIGHT_CHECK")?Compare:Own;
         auto& d=Vkb::Device::Instance();
+        if (GraphOn()) tileTimer().Make(d.GetDevice(),d.GetAllocator(),d.GetPhysicalDevice().getProperties().limits.timestampPeriod);
         timer().Make(d.GetDevice(),d.GetAllocator(),d.GetPhysicalDevice().getProperties().limits.timestampPeriod);
         DebugServer::Register("/light_own","S14 three dispatches, ?mode=game|check|own|early|late",
             [](const auto& args) {
@@ -88,6 +97,16 @@ void Register() {
                 for (auto k:{"game","native","recovery"}) {
                     auto& s=stats[i++];
                     result[k]={{"dispatches",s.calls.load()},{"gpu",s.gpu.load()},{"ns",s.ticks.load()}};
+                }
+                if (GraphOn()) {
+                    GraphReport(result);
+                    result["tile_early"]=tileEarly.load();
+                    result["tile_late"]=tileLate.load();
+                    unsigned path=0;
+                    for (auto k:{"game","native","recovery"}) {
+                        auto& t=tileStats[path++];
+                        result["tiles"][k]={{"dispatches",t.calls.load()},{"gpu",t.gpu.load()},{"ns",t.ticks.load()}};
+                    }
                 }
                 return result;
             });
@@ -120,6 +139,7 @@ bool Checking() {
 }
 void ProgramSeen(u32 hash,std::span<const u32> module) {
     if (!Checking()) return;
+    Module(hash,module);
     for (unsigned i=0;i<3;++i) if (ids[i]==hash) {
         auto& p=shaders();
         std::scoped_lock lock{p.lock};
@@ -141,20 +161,27 @@ public:
     VmaAllocation allocation{};
     gpu::HostBuffer read;
     u64 serial{},release{};
-    bool spoil{};
+    bool spoil{},tile{};
+    std::shared_ptr<Route> route;
+    std::array<std::array<u32,3>,3> grid{};
+    gpu::PassTimer& Timer() const { return tile?tileTimer():timer(); }
     Mode mode{};
     Decision choice;
     std::shared_ptr<Producers> producers;
     u64 camera{};
     std::array<std::vector<u8>,2> constants;
     std::array<u64,2> addresses{};
+    u64 tileBlock{}; // guest object, valid only during the enclosing tile call
     std::array<u32,3> groups{};
     gpu::PassTimer::Ticket time;
-    bool Ready() const { return producers && producers->Ready(camera); }
+    bool Ready() const {
+        return producers && producers->Ready(camera) &&
+            (!GraphOn() || mode!=Own || (route && (tile || route->computed.load())));
+    }
     std::atomic<unsigned> recorded{};
     std::array<std::atomic<u64>,3> clock{};
     ~Trial() {
-        if (time) timer().Give(time);
+        if (time) Timer().Give(time);
         auto& d=Vkb::Device::Instance();
         if (view) d.GetDevice().destroyImageView(view);
         if (scratch) vmaDestroyImage(d.GetAllocator(),static_cast<VkImage>(scratch),allocation);
@@ -205,6 +232,82 @@ void Poll() {
 }
 }
 
+int GraphMode() { return static_cast<int>(request.load()); }
+
+void StartTiles(u64 rd,u64 camera,u64 targets) {
+    Register();
+    tileTimer().Poll([](u32 path,std::span<const u64> ns){
+        if (path<3 && !ns.empty()) {
+            tileStats[path].ticks+=ns[0];
+            ++tileStats[path].gpu;
+        }
+    });
+    next=0;
+    current.reset();
+    const auto mode=request.load();
+    if (mode==Compare || Vkb::Aa::On()) return;
+    auto t=std::make_shared<Trial>();
+    t->tile=true;
+    t->release=S::GameReleaseSeq(Vkb::GraphicsQueue)+1;
+    t->camera=camera;
+    t->producers=Atlas();
+    t->mode=mode;
+    auto r=CurrentRoute(camera);
+    if (!r || mode==Game || mode==Early) {
+        if (mode!=Game) t->mode=Early;
+        current=std::move(t);
+        return;
+    }
+    t->route=r;
+    Facts f{};
+    f.stamp=r->inputs.stamp;
+    if (!Guard([&]{
+        Lighting::ReadFacts(rd,camera,targets,f);
+        using NativeGuest::R;
+        t->tileBlock=R<u64>(R<u64>(targets+0x38)+0x150);
+    })) return Refuse("tile publication");
+    if (const auto* e=GeometryOwn::ExitFor(camera)) f.lights=e->last.has_value();
+    if (f.images!=r->inputs.images || f.buffers!=r->inputs.buffers ||
+        f.tile_constants!=r->inputs.tile_constants || f.tile_programs!=r->inputs.tile_programs)
+        return Refuse("changed tile facts");
+    auto made=Plan(f,Reach::Tiles);
+    if (!ok(made)) return Refuse(std::get<Refusal>(made).detail.c_str());
+    const auto& d=std::get<Deferred>(made);
+    if (d.passes.size()!=6) return Refuse("incomplete tile plan");
+    L::Sources sources({f.stamp,t->release,f.stamp.frame});
+    auto peek=[](Vkb::ContentAsk ask) {
+        Vkb::ContentFacts c{};
+        Vkb::PeekContents({&ask,1},{&c,1});
+        return c;
+    };
+    for (auto role:{Buffer::TileLists,Buffer::TileLights,Buffer::TileProbes,Buffer::Lights,
+            Buffer::Spots,Buffer::Probes,Buffer::Arguments,Buffer::TileDepths,Buffer::TileMarks,Buffer::MoreProbes}) {
+        const auto& b=d.buffers[At(role)];
+        if (!sources.Add(role,b,peek({b.address,b.bytes}))) return Refuse(NameOf(role));
+    }
+    for (auto role:{Image::Depth,Image::DepthDrawn,Image::Surface3}) {
+        const auto& x=d.images[At(role)];
+        const auto type=L::ViewType(role);
+        vk::ImageView v{};
+        vk::Image img{};
+        if (!Vkb::ViewForCompute(x.view,type,{},v,&img) ||
+            !sources.Add(role,x,peek({.view=x.view}),v,img,type)) return Refuse(NameOf(role));
+    }
+    auto h=std::move(sources).Seal({f.stamp,S::GameReleaseSeq(Vkb::GraphicsQueue)+1,f.stamp.frame},{},{});
+    if (!h.pins) return Refuse("tile storage changed");
+    t->actual=r->actual=h.bound;
+    std::string why;
+    r->tiles=TilePacket::Prepare(Vkb::Device::Instance().GetAllocator(),*r->gpu,d,std::move(h),why);
+    if (!r->tiles) return Refuse(why.c_str());
+    for (unsigned j=0;j<3;++j) t->grid[j]=d.passes[j].groups;
+    const auto* src=reinterpret_cast<const u8*>(d.tile_constants.data());
+    t->constants[0].assign(src,src+sizeof(d.tile_constants));
+    if (!r->order->Begin(Chain::Overlay)) return Refuse("tile entry order");
+    current=std::move(t);
+}
+
+void FinishTiles() { Finish(); }
+
 void Start(u64 rd,u64 camera,u64 targets) {
     if (!Checking()) return;
     Register();
@@ -217,6 +320,7 @@ void Start(u64 rd,u64 camera,u64 targets) {
     Poll();
     current.reset();
     next=0;
+    auto joined=GraphOn()?CurrentRoute(camera):nullptr;
     auto sourcesThisFrame=std::move(publication);
     // In the two-light cave comparison wait for both shadow producers.
     // A one-light loading window must not exhaust the comparison budget.
@@ -256,6 +360,10 @@ void Start(u64 rd,u64 camera,u64 targets) {
     facts.stamp={id,id,NativeDraw::NextSeq()};
     if (!Guard([&]{Lighting::ReadFacts(rd,camera,targets,facts);}))
         return Refuse("scene facts");
+    if (const auto* exit=GeometryOwn::ExitFor(camera)) {
+        facts.lights=exit->last.has_value();
+        if (exit->secondary!=bool(facts.second_list)) return Refuse("changed secondary list");
+    }
     if (facts.width!=Width || facts.height!=Height) return Refuse("outside cave dimensions");
     auto result=Plan(facts,Reach::Lighting);
     if (!ok(result)) return Refuse(std::get<Refusal>(result).detail.c_str());
@@ -297,6 +405,11 @@ void Start(u64 rd,u64 camera,u64 targets) {
     auto h=std::move(sources).Seal({facts.stamp,S::GameReleaseSeq(Vkb::GraphicsQueue)+1,id},
                                    std::move(constants),samplers);
     if (!h.pins || image.image!=h.images[colour].image) return Refuse("owner changed");
+    if (mode==Own && GraphOn()) {
+        if (!joined || !joined->tiles || !joined->Fits(facts,h.bound))
+            return Refuse("unjoined mask, tiles or camera");
+        t->route=joined;
+    }
     t->encoder=std::move(encoder);
     t->constants=h.constants;
     t->addresses={facts.buffers[0].address,facts.buffers[1].address};
@@ -321,8 +434,8 @@ void Finish() {
                 pending.push_back(current);
                 ++issued;
             } else {
-                if (current->mode==Early) ++early;
-                if (current->mode==Late) ++late;
+                if (current->mode==Early) ++(current->tile?tileEarly:early);
+                if (current->mode==Late) ++(current->tile?tileLate:late);
                 const bool commit=current->mode==Own &&
                     current->release==S::GameReleaseSeq(Vkb::GraphicsQueue)+1;
                 if (!current->choice.Seal(commit) && commit) ++raced;
@@ -338,7 +451,8 @@ Pair Attach(u32 program,bool async,std::span<const vk::DescriptorImageInfo> imag
             const u8* offsets,u32 x,u32 y,u32 z) {
     if (!current) return {};
     const auto stop=[](const char* why){Refuse(why);current.reset();return Pair{};};
-    if (next>=3 || program!=ids[next] || async || Vkb::CurrentQueue()!=Vkb::GraphicsQueue ||
+    constexpr u32 tileIds[]={0x9c667237,0xd3bcee20,0x63375a84};
+    if (next>=3 || program!=(current->tile?tileIds:ids)[next] || async || Vkb::CurrentQueue()!=Vkb::GraphicsQueue ||
         S::GameReleaseSeq(Vkb::GraphicsQueue)+1!=current->release)
         return stop("different program, queue or release");
     if (current->mode==Game || current->mode==Early) return {current,next++};
@@ -350,8 +464,9 @@ Pair Attach(u32 program,bool async,std::span<const vk::DescriptorImageInfo> imag
         const auto& b=buffers[i];
         if (offsets[i]>b.range || b.offset>~u64{}-offsets[i]) return stop("buffer offset");
         const auto begin=b.offset+offsets[i], bytes=b.range-offsets[i];
-        if (j<2) {
-            const auto& saved=current->constants[j];
+        if (j<2 || j==At(Buffer::TileConstants)) {
+            const auto c=current->tile ? 0u : j;
+            const auto& saved=current->constants[c];
             if (bytes!=saved.size()) return stop("constant size");
             const auto* words=S::HostBytes(b.buffer,begin,bytes);
             // HostBytes sees the stream upload ring and imported memory.
@@ -359,16 +474,29 @@ Pair Attach(u32 program,bool async,std::span<const vk::DescriptorImageInfo> imag
             // read the published address if the actual descriptor proves
             // it is the very same window, including the pushed offset.
             if (!words) {
-                const auto address=current->addresses[j];
+                auto address=current->addresses[c];
+                if (current->tile) {
+                    // TileCullDispatches renames the backing at UpdateSubresource,
+                    // after publication. Only the binding may change here. Never
+                    // derive the expected data from the renamed buffer.
+                    const u64 block=current->tileBlock;
+                    if (!block || !Guard([&]{
+                        using NativeGuest::R;
+                        address=u64(R<u32>(block+0x60)) | (u64(R<u32>(block+0x64)&255)<<32);
+                    }) || !address || (current->addresses[0] && current->addresses[0]!=address))
+                        return stop("tile constant version");
+                    current->addresses[0]=address;
+                }
                 Vkb::BufferWindow w{};
                 if (!address || !bytes || address>~u64{}-bytes ||
                     Vkb::ConstantHostRange(address,bytes)!=Vkb::HostRange::FrameRing ||
                     !Vkb::ConstantInRing(address,bytes,w) || w.buffer!=b.buffer || w.offset!=begin)
-                    return stop(j?"light constants not mapped":"view constants not mapped");
+                    return stop(current->tile?"tile constants not mapped":j?"light constants not mapped":"view constants not mapped");
                 words=reinterpret_cast<const u8*>(address);
                 ++frameReads;
             }
-            if (std::memcmp(words,saved.data(),bytes)) return stop(j?"changed light constants":"changed view constants");
+            if (std::memcmp(words,saved.data(),bytes))
+                return stop(current->tile?"changed tile constants":j?"changed light constants":"changed view constants");
         } else {
             const auto& expected=current->actual.buffers[j];
             if (b.buffer!=expected.buffer || begin!=expected.offset || bytes!=expected.bytes)
@@ -378,14 +506,19 @@ Pair Attach(u32 program,bool async,std::span<const vk::DescriptorImageInfo> imag
     if (samplers.size()!=spec.samplers.size()) return stop("sampler count");
     for (unsigned i=0;i<samplers.size();++i)
         if (samplers[i].sampler!=current->actual.samplers[spec.samplers[i]]) return stop("sampler");
-    if (next==2 && current->groups!=std::array<u32,3>{x,y,z}) return stop("dispatch grid");
+    if (current->tile && current->grid[next]!=std::array<u32,3>{x,y,z}) return stop("tile grid");
+    if (!current->tile && next==2 && current->groups!=std::array<u32,3>{x,y,z}) return stop("dispatch grid");
     if (roles.size()!=images.size()) return stop("image count");
     for (unsigned i=0;i<images.size();++i)
         if (images[i].imageView!=current->actual.images[At(roles[i])])
             return stop("different image binding");
     const auto& a=current->actual.buffers[At(Buffer::Arguments)];
-    if (next==2 ? bool(arguments) : arguments!=a.buffer || offset!=a.offset+(next?0:12))
+    if ((current->tile || next==2) ? bool(arguments) : arguments!=a.buffer || offset!=a.offset+(next?0:12))
         return stop("indirect arguments");
+    if (current->route) {
+        const auto step=Chain::Step((current->tile?Chain::Clear:Chain::Direct)+next);
+        if (!current->route->order->Begin(step)) return stop("incomplete graph");
+    }
     return {current,next++};
 }
 
@@ -397,12 +530,20 @@ bool Pair::Replace(vk::CommandBuffer cb,u32& stamp) const {
     const auto path=own?Replacement:run->mode==Game?Original:Recovery;
     if (stage==0) {
         if (!ready && run->mode==Own) ++unready;
-        run->time=timer().Take(path);
-        timer().Start(cb,run->time);
+        run->time=run->Timer().Take(path);
+        run->Timer().Start(cb,run->time);
     }
-    ++stats[path].calls;
+    ++(run->tile?tileStats:stats)[path].calls;
     if (own) {
         stamp=S::Stamp(cb);
+        if (auto& r=run->route) {
+            r->order->Sync(cb,Chain::Step((run->tile?Chain::Clear:Chain::Direct)+stage));
+            if (run->tile) {
+                r->tiles->Record(cb,*r->gpu,stage);
+                if (stage==2) r->computed.store(true);
+                return true;
+            }
+        }
         run->encoder->RecordStage(cb,*run->packet,stage);
     }
     return own;
@@ -428,8 +569,8 @@ void Pair::Before(vk::CommandBuffer cb) const {
 void Pair::After(vk::CommandBuffer cb) const {
     if (run->mode!=Compare) {
         if (stage==2) {
-            timer().Mark(cb,run->time,1);
-            timer().Finish(cb,run->time,2);
+            run->Timer().Mark(cb,run->time,1);
+            run->Timer().Finish(cb,run->time,2);
             run->time={};
         }
         return;

@@ -16,6 +16,7 @@
 #include "native/native_c_path.h"
 #include "native/native_marker.h"
 #include "native/native_vkb_graphics.h"
+#include "native/lighting_live/check.h"
 #include "native/native_vkb_indexed.h"
 #include "native/native_vkb_compute.h"
 #include "native/native_zpass_gen.h"
@@ -1421,6 +1422,14 @@ void Compile(u64 ctx, u64 vs, u64 ps, u64 fetch_object, const VkbVulkan::FixedSt
         return;
     }
     v.ok = true;
+    if (Core::LightingOwn::GraphOn() && v.vs.info) {
+        // The same strip vertex program has different bindings when paired
+        // with pixel program 85df4ad2. Select the complete S11 pair.
+        const auto vs=static_cast<u32>(v.vs.info->pgm_hash);
+        const auto ps=v.has_ps && v.ps.info ? static_cast<u32>(v.ps.info->pgm_hash) : 0;
+        if (v.has_ps==bool(ps))
+            Core::LightingOwn::MaskPairSeen(vs,ps,v.vs.spirv,v.ps.spirv);
+    }
     if (!record && Core::SceneCapture::On()) [[unlikely]] {
         NoteProgram(v, indirect);
     }

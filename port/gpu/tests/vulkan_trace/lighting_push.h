@@ -20,7 +20,7 @@ struct Move {
     VkBufferCopy region;
 };
 struct Capture {
-    bool packet{};
+    bool packet{},tileCopies{};
     std::vector<Move> moves;
     std::vector<std::map<u32,Other>> images;
     std::vector<Call> calls;
@@ -32,8 +32,8 @@ inline Capture* active{};
 inline PFN_vkCmdCopyBuffer copy{};
 inline VKAPI_ATTR void VKAPI_CALL Copy(VkCommandBuffer cb,VkBuffer src,VkBuffer dst,
                                       u32 n,const VkBufferCopy* regions) {
-    if (active->packet) {
-        if (n!=1 || !active->pushes.empty()) active->invalid=true;
+    if (active->packet || active->tileCopies) {
+        if (n!=1 || active->pushes.size()!=(active->tileCopies?2u:0u)) active->invalid=true;
         for (u32 j=0;j<n;++j) active->moves.push_back({src,dst,regions[j]});
     }
     copy(cb,src,dst,n,regions);

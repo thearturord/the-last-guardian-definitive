@@ -16,6 +16,7 @@
 //   resolver and recording thread  buffers as they are in the stream then; the draws
 #pragma once
 #include <array>
+#include "native/lighting/exit_state.h"
 #include <string_view>
 #include <vector>
 #include "common/types.h"
@@ -23,6 +24,9 @@
 namespace Core::GeometryOwn {
 /// The module was asked for at the start (programs are kept as they are made). One relaxed look
 [[nodiscard]] bool On();
+// Render thread only. Bound to a single invocation of Begin and reset at
+// the next camera, even if the game reuses the same address.
+const lighting::GeometryExit* ExitFor(u64 frame_view);
 void SetMode(std::string_view mode);
 void SetFaults(u32 bits);
 void SetParts(u32 bits);

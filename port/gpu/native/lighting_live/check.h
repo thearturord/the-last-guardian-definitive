@@ -12,6 +12,13 @@ void BeginAtlas();
 std::shared_ptr<Producers> Atlas();
 void Geometry(render::u64 camera);
 bool Checking();
+bool GraphOn();
+void MaskPairSeen(render::u32 vs,render::u32 ps,std::span<const render::u32> vertex,
+                  std::span<const render::u32> pixel);
+bool BeginMask(render::u64 rd,render::u64 camera,render::u64 targets,render::u64 depth,render::u64 depthView);
+void EndMask();
+void StartTiles(render::u64 rd,render::u64 camera,render::u64 targets);
+void FinishTiles();
 void ProgramSeen(render::u32 hash,std::span<const render::u32> module);
 class Trial;
 struct Pair {
