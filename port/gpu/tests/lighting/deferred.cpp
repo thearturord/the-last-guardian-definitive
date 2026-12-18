@@ -28,6 +28,7 @@
 #include "shots.h"
 #include "lighting_live/own.h"
 #ifdef TLG_LIBRARY_CASE
+lighting::Handoff FromTickets(const lighting::Shot&, const lighting::Deferred&, lighting::Handoff);
 dataset::Content& OpenLighting(const char*,const char*,replay::Mapped*&,
                                std::shared_ptr<Core::LightingOwn::Encoder>&);
 #endif
@@ -172,7 +173,10 @@ public:
         std::map<u64, std::set<std::pair<u64, u64>>> of;
         for (const Deferred& p : plans) for (std::size_t i = 0; i < Buffers; ++i) if (const BufferFact& b = p.buffers[i]; b.base != 0) ranges.insert({b.base, b.base + b.whole}), of[b.owner].insert({b.base, b.base + b.whole});
         for (const auto& [b, e] : ranges) {
-            if (arenas_.empty() || b > arenas_.back().end + 65536) arenas_.push_back({b & ~u64{255}, e, {}});
+            // Match the backend's one device buffer per guest allocation when
+            // exercising the real source bridge. Do not separate overlaps.
+            if (arenas_.empty() || (libraryEncoder ? b >= arenas_.back().end : b > arenas_.back().end + 65536))
+                arenas_.push_back({libraryEncoder ? b : (b & ~u64{255}), e, {}});
             arenas_.back().end = std::max(arenas_.back().end, e);
         }
         owners = of.size(), places = ranges.size(), memories = arenas_.size();
@@ -505,6 +509,12 @@ public:
                 for (std::size_t i=0;i<Buffers;++i) if (auto key=names.buffers[i];key.valid())
                     input.bufferVersions[i]=table.Find(key)->content;
                 for (std::size_t i=0;i<2;++i) input.constants[i]=Contents(f,static_cast<Buffer>(i));
+#ifdef TLG_LIBRARY_CASE
+                if (libraryEncoder) {
+                    input=FromTickets(f,m.plan,std::move(input));
+                    if (!input.pins) return refusal="unsealed captured device tickets",std::vector<Outcome>{};
+                }
+#endif
                 const auto prepare=[&](Handoff h,std::string& reason) {
                     if (libraryEncoder) return libraryEncoder->Prepare(f.facts,std::move(h),reason);
                     return Packet::Prepare(c_.d.vma,gpu_,f.facts,std::move(h),reason);
