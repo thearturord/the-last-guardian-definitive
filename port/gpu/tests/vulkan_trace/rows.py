@@ -124,6 +124,38 @@ def intervening(draws,i,depth):
         yield d
 
 
+def ordinary(draw,trace):
+    # BigDescriptorSet writes 32 separate bindings. Indexed::Set packs arrays
+    # at a few bindings and is never inferred from this layout.
+    submits,views,sizes,slots=trace
+    _,sub,when,_,d=draw
+    require(len(d['sets'])==1 and not d['descriptors'],'unknown set count')
+    table=d['sets'][0]
+    if (table,31,0) not in slots:
+        return None
+    require({(binding,slot) for key,binding,slot in slots if key==table}
+            =={(b,0) for b in range(32)},'ordinary descriptor shape')
+    signal,sem,tick=submits[sub]
+    require(signal>when,'ordinary set not submitted')
+    uses=[]
+    for b in range(32):
+        update,x=resolve(slots.get((table,b,0),[]),when,signal)
+        if 'buffer' in x:
+            k=x['buffer']
+            n=x['range'] if x['range']!=2**64-1 else sizes[k]-x['offset']
+            require(0<=x['offset']<x['offset']+n<=sizes[k],'ordinary buffer range')
+            use=['STORAGE_BUFFER',k,x['offset'],n]
+        elif x.get('imageView'):
+            require(not x.get('sampler'),'combined descriptor')
+            use=['IMAGE',views[x['imageView']]]
+        else:
+            require(x.get('sampler'),'unsupported descriptor')
+            use=['SAMPLER',x['sampler']]
+        uses.append((b,0,update,use))
+    require(len({u[2] for u in uses})==1,'partial descriptor set rewrite')
+    return dict(signal=tick,semaphore=sem,uses=uses,intervening=True,ordinary=True)
+
+
 def run(root,sidecar,out):
     draws=list(map(json.loads,(root/'active.jsonl').open()))
     meta=draws.pop()
@@ -151,7 +183,14 @@ def run(root,sidecar,out):
         depth=next(x[4]['srcImage'] for x in reversed(draws[i-600:i]) if x[3]=='CopyImage')
         if extra:
             for d in intervening(draws,i,depth):
-                additions[d[1]].append(d)
+                plain=ordinary(d,trace)
+                if plain:
+                    require(d[0] not in matched,'duplicate ordinary draw')
+                    matched[d[0]]=plain
+                    counts['ordinary']+=1
+                    semaphores.add(plain['semaphore'])
+                else:
+                    additions[d[1]].append(d)
         for d in draws[i-3750:i]:
             seq,sub,_,kind,b=d
             if kind not in ('DrawIndexed','DrawIndexedIndirect') or not b['sets']:

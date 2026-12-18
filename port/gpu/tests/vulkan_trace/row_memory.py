@@ -43,7 +43,8 @@ def run(source,out):
             require(m and 0<=off<off+n<=length, ('invalid span',key,off,n,length))
             samples[f].append((m,start+off,start+off+n))
             counts[label]+=1
-        add('row',*b['selected']['table'])
+        if 'table' in b['selected']:
+            add('row',*b['selected']['table'])
         for typ,*args in b['descriptors']:
             if typ!='SAMPLER':
                 require(typ in ('STORAGE_BUFFER','IMAGE'),typ)

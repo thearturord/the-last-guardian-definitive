@@ -2,7 +2,7 @@
 """Run with python3 -B tests/vulkan_trace/test_rows.py. No game or driver."""
 import unittest
 
-from rows import parse, bind, intervening
+from rows import parse, bind, intervening, ordinary
 from row_memory import spans
 from tables import latest
 
@@ -18,6 +18,24 @@ class Mapping(unittest.TestCase):
                     (444,2,5):[(11,dict(sampler=23))],
                     (444,3,6):[(12,dict(imageView=55))]}
         self.trace=({7:(40,91,101)}, {55:808}, {70:28,24:32,25:32}, self.slots)
+
+    def test_plain_set(self):
+        self.assertIsNone(ordinary(self.draw,self.trace))
+        self.slots.clear()
+        for i in range(32):
+            self.slots[444,i,0]=[(12,dict(buffer=24,offset=4,range=2**64-1))]
+        actual=ordinary(self.draw,self.trace)
+        self.assertEqual(len(actual['uses']),32)
+        self.assertEqual(actual['uses'][0][3],['STORAGE_BUFFER',24,4,28])
+        self.slots[444,12,0].append((18,dict(sampler=23)))
+        with self.assertRaisesRegex(ValueError,'partial'):
+            ordinary(self.draw,self.trace)
+        self.slots[444,12,0].append((32,dict(sampler=24)))
+        with self.assertRaisesRegex(ValueError,'changed'):
+            ordinary(self.draw,self.trace)
+        self.slots[444,32,0]=[(12,dict(sampler=26))]
+        with self.assertRaisesRegex(ValueError,'shape'):
+            ordinary(self.draw,self.trace)
 
     def test_intervening(self):
         def draw(seq,targets):

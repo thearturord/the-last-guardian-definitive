@@ -57,7 +57,7 @@ def run(root):
                     if any(intersect(r,z) for z in prev[r[0]]):
                         counts['copies into previous sample ranges']+=1
                         counts[('destination',args['dstBuffer'],reg['size'])]+=1
-            if 'selected' in args:
+            if 'selected' in args and 'table' in args['selected']:
                 r=span(*args['selected']['table'])
                 require(not any(intersect(r,z) for _,z in writes[r[0]]),'GPU copy into row')
                 counts['rows']+=1

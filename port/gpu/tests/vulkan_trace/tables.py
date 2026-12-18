@@ -47,7 +47,7 @@ def run(root):
         return span(k,off,size)
     def overlaps(a,b):
         return a[0]==b[0] and a[1]<b[2] and b[1]<a[2]
-    indexed={j for j,x in enumerate(data) if x[4].get('selected',{}).get('intervening')}
+    indexed={j for j,x in enumerate(data) if 'selected' in x[4] and x[4]['selected'].get('intervening')}
     checked=set()
     def check_interval(first,last,target):
         unknown=set()
@@ -63,7 +63,8 @@ def run(root):
                 if z in indexed:
                     require(not args['sets'] and args['descriptors'],'incomplete indexed expansion')
                     checked.add(z)
-                    require(not overlaps(target,region(*args['selected']['table'])),'row overlaps table')
+                    if 'table' in args['selected']:
+                        require(not overlaps(target,region(*args['selected']['table'])),'row overlaps table')
                 for desc in args['descriptors']:
                     if 'BUFFER' in desc[0]:
                         require(desc[0]=='STORAGE_BUFFER' and not overlaps(target,region(*desc[1:])),
