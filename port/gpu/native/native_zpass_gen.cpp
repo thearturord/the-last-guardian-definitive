@@ -15836,7 +15836,7 @@ void OwnShadowInputs(Core::ShadowOwn::PassIn& in, u64 ctx, u64 rd) {
     }, &a);
 }
 /// The pass from its copies (handed over as the game's). False: the caller draws the view as before
-bool OwnShadowDraw(const ParTask& task) {
+bool OwnShadowDraw(const ParTask& task, Core::Vkb::Stream::Outcheck::Check** packed_probe = nullptr) {
     ParState& ps = PS();
     Core::ShadowOwn::PassIn in{.view_type = task.view, .leave_one_out = task.view_verify.want && task.view_verify.control == Core::C8::Verify::SpotControl::RemoveCaster};
     struct A { u64 desc, frame_view; } a{ParListFor(task.slot, true), 0};
@@ -15844,6 +15844,7 @@ bool OwnShadowDraw(const ParTask& task) {
         return false;
     }
     in.frame_view = a.frame_view;
+    in.packed_probe = packed_probe;
     if (task.view_verify.want) {
         in.check = task.own_seq;
     }
@@ -16101,10 +16102,31 @@ void ParWork(ParTask& task, u32 index) {
     if (task.own_shadow && task.view_verify.want) { // exp-shadow-scene S7, check: the game's slot is the reference; ours over the slot as it was cleared
         namespace O = Core::Vkb::Stream::Outcheck;
         Core::Vkb::Graphics::FlushBatch(); // (the game's last draws go into the stream before the copy)
+        O::Check* extra = nullptr;
+        static const bool trace_packed = [] {
+            const char* p = std::getenv("TLG_SHADOW_PACKED_PROBE");
+            return p && p[0]=='1';
+        }();
+        if (trace_packed && own_check && !reference_faulted && !own_control &&
+            task.own_light==0 && plan.steps.size()>200) {
+            // R is still in the slot. Take a second copy, independent of
+            // the normal R vs N comparison, for an omission control only.
+            const std::array<O::Target,1> target{O::Target{.view_id=own_dsv,.depth=true}};
+            O::Meta meta{.frame=Core::DebugServer::PresentCount(),.view=0x6f001,
+                         .seq=task.own_seq,.control=true,.tolerant=[](const O::PlaneView& v){
+                if (!v.stencil) std::fprintf(stderr,"packed-probe seq=%llu equal_without=%d\n",
+                    (unsigned long long)v.meta->seq,int(v.exact_equal));
+            },.keep_reference=true};
+            const char* why=nullptr;
+            extra=O::Begin(target,meta,why);
+            if (extra) O::Reference(extra);
+            else std::fprintf(stderr,"packed-probe unavailable %s\n",why?why:"unknown");
+        }
         if (own_check != nullptr) {
             O::Reference(own_check);
         }
-        const bool drew = OwnShadowDraw(task);
+        const bool drew = OwnShadowDraw(task, extra ? &extra : nullptr);
+        if (extra) O::Abort(extra,"no unique packed draw");
         if (own_check != nullptr) {
             if (drew && !reference_faulted) {
                 Core::C8::Verify::NativeSlotDoneFor(task.view_verify, own_dsv);

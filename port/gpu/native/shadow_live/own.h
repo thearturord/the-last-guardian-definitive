@@ -26,6 +26,7 @@
 #include <nlohmann/json_fwd.hpp>
 #include "common/types.h"
 
+namespace Core::Vkb::Stream::Outcheck { struct Check; }
 namespace Core::ShadowOwn {
 [[nodiscard]] bool On();
 [[nodiscard]] bool CheckOn();
@@ -58,6 +59,9 @@ struct PassIn {
     float second_reference{}; ///< the pass's constants + 0x1a0
     u64 dsv_view{};           ///< the slot's depth view id
     u32 view_type{};
+    // Check-only, borrowed for synchronous Draw. Null the caller's slot
+    // when the secondary comparison is enqueued. Never copied into a job.
+    Core::Vkb::Stream::Outcheck::Check** packed_probe{};
     u64 check{~u64{0}};   ///< check mode: this frame's number; the game's pass ran before ours
     bool leave_one_out{}; ///< the downstream check's control: our largest section is not drawn (it must show)
     bool only_ours{};     ///< the game's path cannot draw the view: a slot ours cannot draw is cleared

@@ -852,6 +852,40 @@ std::string Submit(OwnState& s, const Input& in, const PassIn& pass, const PassV
         }
         if (a != plan->rest.commands.end()) plan->rest.commands.erase(a);
     }
+    if (pass.packed_probe && *pass.packed_probe && !pass.only_ours && !pass.leave_one_out &&
+        !plan->layer && rest && pass.check!=~u64{}) {
+        // rope2: the one draw using the otherwise absent index buffer.
+        // Never mutate the ordinary plan or issue its occlusion queries twice.
+        auto side=std::make_unique<Planned>(*plan);
+        auto& commands=side->rest.commands;
+        std::erase_if(commands,[](const Command& c){return std::holds_alternative<cmd::Probe>(c);});
+        const auto removed=std::erase_if(commands,[](const Command& c){
+            const auto* d=std::get_if<cmd::Draw>(&c);
+            return d && d->count==49320 && d->first==0;
+        });
+        if (removed==1 && std::any_of(commands.begin(),commands.end(),[](const Command& c){
+                return std::holds_alternative<cmd::Clear>(c);
+            })) {
+            side->measure=0;
+            side->probes=0;
+            auto test=std::make_unique<OwnJob>(s);
+            test->slot=job->slot;
+            test->slot_place=job->slot_place;
+            test->layout=job->layout;
+            test->sampler=job->sampler;
+            test->alignment=job->alignment;
+            test->serial=job->serial;
+            test->label=job->label;
+            test->control=true;
+            test->rest=job->rest;
+            test->work=VStream::Work::Draw;
+            test->weight=std::max(1u,side->rest.draws);
+            test->native=1;
+            test->plan=std::move(side);
+            VStream::Enqueue(std::move(test));
+            VStream::Outcheck::Finish(std::exchange(*pass.packed_probe,nullptr));
+        }
+    }
     drawn.draws = plan->rest.draws, drawn.triangles = plan->rest.triangles;
     job->work = VStream::Work::Draw, job->weight = std::max(1u, drawn.draws), job->native = 1;
     job->plan = std::move(plan);
