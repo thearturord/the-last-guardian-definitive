@@ -4,6 +4,7 @@ One graphics timeline only. No credit for two events at similar times.
 """
 from collections import defaultdict, Counter
 import json
+from image_alias import exclude_images
 from pathlib import Path
 import sys
 from rows import events, require
@@ -32,6 +33,7 @@ def uninterrupted(rows,memory,target,uses):
     require(rows[last][0]-rows[first][0]==last-first,'missing table history')
     for j in range(first,last+1):
         op,a=rows[j][3:]
+        exclude_images(op,a,memory,(m,lo,hi))
         if op=='UpdateBuffer':
             exclude(a['dstBuffer'],a['dstOffset'],a['dataSize'])
         elif op=='FillBuffer':
@@ -140,6 +142,18 @@ def run(dataset,root):
                 totals['aliases refused']+=1
             else:
                 raise ValueError('late alias escaped')
+            # An independent image name straddles the last word.
+            altered['image-alias']=(alloc,start+off+n-4,8)
+            injected[1][3:]=['ClearColorImage',dict(image='image-alias')]
+            try:
+                uninterrupted(injected,altered,target,shifted)
+            except ValueError as e:
+                require(str(e)=='image overlaps table','wrong image alias rejection')
+                totals['image aliases refused']+=1
+            else:
+                raise ValueError('image alias escaped')
+            altered['image-alias']=(alloc,start+off+n,8)
+            uninterrupted(injected,altered,target,shifted)
         seen.update(versions)
         totals['deferred spans multiple releases']+=values[3]!=values[5]
         totals['frames']+=1

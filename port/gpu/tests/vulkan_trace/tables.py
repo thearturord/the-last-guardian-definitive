@@ -5,6 +5,7 @@ These are Vulkan transfer edges only. A copy need not be the final writer.
 from pathlib import Path
 import sys
 import json
+from image_alias import exclude_images
 from rows import require
 
 
@@ -53,6 +54,7 @@ def run(root):
         unknown=set()
         for z in range(first+1,last):
             op,args=data[z][3:]
+            exclude_images(op,args,memory,target)
             if op=='FillBuffer':
                 require(not overlaps(target,region(args['dstBuffer'],args['dstOffset'],args['size'])),'intervening fill')
             elif op=='CopyImageToBuffer':
