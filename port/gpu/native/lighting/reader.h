@@ -12,6 +12,7 @@ void ReadFacts(u64 render_device, u64 view, u64 targets, lighting::Facts& out);
 /// The light mask of the same view. Once the engine has given the frame's light views their shadow maps; the engine's own pass: native_render_scene.cpp ShadowMasks, native_pass_loops.cpp
 /// ShadowedLightMask
 void ReadFacts(u64 render_device, u64 view, u64 targets, lighting::MaskFacts& out);
-/// A constant buffer's bytes as they are now. Empty: torn, or none
+/// Copy from a stable, published view only. GuardedCall catches faults but
+/// does not freeze a writer. Invalid ranges return no bytes.
 std::vector<render::u8> ReadConstants(const lighting::BufferFact& b);
 } // namespace Core::Lighting

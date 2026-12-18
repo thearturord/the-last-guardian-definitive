@@ -6,6 +6,7 @@
 #include "orders.h"
 #include "plan_cases.h"
 #include "render_core/flights.h"
+#include "render_core/retained.h"
 namespace {
 using namespace cases;
 int g_checks = 0, g_failed = 0;
@@ -309,6 +310,58 @@ void Rules() {
     const std::vector<PassDecl> p{{"p", {{k, Stage::Compute, false, {}}, {t, Stage::Compute, true, {}}}}};
     const auto code = [](const auto& r) { return ok(r) ? Code::None : std::get<Refusal>(r).code; };
     Flights f;
+    {
+        const auto refuse = [&](ResourceTable facts, Code expected) {
+            Flights pending;
+            const auto planned = pending.Hold(p, facts, pending.Mark());
+            Check(code(pending.Reserve(planned, facts)) == expected, "missing or invalid backing must refuse the entire frame");
+            pending.Cancel(planned);
+            Check(!pending.Open(), "cancelled incomplete flight leaked");
+        };
+        refuse(table(1, 5, 1, 1, false), Code::NoTarget);
+        auto facts = table(1, 5, 1, 1);
+        auto state = *facts.Find(k);
+        state.lease.reset();
+        facts.Set(state);
+        refuse(facts, Code::StorageRenamedWithoutLease);
+        state.lease = lease(1, 2);
+        facts.Set(state);
+        refuse(facts, Code::StorageRenamedWithoutLease);
+        for (auto extent : {Backing{1, 0, 0, 1}, Backing{1, ~0ull-3, 5, 1}}) {
+            state.lease = std::make_shared<Backing>(extent);
+            facts.Set(state);
+            refuse(facts, Code::RangeOutOfLease);
+        }
+    }
+    for (bool cancel : {false,true}) {
+        Flights pending;
+        auto backend = std::make_shared<int>(7);
+        std::weak_ptr<int> lifetime = backend;
+        auto sealed = table(1, 5, 1, 1);
+        Check(!Retain(sealed, k, {}) && !Retain(sealed, {}, backend), "absent owner or resource");
+        Check(Retain(sealed, k, backend), "actual allocation retained");
+        auto planned = pending.Hold(p, sealed, pending.Mark());
+        backend.reset();
+        sealed = table(1, 6, 2, 1);
+        Check(!lifetime.expired(), "old allocation survives a rename");
+        if (cancel) {
+            pending.Cancel(planned);
+            Check(lifetime.expired(), "cancel before recording frees the allocation");
+            continue;
+        }
+        auto reserved = pending.Reserve(planned, sealed);
+        Check(ok(reserved), "retained version can still be submitted");
+        auto& handle = std::get<Flights::Going>(reserved);
+        handle.Submitted(Lane::Graphics, 5);
+        handle.Submitted(Lane::Compute, 8);
+        handle.Done();
+        pending.Cancel(planned);
+        pending.Reached(Lane::Graphics,5);
+        pending.Reached(Lane::Compute,7);
+        Check(!lifetime.expired(), "a partial completion cannot release either reader");
+        pending.Reached(Lane::Compute,8);
+        Check(lifetime.expired(), "last queue completion releases the allocation");
+    }
     const auto id = f.Hold(p, table(1, 5, 1, 1), f.Mark());
     const auto now = [&](const ResourceTable& x) { const auto r = f.Stale(id, x); return r ? r->code : Code::None; };
     Check(now(table(1, 5, 1, 1)) == Code::None, "nothing changed");

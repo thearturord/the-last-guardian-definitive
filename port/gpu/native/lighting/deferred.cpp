@@ -52,6 +52,11 @@ Result<Deferred> Plan(const Facts& f, Reach reach) {
     if (f.second_list != 0) return no("a second list of lights");
     if ((f.options & 1) == 0 || !f.volumes) return no("a level without baked light");
     if (f.width == 0 || f.height == 0) return Refusal{Code::NoTarget, {}, "no scene colour"};
+    // These are the only two published constant layouts verified for this path.
+    // Refuse a truncated block before planning any writes to scene colour.
+    if (f.buffers[static_cast<std::size_t>(Buffer::ViewConstants)].bytes != 688 ||
+        f.buffers[static_cast<std::size_t>(Buffer::LightConstants)].bytes != 192)
+        return Refusal{Code::RangeOutOfLease, {}, "unsupported lighting constant layout"};
     std::optional<Refusal> lacks;
     const auto whole = [&](const Program* p) {
         if (p == nullptr) { lacks = no("a lighting program nobody has compared yet"); return false; }

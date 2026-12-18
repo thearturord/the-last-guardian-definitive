@@ -26,6 +26,7 @@ def run(root):
         require(m and 0<=off<off+size<=n,'out of allocation')
         return m,start+off,start+off+size
     links=[]
+    transfers=[]
     external=set()
     with (root/'commands.jsonl').open('rb') as stream:
         for line in stream:
@@ -64,9 +65,13 @@ def run(root):
             else:
                 require(span(*src)[0] in external and src[0]!=view[0],'expected external allocation')
                 imported+=1
+            transfers.append((frames,step,slot,k,off,size))
             links.append((frames,*span(*src)))
         frames+=1
     require(frames==12,'incomplete sample')
+    with (root/'transfers.txt').open('w') as stream:
+        for record in transfers:
+            print(*record,file=stream)
     with (root/'sources.txt').open('w') as stream:
         for record in links:
             print(*record,file=stream)

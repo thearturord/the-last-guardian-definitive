@@ -125,7 +125,9 @@ void ReadFacts(u64 rd, u64 view, u64 targets, lighting::MaskFacts& f) {
     }
 }
 std::vector<render::u8> ReadConstants(const lighting::BufferFact& b) {
-    std::vector<render::u8> v(b.address != 0 && b.bytes <= 4096 ? b.bytes : 0);
+    if (!b.address || !b.bytes || b.bytes > 4096 || (b.bytes & 3) ||
+        b.address > ~u64{} - b.bytes) return {};
+    std::vector<render::u8> v(b.bytes);
     for (u64 i = 0; i + 4 <= v.size(); i += 4) {
         const u32 w = R<u32>(b.address + i);
         std::memcpy(v.data() + i, &w, 4);

@@ -15,7 +15,9 @@
 #include <set>
 #include <tuple>
 #include "render_core/flights.h"
+#include "render_core/retained.h"
 #include "lighting/gpu.h"
+#include "lighting/constants.h"
 #include "render_gpu/plan_barriers.h"
 #include "scene_replay/dispatch.h"
 #include "scene_replay/survivors.h"
@@ -174,13 +176,16 @@ public:
     /// What each frame left; empty: refused, and `refusal` says why
     std::vector<Outcome> Run(const Spec& q) {
         refusal.clear();
-        struct CopyIn { u64 from{}, bytes{}; vk::Buffer buffer; u64 to{}; vk::Image image; const json* picture{}; };
+        struct CopyIn { u64 from{}, bytes{}; vk::Buffer buffer; u64 to{}; vk::Image image; const json* picture{}; std::vector<u8> frozen{}; };
         struct CopyOut { vk::Buffer buffer; u64 from{}, bytes{}, to{}; vk::Image image; const json* picture{}; std::size_t frame{}; int tile{-1}; };
         struct Made { Deferred plan; Bindings b; std::vector<render::PassDecl> decls; render::FramePlan planned; std::vector<std::vector<CopyIn>> in; std::map<u32, std::vector<CopyOut>> out; std::map<render::Key, render::gpu::Home> homes; u32 first_own{}; std::vector<int> own; };
         std::vector<Made> made(q.count);
         std::vector<u8> staged;
         std::vector<CopyIn> ahead;
-        std::vector<std::unique_ptr<render::gpu::HostBuffer>> blocks;
+        using Blocks = std::vector<std::unique_ptr<render::gpu::HostBuffer>>;
+        auto retained = std::make_shared<Blocks>();
+        std::weak_ptr<Blocks> probe = retained;
+        auto& blocks = *retained;
         u64 back = 0;
         const auto stage = [&](const std::vector<u8>& bytes) { const u64 at = (staged.size() + 255) & ~std::size_t{255}; staged.resize(at), staged.insert(staged.end(), bytes.begin(), bytes.end()); return at; };
         const auto block = [&](const void* p, u64 bytes) {
@@ -253,11 +258,16 @@ public:
                 const u64 token = Token(std::string{bytes.begin(), bytes.end()}), place = m.plan.buffers[At(b)].address;
                 u64& was = stood_buffers[At(b)];
                 const u64 now = token ^ place * 0x9e3779b97f4a7c15ull;
-                const bool same = was == now; // (the same bytes in the same place: nobody wrote it since)
+                // A transfer can rewrite identical bytes. Keep repeated table uploads
+                // and private constant updates visible to the barrier planner.
+                const bool tableCopy = b == Buffer::Lights || b == Buffer::Probes ||
+                                       b == Buffer::MoreProbes || b == Buffer::Table;
+                const bool perFrame = tableCopy || b == Buffer::ViewConstants || b == Buffer::LightConstants;
+                const bool same = !perFrame && was == now;
                 was = now;
                 if (IsTile(b)) return buffers[b] = {Tiles, std::move(bytes), nullptr}, render::Imports::Content{.token = token, .pending = true, .writer = Tiles + 1};
                 if (same) return {.token = token};
-                if (k == 0 && b != Buffer::ViewConstants && b != Buffer::LightConstants) return buffers[b] = {Nobody, std::move(bytes), nullptr}, render::Imports::Content{.token = token}; // (written before this stretch)
+                if (k == 0 && !perFrame) return buffers[b] = {Nobody, std::move(bytes), nullptr}, render::Imports::Content{.token = token}; // (written before this stretch)
                 ++uploads[b];
                 return buffers[b] = {Uploads, std::move(bytes), nullptr}, render::Imports::Content{.token = token, .pending = true, .writer = Uploads + 1};
             };
@@ -286,6 +296,15 @@ public:
                 if (a == arenas_.end()) return refusal = "a buffer outside all memory", std::vector<Outcome>{};
                 m.b.buffers[i] = {a->buffer, b.address - a->begin, b.bytes}, m.homes[names.buffers[i]] = {.buffer = a->buffer, .offset = b.base - a->begin};
                 if (const auto fill = buffers.find(static_cast<Buffer>(i)); fill != buffers.end()) {
+                    const Buffer blockId = static_cast<Buffer>(i);
+                    if (blockId == Buffer::ViewConstants || blockId == Buffer::LightConstants) {
+                        if (fill->second.by != Uploads || !ConstantCopy::Valid(blockId, m.b.buffers[i], fill->second.bytes))
+                            return refusal = "invalid private constant destination", std::vector<Outcome>{};
+                        m.decls[Uploads].uses.push_back({names.buffers[i], render::Stage::Copy, true, names.parts[i]});
+                        m.in[Uploads].push_back({.bytes = b.bytes, .buffer = a->buffer, .to = b.address-a->begin,
+                                                .frozen = std::move(fill->second.bytes)});
+                        continue;
+                    }
                     const CopyIn in{.from = stage(fill->second.bytes), .bytes = fill->second.bytes.size(), .buffer = a->buffer, .to = b.address - a->begin};
                     if (fill->second.by == Nobody) { ahead.push_back(in); continue; }
                     m.decls[fill->second.by].uses.push_back({names.buffers[i], render::Stage::Copy, true, names.parts[i]});
@@ -304,6 +323,24 @@ public:
             if (q.reach==Reach::Tiles && q.looks && !q.rehearse && !q.change && !q.behind &&
                 q.buffer<0 && q.image<0 && f.clear && f.populate) {
                 if (ours.size()!=6) Fail("unexpected tile and lighting pass count");
+                // Emit only the planned writes. The independent capture resolves
+                // guest addresses from the actual dispatch and transfer ranges.
+                if (std::getenv("TLG_TEST_TABLE_WRITES")) {
+                    for (const auto& use : m.decls[Uploads].uses) {
+                        if (use.resource == names.buffers[At(Buffer::ViewConstants)] ||
+                            use.resource == names.buffers[At(Buffer::LightConstants)]) continue;
+                        const auto* r = table.Find(use.resource);
+                        if (!r || !r->lease || use.stage != render::Stage::Copy || !use.write) {
+                            Fail("invalid table producer");
+                            continue;
+                        }
+                        const auto& home = *r->lease;
+                        const u64 end = use.part.end == ~0ull ? home.bytes : use.part.end;
+                        std::printf("table-write %zu %llu %llu\n", q.first+k,
+                                    (unsigned long long)(home.base+use.part.begin),
+                                    (unsigned long long)(end-use.part.begin));
+                    }
+                }
                 for (std::size_t j=0; j<std::min<std::size_t>(6,ours.size()); ++j) {
                     const auto actual=access_check::Observed(f,j);
                     if (access_check::Declared(ours[j],table)!=actual)
@@ -361,6 +398,10 @@ public:
             barriers = 0;
             for (const auto& s : m.planned.steps) if (const int p = m.own[s.pass]; p >= 0) barriers += static_cast<u32>(s.before.size());
             // the frame holds its storage from here to the end of its work on the device
+            // The scene-colour write belongs to every lighting submission.
+            // Retain the block pool for all consumers, including the last one.
+            if (!render::Retain(table, names.images[At(Image::SceneColour)], retained))
+                return refusal = "missing scene colour lifetime", std::vector<Outcome>{};
             const auto held = flights.Hold(m.decls, table, mark);
             if (q.looks && !q.rehearse) {
                 std::set<render::Key> seen;
@@ -377,11 +418,22 @@ public:
             if (!render::ok(reserved)) return refusal = "the lifetime of its storage: " + std::get<render::Refusal>(reserved).detail, std::vector<Outcome>{};
             going.push_back(std::move(std::get<render::Flights::Going>(reserved)));
         }
+        // From here the reservation alone must keep the actual Vulkan
+        // descriptor words and private tile blocks alive. No test-side owner.
+        retained.reset();
+        if (probe.expired()) std::puts("FAIL private buffers lost before recording"), std::exit(1);
         render::gpu::HostBuffer in, out;
         if (staged.empty() || !in.Make(c_.d.vma, staged.size(), render::gpu::HostBuffer::For::Writing) || !out.Make(c_.d.vma, back, render::gpu::HostBuffer::For::Reading)) std::puts("FAIL no memory for copies"), std::exit(1);
         std::memcpy(in.As<u8>(), staged.data(), staged.size());
         const auto copy = [&](vk::CommandBuffer cb, const CopyIn& x) {
-            if (x.image) cb.copyBufferToImage(in.Handle(), x.image, vk::ImageLayout::eGeneral, dataset::Again::Regions(*x.picture, x.from));
+            if (!x.frozen.empty()) {
+                auto source = x.frozen;
+                ConstantCopy::Record(cb, {x.buffer, x.to, x.bytes}, source);
+                // Replace the CPU version before submission. The full image
+                // comparison must still see the published values.
+                for (volatile u8& byte : source) byte = 0xa5;
+                ++frozen;
+            } else if (x.image) cb.copyBufferToImage(in.Handle(), x.image, vk::ImageLayout::eGeneral, dataset::Again::Regions(*x.picture, x.from));
             else { const vk::BufferCopy r{x.from, x.to, x.bytes}; cb.copyBuffer(in.Handle(), x.buffer, r); }
         };
         if (q.show) for (const Made& m : made) for (const auto& step : m.planned.steps) {
@@ -415,17 +467,43 @@ public:
                 }
             }
             headless::Device::Everything(cb);
-            // the lifetime contract, while all of it is on its way: nobody gets to write what a frame uses
-            for (std::size_t k = 0; k < going.size(); ++k) going[k].Submitted(render::Lane::Graphics, k + 1);
+        };
+        const auto submitted = [&] {
+            // A whole burst shares one submission, including the last frame.
+            for (auto& ticket : going) ticket.Submitted(render::Lane::Graphics, 1);
+            going.clear();
             for (const Made& m : made) for (const Buffer b : {Buffer::Lights, Buffer::ViewConstants, Buffer::TileLights}) ++claims, refused_claims += !flights.Claim(render::ResourceNames::Memory, m.plan.buffers[At(b)].address, m.plan.buffers[At(b)].address + 16);
             for (const Made& m : made) for (const Image i : {Image::SceneColour, Image::Depth}) ++claims, refused_claims += !flights.Claim(1ull << 63 | m.plan.images[At(i)].texture, 0, 1);
         };
-        if (q.rehearse) c_.d.Rehearse(all); else c_.d.Run(all);
-        going.clear();
+        if (q.rehearse) {
+            c_.d.Rehearse(all);
+            submitted(); // synthetic completion for deliberate broken plans only
+        } else {
+            // Exercise the outstanding lifetime after queue acceptance, not
+            // during recording. Do not rely on an idle device to retire it.
+            auto& d = c_.d;
+            const auto cb = headless::Vk(d.device.allocateCommandBuffers({
+                .commandPool=d.pool, .level=vk::CommandBufferLevel::ePrimary, .commandBufferCount=1}))[0];
+            headless::Vk(cb.begin({.flags=vk::CommandBufferUsageFlagBits::eOneTimeSubmit}));
+            all(cb);
+            headless::Vk(cb.end());
+            const auto fence = headless::Vk(d.device.createFence(vk::FenceCreateInfo{}));
+            const vk::CommandBufferSubmitInfo one{.commandBuffer=cb};
+            headless::Vk(d.queue.submit2(vk::SubmitInfo2{.commandBufferInfoCount=1, .pCommandBufferInfos=&one}, fence));
+            submitted();
+            const auto state = d.device.getFenceStatus(fence);
+            if (state == vk::Result::eNotReady) ++pending;
+            else headless::Vk(state);
+            headless::Vk(d.device.waitForFences(fence, true, ~0ull));
+            ++completed;
+            d.device.destroyFence(fence);
+            d.device.freeCommandBuffers(d.pool, cb);
+        }
         // Device completion alone cannot retire a version until the owning
         // queue reports it. Check every declared allocation on both sides.
         for (const bool done : {false,true}) {
-            if (done) flights.Reached(render::Lane::Graphics, q.count);
+            if (done) flights.Reached(render::Lane::Graphics, 1);
+            if (probe.expired()!=done) Fail("private block lifetime disagrees with queue completion");
             for (const auto& b : checked) {
                 try_claim(b, render::Flights::For::Writing, done);
                 try_claim(b, render::Flights::For::Giving, done);
@@ -479,7 +557,7 @@ public:
     std::size_t left_out{};
     std::size_t owners{}, places{}, memories{}, overlapping{}, resources{}, steps{};
     u64 claims{}, refused_claims{}, done_claims{}, granted_claims{};
-    u64 accesses{};
+    u64 accesses{}, pending{}, completed{}, frozen{};
     u64 lease_buffers{}, lease_images{}, lease_checks{};
     std::map<Buffer, u64> uploads;
     std::string refusal;
@@ -656,6 +734,10 @@ int main(int argc, char** argv) {
     std::printf("storage: %zu buffers in %zu places of %zu stretches of memory, %zu pairs of them overlap over the recording; %zu resources a burst; uploads:", ours.owners, ours.places, ours.memories, ours.overlapping, ours.resources);
     for (const auto& [b, times] : ours.uploads) std::printf(" %s %" PRIu64 "x", NameOf(b), times);
     std::printf("\nlifetime: %" PRIu64 " of %" PRIu64 " writers refused while the frames were on their way, %" PRIu64 " of %" PRIu64 " let in behind them\n", ours.refused_claims, ours.claims, ours.granted_claims, ours.done_claims);
+    std::printf("GPU submissions fenced %zu, still pending after claim checks %zu\n",std::size_t(ours.completed),std::size_t(ours.pending));
+    if (!ours.completed) Fail("no GPU completion");
+    std::printf("private constant updates %zu\n",std::size_t(ours.frozen));
+    if (ours.frozen != 4*frames.size()) Fail("missing private constants");
     std::printf("lease tests: %zu buffer and %zu image uses, %zu checks\n", std::size_t(ours.lease_buffers), std::size_t(ours.lease_images), std::size_t(ours.lease_checks));
     std::printf("dispatch ranges checked against capture and reversed individually: %zu\n",std::size_t(ours.accesses));
     if (connected::Directory() && !ours.accesses) Fail("no declared ranges checked");
@@ -750,6 +832,8 @@ int main(int argc, char** argv) {
     refused("another program", [](Facts& f) { f.programs[2] = 0x720f6273; });
     refused("no program", [](Facts& f) { f.programs[9] = 0; });
     refused("no size", [](Facts& f) { f.width = 0; });
+    refused("truncated camera", [](Facts& f) { f.buffers[At(Buffer::ViewConstants)].bytes = 684; });
+    refused("truncated light", [](Facts& f) { f.buffers[At(Buffer::LightConstants)].bytes = 188; });
     refused("group counts outside their buffer", [](Facts& f) { f.buffers[At(Buffer::Arguments)].bytes = 12; });
     refused("the tile programs in another order", [](Facts& f) { std::swap(f.tile_programs[0], f.tile_programs[2]); });
     refused("tiles of another picture", [](Facts& f) { f.tiles[0] = 60; });

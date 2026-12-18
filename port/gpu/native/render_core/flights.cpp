@@ -6,7 +6,15 @@ namespace render {
 Flights::Id Flights::Hold(std::span<const PassDecl> passes, const ResourceTable& frame, u64 mark) {
     Flight f{.stamp = frame.Stamp()};
     const auto hold = [&](const ResourceState& r, bool reads, bool writes) {
-        if (r.lease == nullptr) return; // (no plan is made with it)
+        if (f.invalid) return;
+        if (!r.lease || r.lease->storage != r.storage) {
+            f.invalid = Refusal{Code::StorageRenamedWithoutLease, r.resource, "cannot retain this storage version"};
+            return;
+        }
+        if (!r.lease->bytes || r.lease->base > ~u64{} - r.lease->bytes) {
+            f.invalid = Refusal{Code::RangeOutOfLease, r.resource, "empty or wrapping storage range"};
+            return;
+        }
         const auto it = std::find_if(f.held.begin(), f.held.end(), [&](const Held& h) { return h.resource == r.resource; });
         if (it != f.held.end()) it->reads |= reads, it->writes |= writes;
         else f.held.push_back({r.resource, r.content, r.lease, reads, writes, r.owner,
@@ -14,7 +22,15 @@ Flights::Id Flights::Hold(std::span<const PassDecl> passes, const ResourceTable&
     };
     for (const PassDecl& p : passes) {
         if (p.unknown) { for (const ResourceState& r : frame.All()) hold(r, true, true); continue; }
-        for (const PassUse& u : p.uses) if (const ResourceState* r = frame.Find(u.resource)) hold(*r, !u.write || u.keeps, u.write);
+        for (const PassUse& u : p.uses) {
+            const ResourceState* r = frame.Find(u.resource);
+            if (!r) {
+                f.invalid = Refusal{Code::NoTarget, u.resource, "declared resource missing at reservation"};
+                break;
+            }
+            hold(*r, !u.write || u.keeps, u.write);
+        }
+        if (f.invalid) break;
     }
     const std::scoped_lock l{m_};
     // written while its facts were read, or after that: they may show the old version, the new one, or some of both
@@ -28,6 +44,7 @@ Flights::Id Flights::Hold(std::span<const PassDecl> passes, const ResourceTable&
 }
 std::optional<Refusal> Flights::Look(const Flight& f, const ResourceTable& now) const {
     if (f.closed || f.going) return Refusal{Code::Cancelled, {}, "a frame that went out or was given up"};
+    if (f.invalid) return f.invalid;
     if (f.stamp.load != now.Stamp().load) return Refusal{Code::WrongEpoch, {}, "the level it was planned in is gone"};
     if (f.written.valid()) return Refusal{Code::Stale, f.written, "its storage was written since the plan"};
     for (const Held& h : f.held) {

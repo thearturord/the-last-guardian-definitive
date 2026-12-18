@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# After check.sh + indexed.sh. Use a connected deferred.sh log from the same
+# dataset, with TLG_TEST_TABLE_WRITES=1. Never silently accept a partial run.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+data="${1:?dataset}"
+out="${2:?indexed.sh output directory}"
+log="${3:?connected deferred log}"
+grep -q '^PASS deferred lighting as passes of our own: 12 frames, 0 failures$' "$log"
+grep -q '^private constant updates 48$' "$log"
+grep -Eq '^GPU submissions fenced [1-9][0-9]*, still pending after claim checks [1-9][0-9]*$' "$log"
+python3 -B "$here/handoffs.py" "$out/resolved.jsonl"
+python3 -B "$here/compare_tables.py" "$data" "$out" "$log"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+for fault in missing shifted duplicate; do
+    awk -v mode="$fault" '/^table-write / && !done {
+        done=1
+        if(mode=="missing") next
+        if(mode=="shifted") $3=sprintf("%.0f",$3+4)
+        if(mode=="duplicate") print
+    } {print}' "$log" > "$tmp/spoiled"
+    if python3 -B "$here/compare_tables.py" "$data" "$out" "$tmp/spoiled" > "$tmp/result" 2>&1; then
+        echo "FAIL $fault table upload accepted"
+        exit 1
+    fi
+    grep -q 'ValueError: .*missing or extra declarations' "$tmp/result"
+done
+echo "PASS missing, shifted and duplicate table writes rejected"
