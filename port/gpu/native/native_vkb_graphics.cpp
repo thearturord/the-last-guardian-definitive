@@ -9,6 +9,7 @@
 #include "native/native_vkb_shader_dump.h"
 #include "native/geometry_live/own.h"
 #include "native/scene_replay/draw_tap.h"
+#include "native/scene_replay/indexed_tap.h"
 #include "native/scene_replay/tap.h"
 #include "native/native_framewalk.h"
 #include "native/native_debug_server.h"
@@ -1429,6 +1430,7 @@ void Compile(u64 ctx, u64 vs, u64 ps, u64 fetch_object, const VkbVulkan::FixedSt
     c_compiled.fetch_add(1, std::memory_order_relaxed);
     if (record) {
         c_rec_compiled.fetch_add(1, std::memory_order_relaxed);
+        if (Core::SceneCapture::IndexedTap::Path()) [[unlikely]] Core::SceneCapture::IndexedTap::Describe(v);
     }
     Core::Vkb::FrameNote(fmt::format("new graphics variant: vs {:#x} ps {:#x} colors {} depth {}", v.vs.info ? v.vs.info->pgm_hash : 0ull,
                                      v.has_ps && v.ps.info ? v.ps.info->pgm_hash : 0ull, key.num_color_attachments, v.depth_format != vk::Format::eUndefined ? 1 : 0)); // note 44
@@ -4461,6 +4463,8 @@ struct BatchJob final : Stream::Job {
         };
         const auto draw_one = [&](const BatchDraw& d) { // the per-draw way
             state_of(d, d.pipeline);
+            if (Core::SceneCapture::IndexedTap::Path()) [[unlikely]]
+                Core::SceneCapture::IndexedTap::Draw(d.pipeline, pass, d.push.row_base, bool(d.args_buffer), d.args_buffer ? d.args_offset : d.first, d.args_buffer ? 0u : d.count);
             if (d.index_buffer != index_buffer || d.index_offset != index_offset || d.index_type != index_type) {
                 cmd.bindIndexBuffer(d.index_buffer, d.index_offset, d.index_type);
                 index_buffer = d.index_buffer, index_offset = d.index_offset, index_type = d.index_type;
@@ -5578,12 +5582,16 @@ void DrawJob::Run(vk::CommandBuffer cmd) {
             cmd.bindIndexBuffer(index_buffer, index_offset, index_type);
             state.index_buffer = static_cast<VkBuffer>(index_buffer), state.index_offset = index_offset, state.index_type = index_type;
         }
+        if (record && Core::SceneCapture::IndexedTap::Path()) [[unlikely]]
+            Core::SceneCapture::IndexedTap::Draw(pipeline, *use_pass, push.row_base, false, static_cast<u32>(a2), static_cast<u32>(a1));
         cmd.drawIndexed(static_cast<u32>(a1), instances, static_cast<u32>(a2), static_cast<s32>(first_vertex), 0);
     } else if (kind == 2) {
         if (state.index_buffer != static_cast<VkBuffer>(index_buffer) || state.index_offset != index_offset || state.index_type != index_type) {
             cmd.bindIndexBuffer(index_buffer, index_offset, index_type);
             state.index_buffer = static_cast<VkBuffer>(index_buffer), state.index_offset = index_offset, state.index_type = index_type;
         }
+        if (record && Core::SceneCapture::IndexedTap::Path()) [[unlikely]]
+            Core::SceneCapture::IndexedTap::Draw(pipeline, *use_pass, push.row_base, true, args_offset, 0);
         cmd.drawIndexedIndirect(args_buffer, args_offset, 1, 20);
     } else {
         cmd.draw(static_cast<u32>(a1), instances, first_vertex, 0);

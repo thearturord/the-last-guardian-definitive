@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Run with python3 -B tests/vulkan_trace/test_rows.py. No game or driver."""
+import unittest
+
+from rows import parse, bind
+from row_memory import spans
+from tables import latest
+
+
+class Mapping(unittest.TestCase):
+    def setUp(self):
+        self.row='101 320 180 0 0 50 18 2 4 9 5 0:1:3:8:24 3:2:5 4:3:6'
+        self.draw=[6,7,30,'DrawIndexed',dict(firstIndex=50,indexCount=18,targets=[[],[]],
+                                           sets=[444],descriptors=[])]
+        self.slots={(444,0,0):[(1,dict(buffer=70))],
+                    (444,1,3):[(4,dict(buffer=24,offset=0,range=32)),
+                               (60,dict(buffer=25,offset=0,range=32))],
+                    (444,2,5):[(11,dict(sampler=23))],
+                    (444,3,6):[(12,dict(imageView=55))]}
+        self.trace=({7:(40,91,101)}, {55:808}, {70:28,24:32,25:32}, self.slots)
+
+    def test_physical(self):
+        self.assertEqual(list(spans([(7,8,15),(7,0,9),(7,10,14),(7,16,19),(8,1,7)])),
+                         [(7,0,15),(7,16,19),(8,1,7)])
+
+    def test_copy(self):
+        writes=[(15,(2,6,9),1),(17,(3,6,9),2),(20,(2,6,9),3)]
+        self.assertEqual(latest(writes,(2,6,9),20),1)
+        with self.assertRaisesRegex(ValueError,'missing'):
+            latest(writes,(2,6,9),15)
+        writes.append((21,(2,8,9),4))
+        with self.assertRaisesRegex(ValueError,'partial'):
+            latest(writes,(2,6,9),22)
+
+    def test_exact_row(self):
+        m=bind(parse(self.row),self.draw,self.trace)
+        self.assertEqual(m['uses'],[(1,3,4,['STORAGE_BUFFER',24,8,24]),
+                                    (2,5,11,['SAMPLER',23]),(3,6,12,['IMAGE',808])])
+        self.assertEqual(m['table'],[70,8,20])
+
+    def test_reuse(self):
+        self.trace[0][7]=(90,91,101)
+        self.draw[2]=80
+        self.assertEqual(bind(parse(self.row),self.draw,self.trace)['uses'][0][3][1],25)
+        self.draw[2]=30
+        with self.assertRaisesRegex(ValueError,'changed before submission'):
+            bind(parse(self.row),self.draw,self.trace)
+
+    def test_refusals(self):
+        for old,new,why in [('101','102','timeline'),(' 50 ',' 51 ','signature'),
+                            ('0:1:3','0:1:8','not written'),(' 18 2 ',' 18 3 ','host buffer'),
+                            ('8:24','9:24','outside'),('4:3:6','3:3:6','overlapping'),
+                            (' 4:3:6','','incomplete'),('8:24','8:0','invalid field')]:
+            with self.subTest(why=why), self.assertRaisesRegex(ValueError,why):
+                bind(parse(self.row.replace(old,new)),self.draw,self.trace)
+        self.slots[(444,1,3)].pop(0)
+        with self.assertRaisesRegex(ValueError,'not written'):
+            bind(parse(self.row),self.draw,self.trace)
+
+
+if __name__=='__main__':
+    unittest.main()

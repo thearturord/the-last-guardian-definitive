@@ -33,7 +33,8 @@ def lines(source, dynamic=False):
 
 def extract(source, output, dynamic):
     views, sizes, memory, jobs, states = {}, {}, {}, {}, {}
-    recent = deque(maxlen=4000)
+    # First loaded sample can include many transfers before the shadow draws.
+    recent = deque(maxlen=6400)
     counts = Counter()
     queues = set()
     remaining = sequence = last = 0
