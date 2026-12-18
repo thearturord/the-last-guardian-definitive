@@ -17451,6 +17451,116 @@ bool DisarmSpotClear(bool count_lost) {
     }
     return true;
 }
+// Diagnostic only. P1b can omit an unknown StepKey until a later serial
+// call learns it. Invoke the original entry on the render thread *before*
+// ParKick, when the complete camera list is still available. Keep R in
+// the game, including on an aborted check or a deliberately damaged N.
+static bool SerialSpotReference(u64 rd,u64 desc,u64 original) {
+    namespace O=Core::Vkb::Stream::Outcheck;
+    namespace G=Core::Vkb::Graphics;
+    static const bool enabled=[] {
+        const auto* e=std::getenv("TLG_SHADOW_SERIAL_REFERENCE");
+        return e && e[0]=='1';
+    }();
+    if (!enabled || !Core::ShadowOwn::On() || !Core::ShadowOwn::CheckOn() ||
+        Core::SceneCapture::t_draws) return false;
+    struct Read {
+        u64 rd,desc,ctx{},camera{};
+        u32 view{};
+    } a{rd,desc};
+    if (!NativeDraw::GuardedCall([](void* p){
+        auto& a=*static_cast<Read*>(p);
+        a.view=R<u32>(a.desc+8);
+        if ((a.view==1 || a.view==2) && R<u32>(a.desc+0x10)==3 && R<u64>(a.desc)) {
+            a.ctx=R<u64>(a.rd+0x2d8);
+            a.camera=R<u64>(a.desc+0x28);
+        }
+    },&a) || !a.ctx || !a.camera) return false;
+    float scale{};
+    u32 cache_bits{};
+    (void)C8SpotKind(desc,a.view,&scale,&cache_bits);
+    if (cache_bits || !(scale<=1.0f)) return false;
+    const auto light=Core::ShadowOwn::LightOf(a.camera);
+    if (!light || *light>=2 || Core::ShadowOwn::Owns(a.camera)) return false;
+    static std::array<std::atomic<u64>,2> counters{};
+    const u64 seq=++counters[*light];
+    bool control=(seq%4)==0;
+    Core::ShadowOwn::PassIn pass{.frame_view=a.camera,.view_type=a.view,.check=seq,.leave_one_out=control};
+    OwnShadowInputs(pass,a.ctx,rd);
+    if (!pass.dsv_view) return false;
+    SpotClearNow();
+    // Query only. Never use the scan to supply the reference or candidate.
+    State& state=S();
+    Plan observation;
+    ScanArgs scan{&observation,rd,desc,&state.table,true};
+    struct Tally {
+        ScanArgs* scan;
+        size_t unknown{},ambiguous{},incomplete{};
+    } tally{&scan};
+    {
+        std::scoped_lock lock{state.mutex};
+        CacheArgs cache{&state,rd};
+        if (NativeDraw::GuardedCall([](void* p){CheckCacheImpl(*static_cast<CacheArgs*>(p));},&cache))
+            if (!NativeDraw::GuardedCall([](void* p){
+                auto& t=*static_cast<Tally*>(p);
+                ScanImpl(*t.scan);
+                for (const auto& step:t.scan->plan->steps) {
+                    if (!step.variant) {
+                        if (t.scan->table->contains(step.key)) ++t.ambiguous;
+                        else ++t.unknown;
+                    } else if (!R<u64>(step.variant+8) || !R<u64>(step.variant+0x18)) ++t.incomplete;
+                }
+            },&tally)) observation.scanned=false;
+    }
+    const size_t missing=tally.unknown+tally.ambiguous+tally.incomplete;
+    // Keep first-use samples intact. Controls belong on warm frames.
+    if (missing) pass.leave_one_out=control=false;
+    G::FlushBatch();
+    const O::Target target{.view_id=pass.dsv_view,.depth=true};
+    const O::Meta meta{.frame=Core::DebugServer::PresentCount(),.view=0x6d000u+*light,
+        .seq=seq,.control=control,.tolerant=[](const O::PlaneView& v) {
+            if (v.stencil) return;
+            size_t diff=0,active=0;
+            if (v.texel==4 && v.layers==1 && v.width==2048 && v.height==2048) {
+                for (u64 k=0;k<2048ull*2048;++k) {
+                    u32 r{},n{};
+                    std::memcpy(&r,v.ref+4*k,4);
+                    std::memcpy(&n,v.native+4*k,4);
+                    diff+=r!=n;
+                    active+=r!=0x3f800000u;
+                }
+            }
+            std::fprintf(stderr,"serial-depth light=%u seq=%llu control=%d exact=%d pixels=%zu active=%zu\n",
+                unsigned(v.meta->view-0x6d000u),(unsigned long long)v.meta->seq,int(v.meta->control),
+                int(v.exact_equal),diff,active);
+        },.keep_reference=true};
+    const char* why=nullptr;
+    auto* check=O::Begin({&target,1},meta,why);
+    using Loop=void(PS4_SYSV_ABI*)(u64,u64);
+    reinterpret_cast<Loop>(original)(rd,desc);
+    G::FlushBatch();
+    if (observation.scanned && !observation.steps.empty()) {
+        std::scoped_lock lock{state.mutex};
+        CacheArgs cache{&state,rd};
+        LearnArgs learn{&observation,&state};
+        if (NativeDraw::GuardedCall([](void* p){CheckCacheImpl(*static_cast<CacheArgs*>(p));},&cache))
+            (void)NativeDraw::GuardedCall([](void* p){LearnImpl(*static_cast<LearnArgs*>(p));},&learn);
+    }
+    bool drew=false;
+    if (check) {
+        O::Reference(check);
+        Core::ShadowOwn::Drawn result;
+        drew=Core::ShadowOwn::Draw(pass,result);
+        if (drew) O::Finish(check);
+        else O::Abort(check,"serial_native_refused");
+    }
+    std::fprintf(stderr,"serial-engine entry=01c74a00 light=%u seq=%llu frame=%llu control=%d scanned=%d steps=%zu missing=%zu unknown=%zu ambiguous=%zu incomplete=%zu compared=%d reason=%s\n",
+        unsigned(*light),(unsigned long long)seq,(unsigned long long)meta.frame,int(control),
+        int(observation.scanned),observation.steps.size(),missing,
+        tally.unknown,tally.ambiguous,tally.incomplete,int(drew),
+        check?(drew?"none":"native-refused"):(why?why:"no-check"));
+    return true;
+}
 bool HandlePass(u64 render_device, u64 desc, u64 original_loop) {
     const Config& cfg = Cfg();
     if (!cfg.on || original_loop == 0) {
@@ -17458,6 +17568,7 @@ bool HandlePass(u64 render_device, u64 desc, u64 original_loop) {
         return false;
     }
     using Loop = void(PS4_SYSV_ABI*)(u64, u64);
+    if (SerialSpotReference(render_device,desc,original_loop)) return true;
     if (ParOn() && Core::Vkb::Stream::RecorderOn()) { // P1: the cascades on the worker
         struct ViewArgs {
             u64 desc;
