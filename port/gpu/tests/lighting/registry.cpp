@@ -294,6 +294,76 @@ int main(int argc, char** argv) {
         Check(same,"pending reader got published bytes");
         flight.Reached(Lane::Graphics,value);
         Check(send(9000) && verify(9000),"writer succeeds after completion");
+        // The game's writer cannot be assumed to call Claim. Take an immutable
+        // device snapshot in stream order, then let that writer republish the
+        // very same binding between releases. Read both on the next release.
+        auto beforeReuse=sample();
+        auto pinned=pin({&beforeReuse,1});
+        if (!pinned || beforeReuse.expected.handle!=allocation || beforeReuse.expected.offset!=offset)
+            Library::End("moved before overwrite test");
+        const VkBufferCreateInfo info=vk::BufferCreateInfo{.size=size,
+            .usage=vk::BufferUsageFlagBits::eTransferDst|vk::BufferUsageFlagBits::eTransferSrc|
+                   vk::BufferUsageFlagBits::eStorageBuffer};
+        VmaAllocationCreateInfo how{};
+        how.usage=VMA_MEMORY_USAGE_AUTO;
+        VkBuffer privateHandle{};
+        VmaAllocation backing{};
+        const auto allocator=port.content.d.vma;
+        if (vmaCreateBuffer(allocator,&info,&how,&privateHandle,&backing,nullptr)!=VK_SUCCESS)
+            Library::End("cannot reserve private table");
+        std::shared_ptr<const void> reserved(privateHandle,[=](const void*){
+            vmaDestroyBuffer(allocator,privateHandle,backing);
+        });
+        std::weak_ptr<const void> owned=reserved;
+        VmaAllocationInfo storage{};
+        vmaGetAllocationInfo(allocator,backing,&storage);
+        const auto memoryId=reinterpret_cast<u64>(storage.deviceMemory);
+        const auto begin=storage.offset;
+        std::function<void(u64)> last;
+        const auto saved=vk::Buffer{privateHandle};
+        {
+            ResourceTable snapshot{{1,2,1}};
+            snapshot.Set({.resource=tableKey,.content=1,.storage=1,
+                .lease=std::make_shared<Backing>(Backing{memoryId,begin,size,1}),
+                .provenance=Provenance::PassOutput});
+            if (!Retain(snapshot,tableKey,std::move(reserved))) Library::End("private table lifetime");
+            auto id=flight.Hold(plan,snapshot,flight.Mark());
+            auto reader=flight.Reserve(id,snapshot);
+            if (!ok(reader)) Library::End("private table reservation");
+            last=AtRelease(std::move(std::get<Flights::Going>(reader)),Lane::Graphics);
+        }
+        defer(S::Work::CopyBuffer,[=](vk::CommandBuffer cb) {
+            headless::Device::Everything(cb);
+            cb.copyBuffer(buffer,saved,vk::BufferCopy{offset,0,size});
+            headless::Device::Everything(cb);
+        });
+        port.Submit();
+        const auto copied=completed();
+        flight.Reached(Lane::Graphics,copied);
+        Check(!owned.expired() && !flight.Claim(memoryId,begin,begin+size),
+              "private table held across releases");
+        for (u32 j=0;j<size/4;++j) source[j]=11000+j;
+        publish(obj.address,size); // no cooperation with Flights
+        source.fill(0xdeadbeef);
+        port.Submit();
+        auto reused=sample();
+        Check(reused.expected.handle==allocation && reused.expected.offset==offset &&
+              verify(11000),"pinned shared table really overwritten by next publication");
+        released.store(0);
+        defer(S::Work::CopyBuffer,[&,last=std::move(last)](vk::CommandBuffer cb) {
+            headless::Device::Everything(cb);
+            cb.copyBuffer(saved,result.Handle(),vk::BufferCopy{0,0,size});
+            headless::Device::Everything(cb);
+            when([&,last](u64 value){last(value); released.store(value);});
+        });
+        port.Submit();
+        const auto consumed=released.load();
+        if (consumed<=copied || consumed>completed()) Library::End("private table release");
+        bool preserved=true;
+        for (u32 j=0;j<size/4;++j) preserved &= result.As<u32>()[j]==9000+j;
+        Check(preserved && !owned.expired(),"later consumer retained old bytes across unguarded write");
+        flight.Reached(Lane::Graphics,consumed);
+        Check(owned.expired() && flight.Open()==0,"private table retired after last use");
         drop(obj.id);
         port.Submit();
     }
