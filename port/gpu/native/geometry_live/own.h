@@ -29,7 +29,7 @@ namespace Core::GeometryOwn {
 bool BeginForwardDepth(u64 rd, u64 camera, u64 dsv);
 void EndForwardDepth();
 bool ForwardColourOn();
-void BeginForwardColour(u64 rd,u64 camera,u64 env);
+[[nodiscard]] bool BeginForwardColour(u64 rd,u64 camera,u64 env);
 void EndForwardColour();
 // Render thread only. Bound to a single invocation of Begin and reset at
 // the next camera, even if the game reuses the same address.

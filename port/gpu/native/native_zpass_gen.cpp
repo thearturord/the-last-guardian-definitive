@@ -17401,6 +17401,40 @@ void OwnShadowKick(u64 rd, u64 frame_view, u32 view_type) {
     Core::Vkb::Graphics::FlushBatch(); // (no place: on this thread, behind what it has recorded)
     if (OwnShadowDrawIn(task.own_in) && task.lighting_frame) task.lighting_frame->Shadow(task.own_light);
 }
+bool SortedForwardState(u64 rd,u64 camera,u64 env,u32 count,bool apply) {
+    if (!rd || !camera || !env || !count || Core::C8::PassOn(Core::C8::Pass::Forward)) return false;
+    FPlan plan;
+    plan.render_device=rd;
+    plan.a1=env;
+    plan.a2=camera;
+    FScanArgs scan{&plan,camera+0x760};
+    {
+        std::scoped_lock lock{S().mutex};
+        if(!NativeDraw::GuardedCall([](void* data){ScanForwardPass(*static_cast<FScanArgs*>(data));},&scan) ||
+           !plan.Ok() || plan.batches.size()!=count || plan.steps.size()!=count) return false;
+        for(u32 i=0;i<count;++i) {
+            const auto& b=plan.batches[i];
+            if(b.special || b.level.first_step!=i || b.level.step_count!=1 ||
+               (!b.valid_first && b.base_vertex)) return false;
+        }
+    }
+    if(!apply) return true;
+    // Keep the original prologue, refs, material updates, counters and exit
+    // state. This adapter cannot issue any of the legacy indexed draws.
+    Target live;
+    live.live=true;
+    live.base=reinterpret_cast<u8*>(plan.ctx);
+    live.indexed_site=ForwardIndexedSite;
+    live.indexed_a4=1;
+    live.c8_z_fn=[](void*,Target& t,u32,u32 kind,u64 n,u64 first,u64 base) {
+        const auto ctx=reinterpret_cast<u64>(t.base);
+        NativeDraw::TargetSideEffects(6,reinterpret_cast<const u64*>(ctx+0x4488),R<u64>(ctx+0x44d0),R<u32>(ctx+0x47ac));
+        NativeDraw::DrawContextEffects(ctx,kind,n,first,base,true);
+        return true;
+    };
+    GenerateForward(live,plan);
+    return true;
+}
 bool ForwardDepthState(u64 rd, u64 camera, u32 draws, const ForwardMatch& matches, bool apply) {
     // The camera loop is serial. Reuse its exact per-draw CPU effects, including
     // material bindings, shader references, variant stores and statistics.

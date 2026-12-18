@@ -4623,9 +4623,10 @@ u64 PS4_SYSV_ABI ForwardPasses(GuestHooks::MidContext* c) {
         const bool capture=Core::GeometryCapture::On();
         if (capture) Core::GeometryCapture::ForwardBoundary(rd,view,depth_field==0x30,false);
         const bool checkColour=depth_field==0x30 && Core::GeometryOwn::ForwardColourOn();
-        if (checkColour) Core::GeometryOwn::BeginForwardColour(rd,view,env_texture);
-        reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u32)>(Global(0x01c779a0))(rd, env_texture, view, list, 0);
-        if (checkColour) Core::GeometryOwn::EndForwardColour();
+        if (!checkColour || !Core::GeometryOwn::BeginForwardColour(rd,view,env_texture)) {
+            reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u32)>(Global(0x01c779a0))(rd, env_texture, view, list, 0);
+            if (checkColour) Core::GeometryOwn::EndForwardColour();
+        }
         if (capture) Core::GeometryCapture::ForwardBoundary(rd,view,depth_field==0x30,true);
         s16_forward.fetch_add(1, std::memory_order_relaxed);
     };

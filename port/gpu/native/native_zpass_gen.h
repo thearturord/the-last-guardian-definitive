@@ -31,6 +31,9 @@ bool SpotClearOwnable();
 void OwnShadowKick(u64 rd, u64 frame_view, u32 view_type);
 void ArmSpotClear(u64 view_id, float depth);
 /// S6 keeps the context writes for later passes. No draw and no writes on refusal.
+// S16 sorted list. Only validates the CPU handoff unless apply is set.
+// Before applying, the caller must already hold its complete GPU work.
+bool SortedForwardState(u64 rd,u64 camera,u64 env,u32 count,bool apply);
 using ForwardMatch = std::function<bool(u32, u64, u64, u32, u32, bool)>;
 bool ForwardDepthState(u64 rd, u64 camera, u32 draws, const ForwardMatch& matches, bool apply);
 /// The geometry scene drew the camera's depth lists and this main list itself: the device context and the group buffers as the game's own path leaves them

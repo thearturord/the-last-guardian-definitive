@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Included by own.cpp in Core::GeometryOwn. Only private S16 comparisons.
-// The original draw list and its context remain the game's throughout.
-bool ForwardColourOn() {
-    static const bool enabled=[]{
+// Included by own.cpp in Core::GeometryOwn. Check mode never replaces a
+// draw. Mode 1 can replace only the same proven camera publication family.
+static int SortedMode() {
+    static const int enabled=[]{
         const char* mode=std::getenv("TLG_FORWARD_COLOUR");
-        return mode && std::strcmp(mode,"check")==0 && ForwardMode()!=0;
+        if(!mode || !ForwardMode()) return 0;
+        return !std::strcmp(mode,"check") ? 1 : !std::strcmp(mode,"1") ? 2 : 0;
     }();
     return enabled;
 }
+bool ForwardColourOn() {return SortedMode()!=0;}
 namespace {
 constexpr std::array<u32,7> SortedFormats{122,64,122,37,37,83,130};
 struct SortedPrograms {
@@ -60,7 +62,18 @@ void KeepForward(Program&& p) {
     } else std::fprintf(stderr,"S16 kept %08x/%08x\n",name.vertex,name.pixel);
 }
 namespace {
+struct SortedProof {
+    using Key=std::tuple<u64,u64,u32,u32,u32,ProgramName,std::array<u32,4>>;
+    std::shared_ptr<const u8> generation;
+    std::vector<Key> keys;
+    u32 equal{},visible{};
+    bool Ready() const { return equal>=12 && visible>=5; }
+};
+thread_local std::shared_ptr<SortedProof> sortedProof;
+thread_local Clock::time_point colourStart;
 struct ColourJob {
+    std::shared_ptr<SortedProof> evidence;
+    bool own{};
     static constexpr u64 pixels=320*180, size=29*pixels;
     std::array<vk::Image,7> original{},copy{};
     std::array<vk::ImageView,7> view{};
@@ -75,7 +88,9 @@ struct ColourJob {
         auto& d=Vkb::Device::Instance();
         if(pool) d.GetDevice().destroyDescriptorPool(pool);
         for(u32 i=0;i<7;++i) {
-            if(view[i]) d.GetDevice().destroyImageView(view[i]);
+            // Real targets are borrowed. Only views of our private copies
+            // belong to this job, including partially prepared jobs.
+            if(copy[i] && view[i]) d.GetDevice().destroyImageView(view[i]);
             if(copy[i]) vmaDestroyImage(d.GetAllocator(),static_cast<VkImage>(copy[i]),allocations[i]);
         }
     }
@@ -84,7 +99,7 @@ struct ColourJob {
     }
     bool Make(u32 count) {
         auto& d=Vkb::Device::Instance();
-        if (!read.Make(d.GetAllocator(),3*size,HostBuffer::For::Reading) ||
+        if ((!own && !read.Make(d.GetAllocator(),3*size,HostBuffer::For::Reading)) ||
             !blocks.Make(d.GetAllocator(),count*16384,HostBuffer::For::Shaders)) return false;
         using T=vk::DescriptorType;
         const std::array sizes{vk::DescriptorPoolSize{T::eStorageBuffer,count*64},
@@ -92,6 +107,7 @@ struct ColourJob {
         auto made=d.GetDevice().createDescriptorPool({.maxSets=count,.poolSizeCount=3,.pPoolSizes=sizes.data()});
         if(made.result!=vk::Result::eSuccess) return false;
         pool=made.value;
+        if (own) return true;
         using U=vk::ImageUsageFlagBits;
         for(u32 i=0;i<7;++i) {
             const vk::ImageCreateInfo ci{.imageType=vk::ImageType::e2D,.format=vk::Format(SortedFormats[i]),
@@ -121,6 +137,19 @@ struct ColourJob {
     }
     void Encode(vk::CommandBuffer cb) {
         VStream::BreakPass(cb);
+        if (!own) Before(cb);
+        VStream::Hazard(cb,uses,VStream::Agent::Graphics);
+        Draw(cb);
+        if (!own) {
+            Everything(cb);
+            Read(cb,1);
+            Everything(cb);
+        } else {
+            ++CS().recorded;
+            VStream::WhenValue([](u64 v){CS().last=v;});
+        }
+    }
+    void Before(vk::CommandBuffer cb) {
         VStream::Hazard(cb,uses,VStream::Agent::Transfer);
         std::array<vk::ImageMemoryBarrier2,7> barriers;
         for(u32 i=0;i<7;++i) barriers[i]=vk::ImageMemoryBarrier2{
@@ -133,7 +162,8 @@ struct ColourJob {
         for(u32 i=0;i<7;++i) CopyImage(cb,original[i],Range(i),copy[i],i==6?DepthTarget:0,320,180);
         Read(cb,0);
         Everything(cb);
-        VStream::Hazard(cb,uses,VStream::Agent::Graphics);
+    }
+    void Draw(vk::CommandBuffer cb) {
         std::array<vk::RenderingAttachmentInfo,7> targets;
         for(u32 i=0;i<7;++i) targets[i]=vk::RenderingAttachmentInfo{.imageView=view[i],.imageLayout=vk::ImageLayout::eGeneral,
             .loadOp=vk::AttachmentLoadOp::eLoad,.storeOp=vk::AttachmentStoreOp::eStore};
@@ -143,9 +173,6 @@ struct ColourJob {
         EncodeSorted(cb,draws);
         cb.endRendering();
         Vkb::Graphics::ForgetDrawState();
-        Everything(cb);
-        Read(cb,1);
-        Everything(cb);
     }
 };
 thread_local std::shared_ptr<ColourJob> colourCompare;
@@ -164,6 +191,12 @@ void PollColour() {
         ++colourChecked;
         colourWrong+=wrong;
         colourVisible+=changed;
+        ++CS().checks;
+        if(wrong) ++CS().wrong;
+        else {
+            ++job->evidence->equal;
+            if(changed) { ++job->evidence->visible; ++CS().visible; }
+        }
         std::fprintf(stderr,"S16 compared=%u wrong=%u visible=%u draws=%zu",colourChecked,colourWrong,colourVisible,job->draws.size());
         if(wrong) {
             for(u32 i=0;i<8;++i) {
@@ -180,23 +213,47 @@ void PollColour() {
     });
 }
 } // namespace
-void BeginForwardColour(u64 rd,u64 camera,u64 env) {
+static bool TrySorted(u64 rd,u64 camera,u64 env) {
     using NativeGuest::R;
     PollColour();
     auto plan=std::exchange(colourPlan,{});
-    if (pendingColour.size()>=2 || colourChecked+pendingColour.size()>=24 ||
-        !LightingOwn::GraphOn() || LightingOwn::GraphMode()!=2 || Vkb::Aa::On()) return;
+    const int mode=LightingOwn::GraphMode();
+    // G-buffer parts bit 8 holds only this colour list on the original
+    // path for an A/B window. The upstream graph stays in the same mode.
+    if (!LightingOwn::GraphOn() || mode==0 || mode==1 || Vkb::Aa::On() ||
+        CS().wrong || FS().wrong || FS().failed || (S().parts.load()&8)) return false;
+    if(mode==3) { ++CS().early; return false; }
+    if (pendingColour.size()>=2 ||
+        (SortedMode()==1 && colourChecked+pendingColour.size()>=24)) return false;
     const auto refuse=[](const char* why,u64 slot=0) {
+        ++CS().refused;
         ++colourRefused;
         if(colourRefused<12 || colourRefused%60==0)
             std::fprintf(stderr,"S16 refused %s %llx\n",why,static_cast<unsigned long long>(slot));
+        return false;
     };
     if (!plan || plan->empty() || plan->size()>64 || !env || !camera || camera!=colourCamera) return refuse("scene");
+    std::vector<SortedProof::Key> signature;
+    for(const auto& part:*plan)
+        signature.emplace_back(part.object,part.material,part.first,part.count,part.cull,part.variant.program,part.variant.key);
+    // Membership may persist through a tie permutation. Confirm checks
+    // the actual order against this frame again on every call.
+    const auto run=[](const auto& k) {return std::tuple{std::get<1>(k),std::get<4>(k),std::get<5>(k)};};
+    for(auto at=signature.begin();at!=signature.end();) {
+        auto end=std::find_if(at,signature.end(),[&](const auto& k){return run(k)!=run(*at);});
+        std::sort(at,end);
+        at=end;
+    }
+    if(!colourGeneration) return refuse("generation");
+    if(!sortedProof || sortedProof->generation!=colourGeneration || sortedProof->keys!=signature)
+        sortedProof=std::make_shared<SortedProof>(SortedProof{colourGeneration,std::move(signature)});
+    const bool own=mode==2 && SortedMode()==2 && sortedProof->Ready() && pendingColour.empty();
+    if(mode==2 && SortedMode()==2 && sortedProof->Ready() && !own) return false;
     std::array<u64,7> ids{};
     forward_scene::Section shared;
     bool complete=false;
     if (!Guarded([&]{
-        if (R<u64>(rd+0x8930) || R<u32>(camera+0x768)!=plan->size()) return;
+        if (R<u64>(rd+0x8930) || !forward_scene::Confirm(camera,*plan)) return;
         const u64 ctx=R<u64>(rd+0x2d8);
         if (!ctx || R<u32>(ctx+0x4484)!=6) return;
         for(u32 i=0;i<7;++i) {
@@ -229,6 +286,8 @@ void BeginForwardColour(u64 rd,u64 camera,u64 env) {
     }
     lock.unlock();
     auto j=std::make_shared<ColourJob>();
+    j->own=own;
+    j->evidence=sortedProof;
     std::vector<Vkb::DeviceBorrow> refs;
     auto observe=[&](Vkb::ContentAsk ask,vk::ImageView v={}) {
         Vkb::ContentFacts c{};
@@ -249,7 +308,8 @@ void BeginForwardColour(u64 rd,u64 camera,u64 env) {
             observe({.view=ids[i]},a.view).handle!=reinterpret_cast<u64>(static_cast<VkImage>(a.image)))
             return refuse("target",i);
         j->original[i]=a.image;
-        j->uses.push_back(VStream::ImageUse(a.image,false));
+        if(own) j->view[i]=a.view;
+        j->uses.push_back(VStream::ImageUse(a.image,own));
     }
     if(!j->Make(plan->size())) return refuse("allocation");
     u64 cursor=0;
@@ -330,12 +390,34 @@ void BeginForwardColour(u64 rd,u64 camera,u64 env) {
         }
     }
     if(!(j->pins=Vkb::PinDeviceObjects(refs))) return refuse("retirement");
+    if(!NativeZPassGen::SortedForwardState(rd,camera,env,j->draws.size(),own)) return refuse("CPU handoff");
+    if(mode==4) { ++CS().late; return false; }
     Vkb::Graphics::FlushBatch();
+    if(own) StartGameTime(OurSorted);
     VStream::NoPrerecordNext();
     Defer([j](vk::CommandBuffer cb){VStream::KeepForCommand(j);j->Encode(cb);});
+    if(own) {
+        ++CS().issued;
+        StopGameTime();
+        return true;
+    }
     colourCompare=j;
+    return false;
+}
+bool BeginForwardColour(u64 rd,u64 camera,u64 env) {
+    colourStart=Clock::now();
+    if(TrySorted(rd,camera,env)) {
+        CS().nativeCpu.Add(Since(colourStart));
+        return true;
+    }
+    ++CS().game;
+    Vkb::Graphics::FlushBatch();
+    StartGameTime(GameSorted);
+    return false;
 }
 void EndForwardColour() {
+    StopGameTime();
+    CS().gameCpu.Add(Since(colourStart));
     if(!colourCompare) return;
     auto j=std::exchange(colourCompare,{});
     Vkb::Graphics::FlushBatch();

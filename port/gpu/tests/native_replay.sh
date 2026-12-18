@@ -13,9 +13,10 @@ data="${DATASET:-$(cd "$gpu/../../../.." && pwd)/testdata/scene-replay/two1}"
 declare -A cases=([shadow_live]="live" [geometry_live]="gbuffer_live" [lighting_live]="lighting_live")
 declare -A spoils=([shadow_live]="1 2" [geometry_live]="1 2 4 8" [lighting_live]="1") # (what CORRUPT means is the case's: a light; the faults of geometry_live/plan.h, which reach all seven targets between them)
 sum="$(sha256sum "$lib" | cut -d' ' -f1)"; mark="$out/$sum"
-tests="$(cd "$here" && cat native_replay.sh scene_replay/* common/* lighting/{port.cpp,deferred.cpp,access_check.h,shots.h} vulkan_trace/lighting_push.h | sha256sum | cut -d' ' -f1)"
+tests="$(cd "$here" && cat native_replay.sh scene_replay/* common/* lighting/{port.cpp,deferred.cpp,access_check.h,shots.h,forward_draws.cpp,forward_scene.h,forward_draws.sh} vulkan_trace/lighting_push.h | sha256sum | cut -d' ' -f1)"
 wanted() { # the stamp's lines, each at its start
     echo "tests $tests"; echo "recorder PASS"
+    if [[ "${TLG_FORWARD_COLOUR:-0}" == 1 || "${TLG_FORWARD_COLOUR:-0}" == check ]]; then echo "sorted_colour PASS"; fi
     for own in "$gpu"/native/*_live/own.cpp; do
         p="$(basename "$(dirname "$own")")"; echo "$p PASS"
         [ -n "${spoils[$p]:-}" ] || echo "$p has nothing spoiled on purpose"
@@ -55,4 +56,13 @@ last="$(grep -E '^(PASS|FAIL) whole' "$out/tap.txt" | tail -1)"; said+="recorder
 if [ "$rc" = 0 ] && [[ "$last" == PASS* ]]; then echo "ok    recorder: $last"; else bad=1; echo "FAIL  recorder (rc $rc): $(grep -m5 -E '^FAIL|error:' "$out/tap.txt" | tr '\n' ';')"; fi
 [ "$bad" = 0 ] || { echo "FAIL native replay of ${sum:0:8}"; exit 1; }
 [ "$open" = 0 ] || { echo "OPEN native replay of ${sum:0:8}: not everything is covered, no stamp"; exit 3; }
+# S16 shares the geometry module. Additionally require the dynamic native
+# encoder, 8 output planes, real shader keys and draw veto over the S16 set.
+if [[ "${TLG_FORWARD_COLOUR:-0}" == 1 || "${TLG_FORWARD_COLOUR:-0}" == check ]]; then
+    sorted_data="${FORWARD_DATASET:-$(dirname "$data")/m4s16inputs}"
+    bash "$here/lighting/forward_draws.sh" "$sorted_data" > "$out/sorted_colour.txt" 2>&1 || { tail -12 "$out/sorted_colour.txt"; exit 1; }
+    last="$(grep '^PASS S16 reference and private scene 12 frames, omitted 12, wrong blend 12, stale scene 11$' "$out/sorted_colour.txt")"
+    echo "ok    sorted_colour: $last"
+    said+="sorted_colour PASS $last"$'\n'
+fi
 printf '%s' "$said" > "$mark"; echo "PASS native replay of ${sum:0:8}"

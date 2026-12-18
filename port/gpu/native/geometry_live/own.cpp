@@ -79,6 +79,12 @@ int ForwardMode() {
 thread_local std::shared_ptr<Planned> forwardPlan;
 thread_local std::shared_ptr<std::vector<forward_scene::Section>> colourPlan;
 thread_local u64 colourCamera{};
+thread_local std::shared_ptr<const u8> colourGeneration;
+struct SortedStats {
+    std::atomic<u64> checks{},wrong{},visible{},issued{},recorded{},last{},game{},early{},late{},refused{};
+    Meter nativeCpu,gameCpu;
+};
+SortedStats& CS() {static auto* counters=new SortedStats;return *counters;}
 struct ForwardStats {
     std::atomic<u64> checks{}, wrong{}, controls{}, effect{}, issued{}, recorded{}, completedValue{}, refused{}, failed{}, early{}, late{};
 };
@@ -86,7 +92,7 @@ ForwardStats& FS() { static auto* f=new ForwardStats; return *f; }
 constexpr u32 TargetCount = Colours + 1, DepthTarget = Colours;
 enum class Mode : u8 { Off, Check, Own, Verify };
 constexpr u32 PartTake = 1, PartRead = 2, PartTwice = 4; ///< TLG_GBUFFER_PARTS
-enum Timed : u32 { GameDepth, GameColour, OurDepth, OurColour, TimedCount };
+enum Timed : u32 { GameDepth, GameColour, OurDepth, OurColour, OurSorted, GameSorted, TimedCount };
 
 thread_local u64 exitView{};
 thread_local std::optional<lighting::GeometryExit> publishedExit;
@@ -825,6 +831,11 @@ json Report() {
     static constexpr const char* modes[] = {"off", "check", "own", "verify"};
     auto& z=FS();
     return {{"mode", modes[static_cast<u32>(s.mode.load())]},
+            {"forward_colour",{{"checks",CS().checks.load()},{"wrong",CS().wrong.load()},{"visible",CS().visible.load()},
+              {"issued",CS().issued.load()},{"recorded",CS().recorded.load()},{"last",CS().last.load()},
+              {"game",CS().game.load()},{"refused",CS().refused.load()},{"early",CS().early.load()},{"late",CS().late.load()},
+              {"native_gpu",s.gpu[OurSorted].Total()},{"game_gpu",s.gpu[GameSorted].Total()},
+              {"native_cpu",CS().nativeCpu.Total()},{"game_cpu",CS().gameCpu.Total()}}},
             {"forward_depth",{{"mode",ForwardMode()},{"equal",z.checks.load()},{"wrong",z.wrong.load()},
               {"control",z.controls.load()},{"changed",z.effect.load()},{"issued",z.issued.load()},
               {"recorded",z.recorded.load()},{"last",z.completedValue.load()},{"completed",ForwardMode()?VStream::CompletedValue():0},
@@ -1063,6 +1074,7 @@ bool Begin(u64 rd, u64 frame_view) {
     forwardPlan.reset();
     colourPlan.reset();
     colourCamera=0;
+    colourGeneration.reset();
     exitView=0;
     publishedExit.reset();
     OwnState& s = S();
@@ -1404,6 +1416,7 @@ Counted Draw() {
         if (ForwardColourOn() && forwardPlan) {
             colourPlan=p.sorted_colour;
             colourCamera=s.current->frame_view;
+            colourGeneration=forwardPlan->generation;
         }
         if (!forwardPlan && !p.forward_refusal.empty()) {
             auto k=++FS().refused;
