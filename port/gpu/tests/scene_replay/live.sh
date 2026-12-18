@@ -8,7 +8,15 @@ kind=$(sed -n '/enum class Kind/,/}/p' "$gpu/native/native_device.h" | tr -d ' \
 if [ -z "${BUILT:-}" ]; then # (BUILT=1: the program as the call before left it)
 rm -f "$bin"
 sources=("$here/$case.cpp")
-if [[ "$case" == registry ]]; then
+if [[ "$case" == lighting_live ]]; then
+    sources=("-Wl,--version-script=$here/lighting.map" -DTLG_LIBRARY_CASE -DSHADOW_READER_OFFLINE -I"$gpu/native"
+        "$gpu"/tests/lighting/{port,deferred}.cpp "$gpu"/native/lighting/*.cpp
+        "$gpu"/native/shadow_live/{facts,reader}.cpp "$gpu"/native/shadow_scene/*.cpp)
+    for src in "$gpu"/native/{render_core,render_gpu}/*.cpp; do
+        case "$src" in */image_diff.cpp|*/host_buffer.cpp) continue;; esac
+        sources+=("$src")
+    done
+elif [[ "$case" == registry ]]; then
     sources=("$gpu/tests/lighting/registry.cpp" "$gpu/native/render_core/flights.cpp")
 fi
 clang -Druntime_fault_recover=not_this_one -c "$stubs" -o "$out/stubs.o"
@@ -19,7 +27,7 @@ eval "clang++ -std=gnu++23 -O1 -w -fPIE -pie -ffp-contract=off -fms-extensions $
 fi
 export VK_LOADER_LAYERS_DISABLE='~implicit~'
 # the replay's word on the same frames, made anew (it fails by itself where it cannot explain a picture)
-if [[ "$case" == registry || -n "${CORRUPT:-}" ]]; then :
+if [[ "$case" == registry || "$case" == lighting_live || -n "${CORRUPT:-}" ]]; then :
 elif [ "$case" = gbuffer_live ]; then
     rm -f "$out/verdictsg.txt"; bash "$here/gbuffer.sh" "$1" --verdicts "$out/verdictsg.txt" > "$out/verdictsg.log" 2>&1 || { echo "FAIL the replay of the G-buffer: $(tail -1 "$out/verdictsg.log")"; exit 1; }
 else
@@ -27,4 +35,12 @@ else
     for n in 1 2; do bash "$here/run.sh" "$1" --light $n --verdicts "$out/verdicts$n.txt" > "$out/verdicts$n.log" 2>&1 || { echo "FAIL the replay of light $n: $(tail -1 "$out/verdicts$n.log")"; exit 1; }; done
 fi
 lib="$(realpath "$lib")"; set -- "$(realpath "$1")"; cd "$out"
+if [[ "$case" == lighting_live ]]; then
+    nm -D "$bin" > "$user/symbols"
+    if grep -Eq ' [TW] _Z(NK?(8lighting|6render|4Core(8Lighting|3Vkb)))' "$user/symbols"; then
+        echo "FAIL executable interposes native lighting"; exit 1
+    fi
+    GLIBC_TUNABLES=glibc.rtld.optional_static_tls=4000000 TLG_USER_DIR="$user" timeout 400 "$bin" "$1" "$lib"
+    exit
+fi
 GLIBC_TUNABLES=glibc.rtld.optional_static_tls=4000000 TLG_USER_DIR="$user" ${DEBUGGER:-} timeout 400 "$bin" "$lib" "$1" $([ "$case" = live ] && echo "verdicts1.txt verdicts2.txt" || echo verdictsg.txt)

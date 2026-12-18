@@ -10,10 +10,10 @@ set -euo pipefail
 accepted=""; [ "${1:-}" = --accepted ] && { accepted=1; shift; }
 here="$(cd "$(dirname "$0")" && pwd)"; gpu="$(cd "$here/.." && pwd)"; lib="${1:-$gpu/../out/gpu/libtlggpu.so}"; out="$gpu/../out/native-replay"; mkdir -p "$out"
 data="${DATASET:-$(cd "$gpu/../../../.." && pwd)/testdata/scene-replay/two1}"
-declare -A cases=([shadow_live]="live" [geometry_live]="gbuffer_live")
-declare -A spoils=([shadow_live]="1 2" [geometry_live]="1 2 4 8") # (what CORRUPT means is the case's: a light; the faults of geometry_live/plan.h, which reach all seven targets between them)
+declare -A cases=([shadow_live]="live" [geometry_live]="gbuffer_live" [lighting_live]="lighting_live")
+declare -A spoils=([shadow_live]="1 2" [geometry_live]="1 2 4 8" [lighting_live]="1") # (what CORRUPT means is the case's: a light; the faults of geometry_live/plan.h, which reach all seven targets between them)
 sum="$(sha256sum "$lib" | cut -d' ' -f1)"; mark="$out/$sum"
-tests="$(cd "$here" && cat native_replay.sh scene_replay/* common/* | sha256sum | cut -d' ' -f1)"
+tests="$(cd "$here" && cat native_replay.sh scene_replay/* common/* lighting/{port.cpp,deferred.cpp,access_check.h,shots.h} vulkan_trace/lighting_push.h | sha256sum | cut -d' ' -f1)"
 wanted() { # the stamp's lines, each at its start
     echo "tests $tests"; echo "recorder PASS"
     for own in "$gpu"/native/*_live/own.cpp; do
@@ -31,13 +31,18 @@ rm -f "$mark"; bad=0; open=0; said="tests $tests"$'\n'"dataset $(basename "$data
 for own in "$gpu"/native/*_live/own.cpp; do
     pass="$(basename "$(dirname "$own")")"
     if [ -n "${cases[$pass]:-}" ]; then
-        rc=0; CASE="${cases[$pass]}" bash "$here/scene_replay/live.sh" "$data" "$lib" > "$out/$pass.txt" 2>&1 || rc=$?
+        case_data="$data"
+        if [ "$pass" = lighting_live ]; then
+            case_data="${LIGHT_DATASET:-$(dirname "$data")/light11}"
+            said+="lighting_dataset $(basename "$case_data") $(cat "$case_data"/{dataset.json,frames.jsonl,dispatches.jsonl} | sha256sum | cut -d' ' -f1)"$'\n'
+        fi
+        rc=0; CASE="${cases[$pass]}" bash "$here/scene_replay/live.sh" "$case_data" "$lib" > "$out/$pass.txt" 2>&1 || rc=$?
         last="$(grep -E '^(PASS|FAIL) ' "$out/$pass.txt" | tail -1)"
         if [ "$rc" = 0 ] && [[ "$last" == PASS* ]]; then echo "ok    $pass: $last"; else bad=1; echo "FAIL  $pass (rc $rc): $(grep -m5 '^FAIL' "$out/$pass.txt" | tr '\n' ';')"; fi
         said+="$pass $last"$'\n'
         # and is this check able to say no: each picture spoiled on purpose has to end it, at the picture and nowhere else
         for spoil in ${spoils[$pass]:-}; do
-            rc=0; CASE="${cases[$pass]}" BUILT=1 CORRUPT=$spoil bash "$here/scene_replay/live.sh" "$data" "$lib" > "$out/$pass-spoiled-$spoil.txt" 2>&1 || rc=$?
+            rc=0; CASE="${cases[$pass]}" BUILT=1 CORRUPT=$spoil bash "$here/scene_replay/live.sh" "$case_data" "$lib" > "$out/$pass-spoiled-$spoil.txt" 2>&1 || rc=$?
             at="$(grep -E '^FAIL the picture, ' "$out/$pass-spoiled-$spoil.txt" | head -1)"; other="$(grep -E '^FAIL ' "$out/$pass-spoiled-$spoil.txt" | grep -vcE '^FAIL (the picture, |with )' || true)"
             if [ "$rc" = 1 ] && [ -n "$at" ] && [ "$other" = 0 ]; then echo "ok    $pass spoiled ($spoil) is refused: ${at#FAIL }"; said+="$pass spoiled $spoil refused"$'\n'
             else bad=1; echo "FAIL  $pass spoiled ($spoil) was not refused for its picture (rc $rc, other failures $other)"; fi

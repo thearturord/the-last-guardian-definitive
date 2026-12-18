@@ -26,6 +26,12 @@
 #include "scene_replay/survivors.h"
 #include "scene_replay/tile_lists.h"
 #include "shots.h"
+#include "lighting_live/own.h"
+#ifdef TLG_LIBRARY_CASE
+dataset::Content& OpenLighting(const char*,const char*,replay::Mapped*&,
+                               std::shared_ptr<Core::LightingOwn::Encoder>&);
+#endif
+static std::shared_ptr<Core::LightingOwn::Encoder> libraryEncoder;
 using namespace lighting;
 namespace {
 #include "access_check.h"
@@ -158,6 +164,7 @@ public:
             std::vector<u32> words(code.size() / 4);
             std::memcpy(words.data(), code.data(), words.size() * 4);
             if (const char* why = gpu_.AddProgram(p->hash, words)) Fail(std::string{p->name} + ": cannot make " + why);
+            if (libraryEncoder) if (const char* why=libraryEncoder->Add(p->hash,words)) Fail(why);
             ++programs;
         }
         // the buffers' memory, as it lies in the game: what is near each other there is one buffer here
@@ -185,7 +192,7 @@ public:
         refusal.clear();
         struct CopyIn { u64 from{}, bytes{}; vk::Buffer buffer; u64 to{}; vk::Image image; const json* picture{}; std::vector<u8> frozen{}; };
         struct CopyOut { vk::Buffer buffer; u64 from{}, bytes{}, to{}; vk::Image image; const json* picture{}; std::size_t frame{}; int tile{-1}; };
-        struct Made { std::weak_ptr<const Packet> packet; Deferred plan; Bindings b; std::vector<render::PassDecl> decls; render::FramePlan planned; std::vector<std::vector<CopyIn>> in; std::map<u32, std::vector<CopyOut>> out; std::map<render::Key, render::gpu::Home> homes; u32 first_own{}; std::vector<int> own; };
+        struct Made { vk::Image sceneColour; std::weak_ptr<const Packet> packet; Deferred plan; Bindings b; std::vector<render::PassDecl> decls; render::FramePlan planned; std::vector<std::vector<CopyIn>> in; std::map<u32, std::vector<CopyOut>> out; std::map<render::Key, render::gpu::Home> homes; u32 first_own{}; std::vector<int> own; };
         std::vector<Made> made(q.count);
         std::vector<u8> staged;
         std::vector<CopyIn> ahead;
@@ -489,6 +496,7 @@ public:
             if (!render::Retain(table, names.images[At(Image::SceneColour)], retained))
                 return refusal = "missing scene colour lifetime", std::vector<Outcome>{};
             if (q.packet) {
+                m.sceneColour=m.homes.at(names.images[At(Image::SceneColour)]).image;
                 Handoff input{.stamp=f.facts.stamp,.pins=retained,.bound=m.b};
                 for (std::size_t i=0;i<Images;++i) if (auto key=names.images[i];key.valid()) {
                     input.images[i]=m.homes.at(key);
@@ -497,12 +505,16 @@ public:
                 for (std::size_t i=0;i<Buffers;++i) if (auto key=names.buffers[i];key.valid())
                     input.bufferVersions[i]=table.Find(key)->content;
                 for (std::size_t i=0;i<2;++i) input.constants[i]=Contents(f,static_cast<Buffer>(i));
+                const auto prepare=[&](Handoff h,std::string& reason) {
+                    if (libraryEncoder) return libraryEncoder->Prepare(f.facts,std::move(h),reason);
+                    return Packet::Prepare(c_.d.vma,gpu_,f.facts,std::move(h),reason);
+                };
                 if (!k) {
                     const auto rejected=[&](auto change) {
                         auto broken=input;
                         change(broken);
                         std::string reason;
-                        if (Packet::Prepare(c_.d.vma,gpu_,f.facts,std::move(broken),reason) || reason.empty())
+                        if (prepare(std::move(broken),reason) || reason.empty())
                             Fail("lighting packet accepted invalid handoff");
                     };
                     rejected([](auto& h){h.pins.reset();});
@@ -514,7 +526,7 @@ public:
                     rejected([](auto& h){h.bound.buffers[At(Buffer::Arguments)].bytes=12;});
                     rejected([](auto& h){h.constants[0].pop_back();});
                 }
-                auto packet=Packet::Prepare(c_.d.vma,gpu_,f.facts,std::move(input),why);
+                auto packet=prepare(std::move(input),why);
                 if (!packet || !render::Retain(table,names.images[At(Image::SceneColour)],packet))
                     return refusal="packet: "+why,std::vector<Outcome>{};
                 m.packet=packet;
@@ -579,7 +591,17 @@ public:
                         if (!m.own[step.pass]) {
                             auto packet=m.packet.lock();
                             if (!packet) Fail("lighting packet lost before recording");
-                            else {
+                            else if (libraryEncoder) {
+                                libraryEncoder->Record(cb,*packet);
+                                ++packetChecks;
+                                if (q.first+k==0 && std::getenv("CORRUPT")) {
+                                    headless::Device::Everything(cb);
+                                    cb.clearColorImage(m.sceneColour,
+                                        vk::ImageLayout::eGeneral,vk::ClearColorValue{},
+                                        vk::ImageSubresourceRange{vk::ImageAspectFlagBits::eColor,0,1,0,1});
+                                    headless::Device::Everything(cb);
+                                }
+                            } else {
                                 pushed::Capture observed;
                                 observed.packet=true;
                                 {
@@ -772,8 +794,16 @@ const json& Colour(const dataset::Dispatch& d) {
 int main(int argc, char** argv) {
     Set set;
     if (const std::string why = argc < 2 ? "deferred DATASET" : set.Open(argv[1]); !why.empty()) return std::printf("FAIL %s\n", why.c_str()), 1;
+#ifdef TLG_LIBRARY_CASE
+    if (argc<3) return 2;
+    replay::Mapped* mapped{};
+    auto& content=OpenLighting(argv[2],argv[1],mapped,libraryEncoder);
+    auto& memory=*mapped;
+    const auto frames=Read(set,memory,true);
+#else
     replay::Mapped memory;
     const auto frames = Read(set, memory);
+#endif
     if (frames.empty()) return std::puts("UNAVAILABLE no G-buffer moment in this dataset"), 3;
     for (const Shot& f : frames) if (f.game.size() != 3 || f.cull == nullptr) return std::printf("UNAVAILABLE frame %" PRIu64 " does not hold the cull and three lighting passes\n", f.n), 3;
     const std::size_t Texel = vk::blockSize(static_cast<vk::Format>(Colour(*frames[0].game[0])["format"].get<u32>()));
@@ -799,10 +829,12 @@ int main(int argc, char** argv) {
     const std::size_t a_burst = set.about.value("frames_a_burst", 1u);
     for (std::size_t i = 0; i < n; i += a_burst) bursts.emplace_back(i, std::min(a_burst, n - i));
 
+#ifndef TLG_LIBRARY_CASE
     dataset::Content content;
     setenv("VK_LAYER_SYNCVAL_SHADER_ACCESSES_HEURISTIC", "1", 1); // (without it the layer leaves out what programs read and write)
     setenv("VK_LAYER_ENABLE_MESSAGE_LIMIT", "0", 1);              // (with it the eleventh hazard of a kind goes by in silence)
     content.d.Open(headless::Pick::Gpu, true, headless::Programs::Materials);
+#endif
     dataset::Again again(set, content, 64, false);
     World ours(set, content, again, frames, plans);
     if (ours.programs != 6) Fail("the recording holds " + std::to_string(ours.programs) + " modules of our six programs");
@@ -849,6 +881,25 @@ int main(int argc, char** argv) {
         }
         std::printf("Recorded commands with native geometry (%zu and %zu frames): reference vs raw %zu, %zu, %zu pixels\n",
             std::size_t(changed[0]),std::size_t(changed[1]),std::size_t(raw[0]),std::size_t(raw[1]),std::size_t(raw[2]));
+    }
+    if (libraryEncoder) {
+        if (n!=12 || bursts.size()!=2) Fail("incomplete light11 data");
+        u64 exact=0;
+        for (const auto& [first,count]:bursts) {
+            const auto got=ours.Run({.first=first,.count=count,.reach=Reach::Lighting,.packet=true});
+            if (got.size()!=count) { Fail("library packet: "+ours.refusal); continue; }
+            for (std::size_t k=0;k<count;++k) {
+                if (got[k].colours.size()!=1) { Fail("lighting readback missing"); continue; }
+                const auto wrong=differing(got[k].colours[0],recorded(first+k,2));
+                if (!wrong) ++exact;
+                else Fail("the picture, lighting frame "+std::to_string(first+k)+" differs in "+std::to_string(wrong)+" texels");
+            }
+        }
+        if (ours.packetChecks!=n) Fail("incomplete library lighting");
+        std::printf("%s library lighting %zu/%zu, invalid handoffs checked %zu\n",
+                    bad?"FAIL with":"PASS",std::size_t(exact),n,bursts.size()*8);
+        std::fflush(stdout);
+        std::_Exit(bad!=0);
     }
     const auto picture = [&](std::size_t i, std::size_t k) { return connected::Directory() ? reference[i][k] : recorded(i,k); };
     // what the tile passes left against what the game's lighting found. Unsaid words: never written by us since the rubbish the stretch began with, and the game's are from earlier frames

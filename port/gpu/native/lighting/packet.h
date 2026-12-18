@@ -143,7 +143,21 @@ public:
     // the actual descriptor and the words in its host allocation.
     [[nodiscard]] const gpu::HostBuffer& DescriptorBlock() const { return words_; }
 
+    // Execute only at the corresponding original release position. A
+    // diagnostic may read scene colour between stages. In this case it
+    // inserts its own transfer boundaries.
+    void RecordStage(vk::CommandBuffer cb,const Gpu& gpu,unsigned index) const {
+        if (index>=3) return;
+        if (!index) Freeze(cb);
+        barriers_[index+1].Record(cb);
+        gpu.Encode(cb,plan_.passes[index],bind_);
+        if (index==2) Boundary(cb);
+    }
     void Record(vk::CommandBuffer cb,const Gpu& gpu) const {
+        for (unsigned i=0;i<3;++i) RecordStage(cb,gpu,i);
+    }
+private:
+    void Freeze(vk::CommandBuffer cb) const {
         Boundary(cb);
         barriers_[0].Record(cb);
         for (const auto& copy:copies_) {
@@ -152,11 +166,6 @@ public:
                 vk::BufferCopy{copy.src.offset,dst.offset,dst.bytes});
             else ConstantCopy::Record(cb,dst,copy.frozen);
         }
-        for (unsigned i=0;i<3;++i) {
-            barriers_[i+1].Record(cb);
-            gpu.Encode(cb,plan_.passes[i],bind_);
-        }
-        Boundary(cb);
     }
 };
 } // namespace lighting

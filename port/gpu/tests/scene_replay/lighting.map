@@ -1,0 +1,9 @@
+/* The executable needs its guest stubs in the dynamic symbol table. The
+   library's planner, reader, encoder and lifetime code must resolve locally. */
+{
+    local:
+        _Z*8lighting*;
+        _ZN4Core8Lighting*;
+        _ZN4Core3Vkb*;
+        _Z*6render*;
+};
