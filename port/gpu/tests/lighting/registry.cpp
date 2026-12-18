@@ -153,6 +153,30 @@ int main(int argc, char** argv) {
     peek({&tex.ask,1},{&tex.expected,1});
     auto texHeld=pin({&tex,1});
     if (!texHeld) Library::End("initial texture pin");
+    std::weak_ptr<const void> imageLife=texHeld;
+    const Key texKey{1,1,1,Kind::Resource};
+    ResourceState current{.resource=texKey,.content=1,.storage=1,
+        .lease=std::make_shared<Backing>(Backing{tex.expected.handle,0,image.bytes,1}),
+        .image=true,.provenance=Provenance::EngineImport,
+        .width=image.width,.height=image.height,.format=image.format,.mips=1,.layers=1};
+    ResourceTable viewTable{{1,2,1}};
+    viewTable.Set(current);
+    if (!Retain(viewTable,texKey,std::move(texHeld))) Library::End("texture retention");
+    std::vector<PassDecl> readView{{"pending texture read"}};
+    readView.front().uses.push_back({texKey,Stage::Compute,false,{}});
+    const auto queued=flight.Hold(readView,viewTable,flight.Mark());
+    auto refused=[&](ResourceTable updated,Code why) {
+        auto check=flight.Stale(queued,updated);
+        return check && check->code==why;
+    };
+    ResourceTable newLevel{{2,1,1}};
+    Check(refused(newLevel,Code::WrongEpoch),"new level invalidates held texture");
+    auto resized=viewTable;
+    auto changed=current;
+    changed.width*=2;
+    resized.Set(changed);
+    Check(refused(resized,Code::Stale),"resized target refuses stale extent");
+    Check(!flight.Stale(queued,viewTable),"unmodified held texture still current");
     bytes.fill(456);
     upload(image.id,0);
     port.Submit();
@@ -163,7 +187,10 @@ int main(int argc, char** argv) {
     drop(image.id);
     port.Submit();
     Check(!pin({&tex,1}),"retired view refused");
-    texHeld.reset();
+    viewTable=ResourceTable{{2,2,1}};
+    Check(!imageLife.expired(),"pending plan holds retired texture");
+    flight.Cancel(queued);
+    Check(imageLife.expired() && flight.Open()==0,"no reservations leaked across level change");
     Find<void(void*)>(port.lib,"_ZN4Core3Vkb10QueueScopeD1Ev")(scope);
     std::printf("%s registry %u checks, %u failed\n",failed?"FAIL":"PASS",checks,failed);
     std::fflush(stdout);
