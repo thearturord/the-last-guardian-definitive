@@ -52,6 +52,7 @@
 #include "native/native_draw.h"
 #include "native/native_log.h"
 #include "native/native_zpass_gen.h"
+#include "native/shadow_live/packed_check.h"
 #include "native/native_c8_view.h"
 #include "native/native_c8_graph.h"
 #include "native/native_c8_verify.h"
@@ -15866,6 +15867,14 @@ u64 OwnShadowSlotView(const ParTask& task) {
     (void)NativeDraw::GuardedCall([](void* p) { auto* a = static_cast<A*>(p); a->id = R<u64>(R<u64>(a->ctx + 0x44d0) + 0x10); }, &a);
     return a.id;
 }
+static void PackedRegion(const Core::Vkb::Stream::Outcheck::PlaneView& v) {
+    if (v.stencil) return;
+    const auto c = packed_check::Compare(v.ref, v.native, v.width, v.height, v.layers, v.texel);
+    std::fprintf(stderr, "packed-region seq=%llu omitted=%d available=%d inside=%u outside=%u exact=%d\n",
+                 (unsigned long long)v.meta->seq, int(v.meta->control), int(c.available),
+                 c.inside, c.outside, int(v.exact_equal));
+}
+
 void ParWork(ParTask& task, u32 index) {
     if (task.kind == 1) {
         ParWorkG(task, index);
@@ -15904,10 +15913,15 @@ void ParWork(ParTask& task, u32 index) {
     Core::Vkb::Stream::Outcheck::Check* own_check = nullptr;
     const u64 own_dsv = task.own_shadow && task.view_verify.want ? OwnShadowSlotView(task) : 0;
     const bool own_control = task.view_verify.control == Core::C8::Verify::SpotControl::RemoveCaster;
+    static const bool trace_packed = [] {
+        const char* p = std::getenv("TLG_SHADOW_PACKED_PROBE");
+        return p && p[0]=='1';
+    }();
     if (own_dsv != 0) {
         namespace O = Core::Vkb::Stream::Outcheck;
         const std::array<O::Target, 1> targets = {O::Target{.view_id = own_dsv, .depth = true}};
         O::Meta meta{.frame = Core::DebugServer::PresentCount(), .view = 0x60000u | task.own_light, .seq = task.own_seq, .control = own_control}; // (0x60000: the key native_c8_verify joins on, the first light)
+        if (trace_packed && task.own_light == 0 && !own_control) meta.tolerant = PackedRegion;
         const char* why = nullptr;
         own_check = O::Begin(std::span<const O::Target>{targets.data(), targets.size()}, meta, why);
         if (own_check == nullptr || !Core::C8::Verify::AttachToCheck(task.view_verify, own_check)) {
@@ -16044,10 +16058,6 @@ void ParWork(ParTask& task, u32 index) {
     } args{};
     Target& t = args.t;
     ParArenaLazy(task); // (C8 owned arena: a native instance's legacy run)
-    static const bool trace_packed = [] {
-        const char* p = std::getenv("TLG_SHADOW_PACKED_PROBE");
-        return p && p[0]=='1';
-    }();
     if (trace_packed && own_check && !own_control && task.own_light==0) t.trace_packed_seq=task.own_seq;
     ParTarget(t, task, index);
     args.plan = &plan;
@@ -16125,6 +16135,7 @@ void ParWork(ParTask& task, u32 index) {
             const std::array<O::Target,1> target{O::Target{.view_id=own_dsv,.depth=true}};
             O::Meta meta{.frame=Core::DebugServer::PresentCount(),.view=0x6f001,
                          .seq=task.own_seq,.control=true,.tolerant=[](const O::PlaneView& v){
+                PackedRegion(v);
                 if (!v.stencil) std::fprintf(stderr,"packed-probe seq=%llu equal_without=%d\n",
                     (unsigned long long)v.meta->seq,int(v.exact_equal));
             },.keep_reference=true};
