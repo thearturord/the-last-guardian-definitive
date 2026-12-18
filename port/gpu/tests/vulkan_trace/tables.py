@@ -14,7 +14,7 @@ def latest(writes,read,at):
         if when>=at or m!=mem or lo>=end or start>=hi:
             continue
         require((start,end)==(lo,hi),'partial table copy')
-        return source
+        return when,source
     raise ValueError('missing table copy')
 
 
@@ -25,6 +25,33 @@ def run(root):
         m,start,n=memory[str(k)]
         require(m and 0<=off<off+size<=n,'out of allocation')
         return m,start+off,start+off+size
+    def region(k,off,size):
+        # VK_WHOLE_SIZE ends at the buffer boundary, even in a pooled allocation.
+        if size==(1<<64)-1:
+            size=memory[str(k)][2]-off
+        return span(k,off,size)
+    def overlaps(a,b):
+        return a[0]==b[0] and a[1]<b[2] and b[1]<a[2]
+    def check_interval(first,last,target):
+        unknown=set()
+        for z in range(first+1,last):
+            op,args=data[z][3:]
+            if op=='FillBuffer':
+                require(not overlaps(target,region(args['dstBuffer'],args['dstOffset'],args['size'])),'intervening fill')
+            elif op=='CopyImageToBuffer':
+                require(not overlaps(target,region(args['dstBuffer'],0,(1<<64)-1)),'possible image copy')
+            elif op.startswith(('Draw','Dispatch')):
+                if args['sets']:
+                    unknown.add(z)
+                for desc in args['descriptors']:
+                    if 'BUFFER' in desc[0]:
+                        require(desc[0]=='STORAGE_BUFFER' and not overlaps(target,region(*desc[1:])),
+                                'intervening shader binding')
+            elif op not in ('CopyBuffer','BeginRendering','EndRendering','ClearDepthStencilImage',
+                             'ClearColorImage','CopyImage','CopyBufferToImage','BlitImage'):
+                raise ValueError('unclassified operation '+op)
+        return unknown
+    unresolved=set()
     links=[]
     transfers=[]
     external=set()
@@ -59,7 +86,9 @@ def run(root):
                             (6,4,1472),(6,5,94208)]:
             k,off,size=buffers(step)[slot]
             require(size==n,'table size')
-            src=latest(writes,span(k,off,n),dispatch[step])
+            when,src=latest(writes,span(k,off,n),dispatch[step])
+            if step<6:
+                unresolved.update(check_interval(when,dispatch[step],span(k,off,n)))
             if step==6:
                 require(src[0]==view[0],'expected view ring source')
             else:
@@ -68,6 +97,11 @@ def run(root):
             transfers.append((frames,step,slot,k,off,size))
             links.append((frames,*span(*src)))
         frames+=1
+    with (root/'table_draws.txt').open('w') as stream:
+        for j in sorted(unresolved):
+            require(data[j][3].startswith('Draw'),'unresolved compute binding')
+            print(j,data[j][4]['pipeline'],file=stream)
+    print('Unresolved descriptor sets between table copies and consumers:',len(unresolved))
     require(frames==12,'incomplete sample')
     with (root/'transfers.txt').open('w') as stream:
         for record in transfers:

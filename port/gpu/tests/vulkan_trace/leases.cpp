@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Drive real Flights with submitted byte ranges. Timeline completions and
 // CPU overwrite attempts are simulated, never inferred from trace timestamps.
-#include "render_core/flights.h"
+#include "render_core/release_value.h"
 #include <iostream>
 #include <fstream>
 #include <stdexcept>
@@ -82,8 +82,13 @@ int main(int argc, char** argv) {
         auto use=flight.Reserve(id,table);
         check(ok(use),"clean reservation refused");
         auto& token=std::get<Flights::Going>(use);
-        token.Submitted(Lane::Graphics,n+1);
-        token.Done();
+        auto release=AtRelease(std::move(token),Lane::Graphics);
+        flight.Cancel(id); // a cancellation racing the held recording
+        for (auto [mem,lo,hi]:frames[n]) {
+            check(!flight.Claim(mem,lo,lo+1),"overwrite before game release");
+            check(!flight.Claim(mem,hi-1,hi,Flights::For::Giving),"reuse before game release");
+        }
+        release(n+1);
         for (auto [mem,lo,hi]:frames[n]) {
             check(!flight.Claim(mem,lo,lo+1),"overwrite before completion");
             check(!flight.Claim(mem,hi-1,hi,Flights::For::Giving),"reuse before completion");
@@ -99,6 +104,6 @@ int main(int argc, char** argv) {
         check(protectedCopies>0,"no upload pressure");
         std::cout<<"PASS "<<copies<<" upload probes, "<<protectedCopies<<" blocked while pending, all allowed after completion\n";
     }
-    std::cout<<"PASS "<<slices<<" borrowed slices, "<<overlaps
+    std::cout<<"PASS "<<slices<<" borrowed slices protected before and after simulated release, "<<overlaps
              <<" next-sample conflicts blocked, "<<released<<" released after simulated completion\n";
 }

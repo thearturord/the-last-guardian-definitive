@@ -6,6 +6,8 @@
 #include "native/native_a18_phantom.h"
 #include "render_core/content.h"
 #include "native/native_vkb_objects.h"
+#include "native/native_vkb_pins.h"
+#include "render_core/device_pins.h"
 #include "native/native_content.h"
 #include "native/native_vkb_indexed.h"
 #include "native/native_gpu_read_trap.h"
@@ -307,6 +309,13 @@ std::unordered_map<u64, u64> devbuf_hash; ///< api-contract.md Y7 census: device
 std::unordered_map<u64, std::string> devbuf_desc; ///< api-contract.md Y7 census: device buffer start -> its engine description (under `mutex`)
 std::unordered_map<u64, u64> device_buffer_start; ///< engine id -> start address
 std::deque<Doomed> doomed;
+render::DevicePins borrowed;
+bool Kept(const Doomed& d) {
+    using T = render::DevicePins::Type;
+    return (d.view && borrowed.Busy({T::View, reinterpret_cast<u64>(static_cast<VkImageView>(d.view))})) ||
+           (d.image && borrowed.Busy({T::Image, reinterpret_cast<u64>(static_cast<VkImage>(d.image))})) ||
+           (d.buffer && borrowed.Busy({T::Buffer, reinterpret_cast<u64>(d.buffer)}));
+}
 std::unique_ptr<VkbVulkan::HostImport> host_import;
 bool device_ready = false;
 const VkbVulkan::Instance* instance = nullptr;
@@ -699,7 +708,12 @@ void DestroyDue(u32 now, bool all) {
         std::scoped_lock lock{mutex};
         // V4g: an object goes once the GPU has done the graphics submit after its delete (the last one that may use it); the submits are counted where the engine makes them,
         // our recording thread may still be one behind
+        // Keep the existing completion check and FIFO destruction order. A
+        // borrowed view must retire before its parent. Pins cover any extra
+        // delay between a graph plan and the game's eventual submission.
+        if (!borrowed.Empty()) borrowed.Sweep();
         while (!doomed.empty() && (all || (doomed.front().due_submit <= now && GraphicsSubmitDone(doomed.front().due_submit - 2)))) {
+            if (!borrowed.Empty() && Kept(doomed.front())) break;
             due.push_back(doomed.front());
             doomed.pop_front();
         }
@@ -3672,6 +3686,41 @@ void PeekTexture(u64 view_id, ContentFacts& out) { // (mutex held)
     }
 }
 } // namespace
+std::shared_ptr<const void> PinDeviceObjects(std::span<const DeviceBorrow> batch) {
+    if (!device_ready || batch.empty() || !track_contents.load(std::memory_order_relaxed)) return {};
+    using T = render::DevicePins::Type;
+    render::DevicePins::List pins;
+    pins.reserve(2 * batch.size());
+    std::scoped_lock lock{mutex};
+    for (const auto& b : batch) {
+        const auto& a = b.ask;
+        const auto& expected = b.expected;
+        if (!expected.there || !expected.id || !expected.handle) return {};
+        ContentFacts now{};
+        if (a.view) {
+            if (!b.view || a.size || a.address) return {};
+            const auto v = views.find(a.view);
+            if (v == views.end()) return {};
+            const auto img = images.find(v->second.texture_id);
+            if (img == images.end() || img->second.deleted) return {};
+            const View& view = v->second;
+            if (b.view != view.view &&
+                std::find(view.other.begin(),view.other.end(),b.view)==view.other.end() &&
+                std::none_of(view.formatted.begin(),view.formatted.end(),[&](const auto& x){return x.second == b.view;}))
+                return {};
+            PeekTexture(a.view, now);
+            pins.push_back({T::View, reinterpret_cast<u64>(static_cast<VkImageView>(b.view))});
+            pins.push_back({T::Image, now.handle});
+        } else {
+            if (b.view || !a.size || !a.address || a.address > ~u64{} - a.size ||
+                !PeekBuffer(a.address,a.size,now)) return {};
+            pins.push_back({T::Buffer,now.handle});
+        }
+        if (!now.there || now.id != expected.id || now.handle != expected.handle || now.offset != expected.offset ||
+            now.stamp != expected.stamp || now.watchable != expected.watchable) return {};
+    }
+    return borrowed.Pin(std::move(pins));
+}
 void PeekContents(std::span<const ContentAsk> asks, std::span<ContentFacts> out) {
     if (!device_ready) {
         std::fill(out.begin(), out.end(), ContentFacts{});

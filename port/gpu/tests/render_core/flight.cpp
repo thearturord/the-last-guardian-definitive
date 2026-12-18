@@ -6,7 +6,9 @@
 #include "orders.h"
 #include "plan_cases.h"
 #include "render_core/flights.h"
+#include "render_core/release_value.h"
 #include "render_core/retained.h"
+#include "render_core/device_pins.h"
 namespace {
 using namespace cases;
 int g_checks = 0, g_failed = 0;
@@ -333,10 +335,40 @@ void Rules() {
             refuse(facts, Code::RangeOutOfLease);
         }
     }
+    for (int release : {-1,0,5}) {
+        Flights pending;
+        auto sealed = table(1,5,1,1);
+        auto owner = std::make_shared<int>(42);
+        std::weak_ptr<int> alive = owner;
+        Check(Retain(sealed,k,owner), "hold prerecorded resource");
+        auto id = pending.Hold(p,sealed,pending.Mark());
+        auto r = pending.Reserve(id,sealed);
+        auto callback = AtRelease(std::move(std::get<Flights::Going>(r)),Lane::Graphics);
+        auto held = callback;
+        callback = {};
+        sealed = table(1,6,2,1);
+        owner.reset();
+        pending.Cancel(id);
+        pending.Reached(Lane::Graphics,4);
+        Check(!alive.expired(), "unsent job awaiting game release");
+        if (release>=0) held(release);
+        held = {};
+        Check(alive.expired()==(release<0), "only discarded job releases early");
+        pending.Reached(Lane::Graphics,5);
+        Check(alive.expired()==(release!=0), "real completion or quarantine for invalid value");
+    }
     for (bool cancel : {false,true}) {
         Flights pending;
-        auto backend = std::make_shared<int>(7);
-        std::weak_ptr<int> lifetime = backend;
+        DevicePins pins;
+        using Type = DevicePins::Type;
+        const DevicePins::Object image{Type::Image,12}, view{Type::View,11}, buffer{Type::Buffer,13};
+        Check(!pins.Pin({}) && !pins.Pin({image,{Type::View,0}}) && pins.Empty(), "atomic rejection of invalid device set");
+        auto backend = pins.Pin({image,view,buffer});
+        auto other = pins.Pin({image});
+        std::weak_ptr<const void> lifetime = backend;
+        Check(!pins.Busy({Type::View,12}) && pins.Busy(view) && pins.Busy(buffer), "typed handle identity");
+        other.reset();
+        Check(pins.Busy(image), "second borrower can retire independently");
         auto sealed = table(1, 5, 1, 1);
         Check(!Retain(sealed, k, {}) && !Retain(sealed, {}, backend), "absent owner or resource");
         Check(Retain(sealed, k, backend), "actual allocation retained");
@@ -346,7 +378,7 @@ void Rules() {
         Check(!lifetime.expired(), "old allocation survives a rename");
         if (cancel) {
             pending.Cancel(planned);
-            Check(lifetime.expired(), "cancel before recording frees the allocation");
+            Check(lifetime.expired() && !pins.Busy(view), "cancel before recording frees the allocation");
             continue;
         }
         auto reserved = pending.Reserve(planned, sealed);
@@ -358,9 +390,11 @@ void Rules() {
         pending.Cancel(planned);
         pending.Reached(Lane::Graphics,5);
         pending.Reached(Lane::Compute,7);
-        Check(!lifetime.expired(), "a partial completion cannot release either reader");
+        Check(!lifetime.expired() && pins.Busy(image) && pins.Busy(buffer), "a partial completion cannot release either reader");
         pending.Reached(Lane::Compute,8);
-        Check(lifetime.expired(), "last queue completion releases the allocation");
+        Check(lifetime.expired() && !pins.Busy(buffer), "last queue completion releases the allocation");
+        pins.Sweep();
+        Check(pins.Empty(), "no surviving pin records");
     }
     const auto id = f.Hold(p, table(1, 5, 1, 1), f.Mark());
     const auto now = [&](const ResourceTable& x) { const auto r = f.Stale(id, x); return r ? r->code : Code::None; };

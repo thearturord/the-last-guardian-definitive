@@ -7,11 +7,13 @@ here="$(cd "$(dirname "$0")" && pwd)"
 data="${1:?dataset}"
 out="${2:?indexed.sh output directory}"
 log="${3:?connected deferred log}"
+modules="${4:?matching modules from gfxrecon-extract}"
 grep -q '^PASS deferred lighting as passes of our own: 12 frames, 0 failures$' "$log"
 grep -q '^private constant updates 48$' "$log"
 grep -Eq '^GPU submissions fenced [1-9][0-9]*, still pending after claim checks [1-9][0-9]*$' "$log"
 python3 -B "$here/handoffs.py" "$out/resolved.jsonl"
 python3 -B "$here/compare_tables.py" "$data" "$out" "$log"
+python3 -B "$here/table_shaders.py" "$out" "$modules"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 for fault in missing shifted duplicate; do

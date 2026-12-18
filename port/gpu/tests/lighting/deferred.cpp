@@ -15,6 +15,7 @@
 #include <set>
 #include <tuple>
 #include "render_core/flights.h"
+#include "render_core/release_value.h"
 #include "render_core/retained.h"
 #include "lighting/gpu.h"
 #include "lighting/constants.h"
@@ -470,7 +471,7 @@ public:
         };
         const auto submitted = [&] {
             // A whole burst shares one submission, including the last frame.
-            for (auto& ticket : going) ticket.Submitted(render::Lane::Graphics, 1);
+            for (auto& ticket : going) render::AtRelease(std::move(ticket), render::Lane::Graphics)(1);
             going.clear();
             for (const Made& m : made) for (const Buffer b : {Buffer::Lights, Buffer::ViewConstants, Buffer::TileLights}) ++claims, refused_claims += !flights.Claim(render::ResourceNames::Memory, m.plan.buffers[At(b)].address, m.plan.buffers[At(b)].address + 16);
             for (const Made& m : made) for (const Image i : {Image::SceneColour, Image::Depth}) ++claims, refused_claims += !flights.Claim(1ull << 63 | m.plan.images[At(i)].texture, 0, 1);

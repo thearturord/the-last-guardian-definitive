@@ -25,7 +25,7 @@ class Mapping(unittest.TestCase):
 
     def test_copy(self):
         writes=[(15,(2,6,9),1),(17,(3,6,9),2),(20,(2,6,9),3)]
-        self.assertEqual(latest(writes,(2,6,9),20),1)
+        self.assertEqual(latest(writes,(2,6,9),20),(15,1))
         with self.assertRaisesRegex(ValueError,'missing'):
             latest(writes,(2,6,9),15)
         writes.append((21,(2,8,9),4))
