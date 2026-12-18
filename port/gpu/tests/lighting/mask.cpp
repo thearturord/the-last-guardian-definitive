@@ -172,7 +172,12 @@ int main(int argc, char** argv) {
     dataset::Content c;
     setenv("VK_LAYER_SYNCVAL_SHADER_ACCESSES_HEURISTIC", "1", 1), setenv("VK_LAYER_ENABLE_MESSAGE_LIMIT", "0", 1); // (as in deferred.cpp: otherwise the layer leaves things out)
     c.d.Open(headless::Pick::Gpu, true, headless::Programs::Materials);
-    dataset::Again again{set, c, 64, true};
+    const auto subgroup = c.d.gpu.getProperties2<vk::PhysicalDeviceProperties2,
+        vk::PhysicalDeviceSubgroupSizeControlProperties>().get<vk::PhysicalDeviceSubgroupSizeControlProperties>();
+    const bool supports = subgroup.minSubgroupSize <= 64 && subgroup.maxSubgroupSize >= 64;
+    const bool fixed = subgroup.minSubgroupSize == 64 && subgroup.maxSubgroupSize == 64;
+    const bool request = supports && !fixed && (subgroup.requiredSubgroupSizeStages & vk::ShaderStageFlagBits::eCompute);
+    dataset::Again again{set, c, fixed || request ? 64u : 0u, request};
     const vk::Sampler sampler = again.SamplerOf(frames[0].fog->whole["samplers"][0]);
     Bench table{c, set, in[0].plan.width, in[0].plan.height, frames[0].mask.shadow_size};
     u64 equal = 0, texels = 0, raw = 0;
@@ -185,6 +190,51 @@ int main(int argc, char** argv) {
         for (u64 i = 0; i < n * 4; ++i) lit[i % 4] += game[k][i] != 0;
         texels += n, equal += Sum(d) == 0;
         ours.push_back(r.mask);
+        // A separate counterfactual, never an exception to the raw verdict.
+        // Keep depth, stencil, constants and all non-shadow inputs unchanged.
+        if (Sum(d) && connected::Directory() && std::getenv("TLG_MASK_ATTRIBUTION")) {
+            const Shot& frame = frames[k];
+            Inputs original = in[k];
+            for (std::size_t j=0; j<original.shadows.size(); ++j) {
+                const auto* src = Find(frame.fog, original.plan.spots[j].shadow.texture);
+                original.shadows[j] = set.Bytes(Set::Of(src->at("before")));
+            }
+            if (table.Draw(original, sampler).mask != game[k])
+                Fail("original shadows do not recover the captured mask");
+            for (std::size_t j=0; j<original.shadows.size(); ++j) {
+                Inputs one = original;
+                one.shadows[j] = in[k].shadows[j];
+                const auto test = table.Draw(one, sampler);
+                std::printf("frame %zu native shadow %zu alone: %llu changed channels, matches full substitution %d\n",
+                            k,j,(unsigned long long)Sum(Differ(test.mask,game[k])),int(test.mask==r.mask));
+            }
+            // Replay recorded lighting with only the mask changed. Chain
+            // scene colour through all three dispatches on both sides.
+            for (int changed : {0,1}) {
+                dataset::Change incoming;
+                incoming.textures[in[k].plan.target.texture] = changed ? r.mask : game[k];
+                for (std::size_t step=0;step<3;++step) {
+                    const auto& job = *frame.game.at(step);
+                    const auto colour = frame.facts.images[At(Image::SceneColour)].texture;
+                    const auto* destination = Find(&job,colour);
+                    auto result = again.Run(job,incoming);
+                    if (!destination || !result.refused.empty() || !result.left.contains(colour))
+                        return std::puts("FAIL mask attribution unavailable"), 1;
+                    const auto expected = set.Bytes(Set::Of(destination->at("after")));
+                    const auto& bytes = result.left.at(colour);
+                    if (bytes.size()!=expected.size() || !n || bytes.empty() || bytes.size()%n)
+                        return std::puts("FAIL mask attribution size"), 1;
+                    const auto width = bytes.size()/n;
+                    std::size_t delta = 0;
+                    for (std::size_t off=0;off<bytes.size();off+=width)
+                        delta += std::memcmp(bytes.data()+off,expected.data()+off,width)!=0;
+                    if (!changed && delta) Fail("recorded colour control does not match");
+                    std::printf("frame %zu changed mask %d lighting step %zu colour differences %zu\n",
+                                k,changed,step,delta);
+                    incoming.textures[colour]=bytes;
+                }
+            }
+        }
         if (Sum(d)) Fail("frame " + std::to_string(frames[k].n) + ": differing S11 components " + std::to_string(d[0]) + ", " + std::to_string(d[1]) + ", " + std::to_string(d[2]) + ", " + std::to_string(d[3]));
         for (u64 i = 0; i < n; ++i) raw += std::memcmp(&r.mask[i*4], &game[k][i*4], 4) != 0;
         connected::Write(frames[k].n, "mask", in[k].plan.target.texture, r.mask);
