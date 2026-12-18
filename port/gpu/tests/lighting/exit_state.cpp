@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "geometry_live/reader.h"
-#include "lighting/exit_state.h"
+#include "geometry_live/exit.h"
 #include "scene_replay/dataset.h"
 #include "scene_replay/guest.h"
 #include "scene_replay/memory.h"
@@ -16,6 +16,10 @@ static void Require(bool good,const char* why) {
     if (!good) { std::fprintf(stderr,"FAIL %s\n",why); std::exit(1); }
 }
 static void Examples() {
+    Facts empty;
+    const auto none=ResolveExit(empty,{},{},{},false);
+    const auto secondary=ResolveExit(empty,{},{},{},true);
+    Require(none && !none->Lit() && secondary && secondary->Lit(),"empty-list decisions");
     Exit a;
     Require(a.valid && !a.Lit() && a.Binding(true)==Slot::Default,"empty");
     a.secondary=true;
@@ -87,11 +91,13 @@ int main(int argc,char** argv) {
             std::map<u64,u32> rank;
             std::set<u64> omitted;
             std::optional<u32> tail;
+            std::vector<u32> left;
+            std::vector<SharedBatch> shared;
             for (u32 j=0;j<ids.size();++j) {
                 auto id=ids[j];
                 Require(rank.emplace(id,j).second && bodies.contains(id),"missing body");
                 if (StandingOf(*bodies.at(id),facts).ours) {
-                    tail=j;
+                    tail=j; left.push_back(j);
                     omitted.insert(id);
                 }
             }
@@ -113,12 +119,26 @@ int main(int argc,char** argv) {
                 const bool present=R<u64>(last+0x20)!=0;
                 if (present) model=last;
                 if (omitted.contains(id)) { dropped.insert(id); ++batches; continue; }
-                state.Shared(previous,(R<u16>(last+0x66)&4)!=0,present,R<u64>(last+0x38)!=0);
+                shared.push_back({id,(R<u16>(last+0x66)&4)!=0,present,R<u64>(last+0x38)!=0});
             }
             Require(dropped==omitted && tail,"plain body without a primary batch");
             bypassed+=omitted.size();
             ordinaryLast+=*tail==previous;
-            state.Ordinary(*tail,bodies.at(ids[*tail])->mark,true);
+            const auto planned=ResolveExit(facts,ids,left,shared,state.secondary);
+            Require(planned.has_value(),"unresolved exit");
+            state=*planned;
+            auto bad=shared;
+            bad.push_back({ids[*tail],false,true,false});
+            Require(!ResolveExit(facts,ids,left,bad,false),"prepared a dropped object");
+            bad.back().object=0;
+            Require(!ResolveExit(facts,ids,left,bad,false),"unknown shared object");
+            auto broken=left;
+            broken.push_back(*tail);
+            Require(!ResolveExit(facts,ids,broken,shared,false),"duplicate skip");
+            broken.back()=ids.size();
+            Require(!ResolveExit(facts,ids,broken,shared,false),"stale object index");
+            const auto only=ResolveExit(facts,ids,left,{},false);
+            Require(only && only->Lit() && only->Binding(true)==Slot::Clear,"empty shared list");
             Require(state.valid && state.Lit() && state.last && state.last->rank==previous,"last object identity");
             Require(state.Stencil(32)==(32u|((R<u16>(last+0x66)&4u)<<4)),"stencil");
             for (bool alt:{false,true}) {
