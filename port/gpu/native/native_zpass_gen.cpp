@@ -384,6 +384,7 @@ struct Mark {
 
 /// Where the generator writes: the live device context, or a private copy of it that logs every write (the verify run).
 struct Target {
+    std::vector<ShadowOwn::MissingDraw>* missing{};
     bool trace_sections{};
     u32 probe_indices{49320};
     u64 trace_packed_seq{~u64{0}}; // only the matched check's reference worker
@@ -1153,6 +1154,13 @@ void Generate(Target& t, const Plan& plan) {
                     (unsigned long long)step.key,(unsigned long long)step.variant,int(level.visibility));
             }
             if (t.worker && (step.variant == 0 || R<u64>(step.variant + 8) == 0 || R<u64>(step.variant + 0x18) == 0)) {
+                if (t.missing && !level.group) {
+                    const auto& d=t.missing->emplace_back(ShadowOwn::MissingDraw{
+                        R<u64>(level.batch+0x70),R<u32>(step.record+0x10),R<u32>(step.record+0x14)*3u});
+                    std::fprintf(stderr,"unlearned-draw light=%d seq=%llu object=%llx first=%u count=%u key=%llx\n",
+                        int(t.probe_indices==990),(unsigned long long)t.trace_packed_seq,(unsigned long long)d.object,d.first,d.count,
+                        (unsigned long long)step.key);
+                }
                 if (packed_probe) std::fprintf(stderr,"packed-reference seq=%llu skipped=unlearned\n",(unsigned long long)t.trace_packed_seq);
                 ++t.unlearned; // P1b: the scan has no variant for it (first use: the engine's loop runs the next frame of this view and learns it)
                 continue;
@@ -15850,7 +15858,8 @@ void OwnShadowInputs(Core::ShadowOwn::PassIn& in, u64 ctx, u64 rd) {
     }, &a);
 }
 /// The pass from its copies (handed over as the game's). False: the caller draws the view as before
-bool OwnShadowDraw(const ParTask& task, Core::Vkb::Stream::Outcheck::Check** packed_probe = nullptr, u32 count = 1) {
+bool OwnShadowDraw(const ParTask& task, Core::Vkb::Stream::Outcheck::Check** packed_probe = nullptr, u32 count = 1,
+                   const std::vector<ShadowOwn::MissingDraw>* missing = nullptr) {
     ParState& ps = PS();
     Core::ShadowOwn::PassIn in{.view_type = task.view, .leave_one_out = task.view_verify.want && task.view_verify.control == Core::C8::Verify::SpotControl::RemoveCaster};
     struct A { u64 desc, frame_view; } a{ParListFor(task.slot, true), 0};
@@ -15861,6 +15870,8 @@ bool OwnShadowDraw(const ParTask& task, Core::Vkb::Stream::Outcheck::Check** pac
     in.packed_probe = packed_probe;
     in.probe_count = count;
     in.probe_indices = task.own_light == 1 ? 13536 : 49320;
+    in.missing=missing;
+    if (missing && task.own_light==1) in.probe_indices=990;
     if (task.view_verify.want) {
         in.check = task.own_seq;
     }
@@ -15936,7 +15947,11 @@ void ParWork(ParTask& task, u32 index) {
         const char* p=std::getenv("TLG_SHADOW_PACKED_PROBE");
         return p && std::strcmp(p,"2-sections")==0;
     }();
-    const bool trace_packed = probe_light >= 0 && task.own_light == static_cast<u32>(probe_light);
+    static const bool trace_missing=[] {
+        const char* p=std::getenv("TLG_SHADOW_PACKED_PROBE");
+        return p && std::strcmp(p,"unlearned")==0;
+    }();
+    const bool trace_packed = trace_missing || (probe_light >= 0 && task.own_light == static_cast<u32>(probe_light));
     if (own_dsv != 0) {
         namespace O = Core::Vkb::Stream::Outcheck;
         const std::array<O::Target, 1> targets = {O::Target{.view_id = own_dsv, .depth = true}};
@@ -16078,10 +16093,16 @@ void ParWork(ParTask& task, u32 index) {
     } args{};
     Target& t = args.t;
     ParArenaLazy(task); // (C8 owned arena: a native instance's legacy run)
+    std::vector<ShadowOwn::MissingDraw> missing;
     if (trace_packed && own_check && !own_control) {
         t.trace_packed_seq=task.own_seq;
         t.trace_sections=trace_sections;
         t.probe_indices=task.own_light == 1 ? 13536 : 49320;
+        if (trace_missing) {
+            t.missing=&missing;
+            t.trace_sections=true;
+            if (task.own_light==1) t.probe_indices=990;
+        }
     }
     ParTarget(t, task, index);
     args.plan = &plan;
@@ -16172,7 +16193,10 @@ void ParWork(ParTask& task, u32 index) {
         if (own_check != nullptr) {
             O::Reference(own_check);
         }
-        const bool drew = OwnShadowDraw(task, trace_packed ? extra : nullptr,probes);
+        if (t.missing) std::fprintf(stderr,"unlearned-pass light=%u seq=%llu total=%u named=%zu\n",
+            task.own_light,(unsigned long long)task.own_seq,t.unlearned,missing.size());
+        const bool complete=!t.missing || missing.size()==t.unlearned;
+        const bool drew = OwnShadowDraw(task, trace_packed && complete ? extra : nullptr,probes,t.missing);
         for (auto* check : extra) if (check) O::Abort(check,"no unique packed draw");
         if (own_check != nullptr) {
             if (drew && !reference_faulted) {

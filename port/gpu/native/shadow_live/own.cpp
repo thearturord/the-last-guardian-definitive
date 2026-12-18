@@ -875,12 +875,34 @@ std::string Submit(OwnState& s, const Input& in, const PassIn& pass, const PassV
             std::fprintf(stderr,"section-object seq=%llu slot=%u object=%llx box=%s\n",
                 (unsigned long long)pass.check,slot,(unsigned long long)note->object,note->place.dump().c_str());
         }
+        // A fresh worker may lack several variants. Test that exact set on a
+        // separate image only. Never match by mesh size alone or change the
+        // ordinary comparison. Refuse ambiguous or incomplete attribution.
+        const bool byObject=pass.missing && !pass.missing->empty();
+        std::vector<unsigned> hits(byObject ? pass.missing->size() : 0);
         const auto removed=std::erase_if(commands,[&](const Command& c){
             const auto* d=std::get_if<cmd::Draw>(&c);
+            if (byObject && d) {
+                for (std::size_t i=0;i<hits.size();++i) {
+                    const auto& m=(*pass.missing)[i];
+                    if (m.first!=d->first || m.count!=d->count) continue;
+                    if (std::any_of(plan->notes.begin(),plan->notes.end(),[&](const auto& n){
+                        return n.instance==d->instance && n.object==m.object;
+                    })) {
+                        ++hits[i];
+                        return true;
+                    }
+                }
+                return false;
+            }
             if (slot) return d && d->first==48 && d->count==1527 && d->instance==targets[slot-1];
             return d && d->count==pass.probe_indices && d->first==0;
         });
-        if (removed==1 && std::any_of(commands.begin(),commands.end(),[](const Command& c){
+        const bool matched=byObject ? removed==hits.size() &&
+            std::all_of(hits.begin(),hits.end(),[](unsigned n){return n==1;}) : removed==1;
+        if (pass.missing) std::fprintf(stderr,"unlearned-test seq=%llu named=%zu removed=%zu matched=%d\n",
+            (unsigned long long)pass.check,hits.size(),std::size_t(removed),int(matched));
+        if (matched && std::any_of(commands.begin(),commands.end(),[](const Command& c){
                 return std::holds_alternative<cmd::Clear>(c);
             })) {
             side->measure=0;
