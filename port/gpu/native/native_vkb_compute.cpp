@@ -1431,10 +1431,10 @@ bool Submit(const Decoded& d, Variant& v) {
         std::vector<std::string> tap_samplers;
         const bool whole = Core::SceneCapture::WantsWhole(v.info->pgm_hash);
         if (whole) {
-            for (u32 i = 0; i < v.images.size(); ++i) tap_images.push_back({Rd<u64>(ObjectOf(d, v, d.images, i, v.images[i]), 0x10), static_cast<u32>(v.image_types[i]), v.info->images[i].is_written});
+            for (u32 i = 0; i < v.images.size(); ++i) tap_images.push_back({Rd<u64>(ObjectOf(d, v, d.images, i, v.images[i]), 0x10), static_cast<u32>(v.image_types[i]), v.info->images[i].is_written, i<image_infos.size() ? image_infos[i].imageView : vk::ImageView{}});
             for (const auto& s : sampler_infos) tap_samplers.push_back(Core::SceneCapture::SamplerJson(s.sampler));
             rest = {.images = tap_images, .samplers = tap_samplers, .push = {reinterpret_cast<const u8*>(&push), sizeof push}, .push_offsets_at = offsetof(VkbShader::PushData, buf_offsets),
-                    .push_offsets = static_cast<u32>(sizeof push.buf_offsets), .module = v.tap_module, .subgroup = instance->IsSubgroupSize64Supported() ? 64u : 0u, .args = args_buffer, .args_at = args_offset};
+                    .push_offsets = static_cast<u32>(sizeof push.buf_offsets), .module = v.tap_module, .subgroup = instance->IsSubgroupSize64Supported() ? 64u : 0u, .args = args_buffer, .args_at = args_offset, .args_address = indirect_address};
         }
         if (tap = Core::SceneCapture::TapDispatch(v.info->pgm_hash, x, y, z, v.async, bindings, buffer_infos, whole ? &rest : nullptr); tap) {
             Stream::NoPrerecordNext();

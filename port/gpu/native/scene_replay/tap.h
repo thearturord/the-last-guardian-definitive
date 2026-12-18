@@ -20,6 +20,7 @@ struct TapImage {
     u64 view{}; ///< engine view id
     u32 as{};   ///< vk::ImageViewType the module declares
     bool written{};
+    vk::ImageView bound{}; ///< actual descriptor view for the borrow audit
 };
 struct TapRest {
     std::span<const TapImage> images;
@@ -30,6 +31,7 @@ struct TapRest {
     u32 subgroup{};                        ///< required size (0: none)
     vk::Buffer args;                       ///< indirect: three counts
     u64 args_at{};
+    u64 args_address{};
 };
 struct TapCopy {
     std::function<void(vk::CommandBuffer, std::span<const vk::DescriptorBufferInfo>)> before; ///< empty but for such a one: right in front of the dispatch, in its job

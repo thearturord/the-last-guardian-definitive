@@ -20,6 +20,7 @@
 #include "native/native_draw.h"
 #include "native/native_vkb.h"
 #include "native/native_vkb_objects.h"
+#include "native/native_vkb_pins.h"
 #include "native/native_vkb_shader_dump.h"
 #include "native/native_vkb_stream.h"
 #include "native/shadps4/video_core/renderer_vulkan/vk_instance.h"
@@ -76,6 +77,10 @@ struct Tapped {
     std::string missing; ///< what a replay would lack
 };
 struct Flight {
+    // Recorder owns this ticket through CompletedValue(), including timeout
+    // quarantine. This exercises the actual registry without changing release.
+    std::shared_ptr<const void> borrowed;
+    std::atomic<u64> released{};
     std::shared_ptr<Frame> frame;     ///< a frame's copies ...
     std::unique_ptr<Tapped> dispatch; ///< ... or one dispatch's
     std::atomic<u64> order{0};        ///< a dispatch's number; a frame's: of the last one before it
@@ -517,6 +522,40 @@ TapCopy TapDispatch(u64 hash, u32 x, u32 y, u32 z, bool async, std::span<const T
         used += 64;
         t.rest = {{"samplers", std::move(samplers)}, {"push", std::vector<u32>(rest->push.begin(), rest->push.end())}, {"push_offsets", {rest->push_offsets_at, rest->push_offsets}}, {"module", rest->module},
                   {"subgroup", rest->subgroup}, {"frame", s.in_frame ? json(s.lit.size() - 1) : json()}, {"indirect", static_cast<bool>(rest->args)}};
+        if (uploads::Enabled()) {
+            using namespace Core::Vkb;
+            TrackContents();
+            std::vector<DeviceBorrow> batch;
+            json rows=json::array();
+            const auto observe=[&](ContentAsk ask, vk::ImageView image, u64 slot, u64 handle, u64 offset) {
+                ContentFacts got{};
+                PeekContents({&ask,1},{&got,1});
+                const bool matches=got.there && got.id && got.handle &&
+                    (image ? (ask.view!=0 && got.handle==handle) :
+                             (!ask.view && got.handle==handle && got.offset==offset));
+                rows.push_back({ask.view?"image":"buffer",slot,got.id,got.stamp,matches});
+                if (matches) batch.push_back({ask,got,image});
+            };
+            for (std::size_t i=0;i<infos.size() && i<bindings.size();++i) {
+                auto b=bindings[i];
+                if (!b.address || !t.at[i].second) continue;
+                observe({.address=b.address,.size=t.at[i].second},{},i,
+                        reinterpret_cast<u64>(static_cast<VkBuffer>(infos[i].buffer)),infos[i].offset+b.offset);
+            }
+            for (std::size_t i=0;i<t.images.size();++i) {
+                const auto& x=t.images[i];
+                observe({.view=x.ask.view},x.ask.bound,i,reinterpret_cast<u64>(static_cast<VkImage>(x.before.image.image)),0);
+            }
+            if (rest->args) observe({.address=rest->args_address,.size=12},{},infos.size(),
+                reinterpret_cast<u64>(static_cast<VkBuffer>(rest->args)),rest->args_at);
+            f->borrowed=PinDeviceObjects(batch);
+            bool stale=false;
+            if (f->borrowed) {
+                batch.back().expected.stamp ^= 1;
+                stale=!PinDeviceObjects(batch);
+            }
+            t.rest["device_borrow"]={{"rows",std::move(rows)},{"count",batch.size()},{"stale_refused",stale}};
+        }
         ++s.whole, s.whole_missing += !t.missing.empty();
     }
     if (used == 0 || s.tap_bytes.load(std::memory_order_relaxed) + used > (u64{1536} << 20) || !f->host.Make(Core::Vkb::Device::Instance().GetAllocator(), used, render::gpu::HostBuffer::For::Reading)) {
@@ -529,6 +568,7 @@ TapCopy TapDispatch(u64 hash, u32 x, u32 y, u32 z, bool async, std::span<const T
     if (rest != nullptr) before = [f](vk::CommandBuffer cmd, std::span<const vk::DescriptorBufferInfo> now) {
         Tapped& t = *f->dispatch;
         if (uploads::Enabled()) {
+            VStream::WhenValue([f](u64 value){f->released.store(value,std::memory_order_release);});
             auto& versions=t.rest["upload_versions"];
             versions=json::array();
             for (std::size_t i=0;i<now.size() && i<t.bindings.size() && i<t.at.size();++i) {
@@ -587,6 +627,13 @@ void Recorder::State::WriteDispatch(Flight& f) {
             line["groups"] = {n[0], n[1], n[2]};
         }
         line["whole"] = d.rest, line["whole"]["images"] = std::move(images), line["whole"]["written_before"] = std::move(before), line["whole"]["missing"] = d.missing;
+        if (d.rest.contains("device_borrow")) {
+            auto& b=line["whole"]["device_borrow"];
+            b["held"]=static_cast<bool>(f.borrowed);
+            b["release"]=f.released.load();
+            b["submit"]=f.value.load();
+            b["completed"]=VStream::CompletedValue();
+        }
     }
     const std::string t = line.dump() + "\n";
     if (dispatches != nullptr) std::fwrite(t.data(), 1, t.size(), dispatches);
