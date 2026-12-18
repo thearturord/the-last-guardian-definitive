@@ -4909,7 +4909,32 @@ bool SamplerInfoOf(vk::Sampler sampler, vk::SamplerCreateInfo& out) {
     return true;
 }
 
-bool ClearColor(u64 view_id, const float* color) {
+// Caller holds the deletion lock. Defer the guest call unchanged on any
+// unsupported shape or missing registration. Only the image is used by a clear.
+static std::shared_ptr<const void> PinCameraClear(const Image& img,const View& view) {
+    const auto& r=view.range;
+    if (!img.image || img.deleted || img.type!=vk::ImageType::e2D || img.samples!=1 ||
+        img.width!=320 || img.height!=180 || img.depth!=1 || img.mips!=1 || img.layers!=1 ||
+        !view.view || r.baseMipLevel || r.baseArrayLayer || r.layerCount!=1 || r.levelCount!=1 ||
+        (img.is_depth && img.format!=vk::Format::eD32SfloatS8Uint)) return {};
+    return borrowed.Pin({{render::DevicePins::Type::Image,reinterpret_cast<u64>(static_cast<VkImage>(img.image))}});
+}
+template<class F>
+static void EnqueueClear(vk::Image image,LightingOwn::DepthCount* count,std::shared_ptr<const void> hold,F record) {
+    auto uses=Stream::DeclareIf({Stream::ImageUse(image,true)});
+    if (!count) {
+        Stream::DeferDeclared(Stream::Work::Clear,std::move(uses),std::move(record));
+        return;
+    }
+    Stream::DeferDeclared(Stream::Work::Clear,std::move(uses),[count,hold=std::move(hold),record](vk::CommandBuffer cb) {
+        Stream::KeepForCommand(hold);
+        record(cb);
+        ++count->recorded;
+        Stream::WhenValue([count](u64 value){count->last=value; ++count->submitted;});
+    });
+}
+
+static bool ClearColorImpl(u64 view_id, const float* color,LightingOwn::DepthCount* camera) {
     if (!On() || !device_ready) {
         return false;
     }
@@ -4920,6 +4945,8 @@ bool ClearColor(u64 view_id, const float* color) {
         c_clear_no_view.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
+    std::shared_ptr<const void> hold;
+    if (camera && !(hold=PinCameraClear(i->second,v->second))) return false;
     vk::ClearColorValue value{};
     std::memcpy(value.float32.data(), color, 4 * sizeof(float));
     vk::ImageSubresourceRange range = v->second.range;
@@ -4932,7 +4959,7 @@ bool ClearColor(u64 view_id, const float* color) {
     }
     lock.unlock();
     const RewriteTexture rewrite{cleared_id};
-    Stream::DeferDeclared(Stream::Work::Clear, Stream::DeclareIf({Stream::ImageUse(clear_image, true)}), [image = clear_image, value, range](vk::CommandBuffer cmd) {
+    EnqueueClear(clear_image,camera,std::move(hold),[image = clear_image, value, range](vk::CommandBuffer cmd) {
         Stream::Hazard(cmd, {Stream::ImageUse(image, true)});
         cmd.clearColorImage(image, vk::ImageLayout::eGeneral, value, range);
     });
@@ -4940,7 +4967,7 @@ bool ClearColor(u64 view_id, const float* color) {
     return true;
 }
 
-bool ClearDepthStencil(u64 view_id, u32 flags, float depth, u32 stencil) {
+static bool ClearDepthStencilImpl(u64 view_id, u32 flags, float depth, u32 stencil,LightingOwn::DepthCount* camera) {
     if (!On() || !device_ready || (flags & 3) == 0) {
         return false;
     }
@@ -4970,14 +4997,27 @@ bool ClearDepthStencil(u64 view_id, u32 flags, float depth, u32 stencil) {
     if (!range.aspectMask) {
         return false;
     }
+    std::shared_ptr<const void> hold;
+    if (camera && !(hold=PinCameraClear(i->second,v->second))) return false;
     const vk::Image clear_image = i->second.image;
     lock.unlock();
-    Stream::DeferDeclared(Stream::Work::Clear, Stream::DeclareIf({Stream::ImageUse(clear_image, true)}), [image = clear_image, depth, stencil, range](vk::CommandBuffer cmd) {
+    EnqueueClear(clear_image,camera,std::move(hold),[image = clear_image, depth, stencil, range](vk::CommandBuffer cmd) {
         Stream::Hazard(cmd, {Stream::ImageUse(image, true)});
         cmd.clearDepthStencilImage(image, vk::ImageLayout::eGeneral, vk::ClearDepthStencilValue{depth, stencil}, range);
     });
     c_clears_depth.fetch_add(1, std::memory_order_relaxed);
     return true;
+}
+
+bool ClearColor(u64 view_id, const float* color) {
+    return ClearColorImpl(view_id,color,nullptr);
+}
+bool ClearDepthStencil(u64 view_id, u32 flags, float depth, u32 stencil) {
+    return ClearDepthStencilImpl(view_id,flags,depth,stencil,nullptr);
+}
+bool ClearCamera(u64 viewId,bool depth,LightingOwn::DepthCount& count) {
+    constexpr float zero[4]{};
+    return depth ? ClearDepthStencilImpl(viewId,3,1.0f,0x80,&count) : ClearColorImpl(viewId,zero,&count);
 }
 
 std::atomic<u64> c_tex_map_copies{0}, c_tex_map_bytes{0}, c_tex_map_no_image{0}, c_tex_map_bad_layout{0}, c_tex_map_bad_pitch{0}, c_tex_map_size_mismatch{0}, c_tex_map_into_gpu_written{0},

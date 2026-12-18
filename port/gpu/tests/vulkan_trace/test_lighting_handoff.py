@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 import unittest
+from lighting_handoff import camera_clears, clears_drained
 from lighting_handoff import forward_comparison, forward_depth, forward_drained
 from lighting_handoff import await_reports, drained, paired, timer_only, trial, window
 
@@ -46,6 +47,22 @@ class HandoffTest(unittest.TestCase):
         forward_drained(end)
         for key in ('last','recorded','issued','completed'):
             with self.assertRaises(ValueError): forward_drained(dict(end,**{key:0}))
+
+    def test_camera_clears(self):
+        a=dict(native=0,game=0,recorded=0,submitted=0,refused=0,last=0,completed=5)
+        b=dict(a,native=15,recorded=15,submitted=15,completed=30,last=28)
+        game=dict(a,game=15)
+        clears_drained([b]*4)
+        for mode in ('game','own','early','late'):
+            end=b if mode=='own' else game
+            camera_clears(mode,[a]*4,[end]*4,15)
+            with self.assertRaises(ValueError): camera_clears(mode,[a]*4,[end]*3,15)
+            for i in range(4):
+                for key in ('native','game','recorded','submitted','refused'):
+                    bad=[end]*4
+                    bad[i]=dict(end,**{key:end[key]+7})
+                    with self.assertRaises(ValueError): camera_clears(mode,[a]*4,bad,15)
+        with self.assertRaises(ValueError): clears_drained([b]*3+[dict(b,completed=23)])
 
     def test_camera(self):
         for mode in ('own','late','game','early'):

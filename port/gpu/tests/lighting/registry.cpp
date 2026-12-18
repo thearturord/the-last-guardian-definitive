@@ -750,6 +750,69 @@ int main(int argc, char** argv) {
         for (auto& arg:args) {
             ++arg; Check(!fits(),"wrong publication, owner, handle or content version"); --arg;
         }
+        auto* cameraClear=Find<decltype(V::ClearCamera)>(port.lib,
+            "_ZN4Core3Vkb11ClearCameraEmbRNS_11LightingOwn10DepthCountE");
+        auto asDepth=srv;
+        asDepth.kind=D::Kind::DepthStencilView;
+        asDepth.format=20; asDepth.id=780006; asDepth.resource_id=z.id;
+        view(asDepth,z);
+        D::Object color=image;
+        color.width=320; color.height=180; color.bind=0x28;
+        color.id=780007; color.bytes=4*pixels;
+        alignas(4096) static std::array<u8,4*pixels> rgba{};
+        color.address=reinterpret_cast<u64>(rgba.data());
+        texture(color);
+        auto asColor=srv;
+        asColor.kind=D::Kind::RenderTargetView;
+        asColor.id=780008; asColor.resource_id=color.id;
+        view(asColor,color);
+        auto small=srv;
+        small.id=780009; small.resource_id=wrong.id;
+        view(small,wrong);
+        port.Submit();
+        std::array<V::ContentAsk,2> targets{{{.view=asDepth.id},{.view=asColor.id}}};
+        std::array<V::ContentFacts,2> ids{};
+        peek(targets,ids);
+        if (!ids[1].handle || ids[0].handle!=initial[1].handle) Library::End("camera clear targets absent");
+        auto rgb=vk::Image{reinterpret_cast<VkImage>(ids[1].handle)};
+        gpu::HostBuffer pixelsOut;
+        if (!pixelsOut.Make(port.content.d.vma,9*pixels,gpu::HostBuffer::For::Reading)) Library::End("camera clear readback");
+        DepthCount clears;
+        Check(!cameraClear(0,true,clears) && !cameraClear(small.id,false,clears) &&
+              !cameraClear(asDepth.id,false,clears) && !cameraClear(asColor.id,true,clears),"wrong camera clear refused");
+        defer(S::Work::Copy,[=](vk::CommandBuffer cb) {
+            headless::Device::Everything(cb);
+            cb.clearColorImage(rgb,vk::ImageLayout::eGeneral,vk::ClearColorValue{std::array<float,4>{1,1,1,1}},
+                vk::ImageSubresourceRange{vk::ImageAspectFlagBits::eColor,0,1,0,1});
+            headless::Device::Everything(cb);
+        });
+        auto readTargets=[&] {
+            defer(S::Work::Copy,[&](vk::CommandBuffer cb) {
+                headless::Device::Everything(cb);
+                auto copyAspect=[&](vk::Image im,vk::ImageAspectFlagBits aspect,u64 offset) {
+                    cb.copyImageToBuffer(im,vk::ImageLayout::eGeneral,pixelsOut.Handle(),
+                         vk::BufferImageCopy{.bufferOffset=offset,.imageSubresource={aspect,0,0,1},.imageExtent={320,180,1}});
+                };
+                copyAspect(dst,vk::ImageAspectFlagBits::eDepth,0);
+                copyAspect(dst,vk::ImageAspectFlagBits::eStencil,4*pixels);
+                copyAspect(rgb,vk::ImageAspectFlagBits::eColor,5*pixels);
+                headless::Device::Everything(cb);
+            });
+            port.Submit();
+        };
+        auto expect=[&](float depth,u8 stencil,u8 channel) {
+            const auto* bytes=pixelsOut.As<u8>();
+            Check(std::all_of(pixelsOut.As<float>(),pixelsOut.As<float>()+pixels,[&](float v){return v==depth;}),"camera depth");
+            Check(std::all_of(bytes+4*pixels,bytes+5*pixels,[&](u8 v){return v==stencil;}),"camera stencil");
+            Check(std::all_of(bytes+5*pixels,bytes+9*pixels,[&](u8 v){return v==channel;}),"camera RGBA");
+        };
+        readTargets(); expect(.25f,0x39,255);
+        Check(cameraClear(asDepth.id,true,clears),"camera direct clear depth");
+        readTargets(); expect(1.f,0x80,255);
+        Check(cameraClear(asColor.id,false,clears),"camera direct clear colour");
+        readTargets(); expect(1.f,0x80,0);
+        Check(clears.recorded==2 && clears.submitted==2 && clears.last && clears.last<=completed(),"only two completed camera clears");
+        drop(small.id); drop(asColor.id); drop(color.id); drop(asDepth.id);
         drop(wrong.id); drop(780003); drop(780004); drop(780001); drop(780002); port.Submit();
     }
     Find<void(void*)>(port.lib,"_ZN4Core3Vkb10QueueScopeD1Ev")(scope);

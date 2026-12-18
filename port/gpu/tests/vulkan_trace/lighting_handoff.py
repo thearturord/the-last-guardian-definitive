@@ -48,6 +48,31 @@ def depth_copy(mode, start, end, samples):
     return counts
 
 
+def camera_clears(mode, before, after, samples):
+    names=('depth_stencil','velocity','surface2','surface3')
+    require(len(before)==len(after)==len(names),'missing camera clear')
+    result={}
+    for name,a,b in zip(names,before,after):
+        d={k:b[k]-a[k] for k in ('native','game','recorded','submitted','refused')}
+        native=mode=='own'
+        n=d['native' if native else 'game']
+        require(n>=5 and abs(samples-n)<=3 and not d['refused']
+                and not d['game' if native else 'native'], 'wrong camera clear route '+name)
+        if native:
+            require(all(d[k]>=5 and abs(d[k]-n)<=3 for k in ('recorded','submitted'))
+                    and b['last']>a['last'] and b['completed']>=a['last']
+                    and b['completed']>a['completed'], 'unproven camera clear '+name)
+        else:
+            require(not d['recorded'] and not d['submitted'], 'duplicate camera clear '+name)
+        result[name]=d
+    return result
+
+
+def clears_drained(final):
+    require(len(final)==4 and all(s['native']==s['recorded']==s['submitted']>0
+                and s['completed']>=s['last']>0 for s in final),'unfinished camera clears')
+
+
 def forward_comparison(end):
     keys=('equal','changed','control','wrong','failed','issued','recorded')
     counts={k:end[k] for k in keys}
@@ -201,8 +226,8 @@ def paired(windows, rows, order):
     return pairs
 
 
-def inspect(root, camera=False, forward=False, comparison=False):
-    camera = camera or forward or comparison
+def inspect(root, camera=False, forward=False, comparison=False, clears=False):
+    camera = camera or forward or comparison or clears
     data = json.loads((root/'lighting.json').read_text())
     lines = (root/(root.name+'.log')).read_text(errors='replace').splitlines()
     require('error' not in data, str(data.get('error')))
@@ -220,6 +245,9 @@ def inspect(root, camera=False, forward=False, comparison=False):
             row = dict(index=i, **window(w, not bench))
             if forward:
                 row['forward_depth'] = forward_depth(w,row['samples'])
+            if clears:
+                row['clears']=camera_clears(w['mode'], w['before']['camera_clears'],
+                                            w['after']['camera_clears'],row['samples'])
             rows.append(row)
         except ValueError as exc:
             refused.append([i, str(exc)])
@@ -237,6 +265,8 @@ def inspect(root, camera=False, forward=False, comparison=False):
             drained(data['windows'][-1]['after']['camera_depth'])
             if forward:
                 forward_drained(data['windows'][-1]['geometry'][1]['forward_depth'])
+            if clears:
+                clears_drained(data['windows'][-1]['after']['camera_clears'])
     result=dict(status='PASS' if ok else 'OPEN', pictures=pictures,
                 windows=rows, excluded=refused, timer_only=delayed, pairs=pairs)
     if comparison or forward:
@@ -249,7 +279,8 @@ def inspect(root, camera=False, forward=False, comparison=False):
 if __name__ == '__main__':
     try:
         verdict = inspect(Path(sys.argv[1]), '--camera-depth' in sys.argv[2:],
-                          '--forward-depth' in sys.argv[2:], '--forward-check' in sys.argv[2:])
+                          '--forward-depth' in sys.argv[2:], '--forward-check' in sys.argv[2:],
+                          '--camera-clears' in sys.argv[2:])
     except (OSError, KeyError, ValueError, TypeError, IndexError) as exc:
         verdict = dict(status='FAIL', reason=str(exc))
     print(json.dumps(verdict))

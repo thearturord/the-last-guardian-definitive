@@ -769,7 +769,10 @@ u64 PS4_SYSV_ABI SceneSetup(GuestHooks::MidContext* c) {
     const u64 env_texture = reinterpret_cast<Call2>(Global(DefaultEnvTexture))(rd, R<u64>(view + 0x290));
     W<u64>(sp + 0xb8, R<u64>(env_texture + 8));
     W<u64>(sp + 0xa0, R<u64>(env_texture));
-    reinterpret_cast<ClearDepthFn>(Global(ClearDepthStencil))(R<u64>(rd + 0x2d8), R<u64>(R<u64>(rd + 0x3a8) + 0x30), 3, 0x80, R<float>(Global(ShadowClearDepth)));
+    const u64 camera_depth=R<u64>(R<u64>(rd+0x3a8)+0x30);
+    const float clear_depth=R<float>(Global(ShadowClearDepth));
+    if (!LightingOwn::TryCameraClear(LightingOwn::ClearSlot::Depth,camera_depth,clear_depth))
+        reinterpret_cast<ClearDepthFn>(Global(ClearDepthStencil))(R<u64>(rd+0x2d8),camera_depth,3,0x80,clear_depth);
     const u32 bits = R<u32>(env + 0x2e4);
     W<u64>(sp + 0xa8, bits);
     // the final AA mode (01c59dba): PostProcessSettings.aaType (+0x230) when its features (+0x2e4) have AA (bit 2), 0 when renderDev + 0x128 is set,
@@ -1610,8 +1613,9 @@ void LabelWait(u64 label) {
     Core::Vkb::Census::GraphicsWait(low | high << 32); // R6 census (note 36), as the InlineWait hooks
     s5_waits.fetch_add(1, std::memory_order_relaxed);
 }
-void Clear(u64 rd, u64 view_object, u64 color_slot) {
+void Clear(u64 rd, u64 view_object, u64 color_slot, LightingOwn::ClearSlot slot=LightingOwn::ClearSlot::Count) {
     std::memset(reinterpret_cast<void*>(color_slot), 0, 0x10);
+    if (slot!=LightingOwn::ClearSlot::Count && LightingOwn::TryCameraClear(slot,view_object)) return;
     reinterpret_cast<ClearRtvFn>(Global(ClearRtv))(R<u64>(rd + 0x2d8), view_object, color_slot);
 }
 } // namespace
@@ -1657,7 +1661,7 @@ u64 PS4_SYSV_ABI GBufferFirst(GuestHooks::MidContext* c) {
         W<u64>(ctx + 0x44d0, depth);
         W<u8>(ctx + 0x44d8, 1);
     }
-    Clear(rd, velocity_target(), sp + 0x860);
+    Clear(rd, velocity_target(), sp + 0x860, LightingOwn::ClearSlot::Velocity);
     if (Core::GeometryCapture::On()) [[unlikely]] {
         Core::GeometryCapture::BeforeDepth(rd, view); // (offline cave dataset, TLG_SCENE_CAPTURE)
     }
@@ -1700,8 +1704,8 @@ u64 PS4_SYSV_ABI GBufferFirst(GuestHooks::MidContext* c) {
         LabelWait(label);
     }
     W<u64>(sp + 0x370, env);
-    Clear(rd, R<u64>(env + 0x60), sp + 0x7c0);
-    Clear(rd, R<u64>(env + 0x68), sp + 0x820);
+    Clear(rd, R<u64>(env + 0x60), sp + 0x7c0, LightingOwn::ClearSlot::Surface2);
+    Clear(rd, R<u64>(env + 0x68), sp + 0x820, LightingOwn::ClearSlot::Surface3);
     reinterpret_cast<void(PS4_SYSV_ABI*)(u64)>(Global(ProOn))(rd);
     const u32 velocity_on = (R<u32>(env_texture + 0x58) & 0x100) == 0 ? 1 : 0;
     if (Core::GeometryCapture::On()) [[unlikely]] {

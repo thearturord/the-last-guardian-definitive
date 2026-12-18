@@ -35,7 +35,19 @@ bool CopyOn() {
     }();
     return on;
 }
+bool ClearsOn() {
+    static const bool enabled=[] {
+        const auto* v=std::getenv("TLG_CAMERA_CLEARS");
+        return v && v[0]=='1' && !v[1] && CopyOn();
+    }();
+    return enabled;
+}
+struct ClearStats {
+    DepthCount transfers;
+    std::atomic<u64> direct{}, guest{}, refused{};
+};
 struct DevicePrograms {
+    std::array<ClearStats,ix(ClearSlot::Count)> clears;
     DepthCount transfers;
     std::atomic<u64> copies{}, imported{}, matched{}, invalid{};
     std::mutex lock;
@@ -299,6 +311,25 @@ bool DepthMatches(u64 publication,u64 camera,const Facts& f) {
     return src.there && dst.there && src.id==from.texture && dst.id==to.texture &&
         cameraCopy.Fits(publication,camera,src.id,dst.id,src.handle,dst.handle,dst.stamp);
 }
+// These four original call sites precede publication of the solid camera.
+// Every route must leave the same contents, including on a later fallback.
+bool TryCameraClear(ClearSlot slot,u64 guestView,float depth) {
+    if (!ClearsOn() || ix(slot)>=ix(ClearSlot::Count)) return false;
+    auto& c=device().clears[ix(slot)];
+    const int mode=GraphMode();
+    if (mode==1 || mode==2) {
+        if (guestView && depth==1.0f && Vkb::SkipEnginePs4() && !Vkb::Aa::On() && !GeometryCapture::On()) {
+            const Vkb::QueueScope lane{Vkb::GraphicsQueue};
+            if (Vkb::ClearCamera(NativeGuest::R<u64>(guestView+0x10),slot==ClearSlot::Depth,c.transfers)) {
+                ++c.direct;
+                return true;
+            }
+        }
+        ++c.refused;
+    }
+    ++c.guest;
+    return false;
+}
 bool CameraSource(u64 camera,u64 texture,u64 image) {
     if (!CopyOn()) return false;
     auto frame=Atlas();
@@ -436,6 +467,15 @@ std::shared_ptr<Route> CurrentRoute(u64 camera) {
 }
 void GraphReport(nlohmann::json& out) {
     auto& d=device();
+    if (ClearsOn()) {
+        auto& rows=out["camera_clears"];
+        for (auto& c:d.clears) {
+            auto& t=c.transfers;
+            rows.push_back({{"native",c.direct.load()},{"game",c.guest.load()},{"refused",c.refused.load()},
+                            {"recorded",t.recorded.load()},{"submitted",t.submitted.load()},
+                            {"last",t.last.load()},{"completed",S::CompletedValue()}});
+        }
+    }
     if (CopyOn()) {
         auto& t=d.transfers;
         out["camera_depth"]={{"native",d.copies.load()},{"game",d.imported.load()},
