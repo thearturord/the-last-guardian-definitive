@@ -212,6 +212,7 @@ struct OwnState {
 
     Meter preparation_theirs, preparation_ours, hand_over_theirs, hand_over_ours, take{.task = 2};
     Meter planner{.task = 4}, settle{.task = 3}, completion, late_plan{.task = 5};
+    std::atomic<u64> serial_calls{0}, serial_unobserved{0};
     std::atomic<u64> completed_refused{0}, completed_for_check{0}, checks_missed{0}, replanned{0}, replan_refused{0}, cleared{0}, groups_moved{0}, draws_left_out{0};
     std::atomic<u64> taken{0}, not_taken_new{0}, not_taken_changed{0}, not_taken_other{0}, still_prepared{0}, left_out{0}, rested{0}, woken{0}, edited_instances{0}, edited_meshes{0}, edited_materials{0}, left_out_triangles{0}, measuring{0};
     Meter plan_lists, plan_describe, plan_hidden, plan_contents, plan_compile;
@@ -1238,7 +1239,9 @@ bool ObserveFallback(u32 light, const PassIn& pass) {
     std::string why;
     ReadPass(s,pass,now,slot,target,why);
     const std::scoped_lock lock{s.m};
-    ++s.refused[why.empty() ? "serial engine fallback before worker handoff" : why];
+    // Settle already counts the refusal. Measure actual serial calls separately.
+    ++s.serial_calls;
+    if (!why.empty()) ++s.serial_unobserved;
     s.streak=0;
     return why.empty();
 }
@@ -1371,7 +1374,7 @@ json ReportOf(OwnState& s) {
     }
     const auto per_view = [&](const std::atomic<u64>& a) { return s.views != 0 ? static_cast<double>(a) / static_cast<double>(s.views) : 0.0; };
     return {{"on", On()}, {"live", Live()}, {"check", CheckOn()}, {"published", s.published.load()}, {"not_published", s.not_published.load()}, {"views_drawn", s.views.load()},
-            {"views_left_to_the_game", refused}, {"draws_per_view", per_view(s.draws)}, {"second_selection", s.second_selection.load()}, {"late_materials", s.late_materials.load()}, {"lists_made", s.rebuilt.load()},
+            {"views_left_to_the_game", refused}, {"serial_calls", s.serial_calls.load()}, {"serial_unobserved", s.serial_unobserved.load()}, {"draws_per_view", per_view(s.draws)}, {"second_selection", s.second_selection.load()}, {"late_materials", s.late_materials.load()}, {"lists_made", s.rebuilt.load()},
             {"lost_buffers", s.lost_buffers.load()}, {"views_without_a_texture", s.lost_textures.load()}, {"host_buffers_per_view", per_view(s.host_buffers)}, {"records_edited_per_view", {{"all", per_view(s.edits)}, {"instances", per_view(s.edited_instances)}, {"meshes", per_view(s.edited_meshes)}, {"materials", per_view(s.edited_materials)}}},
             {"parts", g_parts.load()}, {"taken", s.taken.load()}, {"lost_views", s.cleared.load()}, {"faults", g_faults.load()},
             {"recovery", {{"preparation_completed_in_the_frame", s.completed_refused.load()}, {"planned_again_for_other_values", s.replanned.load()}, {"planned_again_in_vain", s.replan_refused.load()}, {"slots_cleared", s.cleared.load()},

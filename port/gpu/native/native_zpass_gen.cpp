@@ -17548,9 +17548,14 @@ static bool SerialSpotReference(u64 rd,u64 desc,u64 original) {
         bound.reserve(observation.steps.size());
         ShadowOwn::serialBindings=&bound;
     }
-    reinterpret_cast<Loop>(original)(rd,desc);
-    ShadowOwn::serialBindings=nullptr;
-    G::FlushBatch();
+    {
+        // This fallback precedes ParKick, so the worker timer never runs.
+        // Never credit a comparison-only reference as a fallback.
+        const ShadowOwn::GameTimer gpu_time{fallback && !compare ? *light : ~0u};
+        reinterpret_cast<Loop>(original)(rd,desc);
+        ShadowOwn::serialBindings=nullptr;
+        G::FlushBatch();
+    }
     if (observation.scanned && !observation.steps.empty()) {
         std::scoped_lock lock{state.mutex};
         CacheArgs cache{&state,rd};

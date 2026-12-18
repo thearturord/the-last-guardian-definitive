@@ -7976,9 +7976,15 @@ Check* Begin(std::span<const Target> targets, const Meta& meta, const char*& why
         (worker_omissions && (c->meta.view==0x6f001u || c->meta.view==0x6f002u)));
     // Bound first-use comparisons separately. PoolMax and the byte limit
     // still apply to every image, including concurrent light views.
-    const bool priority = meta.verify_restored && meta.keep_reference && meta.tag &&
-                          (meta.view==0x6d000u || meta.view==0x6d001u);
-    if (s.in_flight >= PendingMax + (priority ? 4u : section ? 2u : 0u)) {
+    const bool serial = meta.verify_restored && meta.keep_reference &&
+                        (meta.view==0x6d000u || meta.view==0x6d001u);
+    const bool materials = meta.control && meta.keep_reference &&
+                           (meta.view==0x6e000u || meta.view==0x6e001u);
+    // Two lights can each contribute an ordinary and a material check
+    // while prior copies retire. Leave four more slots for startup.
+    const u32 limit = serial ? (meta.tag ? PoolMax : 12u) :
+                      materials ? 10u : PendingMax + (section ? 2u : 0u);
+    if (s.in_flight >= limit) {
         lock.unlock();
         return skip("checks_in_flight");
     }
