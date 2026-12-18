@@ -743,6 +743,40 @@ int main(int argc, char** argv) {
                 for (std::size_t p = 0; p < left[k].colours.size(); ++p) here += differing(left[k].colours[p], picture(first + k, p)), texels += left[k].colours[p].size() / Texel;
                 if (reach == Reach::Tiles) wrong += judge(first + k, left[k], true);
                 differ += here, equal_frames += here == 0;
+                // Diagnostic only. The strict comparison below still fails.
+                // Keep the accepted geometry inputs and substitute the complete
+                // upstream mask into the recorded dispatches, never our output.
+                if (here && connected::Directory() && std::getenv("TLG_MASK_ATTRIBUTION")
+                    && left[k].colours.size()==3) {
+                    const auto& f = frames[first+k];
+                    dataset::Change changed;
+                    const auto mask = f.facts.images[At(Image::Mask)].texture;
+                    for (std::size_t step=0; step<3; ++step) {
+                        const auto& d = *f.game[step];
+                        const auto colour = Colour(d).at("texture").get<u64>();
+                        for (const auto& x : d.whole["images"]) {
+                            const auto id = x.at("texture").get<u64>();
+                            const bool surface = id == f.facts.images[At(Image::Surface0)].texture ||
+                                                 id == f.facts.images[At(Image::Surface1)].texture;
+                            if (id!=mask && !surface) continue;
+                            const auto size = set.Bytes(Set::Of(x.at("before"))).size();
+                            changed.textures[id] = connected::Read(f.n,id==mask ? "mask" : "surface",id,size);
+                        }
+                        auto trial = again.Run(d,changed);
+                        if (!trial.refused.empty() || !trial.left.contains(colour) ||
+                            trial.left.at(colour).size()!=left[k].colours[step].size()) {
+                            Fail("mask counterfactual unavailable");
+                            break;
+                        }
+                        const auto& actual = left[k].colours[step];
+                        const auto delta = differing(actual,trial.left.at(colour));
+                        std::printf("frame %zu step %zu native vs recorded %llu, vs geometry reference %llu, vs matching mask %llu\n",
+                            first+k,step,(unsigned long long)differing(actual,recorded(first+k,step)),
+                            (unsigned long long)differing(actual,picture(first+k,step)),(unsigned long long)delta);
+                        if (delta) Fail("mask alone does not explain scene colour");
+                        changed.textures[colour] = std::move(trial.left.at(colour));
+                    }
+                }
                 if (here != 0) Fail("frame " + std::to_string(frames[first + k].n) + ": " + std::to_string(here) + " texels of the scene colour differ");
             }
         }
