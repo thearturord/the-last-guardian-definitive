@@ -188,7 +188,7 @@ int main(int argc, char** argv) {
     if (!texHeld) Library::End("initial texture pin");
     std::weak_ptr<const void> imageLife=texHeld;
     const Key texKey{1,1,1,Kind::Resource};
-    ResourceState current{.resource=texKey,.content=1,.storage=1,
+    ResourceState current{.resource=texKey,.content=tex.expected.stamp,.storage=1,
         .lease=std::make_shared<Backing>(Backing{tex.expected.handle,0,image.bytes,1}),
         .image=true,.provenance=Provenance::EngineImport,
         .width=image.width,.height=image.height,.format=image.format,.mips=1,.layers=1};
@@ -214,7 +214,21 @@ int main(int argc, char** argv) {
     upload(image.id,0);
     port.Submit();
     Check(!pin({&tex,1}),"late texture write invalidates version");
+    const auto oldImage=tex.expected;
     peek({&tex.ask,1},{&tex.expected,1});
+    Check(oldImage.handle==tex.expected.handle && oldImage.stamp!=tex.expected.stamp,
+          "in-place image upload changes content without a rename");
+    // Test the reservation itself with backend observations. An old table
+    // cannot report a write outside Flights, even if it retains the image.
+    {
+        ResourceTable refreshed=viewTable;
+        auto now=*refreshed.Find(texKey);
+        now.content=tex.expected.stamp;
+        refreshed.Set(now);
+        auto stale=flight.Reserve(queued,refreshed);
+        Check(!ok(stale) && std::get<Refusal>(stale).code==Code::Stale,
+              "refreshed backend stamp blocks a pending read before submission");
+    }
     Check(bool(pin({&tex,1})),"new texture version accepted");
     drop(srv.id);
     drop(image.id);
