@@ -657,8 +657,9 @@ int main(int argc, char** argv) {
     const auto recorded = [&](std::size_t i, std::size_t k) { return set.Bytes(Set::Of(Colour(*frames[i].game[k])["after"])); };
     const auto differing = [&](const std::vector<u8>& x, const std::vector<u8>& y) { u64 d = x.size() != y.size(); for (std::size_t b = 0; b < std::min(x.size(), y.size()); b += Texel) d += std::memcmp(&x[b], &y[b], Texel) != 0; return d; };
     // Independent counterfactual. Run the captured dispatches with their original
-    // descriptors, arguments and lists. Only the two verified surface exports may
-    // differ. Never accept a change to the mask, depth, or original replay here.
+    // descriptors, arguments and lists. For a published-material comparison
+    // use the independently generated expected mask, never the candidate mask.
+    const bool published = connected::Directory() && std::getenv("TLG_PUBLISHED_REFERENCE");
     std::vector<std::array<std::vector<u8>, 3>> reference(n);
     if (connected::Directory()) {
         u64 changed[2]{}, raw[3]{};
@@ -675,6 +676,10 @@ int main(int argc, char** argv) {
                     return std::puts("FAIL recorded dispatch on its original inputs"), 1;
                 for (const auto& x : d.whole["images"]) {
                     const u64 id = x.at("texture");
+                    if (published && id==f.facts.images[At(Image::Mask)].texture) {
+                        auto original=set.Bytes(Set::Of(x.at("before")));
+                        incoming.textures[id]=connected::Read(f.n,"expectedmask",id,original.size());
+                    }
                     if (id == f.facts.images[At(Image::Surface0)].texture || id == f.facts.images[At(Image::Surface1)].texture) {
                         auto original = set.Bytes(Set::Of(x.at("before")));
                         auto bytes = connected::Read(f.n, "surface", id, original.size());
@@ -690,7 +695,7 @@ int main(int argc, char** argv) {
             }
             if (seen.size()!=2) return std::puts("FAIL missing geometry inputs"), 1;
         }
-        std::printf("Recorded commands with only native geometry surfaces changed (%zu and %zu frames): raw differences %zu, %zu, %zu pixels\n",
+        std::printf("Recorded commands with native geometry (%zu and %zu frames): reference vs raw %zu, %zu, %zu pixels\n",
             std::size_t(changed[0]),std::size_t(changed[1]),std::size_t(raw[0]),std::size_t(raw[1]),std::size_t(raw[2]));
     }
     const auto picture = [&](std::size_t i, std::size_t k) { return connected::Directory() ? reference[i][k] : recorded(i,k); };

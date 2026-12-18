@@ -180,7 +180,8 @@ int main(int argc, char** argv) {
     dataset::Again again{set, c, fixed || request ? 64u : 0u, request};
     const vk::Sampler sampler = again.SamplerOf(frames[0].fog->whole["samplers"][0]);
     Bench table{c, set, in[0].plan.width, in[0].plan.height, frames[0].mask.shadow_size};
-    u64 equal = 0, texels = 0, raw = 0;
+    u64 equal = 0, texels = 0, raw = 0, aligned = 0;
+    const bool published = connected::Directory() && std::getenv("TLG_PUBLISHED_REFERENCE");
     std::vector<std::vector<u8>> ours;
     std::array<u64, 4> lit{};
     for (std::size_t k = 0; k < in.size(); ++k) {
@@ -235,13 +236,52 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        if (Sum(d)) Fail("frame " + std::to_string(frames[k].n) + ": differing S11 components " + std::to_string(d[0]) + ", " + std::to_string(d[1]) + ", " + std::to_string(d[2]) + ", " + std::to_string(d[3]));
+        auto expected = game[k];
+        if (published) {
+            // Map by exact captured bytes, not light order. Restore the original
+            // maps as a control, then isolate each light by changing only its
+            // independently replayed map. Never sample the candidate for this.
+            const auto& f = frames[k];
+            Inputs base = in[k];
+            std::array<u64,2> types{};
+            if (base.shadows.size()!=2) return std::puts("FAIL expected two shadows"), 1;
+            for (std::size_t j=0; j<2; ++j) {
+                auto& map=base.shadows[j];
+                const auto* src=Find(f.fog,base.plan.spots[j].shadow.texture);
+                map=set.Bytes(Set::Of(src->at("before")));
+                for (u64 t : {1,2}) if (connected::Read(f.n,"original",t,map.size())==map) {
+                    if (types[j]) return std::puts("FAIL ambiguous reference map"), 1;
+                    types[j]=t;
+                }
+                if (!types[j]) return std::puts("FAIL missing reference map"), 1;
+            }
+            if (types[0]==types[1] || table.Draw(base,sampler).mask!=game[k])
+                return std::puts("FAIL recorded mask control"), 1;
+            for (std::size_t j=0; j<2; ++j) {
+                auto oracle=connected::Read(f.n,"published",types[j],base.shadows[j].size());
+                if (oracle!=in[k].shadows[j]) Fail("upstream shadow differs from recorded-order reference");
+                if (oracle==base.shadows[j]) continue;
+                auto trial=base;
+                trial.shadows[j]=std::move(oracle);
+                const auto channel=base.plan.spots[j].slot;
+                auto one=table.Draw(trial,sampler);
+                if (one.mask.size()!=expected.size()) return std::puts("FAIL incomplete reference mask"), 1;
+                for (std::size_t b=0;b<expected.size();++b) {
+                    if (b%4==channel) expected[b]=one.mask[b];
+                    else if (one.mask[b]!=game[k][b]) return std::puts("FAIL cross-channel change"), 1;
+                }
+            }
+            connected::Write(f.n,"expectedmask",in[k].plan.target.texture,expected);
+            aligned+=expected==r.mask;
+        }
+        if (expected!=r.mask) Fail("frame " + std::to_string(frames[k].n) + ": differing S11 components " + std::to_string(d[0]) + ", " + std::to_string(d[1]) + ", " + std::to_string(d[2]) + ", " + std::to_string(d[3]));
         for (u64 i = 0; i < n; ++i) raw += std::memcmp(&r.mask[i*4], &game[k][i*4], 4) != 0;
         connected::Write(frames[k].n, "mask", in[k].plan.target.texture, r.mask);
         if (!std::equal(r.depth.begin(), r.depth.end(), in[k].depth.begin())) Fail("frame " + std::to_string(frames[k].n) + ": the depth is not what it was");
         if (!std::equal(r.stencil.begin(), r.stencil.end(), in[k].depth.begin() + static_cast<std::ptrdiff_t>(n * 4))) Fail("frame " + std::to_string(frames[k].n) + ": the stencil is not given back as it was");
     }
     std::printf("our pass, raw: %" PRIu64 " of %zu masks are the game's in every texel; %" PRIu64 " of %" PRIu64 " texels differ; texels with light, by component: %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 "\n", equal, in.size(), raw, texels, lit[0], lit[1], lit[2], lit[3]);
+    if (published) std::printf("published masks equal %zu/%zu\n",std::size_t(aligned),in.size());
     // 3. what has to be noticed
     const int clean = c.d.validation;
     if (clean != 0) Fail("the validation layer has something to say");

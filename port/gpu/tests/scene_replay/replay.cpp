@@ -16,6 +16,7 @@
 #include "shadow_live/offline.h"
 #include "shadow_live/reader.h"
 #include "verdicts.h"
+#include "connected.h"
 #include "accesses.h"
 
 using namespace shadow;
@@ -923,6 +924,36 @@ int main(int argc, char** argv) {
                 g_totals.Check("the picture is the game's, bit for bit, or an exact mix of two versions", is, at + ": " + std::to_string(diff.differing) + " texels differ (largest " + std::to_string(diff.max_abs) + "), " + std::to_string(m.left) + " with the next frame's values in the draws they help");
                 if (is) said.kind = verdicts::Kind::Mix;
                 if (is) ++mixes, std::printf("%s: %llu texels are not the game's: its pass read a material while it was replaced, %llu of its later draws used the next frame's values. With just these drawn so: 0 differ\n", at.c_str(), static_cast<unsigned long long>(diff.differing), static_cast<unsigned long long>(m.late));
+            }
+            // Build the published-material oracle from the original object's
+            // draw list, in its order. It never uses the live library's image.
+            // Unlike the native plan, exclude even those extra hidden sections
+            // that would be legal to draw. Require the exact timing proof above.
+            if (told.is_open() && connected::Directory() && std::getenv("TLG_PUBLISHED_REFERENCE")) {
+                Pass ordered = fresh.schedule->pass;
+                ordered.packets.clear();
+                bool valid = !lost && !matrices && !ranges && !extra && !game_draws.empty()
+                    && said.kind != verdicts::Kind::Unexplained && !f.line["game"]["unread"].get<u64>();
+                if (valid) for (const json& d : game_draws) {
+                    Packet p = *by_section.at({d[0],d[1]});
+                    const std::array<u32,16> words = d[8];
+                    for (int row=0; row<4; ++row) for (int col=0; col<4; ++col)
+                        std::memcpy(&p.clip_from_object[4*row+col], &words[4*col+row], 4);
+                    ordered.packets.push_back(p);
+                }
+                OfflineView oracle;
+                valid = valid && oracle.Finish(std::move(ordered), *fresh.scene).empty();
+                if (valid) {
+                    auto expected = device.Draw(set, f, oracle, *fresh.scene, why);
+                    valid = expected.size()==reference.size() &&
+                        !std::memcmp(expected.data(),picture.data(),expected.size()*sizeof(float));
+                    if (valid) {
+                        const u64 type=f.line.at("view_type");
+                        connected::Write(f.Number(),"published",type,expected);
+                        connected::Write(f.Number(),"original",type,bytes);
+                    }
+                }
+                g_totals.Check("recorded draw order with published values", valid, at+" invalid published reference "+why);
             }
             if (told.is_open()) told << verdicts::Line(f.Number(), said) << std::endl;
         }
