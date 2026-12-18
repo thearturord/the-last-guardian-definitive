@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "native/shadps4/video_core/renderer_vulkan/vk_common.h"
 #include "scene_replay/recorder.h"
+#include "scene_replay/upload_versions.h"
 #include <bit>
 #include <atomic>
 #include <chrono>
@@ -526,7 +527,18 @@ TapCopy TapDispatch(u64 hash, u32 x, u32 y, u32 z, bool async, std::span<const T
     s.Fly(f);
     std::function<void(vk::CommandBuffer, std::span<const vk::DescriptorBufferInfo>)> before;
     if (rest != nullptr) before = [f](vk::CommandBuffer cmd, std::span<const vk::DescriptorBufferInfo> now) {
-        const Tapped& t = *f->dispatch;
+        Tapped& t = *f->dispatch;
+        if (uploads::Enabled()) {
+            auto& versions=t.rest["upload_versions"];
+            versions=json::array();
+            for (std::size_t i=0;i<now.size() && i<t.bindings.size() && i<t.at.size();++i) {
+                const auto n=t.at[i].second;
+                if (t.bindings[i].written || (n!=16384 && n!=94208)) continue;
+                const auto buffer=reinterpret_cast<u64>(static_cast<VkBuffer>(now[i].buffer));
+                const auto v=uploads::Lookup({buffer,now[i].offset+t.bindings[i].offset,n},t.bindings[i].address);
+                if (v.serial) versions.push_back({i,v.serial,v.published.Text(),v.recorded.Text()});
+            }
+        }
         Before(cmd);
         for (std::size_t i = 0; i < now.size() && i < t.written_before.size(); ++i) {
             if (const auto [at, bytes] = t.written_before[i]; bytes != 0) cmd.copyBuffer(now[i].buffer, f->host.Handle(), vk::BufferCopy{.srcOffset = now[i].offset + t.bindings[i].offset, .dstOffset = at, .size = bytes});

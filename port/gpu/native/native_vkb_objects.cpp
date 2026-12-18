@@ -7,6 +7,7 @@
 #include "render_core/content.h"
 #include "native/native_vkb_objects.h"
 #include "native/native_vkb_pins.h"
+#include "scene_replay/upload_versions.h"
 #include "render_core/device_pins.h"
 #include "native/native_content.h"
 #include "native/native_vkb_indexed.h"
@@ -3962,10 +3963,19 @@ void BufferCpuWritten(u64 address, u64 size) {
         return;
     }
     census_at_end.copied = true;
+    replay::uploads::Sample sample;
+    if (replay::uploads::Enabled() && (size==16384 || size==94208)) {
+        const auto src = reinterpret_cast<u64>(static_cast<VkBuffer>(w.buffer));
+        sample = replay::uploads::Publish(address,InPlaceBytes(src,w.offset,size),size);
+    }
     Stream::NoteBytes(Stream::Work::UploadCpuWritten, size);
     Stream::DeferDeclared(Stream::Work::UploadCpuWritten,
                           Stream::DeclareIf({Stream::BufferUse(w.buffer, w.offset, size, false), Stream::BufferUse(vk::Buffer{device_buffer}, offset, size, true)}),
-                          [w, device_buffer, offset, size](vk::CommandBuffer cmd) {
+                          [w, device_buffer, offset, size, sample](vk::CommandBuffer cmd) {
+        if (sample.serial) {
+            const auto src = reinterpret_cast<u64>(static_cast<VkBuffer>(w.buffer));
+            replay::uploads::Record({reinterpret_cast<u64>(device_buffer),offset,size},sample,InPlaceBytes(src,w.offset,size));
+        }
         if (Stream::HoistCopy(w.buffer, w.offset, vk::Buffer{device_buffer}, offset, size)) {
             return;
         }
