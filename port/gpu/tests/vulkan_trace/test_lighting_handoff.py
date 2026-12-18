@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 import unittest
-from lighting_handoff import await_reports, paired, timer_only, trial, window
+from lighting_handoff import await_reports, drained, paired, timer_only, trial, window
 
 
 def sample(mode):
@@ -19,6 +19,33 @@ def sample(mode):
 
 
 class HandoffTest(unittest.TestCase):
+    def test_camera(self):
+        for mode in ('own','late','game','early'):
+            w=sample(mode)
+            a=dict(native=0,game=0,matched=0,submitted=0,recorded=0,last=5,completed=4,invalid=0)
+            b=dict(a,completed=50)
+            if mode in ('own','late'):
+                b.update(native=20,matched=20,recorded=20,submitted=20,last=49)
+                bad=dict(matched=0,submitted=0,recorded=1,game=1,completed=4,last=5)
+            else:
+                b.update(game=20)
+                bad=dict(matched=1,submitted=2,native=1,game=0)
+            w['before']['camera_depth']=a
+            w['after']['camera_depth']=b
+            self.assertIn('depth',window(w))
+            for key, value in dict(bad,invalid=1).items():
+                saved=b[key]
+                b[key]=value
+                with self.assertRaises(ValueError): window(w)
+                b[key]=saved
+
+    def test_drained(self):
+        final=dict(native=34,recorded=34,submitted=34,invalid=0,last=644,completed=645,matched=17)
+        drained(final)
+        for key, value in dict(native=33,recorded=35,submitted=33,invalid=1,last=0,
+                               completed=643,matched=0).items():
+            with self.assertRaises(ValueError): drained(dict(final, **{key:value}))
+
     def test_graph(self):
         for mode in ('game','own','early','late'):
             w=sample(mode)

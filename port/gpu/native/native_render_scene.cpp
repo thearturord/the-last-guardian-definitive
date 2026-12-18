@@ -297,6 +297,7 @@
 #include "native/native_vkb_graphics.h"
 #include "native/native_vkb_compute.h" // C8p: DispatchNative
 #include "native/native_vkb_objects.h"
+#include "native/lighting_live/camera_depth.h"
 #include "native/native_vkb_stream.h"
 #include "native/shadps4/core/guest_heap.h"
 #include "native/native_zpass_gen.h" // C8j: the Post family (C8PostBegin / C8PostDraw / C8PostEnd)
@@ -1804,8 +1805,9 @@ u64 PS4_SYSV_ABI GBufferSecond(GuestHooks::MidContext* c) {
     {
         const u64 current = R<u64>(rd + 0x3b0), previous = R<u64>(rd + 0x3a8);
         const u64 field = R<u64>(current + 0x28) != 0 ? 0x58 : 0x50;
-        reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64)>(Global(ExCsDepthCopy))(R<u64>(rd + 0x2d8), R<u64>(R<u64>(current + field) + 0x40),
-                                                                                    R<u64>(R<u64>(previous + field) + 0x40));
+        const u64 ctx=R<u64>(rd+0x2d8), dst=R<u64>(R<u64>(current+field)+0x40), src=R<u64>(R<u64>(previous+field)+0x40);
+        if (!Core::LightingOwn::TryCameraDepth(view,ctx,dst,src))
+            reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64)>(Global(ExCsDepthCopy))(ctx,dst,src);
     }
     SetRasterizer(rd, 0x3c30, 0x20);
     if (R<u64>(rd + 0x8930) != 0) {

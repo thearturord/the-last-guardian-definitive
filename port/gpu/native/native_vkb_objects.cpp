@@ -6,6 +6,7 @@
 #include "native/native_a18_phantom.h"
 #include "render_core/content.h"
 #include "native/native_vkb_objects.h"
+#include "native/lighting_live/camera_depth.h"
 #include "native/native_vkb_pins.h"
 #include "native/native_light_publish.h"
 #include "scene_replay/upload_versions.h"
@@ -3499,7 +3500,7 @@ void CopyTextureAll(u64 destination_id, u64 source_id) {
 namespace {
 u32 TexelBytes(vk::Format f); // defined further down
 }
-bool CopyTexture(u64 destination_id, u32 destination_sub, u64 source_id, u32 source_sub) {
+static bool CopyOne(u64 destination_id, u32 destination_sub, u64 source_id, u32 source_sub, LightingOwn::DepthCopy* proof, LightingOwn::DepthCount* count) {
     if (!On() || !device_ready) {
         return false;
     }
@@ -3513,6 +3514,24 @@ bool CopyTexture(u64 destination_id, u32 destination_sub, u64 source_id, u32 sou
     }
     Image& to = d->second;
     Image& from = s->second;
+    std::shared_ptr<const void> hold;
+    if (proof) {
+        const auto eligible=[](const Image& img) {
+            return !img.deleted && img.image && img.is_depth && img.type==vk::ImageType::e2D &&
+                   img.format==vk::Format::eD32SfloatS8Uint && img.samples==1 && img.mips==1 &&
+                   img.layers==1 && img.width==320 && img.height==180 && img.depth==1;
+        };
+        if (!eligible(to) || !eligible(from) || from.image==to.image || !to.content || to.content!=rewrite.stamp) return false;
+        using Type=render::DevicePins::Type;
+        const auto handle=[](const Image& i){return reinterpret_cast<u64>(static_cast<VkImage>(i.image));};
+        hold=borrowed.Pin({{Type::Image,handle(from)},{Type::Image,handle(to)}});
+        if (!hold) return false;
+        proof->source=source_id;
+        proof->destination=destination_id;
+        proof->srcImage=handle(from);
+        proof->dstImage=handle(to);
+        proof->version=to.content;
+    }
     const u32 to_mip = destination_sub % std::max(to.mips, 1u), to_layer = destination_sub / std::max(to.mips, 1u);
     const u32 from_mip = source_sub % std::max(from.mips, 1u), from_layer = source_sub / std::max(from.mips, 1u);
     const auto extent = [](const Image& img, u32 mip) {
@@ -3549,20 +3568,39 @@ bool CopyTexture(u64 destination_id, u32 destination_sub, u64 source_id, u32 sou
         }
         SetPackKey(to, from_mip == 0 && from_layer == 0 ? from.pack_key : 0); // texture packs: the same rule
     }
+    const auto src=from.image, dst=to.image;
+    const auto sf=from.format, df=to.format;
     lock.unlock(); // (no job is made under this module's lock: the recording thread's tick takes it)
     if (ContractCensusOn()) {
         std::scoped_lock census_lock{contract_mutex};
         contract_copy_destinations.insert(destination_id);
-        ++contract_counts[fmt::format("W texture copy {} -> {}", vk::to_string(from.format), vk::to_string(to.format))];
+        ++contract_counts[fmt::format("W texture copy {} -> {}", vk::to_string(sf), vk::to_string(df))];
     }
-    Stream::NoteBytes(Stream::Work::Copy, static_cast<u64>(region.extent.width) * region.extent.height * region.extent.depth * TexelBytes(to.format));
-    Stream::DeferDeclared(Stream::Work::Copy, Stream::DeclareIf({Stream::ImageUse(from.image, false), Stream::ImageUse(to.image, true)}),
-                          [src = from.image, dst = to.image, region](vk::CommandBuffer cmd) {
-        Stream::Hazard(cmd, {Stream::ImageUse(src, false), Stream::ImageUse(dst, true)});
-        cmd.copyImage(src, vk::ImageLayout::eGeneral, dst, vk::ImageLayout::eGeneral, region);
-    });
+    Stream::NoteBytes(Stream::Work::Copy, static_cast<u64>(region.extent.width) * region.extent.height * region.extent.depth * TexelBytes(df));
+    auto record=[src,dst,region](vk::CommandBuffer cmd) {
+        Stream::Hazard(cmd,{Stream::ImageUse(src,false),Stream::ImageUse(dst,true)});
+        cmd.copyImage(src,vk::ImageLayout::eGeneral,dst,vk::ImageLayout::eGeneral,region);
+    };
+    auto uses=Stream::DeclareIf({Stream::ImageUse(src,false),Stream::ImageUse(dst,true)});
+    if (proof) {
+        Stream::DeferDeclared(Stream::Work::Copy,std::move(uses),[record,count,hold=std::move(hold)](vk::CommandBuffer cb) {
+            Stream::KeepForCommand(hold);
+            record(cb);
+            ++count->recorded;
+            Stream::WhenValue([count](u64 value){count->last=value; ++count->submitted;});
+        });
+    } else Stream::DeferDeclared(Stream::Work::Copy,std::move(uses),std::move(record));
     c_tex_copies.fetch_add(1, std::memory_order_relaxed);
     return true;
+}
+
+bool CopyTexture(u64 destination_id,u32 destination_sub,u64 source_id,u32 source_sub) {
+    return CopyOne(destination_id,destination_sub,source_id,source_sub,nullptr,nullptr);
+}
+bool CopyCameraDepth(u64 dst,u64 src,LightingOwn::DepthCopy& proof,LightingOwn::DepthCount& count) {
+    if (!src || !dst || src==dst || !proof.publication || !proof.camera || proof.version) return false;
+    TrackContents();
+    return CopyOne(dst,0,src,0,&proof,&count);
 }
 
 namespace {

@@ -9,6 +9,7 @@
 namespace Core::LightingOwn {
 using namespace lighting;
 bool GraphOn();
+bool DepthMatches(u64 publication,u64 camera,const Facts&);
 void Module(u32 hash,std::span<const u32> words);
 bool BeginMask(u64 rd,u64 camera,u64 targets,u64 depth,u64 depthView);
 void EndMask();

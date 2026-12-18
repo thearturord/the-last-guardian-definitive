@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "lighting_live/graph.h"
+#include "lighting_live/camera_depth.h"
 #include "lighting_live/check.h"
 #include "lighting/reader.h"
 #include "geometry_live/own.h"
+#include "geometry_live/capture.h"
 #include "native/native_draw.h"
 #include "native/native_guest.h"
 #include "native/native_pass_loops.h"
@@ -25,7 +27,17 @@ constexpr auto ix=[](auto role){return static_cast<std::size_t>(role);};
 constexpr u32 tileIds[]={0x9c667237,0xd3bcee20,0x63375a84};
 constexpr auto colourFormat=vk::Format::eR8G8B8A8Unorm, depthFormat=vk::Format::eD32SfloatS8Uint;
 using A=vk::ImageAspectFlagBits;
+thread_local DepthCopy cameraCopy;
+bool CopyOn() {
+    static const bool on=[] {
+        const auto* v=std::getenv("TLG_CAMERA_DEPTH");
+        return v && v[0]=='1' && GraphOn();
+    }();
+    return on;
+}
 struct DevicePrograms {
+    DepthCount transfers;
+    std::atomic<u64> copies{}, imported{}, matched{}, invalid{};
     std::mutex lock;
     bool conflict{};
     std::array<std::vector<u32>,6> code;
@@ -168,6 +180,10 @@ bool Prepare(MaskJob& j,u64 rd,u64 view,u64 targets,u64 depth) {
         }
         v.buffers[i].token=source->id;
     }
+    if (CopyOn()) {
+        if (!DepthMatches(source->id,view,f)) return Note("unproven camera depth"),false;
+        ++cfg.matched;
+    }
     auto graph=Connect(m,d,v);
     if (!ok(graph)) return Note(std::get<Refusal>(graph).detail.c_str()),false;
     r->order=std::make_shared<Schedule>(std::move(std::get<Chain>(graph)));
@@ -273,6 +289,38 @@ bool GraphOn() {
         return p && p[0]=='1' && Checking();
     }();
     return enabled;
+}
+bool DepthMatches(u64 publication,u64 camera,const Facts& f) {
+    if (!CopyOn()) return true;
+    const auto& from=f.images[ix(Image::DepthDrawn)];
+    const auto& to=f.images[ix(Image::Depth)];
+    if (!from.view || !to.view) return false;
+    const auto src=Observe({.view=from.view});
+    const auto dst=Observe({.view=to.view});
+    return src.there && dst.there && src.id==from.texture && dst.id==to.texture &&
+        cameraCopy.Fits(publication,camera,src.id,dst.id,src.handle,dst.handle,dst.stamp);
+}
+bool TryCameraDepth(u64 view,u64 ctx,u64 dst,u64 src) {
+    if (!CopyOn()) return false;
+    auto& d=device();
+    cameraCopy={};
+    const auto frame=Atlas();
+    // S6 consumes the solid camera. Neither shadow worker must be waited on.
+    if (frame && view && frame->camera.load()==view && (frame->mask.load()&12)==4 &&
+        !Vkb::Aa::On() && !GeometryCapture::On()) {
+        const int mode=GraphMode();
+        if (mode!=0 && mode!=3) {
+            DepthCopy prepared{frame->id,view};
+            if (NativeDraw::CameraDepth(ctx,dst,src,prepared,d.transfers)) {
+                cameraCopy=prepared;
+                ++d.copies;
+                return true;
+            }
+            ++d.invalid;
+        }
+    }
+    ++d.imported;
+    return false;
 }
 void MaskPairSeen(u32 vs,u32 ps,std::span<const u32> vertex,std::span<const u32> pixel) {
     if (vs==MaskPrograms[0] && !ps) Module(vs,vertex);
@@ -382,6 +430,12 @@ std::shared_ptr<Route> CurrentRoute(u64 camera) {
 }
 void GraphReport(nlohmann::json& out) {
     auto& d=device();
+    if (CopyOn()) {
+        auto& t=d.transfers;
+        out["camera_depth"]={{"native",d.copies.load()},{"game",d.imported.load()},
+            {"matched",d.matched.load()},{"invalid",d.invalid.load()},{"recorded",t.recorded.load()},
+            {"submitted",t.submitted.load()},{"last",t.last.load()},{"completed",S::CompletedValue()}};
+    }
     out["mask"]={{"native",d.native.load()},{"game",d.legacy.load()},{"refused",d.fail.load()},
         {"early",d.early.load()},{"late",d.late.load()},{"checks",d.matches.load()},{"wrong",d.diff.load()},
         {"game_gpu",d.samples[0].load()},{"native_gpu",d.samples[1].load()},

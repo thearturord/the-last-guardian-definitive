@@ -30,6 +30,32 @@ def trial(lines):
     return dict(raw=evidence, ordinary=ordinary, controls=controls)
 
 
+def depth_copy(mode, start, end, samples):
+    counts = {k:end[k]-start[k] for k in ('native','game','invalid','matched','recorded','submitted')}
+    native = mode in ('own','late')
+    active, other = ('native','game') if native else ('game','native')
+    n=counts[active]
+    require(n>=5 and abs(samples-n)<=3 and counts[other]==counts['invalid']==0,
+            'lost, mixed or invalid camera copy')
+    if native:
+        require(all(counts[k]>=5 and abs(counts[k]-n)<=3 for k in ('matched','recorded','submitted')),
+                'camera copy unproven')
+        require(end['last']>start['last'] and end['completed']>=start['last']
+                and end['completed']>start['completed'], 'camera timeline did not advance')
+    else:
+        require(not counts['matched'] and not counts['recorded'] and not counts['submitted'],
+                'unexpected native camera copy')
+    return counts
+
+
+def drained(camera):
+    # The final original-path interval issues no more native copies. Unlike
+    # per-window deltas, these totals cannot hide work still on the CPU or GPU.
+    require(camera['invalid']==0 and camera['matched']>0 and
+            camera['native']==camera['recorded']==camera['submitted']>0 and
+            camera['completed']>=camera['last']>0, 'unfinished camera copy')
+
+
 def window(w, check=True):
     mode = w['mode']
     path = dict(game='game', own='native', early='recovery', late='recovery')[mode]
@@ -58,6 +84,8 @@ def window(w, check=True):
         require(q['closed'] and q['matches'] and not q['unknown'] and q['delivery']['checked']
                 and not q['errors'], 'query delivery unproven')
     row = dict(mode=mode, samples=n, us=r['ns']/n/1000)
+    if 'camera_depth' in a or 'camera_depth' in b:
+        row['depth']=depth_copy(mode,a['camera_depth'],b['camera_depth'],n)
     if 'mask' in a or 'mask' in b or 'graph_ok' in w:
         mask = {k: v-a['mask'][k] for k,v in b['mask'].items()}
         require(not b['mask']['wrong'] and not mask['refused'], 'mask refusal or mismatch')
@@ -138,7 +166,7 @@ def paired(windows, rows, order):
     return pairs
 
 
-def inspect(root):
+def inspect(root, camera=False):
     data = json.loads((root/'lighting.json').read_text())
     lines = (root/(root.name+'.log')).read_text(errors='replace').splitlines()
     require('error' not in data, str(data.get('error')))
@@ -149,6 +177,9 @@ def inspect(root):
     pictures = None if bench else trial(lines)
     rows, refused, delayed = [], [], {}
     for i, w in enumerate(data['windows']):
+        if camera:
+            require(all('camera_depth' in w[k] and 'mask' in w[k] for k in ('before','after')),
+                    'missing camera depth report')
         try:
             rows.append(dict(index=i, **window(w, not bench)))
         except ValueError as exc:
@@ -162,13 +193,16 @@ def inspect(root):
         ok = bool(pairs)
     else:
         ok = (not refused and modes == ['game', 'own', 'early', 'late', 'own', 'game'])
+        if ok and (camera or any('depth' in row for row in rows)):
+            require(all('depth' in row for row in rows), 'incomplete camera evidence')
+            drained(data['windows'][-1]['after']['camera_depth'])
     return dict(status='PASS' if ok else 'OPEN', pictures=pictures,
                 windows=rows, excluded=refused, timer_only=delayed, pairs=pairs)
 
 
 if __name__ == '__main__':
     try:
-        verdict = inspect(Path(sys.argv[1]))
+        verdict = inspect(Path(sys.argv[1]), '--camera-depth' in sys.argv[2:])
     except (OSError, KeyError, ValueError, TypeError) as exc:
         verdict = dict(status='FAIL', reason=str(exc))
     print(json.dumps(verdict))

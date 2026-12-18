@@ -3,6 +3,7 @@
 // Reuse live.sh's headless initialization. See registry.sh.
 #include "scene_replay/library.h"
 #include "native/native_device.h"
+#include "native/lighting_live/camera_depth.h"
 #include "native/native_vkb_stream.h"
 #include "native/native_vkb.h"
 #include "render_core/release_value.h"
@@ -677,6 +678,79 @@ int main(int argc, char** argv) {
         Check(owned.expired() && flight.Open()==0,"private table retired after last use");
         drop(obj.id);
         port.Submit();
+    }
+    // M4 camera copy. Use real registered D32S8 images, a different
+    // initial destination, then change only the source after the copy.
+    {
+        using namespace Core::LightingOwn;
+        auto* transfer=Find<decltype(V::CopyCameraDepth)>(port.lib,
+            "_ZN4Core3Vkb15CopyCameraDepthEmmRNS_11LightingOwn9DepthCopyERNS1_10DepthCountE");
+        constexpr u32 pixels=320*180;
+        gpu::HostBuffer result;
+        if (!result.Make(port.content.d.vma,5*pixels,gpu::HostBuffer::For::Reading)) Library::End("depth readback");
+        D::Object z=image;
+        z.width=320; z.height=180; z.format=19; z.bind=0x48;
+        z.depth=z.mips=z.layers=1;
+        z.bytes=8*pixels;
+        alignas(4096) static std::array<u8,2*8*pixels> memory{};
+        for (u64 i=0;i<2;++i) {
+            z.id=780001+i;
+            z.address=reinterpret_cast<u64>(memory.data()+i*z.bytes);
+            texture(z);
+            auto s=srv;
+            s.resource_id=z.id;
+            s.id=z.id+2;
+            s.format=21;
+            view(s,z);
+        }
+        auto wrong=image;
+        wrong.id=780005;
+        texture(wrong);
+        port.Submit();
+        std::array<V::ContentAsk,2> ask{{{.view=780003},{.view=780004}}};
+        std::array<V::ContentFacts,2> initial{},finalDepth{};
+        peek(ask,initial);
+        if (!initial[0].handle || !initial[1].handle) Library::End("camera images absent");
+        auto src=vk::Image{reinterpret_cast<VkImage>(initial[0].handle)};
+        auto dst=vk::Image{reinterpret_cast<VkImage>(initial[1].handle)};
+        const auto clear=[&](vk::Image h,float depth,u32 stencil) {
+            defer(S::Work::Copy,[=](vk::CommandBuffer cb) {
+                headless::Device::Everything(cb);
+                cb.clearDepthStencilImage(h,vk::ImageLayout::eGeneral,vk::ClearDepthStencilValue{depth,stencil},
+                    vk::ImageSubresourceRange{vk::ImageAspectFlagBits::eDepth|vk::ImageAspectFlagBits::eStencil,0,1,0,1});
+                headless::Device::Everything(cb);
+            });
+        };
+        clear(src,.25f,0x39);
+        clear(dst,.50f,0xb7);
+        DepthCount count;
+        DepthCopy proof{51,61};
+        Check(!transfer(780001,780001,proof,count) && !transfer(780002,790001,proof,count) &&
+              !transfer(780002,wrong.id,proof,count) && !proof.version,"invalid pair refused before recording");
+        if (!transfer(780002,780001,proof,count)) Library::End("camera copy refused");
+        Check(!transfer(780002,780001,proof,count),"same receipt cannot issue twice");
+        clear(src,.75f,0xe2);
+        defer(S::Work::Copy,[&](vk::CommandBuffer cb) {
+            headless::Device::Everything(cb);
+            for (auto aspect:{vk::ImageAspectFlagBits::eDepth,vk::ImageAspectFlagBits::eStencil}) {
+                vk::BufferImageCopy reg{.bufferOffset=aspect==vk::ImageAspectFlagBits::eDepth?0u:4*pixels,
+                    .imageSubresource={aspect,0,0,1},.imageExtent={320,180,1}};
+                cb.copyImageToBuffer(dst,vk::ImageLayout::eGeneral,result.Handle(),reg);
+            }
+            headless::Device::Everything(cb);
+        });
+        port.Submit();
+        peek(ask,finalDepth);
+        Check(count.recorded==1 && count.submitted==1 && count.last && count.last<=completed(),"one submission completed");
+        Check(std::all_of(result.As<float>(),result.As<float>()+pixels,[](float x){return x==.25f;}),"early depth preserved");
+        Check(std::all_of(result.As<u8>()+4*pixels,result.As<u8>()+5*pixels,[](u8 x){return x==0x39;}),"early stencil preserved");
+        std::array<u64,7> args{51,61,initial[0].id,initial[1].id,initial[0].handle,initial[1].handle,finalDepth[1].stamp};
+        auto fits=[&]{return std::apply([&](auto... x){return proof.Fits(x...);},args);};
+        Check(fits(),"current publication and destination stamp");
+        for (auto& arg:args) {
+            ++arg; Check(!fits(),"wrong publication, owner, handle or content version"); --arg;
+        }
+        drop(wrong.id); drop(780003); drop(780004); drop(780001); drop(780002); port.Submit();
     }
     Find<void(void*)>(port.lib,"_ZN4Core3Vkb10QueueScopeD1Ev")(scope);
     std::printf("%s registry %u checks, %u failed\n",failed?"FAIL":"PASS",checks,failed);

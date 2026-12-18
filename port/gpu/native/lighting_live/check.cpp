@@ -266,6 +266,7 @@ void StartTiles(u64 rd,u64 camera,u64 targets) {
         using NativeGuest::R;
         t->tileBlock=R<u64>(R<u64>(targets+0x38)+0x150);
     })) return Refuse("tile publication");
+    if (!r->publication || !DepthMatches(r->publication->id,camera,f)) return Refuse("changed S6 before tiles");
     if (const auto* e=GeometryOwn::ExitFor(camera)) f.lights=e->last.has_value();
     if (f.images!=r->inputs.images || f.buffers!=r->inputs.buffers ||
         f.tile_constants!=r->inputs.tile_constants || f.tile_programs!=r->inputs.tile_programs)
@@ -360,6 +361,8 @@ void Start(u64 rd,u64 camera,u64 targets) {
     facts.stamp={id,id,NativeDraw::NextSeq()};
     if (!Guard([&]{Lighting::ReadFacts(rd,camera,targets,facts);}))
         return Refuse("scene facts");
+    if (mode==Own && GraphOn() && (!t->producers || !DepthMatches(t->producers->id,camera,facts)))
+        return Refuse("changed S6 before lighting");
     if (const auto* exit=GeometryOwn::ExitFor(camera)) {
         facts.lights=exit->last.has_value();
         if (exit->secondary!=bool(facts.second_list)) return Refuse("changed secondary list");

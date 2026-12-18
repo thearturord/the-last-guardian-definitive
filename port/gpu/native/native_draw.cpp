@@ -97,6 +97,7 @@
 #include "native/native_vkb_work_census.h"
 #include "native/native_vkb_side_census.h"
 #include "native/native_vkb_objects.h"
+#include "native/lighting_live/camera_depth.h"
 #include "native/native_vkb_aa.h"
 #include "native/native_zpass_gen.h"
 #include "native/native_draw.h"
@@ -11184,6 +11185,18 @@ u64 PS4_SYSV_ABI TagMap(u64 ctx, u64 resource, u64 subresource, u64 type, u64 a4
     return value;
 }
 
+void DepthCopyExit(u64 ctx,u64 destination,u64 source) {
+    Wr<u64>(ctx, 0x20f8, 0);
+    Wr<u64>(ctx, 0x2478, 0);
+    Wr<u64>(ctx, 0x43f8, 0);
+    Wr<u32>(ctx, 0x278, 0x8000);
+    Wr<u32>(destination, 0x144, Rd<u32>(source, 0x144));
+    Wr<u32>(destination, 0x158, Rd<u32>(source, 0x158));
+    Wr<u8>(destination, 0x15c, Rd<u8>(source, 0x15c));
+    Wr<u32>(destination, 0x178, Rd<u32>(source, 0x178));
+    Wr<u32>(destination, 0x17c, Rd<u32>(source, 0x17c));
+}
+
 /// JsDeviceContext::ExCsDepthCopy(context, destination, source): the depth surface and its HTILE surface copied as raw
 /// dwords with the device's copy shader, two dispatches (the buffer copy of CsCopyBufferDwords), with event and scratch
 /// label fences in between. With execution: two copy records, the fields the function sets at its end, nothing else.
@@ -11198,15 +11211,7 @@ u64 PS4_SYSV_ABI TagExCsDepthCopy(u64 ctx, u64 destination, u64 source, u64 a3, 
         Core::Vkb::WorkCensus::Note("depth_copy", ret); // D2 census (debug)
         const Core::Vkb::QueueScope queue_scope{Core::Vkb::GraphicsQueue}; // issue 74: the device context's work
         Core::Vkb::CopyTextureAll(Rd<u64>(destination, 0x10), Rd<u64>(source, 0x10));
-        Wr<u64>(ctx, 0x20f8, 0);
-        Wr<u64>(ctx, 0x2478, 0);
-        Wr<u64>(ctx, 0x43f8, 0);
-        Wr<u32>(ctx, 0x278, 0x8000);
-        Wr<u32>(destination, 0x144, Rd<u32>(source, 0x144));
-        Wr<u32>(destination, 0x158, Rd<u32>(source, 0x158));
-        Wr<u8>(destination, 0x15c, Rd<u8>(source, 0x15c));
-        Wr<u32>(destination, 0x178, Rd<u32>(source, 0x178));
-        Wr<u32>(destination, 0x17c, Rd<u32>(source, 0x17c));
+        DepthCopyExit(ctx,destination,source);
         return 1;
     }
     const std::array<u64, 2> surfaces{0x30, 0x48};
@@ -14226,6 +14231,18 @@ void PrepareBuffer(u64 begin, u64 end, u32 depth) {
     }
 }
 } // namespace
+
+// S6 may bypass the guest API only after proving this exact, single transfer.
+// Keep the original hook's exit writes and graphics release scope.
+bool CameraDepth(u64 ctx,u64 destination,u64 source,LightingOwn::DepthCopy& proof,LightingOwn::DepthCount& count) {
+    if (!ctx || !IsHeapPointer(destination) || !IsHeapPointer(source) || ((source|destination)&7) ||
+        destination==source || (Rd<u8>(ctx,0x13009)&1) || !Vkb::On()) return false;
+    const Core::Vkb::QueueScope lane{Core::Vkb::GraphicsQueue};
+    if (!Core::Vkb::CopyCameraDepth(Rd<u64>(destination,0x10),Rd<u64>(source,0x10),proof,count)) return false;
+    Core::Vkb::WorkCensus::Note("depth_copy",0);
+    DepthCopyExit(ctx,destination,source);
+    return true;
+}
 
 void PrepareSubmittedBuffer(const u32* dcb, u32 dwords) {
     if (dcb == nullptr) {
