@@ -42,6 +42,11 @@ def run(root):
             prev[r[0]].append(r)
         writes=defaultdict(list)
         for seq,_,_,op,args in jobs:
+            if op=='UpdateBuffer':
+                r=span(args['dstBuffer'],args['dstOffset'],args['dataSize'])
+                writes[r[0]].append((seq,r))
+                proposed.append((f,*r))
+                counts['inline updates']+=1
             if op=='CopyBuffer':
                 require(args['regionCount']==len(args['pRegions']),'missing region')
                 for reg in args['pRegions']:

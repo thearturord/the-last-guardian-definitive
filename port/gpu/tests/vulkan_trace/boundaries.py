@@ -54,13 +54,15 @@ def check(root, trace, states, output):
         ds = captures[f]
         require([d['program'][-8:] for d in ds] ==
                 '9c667237 d3bcee20 63375a84 c7bc26c4 f3d1253d 775d0654 572b61b9 1930bb5e'.split(), 'order')
-        commands = [x for x in rows[i-50:i+450] if x[3].startswith('Dispatch')]
+        commands = [x for x in rows[i-120:i+450] if x[3].startswith('Dispatch')]
         k = commands.index(rows[i])
         extra = [x for x in commands[k+4:] if [z[3] for z in x[4]['descriptors']
                  if z[0]=='STORAGE_BUFFER']==[480,4416,32]]
         require(k>=3 and len(extra)==1, 'ambiguous dispatch')
         selected = commands[k-3:k+4]+extra
         refs = set()
+        bound = set()
+        fog_constants = set()
         for step,(d,(seq,_,_,op,b)) in enumerate(zip(ds,selected,strict=True)):
             require(not b['sets'], 'unmodelled compute set')
             bb = [x for x in b['descriptors'] if x[0]=='STORAGE_BUFFER']
@@ -68,6 +70,10 @@ def check(root, trace, states, output):
             require(len(bb)+len(images)==len(b['descriptors']), 'unexpected descriptor')
             for (addr,size,*_),(_,key,off,n) in zip(d['bindings'],bb,strict=True):
                 require(size==n, ('buffer length',f,step,size,n))
+                if step==7 and n==32:
+                    fog_constants.add(span(key,off,n))
+                else:
+                    bound.add(span(key,off,n))
                 leases.add((f,*span(key,off,n)))
                 refs.add(key)
                 if addr and step<6:
@@ -76,21 +82,23 @@ def check(root, trace, states, output):
             for src,(kind,key) in zip(d['whole']['images'],images,strict=True):
                 require(ids.setdefault(src['texture'],key)==key, ('image changed',f,step))
                 require(not src['written'] or kind=='STORAGE_IMAGE','write to sampled image')
+                bound.add(span(key))
                 leases.add((f,*span(key)))
                 refs.add(key)
                 counts['images']+=1
             if step in (3,4):
                 require(op=='DispatchIndirect' and b['offset']==(12 if step==3 else 0)
                         and b['buffer']==selected[0][4]['descriptors'][0][1], 'indirect args')
+                bound.add(span(b['buffer'],b['offset'],12))
                 leases.add((f,*span(b['buffer'],b['offset'],12)))
                 counts['indirect ranges']+=1
             else:
                 require(op=='Dispatch', 'unexpected indirect dispatch')
             counts['dispatches']+=1
 
-        # Between the tile clear and final deferred dispatch only recorder
-        # readbacks may be interposed. Check their actual destinations.
-        window = rows[i-50:i+90]
+        # Between the tile clear and final deferred dispatch allow copies
+        # only outside active ranges. Fog constants can be uploaded here.
+        window = rows[i-120:i+160]
         section = window[window.index(selected[0]):window.index(selected[5])+1]
         require(section[-1][0]-section[0][0]+1==len(section),'incomplete range')
         require([x for x in section if x[3].startswith('Dispatch')]==selected[:6],'extra dispatch')
@@ -98,11 +106,22 @@ def check(root, trace, states, output):
             if op.startswith('Dispatch'):
                 continue
             require(op in ('CopyImageToBuffer','CopyBuffer'),'unexpected intervening work')
-            mem,lo,hi=span(b['dstBuffer'])
-            for key in refs:
-                m,l,h=span(key)
-                require(m!=mem or l>=hi or lo>=h,'readback overwrites input')
-            counts['readbacks']+=1
+            # A ring can have disjoint copy and shader ranges. Check every
+            # copy region against all bindings. Keep the whole destination
+            # for images, whose buffer footprint depends on format and pitch.
+            require(b['regionCount']==len(b['pRegions']) and b['regionCount']>0,'unresolved region')
+            dests=([span(b['dstBuffer'],r['dstOffset'],r['size']) for r in b['pRegions']]
+                   if op=='CopyBuffer' else [span(b['dstBuffer'])])
+            for mem,lo,hi in dests:
+                for m,l,h in bound:
+                    require(m!=mem or l>=hi or lo>=h,('readback overwrites input',f,op,b['dstBuffer'],(mem,lo,hi),(m,l,h)))
+                for m,l,h in fog_constants:
+                    if m==mem and l<hi and lo<h:
+                        require(op=='CopyBuffer' and lo<=l and h<=hi,'partial fog upload')
+                        counts['later fog constant producers']+=1
+            if b['dstBuffer'] in refs:
+                counts['same-buffer transfers outside deferred inputs']+=1
+            counts['intervening copies']+=1
         # The two lists have to refer to the same images even as the depth pair swaps.
         surface0,early,surface1,surface2,surface3,colour,mask = [
             ids[t['texture']] for t in ds[3]['whole']['images']]
@@ -190,6 +209,10 @@ def check(root, trace, states, output):
         finally:
             container[key]=old
     b=rows[i][4]
+    copy=next(x for x in rows[i-32:i+32] if x[3]=='CopyBuffer' and x[0]>rows[i][0])
+    spoil(copy,4,dict(srcBuffer=copy[4]['srcBuffer'],dstBuffer=b['buffer'],
+                       regionCount=1,pRegions=[dict(dstOffset=b['offset'],size=1)]),
+          'readback overwrites input')
     spoil(b,'offset',0,'indirect args')
     spoil(b['descriptors'][0],3,1,'buffer length')
     target=next(z[1] for z in b['descriptors'] if z[0]=='STORAGE_IMAGE')
@@ -207,7 +230,7 @@ def check(root, trace, states, output):
     with output.open('w') as stream:
         for record in sorted(leases):
             print(*record,file=stream)
-    print('PASS six deliberate command and allocation faults rejected')
+    print('PASS seven deliberate command and allocation faults rejected')
     print('PASS scoped Vulkan boundaries',verdict)
     print('OPEN bindless indices, host writes, resource lifetime, shader access within storage buffers and unobserved frames')
 

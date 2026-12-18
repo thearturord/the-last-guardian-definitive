@@ -2,7 +2,7 @@
 """Run with python3 -B tests/vulkan_trace/test_rows.py. No game or driver."""
 import unittest
 
-from rows import parse, bind
+from rows import parse, bind, intervening
 from row_memory import spans
 from tables import latest
 
@@ -19,6 +19,18 @@ class Mapping(unittest.TestCase):
                     (444,3,6):[(12,dict(imageView=55))]}
         self.trace=({7:(40,91,101)}, {55:808}, {70:28,24:32,25:32}, self.slots)
 
+    def test_intervening(self):
+        def draw(seq,targets):
+            return [seq,7,30,'DrawIndexed',dict(sets=[444],targets=targets)]
+        stream=[[0,6,25,'UpdateBuffer',dict(dataSize=65536)],
+                draw(1,[[8],[]]),draw(2,[[9],[]]),draw(3,[[9],[],[]]),
+                [4,7,40,'DispatchIndirect',{}]]
+        self.assertEqual(list(intervening(stream,4,9)),[stream[1],stream[3]])
+        with self.assertRaisesRegex(ValueError,'incomplete'):
+            list(intervening(stream[1:],3,9))
+        with self.assertRaisesRegex(ValueError,'incomplete'):
+            list(intervening(stream[:2]+stream[3:],3,9))
+
     def test_physical(self):
         self.assertEqual(list(spans([(7,8,15),(7,0,9),(7,10,14),(7,16,19),(8,1,7)])),
                          [(7,0,15),(7,16,19),(8,1,7)])
@@ -31,6 +43,16 @@ class Mapping(unittest.TestCase):
         writes.append((21,(2,8,9),4))
         with self.assertRaisesRegex(ValueError,'partial'):
             latest(writes,(2,6,9),22)
+
+    def test_inline_upload(self):
+        writes=[(15,(2,4,65540),None),(16,(2,65540,94212),None)]
+        self.assertEqual(latest(writes,(2,4,94212),17),(16,None))
+        for bad in [writes[:1],writes[1:],[(14,writes[0][1],None),writes[1]],
+                    [writes[0],(16,(2,65541,94212),None)],
+                    [writes[0],(16,(2,65539,94212),None)],
+                    [(15,writes[0][1],7),writes[1]]]:
+            with self.assertRaises(ValueError):
+                latest(bad,(2,4,94212),17)
 
     def test_exact_row(self):
         m=bind(parse(self.row),self.draw,self.trace)

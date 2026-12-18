@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Join the final mapped descriptor rows to an assisted Vulkan capture.
-Only the camera depth interval and indexed group arguments are in scope.
+TLG_SCENE_INDEXED_ALL adds shadow and camera draws after the private uploads.
 Rows are keyed by actual timeline signal and draw order. Do not mix launches.
 """
 import json
@@ -109,19 +109,39 @@ def bind(record, draw, trace):
                 table=[host['buffer'],base*4,words*4])
 
 
+def intervening(draws,i,depth):
+    # First frame can include extra uploads. Use the actual leading chunk
+    # rather than assuming a fixed number of shadow and camera commands.
+    start=next((j for j in range(i-1,max(-1,i-6401),-1)
+                if draws[j][3]=='UpdateBuffer' and draws[j][4]['dataSize']==65536),None)
+    require(start is not None and draws[i][0]-draws[start][0]==i-start,'incomplete upload interval')
+    for d in draws[start:i]:
+        _,_,_,kind,b=d
+        if kind!='DrawIndexed' or not b['sets']:
+            continue
+        if len(b['targets'])==2 and b['targets'][0] and b['targets'][0][0]==depth:
+            continue
+        yield d
+
+
 def run(root,sidecar,out):
     draws=list(map(json.loads,(root/'active.jsonl').open()))
     meta=draws.pop()
     require(len(meta['queues'])==1,'multiple queues')
     trace=events(root)
     rows=defaultdict(list)
+    extra=defaultdict(list)
     for line in sidecar.open():
+        if line.startswith('+'):
+            extra[int(line.split(None,1)[0])].append(line)
+            continue
         rec=parse(line)
         rows[rec[0]].append(rec)
     matched={}
     counts=Counter()
     semaphores=set()
     selected=defaultdict(list)
+    additions=defaultdict(list)
     for i,(_,_,_,op,args) in enumerate(draws):
         if op!='DispatchIndirect' or args['offset']!=12:
             continue
@@ -129,6 +149,9 @@ def run(root,sidecar,out):
             continue
         counts['frames']+=1
         depth=next(x[4]['srcImage'] for x in reversed(draws[i-600:i]) if x[3]=='CopyImage')
+        if extra:
+            for d in intervening(draws,i,depth):
+                additions[d[1]].append(d)
         for d in draws[i-3750:i]:
             seq,sub,_,kind,b=d
             if kind not in ('DrawIndexed','DrawIndexedIndirect') or not b['sets']:
@@ -137,6 +160,18 @@ def run(root,sidecar,out):
                 continue
             selected[sub].append(d)
     require(counts['frames']==12,'missing samples')
+    for sub,batch in additions.items():
+        _,sem,tick=trace[0][sub]
+        semaphores.add(sem)
+        recs=extra[tick]
+        require(len(recs)==len(batch),('extra row count',sub,tick,len(recs),len(batch)))
+        for line,d in zip(recs,batch,strict=True):
+            require(d[0] not in matched,'duplicated extra command')
+            bound=bind(parse(line),d,trace)
+            bound['intervening']=True
+            matched[d[0]]=bound
+            counts['intervening']+=1
+            counts.update(x[3][0] for x in bound['uses'])
     for sub,batch in selected.items():
         _,sem,tick=trace[0][sub]
         semaphores.add(sem)

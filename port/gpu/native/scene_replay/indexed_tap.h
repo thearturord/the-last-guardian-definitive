@@ -52,7 +52,12 @@ void Describe(const Variant& v) {
 inline void Draw(vk::Pipeline pipeline, const Vkb::Stream::Pass& pass, u32 base,
                  bool indirect, u64 first, u32 count) {
     namespace S = Vkb::Stream;
-    if (!indirect && (pass.color_count || pass.extent.width!=320 || pass.extent.height!=180)) return;
+    const bool extra=!indirect && (pass.color_count || pass.extent.width!=320 || pass.extent.height!=180);
+    static const bool extended=[] {
+        const char* e=std::getenv("TLG_SCENE_INDEXED_ALL");
+        return e && e[0]=='1';
+    }();
+    if (extra && !extended) return;
     auto& log=Sink();
     Format fmt;
     {
@@ -70,9 +75,10 @@ inline void Draw(vk::Pipeline pipeline, const Vkb::Stream::Pass& pass, u32 base,
         line+=fmt::format(" {}:{}:{}",x.word,x.binding,words[x.word]);
         if (x.width==3) line+=fmt::format(":{}:{}",words[x.word+1],words[x.word+2]);
     }
-    S::WhenValue([line=std::move(line)](u64 value) {
+    S::WhenValue([line=std::move(line),extra](u64 value) {
         auto& sink=Sink();
         std::scoped_lock lock{sink.lock};
+        if (extra) sink.out<<'+';
         sink.out<<value<<line<<'\n';
         sink.out.flush();
     });

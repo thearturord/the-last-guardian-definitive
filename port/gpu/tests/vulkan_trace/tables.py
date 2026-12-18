@@ -13,6 +13,21 @@ def latest(writes,read,at):
     for when,(mem,start,end),source in reversed(writes):
         if when>=at or m!=mem or lo>=end or start>=hi:
             continue
+        if source is None:
+            # One producer emits consecutive vkCmdUpdateBuffer chunks in
+            # ascending byte order. Reject a gap, overlap or mixed producer.
+            expected=hi
+            last=when+1
+            for j,(alias,a,b),src in reversed(writes):
+                if j>when:
+                    continue
+                require(j==last-1 and src is None and alias==m and b==expected
+                        and a>=lo and b-a==min(65536,hi-a) and (a-lo)%65536==0,
+                        'incomplete private upload')
+                if a==lo:
+                    return when,None
+                expected,last=a,j
+            raise ValueError('missing private upload prefix')
         require((start,end)==(lo,hi),'partial table copy')
         return when,source
     raise ValueError('missing table copy')
@@ -32,6 +47,8 @@ def run(root):
         return span(k,off,size)
     def overlaps(a,b):
         return a[0]==b[0] and a[1]<b[2] and b[1]<a[2]
+    indexed={j for j,x in enumerate(data) if x[4].get('selected',{}).get('intervening')}
+    checked=set()
     def check_interval(first,last,target):
         unknown=set()
         for z in range(first+1,last):
@@ -43,29 +60,34 @@ def run(root):
             elif op.startswith(('Draw','Dispatch')):
                 if args['sets']:
                     unknown.add(z)
+                if z in indexed:
+                    require(not args['sets'] and args['descriptors'],'incomplete indexed expansion')
+                    checked.add(z)
+                    require(not overlaps(target,region(*args['selected']['table'])),'row overlaps table')
                 for desc in args['descriptors']:
                     if 'BUFFER' in desc[0]:
                         require(desc[0]=='STORAGE_BUFFER' and not overlaps(target,region(*desc[1:])),
                                 'intervening shader binding')
-            elif op not in ('CopyBuffer','BeginRendering','EndRendering','ClearDepthStencilImage',
+            elif op not in ('UpdateBuffer','CopyBuffer','BeginRendering','EndRendering','ClearDepthStencilImage',
                              'ClearColorImage','CopyImage','CopyBufferToImage','BlitImage'):
                 raise ValueError('unclassified operation '+op)
         return unknown
     unresolved=set()
     links=[]
     transfers=[]
+    payloads=[]
     external=set()
     with (root/'commands.jsonl').open('rb') as stream:
         for line in stream:
             if b'"vkAllocateMemory"' in line and b'"VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO"' in line:
                 external.add(json.loads(line)['function']['args']['pMemory'])
-    imported=0
+    imported=private=0
     frames=0
     for i,(_,_,_,kind,b) in enumerate(data):
         if kind!='DispatchIndirect' or b['offset']!=12 or sum(
                 x[3]=='CopyImageToBuffer' for x in data[i-49:i])<3:
             continue
-        commands=[j for j in range(i-50,i+90) if data[j][3].startswith('Dispatch')]
+        commands=[j for j in range(max(0,i-120),min(len(data),i+160)) if data[j][3].startswith('Dispatch')]
         dispatch=commands[commands.index(i)-3:commands.index(i)+4]
         require(len(dispatch)==7 and dispatch[3]==i,'dispatch order')
         def buffers(step):
@@ -76,6 +98,9 @@ def run(root):
         for j in range(max(0,i-6399),dispatch[-1]):
             if data[i][0]-data[j][0]!=i-j:
                 continue
+            if data[j][3]=='UpdateBuffer':
+                a=data[j][4]
+                writes.append((j,span(a['dstBuffer'],a['dstOffset'],a['dataSize']),None))
             if data[j][3]!='CopyBuffer':
                 continue
             args=data[j][4]
@@ -89,27 +114,47 @@ def run(root):
             when,src=latest(writes,span(k,off,n),dispatch[step])
             if step<6:
                 unresolved.update(check_interval(when,dispatch[step],span(k,off,n)))
-            if step==6:
+            if src is None:
+                require(step<6,'unexpected fog staging')
+                private+=1
+                first=when-(n-1)//65536
+                chunks=[]
+                for j in range(first,when+1):
+                    op,a=data[j][3:]
+                    require(op=='UpdateBuffer' and a['dstBuffer']==k and
+                            a['dstOffset']==off+65536*(j-first) and
+                            len(a['pData'])==a['dataSize'],'invalid inline payload')
+                    chunks.append(bytes(a['pData']))
+                require(sum(map(len,chunks))==n,'inline byte coverage')
+                payloads.append(b''.join(chunks))
+            elif step==6:
                 require(src[0]==view[0],'expected view ring source')
             else:
                 require(span(*src)[0] in external and src[0]!=view[0],'expected external allocation')
                 imported+=1
             transfers.append((frames,step,slot,k,off,size))
-            links.append((frames,*span(*src)))
+            if src is not None:
+                links.append((frames,*span(*src)))
         frames+=1
     with (root/'table_draws.txt').open('w') as stream:
-        for j in sorted(unresolved):
+        require(not indexed or (indexed==checked and not unresolved),'unresolved intervening draws')
+        for j in sorted(unresolved|checked):
             require(data[j][3].startswith('Draw'),'unresolved compute binding')
             print(j,data[j][4]['pipeline'],file=stream)
+    print('Resolved intervening draws:',len(checked))
     print('Unresolved descriptor sets between table copies and consumers:',len(unresolved))
     require(frames==12,'incomplete sample')
+    with (root/'inline.bin').open('wb') as stream:
+        for chunk in payloads:
+            stream.write(chunk)
     with (root/'transfers.txt').open('w') as stream:
         for record in transfers:
             print(*record,file=stream)
     with (root/'sources.txt').open('w') as stream:
         for record in links:
             print(*record,file=stream)
-    print('PASS',len(links),'table copies in',frames,'samples,',imported,'from external memory,',len(links)-imported,'from the view ring')
+    require(private in (0,48) and imported+private==48,'mixed upload paths')
+    print('PASS',private,'private tables,',len(links),'table copies in',frames,'samples,',imported,'from external memory,',len(links)-imported,'from the view ring')
 
 
 if __name__=='__main__':

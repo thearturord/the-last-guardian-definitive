@@ -11,11 +11,15 @@ modules="${4:?matching modules from gfxrecon-extract}"
 grep -q '^PASS deferred lighting as passes of our own: 12 frames, 0 failures$' "$log"
 grep -q '^private constant updates 48$' "$log"
 grep -Eq '^GPU submissions fenced [1-9][0-9]*, still pending after claim checks [1-9][0-9]*$' "$log"
-python3 -B "$here/handoffs.py" "$out/resolved.jsonl"
-python3 -B "$here/compare_tables.py" "$data" "$out" "$log"
-python3 -B "$here/table_shaders.py" "$out" "$modules"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
+if [[ -s "$out/inline.bin" ]]; then
+    gpu="$here/../.."
+    g++ -std=c++20 -O1 -I"$gpu/native" "$gpu/native/scene_replay/pieces.cpp" "$here/inline.cpp" -lzstd -o "$tmp/compare"
+fi
+python3 -B "$here/handoffs.py" "$out/resolved.jsonl"
+python3 -B "$here/compare_tables.py" "$data" "$out" "$log" "$tmp/compare"
+python3 -B "$here/table_shaders.py" "$out" "$modules"
 for fault in missing shifted duplicate; do
     awk -v mode="$fault" '/^table-write / && !done {
         done=1
