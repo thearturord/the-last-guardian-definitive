@@ -13,6 +13,18 @@ public:
     using ImageBinding = render::gpu::ImageBinding;
     headless::Device d;
     u64 uploaded{}, reused{};
+    /// A buffer of zeros
+    BufferBinding Blank(u64 bytes) {
+        const VkBufferCreateInfo ci = vk::BufferCreateInfo{.size = bytes, .usage = vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eIndexBuffer | vk::BufferUsageFlagBits::eIndirectBuffer};
+        VmaAllocationCreateInfo a{};
+        a.usage = VMA_MEMORY_USAGE_AUTO, a.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT, a.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        VkBuffer b{};
+        VmaAllocation kept{};
+        VmaAllocationInfo info{};
+        if (vmaCreateBuffer(d.vma, &ci, &a, &b, &kept, &info) != VK_SUCCESS) std::puts("no memory for a buffer"), std::exit(1);
+        std::memset(info.pMappedData, 0, bytes);
+        return {vk::Buffer{b}, 0, bytes};
+    }
     BufferBinding Buffer(const dataset::Set& set, const replay::Name& n, const std::function<void(std::vector<u8>&)>& change = {}) {
         if (!change) if (const auto it = buffers_.find(n); it != buffers_.end()) return ++reused, it->second;
         auto bytes = set.Bytes(n);

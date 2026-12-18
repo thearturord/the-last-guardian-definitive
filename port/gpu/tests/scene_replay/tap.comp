@@ -1,0 +1,24 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+// Stands in for a lighting program in the recorder's test: one of every kind of thing those bind. Its result depends on each.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) readonly buffer A { uint a[]; };
+layout(binding = 1) buffer B { uint b[]; };
+layout(binding = 2) uniform texture2D flat_one;
+layout(binding = 3) uniform texture2DArray layers;
+layout(binding = 4) uniform texture3D volume;
+layout(binding = 5) uniform utexture2D stencil;
+layout(binding = 6) uniform texture2D depth;
+layout(binding = 7, rgba16f) uniform image2D target;
+layout(binding = 8) uniform sampler s;
+layout(push_constant) uniform P { float x, y, sx, sy; uint offsets[14]; uint m, size, row; } p;
+uint Offset(uint n) { return (p.offsets[n / 4] >> (8 * (n % 4)) & 255u) / 4; }
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, imageSize(target)))) return;
+    vec2 uv = (vec2(at) + .5) / vec2(imageSize(target));
+    vec4 v = texelFetch(flat_one, at, 0) + textureLod(sampler2DArray(layers, s), vec3(uv, 1), 1.) + textureLod(sampler3D(volume, s), vec3(uv, uv.x), 0.);
+    v.x += float(texelFetch(stencil, at, 0).x) / 255., v.y += texelFetch(depth, at, 0).x, v.z += float(a[Offset(0) + at.x % 16] & 255u) / 64. + p.x;
+    imageStore(target, at, imageLoad(target, at) * .5 + v);
+    if (at.y == 0) b[Offset(1) + at.x] = b[Offset(1) + at.x] * 3u + a[Offset(0) + at.x % 16];
+}

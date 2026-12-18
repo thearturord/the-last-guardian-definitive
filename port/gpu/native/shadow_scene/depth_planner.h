@@ -27,6 +27,7 @@ struct DepthState {
 /// How the engine files primitives into a view's lists (the view owner's + 0x40: above 1 everything goes to list 0). Unknown is refused.
 enum class ListMode : u8 { Unknown, Split, Single };
 
+inline constexpr u32 AtlasSlots = 4; ///< a light view keeps the slot it was given; its place among the views says nothing about it
 /// The physical destination, assigned outside (inherited: the atlas slot arbitration). Bound to one frame, light and atlas generation.
 struct TargetLease {
     FrameStamp stamp{};

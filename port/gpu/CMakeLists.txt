@@ -240,8 +240,8 @@ file(GLOB SHIM_SOURCES CONFIGURE_DEPENDS shim/*.cpp shim/*/*.cpp)
 # VKB: the engine-to-Vulkan backend (TLG_VKB=1) and the native layer it stands on, in native/ (included as "native/<name>.h").
 file(GLOB_RECURSE NATIVE_CORE CONFIGURE_DEPENDS native/*.cpp)
 # the shadow scene (native/shadow_scene, its live feed native/shadow_live; default off: TLG_SHADOW_LIVE) names its headers from native/
-file(GLOB SHADOW_SCENE CONFIGURE_DEPENDS native/render_core/*.cpp native/render_gpu/*.cpp native/scene_replay/*.cpp native/shadow_scene/*.cpp native/shadow_live/*.cpp
-     native/geometry_scene/*.cpp native/geometry_live/*.cpp)
+file(GLOB SHADOW_SCENE CONFIGURE_DEPENDS native/render_core/*.cpp native/render_gpu/*.cpp native/scene_replay/*.cpp native/wetness/*.cpp native/shadow_scene/*.cpp native/shadow_live/*.cpp
+     native/geometry_scene/*.cpp native/geometry_live/*.cpp native/lighting/*.cpp)
 set_source_files_properties(${SHADOW_SCENE} PROPERTIES INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/native COMPILE_OPTIONS -ffp-contract=off)
 find_package(absl REQUIRED) # VKB: native code uses absl::flat_hash_map
 # Windows: a DLL cannot leave the runtime_* symbols for tlg-probe.exe to resolve, so the

@@ -412,7 +412,7 @@ std::string Compare(const std::shared_ptr<Shot>& shot, u32 view_type, u64 pass_b
     State& s = S();
     ViewFacts& v = shot->facts;
     json& r = shot->report;
-    v.pass = view_type, v.slot = 0;
+    v.pass = view_type, v.slot = view_type - 1;
     // our selection first: only what it picks is read further
     std::vector<std::size_t> casters;
     {

@@ -11,6 +11,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string_view>
 #include <thread>
@@ -86,7 +87,7 @@ struct Planned {
     u64 measure{};                       ///< with `probes` queries
     u32 probes{};
     std::vector<std::pair<u64, GroupFact>> groups; ///< as planned: their buffers change places until the pass comes
-    struct Note { u64 object{}, material{}; bool compared{}, posed{}; std::array<float, 16> clip_from_object{}; json place; std::optional<std::array<float, 40>> constants; u64 model{}; BufferFact vertices, indices; };
+    struct Note { u64 object{}, material{}; bool compared{}, posed{}; std::array<float, 16> clip_from_object{}; json place; std::optional<std::array<float, 40>> constants; u64 model{}; BufferFact vertices, indices, pieces; };
     std::vector<Note> notes; ///< check mode: what NoteCheck compares
 };
 /// One frame's light view as the scene thread saw it
@@ -157,6 +158,8 @@ struct Probes {
 struct OwnState {
     std::mutex m; ///< the inputs' states, the material list, the refusals
     std::array<Input, 4> inputs;
+    std::array<u64, 4> records{}; ///< the frame's view records this light was published under last (LightOf: whoever has one, its pass is this light's)
+    u32 next_record{};
     u64 serial{0};
     std::shared_ptr<const std::vector<u64>> known_materials; ///< of the last plan: their values are copied with the frame
     std::shared_ptr<const Drawable> drawable;                ///< of the last plan
@@ -182,6 +185,13 @@ struct OwnState {
     Gpu gpu_objects;
     vk::Format format{}; ///< of the slot: they are made for it
     HiddenSections hidden;
+    struct { ///< ContentsOf's room, kept
+        std::map<Key, u32> places;
+        std::vector<Core::Vkb::ContentAsk> asks;
+        std::vector<Core::Vkb::ContentFacts> facts;
+        std::vector<u32> reads;
+    } contents;
+    std::atomic<u32> contents_unknown{0}, contents_asked{0};
     Probes probes;
     /// A copy of the slot takes 1.03 ms at 180p's full clock and the layer's draws about 1.35 ns a triangle (cached1: 1.41 M, 1.9 ms): 0.8 M to be even
     StillLayer still{{.worth = 2'400'000}};
@@ -193,6 +203,7 @@ struct OwnState {
 
     Layer layer; ///< (its own lock)
     PassTimer timer;
+    std::once_flag timer_made;
     std::mutex polling;
     std::array<Meter, 7> gpu; ///< by Timed
     std::atomic<u64> joined{0}, kept_out{0};
@@ -202,22 +213,31 @@ struct OwnState {
     Meter planner{.task = 4}, settle{.task = 3}, completion, late_plan{.task = 5};
     std::atomic<u64> completed_refused{0}, completed_for_check{0}, checks_missed{0}, replanned{0}, replan_refused{0}, cleared{0}, groups_moved{0}, draws_left_out{0};
     std::atomic<u64> taken{0}, not_taken_new{0}, not_taken_changed{0}, not_taken_other{0}, still_prepared{0}, left_out{0}, rested{0}, woken{0}, edited_instances{0}, edited_meshes{0}, edited_materials{0}, left_out_triangles{0}, measuring{0};
-    Meter plan_lists, plan_describe, plan_hidden, plan_compile;
+    Meter plan_lists, plan_describe, plan_hidden, plan_contents, plan_compile;
     std::atomic<u64> rebuilt{0}, game_cull_ns{0}, game_cull_views{0};
     u64 late_then{~u64{0}}; ///< (worker) late_materials when the lists were made
     Meter publish{.task = 1}, details, sync, plan, device{.task = 6}, total, prepare{.task = 7}, encode{.task = 8}, original;
     std::atomic<u64> published{0}, not_published{0}, views{0}, draws{0}, second_selection{0}, late_materials{0}, lost_buffers{0}, lost_textures{0}, host_buffers{0}, edits{0};
 };
-OwnState& S() {
-    static OwnState* s = new OwnState;
-    return *s;
+/// One state a light, by its place in the scene's chain of light views (not by its atlas slot: a view keeps the slot it was given, whichever that is)
+OwnState& S(u32 light = 0) {
+    static std::array<OwnState, MostLights>* s = new std::array<OwnState, MostLights>;
+    return (*s)[light];
+}
+std::atomic<u32> g_lights{[] { const char* e = std::getenv("TLG_SHADOW_LIGHTS"); return std::clamp(e != nullptr ? static_cast<u32>(std::strtoul(e, nullptr, 10)) : 1u, 1u, MostLights); }()};
+/// The place of `view` among the scene's light views; none: not one of ours. Reads the game's memory: call it guarded
+std::optional<u32> PlaceOf(u64 scene, u64 view) {
+    u64 at = NativeGuest::R<u64>(scene + 0x1bb38);
+    for (u32 i = 0; i < g_lights.load(std::memory_order_relaxed) && at != 0; ++i, at = NativeGuest::R<u64>(at)) if (at == view) return i;
+    return std::nullopt;
 }
 std::atomic<bool> g_live{true};
 std::atomic<u32> g_parts{[] { const char* e = std::getenv("TLG_SHADOW_PARTS"); return e != nullptr ? static_cast<u32>(std::strtoul(e, nullptr, 10)) : PartPreparation | PartHidden; }()};
 std::atomic<u32> g_faults{[] { const char* e = std::getenv("TLG_SHADOW_FAULT"); return e != nullptr ? static_cast<u32>(std::strtoul(e, nullptr, 10)) : 0u; }()};
 bool Fault(u32 bit) {
     static std::array<std::atomic<u32>, 4> n{};
-    return (g_faults.load(std::memory_order_relaxed) & bit) != 0 && n[static_cast<std::size_t>(std::countr_zero(bit))].fetch_add(1, std::memory_order_relaxed) % (bit == 8 ? 64 : 16) == 7;
+    const u32 now = g_faults.load(std::memory_order_relaxed), every = (now & 16) != 0 ? 3 : bit == 8 ? 64 : 16;
+    return (now & bit) != 0 && n[static_cast<std::size_t>(std::countr_zero(bit))].fetch_add(1, std::memory_order_relaxed) % every == std::min(7u, every - 1);
 }
 using render::StreakToTake; ///< views drawn in a row before the game stops preparing them
 /// The passes timed on the GPU. Ours with the layer: first what the layer takes, then the rest
@@ -228,8 +248,7 @@ void PollTimes(OwnState& s) {
     s.timer.Poll([&](u32 kind, std::span<const u64> ns) { for (std::size_t i = 0; i < ns.size() && kind + i < s.gpu.size(); ++i) s.gpu[kind + i].Add(ns[i]); });
 }
 void MakeTimer(OwnState& s) { // (the device is there)
-    static std::once_flag once;
-    std::call_once(once, [&] {
+    std::call_once(s.timer_made, [&] { // (each light's own: launch two2, one flag for both left the second light without a timer)
         const VkbVulkan::Instance& device = Core::Vkb::Device::Instance();
         s.timer.Make(device.GetDevice(), device.GetAllocator(), device.GetPhysicalDevice().getProperties().limits.timestampPeriod);
     });
@@ -244,6 +263,8 @@ const char* MakeDevice(OwnState& s, vk::Format format) {
 }
 
 struct OwnJob final : VStream::Job {
+    explicit OwnJob(OwnState& of) : s(of) {}
+    OwnState& s; ///< the light's
     std::unique_ptr<Planned> plan;
     Bound rest, still;
     ImageBinding slot;
@@ -256,11 +277,13 @@ struct OwnJob final : VStream::Job {
     Layer::Fill fill;
     PassTimer::Ticket time;
 
+    template <u64 light>
+    static void Behind(vk::CommandBuffer c, u64 variant, u32 indices) { VStream::CostStamp(c, Costs::Native, Costs::OfLight(Costs::ShadowDraws, light), variant, indices); }
+    [[nodiscard]] u64 Part(u64 part) const { return Costs::OfLight(part, &s == &S(0) ? 0 : 1); }
     [[nodiscard]] u8 PassKind() const override { return 0; }
     /// The device's buffers of this moment of the stream (as a draw of the game's resolves its own)
     void Prepare() override {
         const auto t = Clock::now();
-        OwnState& s = S();
         prepared = true;
         auto found = rest.FindBuffers(plan->rest);
         if (Fault(4) && !rest.buffers.empty()) rest.buffers[rest.buffers.size() / 2] = {}, ++found.missing;
@@ -278,7 +301,6 @@ struct OwnJob final : VStream::Job {
     void Run(vk::CommandBuffer cmd) override {
         if (!prepared) Prepare();
         const auto t = Clock::now();
-        OwnState& s = S();
         Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Native, Core::Vkb::CoordTrace::Current(), 1);
         const auto depends = [&](std::initializer_list<std::pair<const DrawSet*, const Bound*>> sets) {
             std::vector<VStream::Use> uses{VStream::ImageUse(slot.image, true)};
@@ -294,11 +316,11 @@ struct OwnJob final : VStream::Job {
         const auto draw = [&](const DrawSet& set, const Bound& b) {
             depends({{&set, &b}});
             auto names = BindingsOf(set, b, plan->atlas, slot, sampler, layout, alignment, s.probes.pool);
-            if (VStream::Costing() > 1) names.behind_draw = [](vk::CommandBuffer c, u64 variant, u32 indices) { VStream::CostStamp(c, Costs::Native, Costs::ShadowDraws, variant, indices); };
+            if (VStream::Costing() > 1) names.behind_draw = &s == &S(0) ? &Behind<0> : &Behind<1>;
             s.draws_left_out.fetch_add(Encode(cmd, set.commands, names), std::memory_order_relaxed);
         };
         VStream::BreakPass(cmd);
-        VStream::CostStamp(cmd, Costs::Native, Costs::PartBefore);
+        VStream::CostStamp(cmd, Costs::Native, Part(Costs::PartBefore));
         s.timer.Start(cmd, time);
         if (plan->layer != 0) {
             if (use == LayerBook::Use::Copy) {
@@ -308,16 +330,16 @@ struct OwnJob final : VStream::Job {
                 if (use == LayerBook::Use::Make) moves(true), s.layer.image.Take(cmd, slot_place), Layer::Watch(std::move(fill));
             }
             s.timer.Mark(cmd, time, 1);
-            VStream::CostStamp(cmd, Costs::Native, use == LayerBook::Use::Copy ? Costs::ShadowCopy : Costs::ShadowStill);
+            VStream::CostStamp(cmd, Costs::Native, Part(use == LayerBook::Use::Copy ? Costs::ShadowCopy : Costs::ShadowStill));
         }
         if (plan->measure != 0) cmd.resetQueryPool(s.probes.pool, 0, plan->probes);
         draw(plan->rest, rest);
         if (plan->measure != 0) s.probes.Answer(cmd, plan->probes, plan->measure);
-        VStream::CostStamp(cmd, Costs::Native, Costs::ShadowDraws);
+        VStream::CostStamp(cmd, Costs::Native, Part(Costs::ShadowDraws));
         const u32 marks = plan->layer != 0 ? 3 : 2;
         s.timer.Say(time, plan->layer == 0 ? OursWhole : use == LayerBook::Use::Copy ? OursCopy : OursMake);
         s.timer.Mark(cmd, time, marks - 1), s.timer.Finish(cmd, time, marks);
-        VStream::CostStamp(cmd, Costs::Native, Costs::ShadowTimer);
+        VStream::CostStamp(cmd, Costs::Native, Part(Costs::ShadowTimer));
         Core::Vkb::Graphics::ForgetDrawState(); // (the next draw of this recording sends its pipeline, state and set again)
         s.encode.Add(Since(t));
     }
@@ -382,7 +404,7 @@ void KeepNotes(Planned& to, const ViewFacts& v, const shadow::live::Scene& scene
         const ObjectFact& o = v.objects[scene.ObjectOf(p.instance)];
         Planned::Note n{.object = o.id, .material = p.alpha_texture.valid() ? scene.materials.at(p.material) : 0, .compared = o.group == 0, .posed = p.posed, .clip_from_object = p.clip_from_object, .place = place(o)};
         if (const auto m = v.materials.find(n.material); m != v.materials.end()) n.constants = m->second.constants;
-        if (o.group == 0) n.model = o.model, n.vertices = scene.buffers.at(p.vertex_buffer), n.indices = scene.buffers.at(p.index_buffer);
+        if (o.group == 0) n.model = o.model, n.vertices = scene.buffers.at(p.vertex_buffer), n.indices = scene.buffers.at(p.index_buffer), n.pieces = p.packed_matrices.valid() ? scene.buffers.at(p.packed_matrices) : BufferFact{};
         to.notes.push_back(std::move(n));
     }
 }
@@ -390,6 +412,7 @@ void KeepNotes(Planned& to, const ViewFacts& v, const shadow::live::Scene& scene
 void NoteCheck(OwnState& s, const Input& in, const PassIn& pass, const Planned& plan) {
     std::unordered_map<u64, std::array<float, 16>> theirs;
     std::unordered_map<u64, bool> moved;
+    json pieces = json::array(); // (meshes made of pieces: their matrices are written in place every frame, which no address shows. The last write against the view's own label)
     json meshes = json::array(); // (a pose or a mesh the game's pass draws from another buffer than the plan names)
     const bool read = Guarded([&] {
         using NativeGuest::R;
@@ -407,16 +430,24 @@ void NoteCheck(OwnState& s, const Input& in, const PassIn& pass, const Planned& 
             if (n.model == 0 || !looked.insert(n.object).second) continue;
             const u64 model = ReadObject(n.object).model;
             const ModelFact is = ReadModel(model);
+            if (n.pieces.address != 0) {
+                const Core::Vkb::ContentAsk ask{.address = n.pieces.address, .size = n.pieces.bytes};
+                Core::Vkb::ContentFacts f;
+                Core::Vkb::PeekContents({&ask, 1}, {&f, 1});
+                pieces.push_back({{"object", n.object}, {"place", n.place}, {"elsewhere", is.At(Stream::PackedMatrices).address != n.pieces.address}, {"written", f.stamp}, {"after_the_view_was_published", f.stamp > in.label}, {"on_device", f.handle != 0}, {"watchable", f.watchable}});
+            }
             if (model == n.model && is.vertices.address == n.vertices.address && is.vertices.bytes == n.vertices.bytes && is.indices.address == n.indices.address && is.indices.bytes == n.indices.bytes) continue;
             meshes.push_back({{"place", n.place}, {"posed", n.posed}, {"another_model", model != n.model}, {"vertices", {n.vertices.address, n.vertices.bytes, is.vertices.address, is.vertices.bytes}}, {"indices", {n.indices.address, n.indices.bytes, is.indices.address, is.indices.bytes}}});
         }
     });
     json matrices = json::array(), materials = json::array();
-    std::unordered_set<u64> seen;
+    std::unordered_set<u64> seen, missing; // (planned, but not in the game's list: nothing else would say so)
+    json not_in_the_games_list = json::array();
     u32 compared = 0;
     for (const auto& p : plan.notes) {
         if (const auto it = moved.find(p.material); it != moved.end() && it->second) materials.push_back(p.place);
         const auto it = theirs.find(p.object);
+        if (p.compared && it == theirs.end() && missing.insert(p.object).second && not_in_the_games_list.size() < 64) not_in_the_games_list.push_back({{"object", p.object}, {"place", p.place}});
         if (!p.compared || it == theirs.end() || !seen.insert(p.object).second) continue;
         ++compared;
         float gap = 0;
@@ -424,7 +455,7 @@ void NoteCheck(OwnState& s, const Input& in, const PassIn& pass, const Planned& 
         if (gap != 0) matrices.push_back({{"place", p.place}, {"gap", gap}, {"posed", p.posed}});
     }
     const std::scoped_lock lock{s.m};
-    s.checks.push_back({{"seq", pass.check}, {"read", read}, {"control", pass.leave_one_out}, {"objects_compared", compared}, {"planned_without_the_games_preparation", in.owned}, {"layer", plan.layer}, {"moved_in_the_games_constants", std::move(matrices)}, {"materials_moved", std::move(materials)}, {"meshes_elsewhere", std::move(meshes)}});
+    s.checks.push_back({{"seq", pass.check}, {"read", read}, {"control", pass.leave_one_out}, {"objects_compared", compared}, {"planned_without_the_games_preparation", in.owned}, {"layer", plan.layer}, {"pieces", std::move(pieces)}, {"published", in.label}, {"not_in_the_games_list", std::move(not_in_the_games_list)}, {"moved_in_the_games_constants", std::move(matrices)}, {"materials_moved", std::move(materials)}, {"meshes_elsewhere", std::move(meshes)}});
     if (s.checks.size() > 96) s.checks.erase(s.checks.begin());
 }
 
@@ -476,6 +507,44 @@ std::vector<Key> ReadsOf(const Packet& p) {
     return k;
 }
 
+/// One number per packet for everything it reads: another one once any of it was written, 0 when that cannot be told (a write that is on its way, memory read in place).
+/// `label`: the content clock when the view was published
+void ContentsOf(OwnState& s, const shadow::live::Scene& scene, u64 label, std::span<const Packet* const> packets, std::span<u64> out) {
+    const auto t = Clock::now();
+    auto& c = s.contents;
+    c.places.clear(), c.asks.clear(), c.reads.clear();
+    for (const Packet* p : packets) {
+        for (const Key& k : {p->vertex_buffer, p->index_buffer, p->uv1_buffer, p->packed_ids, p->packed_matrices, p->cell_ids, p->cell_table, p->blend_weights, p->records, p->list, p->args, p->alpha_texture}) {
+            if (!k.valid()) continue;
+            const auto [it, fresh] = c.places.try_emplace(k, static_cast<u32>(c.asks.size()));
+            if (fresh) {
+                if (const auto x = scene.textures.find(k); x != scene.textures.end()) c.asks.push_back({.view = x->second});
+                else if (const auto y = scene.buffers.find(k); y != scene.buffers.end()) c.asks.push_back({.address = y->second.address, .size = y->second.bytes});
+                else c.asks.push_back({}); // (nothing is there under no name: 0)
+            }
+            c.reads.push_back(it->second);
+        }
+        c.reads.push_back(~0u);
+    }
+    c.facts.assign(c.asks.size(), {});
+    for (std::size_t i = 0; i < c.asks.size(); i += 64) { // (in parts: the lock is the one every lookup takes)
+        const std::size_t n = std::min<std::size_t>(64, c.asks.size() - i);
+        Core::Vkb::PeekContents({&c.asks[i], n}, {&c.facts[i], n});
+    }
+    std::size_t at = 0;
+    u32 unknown = 0;
+    for (u64& x : out) {
+        bool known = true;
+        x = 0x9e3779b97f4a7c15ull;
+        for (; c.reads[at] != ~0u; ++at) {
+            const Core::Vkb::ContentFacts& f = c.facts[c.reads[at]];
+            known = known && f.there && f.watchable && f.stamp <= label;
+            for (const u64 v : {f.id, f.handle, f.offset, f.stamp}) x = (x ^ v) * 0x100000001b3ull + (x >> 29);
+        }
+        ++at, x = known ? x | 1 : 0, unknown += !known;
+    }
+    s.contents_unknown.store(unknown, std::memory_order_relaxed), s.contents_asked.store(static_cast<u32>(c.asks.size()), std::memory_order_relaxed), s.plan_contents.Add(Since(t));
+}
 struct ReadsFound { bool there{true}, watchable{true}; u64 content{}; };
 ReadsFound Reads(OwnState& s, const shadow::live::Scene& scene, const Packet& p, bool joins = false) {
     std::array<Core::Vkb::ContentAsk, 12> asks{};
@@ -522,7 +591,7 @@ std::string PlanView(OwnState& s, Input& in, const PassValues& with, Planned& ou
         const std::scoped_lock lock{s.m};
         before = s.drawable;
     }
-    v.pass = with.view_type, v.slot = 0, v.second_reference = with.second_reference;
+    v.pass = with.view_type, v.slot = with.view_type - 1, v.second_reference = with.second_reference;
     v.sampler = with.sampler != nullptr ? 1 : 0; // (pixel sampler 5, the one the cutout programs read: the pass's own, live14: 12,156 of 12,156 draws)
     out.with = with;
     struct Measuring { // (a measurement that is not drawn gives no answer)
@@ -681,7 +750,7 @@ std::string PlanView(OwnState& s, Input& in, const PassValues& with, Planned& ou
             break;
         }
         if (!hide) break;
-        const auto o = s.hidden.Apply(drawing, s.probes.Free(), resting);
+        const auto o = s.hidden.Apply(drawing, s.probes.Free(), resting, [&](std::span<const Packet* const> p, std::span<u64> c) { ContentsOf(s, s.mirror.Get(), in.label, p, c); });
         if (o.again) {
             s.woken.fetch_add(1, std::memory_order_relaxed);
             if (!may_rest) return "the resting casters do not settle";
@@ -754,7 +823,7 @@ std::string Submit(OwnState& s, const Input& in, const PassIn& pass, const PassV
     // A job takes its game queue where it is made. Untagged, it would run ahead of what is held for the graphics queue's submit: the readers of the slot of the
     // frame before among it (own1 to own3 did: 449 untagged draws)
     const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue};
-    auto job = std::make_unique<OwnJob>();
+    auto job = std::make_unique<OwnJob>(s);
     const bool rest = job->rest.FindTextures(plan->rest), still = plan->layer == 0 || job->still.FindTextures(*plan->still);
     if ((!rest || !still) && !pass.only_ours) return "an alpha texture has no 2D view";
     s.lost_textures.fetch_add(!rest || !still, std::memory_order_relaxed);
@@ -763,7 +832,9 @@ std::string Submit(OwnState& s, const Input& in, const PassIn& pass, const PassV
     MakeTimer(s);
     job->slot = {target.image, target.view, vk::ImageLayout::eGeneral}, job->slot_place = {slot.image, slot.range.baseMipLevel, slot.range.baseArrayLayer};
     job->layout = s.gpu_objects.Layout(), job->sampler = vk::Sampler{now.sampler}, job->alignment = device.StorageMinAlignment(), job->serial = in.serial, job->label = in.label, job->control = pass.leave_one_out;
-    if (pass.leave_one_out) { // (the largest section, wherever it is)
+    // (the control: the largest section. The second light's largest one stands behind others and its absence shows nowhere: there the four largest, of which the second and
+    // the fourth are seen by some 290,000 and 390,000 texels in the cave - tests/scene_replay --light 2 --pieces, dataset two1)
+    for (u32 n = pass.leave_one_out ? (&s == &S(0) ? 1 : 4) : 0; n != 0; --n) {
         const auto largest = [](std::vector<Command>& c) {
             auto best = c.end();
             for (auto it = c.begin(); it != c.end(); ++it) {
@@ -789,9 +860,8 @@ std::string Submit(OwnState& s, const Input& in, const PassIn& pass, const PassV
     s.device.Add(Since(t));
     return {};
 }
-void PlannerThread() {
+void PlannerThread(OwnState& s) {
     Common::SetCurrentThreadName("vkb:ShadowPlan");
-    OwnState& s = S();
     for (;;) {
         Input* in = nullptr;
         std::optional<PassValues> with;
@@ -845,6 +915,12 @@ bool Live() {
 void SetLive(bool on) {
     g_live.store(on, std::memory_order_relaxed);
 }
+void SetLights(u32 n) {
+    g_lights.store(std::clamp(n, 1u, MostLights), std::memory_order_relaxed);
+}
+u32 Lights() {
+    return Live() ? g_lights.load(std::memory_order_relaxed) : 0;
+}
 void SetParts(u32 bits) {
     g_parts.store(bits, std::memory_order_relaxed);
 }
@@ -853,24 +929,25 @@ void SetFaults(u32 bits) {
 }
 bool Take(u64 scene, u64 view, u64 frame_view, std::vector<u64>& rest) {
     rest.clear();
-    OwnState& s = S();
     if (!Live() || (g_parts.load(std::memory_order_relaxed) & PartPreparation) == 0 || Core::ShadowCensus::On() || Core::ShadowLive::On() || Core::TestDelay::ExtraFrames() != 0 || Core::C8::View::On() ||
         Core::C8::PassOn(Core::C8::Pass::Spot)) {
         return false; // (the others need the game's preparation)
     }
     const auto t = Clock::now();
+    std::optional<u32> light;
+    if (!Guarded([&] { light = PlaceOf(scene, view); }) || !light) return false;
+    OwnState& s = S(*light);
     std::shared_ptr<const Drawable> known;
     {
         const std::scoped_lock lock{s.m};
         if (s.streak < StreakToTake || s.drawable == nullptr) return false;
         known = s.drawable;
     }
-    bool mine = false, first = false;
+    bool mine = false;
     u32 fresh = 0, changed = 0;
     const bool read = Guarded([&] {
         using NativeGuest::R;
-        first = R<u64>(scene + 0x1bb38) == view;
-        if (!first || (R<u8>(R<u64>(R<u64>(view + 0x198)) + 0x238) & 8) != 0 || !ReadPlainView(frame_view)) return;
+        if ((R<u8>(R<u64>(R<u64>(view + 0x198)) + 0x238) & 8) != 0 || !ReadPlainView(frame_view)) return;
         const u64 list = R<u64>(view + 0x1b0);
         static thread_local std::vector<u32> prepared, left;
         const auto a = render::Ask(known->objects, R<u32>(view + 0x1b8), [&](u32 i) { return R<u64>(list + 16ull * i); }, [&](u32 i) { PrefetchObject(R<u64>(list + 16ull * i)); }, ReadSignature, prepared, left);
@@ -879,31 +956,47 @@ bool Take(u64 scene, u64 view, u64 frame_view, std::vector<u64>& rest) {
         mine = fresh == 0 && changed == 0;
     });
     mine = mine && read;
-    if (read && !first) return false;
     (mine ? s.taken : fresh != 0 ? s.not_taken_new : changed != 0 ? s.not_taken_changed : s.not_taken_other).fetch_add(1, std::memory_order_relaxed);
     if (mine) s.still_prepared.fetch_add(rest.size(), std::memory_order_relaxed);
     s.take.Add(Since(t));
     return mine;
 }
+std::optional<u32> LightOf(u64 frame_view) {
+    for (u32 light = 0; light < MostLights; ++light) {
+        OwnState& s = S(light);
+        const std::scoped_lock lock{s.m};
+        if (std::any_of(s.inputs.begin(), s.inputs.end(), [&](const Input& i) { return i.state == Input::State::Published && i.frame_view == frame_view; })) return light;
+    }
+    // (a frame whose plan was refused is not published any more, and its pass is the light's all the same: the first pass of a light shows the values without which
+    // no plan is made. Launch two1: the second light was never attempted)
+    for (u32 light = 0; light < MostLights; ++light) {
+        OwnState& s = S(light);
+        const std::scoped_lock lock{s.m};
+        if (frame_view != 0 && std::find(s.records.begin(), s.records.end(), frame_view) != s.records.end()) return light;
+    }
+    return std::nullopt;
+}
 bool Owns(u64 frame_view) {
-    OwnState& s = S();
+    const auto light = LightOf(frame_view);
+    if (!light) return false;
+    OwnState& s = S(*light);
     const std::scoped_lock lock{s.m};
     const auto it = std::find_if(s.inputs.begin(), s.inputs.end(), [&](const Input& i) { return i.state == Input::State::Published && i.owned && i.frame_view == frame_view; });
     if (it == s.inputs.end()) return false;
-    if (!CheckOn() || !Core::C8::Verify::WantSlot(0)) return true;
+    if (!CheckOn() || !Core::C8::Verify::WantSlot(0)) return true; // (the frames to check are the same for every light)
     if (!it->completed) s.checks_missed.fetch_add(1, std::memory_order_relaxed);
     return !it->completed; // (a frame to check: the game's pass first, then ours, from the plan made without the game's preparation)
 }
-void Plan() {
-    OwnState& s = S();
+void Plan(u32 light) {
+    OwnState& s = S(light);
     const std::scoped_lock lock{s.m};
     if (s.to_settle == nullptr) return;
-    if (!std::exchange(s.runs, true)) std::thread{PlannerThread}.detach();
+    if (!std::exchange(s.runs, true)) std::thread{[&s] { PlannerThread(s); }}.detach();
     s.to_plan = s.to_settle, s.to_plan->pending = true, s.to_plan->decided = false;
     s.plan_wanted.notify_one();
 }
-bool Settle() {
-    OwnState& s = S();
+bool Settle(u32 light) {
+    OwnState& s = S(light);
     const auto t = Clock::now();
     const bool wanted = CheckOn() && Core::C8::Verify::WantSlotWithin(2); // (the render thread comes to this frame one or two presents later)
     std::unique_lock lock{s.m};
@@ -924,15 +1017,22 @@ bool Settle() {
 bool Publish(u64 scene, u64 view, u64 frame_view, bool taken) {
     if (!taken && !Live()) return false;
     Register();
-    OwnState& s = S();
     const auto t = Clock::now();
-    bool first = false, cached = true;
+    std::optional<u32> light;
+    bool cached = true;
     if (!Guarded([&] {
             using NativeGuest::R;
-            first = R<u64>(scene + 0x1bb38) == view;
-            cached = first && (R<u8>(R<u64>(R<u64>(view + 0x198)) + 0x238) & 8) != 0;
-        }) || !first || cached) {
+            light = PlaceOf(scene, view);
+            cached = light && (R<u8>(R<u64>(R<u64>(view + 0x198)) + 0x238) & 8) != 0;
+        }) || !light || cached) {
         return false;
+    }
+    OwnState& s = S(*light);
+    for (u32 other = 0; other < MostLights; ++other) { // (whose view this record is from now on)
+        OwnState& o = S(other);
+        const std::scoped_lock lock{o.m};
+        if (const auto it = std::find(o.records.begin(), o.records.end(), frame_view); other != *light && it != o.records.end()) *it = 0;
+        else if (other == *light && it == o.records.end()) o.records[o.next_record++ % o.records.size()] = frame_view;
     }
     Input* in = nullptr;
     std::shared_ptr<const std::vector<u64>> known;
@@ -968,7 +1068,7 @@ bool Publish(u64 scene, u64 view, u64 frame_view, bool taken) {
     return read;
 }
 bool Draw(const PassIn& pass, Drawn& out) {
-    OwnState& s = S();
+    OwnState& s = S(LightOf(pass.frame_view).value_or(0)); // (a view nobody planned: counted with the first light's refusals)
     const auto t = Clock::now();
     out = {};
     Input* in = nullptr;
@@ -1065,23 +1165,23 @@ GameTimer::~GameTimer() {
     const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue};
     VStream::Defer(VStream::Work::Other, [ticket](vk::CommandBuffer cmd) { VStream::BreakPass(cmd), S().timer.Mark(cmd, ticket, 1), S().timer.Finish(cmd, ticket, 2); });
 }
-void NoteCompletion(u64 ns) {
-    S().completion.Add(ns);
+void NoteCompletion(u32 light, u64 ns) {
+    S(light).completion.Add(ns);
 }
-void NotePreparation(u64 ns, bool taken) {
-    (taken ? S().preparation_ours : S().preparation_theirs).Add(ns);
+void NotePreparation(u32 light, u64 ns, bool taken) {
+    (taken ? S(light).preparation_ours : S(light).preparation_theirs).Add(ns);
 }
 void AddGameCull(u64 ns, u64 views) {
     S().game_cull_ns.fetch_add(ns, std::memory_order_relaxed), S().game_cull_views.fetch_add(views, std::memory_order_relaxed);
 }
-void NoteHandOver(u64 ns, bool taken) {
-    (taken ? S().hand_over_ours : S().hand_over_theirs).Add(ns);
+void NoteHandOver(u32 light, u64 ns, bool taken) {
+    (taken ? S(light).hand_over_ours : S(light).hand_over_theirs).Add(ns);
 }
 void NoteOriginal(u64 ns) {
     S().original.Add(ns);
 }
-json Report() {
-    OwnState& s = S();
+namespace {
+json ReportOf(OwnState& s) {
     json refused = json::object();
     {
         const std::scoped_lock lock{s.m};
@@ -1100,7 +1200,7 @@ json Report() {
         why_still = {{"views", still.frames}, {"tries", still.tries}, {"not_worth_a_copy", still.unworthy}, {"settled_again", still.settled}, {"alpha_changes", still.alpha_changes}, {"refused", still.refused}, {"resets", named(StillLayer::FactNames, still.resets)}, {"changed", named(StillLayer::ChangeNames, still.changed)},
                      {"changed_members", named(StillLayer::ChangeNames, still.changed_members)}, {"members_gone", still.gone}, {"members_rejected", still.rejected}, {"now", now}};
         const auto& n = s.hidden.Now();
-        hidden = {{"holds", n.holds}, {"still", n.still}, {"hidden", n.hidden}, {"witnesses", n.witnesses}, {"measured", n.measured}, {"delivered", n.delivered}, {"dropped", n.dropped}, {"broken", n.broken}};
+        hidden = {{"holds", n.holds}, {"still", n.still}, {"hidden", n.hidden}, {"witnesses", n.witnesses}, {"measured", n.measured}, {"delivered", n.delivered}, {"dropped", n.dropped}, {"broken", n.broken}, {"rewritten", n.rewritten}, {"contradicted", n.contradicted}, {"contents_unknown", s.contents_unknown.load()}, {"contents_asked", s.contents_asked.load()}};
     }
     json checks = json::array(), unwatched = json::array();
     {
@@ -1124,12 +1224,24 @@ json Report() {
             {"hidden", {{"left_out_per_view", per_view(s.left_out)}, {"triangles_left_out_per_view", per_view(s.left_out_triangles)}, {"measuring_views", s.measuring.load()}, {"resting_casters_per_view", per_view(s.rested)}, {"woken", s.woken.load()}, {"left_out", s.left_out.load()}, {"now", hidden}}},
             {"checks", std::move(checks)},
             {"us_per_view", {{"scene_thread_publish", s.publish.Mean()}, {"planner_thread", s.planner.Mean()}, {"scene_thread_waits_for_it", s.settle.Mean()}, {"completing_the_games_preparation", s.completion.Mean()}, {"worker_details", s.details.Mean()}, {"worker_scene_and_selection", s.sync.Mean()}, {"worker_plan", s.plan.Mean()},
-                             {"cull_by_the_game", s.game_cull_views.load() != 0 ? static_cast<double>(s.game_cull_ns.load()) / 1e3 / static_cast<double>(s.game_cull_views.load()) : 0.0}, {"plan_lists", s.plan_lists.Mean()}, {"plan_describe", s.plan_describe.Mean()}, {"plan_hidden", s.plan_hidden.Mean()}, {"plan_compile", s.plan_compile.Mean()}, {"worker_device", s.device.Mean()}, {"worker_total", s.total.Mean()}, {"resolver_buffers", s.prepare.Mean()}, {"recorder_encode", s.encode.Mean()},
+                             {"cull_by_the_game", s.game_cull_views.load() != 0 ? static_cast<double>(s.game_cull_ns.load()) / 1e3 / static_cast<double>(s.game_cull_views.load()) : 0.0}, {"plan_lists", s.plan_lists.Mean()}, {"plan_describe", s.plan_describe.Mean()}, {"plan_hidden", s.plan_hidden.Mean()}, {"plan_contents", s.plan_contents.Mean()}, {"plan_compile", s.plan_compile.Mean()}, {"worker_device", s.device.Mean()}, {"worker_total", s.total.Mean()}, {"resolver_buffers", s.prepare.Mean()}, {"recorder_encode", s.encode.Mean()},
                              {"worker_total_of_the_games_own_path", s.original.Mean()},
                              {"preparation_by_the_game", s.preparation_theirs.Mean()}, {"preparation_when_taken", s.preparation_ours.Mean()}, {"take", s.take.Mean()},
                              {"hand_over_of_the_game", s.hand_over_theirs.Mean()}, {"hand_over_when_taken", s.hand_over_ours.Mean()}}},
             {"totals", {{"planner", s.planner.Total()}, {"settle", s.settle.Total()}, {"late_plan", s.late_plan.Total()}, {"completion", s.completion.Total()}, {"gpu_game_slot0", s.gpu[GameSlot0].Total()}, {"gpu_game_second", s.gpu[GameSecondLight].Total()}, {"gpu_ours_whole", s.gpu[OursWhole].Total()},
                         {"gpu_ours_copy", s.gpu[OursCopy].Total()}, {"gpu_ours_copy_rest", s.gpu[OursCopyRest].Total()}, {"gpu_ours_make", s.gpu[OursMake].Total()}, {"gpu_ours_make_rest", s.gpu[OursMakeRest].Total()}, {"publish", s.publish.Total()}, {"worker", s.total.Total()}, {"resolver", s.prepare.Total()}, {"encode", s.encode.Total()}, {"game_worker", s.original.Total()}, {"details", s.details.Total()}, {"sync", s.sync.Total()}, {"plan", s.plan.Total()}, {"plan_lists", s.plan_lists.Total()}, {"plan_describe", s.plan_describe.Total()}, {"plan_hidden", s.plan_hidden.Total()}, {"plan_compile", s.plan_compile.Total()}, {"device", s.device.Total()}, {"preparation_game", s.preparation_theirs.Total()}, {"preparation_taken", s.preparation_ours.Total()}, {"hand_over_game", s.hand_over_theirs.Total()},
                         {"hand_over_taken", s.hand_over_ours.Total()}}}};
+}
+} // namespace
+json Report() { // (the first light's as ever; the second's beside it, with the GPU time of the game's pass for it, which the first one's timer takes)
+    json all = ReportOf(S());
+    all["lights"] = g_lights.load();
+    if (g_lights.load() > 1 || S(1).published.load() != 0) {
+        json second = ReportOf(S(1));
+        second["totals"]["gpu_game"] = all["totals"]["gpu_game_second"];
+        all["second_light"] = std::move(second);
+    }
+    if (On() && std::string_view{std::getenv("TLG_SHADOW_OWN")} == "check") all["pictures"] = VStream::Outcheck::Report(); // (the raw comparisons, by view: 0x60000 the first light, 0x60001 the second)
+    return all;
 }
 } // namespace Core::ShadowOwn

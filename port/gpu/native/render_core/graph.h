@@ -11,7 +11,7 @@
 
 namespace render {
 
-enum class Stage : u8 { Index, Vertex, DepthTarget, Indirect, Pixel, ColorTarget, Compute };
+enum class Stage : u8 { Index, Vertex, DepthTarget, Indirect, Pixel, ColorTarget, Compute, Copy };
 const char* StageName(Stage s);
 struct Use {
     Key resource{};

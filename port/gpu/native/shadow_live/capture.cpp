@@ -13,6 +13,7 @@
 #include "native/native_vkb_aa.h"
 #include "native/native_vkb_objects.h"
 #include "geometry_live/capture.h"
+#include "scene_replay/lighting_programs.h"
 #include "scene_replay/recorder.h"
 #include "shadow_live/facts_text.h"
 #include "shadow_live/offline.h"
@@ -45,6 +46,7 @@ struct Shot {
 struct State {
     const u64 after = EnvU64("TLG_SCENE_CAPTURE_AFTER", 60), casters = EnvU64("TLG_SCENE_CAPTURE_CASTERS", 200), frames = EnvU64("TLG_SCENE_CAPTURE_FRAMES", 6), bursts = EnvU64("TLG_SCENE_CAPTURE_BURSTS", 3),
               gap = EnvU64("TLG_SCENE_CAPTURE_GAP", 90);
+    const bool loading = EnvU64("TLG_SCENE_CAPTURE_LOADING", 0) != 0; ///< the memory's first image is taken while the level loads, so the very first views of the scene can be had
     std::atomic<u64> views{0};
     u64 next{}, in_burst{}, burst{}, taken{}, populated{}; ///< the scene thread (NoteCull)
     bool started{};
@@ -60,7 +62,7 @@ State& S() {
 }
 void Done(State& s) { // (s.m)
     if (--s.open == 0 && s.over) {
-        Recorder::Instance().End({{"scene", "cave"}, {"category", "spotlight shadow, atlas slot 0, first uncached light"}, {"bursts", s.bursts}, {"frames_a_burst", s.frames}, {"gap", s.gap}});
+        Recorder::Instance().End({{"scene", "cave"}, {"category", "spotlight shadows: the scene's first light view, and the second as a further pass of the frame"}, {"bursts", s.bursts}, {"frames_a_burst", s.frames}, {"gap", s.gap}});
     }
 }
 void GiveUp(State& s, const std::shared_ptr<Shot>& shot, const std::string& why) {
@@ -102,7 +104,7 @@ void NoteCull(u64 scene) {
     }
     const u64 seen = s.views.fetch_add(1, std::memory_order_relaxed) + 1;
     Recorder& r = Recorder::Instance();
-    if (seen >= s.after && selected >= s.casters && ++s.populated >= 30) r.PrepareBase(); // (once the scene is there for a while: sooner, most of the memory would be kept twice)
+    if (seen >= s.after && (s.loading || (selected >= s.casters && ++s.populated >= 30))) r.PrepareBase(); // (once the scene is there for a while: sooner, most of the memory would be kept twice)
     if (s.burst >= s.bursts || !r.BaseReady()) return;
     if (!s.started) {
         if (selected < s.casters) return;
@@ -113,24 +115,40 @@ void NoteCull(u64 scene) {
     shot->view = view, shot->last = s.in_burst + 1 == s.frames;
     shot->facts.frame = s.taken + 1;
     shot->frame->line = {{"n", s.taken}, {"burst", s.burst}, {"light_view_number", seen}, {"scene", scene}, {"view", view}};
+    // the scene's second light view of the same frame (M2), the same way: one more pass of the frame, with its own facts, draws, buffers and picture
+    std::shared_ptr<Shot> second;
+    (void)Guarded([&] {
+        const u64 next = R<u64>(view);
+        if (next == 0 || (R<u8>(R<u64>(R<u64>(next + 0x198)) + 0x238) & 8) != 0) return;
+        second = std::make_shared<Shot>();
+        second->view = next, second->facts.frame = shot->facts.frame;
+        second->frame->line = {{"n", s.taken}, {"pass", "second_light"}, {"burst", s.burst}, {"scene", scene}, {"view", next}};
+    });
     ++s.taken;
     if (s.in_burst == 0) { // the skinning of the burst: the poses of its second frame and later are made from dispatches that are in the set
         static constexpr std::array<u64, 2> skinning{NativeSkinCpu::ShaderHash, NativeSkinCpu::ShaderHashWide};
         r.Tap(skinning);
+        // the light the frame is lit with (M3, L0; only with TLG_SCENE_CAPTURE_WHOLE=1): tile cull, the three deferred passes, occlusion, fog volume
+        static constexpr auto lighting = [] { std::array<u64, Core::SceneCapture::LightingPrograms.size() + 2> h{0x9c667237, 0x63375a84}; for (std::size_t i = 0; i < Core::SceneCapture::LightingPrograms.size(); ++i) h[i + 2] = Core::SceneCapture::LightingPrograms[i].hash; return h; }();
+        r.TapWhole(lighting);
     }
     {
         const std::scoped_lock lock{s.m};
-        ++s.open;
+        s.open += second != nullptr ? 2 : 1;
         if (++s.in_burst == s.frames) s.in_burst = 0, ++s.burst, s.next = seen + s.gap;
         s.over = s.burst >= s.bursts;
     }
-    replay::TracedMemory memory;
-    bool read = false;
-    {
-        const traced::Through through{memory};
-        read = Guarded([&] { traced::ReadAtCull(scene, view, shot->facts, shot->selection); });
-    }
-    r.KeepMoment(*shot->frame, "cull", memory);
+    const auto look = [&](Shot& x) {
+        replay::TracedMemory memory;
+        bool read = false;
+        {
+            const traced::Through through{memory};
+            read = Guarded([&] { traced::ReadAtCull(scene, x.view, x.facts, x.selection); });
+        }
+        r.KeepMoment(*x.frame, "cull", memory);
+        return read;
+    };
+    const bool read = look(*shot), read_second = second != nullptr && look(*second);
     if (s.taken % s.frames == 1 || s.frames == 1) {
         constexpr u64 Categories = 13; // (native_scene_cull.cpp: scene + 0x88 + 0x18 a category; 0 is the shot's own)
         for (u64 c = 1; c < Categories; ++c) {
@@ -147,14 +165,18 @@ void NoteCull(u64 scene) {
     }
     r.TakeMemory(*shot->frame); // (the scene is locked: the engine's objects stand still)
     Core::GeometryCapture::NoteCull(scene, shot->frame->line["n"], shot->frame->line["burst"]);
-    if (!read) return GiveUp(s, shot, "a read faulted at the cull");
-    std::vector<std::shared_ptr<Shot>> never;
-    {
-        const std::scoped_lock lock{s.m};
-        TakeOut(s.culled, never, [&](const Shot& x) { return x.view == view; });
-        s.culled.push_back(std::move(shot));
-    }
-    for (const auto& x : never) GiveUp(s, x, "its batches never came here");
+    const auto keep = [&](std::shared_ptr<Shot> x, bool whole) {
+        if (!whole) return GiveUp(s, x, "a read faulted at the cull");
+        std::vector<std::shared_ptr<Shot>> never;
+        {
+            const std::scoped_lock lock{s.m};
+            TakeOut(s.culled, never, [&](const Shot& y) { return y.view == x->view; });
+            s.culled.push_back(std::move(x));
+        }
+        for (const auto& y : never) GiveUp(s, y, "its batches never came here");
+    };
+    keep(std::move(shot), read);
+    if (second != nullptr) keep(std::move(second), read_second);
 }
 void NoteBatches(u64 view, u64 frame_view) {
     State& s = S();
@@ -289,7 +311,7 @@ void NoteSpot(u64 frame_view, u32 view_type, u64 pass_block, u64 dsv_view, const
     w.once_buffers.insert(w.once_buffers.end(), shot->others.begin(), shot->others.end());
     w.reference_view = dsv_view, w.all_textures = shot->last;
     if (const std::string why = r.Finish(shot->frame, std::move(w)); !why.empty()) return GiveUp(s, shot, why);
-    if (shot->last) r.Tap({});
+    if (shot->last) r.Tap({}), r.TapWhole({});
     const std::scoped_lock lock{s.m};
     Done(s);
 }

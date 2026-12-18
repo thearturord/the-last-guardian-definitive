@@ -2949,12 +2949,21 @@ u64 PS4_SYSV_ABI ShadowMasks(GuestHooks::MidContext* c) {
     std::memset(reinterpret_cast<void*>(sp + 0x860), 0, 0x10); // the clear color: zero, as the engine writes it right before
     Clear(rd, R<u64>(R<u64>(env_texture + 0x20) + 0x50), sp + 0x860);
     const u64 mask = R<u64>(env_texture + 0x20);
+    if (Core::GeometryCapture::On()) [[unlikely]] {
+        Core::Vkb::Graphics::FlushBatch();
+        Core::GeometryCapture::MaskBoundary(view, depth ? R<u64>(depth + 0x10) : 0, true);
+    }
     if (R<u8>(view + 0xa49) != 0) {
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64)>(Global(0x01c6eaa0))(rd, mask, depth, depth_view, view); // 5 arguments: r8 = the view (the engine loads it right before)
     }
     for (u32 i = 0; i < R<u32>(rd + 0x4400); ++i) {
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u32, u32)>(Global(0x01c6ed40))(rd, view, mask, depth, depth_view, R<u32>(rd + 0x43f0 + 4ull * i), 0);
         s11_spot_boxes.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (Core::GeometryCapture::On()) [[unlikely]] {
+        Core::Vkb::Graphics::FlushBatch();
+        const u64 target = R<u64>(mask + 0x50);
+        Core::GeometryCapture::MaskBoundary(view, target ? R<u64>(target + 0x10) : 0, false);
     }
     reinterpret_cast<void(PS4_SYSV_ABI*)(u64)>(Global(ProOff))(rd);
     {

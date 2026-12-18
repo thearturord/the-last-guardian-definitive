@@ -15,5 +15,6 @@ void NoteBatches(u64 view, u64 frame_view);
 /// The render thread, GBufferFirst: targets bound and velocity cleared; the depth passes done and the colour targets cleared; the main list drawn
 void BeforeDepth(u64 rd, u64 frame_view);
 void BeforeColour(u64 rd, u64 frame_view, u64 env_texture, bool velocity);
+void MaskBoundary(u64 view, u64 attachment, bool before);
 void After(u64 rd, u64 frame_view);
 } // namespace Core::GeometryCapture

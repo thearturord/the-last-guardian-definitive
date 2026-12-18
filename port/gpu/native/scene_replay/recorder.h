@@ -9,6 +9,7 @@
 #pragma once
 #include <functional>
 #include <memory>
+#include <optional>
 #include <nlohmann/json.hpp>
 #include "common/types.h"
 #include "render_gpu/host_buffer.h"
@@ -54,13 +55,23 @@ public:
     /// Puts the copies into the frame stream behind what is in it now; the frame is written when they are done
     std::string Finish(std::shared_ptr<Frame> f, Wanted wanted);
     /// Dispatches of these programs are kept from now on, inputs and results (dispatches.jsonl; tap.h), or no longer. A frame names the last one before its copies
-    void Tap(std::span<const u64> programs);
+    /// `most_read`: what they only read is left out where it is larger
+    void Tap(std::span<const u64> programs, u64 most_read = ~0ull);
+    /// The same for programs whose dispatches are kept with all it takes to run them again: images, samplers, push constants, the module, and what they write as it was
+    /// before. Stays until the next call. Only in a session with TLG_SCENE_CAPTURE_WHOLE=1 (the modules are kept as they are compiled, long before)
+    /// None: no longer from the first frame on that is not captured (FrameLit): what lights the last one comes behind its own passes
+    void TapWhole(std::span<const u64> programs);
+    /// The render thread, at the G-buffer of every frame, captured or not: what comes by from here to the next call lights this frame. `number`: the captured frame's "n"
+    void MaskBoundary(u64 view, u64 attachment, bool before);
+    void FrameLit(std::optional<u64> number);
     void GiveUp(std::shared_ptr<Frame> f, const std::string& why);
-    /// No more frames: shaders, totals, dataset.json. Waits for the frames on their way, on the recorder's thread
+    /// No more frames: shaders, totals, dataset.json. Waits for the frames on their way, on the recorder's thread, and for the last one's light (TapWhole)
     void End(json about);
 
 private:
-    friend TapCopy TapDispatch(u64, u32, u32, u32, bool, std::span<const TapBinding>, std::span<const vk::DescriptorBufferInfo>);
+    friend TapCopy TapDispatch(u64, u32, u32, u32, bool, std::span<const TapBinding>, std::span<const vk::DescriptorBufferInfo>, const TapRest*);
+    friend bool WantsWhole(u64);
+    friend std::string KeepModule(std::span<const u32>);
     Recorder();
     struct State;
     State* s_;

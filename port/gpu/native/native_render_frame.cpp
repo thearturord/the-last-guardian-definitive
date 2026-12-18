@@ -1161,7 +1161,8 @@ u64 PS4_SYSV_ABI ShadowAtlas(GuestHooks::MidContext* c) {
                     const u32 leaf_mode = SpotLeafMode();
                     u32 native_leaves = 0;
                     bool own_clear = false;
-                    if (slot == 0 && Core::NativeZPassGen::SpotClearOwnable()) { // milestone 3: the slot task owns the clear (and there is no decompress)
+                    const std::optional<u32> own_light = Core::ShadowOwn::Live() ? Core::ShadowOwn::LightOf(view) : std::nullopt; // (exp-shadow-scene: one of the light views ours knows)
+                    if ((slot == 0 || own_light) && Core::NativeZPassGen::SpotClearOwnable()) { // milestone 3: the slot task owns the clear (and there is no decompress)
                         const u64 id = R<u64>(dsv + 0x10);
                         if (Core::Vkb::ViewFormat(id) == vk::Format::eUndefined) {
                             Core::NativeDevice::NoteView(Core::NativeDevice::Kind::DepthStencilView, dsv, dsv + 0x40);
@@ -1193,7 +1194,7 @@ u64 PS4_SYSV_ABI ShadowAtlas(GuestHooks::MidContext* c) {
                     }
                     const bool own_taken = Core::ShadowOwn::On() && Core::ShadowOwn::Owns(view); // (exp-shadow-scene: the game has not prepared this view)
                     if (own_taken || R<u32>(view + 0x480) != 0) {
-                        const auto own_t0 = Core::ShadowOwn::On() && slot == 0 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                        const auto own_t0 = own_light ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                         Core::NativeZPassGen::C8SpotViewConstants(rd + 0x2910, R<u64>(rd + 0x2d8), view, 0, R<float>(data + 4)); // (C8 native leaves; else the engine's 0x01c90e20)
                         const u64 pass = sp + 0x240;
                         W<u64>(pass + 0x00, view + 0x478);
@@ -1219,8 +1220,8 @@ u64 PS4_SYSV_ABI ShadowAtlas(GuestHooks::MidContext* c) {
                             own_clear = false;
                         }
                         atlas_zpasses.fetch_add(1, std::memory_order_relaxed);
-                        if (Core::ShadowOwn::On() && slot == 0) {
-                            Core::ShadowOwn::NoteHandOver(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - own_t0).count()), own_taken);
+                        if (own_light) {
+                            Core::ShadowOwn::NoteHandOver(*own_light, static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - own_t0).count()), own_taken);
                         }
                     }
                     if (own_clear) { // (armed but the z-pass was not drawn: nothing consumed it; the clear is still owed to the slot: made here as before)

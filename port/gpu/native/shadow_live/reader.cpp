@@ -275,7 +275,7 @@ u32 ReadAtBatches(u64 frame_view, ViewFacts& v) {
     return torn;
 }
 void ReadAtPass(u64 pass_block, u32 view_type, ViewFacts& v) {
-    v.pass = view_type, v.slot = 0;
+    v.pass = view_type, v.slot = view_type - 1;
     v.second_reference = R<float>(pass_block + 0x1a0);
     for (const ObjectFact& o : v.objects) if (o.group != 0 && !v.groups.contains(o.group)) v.groups[o.group] = ReadGroup(o.group, view_type);
 }

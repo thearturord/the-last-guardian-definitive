@@ -88,6 +88,7 @@ struct Variant {
     Core::NativeDraw::UserLayout live;            ///< the user data of the current dispatch (the flat user data buffer only)
     bool has_flat{}, multi_binding{};
     bool async{}; ///< compiled for the async compute context
+    std::string tap_module; ///< (offline cave dataset: its name there)
     bool ok{};
     bool wide2{}; ///< C7e E1: patched InstanceCull (WideCull2Patch); dispatched WideGrid wide while Core::TestDelay::WideCull2()
     u32 grid_x{0}; ///< native replacement module (research section 13): the game's 1x1x1 dispatch runs as grid_x groups (0: as the game asks)
@@ -600,6 +601,7 @@ void Compile(u64 ctx, u64 shader, Variant& v) {
     }
     const vk::Device device = instance->GetDevice();
     v.module = VkbVulkan::CompileSPV(spv, device);
+    v.tap_module = Core::SceneCapture::KeepModule(spv);
     Core::Vkb::ShaderDump::Keep(v.async ? Core::Vkb::ShaderDump::Stage::AsyncCompute : Core::Vkb::ShaderDump::Stage::Compute, v.info->pgm_hash, spv, params.code); // note 89
     // our layout: the module's ABI (storage buffers, then images, then samplers; one push-descriptor set; the push data block)
     u32 index = 0;
@@ -1424,7 +1426,17 @@ bool Submit(const Decoded& d, Variant& v) {
             const bool known = i < guest_of.size();
             bindings.push_back({known ? guest_of[i].first : 0, i < v.info->buffers.size() ? push.buf_offsets[i] : 0u, i < v.info->buffers.size() && v.info->buffers[i].is_written});
         }
-        if (tap = Core::SceneCapture::TapDispatch(v.info->pgm_hash, x, y, z, v.async, bindings, buffer_infos); tap) {
+        Core::SceneCapture::TapRest rest;
+        std::vector<Core::SceneCapture::TapImage> tap_images;
+        std::vector<std::string> tap_samplers;
+        const bool whole = Core::SceneCapture::WantsWhole(v.info->pgm_hash);
+        if (whole) {
+            for (u32 i = 0; i < v.images.size(); ++i) tap_images.push_back({Rd<u64>(ObjectOf(d, v, d.images, i, v.images[i]), 0x10), static_cast<u32>(v.image_types[i]), v.info->images[i].is_written});
+            for (const auto& s : sampler_infos) tap_samplers.push_back(Core::SceneCapture::SamplerJson(s.sampler));
+            rest = {.images = tap_images, .samplers = tap_samplers, .push = {reinterpret_cast<const u8*>(&push), sizeof push}, .push_offsets_at = offsetof(VkbShader::PushData, buf_offsets),
+                    .push_offsets = static_cast<u32>(sizeof push.buf_offsets), .module = v.tap_module, .subgroup = instance->IsSubgroupSize64Supported() ? 64u : 0u, .args = args_buffer, .args_at = args_offset};
+        }
+        if (tap = Core::SceneCapture::TapDispatch(v.info->pgm_hash, x, y, z, v.async, bindings, buffer_infos, whole ? &rest : nullptr); tap) {
             Stream::NoPrerecordNext();
         }
     }
@@ -1437,7 +1449,7 @@ bool Submit(const Decoded& d, Variant& v) {
             }
         }
     }
-    Stream::DeferDeclared(Stream::Work::Dispatch, std::move(declared), [tap = std::move(tap.copy), aa_jitter, aa_cut, fg_camera = std::move(fg_camera), dump_views = std::move(dump_views), dump_buffers, uses = std::move(uses), gds_inits = std::move(gds_inits), buffer_infos = std::move(buffer_infos), image_infos = std::move(image_infos),
+    Stream::DeferDeclared(Stream::Work::Dispatch, std::move(declared), [tap_before = std::move(tap.before), tap = std::move(tap.copy), aa_jitter, aa_cut, fg_camera = std::move(fg_camera), dump_views = std::move(dump_views), dump_buffers, uses = std::move(uses), gds_inits = std::move(gds_inits), buffer_infos = std::move(buffer_infos), image_infos = std::move(image_infos),
                                            sampler_infos = std::move(sampler_infos), image_types = std::move(image_types), pipeline = v.pipeline, layout = v.pipeline_layout, push,
                                            args_buffer, args_offset, x, y, z, sid = Rd<u64>(shader, 0x10), hash = v.info->pgm_hash,
                                            stageable = std::move(stageable), lantern, job_async = v.async, inputs = std::move(inputs)](vk::CommandBuffer cmd) mutable {
@@ -1459,6 +1471,9 @@ bool Submit(const Decoded& d, Variant& v) {
             Stream::Hazard(cmd, std::span<const Stream::Use>{uses.data(), uses.size()}, only_a_dispatch ? Stream::Agent::Compute : Stream::Agent::Current);
             Stream::SetJobAsync(false);
             Stream::SetLanternFootprint(nullptr);
+        }
+        if (tap_before) [[unlikely]] {
+            tap_before(cmd, buffer_infos);
         }
         cmd.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
         for (u32 i = 0; i < buffer_infos.size() && i < stageable.size(); ++i) {

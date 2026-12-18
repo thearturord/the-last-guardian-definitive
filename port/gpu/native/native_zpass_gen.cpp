@@ -37,6 +37,7 @@
 #endif
 #include <windows.h>
 #endif
+#include "wetness/live.h"
 #include "native/native_shadow_census.h"
 #include "native/shadow_live/capture.h"
 #include "native/scene_replay/draw_tap.h"
@@ -10674,6 +10675,8 @@ void GenerateWet(Target& t, const WetPlan& p, C8SkRun* c8 = nullptr) {
     const u64 water = R<u64>(F + 0x31ed0);
     if (water != 0 && R<s32>(water + 0x48) != 0 && system_count != 0) {
         const u64 def = R<u64>(R<u64>(G + 0x38) + 0x20);
+        // exp-shadow-scene, default off: no force in the list can act: its dispatches would write what they read (wetness/rule.h). The list is the one the upload is made from
+        const bool idle = live && Core::Vkb::Wet::Idle(R<u64>(water + 0x50), R<u32>(water + 0x48));
         bool any = false;
         for (u32 i = 0; i < system_count; ++i) {
             const u64 s = R<u64>(systems + u64{i} * 8);
@@ -10724,7 +10727,9 @@ void GenerateWet(Target& t, const WetPlan& p, C8SkRun* c8 = nullptr) {
                     wet_system = s;
                     wet_water = water;
                     wet_block = s + 0x130;
-                    dispatch((static_cast<u32>(amount) + 0xffu) >> 8, WetSiteForce);
+                    if (const u32 groups = (static_cast<u32>(amount) + 0xffu) >> 8; !live || !Core::Vkb::Wet::LeaveOut(idle, groups)) {
+                        dispatch(groups, WetSiteForce);
+                    }
                 }
                 if (live) {
                     reinterpret_cast<std::atomic<s32>*>(s + 0x250)->fetch_sub(1, std::memory_order_acq_rel);
@@ -13522,6 +13527,7 @@ struct ParTask {
     bool view_oc_verify_frame{false}; ///< the check was forced by a C8v downstream / final-image frame (Meta.view carries 0x40000 then)
     Core::C8::Verify::SpotDecision view_verify{}; ///< C8v (revision after sv4ds): decided at the kick (want, control, keep_legacy, the snapshot reservation)
     bool own_taken{false};  ///< exp-shadow-scene: the game has not prepared the view: nothing of it is copied, only ours can draw it
+    u32 own_light{};                   ///< exp-shadow-scene: which of the scene's light views (own_shadow)
     Core::ShadowOwn::PassIn own_in{}; ///< what ours takes from the pass then
     u64 own_seq{0};         ///< its number in check mode (the downstream check joins on it)
     bool own_shadow{false}; ///< exp-shadow-scene S7 (TLG_SHADOW_OWN): the shadow scene draws this pass; with view_verify.want the game's pass first (check mode)
@@ -15890,7 +15896,7 @@ void ParWork(ParTask& task, u32 index) {
     if (own_dsv != 0) {
         namespace O = Core::Vkb::Stream::Outcheck;
         const std::array<O::Target, 1> targets = {O::Target{.view_id = own_dsv, .depth = true}};
-        O::Meta meta{.frame = Core::DebugServer::PresentCount(), .view = 0x60000u, .seq = task.own_seq, .control = own_control}; // (the key native_c8_verify joins on: slot 0)
+        O::Meta meta{.frame = Core::DebugServer::PresentCount(), .view = 0x60000u | task.own_light, .seq = task.own_seq, .control = own_control}; // (0x60000: the key native_c8_verify joins on, the first light)
         const char* why = nullptr;
         own_check = O::Begin(std::span<const O::Target>{targets.data(), targets.size()}, meta, why);
         if (own_check == nullptr || !Core::C8::Verify::AttachToCheck(task.view_verify, own_check)) {
@@ -17204,15 +17210,30 @@ bool ParKick(u64 rd, u64 desc, u32 view) {
         task.view_oc_keep_legacy = view_task.view_oc_keep_legacy;
         task.view_verify = view_task.view_verify;
     }
-    if (view == 1 && Core::ShadowOwn::Live() && !view_taken && task.c8_mode == 0) { // exp-shadow-scene S7: atlas slot 0, uncached, no border step
+    std::optional<u32> own_light; // exp-shadow-scene: the light view ours knows this one as (its place in the scene's chain; the atlas slot may be any)
+    if (Core::ShadowOwn::Live() && !view_taken && task.c8_mode == 0) {
+        struct A { u64 desc, frame_view; } a{desc, 0};
+        if (NativeDraw::GuardedCall([](void* p) { auto* a = static_cast<A*>(p); a->frame_view = R<u64>(a->desc + 0x28); }, &a)) {
+            own_light = Core::ShadowOwn::LightOf(a.frame_view);
+        }
+        if (!own_light && view == 1) {
+            own_light = 0; // (slot 0 and nobody published it: the attempt is made and its refusal counted)
+        }
+    }
+    if (own_light) { // exp-shadow-scene S7: uncached, no border step
         float scale = 0.0f;
         u32 cache_bits = 0;
-        const u32 own_kind = C8SpotKind(desc, view, &scale, &cache_bits);
-        task.own_shadow = (own_kind & 3) == 0 && cache_bits == 0 && scale <= 1.0f;
+        (void)C8SpotKind(desc, view, &scale, &cache_bits);
+        task.own_shadow = cache_bits == 0 && scale <= 1.0f;
+        task.own_light = *own_light;
         if (task.own_shadow && Core::ShadowOwn::CheckOn()) {
-            static std::atomic<u64> seq{0};
-            task.own_seq = seq.fetch_add(1, std::memory_order_relaxed);
-            task.view_verify = Core::C8::Verify::KickDecide(0, task.own_seq, OwnShadowSlotView(task));
+            static std::array<std::atomic<u64>, Core::ShadowOwn::MostLights> seq{};
+            task.own_seq = seq[*own_light].fetch_add(1, std::memory_order_relaxed);
+            if (*own_light == 0) {
+                task.view_verify = Core::C8::Verify::KickDecide(0, task.own_seq, OwnShadowSlotView(task));
+            } else if (Core::C8::Verify::WantSlot(0)) { // (the same frames: the slot's raw comparison alone, /stats outcheck view 0x60000 + light; the light mask's dual run knows the first light only)
+                task.view_verify.want = true, task.view_verify.control = Core::C8::Verify::SpotControlFor(0);
+            }
         }
     }
     if (t_spot_clear.pending) { // milestone 3: the clear goes with the task (the worker makes it first, in this placeholder)

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // headless: a Vulkan device without a window for the offline tools and tests, with what the native passes need, and the validation layer when it is asked for.
 #pragma once
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -57,18 +58,23 @@ struct Device {
         std::vector<const char*> ext{VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME};
         if (materials) {
             for (const char* e : {VK_EXT_ROBUSTNESS_2_EXTENSION_NAME, VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME}) ext.push_back(e);
-            for (const auto& x : Vk(gpu.enumerateDeviceExtensionProperties())) if (std::strcmp(x.extensionName, VK_AMD_SHADER_EXPLICIT_VERTEX_PARAMETER_EXTENSION_NAME) == 0) ext.push_back(VK_AMD_SHADER_EXPLICIT_VERTEX_PARAMETER_EXTENSION_NAME);
+            for (const auto& x : Vk(gpu.enumerateDeviceExtensionProperties())) for (const char* e : {VK_AMD_SHADER_EXPLICIT_VERTEX_PARAMETER_EXTENSION_NAME, VK_AMD_SHADER_IMAGE_LOAD_STORE_LOD_EXTENSION_NAME, VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME}) if (std::strcmp(x.extensionName, e) == 0) ext.push_back(e);
         }
         const vk::PhysicalDeviceFeatures has = gpu.getFeatures();
         vk::PhysicalDeviceRobustness2FeaturesEXT robust{.robustBufferAccess2 = true, .robustImageAccess2 = true, .nullDescriptor = true};
         vk::PhysicalDeviceProvokingVertexFeaturesEXT provoking{.pNext = &robust, .provokingVertexLast = true};
         vk::PhysicalDeviceDepthClipControlFeaturesEXT control{.pNext = &provoking, .depthClipControl = true};
-        vk::PhysicalDeviceVulkan12Features v12{.pNext = &control, .storageBuffer8BitAccess = true, .shaderInt8 = true};
+        // (the game's programs that share memory within a group: tile cull, occlusion)
+        const bool shared = std::any_of(ext.begin(), ext.end(), [](const char* e) { return std::strcmp(e, VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME) == 0; });
+        vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR groups{.pNext = &control, .workgroupMemoryExplicitLayout = true, .workgroupMemoryExplicitLayoutScalarBlockLayout = true, .workgroupMemoryExplicitLayout8BitAccess = true, .workgroupMemoryExplicitLayout16BitAccess = true};
+        vk::PhysicalDeviceVulkan12Features v12{.pNext = shared ? static_cast<void*>(&groups) : &control, .storageBuffer8BitAccess = true, .shaderInt8 = true};
         vk::PhysicalDeviceDepthClipEnableFeaturesEXT clip{.pNext = materials ? &v12 : nullptr, .depthClipEnable = true};
         vk::PhysicalDeviceVulkan13Features v13{.pNext = &clip, .shaderDemoteToHelperInvocation = true, .subgroupSizeControl = materials, .synchronization2 = true, .dynamicRendering = true, .maintenance4 = materials};
         vk::PhysicalDeviceVulkan11Features v11{.pNext = &v13, .storageBuffer16BitAccess = materials, .shaderDrawParameters = true};
         vk::PhysicalDeviceFeatures2 features{.pNext = &v11, .features = {.sampleRateShading = true, .depthClamp = true, .samplerAnisotropy = has.samplerAnisotropy, .textureCompressionBC = has.textureCompressionBC}};
         if (materials) features.features.robustBufferAccess = features.features.independentBlend = features.features.shaderInt64 = features.features.shaderInt16 = true;
+        if (materials) features.features.shaderStorageImageReadWithoutFormat = has.shaderStorageImageReadWithoutFormat, features.features.shaderStorageImageWriteWithoutFormat = has.shaderStorageImageWriteWithoutFormat,
+                       features.features.shaderStorageImageExtendedFormats = has.shaderStorageImageExtendedFormats, features.features.shaderImageGatherExtended = has.shaderImageGatherExtended;
         device = Vk(gpu.createDevice({.pNext = &features, .queueCreateInfoCount = 1, .pQueueCreateInfos = &q, .enabledExtensionCount = static_cast<std::uint32_t>(ext.size()), .ppEnabledExtensionNames = ext.data()}));
         VULKAN_HPP_DEFAULT_DISPATCHER.init(device);
         queue = device.getQueue(0, 0), pool = Vk(device.createCommandPool({.queueFamilyIndex = 0}));
@@ -77,6 +83,14 @@ struct Device {
         VmaAllocatorCreateInfo ai{};
         ai.physicalDevice = gpu, ai.device = device, ai.instance = instance, ai.vulkanApiVersion = VK_API_VERSION_1_3, ai.pVulkanFunctions = &fn;
         if (vmaCreateAllocator(&ai, &vma) != VK_SUCCESS) std::exit(1);
+    }
+    /// Records only. The validation layer judges what is in one command buffer while it is recorded: for commands that are wrong on purpose, which no device should be given
+    void Rehearse(const std::function<void(vk::CommandBuffer)>& record) {
+        const auto cb = Vk(device.allocateCommandBuffers({.commandPool = pool, .level = vk::CommandBufferLevel::ePrimary, .commandBufferCount = 1}))[0];
+        Vk(cb.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit}));
+        record(cb);
+        Vk(cb.end());
+        device.freeCommandBuffers(pool, cb);
     }
     /// Records, submits and waits
     void Run(const std::function<void(vk::CommandBuffer)>& record) {

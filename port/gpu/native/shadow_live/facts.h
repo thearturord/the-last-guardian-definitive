@@ -76,7 +76,7 @@ struct ObjectFact {
 };
 struct ViewFacts {
     u64 frame{1};
-    u32 slot{};                      ///< the atlas slot drawn (the planner takes 0 only)
+    u32 slot{};                      ///< the atlas slot drawn
     u32 pass{1};                     ///< the light pass the engine culls the groups for (the light's place in the chain + 1)
     bool cached{};
     Vec3 eye{};

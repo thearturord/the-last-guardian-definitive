@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "native/shadps4/video_core/renderer_vulkan/vk_common.h"
 #include "scene_replay/recorder.h"
+#include <bit>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -8,6 +9,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -62,6 +64,15 @@ struct Tapped {
     bool async{};
     std::vector<TapBinding> bindings;
     std::vector<std::pair<u64, u64>> at; ///< place in the host buffer, bytes
+    // a whole one
+    struct Image { TapImage ask; TextureCopy before, after; };
+    bool whole{};
+    std::vector<Image> images;
+    std::vector<std::pair<u64, u64>> written_before; ///< the written buffers', as `at`
+    json rest;
+    vk::Buffer args;
+    u64 args_at{}, args_to{};
+    std::string missing; ///< what a replay would lack
 };
 struct Flight {
     std::shared_ptr<Frame> frame;     ///< a frame's copies ...
@@ -102,6 +113,40 @@ bool Layout(TextureCopy& t, u64& used, bool depth, bool stencil = false) {
     }
     t.bytes = used - t.at;
     return true;
+}
+/// Every part of a view: mips, layers, slices, depth and stencil. Empty: done; else why not
+std::string LayoutWhole(TextureCopy& t, u64& used) {
+    const auto& v = t.image;
+    if (!v.image || v.samples != 1) return "several samples";
+    const bool volume = v.type == vk::ImageType::e3D;
+    const auto extent = v.is_depth ? std::array<u8, 3>{1, 1, 1} : vk::blockExtent(v.format);
+    t.at = used = (used + 63) & ~u64{63};
+    const auto part = [&](vk::ImageAspectFlagBits aspect, u64 block) {
+        for (u32 l = 0; l < (volume ? 1u : v.range.layerCount); ++l) {
+            for (u32 m = 0; m < v.range.levelCount; ++m) {
+                const u32 w = std::max(v.width >> m, 1u), h = std::max(v.height >> m, 1u), d = volume ? std::max(v.depth >> m, 1u) : 1u;
+                t.regions.push_back({.bufferOffset = used, .imageSubresource = {aspect, v.range.baseMipLevel + m, volume ? 0u : v.range.baseArrayLayer + l, 1}, .imageExtent = {w, h, d}});
+                used = (used + u64{(w + extent[0] - 1) / extent[0]} * ((h + extent[1] - 1) / extent[1]) * d * block + 15) & ~u64{15};
+            }
+        }
+    };
+    if (v.is_depth) {
+        const bool known = v.format == vk::Format::eD32Sfloat || v.format == vk::Format::eD32SfloatS8Uint || v.format == vk::Format::eD16Unorm || v.format == vk::Format::eD16UnormS8Uint;
+        if (!known) return "a depth format with no plain copy";
+        part(vk::ImageAspectFlagBits::eDepth, v.format == vk::Format::eD16Unorm || v.format == vk::Format::eD16UnormS8Uint ? 2 : 4);
+        if (v.has_stencil) part(vk::ImageAspectFlagBits::eStencil, 1);
+    } else {
+        const u64 block = vk::blockSize(v.format);
+        if (block == 0 || block > 16 || !std::has_single_bit(block)) return "a format with no plain copy";
+        part(vk::ImageAspectFlagBits::eColor, block);
+    }
+    t.bytes = used - t.at;
+    return {};
+}
+/// In front of a copy within a job: all writes so far are visible to it
+void Before(vk::CommandBuffer cmd) {
+    const vk::MemoryBarrier2 b{.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands, .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite, .dstStageMask = vk::PipelineStageFlagBits2::eTransfer, .dstAccessMask = vk::AccessFlagBits2::eTransferRead};
+    cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &b});
 }
 /// The host may read, and whatever writes next waits for our reads (the stream's own tracking does not know them)
 void Behind(vk::CommandBuffer cmd) {
@@ -164,6 +209,15 @@ json FormatFacts(const TextureCopy& t) {
     return {{"format", static_cast<u32>(v.format)}, {"view_format", static_cast<u32>(v.view_format)}, {"channels", {static_cast<u32>(c.r), static_cast<u32>(c.g), static_cast<u32>(c.b), static_cast<u32>(c.a)}},
             {"size", {v.width, v.height, v.range.levelCount, v.range.layerCount}}, {"parts", regions}};
 }
+json WholeFacts(const TextureCopy& t) { // (parts: offset, aspect, mip and layer within the view, size)
+    json j = FormatFacts(t), parts = json::array();
+    const auto& v = t.image;
+    for (const auto& r : t.regions) parts.push_back({r.bufferOffset - t.at, static_cast<u32>(static_cast<VkImageAspectFlags>(r.imageSubresource.aspectMask)), r.imageSubresource.mipLevel - v.range.baseMipLevel,
+                                                     v.type == vk::ImageType::e3D ? 0u : r.imageSubresource.baseArrayLayer - v.range.baseArrayLayer, r.imageExtent.width, r.imageExtent.height, r.imageExtent.depth});
+    j["parts"] = std::move(parts), j["dimensions"] = static_cast<u32>(v.type), j["depth"] = v.type == vk::ImageType::e3D ? v.depth : 1u;
+    j["aspect"] = static_cast<u32>(static_cast<VkImageAspectFlags>(v.range.aspectMask)), j["texture"] = v.texture_id;
+    return j;
+}
 } // namespace
 
 struct Recorder::State {
@@ -182,6 +236,13 @@ struct Recorder::State {
     json base_facts;
     std::FILE* dispatches{};
     std::vector<u64> tapped;             ///< (m) programs
+    u64 tap_most_read{~0ull};            ///< (m)
+    std::vector<u64> tapped_whole;       ///< (m) programs
+    u64 whole{}, whole_missing{};        ///< (m)
+    std::map<u64, u64> came;             ///< (m) every program ever asked for whole -> its dispatches that came by meanwhile, kept or not
+    struct Lit { std::optional<u64> number; bool seen_to_the_end{}; std::map<u64, u64> came; std::shared_ptr<Frame> mask; };
+    std::vector<Lit> lit;                ///< (m) the same frame by frame (FrameLit); what came by in front of the first or between two bursts is in `came` only
+    bool in_frame{}, no_more_whole{}, end_wanted{}; ///< (m) the last of `lit` is the current frame; TapWhole({}) was called; End was, and waits for that frame
     std::atomic<u64> tap_bytes{0};       ///< in copies on their way
     u64 taps{}, taps_left{};             ///< (m)
     void Fly(std::shared_ptr<Flight> f); ///< (m)
@@ -210,8 +271,9 @@ Recorder::Recorder() : s_(new State) {
         struct Copy { u64 address, bytes; u8* to; } c{address, bytes, to};
         return NativeDraw::GuardedCall([](void* p) { const auto& x = *static_cast<Copy*>(p); std::memcpy(x.to, reinterpret_cast<const void*>(x.address), x.bytes); }, &c);
     };
-    Core::Vkb::TrackContents(); // (stamps: else every resource looks unchanged for ever)
-    s_->folder = std::getenv("TLG_SCENE_CAPTURE");
+    if (On()) Core::Vkb::TrackContents(); // (stamps: else every resource looks unchanged for ever)
+    const char* const folder = std::getenv(On() ? "TLG_SCENE_CAPTURE" : "TLG_WET_CENSUS"); // (without frames: the census of the wetness pass, wetness/live.h)
+    s_->folder = folder != nullptr ? folder : "";
     std::error_code ignored;
     std::filesystem::create_directories(s_->folder, ignored);
     if (!s_->pieces.Open(s_->folder + "/pieces", 4)) s_->base_facts["failed"] = "the piece file could not be made (a capture is there already?)";
@@ -338,21 +400,123 @@ void Recorder::State::Fly(std::shared_ptr<Flight> f) {
     wake.notify_one();
 }
 std::atomic<bool> g_tapping{false};
-void Recorder::Tap(std::span<const u64> programs) {
+void Recorder::Tap(std::span<const u64> programs, u64 most_read) {
     const std::scoped_lock lock{s_->m};
+    s_->tap_most_read = most_read;
     s_->tapped.assign(programs.begin(), programs.end());
-    g_tapping.store(!programs.empty() && s_->frames != nullptr && !s_->ending, std::memory_order_release);
+    g_tapping.store(!(s_->tapped.empty() && s_->tapped_whole.empty()) && s_->frames != nullptr && !s_->ending, std::memory_order_release);
 }
-TapCopy TapDispatch(u64 hash, u32 x, u32 y, u32 z, bool async, std::span<const TapBinding> bindings, std::span<const vk::DescriptorBufferInfo> infos) {
+bool WholeOn() {
+    static const bool on = [] { const char* e = std::getenv("TLG_SCENE_CAPTURE_WHOLE"); return On() && e != nullptr && e[0] == '1'; }();
+    return on;
+}
+void Recorder::TapWhole(std::span<const u64> programs) {
+    if (!WholeOn()) return;
+    const std::scoped_lock lock{s_->m};
+    s_->no_more_whole = programs.empty(); // (FrameLit ends it)
+    if (programs.empty()) return;
+    s_->tapped_whole.assign(programs.begin(), programs.end());
+    for (const u64 p : programs) s_->came.try_emplace(p);
+    g_tapping.store(!(s_->tapped.empty() && s_->tapped_whole.empty()) && s_->frames != nullptr && !s_->ending, std::memory_order_release);
+}
+// Pair both S11 snapshots with the active camera frame. The writer drains
+// the ordered copies before Close serializes the frame index.
+void Recorder::MaskBoundary(u64 view, u64 attachment, bool before) {
+    if (!WholeOn()) return;
+    std::shared_ptr<Frame> shot;
+    {
+        const std::scoped_lock lock{s_->m};
+        if (!s_->in_frame || s_->ending || !s_->lit.back().number) return;
+        auto& current = s_->lit.back();
+        if (!current.mask) {
+            current.mask = std::make_shared<Frame>();
+            current.mask->line = {{"n", *current.number}, {"view", view}};
+        }
+        shot = current.mask;
+        const char* key = before ? "depth_view" : "mask_view";
+        if (!attachment || shot->line.contains(key) || shot->line["view"] != view ||
+            (!before && !shot->line.contains("depth_view"))) {
+            shot->line["error"] = "missing, duplicate or unpaired S11";
+            return;
+        }
+        shot->line[key] = attachment;
+    }
+    const std::array<u64, 1> targets{attachment};
+    const auto why = Snapshot(shot, before ? "depth" : "mask", targets);
+    if (!why.empty()) shot->line["error"] = why;
+}
+void Recorder::FrameLit(std::optional<u64> number) {
+    if (!WholeOn()) return;
+    const std::scoped_lock lock{s_->m};
+    State& s = *s_;
+    if (s.in_frame && !s.ending) s.lit.back().seen_to_the_end = true;
+    s.in_frame = false;
+    if (s.tapped_whole.empty() || s.ending) return;
+    if (s.no_more_whole && !number) {
+        s.tapped_whole.clear(), s.no_more_whole = false;
+        g_tapping.store(!s.tapped.empty() && s.frames != nullptr, std::memory_order_release);
+        if (s.end_wanted) s.ending = true, g_tapping.store(false, std::memory_order_release), s.wake.notify_one();
+        return;
+    }
+    s.lit.push_back({.number = number}), s.in_frame = true;
+}
+bool WantsWhole(u64 hash) {
+    if (!WholeOn()) return false;
     Recorder::State& s = *Recorder::Instance().s_;
     const std::scoped_lock lock{s.m};
-    if (s.ending || std::find(s.tapped.begin(), s.tapped.end(), hash) == s.tapped.end()) return {};
+    return std::find(s.tapped_whole.begin(), s.tapped_whole.end(), hash) != s.tapped_whole.end();
+}
+std::string KeepModule(std::span<const u32> spv) {
+    if (!WholeOn()) return {};
+    Recorder::State& s = *Recorder::Instance().s_;
+    const std::scoped_lock lock{s.m}; // (End sets `ending` under it, and the file closes after that)
+    return s.ending || s.frames == nullptr ? std::string{} : s.pieces.Put(std::span<const u8>{reinterpret_cast<const u8*>(spv.data()), spv.size_bytes()}).Text();
+}
+TapCopy TapDispatch(u64 hash, u32 x, u32 y, u32 z, bool async, std::span<const TapBinding> bindings, std::span<const vk::DescriptorBufferInfo> infos, const TapRest* rest) {
+    Recorder::State& s = *Recorder::Instance().s_;
+    const std::scoped_lock lock{s.m};
+    if (s.ending || (rest == nullptr && std::find(s.tapped.begin(), s.tapped.end(), hash) == s.tapped.end())) return {};
+    if (rest != nullptr) { // (before anything can go wrong with it)
+        ++s.came[hash];
+        if (s.in_frame) ++s.lit.back().came[hash];
+    }
     auto f = std::make_shared<Flight>();
-    f->dispatch = std::make_unique<Tapped>(Tapped{hash, x, y, z, async, {bindings.begin(), bindings.end()}, {}});
+    f->dispatch = std::make_unique<Tapped>();
+    Tapped& t = *f->dispatch;
+    t.hash = hash, t.x = x, t.y = y, t.z = z, t.async = async, t.bindings.assign(bindings.begin(), bindings.end()), t.whole = rest != nullptr;
+    const auto lack = [&](const std::string& what) { t.missing += (t.missing.empty() ? "" : "; ") + what; };
     u64 used = 0;
     for (std::size_t i = 0; i < infos.size(); ++i) {
-        const u64 skip = i < bindings.size() ? bindings[i].offset : 0, n = infos[i].range != VK_WHOLE_SIZE && infos[i].range > skip ? infos[i].range - skip : 0;
+        const u64 skip = i < bindings.size() ? bindings[i].offset : 0;
+        u64 n = infos[i].range != VK_WHOLE_SIZE && infos[i].range > skip ? infos[i].range - skip : 0;
+        if (rest == nullptr && n > s.tap_most_read && !(i < bindings.size() && bindings[i].written)) n = 0;
+        if (rest != nullptr && (infos[i].range == VK_WHOLE_SIZE || n > (64u << 20))) n = 0, lack(fmt::format("buffer {} is too large or without a size", i));
         f->dispatch->at.emplace_back(used, n & ~u64{3}), used += (n + 63) & ~u64{63};
+        const bool before = rest != nullptr && i < bindings.size() && bindings[i].written;
+        t.written_before.emplace_back(used, before ? n & ~u64{3} : 0);
+        if (before) used += (n + 63) & ~u64{63};
+    }
+    if (rest != nullptr) {
+        for (std::size_t i = 0; i < rest->images.size(); ++i) {
+            Tapped::Image& x = t.images.emplace_back();
+            x.ask = rest->images[i], x.before.view = x.after.view = x.ask.view;
+            if (!Core::Vkb::ViewImageFor(x.ask.view, x.before.image)) { lack(fmt::format("image {} is not there", i)); continue; }
+            x.after.image = x.before.image;
+            std::string why = LayoutWhole(x.before, used);
+            if (why.empty() && x.ask.written) why = LayoutWhole(x.after, used);
+            if (!why.empty()) x.before.regions.clear(), x.after.regions.clear(), lack(fmt::format("image {}: {}", i, why));
+        }
+        json samplers = json::array();
+        for (std::size_t i = 0; i < rest->samplers.size(); ++i) {
+            samplers.push_back(json::parse(rest->samplers[i], nullptr, false));
+            if (!samplers.back().is_array()) samplers.back() = nullptr, lack(fmt::format("sampler {}", i));
+        }
+        if (rest->module.empty()) lack("the program");
+        t.args = rest->args, t.args_at = rest->args_at, t.args_to = used = (used + 63) & ~u64{63};
+        used += 64;
+        t.rest = {{"samplers", std::move(samplers)}, {"push", std::vector<u32>(rest->push.begin(), rest->push.end())}, {"push_offsets", {rest->push_offsets_at, rest->push_offsets}}, {"module", rest->module},
+                  {"subgroup", rest->subgroup}, {"frame", s.in_frame ? json(s.lit.size() - 1) : json()}, {"indirect", static_cast<bool>(rest->args)}};
+        ++s.whole, s.whole_missing += !t.missing.empty();
     }
     if (used == 0 || s.tap_bytes.load(std::memory_order_relaxed) + used > (u64{1536} << 20) || !f->host.Make(Core::Vkb::Device::Instance().GetAllocator(), used, render::gpu::HostBuffer::For::Reading)) {
         ++s.taps_left;
@@ -360,13 +524,24 @@ TapCopy TapDispatch(u64 hash, u32 x, u32 y, u32 z, bool async, std::span<const T
     }
     s.tap_bytes.fetch_add(used, std::memory_order_relaxed), ++s.taps;
     s.Fly(f);
-    return {[f](vk::CommandBuffer cmd, std::span<const vk::DescriptorBufferInfo> now) {
-        const vk::MemoryBarrier2 before{.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands, .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite, .dstStageMask = vk::PipelineStageFlagBits2::eTransfer, .dstAccessMask = vk::AccessFlagBits2::eTransferRead};
-        cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &before});
+    std::function<void(vk::CommandBuffer, std::span<const vk::DescriptorBufferInfo>)> before;
+    if (rest != nullptr) before = [f](vk::CommandBuffer cmd, std::span<const vk::DescriptorBufferInfo> now) {
+        const Tapped& t = *f->dispatch;
+        Before(cmd);
+        for (std::size_t i = 0; i < now.size() && i < t.written_before.size(); ++i) {
+            if (const auto [at, bytes] = t.written_before[i]; bytes != 0) cmd.copyBuffer(now[i].buffer, f->host.Handle(), vk::BufferCopy{.srcOffset = now[i].offset + t.bindings[i].offset, .dstOffset = at, .size = bytes});
+        }
+        for (const auto& x : t.images) if (!x.before.regions.empty()) cmd.copyImageToBuffer(x.before.image.image, vk::ImageLayout::eGeneral, f->host.Handle(), x.before.regions);
+        if (t.args) cmd.copyBuffer(t.args, f->host.Handle(), vk::BufferCopy{.srcOffset = t.args_at, .dstOffset = t.args_to, .size = 12});
+        Behind(cmd);
+    };
+    return {std::move(before), [f](vk::CommandBuffer cmd, std::span<const vk::DescriptorBufferInfo> now) {
+        Before(cmd);
         for (std::size_t i = 0; i < now.size() && i < f->dispatch->at.size(); ++i) {
             const auto [at, bytes] = f->dispatch->at[i];
             if (bytes != 0) cmd.copyBuffer(now[i].buffer, f->host.Handle(), vk::BufferCopy{.srcOffset = now[i].offset + (i < f->dispatch->bindings.size() ? f->dispatch->bindings[i].offset : 0), .dstOffset = at, .size = bytes});
         }
+        for (const auto& x : f->dispatch->images) if (!x.after.regions.empty()) cmd.copyImageToBuffer(x.after.image.image, vk::ImageLayout::eGeneral, f->host.Handle(), x.after.regions);
         Behind(cmd);
         f->value.store(VStream::RecordingValue(), std::memory_order_release);
         f->recorded.store(true, std::memory_order_release);
@@ -384,15 +559,33 @@ void Recorder::State::WriteDispatch(Flight& f) {
         const TapBinding b = i < d.bindings.size() ? d.bindings[i] : TapBinding{};
         bindings.push_back({b.address, bytes, b.written, bytes != 0 ? pieces.Put(std::span<const u8>{f.host.As<const u8>() + at, bytes}).Text() : ""});
     }
-    const std::string t = json{{"order", f.order.load()}, {"program", fmt::format("{:016x}", d.hash)}, {"groups", {d.x, d.y, d.z}}, {"async", d.async}, {"bindings", std::move(bindings)}}.dump() + "\n";
+    json line{{"order", f.order.load()}, {"program", fmt::format("{:016x}", d.hash)}, {"groups", {d.x, d.y, d.z}}, {"async", d.async}, {"bindings", std::move(bindings)}};
+    if (d.whole) {
+        const auto keep = [&](u64 at, u64 bytes) { return pieces.Put(std::span<const u8>{f.host.As<const u8>() + at, bytes}).Text(); };
+        json images = json::array(), before = json::array();
+        for (const auto& x : d.images) {
+            json j = x.before.regions.empty() ? json::object() : WholeFacts(x.before);
+            j["view"] = x.ask.view, j["as"] = x.ask.as, j["written"] = x.ask.written;
+            j["before"] = x.before.regions.empty() ? "" : keep(x.before.at, x.before.bytes), j["after"] = x.after.regions.empty() ? "" : keep(x.after.at, x.after.bytes);
+            images.push_back(std::move(j));
+        }
+        for (const auto& [at, bytes] : d.written_before) before.push_back(bytes != 0 ? keep(at, bytes) : "");
+        if (d.args) {
+            const u32* n = reinterpret_cast<const u32*>(f.host.As<const u8>() + d.args_to);
+            line["groups"] = {n[0], n[1], n[2]};
+        }
+        line["whole"] = d.rest, line["whole"]["images"] = std::move(images), line["whole"]["written_before"] = std::move(before), line["whole"]["missing"] = d.missing;
+    }
+    const std::string t = line.dump() + "\n";
     if (dispatches != nullptr) std::fwrite(t.data(), 1, t.size(), dispatches);
     tap_bytes.fetch_sub(f.host.Bytes(), std::memory_order_relaxed);
 }
 void Recorder::End(json about) {
     const std::scoped_lock lock{s_->m};
     if (s_->ending || s_->frames == nullptr) return;
-    g_tapping.store(false, std::memory_order_release);
-    s_->ending = true, s_->about = std::move(about);
+    s_->about = std::move(about);
+    if (!s_->tapped_whole.empty() && s_->in_frame) s_->no_more_whole = s_->end_wanted = true; // (FrameLit or, if no frame comes any more, Main)
+    else g_tapping.store(false, std::memory_order_release), s_->ending = true;
     if (!s_->thread) s_->thread = true, std::thread([s = s_] { s->Main(); }).detach();
     s_->wake.notify_one();
 }
@@ -402,7 +595,12 @@ void Recorder::State::Main() {
         std::shared_ptr<Flight> f;
         {
             std::unique_lock lock{m};
-            wake.wait(lock, [&] { return !flying.empty() || ending; });
+            const auto more = [&] { return !flying.empty() || ending; };
+            while (!more()) {
+                const bool waits = end_wanted;
+                if (!waits) wake.wait(lock, [&] { return more() || end_wanted; });
+                else if (!wake.wait_for(lock, std::chrono::seconds{5}, more)) ending = true, g_tapping.store(false, std::memory_order_release); // (the frame stays marked as not seen to its end)
+            }
             if (flying.empty()) break;
             f = flying.front();
         }
@@ -495,7 +693,21 @@ void Recorder::State::Close() {
     j["library"] = {{"piece", pieces.Put(std::span<const u8>{reinterpret_cast<const u8*>(library.data()), library.size()}).Text()}};
     const auto p = Core::Vkb::Device::Instance().GetPhysicalDevice().getProperties();
     j["device"] = {{"name", std::string{p.deviceName.data()}}, {"driver", p.driverVersion}, {"storage_alignment", p.limits.minStorageBufferOffsetAlignment}};
-    j["dispatches"] = {{"kept", taps}, {"left_out", taps_left}};
+    json came_by = json::object();
+    for (const auto& [program, n] : came) came_by[fmt::format("{:016x}", program)] = n;
+    j["whole_came_by"] = std::move(came_by);
+    json by_frame = json::array(); // ("whole": {"frame"} of a dispatch is the place in this list)
+    for (const Lit& f : lit) {
+        json in = json::object();
+        for (const auto& [program, n] : f.came) in[fmt::format("{:016x}", program)] = n;
+        by_frame.push_back({{"n", f.number ? json(*f.number) : json()}, {"seen_to_the_end", f.seen_to_the_end}, {"came_by", std::move(in)}});
+        if (f.mask) {
+            by_frame.back()["s11"] = f.mask->line;
+            by_frame.back()["s11"]["snapshots"] = f.mask->snapshots;
+        }
+    }
+    j["whole_frames"] = std::move(by_frame);
+    j["dispatches"] = {{"kept", taps}, {"left_out", taps_left}, {"whole", whole}, {"whole_missing_something", whole_missing}};
     if (dispatches != nullptr) std::fclose(dispatches), dispatches = nullptr;
     const bool good = pieces.Close();
     const auto n = pieces.Now();

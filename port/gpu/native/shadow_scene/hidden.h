@@ -5,8 +5,13 @@
 //   Later frames: a section none of whose samples passed is left out while it, the light and every section seen in front (the witnesses) are unchanged.
 // Why that is exact: the test is less-or-equal and the same pipeline draws both times, so a section that holds the nearest depth anywhere passes there. A
 // section without a passing sample is everywhere behind the witnesses' depth, and they are still drawn. New and moving sections only bring depth nearer.
-// What the packets cannot show (vertices rewritten in place) is bounded by measuring again after `again` frames.
+// What a packet does not show is the contents behind its names. The caller says them (Contents): a section whose vertices, indices or texture were written
+// since is another section, hidden or witness. Launch two3 measured while buffers of a level just loaded were still being written, and left out for 120 frames
+// what was visible once they were there (tests/scene_replay/live reproduces it).
+// A section is left out after two measurements, `confirm` frames apart, that saw nothing of it. Should a measurement see one that the last did not while nothing
+// the rule knows of changed, the rule does not hold here: nothing is left out of this light's view any more, and the report says so (contradicted).
 #pragma once
+#include <functional>
 #include <span>
 #include <unordered_map>
 #include <vector>
@@ -20,7 +25,10 @@ public:
         u32 again{120};  ///< frames after which everything is measured anew
         u32 growth{8};   ///< this many still sections not measured yet: measure sooner
         u32 probes{2048}; ///< queries per measurement
+        u32 confirm{10};  ///< frames until a measurement that saw nothing of a section for the first time is made again; 0: one is enough
     };
+    /// For every packet a number that is another one once something it reads has been written; 0: not to be told (never still). Empty: contents never change
+    using Contents = std::function<void(std::span<const Packet* const>, std::span<u64>)>;
     HiddenSections() = default;
     explicit HiddenSections(const Options& o) : o_(o) {}
     struct Outcome {
@@ -35,7 +43,7 @@ public:
     [[nodiscard]] const std::unordered_map<u32, Key>& Resting() const;
     /// Takes the hidden sections out of the pass, or turns it into a measuring one (only when `can_measure`: a set of queries is free). Once per frame.
     /// `resting`: casters of the view left out of `pass`, from Resting()
-    Outcome Apply(Pass& pass, bool can_measure, std::span<const Key> resting = {});
+    Outcome Apply(Pass& pass, bool can_measure, std::span<const Key> resting = {}, const Contents& contents = {});
     /// samples[i] != 0: probe i + 1 had a sample that passed
     void Deliver(u64 measure, std::span<const u32> samples);
     /// The caller lost track of what changed: nothing is left out until it is measured again
@@ -44,6 +52,9 @@ public:
     void Drop(u64 measure);
     struct Counts {
         u64 measured{}, delivered{}, dropped{}, broken{}; ///< broken: a witness changed
+        u64 rewritten{};     ///< still sections whose contents were written
+        u64 contradicted{};  ///< sections measured as hidden and then seen, with nothing changed
+        Key contradiction{}; ///< the first one's instance
         u32 still{}, hidden{}, witnesses{};               ///< now
         bool holds{};
     };
@@ -54,6 +65,8 @@ private:
         Packet packet{};
         u64 since{}, seen{}; ///< the frame it became what it is; the last frame it was in
         u64 asked{};         ///< its `since` when it was last measured
+        u64 content{};
+        u32 unseen{}; ///< measurements in a row that saw nothing of it, all against witnesses that are still the same
         bool hidden{};
     };
     struct Measured {
@@ -72,7 +85,9 @@ private:
     Viewport viewport_{};
     Key light_{};
     u64 frame_{}, measured_at_{}, held_from_{}, broken_at_{}, number_{};
-    bool want_whole_{};
+    bool want_whole_{}, unsure_{}; ///< unsure: a section was not seen once and is to be measured again soon
+    std::vector<const Packet*> asked_;
+    std::vector<u64> answers_;
     Counts n_{};
 };
 } // namespace shadow

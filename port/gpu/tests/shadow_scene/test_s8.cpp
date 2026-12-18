@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // S8: hidden sections. Whatever is left out, the depth map must be the one of the whole view, bit for bit, through any edits and late answers.
+#include <map>
 #include <deque>
 #include <random>
 #include "stage.h"
@@ -7,7 +8,7 @@
 
 namespace shadow::test {
 namespace {
-void AlwaysTheWholeImage() {
+void AlwaysTheWholeImage(u32 confirm) {
     Stage8 w;
     std::mt19937 rng{8};
     const auto unit = [&] { return static_cast<float>(rng() % 2001) / 1000.f - 1.f; };
@@ -16,7 +17,7 @@ void AlwaysTheWholeImage() {
                     : w.Box(rng() % 3 == 0 ? w.cut_mesh : w.mesh, {unit() * 4, unit() * 4, unit() * 4}, {1 + unit() / 2, 1 + unit() / 2, 1 + unit() / 2});
     };
     for (u32 i = 0; i < 40; ++i) w.objects.push_back(Ok(w.store.Create(box(i < 5))));
-    HiddenSections hidden{{.still = 3, .again = 25, .growth = 4}};
+    HiddenSections hidden{{.still = 3, .again = 25, .growth = 4, .confirm = confirm}};
     struct Answer { u64 number; std::vector<u32> samples; u32 wait; };
     std::deque<Answer> late;
     u32 different = 0, left_out = 0, measures = 0, same = 0, rested = 0, again = 0;
@@ -64,7 +65,7 @@ void AlwaysTheWholeImage() {
 struct Pair8 {
     Stage8 w;
     Key wall, box;
-    HiddenSections h{{.still = 2, .again = 1000, .growth = 1}};
+    HiddenSections h{{.still = 2, .again = 1000, .growth = 1, .confirm = 0}};
     explicit Pair8(bool cutout_wall = false) {
         wall = Ok(w.store.Create(w.Box(cutout_wall ? w.cut_mesh : w.mesh, {0, 0, -2}, {4, 4, 1})));
         box = Ok(w.store.Create(w.Box(w.mesh, {0, 0, 2}, {1, 1, 1})));
@@ -166,7 +167,7 @@ struct Hand8 {
     }
 };
 void Rules() {
-    const HiddenSections::Options calm{.still = 3, .again = 1000, .growth = 100};
+    const HiddenSections::Options calm{.still = 3, .again = 1000, .growth = 100, .confirm = 0};
     { // groups are never still
         Hand8 t{calm};
         t.Add(1).source = DrawSource::AllInstances, t.Add(2).source = DrawSource::ProducerList;
@@ -174,7 +175,7 @@ void Rules() {
         CHECK(t.h.Now().still == 0);
     }
     { // measured again after `again` frames, and the frame before that asks for a whole pass
-        Hand8 t{{.still = 3, .again = 20, .growth = 100}};
+        Hand8 t{{.still = 3, .again = 20, .growth = 100, .confirm = 0}};
         t.Add(1), t.Add(2);
         t.h.Deliver(t.Until().measure, std::array<u32, 2>{5, 0});
         const std::array<Key, 1> rest{K(2, 1)};
@@ -251,16 +252,128 @@ void Rules() {
         CHECK(t.Frame().left_out == 0 && t.h.Resting().empty());
     }
     { // no more probes than queries
-        Hand8 t{{.still = 3, .again = 1000, .growth = 100, .probes = 2}};
+        Hand8 t{{.still = 3, .again = 1000, .growth = 100, .probes = 2, .confirm = 0}};
         t.Add(1), t.Add(2), t.Add(3);
-        const auto o = t.Until();
+        Pass drawn;
+        const auto o = t.Until(&drawn);
         CHECK(o.probes == 2);
+        // the third has no query, so nobody would notice it leaving: it must not stand in front of the two while they are measured
+        CHECK(drawn.packets.size() == 5 && drawn.packets[0].instance == K(1) && drawn.packets[1].instance == K(2) && drawn.packets[2].probe == 1 && drawn.packets[3].probe == 2 && drawn.packets[4].instance == K(3));
         t.h.Deliver(o.measure, std::array<u32, 2>{5, 0});
         CHECK(t.Frame().left_out == 1);
     }
 }
+/// What is behind the names: a rewritten buffer makes another section (launch two3 left out pieces whose contents arrived after the measurement)
+void Contents() {
+    const HiddenSections::Options calm{.still = 3, .again = 1000, .growth = 100, .confirm = 0};
+    struct Told : Hand8 {
+        std::map<u32, u64> content; ///< by instance
+        u32 asked{};
+        using Hand8::Hand8;
+        HiddenSections::Outcome Next(std::span<const Key> resting = {}) {
+            Pass v = p;
+            std::erase_if(v.packets, [&](const Packet& k) { return std::find(resting.begin(), resting.end(), k.instance) != resting.end(); });
+            return h.Apply(v, true, resting, [&](std::span<const Packet* const> of, std::span<u64> out) {
+                asked = static_cast<u32>(of.size());
+                for (std::size_t i = 0; i < of.size(); ++i) out[i] = content.contains(of[i]->instance.index) ? content[of[i]->instance.index] : 1;
+            });
+        }
+        void Measured() { // 1 is seen, 2 and 3 are not
+            HiddenSections::Outcome o;
+            for (u32 i = 0; i < 20 && o.measure == 0; ++i) o = Next();
+            CHECK(o.measure != 0 && o.probes == 3);
+            h.Deliver(o.measure, std::array<u32, 3>{5, 0, 0});
+            CHECK(Next().left_out == 2);
+        }
+    };
+    { // the hidden one is written: it is drawn again, the other stays out
+        Told t{calm};
+        t.Add(1), t.Add(2), t.Add(3), t.Measured(), t.content[2] = 2;
+        CHECK(t.Next().left_out == 1 && t.h.Now().rewritten == 1 && t.h.Now().holds && !t.h.Resting().contains(2) && t.h.Resting().contains(3));
+        CHECK(t.Next().left_out == 1 && t.h.Now().rewritten == 1);
+    }
+    { // the witness is written: nothing is left out
+        Told t{calm};
+        t.Add(1), t.Add(2), t.Add(3), t.Measured(), t.content[1] = 2;
+        CHECK(t.Next().left_out == 0 && !t.h.Now().holds && t.h.Now().broken == 1);
+    }
+    { // one that rests is written: the pass has to be described whole, and then it is drawn
+        Told t{calm};
+        t.Add(1), t.Add(2), t.Add(3), t.Measured();
+        const std::array<Key, 2> both{K(2), K(3)};
+        CHECK(t.Next(both).left_out == 2 && t.asked == 3);
+        t.content[3] = 7;
+        CHECK(t.Next(both).again);
+        CHECK(t.Next().left_out == 1 && t.h.Resting().contains(2) && !t.h.Resting().contains(3));
+    }
+    { // contents that cannot be told are never still, neither hidden nor a witness
+        Told t{calm};
+        t.Add(1), t.Add(2), t.content[2] = 0;
+        HiddenSections::Outcome o;
+        for (u32 i = 0; i < 20 && o.measure == 0; ++i) o = t.Next();
+        CHECK(o.measure != 0 && o.probes == 1 && t.h.Now().still == 1);
+    }
+    { // written while the answer was on its way: the answer is about what it was
+        Told t{calm};
+        t.Add(1), t.Add(2);
+        HiddenSections::Outcome o;
+        for (u32 i = 0; i < 20 && o.measure == 0; ++i) o = t.Next();
+        t.content[2] = 2, (void)t.Next(), t.h.Deliver(o.measure, std::array<u32, 2>{5, 0});
+        CHECK(t.Next().left_out == 0);
+    }
+    { // only what can be still is asked for, in the pass's order
+        Told t{calm};
+        t.Add(1).posed = true, t.Add(2), t.Add(3).source = DrawSource::AllInstances;
+        CHECK(t.Next().measure == 0 && t.asked == 1);
+        for (u32 i = 0; i < 5; ++i) (void)t.Next();
+        CHECK(t.h.Now().still == 1);
+    }
+}
+/// Two measurements that agree, and what follows when they do not
+void Twice() {
+    const HiddenSections::Options two{.still = 3, .again = 1000, .growth = 100, .confirm = 4};
+    const auto again = [](Hand8& t) {
+        HiddenSections::Outcome o;
+        u32 frames = 0;
+        for (; frames < 20 && o.measure == 0; ++frames) {
+            o = t.Frame();
+            CHECK(o.left_out == 0);
+        }
+        CHECK(o.measure != 0 && frames == 4);
+        return o;
+    };
+    {
+        Hand8 t{two};
+        t.Add(1), t.Add(2);
+        t.h.Deliver(t.Until().measure, std::array<u32, 2>{5, 0});
+        CHECK(t.h.Now().holds && t.h.Now().hidden == 0);
+        const auto o = again(t);
+        t.h.Deliver(o.measure, std::array<u32, 2>{5, 0});
+        CHECK(t.h.Now().hidden == 1 && t.Frame().left_out == 1 && t.h.Now().contradicted == 0);
+        for (u32 i = 0; i < 20; ++i) CHECK(t.Frame().measure == 0); // (nothing is open any more)
+    }
+    { // the second one sees it although nothing changed: the rule does not hold for this light
+        Hand8 t{two};
+        t.Add(1), t.Add(2), t.Add(3);
+        t.h.Deliver(t.Until().measure, std::array<u32, 3>{5, 0, 0});
+        const auto o = again(t);
+        t.h.Deliver(o.measure, std::array<u32, 3>{5, 2, 0});
+        CHECK(t.h.Now().contradicted == 1 && t.h.Now().contradiction == K(2) && !t.h.Now().holds && t.h.Resting().empty());
+        for (u32 i = 0; i < 50; ++i) { const auto x = t.Frame(); CHECK(x.measure == 0 && x.left_out == 0); }
+    }
+    { // seen because the witness went away: no contradiction, it starts over
+        Hand8 t{two};
+        t.Add(1), t.Add(2);
+        t.h.Deliver(t.Until().measure, std::array<u32, 2>{5, 0});
+        t.p.packets[0].first_index = 3, (void)t.Frame();
+        HiddenSections::Outcome o;
+        for (u32 i = 0; i < 20 && o.measure == 0; ++i) o = t.Frame();
+        t.h.Deliver(o.measure, std::array<u32, 2>{5, 4});
+        CHECK(t.h.Now().contradicted == 0 && t.h.Now().holds);
+    }
+}
 } // namespace
 void RunS8() {
-    AlwaysTheWholeImage(), Holding(), Rules();
+    AlwaysTheWholeImage(0), AlwaysTheWholeImage(4), Holding(), Rules(), Contents(), Twice();
 }
 } // namespace shadow::test

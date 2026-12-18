@@ -104,11 +104,17 @@ void Plain() {
     CHECK(With([](Facts& x) { x.Object().sections[0].material = 4; })->audit.planned.empty());
     CHECK(With([](Facts& x) { x.Mat().surface_code = 1; })->audit.skipped == 1 && With([](Facts& x) { x.Mat().surface_code = 1, x.v.list_owner = 2; })->audit.planned.size() == 1);
     { // the list split and the cached path are the target's: not known ends the view
-        for (const auto& edit : std::vector<std::function<void(ViewFacts&)>>{[](ViewFacts& x) { x.list_owner.reset(); }, [](ViewFacts& x) { x.slot = 1; }}) {
+        for (const auto& edit : std::vector<std::function<void(ViewFacts&)>>{[](ViewFacts& x) { x.list_owner.reset(); }, [](ViewFacts& x) { x.slot = AtlasSlots; }}) {
             Facts x;
             edit(x.v);
             Scene s;
             CHECK(!Import(x.v, s) && !ok(AuditView(s.snap, Ok(Select(s.snap, RequestOf(x.v, s))), s.target)));
+        }
+        for (u32 slot = 0; slot < AtlasSlots; ++slot) { // (a light view's slot is whichever it was given: the lease carries it)
+            Facts x;
+            x.v.slot = slot;
+            Scene s;
+            CHECK(!Import(x.v, s) && s.target.slot == slot && ok(AuditView(s.snap, Ok(Select(s.snap, RequestOf(x.v, s))), s.target)));
         }
         Facts x;
         x.v.cached = true;

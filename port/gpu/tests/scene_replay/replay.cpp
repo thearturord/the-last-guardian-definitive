@@ -2,18 +2,21 @@
 // The spotlight shadow of every captured frame, made again without the game: the capture's memory at its own addresses -> the same readers -> facts -> scene ->
 // plan -> commands -> picture on this machine's device. Each step is held against what the running game had. A read of memory the capture lacks ends the frame
 // with the address; nothing is made up. Output: one line per check that says something, then totals; two runs print the same.
-//   replay DATASET [--cpu] [--frames A-B] [--json FILE] [--pairing] [--explain FRAME] [--late FRAME]
+//   replay DATASET [--cpu] [--frames A-B] [--json FILE] [--pairing] [--explain FRAME] [--earlier FRAME] [--late FRAME [--from FRAME]] [--light 2] [--pieces] [--texel X,Y] [--probes RUNS]
 #include <cmath>
 #include <set>
 #include "content.h"
 #include "common/headless.h"
 #include "native/native_skin_cpu.h"
+#include "shadow_scene/hidden.h"
 #include "render_core/image_diff.h"
 #include "scene_replay/guest.h"
 #include "shadow_live/facts_text.h"
 #include "shadow_live/gpu.h"
 #include "shadow_live/offline.h"
 #include "shadow_live/reader.h"
+#include "verdicts.h"
+#include "accesses.h"
 
 using namespace shadow;
 using namespace shadow::live;
@@ -44,6 +47,8 @@ std::string Hex(u64 v) {
 class Device : public dataset::Content {
 public:
     Gpu ours;
+    vk::QueryPool probes{}; ///< for a measuring pass
+    u32 probe_count{};
     void Open(headless::Pick pick) {
         d.Open(pick, true);
         if (const char* why = ours.Make({d.device, d.vma, true, 2}); why != nullptr) std::printf("FAIL device objects: %s\n", why), std::exit(1);
@@ -83,10 +88,13 @@ public:
                          .sampler = [&](u32) { return f.line.contains("sampler") ? Sampler(f.line["sampler"]) : vk::Sampler{}; },
                          .pipeline = [&](const PipelineKey& k) { return ours.Find(k); },
                          .layout = ours.Layout(),
-                         .storage_alignment = d.gpu.getProperties().limits.minStorageBufferOffsetAlignment};
+                         .storage_alignment = d.gpu.getProperties().limits.minStorageBufferOffsetAlignment, .probes = probes};
         if (!Resolves(*plan.schedule, b, why)) return {};
         const std::array<std::span<const Command>, 1> unit{plan.commands};
-        d.Run([&](vk::CommandBuffer cb) { ours.Record(cb, {slot_, 0, 0}, unit, b); });
+        d.Run([&](vk::CommandBuffer cb) {
+            if (probes) cb.resetQueryPool(probes, 0, probe_count);
+            ours.Record(cb, {slot_, 0, 0}, unit, b);
+        });
         const auto out = ours.Read(1);
         return {out.begin(), out.end()};
     }
@@ -264,6 +272,40 @@ Mixed MixedVersions(const dataset::Set& set, const dataset::Frame& f, const View
     out.in_order = out.late != 0 && std::all_of(edge.begin(), edge.end(), [](const auto& e) { return e.second[0] < e.second[1]; });
     return out;
 }
+/// Meshes made of pieces: their matrices stand in one buffer that is written in place every frame. Does the game's picture have some pieces as they were in frame g? Each piece of
+/// f's that brings the picture nearer takes g's matrix and keeps it. `left` 0: the picture is exactly f with those pieces of g
+struct Pieces { u64 before{~0ull}, left{~0ull}; std::string taken; };
+Pieces PiecesOf(const dataset::Set& set, const dataset::Frame& f, const dataset::Frame& g, const OfflineView& whole, std::span<const float> game, Device& device) {
+    Pieces out;
+    std::string why;
+    const auto left = [&](const Change& c) {
+        const auto p = device.Draw(set, f, whole, *whole.scene, why, c);
+        return p.empty() ? ~0ull : CompareDepth(p, game, N, 1.f).differing;
+    };
+    out.before = out.left = left({});
+    std::set<Key> tried;
+    for (const Packet& p : whole.schedule->pass.packets) {
+        const Key k = p.packed_matrices;
+        if (!k.valid() || !tried.insert(k).second) continue;
+        const BufferFact& b = whole.scene->buffers.at(k);
+        const auto a = f.buffers.find({b.address, b.bytes}), c = g.buffers.find({b.address, b.bytes});
+        if (a == f.buffers.end() || c == g.buffers.end() || a->second.piece == c->second.piece) continue;
+        const auto other = set.Bytes(c->second.piece);
+        std::vector<u8> mixed = set.Bytes(a->second.piece);
+        // runs of neighbours too: links that stand over the same texels bring the picture nearer only together
+        for (bool better = out.left != 0; better && out.left != 0;) {
+            better = false;
+            for (const std::size_t run : {1, 2, 3, 4, 6, 8}) for (std::size_t m = 0; out.left != 0 && (m + run) * 48 <= mixed.size(); ++m) {
+                if (std::memcmp(mixed.data() + m * 48, other.data() + m * 48, run * 48) == 0) continue;
+                auto t = mixed;
+                std::memcpy(t.data() + m * 48, other.data() + m * 48, run * 48);
+                const u64 n = left(Change{std::pair{k, std::function<void(std::vector<u8>&)>{[&](std::vector<u8>& to) { to = t; }}}});
+                if (n < out.left) better = true, out.left = n, mixed = std::move(t), out.taken += " " + Hex(b.address) + "[" + std::to_string(m) + (run > 1 ? ".." + std::to_string(m + run - 1) : "") + "]";
+            }
+        }
+    }
+    return out;
+}
 /// A picture that is not the game's: which packets, each drawn alone, own the differing texels, here and in the game
 void Explain(const dataset::Set& set, const dataset::Frame& f, replay::Mapped& memory, Device& device) {
     const Read r = ReadFrame(set, f, memory);
@@ -294,6 +336,8 @@ void Explain(const dataset::Set& set, const dataset::Frame& f, replay::Mapped& m
         if (!(why = w.Make(v)).empty()) continue;
         const auto with = device.Draw(set, f, w, *w.scene, why);
         std::printf("  with the values of frame %llu in %llu materials (%s ): %llu texels differ\n", static_cast<unsigned long long>(g.Number()), static_cast<unsigned long long>(changed), which.c_str(), static_cast<unsigned long long>(CompareDepth(with, game, N, 1.f).differing));
+        const Pieces pieces = PiecesOf(set, f, g, whole, game, device);
+        std::printf("  with single pieces as in frame %llu: %llu -> %llu texels differ,%s\n", static_cast<unsigned long long>(g.Number()), static_cast<unsigned long long>(pieces.before), static_cast<unsigned long long>(pieces.left), pieces.taken.empty() ? " none of them" : pieces.taken.c_str());
         // one by one: a material whose neighbour value brings the picture nearer keeps it
         if (g.Number() == f.Number() + 1 || g.Number() + 1 == f.Number()) {
             ViewFacts best = r.facts;
@@ -337,6 +381,145 @@ void Explain(const dataset::Set& set, const dataset::Frame& f, replay::Mapped& m
     std::printf("  of the differing texels %lld are some packet's here, %lld are some packet's in the game\n", static_cast<long long>(std::count(here.begin(), here.end(), true)), static_cast<long long>(std::count(there.begin(), there.end(), true)));
 }
 
+/// The frame with the matrices of piece meshes as they were in every other frame of the set (any pass of that frame holds them): what the named texels become, and how many change
+void Earlier(const dataset::Set& set, const dataset::Frame& f, replay::Mapped& memory, Device& device, std::span<const std::array<u32, 2>> texels) {
+    const Read r = ReadFrame(set, f, memory);
+    OfflineView whole;
+    std::string why;
+    if (r.missing || !whole.Make(r.facts).empty()) return;
+    const auto own = device.Draw(set, f, whole, *whole.scene, why);
+    std::set<Key> tried;
+    for (const Packet& p : whole.schedule->pass.packets) {
+        const Key k = p.packed_matrices;
+        if (!k.valid() || !tried.insert(k).second) continue;
+        const BufferFact& b = whole.scene->buffers.at(k);
+        std::map<std::pair<u64, u64>, std::pair<std::string, replay::Name>> versions; // (stamp, frame) -> where from
+        for (const auto* list : {&set.frames, &set.passes}) for (const dataset::Frame& g : *list) if (const auto c = g.buffers.find({b.address, b.bytes}); c != g.buffers.end() && c->second.piece.valid()) versions.try_emplace({c->second.stamp, 0}, At(g), c->second.piece);
+        std::printf("%s, matrices %s of object %s, %zu versions\n", At(f).c_str(), Hex(b.address).c_str(), Hex(r.facts.objects[whole.scene->ObjectOf(p.instance)].id).c_str(), versions.size());
+        std::vector<float> last, alone_before;
+        std::vector<u8> before;
+        for (const auto& [at, from] : versions) {
+            const auto bytes = set.Bytes(from.second);
+            const auto x = device.Draw(set, f, whole, *whole.scene, why, Change{std::pair{k, std::function<void(std::vector<u8>&)>{[&](std::vector<u8>& to) { to = bytes; }}}});
+            u32 moved = 0;
+            for (std::size_t m = 0; !before.empty() && m + 48 <= bytes.size(); m += 48) moved += std::memcmp(bytes.data() + m, before.data() + m, 48) != 0;
+            std::printf("  written %llu (%s): %llu texels from this frame's, %llu from the version before, %u pieces moved;", static_cast<unsigned long long>(at.first), from.first.c_str(), static_cast<unsigned long long>(CompareDepth(x, own, N, 1.f).differing),
+                        static_cast<unsigned long long>(last.empty() ? 0 : CompareDepth(x, last, N, 1.f).differing), moved);
+            for (const auto& t : texels) std::printf(" (%u,%u) %.6f", t[0], t[1], double(x[std::size_t{t[1]} * N + t[0]]));
+            Pass one = whole.schedule->pass; // (and the object alone: what stands in front of it moves too)
+            std::erase_if(one.packets, [&](const Packet& q) { return !(q.packed_matrices == k); });
+            OfflineView alone;
+            if (alone.Finish(std::move(one), *whole.scene).empty()) {
+                const auto y = device.Draw(set, f, alone, *whole.scene, why, Change{std::pair{k, std::function<void(std::vector<u8>&)>{[&](std::vector<u8>& to) { to = bytes; }}}});
+                std::printf(" | alone (change %llu):", static_cast<unsigned long long>(alone_before.empty() ? 0 : CompareDepth(y, alone_before, N, 1.f).differing));
+                for (const auto& t : texels) std::printf(" %.6f", double(y[std::size_t{t[1]} * N + t[0]]));
+                alone_before = y;
+            }
+            std::printf("\n");
+            last = x, before = bytes;
+        }
+    }
+}
+/// One object away, over its poses (every version of its matrices in the set) and over the values the see-through materials have in every frame of the set: how many texels show it,
+/// the first in scan order (what a live check names), the largest gap. And the same with its matrices all zero, as a buffer holds before its first write
+void Away(const dataset::Set& set, const dataset::Frame& f, u64 object, replay::Mapped& memory, Device& device) {
+    const Read r = ReadFrame(set, f, memory);
+    if (r.missing) return;
+    for (const dataset::Frame& g : set.frames) {
+        ViewFacts v = r.facts;
+        if (const Read other = ReadFrame(set, g, memory); !other.missing) for (auto& [id, m] : v.materials) if (const auto it = other.facts.materials.find(id); it != other.facts.materials.end() && m.constants && it->second.constants) m.constants = it->second.constants;
+        OfflineView with, without;
+        std::string why;
+        if (!with.Make(v).empty()) continue;
+        Pass less = with.schedule->pass;
+        Key matrices;
+        std::erase_if(less.packets, [&](const Packet& p) { const bool it = v.objects[with.scene->ObjectOf(p.instance)].id == object; if (it) matrices = p.packed_matrices; return it; });
+        if (!without.Finish(std::move(less), *with.scene).empty()) continue;
+        const auto b = device.Draw(set, f, without, *with.scene, why);
+        const auto say = [&](const char* what, const std::vector<float>& a) {
+            const DepthDiff d = CompareDepth(a, b, N, 1.f);
+            std::size_t first = 0;
+            while (first < a.size() && std::memcmp(&a[first], &b[first], 4) == 0) ++first;
+            std::printf("  materials of frame %llu, %s: seen in %llu texels, box %u,%u .. %u,%u, largest %.4f", static_cast<unsigned long long>(g.Number()), what, static_cast<unsigned long long>(d.differing), d.x0, d.y0, d.x1, d.y1, double(d.max_abs));
+            if (first < a.size()) std::printf(", first (%zu,%zu) %.6f, behind it %.6f", first % N, first / N, double(a[first]), double(b[first]));
+            std::printf("\n");
+        };
+        std::set<replay::Name> seen;
+        const auto& at = with.scene->buffers.at(matrices);
+        for (const auto* list : {&set.frames, &set.passes}) for (const dataset::Frame& h : *list) if (const auto c = h.buffers.find({at.address, at.bytes}); c != h.buffers.end() && c->second.piece.valid() && seen.insert(c->second.piece).second) {
+            const auto bytes = set.Bytes(c->second.piece);
+            say(("pose of " + At(h)).c_str(), device.Draw(set, f, with, *with.scene, why, Change{std::pair{matrices, std::function<void(std::vector<u8>&)>{[&](std::vector<u8>& to) { to = bytes; }}}}));
+        }
+        say("matrices all zero", device.Draw(set, f, with, *with.scene, why, Change{std::pair{matrices, std::function<void(std::vector<u8>&)>{[&](std::vector<u8>& to) { std::fill(to.begin(), to.end(), u8{0}); }}}}));
+    }
+}
+/// One object alone with a version of its matrices taken from a look at the memory: the bits at the launches' texels
+void AloneAt(const dataset::Set& set, const dataset::Frame& f, u64 object, replay::Mapped& memory, Device& device, u64 address, u64 look, std::span<const std::array<u32, 2>> texels) {
+    std::vector<u8> bytes(1920);
+    std::map<u64, std::string> looks = set.memory;
+    looks.emplace(0, set.about["base"]["runs"].get<std::string>());
+    for (const auto& [order, name] : looks) if (order <= look) for (const dataset::Run& run : set.Runs(name)) {
+        if (run.address + (u64{1} << 24) <= address || run.address >= address + bytes.size()) continue;
+        const auto b = set.Bytes(run.name);
+        for (u64 k = std::max(run.address, address); k < std::min(run.address + b.size(), address + bytes.size()); ++k) bytes[k - address] = b[k - run.address];
+    }
+    const Read r = ReadFrame(set, f, memory);
+    OfflineView whole, alone;
+    std::string why;
+    if (r.missing || !whole.Make(r.facts).empty()) return;
+    Pass one = whole.schedule->pass;
+    Key matrices;
+    std::erase_if(one.packets, [&](const Packet& p) { const bool it = r.facts.objects[whole.scene->ObjectOf(p.instance)].id == object; if (it) matrices = p.packed_matrices; return !it; });
+    if (!alone.Finish(std::move(one), *whole.scene).empty()) return;
+    const auto y = device.Draw(set, f, alone, *whole.scene, why, Change{std::pair{matrices, std::function<void(std::vector<u8>&)>{[&](std::vector<u8>& to) { to = bytes; }}}});
+    std::printf("  matrices of look %llu (%s), the object alone:", static_cast<unsigned long long>(look), replay::NameOf(bytes).Text().substr(0, 8).c_str());
+    for (const auto& t : texels) { const float v = y[std::size_t{t[1]} * N + t[0]]; std::printf(" (%u,%u) %.7f %08x", t[0], t[1], double(v), std::bit_cast<u32>(v)); }
+    std::printf("\n");
+}
+/// Memory at one address in every look at the whole memory the set has, frames that were given up included
+void History(const dataset::Set& set, u64 address, u64 bytes) {
+    std::map<u64, std::vector<u8>> pages;
+    std::map<u64, std::string> looks = set.memory;
+    looks.emplace(0, set.about["base"]["runs"].get<std::string>()); // (before the first frame)
+    for (const auto& [order, name] : looks) {
+        for (const dataset::Run& run : set.Runs(name)) {
+            if (run.address + (u64{1} << 24) <= address || run.address >= address + bytes) continue;
+            const auto b = set.Bytes(run.name);
+            if (run.address + b.size() <= address) continue;
+            pages[run.address] = b;
+        }
+        std::vector<u8> at(bytes);
+        u64 held = 0;
+        for (const auto& [from, b] : pages) for (u64 k = std::max(from, address); k < std::min(from + b.size(), address + bytes); ++k) at[k - address] = b[k - from], ++held;
+        std::printf("  look %llu: %llu of %llu bytes held, %s, first matrix", static_cast<unsigned long long>(order), static_cast<unsigned long long>(held), static_cast<unsigned long long>(bytes), std::all_of(at.begin(), at.end(), [](u8 x) { return x == 0; }) ? "ALL ZERO" : replay::NameOf(at).Text().substr(0, 8).c_str());
+        for (u32 k = 0; k < 12; ++k) { float x; std::memcpy(&x, at.data() + 4 * k, 4); std::printf(" %.3f", double(x)); }
+        std::printf("\n");
+    }
+}
+/// Can PiecesOf tell? A picture with pieces 4 to 8 of every such mesh taken from the next frame on purpose must be found again, and the frame's own picture must need none
+void PiecesControl(const dataset::Set& set, const dataset::Frame& f, const dataset::Frame& g, replay::Mapped& memory, Device& device) {
+    const Read r = ReadFrame(set, f, memory);
+    OfflineView whole;
+    std::string why;
+    if (r.missing || !whole.Make(r.facts).empty()) return;
+    const auto own = device.Draw(set, f, whole, *whole.scene, why);
+    for (const Packet& p : whole.schedule->pass.packets) {
+        const Key k = p.packed_matrices;
+        if (!k.valid()) continue;
+        const BufferFact& b = whole.scene->buffers.at(k);
+        const auto a = f.buffers.find({b.address, b.bytes}), c = g.buffers.find({b.address, b.bytes});
+        if (b.bytes < 9 * 48 || a == f.buffers.end() || c == g.buffers.end() || a->second.piece == c->second.piece) continue;
+        const auto mixed = device.Draw(set, f, whole, *whole.scene, why, Change{std::pair{k, std::function<void(std::vector<u8>&)>{[&](std::vector<u8>& to) {
+            const auto other = set.Bytes(c->second.piece);
+            std::memcpy(to.data() + 4 * 48, other.data() + 4 * 48, 5 * 48);
+        }}}});
+        const Pieces found = PiecesOf(set, f, g, whole, mixed, device), none = PiecesOf(set, f, g, whole, own, device);
+        std::printf("%s, pieces 4 to 8 of %s as in frame %llu on purpose: %llu texels, then %llu with%s\n", At(f).c_str(), Hex(b.address).c_str(), static_cast<unsigned long long>(g.Number()), static_cast<unsigned long long>(found.before), static_cast<unsigned long long>(found.left), found.taken.c_str());
+        g_totals.Check("control: pieces mixed on purpose are found again, exactly", found.before != 0 && found.left == 0 && found.before != ~0ull, At(f));
+        g_totals.Check("control: the frame's own picture needs no other piece", none.before == 0 && none.taken.empty(), At(f));
+        return;
+    }
+}
 /// What one input taken from the next frame does to this frame's picture: one line per animated material and per posed buffer (to recognise a difference seen live)
 void Late(const dataset::Set& set, const dataset::Frame& f, const dataset::Frame& g, replay::Mapped& memory, Device& device) {
     const Read r = ReadFrame(set, f, memory), next = ReadFrame(set, g, memory);
@@ -358,13 +541,21 @@ void Late(const dataset::Set& set, const dataset::Frame& f, const dataset::Frame
         OfflineView x;
         if (x.Make(v).empty()) say("material " + Hex(id), device.Draw(set, f, x, *x.scene, why));
     }
-    std::set<Key> tried;
+    std::set<Key> tried; // (every buffer whose contents are others in the next frame: poses, and the matrices of meshes made of pieces, which are written in place)
     for (const Packet& p : whole.schedule->pass.packets) {
-        if (!p.posed || !tried.insert(p.vertex_buffer).second) continue;
-        const BufferFact& b = whole.scene->buffers.at(p.vertex_buffer);
-        const auto a = f.buffers.find({b.address, b.bytes}), c = g.buffers.find({b.address, b.bytes});
-        if (a == f.buffers.end() || c == g.buffers.end() || a->second.piece == c->second.piece) continue;
-        say("pose of " + Hex(r.facts.objects[whole.scene->ObjectOf(p.instance)].id), device.Draw(set, f, whole, *whole.scene, why, Change{std::pair{p.vertex_buffer, std::function<void(std::vector<u8>&)>{[&](std::vector<u8>& to) { to = set.Bytes(c->second.piece); }}}}));
+        for (const auto& [what, k] : {std::pair{"pose", p.vertex_buffer}, {"matrices", p.packed_matrices}, {"ids", p.packed_ids}, {"cell table", p.cell_table}, {"records", p.records}}) {
+            if (!k.valid() || !tried.insert(k).second) continue;
+            const BufferFact& b = whole.scene->buffers.at(k);
+            const auto a = f.buffers.find({b.address, b.bytes}), c = g.buffers.find({b.address, b.bytes});
+            if (a == f.buffers.end() || c == g.buffers.end() || a->second.piece == c->second.piece) continue;
+            if (k == p.packed_matrices) for (std::size_t m = 0, all = b.bytes / 48; m < all; ++m) { // (one piece alone: a write that was only partly there)
+                say("  matrix " + std::to_string(m) + " of " + std::to_string(all) + " of " + Hex(r.facts.objects[whole.scene->ObjectOf(p.instance)].id), device.Draw(set, f, whole, *whole.scene, why, Change{std::pair{k, std::function<void(std::vector<u8>&)>{[&, m](std::vector<u8>& to) {
+                    const auto other = set.Bytes(c->second.piece);
+                    std::memcpy(to.data() + m * 48, other.data() + m * 48, 48);
+                }}}}));
+            }
+            say(std::string(what) + " of " + Hex(r.facts.objects[whole.scene->ObjectOf(p.instance)].id), device.Draw(set, f, whole, *whole.scene, why, Change{std::pair{k, std::function<void(std::vector<u8>&)>{[&](std::vector<u8>& to) { to = set.Bytes(c->second.piece); }}}}));
+        }
     }
 }
 
@@ -486,24 +677,55 @@ void Skinning(const dataset::Set& set) {
 }
 } // namespace
 
+/// A box whose corners are all in front of the light (otherwise its place says nothing)
+bool clip_free(const std::array<float, 4>& b) { return b[0] > -1e5f && b[2] < 1e5f && b[1] > -1e5f && b[3] < 1e5f; }
 int main(int argc, char** argv) {
-    if (argc < 2) return std::puts("replay DATASET [--cpu] [--frames A-B] [--json FILE]"), 2;
+    if (argc < 2) return std::puts("replay DATASET [--light 2] [--cpu] [--frames A-B] [--json FILE]"), 2;
     headless::Pick pick = headless::Pick::Gpu;
     u64 first = 0, last = ~0ull;
     std::string out;
-    bool pairing = false;
-    std::optional<u64> explain, late;
+    bool pairing = false, second = false;
+    std::ofstream uses; // (--uses FILE: what every frame's pass declares, for chain.cpp)
+    std::ofstream told; // (--verdicts FILE: the word on every frame's picture, for live.cpp)
+    std::optional<u64> explain, late, earlier, from;
+    u64 history{}; // (from: the frame the late input comes from, when it is not the next)
+    u32 probe_runs = 0; // (the culling's own measurement, this often, against the pictures)
+    bool texel = false; // (what lies behind one texel of the slot, layer by layer)
+    std::array<u32, 2> texel_at{};
+    u64 object = 0; // (one object's movement: its transform at each moment, the game's draw of it, whether the live check can see it)
+    bool pieces = false; // (which of the largest pieces the light sees)
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--cpu") pick = headless::Pick::Cpu;
         else if (a == "--frames" && i + 1 < argc) (void)std::sscanf(argv[++i], "%llu-%llu", reinterpret_cast<unsigned long long*>(&first), reinterpret_cast<unsigned long long*>(&last));
+        else if (a == "--uses" && i + 1 < argc) uses.open(argv[++i], std::ios::trunc);
+        else if (a == "--verdicts" && i + 1 < argc) told.open(argv[++i], std::ios::trunc);
+        else if (a == "--light" && i + 1 < argc) second = std::string_view{argv[++i]} == "2";
         else if (a == "--pairing") pairing = true;
+        else if (a == "--pieces") pieces = true;
+        else if (a == "--object" && i + 1 < argc) object = std::strtoull(argv[++i], nullptr, 0);
+        else if (a == "--probes" && i + 1 < argc) probe_runs = static_cast<u32>(std::strtoul(argv[++i], nullptr, 0));
+        else if (a == "--texel" && i + 1 < argc) texel = std::sscanf(argv[++i], "%u,%u", &texel_at[0], &texel_at[1]) == 2;
         else if (a == "--late" && i + 1 < argc) late = std::strtoull(argv[++i], nullptr, 0);
+        else if (a == "--history" && i + 1 < argc) history = std::strtoull(argv[++i], nullptr, 0);
+        else if (a == "--earlier" && i + 1 < argc) earlier = std::strtoull(argv[++i], nullptr, 0);
+        else if (a == "--from" && i + 1 < argc) from = std::strtoull(argv[++i], nullptr, 0);
         else if (a == "--explain" && i + 1 < argc) explain = std::strtoull(argv[++i], nullptr, 0);
         else if (a == "--json" && i + 1 < argc) out = argv[++i];
     }
     dataset::Set set;
     if (const std::string why = set.Open(argv[1]); !why.empty()) return std::printf("FAIL %s\n", why.c_str()), 1;
+    if (second) { // the second light's passes instead of the first's: the same replay, the same checks; the look at the whole memory is the frame's
+        std::vector<dataset::Frame> its;
+        for (dataset::Frame& p : set.passes) {
+            if (p.line["pass"] != "second_light") continue;
+            const auto f = std::find_if(set.frames.begin(), set.frames.end(), [&](const auto& x) { return x.Number() == p.Number(); });
+            if (f == set.frames.end()) { std::printf("second light of frame %llu: its frame was given up\n", static_cast<unsigned long long>(p.Number())); continue; }
+            p.line["memory"] = f->line["memory"], its.push_back(std::move(p));
+        }
+        set.frames = std::move(its);
+        if (set.frames.empty()) return std::puts("FAIL the dataset has no pass of the second light"), 1;
+    }
     Core::NativeGuest::g_image_base = set.about["image_base"];
     replay::Mapped memory; // the readers' moments alone: what they need and the capture lacks faults
     std::vector<replay::Range> places{{0x8'0000'0000ull, 0x8'4000'0000ull}, {0x10'0000'0000ull, 0x20'0000'0000ull}}; // the game's module, its memory
@@ -525,9 +747,23 @@ int main(int argc, char** argv) {
     device.Open(pick);
     if (late) {
         for (std::size_t i = 0; i + 1 < set.frames.size(); ++i) if (set.frames[i].Number() == *late) Late(set, set.frames[i], set.frames[i + 1], memory, device);
+        if (from) for (const dataset::Frame& f : set.frames) for (const dataset::Frame& g : set.frames) if (f.Number() == *late && g.Number() == *from) Late(set, f, g, memory, device);
         std::fflush(stdout), std::_Exit(0);
     }
+    if (history != 0 && object == 0) { History(set, history, 1920); return 0; }
+    if (earlier) {
+        if (object != 0) {
+            static constexpr std::array<std::array<u32, 2>, 3> seen{{{382, 518}, {382, 520}, {393, 517}}}; // (launches two1, two3, two4)
+            if (history != 0) { for (const u64 look : {1, 6, 9, 27, 33, 36}) for (const dataset::Frame& f : set.frames) if (f.Number() == *earlier) AloneAt(set, f, object, memory, device, history, look, seen); return 0; }
+            for (const dataset::Frame& f : set.frames) if (f.Number() == *earlier) Away(set, f, object, memory, device);
+            return 0;
+        }
+        static constexpr std::array<std::array<u32, 2>, 3> seen{{{382, 518}, {382, 520}, {393, 517}}}; // (launches two1, two3, two4)
+        for (const dataset::Frame& f : set.frames) if (f.Number() == *earlier) Earlier(set, f, memory, device, seen);
+        return 0;
+    }
     if (explain) {
+        for (std::size_t i = 0; i + 1 < set.frames.size(); ++i) if (set.frames[i].Number() == *explain) PiecesControl(set, set.frames[i], set.frames[i + 1], memory, device);
         for (const dataset::Frame& f : set.frames) if (f.Number() == *explain) Explain(set, f, memory, device);
         std::fflush(stdout), std::_Exit(0);
     }
@@ -572,6 +808,26 @@ int main(int argc, char** argv) {
         const ViewFacts& v = r.facts;
         const auto same_facts = CompareTexts(FactsText(v), set.Text(f, "facts"));
         g_totals.Check("facts as the running game had them", same_facts.same, at + " line " + std::to_string(same_facts.line) + "\n  here " + same_facts.ours.substr(0, 300) + "\n  game " + same_facts.theirs.substr(0, 300));
+        if (object != 0) {
+            const auto show = [&](const char* when) {
+                memory.Clear();
+                if (const std::string why = memory.Put(set.Moment(f, when), set.pieces); !why.empty()) return std::printf("FAIL %s\n", why.c_str()), void();
+                std::array<float, 16> w{};
+                u32 listed = 0, length = 0, there = 0;
+                const bool known = !memory.Guarded([&] { w = Core::ShadowLive::ReadObject(object).world; });
+                const bool lists = !memory.Guarded([&] {
+                    using Core::NativeGuest::R;
+                    const u64 view = f.line["frame_view"], list = R<u64>(view + 0x478);
+                    length = R<u32>(view + 0x480);
+                    for (u32 i = 0; i < std::min(length, 16384u); ++i) listed += R<u64>(R<u64>(list + 8ull * i) + 0x70) == object, ++there;
+                });
+                std::printf("  %-7s world %s", when, known ? "" : "not recorded");
+                if (known) for (std::size_t i = 0; i < 16; ++i) std::printf("%.5f ", double(w[i]));
+                std::printf("| main list %s: %u entries, %u of them it\n", lists ? "read" : "not recorded whole", length, listed);
+            };
+            std::printf("%s object %s\n", at.c_str(), Hex(object).c_str());
+            for (const char* when : {"cull", "batches", "pass"}) show(when);
+        }
         // plan and commands: from nothing, and over the scene kept from frame to frame
         OfflineView fresh, over;
         const std::string refused = fresh.Make(v);
@@ -584,6 +840,15 @@ int main(int argc, char** argv) {
         if (!g_totals.Check("a plan", refused.empty(), at + " " + refused)) continue;
         const auto same_commands = CompareTexts(CommandsText(fresh.commands), set.Text(f, "commands"));
         g_totals.Check("commands as made in the running game", same_commands.same, at + " line " + std::to_string(same_commands.line) + ": " + same_commands.ours + " | " + same_commands.theirs);
+        if (uses.is_open()) {
+            accesses::Pass p{f.Number(), second ? "light 2" : "light 1", {}};
+            for (const Use& u : fresh.schedule->uses) {
+                if (u.stage == Stage::DepthTarget) p.all.insert({true, 0xa7'0000'0000ull + (second ? 2 : 1), 1, u.stage, u.write}); // (the light's own slice of the atlas)
+                else if (u.stage == Stage::Pixel) p.all.insert({true, fresh.scene->textures.at(u.resource), 1, u.stage, u.write});
+                else p.all.insert({false, fresh.scene->buffers.at(u.resource).address + u.offset, u.bytes, u.stage, u.write});
+            }
+            accesses::Write(uses, p);
+        }
         const auto bad = kept.Sync(v);
         const std::string over_refused = bad ? bad->detail : over.MakeOver(v, kept.Get());
         if (g_totals.Check("a plan over the kept scene", over_refused.empty(), at + " " + over_refused)) {
@@ -625,6 +890,8 @@ int main(int argc, char** argv) {
         DepthDiff diff{};
         if (g_totals.Check("drawn from the capture alone", !picture.empty() && reference.size() == u64{N} * N, at + " " + why)) {
             diff = CompareDepth(picture, reference, N, 1.f);
+            verdicts::One said{verdicts::Kind::Unexplained, verdicts::Print(picture), verdicts::Print(reference), diff.differing};
+            if (pick != headless::Pick::Cpu && diff.differing == 0 && diff.drawn_theirs != 0) said.kind = verdicts::Kind::Equal;
             if (pick == headless::Pick::Cpu) another += 1, same_texels += diff.texels - diff.differing, near_texels += Near(picture, reference);
             else if (diff.differing == 0 && diff.drawn_theirs != 0) ++exact, g_totals.Check("the picture is the game's, bit for bit, or an exact mix of two versions", true);
             else {
@@ -633,7 +900,115 @@ int main(int argc, char** argv) {
                 if (next != set.frames.end()) m = MixedVersions(set, f, v, ReadFrame(set, *next, memory).facts, reference, device);
                 const bool is = m.left == 0 && m.in_order;
                 g_totals.Check("the picture is the game's, bit for bit, or an exact mix of two versions", is, at + ": " + std::to_string(diff.differing) + " texels differ (largest " + std::to_string(diff.max_abs) + "), " + std::to_string(m.left) + " with the next frame's values in the draws they help");
+                if (is) said.kind = verdicts::Kind::Mix;
                 if (is) ++mixes, std::printf("%s: %llu texels are not the game's: its pass read a material while it was replaced, %llu of its later draws used the next frame's values. With just these drawn so: 0 differ\n", at.c_str(), static_cast<unsigned long long>(diff.differing), static_cast<unsigned long long>(m.late));
+            }
+            if (told.is_open()) told << verdicts::Line(f.Number(), said) << std::endl;
+        }
+        if (object != 0) {
+            for (const Packet& p : fresh.schedule->pass.packets) {
+                const ObjectFact& o = v.objects[fresh.scene->ObjectOf(p.instance)];
+                if (o.id != object) continue;
+                const auto& b = fresh.scene->buffers.at(p.vertex_buffer);
+                const auto copy = f.buffers.find({b.address, b.bytes});
+                std::printf("  drawn: vertices %s + %llu (stride %u, base %d, piece %s), indices %u at %u, source %u, posed %d, box %.4f %.4f %.4f .. %.4f %.4f %.4f, clip", Hex(b.address).c_str(), static_cast<unsigned long long>(b.bytes), p.vertex_stride, p.base_vertex,
+                            copy != f.buffers.end() ? Hex(std::hash<std::string>{}(std::string(reinterpret_cast<const char*>(&copy->second.piece), sizeof copy->second.piece))).c_str() : "none", p.index_count, p.first_index, static_cast<u32>(p.source), int(p.posed),
+                            double(o.box[0]), double(o.box[1]), double(o.box[2]), double(o.box[4]), double(o.box[5]), double(o.box[6]));
+                for (const float m : p.clip_from_object) std::printf(" %.6f", double(m));
+                std::printf("\n");
+                for (const auto& [what, k] : {std::pair{"packed ids", p.packed_ids}, {"packed matrices", p.packed_matrices}, {"cell ids", p.cell_ids}, {"cell table", p.cell_table}, {"blend weights", p.blend_weights}, {"indices", p.index_buffer}}) {
+                    if (!k.valid()) continue;
+                    const auto& x = fresh.scene->buffers.at(k);
+                    const auto c = f.buffers.find({x.address, x.bytes});
+                    std::printf("  %s %s + %llu", what, Hex(x.address).c_str(), static_cast<unsigned long long>(x.bytes));
+                    if (c != f.buffers.end()) std::printf(", stamp %llu, handle %llu, piece %016llx", static_cast<unsigned long long>(c->second.stamp), static_cast<unsigned long long>(c->second.handle), static_cast<unsigned long long>(*reinterpret_cast<const u64*>(&c->second.piece)));
+                    std::printf("\n");
+                }
+            }
+            for (const json& d : game_draws) if (d[0] == object) std::printf("  the game draws it: %s\n", d.dump().substr(0, 400).c_str());
+        }
+        if (texel && !picture.empty() && texel_at[0] < N && texel_at[1] < N) {
+            const std::size_t k = std::size_t{texel_at[1]} * N + texel_at[0];
+            std::printf("%s texel %u,%u: ours %.6f, the game's %.6f\n", at.c_str(), texel_at[0], texel_at[1], double(picture[k]), double(reference[k]));
+            ViewFacts less = v;
+            float front = picture[k];
+            for (u32 layer = 0; layer < 6 && front < 1.f; ++layer) {
+                OfflineView now;
+                if (!now.Make(less).empty()) break;
+                std::set<u64> tried;
+                bool found = false;
+                for (const Packet& p : now.schedule->pass.packets) {
+                    const ObjectFact o = less.objects[now.scene->ObjectOf(p.instance)];
+                    if (!tried.insert(o.id).second) continue;
+                    if (o.group == 0 && o.component) { // (its box, as the live check places it)
+                        std::array<float, 4> b{1e9f, 1e9f, -1e9f, -1e9f};
+                        for (u32 c = 0; c < 8; ++c) {
+                            const float x = o.box[(c & 1) != 0 ? 4 : 0], y = o.box[(c & 2) != 0 ? 5 : 1], z = o.box[(c & 4) != 0 ? 6 : 2];
+                            const auto clip = [&](std::size_t q) { return x * v.clip_from_world[q] + y * v.clip_from_world[4 + q] + z * v.clip_from_world[8 + q] + v.clip_from_world[12 + q]; };
+                            const float px = (clip(0) / clip(3) * .5f + .5f) * N, py = (.5f - clip(1) / clip(3) * .5f) * N;
+                            b = {std::min(b[0], px), std::min(b[1], py), std::max(b[2], px), std::max(b[3], py)};
+                        }
+                        if (clip_free(b) && (texel_at[0] + 2.f < b[0] || texel_at[0] > b[2] + 2.f || texel_at[1] + 2.f < b[1] || texel_at[1] > b[3] + 2.f)) continue;
+                    }
+                    ViewFacts one = less;
+                    std::erase_if(one.objects, [&](const ObjectFact& x) { return x.id == o.id; });
+                    OfflineView without;
+                    if (!without.Make(one).empty()) continue;
+                    const auto h = device.Draw(set, f, without, *without.scene, why);
+                    if (h.empty() || h[k] == front) continue;
+                    if (layer == 0) std::printf("  its absence changes %llu texels\n", static_cast<unsigned long long>(CompareDepth(h, picture, N, 1.f).differing));
+                    std::printf("  layer %u: depth %.6f, object %s model %s path %u group %s flags %x sections %zu cutout %d skinned %d may_skip %d component %d, box %.2f %.2f %.2f .. %.2f %.2f %.2f, behind it %.6f, vertices %s\n", layer, double(front), Hex(o.id).c_str(), Hex(o.model).c_str(), o.path, Hex(o.group).c_str(), o.flags,
+                                o.sections.size(), int(p.alpha_texture.valid()), int(p.posed), int(o.may_skip), int(o.component), double(o.box[0]), double(o.box[1]), double(o.box[2]), double(o.box[4]), double(o.box[5]), double(o.box[6]), double(h[k]), Hex(v.models.contains(o.model) ? v.models.at(o.model).vertices.address : 0).c_str());
+                    front = h[k], less = std::move(one), found = true;
+                    break;
+                }
+                if (!found) { std::printf("  layer %u: depth %.6f, no single object\n", layer, double(front)); break; }
+            }
+        }
+        // what the culling leaves out must show nowhere, however often it measures
+        if (probe_runs != 0 && !picture.empty()) {
+            HiddenSections hidden;
+            Pass pass;
+            HiddenSections::Outcome o;
+            for (u32 n = 0; n < 64 && o.measure == 0; ++n) pass = fresh.schedule->pass, o = hidden.Apply(pass, true);
+            std::vector<std::string> names;
+            std::vector<u32> never(o.probes), count(o.probes), most(o.probes);
+            names.resize(o.probes);
+            for (const Packet& p : pass.packets) if (p.probe != 0) names[p.probe - 1] = Hex(v.objects[fresh.scene->ObjectOf(p.instance)].id) + " section " + std::to_string(p.section) + (p.alpha_texture.valid() ? " cutout" : "");
+            OfflineView measuring;
+            if (g_totals.Check("a measuring pass", o.measure != 0 && o.probes != 0 && measuring.Finish(Pass{pass}, *fresh.scene).empty(), at)) {
+                const auto [r, pool] = device.d.device.createQueryPool({.queryType = vk::QueryType::eOcclusion, .queryCount = o.probes});
+                device.probes = pool, device.probe_count = o.probes;
+                u32 wrong = 0;
+                std::map<u32, u32> sizes;
+                for (u32 run = 0; run < probe_runs; ++run) {
+                    const auto same = device.Draw(set, f, measuring, *fresh.scene, why);
+                    std::vector<u32> samples(o.probes);
+                    headless::Vk(device.d.device.getQueryPoolResults(pool, 0, o.probes, samples.size() * 4, samples.data(), 4, vk::QueryResultFlagBits::eWait));
+                    if (run == 0) g_totals.Check("a measuring pass draws the same picture", same == picture, at);
+                    u32 none = 0;
+                    for (u32 i = 0; i < o.probes; ++i) never[i] += samples[i] == 0, none += samples[i] == 0, most[i] = std::max(most[i], samples[i]);
+                    ++sizes[none];
+                    // without them
+                    Pass left = fresh.schedule->pass;
+                    std::set<std::pair<u64, u32>> gone;
+                    for (const Packet& p : pass.packets) if (p.probe != 0 && samples[p.probe - 1] == 0) gone.insert({p.instance.index, p.section});
+                    std::erase_if(left.packets, [&](const Packet& p) { return gone.contains({p.instance.index, p.section}); });
+                    OfflineView rest;
+                    device.probes = vk::QueryPool{};
+                    const auto after = rest.Finish(std::move(left), *fresh.scene).empty() ? device.Draw(set, f, rest, *fresh.scene, why) : std::vector<float>{};
+                    device.probes = pool;
+                    const u64 lost = after.empty() ? ~0ull : CompareDepth(after, picture, N, 1.f).differing;
+                    if (lost != 0 && ++wrong <= 5) std::printf("  run %u: %u left out, %llu texels wrong\n", run, none, static_cast<unsigned long long>(lost));
+                }
+                device.probes = vk::QueryPool{}, device.d.device.destroyQueryPool(pool);
+                std::printf("%s: %u sections measured %u times; left out:", at.c_str(), o.probes, probe_runs);
+                for (const auto& [n, times] : sizes) std::printf(" %u (%u times)", n, times);
+                std::printf("\n");
+                for (u32 i = 0; i < o.probes; ++i) {
+                    if ((never[i] != 0 && never[i] != probe_runs) || (most[i] != 0 && most[i] <= 4)) std::printf("  probe %u, %s: no sample in %u of %u, at most %u samples\n", i + 1, names[i].c_str(), never[i], probe_runs, most[i]);
+                }
+                g_totals.Check("what the culling leaves out shows nowhere", wrong == 0, at + ": " + std::to_string(wrong) + " of " + std::to_string(probe_runs));
             }
         }
         // changes of the device's resources: is a stamp to be believed?
@@ -662,12 +1037,24 @@ int main(int argc, char** argv) {
         // controls, once a burst: each must show
         if (const std::size_t b = f.line["burst"]; b != burst && !picture.empty()) {
             burst = b;
-            const Packet& most = *std::max_element(fresh.schedule->pass.packets.begin(), fresh.schedule->pass.packets.end(), [](const Packet& x, const Packet& y) { return x.index_count < y.index_count; });
-            ViewFacts less = v;
-            less.objects.erase(less.objects.begin() + static_cast<std::ptrdiff_t>(fresh.scene->ObjectOf(most.instance)));
-            OfflineView without;
-            const std::string no = without.Make(less);
-            const auto hole = no.empty() ? device.Draw(set, f, without, *without.scene, why) : std::vector<float>{};
+            // the largest piece the light sees at all: the one whose absence changes our own picture (the second light's largest one stands behind others). What is
+            // checked below is that the comparison with the game's picture notices it
+            std::vector<const Packet*> by_size;
+            for (const Packet& p : fresh.schedule->pass.packets) by_size.push_back(&p);
+            std::stable_sort(by_size.begin(), by_size.end(), [](const Packet* x, const Packet* y) { return x->index_count > y->index_count; });
+            const Packet* seen_one = by_size.front();
+            std::vector<float> hole;
+            for (std::size_t i = 0, found = 0; i < std::min<std::size_t>(by_size.size(), 60) && found < (pieces ? 60u : 1u); ++i) {
+                ViewFacts less = v;
+                less.objects.erase(less.objects.begin() + static_cast<std::ptrdiff_t>(fresh.scene->ObjectOf(by_size[i]->instance)));
+                OfflineView without;
+                if (!without.Make(less).empty()) continue;
+                auto h = device.Draw(set, f, without, *without.scene, why);
+                const u64 n = h.empty() ? 0 : CompareDepth(h, picture, N, 1.f).differing;
+                if (pieces) std::printf("  piece %zu: %u indices, its object's absence changes %llu texels\n", i, by_size[i]->index_count, static_cast<unsigned long long>(n));
+                if (n != 0 && found++ == 0) seen_one = by_size[i], hole = std::move(h), std::printf("%s: the controls use piece %zu by size, object of %llu texels\n", at.c_str(), i, static_cast<unsigned long long>(n));
+            }
+            const Packet& most = *seen_one;
             g_totals.Check("control: one object less shows", !hole.empty() && CompareDepth(hole, reference, N, 1.f).differing != 0, at);
             const auto moved = device.Draw(set, f, fresh, *fresh.scene, why, std::pair{most.vertex_buffer, std::function<void(std::vector<u8>&)>{[](std::vector<u8>& b2) {
                                                                                  for (std::size_t i = 0; i + 32 <= b2.size(); i += 32) { float x; std::memcpy(&x, &b2[i], 4), x += 0.01f, std::memcpy(&b2[i], &x, 4); }
