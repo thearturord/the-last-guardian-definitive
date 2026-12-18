@@ -5208,6 +5208,8 @@ u64 PS4_SYSV_ABI Transparents(GuestHooks::MidContext* c) {
     }
     const u64 rd = c->r13, view = c->rcx, sp = c->rsp;
     const u64 lights = R<u64>(sp + 0xb8);
+    if (Core::GeometryCapture::GroupsOn() && lights && R<u32>(lights+0x80)<9)
+        Core::GeometryCapture::Late(view,"before19",lights,0,Core::GeometryCapture::Tap::Start,true);
     if (R<u32>(view + 0x438) != 0) {
         if (!SetTargetList(rd, lights, R<u64>(R<u64>(rd + 0x3b0) + 0x48))) {
             return 0; // the engine's assert path
@@ -5256,6 +5258,8 @@ u64 PS4_SYSV_ABI Transparents(GuestHooks::MidContext* c) {
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u64, u64, u64, u64)>(Global(0x01c72a20))(rd, lights, R<u64>(sp + 0xd0), R<u64>(rd + 0x3b0),
                                                                                                             R<u64>(rd + 0x3a8), view, flag, bit2, fog_applied);
     }
+    if (Core::GeometryCapture::GroupsOn())
+        Core::GeometryCapture::Late(view,"after19",lights,0,Core::GeometryCapture::Tap::Finish,true);
     c->r13 = rd;
     c->r14 = view;
     c->r12 = R<u64>(sp + 0xd0); // the env set, read again at 0x01c66f1c
@@ -5292,6 +5296,8 @@ u64 PS4_SYSV_ABI TemporalResolve(GuestHooks::MidContext* c) {
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64, float)>(Global(ProLodBias))(R<u64>(rd + 0x2d8), bias);
     }
     const bool resolve = (R<u32>(sp + 0xb4) == 0 && (R<u64>(sp + 0xa8) & 0x88) != 0) || R<float>(settings + 0x268) > 0.0f;
+    if (Core::GeometryCapture::GroupsOn())
+        Core::GeometryCapture::Late(view,"before20",lights,resolve,Core::GeometryCapture::Tap::Start,true);
     if (resolve) {
         u64 out = R<u64>(e + 0x8);
         if (lights == out) {
@@ -5364,6 +5370,8 @@ u64 PS4_SYSV_ABI TemporalResolve(GuestHooks::MidContext* c) {
     } else {
         W<u64>(sp + 0x3b0, lights);
     }
+    if (Core::GeometryCapture::GroupsOn())
+        Core::GeometryCapture::Late(view,"after20",R<u64>(sp+0x3b0),resolve,Core::GeometryCapture::Tap::Finish,true);
     c->rcx = view;
     c->r12 = e;
     c->r13 = rd;
@@ -5582,6 +5590,8 @@ u64 PS4_SYSV_ABI PostFilters(GuestHooks::MidContext* c) {
     if (R<u32>(e3 + 0x80) >= 9) {
         return 0; // the engine's assert path
     }
+    if (Core::GeometryCapture::GroupsOn())
+        Core::GeometryCapture::Late(R<u64>(sp+0x3c0),"before23",R<u64>(sp+0x3b0),R<u32>(sp+0x9c),Core::GeometryCapture::Tap::None,true);
     W<u64>(rd + 0x2e0, R<u64>(R<u64>(R<u64>(sp + 0x3b0) + 0x20) + 0x48));
     if (R<u32>(sp + 0x9c) != 0 && R<u32>(sp + 0xb4) == 0) {
         UnbindTargets(rd, 0);
@@ -5801,6 +5811,8 @@ u64 PS4_SYSV_ABI FinalAa(GuestHooks::MidContext* c) {
         W<u8>(g + 0x44d8, 1);
         W<u64>(g + 0x68, 0);
     }
+    if (Core::GeometryCapture::GroupsOn())
+        Core::GeometryCapture::Late(view,"before24",source,mode,Core::GeometryCapture::Tap::Start);
     if (mode == 2 || mode == 3) {
         Smaa(rd, sp, e, target, source);
         s24_smaa.fetch_add(1, std::memory_order_relaxed);
@@ -5808,6 +5820,8 @@ u64 PS4_SYSV_ABI FinalAa(GuestHooks::MidContext* c) {
         const u32 shader = mode == 0 ? 0x50 : (mode == 1 ? 0x5f : 0x4e);
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u32, u64, u64, u64, u64)>(Global(0x01c71500))(rd, shader, source, 0, 0, 0);
     }
+    if (Core::GeometryCapture::GroupsOn())
+        Core::GeometryCapture::Late(view,"after24",target,mode,Core::GeometryCapture::Tap::Finish);
     c->r10 = view;
     c->r12 = e;
     c->r13 = rd;
@@ -5944,6 +5958,10 @@ u64 PS4_SYSV_ABI FinalCopy(GuestHooks::MidContext* c) {
             s25_post.fetch_add(1, std::memory_order_relaxed);
         }
     } // (the non-HDR branch)
+    if (Core::GeometryCapture::GroupsOn()) {
+        const auto ctx=R<u64>(rd+0x2d8);
+        Core::GeometryCapture::Late(view,"after25",R<u32>(ctx+0x4484)?R<u64>(ctx+0x4488):0,R<u32>(sp+0x94));
+    }
     s25_frames.fetch_add(1, std::memory_order_relaxed);
     const u32 debug_view = R<u32>(R<u64>(sp + 0x88) + 0x304);
     if (debug_view - 1 <= 0x16) {
@@ -5966,6 +5984,10 @@ u64 PS4_SYSV_ABI OverlayItems(GuestHooks::MidContext* c) {
     }
     const u64 rd = c->r13, sp = c->rsp, e = c->r12;
     const u64 view = R<u64>(sp + 0x3c0);
+    if (Core::GeometryCapture::GroupsOn()) {
+        const auto ctx=R<u64>(rd+0x2d8);
+        Core::GeometryCapture::Late(view,"before26",R<u32>(ctx+0x4484)?R<u64>(ctx+0x4488):0,R<u32>(sp+0x94));
+    }
     s26_frames.fetch_add(1, std::memory_order_relaxed);
     if (R<u32>(view + 0x690) == 0 && R<u32>(view + 0x618) == 0 && R<u32>(view + 0x630) == 0) {
         c->r10 = view;
@@ -6389,6 +6411,10 @@ u64 PS4_SYSV_ABI UiSprites(GuestHooks::MidContext* c) {
     c->r12 = R<u64>(sp + 0xd0);
     c->r13 = rd;
     (void)e;
+    if (Core::GeometryCapture::GroupsOn()) {
+        const auto ctx=R<u64>(rd+0x2d8);
+        Core::GeometryCapture::Late(view,"ui28",R<u32>(ctx+0x4484)?R<u64>(ctx+0x4488):0,R<u32>(sp+0x94));
+    }
     s28_frames.fetch_add(1, std::memory_order_relaxed);
     if (R<u8>(rd + 0x18a51) != 0 && S25PortOn()) {
         if (HdrOutput(rd, view, sp, R<u64>(sp + 0xd0))) {

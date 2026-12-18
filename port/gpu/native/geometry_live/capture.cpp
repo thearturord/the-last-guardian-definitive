@@ -109,6 +109,32 @@ void MaskStep(u64 view,u64 target,u64 depth,u32 slot,bool shade) {
     Recorder::Instance().MaskStep(view,target,depth,slot,shade);
 }
 void MaskBoundary(u64 view, u64 attachment, bool before) { Recorder::Instance().MaskBoundary(view, attachment, before); }
+bool GroupsOn() { return Core::SceneCapture::GroupsOn(); }
+void Late(u64 view,const char* name,u64 object,u32 mode,Tap tap,bool list) {
+    if(!Core::SceneCapture::GroupsOn()) return;
+    static thread_local std::unique_ptr<DrawSink> sink;
+    if(tap==Tap::Finish && sink) Core::SceneCapture::t_draws=nullptr;
+    u64 id{};
+    if(object) Guarded([&]{
+        if(list) object=R<u32>(object+0x80) ? R<u64>(object+0x50) : 0;
+        if(object) id=R<u64>(object+0x10);
+    });
+    auto& r=Recorder::Instance();
+    const bool paired=r.LateBoundary(view,name,id,mode);
+    if(tap==Tap::Start && paired && !Core::SceneCapture::t_draws) {
+        sink=std::make_unique<DrawSink>();
+        Open(*sink);
+    } else if(tap==Tap::Finish) {
+        auto done=std::move(sink);
+        if(!paired || !done) return;
+        Core::SceneCapture::Wanted w;
+        for(auto [at,bytes]:done->buffers) w.buffers.push_back({at,bytes});
+        w.textures.assign(done->textures.begin(),done->textures.end());
+        auto ref=json::parse(SinkText(*done));
+        ref["unread"]=done->unread;
+        r.LateInputs(view,name,std::move(ref),std::move(w));
+    }
+}
 void ForwardBoundary(u64 rd, u64 view, bool second, bool after) {
     static const int enabled=[] {
         const auto* p=std::getenv("TLG_SCENE_CAPTURE_FORWARD");

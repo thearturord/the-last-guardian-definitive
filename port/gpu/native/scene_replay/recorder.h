@@ -20,6 +20,7 @@ namespace Core::SceneCapture {
 using json = nlohmann::json;
 [[nodiscard]] bool On();
 [[nodiscard]] bool WholeOn();
+[[nodiscard]] bool GroupsOn();
 
 /// Device resources to copy at one place of the command stream
 struct Wanted {
@@ -67,6 +68,10 @@ public:
     void MaskStep(u64 view, u64 target, u64 depth, u32 slot, bool shade);
     void MaskBoundary(u64 view, u64 attachment, bool before);
     bool ForwardBoundary(u64 view, const char* name, std::span<const u64> targets);
+    // Ordered camera observations after forward shading. The snapshot
+    // and its optional draw references belong to this camera only.
+    bool LateBoundary(u64 view, const char* name, u64 target, u32 mode);
+    void LateInputs(u64 view, const char* name, json reference, Wanted inputs);
     void ForwardInputs(u64 view,bool second, json reference, Wanted inputs);
     void FrameLit(std::optional<u64> number);
     void GiveUp(std::shared_ptr<Frame> f, const std::string& why);

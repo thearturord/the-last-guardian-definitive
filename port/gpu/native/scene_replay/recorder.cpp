@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "native/shadps4/video_core/renderer_vulkan/vk_common.h"
 #include "scene_replay/recorder.h"
+#include "wetness/live.h"
 #include "scene_replay/upload_versions.h"
 #include <algorithm>
 #include <string_view>
@@ -249,7 +250,10 @@ struct Recorder::State {
     std::vector<u64> tapped_whole;       ///< (m) programs
     u64 whole{}, whole_missing{};        ///< (m)
     std::map<u64, u64> came;             ///< (m) every program ever asked for whole -> its dispatches that came by meanwhile, kept or not
-    struct Lit { std::optional<u64> number; bool seen_to_the_end{}; std::map<u64, u64> came; std::shared_ptr<Frame> mask, forward, inputs; };
+    struct Lit { std::optional<u64> number; bool seen_to_the_end{}; std::map<u64, u64> came; std::shared_ptr<Frame> mask, forward, inputs, late;
+        std::map<std::string,std::shared_ptr<Frame>> references;
+        std::map<u64,u64> observed;
+     };
     std::vector<Lit> lit;                ///< (m) the same frame by frame (FrameLit); what came by in front of the first or between two bursts is in `came` only
     bool in_frame{}, no_more_whole{}, end_wanted{}; ///< (m) the last of `lit` is the current frame; TapWhole({}) was called; End was, and waits for that frame
     std::atomic<u64> tap_bytes{0};       ///< in copies on their way
@@ -431,6 +435,13 @@ bool WholeOn() {
     static const bool on = [] { const char* e = std::getenv("TLG_SCENE_CAPTURE_WHOLE"); return On() && e != nullptr && e[0] == '1'; }();
     return on;
 }
+bool GroupsOn() {
+    static const bool on=[] {
+        const auto* p=std::getenv("TLG_SCENE_CAPTURE_GROUPS");
+        return WholeOn() && p && std::string_view(p)=="1";
+    }();
+    return on;
+}
 void Recorder::TapWhole(std::span<const u64> programs) {
     if (!WholeOn()) return;
     const std::scoped_lock lock{s_->m};
@@ -559,10 +570,70 @@ void Recorder::FrameLit(std::optional<u64> number) {
     }
     s.lit.push_back({.number = number}), s.in_frame = true;
 }
+bool Recorder::LateBoundary(u64 view,const char* name,u64 target,u32 mode) {
+    std::shared_ptr<Frame> shot;
+    {
+        const std::scoped_lock lock{s_->m};
+        if(!s_->in_frame || s_->ending || !s_->lit.back().number) return false;
+        auto& current=s_->lit.back();
+        if(!current.late) {
+            current.late=std::make_shared<Frame>();
+            current.late->line={{"n",*current.number},{"view",view},{"steps",json::array()}};
+        }
+        shot=current.late;
+        if(!view || !current.mask || current.mask->line.value("view",0ull)!=view ||
+           shot->line.at("view")!=view || shot->line["targets"].contains(name)) {
+            shot->line["error"]="unpaired or duplicate late boundary";
+            return false;
+        }
+        shot->line["steps"].push_back(name);
+        shot->line["targets"][name]=target;
+        shot->line["modes"][name]=mode;
+    }
+    if(!target) return false;
+    Core::Vkb::Graphics::FlushBatch();
+    const auto why=Snapshot(shot,name,std::span<const u64>{&target,1});
+    if(!why.empty()) shot->line["error"]=why;
+    return why.empty();
+}
+void Recorder::LateInputs(u64 view,const char* name,json reference,Wanted inputs) {
+    auto evidence=std::make_shared<Frame>();
+    {
+        const std::scoped_lock lock{s_->m};
+        if(!s_->in_frame || s_->ending || !s_->lit.back().number) return;
+        auto& current=s_->lit.back();
+        if(!current.late || current.late->line.at("view")!=view ||
+           current.late->line.at("steps").back()!=name ||
+           !current.references.emplace(name,evidence).second) {
+            if(current.late) current.late->line["error"]="late draw pairing";
+            return;
+        }
+        evidence->line={{"n",*current.number},{"view",view},{"reference",std::move(reference)}};
+    }
+    inputs.forward_inputs=inputs.all_textures=true;
+    if(const auto why=Finish(evidence,std::move(inputs)); !why.empty()) evidence->line["error"]=why;
+}
+
 bool WantsWhole(u64 hash) {
     if (!WholeOn()) return false;
     Recorder::State& s = *Recorder::Instance().s_;
     const std::scoped_lock lock{s.m};
+    if(GroupsOn() && s.in_frame && s.lit.back().number && !s.ending) {
+        // Count all arrivals. Bound the heavy copies for recurring jobs.
+        // An interval is not a producer ID for a different queue.
+        const auto n=++s.lit.back().observed[hash];
+        switch(hash) {
+        case 0xeb218825: case 0xa3c4525b: return n<=8;
+        case Core::Vkb::Wet::Elapse: case Core::Vkb::Wet::Intersect:
+        case Core::Vkb::Wet::Force: case Core::Vkb::Wet::ForcePaint:
+            return n<=3;
+        // Each of these four saves whole multi-megabyte simulation pools.
+        // Sample once per dataset to leave room for every lighting tap.
+        case 0x1171c360: case 0xa4f2ed2d: case 0x82c47ba4: case 0x7a83ef95:
+            return n==1 && *s.lit.back().number==0;
+        case 0x252f2091: return n==1;
+        }
+    }
     return std::find(s.tapped_whole.begin(), s.tapped_whole.end(), hash) != s.tapped_whole.end();
 }
 std::string KeepModule(std::span<const u32> spv) {
@@ -854,6 +925,16 @@ void Recorder::State::Close() {
         json in = json::object();
         for (const auto& [program, n] : f.came) in[fmt::format("{:016x}", program)] = n;
         by_frame.push_back({{"n", f.number ? json(*f.number) : json()}, {"seen_to_the_end", f.seen_to_the_end}, {"came_by", std::move(in)}});
+        if(GroupsOn()) {
+            auto& observed=by_frame.back()["observed"]=json::object();
+            for(auto [program,n]:f.observed) observed[fmt::format("{:016x}",program)]=n;
+            if(f.late) {
+                auto& out=by_frame.back()["late"];
+                out=f.late->line;
+                out["snapshots"]=f.late->snapshots;
+                for(auto& [name,captured]:f.references) out["inputs"][name]=captured->line;
+            }
+        }
         if (f.forward) {
             auto& out=by_frame.back()["s16"];
             out=f.forward->line;
