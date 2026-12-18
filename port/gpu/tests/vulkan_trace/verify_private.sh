@@ -11,6 +11,7 @@ for expected in \
     'private table updates 84' \
     'private destinations 156' \
     'private descriptors matched to recorded bytes 204' \
+    'private L3 bindings 156, L4 bindings 204, 96 substitutions checked' \
     'private spot copies 24' \
     'private table separated from alias, missing transfer barrier caught' \
     'PASS recorded chain, skinning to G-buffer: 12 frames, 17065 checks, 0 failed' \

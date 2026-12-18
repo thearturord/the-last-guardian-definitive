@@ -207,7 +207,7 @@ public:
         const bool isolate = !q.sharedAliasTest && std::getenv("TLG_TEST_PRIVATE_LIGHTING") != nullptr;
         std::vector<std::weak_ptr<const render::Backing>> versions;
         std::vector<render::Backing> privateRanges;
-        const bool audit = isolate && q.reach==Reach::Tiles && q.looks && !q.rehearse &&
+        const bool audit = isolate && q.looks && !q.rehearse &&
             !q.change && !q.behind && q.buffer<0 && q.image<0 &&
             frames_[q.first].clear && frames_[q.first].populate;
         std::vector<pushed::Capture> traces(audit ? q.count : 0);
@@ -609,7 +609,7 @@ public:
         }
         for (const Made& m : made) ++done_claims, granted_claims += flights.Claim(render::ResourceNames::Memory, m.plan.buffers[At(Buffer::Lights)].address, m.plan.buffers[At(Buffer::Lights)].address + 16).has_value();
         if (audit) for (std::size_t k=0;k<q.count;++k)
-            pushedInputs += pushed::Judge(traces[k],set_,frames_[q.first+k]);
+            (q.reach==Reach::Tiles ? pushedInputs : deferredInputs) += pushed::Judge(traces[k],set_,frames_[q.first+k],made[k].plan,made[k].b,again_);
         isolated += versions.size();
         steps = 0;
         for (const Made& m : made) steps += m.planned.steps.size();
@@ -657,7 +657,7 @@ public:
     u8 more_probes{};
     std::size_t left_out{};
     std::size_t owners{}, places{}, memories{}, overlapping{}, resources{}, steps{};
-    u64 isolated{}, pushedInputs{}, privateSpots{};
+    u64 isolated{}, pushedInputs{}, deferredInputs{}, privateSpots{};
     u64 claims{}, refused_claims{}, done_claims{}, granted_claims{};
     u64 accesses{}, pending{}, completed{}, frozen{}, privateTables{};
     u64 lease_buffers{}, lease_images{}, lease_checks{};
@@ -885,6 +885,8 @@ int main(int argc, char** argv) {
         std::printf("private descriptors matched to recorded bytes %zu\n",std::size_t(ours.pushedInputs));
         if (frames.front().populate && ours.pushedInputs!=17*frames.size()) Fail("missing descriptor trace");
         std::printf("private spot copies %zu\n",std::size_t(ours.privateSpots));
+        if (frames.front().populate && ours.deferredInputs!=13*frames.size()) Fail("missing L3 descriptor trace");
+        std::printf("private L3 bindings %zu, L4 bindings %zu, %zu substitutions checked\n",std::size_t(ours.deferredInputs),std::size_t(ours.pushedInputs),8*frames.size());
         if (ours.privateSpots!=2*frames.size()) Fail("missing spot copies");
         if (ours.isolated!=ours.frozen+ours.privateTables+ours.privateSpots) Fail("uncovered private destination");
     }
