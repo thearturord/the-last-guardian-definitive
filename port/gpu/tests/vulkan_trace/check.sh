@@ -16,7 +16,7 @@ sha256sum "$trace" > "$out/trace.sha256"
 gfxrecon-convert --format jsonl --output stdout --log-level fatal "$trace" |
     LC_ALL=C awk -v maps="$out/mappings.jsonl" -v cmds="$out/commands.jsonl" -v states="$out/states.jsonl" '
     /"name":"vk(AllocateMemory|MapMemory|UnmapMemory|GetMemoryFdKHR|FreeMemory|FlushMappedMemoryRanges|GetMemoryHostPointerPropertiesEXT)/ {print > maps}
-    /"name":"vk(CmdSet(ColorWrite|DepthWrite|Stencil)|UpdateDescriptorSets|CreateGraphicsPipelines)/ {print > states; next}
+    /"name":"vk(CmdSet(ColorWrite|DepthWrite|Stencil|VertexInput)|UpdateDescriptorSets|CreateGraphicsPipelines)/ {print > states; next}
     /"name":"vk(Cmd(PushDescriptor|Bind|Clear|Copy|Blit|Fill|Update|BeginRendering|EndRendering|Draw|Dispatch|Execute|Resolve)|QueueSubmit|BeginCommandBuffer|Create(Image|Buffer)|Bind(Image|Buffer)Memory|Get(Image|Buffer)MemoryRequirements|AllocateMemory)/ {print > cmds}'
 python3 -B "$here/submitted.py" "$out/commands.jsonl" "$out/active.jsonl" "$out/states.jsonl"
 python3 -B "$here/boundaries.py" "$data" "$out/active.jsonl" "$out/states.jsonl" "$out/bounds.txt"

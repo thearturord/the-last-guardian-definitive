@@ -64,7 +64,9 @@ def extract(source, output, dynamic, mode='lighting'):
                 state = states[c]
                 op = name[3:]
                 if op.startswith('Set'):
-                    if op == 'SetColorWriteMaskEXT':
+                    if op == 'SetVertexInputEXT':
+                        state['vertex_layout'] = a
+                    elif op == 'SetColorWriteMaskEXT':
                         if a['firstAttachment']:
                             raise ValueError('partial attachment update')
                         state['color'] = a['pColorWriteMasks']
@@ -115,6 +117,7 @@ def extract(source, output, dynamic, mode='lighting'):
                         a['targets'] = state.get('targets')
                         a['dynamic'] = {k:v for k,v in state.items() if k in ('color','depth') or k.startswith('stencil')}
                         a['vertex'] = state.get('BindVertexBuffers')
+                        a['vertex_layout'] = state.get('vertex_layout')
                         if 'Indexed' in op:
                             a['index'] = state.get('BindIndexBuffer')
                 elif op.startswith('Execute'):

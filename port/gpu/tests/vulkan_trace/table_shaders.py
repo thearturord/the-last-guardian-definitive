@@ -45,8 +45,8 @@ def read_only(text):
     return entry and logical and body
 
 
-def main(root,modules):
-    draws=[tuple(map(int,x.split())) for x in (root/'table_draws.txt').read_text().splitlines()]
+def main(root,modules,inventory=Path("table_draws.txt")):
+    draws=[tuple(map(int,x.split())) for x in (root/inventory).read_text().splitlines()]
     targets={p for _,p in draws}
     require(targets and len(set(draws))==len(draws),'empty or duplicate draw list')
     seen=set()
@@ -69,7 +69,7 @@ def main(root,modules):
         require(not read_only(text+'\n%a = OpTypePointer StorageBuffer %b\n%c = OpVariable %a StorageBuffer\nOpStore %c %d'), 'storage write escaped')
         require(not read_only(text+'\nOpAtomicStore %c %s %m %v'),'atomic escaped')
     require(not failed,('unclassified stores',len(failed),failed[:10]))
-    print('PASS no buffer stores in',len(shaders),'modules for',len(targets),'pipelines across',len(draws),'indexed-set draws')
+    print('PASS no buffer stores in',len(shaders),'modules for',len(targets),'pipelines across',len(draws),'draws in',inventory)
 
 
 if __name__=='__main__':
