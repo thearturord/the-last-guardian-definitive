@@ -2961,6 +2961,8 @@ u64 PS4_SYSV_ABI ShadowMasks(GuestHooks::MidContext* c) {
     if (Core::GeometryCapture::On()) [[unlikely]] {
         Core::Vkb::Graphics::FlushBatch();
         Core::GeometryCapture::MaskBoundary(view, depth ? R<u64>(depth + 0x10) : 0, true);
+        const auto target=R<u64>(mask+0x50);
+        Core::GeometryCapture::MaskStep(view,target?R<u64>(target+0x10):0,depth?R<u64>(depth+0x10):0,~0u,false);
     }
     if (R<u8>(view + 0xa49) != 0) {
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64)>(Global(0x01c6eaa0))(rd, mask, depth, depth_view, view); // 5 arguments: r8 = the view (the engine loads it right before)

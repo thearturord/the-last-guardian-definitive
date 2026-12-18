@@ -451,6 +451,29 @@ void Recorder::MaskBoundary(u64 view, u64 attachment, bool before) {
     const auto why = Snapshot(shot, before ? "depth" : "mask", targets);
     if (!why.empty()) shot->line["error"] = why;
 }
+// Save both attachments, in draw order, including the clear. Never
+// attribute S18b (or another view of the same target) to this pass.
+void Recorder::MaskStep(u64 view,u64 target,u64 depth,u32 slot,bool shade) {
+    if (!WholeOn()) return;
+    std::shared_ptr<Frame> shot;
+    std::string name;
+    {
+        const std::scoped_lock lock{s_->m};
+        if (!s_->in_frame || s_->ending || s_->lit.empty()) return;
+        shot=s_->lit.back().mask;
+        if (!shot || shot->line.contains("mask_view")) return;
+        if (shot->line["view"]!=view || !depth || !target || shot->line["depth_view"]!=depth) {
+            shot->line["error"]="unpaired S11 draw";
+            return;
+        }
+        auto& steps=shot->line["steps"];
+        name="step"+std::to_string(steps.size());
+        steps.push_back({{"slot",slot},{"shade",shade},{"name",name}});
+    }
+    const std::array<u64,2> targets{target,depth};
+    const auto why=Snapshot(shot,name.c_str(),targets);
+    if (!why.empty()) shot->line["error"]=why;
+}
 void Recorder::FrameLit(std::optional<u64> number) {
     if (!WholeOn()) return;
     const std::scoped_lock lock{s_->m};

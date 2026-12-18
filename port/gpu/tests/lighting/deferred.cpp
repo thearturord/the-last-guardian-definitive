@@ -19,6 +19,7 @@
 #include "render_core/retained.h"
 #include "lighting/gpu.h"
 #include "lighting/packet.h"
+#include "lighting/chain.h"
 #include "lighting/constants.h"
 #include "render_gpu/published_buffer.h"
 #include "render_gpu/plan_barriers.h"
@@ -130,6 +131,7 @@ struct Spec {
     std::function<void(Deferred&)> change{}; ///< other storage behind a plan
     std::function<void(Deferred&)> behind{}; ///< the same, and the planner is not told
     bool packet{};
+    bool seedTiles{}; // single-frame test with the real contents before the first write
     bool sharedAliasTest{};
     bool omitPrivateBarrier{};
     bool rehearse{};                         ///< record it, and do not give it to the device: for all that is wrong on purpose
@@ -320,6 +322,19 @@ public:
                 const auto a = std::find_if(arenas_.begin(), arenas_.end(), [&](const Arena& x) { return b.base >= x.begin && b.base + b.whole <= x.end; });
                 if (a == arenas_.end()) return refusal = "a buffer outside all memory", std::vector<Outcome>{};
                 m.b.buffers[i] = {a->buffer, b.address - a->begin, b.bytes}, m.homes[names.buffers[i]] = {.buffer = a->buffer, .offset = b.base - a->begin};
+                if (q.seedTiles && IsTile(Buffer(i))) {
+                    if (q.count!=1 || !f.clear || !f.populate || !f.cull)
+                        return refusal="incomplete tile reference", std::vector<Outcome>{};
+                    const auto* src=i==At(Buffer::Arguments) ? f.clear :
+                                    i==At(Buffer::TileDepths) || i==At(Buffer::TileLists) ? f.cull : f.populate;
+                    auto roles=Find(static_cast<u32>(std::stoull(src->program,nullptr,16)))->buffers;
+                    auto slot=std::find(roles.begin(),roles.end(),Buffer(i))-roles.begin();
+                    if (std::size_t(slot)>=roles.size() || !src->bindings.at(slot).written)
+                        return refusal="missing tile writer", std::vector<Outcome>{};
+                    auto prior=set_.Bytes(Set::Of(src->whole.at("written_before").at(slot)));
+                    if (prior.size()!=b.bytes) return refusal="bad tile entry size", std::vector<Outcome>{};
+                    ahead.push_back({stage(prior),b.bytes,a->buffer,b.address-a->begin});
+                }
                 if (const auto fill = buffers.find(static_cast<Buffer>(i)); fill != buffers.end()) {
                     const Buffer blockId = static_cast<Buffer>(i);
                     if ((isolate && blockId == Buffer::Spots) || blockId == Buffer::ViewConstants || blockId == Buffer::LightConstants ||
@@ -1001,7 +1016,7 @@ int main(int argc, char** argv) {
         if (wrong != 0) Fail(std::to_string(wrong) + " differences in what the tile passes leave");
         std::printf("%s %s: %" PRIu64 " of %zu frames equal, %" PRIu64 " texels looked at, %" PRIu64 " differ; %zu steps in a command buffer, %u barriers of ours a frame\n", differ + wrong == 0 && texels != 0 ? "ok  " : "FAIL", reach == Reach::Tiles ? "tile passes and lighting ours, connected" : "lighting ours, tile lists recorded", equal_frames, n, texels, differ, ours.steps, ours.barriers);
     }
-    std::printf("the tile passes against what the game's left: group counts %" PRIu64 " equal, lists %" PRIu64 " equal and %" PRIu64 " but for their order (%" PRIu64 " bytes behind the ends are others), depths %" PRIu64 " equal; lights and probes of the tiles %" PRIu64 " words equal, %" PRIu64 " never written, %" PRIu64 " differ. Not held against anything: the marks of the second kind of probes\n",
+    std::printf("the tile passes against what the game's left: group counts %" PRIu64 " equal, lists %" PRIu64 " equal and %" PRIu64 " but for their order (%" PRIu64 " bytes behind the ends are others), depths %" PRIu64 " equal; lights and probes of the tiles %" PRIu64 " words equal, %" PRIu64 " never written, %" PRIu64 " differ. Auxiliary marks checked separately with recorded initial bytes\n",
                 tiles.args, tiles.lists, tiles.reordered, tiles.tails, tiles.depths, tiles.words, tiles.unsaid, tiles.differ);
     std::printf("storage: %zu buffers in %zu places of %zu stretches of memory, %zu pairs of them overlap over the recording; %zu resources a burst; uploads:", ours.owners, ours.places, ours.memories, ours.overlapping, ours.resources);
     for (const auto& [b, times] : ours.uploads) std::printf(" %s %" PRIu64 "x", NameOf(b), times);
@@ -1028,6 +1043,68 @@ int main(int argc, char** argv) {
     if (connected::Directory() && !ours.accesses) Fail("no declared ranges checked");
     if (!ours.lease_buffers || !ours.lease_images || ours.lease_checks != 5*(ours.lease_buffers+ours.lease_images)) Fail("incomplete lease checks");
     if (ours.refused_claims != ours.claims || ours.granted_claims != ours.done_claims || ours.claims == 0) Fail("the lifetime contract");
+    if (frames.front().populate) {
+        std::size_t edges=0;
+        for (const auto& f:frames) {
+            auto a=Plan(f.mask);
+            auto b=Plan(f.facts,Reach::Tiles);
+            if (!ok(a) || !ok(b)) { Fail("missing chain plan"); continue; }
+            auto& m=std::get<Mask>(a);
+            auto& d=std::get<Deferred>(b);
+            Versions v;
+            const Imports::Content published{.token=f.n+1};
+            v.images.fill(published); v.buffers.fill(published); v.shadows.fill(published);
+            auto chain=Connect(m,d,v);
+            if (!ok(chain)) { Fail("connected graph: "+std::get<Refusal>(chain).detail); continue; }
+            const auto& c=std::get<Chain>(chain);
+            for (const auto& node:c.graph.needs) {
+                const auto step=Chain::Step(node.id-1);
+                const u32 before=(1u<<step)-1;
+                if (!c.Ordered(step,before) || c.Ordered(step,before|(1u<<step))) Fail("chain execution order");
+                for (auto k:node.after) {
+                    if (c.Ordered(step,before^(1u<<(k-1)))) Fail("missing prerequisite ignored");
+                    ++edges;
+                }
+            }
+            const auto reject=[&]{if (ok(Connect(m,d,v))) Fail("invalid handoff accepted");};
+            ++m.stamp.frame; reject(); m.stamp=f.mask.stamp;
+            ++m.target.texture; reject(); m.target=f.mask.target;
+            for (auto& s:v.shadows) {s={}; reject(); s=published;}
+            for (auto r:{Image::SceneColour,Image::Depth,Image::DepthDrawn,Image::Mask}) {
+                v.images[At(r)].pending=true; reject(); v.images[At(r)]=published;
+            }
+            for (auto r:TileMade) {
+                v.buffers[At(r)]={}; reject(); v.buffers[At(r)]=published;
+            }
+        }
+        std::printf("connected graph missing-edge refusals %zu\n",edges);
+        std::size_t ranges=0;
+        for (std::size_t i=0;i<n;++i) {
+            const auto one=ours.Run({.first=i,.looks=true,.seedTiles=true});
+            if (one.size()!=1) { Fail("tile entry replay refused: "+ours.refusal); continue; }
+            for (auto role:TileMade) {
+                const auto& got=one[0].tiles.at(role);
+                const auto expected=ours.Contents(frames[i],role);
+                // Lists are unordered only inside the two counted prefixes.
+                // All padding and unused entries must survive untouched.
+                bool same=got==expected && !got.empty();
+                if (role==Buffer::TileLists && got.size()==expected.size() && !got.empty()) {
+                    auto args=ours.Contents(frames[i],Buffer::Arguments);
+                    same=tile_lists::ButForOrder(args,expected,got).empty();
+                    for (unsigned j=0;same && j<2;++j) {
+                        u32 length{};
+                        std::memcpy(&length,args.data()+12*j,4);
+                        const auto half=got.size()/2;
+                        same=length<=half/4 && std::equal(got.begin()+j*half+length*4,
+                            got.begin()+(j+1)*half,expected.begin()+j*half+length*4);
+                    }
+                }
+                if (same) ++ranges;
+                else Fail("tile storage mismatch frame "+std::to_string(i)+" "+NameOf(role));
+            }
+        }
+        std::printf("tile ranges including marks and untouched tails %zu/%zu\n",ranges,n*std::size(TileMade));
+    }
     if (!frames.front().populate) {
     ours.more_probes = 0x3f; // (the made-up table otherwise: many small probes in front of the camera instead of none)
     const auto otherwise = ours.Run({.count = 2, .looks = true});

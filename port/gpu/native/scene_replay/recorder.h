@@ -62,6 +62,7 @@ public:
     /// None: no longer from the first frame on that is not captured (FrameLit): what lights the last one comes behind its own passes
     void TapWhole(std::span<const u64> programs);
     /// The render thread, at the G-buffer of every frame, captured or not: what comes by from here to the next call lights this frame. `number`: the captured frame's "n"
+    void MaskStep(u64 view, u64 target, u64 depth, u32 slot, bool shade);
     void MaskBoundary(u64 view, u64 attachment, bool before);
     void FrameLit(std::optional<u64> number);
     void GiveUp(std::shared_ptr<Frame> f, const std::string& why);

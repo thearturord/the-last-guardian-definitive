@@ -54,7 +54,7 @@ public:
         for (Picture& s : shadows_) s = Make(vk::Format::eD32Sfloat, shadow, shadow, U::eSampled | U::eDepthStencilAttachment, A::eDepth, A::eDepth);
         // (the sampler that compares: as the port made it for the recorded fog, which looks at the same maps with the engine's same object)
     }
-    Result_ Draw(const Inputs& in, vk::Sampler sampler) {
+    Result_ Draw(const Inputs& in, vk::Sampler sampler,u32 draws=~0u) {
         const u64 n = u64{width_} * height_, map = u64{shadow_} * shadow_ * 4;
         render::gpu::HostBuffer up, back, camera, block;
         const auto make = [&](render::gpu::HostBuffer& b, u64 bytes, render::gpu::HostBuffer::For use) { if (!b.Make(c_.d.vma, bytes, use)) std::puts("FAIL no memory"), std::exit(1); };
@@ -76,7 +76,8 @@ public:
             cb.copyBufferToImage(up.Handle(), depth_.image, General, std::array{part(0, A::eDepth, width_, height_), part(n * 4, A::eStencil, width_, height_)});
             for (std::size_t i = 0; i < in.shadows.size(); ++i) cb.copyBufferToImage(up.Handle(), shadows_[i].image, General, part(n * 8 + i * map, A::eDepth, shadow_, shadow_));
             headless::Device::Everything(cb);
-            gpu_.Encode(cb, in.plan, b);
+            if (draws==~0u) gpu_.Encode(cb, in.plan, b);
+            else gpu_.Prefix(cb,in.plan,b,draws);
             headless::Device::Everything(cb);
             cb.copyImageToBuffer(target_.image, General, back.Handle(), part(0, A::eColor, width_, height_));
             cb.copyImageToBuffer(depth_.image, General, back.Handle(), std::array{part(n * 4, A::eDepth, width_, height_), part(n * 8, A::eStencil, width_, height_)});
@@ -183,6 +184,31 @@ int main(int argc, char** argv) {
     u64 equal = 0, texels = 0, raw = 0, aligned = 0;
     const bool published = connected::Directory() && std::getenv("TLG_PUBLISHED_REFERENCE");
     std::vector<std::vector<u8>> ours;
+    std::size_t stages=0;
+    const bool requireSteps=std::getenv("TLG_TEST_MASK_STEPS") || frames.front().boundary.contains("steps");
+    if (requireSteps && !connected::Directory()) for (std::size_t k=0;k<in.size();++k) {
+        const auto& f=frames[k];
+        if (!f.boundary.contains("steps") || f.boundary.at("steps").size()!=5 || in[k].plan.spots.size()!=2)
+            return std::puts("UNAVAILABLE incomplete S11 steps"),3;
+        for (u32 j=0;j<5;++j) {
+            const auto& s=f.boundary.at("steps").at(j);
+            const auto name="step"+std::to_string(j);
+            const auto& v=f.boundary.at("snapshots").at(name);
+            const auto slot=j ? in[k].plan.spots.at((j-1)/2).slot : ~0u;
+            if (s.at("name")!=name || s.at("slot")!=slot || s.at("shade")!=(j && j%2==0) ||
+                v.size()!=2 || v.at(0).at("view")!=f.target_view || v.at(1).at("view")!=f.depth_view ||
+                v.at(0).at("depth")!=false || v.at(1).at("stencil")!=true)
+                return std::puts("FAIL wrong S11 step identity"),1;
+            const auto got=table.Draw(in[k],sampler,j);
+            auto ds=got.depth;
+            ds.insert(ds.end(),got.stencil.begin(),got.stencil.end());
+            if (got.mask!=set.Bytes(Set::Of(v.at(0).at("piece"))) ||
+                ds!=set.Bytes(Set::Of(v.at(1).at("piece"))))
+                Fail("S11 attachments frame "+std::to_string(k)+" "+name);
+            else ++stages;
+        }
+    }
+    if (!connected::Directory()) std::printf("S11 intermediate snapshots %zu/%zu\n",stages,in.size()*5);
     std::array<u64, 4> lit{};
     for (std::size_t k = 0; k < in.size(); ++k) {
         const Result_ r = table.Draw(in[k], sampler);

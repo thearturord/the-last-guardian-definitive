@@ -82,6 +82,9 @@ bool MaskGpu::Resolves(const Mask& plan, const MaskBindings& b, std::string& why
     return true;
 }
 void MaskGpu::Encode(vk::CommandBuffer cb, const Mask& plan, const MaskBindings& b) const {
+    Prefix(cb,plan,b,2*static_cast<u32>(plan.spots.size()));
+}
+void MaskGpu::Prefix(vk::CommandBuffer cb,const Mask& plan,const MaskBindings& b,u32 draws) const {
     constexpr auto General = vk::ImageLayout::eGeneral;
     const vk::Rect2D all{{0, 0}, {plan.width, plan.height}};
     const vk::RenderingAttachmentInfo colour{.imageView = b.target, .imageLayout = General, .loadOp = vk::AttachmentLoadOp::eClear, .storeOp = vk::AttachmentStoreOp::eStore};
@@ -94,7 +97,7 @@ void MaskGpu::Encode(vk::CommandBuffer cb, const Mask& plan, const MaskBindings&
         const vk::Viewport view{0, h, w, -h, 0, 1};
         cb.setViewport(0, view), cb.setScissor(0, all);
     }
-    for (std::size_t i = 0; i < plan.spots.size(); ++i) {
+    for (std::size_t i = 0; i < plan.spots.size() && 2*i<draws; ++i) {
         const SpotFact& s = plan.spots[i];
         using T = vk::DescriptorType;
         const vk::DescriptorBufferInfo camera{b.camera.buffer, b.camera.offset, b.camera.bytes}, constants{b.block.buffer, b.block.offset + i * SpotStride, sizeof(SpotConstants)};
@@ -104,6 +107,7 @@ void MaskGpu::Encode(vk::CommandBuffer cb, const Mask& plan, const MaskBindings&
         cb.pushConstants(volume_layout_, Both, 0, sizeof Push, Push.data());
         cb.bindVertexBuffers(0, b.block.buffer, b.block.offset + VolumeStart);
         cb.draw(36, 1, static_cast<u32>(36 * i), 0);
+        if (2*i+1==draws) break;
         const vk::DescriptorImageInfo picture{{}, b.depth, General}, shadow{{}, b.shadows[i], General}, compares{b.sampler, {}, vk::ImageLayout::eUndefined};
         const std::array<vk::WriteDescriptorSet, 4> strip{{{.dstBinding = 0, .descriptorCount = 1, .descriptorType = T::eStorageBuffer, .pBufferInfo = &constants}, {.dstBinding = 1, .descriptorCount = 1, .descriptorType = T::eSampledImage, .pImageInfo = &picture},
                                                            {.dstBinding = 2, .descriptorCount = 1, .descriptorType = T::eSampledImage, .pImageInfo = &shadow}, {.dstBinding = 3, .descriptorCount = 1, .descriptorType = T::eSampler, .pImageInfo = &compares}}};
