@@ -9,6 +9,7 @@
 #include "render_core/retained.h"
 #include "render_gpu/published_buffer.h"
 #include "native/native_vkb_pins.h"
+#include "native/native_vkb_lighting.h"
 
 int main(int argc, char** argv) {
     if (argc < 3) return 2;
@@ -42,6 +43,44 @@ int main(int argc, char** argv) {
     create(obj);
     port.Submit();
     auto old=sample();
+    namespace L = V::DeferredInputs;
+    const L::Position pos{{1,2,3},17,5};
+    const lighting::BufferFact published{obj.address+64,obj.bytes-64,obj.id,obj.address,obj.bytes};
+    auto bind=[&](auto b) {
+        L::Sources sources(pos);
+        sources.Add(lighting::Buffer::Spots,published,b);
+        return sources;
+    };
+    V::ContentFacts slice=old.expected;
+    slice.offset=64;
+    const auto seal=[&](L::Sources&& sources,L::Position at) {
+        return std::move(sources).Seal(at,{},{},pin);
+    };
+    {
+        auto source=bind(slice);
+        auto h=seal(std::move(source),pos);
+        const auto& b=h.bound.buffers[static_cast<std::size_t>(lighting::Buffer::Spots)];
+        Check(h.pins && h.stamp==pos.stamp && b.offset==64 && b.bytes==obj.bytes-64 &&
+              reinterpret_cast<u64>(static_cast<VkBuffer>(b.buffer))==slice.handle,"device range to lighting");
+        Check(!seal(std::move(source),pos).pins,"lighting packet sealed only once");
+        auto later=pos;
+        ++later.release;
+        Check(!seal(bind(slice),later).pins,"different game release");
+        later=pos;
+        ++later.serial;
+        Check(!seal(bind(slice),later).pins,"later ordered snapshot");
+        later=pos;
+        ++later.stamp.material;
+        Check(!seal(bind(slice),later).pins,"different published material version");
+        Check(!seal(bind(old.expected),pos).pins,"wrong offset in device allocation");
+        auto wrong=slice;
+        ++wrong.id;
+        Check(!seal(bind(wrong),pos).pins,"wrong buffer owner");
+        auto two=bind(slice);
+        two.Add(lighting::Buffer::Spots,published,slice);
+        Check(!seal(std::move(two),pos).pins,"duplicate role poisons batch");
+    }
+    auto pendingBuffer=bind(slice);
     auto cancelled=pin({&old,1});
     if (!cancelled || old.expected.id!=obj.id) Library::End("initial registry lookup");
     std::weak_ptr<const void> token=cancelled;
@@ -50,6 +89,7 @@ int main(int argc, char** argv) {
     bytes.fill(123);
     write(obj.address,obj.bytes);
     Check(!pin({&old,1}),"in-place CPU write invalidates old version");
+    Check(!seal(std::move(pendingBuffer),pos).pins,"lighting refuses CPU rewrite before seal");
     port.Submit();
     old=sample();
     auto held=pin({&old,1});
@@ -252,6 +292,24 @@ int main(int argc, char** argv) {
         if (!lookup(srv.id,vk::ImageViewType::e2D,cb,tex.view,nullptr)) Library::End("texture view");
     });
     peek({&tex.ask,1},{&tex.expected,1});
+    const lighting::ImageFact textureFact{srv.id,image.id,32,32,1,1,1};
+    const auto toImage=[&](const V::DeviceBorrow& t,vk::ImageViewType type) {
+        L::Sources sources(pos);
+        sources.Add(lighting::Image::Mask,textureFact,t.expected,t.view,
+            vk::Image{reinterpret_cast<VkImage>(tex.expected.handle)},type);
+        return sources;
+    };
+    {
+        auto h=seal(toImage(tex,vk::ImageViewType::e2D),pos);
+        const auto i=static_cast<std::size_t>(lighting::Image::Mask);
+        Check(h.pins && h.bound.images[i]==tex.view && h.images[i].image &&
+              h.imageVersions[i]==pos.serial,"device image to lighting");
+        Check(!seal(toImage(tex,vk::ImageViewType::e3D),pos).pins,"wrong sampler dimensionality");
+        auto wrong=tex;
+        ++wrong.expected.id;
+        Check(!seal(toImage(wrong,vk::ImageViewType::e2D),pos).pins,"foreign texture owner");
+    }
+    auto pendingTexture=toImage(tex,vk::ImageViewType::e2D);
     auto texHeld=pin({&tex,1});
     if (!texHeld) Library::End("initial texture pin");
     std::weak_ptr<const void> imageLife=texHeld;
@@ -282,6 +340,7 @@ int main(int argc, char** argv) {
     upload(image.id,0);
     port.Submit();
     Check(!pin({&tex,1}),"late texture write invalidates version");
+    Check(!seal(std::move(pendingTexture),pos).pins,"lighting refuses texture upload before seal");
     const auto oldImage=tex.expected;
     peek({&tex.ask,1},{&tex.expected,1});
     Check(oldImage.handle==tex.expected.handle && oldImage.stamp!=tex.expected.stamp,
