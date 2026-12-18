@@ -34,7 +34,7 @@ def check(window,uses,imports):
     return sum(observed.values())
 
 
-def main(root):
+def main(root,output=None):
     with (root/'resolved.jsonl').open() as f:
         rows=list(map(json.loads,f))
     meta=rows.pop()
@@ -47,6 +47,8 @@ def main(root):
         incoming[frame].append(row)
     require(set(incoming)==set(range(12)),'incomplete compute evidence')
     previous=set()
+    readers=[]
+    hazards=[]
     total=Counter()
     for i,(seq,_,_,op,a) in enumerate(rows):
         if op!='DispatchIndirect' or a['offset']!=12 or sum(
@@ -100,14 +102,31 @@ def main(root):
             total['adjacent pairs']+=1
             total['previous frame overlaps']+=sum(w and any(meet(r,v) for v in previous)
                     for _,_,w,*r in uses)
+            for writer,_,write,*dst in uses:
+                if write:
+                    for reader,is_arg,r in readers:
+                        if meet(dst,r):
+                            hazards.append((f,reader,writer,is_arg,*r,*dst))
+        readers=[]
+        for j,b in enumerate(passes):
+            for d in b['descriptors']:
+                r=physical(memory,d)
+                if r[0] not in exposed and d[0]=='STORAGE_BUFFER':
+                    readers.append((j,0,r))
+            if j<2:
+                readers.append((j,1,physical(memory,('INDIRECT_BUFFER',b['buffer'],b['offset'],12))))
         previous=set(imports.values())
         total['bindings']+=len(uses)
         total['dispatches']+=len(window)
         total['frames']+=1
     require(total['frames']==12 and total['adjacent pairs']==10,'missing window')
+    require(len({(f,w,m,x,y) for f,_,w,_,_,_,_,m,x,y in hazards})==
+            total['previous frame overlaps'],'missing downstream use')
+    if output:
+        output.write_text(''.join(' '.join(map(str,h))+'\n' for h in hazards))
     print('PASS deferred device inputs against camera compute',dict(total))
     print('Overlaps need original inter-frame ordering. This does not authorize concurrent execution.')
 
 
 if __name__=='__main__':
-    main(Path(sys.argv[1]))
+    main(*map(Path,sys.argv[1:]))
