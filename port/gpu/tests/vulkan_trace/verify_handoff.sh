@@ -31,7 +31,7 @@ if grep -Fq '"upload_versions":[[' "$data/dispatches.jsonl" || [[ -s "$out/inlin
     gpu="$here/../.."
     g++ -std=c++20 -O1 -I"$gpu/native" "$gpu/native/scene_replay/pieces.cpp" "$here/inline.cpp" -lzstd -o "$tmp/compare"
 fi
-python3 -B "$here/handoffs.py" "$out/resolved.jsonl"
+python3 -B "$here/handoffs.py" "$out/resolved.jsonl" "$log"
 python3 -B "$here/compare_tables.py" "$data" "$out" "$log" "$tmp/compare"
 python3 -B "$here/table_shaders.py" "$out" "$modules"
 for fault in missing shifted duplicate; do

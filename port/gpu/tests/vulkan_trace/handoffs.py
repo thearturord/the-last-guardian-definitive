@@ -46,7 +46,51 @@ def history(data,i):
     return roles,targets,other
 
 
-def run(trace):
+def writers(roles, targets):
+    # Conservative last potential producer. LOAD/STORE is not proof of
+    # a changed pixel. The early depth copy has a separate destination.
+    last = {roles[1]: 'geometry'}
+    scopes = ['geometry'] * 4 + ['mask'] * 4 + ['overlay'] * 2 + ['later'] * 2
+    for name, attachments in zip(scopes, targets, strict=True):
+        for attachment in attachments:
+            if attachment:
+                last[attachment[0]] = name
+    return [last[t] for t in roles[:8]]
+
+
+def check_writers(log, observed):
+    def judge(lines):
+        planned = {}
+        for line in lines:
+            _, frame, role, owner = line.split()
+            key = int(frame), int(role)
+            require(key not in planned, 'duplicate image writer')
+            planned[key] = owner
+        require(planned == observed, 'image producer mismatch: ' +
+                str(sorted(set(observed.items()) ^ set(planned.items()))[:4]))
+
+    with log.open() as f:
+        lines = [line for line in f if line.startswith('image-writer ')]
+    require(len(observed) == 96, 'missing image histories')
+    judge(lines)
+    # Force Surface0 back to the earlier G-buffer even when the overlay
+    # stores identical bytes. That must never pass the ordering check.
+    shifted = [line if line.split()[2] != '0' else line.replace('overlay', 'geometry')
+               for line in lines]
+    for broken, reason in [(lines[1:], 'image producer mismatch'),
+                           (lines + lines[:1], 'duplicate image writer'),
+                           (shifted, 'image producer mismatch')]:
+        try:
+            judge(broken)
+        except ValueError as err:
+            require(str(err).startswith(reason), 'unrelated image writer failure')
+        else:
+            raise ValueError('missed image producer fault')
+    print('PASS 96 camera image writers against submitted attachment history')
+
+
+def run(trace, log=None):
+    observed = {}
     data=list(map(json.loads,trace.open()))
     mem=data.pop()['memory']
     n=0
@@ -56,6 +100,8 @@ def run(trace):
                 x[3]=='CopyImageToBuffer' for x in data[i-49:i])<3:
             continue
         roles,targets,other=history(data,i)
+        for role, owner in enumerate(writers(roles, targets)):
+            observed[n, role] = owner
         spans=[]
         for image in roles:
             m,l,size=mem[str(image)]
@@ -79,8 +125,10 @@ def run(trace):
                 t[k]=old
         n+=1
     require(n==12,'missing windows')
+    if log is not None:
+        check_writers(log, observed)
     print('PASS',n,'camera-to-lighting histories with 12 render scopes and five clears each,',controls,'faults caught')
 
 
 if __name__=='__main__':
-    run(Path(sys.argv[1]))
+    run(Path(sys.argv[1]), Path(sys.argv[2]) if len(sys.argv) > 2 else None)

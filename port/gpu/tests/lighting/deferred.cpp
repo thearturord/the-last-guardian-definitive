@@ -329,6 +329,22 @@ public:
                 // Emit only the planned writes. The independent capture resolves
                 // guest addresses from the actual dispatch and transfer ranges.
                 if (std::getenv("TLG_TEST_TABLE_WRITES")) {
+                    // Inspect the declarations actually passed to the planner.
+                    // The trace judge derives last potential writers from attachment
+                    // history, independently of MadeBy and pixel equality.
+                    constexpr Image roles[]{Image::Surface0, Image::Depth, Image::Surface1,
+                        Image::Surface2, Image::Surface3, Image::SceneColour, Image::Mask, Image::DepthDrawn};
+                    constexpr const char* owner[]{"uploads", "geometry", "mask", "overlay", "later", "tiles"};
+                    static_assert(std::size(owner) == Producers);
+                    for (std::size_t role=0; role<std::size(roles); ++role) {
+                        const auto key = names.images[At(roles[role])];
+                        if (!key.valid()) { Fail("absent camera image"); continue; }
+                        for (int by=0; by<Producers; ++by) for (const auto& use : m.decls[by].uses) {
+                            if (use.resource != key) continue;
+                            if (!use.write || use.stage != render::Stage::Copy) Fail("unexpected import access");
+                            std::printf("image-writer %zu %zu %s\n", q.first+k, role, owner[by]);
+                        }
+                    }
                     for (const auto& use : m.decls[Uploads].uses) {
                         if (use.resource == names.buffers[At(Buffer::ViewConstants)] ||
                             use.resource == names.buffers[At(Buffer::LightConstants)]) continue;
