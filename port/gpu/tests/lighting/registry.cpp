@@ -112,6 +112,41 @@ int main(int argc, char** argv) {
               explicitOwner?"held geometry survives unrelated submit and wrap":"implicit control overwritten by wrap");
         releasePins(pins);
     }
+    // Current command owns this slice, even after the job is destroyed.
+    // The host pointer is used only up to the recording. The deleter checks
+    // real timeline progress instead of relying on the CPU call order.
+    {
+        auto* keep=Find<decltype(S::KeepForCommand)>(port.lib,
+            "_ZN4Core3Vkb6Stream14KeepForCommandESt10shared_ptrIKvE");
+        std::atomic<u64> sent{}, retired{};
+        using Store = render::gpu::HostBuffer;
+        auto version=std::shared_ptr<Store>(new Store,[&](Store* b) {
+            retired.store(completed());
+            delete b;
+        });
+        if (!version->Make(port.content.d.vma,obj.bytes,Store::For::Writing)) Library::End("constant publication");
+        std::memset(version->As<void>(),0xb7,obj.bytes);
+        std::weak_ptr<Store> active=version;
+        defer(S::Work::CopyBuffer,[&,v=std::move(version)](vk::CommandBuffer cb) mutable {
+            auto h=v->Handle();
+            keep(std::move(v));
+            if (active.expired()) Library::End("publication lost while recording");
+            headless::Device::Everything(cb);
+            cb.copyBuffer(h,read.Handle(),vk::BufferCopy{0,0,obj.bytes});
+            headless::Device::Everything(cb);
+            when([&](u64 value){sent.store(value);});
+        });
+        port.Submit();
+        Check(sent.load() && sent.load()<=completed(),"constant submission reached");
+        Check(std::all_of(read.As<u8>(),read.As<u8>()+obj.bytes,[](u8 b){return b==0xb7;}),
+              "private constant bytes across delayed recording");
+        for (u32 n=0;n<16 && !active.expired();++n) {
+            defer(S::Work::CopyBuffer,[](vk::CommandBuffer cb){headless::Device::Everything(cb);});
+            port.Submit();
+        }
+        if (!active.expired()) Library::End("completed command did not drop allocation");
+        Check(retired.load()>=sent.load(),"no constant retirement before timeline completion");
+    }
     Flights flight;
     const auto mem=old.expected.handle;
     std::weak_ptr<const void> lifetime=held;

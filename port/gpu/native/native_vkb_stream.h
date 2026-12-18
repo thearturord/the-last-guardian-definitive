@@ -434,6 +434,10 @@ void WaitInTurn();
 /// From a job's recording: `then(value)` with the timeline value the recording goes out with: now when it is known, otherwise (recorded ahead) after the release and
 /// before anything of it is submitted. For records that say when a copy is there: until then they say it is not
 void WhenValue(std::function<void(u64)> then);
+/// Hold an allocation with the current command buffer until its actual
+/// completion, including held and partially submitted recordings. Call
+/// from Job::Run. An unrecorded Job retains its own cancellation semantics.
+void KeepForCommand(std::shared_ptr<const void> owner);
 /// The next job this thread enqueues is never recorded ahead (its recording reads the exact timeline value; false: it does not, only its place is kept)
 void NoPrerecordNext(bool reads_value = true);
 /// Waits until the GPU has passed `value`

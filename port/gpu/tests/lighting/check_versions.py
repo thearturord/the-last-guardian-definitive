@@ -39,7 +39,7 @@ def main():
     checks = re.findall(r'^PASS registry (\d+) checks, 0 failed$', raw, re.M)
     result.update(seconds=round(time.monotonic()-start, 2), exit_code=run.returncode,
                   log_sha256=digest(log), checks=int(checks[0]) if len(checks)==1 else None)
-    if (run.returncode == 0 and (result['checks'] or 0) >= 93 and
+    if (run.returncode == 0 and (result['checks'] or 0) >= 96 and
             not re.search('^FAIL', raw, re.M) and digest(lib)==result['library_sha256']):
         result['status']='PASS'
     report = json.dumps(result, indent=2)

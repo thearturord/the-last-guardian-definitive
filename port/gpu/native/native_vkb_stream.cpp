@@ -584,7 +584,13 @@ struct Rec {
     vk::CommandPool pool{};
     vk::CommandBuffer current{};
     bool current_has_work = false;
-    std::deque<std::pair<u64, vk::CommandBuffer>> in_flight;
+    struct Submitted {
+        u64 value;
+        vk::CommandBuffer cmd;
+        std::vector<std::shared_ptr<const void>> keep{};
+    };
+    std::vector<std::shared_ptr<const void>> keep;
+    std::deque<Submitted> in_flight;
     vk::CommandBuffer stage_cmd{}; ///< the copies for `current`, submitted in front of it
     std::unordered_map<StageKey, u64, StageKeyHash> stage_map; ///< this submission's copies
     /// issue 111 (TLG_VKB_STAGE_MERGE): this submission's copies as regions that do not overlap: (buffer handle, start in it) -> (end, offset in the ring)
@@ -958,8 +964,8 @@ void MarkWork(vk::CommandBuffer cmd, Work work) {
 
 void Collect() {
     const u64 done = SafeCompleted(); // (C5b: a routed unit's command buffers and staging live until its compute work is done)
-    while (!t_rec->in_flight.empty() && t_rec->in_flight.front().first <= done) {
-        instance->GetDevice().freeCommandBuffers(t_rec->pool, t_rec->in_flight.front().second);
+    while (!t_rec->in_flight.empty() && t_rec->in_flight.front().value <= done) {
+        instance->GetDevice().freeCommandBuffers(t_rec->pool, t_rec->in_flight.front().cmd);
         t_rec->in_flight.pop_front();
     }
 }
@@ -2646,7 +2652,7 @@ u64 SubmitLocked(bool partial) {
             item.cmds[i] = cmd_infos[i].commandBuffer;
         }
         if (t_rec->current) {
-            t_rec->in_flight.emplace_back(value, t_rec->current); // (freed once the value is done: not before the owner submitted it)
+            t_rec->in_flight.emplace_back(value, t_rec->current, std::exchange(t_rec->keep, {})); // (freed once the value is done: not before the owner submitted it)
         }
         {
             std::scoped_lock ring_lock{ring_mutex};
@@ -2683,7 +2689,7 @@ u64 SubmitLocked(bool partial) {
     TraceSubmitted(value);
     Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::QueueSubmit, 0, value);
     if (t_rec->current) {
-        t_rec->in_flight.emplace_back(value, t_rec->current);
+        t_rec->in_flight.emplace_back(value, t_rec->current, std::exchange(t_rec->keep, {}));
     }
     {
         std::scoped_lock ring_lock{ring_mutex};
@@ -2771,6 +2777,9 @@ u64 RecordingValueOrTicket() {
 }
 u64 ResolveValue(u64 value) {
     return ResolveTicket(value);
+}
+void KeepForCommand(std::shared_ptr<const void> owner) {
+    if (owner) t_rec->keep.push_back(std::move(owner));
 }
 void WhenValue(std::function<void(u64)> then) {
     if (t_rec->value == 0 && t_rec->ticket != 0) {
@@ -3466,7 +3475,7 @@ void PrerecSubmit(Lane& l, PrerecSegment* seg, u64 value) {
     c_prerec_submit_wait_us.fetch_add((RecNs() - w0) / 1000, std::memory_order_relaxed);
     Rec& home = seg->rec.pool_compute ? l.compute_home : l.home; // (C5b: a command buffer goes back to the pool it came from)
     for (auto& f : seg->rec.in_flight) {
-        home.in_flight.push_back(f);
+        home.in_flight.push_back(std::move(f));
     }
     seg->rec.in_flight.clear();
     if (l.compute_home.pool && !l.compute_home.in_flight.empty()) {
@@ -3493,7 +3502,7 @@ void PrerecSubmitPart(Lane& l, PrerecSegment* seg, u64 value) {
     t_rec->chunk_weight = 0;
     t_rec->chunk_held_noted = false;
     for (auto& f : seg->rec.in_flight) {
-        l.home.in_flight.push_back(f);
+        l.home.in_flight.push_back(std::move(f));
     }
     seg->rec.in_flight.clear();
     t_rec = &l.home;
