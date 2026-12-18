@@ -72,6 +72,8 @@ def extract(source, output, dynamic, mode='lighting'):
                         state['depth'] = a['depthWriteEnable']
                     elif op == 'SetStencilTestEnable':
                         state['stencil'] = a['stencilTestEnable']
+                    elif op == 'SetStencilWriteMask':
+                        state['stencilMask'+a['faceMask']] = a['writeMask']
                     elif op == 'SetStencilOp':
                         state['stencilOp'+a['faceMask']] = [a[k][14:] for k in ('failOp','passOp','depthFailOp')]
                     continue

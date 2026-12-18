@@ -7,6 +7,11 @@ out="${1:?check.sh output directory}"
 rows="${2:?indexed row log}"
 python3 -B "$here/test_rows.py"
 python3 -B "$here/rows.py" "$out" "$rows" "$out/resolved.jsonl"
+if grep -q '^+' "$rows"; then
+    python3 -B "$here/camera_roles.py" "$out"
+else
+    echo "OPEN camera attachment roles need TLG_SCENE_INDEXED_ALL"
+fi
 python3 -B "$here/groups.py" "$out/resolved.jsonl"
 python3 -B "$here/row_memory.py" "$out/resolved.jsonl" "$out/indexed.txt"
 python3 -B "$here/uploads.py" "$out"
