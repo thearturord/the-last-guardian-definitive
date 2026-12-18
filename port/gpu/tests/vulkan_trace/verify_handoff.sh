@@ -27,6 +27,7 @@ if grep -Fq '"upload_versions":[[' "$data/dispatches.jsonl" || [[ -s "$out/inlin
     python3 -B "$here/../lighting/upload_versions.py" "$data" --frozen
     python3 -B "$here/../lighting/borrow.py" "$data"
     python3 -B "$here/timeline.py" "$data" "$out"
+    python3 -B "$here/host_access.py" "$data" "$out"
     gpu="$here/../.."
     g++ -std=c++20 -O1 -I"$gpu/native" "$gpu/native/scene_replay/pieces.cpp" "$here/inline.cpp" -lzstd -o "$tmp/compare"
 fi
