@@ -978,8 +978,30 @@ int main(int argc, char** argv) {
                     const auto h = device.Draw(set, f, without, *without.scene, why);
                     if (h.empty() || h[k] == front) continue;
                     if (layer == 0) std::printf("  its absence changes %llu texels\n", static_cast<unsigned long long>(CompareDepth(h, picture, N, 1.f).differing));
-                    std::printf("  layer %u: depth %.6f, object %s model %s path %u group %s flags %x sections %zu cutout %d skinned %d may_skip %d component %d, box %.2f %.2f %.2f .. %.2f %.2f %.2f, behind it %.6f, vertices %s\n", layer, double(front), Hex(o.id).c_str(), Hex(o.model).c_str(), o.path, Hex(o.group).c_str(), o.flags,
+                    std::printf("  layer %u: depth %.6f, object %s model %s path %u group %s flags %x sections %zu first_packet_cutout %d first_packet_skinned %d may_skip %d component %d, box %.2f %.2f %.2f .. %.2f %.2f %.2f, behind it %.6f, vertices %s\n", layer, double(front), Hex(o.id).c_str(), Hex(o.model).c_str(), o.path, Hex(o.group).c_str(), o.flags,
                                 o.sections.size(), int(p.alpha_texture.valid()), int(p.posed), int(o.may_skip), int(o.component), double(o.box[0]), double(o.box[1]), double(o.box[2]), double(o.box[4]), double(o.box[5]), double(o.box[6]), double(h[k]), Hex(v.models.contains(o.model) ? v.models.at(o.model).vertices.address : 0).c_str());
+                    // The first packet is not necessarily the section
+                    // covering this texel. Keep the other sections in place.
+                    if (layer == 0) {
+                        const Pass& all = now.schedule->pass;
+                        bool located = false;
+                        for (std::size_t j=0; j<all.packets.size(); ++j) {
+                            const auto& q = all.packets[j];
+                            if (q.instance != p.instance) continue;
+                            Pass reduced = all;
+                            reduced.packets.erase(reduced.packets.begin()+j);
+                            OfflineView trial;
+                            if (!trial.Finish(std::move(reduced), *now.scene).empty()) continue;
+                            const auto image = device.Draw(set, f, trial, *now.scene, why);
+                            if (image.empty() || image[k] == front) continue;
+                            located = true;
+                            std::printf("  contributing packet %zu section %u first %u count %u cutout %d posed %d material %s without %.9f changed %llu\n",
+                                j, q.section, q.first_index, q.index_count, int(q.alpha_texture.valid()), int(q.posed),
+                                Hex(o.sections.at(q.section).material).c_str(), double(image[k]),
+                                static_cast<unsigned long long>(CompareDepth(image, picture, N, 1.f).differing));
+                        }
+                        if (!located) std::puts("  no individual packet identified");
+                    }
                     front = h[k], less = std::move(one), found = true;
                     break;
                 }
