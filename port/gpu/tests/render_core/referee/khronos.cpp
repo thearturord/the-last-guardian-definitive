@@ -4,7 +4,7 @@
 #include "render_gpu/plan_barriers.h"
 #include <cstring>
 #include <functional>
-#include "../plan_cases.h"
+#include "recorded.h"
 #include "programs.h" // (made by khronos.sh)
 namespace {
 using namespace cases;
@@ -293,6 +293,7 @@ const char* Silent(const Case& f, const FramePlan& p, std::size_t s, std::size_t
 }
 } // namespace
 int main(int argc, char** argv) {
+    const char* capture=std::getenv("TLG_TEST_LIGHTING_DISPATCHES");
     const u32 n = argc > 1 ? static_cast<u32>(std::atoi(argv[1])) : 1000, spoil = argc > 2 ? static_cast<u32>(std::atoi(argv[2])) : 15;
     Gpu g;
     g.Open();
@@ -300,10 +301,10 @@ int main(int argc, char** argv) {
     u64 joined = 0, blind = 0, blind_seen = 0, unexplained = 0, due = 0;
     std::map<std::string, u64> silent;
     for (u32 seed = 0; seed <= n; ++seed) {
-        const Case f = seed == 0 ? Cave(3) : Random(seed);
+        const Case f = seed == 0 ? (capture ? Recorded(capture) : Cave(3)) : Random(seed);
         // in one plan, and cut into frames that know of each other only what is handed on
         std::vector<std::size_t> cut;
-        for (std::size_t i = 1; i < f.passes.size(); ++i) if (seed == 0 ? i % (f.passes.size() / 3) == 0 : (seed * 7 + i) % 5 == 0) cut.push_back(i);
+        for (std::size_t i = 1; i < f.passes.size(); ++i) if (seed == 0 ? i % (f.passes.size() / (capture ? 12 : 3)) == 0 : (seed * 7 + i) % 5 == 0) cut.push_back(i);
         for (const PlanRules rules : {PlanRules{true, false}, PlanRules{false, true}}) for (const bool in_frames : {false, true}) {
             if (in_frames && cut.empty()) continue;
             std::string no;
