@@ -70,13 +70,24 @@ def extract(source, output, dynamic, mode='lighting', observe=None):
                         if a['firstAttachment']:
                             raise ValueError('partial attachment update')
                         state['color'] = a['pColorWriteMasks']
+                    elif op == 'SetDepthTestEnable':
+                        state['depthTest'] = a['depthTestEnable']
+                    elif op == 'SetDepthCompareOp':
+                        state['depthCompare'] = a['depthCompareOp']
+                    elif op == 'SetDepthBoundsTestEnable':
+                        state['depthBounds'] = a['depthBoundsTestEnable']
                     elif op == 'SetDepthWriteEnable':
                         state['depth'] = a['depthWriteEnable']
                     elif op == 'SetStencilTestEnable':
                         state['stencil'] = a['stencilTestEnable']
                     elif op == 'SetStencilWriteMask':
                         state['stencilMask'+a['faceMask']] = a['writeMask']
+                    elif op == 'SetStencilReference':
+                        state['stencilRef'+a['faceMask']] = a['reference']
+                    elif op == 'SetStencilCompareMask':
+                        state['stencilCompareMask'+a['faceMask']] = a['compareMask']
                     elif op == 'SetStencilOp':
+                        state['stencilCompare'+a['faceMask']] = a['compareOp']
                         state['stencilOp'+a['faceMask']] = [a[k][14:] for k in ('failOp','passOp','depthFailOp')]
                     continue
                 if op == 'PushDescriptorSetKHR':
@@ -119,7 +130,7 @@ def extract(source, output, dynamic, mode='lighting', observe=None):
                         a['push']=state.get('push',[])
                     if graphics:
                         a['targets'] = state.get('targets')
-                        a['dynamic'] = {k:v for k,v in state.items() if k in ('color','depth') or k.startswith('stencil')}
+                        a['dynamic'] = {k:v for k,v in state.items() if k == 'color' or k.startswith(('depth', 'stencil'))}
                         a['vertex'] = state.get('BindVertexBuffers')
                         a['vertex_layout'] = state.get('vertex_layout')
                         if 'Indexed' in op:

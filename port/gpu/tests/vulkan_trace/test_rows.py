@@ -2,7 +2,7 @@
 """Run with python3 -B tests/vulkan_trace/test_rows.py. No game or driver."""
 import unittest
 
-from camera_reuse import entry_loads, footprint, selection, forward_resources, forward_blend
+from camera_reuse import entry_loads, footprint, selection, forward_resources, forward_blend, forward_pair, forward_upload
 from rows import parse, bind, intervening, ordinary
 from row_memory import spans
 from tables import latest
@@ -19,6 +19,50 @@ class Mapping(unittest.TestCase):
                     (444,2,5):[(11,dict(sampler=23))],
                     (444,3,6):[(12,dict(imageView=55))]}
         self.trace=({7:(40,91,101)}, {55:808}, {70:28,24:32,25:32}, self.slots)
+
+    def test_forward_pair(self):
+        import copy
+        seq=[]
+        for writes in (False,True):
+            dyn=dict(depth=writes,depthTest=True,depthBounds=False,
+                     depthCompare='VK_COMPARE_OP_LESS_OR_EQUAL')
+            for face in ('0x00000001','0x00000002'):
+                for name,val in [('Compare','VK_COMPARE_OP_ALWAYS'),('Ref',0),
+                                 ('Mask',255),('CompareMask',255)]:
+                    dyn['stencil'+name+face]=val
+            for op in ('BeginRendering','DrawIndexed','EndRendering'):
+                seq.append([len(seq)+20,2,0,op,dict(dynamic=dyn)])
+        def check(rows):
+            return forward_pair(rows,[rows[1],rows[4]],[1])
+        self.assertEqual(check(seq),[seq[1]])
+        for i,k,v in [(1,'depth',True),(4,'depth',False),(4,'depthTest',False),
+                      (1,'depthBounds',True),(1,'depthCompare','VK_COMPARE_OP_LESS'),
+                      (4,'stencilCompare0x00000002',None),(1,'stencilRef0x00000001',3),
+                      (4,'stencilCompareMask0x00000001',0),(4,'stencilMask0x00000002',0)]:
+            bad=copy.deepcopy(seq)
+            bad[i][4]['dynamic'][k]=v
+            with self.assertRaises(ValueError): check(bad)
+        for i,k,v in [(2,3,'Draw'),(3,1,1),(3,3,'CopyImage')]:
+            bad=copy.deepcopy(seq)
+            bad[i][k]=v
+            with self.assertRaises(ValueError): check(bad)
+
+    def test_forward_upload(self):
+        kinds=['indexed']*11+['ordinary']*2+['indexed','push']
+        earlier=[dict(kind=k,event=i+10,submit=15 if i<11 else 16,buffers=[[6,120,12288]])
+                 for i,k in enumerate(kinds)]
+        memory={'5':(12,0,50000),'6':(17,0,20000),'8':(17,100,15000)}
+        def transfer(seq,off=0,n=12308,sub=16):
+            return [seq,sub,0,'CopyBuffer',dict(srcBuffer=5,dstBuffer=8,
+                    pRegions=[dict(srcOffset=100,dstOffset=off,size=n)])]
+        def run(*rows):
+            return forward_upload(rows,earlier,memory)
+        self.assertTrue(run(transfer(19))['split'])
+        for bad in ([],[transfer(19,1)],[transfer(21)],[transfer(19,sub=15)],
+                    [transfer(19),transfer(20,20,1)],[transfer(19,0,12307)]):
+            with self.assertRaises(ValueError): run(*bad)
+        earlier[12]['buffers'][0][1]+=1
+        with self.assertRaises(ValueError): run(transfer(19))
 
     def test_camera_storage(self):
         memory={'1':(88,10,20),'2':(88,30,12),'3':(89,10,20)}

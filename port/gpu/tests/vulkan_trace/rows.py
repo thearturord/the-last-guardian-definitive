@@ -124,21 +124,21 @@ def intervening(draws,i,depth):
         yield d
 
 
-def ordinary(draw,trace):
-    # BigDescriptorSet writes 32 separate bindings. Indexed::Set packs arrays
+def ordinary(draw,trace, *, bindings=32):
+    # Separate bindings (32 in the camera, 39 on some forward draws). Indexed::Set packs arrays
     # at a few bindings and is never inferred from this layout.
     submits,views,sizes,slots=trace
     _,sub,when,_,d=draw
     require(len(d['sets'])==1 and not d['descriptors'],'unknown set count')
     table=d['sets'][0]
-    if (table,31,0) not in slots:
+    if (table,bindings-1,0) not in slots:
         return None
     require({(binding,slot) for key,binding,slot in slots if key==table}
-            =={(b,0) for b in range(32)},'ordinary descriptor shape')
+            =={(b,0) for b in range(bindings)},'ordinary descriptor shape')
     signal,sem,tick=submits[sub]
     require(signal>when,'ordinary set not submitted')
     uses=[]
-    for b in range(32):
+    for b in range(bindings):
         update,x=resolve(slots.get((table,b,0),[]),when,signal)
         if 'buffer' in x:
             k=x['buffer']

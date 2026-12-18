@@ -29,7 +29,7 @@ roles = [
 ]
 
 
-def pipelines(path, wanted, *, check_blend=None):
+def pipelines(path, wanted, *, check_blend=None, tests=False):
     result = {}
     with path.open() as stream:
         for line in stream:
@@ -46,6 +46,10 @@ def pipelines(path, wanted, *, check_blend=None):
                 for field in ('DEPTH_WRITE_ENABLE','STENCIL_TEST_ENABLE','STENCIL_WRITE_MASK',
                               'STENCIL_OP','COLOR_WRITE_MASK_EXT'):
                     require('VK_DYNAMIC_STATE_'+field in dynamic, 'unexpected static state')
+                if tests:
+                    for field in ('DEPTH_TEST_ENABLE','DEPTH_COMPARE_OP','DEPTH_BOUNDS_TEST_ENABLE',
+                                  'STENCIL_COMPARE_MASK','STENCIL_REFERENCE'):
+                        require('VK_DYNAMIC_STATE_'+field in dynamic, 'static forward comparison')
                 if check_blend is not None:
                     check_blend(blend['pAttachments'],dynamic)
                 result[key] = tuple(x['blendEnable'] for x in blend['pAttachments'] or [])
