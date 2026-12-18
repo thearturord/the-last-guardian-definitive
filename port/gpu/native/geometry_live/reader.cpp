@@ -174,6 +174,23 @@ std::optional<Refusal> ReadFirst(u64 scene, u64 cull_view, Facts& f, u32& seen) 
     spent(ReadTimes().sections);
     return std::nullopt;
 }
+namespace {
+// 01c822c0. The optional fourth word identifies the material template
+// or technique. Resolve only single names while the scene is published.
+std::optional<u32> MaterialName(u64 material) {
+    const auto templ = R<u64>(material + 0x48);
+    const auto tech = R<u32>(material + 0x1bc);
+    if (!templ && !tech) return 0;
+    if (templ && tech) return {};
+    const u32 id = tech ? tech : R<u32>(templ + 0x24);
+    if (!id) return {};
+    const auto entry = Global(0x02716230) + 32ull * id;
+    const auto text = R<u64>(entry);
+    if (!text) return {};
+    auto name = ColourName([&](u32 i) { return R<u8>(text + i); });
+    return R<u64>(entry) == text ? name : std::nullopt;
+}
+} // namespace
 ColourAudit ResolveColours(Facts& f, int withheld) {
     ColourAudit stats;
     ColourChoices choices;
@@ -181,11 +198,22 @@ ColourAudit ResolveColours(Facts& f, int withheld) {
     std::vector<Request> requests;
     std::map<u64, u32> shaders;
     const auto special = R<u64>(Global(0x069ae968));
+    std::map<u64, std::optional<u32>> names;
+    const auto ready = [&](u64 slot, u64 variant, const ColourKey& key) {
+        if (!variant || R<ColourKey>(variant + 0x20) != key) return ProgramName{};
+        const auto pair = ReadPrograms(variant, shaders);
+        if (R<u64>(slot) != variant || R<ColourKey>(variant + 0x20) != key) return ProgramName{};
+        return pair;
+    };
     for (BodyFact& b : f.bodies) {
         const auto& o = b.object;
-        if (!o.detailed || !o.component || !o.state_low || o.path || o.group || !o.model) continue;
+        if (!o.detailed || !o.component || !o.state_low || o.path > 1 || o.group || !o.model) continue;
         const auto model = f.models.find(o.model);
         if (model == f.models.end() || !model->second.render_data) continue;
+        if (o.path == 1) {
+            const auto prior = f.models.find(b.previous_pose);
+            if (!b.previous_pose || prior == f.models.end() || !prior->second.render_data || !prior->second.vertices.address) continue;
+        }
         const auto layout = R<u32>(o.model + 0x78);
         // 01c76dc9 sets the extra-stream bit on holder presence. A
         // holder whose view is not ready cannot prove a plain layout.
@@ -197,18 +225,36 @@ ColourAudit ResolveColours(Facts& f, int withheld) {
             const auto& section = o.sections[i];
             const auto material = section.material;
             if (!material) continue;
-            const auto key = StaticColour(o, f.surfaces.at(material).values, R<u32>(material + 0x164),
-                                          layout, extra, R<u64>(material + 0x18) == special);
+            const auto& surface = f.surfaces.at(material).values;
+            if (surface.code || surface.sub || LayerOf(surface) != Layer::Solid) continue;
+            const auto [it, fresh] = names.try_emplace(material);
+            if (fresh) it->second = MaterialName(material);
+            if (!it->second) continue;
+            const auto key = SolidColour(o, surface, R<u32>(material + 0x164),
+                                          layout, extra, R<u64>(material + 0x18) == special, *it->second, b.previous_pose != 0);
             if (!key) continue;
             const u64 slot = section.id + 0x40, variant = R<u64>(slot);
             auto& pair = b.programs[i].colour;
             if (withheld >= 0 && int((section.id >> 6) & 1) == withheld) {
-                if (pair.vertex && pair.pixel) requests.push_back({*key, &pair});
+                if (pair.vertex && pair.pixel) {
+                    if (ready(slot, variant, *key) != pair) ++stats.different;
+                    const u64 cached = material + 0x1d0;
+                    const auto other = ready(cached, R<u64>(cached), *key);
+                    if (other.vertex && other.pixel) {
+                        ++stats.cache_hits;
+                        stats.different += other != pair;
+                    }
+                    requests.push_back({*key, &pair});
+                }
             } else if (variant && pair.vertex && pair.pixel) {
                 // Refuse a stale selection, a changed pointer or an incomplete pair.
-                if (R<ColourKey>(variant + 0x20) == *key && ReadPrograms(variant, shaders) == pair && R<u64>(slot) == variant)
-                    choices.See(*key, pair);
+                if (ready(slot, variant, *key) == pair) choices.See(*key, pair);
             } else if (withheld < 0 && !variant && pair == ProgramName{}) {
+                // A material can serve several layouts. Never take its last
+                // ready variant on pointer alone (01c82497). Exclude this
+                // cache in the holdout test so it cannot leak the answer.
+                const u64 cached = material + 0x1d0;
+                choices.See(*key, ready(cached, R<u64>(cached), *key));
                 requests.push_back({*key, &pair});
             }
         }
@@ -217,7 +263,12 @@ ColourAudit ResolveColours(Facts& f, int withheld) {
         const auto found = choices.Lookup(r.key);
         if (!found.vertex) ++stats.unresolved;
         else if (withheld >= 0) ++stats.compared, stats.different += found != *r.destination;
-        else *r.destination = found, ++stats.filled;
+        else {
+            *r.destination = found;
+            ++stats.filled;
+            if (r.key[3]) ++stats.named;
+            if (r.key[1] & 0x80000000u) ++stats.posed;
+        }
     }
     return stats;
 }
@@ -227,14 +278,14 @@ void ReadBodies(Facts& f, std::vector<ShadowLive::Signature>* states) {
     static const bool resolve = [] { const auto* p = std::getenv("TLG_GBUFFER_VARIANTS"); return p && *p == '1'; }();
     if (resolve) {
         const bool missing = std::any_of(f.bodies.begin(), f.bodies.end(), [](const BodyFact& b) {
-            return b.object.detailed && !b.object.path && !b.object.group &&
+            return b.object.detailed && b.object.path <= 1 && !b.object.group &&
                    std::any_of(b.programs.begin(), b.programs.end(), [](const SectionExtra& p) { return p.colour == ProgramName{}; });
         });
         if (missing) {
             const auto report = ResolveColours(f);
             static const bool trace = [] { const auto* p = std::getenv("TLG_GBUFFER_MISSES"); return p && *p == '1'; }();
             if (trace && (report.filled || report.unresolved))
-                std::fprintf(stderr, "gb-colour frame=%llu filled=%u unresolved=%u\n", (unsigned long long)f.frame, report.filled, report.unresolved);
+                std::fprintf(stderr, "gb-colour frame=%llu filled=%u unresolved=%u named=%u posed=%u\n", (unsigned long long)f.frame, report.filled, report.unresolved, report.named, report.posed);
         }
     }
     spent(ReadTimes().batches);

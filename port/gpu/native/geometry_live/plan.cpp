@@ -103,12 +103,13 @@ std::string MakePlan(const Facts& f, Mirror& mirror, const Shelf& shelf, u32 wid
                     const auto* surface = scene.frame.Get<SurfaceRec>(m.surface);
                     const bool inst = b.object.group != 0;
                     const auto names = shelf.Numbers();
-                    std::fprintf(stderr, "gb-miss frame=%llu body=%llx model=%llx primitive=%llx material=%llx section=%u layer=%u group=%d colour=%08x/%08x:%u/%u depth=%08x/%08x:%u/%u shelf=%llu fresh=%s\n",
+                    std::fprintf(stderr, "gb-miss frame=%llu body=%llx model=%llx primitive=%llx material=%llx section=%u layer=%u group=%d colour=%08x/%08x:%u/%u depth=%08x/%08x:%u/%u shelf=%llu path=%u flags=%x pose=%d set=%d sub=%u fresh=%s\n",
                         (unsigned long long)f.frame, (unsigned long long)id, (unsigned long long)b.object.model,
                         (unsigned long long)s.id, (unsigned long long)s.material, i, surface ? unsigned(LayerOf(*surface)) : ~0u, int(inst),
                         p.colour.vertex, p.colour.pixel, m.colour, names.number(p.colour, inst, true),
                         p.depth.vertex, p.depth.pixel, m.depth, names.number(p.depth, inst, false),
-                        (unsigned long long)shelf.edition, reason.empty() ? "ok" : reason.c_str());
+                        (unsigned long long)shelf.edition, b.object.path, b.object.flags, int(b.previous_pose != 0),
+                        int(surface && surface->has_set), surface ? surface->sub : ~0u, reason.empty() ? "ok" : reason.c_str());
                 }
             }
         }

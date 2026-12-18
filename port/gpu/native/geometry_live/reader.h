@@ -19,7 +19,7 @@ std::optional<render::Refusal> ReadFirst(u64 scene, u64 cull_view, geometry::liv
 void ReadBodies(geometry::live::Facts& f, std::vector<ShadowLive::Signature>* states);
 /// Offline audit withholds one half of the primitive IDs at a time.
 /// The live reader only fills absent colour slots and never changes guest memory.
-struct ColourAudit { u32 compared{}, different{}, filled{}, unresolved{}; };
+struct ColourAudit { u32 compared{}, different{}, filled{}, unresolved{}, named{}, posed{}, cache_hits{}; };
 ColourAudit ResolveColours(geometry::live::Facts& f, int withheld = -1);
 void ReadView(u64 frame_view, geometry::live::Facts& f);
 /// The clusters again, as they are now
