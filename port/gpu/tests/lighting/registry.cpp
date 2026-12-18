@@ -263,6 +263,36 @@ int main(int argc, char** argv) {
               "refreshed backend stamp blocks a pending read before submission");
     }
     Check(bool(pin({&tex,1})),"new texture version accepted");
+    // A view whose guest address is reused after publication. The command
+    // using the original image is kept past the ordinary three-submit grace
+    // period. The reservation, not the current registry lookup, must own it.
+    auto pinnedImage=pin({&tex,1});
+    if (!pinnedImage) Library::End("second image pin");
+    std::weak_ptr<const void> laterLife=pinnedImage;
+    std::function<void(u64)> imageRelease;
+    {
+        ResourceTable sealed{{1,3,1}};
+        current.content=tex.expected.stamp;
+        sealed.Set(current);
+        if (!Retain(sealed,texKey,std::move(pinnedImage))) Library::End("retaining resized input");
+        auto consume=flight.Reserve(flight.Hold(readView,sealed,flight.Mark()),sealed);
+        if (!ok(consume)) Library::End("held image reservation");
+        imageRelease=AtRelease(std::move(std::get<Flights::Going>(consume)),Lane::Graphics);
+    }
+    const auto oldHandle=vk::Image{reinterpret_cast<VkImage>(tex.expected.handle)};
+    const vk::ImageSubresourceRange all{vk::ImageAspectFlagBits::eColor,0,1,0,1};
+    const vk::BufferImageCopy region{.imageSubresource={vk::ImageAspectFlagBits::eColor,0,0,1},
+        .imageExtent={32,32,1}};
+    const auto paint=[&](vk::Image h, bool red) {
+        defer(S::Work::CopyBuffer,[=](vk::CommandBuffer cb) {
+            headless::Device::Everything(cb);
+            const vk::ClearColorValue c{std::array<float,4>{red?1.f:0.f,red?0.f:1.f,0.f,1.f}};
+            cb.clearColorImage(h,vk::ImageLayout::eGeneral,c,all);
+            headless::Device::Everything(cb);
+        });
+    };
+    paint(oldHandle,true);
+    port.Submit();
     drop(srv.id);
     drop(image.id);
     port.Submit();
@@ -270,7 +300,59 @@ int main(int argc, char** argv) {
     viewTable=ResourceTable{{2,2,1}};
     Check(!imageLife.expired(),"pending plan holds retired texture");
     flight.Cancel(queued);
-    Check(imageLife.expired() && flight.Open()==0,"no reservations leaked across level change");
+    Check(imageLife.expired() && flight.Open()==1,"only the outstanding read survived cancellation");
+    D::Object replacement=image;
+    replacement.id+=10;
+    replacement.width=16;
+    replacement.height=64;
+    D::Object renamed=srv;
+    renamed.id+=10;
+    renamed.resource_id=replacement.id;
+    renamed.width=16;
+    renamed.height=64;
+    texture(replacement);
+    view(renamed,replacement);
+    port.Submit();
+    V::DeviceBorrow newer{};
+    newer.ask.view=renamed.id;
+    port.content.d.Run([&](vk::CommandBuffer cb){
+        if (!lookup(renamed.id,vk::ImageViewType::e2D,cb,newer.view,nullptr)) Library::End("resize lookup");
+    });
+    peek({&newer.ask,1},{&newer.expected,1});
+    if (!pin({&newer,1}) || newer.expected.handle==tex.expected.handle)
+        Library::End("no distinct backing after resize");
+    Check(newer.expected.id!=tex.expected.id && replacement.address==image.address,
+          "second texture reuses the guest address only");
+    auto newHandle=vk::Image{reinterpret_cast<VkImage>(newer.expected.handle)};
+    for (unsigned n=0;n<5;++n) { paint(newHandle,false); port.Submit(); }
+    const auto pastGrace=completed();
+    flight.Reached(Lane::Graphics,pastGrace);
+    Check(!laterLife.expired() && !flight.Claim(tex.expected.handle,0,1,Flights::For::Giving),
+          "image pin survives five unrelated submissions");
+    released.store(0);
+    defer(S::Work::CopyBuffer,[&,imageRelease=std::move(imageRelease)](vk::CommandBuffer cb) {
+        headless::Device::Everything(cb);
+        cb.copyImageToBuffer(oldHandle,vk::ImageLayout::eGeneral,read.Handle(),region);
+        auto updated=region;
+        updated.imageExtent=vk::Extent3D{16,64,1};
+        cb.copyImageToBuffer(newHandle,vk::ImageLayout::eGeneral,lastRead.Handle(),updated);
+        headless::Device::Everything(cb);
+        when([&,imageRelease](u64 value){ imageRelease(value); released.store(value); });
+    });
+    port.Submit();
+    const auto consumedImage=released.load();
+    if (consumedImage<=pastGrace || consumedImage>completed()) Library::End("late image release");
+    Check(std::all_of(read.As<u32>(),read.As<u32>()+1024,[](u32 w){return w==0xff0000ffu;}),
+          "pending image still red on GPU after replacement");
+    Check(std::all_of(lastRead.As<u32>(),lastRead.As<u32>()+1024,[](u32 w){return w==0xff00ff00u;}),
+          "resized image green on GPU at the same guest address");
+    flight.Reached(Lane::Graphics,consumedImage-1);
+    Check(!laterLife.expired(),"prior completion cannot release image");
+    flight.Reached(Lane::Graphics,consumedImage);
+    Check(laterLife.expired() && !flight.Open(),"image retired at the final consumer");
+    drop(renamed.id);
+    drop(replacement.id);
+    port.Submit();
     // Snapshot while the CPU owner still guarantees a stable source. The
     // raw binding in the queued command must be kept alive by Flights alone.
     for (u32 size : {160u,192u,688u,16384u,94208u}) {
