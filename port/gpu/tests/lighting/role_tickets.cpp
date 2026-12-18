@@ -81,12 +81,31 @@ int main(int argc,char** argv) {
     replay::Mapped memory;
     const auto frames=Read(set,memory);
     if (bad || frames.size()!=12) return 2;
-    unsigned held=0,constant=0,indirect=0,continued=0,broken=0;
+    unsigned held=0,constant=0,indirect=0,continued=0,broken=0,unsafe=0;
     for (const auto& f:frames) {
         const auto result=Plan(f.facts);
         if (!render::ok(result)) return 3;
         const auto& plan=std::get<Deferred>(result);
         if (plan.passes.size()!=6) return 4;
+        for (auto reach : {Reach::Lighting, Reach::Tiles}) {
+            if (!render::ok(Plan(f.facts,reach))) return 8;
+            auto reject=[&](auto change,const char* why) {
+                Facts bad=f.facts;
+                change(bad);
+                if (render::ok(Plan(bad,reach))) {
+                    std::fprintf(stderr,"FAIL accepted %s, reach=%d\n",why,int(reach));
+                    ++unsafe;
+                }
+            };
+            reject([](Facts& x){std::swap(x.programs[2],x.programs[3]);},"exchanged tile lists");
+            reject([](Facts& x){x.programs[9]=x.tile_programs[0];},"tile clear as ambient");
+            reject([](Facts& x){x.buffers[At(Buffer::TileLists)].bytes=4;},"short list");
+            reject([](Facts& x){x.buffers[At(Buffer::TileProbes)].bytes=4;},"short probes");
+            reject([](Facts& x){x.buffers[At(Buffer::Arguments)].bytes=0;},"no arguments");
+            reject([](Facts& x){x.buffers[At(Buffer::Lights)].bytes=16;},"short lights");
+            reject([](Facts& x){x.buffers[At(Buffer::Spots)].bytes=4;},"short spot table");
+            reject([](Facts& x){x.buffers[At(Buffer::Spots)].address=~u64{}-15;},"wrapped range");
+        }
         Audit audit;
         for (const auto& p:plan.passes) {
             auto* d=f.Of(*p.program);
@@ -105,6 +124,8 @@ int main(int argc,char** argv) {
         }
         held+=audit.held; constant+=audit.constant; indirect+=audit.indirect; continued+=audit.continued;
     }
+    if (unsafe) return std::fprintf(stderr,"FAIL accepted %u unsafe dispatch inputs\n",unsafe),9;
+    std::puts("PASS 192 wrong role or range inputs refused");
     if (held!=732 || constant!=96 || indirect!=24 || !continued || broken!=828) return 7;
     std::printf("PASS 72 jobs, %u held, %u constants, %u indirect, %u repeated contents, %u substituted owners refused\n",
                 held,constant,indirect,continued,broken);
