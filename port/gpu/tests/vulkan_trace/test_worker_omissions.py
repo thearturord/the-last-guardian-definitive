@@ -45,3 +45,12 @@ for a,b in [('to=9','to=8'),('view=6f001','view=6f002'),('ambiguous=0','ambiguou
             ('changed=1','changed=2'),('equal_without=1','equal_without=0')]:
     check([s.replace(a,b) for s in evidence],set())
 print('PASS changed version, 19 incomplete, duplicated or false explanations rejected')
+
+# Light 0 and light 1 can have the same sequence number in different
+# frames. Named tests should still join. Missing light tags cannot help.
+tagged=[s+' light=0' if s.startswith(('version-','unlearned-test')) else s for s in evidence]
+peer=[s.replace('light=0','light=1').replace('6f001','6f002')
+      for s in tagged if not s.startswith('packed-region')]
+check(tagged+peer,{(0,69)})
+check([s for s in tagged if not s.startswith('version-test')]+peer,set())
+print('PASS independent light identities under sequence reuse')

@@ -39,11 +39,21 @@ def review(data, lines):
             identities={(r['object'],r['first'],r['count']) for r in named}
             passes=rows('unlearned-pass')
             checks=[x for x in source['checks'] if x['seq']==seq and x['read'] and not x['control']]
-            # The match line lacks a light index. Reject ambiguous joins.
-            tests=events['unlearned-test',seq]
+            # Current logs name the light. An old log can be joined only
+            # when all other tests at this sequence explicitly failed and
+            # exactly one pass named this many skipped primitives.
             n=len(named)
+            tagged=any('light' in x for x in events['unlearned-test',seq])
+            tests=rows('unlearned-test') if tagged else events['unlearned-test',seq]
+            unique_pass=len(events['unlearned-pass',seq])==1
+            if not tagged and n and not unique_pass and len(tests)>1:
+                positive=[x for x in tests if x['matched']=='1']
+                unique_pass=(len(positive)==1 and len(tests)==len(events['unlearned-pass',seq])
+                             and sum(int(x['named'])==n for x in events['unlearned-pass',seq])==1
+                             and all(x['named']==x['removed']=='0' for x in tests if x['matched']=='0'))
+                tests=positive
             matched=(n>0 and len(identities)==n and len(passes)==1
-                     and len(events['unlearned-pass',seq])==1
+                     and (tagged or unique_pass)
                      and int(passes[0]['total'])==int(passes[0]['named'])==n
                      and len(tests)==1 and tests[0]['matched']=='1'
                      and int(tests[0]['removed'])==int(tests[0]['named'])==n
@@ -53,11 +63,11 @@ def review(data, lines):
             # No omitted draw may be combined with a material intervention.
             # Older reports have no light key on the internal test. Ambiguous
             # sequence numbers must remain unresolved.
-            versions=events['version-test',seq]
-            changes=events['version-draw',seq]
+            versions=rows('version-test') if tagged else events['version-test',seq]
+            changes=rows('version-draw') if tagged else events['version-draw',seq]
             side_reports=[r for r in events['packed-probe',seq] if r.get('view')==f'{0x6f001+light:x}']
             unique={(r['object'],r['section']) for r in changes}
-            version_match=(not n and len(passes)==len(events['unlearned-pass',seq])==1
+            version_match=(not n and len(passes)==1 and (tagged or unique_pass)
                     and passes[0]['total']==passes[0]['named']=='0'
                     and len(versions)==len(tests)==len(checks)==len(side_reports)==1
                     and versions[0]['ambiguous']=='0'

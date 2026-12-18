@@ -7939,7 +7939,7 @@ Check* Begin(std::span<const Target> targets, const Meta& meta, const char*& why
     // PoolMax and the byte budget still guard every allocation below.
     static const bool worker_omissions = [] {
         const char* mode = std::getenv("TLG_SHADOW_PACKED_PROBE");
-        return mode && std::strcmp(mode, "unlearned") == 0;
+        return mode && (std::strcmp(mode, "unlearned") == 0 || std::strcmp(mode, "versions") == 0);
     }();
     const bool section = c->meta.control && (c->meta.view==0x6f003u || c->meta.view==0x6f004u ||
         (worker_omissions && (c->meta.view==0x6f001u || c->meta.view==0x6f002u)));

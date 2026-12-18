@@ -415,7 +415,7 @@ void KeepNotes(Planned& to, const ViewFacts& v, const shadow::live::Scene& scene
 // Only on a diagnostic copy. Use the buffer object actually bound by this
 // worker for this primitive. Re-reading a material's current index would miss
 // switches halfway through the pass. Restore even a coalesced alpha binding.
-static bool ProbeVersions(std::vector<Command>& commands, const Planned& plan, const PassIn& pass) {
+static bool ProbeVersions(std::vector<Command>& commands, const Planned& plan, const PassIn& pass, u32 light) {
     std::vector<Command> out;
     std::optional<cmd::Alpha> published;
     unsigned changes=0, ambiguous=0, examined=0;
@@ -452,12 +452,12 @@ static bool ProbeVersions(std::vector<Command>& commands, const Planned& plan, c
         out.push_back(c);
         out.emplace_back(*published);
         ++changes;
-        std::fprintf(stderr,"version-draw seq=%llu object=%llx material=%llx section=%u from=%llx to=%llx\n",
+        std::fprintf(stderr,"version-draw seq=%llu object=%llx material=%llx section=%u from=%llx to=%llx light=%u\n",
             (unsigned long long)pass.check,(unsigned long long)n->object,(unsigned long long)n->material,
-            d->section,(unsigned long long)n->fact.constants_from,(unsigned long long)buffer);
+            d->section,(unsigned long long)n->fact.constants_from,(unsigned long long)buffer,light);
     }
-    std::fprintf(stderr,"version-test seq=%llu examined=%u changed=%u ambiguous=%u\n",
-        (unsigned long long)pass.check,examined,changes,ambiguous);
+    std::fprintf(stderr,"version-test seq=%llu examined=%u changed=%u ambiguous=%u light=%u\n",
+        (unsigned long long)pass.check,examined,changes,ambiguous,light);
     if (!changes || ambiguous) return false;
     commands.swap(out);
     return true;
@@ -955,9 +955,9 @@ std::string Submit(OwnState& s, const Input& in, const PassIn& pass, const PassV
             return d && d->count==pass.probe_indices && d->first==0;
         });
         const bool matched=byObject ? removed==hits.size() &&
-            std::all_of(hits.begin(),hits.end(),[](unsigned n){return n==1;}) : pass.versions ? ProbeVersions(commands,*plan,pass) : removed==1;
-        if (pass.missing) std::fprintf(stderr,"unlearned-test seq=%llu named=%zu removed=%zu matched=%d\n",
-            (unsigned long long)pass.check,hits.size(),std::size_t(removed),int(matched));
+            std::all_of(hits.begin(),hits.end(),[](unsigned n){return n==1;}) : pass.versions ? ProbeVersions(commands,*plan,pass,unsigned(&s==&S(1))) : removed==1;
+        if (pass.missing) std::fprintf(stderr,"unlearned-test seq=%llu named=%zu removed=%zu matched=%d light=%u\n",
+            (unsigned long long)pass.check,hits.size(),std::size_t(removed),int(matched),unsigned(&s==&S(1)));
         if (matched && std::any_of(commands.begin(),commands.end(),[](const Command& c){
                 return std::holds_alternative<cmd::Clear>(c);
             })) {
