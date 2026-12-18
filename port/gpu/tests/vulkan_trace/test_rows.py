@@ -2,6 +2,7 @@
 """Run with python3 -B tests/vulkan_trace/test_rows.py. No game or driver."""
 import unittest
 
+from camera_reuse import entry_loads, footprint, selection
 from rows import parse, bind, intervening, ordinary
 from row_memory import spans
 from tables import latest
@@ -18,6 +19,49 @@ class Mapping(unittest.TestCase):
                     (444,2,5):[(11,dict(sampler=23))],
                     (444,3,6):[(12,dict(imageView=55))]}
         self.trace=({7:(40,91,101)}, {55:808}, {70:28,24:32,25:32}, self.slots)
+
+    def test_camera_storage(self):
+        memory={'1':(88,10,20),'2':(88,30,12),'3':(89,10,20)}
+        self.assertEqual(footprint([1,2,3,1],memory),dict(images=3,allocations=2,bytes=52))
+        for bad in ((88,29,12),(88,9,2),(88,30,0),(0,30,12)):
+            with self.assertRaises(ValueError): footprint([1,2],dict(memory,**{'2':bad}))
+
+    def test_camera_entry(self):
+        import copy
+        data=[]
+        for i,k in enumerate([5,4,2,3]):
+            a=dict(image=k,rangeCount=1,pRanges=[dict(aspectMask='0x00000006' if k==5 else '0x00000001',
+                   baseMipLevel=0,levelCount=1,baseArrayLayer=0,layerCount=1)])
+            if k==5:
+                a['pDepthStencil']=dict(depth=1.,stencil=128)
+            else:
+                a['pColor']=dict(uint32=[0]*4)
+            data.append([i,0,0,'ClearDepthStencilImage' if k==5 else 'ClearColorImage',a])
+        data.append([4,0,0,'BeginRendering',[[n,'LOAD','STORE'] for n in (0,1,2,3,4,5,5)]])
+        data.append([5,0,0,'CopyImage',{}])
+        self.assertEqual(entry_loads(data,5,5)['preserved'],[0,1])
+        for i in range(5):
+            bad=copy.deepcopy(data)
+            if i==0: bad[0][-1]['pDepthStencil']['stencil']=0
+            if i==1: bad[1][-1]['image']=0
+            if i==2: bad[2][-1]['pRanges'][0]['levelCount']=2
+            if i==3: bad[3][-1]['pColor']['uint32'][2]=1
+            if i==4: bad[4][-1][0][1]='CLEAR'
+            with self.assertRaises(ValueError): entry_loads(bad,5,5)
+
+    def test_mask_selection(self):
+        # Both descriptors are installed throughout, only one is named by the row.
+        self.slots[444,3,7]=[(12,dict(imageView=56))]
+        self.trace[1][56]=909
+        self.assertEqual(selection(parse(self.row),self.draw,self.trace,808),[[3,6]])
+        other=parse(self.row.replace('4:3:6','4:3:7'))
+        self.assertEqual(selection(other,self.draw,self.trace,808),[])
+        self.assertEqual(selection(other,self.draw,self.trace,909),[[3,7]])
+        for bad in ('101 321','102 320'):
+            with self.assertRaises(ValueError):
+                selection(parse(self.row.replace('101 320',bad)),self.draw,self.trace,808)
+        self.slots[444,3,6].append((35,dict(imageView=56)))
+        with self.assertRaises(ValueError): selection(parse(self.row),self.draw,self.trace,808)
 
     def test_plain_set(self):
         self.assertIsNone(ordinary(self.draw,self.trace))

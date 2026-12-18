@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 import sys
 from handoffs import history
-from rows import events, require, resolve
+from rows import bind, events, parse, require, resolve
 
 
 def verify_copy(args, src, dst, memory):
@@ -38,11 +38,75 @@ def guards(args, src, dst, memory):
         raise ValueError('missed damaged copy')
 
 
-def inventory(root):
+def footprint(images, memory):
+    """Bound requirements including driver padding, never an allocator peak."""
+    ranges = defaultdict(list)
+    unique = set(images)
+    for image in unique:
+        alloc, offset, size = memory[str(image)]
+        require(alloc and offset>=0 and size>0, 'unbound camera image')
+        ranges[alloc].append((offset,offset+size,image))
+    for group in ranges.values():
+        group.sort()
+        for (_,hi,left),(lo,_,right) in zip(group,group[1:]):
+            require(hi<=lo, ('overlapping camera images',left,right))
+    return dict(images=len(unique),allocations=len(ranges),
+                bytes=sum(end-start for group in ranges.values() for start,end,_ in group))
+
+
+def entry_loads(data, copy, src):
+    """Classify explicit clears between the camera depth clear and S6 only."""
+    first = next(i for i in range(copy-1,max(-1,copy-6000),-1)
+                 if data[i][3]=='ClearDepthStencilImage' and data[i][4]['image']==src)
+    require(data[copy][0]-data[first][0]==copy-first, 'incomplete camera entry interval')
+    interval=data[first:copy]
+    scopes=[(seq,a) for seq,_,_,op,a in interval if op=='BeginRendering'
+            and len(a)==7 and a[5] and a[5][0]==src]
+    require(scopes, 'missing camera scope')
+    begin, attachments=scopes[0]
+    require(all(a==attachments for _,a in scopes),'different G-buffer scopes')
+    require(all(t and t[1:]==['LOAD','STORE'] for t in attachments),'camera attachment not preserved')
+    names=[t[0] for t in attachments]
+    require(names[5:]==[src,src] and len(set(names))==6,'wrong camera roles')
+    cleared=[]
+    for seq,_,_,op,a in interval:
+        if op not in ('ClearDepthStencilImage','ClearColorImage') or a['image'] not in names:
+            continue
+        depth=op=='ClearDepthStencilImage'
+        require(depth==(a['image']==src) and seq<begin and a['rangeCount']==1
+                and a['pRanges']==[dict(aspectMask='0x00000006' if depth else '0x00000001',
+                    baseMipLevel=0,levelCount=1,baseArrayLayer=0,layerCount=1)], 'wrong clear range')
+        if depth:
+            require(a['pDepthStencil']==dict(depth=1.0,stencil=128),'unexpected camera depth/stencil')
+        else:
+            require(a['pColor']['uint32']==[0,0,0,0],'unexpected camera colour clear')
+        cleared.append(names.index(a['image']))
+    require(cleared==[5,4,2,3], ('unexpected clear order',cleared))
+    return dict(colours=names[:5],depth=src,scopes=len(scopes),clears=cleared,preserved=[0,1])
+
+
+def selection(record, draw, trace, mask):
+    """Only slot indices actually present in this draw's argument row."""
+    require(record[1][:2] == (320,180), 'wrong camera extent')
+    resolved = bind(record, draw, trace)
+    return [[binding,slot] for binding,slot,_,value in resolved['uses']
+            if value == ['IMAGE',mask]]
+
+
+def inventory(root, sidecar=None):
     with (root/'resolved.jsonl').open() as stream:
         data = list(map(json.loads,stream))
     memory = data.pop()['memory']
-    submits, views, _, slots = events(root)
+    trace = events(root)
+    submits, views, _, slots = trace
+    extra = defaultdict(list)
+    if sidecar:
+        with sidecar.open() as stream:
+            for line in stream:
+                if line.startswith('+'):
+                    record=parse(line)
+                    extra[record[0],record[1]].append(record)
+    unique = set()
     # Conservatively include every recorded version of every bound set.
     known, images = set(), defaultdict(set)
     for (ds,_,_), changes in slots.items():
@@ -70,9 +134,12 @@ def inventory(root):
         require(len(clears)>=2,'missing mask reuse')
         first, end = clears[:2]
         require(data[end][0]-data[i][0]==end-i,'incomplete mask history')
-        def uses(span):
+        def uses(span, indexed=False):
             result=dict(draw=0,dispatch=0,set_candidates=0,unknown=0,with_sets=0,targets=0,current=0,ambiguous=0,pipelines=[])
-            for _,sub,when,k,a in span:
+            if indexed:
+                result['selections']=[]
+            for event in span:
+                seq,sub,when,k,a=event
                 if k=='BeginRendering':
                     result['targets'] += int(any(t and t[0]==mask for t in a))
                 if not k.startswith(('Draw','Dispatch')):
@@ -97,6 +164,14 @@ def inventory(root):
                     if any(views.get(v.get('imageView'))==mask for v in bindings):
                         result['current'] += 1
                         result['pipelines'].append(a['pipeline'])
+                        if indexed:
+                            require(k=='DrawIndexed' and a['instanceCount']==1, 'unexpected mask reader')
+                            key=(submits[sub][2],(320,180,len(a['targets'])-2,0,a['firstIndex'],a['indexCount']))
+                            matches=extra.get(key,())
+                            require(len(matches)==1 and key not in unique, ('ambiguous mask row',key))
+                            unique.add(key)
+                            indices=selection(matches[0],event,trace,mask)
+                            result['selections'].append(dict(event=seq,pipeline=a['pipeline'],indices=indices))
             return result
         require(not any(x[3].startswith('Copy') and x[4].get('dstImage')==dst for x in data[copy+1:i]),
                 'replaced camera copy')
@@ -107,12 +182,36 @@ def inventory(root):
         stop = next(j for j in range(start+1, i) if data[j][3]=='EndRendering')
         draws = [x for x in data[start+1:stop] if x[3].startswith('Draw')]
         require(draws and all(x[3]=='DrawIndexed' for x in draws), 'unknown depth draw mode')
-        out.append(dict(anchor=data[i][0],copy=[src,dst],mask=mask,
+        # S16 binds six colours plus the early copy as depth and stencil. Keep index
+        # storage, base and instance ranges in the key. An equal triangle
+        # count by itself does not identify a section.
+        def signature(a):
+            return tuple(a[k] for k in ('index','firstIndex','indexCount','vertexOffset',
+                                         'firstInstance','instanceCount'))
+        forward=[x[4] for x in data[i:first] if x[3]=='DrawIndexed' and
+                 len(x[4]['targets'])==8 and [t[0] for t in x[4]['targets'][-2:]]==[dst,dst]]
+        original=[signature(x[4]) for x in draws]
+        matches=[[j for j,b in enumerate(forward) if signature(b)==sig] for sig in original]
+        require(all(len(row)==1 for row in matches), 'missing or ambiguous S16 reader')
+        order=[row[0] for row in matches]
+        require(order==list(range(order[0],order[0]+len(draws))), 'S16 reader order changed')
+        reuse=uses(data[first:end],sidecar is not None)
+        if sidecar:
+            require(reuse['unknown']==reuse['ambiguous']==0 and
+                    len(reuse['selections'])==reuse['current']==3,'incomplete mask reader history')
+        out.append(dict(entry=entry_loads(data,copy,src),forward_indices=order,
+                        storage=footprint(r,memory),images=r,anchor=data[i][0],copy=[src,dst],mask=mask,
                         depth_draws=len(draws),depth_pipelines=sorted({x[4]['pipeline'] for x in draws}),
-                        before=uses(data[i:first]),reuse=uses(data[first:end])))
+                        before=uses(data[i:first]),reuse=reuse))
     require(len(out)==12,'expected twelve complete camera frames')
+    # Both velocity images recur. Keep their two allocations live across scene
+    # updates and distinguish one handle changing role from two aliased handles.
+    all_images={image for row in out for image in row['images']}
+    combined=footprint(all_images,memory)
+    for row in out:
+        row['all_frames_storage']=combined
     return out
 
 
 if __name__=='__main__':
-    print(json.dumps(inventory(Path(sys.argv[1])),indent=2))
+    print(json.dumps(inventory(*map(Path,sys.argv[1:])),indent=2))
