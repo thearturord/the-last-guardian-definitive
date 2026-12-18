@@ -31,10 +31,12 @@ def lines(source, dynamic=False):
                 yield doc['index'],doc
 
 
-def extract(source, output, dynamic):
+def extract(source, output, dynamic, mode='lighting'):
+    if mode not in ('lighting','shadow'):
+        raise ValueError('unknown trace mode')
     views, sizes, memory, jobs, states = {}, {}, {}, {}, {}
     # First loaded sample can include many transfers before the shadow draws.
-    recent = deque(maxlen=6400)
+    recent = deque(maxlen=6400 if mode=="lighting" else 1400)
     counts = Counter()
     queues = set()
     remaining = sequence = last = 0
@@ -131,7 +133,15 @@ def extract(source, output, dynamic):
                             sequence += 1
                             item = [sequence, f['sub_index'], index, op, args]
                             recent.append(item)
-                            if op == 'DispatchIndirect' and args['offset'] == 12:
+                            if mode=='shadow' and op=='CopyImageToBuffer' and any(
+                                    r['imageExtent']['width']==2048 and r['imageExtent']['height']==2048
+                                    for r in args['pRegions']):
+                                counts['sampled']+=1
+                                for row in recent:
+                                    if row[0]>last:
+                                        print(json.dumps(row,separators=(',',':')),file=dest)
+                                last=sequence
+                            if mode=='lighting' and op == 'DispatchIndirect' and args['offset'] == 12:
                                 counts['candidates'] += 1
                                 if sum(x[3] == 'CopyImageToBuffer' for x in list(recent)[-50:]) >= 3:
                                     counts['sampled'] += 1
@@ -146,6 +156,10 @@ def extract(source, output, dynamic):
                                 remaining -= 1
         print(json.dumps({'queues':sorted(queues),'memory':memory}),file=dest)
     print(sequence, queues, counts)
+    if mode=='shadow':
+        if len(queues)!=1 or counts['sampled']<2:
+            raise ValueError('missing shadow readbacks')
+        return
     if len(queues) != 1 or counts['sampled'] != 12:
         raise ValueError('expected one queue and 12 sampled lighting frames')
 
