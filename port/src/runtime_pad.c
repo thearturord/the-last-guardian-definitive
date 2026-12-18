@@ -152,16 +152,19 @@ static float game_stick_radius(void) {
         return radius=0.f;
     }
     float c[8]={0};
-    if (auto_image_size>GAME_STICK_READER+sizeof(c) && auto_readable(auto_image+GAME_STICK_READER,sizeof(c)))
-        memcpy(c,(const void *)(auto_image+GAME_STICK_READER),sizeof(c));
+    const int readable=auto_image_size>GAME_STICK_READER+sizeof(c) && auto_readable(auto_image+GAME_STICK_READER,sizeof(c));
+    if (readable) memcpy(c,(const void *)(auto_image+GAME_STICK_READER),sizeof(c));
     const float r=c[5];
-    if (c[0]==1.f/128.f && c[1]==1.f && c[2]==-1.f && r>0.f && r<0.9f && c[6]==-r && fabsf(c[7]*(1.f-r)-1.f)<1e-5f) {
+    if (c[0]==1.f/128.f && c[1]==1.f && c[2]==-1.f && c[3]==-3.f && c[4]==-0.5f && r>0.f && r<0.9f && c[6]==-r &&
+        fabsf(c[7]*(1.f-r)-1.f)<1e-5f) {
         radius=r;
         printf("Runtime: stick dead zone left %.0f %%, right %.0f %% (the game's own %.0f %% taken out)\n",
                stick_deadzone(0)*100.f,stick_deadzone(1)*100.f,r*100.f);
     } else {
-        printf("Runtime: stick dead zone left %.0f %%, right %.0f %%, adds to the game's own: its stick reader was not found\n",
-               stick_deadzone(0)*100.f,stick_deadzone(1)*100.f);
+        printf("Runtime: stick dead zone left %.0f %%, right %.0f %%, adds to the game's own: %s\n",
+               stick_deadzone(0)*100.f,stick_deadzone(1)*100.f,
+               readable ? "the game's stick reader is not where this game version has it"
+                        : "the game's memory could not be read there (see the line before, if any)");
     }
     return radius;
 }
