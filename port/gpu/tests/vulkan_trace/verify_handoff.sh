@@ -13,7 +13,20 @@ grep -q '^private constant updates 48$' "$log"
 grep -Eq '^GPU submissions fenced [1-9][0-9]*, still pending after claim checks [1-9][0-9]*$' "$log"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-if [[ -s "$out/inline.bin" ]]; then
+# Require the exact reference identities, even if different runs reused
+# addresses and produced identical bytes. Refuse an incomplete private trace.
+if grep -Fq '"upload_versions":[[' "$data/dispatches.jsonl" || [[ -s "$out/inline.bin" ]]; then
+    for part in dataset.json frames.jsonl dispatches.jsonl; do
+        digest="$(sha256sum "$data/$part" | cut -d' ' -f1)"
+        if [[ "$(grep -c "^$part " "$log")" != 1 ]] || ! grep -Fxq "$part $digest" "$log"; then
+            echo "FAIL reference mismatch for $part"
+            exit 1
+        fi
+    done
+    [[ -s "$out/inline.bin" ]] || { echo "FAIL missing private upload stream"; exit 1; }
+    python3 -B "$here/../lighting/upload_versions.py" "$data" --frozen
+    python3 -B "$here/../lighting/borrow.py" "$data"
+    python3 -B "$here/timeline.py" "$data" "$out"
     gpu="$here/../.."
     g++ -std=c++20 -O1 -I"$gpu/native" "$gpu/native/scene_replay/pieces.cpp" "$here/inline.cpp" -lzstd -o "$tmp/compare"
 fi
