@@ -28,6 +28,9 @@ namespace Core::GeometryOwn {
 // EndForwardDepth follows the original pass when doing a private comparison.
 bool BeginForwardDepth(u64 rd, u64 camera, u64 dsv);
 void EndForwardDepth();
+bool ForwardColourOn();
+void BeginForwardColour(u64 rd,u64 camera,u64 env);
+void EndForwardColour();
 // Render thread only. Bound to a single invocation of Begin and reset at
 // the next camera, even if the game reuses the same address.
 const lighting::GeometryExit* ExitFor(u64 frame_view);
@@ -41,6 +44,7 @@ struct Program {
         u64 hash{};
         std::vector<u32> spirv;
         std::vector<std::pair<Reads, u32>> buffers; ///< and the engine's slot
+        std::vector<u32> image_types;
         std::vector<u32> images, samplers;          ///< slots
     };
     Stage vertex, pixel; ///< pixel without code: depth only
@@ -50,6 +54,7 @@ struct Program {
     bool depth_clamp{}, depth_clip{}, negative_one_to_one{}, provoking_first{};
 };
 void KeepProgram(Program&& program);
+void KeepForward(Program&& program);
 void RefuseProgram(const char* why);
 /// The scene thread, in this order, scene locked from the first to the last. `cull_view`: the camera's
 void Look(u64 scene, u64 cull_view);

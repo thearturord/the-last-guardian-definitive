@@ -18,6 +18,13 @@ struct ProgramName { ///< the two PS4 programs' hashes: the same pair is the sam
     u32 vertex{}, pixel{};
     auto operator<=>(const ProgramName&) const = default;
 };
+struct ForwardVariant {
+    std::array<u32,4> key{};
+    u64 vertex{}, pixel{};
+    ProgramName program{};
+    bool operator==(const ForwardVariant&) const = default;
+};
+using ForwardVariants = std::map<std::pair<u64,u64>,ForwardVariant>; // object, material
 struct SectionExtra { ProgramName colour, depth; bool operator==(const SectionExtra&) const = default; }; ///< INHERITED: which of its programs the engine's material system chose for the surface on this mesh
 struct BodyFact {
     ObjectFact object;
@@ -52,6 +59,7 @@ struct Facts {
     u64 frame{1};
     Camera camera;
     std::optional<int> list_owner; ///< the view owner's + 0x40: above 1 its batches are not split by surface
+    ForwardVariants sorted_variants; ///< sealed when the camera is published
     std::vector<BodyFact> bodies; ///< category 0, in the engine's order; without `object.detailed` only what selection asks for was read
     std::map<u64, ModelFact> models;
     std::map<u64, SurfaceFact> surfaces;

@@ -20,6 +20,8 @@
 #include "geometry_live/plan.h"
 #include "geometry_live/programs.h"
 #include "geometry_live/reader.h"
+#include "geometry_live/forward_scene.h"
+#include "geometry_live/forward_gpu.h"
 #include "geometry_live/verdict.h"
 #include "native/native_gpu_costs.h"
 #include "native/native_c8.h"
@@ -75,6 +77,8 @@ int ForwardMode() {
     return mode;
 }
 thread_local std::shared_ptr<Planned> forwardPlan;
+thread_local std::shared_ptr<std::vector<forward_scene::Section>> colourPlan;
+thread_local u64 colourCamera{};
 struct ForwardStats {
     std::atomic<u64> checks{}, wrong{}, controls{}, effect{}, issued{}, recorded{}, completedValue{}, refused{}, failed{}, early{}, late{};
 };
@@ -302,6 +306,9 @@ bool ReadHere(Input& in) {
         })) {
         why = "the frame cannot be read";
     }
+    in.facts.sorted_variants.clear();
+    if (why.empty() && ForwardColourOn() && !Guarded([&]{forward_scene::Publish(in.facts);}))
+        in.facts.sorted_variants.clear();
     s.publish.Add(spent + Since(t));
     if (early && in.twice && why.empty()) { // (tests: the same once more, now that the scene thread is through with the view)
         auto again = std::make_unique<Facts>();
@@ -1054,6 +1061,8 @@ const lighting::GeometryExit* ExitFor(u64 view) {
 }
 bool Begin(u64 rd, u64 frame_view) {
     forwardPlan.reset();
+    colourPlan.reset();
+    colourCamera=0;
     exitView=0;
     publishedExit.reset();
     OwnState& s = S();
@@ -1385,11 +1394,17 @@ void EndForwardDepth() {
     pendingForward.push_back(std::move(j));
 }
 
+#include "geometry_live/forward_colour.inc"
+
 Counted Draw() {
     OwnState& s = S();
     if (ForwardMode()) {
         const auto& p=*s.current->plan;
         forwardPlan=p.forward;
+        if (ForwardColourOn() && forwardPlan) {
+            colourPlan=p.sorted_colour;
+            colourCamera=s.current->frame_view;
+        }
         if (!forwardPlan && !p.forward_refusal.empty()) {
             auto k=++FS().refused;
             if (k<5 || k%100==0) std::fprintf(stderr,"forward-depth plan %s\n",p.forward_refusal.c_str());

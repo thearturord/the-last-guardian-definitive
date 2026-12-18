@@ -22,6 +22,7 @@ struct ProgramCode {
     std::vector<u32> colour_formats; ///< VkFormat
     u32 depth_format{};
     bool depth_clamp{}, depth_clip{true}, negative_one_to_one{}, provoking_first{true};
+    bool sorted_colour{};
 };
 struct Bindings {
     std::function<std::optional<BufferBinding>(const Key&)> buffer;
@@ -37,6 +38,12 @@ public:
     const char* Make(vk::Device device, bool subgroup64);
     const char* AddProgram(u32 number, const ProgramCode& code); ///< any thread, also while another encodes
     [[nodiscard]] bool Has(u32 number) const { const std::shared_lock lock{m_}; return programs_.contains(number); }
+    struct Handles { vk::DescriptorSetLayout set; vk::PipelineLayout layout; vk::Pipeline pipeline; };
+    Handles Pipeline(u32 id) const {
+        const std::shared_lock lock{m_};
+        const auto& p=programs_.at(id);
+        return {p.set,p.layout,p.pipeline};
+    }
     /// Everything the schedule names is there
     [[nodiscard]] bool Resolves(const ScheduleData& s, const Bindings& b, std::string& why) const;
     /// Draws left out because something was missing (0 after Resolves)

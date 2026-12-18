@@ -3932,6 +3932,7 @@ void KeepForGeometry(Variant& v, bool indirect) {
     using Core::GeometryOwn::Program;
     Program p;
     const auto& k = v.key;
+    const bool forward=k.num_color_attachments==6 && Core::GeometryOwn::ForwardColourOn();
     const char* why = !v.attributes.empty() ? "vertex attributes" : k.num_samples != 1 || k.logic_op_enable || static_cast<u32>(k.polygon_mode) != 0 || static_cast<u32>(k.prim_type) != 4 ? "a raster setup" : nullptr;
     u32 binding = 0;
     for (Stage* st : {&v.ps, &v.vs}) { // (one counter over both, the pixel stage first)
@@ -3953,9 +3954,11 @@ void KeepForGeometry(Variant& v, bool indirect) {
             to.buffers.emplace_back(!slot ? Program::Reads::Nothing : s.kind == 3 ? Program::Reads::Constants : Program::Reads::Stream, s.slot);
         }
         for (u32 i = 0; i < st->images.size(); ++i) {
-            if (st->images[i].cls != Source::Class::Slot || st->image_types[i] != vk::ImageViewType::e2D || st->info->images[i].is_written || st->info->images[i].NumBindings(*st->info) != 1) {
+            if (st->images[i].cls != Source::Class::Slot || (st->image_types[i] != vk::ImageViewType::e2D &&
+                (!forward || (st->image_types[i]!=vk::ImageViewType::e3D && st->image_types[i]!=vk::ImageViewType::e2DArray))) || st->info->images[i].is_written || st->info->images[i].NumBindings(*st->info) != 1) {
                 why = "an image of another kind";
             }
+            if (forward) to.image_types.push_back(static_cast<u32>(st->image_types[i]));
             to.images.push_back(st->images[i].slot);
         }
         for (u32 i = 0; i < st->samplers.size(); ++i) {
@@ -3969,7 +3972,11 @@ void KeepForGeometry(Variant& v, bool indirect) {
         to.spirv = std::move(st->spirv), st->spirv = {};
     }
     for (u32 i = 0; i < k.num_color_attachments; ++i) {
-        if (static_cast<u32>(static_cast<VkColorComponentFlags>(k.write_masks[i])) != 15 || k.blend[i].enable) {
+        const auto& b=k.blend[i];
+        const bool alpha=forward && i==0;
+        if (static_cast<u32>(static_cast<VkColorComponentFlags>(k.write_masks[i])) != 15 ||
+            bool(b.enable)!=alpha || (alpha && (u32(b.src_color)!=6 || u32(b.dst_color)!=7 ||
+                u32(b.color_op)!=0 || u32(b.src_alpha)!=1 || u32(b.dst_alpha)!=0 || u32(b.alpha_op)!=0))) {
             why = "blending or a colour mask";
         }
         p.colour_formats.push_back(static_cast<u32>(v.color_formats[i]));
@@ -3979,6 +3986,7 @@ void KeepForGeometry(Variant& v, bool indirect) {
     }
     p.instanced = indirect, p.depth_format = static_cast<u32>(v.depth_format), p.depth_clamp = k.depth_clamp_enable != 0, p.depth_clip = k.depth_clip_enable != 0;
     p.negative_one_to_one = k.negative_one_to_one != 0, p.provoking_first = k.provoking_first != 0;
+    if (forward) return Core::GeometryOwn::KeepForward(std::move(p));
     Core::GeometryOwn::KeepProgram(std::move(p));
 }
 TapJson SamplerText(vk::Sampler s) {

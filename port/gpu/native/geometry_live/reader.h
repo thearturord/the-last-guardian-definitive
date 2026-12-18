@@ -4,10 +4,13 @@
 #pragma once
 #include <atomic>
 #include "common/types.h"
-#include "geometry_live/facts.h"
+#include "geometry_live/colour.h"
 #include "shadow_live/reader.h"
 
 namespace Core::GeometryLive {
+std::optional<geometry::live::ForwardVariant> ReadCachedForward(u64 material,const geometry::live::ColourKey& expected);
+std::optional<geometry::live::ForwardVariant> ReadForwardVariant(const geometry::live::BodyFact& body,
+    const geometry::live::SurfaceFact& surface, u64 material, bool extra);
 /// All of one frame that the scene knows, in one look behind the batches, scene locked: the heads of all bodies, then the rest of those the camera will draw
 /// (geometry::live::MarkSeen). What the cull used is still there then, unchanged (held over every captured frame). `f` keeps its storage from frame to frame.
 /// Empty, or why the frame cannot be read

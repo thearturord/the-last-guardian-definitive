@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "geometry_live/plan.h"
+#include "geometry_live/forward_scene.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -158,6 +159,10 @@ std::string MakePlan(const Facts& f, Mirror& mirror, const Shelf& shelf, u32 wid
                 const Key surface=mesh.sections.at(x.section).surface;
                 job->sections.push_back({scene.bodies.at(x.instance),scene.surfaces.at(surface),
                                          x.first_index,x.index_count,x.program,x.raster.cull});
+            }
+            if (!f.sorted_variants.empty()) {
+                auto sorted=std::make_shared<std::vector<forward_scene::Section>>();
+                if (forward_scene::Build(f,scene,depth,*sorted)) out.sorted_colour=std::move(sorted);
             }
             job->draws=static_cast<u32>(depth.packets.size());
             out.forward_refusal=Finish(std::move(depth),scene.table,3,job->ours[0]);

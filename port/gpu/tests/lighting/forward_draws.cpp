@@ -6,6 +6,7 @@
 #include <set>
 #include "scene_replay/dispatch.h"
 #include "forward_scene.h"
+#include "geometry_live/forward_gpu.h"
 
 namespace {
 using namespace dataset;
@@ -65,7 +66,8 @@ struct Draw {
     Program program;
     vk::DescriptorSet set;
     vk::Buffer indices;
-    u32 count,first;
+    u32 count,first,cull;
+    bool dynamic{};
 };
 struct Replay {
     Set set;
@@ -78,6 +80,7 @@ struct Replay {
     std::map<std::tuple<u32,u32,bool>,Program> programs;
     vk::DescriptorPool pool;
     bool request64{};
+    geometry::live::Gpu backend;
     void Init(const char* path) {
         if(auto why=set.Open(path);!why.empty()) throw std::runtime_error(why);
         const auto text=[&](const char* name){return json::parse(set.Bytes(Set::Of(set.about.at(name).at("piece"))));};
@@ -97,6 +100,7 @@ struct Replay {
         d.Open(headless::Pick::Gpu,true,headless::Programs::Materials);
         auto p=d.gpu.getProperties2<vk::PhysicalDeviceProperties2,vk::PhysicalDeviceSubgroupSizeControlProperties>().get<vk::PhysicalDeviceSubgroupSizeControlProperties>();
         request64=p.minSubgroupSize<=64 && p.maxSubgroupSize>=64 && (p.requiredSubgroupSizeStages & stages)==stages;
+        require(!backend.Make(d.device,request64),"forward GPU");
         require(request64 || (p.minSubgroupSize==64 && p.maxSubgroupSize==64),"requires wave64");
         targets.Init(d);
         using T=vk::DescriptorType;
@@ -109,6 +113,30 @@ struct Replay {
                 state.at("discard")==false && state.at("clip_disabled")==false && state.at("stencil")==json::array({true,true,false}) &&
                 state.at("front")==json::array({0,0,0,7}) && state.at("back")==state.at("front") && state.at("restart")==false &&
                 state.at("color_enabled")==true && state.at("front_face")==1 && state.at("viewports")==1 && state.at("transform")==json::array({160,90,160,-90}),"unsupported state "+state.dump());
+    }
+    Program Native(u32 index) {
+        if(!backend.Has(index)) {
+            geometry::live::ProgramCode code;
+            code.sorted_colour=true;
+            code.colour_formats.assign(formats.begin(),formats.begin()+6);
+            code.depth_format=formats.back();
+            code.depth_clamp=true;
+            for(u32 i=0;i<2;++i) {
+                const auto& desc=library.at(index).at(i?"ps":"vs");
+                const auto& mod=modules.at({i?"pixel":"vertex",desc.at("hash")}).at(desc.at("module"));
+                auto bytes=set.Bytes(Set::Of(mod));
+                auto& words=i?code.pixel:code.vertex;
+                require(bytes.size() && bytes.size()%4==0,"program bytes");
+                words.resize(bytes.size()/4);
+                std::memcpy(words.data(),bytes.data(),bytes.size());
+                code.buffers[i]=desc.at("buffers").size();
+                code.images[i]=desc.at("images").size();
+                code.samplers[i]=desc.at("samplers").size();
+            }
+            require(!backend.AddProgram(index,code),"native S16 pipeline");
+        }
+        auto h=backend.Pipeline(index);
+        return {h.set,h.layout,h.pipeline};
     }
     Program Pipeline(u32 index,u32 cull,bool wrong_blend) {
         auto [it,fresh]=programs.try_emplace({index,cull,wrong_blend});
@@ -238,7 +266,9 @@ struct Replay {
                     section.first==d.at("a").at(1) && section.count==d.at("a").at(0),"plan and reference disagree");
             Draw draw{};
             CheckState(state);
-            draw.program=Pipeline(id,scene?section.cull:state.at("cull").get<u32>(),mode==Mode::BadBlend);
+            draw.cull=scene?section.cull:state.at("cull").get<u32>();
+            draw.dynamic=scene && mode!=Mode::BadBlend;
+            draw.program=draw.dynamic?Native(id):Pipeline(id,draw.cull,mode==Mode::BadBlend);
             draw.set=Vk(dev.allocateDescriptorSets({.descriptorPool=pool,.descriptorSetCount=1,.pSetLayouts=&draw.program.set})).front();
             const auto load=[&](const std::string& id,u64 length) {
                 require(!id.empty() && length>0,"empty buffer");
@@ -351,6 +381,16 @@ struct Replay {
         }
         content.d.Run([&](vk::CommandBuffer cb){
             targets.Begin(cb);
+            if(!list.empty() && list.front().dynamic) {
+                std::vector<geometry::live::SortedDraw> sorted;
+                for(int i=0;i<int(list.size());++i) if(i!=omit) {
+                    const auto& d=list.at(i);
+                    sorted.push_back({{d.program.set,d.program.layout,d.program.pipeline},d.set,d.indices,0,d.count,d.first,d.cull});
+                }
+                geometry::live::EncodeSorted(cb,sorted);
+                targets.End(cb);
+                return;
+            }
             std::array<float,32> push{W/2.f,H/2.f,W/2.f,-H/2.f};
             for(int i=0;i<int(list.size());++i) if(i!=omit) {
                 const auto& d=list.at(i);

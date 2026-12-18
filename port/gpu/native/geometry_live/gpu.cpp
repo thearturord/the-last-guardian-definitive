@@ -25,7 +25,7 @@ const char* Gpu::AddProgram(u32 number, const ProgramCode& c) {
         const auto add = [&](u32 n, vk::DescriptorType type) { for (u32 i = 0; i < n; ++i) slots.push_back({static_cast<u32>(slots.size()), type, 1, flag}); };
         add(c.buffers[stage], vk::DescriptorType::eStorageBuffer), add(c.images[stage], vk::DescriptorType::eSampledImage), add(c.samplers[stage], vk::DescriptorType::eSampler);
     }
-    const auto set = device_.createDescriptorSetLayout({.flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR, .bindingCount = static_cast<u32>(slots.size()), .pBindings = slots.data()});
+    const auto set = device_.createDescriptorSetLayout({.flags = c.sorted_colour ? vk::DescriptorSetLayoutCreateFlags{} : vk::DescriptorSetLayoutCreateFlags{vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR}, .bindingCount = static_cast<u32>(slots.size()), .pBindings = slots.data()});
     if (set.result != vk::Result::eSuccess) return "a descriptor set layout";
     m.set = set.value;
     const vk::PushConstantRange push{.stageFlags = Stages, .size = sizeof(Push)};
@@ -51,7 +51,13 @@ const char* Gpu::AddProgram(u32 number, const ProgramCode& c) {
     const vk::PipelineMultisampleStateCreateInfo samples{.rasterizationSamples = vk::SampleCountFlagBits::e1};
     const vk::PipelineDepthStencilStateCreateInfo depth{};
     using W = vk::ColorComponentFlagBits;
-    const std::vector<vk::PipelineColorBlendAttachmentState> blend(c.colour_formats.size(), {.colorWriteMask = W::eR | W::eG | W::eB | W::eA});
+    std::vector<vk::PipelineColorBlendAttachmentState> blend(c.colour_formats.size(), {.colorWriteMask = W::eR | W::eG | W::eB | W::eA});
+    if (c.sorted_colour && blend.size()==6) {
+        blend[0].blendEnable=true;
+        blend[0].srcColorBlendFactor=vk::BlendFactor::eSrcAlpha;
+        blend[0].dstColorBlendFactor=vk::BlendFactor::eOneMinusSrcAlpha;
+        blend[0].srcAlphaBlendFactor=vk::BlendFactor::eOne;
+    }
     const vk::PipelineColorBlendStateCreateInfo colour{.attachmentCount = static_cast<u32>(blend.size()), .pAttachments = blend.data()};
     using D = vk::DynamicState;
     const std::array dynamic{D::eViewportWithCount, D::eScissorWithCount, D::eDepthTestEnable, D::eDepthWriteEnable, D::eDepthCompareOp, D::eStencilTestEnable, D::eStencilReference, D::eStencilCompareMask, D::eStencilWriteMask, D::eStencilOp, D::eCullMode, D::eFrontFace};

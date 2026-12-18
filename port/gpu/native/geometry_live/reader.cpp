@@ -178,11 +178,13 @@ std::optional<Refusal> ReadFirst(u64 scene, u64 cull_view, Facts& f, u32& seen) 
 namespace {
 // 01c822c0. The optional fourth word identifies the material template
 // or technique. Resolve only single names while the scene is published.
-std::optional<u32> MaterialName(u64 material) {
+std::optional<u32> MaterialName(u64 material, bool sorted_forward=false) {
     const auto templ = R<u64>(material + 0x48);
     const auto tech = R<u32>(material + 0x1bc);
     if (!templ && !tech) return 0;
-    if (templ && tech) return {};
+    // 01c82444 reloads the token entry after formatting the compound
+    // display name. The key hashes the token alone at 01c82470.
+    if (templ && tech && !sorted_forward) return {};
     const u32 id = tech ? tech : R<u32>(templ + 0x24);
     if (!id) return {};
     const auto entry = Global(0x02716230) + 32ull * id;
@@ -192,6 +194,28 @@ std::optional<u32> MaterialName(u64 material) {
     return R<u64>(entry) == text ? name : std::nullopt;
 }
 } // namespace
+std::optional<ForwardVariant> ReadForwardVariant(const BodyFact& body, const SurfaceFact& s, u64 material, bool extra) {
+    const auto& o=body.object;
+    if (!o.model || !material) return {};
+    const auto name=MaterialName(material,true);
+    if (!name) return {};
+    const auto key=SortedColour(o,s.values,R<u32>(material+0x164),R<u32>(o.model+0x78),extra,
+        R<u64>(material+0x18)==R<u64>(Global(0x069ae968)),*name,body.previous_pose!=0);
+    if (!key) return {};
+    return ReadCachedForward(material,*key);
+}
+std::optional<ForwardVariant> ReadCachedForward(u64 material,const ColourKey& expected) {
+    if (!material) return {};
+    const auto v=R<u64>(material+0x1d0);
+    if (!v || R<ColourKey>(v+0x20)!=expected) return {};
+    ForwardVariant result{expected,R<u64>(v+8),R<u64>(v+0x18)};
+    if (!result.vertex || !result.pixel) return {};
+    result.program={static_cast<u32>(ShadowLive::ReadShaderHash(result.vertex)),
+                    static_cast<u32>(ShadowLive::ReadShaderHash(result.pixel))};
+    if (!result.program.vertex || !result.program.pixel || R<u64>(material+0x1d0)!=v ||
+        R<ColourKey>(v+0x20)!=expected || R<u64>(v+8)!=result.vertex || R<u64>(v+0x18)!=result.pixel) return {};
+    return result;
+}
 ColourAudit ResolveColours(Facts& f, int withheld) {
     ColourAudit stats;
     ColourChoices choices;
