@@ -19,3 +19,50 @@ Run `bash tests/m4/transparency.sh` in tlg-dev, under the shared heavy-work lock
 ## Before takeover
 
 Capture the original inputs at the full and reduced draws including the 496-byte constants, batch start, particle pool version, material images, sampler and actual program. Preserve the two depth roles and the low-resolution clear. Replay into private images with the same initial scene colour and compare both the reduced target and the composite. Test equal-priority overlap deliberately. Keep unresolved ordering or incomplete resources on the original path. No code here changes execution or submission.
+
+## S21 camera publication and the native strip path
+
+This is an experimental path for the full and reduced S21 layers only.
+The default is off. Leave the C8 decal experiment off when using this path.
+It reuses the C8 draw encoder, stream staging, side effects and byte comparison.
+The surrounding callbacks, depth reduction, clears, small target, final triangle
+and release decisions retain their existing implementation. The simulated
+particle pool remains an input. TLG_M4_PARTICLES controls its separate
+compute command experiment.
+
+* Run the normal library replay first. Also run
+  `S21_LIBRARY=../out/gpu/libtlggpu.so bash tests/m4/transparency.sh` under
+  the shared lock. This second check dynamically loads the publication and
+  layer vetoes in the supplied library on the two recorded cameras. The
+  separate S21 stamp records the exact tests and library. This check covers
+  the input path. Neither offline test can establish live S21 colour equality.
+* Set `TLG_DECAL_GEN=1` and `TLG_M4_S21=check` to run a same-frame comparison.
+  Each native layer uses the same starting contents and restores the
+  reference picture, including on an aborted check. Every fourth comparison
+  deliberately omits all strips in that layer. Look at `/m4_s21` for the
+  raw count of differences, same results on changed images and controls
+  with or without a visible effect. Comparison threads can trail submission.
+* `TLG_M4_S21=exercise` begins with the comparison, then tries a takeover
+  independently per layer after at least eight exact changed images and a
+  detected omission. It discards one partly recorded pass per layer after
+  three commits. The ordinary draw path must run in its place. A split or a
+  reported difference stops subsequent replacements of the affected layer.
+* `TLG_M4_S21=1` directly tries the replacement. Require positive GPU counts
+  and no splits. Compare against 0 in separate, equally configured launches
+  with no scene capture. Keep CPU publication and layer costs separate.
+  `particle_monitor.py` reads one local launch using the existing ownership
+  checks. `particle_report.py` reports only steady windows with verified
+  ownership of both spotlights and the G-buffer. An exercise run or a capture
+  cannot produce an FPS result.
+
+The scene thread supplies a value plan per frame slot. A new publication
+invalidates both preceding layers for that slot. Selection is from scene
+objects. Equal-priority emitters use the rank of the published cull result,
+after checking membership, category and priority. The old batches remain
+available for a whole-layer veto and fallback. They supply no strip packet
+to the new encoder. At the draw boundary it binds the current pool and
+material views, owns the per-draw constants and checks first particle,
+vertex count, instance count and read-only depth. A private stream stage
+keeps rejected partial recording away from scene colour. The port still
+performs its original preparation and retains the material and texture
+adapters. Do not remove object pins or the fallback on this evidence.

@@ -37,6 +37,8 @@ struct Packet {
     u64 primitive{}, material{};
     u32 vertices{}, instances{}, firstParticle{};
     Blend blend{};
+    u32 slot{};
+    std::uint8_t flags{};
     bool operator==(const Packet&) const=default;
 };
 struct Batch {
@@ -74,20 +76,20 @@ inline std::optional<Plan> Schedule(View view, std::span<const Emitter> visible)
     std::stable_sort(order.begin(),order.end(),[](auto a,auto b){return a->priority>b->priority;});
     for(auto e:order) {
         Batch batch{e->id,e->model,{}};
-        bool present=false;
+        u32 slots=0;
         for(const auto& p:e->parts) {
             if(!p.primitive || !p.material)return {};
             if((p.materialFlags&0x200) || ((p.materialFlags&0x800) && (view.flags&12)))continue;
             if(p.materialKind!=0)return {};
-            present=true;
+            const auto slot=slots++;
             if(!p.count)continue;
             const auto v=p.usePolygon?p.polygon:p.regular;
             if((v!=4 && v!=7) || p.count>0x7fffffffu || p.start>0xffffffffu-p.count)return {};
             const auto blend=State(e->category==10,p.blend);
             if(!blend)return {};
-            batch.draws.push_back({p.primitive,p.material,v,p.count,p.start,*blend});
+            batch.draws.push_back({p.primitive,p.material,v,p.count,p.start,*blend,slot,p.blend});
         }
-        if(present)(e->category==10?plan.full:plan.reduced).push_back(std::move(batch));
+        if(slots)(e->category==10?plan.full:plan.reduced).push_back(std::move(batch));
     }
     if(!plan.full.empty())plan.steps.push_back(Step::FullDraws);
     if(!plan.reduced.empty()) {

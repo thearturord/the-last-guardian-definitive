@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Private S21 experiment. Import only the published camera and world objects.
 // Open the batch lists separately, after the plan is sealed.
-#include "frame_passes/transparency.h"
+#include "frame_passes/particle_scene.h"
 #include "geometry_live/facts.h"
 #include "shadow_live/reader.h"
 #include "scene_replay/dataset.h"
 #include "scene_replay/guest.h"
 #include <iostream>
+#include <dlfcn.h>
+extern "C" { __thread void* runtime_fault_recover = nullptr; }
 #include <limits>
 #include <string_view>
 
@@ -16,6 +18,20 @@ using namespace frame_passes::transparency;
 using dataset::json;
 void need(bool good,const char* why) {
     if(!good)throw std::runtime_error(why);
+}
+
+// A dynamic run must reach the built library, including the refusal path.
+// No executable-side renderer symbols are exported (see transparency.sh).
+using ReadFn=const char*(*)(Publication*,u64,u64,u64);
+ReadFn readPublished;
+auto checkLayer=&CheckLayer;
+void linkLibrary(const char* path) {
+    auto* lib=dlopen(path,RTLD_NOW|RTLD_LOCAL);
+    if(!lib)throw std::runtime_error(dlerror());
+    readPublished=reinterpret_cast<ReadFn>(dlsym(lib,"_ZN12frame_passes12transparency11Publication4ReadEmmm"));
+    checkLayer=reinterpret_cast<decltype(checkLayer)>(dlsym(lib,
+        "_ZN12frame_passes12transparency10CheckLayerEmjRKSt6vectorINS0_5BatchESaIS2_EE"));
+    need(readPublished && checkLayer && checkLayer!=&CheckLayer,"missing library S21 functions");
 }
 
 std::vector<Emitter> readScene(u64 scene,u64 camera) {
@@ -80,7 +96,7 @@ std::vector<Batch> reference(u64 v,u32 c) {
                 ((flags&1)?Blend{Alpha,InverseAlpha,One,Zero}:Blend{Alpha,One,One,Zero}):
                 ((flags&1)?Blend{Alpha,InverseAlpha,Zero,InverseAlpha}:Blend{Alpha,One,Zero,One});
             const auto vertices=R<u32>(d+(R<s32>(d+0x2c4)?0x2c0:0x2b4));
-            batch.draws.push_back({R<u64>(rec+40),d,vertices,count,R<u32>(rec+16),blend});
+            batch.draws.push_back({R<u64>(rec+40),d,vertices,count,R<u32>(rec+16),blend,j,flags});
         }
         out.push_back(std::move(batch));
     }
@@ -96,8 +112,8 @@ void examples() {
     using enum Factor;
     const Blend over{Alpha,InverseAlpha,Zero,InverseAlpha},add{Alpha,One,Zero,One};
     const Plan expected{
-        {{1,13,{{6,8,7,9,2,{Alpha,One,One,Zero}}}}},
-        {{3,14,{{5,7,4,16,13,over}}},{2,12,{{5,7,4,16,13,over},{6,8,7,9,2,add}}}},
+        {{1,13,{{6,8,7,9,2,{Alpha,One,One,Zero},0,6}}}},
+        {{3,14,{{5,7,4,16,13,over,0,1}}},{2,12,{{5,7,4,16,13,over,0,1},{6,8,7,9,2,add,1,6}}}},
         {Step::FullDraws,Step::ReduceDepth,Step::ClearReduced,Step::ReducedDraws,Step::ClearSmall,Step::Composite}};
     need(Schedule({},input)==expected,"packet fields or order");
     need(!Schedule({.swapped=true},input) && !Schedule({.fur=true},input),"unsupported camera");
@@ -212,6 +228,27 @@ void check(const char* dir,bool samples) {
             const auto tied=Schedule(view,ranked).value();
             need(tied.full==full && tied.reduced==low && reference(v,11).empty(),"unexplained batch difference");
             need(plan->steps==tied.steps && !plan->full.empty() && !plan->reduced.empty(),"unexpected phase sequence");
+            Publication pub;
+            if(auto why=readPublished ? readPublished(&pub,f.line.at("scene"),c,v) : pub.Read(f.line.at("scene"),c,v))throw std::runtime_error(why);
+            need(pub.plan==tied,"published plan");
+            for(u32 kind:{9,10}) {
+                auto layer=kind==9?pub.plan->reduced:pub.plan->full;
+                if(auto why=checkLayer(v,kind,layer))throw std::runtime_error(why);
+                for(auto& batch:layer)if(!batch.draws.empty()) {
+                    auto& d=batch.draws[0];
+                    for(auto word:{&d.firstParticle,&d.instances,&d.vertices,&d.slot}) {
+                        *word^=1;
+                        need(checkLayer(v,kind,layer),"stale range accepted");
+                        *word^=1;
+                    }
+                    d.flags^=1;
+                    need(checkLayer(v,kind,layer),"stale blend accepted");
+                    d.flags^=1;
+                    ++batch.model;
+                    need(checkLayer(v,kind,layer),"stale model accepted");
+                    break;
+                }
+            }
             auto factors=[](const Blend& b) {
                 auto name=[](Factor f) {
                     switch(f) {
@@ -259,6 +296,7 @@ void check(const char* dir,bool samples) {
 }
 int main(int argc,char** argv) try {
     if(argc!=2 && !(argc==3 && std::string_view(argv[2])=="--colour"))return 2;
+    if(const auto* lib=std::getenv("S21_LIBRARY"))linkLibrary(lib);
     examples();
     check(argv[1],argc==3);
 } catch(const std::exception& e) {

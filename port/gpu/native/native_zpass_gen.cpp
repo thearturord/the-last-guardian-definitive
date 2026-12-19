@@ -91,6 +91,11 @@
 #include "native/native_vkb_graphics.h"
 #include "native/native_vkb_objects.h"
 #include "native/native_vkb_stream.h"
+#include "native/frame_passes/particle_live.h"
+#include "native/frame_passes/particle_scene.h"
+#include "native/shadps4/video_core/renderer_vulkan/vk_instance.h"
+#include "native/vkb_core/vkb_device.h"
+#include "render_gpu/timer.h"
 #include "native/shadps4/core/guest_heap.h"
 #include <chrono>
 #include <condition_variable>
@@ -3084,6 +3089,7 @@ constexpr u32 DecalStageBase = 0x3990;                        // renderDev + 0x3
 struct DStep {
     u64 record{}, decal{};
     u32 index{};
+    const frame_passes::transparency::Packet* particle{}; // S21 only, owned by this camera
 };
 struct DBatch {
     u64 batch{};
@@ -3261,7 +3267,7 @@ void DecalPassBlock(u8* stage, const DPlan& plan) {
 
 /// The primitive's part of the constant block (every other byte of renderDev + 0x3990 .. 0x3b3f): decal object `d`, primitive record `record`, its first image object, the
 /// target set of the view and the 0x3a80 / 0x3a84 scale. With DecalPassBlock it writes every byte of the block.
-void DecalStepBlock(u8* stage, u64 d, u64 record, u64 image_object, u64 target_set, float scale, u32 vertices) {
+void DecalStepBlock(u8* stage, u64 d, u32 first, u64 image_object, u64 target_set, float scale, u32 vertices) {
     const auto put32 = [&](u32 offset, u32 value) { std::memcpy(stage + (offset - DecalStageBase), &value, 4); };
     const auto putf = [&](u32 offset, float value) { std::memcpy(stage + (offset - DecalStageBase), &value, 4); };
     const auto put_from = [&](u32 offset, u64 source, u32 bytes) { std::memcpy(stage + (offset - DecalStageBase), reinterpret_cast<const void*>(source), bytes); };
@@ -3284,7 +3290,6 @@ void DecalStepBlock(u8* stage, u64 d, u64 record, u64 image_object, u64 target_s
     put32(0x3a68, 0);
     put32(0x3a6c, 0);
     put_from(0x3a90, d + 0x2d0, 0x40);
-    const u32 first = R<u32>(record + 0x10);
     put32(0x3990, R<u32>(d + 0x29c));
     put32(0x3994, R<u32>(d + 0x284));
     put32(0x3998, R<u32>(d + 0x294));
@@ -3482,7 +3487,7 @@ void GenerateDecal(Target& t, const DPlan& plan) {
             }
             // the constant block
             const u32 vertices = DecalVertices(d);
-            DecalStepBlock(stage, d, record, image_object, target_set, scale, vertices);
+            DecalStepBlock(stage, d, R<u32>(record + 0x10), image_object, target_set, scale, vertices);
             if (t.live) {
                 note(Core::C8::LegacyKind::UpdateSubresource);
                 Timed(CallId::DecalUpdate, [&] {
@@ -3977,7 +3982,7 @@ bool C8BuildDecalPass(const DPlan& plan, C8DecalPass& out) {
             if (data_e == 0 || view_e == 0) {
                 continue;
             }
-            const u32 flag_byte = R<u8>(record + 0x21);
+            const u32 flag_byte = step.particle ? step.particle->flags : R<u8>(record + 0x21);
             if (flag_byte != last_state) {
                 if (wide_state) {
                     blend = (flag_byte & 1) != 0 ? R<u64>(rd + 0x3cb0) : (flag_byte & 2) != 0 ? R<u64>(rd + 0x3b90) : (flag_byte & 4) != 0 ? R<u64>(rd + 0x3b98) : R<u64>(rd + 0x3ca8);
@@ -3986,8 +3991,8 @@ bool C8BuildDecalPass(const DPlan& plan, C8DecalPass& out) {
                 }
                 last_state = flag_byte;
             }
-            const u32 vertices = DecalVertices(d);
-            DecalStepBlock(out.block.data(), d, record, image_object, target_set, scale, vertices);
+            const u32 vertices = step.particle ? step.particle->vertices : DecalVertices(d);
+            DecalStepBlock(out.block.data(), d, step.particle ? step.particle->firstParticle : R<u32>(record + 0x10), image_object, target_set, scale, vertices);
             out.updated = true;
             u64 vs = 0, ps = 0;
             if (C8DecalVariant(rd, d, vs, ps) == 0) {
@@ -4001,7 +4006,7 @@ bool C8BuildDecalPass(const DPlan& plan, C8DecalPass& out) {
             out.ps_changed = out.ps_changed || ps != cur_ps;
             cur_vs = vs, cur_ps = ps;
             out.last_vs = vs, out.last_ps = ps;
-            const s32 instances = R<s32>(record + 0x14);
+            const s32 instances = step.particle ? static_cast<s32>(step.particle->instances) : R<s32>(record + 0x14);
             out.last_instances = instances;
             // the fixed state of (blend, pixel shader), once per pass
             const C8FixedEntry* fixed = nullptr;
@@ -17998,6 +18003,8 @@ bool C8FurOn() {
     return on;
 }
 
+#include "native/frame_passes/particle_live.inc"
+
 bool HandleDecal(u64 render_device, u64 view, u64 a3, u64 a4, u64 desc, u32 flags, s32 type, u32 width, u32 height, u64 original_loop) {
     const DConfig& cfg = DCfg();
     if (!cfg.on || original_loop == 0) {
@@ -18063,6 +18070,8 @@ bool HandleDecal(u64 render_device, u64 view, u64 a3, u64 a4, u64 desc, u32 flag
         std::scoped_lock lock{s.mutex};
         ++ds.eligible;
     }
+    if (!c8 && (type == 9 || type == 10) && Particles() != ParticleMode::Off &&
+        RunParticles(plan)) return true;
     if (c8) {
         const bool pilot = Core::C8::PilotOn(Core::C8::Pass::Decal);
         C8DecalPass& pass = t_c8_decal;
