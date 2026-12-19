@@ -39,3 +39,32 @@ These are offline commissioning tests. Keep live replacement, fallback, resource
 **Occlusion tile cull.** With `M4_GROUPS=1` the recorder keeps the first `cs_saotilecull` (b3400085) of a frame whole. It writes the 480-byte list the occlusion (1930bb5e) reads. `replay.cpp` runs it again like every whole dispatch and requires, frame by frame, that the occlusion read exactly that list with the same constants, depth and target. `:ao` in `regression.sh` (`M4_REQUIRE_AO=1`) requires the cull in every frame; m4ao1 is the first recording that holds it.
 
 **Shapes of programs without a rule.** With `TLG_M4_PLAN=1` the library also notes, for every compute program the planner does not know, the distinct shapes its dispatches arrive with: groups, bytes of each buffer, size and format of each image, samplers and what is written (`vkb.compute.m4_shapes` in `/stats`, `native/frame_passes/shapes.h`, at most 96 programs and 12 shapes each). It is the evidence a new rule in `work.h` is written from. It costs a line of text a dispatch, so keep `TLG_M4_PLAN` out of FPS runs.
+
+## The occlusion as one stage
+
+`native/frame_passes/occlusion.h` declares the seven commands of the ambient
+occlusion for the frame planner: half-depth draw, tile cull, capsule
+occlusion, screen occlusion draw, blur x, blur y (the two bilateral rules of
+`post.h`) and the lighting draw that reads both results. The caller gives
+the lighting draw's other inputs. The rule tests plan the stage in the
+game's order and refuse it when a transient has no maker in the list, when
+the capsule occlusion comes before its tile cull, when the first blur is
+missing, and when the tile cull is said to read the capsule target (it only
+asks its size).
+
+The replay reruns the four compute steps with their outputs started from
+other contents (`scrub_written`, `blank_targets`) and requires the same
+bytes: the tile list, the capsule target and both blur targets are written
+whole. The three draws keep what was in their targets. That a draw covers
+all of its target is not established. It is a declaration only: the game
+still records and submits every command.
+
+## Rules added from the census of shapes
+
+The five other skinning variants (`54e22353`, `dca25e50`, `06b8f121`,
+`46e97de8`, `a2f5a6cc`) and the two programs behind the fog volume
+(`8bcef68b`, `8d146043`) have rules made from the shapes of recording
+`m4ref1`. No recording holds their dispatches whole, so the evidence is the
+rule tests and the live comparison (`TLG_M4_PLAN=1`): every dispatch agreed
+in launches `skin1` and `fog1`.
+

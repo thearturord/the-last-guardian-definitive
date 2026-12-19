@@ -4,6 +4,7 @@
 #include "frame_passes/cascades.h"
 #include "frame_passes/particles.h"
 #include "frame_passes/hdr.h"
+#include "frame_passes/occlusion.h"
 #include <iostream>
 
 using namespace frame_passes;
@@ -244,6 +245,68 @@ int main() {
     supplied.writer=0;
     table.Set(supplied);
     if(!render::ok(render::PlanFrame(seq,table)))return 1;
+    {   // the two programs behind the fog volume: one observed shape each
+        const std::array<u64,3> blocks{16,688,608};
+        std::array<Image,3> views{Image{160,90,122},Image{320,180,130},Image{128,72,97,128}};
+        const auto drawn=Plan(0x8bcef68b,blocks,views);
+        if(!drawn || *drawn!=Work{{20,12,1},3,3,1,0,1})return 1;
+        views[2].depth=1;
+        if(Plan(0x8bcef68b,blocks,views))return 1;
+        views[2].depth=128;views[1]=Image{160,90,130};
+        if(Plan(0x8bcef68b,blocks,views))return 1;
+        const std::array<u64,1> one{608};
+        std::array<Image,2> pair{Image{160,90,122},Image{160,90,122}};
+        const auto bent=Plan(0x8d146043,one,pair);
+        if(!bent || *bent!=Work{{20,12,1},1,2,1,0,1})return 1;
+        pair[1]=Image{320,180,122};
+        if(Plan(0x8d146043,one,pair) || Plan(0x8d146043,blocks,pair))return 1;
+    }
+    {   // The occlusion as one stage of seven commands: planned in the game's order, its transients made by itself.
+        using namespace render;
+        const auto key=[](u32 i){return Key{1,i,1,Kind::Resource};};
+        const OcclusionKeys k{key(0),key(1),key(2),key(3),key(4),key(5),{key(6),key(7)},key(8),key(9),key(10),key(11),{key(12),key(13)}};
+        const std::array<PassUse,2> lighting{PassUse{key(14),Stage::Pixel},PassUse{key(15),Stage::Pixel}};
+        const auto stage=DeclareOcclusion({},k,lighting);
+        if(!stage || stage->compute[0].groups!=std::array<u32,3>{5,3,1} || stage->compute[1].groups!=std::array<u32,3>{10,6,1} ||
+           stage->compute[2].groups!=std::array<u32,3>{20,12,1} || stage->compute[3]!=stage->compute[2])return 1;
+        if(DeclareOcclusion({{640,360,130},{640,360,64}},k,lighting) || DeclareOcclusion({{320,180,130},{320,180,122}},k,lighting) ||
+           DeclareOcclusion({},k,{}))return 1;
+        const std::array<PassUse,1> taken{PassUse{k.capsules,Stage::Pixel,true}};
+        if(DeclareOcclusion({},k,taken))return 1;
+        for(const auto& use:stage->passes[1].uses)if(use.resource==k.capsules)return 1;
+        // What the stage makes for itself is not ready before it: 10 the tile list, 11 the capsule target, 13 the second blur target.
+        const auto table=[&](u32 tilesBy,u32 capsulesBy,u32 blurBy){
+            ResourceTable t({1,1,1});
+            for(u32 i=0;i<16;i++){
+                const bool image=i<3 || (i>=6 && i!=8 && i!=10 && i<14);
+                const u32 by=i==10?tilesBy:i==11?capsulesBy:i==13?blurBy:0;
+                const bool made=i==10 || i==11 || i==13;
+                t.Set({key(i),1,1,std::make_shared<Backing>(Backing{i+1,0,4096,1}),made?Readiness::Pending:Readiness::Ready,by,image,
+                       Provenance::Fixture,made?Owner::Scratch:Owner::Borrowed,image?160u:0u,image?90u:0u,image?9u:0u,image?1u:0u,image?1u:0u});
+            }
+            return t;
+        };
+        const std::vector<PassDecl> passes(stage->passes.begin(),stage->passes.end());
+        const auto plan=PlanFrame(passes,table(2,3,5));
+        if(!ok(plan))return 1;
+        const auto& steps=std::get<FramePlan>(plan).steps;
+        if(steps.size()!=7)return 1;
+        for(u32 i=0;i<7;i++)if(steps[i].pass!=i || steps[i].lane!=Lane::Graphics)return 1;
+        // a transient nobody in the list makes
+        if(ok(PlanFrame(passes,table(0,3,5))) || ok(PlanFrame(passes,table(2,0,5))) || ok(PlanFrame(passes,table(2,3,0))))return 1;
+        // the capsule occlusion in front of its tile cull
+        auto swapped=passes;
+        std::swap(swapped[1],swapped[2]);
+        if(ok(PlanFrame(swapped,table(3,2,5))))return 1;
+        // the first blur left out: the second has nothing to read
+        auto shorter=passes;
+        shorter.erase(shorter.begin()+4);
+        if(ok(PlanFrame(shorter,table(2,3,0))))return 1;
+        // a tile cull said to read the capsule target would need last frame's occlusion
+        auto asking=passes;
+        asking[1].uses.push_back({k.capsules,Stage::Compute});
+        if(ok(PlanFrame(asking,table(2,3,5))))return 1;
+    }
     {   // the census of shapes: one line a shape, counted; a shape or a program beyond the caps is counted and not kept
         using namespace frame_passes;
         const std::array<u64,2> blocks{384,2080};

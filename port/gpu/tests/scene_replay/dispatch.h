@@ -13,6 +13,7 @@ struct Change { ///< for controls: what is not as it was kept
     int image{-1}, buffer{-1}; ///< this read one is zeros
     std::map<int, std::vector<u8>> buffers{};  ///< or this read one is these bytes: what another replayed dispatch left
     std::map<u64, std::vector<u8>> textures{}; ///< supplied input or prior target contents
+    bool scrub_written{}; ///< written buffers start as 0xa5 bytes, not as they were (with blank_targets: nothing of an output's old contents is given)
 };
 class Again {
 public:
@@ -54,6 +55,7 @@ public:
                 written[i] = std::make_unique<render::gpu::HostBuffer>();
                 if (!written[i]->Make(c_.d.vma, bytes.size(), render::gpu::HostBuffer::For::Shaders)) return o.refused = "no memory", o;
                 std::memcpy(written[i]->As<u8>(), bytes.data(), bytes.size());
+                if (change.scrub_written) std::memset(written[i]->As<u8>(), 0xa5, bytes.size());
                 if (change.dirty_word == static_cast<int>(i)) {
                     if (bytes.size() < 4) return o.refused = "short control target", o;
                     for (int j = 0; j < 4; ++j) written[i]->As<u8>()[j] ^= 0xff;

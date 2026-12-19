@@ -47,7 +47,8 @@ constexpr std::optional<Work> Plan(u64 program, std::span<const u64> bytes, std:
         auto v=images[i];
         // (the fog's two volumes are 128 deep; three skinning variants sample one 64-deep volume)
         const bool sampledVolume=i==0 && (program==0xdca25e50 || program==0x06b8f121 || program==0xa2f5a6cc);
-        if(!v.width || !v.height || !v.format || v.depth!=(program==0x572b61b9 && i>=8 ? 128u:sampledVolume?64u:1u)) return {};
+        const bool fogVolume=(program==0x572b61b9 && i>=8) || (program==0x8bcef68b && i==2);
+        if(!v.width || !v.height || !v.format || v.depth!=(fogVolume?128u:sampledVolume?64u:1u)) return {};
     }
     auto linear=[&](u64 count,u32 width,u32 writes)->std::optional<Work> {
         if(!images.empty() || !count || count>65535ull*width) return {};
@@ -176,6 +177,16 @@ constexpr std::optional<Work> Plan(u64 program, std::span<const u64> bytes, std:
         for(unsigned i=8;i<10;i++) if(images[i].width!=128 || images[i].height!=72 || images[i].format!=97) return {};
         return Work{{images[9].width/8,images[9].height/8,1},6,10,2,0,1u<<9};
     }
+    // The two programs that follow the fog volume (census of shapes, m4ref1: one shape each, once a frame, groups of 8x8).
+    // lightvolumerasterize: the new volume and the view's depth into a 160x90 picture.
+    case 0x8bcef68b:
+        if(bytes.size()!=3 || bytes[0]!=16 || bytes[1]!=688 || bytes[2]!=608 || images.size()!=3 || !exact(0,122,160,90) ||
+           !exact(1,130,320,180) || !exact(2,97,128,72))return {};
+        return Work{{20,12,1},3,3,1,0,1};
+    // lightvolumechromaticaberration: that picture into a second one of the same size.
+    case 0x8d146043:
+        if(bytes.size()!=1 || bytes[0]!=608 || images.size()!=2 || !exact(0,122,160,90) || !exact(1,122,160,90))return {};
+        return Work{{20,12,1},1,2,1,0,1};
     default: return {};
     }
 }

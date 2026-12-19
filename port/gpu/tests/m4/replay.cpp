@@ -267,7 +267,7 @@ int main(int argc,char** argv) try {
     const bool capturedPost=set.about.value("post_capture",false);
     if(!capturedPost && std::getenv("M4_REQUIRE_POST"))throw std::runtime_error("post capture required");
     std::map<unsigned,m4_test::PostLinks> history;
-    unsigned postConnected=0,postImported=0;
+    unsigned postConnected=0,postImported=0,occlusionWhole=0;
     auto check=[&](const Dispatch& d){
         auto& s=stats[d.program];
         ++s.submitted;
@@ -454,6 +454,16 @@ int main(int argc,char** argv) try {
                 links.put(hash,post[i],out.left.at(native.whole.at("images").at(i).at("texture").get<u64>()));
         }
         ++s.matched;
+        // The occlusion stage declares these four outputs as written whole (frame_passes/occlusion.h): the tile list, the
+        // capsule target and both blur targets. Started from other contents, each must come out byte for byte the same.
+        if(hash==0xb3400085 || hash==0x1930bb5e || hash==BilateralX || hash==BilateralY){
+            auto fresh=change;
+            fresh.blank_targets=true;fresh.scrub_written=true;
+            const auto again2=again.Run(native,fresh);
+            if(!again2.refused.empty() || again2.wrote!=out.wrote || again2.left!=out.left)
+                throw std::runtime_error("an occlusion output keeps what was in it before: "+d.program+" "+again2.refused);
+            ++occlusionWhole;
+        }
         if(out.changed || out.bytes_changed) {
             ++s.changed;
             if(!s.caught){
@@ -564,6 +574,11 @@ int main(int argc,char** argv) try {
     if(!sphereChecks || (std::getenv("M4_REQUIRE_LIVE") && liveSphere!=sphereChecks))++errors;
     std::cout<<"Occlusion tile cull: "<<occlusionChains<<" frames in which its list is the occlusion's input byte for byte, with the same constants, depth and target\n";
     if(withTileCull && occlusionChains!=frames)++errors;
+    if(withTileCull){
+        if(occlusionWhole<2*frames)++errors;
+        std::cout<<"Occlusion outputs written whole: "<<occlusionWhole<<" (tile list, capsule target"<<(capturedPost?", both blur targets":"")
+                 <<"; each started from other contents, each the same byte for byte)\n";
+    }
     std::cout<<"Facing controls in which stricter limits decided: "<<facingCut<<"; lists whose own limits turn instances away: "<<facingOwnLimits<<"\n";
     if(!facingChecks || facingCut<4 || (std::getenv("M4_REQUIRE_FACING") && liveFacing!=facingChecks) || facingNarrowChecks!=facingChecks)++errors;
     const unsigned planned=set.about.at("bursts").get<unsigned>()*set.about.at("frames_a_burst").get<unsigned>();
