@@ -26,7 +26,7 @@
 #include <string>
 #include "dispatch.h"
 #include "post_api.h"
-#include "display_stage/commands.h"
+#include "display_stage/api.h"
 #include "render_gpu/plan_barriers.h"
 #include "m4/sweep.h"
 #include "m4/display_stage/gpu.h"
@@ -118,6 +118,14 @@ int main(int argc, char** argv) {
     if (argc < 2) return std::puts("display_replay DATASET"), 2;
     const u32 corrupt = std::getenv("CORRUPT") != nullptr ? static_cast<u32>(std::atoi(std::getenv("CORRUPT"))) : 0;
     const char* bloomDir = std::getenv("TLG_TEST_BLOOM_DIR");
+#ifdef TLG_POST_LIBRARY
+    const auto& planner = LoadPostTable<DS::Planners>("TlgDisplayStagesV1");
+    if (!planner.display || !planner.interval || !planner.commands)
+        return std::puts("FAIL incomplete display library table"), 2;
+    std::puts("Library display planners: TlgDisplayStagesV1");
+#else
+    const DS::Planners planner;
+#endif
     const auto& api = LoadPostStages();
     dataset::Set set;
     if (const std::string why = set.Open(argv[1]); !why.empty()) End(why);
@@ -348,14 +356,14 @@ int main(int argc, char** argv) {
 
         // ---- plan, refusals on the real facts, table
         const char* why = nullptr;
-        const auto plan = DS::PlanDisplay(f, why);
+        const auto plan = planner.display(f, why, {});
         if (!plan) { Check(false, where + ": the display stage plans nothing: " + std::string(why ? why : "?") + " " + frame_passes::post_detail::Detail()); continue; }
         if (corrupt == 0) {
             const auto refused = [&](auto change, const char* expected) {
                 DS::DisplayFacts g = f;
                 change(g);
                 const char* text = nullptr;
-                const bool ok = !DS::PlanDisplay(g, text) && text && std::string{text} == expected;
+                const bool ok = !planner.display(g, text, {}) && text && std::string{text} == expected;
                 Check(ok, where + ": refuses " + expected + ", says " + (text ? text : "nothing")), refusals += ok;
             };
             refused([&](DS::DisplayFacts& g) { g.aa.source.made = frame; }, "aa_source_not_the_picture");
@@ -366,8 +374,26 @@ int main(int argc, char** argv) {
             refused([](DS::DisplayFacts& g) { g.hdr.source.storage = g.aa.target.storage; }, "hdr_source_not_t");
             refused([](DS::DisplayFacts& g) { g.hdr.upscaling = true; }, "hdr_upscaling");
         }
-        const auto table = DS::CommandsFor(*plan, f, why, corrupt);
+        // The schedule also covers the next Post 1, which overwrites this
+        // interval's display input. Exercise its carry contract on real facts.
+        const auto interval = planner.interval(f, now->facts, why, {}, {});
+        Check(interval && interval->frame.steps.size() == DS::IntervalSteps, where + ": complete display interval");
+        if (!corrupt) {
+            Check(!planner.interval(f, now->facts, why, {}, {.target=false}), where + ": missing previous T refused");
+            Check(!planner.interval(f, now->facts, why, {}, {.bloom=false}), where + ": missing previous bloom refused");
+        }
+        const auto table = planner.commands(*plan, f, why, corrupt);
         if (!table) { Check(false, where + ": no command table: " + std::string(why ? why : "?")); continue; }
+        // The private Vulkan pipelines do not consume guest state pointers.
+        // Check the library table separately against Smaa/HdrOutput's actual
+        // writes to ctx + 0x46c8 (raster) and + 0x46e0 (depth/stencil).
+        const auto& blendState = table->steps[DS::StepBlend];
+        const auto& hdrState = table->steps[DS::StepHdr];
+        Check(!blendState.raster.field && blendState.depth_stencil.base == DS::StateBase::Smaa && blendState.depth_stencil.field == 0xe8,
+              where + ": SMAA blend depth state source");
+        Check(hdrState.raster.field == 0x3bf8 && hdrState.depth_stencil.field == 0x3c20 &&
+              hdrState.raster.base == DS::StateBase::Device && hdrState.depth_stencil.base == DS::StateBase::GlobalDevice,
+              where + ": HDR raster and depth state sources");
         std::memcpy(metrics.As<u8>(), plan->smaa.constants.data(), 32);
         std::memcpy(white.As<u8>(), plan->hdr.constants.data(), 16);
 
@@ -411,6 +437,24 @@ int main(int argc, char** argv) {
                 const json& s = draw[stage];
                 const json& sp = spec.at(stage);
                 for (const char* k : {"buffers", "images", "samplers"}) if (s[k].size() != sp.at(k).size()) return Check(false, where + ": binding count of " + DS::StepNames[c.step]), false;
+                // StageText records [source class, kind, slot, ...]. Compare
+                // shader use, not the unrelated slots written during setup.
+                const bool pixel = std::string_view(stage) == "ps";
+                u32 mask = 0;
+                for (const auto& sampler : sp.at("samplers")) {
+                    if (sampler.at(0) != 0 || sampler.at(1) != 2 || sampler.at(2).get<u32>() >= 16)
+                        return Check(false, where + ": unsupported sampler source"), false;
+                    mask |= 1u << sampler.at(2).get<u32>();
+                }
+                Check(mask == (pixel ? c.samplers : 0u), where + ": sampler slots of " + DS::StepNames[c.step]);
+                const auto block = pixel ? c.ps_block : c.vs_block;
+                unsigned constantSlots = 0;
+                for (const auto& buffer : sp.at("buffers")) {
+                    if (buffer.at(0) != 0) continue; // flat user data and clip parameters
+                    ++constantSlots;
+                    Check(buffer.at(1) == 3 && buffer.at(2) == 2, where + ": display constant slot");
+                }
+                Check(constantSlots == (block != DS::Block::None ? 1u : 0u), where + ": constant reads of " + DS::StepNames[c.step]);
                 for (const json& x : s["buffers"]) {
                     render::gpu::BufferBinding v;
                     if (x[0] == "none") v = clip;
@@ -633,7 +677,7 @@ int main(int argc, char** argv) {
             runAsync(before, chain.get());
             const auto& async = asyncs.at(frame - 1);
             if (chain->commands.size() != 3 || !chain->products.contains(async.facts.target.storage)) { Check(false, "the async chain of the interval before"); continue; }
-            const auto fullPlan = DS::PlanDisplay(f, why, async.stage->plan.frame.after);
+            const auto fullPlan = planner.display(f, why, async.stage->plan.frame.after);
             if (!fullPlan) { Check(false, where + ": the stage plans nothing on the carried async half: " + std::string(why ? why : "")); continue; }
             const vk::Image timage = chain->products.at(async.facts.target.storage);
             const vk::ImageView tview = headless::Vk(device.device.createImageView({.image = timage, .viewType = vk::ImageViewType::e2D, .format = vk::Format(DS::SceneFormat), .subresourceRange = all}));

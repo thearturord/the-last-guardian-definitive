@@ -3,6 +3,7 @@
 # takeover, the GPU's own count, every injected failure and the return from it, contents that arrive late, the picture against the game's. Where it passes it leaves
 # out/native-replay/<sha256 of the library>; testdata/gbuffer-own/run.sh starts no game with a library that has none.
 # A native pass is a folder native/*_live with an own.cpp. Each needs a case here. One without a case is OPEN, and then there is no stamp: what was not tried has not passed.
+# Display shares the post library. It has a separate required replay over m4ref1, with no claim about live presentation.
 # native_replay.sh --accepted LIBRARY (anywhere, at once): may a launch load it? Only with a stamp of these very tests that says PASS for every pass and the recorder and `refused` for every
 # picture spoiled on purpose. An older gate's stamp does not count: until ac9adba5 it let pictures pass that were not the game's.
 # DATASET: another dataset than scene-replay/two1 (proprietary data: it stays in testdata, outside the repository).
@@ -13,9 +14,12 @@ data="${DATASET:-$(cd "$gpu/../../../.." && pwd)/testdata/scene-replay/two1}"
 declare -A cases=([shadow_live]="live" [geometry_live]="gbuffer_live" [lighting_live]="lighting_live" [occlusion_live]="occlusion_live" [fog_live]="fog_live" [post_live]="post_live")
 declare -A spoils=([shadow_live]="1 2" [geometry_live]="1 2 4 8" [lighting_live]="1" [occlusion_live]="1 2" [fog_live]="1 2 4" [post_live]="1 2 4 8 16 32 64") # (what CORRUPT means is the case's: a light; the faults of geometry_live/plan.h, which reach all seven targets between them)
 sum="$(sha256sum "$lib" | cut -d' ' -f1)"; mark="$out/$sum"
-tests="$(cd "$here" && cat native_replay.sh ../native/fog_live/issue.h ../native/frame_passes/private_issue.h scene_replay/* common/* bloom/bloom_replay.cpp m4/post_own/post_stage.cpp lighting/{port.cpp,deferred.cpp,access_check.h,shots.h,forward_draws.cpp,forward_scene.h,leading_scene.h,forward_draws.sh} vulkan_trace/lighting_push.h | sha256sum | cut -d' ' -f1)"
+tests="$(cd "$here" && cat native_replay.sh ../native/fog_live/issue.h ../native/frame_passes/private_issue.h scene_replay/* common/* bloom/bloom_replay.cpp m4/post_own/post_stage.cpp m4/display_stage/{run.sh,rules.cpp,display_replay.cpp,gpu.h} m4/sweep.h ../native/display_stage/*.h ../native/post_live/{api,stage,plan}.h ../native/render_gpu/plan_barriers.h lighting/{port.cpp,deferred.cpp,access_check.h,shots.h,forward_draws.cpp,forward_scene.h,leading_scene.h,forward_draws.sh} vulkan_trace/lighting_push.h | sha256sum | cut -d' ' -f1)"
+display_spoils=(1 2 4 8 16)
 wanted() { # the stamp's lines, each at its start
     echo "tests $tests"; echo "recorder PASS"; echo "fog_connected PASS"; echo "private_issue PASS"
+    echo "display_stage PASS TlgDisplayStagesV1 m4ref1 5"
+    for s in "${display_spoils[@]}"; do echo "display_stage spoiled $s refused"; done
     if [[ "${TLG_FORWARD_COLOUR:-0}" == 1 || "${TLG_FORWARD_COLOUR:-0}" == check ]]; then echo "sorted_colour PASS"; fi
     for own in "$gpu"/native/*_live/own.cpp; do
         p="$(basename "$(dirname "$own")")"; echo "$p PASS"
@@ -73,6 +77,29 @@ for own in "$gpu"/native/*_live/own.cpp; do
         done
     else open=1; echo "OPEN  $pass is a native pass without a case: write one over scene_replay/library.h"; fi
 done
+# Exercise the exact library that is being stamped. Refuse an incomplete
+# report even if the driver returned success.
+display_log="$out/display_stage.txt"
+if DISPLAY_LIBRARY="$(realpath -e "$lib")" BLOOM=1 bash "$here/m4/display_stage/run.sh" --gate "$(dirname "$data")/m4ref1" > "$display_log" 2>&1 &&
+    grep -Fxq 'Library display planners: TlgDisplayStagesV1' "$display_log" &&
+    grep -q '^PASS the display stage .* 5 displays connected byte for byte (T links 5),' "$display_log" &&
+    grep -Fxq 'PASS display stage gate' "$display_log"; then
+    said+="display_stage PASS TlgDisplayStagesV1 m4ref1 5"$'\n'
+    echo 'ok    display_stage: 5 connected displays using the library planners'
+    for spoil in "${display_spoils[@]}"; do
+        if grep -q "^ok    spoiled ($spoil) is refused: the picture," "$display_log"; then
+            said+="display_stage spoiled $spoil refused"$'\n'
+            echo "ok    display_stage spoiled ($spoil) is refused"
+        else
+            echo "FAIL  display_stage missing control $spoil"
+            bad=1
+        fi
+    done
+else
+    echo 'FAIL  display_stage needs the complete library replay and all five controls'
+    tail -10 "$display_log"
+    bad=1
+fi
 # the recorder of whole dispatches, through this library: a launch that is to bring the lighting home must not find out then that it does not work
 rc=0; bash "$here/scene_replay/tap.sh" "$data" "$lib" > "$out/tap.txt" 2>&1 || rc=$?
 last="$(grep -E '^(PASS|FAIL) whole' "$out/tap.txt" | tail -1)"; said+="recorder $last"$'\n'

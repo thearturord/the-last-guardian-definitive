@@ -28,10 +28,12 @@ enum class Block : std::uint8_t {
 struct ShaderField {
     u64 field{}, quality_table{};
 };
-/// Where the game keeps a state object: render device + field (or the SMAA object S = E[9] + field when `smaa`)
+/// A zero offset inherits the current state. HdrOutput uses the global
+/// device for depth/stencil, even though raster and blend use its argument.
+enum class StateBase : std::uint8_t { Device, Smaa, GlobalDevice };
 struct StateField {
     u64 field{};
-    bool smaa{};
+    StateBase base{};
 };
 struct Command {
     u32 step{};
@@ -45,9 +47,9 @@ struct Command {
     std::array<Role, 3> slots{};    ///< pixel stage context slots 0..2
     u32 inputs{};
     std::array<u32, 3> descriptor_slot{}; ///< recompiled descriptor i reads context slot descriptor_slot[i]
-    Block vs_block{}, ps_block{}, ps_block2{};
+    Block vs_block{}, ps_block{}, ps_block2{}; ///< shader inputs, independent of context writes left for later draws
     StateField blend{}, raster{}, depth_stencil{};
-    u32 samplers{};                 ///< pixel stage sampler slots (bits): SMAA s0 = + 0x3bb0, s1 = + 0x3ba0 (ctx + 0x1e50 / + 0x1e58); HDR s0 point clamp
+    u32 samplers{};                 ///< pixel shader reads, bit per slot. Smaa's writes to slots 10/11 are separate context side effects.
     u64 viewport{};                 ///< 1: the SMAA object's size S + 0x100; 2: the display viewport (rsp + 0x330 / + 0x320)
 };
 /// Deliberate faults of the table, for the replay's negative controls (each has to fail at a picture and nowhere else)
@@ -80,27 +82,28 @@ inline std::optional<Table> CommandsFor(const DisplayPlan& plan, const DisplayFa
     // S24 SMAA mode 2, kind 2 (native_render_scene.cpp Smaa): shaders by quality q = settings + 0x234
     t.steps[StepEdges] = {.step = StepEdges, .kind = Kind::Draw, .vs = d[0].vertex, .ps = d[0].fragment, .vs_field = {0x888, 0}, .ps_field = {0x8e8, 0x025dd760},
                           .target = R::Edges, .target_format = SceneFormat, .view_format = SceneFormat, .cleared = true, .write_mask = 0x3,
-                          .slots = {R::T}, .inputs = 1, .descriptor_slot = {slotOf(0, 0)}, .vs_block = Block::SmaaMetrics, .ps_block = Block::SmaaMetrics,
-                          .blend = {0xe0, true}, .samplers = 0x3, .viewport = 1};
+                          .slots = {R::T}, .inputs = 1, .descriptor_slot = {slotOf(0, 0)}, .vs_block = Block::SmaaMetrics,
+                          .blend = {0xe0, StateBase::Smaa}, .samplers = 0x1, .viewport = 1};
     t.steps[StepWeights] = {.step = StepWeights, .kind = Kind::Draw, .vs = d[1].vertex, .ps = d[1].fragment, .vs_field = {0x3f8, 0x025dd76c},
                             .ps_field = {0x8e8, 0x025dd778}, .target = R::Weights, .target_format = WeightsFormat, .view_format = WeightsFormat,
                             .cleared = true, .slots = {R::Edges, R::Area, R::Search}, .inputs = 3,
                             .descriptor_slot = {slotOf(1, 0), slotOf(1, 1), slotOf(1, 2)}, .vs_block = Block::SmaaMetrics,
-                            .ps_block = Block::SmaaMetrics, .ps_block2 = Block::SmaaUser, .blend = {0xe0, true}, .samplers = 0x3, .viewport = 1};
+                            .ps_block = Block::SmaaMetrics, .ps_block2 = Block::SmaaUser, .blend = {0xe0, StateBase::Smaa}, .samplers = 0x4, .viewport = 1};
     t.steps[StepBlend] = {.step = StepBlend, .kind = Kind::Draw, .vs = d[2].vertex, .ps = d[2].fragment, .vs_field = {0x898, 0}, .ps_field = {0xf48, 0},
                           .target = R::S, .target_format = SceneFormat, .view_format = SceneFormat,
                           .slots = {R::T, (fault & Fault::BlendEdges) ? R::Edges : R::Weights}, .inputs = 2,
                           .descriptor_slot = {slotOf(2, 0), slotOf(2, 1)}, .vs_block = Block::SmaaMetrics, .ps_block = Block::SmaaMetrics,
-                          .blend = {0xe0, true}, .raster = {0xe8, true}, .samplers = 0x3, .viewport = 1};
+                          .blend = {0xe0, StateBase::Smaa}, .depth_stencil = {0xe8, StateBase::Smaa}, .samplers = 0x4, .viewport = 1};
     t.steps[StepPost2] = {.step = StepPost2, .kind = Kind::Dispatch, .ps = t.post2.command.program, .target = R::T, .target_format = SceneFormat,
                           .view_format = SceneFormat, .ps_block = Block::Post};
     t.steps[StepOverlays] = {.step = StepOverlays, .kind = Kind::GameDraws, .target = plan.overlays ? R::T : R::None};
-    // the HDR tail (native_render_scene.cpp HdrOutput): VS / PS of the render device global + 0x838 / + 0xff8, depth-stencil + 0x3bf8, blend
-    // + 0x3ca8, rasterizer + 0x3c20 (through the global), topology 5, the display viewport
+    // HdrOutput writes raster at ctx + 0x46c8, depth-stencil at ctx + 0x46e0.
+    // Both shaders and depth-stencil come through the global device.
     t.steps[StepHdr] = {.step = StepHdr, .kind = Kind::Draw, .vs = plan.hdr.draw.vertex, .ps = plan.hdr.draw.fragment, .vs_field = {0x838, 0},
                         .ps_field = {0xff8, 0}, .target = R::Display, .target_format = DisplayStorageFormat, .view_format = DisplayViewFormat,
                         .slots = {(fault & Fault::HdrReadsS) ? R::S : R::T}, .inputs = 1, .descriptor_slot = {0}, .vs_block = Block::None,
-                        .ps_block = Block::Hdr, .blend = {0x3ca8}, .raster = {0x3c20}, .depth_stencil = {0x3bf8}, .samplers = 0x1, .viewport = 2};
+                        .ps_block = Block::Hdr, .blend = {0x3ca8}, .raster = {0x3bf8}, .depth_stencil = {0x3c20, StateBase::GlobalDevice},
+                        .samplers = 0x1, .viewport = 2};
     t.steps[StepPresenter] = {.step = StepPresenter, .kind = Kind::Handoff, .slots = {R::Display}, .inputs = 1};
     for (const auto& c : t.steps) {
         if (c.kind != Kind::Draw) continue;

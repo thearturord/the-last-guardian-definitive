@@ -1,5 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "native/post_live/api.h"
+#include "native/display_stage/api.h"
+
+namespace display_stage {
+extern "C" const Planners* TlgDisplayStagesV1() {
+    static const Planners planners;
+    return &planners;
+}
+} // namespace display_stage
 
 namespace Core::PostOwn {
 extern "C" const Stages* TlgPostStages() {

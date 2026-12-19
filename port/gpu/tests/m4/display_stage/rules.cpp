@@ -188,6 +188,18 @@ int main() {
         Check(s[StepWeights].descriptor_slot == std::array<u32, 3>{0, 1, 2} && s[StepEdges].write_mask == 3 && s[StepEdges].cleared && s[StepWeights].cleared,
               "the weights read in slot order; the edges define R and G; both cleared first");
         Check(s[StepHdr].slots[0] == Role::T && s[StepHdr].target_format == 58 && s[StepHdr].view_format == 64, "the conversion: T into 58 through 64");
+        for (auto i : {StepEdges, StepWeights, StepBlend}) {
+            Check(s[i].blend.field == 0xe0 && s[i].blend.base == StateBase::Smaa && !s[i].raster.field,
+                  "SMAA sets blend and inherits raster state");
+            Check(i == StepBlend ? s[i].depth_stencil.field == 0xe8 && s[i].depth_stencil.base == StateBase::Smaa
+                                 : !s[i].depth_stencil.field, "only the neighbourhood blend sets depth state");
+        }
+        Check(s[StepHdr].raster.field == 0x3bf8 && s[StepHdr].raster.base == StateBase::Device &&
+              s[StepHdr].depth_stencil.field == 0x3c20 && s[StepHdr].depth_stencil.base == StateBase::GlobalDevice,
+              "HDR raster and depth-stencil come from distinct device references");
+        Check(s[StepEdges].samplers == 1 && s[StepWeights].samplers == 4 && s[StepBlend].samplers == 4 && s[StepHdr].samplers == 1,
+              "pixel samplers read slots 0, 2, 2, 0");
+        Check(s[StepEdges].vs_block == Block::SmaaMetrics && s[StepEdges].ps_block == Block::None, "edges read metrics only in the vertex shader");
         Check(t->post2.command.srvs[0] == Core::PostOwn::Role::Colour && t->post2.command.srvs[3] == Core::PostOwn::Role::Bloom &&
                   t->post2.command.uav == Core::PostOwn::Role::Target && OfPost(t->post2.command.uav) == Role::T,
               "Post 2: S in t0, the bloom in t3, T in u0");

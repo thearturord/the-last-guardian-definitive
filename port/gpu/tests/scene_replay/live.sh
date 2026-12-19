@@ -8,9 +8,10 @@ kind=$(sed -n '/enum class Kind/,/}/p' "$gpu/native/native_device.h" | tr -d ' \
 if [ -z "${BUILT:-}" ]; then # (BUILT=1: the program as the call before left it)
 rm -f "$bin"
 sources=("$here/$case.cpp")
-if [[ "$case" == post_live || "$case" == bloom_stage ]]; then
+if [[ "$case" == post_live || "$case" == bloom_stage || "$case" == display_stage ]]; then
     src="$gpu/tests/m4/post_own/post_stage.cpp"
     [[ "$case" == bloom_stage ]] && src="$gpu/tests/bloom/bloom_replay.cpp"
+    [[ "$case" == display_stage ]] && src="$gpu/tests/m4/display_stage/display_replay.cpp"
     sources=("-Wl,--version-script=$here/post.map" -DTLG_POST_LIBRARY -I"$gpu/native" -I"$here" "$src" "$gpu/native/render_core/frame_plan.cpp")
 elif [[ "$case" == lighting_live ]]; then
     sources=("-Wl,--version-script=$here/lighting.map" -DTLG_LIBRARY_CASE -DSHADOW_READER_OFFLINE -I"$gpu/native"
@@ -39,7 +40,7 @@ eval "clang++ -std=gnu++23 -O1 -w -fPIE -pie -ffp-contract=off -fms-extensions $
 fi
 export VK_LOADER_LAYERS_DISABLE='~implicit~'
 # the replay's word on the same frames, made anew (it fails by itself where it cannot explain a picture)
-if [[ "$case" == post_live || "$case" == bloom_stage ]]; then
+if [[ "$case" == post_live || "$case" == bloom_stage || "$case" == display_stage ]]; then
     export TLG_TEST_POST_LIBRARY="$(realpath "$lib")"
     export GLIBC_TUNABLES=glibc.rtld.optional_static_tls=4000000 TLG_USER_DIR="$user"
     if [[ "$case" == post_live ]]; then
@@ -50,7 +51,7 @@ if [[ "$case" == post_live || "$case" == bloom_stage ]]; then
         export CORRUPT=$((spoil & 15))
     fi
     nm -D "$bin" > "$user/symbols"
-    if grep -Eq ' [TW] _Z.*(7PostOwn|5bloom|12frame_passes|6render)' "$user/symbols"; then echo "FAIL executable interposes post stages"; exit 1; fi
+    if grep -Eq ' [TW] _Z.*(7PostOwn|13display_stage|5bloom|12frame_passes|6render)' "$user/symbols"; then echo "FAIL executable interposes post stages"; exit 1; fi
     timeout 400 "$bin" "$(realpath "$1")"
     exit
 fi
