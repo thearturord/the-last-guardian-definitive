@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Included next to HandleDecal to share its material, binding and boundary
+// adapters. Never give the reference DPlan's steps to the candidate encoder.
+namespace {
+namespace PT = frame_passes::transparency;
+namespace PStream = Core::Vkb::Stream;
+namespace PGraphics = Core::Vkb::Graphics;
+namespace PCheck = PStream::Outcheck;
+struct ParticleLayer {
+    std::atomic<u64> offered{}, checked{}, same{}, changed{}, wrong{}, caught{}, blind{},
+                     taken{}, draws{}, fallbacks{}, discarded{}, split{}, gpu{}, gpu_ns{}, cpu_ns{};
+    nlohmann::json Report() const {
+        return {{"offered",offered.load()},{"checked",checked.load()},{"same",same.load()},
+                {"changed_equal",changed.load()},{"wrong",wrong.load()},{"caught",caught.load()},
+                {"blind",blind.load()},{"taken",taken.load()},{"draws",draws.load()},
+                {"fallbacks",fallbacks.load()},{"discarded",discarded.load()},{"split",split.load()},
+                {"gpu",gpu.load()},{"gpu_ns",gpu_ns.load()},{"cpu_ns",cpu_ns.load()}};
+    }
+};
+struct ParticleState {
+    struct Entry { std::shared_ptr<const PT::Plan> plan; unsigned pending{}; };
+    std::mutex mutex;
+    std::unordered_map<u64,Entry> frames;
+    std::map<std::string,u64> refused;
+    std::atomic<u64> attempted{}, published{}, publish_ns{};
+    ParticleLayer layers[2];
+    render::gpu::PassTimer timer;
+    std::once_flag endpoint, clock;
+    void Note(const char* why) {
+        std::scoped_lock lock{mutex};
+        ++refused[why?why:"unknown"];
+    }
+};
+ParticleState& ParticleData() {
+    static auto* s=new ParticleState; // lifetime of the stream and comparison thread
+    return *s;
+}
+template<class F> bool ParticleRead(F& f) {
+    return NativeDraw::GuardedCall([](void* p){(*static_cast<F*>(p))();},&f);
+}
+using ParticleClock=std::chrono::steady_clock;
+u64 ParticleNs(ParticleClock::time_point start) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(ParticleClock::now()-start).count();
+}
+}
+void PublishParticles(u64 scene,u64 camera,u64 frame) {
+    auto& s=ParticleData();
+    std::call_once(s.endpoint,[]{
+        DebugServer::Register("/m4_s21","S21 publication, full and reduced colour comparisons and staged replacements",
+            [](const DebugServer::Params&)->nlohmann::json {
+                auto& state=ParticleData();
+                std::scoped_lock lock{state.mutex};
+                return {{"mode",static_cast<int>(Particles())},{"attempted",state.attempted.load()},
+                    {"published",state.published.load()},{"publish_ns",state.publish_ns.load()},
+                    {"refused",state.refused},{"full",state.layers[1].Report()},{"reduced",state.layers[0].Report()}};
+            });
+    });
+    const auto start=ParticleClock::now();
+    ++s.attempted;
+    // Replace both layers even on a failed publication (rotating frame slots).
+    {
+        std::scoped_lock lock{s.mutex};
+        s.frames.erase(frame);
+    }
+    PT::Publication pub;
+    const char* why=nullptr;
+    auto read=[&]{why=pub.Read(scene,camera,frame);};
+    if(!ParticleRead(read))why="scene-fault";
+    if(why)s.Note(why);
+    else {
+        const unsigned pending=(!pub.plan->reduced.empty()?1u:0u)|(!pub.plan->full.empty()?2u:0u);
+        if(pending) {
+            auto saved=std::make_shared<PT::Plan>(std::move(*pub.plan));
+            std::scoped_lock lock{s.mutex};
+            if(s.frames.size()>=8)s.frames.clear(); // overflow -> fallback
+            s.frames[frame]={std::move(saved),pending};
+            ++s.published;
+        }
+    }
+    s.publish_ns+=ParticleNs(start);
+}
+namespace {
+void ParticleCompared(const PCheck::PlaneView& p) {
+    auto& l=ParticleData().layers[p.meta->view==10];
+    if(p.meta->control) {
+        if(p.exact_equal)++l.blind; else ++l.caught;
+    } else if(!p.exact_equal)++l.wrong;
+    else {
+        ++l.same;
+        if(p.before && std::memcmp(p.before,p.ref,size_t(p.width)*p.height*p.layers*p.texel))++l.changed;
+    }
+}
+// Bind the material pools at consumption time, under the same game references
+// as the fallback. No pool address from the previous publication survives.
+const char* ParticleEncode(const std::vector<PT::Batch>& layer,DPlan& out) {
+    if(auto why=PT::CheckLayer(out.desc,out.type,layer))return why;
+    u64 last=0;
+    for(const auto& batch:layer) {
+        DBatch b;
+        if(batch.model!=last) {
+            const u64 data=R<u64>(batch.model+0x38);
+            const u64 inner=data?R<u64>(data+0x20):0;
+            if(!inner || R<u64>(inner+0x50))return "model";
+            const u64 pool=R<u64>(inner+0x48);
+            const u64 buffer=pool?R<u64>(pool+0x38):0;
+            if(!buffer || !(b.value_580=R<u64>(buffer+0x28)))return "pool";
+            b.set_580=true;
+            last=batch.model;
+        }
+        b.first_step=static_cast<u32>(out.steps.size());
+        for(const auto& packet:batch.draws)
+            out.steps.push_back({0,packet.material,packet.slot,&packet});
+        b.step_count=static_cast<u32>(batch.draws.size());
+        out.batches.push_back(b);
+    }
+    out.scanned=out.any_mesh=last!=0;
+    return out.steps.empty()?"empty":nullptr;
+}
+bool RunParticles(DPlan& ref) {
+    auto& s=ParticleData();
+    const unsigned idx=ref.type==10;
+    auto& l=s.layers[idx];
+    ++l.offered;
+    const auto start=ParticleClock::now();
+    const auto refuse=[&](const char* why){++l.fallbacks;s.Note(why);return false;};
+    std::shared_ptr<const PT::Plan> pub;
+    {
+        std::scoped_lock lock{s.mutex};
+        const auto i=s.frames.find(ref.desc);
+        if(i!=s.frames.end() && (i->second.pending&(1u<<idx))) {
+            pub=i->second.plan;
+            if(!(i->second.pending&=~(1u<<idx)))s.frames.erase(i);
+        }
+    }
+    if(!pub)return refuse("unpublished");
+    if(!ref.Ok() || !Core::Vkb::Device::Ready() || PStream::Staging())return refuse("not-ready");
+    if(ref.width!=(idx?320:160) || ref.height!=(idx?180:90))return refuse("extent");
+    DPlan candidate;
+    candidate.render_device=ref.render_device; candidate.ctx=ref.ctx; candidate.view=ref.view;
+    candidate.a3=ref.a3; candidate.a4=ref.a4; candidate.desc=ref.desc; candidate.flags=ref.flags;
+    candidate.type=ref.type; candidate.width=ref.width; candidate.height=ref.height;
+    const char* why=nullptr;
+    auto encode=[&]{why=ParticleEncode(idx?pub->full:pub->reduced,candidate);};
+    if(!ParticleRead(encode))return refuse("binding-fault");
+    if(why)return refuse(why);
+    if(candidate.steps.size()!=ref.steps.size())return refuse("reference-size");
+    const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue};
+    auto& pass=t_c8_decal;
+    if(!C8BuildDecalPass(candidate,pass))return refuse(pass.reason);
+    if(pass.count!=candidate.steps.size())return refuse("incomplete");
+    auto& first=pass.draws[0].desc;
+    if(first.rtv_count!=1 || !first.rtv[0].object || first.rtv[7].object)return refuse("targets");
+    for(u32 i=0;i<pass.count;++i) {
+        const auto& d=pass.draws[i].desc;
+        const auto& packet=*candidate.steps[i].particle;
+        u32 base{};
+        if(d.constants.size()<0x1a4)return refuse("constants");
+        std::memcpy(&base,d.constants.data()+0x1a0,4);
+        if(pass.draws[i].step!=i || d.count!=packet.vertices || d.instances!=packet.instances ||
+           base!=packet.firstParticle || !d.fixed || PGraphics::WritesDepthStencil(*d.fixed))return refuse("shape");
+        PGraphics::NativeWhy w{};
+        if(!PGraphics::CanDrawNative(d,&w))return refuse(C8WhyName(w));
+    }
+    const auto mode=Particles();
+    const bool exercise=mode==ParticleMode::Exercise;
+    if(l.wrong || l.split)return refuse("disabled");
+    const bool compare=mode==ParticleMode::Compare || (exercise && (l.changed<8 || !l.caught));
+    PGraphics::FlushBatch();
+    Target live;
+    live.live=true;
+    live.base=reinterpret_cast<u8*>(ref.ctx);
+    const PGraphics::Site site{.ghidra=DecalDrawSite,.family=static_cast<u8>(Core::C8::Pass::Decal)};
+    if(compare) {
+        const auto seq=l.checked.load();
+        const bool remove=(seq%4)==3;
+        const PCheck::Target target{.view_id=R<u64>(first.rtv[0].object+0x10)};
+        const PCheck::Meta meta{.frame=DebugServer::PresentCount(),.view=u64(ref.type),.seq=seq,
+            .control=remove,.tolerant=ParticleCompared,.keep_reference=true};
+        auto* check=PCheck::Begin({&target,1},meta,why);
+        if(!check)return refuse(why);
+        ++l.checked;
+        GenerateDecal(live,ref);
+        PGraphics::FlushBatch();
+        PCheck::Reference(check);
+        bool ok=true;
+        if(!remove)for(u32 i=0;i<pass.count;++i) {
+            const auto result=PGraphics::DrawNativeEx(pass.draws[i].desc,site);
+            if(result.outcome!=PGraphics::DrawOutcome::Recorded){ok=false;break;}
+        }
+        PGraphics::FlushBatch();
+        if(ok)PCheck::Finish(check);
+        else {PCheck::Abort(check,"S21 native draw");s.Note("aborted");}
+        return true;
+    }
+    std::call_once(s.clock,[&]{
+        const auto& d=Core::Vkb::Device::Instance();
+        if(const auto error=s.timer.Make(d.GetDevice(),d.GetAllocator(),d.GetPhysicalDevice().getProperties().limits.timestampPeriod))
+            s.Note(error);
+    });
+    s.timer.Poll([&](u32 layer,std::span<const u64> ns){
+        if(layer<2 && !ns.empty()){++s.layers[layer].gpu;s.layers[layer].gpu_ns+=ns[0];}
+    });
+    // Preserve pending map work outside the discardable stage. Only update
+    // the engine's exit state after every draw has been staged successfully.
+    NativeDraw::FlushPendingMaps();
+    PGraphics::FlushBatch();
+    if(!PStream::StageBegin())return refuse("stage");
+    const auto ticket=s.timer.Take(idx);
+    if(ticket)PStream::Defer(PStream::Work::Other,[ticket](vk::CommandBuffer cmd){
+        PStream::BreakPass(cmd); ParticleData().timer.Start(cmd,ticket);
+    });
+    const bool inject=exercise && l.taken==3 && !l.discarded;
+    bool ok=true;
+    for(u32 i=0;i<pass.count;++i) {
+        const auto result=PGraphics::DrawNativeEx(pass.draws[i].desc,site);
+        if(result.outcome!=PGraphics::DrawOutcome::Recorded || (inject && i==pass.count/2)){ok=false;break;}
+    }
+    PGraphics::FlushBatch();
+    if(!ok || !PStream::StagedJobs()) {
+        PStream::StageDiscard();
+        if(ticket)s.timer.Give(ticket);
+        ++l.discarded;
+        return refuse(inject?"deliberate":"discard");
+    }
+    if(ticket)PStream::Defer(PStream::Work::Other,[ticket](vk::CommandBuffer cmd){
+        PStream::BreakPass(cmd);
+        auto& timer=ParticleData().timer;
+        timer.Mark(cmd,ticket,1); timer.Finish(cmd,ticket,2);
+    });
+    C8DecalBegin(candidate);
+    if(PStream::StageCommit().split)++l.split;
+    C8BoundaryDevice dev;
+    C8DecalEnd(candidate,pass,pass.count,live,false,dev);
+    ++l.taken; l.draws+=pass.count; l.cpu_ns+=ParticleNs(start);
+    return true;
+}
+}

@@ -29,6 +29,7 @@
 #include "native/shadow_live/capture.h"
 #include "native/geometry_live/capture.h"
 #include "native/geometry_live/own.h"
+#include "native/frame_passes/particle_live.h"
 #include "native/shadow_live/live.h"
 #include "native/shadow_live/own.h"
 #include "native/native_hooks.h"
@@ -524,6 +525,8 @@ void MainView(u64 fd, u64 scene, u64 p, u64 main) {
             }
         }
         part(Core::GeometryOwn::Part::OtherLists);
+        if (p == main && Core::NativeZPassGen::Particles() != Core::NativeZPassGen::ParticleMode::Off) [[unlikely]]
+            Core::NativeZPassGen::PublishParticles(scene, p, R<u64>(fd + 0x31e20));
         if (R<u32>(scene + 0x290) != 0) {
             W<u64>(R<u64>(fd + 0x31e20) + 0x458, R<u64>(R<u64>(scene + 0x288)));
         }
