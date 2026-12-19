@@ -17,7 +17,7 @@ inline void LoadSelectors() {
     auto* lib=dlopen(path,RTLD_LAZY|RTLD_LOCAL);
     if(!lib)throw std::runtime_error(dlerror());
     selectWork=reinterpret_cast<decltype(selectWork)>(dlsym(lib,
-        "_ZN12frame_passes4PlanEmSt4spanIKmLm18446744073709551615EES0_IKNS_5ImageELm18446744073709551615EE"));
+        "_ZN12frame_passes4PlanEmSt4spanIKmLm18446744073709551615EES0_IKNS_5ImageELm18446744073709551615EENS_13ParticleBatchE"));
     selectFinish=reinterpret_cast<decltype(selectFinish)>(dlsym(lib,
         "_ZN12frame_passes10PlanFinishEjRKNS_12FinishInputsE"));
     if(!selectWork || !selectFinish || selectWork==&frame_passes::Plan ||

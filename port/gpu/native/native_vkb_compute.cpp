@@ -144,7 +144,7 @@ bool PlanOn() {
 }
 constexpr std::array<u64, 15> PlannedPrograms{0xb5a91460, 0xbdcd8c92, 0xeb218825, 0xa3c4525b, 0x1930bb5e, 0x572b61b9, 0xcdb2ad36, 0x07d8296d,
                                               0x08d09057, 0x3cc5f11c, 0x1171c360, 0xa4f2ed2d, 0x82c47ba4, 0x7a83ef95, 0x252f2091};
-struct PlanCount { std::atomic<u64> agree{}, differ{}, refused{}, indirect{}; std::atomic<u32> logged{}; };
+struct PlanCount { std::atomic<u64> agree{}, differ{}, refused{}, indirect{}, multi_agree{}; std::atomic<u32> logged{}; };
 std::array<PlanCount, PlannedPrograms.size()> plan_counts;
 bool WideCull2Patch() {
     static const bool on = [] { const char* e = std::getenv("TLG_VKB_WIDE_CULL2"); return e != nullptr && e[0] == '1'; }();
@@ -1269,10 +1269,13 @@ bool Submit(const Decoded& d, Variant& v) {
     // lantern waits, exact rule: the records this dispatch processes (constant buffer binding 0: count at dword 104, first at 106; thread i takes record first + i while
     // i < count) and the particle slot each names (binding 1, the CPU-written emitter records of 60 dwords: slot at dword 6); all four shaders have this layout
     Stream::LanternFootprint lantern{};
+    frame_passes::ParticleBatch particle_batch{};
     if (v.info && Stream::IsLanternShader(v.info->pgm_hash) && guest_of.size() >= 2 && v.buffers.size() >= 2 && v.buffers[0].cls == Source::Class::Slot && v.buffers[0].kind == 3 &&
         v.buffers[1].cls == Source::Class::Slot && v.buffers[1].kind == 1 && guest_of[0].first != 0 && guest_of[0].second >= 107 * 4 && guest_of[1].first != 0 && indirect_address == 0) {
-        const u32 count = *reinterpret_cast<const u32*>(guest_of[0].first + 104 * 4);
-        const u32 first = *reinterpret_cast<const u32*>(guest_of[0].first + 106 * 4);
+        // The wait analysis has a small slot budget. Keep the two input
+        // words even when that analysis must conservatively retain a wait.
+        particle_batch = frame_passes::ParticleBatch::Read({reinterpret_cast<const std::uint8_t*>(guest_of[0].first), guest_of[0].second});
+        const auto [count, first] = particle_batch;
         const u32 n = count; // (every record the guard lets through: a superset of what the threads reach, so the footprint is never too small)
         bool ok = n <= 4096 && (static_cast<u64>(first) + n) * 240 <= guest_of[1].second;
         for (u32 g = 0; ok && g < n; ++g) {
@@ -1501,14 +1504,18 @@ bool Submit(const Decoded& d, Variant& v) {
                     shapes.push_back({image.width, image.height, static_cast<u32>(image.format), image.type == vk::ImageType::e3D ? image.depth : 1u});
                     if (v.info->images[i].is_written) write_images |= 1u << i;
                 }
-                const auto planned = shaped ? frame_passes::Plan(v.info->pgm_hash, sizes, shapes) : std::nullopt;
+                const auto planned = shaped ? frame_passes::Plan(v.info->pgm_hash, sizes, shapes, particle_batch) : std::nullopt;
                 const bool agree = planned && planned->groups == std::array<u32, 3>{x, y, z} && planned->writeBuffers == write_buffers && planned->writeImages == write_images &&
                                    planned->samplers == sampler_infos.size();
                 (!planned ? c.refused : agree ? c.agree : c.differ).fetch_add(1, std::memory_order_relaxed);
+                if (agree && x > 1 && frame_passes::IsParticle(v.info->pgm_hash))
+                    c.multi_agree.fetch_add(1, std::memory_order_relaxed);
                 if (!agree && c.logged.fetch_add(1, std::memory_order_relaxed) < 6) {
                     std::string text;
                     for (const auto n : sizes) text += fmt::format(" {}", n);
                     for (const auto& i : shapes) text += fmt::format(" {}x{}x{}:{}", i.width, i.height, i.depth, i.format);
+                    if (frame_passes::IsParticle(v.info->pgm_hash))
+                        text += fmt::format(" first {} count {}", particle_batch.first, particle_batch.count);
                     LOG_WARNING(Render_Vulkan, "m4 plan: {:#x} groups {}x{}x{} writes {:#x}/{:#x}: {}; bound:{}", v.info->pgm_hash, x, y, z, write_buffers, write_images,
                                 !planned ? std::string{"no plan"} : fmt::format("ours {}x{}x{} writes {:#x}/{:#x}", planned->groups[0], planned->groups[1], planned->groups[2], planned->writeBuffers, planned->writeImages), text);
                 }
@@ -2459,8 +2466,10 @@ nlohmann::json Report() {
                  nlohmann::json j{{"on", PlanOn()}};
                  for (std::size_t i = 0; i < PlannedPrograms.size(); ++i) {
                      const PlanCount& c = plan_counts[i];
-                     if (c.agree.load() + c.differ.load() + c.refused.load() + c.indirect.load() != 0)
-                         j["programs"][fmt::format("{:08x}", PlannedPrograms[i])] = {{"agree", c.agree.load()}, {"differ", c.differ.load()}, {"refused", c.refused.load()}, {"indirect", c.indirect.load()}};
+                     if (c.agree.load() + c.differ.load() + c.refused.load() + c.indirect.load() == 0) continue;
+                     auto& row = j["programs"][fmt::format("{:08x}", PlannedPrograms[i])];
+                     row = {{"agree", c.agree.load()}, {"differ", c.differ.load()}, {"refused", c.refused.load()}, {"indirect", c.indirect.load()}};
+                     if (frame_passes::IsParticle(PlannedPrograms[i])) row["multi_agree"] = c.multi_agree.load();
                  }
                  return j;
              }()},

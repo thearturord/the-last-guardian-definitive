@@ -7,9 +7,6 @@ trap 'rm -rf -- "$out"' EXIT
 clang++ -std=c++23 -O1 -Wall -Inative tests/m4/rules.cpp native/render_core/frame_plan.cpp -o "$out/rules"
 "$out/rules"
 if [[ ${1:-} == --rules ]]; then exit 0; fi
-glslangValidator --target-env vulkan1.3 --vn M4_SPHERE -o "$out/sphere.h" native/frame_passes/sphere.comp
-glslangValidator --target-env vulkan1.3 --vn M4_FACING -o "$out/facing.h" native/frame_passes/facing.comp
-# When checking a build, refuse to test a different copy of the shader.
 link=()
 if [[ -n ${M4_LIBRARY:-} ]]; then
     export M4_LIBRARY="$(realpath -e "$M4_LIBRARY")"
@@ -20,6 +17,19 @@ if [[ -n ${M4_LIBRARY:-} ]]; then
     echo '__thread void* runtime_fault_recover;' | clang -x c -c - -o "$out/tls.o"
     echo '{ global: runtime_*; tlg_*; local: *; };' > "$out/guest.map"
     link=("$out/stubs.o" "$out/tls.o" -rdynamic "-Wl,--version-script=$out/guest.map")
+fi
+if [[ ${1:-} == --particles || ${1:-} == --late-views ]]; then
+    test=particles
+    if [[ $1 == --late-views ]]; then test=late_views; fi
+    shift
+    clang++ -std=c++23 -O1 -Wall -Inative -Itests "tests/m4/$test.cpp" native/scene_replay/{pieces,memory}.cpp "${link[@]}" -lzstd -ldl -o "$out/$test"
+    "$out/$test" "$@"
+    exit 0
+fi
+glslangValidator --target-env vulkan1.3 --vn M4_SPHERE -o "$out/sphere.h" native/frame_passes/sphere.comp
+glslangValidator --target-env vulkan1.3 --vn M4_FACING -o "$out/facing.h" native/frame_passes/facing.comp
+# When checking a build, refuse to test a different copy of the shader.
+if [[ -n ${M4_LIBRARY:-} ]]; then
     python3 - "$M4_LIBRARY" "$out/sphere.h" "$out/facing.h" <<'SHADER'
 import mmap, re, struct, sys
 from pathlib import Path

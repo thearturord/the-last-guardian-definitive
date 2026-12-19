@@ -14,7 +14,7 @@ using u8=std::uint8_t;
 struct Stats {
     unsigned submitted{}, matched{}, changed{}, caught{}, dimensions{}, bad{}, reordered{};
 };
-std::optional<Work> Derive(const Dispatch& d) {
+std::optional<Work> Derive(const dataset::Set& set,const Dispatch& d) {
     std::vector<u64> amounts;
     std::vector<Image> shapes;
     for(auto& b:d.bindings) amounts.push_back(b.bytes);
@@ -24,7 +24,15 @@ std::optional<Work> Derive(const Dispatch& d) {
         shapes.push_back({s.at(0),s.at(1),v.at("format"),v.at("depth")});
     }
     const bool own=d.program=="00000000a3c4525b" && !d.whole.is_null() && d.whole.contains("reference_module");
-    return m4_test::selectWork(own ? frame_passes::OwnFacing : std::stoull(d.program,nullptr,16),amounts,shapes);
+    const auto program=own ? frame_passes::OwnFacing : std::stoull(d.program,nullptr,16);
+    ParticleBatch batch;
+    if(IsParticle(program)) {
+        if(d.bindings.empty() || d.bindings[0].written || d.whole.is_null() || d.whole.at("indirect"))return {};
+        const auto constants=set.Bytes(d.bindings[0].piece);
+        if(constants.size()!=amounts[0])return {};
+        batch=ParticleBatch::Read(constants);
+    }
+    return m4_test::selectWork(program,amounts,shapes,batch);
 }
 bool Conforms(const Dispatch& d,Work p) {
     if(p.groups!=d.groups || p.buffers!=d.bindings.size()) return false;
@@ -225,7 +233,7 @@ int main(int argc,char** argv) try {
     auto check=[&](const Dispatch& d){
         auto& s=stats[d.program];
         ++s.submitted;
-        const auto p=Derive(d);
+        const auto p=Derive(set,d);
         if(!p || !Conforms(d,*p)){
             if(!s.bad++) std::cerr<<d.program<<" unsupported or wrong shape at "<<d.order<<"\n";
             ++errors;
