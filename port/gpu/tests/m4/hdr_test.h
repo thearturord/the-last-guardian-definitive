@@ -85,8 +85,11 @@ void Test::Hdr(const json& late){
         };
         auto& post=snapshot("hdrScene",122);
         auto& read=snapshot("hdrRead",122);
-        auto& before=snapshot("hdrBefore",64);
-        auto& after=snapshot("hdrAfter",64);
+        // The display image is the console's A2R10G10B10 (58). The game draws it through an A2B10G10R10 view (64) with the
+        // swap in the shader's outputs (native_vkb_objects.cpp, format 101), so the pipeline and the private target stay 64
+        // and the raw words are compared. The first reference capture (m4ref1) showed 58 here; 64 was an assumption.
+        auto& before=snapshot("hdrBefore",58);
+        auto& after=snapshot("hdrAfter",58);
         need(post.at("view")==read.at("view") && post.at("piece")==read.at("piece") &&
              before.at("view")==after.at("view") && after.at("piece")!=before.at("piece"),"HDR source changed or output unobserved");
         const auto& a=late.at("inputs").at("hdrAfter");

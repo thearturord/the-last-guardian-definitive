@@ -6,9 +6,15 @@
 #include <set>
 
 namespace m4_test {
-// An interval has no implied connection to the previous interval. Keep
-// only actual outputs from this replay. A texture name alone never proves
-// that these are the bytes the next recorded command read.
+// Keep only actual outputs from this replay. A texture name alone never
+// proves that these are the bytes the next recorded command read.
+// One recorded interval is not one picture (reference capture m4ref1, 19 Dec
+// 2026): in an interval the game first finishes the previous picture (the AA
+// draws, Post 2, the display conversion) and only later runs exposure, the
+// bright pass, bloom, depth of field and Post 1 for the next one. Post 2
+// therefore reads the bloom of the interval before; every other link stays
+// inside one interval. The first interval of a burst has no recorded
+// producer for Post 2: its bloom is imported and counted as such.
 class PostLinks {
     using u32=frame_passes::u32;
     using u64=frame_passes::u64;
@@ -18,20 +24,23 @@ class PostLinks {
     struct Output {u64 shader; u32 format; Bytes bytes;};
     std::map<std::pair<u64,u32>,Output> prior;
 public:
-    unsigned connected{};
+    unsigned connected{},imported{};
     void put(u64 shader,View v,const Bytes& bytes) {
         const auto n=u64(v.size.width)*v.size.height*(v.size.format==9?1:4);
         if(v.levels!=1 || bytes.size()!=n)throw std::runtime_error("unexpected post output extent");
         const auto key=std::pair{v.texture,v.mip};
         auto it=prior.find(key);
-        // Post2 replaces Post1's target. Its input is a separate image.
-        if(it!=prior.end() && !(shader==frame_passes::Post2 && it->second.shader==frame_passes::Post1))
+        // Post 1 and Post 2 write the same target for two different pictures,
+        // in either order inside an interval. Their inputs are separate images.
+        using namespace frame_passes;
+        if(it!=prior.end() && !((shader==Post2 && it->second.shader==Post1) || (shader==Post1 && it->second.shader==Post2)))
             throw std::runtime_error("repeated post output");
         prior[key]={shader,v.size.format,bytes};
     }
     // Keep imported levels, including the last level of the bloom chain.
     // Compare only texels. Capture padding between mip levels is undefined.
-    bool supply(u64 shader,unsigned slot,u32 outMip,View v,const json& parts,Bytes& input) {
+    // `earlier`: the interval right before this one in the same burst, or null.
+    bool supply(u64 shader,unsigned slot,u32 outMip,View v,const json& parts,Bytes& input,const PostLinks* earlier) {
         using namespace frame_passes;
         u64 producer=0;
         u32 mip=0;
@@ -43,6 +52,9 @@ public:
         if(shader==BilateralY)producer=BilateralX;
         if(shader==Post2 && slot==2)producer=BloomY;
         if(!producer)return false;
+        const bool across=shader==Post2;
+        if(across && !earlier){++imported;return false;}
+        const auto& prior=across?earlier->prior:this->prior;
         bool seen=false;
         if(parts.size()!=v.levels)throw std::runtime_error("wrong post part count");
         for(unsigned j=0;j<v.levels;++j) {

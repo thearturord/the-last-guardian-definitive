@@ -104,7 +104,15 @@ have passed the one-texture, four-disjoint-mips check. Reassemble reads from
 the preceding private results. Require identical texels at the join and retain
 untouched levels from the recording. The same check connects the two depth of
 field stages and the blur pair. Post 2 imports its colour input. It cannot
-use Post 1 output directly. Gaps, missing producers, wrong versions, an
+use Post 1 output directly. The first reference capture (`m4ref1`,
+19 Dec 2026) showed that one recorded interval is not one picture: an
+interval first finishes the previous picture (the AA draws, Post 2 and the
+display conversion) and only then runs exposure, the bright pass, bloom,
+depth of field and Post 1 for the picture it lit. Post 2 therefore reads
+the bloom of the interval before. The replay links it across the interval
+boundary and counts the first interval of a burst as imported (107 linked
+and 1 imported for six intervals). The display image is format 58 drawn
+through a format 64 view. The comparison uses the raw words. Gaps, missing producers, wrong versions, an
 unrecognized layout or a failed comparison block acceptance. A normal M4
 replay of a dataset recorded without the switch gives no post image verdict.
 Keep the original engine handoffs and fallback paths.

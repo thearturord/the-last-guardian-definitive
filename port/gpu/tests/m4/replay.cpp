@@ -267,6 +267,7 @@ int main(int argc,char** argv) try {
     const bool capturedPost=set.about.value("post_capture",false);
     if(!capturedPost && std::getenv("M4_REQUIRE_POST"))throw std::runtime_error("post capture required");
     std::map<unsigned,m4_test::PostLinks> history;
+    unsigned postConnected=0,postImported=0;
     auto check=[&](const Dispatch& d){
         auto& s=stats[d.program];
         ++s.submitted;
@@ -307,12 +308,15 @@ int main(int argc,char** argv) try {
         const auto hash=std::stoull(d.program,nullptr,16);
         if(!post.empty()){
             if(!capturedPost)throw std::runtime_error("unexpected post dispatch");
-            auto& links=history[d.whole.at("frame").get<unsigned>()];
+            const unsigned window=d.whole.at("frame").get<unsigned>();
+            auto& links=history[window];
+            // Post 2 finishes the picture of the interval before (post_links.h); a burst's first interval has none.
+            const auto* earlier=window%set.about.at("frames_a_burst").get<unsigned>() && history.contains(window-1)?&history.at(window-1):nullptr;
             auto& list=native.whole.at("images");
             for(unsigned i=0;i<post.size();++i)if(!p->WritesImage(i)){
                 const auto& v=list.at(i);
                 auto data=set.Bytes(dataset::Set::Of(v.at("before")));
-                if(links.supply(hash,i,post.back().mip,post[i],v.at("parts"),data))
+                if(links.supply(hash,i,post.back().mip,post[i],v.at("parts"),data,earlier))
                     change.textures.emplace(post[i].texture,std::move(data));
             }
             if(hash==Bright)m4_test::PostLinks::splitBright(list);
@@ -531,7 +535,10 @@ int main(int argc,char** argv) try {
                 require(key.str(),PostCount(h));
                 if(observed.at(key.str())!=PostCount(h))throw std::runtime_error("post dispatch count");
             }
-            if(history.at(idx).connected!=18)throw std::runtime_error("missing post links");
+            const auto& links=history.at(idx);
+            const bool first=idx%set.about.at("frames_a_burst").get<unsigned>()==0;
+            if(links.connected+links.imported!=18 || links.imported!=(first?1u:0u))throw std::runtime_error("missing post links");
+            postConnected+=links.connected;postImported+=links.imported;
         }
         if(withTileCull)require("00000000b3400085",1);
         for(auto id:{"eb218825","a3c4525b"})require(std::string("00000000")+id,8);
@@ -570,9 +577,23 @@ int main(int argc,char** argv) try {
            (key!="00000000b5a91460" && key!="00000000bdcd8c92" && s.matched+s.reordered!=s.submitted))++errors;
         std::cout<<key<<" observed "<<observedTotals[key]<<" plans "<<s.dimensions<<"/"<<s.submitted<<" GPU "<<s.matched<<" permuted "<<s.reordered<<" changed "<<s.changed<<" omission "<<s.caught<<"\n";
     }
-    for(auto id:{"00000000b5a91460","00000000bdcd8c92"})if(!stats.contains(id) || stats.at(id).submitted!=observedTotals[id])++errors;
+    // Skinning is sampled from the burst's first shadow view to its last, and counted from the first frame mark to the
+    // end of the last interval: the poses of frame k+1 are dispatched during interval k. The two counts agree when every
+    // sample before the first frame mark really came before it. Two dispatches of each program a frame are asynchronous
+    // and may come just after the mark (m4ref1: 2 + 2 did): they are then both sampled and counted. So the count may
+    // exceed the samples by at most the asynchronous samples ahead of the first whole dispatch, never the other way.
+    const u64 firstWhole=set.whole.empty()?~u64{0}:std::ranges::min(set.whole,{},&Dispatch::order).order;
+    unsigned lateSkinning=0;
+    for(auto id:{"00000000b5a91460","00000000bdcd8c92"}){
+        const unsigned early=std::ranges::count_if(set.dispatches,[&](const Dispatch& d){return d.program==id && d.async && d.order<firstWhole;});
+        if(!stats.contains(id) || observedTotals[id]<stats.at(id).submitted || observedTotals[id]-stats.at(id).submitted>early)++errors;
+        else lateSkinning+=observedTotals[id]-stats.at(id).submitted;
+    }
+    if(lateSkinning)std::cout<<"Skinning: "<<lateSkinning<<" asynchronous dispatches sampled ahead of the first interval were also counted inside it\n";
     const unsigned lost=set.about.at("dispatches").at("left_out");
     if(!frames || set.dispatches.empty() || content.d.validation || lost)++errors;
+    if(capturedPost)std::cout<<"Post links: "<<postConnected<<" inputs are the bytes an earlier program of this replay left ("<<frames<<" intervals of 18), "
+        <<postImported<<" imported (Post 2's bloom in the first interval of a burst: its producer ran before the recording)\n";
     std::cout<<"capture gaps "<<lost<<"\n";
     std::cout<<"frames "<<frames<<" validation "<<content.d.validation<<" errors "<<errors<<"\n";
     changes.close();
