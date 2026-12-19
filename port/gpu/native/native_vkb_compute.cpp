@@ -9,6 +9,7 @@
 #include "video_core/host_shaders/m4_sphere.h"
 #include "video_core/host_shaders/m4_facing.h"
 #include "native/occlusion_live/own.h"
+#include "native/fog_live/own.h"
 #include "native/lighting_live/check.h"
 #include "native/native_vkb_aa.h"
 #include "native/native_vkb_shader_dump.h"
@@ -146,6 +147,9 @@ std::array<std::array<CullTime, 2>, 2> cull_time;
 /// M4 occlusion (TLG_M4_AO): GPU time of its four dispatch programs by who issued them: [tile cull, occlusion, blur x, blur y][0 the game's command, 1 ours]
 constexpr std::array<u32, 4> OcclusionPrograms{0xb3400085u, 0x1930bb5eu, 0xa78f138eu, 0x3face583u};
 std::array<std::array<CullTime, 2>, 4> occlusion_time;
+/// M4 fog (TLG_M4_FOG): GPU time of its three programs by who issued them: [volume, rasterize, aberration][0 the game's dispatch, 1 ours]
+constexpr std::array<u32, 3> FogPrograms{0x572b61b9u, 0x8bcef68bu, 0x8d146043u};
+std::array<std::array<CullTime, 2>, 3> fog_time;
 /// M4 (TEST, off: TLG_M4_PLAN=1): for every dispatch of a program our planner knows (frame_passes/work.h: skinning, both culls, wetness, particles, AO, fog),
 /// the groups and the written bindings it derives from what is bound, held against what the game dispatches. A comparison only: the game's dispatch runs as it is.
 bool PlanOn() {
@@ -2463,6 +2467,17 @@ nlohmann::json OcclusionTimeReport() {
     }
     return out;
 }
+/// (with TLG_VKB_STAMPS=1: the timed dispatches of the fog's three programs, the game's and ours apart)
+nlohmann::json FogTimeReport() {
+    std::scoped_lock lock{timed_mutex};
+    static constexpr std::array<const char*, 3> names{"volume", "rasterize", "aberration"};
+    nlohmann::json out = nlohmann::json::object();
+    for (u32 i = 0; i < 3; ++i) {
+        const auto& c = fog_time[i];
+        out[names[i]] = {{"game_ns", c[0].ns}, {"game_n", c[0].n}, {"ours_ns", c[1].ns}, {"ours_n", c[1].n}};
+    }
+    return out;
+}
 nlohmann::json GpuTimeReport() {
     std::scoped_lock lock{timed_mutex};
     std::vector<std::pair<u64, ShaderTime>> all(shader_time.begin(), shader_time.end());
@@ -2522,6 +2537,9 @@ void FrameDone() {
                 c.ns += ns, ++c.n;
             } else if (const auto it = std::find(OcclusionPrograms.begin(), OcclusionPrograms.end(), static_cast<u32>(low)); it != OcclusionPrograms.end()) {
                 CullTime& c = occlusion_time[it - OcclusionPrograms.begin()][t.typed];
+                c.ns += ns, ++c.n;
+            } else if (const auto f = std::find(FogPrograms.begin(), FogPrograms.end(), static_cast<u32>(low)); f != FogPrograms.end()) {
+                CullTime& c = fog_time[f - FogPrograms.begin()][t.typed];
                 c.ns += ns, ++c.n;
             }
         }
@@ -2601,6 +2619,7 @@ nlohmann::json Report() {
             {"write_windows", {{"on", WriteWindowsOn()}, {"narrowed", c_window_narrowed.load()}, {"kept_whole", c_window_whole.load()}, {"empty", c_window_empty.load()}, {"variants_with_a_window", VariantsWithAWindow()}}},
             {"m4_sphere", {{"on",SphereOn()},{"recorded",sphere_recorded.load()},{"fallback",sphere_fallback.load()},{"gpu",CullTimeReport(0)}}},
             {"m4_ao", [] { auto j = Core::OcclusionOwn::Report(); j["gpu"] = OcclusionTimeReport(); return j; }()},
+            {"m4_fog", [] { auto j = Core::FogOwn::Report(); j["gpu"] = FogTimeReport(); return j; }()},
             {"m4_facing", {{"on",FacingOn()},{"live",Core::TestDelay::M4Facing()},{"recorded",facing_recorded.load()},{"fallback",facing_fallback.load()},{"off",facing_off.load()},{"gpu",CullTimeReport(1)}}},
             {"m4_plan", [] {
                  nlohmann::json j{{"on", PlanOn()}};

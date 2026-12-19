@@ -307,6 +307,7 @@
 #include "native/native_zpass_gen.h" // C8j: the Post family (C8PostBegin / C8PostDraw / C8PostEnd)
 #include "native/geometry_live/capture.h" // (offline cave dataset)
 #include "native/geometry_live/own.h"     // (the geometry scene, TLG_GBUFFER_OWN)
+#include "native/fog_live/own.h"
 #include "native/occlusion_live/own.h"    // (M4: the occlusion stage, TLG_M4_AO)
 #include "native/native_c8_verify.h"  // r3p11: the AO downstream consumer (G's r3g7)
 #include "tlg_settings.h"
@@ -4643,7 +4644,16 @@ u64 PS4_SYSV_ABI AmbientOcclusion(GuestHooks::MidContext* c) {
                                                      (static_cast<u32>(size >> 32) + 7) >> 3, R<u64>(history(R<u32>(h + 0x14)) + 0x50), R<u64>(rd + 0x4188),
                                                      R<u64>(history(R<u32>(h + 0x14)) + 0x48));
             }
-            dispatch(R<u64>(globals + 0x1008 + 0x10ull * shader));
+            {   // (M4 fog, TLG_M4_FOG: the shader set as the game sets it, then the volume's dispatch ours or the game's)
+                const u64 fog_cs = R<u64>(globals + 0x1008 + 0x10ull * shader);
+                reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u32)>(Virtual(async_ctx, 0x38))(async_ctx, fog_cs, 0, 0);
+                const u64 size = R<u64>(h);
+                const u32 gx = (static_cast<u32>(size) + 7) >> 3, gy = (static_cast<u32>(size >> 32) + 7) >> 3;
+                if (!Core::FogOwn::Volume(rd, async_ctx, env2_texture, fog_cs, reinterpret_cast<const u64*>(sp + 0x860), gx, gy)) {
+                    reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u32, u32, u32)>(Virtual(async_ctx, 0x58))(async_ctx, gx, gy, 1);
+                }
+                Core::FogOwn::VolumeDone();
+            }
             Core::NativeZPassGen::C8AoEdge(async_ctx, true);
             set_uav(0);
             W<u64>(sp + 0x860, 0);
@@ -5664,17 +5674,20 @@ u64 PS4_SYSV_ABI BentNormals(GuestHooks::MidContext* c) {
             W<u64>(sp + 0x878, history());
             reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u32, u32, u64)>(Virtual(x, 0x40))(x, 0, 4, sp + 0x860);
         };
-        const auto dispatch = [&](u64 shader) {
+        const auto dispatch = [&](u64 shader, u32 step) { // (M4 fog, TLG_M4_FOG: step 1 the rasterize, 2 the aberration, ours or the game's)
             reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64)>(Virtual(x, 0x38))(x, shader, 0, 0);
-            reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u32, u32, u32)>(Virtual(x, 0x50))(x, gx, gy, 1);
+            if (!Core::FogOwn::Follower(step, rd, x, e, shader, depth_view, gx, gy)) {
+                reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u32, u32, u32)>(Virtual(x, 0x50))(x, gx, gy, 1);
+            }
         };
         uav(sp + 0x840, R<u64>(R<u64>(t + 0x20) + 0x50));
         srvs(0, 0);
-        dispatch(R<u64>(rd + 0x1148));
+        dispatch(R<u64>(rd + 0x1148), 1);
         uav(sp + 0x840, 0);
         uav(sp + 0x820, R<u64>(R<u64>(R<u64>(a + 0x28) + 0x28) + 0x50));
         srvs(R<u64>(R<u64>(R<u64>(a + 0x28) + 0x20) + 0x48), holder);
-        dispatch(R<u64>(rd + 0x1158));
+        dispatch(R<u64>(rd + 0x1158), 2);
+        Core::FogOwn::FollowersDone();
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64)>(Virtual(x, 0xa0))(x);
         s22_compute.fetch_add(1, std::memory_order_relaxed);
     }
