@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "frame_passes/declare.h"
+#include "frame_passes/shapes.h"
 #include <iostream>
 
 using namespace frame_passes;
@@ -100,5 +101,23 @@ int main() {
     supplied.writer=0;
     table.Set(supplied);
     if(!render::ok(render::PlanFrame(seq,table)))return 1;
-    std::cout<<"PASS M4 dispatch boundaries, unsupported variants and persistent update readiness\n";
+    {   // the census of shapes: one line a shape, counted; a shape or a program beyond the caps is counted and not kept
+        using namespace frame_passes;
+        const std::array<u64,2> blocks{384,2080};
+        const std::array<Image,1> views{Image{160,90,9}};
+        const auto one=ShapeText({2,1,1},blocks,views,1,2,0,false,true);
+        if(one!="groups 2x1x1 buffers 384 2080 images 160x90x1:9 samplers 1 writes 2/0")return 1;
+        if(ShapeText({0,0,0},blocks,{},0,0,0,true,false)!="indirect buffers 384 2080 images samplers 0 writes 0/0 (not every binding has a shape)")return 1;
+        ShapeCensus census{2,2};
+        census.Add(7,one);
+        census.Add(7,one);
+        census.Add(7,ShapeText({3,1,1},blocks,views,1,2,0,false,true));
+        census.Add(7,ShapeText({4,1,1},blocks,views,1,2,0,false,true));
+        census.Add(8,one);
+        census.Add(9,one);
+        const auto seen=census.Programs();
+        if(seen.size()!=2 || census.LeftOut()!=1 || seen.at(7).dispatches!=4 || seen.at(7).shapes.size()!=2 ||
+           seen.at(7).shapes.at(one)!=2 || seen.at(7).beyond!=1 || seen.at(8).dispatches!=1)return 1;
+    }
+    std::cout<<"PASS M4 dispatch boundaries, unsupported variants, persistent update readiness and the census of shapes\n";
 }

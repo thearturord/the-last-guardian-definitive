@@ -3,6 +3,7 @@
 
 #include "native/native_gpu_costs.h"
 #include "native/frame_passes/work.h"
+#include "native/frame_passes/shapes.h"
 #include "video_core/host_shaders/m4_sphere.h"
 #include "video_core/host_shaders/m4_facing.h"
 #include "native/lighting_live/check.h"
@@ -149,6 +150,8 @@ constexpr std::array<u64, 16> PlannedPrograms{0xb5a91460, 0xbdcd8c92, 0xeb218825
                                               0x08d09057, 0x3cc5f11c, 0x1171c360, 0xa4f2ed2d, 0x82c47ba4, 0x7a83ef95, 0x252f2091, 0xb3400085};
 struct PlanCount { std::atomic<u64> agree{}, differ{}, refused{}, indirect{}; std::atomic<u32> logged{}; };
 std::array<PlanCount, PlannedPrograms.size()> plan_counts;
+/// The same switch, for every program the planner does not know: the shapes its dispatches arrive with (frame_passes/shapes.h). Costs a line of text a dispatch: not for FPS runs.
+frame_passes::ShapeCensus plan_shapes{96, 12};
 bool WideCull2Patch() {
     static const bool on = [] { const char* e = std::getenv("TLG_VKB_WIDE_CULL2"); return e != nullptr && e[0] == '1'; }();
     return on;
@@ -1490,28 +1493,34 @@ bool Submit(const Decoded& d, Variant& v) {
         }
     }
     if (PlanOn() && !no_dispatch) {
-        if (const auto known = std::ranges::find(PlannedPrograms, v.info->pgm_hash); known != PlannedPrograms.end()) {
+        const auto known = std::ranges::find(PlannedPrograms, v.info->pgm_hash);
+        const bool indirect = indirect_address || args_buffer;
+        boost::container::small_vector<frame_passes::u64, 16> sizes;
+        boost::container::small_vector<frame_passes::Image, 16> shapes;
+        u32 write_buffers = 0, write_images = 0;
+        bool shaped = buffer_infos.size() == v.info->buffers.size() && v.images.size() == v.info->images.size();
+        if (known == PlannedPrograms.end() || !indirect) {
+            for (u32 i = 0; shaped && i < buffer_infos.size(); ++i) {
+                const auto offset = push.buf_offsets[i];
+                const auto& b = buffer_infos[i];
+                sizes.push_back(b.buffer && b.range > offset && !(offset % 4) ? b.range - offset : 0); // (0: the planner refuses)
+                if (v.info->buffers[i].is_written) write_buffers |= 1u << i;
+            }
+            for (u32 i = 0; shaped && i < v.images.size(); ++i) {
+                const u64 object = v.images[i].cls == Source::Class::Slot ? ObjectOf(d, v, d.images, i, v.images[i]) : 0;
+                Core::Vkb::ViewImage image;
+                shaped = object != 0 && Core::Vkb::ViewImageFor(Rd<u64>(object, 0x10), image) && image.range.levelCount == 1 && image.range.layerCount == 1 && image.format == image.view_format;
+                shapes.push_back({image.width, image.height, static_cast<u32>(image.format), image.type == vk::ImageType::e3D ? image.depth : 1u});
+                if (v.info->images[i].is_written) write_images |= 1u << i;
+            }
+        }
+        if (known == PlannedPrograms.end()) {
+            plan_shapes.Add(v.info->pgm_hash, frame_passes::ShapeText({x, y, z}, sizes, shapes, static_cast<u32>(sampler_infos.size()), write_buffers, write_images, indirect, shaped));
+        } else {
             PlanCount& c = plan_counts[known - PlannedPrograms.begin()];
-            if (indirect_address || args_buffer) {
+            if (indirect) {
                 c.indirect.fetch_add(1, std::memory_order_relaxed);
             } else {
-                boost::container::small_vector<frame_passes::u64, 16> sizes;
-                boost::container::small_vector<frame_passes::Image, 16> shapes;
-                u32 write_buffers = 0, write_images = 0;
-                bool shaped = buffer_infos.size() == v.info->buffers.size() && v.images.size() == v.info->images.size();
-                for (u32 i = 0; shaped && i < buffer_infos.size(); ++i) {
-                    const auto offset = push.buf_offsets[i];
-                    const auto& b = buffer_infos[i];
-                    sizes.push_back(b.buffer && b.range > offset && !(offset % 4) ? b.range - offset : 0); // (0: the planner refuses)
-                    if (v.info->buffers[i].is_written) write_buffers |= 1u << i;
-                }
-                for (u32 i = 0; shaped && i < v.images.size(); ++i) {
-                    const u64 object = v.images[i].cls == Source::Class::Slot ? ObjectOf(d, v, d.images, i, v.images[i]) : 0;
-                    Core::Vkb::ViewImage image;
-                    shaped = object != 0 && Core::Vkb::ViewImageFor(Rd<u64>(object, 0x10), image) && image.range.levelCount == 1 && image.range.layerCount == 1 && image.format == image.view_format;
-                    shapes.push_back({image.width, image.height, static_cast<u32>(image.format), image.type == vk::ImageType::e3D ? image.depth : 1u});
-                    if (v.info->images[i].is_written) write_images |= 1u << i;
-                }
                 const auto planned = shaped ? frame_passes::Plan(v.info->pgm_hash, sizes, shapes) : std::nullopt;
                 const bool agree = planned && planned->groups == std::array<u32, 3>{x, y, z} && planned->writeBuffers == write_buffers && planned->writeImages == write_images &&
                                    planned->samplers == sampler_infos.size();
@@ -2484,6 +2493,14 @@ nlohmann::json Report() {
                      const PlanCount& c = plan_counts[i];
                      if (c.agree.load() + c.differ.load() + c.refused.load() + c.indirect.load() != 0)
                          j["programs"][fmt::format("{:08x}", PlannedPrograms[i])] = {{"agree", c.agree.load()}, {"differ", c.differ.load()}, {"refused", c.refused.load()}, {"indirect", c.indirect.load()}};
+                 }
+                 return j;
+             }()},
+            {"m4_shapes", [] {
+                 nlohmann::json j{{"dispatches_of_programs_left_out", plan_shapes.LeftOut()}};
+                 for (const auto& [program, p] : plan_shapes.Programs()) {
+                     auto& out = j["programs"][fmt::format("{:08x}", program)] = {{"dispatches", p.dispatches}, {"in_more_shapes", p.beyond}};
+                     for (const auto& [shape, n] : p.shapes) out["shapes"][shape] = n;
                  }
                  return j;
              }()},
