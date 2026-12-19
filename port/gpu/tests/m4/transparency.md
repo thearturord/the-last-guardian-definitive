@@ -16,9 +16,9 @@ Run `bash tests/m4/transparency.sh` in tlg-dev, under the shared heavy-work lock
 2. On light11 the test anchors each camera at the sampled deferred dispatch, then finds its temporal colour write and the following SMAA draws in one continuous queue sequence. Counting exposure windows alone pairs the wrong frames at the burst boundaries. It checks both strip streams, blend factors, targets, clear values, depth reduction and the composite. It reports argument equality separately from object equality. A Vulkan draw cannot by itself identify two particles with equal arguments. The trace lacks shader-input bytes.
 3. On m4ref1 the six original scene colour snapshots from after20 to before23 must all be present for one view. Only the interval containing the transparent lists changes this attachment in the reference. This test makes no claim about other attachments or side effects.
 
-## Before takeover
+## Evidence boundary
 
-Capture the original inputs at the full and reduced draws including the 496-byte constants, batch start, particle pool version, material images, sampler and actual program. Preserve the two depth roles and the low-resolution clear. Replay into private images with the same initial scene colour and compare both the reduced target and the composite. Test equal-priority overlap deliberately. Keep unresolved ordering or incomplete resources on the original path. No code here changes execution or submission.
+The offline planner checks above end at draw arguments. The live comparison below checks both layer attachments before composition. To own the final triangle, capture the sampler, program, depth roles, pool version, material views, reduced colour and starting scene colour together. Compare the composite, including an intentional equal-priority overlap. The 496-byte simulation constants are tested separately by the effects replay.
 
 ## S21 camera publication and the native strip path
 
