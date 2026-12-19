@@ -376,6 +376,8 @@ int main(int argc,char** argv) try {
             }
         }
     };
+    // The occlusion's tile cull and the occlusion of one frame (recordings since m4ao1 hold the cull).
+    std::map<unsigned,const Dispatch*> tileCulls,occlusions;
     for(auto& d:set.dispatches)check(d);
     for(auto& d:set.whole){
         const auto hash=std::stoull(d.program,nullptr,16);
@@ -385,6 +387,8 @@ int main(int argc,char** argv) try {
         if(!d.whole.at("frame").is_number_unsigned())throw std::runtime_error("unassigned dispatch");
         auto idx=d.whole.at("frame").get<unsigned>();
         ++counts[{idx,d.program}];
+        if(hash==0xb3400085)tileCulls[idx]=&d;
+        if(hash==0x1930bb5e)occlusions[idx]=&d;
         const auto& late=set.about.at("whole_frames").at(idx).at("late");
         if(hash==0x252f2091){
             auto& in=d.whole.at("images").at(0);
@@ -397,6 +401,22 @@ int main(int argc,char** argv) try {
                  blocks.at(i).at(3)!=d.bindings.at(i).bytes)throw std::runtime_error("fog/view constants differ from resolve");
         }
         check(d);
+    }
+    // What the cull left is what the occlusion read: the list byte for byte, with the same constants and depth, and nothing of the
+    // recording between them. (The cull itself ran again from its recorded inputs in check() above, like every whole dispatch.)
+    const bool withTileCull=!tileCulls.empty() || std::getenv("M4_REQUIRE_AO");
+    unsigned occlusionChains=0;
+    for(auto& [idx,cull]:tileCulls){
+        if(!occlusions.contains(idx))throw std::runtime_error("tile cull without its occlusion");
+        const auto& ao=*occlusions.at(idx);
+        if(!cull->bindings.at(1).written || cull->order>=ao.order ||
+           cull->bindings.at(1).piece.Text()!=ao.bindings.at(0).piece.Text() || cull->bindings.at(1).bytes!=ao.bindings.at(0).bytes ||
+           cull->bindings.at(0).piece.Text()!=ao.bindings.at(1).piece.Text() ||
+           cull->whole.at("images").at(1).at("before")!=ao.whole.at("images").at(1).at("before") ||
+           cull->whole.at("images").at(0).at("texture")!=ao.whole.at("images").at(0).at("texture") ||
+           cull->whole.at("images").at(0).at("before")!=ao.whole.at("images").at(0).at("before"))
+            throw std::runtime_error("the occlusion did not read what its tile cull left, frame "+std::to_string(idx));
+        ++occlusionChains;
     }
     unsigned frames=0;
     std::set<unsigned> numbers;
@@ -420,6 +440,7 @@ int main(int argc,char** argv) try {
             }
         };
         for(auto id:{"1930bb5e","572b61b9","252f2091"}) require(std::string("00000000")+id,1);
+        if(withTileCull)require("00000000b3400085",1);
         for(auto id:{"eb218825","a3c4525b"})require(std::string("00000000")+id,8);
         for(auto id:{"cdb2ad36","07d8296d","08d09057","3cc5f11c"})require(std::string("00000000")+id,3);
         if(n==0)for(auto id:{"1171c360","a4f2ed2d","82c47ba4","7a83ef95"})require(std::string("00000000")+id,1);
@@ -430,6 +451,8 @@ int main(int argc,char** argv) try {
     std::cout<<"Native facing, the path for smaller subgroups built alone: "<<facingNarrowChecks<<" results equal to the ballot path byte for byte"<<(size.maxSubgroupSize>=64 ? "" : " (no subgroup of 64 here: both builds ran the shared path)")<<"; recorded dispatches that ran the first version: "<<liveFacingFirst<<"\n";
     std::cout<<"Live native facing dispatches compared to original shader: "<<liveFacing<<"\n";
     if(!sphereChecks || (std::getenv("M4_REQUIRE_LIVE") && liveSphere!=sphereChecks))++errors;
+    std::cout<<"Occlusion tile cull: "<<occlusionChains<<" frames in which its list is the occlusion's input byte for byte, with the same constants, depth and target\n";
+    if(withTileCull && occlusionChains!=frames)++errors;
     std::cout<<"Facing controls in which stricter limits decided: "<<facingCut<<"; lists whose own limits turn instances away: "<<facingOwnLimits<<"\n";
     if(!facingChecks || facingCut<4 || (std::getenv("M4_REQUIRE_FACING") && liveFacing!=facingChecks) || facingNarrowChecks!=facingChecks)++errors;
     const unsigned planned=set.about.at("bursts").get<unsigned>()*set.about.at("frames_a_burst").get<unsigned>();

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # The final regression of an M4 change (tlg-dev): the permanent replay gate and tests/m4/run.sh over every accepted recording, side by side.
-#   regression.sh [FIXTURE[:live][:facing] ...]
+#   regression.sh [FIXTURE[:live][:facing][:ao] ...]
 # :live requires the recording's sphere dispatches and SMAA plans to be ours (M4_REQUIRE_LIVE=1), :facing its facing dispatches too
-# (M4_REQUIRE_FACING=1). Without arguments: the six recordings below (m4live5 ran the facing cull as a group of 1,024, m4live2 and 3 its first version). It only compares pictures and bytes and measures no speed.
+# (M4_REQUIRE_FACING=1), :ao the occlusion's tile cull in every frame (M4_REQUIRE_AO=1). Without arguments: the seven recordings below
+# (m4live5 and m4ao1 ran the facing cull as a group of 1,024, m4live2 and 3 its first version; m4ao1 holds the occlusion's tile cull). It only compares pictures and bytes and measures no speed.
 #   JOBS=4       recordings at a time (1 to 8). The gate runs beside them and is not counted.
 #   GATE=0       without tests/native_replay.sh (then no launch stamp is made)
 #   M4_LIBRARY   the library, default ../out/gpu-shadow/libtlggpu.so
@@ -18,7 +19,7 @@ set -uo pipefail
 cd "$(dirname "$0")/../.."
 lib="${M4_LIBRARY:-../out/gpu-shadow/libtlggpu.so}"; fixtures="${FIXTURES:-../../../../testdata/scene-replay}"
 logs="${LOGS:-../../../../testdata/graph-boundaries}"; tag="${TAG:-m4-regression}"; jobs="${JOBS:-4}"
-[ "$#" -gt 0 ] || set -- m4groups4 m4groups5 m4live1:live m4live2:live:facing m4live3:live:facing m4live5:live:facing
+[ "$#" -gt 0 ] || set -- m4groups4 m4groups5 m4live1:live m4live2:live:facing m4live3:live:facing m4live5:live:facing m4ao1:live:facing:ao
 [[ "$jobs" =~ ^[1-8]$ ]] || { echo "JOBS is 1 to 8" >&2; exit 2; }
 [ -f "$lib" ] || { echo "no library: $lib" >&2; exit 2; }
 [ -d "$logs" ] || { echo "no folder for the logs: $logs" >&2; exit 2; }
@@ -29,7 +30,7 @@ for item do
     [ -z "${seen[$name]:-}" ] || { echo "twice: $name (one log each)" >&2; exit 2; }
     seen[$name]=1
     for scope in $(tr ':' ' ' <<< "${item#"$name"}"); do
-        [ "$scope" = live ] || [ "$scope" = facing ] || { echo "$name: unknown scope $scope" >&2; exit 2; }
+        [ "$scope" = live ] || [ "$scope" = facing ] || [ "$scope" = ao ] || { echo "$name: unknown scope $scope" >&2; exit 2; }
     done
 done
 # The one program all of them share: made now, alone.
@@ -56,8 +57,9 @@ for item do
     require=()
     [[ "$scopes" == *:live:* || "$scopes" == *:facing:* ]] && require+=(M4_REQUIRE_LIVE=1)
     [[ "$scopes" == *:facing:* ]] && require+=(M4_REQUIRE_FACING=1)
+    [[ "$scopes" == *:ao:* ]] && require+=(M4_REQUIRE_AO=1)
     ( rc=0
-      env -u M4_REQUIRE_LIVE -u M4_REQUIRE_FACING -u M4_LIVE_ONLY M4_LIBRARY="$lib" "${require[@]}" bash tests/m4/run.sh "$fixtures/$name" > "$log" 2>&1 || rc=$?
+      env -u M4_REQUIRE_LIVE -u M4_REQUIRE_FACING -u M4_REQUIRE_AO -u M4_LIVE_ONLY M4_LIBRARY="$lib" "${require[@]}" bash tests/m4/run.sh "$fixtures/$name" > "$log" 2>&1 || rc=$?
       echo "exit $rc" >> "$log"; exit "$rc" ) &
     what[$!]="$name"; active=$((active + 1))
 done
