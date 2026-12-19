@@ -203,8 +203,12 @@ int main(int argc, char** argv) {
         }
         for (u32 m = 0; m < 4; ++m) if (const auto it = made.find({storage(bloom::Tex::Y), m}); it != made.end()) blooms[frame][m] = it->second;
     }
+    const u64 burst = set.about.at("frames_a_burst").get<u64>();
+    if (!burst) End("invalid burst length");
     // across the frame mark: the next interval's Post 2 reads the bloom made here
     for (const auto& [frame, levels_made] : blooms) {
+        // Frame indices are dense even when the recorder skipped intervening game frames.
+        if (frame / burst != (frame + 1) / burst) continue;
         const auto post = posts.find(frame + 1);
         if (post == posts.end()) continue;
         const json& images = post->second->whole.at("images");
