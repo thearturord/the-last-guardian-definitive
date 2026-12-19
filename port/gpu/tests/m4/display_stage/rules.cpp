@@ -4,6 +4,8 @@
 // table binding what each program reads in the game's context slots (descriptor order is not slot order), and the interval contract across the
 // frame mark with its wrong answers. CPU only. Run by tests/m4/display_stage/run.sh --rules.
 #include "display_stage/commands.h"
+#include "display_stage/observe.h"
+#include "display_stage/target.h"
 #include <algorithm>
 #include <cstdio>
 #include <functional>
@@ -180,6 +182,50 @@ int main() {
     Check(t.has_value(), std::string("the command table: ") + (why ? why : ""));
     if (t) {
         const auto& s = t->steps;
+        const auto facts = Cave(1);
+        TargetObservation first{5,17}, other{5,21};
+        {
+            Scope a(first);
+            Check(!observing->Selected(),"no pipeline observed");
+            {
+                Scope b(other);
+                observing->Draw(5,17,64);
+                Check(!observing->Selected(),"wrong target");
+            }
+            observing->Draw(5,17,64);
+            Check(first.Selected()==64,"actual attachment after nested scope");
+            observing->Draw(5,17,64);
+            Check(!first.Selected(),"duplicate draws fail closed");
+        }
+        Check(!observing,"observer stops after draw");
+        TargetObservation wrongCtx{5,17};
+        wrongCtx.Draw(6,17,64);
+        Check(!wrongCtx.Selected(),"wrong context");
+        for (u32 offset : {0x690,0x618,0x630,0x648,0x5d0,0x5e8,0x3d0,0x600,0x678}) {
+            const auto one=[&](u32 field) -> u32 {return field==offset;};
+            Check(!OverlayCounts(one,true).Empty(),"live overlay list detected");
+            Check(OverlayCounts(one,false).Empty()==(offset==0x3d0),"conditional overlay list");
+        }
+        Check(OverlayCounts([](u32 off) -> u32 {return off==0x61c || off==0x634 || off==0x3d4;},true).Empty(),
+              "adjacent words do not extend counts");
+        const ObservedDraw blend{0x0811cca2,0x9337244f,4,31031,{31151,31034},true,true,true};
+        Check(!CompareDraw(s[StepBlend], facts, blend),"observed blend");
+        const auto bad = [&](const char* reason, auto damage) {
+            auto d = blend;
+            damage(d);
+            const auto* error = CompareDraw(s[StepBlend], facts, d);
+            Check(error && std::string_view(error)==reason, std::string("observed blend refuses ")+reason);
+        };
+        bad("target", [](auto& d){d.target=31151;});
+        bad("slot", [](auto& d){std::swap(d.slots[0],d.slots[1]);});
+        bad("sampler", [](auto& d){d.samplers=1;});
+        bad("viewport", [](auto& d){d.viewport=false;});
+        bad("constants", [](auto& d){d.block=false;});
+        bad("state", [](auto& d){d.state=false;});
+        bad("program", [](auto& d){++d.ps;});
+        const ObservedDraw hdr{0x1568d230,0xd1884a19,1,DisplayStorage,{31151},true,true,true};
+        Check(!CompareDraw(s[StepHdr], facts, hdr),"observed HDR");
+        Check(CompareDraw(s[StepPost2], facts, hdr)!=nullptr,"dispatch cannot be an observed draw");
         Check(s[StepEdges].vs == 0x0ea3ec8b && s[StepWeights].ps == 0xf485cf34 && s[StepBlend].ps == 0x9337244f && s[StepHdr].ps == 0xd1884a19 &&
                   s[StepPost2].ps == 0xcc9d059f,
               "programs");

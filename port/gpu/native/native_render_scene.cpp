@@ -265,6 +265,7 @@
 // after: r13 = the render device, rcx = rbx = the view.
 
 #include "native/post_live/own.h"
+#include "native/display_stage/target.h"
 #include "native/post_live/site.h"
 #include "native/native_intrin.h"
 #include "native/lighting_live/check.h"
@@ -5819,7 +5820,8 @@ bool Smaa(u64 rd, u64 sp, u64 e, u64 target, u64 source,u32 mode) {
     std::optional<frame_passes::Finish> planned;
     // Decide before either clear. Keep the port's context changes, clears,
     // uploads and DrawVertices bridge on both paths.
-    if (choose && !c8 && mode==2 && kind==2 && (k==0 || k==1) && q>=0 && q<3 &&
+    const bool observe=PostOwn::WatchDisplay() && !choose;
+    if ((choose || observe) && !c8 && mode==2 && kind==2 && (k==0 || k==1) && q>=0 && q<3 &&
         R<u64>(s+0x100)==(320ull | (180ull<<32)) && !Core::Vkb::Aa::WouldClearGameSmaa()) {
         frame_passes::FinishInputs facts{};
         std::array<u64,8> views{};
@@ -5854,7 +5856,9 @@ bool Smaa(u64 rd, u64 sp, u64 e, u64 target, u64 source,u32 mode) {
             }
             return frame_passes::PlanFinish(mode,facts);
         };
-        planned=prepare();
+        auto available=prepare();
+        if (observe && available) PostOwn::WatchAa(rd,R<u64>(sp+0x3c0),g,facts);
+        if (choose) planned=std::move(available);
     }
     if (choose && !planned) s24_fallback.fetch_add(1,std::memory_order_relaxed);
     using ClearFn = void(PS4_SYSV_ABI*)(u64, u64, u64);
@@ -5912,7 +5916,10 @@ bool Smaa(u64 rd, u64 sp, u64 e, u64 target, u64 source,u32 mode) {
         W<u64>(g + 0x44d0, 0);
         W<u8>(g + 0x44d8, 1);
     };
-    const auto draw = [&] { Core::NativeZPassGen::C8PostDraw(g, 3, 0, 0x01c69359, Global(DrawVertices)); }; // (C8j; the family off: DrawVertices as before)
+    const auto draw = [&] {
+        if (observe) PostOwn::WatchDraw(g,s);
+        Core::NativeZPassGen::C8PostDraw(g, 3, 0, 0x01c69359, Global(DrawVertices));
+    }; // (C8j; the family off: DrawVertices as before)
     if (planned) {
         for (unsigned i=0;i<planned->draws.size();++i) {
             const auto& step=planned->draws[i];
@@ -6214,6 +6221,7 @@ u64 PS4_SYSV_ABI OverlayItems(GuestHooks::MidContext* c) {
         if(Core::GeometryCapture::EffectsOn() && R<u8>(rd+0x18a51) && !R<u64>(rd+0x8930))
             Core::GeometryCapture::Late(view,"hdrScene",R<u64>(sp+0x310),R<u32>(sp+0x94));
     }
+    if (PostOwn::WatchDisplay()) PostOwn::WatchOverlays(rd,view);
     s26_frames.fetch_add(1, std::memory_order_relaxed);
     if (R<u32>(view + 0x690) == 0 && R<u32>(view + 0x618) == 0 && R<u32>(view + 0x630) == 0) {
         c->r10 = view;
@@ -6472,7 +6480,7 @@ void BindMesh(u64 rd, u64 mesh) {
 namespace {
 /// C8n (TLG_C8_S25=1): the HDR output tail of RenderScene (0x01c6c5a3-0x01c6ca38, after S28; HDR only): the final targets (4 from render device + 0x2f8 at
 /// the display viewport with + 0x3c8, else the final set (the view's slot + 0xa4c, or the whole set) with depth + 0x3b0 -> + 0x48 at the set's size), the HDR
-/// output constants (UpdateSubresource of + 0x18a70 from + 0x18a60), depth-stencil + 0x3bf8, blend + 0x3ca8, rasterizer (render device global) + 0x3c20, no
+/// output constants (UpdateSubresource of + 0x18a70 from + 0x18a60), rasterizer + 0x3bf8, blend + 0x3ca8, depth-stencil (render device global) + 0x3c20, no
 /// input layout, topology 5, VS / PS (render device global) + 0x838 / + 0xff8, stage CB + 0x310 = + 0x18a70, SRV 0x980 = rsp + 0x310 (the HDR scene result,
 /// S25), DrawAuto(3) through the C8 Post family (effect HdrOutput), SRV cleared. False (nothing written): the engine runs the tail (over 8 targets: its assert).
 bool HdrOutput(u64 rd, u64 view, u64 sp, u64 e) {
@@ -6521,7 +6529,7 @@ bool HdrOutput(u64 rd, u64 view, u64 sp, u64 e) {
         W<u8>(g + 0x46d8, 1);
     }
     SetBlend(rd, 0x3ca8);
-    const u64 device = R<u64>(Global(0x0689eed8)); // (the engine reads the rasterizer and the shaders through the global, not r13)
+    const u64 device = R<u64>(Global(0x0689eed8)); // Depth-stencil and both shaders come from the global device.
     W<u64>(g + 0x46e0, R<u64>(device + 0x3c20));
     W<u32>(g + 0x46e8, 0);
     W<u8>(g + 0x46ec, 1);
@@ -6532,7 +6540,18 @@ bool HdrOutput(u64 rd, u64 view, u64 sp, u64 e) {
     const u64 source = R<u64>(sp + 0x310);
     W<u64>(g + 0x310, R<u64>(rd + 0x18a70));
     W<u64>(g + 0x980, source);
-    Core::NativeZPassGen::C8PostDraw(g, 3, 0, 0x01c6ca21, Global(DrawVertices)); // (the family off: DrawVertices as the engine)
+    const auto issue=[&]{ Core::NativeZPassGen::C8PostDraw(g, 3, 0, 0x01c6ca21, Global(DrawVertices)); };
+    if (PostOwn::WatchDisplay()) {
+        PostOwn::WatchHdr(rd,view,device,c8);
+        display_stage::TargetObservation target{g,R<u64>(g+0x4488)};
+        {
+            display_stage::Scope observe(target);
+            issue();
+        }
+        PostOwn::WatchHdrEnd(target.Selected());
+    } else {
+        issue();
+    }
     W<u64>(R<u64>(rd + 0x2d8) + 0x980, 0);
     if (c8) {
         Core::NativeZPassGen::C8PostEnd();

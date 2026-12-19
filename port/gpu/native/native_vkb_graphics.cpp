@@ -18,6 +18,7 @@
 #include "native/native_marker.h"
 #include "native/native_vkb_graphics.h"
 #include "native/lighting_live/check.h"
+#include "native/display_stage/target.h"
 #include "native/native_vkb_indexed.h"
 #include "native/native_vkb_compute.h"
 #include "native/native_zpass_gen.h"
@@ -4104,7 +4105,9 @@ void Record(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u
         Core::SceneCapture::t_draws->draws.back()["submitted"] = Submit(t_decoded, v, fixed);
         return;
     }
-    (void)Submit(t_decoded, v, fixed);
+    const bool submitted=Submit(t_decoded, v, fixed);
+    if (display_stage::observing && submitted) [[unlikely]]
+        display_stage::observing->Draw(ctx,t_decoded.rtv0,static_cast<u32>(v.color_formats[0]));
     if (noted && v.record && t_row_failed) { // R3: the row could not be built: the caller records the same draw again the plain way (and notes it then)
         sink->draws.pop_back();
     }
@@ -6124,6 +6127,8 @@ void DrawImplBody(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
                 }
             }
             if (LeanAppend(ctx, cv, *slot.fixed, kind, a1, a2, a3)) {
+                if (display_stage::observing) [[unlikely]]
+                    display_stage::observing->Draw(ctx,Rd<u64>(ctx,CtxRenderTargets),static_cast<u32>(cv.color_formats[0]));
                 if (t_census_tag != 0) [[unlikely]] {
                     CensusCount(CensusKey::Lean);
                 }

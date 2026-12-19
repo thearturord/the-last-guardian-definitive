@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "native/post_live/api.h"
 #include "native/display_stage/api.h"
+#include "native/display_stage/observe.h"
+#include "native/native_vkb_aa.h"
+#include "native/native_shadow_census.h"
 
 namespace display_stage {
 extern "C" const Planners* TlgDisplayStagesV1() {
@@ -41,7 +44,7 @@ constexpr u32 Total = bloom::Steps + Commands;
 struct Counts {
     std::array<std::atomic<u64>, Total> seen{}, issued{}, checked{}, spoiled{}, discarded{}, equal{}, different{};
     std::mutex mutex;
-    std::map<std::string,u64> refused;
+    std::map<std::string,u64> refused, display, formats;
 };
 Counts& Counters() { static Counts c; return c; }
 bool Fail(const std::string& reason) {
@@ -202,7 +205,191 @@ bool Issue(Run& r, u32 step, bool effects) {
     if (std::string_view(why) == "exercise_discard") ++c.discarded[step];
     return Fail(why);
 }
+// The existing post check describes each dispatch. This observer joins
+// those descriptions to context snapshots before the four reference draws.
+// No new recording, queue changes or presenter authority.
+namespace ds = display_stage;
+struct Watch {
+    ds::DisplayFacts facts{};
+    std::array<ds::ObservedDraw,3> draws{};
+    ds::ObservedDraw hdr{};
+    u64 ctx{}, raster{}, depth{};
+    std::array<u64,3> samplerIds{};
+    u32 count{};
+    bool started{}, done{};
+};
+thread_local Watch watch;
+
+void Result(const std::string& reason) {
+    if (watch.done) return;
+    watch.done = true;
+    auto& c = Counters();
+    std::scoped_lock lock(c.mutex);
+    ++c.display[reason];
+}
+template<class F> bool ReadGuard(F read) {
+    return NativeDraw::GuardedCall([](void* data){ (*static_cast<F*>(data))(); }, &read);
+}
+u64 SamplerId(u64 ctx, u32 slot) {
+    const auto p = R<u64>(ctx+0x1e00+slot*8);
+    return p ? R<u64>(p+0x10) : 0;
+}
+PostPicture View(u64 id, u32* viewFormat=nullptr) {
+    Vkb::ViewImage image;
+    if (!id || !Vkb::ViewImageFor(id,image) || image.samples!=1 || image.range.baseMipLevel ||
+        image.range.baseArrayLayer || image.range.layerCount!=1 || image.range.levelCount!=1 ||
+        image.type!=vk::ImageType::e2D || (!viewFormat && image.view_format!=image.format)) return {};
+    if (viewFormat) *viewFormat=static_cast<u32>(image.view_format);
+    return {{image.width,image.height,static_cast<u32>(image.format),1}, image.texture_id,1};
+}
+// Guest reads are guarded. Resolve the saved IDs outside the guard.
+bool Snapshot(ds::ObservedDraw& d, u32 step, u64 g, u64 smaa, u64 global) {
+    const bool hdr=step==ds::StepHdr;
+    const auto rd=scene.device;
+    const unsigned n=step==ds::StepWeights ? 3 : step==ds::StepBlend ? 2 : 1;
+    std::array<u64,3> slots{};
+    u64 target{};
+    const auto read=[&] {
+        auto id=[](u64 p){return p ? R<u64>(p+0x10) : u64{};};
+        auto hash=[](u64 p){return p ? static_cast<u32>(ShadowCensus::ShaderHash(p)) : 0u;};
+        d.vs=hash(R<u64>(g+0x4698));
+        d.ps=hash(R<u64>(g+0x4690));
+        target=id(R<u64>(g+0x4488));
+        for (u32 i=0;i<n;++i) slots[i]=id(R<u64>(g+0x980+8*i));
+        for (u32 i : {0u,2u}) {
+            const auto sid=SamplerId(g,i);
+            if (sid && (hdr || sid==watch.samplerIds[i])) d.samplers |= 1u<<i;
+        }
+        d.viewport=R<u32>(g+0x44e8)==1 && R<u64>(g+0x44ec)==0 &&
+            R<float>(g+0x44f4)==320 && R<float>(g+0x44f8)==180 &&
+            R<float>(g+0x44fc)==0 && R<float>(g+0x4500)==1;
+        d.state=R<u32>(g+0x4484)==(hdr ? 4u : 1u) && !R<u64>(g+0x44d0) &&
+            R<u64>(g+0x46f0)==R<u64>(hdr ? rd+0x3ca8 : smaa+0xe0) &&
+            R<u64>(g+0x46c8)==(hdr ? R<u64>(rd+0x3bf8) : watch.raster) &&
+            R<u64>(g+0x46e0)==(hdr ? R<u64>(global+0x3c20) :
+                               step==ds::StepBlend ? R<u64>(smaa+0xe8) : watch.depth);
+        if (hdr) {
+            auto& h=watch.facts.hdr;
+            h.display=R<u32>(rd+0x3c8)!=0;
+            h.route=R<u8>(rd+0x18a51) && !R<u64>(rd+0x8930);
+            h.white=R<float>(rd+0x18a60);
+            d.state &= R<u64>(g+0x4488)==R<u64>(rd+0x2f8);
+            d.block=R<u64>(g+0x310) && R<u64>(g+0x310)==R<u64>(rd+0x18a70);
+        } else {
+            const auto cb=R<u64>(smaa+0xd0);
+            const std::array<float,8> metrics{0,0,0,0,1.f/320,1.f/180,320,180};
+            d.block=cb && R<u64>(g+0x290)==cb && R<u64>(g+0x310)==cb &&
+                std::memcmp(reinterpret_cast<const void*>(smaa+0xb0),metrics.data(),sizeof(metrics))==0;
+        }
+    };
+    if (!ReadGuard(read)) return false;
+    auto& h=watch.facts.hdr;
+    const auto dest=View(target,hdr ? &h.view_format : nullptr);
+    d.target=dest.storage;
+    for (u32 i=0;i<n;++i) {
+        const auto src=View(slots[i]);
+        d.slots[i]=src.storage;
+        if (hdr) h.source=src;
+    }
+    if (hdr) h.display_image=dest;
+    return true;
+}
 } // namespace
+
+bool WatchDisplay() {
+    static const bool enabled=[] {
+        const auto* env=std::getenv("TLG_M4_DISPLAY");
+        return env && std::string_view(env)=="check";
+    }();
+    return enabled && Mode()==2;
+}
+
+void WatchAa(u64 rd, u64 view, u64 g, const frame_passes::FinishInputs& in) {
+    if (watch.done) return;
+    if (watch.started || rd!=scene.device || view!=scene.view) return Result("skip_aa_view");
+    if (scene.prior.device!=rd || scene.prior.epoch+1!=scene.epoch ||
+        scene.committed!=(1u<<(Total-1))-1 || scene.target!=in.storage[0])
+        return Result("skip_prior");
+    watch.started=true;
+    watch.ctx=g;
+    auto& f=watch.facts;
+    f.interval=scene.epoch;
+    f.picture=scene.prior.epoch;
+    f.aa={.mode=2,.kind=2,.source={in.scene,in.storage[0],1,f.picture},.area={in.area,in.storage[1],1},
+          .search={in.search,in.storage[2],1},.edges={in.edges,in.storage[3],1},
+          .weights={in.weights,in.storage[4],1},.target={in.target,in.storage[5],1},
+          .vertex=in.vertex,.fragment=in.fragment};
+    if (!ReadGuard([&]{
+        watch.raster=R<u64>(g+0x46c8);
+        watch.depth=R<u64>(g+0x46e0);
+        for (u32 i : {0u,2u}) watch.samplerIds[i]=SamplerId(g,i);
+    })) Result("skip_state_read");
+}
+
+void WatchDraw(u64 g, u64 smaa) {
+    if (watch.done || !watch.started) return;
+    if (g!=watch.ctx || watch.count>=3) return Result("skip_aa_draw_order");
+    if (!Snapshot(watch.draws[watch.count],watch.count,g,smaa,0)) return Result("skip_aa_read");
+    ++watch.count;
+}
+
+void WatchOverlays(u64 rd, u64 view) {
+    if (watch.done) return;
+    if (!watch.started || watch.count!=3) return Result("skip_no_aa");
+    auto& f=watch.facts;
+    if (scene.device!=rd || scene.view!=view || f.overlays.known ||
+        scene.committed!=(1u<<Total)-1 || f.post2.colour.made!=f.interval) return Result("skip_post2");
+    auto& o=f.overlays;
+    u64 target{};
+    if (!ReadGuard([&]{
+        o=ds::OverlayCounts([&](u32 offset){return R<u32>(view+offset);}, (R<u8>(rd+0x12c)&0x20)!=0);
+        const auto ctx=R<u64>(rd+0x2d8);
+        if (R<u32>(ctx+0x4484) && R<u64>(ctx+0x4488)) target=R<u64>(R<u64>(ctx+0x4488)+0x10);
+    })) return Result("skip_overlay_read");
+    o.target=View(target).storage;
+}
+
+void WatchHdr(u64 rd, u64 view, u64 global, bool c8) {
+    if (watch.done) return;
+    auto& f=watch.facts;
+    if (!f.overlays.known || scene.device!=rd || scene.view!=view || c8) return Result("skip_hdr_view");
+    if (!Snapshot(watch.hdr,ds::StepHdr,R<u64>(rd+0x2d8),0,global)) return Result("skip_hdr_read");
+    f.hdr.upscaling=Vkb::Aa::Running();
+}
+
+void WatchHdrEnd(u32 attachmentFormat) {
+    if (watch.done) return;
+    auto& f=watch.facts;
+    auto hdr=watch.hdr;
+    if (!attachmentFormat) return Result("skip_no_unique_attachment");
+    // Keep storage, default view and pipeline view as three separate facts.
+    const auto base=f.hdr.view_format;
+    f.hdr.view_format=attachmentFormat;
+    // The game remains the writer of overlays. Count these cases separately
+    // and never use their presence as proof of picture equivalence.
+    f.allowOverlays=true;
+    {
+        auto& c=Counters();
+        std::scoped_lock lock(c.mutex);
+        ++c.formats[std::to_string(f.hdr.display_image.shape.format)+"/"+std::to_string(base)+"/"+std::to_string(attachmentFormat)];
+    }
+    const auto* api=ds::TlgDisplayStagesV1();
+    const char* why=nullptr;
+    auto plan=api->display(f,why,{});
+    if (!plan) return Result(std::string("skip_plan_")+(why ? why : "unknown"));
+    const auto commands=api->commands(*plan,f,why,0);
+    if (!commands) return Result("skip_commands");
+    if (f.overlays.target!=f.post2.target.storage) return Result("different_overlay_target");
+    for (u32 i : {u32(ds::StepEdges),u32(ds::StepWeights),u32(ds::StepBlend),u32(ds::StepHdr)}) {
+        const auto& d=i==ds::StepHdr ? hdr : watch.draws[i];
+        if (const auto* error=ds::CompareDraw(commands->steps[i],f,d))
+            return Result("different_"+std::to_string(i)+"_"+error);
+    }
+    // A copy only. An HDR draw reading AA directly would bypass Post 2.
+    hdr.slots[0]=f.aa.target.storage;
+    if (!ds::CompareDraw(commands->steps[ds::StepHdr],f,hdr)) return Result("missed_control");
+    Result(plan->overlays ? "matched_with_game_overlays" : "matched");
+}
 
 int Mode() {
     static const int mode = [] {
@@ -214,6 +401,10 @@ int Mode() {
 }
 
 void BeginScene(u64 device, u64 context, u64 view) {
+    if (WatchDisplay()) {
+        if (scene.epoch && !watch.done) Result(watch.started ? "skip_incomplete" : "skip_ineligible");
+        watch = {};
+    }
     const Ticket previous = scene.published;
     scene = {.epoch=scene.epoch+1, .device=device, .view=view, .async=context, .prior=previous};
     run.refused = "no_prepare";
@@ -297,6 +488,7 @@ void Prepare(const Inputs& f) {
         b.blockBytes = bytes;
         if (scene.target != target.storage) r.refused = "target_replaced";
         else r.finish = TlgPostStages()->finish(b,r.refused,0);
+        if (WatchDisplay() && watch.started && !watch.done && r.finish) watch.facts.post2=b;
         scene.aa = 0;
     }
 }
@@ -393,6 +585,10 @@ nlohmann::json Report() {
     auto& c = Counters();
     std::scoped_lock lock(c.mutex);
     nlohmann::json out{{"mode",Mode()},{"refused",c.refused}};
+    if (WatchDisplay()) {
+        out["display"] = c.display;
+        out["display_formats"] = c.formats;
+    }
     if (Mode() == 2) out["pictures"] = O::Report();
     for (u32 i=0;i<Total;++i)
         out["commands"].push_back({{"seen",c.seen[i].load()},{"issued",c.issued[i].load()},{"checked",c.checked[i].load()},

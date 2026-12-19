@@ -2,9 +2,16 @@
 #pragma once
 #include "common/types.h"
 #include <nlohmann/json_fwd.hpp>
+namespace frame_passes { struct FinishInputs; }
 
 namespace Core::PostOwn {
 int Mode();
+bool WatchDisplay();
+void WatchAa(u64 device, u64 view, u64 ctx, const frame_passes::FinishInputs& in);
+void WatchDraw(u64 ctx, u64 smaa);
+void WatchOverlays(u64 device, u64 view);
+void WatchHdr(u64 device, u64 view, u64 globalDevice, bool c8);
+void WatchHdrEnd(u32 attachmentFormat);
 // S23 publishes colour and depth for the next S5. S24 and S25
 // consume that picture before the new async work reaches the stream.
 void BeginScene(u64 device, u64 context, u64 view);
