@@ -45,7 +45,9 @@ constexpr std::optional<Work> Plan(u64 program, std::span<const u64> bytes, std:
     for(auto n:bytes) if(!n || n>(1ull<<30)) return {};
     for(unsigned i=0;i<images.size();++i) {
         auto v=images[i];
-        if(!v.width || !v.height || !v.format || v.depth!=(program==0x572b61b9 && i>=8 ? 128u:1u)) return {};
+        // (the fog's two volumes are 128 deep; three skinning variants sample one 64-deep volume)
+        const bool sampledVolume=i==0 && (program==0xdca25e50 || program==0x06b8f121 || program==0xa2f5a6cc);
+        if(!v.width || !v.height || !v.format || v.depth!=(program==0x572b61b9 && i>=8 ? 128u:sampledVolume?64u:1u)) return {};
     }
     auto linear=[&](u64 count,u32 width,u32 writes)->std::optional<Work> {
         if(!images.empty() || !count || count>65535ull*width) return {};
@@ -85,7 +87,33 @@ constexpr std::optional<Work> Plan(u64 program, std::span<const u64> bytes, std:
         if(!bytes.empty() || images.size()!=2 || !exact(0,122,320,180) || !exact(1,100,16,16))return {};
         return Work{{images[1].width,images[1].height,1},0,2,1,0,2};
 
-    case 0xb5a91460: case 0xbdcd8c92: {
+    // The five other variants of cs_skinning the cave runs (census of shapes, recording m4ref1, 19 Dec 2026). All write
+    // 32 bytes a vertex in groups of 64, like the two below. Only the observed layouts are known: anything else is refused.
+    case 0x54e22353: {
+        // Seven buffers as b5a91460, but 64 bytes a vertex in and 32 in binding 2 (one size seen: 76 vertices).
+        if(bytes.size()!=7 || bytes[1]!=384 || bytes[4]!=bytes[5] || bytes[4]%32 || bytes[0]!=2*bytes[4] ||
+           bytes[2]!=bytes[4] || bytes[3]!=4194304 || bytes[6]!=112)return {};
+        return linear(bytes[4]/32,64,0x30u);
+    }
+    case 0xdca25e50: case 0x06b8f121: case 0xa2f5a6cc: {
+        // These sample one 64x64x64 volume (format 44) with one sampler. Two pools of fixed size (632,832 and 1,265,664
+        // bytes) and the 4 MiB pool are bound whole.
+        const bool twelve=program==0xa2f5a6cc;
+        const u32 first=twelve?9:5;
+        if(images.size()!=1 || !exact(0,44,64,64) || bytes.size()!=(twelve?12u:8u) || bytes[0]%32 || !bytes[0] ||
+           bytes[first]!=bytes[0] || bytes[first+1]!=bytes[0])return {};
+        const u64 vertices=bytes[0]/32;
+        if(vertices>65535ull*64)return {};
+        if(twelve) {
+            // (binding 1 has two bytes a vertex: a descriptor reports whole words of it, a live binding all of it)
+            if((bytes[1]!=vertices*2 && bytes[1]!=vertices*2/4*4) || bytes[2]!=384 || bytes[3]!=vertices*16 ||
+               bytes[4]!=1265664 || bytes[5]!=632832 || bytes[6]!=4194304 || bytes[7]!=bytes[0] ||
+               bytes[8]!=vertices*4 || bytes[11]!=240)return {};
+        }else if(bytes[1]!=384 || bytes[2]!=632832 || bytes[3]!=1265664 || bytes[4]!=4194304 || bytes[7]!=176)return {};
+        return Work{{u32((vertices+63)/64),1,1},u32(bytes.size()),1,1,twelve?0x700u:0x60u,0};
+    }
+    // (46e97de8 has b5a91460's bindings exactly.)
+    case 0xb5a91460: case 0xbdcd8c92: case 0x46e97de8: {
         const bool wide=program==0xbdcd8c92;
         const u32 first=wide?6:4;
         if(bytes.size()!=(wide?13:7) || bytes[wide?0:1]!=384 ||

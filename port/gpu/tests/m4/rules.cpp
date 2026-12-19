@@ -130,6 +130,38 @@ constexpr bool Cases() {
     if(Plan(0xb5a91460,skin,{})->groups[0]!=2)return false;
     skin[4]-=32;
     if(Plan(0xb5a91460,skin,{}))return false;
+    {   // The five other skinning variants, each with a shape the cave gave it (m4ref1) and with one binding wrong.
+        const std::array<Image,1> volume{Image{64,64,44,64}},flat{Image{64,64,44,1}};
+        const auto is=[](std::optional<Work> w,u32 groups,u32 buffers,u32 images,u32 samplers,u32 writes){
+            return w && *w==Work{{groups,1,1},buffers,images,samplers,writes,0};
+        };
+        std::array<u64,7> eight{4864,384,2432,4194304,2432,2432,112};
+        if(!is(Plan(0x54e22353,eight,{}),2,7,0,0,0x30))return false;
+        eight[0]=2432;
+        if(Plan(0x54e22353,eight,{}))return false;
+        std::array<u64,7> plain{72256,384,1265664,4194304,72256,72256,112};
+        if(!is(Plan(0x46e97de8,plain,{}),36,7,0,0,0x30))return false;
+        plain[3]=4194300;
+        if(Plan(0x46e97de8,plain,{}))return false;
+        for(u64 hash:{0xdca25e50ull,0x06b8f121ull}) {
+            std::array<u64,8> blown{98432,384,632832,1265664,4194304,98432,98432,176};
+            if(!is(Plan(hash,blown,volume),49,8,1,1,0x60) || Plan(hash,blown,{}) || Plan(hash,blown,flat))return false;
+            blown[0]=blown[5]=blown[6]=1120;
+            if(!is(Plan(hash,blown,volume),1,8,1,1,0x60))return false;
+            blown[6]=1152;
+            if(Plan(hash,blown,volume))return false;
+            blown[6]=1120;blown[2]=632800;
+            if(Plan(hash,blown,volume))return false;
+        }
+        std::array<u64,12> twelve{96800,6050,384,48400,1265664,632832,4194304,96800,12100,96800,96800,240};
+        if(!is(Plan(0xa2f5a6cc,twelve,volume),48,12,1,1,0x700))return false;
+        twelve[1]=6048;
+        if(!is(Plan(0xa2f5a6cc,twelve,volume),48,12,1,1,0x700))return false;
+        twelve[1]=6052;
+        if(Plan(0xa2f5a6cc,twelve,volume))return false;
+        twelve[1]=6050;twelve[8]=12096;
+        if(Plan(0xa2f5a6cc,twelve,volume) || Plan(0xa2f5a6cc,eight,volume) || Plan(0xdca25e50,twelve,volume))return false;
+    }
     constexpr Image scene{320,180,122},area{160,560,16},search{64,16,9};
     if(!Smaa(2,scene,area,search,scene) || Smaa(3,scene,area,search,scene) ||
        Smaa(2,scene,search,area,scene) || Smaa(2,scene,area,search,{640,360,122}))return false;

@@ -154,7 +154,8 @@ bool ParticlesOn() {
 }
 std::atomic<u64> particle_recorded{},particle_large{},particle_refused{},particle_unpublished{},particle_disagreed{};
 constexpr auto PlannedPrograms=[]{
-    constexpr u64 other[]{0xb5a91460, 0xbdcd8c92, 0xeb218825, 0xa3c4525b, 0x1930bb5e, 0x572b61b9, 0xcdb2ad36, 0x07d8296d,
+    constexpr u64 other[]{0x54e22353, 0xdca25e50, 0x06b8f121, 0x46e97de8, 0xa2f5a6cc, // (the five other skinning variants)
+                                              0xb5a91460, 0xbdcd8c92, 0xeb218825, 0xa3c4525b, 0x1930bb5e, 0x572b61b9, 0xcdb2ad36, 0x07d8296d,
                                               0x08d09057, 0x3cc5f11c, 0x1171c360, 0xa4f2ed2d, 0x82c47ba4, 0x7a83ef95, 0x252f2091, 0xb3400085};
     std::array<u64,std::size(other)+frame_passes::PostPrograms.size()> all{};
     std::ranges::copy(frame_passes::PostPrograms,std::ranges::copy(other,all.begin()).out);
