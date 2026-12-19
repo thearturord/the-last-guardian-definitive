@@ -145,8 +145,8 @@ bool PlanOn() {
     static const bool on = [] { const char* e = std::getenv("TLG_M4_PLAN"); return e && e[0] == '1'; }();
     return on;
 }
-constexpr std::array<u64, 15> PlannedPrograms{0xb5a91460, 0xbdcd8c92, 0xeb218825, 0xa3c4525b, 0x1930bb5e, 0x572b61b9, 0xcdb2ad36, 0x07d8296d,
-                                              0x08d09057, 0x3cc5f11c, 0x1171c360, 0xa4f2ed2d, 0x82c47ba4, 0x7a83ef95, 0x252f2091};
+constexpr std::array<u64, 16> PlannedPrograms{0xb5a91460, 0xbdcd8c92, 0xeb218825, 0xa3c4525b, 0x1930bb5e, 0x572b61b9, 0xcdb2ad36, 0x07d8296d,
+                                              0x08d09057, 0x3cc5f11c, 0x1171c360, 0xa4f2ed2d, 0x82c47ba4, 0x7a83ef95, 0x252f2091, 0xb3400085};
 struct PlanCount { std::atomic<u64> agree{}, differ{}, refused{}, indirect{}; std::atomic<u32> logged{}; };
 std::array<PlanCount, PlannedPrograms.size()> plan_counts;
 bool WideCull2Patch() {
