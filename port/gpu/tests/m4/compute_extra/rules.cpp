@@ -9,6 +9,7 @@
 //     the shapes of every other program (unless their layouts are one: listed).
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <map>
 #include <set>
@@ -58,6 +59,26 @@ int main(int argc, char** argv) {
         shapes.push_back(std::move(s));
     }
     if (shapes.empty()) return std::puts("FAIL no shapes"), 1;
+    // Independent synthetic inputs, separate from the archived layout-only checks below.
+    // Set the adjacent live count to a contradictory value to catch the wrong offset.
+    std::set<u32> batchPrograms;
+    for (const Shape& s : shapes) {
+        const auto* p = Find(s.program);
+        if (!p || p->basis != Basis::Batch || !batchPrograms.insert(s.program).second) continue;
+        struct Example { u32 count, first, groups; };
+        for (auto [count, first, groups] : std::array<Example, 7>{{
+            {0,0,0}, {1,20479,1}, {64,0,1}, {65,0,2}, {129,20351,3}, {129,20352,0}, {1,~0u,0}
+        }}) {
+            std::array<std::uint8_t,496> cb{};
+            cb[420]=255;
+            std::memcpy(cb.data()+416, &count, sizeof count);
+            std::memcpy(cb.data()+424, &first, sizeof first);
+            const auto w=compute_extra::Plan(s.program,s.bytes,s.images,ParticleBatch::Read(cb));
+            if (groups ? (!w || w->groups != std::array<u32,3>{groups,1,1}) : bool(w))
+                Fail(Hex(s.program) + " synthetic batch count or pool boundary");
+        }
+    }
+    if (std::getenv("M4_PIN_EXTRA") && batchPrograms.size()!=2) Fail("missing particle batch fixtures");
     std::set<std::string> launches;
     for (const Shape& s : shapes) launches.insert(s.launch);
     // 1. what work.h plans at this commit
@@ -175,7 +196,7 @@ int main(int argc, char** argv) {
     }
     if (std::getenv("M4_PIN_EXTRA") && (shapes.size()!=768 || launches.size()!=5 || planned!=30 ||
         workRefused!=768779 || agree!=437793 || layoutOnly!=19988 || refused!=330986)) Fail("incomplete five-launch census");
-    std::printf("%s compute_extra rules: %zu shapes of %zu launches; work.h refuses the 42 (%llu dispatches) and plans %zu programs older launches "
+    std::printf("%s compute_extra rules: %zu shapes of %zu launches; work.h refuses the 42 (%llu detailed dispatches) and plans %zu programs older launches "
                 "counted without a rule; %llu of 42 programs with rules, %llu dispatch shapes agree, %llu particle layouts only, %llu refused, %llu differ; bindings: %llu checked exactly, %llu drive the grid; other negative controls %llu of %llu refused or replanned (%llu size changes not controlled: images the grid does not depend on)\n",
                 failed ? "FAIL" : "PASS", shapes.size(), launches.size(), (unsigned long long)workRefused, nowRuled.size(),
                 (unsigned long long)planned, (unsigned long long)(agree-layoutOnly), (unsigned long long)layoutOnly, (unsigned long long)refused, (unsigned long long)differing, (unsigned long long)checkedBindings, (unsigned long long)gridBindings, (unsigned long long)caught, (unsigned long long)controls, (unsigned long long)free);
