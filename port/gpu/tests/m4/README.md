@@ -24,4 +24,12 @@ The two local fixtures each contain six consecutive frames. Use one uninterrupte
 
 `TLG_M4_FACING=1` selects our facing cull in the game and `TLG_M4_PLAN=1` compares the planner with every live dispatch of the programs it knows (statistics `vkb.compute.m4_facing` and `m4_plan`). Both are off by default.
 
+The facing cull is one group of 1,024 since 19 December 2026. Where the group's subgroups are all full, each counts its survivors with a ballot and the group waits once a step; elsewhere all 1,024 share a running sum. `run.sh` builds that second path alone (`-DONLY_SHARED`) and `replay.cpp` requires both to leave the same bytes on every recorded list, because the Renoir GPU only has subgroups of 64. `facing_v1.comp` is the first version (one group of 64): the recordings m4live2 and m4live3 ran it, and the replay accepts its module in a recording beside the current one.
+
+Cost in the game: with `TLG_M4_FACING=1` at the start, `/test_delay?m4_facing=0|1` switches between the game's widened program and ours, and with `TLG_VKB_STAMPS=1` the GPU time of both is summed apart in `vkb.compute.m4_facing.gpu` (`m4_sphere.gpu` for the other cull). `/stats` is published at intervals, so its counters can be a second behind a switch. The driver is `testdata/gbuffer-own/drive-facing.py`.
+
+`bash tests/m4/regression.sh` is the final regression of a change: the permanent gate and `run.sh` over the seven accepted recordings, at most four recordings at a time (`JOBS`), one log each with its own `exit N` line, and it fails if any one fails. Its header lists what the runs share.
+
 These are offline commissioning tests. Keep live replacement, fallback, resource retirement, timing and controls in their own evidence.
+
+**Occlusion tile cull.** With `M4_GROUPS=1` the recorder keeps the first `cs_saotilecull` (b3400085) of a frame whole. It writes the 480-byte list the occlusion (1930bb5e) reads. `replay.cpp` runs it again like every whole dispatch and requires, frame by frame, that the occlusion read exactly that list with the same constants, depth and target. `:ao` in `regression.sh` (`M4_REQUIRE_AO=1`) requires the cull in every frame; m4ao1 is the first recording that holds it.

@@ -644,6 +644,8 @@ bool WantsWhole(u64 hash, u32 groups_x) {
             return (n==1 && *s.lit.back().number==0) ||
                    (EffectsOn() && frame_passes::ExtraParticleSample(*s.lit.back().number,hash,groups_x,s.lit.back().came.contains(hash)));
         case 0x252f2091: return n==1;
+        // The occlusion's tile cull: it writes the 480-byte list the occlusion dispatch (0x1930bb5e, a lighting tap) reads.
+        case 0xb3400085: return n==1;
         }
     }
     return std::find(s.tapped_whole.begin(), s.tapped_whole.end(), hash) != s.tapped_whole.end();

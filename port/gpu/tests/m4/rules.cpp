@@ -111,8 +111,20 @@ constexpr bool Cases() {
     if(Plan(0x07d8296d,blown,read))return false;
     if(Plan(0,{},{}))return false;
     for(auto hash:{0x1171c360u,0xa4f2ed2du,0x82c47ba4u,0x7a83ef95u,0xb5a91460u,0xbdcd8c92u,
-                  0xeb218825u,0xa3c4525bu,0x1930bb5eu,0x572b61b9u,0x252f2091u,0x07d8296du,0x3cc5f11cu,0x08d09057u})
+                  0xeb218825u,0xa3c4525bu,0x1930bb5eu,0x572b61b9u,0x252f2091u,0x07d8296du,0x3cc5f11cu,0x08d09057u,0xb3400085u})
         if(Plan(hash,{},{}))return false;
+    {   // the occlusion's tile cull: 5x3 groups, writes the 480-byte list only
+        std::array<u64,3> blocks{4416,480,128};
+        std::array<Image,2> views{Image{160,90,9},Image{160,90,130}};
+        const auto cull=Plan(0xb3400085,blocks,views);
+        if(!cull || cull->groups!=std::array<u32,3>{5,3,1} || !cull->WritesBuffer(1) || cull->WritesBuffer(0) || cull->WritesBuffer(2) ||
+           cull->WritesImage(0) || cull->WritesImage(1) || cull->samplers!=1)return false;
+        blocks[1]=472;
+        if(Plan(0xb3400085,blocks,views))return false;
+        blocks[1]=480;
+        std::swap(views[0],views[1]);
+        if(Plan(0xb3400085,blocks,views))return false;
+    }
     std::array<u64,7> skin{2080,384,2080,4194304,2080,2080,112};
     if(Plan(0xb5a91460,skin,{})->groups[0]!=2)return false;
     skin[4]-=32;

@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
 // Instances planted on a surface: one stays when the surface under it does not face away from the view by
 // more than its own limit and its sphere is inside the camera's six planes. One group per list, and the
 // visible instances are written in the order of the input, the same on every run: where two of them reach
 // one depth at a texel, the later one in the list is drawn last, so the order decides the picture there.
+// The group is 1,024 wide and takes the list 1,024 instances at a time: a single wave that walks a list in
+// steps of 64 cost about 50 us a list on the Renoir GPU (launches facing1 and facing2), one step after another.
+// Where its subgroups are all full, each one counts its survivors with a ballot and the group waits once for
+// the counts of the subgroups before it. Elsewhere all 1,024 share a running sum and wait at each of ten steps.
 // The port aligns buffer views down and passes the byte excess in its push block.
-layout(local_size_x=64) in;
+layout(local_size_x=1024) in;
 layout(push_constant) uniform Offsets { layout(offset=16) uint packedOffsets[3]; };
 layout(binding=0,std430) readonly buffer Selection { uint selectWords[]; };
 layout(binding=1,std430) readonly buffer View { uint viewWords[]; };
@@ -43,20 +49,22 @@ bool facing(uint i, vec3 towards) {
     precise float cosine=inversesqrt(square)*along;
     return cosine > -uintBitsToFloat(limitWords[start(4)+4*i]);
 }
-bool inside(uint i, uint view) {
+// (the six planes are read once a dispatch, not once an instance)
+bool inside(uint i, vec4 planes[6]) {
     uint r=start(6)+32*i;
     vec3 centre=vec3(uintBitsToFloat(recordWords[r+3]),uintBitsToFloat(recordWords[r+7]),uintBitsToFloat(recordWords[r+11]));
     precise float limit=1.0+uintBitsToFloat(recordWords[r+31]);
     for(uint p=0;p<6;++p) {
-        uint at=4+24*view+4*p;
-        precise float d=camera(at)*centre.x+camera(at+3);
-        d=camera(at+1)*centre.y+d;
-        d=camera(at+2)*centre.z+d;
+        precise float d=planes[p].x*centre.x+planes[p].w;
+        d=planes[p].y*centre.y+d;
+        d=planes[p].z*centre.z+d;
         if(d>limit) return false;
     }
     return true;
 }
-shared uint ranks[64];
+const uint Wide=1024u;
+shared uint counts[128]; // (the survivors of each subgroup, in one step)
+shared uint ranks[Wide];
 shared uint total;
 void main(){
     uint lane=gl_LocalInvocationIndex;
@@ -72,16 +80,49 @@ void main(){
     towards=vec3(camera(m+1),camera(m+5),camera(m+9))*v.y+towards;
     towards=vec3(camera(m+2),camera(m+6),camera(m+10))*v.z+towards;
     towards=vec3(camera(m+3),camera(m+7),camera(m+11))*v.w+towards;
+    vec4 planes[6];
+    for(uint p=0;p<6;++p) {
+        uint at=4+24*view+4*p;
+        planes[p]=vec4(camera(at),camera(at+1),camera(at+2),camera(at+3));
+    }
     uint countIndex=start(7)+view*6+1;
+#ifndef ONLY_SHARED // (the test builds the other path alone, to run it on a device whose subgroups are always full)
+    // As many subgroups as fill the group exactly: every one of them is full, and a subgroup's number with the
+    // number inside it is a place of the group, each taken once.
+    uint size=gl_SubgroupSize, subgroups=gl_NumSubgroups;
+    if(size*subgroups==Wide && subgroups<=128u){
+        uint place=gl_SubgroupID*size+gl_SubgroupInvocationID;
+        uint sum=args[countIndex];
+        for(uint base=0;base<=last;base+=Wide){
+            uint i=base+place;
+            bool keep=i<=last && facing(i,towards) && inside(i,planes);
+            uvec4 kept=subgroupBallot(keep);
+            if(subgroupElect()) counts[gl_SubgroupID]=subgroupBallotBitCount(kept);
+            barrier();
+            uint before=0, all=0;
+            for(uint g=0;g<subgroups;++g){
+                uint c=counts[g];
+                all+=c;
+                if(g<gl_SubgroupID) before+=c;
+            }
+            uint end=sum+before+subgroupBallotInclusiveBitCount(kept);
+            if(keep && end<=capacity) ids[start(8)+end-1]=i;
+            sum+=all;
+            barrier(); // (the next step writes the counts again)
+        }
+        if(place==0) args[countIndex]=sum;
+        return;
+    }
+#endif
     if(lane==0) total=args[countIndex];
     barrier();
-    for(uint base=0;base<=last;base+=64){
+    for(uint base=0;base<=last;base+=Wide){
         uint i=base+lane;
-        bool keep=i<=last && facing(i,towards) && inside(i,view);
+        bool keep=i<=last && facing(i,towards) && inside(i,planes);
         ranks[lane]=keep ? 1 : 0;
         barrier();
         // Inclusive parallel prefix, then compact the surviving indices.
-        for(uint step=1;step<64;step*=2){
+        for(uint step=1;step<Wide;step*=2){
             uint addend=lane>=step ? ranks[lane-step] : 0;
             barrier();
             ranks[lane]+=addend;
@@ -90,7 +131,7 @@ void main(){
         uint end=total+ranks[lane];
         if(keep && end<=capacity) ids[start(8)+end-1]=i;
         barrier();
-        if(lane==63) total=end;
+        if(lane==Wide-1) total=end;
         barrier();
     }
     // The count is the number that passed, also past the end of the list, as the game's program leaves it.

@@ -129,6 +129,16 @@ constexpr std::optional<Work> Plan(u64 program, std::span<const u64> bytes, std:
         if(bytes[0]!=u64(x)*y*8) return {};
         return Work{{x,y,1},3,5,2,0,1};
     }
+    case 0xb3400085: {
+        // The occlusion's tile cull (cs_saotilecull). It writes the list the occlusion reads: 8 bytes for each tile of 16x16
+        // texels of the half-size depth. In the cave it runs 5x3 groups for 10x6 tiles. The third block, 128 bytes, changes every frame.
+        if(images.size()!=2 || bytes.size()!=3 || bytes[0]!=4416 || bytes[2]!=128) return {};
+        const auto dst=images[0];
+        if(dst.format!=9 || dst.width!=160 || dst.height!=90 || !exact(1,130,160,90)) return {};
+        const u32 x=(dst.width+15)/16,y=(dst.height+15)/16;
+        if(bytes[1]!=u64(x)*y*8) return {};
+        return Work{{(x+1)/2,(y+1)/2,1},3,2,1,1u<<1,0};
+    }
     case 0x572b61b9: {
         if(images.size()!=10 || bytes.size()!=6 || bytes[0]!=688 || bytes[1]!=608 ||
            bytes[2]!=16 || bytes[3]!=192 || bytes[4]!=1472 || bytes[5]!=94208) return {};
