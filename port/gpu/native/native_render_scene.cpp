@@ -5857,7 +5857,8 @@ bool Smaa(u64 rd, u64 sp, u64 e, u64 target, u64 source,u32 mode) {
             return frame_passes::PlanFinish(mode,facts);
         };
         auto available=prepare();
-        if (observe && available) PostOwn::WatchAa(rd,R<u64>(sp+0x3c0),g,facts);
+        if (observe && available) PostOwn::WatchAa(rd,R<u64>(sp+0x3c0),g,facts,
+            inputs.data(),outputs.data(),vertex.data(),pixel.data());
         if (choose) planned=std::move(available);
     }
     if (choose && !planned) s24_fallback.fetch_add(1,std::memory_order_relaxed);
@@ -5917,8 +5918,12 @@ bool Smaa(u64 rd, u64 sp, u64 e, u64 target, u64 source,u32 mode) {
         W<u8>(g + 0x44d8, 1);
     };
     const auto draw = [&] {
-        if (observe) PostOwn::WatchDraw(g,s);
+        if (observe) {
+            PostOwn::WatchDraw(g,s);
+            if (PostOwn::DisplayDraw(g,s,0)) return;
+        }
         Core::NativeZPassGen::C8PostDraw(g, 3, 0, 0x01c69359, Global(DrawVertices));
+        if (observe) PostOwn::DisplayReferenceDone();
     }; // (C8j; the family off: DrawVertices as before)
     if (planned) {
         for (unsigned i=0;i<planned->draws.size();++i) {
@@ -6543,12 +6548,15 @@ bool HdrOutput(u64 rd, u64 view, u64 sp, u64 e) {
     const auto issue=[&]{ Core::NativeZPassGen::C8PostDraw(g, 3, 0, 0x01c6ca21, Global(DrawVertices)); };
     if (PostOwn::WatchDisplay()) {
         PostOwn::WatchHdr(rd,view,device,c8);
-        display_stage::TargetObservation target{g,R<u64>(g+0x4488)};
-        {
-            display_stage::Scope observe(target);
-            issue();
+        if (!PostOwn::DisplayDraw(g,0,device)) {
+            display_stage::TargetObservation target{g,R<u64>(g+0x4488)};
+            {
+                display_stage::Scope observe(target);
+                issue();
+            }
+            PostOwn::DisplayReferenceDone();
+            PostOwn::WatchHdrEnd(target.Selected());
         }
-        PostOwn::WatchHdrEnd(target.Selected());
     } else {
         issue();
     }

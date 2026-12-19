@@ -38,23 +38,28 @@ struct DrawFacts {
     std::array<u64, 9> inputs{};
     u32 input_count{};
     bool own_constants{};
+    struct State {
+        u64 vs{}, blend{}, raster{}, depth{};
+        u32 topology{5}, stencil{}, targets{1};
+    };
+    const State* state{};
 };
 inline bool DescribeDraw(u64 rd, u64 ctx, const DrawFacts& in, CG::DrawDesc& d,
                          u64 constants=0, std::span<const u8> block={}) {
     if (in.input_count > in.inputs.size() || (in.own_constants && (!constants || block.empty()))) return false;
     d.Clear();
     d.kind = 1, d.count = 3, d.first = 0, d.instances = 1;
-    d.vs = Ref(R<u64>(rd + 0x838));
+    d.vs = Ref(in.state ? in.state->vs : R<u64>(rd + 0x838));
     d.ps = Ref(in.ps);
     NativeDraw::FixedInputs fixed;
-    fixed.blend = R<u64>(rd + in.blend_field);
-    fixed.raster = R<u64>(rd + 0x3bf8);
-    fixed.depth_stencil = R<u64>(rd + in.depth_state_field);
+    fixed.blend = in.state ? in.state->blend : R<u64>(rd + in.blend_field);
+    fixed.raster = in.state ? in.state->raster : R<u64>(rd + 0x3bf8);
+    fixed.depth_stencil = in.state ? in.state->depth : R<u64>(rd + in.depth_state_field);
     fixed.dsv = in.dsv;
     fixed.ps = in.ps;
-    fixed.topology = 5;
+    fixed.topology = in.state ? in.state->topology : 5;
     fixed.target7 = R<u64>(ctx + 0x130e0) != 0;
-    fixed.stencil_ref = 0;
+    fixed.stencil_ref = in.state ? static_cast<u8>(in.state->stencil) : 0;
     for (u32 i = 0; i < 4; ++i) {
         fixed.blend_factor[i] = R<u32>(Global(in.factors) + i * 4);
     }
@@ -63,7 +68,10 @@ inline bool DescribeDraw(u64 rd, u64 ctx, const DrawFacts& in, CG::DrawDesc& d,
     if (d.fixed == nullptr) {
         return false;
     }
-    d.rtv_count = 1;
+    d.rtv_count = in.state ? in.state->targets : 1;
+    if (!d.rtv_count || d.rtv_count > 7) return false;
+    for (u32 slot=1;slot<d.rtv_count;++slot)
+        if (R<u64>(ctx+0x4488+8*slot)) return false;
     d.rtv[0] = Ref(in.target);
     d.rtv[7] = Ref(R<u64>(ctx + 0x130e0));
     d.dsv = Ref(in.dsv);

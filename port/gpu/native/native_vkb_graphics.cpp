@@ -7908,6 +7908,10 @@ bool WritesDepthStencil(const VkbVulkan::FixedState& fixed) {
            (fixed.stencil_test && (fixed.stencil_write_mask[0] | fixed.stencil_write_mask[1]) != 0);
 }
 bool DescribeNative(const DrawDesc& desc, Core::C8::DrawRecord& out) {
+    u32 unused{};
+    return DescribeWithColour(desc,out,unused);
+}
+bool DescribeWithColour(const DrawDesc& desc, Core::C8::DrawRecord& out, u32& format) {
     const ReadSite read_site{RS::Describe}; // r3g5 H1
     std::scoped_lock lock{mutex};
     NoteNativeLock();
@@ -7927,6 +7931,7 @@ bool DescribeNative(const DrawDesc& desc, Core::C8::DrawRecord& out) {
     } else if (!CanDrawNativeLocked(desc, v, key, why) || !DecodeFromDesc(desc, *v, t_probe, why)) {
         return false;
     }
+    format=static_cast<u32>(v->color_formats[0]);
     Canonical(t_probe, *v, *desc.fixed, key, desc.fixed_key, out); // section 10 order; owned bytes from the description
     return true;
 }

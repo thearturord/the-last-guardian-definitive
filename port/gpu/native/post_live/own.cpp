@@ -2,6 +2,7 @@
 #include "native/post_live/api.h"
 #include "native/display_stage/api.h"
 #include "native/display_stage/observe.h"
+#include "native/display_stage/target.h"
 #include "native/native_vkb_aa.h"
 #include "native/native_shadow_census.h"
 
@@ -45,6 +46,7 @@ struct Counts {
     std::array<std::atomic<u64>, Total> seen{}, issued{}, checked{}, spoiled{}, discarded{}, equal{}, different{};
     std::mutex mutex;
     std::map<std::string,u64> refused, display, formats;
+    std::map<std::string,std::array<u64,4>> triangles;
 };
 Counts& Counters() { static Counts c; return c; }
 bool Fail(const std::string& reason) {
@@ -215,8 +217,11 @@ struct Watch {
     ds::ObservedDraw hdr{};
     u64 ctx{}, raster{}, depth{};
     std::array<u64,3> samplerIds{};
+    std::array<u64,6> inputs{},outputs{};
+    std::array<u64,3> vertex{},pixel{};
+    frame_passes::Finish aa{};
     u32 count{};
-    bool started{}, done{};
+    bool started{}, done{}, fallback{};
 };
 thread_local Watch watch;
 
@@ -296,20 +301,33 @@ bool Snapshot(ds::ObservedDraw& d, u32 step, u64 g, u64 smaa, u64 global) {
 }
 } // namespace
 
-bool WatchDisplay() {
-    static const bool enabled=[] {
+static int DisplayMode() {
+    static const int mode=[] {
         const auto* env=std::getenv("TLG_M4_DISPLAY");
-        return env && std::string_view(env)=="check";
+        const std::string_view value=env ? env : "";
+        if (value=="1" && Mode()==1) return 3;
+        if (value=="verify" && Mode()==2) return 2;
+        if (value=="check" && Mode()==2) return 1;
+        return 0;
     }();
-    return enabled && Mode()==2;
+    return mode;
 }
+bool WatchDisplay() { return DisplayMode()!=0; }
 
-void WatchAa(u64 rd, u64 view, u64 g, const frame_passes::FinishInputs& in) {
+void WatchAa(u64 rd, u64 view, u64 g, const frame_passes::FinishInputs& in,
+             const u64* inputs, const u64* outputs, const u64* vertex, const u64* pixel) {
     if (watch.done) return;
     if (watch.started || rd!=scene.device || view!=scene.view) return Result("skip_aa_view");
     if (scene.prior.device!=rd || scene.prior.epoch+1!=scene.epoch ||
         scene.committed!=(1u<<(Total-1))-1 || scene.target!=in.storage[0])
         return Result("skip_prior");
+    const auto aa=frame_passes::PlanFinish(2,in);
+    if (!aa || Vkb::Aa::Running()) return Result("skip_unsupported_aa");
+    watch.aa=*aa;
+    std::copy_n(inputs,6,watch.inputs.begin());
+    std::copy_n(outputs,6,watch.outputs.begin());
+    std::copy_n(vertex,3,watch.vertex.begin());
+    std::copy_n(pixel,3,watch.pixel.begin());
     watch.started=true;
     watch.ctx=g;
     auto& f=watch.facts;
@@ -389,6 +407,169 @@ void WatchHdrEnd(u32 attachmentFormat) {
     hdr.slots[0]=f.aa.target.storage;
     if (!ds::CompareDraw(commands->steps[ds::StepHdr],f,hdr)) return Result("missed_control");
     Result(plan->overlays ? "matched_with_game_overlays" : "matched");
+}
+
+namespace {
+// Sample each draw at its original stream position. The reference remains
+// in the frame, including on an aborted check or deliberate omission.
+struct Triangle {
+    CG::DrawDesc draw;
+    O::Check* check{};
+    u32 index{}, format{};
+    bool control{}, rescue{};
+};
+thread_local Triangle triangle;
+void CountDraw(const std::string& reason) {
+    auto& c=Counters();
+    std::scoped_lock lock(c.mutex);
+    ++c.triangles[reason][triangle.index];
+}
+bool HandBack(const std::string& reason) {
+    CountDraw(reason);
+    watch.fallback=true;
+    return false;
+}
+const char* IssueTriangle(bool effects, bool drop) {
+    auto& d=triangle.draw;
+    const auto g=watch.ctx;
+    const Vkb::QueueScope lane{Vkb::GraphicsQueue};
+    const CG::Site site{.ghidra=triangle.index==3 ? 0x01c6ca21ull : 0x01c69359ull,
+                        .family=static_cast<u8>(C8::Pass::Post)};
+    NativeDraw::FlushPendingMaps();
+    const auto stamp=R<u32>(g+0x47ac);
+    return FramePasses::IssuePrivate<Vkb::Stream::Work::Draw>(Vkb::GraphicsQueue,[&]{
+        return CG::DrawNativeEx(d,site);
+    },[&]{
+        if (!effects) return;
+        const std::array<u64,7> views{d.rtv[0].object};
+        NativeDraw::TargetSideEffects(d.rtv_count,views.data(),0,stamp);
+        NativeDraw::DrawContextEffects(g,1,3,0,0,true);
+    },drop);
+}
+bool DescribeTriangle(u64 ctx,u64 smaa,u64 global) {
+    const auto index=triangle.index;
+    const bool hdr=index==3;
+    auto& f=watch.facts;
+    const auto& seen=hdr ? watch.hdr : watch.draws[index];
+    const auto rd=scene.device;
+    using Draw=FrameFullscreen::DrawFacts;
+    Draw::State state{};
+    Draw in{.width=320,.height=180,.factors=0x02523930,.own_constants=true,.state=&state};
+    std::array<float,4> white{};
+    std::span<const u8> bytes;
+    u64 cb{};
+    if (hdr) {
+        if (!global || f.hdr.upscaling || !f.hdr.display || !f.hdr.route ||
+            !f.overlays.known || f.overlays.target!=f.post2.target.storage ||
+            f.hdr.source.storage!=f.post2.target.storage) return HandBack("hdr_route");
+        state={R<u64>(global+0x838),R<u64>(rd+0x3ca8),R<u64>(rd+0x3bf8),R<u64>(global+0x3c20),5,0,4};
+        in.ps=R<u64>(global+0xff8);
+        in.target=R<u64>(rd+0x2f8);
+        in.inputs[0]=watch.inputs[0];
+        in.input_count=1;
+        cb=R<u64>(rd+0x18a70);
+        white[0]=f.hdr.white;
+        bytes={reinterpret_cast<const u8*>(white.data()),sizeof(white)};
+    } else {
+        const auto& step=watch.aa.draws[index];
+        if (seen.vs!=step.vertex || seen.ps!=step.fragment ||
+            !((index==0 ? 1u : 4u)&seen.samplers)) return HandBack("aa_shader_or_sampler");
+        state={watch.vertex[index],R<u64>(smaa+0xe0),watch.raster,
+            index==2 ? R<u64>(smaa+0xe8) : watch.depth,R<u32>(ctx+0x4480),R<u32>(ctx+0x46e8),1};
+        in.ps=watch.pixel[index];
+        in.target=watch.outputs[static_cast<u32>(step.target)];
+        in.input_count=step.count;
+        for (u32 j=0;j<step.count;++j)
+            in.inputs[frame_passes::ContextSlot(step,j)]=watch.inputs[static_cast<u32>(step.read[j])];
+        cb=R<u64>(smaa+0xd0);
+        bytes={reinterpret_cast<const u8*>(watch.aa.constants.data()),sizeof(watch.aa.constants)};
+    }
+    if (!seen.state || !seen.block || !seen.viewport || !seen.target || !state.vs || !in.ps ||
+        !cb || R<u32>(cb+0x180)!=bytes.size() || in.target!=R<u64>(ctx+0x4488) ||
+        state.vs!=R<u64>(ctx+0x4698) || in.ps!=R<u64>(ctx+0x4690) || R<u64>(ctx+0x130e0))
+        return HandBack("state_or_block");
+    for (u32 i=0;i<in.input_count;++i)
+        if (!in.inputs[i] || in.inputs[i]!=R<u64>(ctx+0x980+8*i)) return HandBack("input_view");
+    auto& d=triangle.draw;
+    if (!FrameFullscreen::DescribeDraw(rd,ctx,in,d,cb,bytes)) return HandBack("description");
+    std::array<u64,24> key{};
+    if (!NativeDraw::FixedStateOf(ctx,&key) || key!=d.fixed_key) return HandBack("fixed_key");
+    C8::DrawRecord record;
+    if (!CG::DescribeWithColour(d,record,triangle.format)) {
+        CG::NativeWhy why{};
+        (void)CG::CanDrawNative(d,&why);
+        return HandBack("unavailable_"+std::to_string(static_cast<unsigned>(why)));
+    }
+    if (u32(record.vs)!=seen.vs || u32(record.ps)!=seen.ps) return HandBack("compiled_program");
+    if (hdr) {
+        auto check=f;
+        check.hdr.view_format=triangle.format;
+        check.allowOverlays=true;
+        const char* why=nullptr;
+        auto plan=ds::PlanDisplay(check,why);
+        if (!plan) return HandBack(why ? why : "plan");
+        auto table=ds::CommandsFor(*plan,check,why);
+        if (!table || plan->hdr.constants!=white) return HandBack("conversion");
+        if (const auto* error=ds::CompareDraw(table->steps[ds::StepHdr],check,seen)) return HandBack(error);
+    } else if (triangle.format!=(index==1 ? ds::WeightsFormat : ds::SceneFormat)) {
+        return HandBack("aa_format");
+    }
+    return true;
+}
+} // namespace
+
+bool DisplayDraw(u64 ctx,u64 smaa,u64 global) {
+    if (DisplayMode()<2 || watch.done || !watch.started || watch.fallback || ctx!=watch.ctx ||
+        !watch.count || watch.count>3 || (smaa==0 && watch.count!=3)) return false;
+    auto& t=triangle;
+    t.index=smaa ? watch.count-1 : 3;
+    t.control=t.rescue=false;
+    CountDraw("offered");
+    if (!DescribeTriangle(ctx,smaa,global)) return false;
+    static const bool exercise=On("TLG_M4_DISPLAY_EXERCISE");
+    const auto epoch=watch.facts.interval;
+    const bool replace=DisplayMode()==3;
+    const bool drop=replace && exercise && epoch%16==t.index;
+    if (replace) {
+        const auto* why=IssueTriangle(true,drop);
+        if (!why) {
+            CountDraw("issued");
+            if (!smaa) WatchHdrEnd(t.format);
+            return true;
+        }
+        if (!drop || std::string_view(why)!="exercise_discard") return HandBack(why);
+        t.rescue=true;
+        watch.fallback=true;
+        CountDraw("discarded");
+    } else if (epoch%4!=t.index) {
+        return false;
+    }
+    NativeDraw::FlushPendingMaps();
+    CG::FlushBatch();
+    t.control=!replace && (epoch/4)%3==1;
+    const O::Target target{.view_id=t.draw.rtv[0].id,.label=t.index};
+    const O::Meta meta{.frame=DebugServer::PresentCount(),.view=(replace ? 0x174ull : 0x170ull)+t.index,
+        .seq=epoch,.control=t.control,.queue=Vkb::GraphicsQueue,.keep_reference=true};
+    const char* why=nullptr;
+    t.check=O::Begin(std::span(&target,1),meta,why);
+    if (!t.check) return HandBack(why ? why : "no_outcheck");
+    return false;
+}
+void DisplayReferenceDone() {
+    auto& t=triangle;
+    auto* check=std::exchange(t.check,nullptr);
+    if (!check) return;
+    CG::FlushBatch();
+    O::Reference(check);
+    if (!t.control) {
+        if (const auto* why=IssueTriangle(false,false)) {
+            O::Abort(check,why);
+            HandBack(why);
+            return;
+        }
+    }
+    O::Finish(check);
+    CountDraw(t.control ? "omitted" : t.rescue ? "recovery_check" : "compared");
 }
 
 int Mode() {
@@ -588,8 +769,10 @@ nlohmann::json Report() {
     if (WatchDisplay()) {
         out["display"] = c.display;
         out["display_formats"] = c.formats;
+        out["display_mode"] = DisplayMode();
+        out["triangles"] = c.triangles;
     }
-    if (Mode() == 2) out["pictures"] = O::Report();
+    if (Mode() == 2 || DisplayMode()==3) out["pictures"] = O::Report();
     for (u32 i=0;i<Total;++i)
         out["commands"].push_back({{"seen",c.seen[i].load()},{"issued",c.issued[i].load()},{"checked",c.checked[i].load()},
             {"spoiled",c.spoiled[i].load()},{"discarded",c.discarded[i].load()},{"equal",c.equal[i].load()},{"different",c.different[i].load()}});

@@ -7,8 +7,11 @@ namespace frame_passes { struct FinishInputs; }
 namespace Core::PostOwn {
 int Mode();
 bool WatchDisplay();
-void WatchAa(u64 device, u64 view, u64 ctx, const frame_passes::FinishInputs& in);
+void WatchAa(u64 device, u64 view, u64 ctx, const frame_passes::FinishInputs& in,
+             const u64* inputs, const u64* outputs, const u64* vertex, const u64* pixel);
 void WatchDraw(u64 ctx, u64 smaa);
+bool DisplayDraw(u64 ctx, u64 smaa, u64 global);
+void DisplayReferenceDone();
 void WatchOverlays(u64 device, u64 view);
 void WatchHdr(u64 device, u64 view, u64 globalDevice, bool c8);
 void WatchHdrEnd(u32 attachmentFormat);

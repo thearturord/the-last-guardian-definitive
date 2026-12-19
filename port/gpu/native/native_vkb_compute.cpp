@@ -180,6 +180,39 @@ std::array<PlanCount, PlannedPrograms.size()> plan_counts;
 // Shape survey only. The original census stays available for independent
 // comparison. In particular it cannot prove the identity of array layers.
 std::array<PlanCount, compute_extra::Programs.size()> extra_counts;
+// Diagnostics only. A published constant can be copied into the ring or
+// already reside there. Never follow a device-local address from the CPU.
+struct CountSurvey {
+    std::mutex lock;
+    struct Row {
+        u64 total{}, missing{}, overflow{};
+        std::map<std::array<u32,13>,u64> frequencies;
+    };
+    std::map<u32,Row> rows;
+    void Add(u32 shader, const std::array<u32,13>& key, bool missing) {
+        std::scoped_lock guard(lock);
+        auto& row=rows[shader];
+        ++row.total;
+        if (missing) ++row.missing;
+        if (row.frequencies.size()>=256 && !row.frequencies.contains(key)) ++row.overflow;
+        else ++row.frequencies[key];
+    }
+    nlohmann::json Report() {
+        std::scoped_lock guard(lock);
+        auto j=nlohmann::json::object();
+        for (auto& [shader,row]:rows) {
+            auto& out=j[fmt::format("{:08x}",shader)];
+            out={{"total",row.total},{"missing",row.missing},{"overflow",row.overflow}};
+            for (auto& [key,n]:row.frequencies) out["samples"].push_back({key,n});
+        }
+        return j;
+    }
+};
+CountSurvey& CountsSeen() { static CountSurvey c; return c; }
+bool SurveyCounts() {
+    static const bool enabled=[] { const char* e=std::getenv("TLG_M4_COUNTS"); return e && std::string_view(e)=="1"; }();
+    return enabled;
+}
 /// The same switch, for every program the planner does not know: the shapes its dispatches arrive with (frame_passes/shapes.h). Costs a line of text a dispatch: not for FPS runs.
 frame_passes::ShapeCensus plan_shapes{96, 12};
 bool WideCull2Patch() {
@@ -1582,6 +1615,35 @@ bool Submit(const Decoded& d, Variant& v) {
         }
     }
     if (PlanOn() && !no_dispatch) {
+        if (SurveyCounts()) {
+            // Same thread as the producer. Do not copy indirect arguments
+            // from mapped guest memory: the GPU is the writer.
+            static thread_local std::pair<u64,u64> tileArgs;
+            const u32 hash=static_cast<u32>(v.info->pgm_hash);
+            if (hash==0xd3bcee20) {
+                tileArgs=guest_of.empty() ? std::pair<u64,u64>{} : guest_of[0];
+                if (tileArgs.second!=24 || !v.info->buffers[0].is_written) tileArgs={};
+            }
+            if (const auto* p=compute_extra::Find(hash); p && (p->basis==compute_extra::Basis::Constants ||
+                        p->basis==compute_extra::Basis::Batch || p->basis==compute_extra::Basis::Indirect)) {
+                std::array<u32,13> key{x,y,z,static_cast<u32>(v.program.num_thread_x.full)};
+                bool missing=false;
+                if (p->basis==compute_extra::Basis::Indirect) {
+                    missing=!tileArgs.first || !indirect_address ||
+                        (indirect_address!=tileArgs.first && indirect_address!=tileArgs.first+12);
+                    key[4]=missing ? ~0u : static_cast<u32>(indirect_address-tileArgs.first);
+                } else {
+                    const bool constant=published_cb && !v.buffers.empty() && v.buffers[0].cls==Source::Class::Slot &&
+                        v.buffers[0].kind==3 && !v.info->buffers[0].is_written && !guest_of.empty();
+                    const u32 offset=hash==0x13c0900c || p->basis==compute_extra::Basis::Batch ? 416u : 0u;
+                    if (constant && guest_of[0].second>=offset+16) {
+                        key[4]=static_cast<u32>(guest_of[0].second);
+                        std::memcpy(&key[5],published_cb+offset,std::min<u64>(32,guest_of[0].second-offset));
+                    } else missing=true;
+                }
+                CountsSeen().Add(hash,key,missing);
+            }
+        }
         const auto known = std::ranges::find(PlannedPrograms, v.info->pgm_hash);
         const bool planned_program = known != PlannedPrograms.end();
         const bool indirect = indirect_address || args_buffer;
@@ -2671,6 +2733,7 @@ nlohmann::json Report() {
             {"m4_facing", {{"on",FacingOn()},{"live",Core::TestDelay::M4Facing()},{"recorded",facing_recorded.load()},{"fallback",facing_fallback.load()},{"off",facing_off.load()},{"gpu",CullTimeReport(1)}}},
             {"m4_plan", [] {
                  nlohmann::json j{{"on", PlanOn()}};
+                 if (SurveyCounts()) j["count_sources"]=CountsSeen().Report();
                  for (std::size_t i = 0; i < PlannedPrograms.size(); ++i) {
                      const PlanCount& c = plan_counts[i];
                      if (c.agree.load() + c.differ.load() + c.refused.load() + c.indirect.load() == 0) continue;

@@ -24,3 +24,10 @@ struct Scope {
     ~Scope() { observing=previous; }
 };
 } // namespace display_stage
+
+namespace Core::C8 { struct DrawRecord; }
+namespace Core::Vkb::Graphics {
+struct DrawDesc;
+// This selects the pipeline's attachment format without issuing a draw.
+bool DescribeWithColour(const DrawDesc&, Core::C8::DrawRecord&, std::uint32_t& format);
+}
