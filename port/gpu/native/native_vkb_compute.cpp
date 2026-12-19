@@ -4,6 +4,7 @@
 #include "native/post_live/own.h"
 #include "native/native_gpu_costs.h"
 #include "native/frame_passes/work.h"
+#include "native/compute_extra/rules.h"
 #include "native/frame_passes/shapes.h"
 #include "native/frame_passes/particles.h"
 #include "native/frame_passes/post.h"
@@ -176,6 +177,9 @@ constexpr auto PlannedPrograms=[]{
 }();
 struct PlanCount { std::atomic<u64> agree{}, differ{}, refused{}, indirect{}, multi_agree{}; std::atomic<u32> logged{}; };
 std::array<PlanCount, PlannedPrograms.size()> plan_counts;
+// Shape survey only. The original census stays available for independent
+// comparison. In particular it cannot prove the identity of array layers.
+std::array<PlanCount, compute_extra::Programs.size()> extra_counts;
 /// The same switch, for every program the planner does not know: the shapes its dispatches arrive with (frame_passes/shapes.h). Costs a line of text a dispatch: not for FPS runs.
 frame_passes::ShapeCensus plan_shapes{96, 12};
 bool WideCull2Patch() {
@@ -1610,6 +1614,32 @@ bool Submit(const Decoded& d, Variant& v) {
         }
         if (!planned_program) {
             plan_shapes.Add(v.info->pgm_hash, frame_passes::ShapeText({x, y, z}, sizes, shapes, static_cast<u32>(sampler_infos.size()), write_buffers, write_images, indirect, shaped));
+            if (const auto* p = compute_extra::Find(v.info->pgm_hash)) {
+                PlanCount& c = extra_counts[p - compute_extra::Programs.data()];
+                if (indirect) {
+                    ++c.indirect;
+                } else {
+                    // Use binding zero's published bytes only. Do not extend
+                    // the lantern scheduler's separate list of four hashes.
+                    frame_passes::ParticleBatch batch{};
+                    const bool particleRule = p->basis == compute_extra::Basis::Batch;
+                    if (particleRule && shaped && published_cb && v.async && sizes.size() > 1 &&
+                        sizes[0] == 496 && v.buffers.size() == sizes.size() &&
+                        v.buffers[0].cls == Source::Class::Slot && v.buffers[0].kind == 3 &&
+                        v.buffers[1].cls == Source::Class::Slot && v.buffers[1].kind == 1 &&
+                        !v.info->buffers[0].is_written && gds_inits.empty())
+                        batch = frame_passes::ParticleBatch::Read({published_cb,496});
+                    const auto work = shaped ? compute_extra::Plan(p->hash,sizes,shapes,batch) : std::nullopt;
+                    if (!work) ++c.refused;
+                    else if (work->groups != std::array<u32,3>{x,y,z} || work->writeBuffers != write_buffers ||
+                             work->writeImages != write_images || work->samplers != sampler_infos.size() ||
+                             work->buffers != sizes.size() || work->images != shapes.size()) ++c.differ;
+                    else {
+                        ++c.agree;
+                        if (particleRule && x>1) ++c.multi_agree;
+                    }
+                }
+            }
         } else {
             PlanCount& c = plan_counts[known - PlannedPrograms.begin()];
             if (indirect) {
@@ -2647,6 +2677,15 @@ nlohmann::json Report() {
                      auto& row = j["programs"][fmt::format("{:08x}", PlannedPrograms[i])];
                      row = {{"agree", c.agree.load()}, {"differ", c.differ.load()}, {"refused", c.refused.load()}, {"indirect", c.indirect.load()}};
                      if (frame_passes::IsParticle(PlannedPrograms[i])) row["multi_agree"] = c.multi_agree.load();
+                 }
+                 for (std::size_t i=0; i<extra_counts.size(); ++i) {
+                     const auto& c=extra_counts[i];
+                     if (!(c.agree.load() || c.refused.load() || c.differ.load() || c.indirect.load())) continue;
+                     const auto& rule=compute_extra::Programs[i];
+                     auto& row=j["extra_shapes"][fmt::format("{:08x}",rule.hash)];
+                     row={{"agree",c.agree.load()},{"refused",c.refused.load()},{"differ",c.differ.load()},
+                          {"indirect",c.indirect.load()}};
+                     if (rule.basis==compute_extra::Basis::Batch) row["multi_agree"]=c.multi_agree.load();
                  }
                  return j;
              }()},
