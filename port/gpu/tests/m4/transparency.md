@@ -1,0 +1,21 @@
+# Camera particles in S21
+
+Run `bash tests/m4/transparency.sh` in tlg-dev, under the shared heavy-work lock. It needs the completed light11 scene recording, layouts11 camera index with reference.log, check-11 shader modules and m4ref1 effects recording. Extra arguments are paths to finished camera recordings. They run only the independent scene and batch check. The script uses a private output directory and never starts the game.
+
+## What the candidate knows
+
+* Read categories 9–11 at the camera publication using the existing object reader, camera frustum and occluders. Use the same visibility predicate as the G-buffer. The test only uses the prepared lists after making the first plan.
+* Priority is object +0xfc. Higher draws first. Keep scene order for equal priorities. This order may differ from the game's, since the camera cull appends from workers and 01e0d110 does not return equality.
+* The ordinary second transparent call draws category 10 at camera size, then category 9 at reduced size. The selected emitter carries the material, primitive, range and shape. A primitive's count is its instance count. Its first particle is a shader constant. The submitted first vertex and first instance are both zero.
+* Full draws replace destination alpha. Reduced draws start from opaque black and preserve or attenuate the remaining contribution from the background. The final triangle adds the reduced colour to scene colour multiplied by that remaining fraction, with RGB writes only.
+* The rule covers the two observed blend families, four and seven vertices. A swapped camera, active fur, a third resolution with visible emitters, an unknown blend family or an unsupported shape stops the plan. A zero-instance section can still cause a target clear.
+
+## What each comparison proves
+
+1. The raw candidate and prepared batches have separate counts. A second, diagnostic plan uses the order of the camera's earlier cull list only after proving the visible IDs, categories and priorities. Sorting again by priority limits this override to ties. Every prepared packet including primitive, material, start, count, shape and blend has to match. A reorder within ties can still change pixels.
+2. On light11 the test anchors each camera at the sampled deferred dispatch, then finds its temporal colour write and the following SMAA draws in one continuous queue sequence. Counting exposure windows alone pairs the wrong frames at the burst boundaries. It checks both strip streams, blend factors, targets, clear values, depth reduction and the composite. It reports argument equality separately from object equality. A Vulkan draw cannot by itself identify two particles with equal arguments. The trace lacks shader-input bytes.
+3. On m4ref1 the six original scene colour snapshots from after20 to before23 must all be present for one view. Only the interval containing the transparent lists changes this attachment in the reference. This test makes no claim about other attachments or side effects.
+
+## Before takeover
+
+Capture the original inputs at the full and reduced draws including the 496-byte constants, batch start, particle pool version, material images, sampler and actual program. Preserve the two depth roles and the low-resolution clear. Replay into private images with the same initial scene colour and compare both the reduced target and the composite. Test equal-priority overlap deliberately. Keep unresolved ordering or incomplete resources on the original path. No code here changes execution or submission.
