@@ -46,3 +46,10 @@ per-layer differ, cache_lookup_missing and cache_view_missing. Compare
 deltas over the intended window. Silent counters or inactive views provide
 no positive evidence. An agreement is a CPU call sequence result only.
 The switch never takes a cascade away from the original renderer.
+
+For each captured group, the offline test also exercises Flights before
+submission, at every distinct writer cut, and after the last possible
+reader. It uses the captured submission numbers as simulated graphics
+timeline values. No reuse is allowed before the corresponding value.
+Only the order comes from the capture. The fixture's resource sizes and
+completion calls are synthetic.

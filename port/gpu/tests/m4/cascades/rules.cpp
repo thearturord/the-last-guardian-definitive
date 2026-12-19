@@ -232,6 +232,12 @@ void captured(const char* path) {
     std::vector<std::pair<std::string,u64>> runs;
     std::array<unsigned,4> count{};
     Carried before;
+    // Keep distinct writer cuts, then the last possible reader. This
+    // recording is single-queue. Submission numbers are simulated
+    // completion values, not evidence that the game signalled anything.
+    std::vector<u64> writes;
+    u64 lastReader=0;
+    unsigned boundaries=0, laterReaders=0;
     Case fixture;
     auto depth=image(sun,4);
     depth.content=0;
@@ -285,6 +291,44 @@ void captured(const char* path) {
                        u.keeps && u.part==pending.part;
             }) == (runs[cut-1].first!=runs[cut].first));
         }
+        CHECK(!writes.empty() && lastReader>=writes.back());
+        if (lastReader>writes.back()) ++laterReaders;
+        // Give up the rest before the first submit, at every writer
+        // split, and finally after handing the image to its consumers.
+        const auto boundary=[&](std::size_t sent, bool readers) {
+            Flights flights;
+            const auto id=flights.Hold(passes,fixture.table,flights.Mark());
+            auto permit=std::get<Flights::Going>(flights.Reserve(id,fixture.table));
+            const auto storage=depth.lease->allocation;
+            for (std::size_t i=0;i<sent;++i) {
+                permit.Submitted(Lane::Graphics,writes[i]);
+                flights.Cancel(id); // a cancellation cannot take back queued work
+                CHECK(!flights.Claim(storage,0,1));
+            }
+            if (readers) {
+                permit.Submitted(Lane::Graphics,lastReader);
+                if (lastReader>writes.back()) {
+                    flights.Reached(Lane::Graphics,writes.back());
+                    CHECK(!flights.Claim(storage,0,1,Flights::For::Giving));
+                }
+            }
+            permit.Done();
+            const auto until=readers?lastReader:(sent?writes[sent-1]:0);
+            if (until) {
+                flights.Reached(Lane::Graphics,until-1);
+                CHECK(!flights.Claim(storage,0,1));
+                CHECK(!flights.Claim(storage,65535,65536,Flights::For::Giving));
+                CHECK(flights.Claim(storage,65536,65537).has_value());
+                flights.Reached(Lane::Graphics,until);
+            }
+            CHECK(!flights.Open());
+            CHECK(flights.Claim(storage,0,65536,Flights::For::Giving).has_value());
+            ++boundaries;
+        };
+        for (std::size_t i=0;i<=writes.size();++i) boundary(i,false);
+        boundary(writes.size(),true);
+        writes.clear();
+        lastReader=0;
         before=std::move(plan.after);
         depth.content++;
         fixture.table.Set(depth);
@@ -310,12 +354,16 @@ void captured(const char* path) {
         }
         if (kind=="compute" || kind=="set" || kind=="sample") {
             if (start) {
+                CHECK(sub>=lastReader && !writes.empty() && sub>=writes.back());
+                lastReader=sub;
                 ++reads;
                 loads+=kind=="sample";
             }
             continue;
         }
         CHECK(start && !reads && (kind.starts_with("one") || kind.starts_with("draw")));
+        CHECK(writes.empty() || sub>=writes.back());
+        if (writes.empty() || writes.back()!=sub) writes.push_back(sub);
         const auto layer=unsigned(kind.back()-'0');
         CHECK(layer<4);
         if (kind.starts_with("one")) {
@@ -334,6 +382,8 @@ void captured(const char* path) {
     // light11 only. Avoid accepting truncated input as a smaller sample.
     CHECK((count==std::array<unsigned,4>{208,208,6,1}));
     CHECK(windows==208 && draws==43655 && spanning==22 && splits==16);
+    CHECK(laterReaders>0);
+    std::cout<<boundaries<<" reservation cuts, "<<laterReaders<<" readers in later submissions\n";
     std::cout<<windows<<" captured refresh groups, "<<draws<<" depth draws, "
              <<spanning<<" groups span submissions, "<<splits<<" split layers\n";
 }

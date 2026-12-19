@@ -8355,8 +8355,10 @@ struct SnapJob final : Job {
         }
     }
 };
-void PutSnapJob(std::unique_ptr<SnapJob> job, u32 queue) {
-    const Core::Vkb::QueueScope scope{queue}; // issue 74: the pass's queue
+// Job::queue is captured at construction. Each caller must already be
+// in the requested queue scope when it creates the job, even for a
+// standalone take on the scene thread. TagQueue keeps that original tag.
+void PutSnapJob(std::unique_ptr<SnapJob> job) {
     job->work = Work::Other;
     static const bool prerec = [] { const char* e = std::getenv("TLG_C8_SNAP_PRERECORD"); return e != nullptr && e[0] == '1'; }();
     job->no_prerecord = !(prerec && job->take); // main r3m1 diagnosis: a take prerecordable like the outcheck's Save / Reference copies
@@ -8384,6 +8386,7 @@ u64 SnapshotTake(u64 view_id, bool depth, u32 queue, const char*& why) {
         LOG_WARNING(Render_Vulkan, "c8diag snapshot take view {:#x} image {:#x} layer {} layers {} {}x{} fmt {} queue {}", t.view_id,
                  reinterpret_cast<u64>(static_cast<VkImage>(t.image)), t.layer, t.layers, t.width, t.height, vk::to_string(t.format), queue);
     }
+    const Core::Vkb::QueueScope scope{queue};
     auto job = std::make_unique<SnapJob>();
     u64 handle = 0;
     {
@@ -8406,7 +8409,7 @@ u64 SnapshotTake(u64 view_id, bool depth, u32 queue, const char*& why) {
         NoteHighWater(s);
     }
     job->handle = handle, job->take = true;
-    PutSnapJob(std::move(job), queue);
+    PutSnapJob(std::move(job));
     c_snap_taken.fetch_add(1, std::memory_order_relaxed);
     return handle;
 }
@@ -8453,6 +8456,7 @@ bool SnapshotTakeInto(u64 handle, u64 view_id, bool depth, u32 queue, const char
         c_snap_refused.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
+    const Core::Vkb::QueueScope scope{queue};
     auto job = std::make_unique<SnapJob>();
     {
         std::scoped_lock lock{s.mutex};
@@ -8479,7 +8483,7 @@ bool SnapshotTakeInto(u64 handle, u64 view_id, bool depth, u32 queue, const char
         job->src = t, job->dst = e, job->fresh = it->second.fresh;
     }
     job->handle = handle, job->take = true;
-    PutSnapJob(std::move(job), queue);
+    PutSnapJob(std::move(job));
     c_snap_taken.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -8500,9 +8504,9 @@ bool ImageClearDepth(u64 view_id, float depth, u32 queue, const char*& why) {
         c_snap_refused.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
+    const Core::Vkb::QueueScope scope{queue};
     auto job = std::make_unique<ClearJob>();
     job->t = t, job->depth = depth;
-    const Core::Vkb::QueueScope scope{queue};
     job->work = Work::Other;
     Enqueue(std::move(job));
     c_snap_cleared.fetch_add(1, std::memory_order_relaxed);
@@ -8518,6 +8522,7 @@ bool SnapshotPutRect(u64 handle, u64 view_id, bool depth, s32 dx, s32 dy, u32 rx
         c_snap_refused.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
+    const Core::Vkb::QueueScope scope{queue};
     auto job = std::make_unique<SnapJob>();
     {
         std::scoped_lock lock{s.mutex};
@@ -8538,7 +8543,7 @@ bool SnapshotPutRect(u64 handle, u64 view_id, bool depth, s32 dx, s32 dy, u32 rx
     }
     job->handle = handle, job->take = false, job->dx = dx, job->dy = dy;
     job->rx = rx, job->ry = ry, job->rw = rh != 0 ? rw : 0, job->rh = rh;
-    PutSnapJob(std::move(job), queue);
+    PutSnapJob(std::move(job));
     c_snap_put.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -8588,6 +8593,7 @@ bool ImageFillDepthRect(u64 view_id, float depth, u32 rx, u32 ry, u32 rw, u32 rh
     }
     const bool d16 = t.format == vk::Format::eD16Unorm;
     const u64 texel = d16 ? 2 : 4, bytes = u64{rw} * rh * t.layers * texel;
+    const Core::Vkb::QueueScope scope{queue};
     auto job = std::make_unique<FillJob>();
     {
         std::scoped_lock lock{s.mutex};
@@ -8626,7 +8632,6 @@ bool ImageFillDepthRect(u64 view_id, float depth, u32 rx, u32 ry, u32 rw, u32 rh
         fill_buffers.push_back(f);
         job->t = t, job->buffer = f.buffer, job->rx = rx, job->ry = ry, job->rw = rw, job->rh = rh;
     }
-    const Core::Vkb::QueueScope scope{queue};
     job->work = Work::Other;
     job->no_prerecord = true;
     Enqueue(std::move(job));
@@ -8703,6 +8708,7 @@ u64 ProbeTexelImpl(u64 view_id, u32 fx, u32 fy, bool absolute, u32 queue, const 
         c_probe_refused.fetch_add(1, std::memory_order_relaxed);
         return 0;
     }
+    const Core::Vkb::QueueScope scope{queue};
     auto job = std::make_unique<ProbeJob>();
     {
         std::scoped_lock lock{s.mutex};
@@ -8729,7 +8735,6 @@ u64 ProbeTexelImpl(u64 view_id, u32 fx, u32 fy, bool absolute, u32 queue, const 
         job->t = t, job->x = std::min(x, t.width - 1), job->y = std::min(y, t.height - 1), job->slot = slot, job->handle = handle;
     }
     const u64 handle = job->handle;
-    const Core::Vkb::QueueScope scope{queue};
     job->work = Work::Other;
     job->no_prerecord = true;
     Enqueue(std::move(job));
@@ -8817,6 +8822,7 @@ u64 SnapshotDiffRect(u64 a, u64 b, u32 rx, u32 ry, u32 rw, u32 rh, u32 queue, co
         why = "stream_not_ready";
         return 0;
     }
+    const Core::Vkb::QueueScope scope{queue};
     auto job = std::make_unique<DiffJob>();
     {
         std::scoped_lock lock{s.mutex};
@@ -8859,7 +8865,6 @@ u64 SnapshotDiffRect(u64 a, u64 b, u32 rx, u32 ry, u32 rw, u32 rh, u32 queue, co
         diffs.emplace(job->id, e);
     }
     const u64 id = job->id;
-    const Core::Vkb::QueueScope scope{queue};
     job->work = Work::Other;
     job->no_prerecord = true;
     Enqueue(std::move(job));
