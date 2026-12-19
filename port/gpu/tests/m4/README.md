@@ -24,4 +24,6 @@ The two local fixtures each contain six consecutive frames. Use one uninterrupte
 
 `TLG_M4_FACING=1` selects our facing cull in the game and `TLG_M4_PLAN=1` compares the planner with every live dispatch of the programs it knows (statistics `vkb.compute.m4_facing` and `m4_plan`). Both are off by default.
 
+`bash tests/m4/regression.sh` is the final regression of a change: the permanent gate and `run.sh` over the five accepted recordings, at most four recordings at a time (`JOBS`), one log each with its own `exit N` line, and it fails if any one fails. Its header lists what the runs share.
+
 These are offline commissioning tests. Keep live replacement, fallback, resource retirement, timing and controls in their own evidence.
