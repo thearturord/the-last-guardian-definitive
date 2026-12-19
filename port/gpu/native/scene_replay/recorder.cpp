@@ -2,6 +2,7 @@
 #include "native/shadps4/video_core/renderer_vulkan/vk_common.h"
 #include "scene_replay/recorder.h"
 #include "frame_passes/particles.h"
+#include "frame_passes/post.h"
 #include "wetness/live.h"
 #include "scene_replay/upload_versions.h"
 #include <algorithm>
@@ -229,6 +230,8 @@ json WholeFacts(const TextureCopy& t) { // (parts: offset, aspect, mip and layer
                                                      v.type == vk::ImageType::e3D ? 0u : r.imageSubresource.baseArrayLayer - v.range.baseArrayLayer, r.imageExtent.width, r.imageExtent.height, r.imageExtent.depth});
     j["parts"] = std::move(parts), j["dimensions"] = static_cast<u32>(v.type), j["depth"] = v.type == vk::ImageType::e3D ? v.depth : 1u;
     j["aspect"] = static_cast<u32>(static_cast<VkImageAspectFlags>(v.range.aspectMask)), j["texture"] = v.texture_id;
+    j["base_mip"]=v.range.baseMipLevel;
+    j["base_layer"]=v.range.baseArrayLayer;
     return j;
 }
 } // namespace
@@ -445,6 +448,13 @@ bool GroupsOn() {
     }();
     return on;
 }
+static bool PostOn() {
+    static const bool on=[] {
+        const auto* p=std::getenv("TLG_SCENE_CAPTURE_POST");
+        return GroupsOn() && p && std::string_view(p)=="1";
+    }();
+    return on;
+}
 bool EffectsOn() {
     static const bool on=[] {
         const auto* p=std::getenv("TLG_SCENE_CAPTURE_EFFECTS");
@@ -632,6 +642,7 @@ bool WantsWhole(u64 hash, u32 groups_x) {
         // Count all arrivals. Bound the heavy copies for recurring jobs.
         // An interval is not a producer ID for a different queue.
         const auto n=++s.lit.back().observed[hash];
+        if(PostOn() && frame_passes::PostCount(hash))return n<=frame_passes::PostCount(hash);
         switch(hash) {
         case 0xeb218825: case 0xa3c4525b: return n<=8;
         case Core::Vkb::Wet::Elapse: case Core::Vkb::Wet::Intersect:
@@ -954,6 +965,7 @@ void Recorder::State::Close() {
     for (const auto& [program, n] : came) came_by[fmt::format("{:016x}", program)] = n;
     j["whole_came_by"] = std::move(came_by);
     if(EffectsOn()) j["effects_capture"]=true;
+    if(PostOn()) j["post_capture"]=true;
     json by_frame = json::array(); // ("whole": {"frame"} of a dispatch is the place in this list)
     for (const Lit& f : lit) {
         json in = json::object();

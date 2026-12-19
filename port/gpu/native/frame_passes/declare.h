@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "frame_passes/finish.h"
+#include "frame_passes/post.h"
 #include "render_core/frame_plan.h"
 
 namespace frame_passes {
@@ -17,6 +18,24 @@ inline std::optional<render::PassDecl> Compute(std::string name,const Work& work
     for(unsigned i=0;i<work.buffers;++i)use(buffers[i],work.WritesBuffer(i));
     for(unsigned i=0;i<work.images;++i)use(images[i],work.WritesImage(i));
     return decl;
+}
+
+// Bind every mip of a sampled view conservatively. Writes retain prior
+// contents until full coverage is established independently.
+inline std::optional<render::PassDecl> DeclarePost(std::string name,const Work& work,
+    std::span<const render::Key> buffers,std::span<const render::Key> images,std::span<const PostView> views) {
+    if(views.size()!=images.size())return {};
+    auto pass=Compute(std::move(name),work,buffers,images);
+    if(!pass)return {};
+    for(unsigned i=0;i<views.size();++i) {
+        for(unsigned j=0;j<i;++j)
+            if((views[i].texture==views[j].texture)!=(images[i]==images[j]))return {};
+        auto& p=pass->uses[buffers.size()+i].part;
+        p.mip=views[i].mip;
+        p.mip_end=p.mip+views[i].levels;
+        p.layer_end=1;
+    }
+    return pass;
 }
 
 struct AaKeys {

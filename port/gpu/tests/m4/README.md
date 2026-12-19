@@ -2,6 +2,10 @@
 
 Run in the development container from `port/gpu`. No game executable is needed.
 
+See [particles, effect colours, HDR and cascades](particles.md) and
+[post-processing and bilateral blur](post.md) for the additional offline
+tests, optional recording switches and limits of each result.
+
 ```sh
 bash tests/m4/run.sh --rules
 bash tests/m4/run.sh ../../../../testdata/scene-replay/m4groups{4,5}

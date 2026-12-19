@@ -3,6 +3,7 @@
 
 #include "native/native_gpu_costs.h"
 #include "native/frame_passes/particles.h"
+#include "native/frame_passes/post.h"
 #include "video_core/host_shaders/m4_sphere.h"
 #include "video_core/host_shaders/m4_facing.h"
 #include "native/lighting_live/check.h"
@@ -150,8 +151,13 @@ bool ParticlesOn() {
     return on;
 }
 std::atomic<u64> particle_recorded{},particle_large{},particle_refused{},particle_unpublished{},particle_disagreed{};
-constexpr std::array<u64, 16> PlannedPrograms{0xb5a91460, 0xbdcd8c92, 0xeb218825, 0xa3c4525b, 0x1930bb5e, 0x572b61b9, 0xcdb2ad36, 0x07d8296d,
+constexpr auto PlannedPrograms=[]{
+    constexpr u64 other[]{0xb5a91460, 0xbdcd8c92, 0xeb218825, 0xa3c4525b, 0x1930bb5e, 0x572b61b9, 0xcdb2ad36, 0x07d8296d,
                                               0x08d09057, 0x3cc5f11c, 0x1171c360, 0xa4f2ed2d, 0x82c47ba4, 0x7a83ef95, 0x252f2091, 0xb3400085};
+    std::array<u64,std::size(other)+frame_passes::PostPrograms.size()> all{};
+    std::ranges::copy(frame_passes::PostPrograms,std::ranges::copy(other,all.begin()).out);
+    return all;
+}();
 struct PlanCount { std::atomic<u64> agree{}, differ{}, refused{}, indirect{}, multi_agree{}; std::atomic<u32> logged{}; };
 std::array<PlanCount, PlannedPrograms.size()> plan_counts;
 bool WideCull2Patch() {
@@ -1560,6 +1566,8 @@ bool Submit(const Decoded& d, Variant& v) {
             } else {
                 boost::container::small_vector<frame_passes::u64, 16> sizes;
                 boost::container::small_vector<frame_passes::Image, 16> shapes;
+                boost::container::small_vector<frame_passes::PostView, 7> post_views;
+                const bool post=frame_passes::PostCount(v.info->pgm_hash)!=0;
                 u32 write_buffers = 0, write_images = 0;
                 bool shaped = buffer_infos.size() == v.info->buffers.size() && v.images.size() == v.info->images.size();
                 for (u32 i = 0; shaped && i < buffer_infos.size(); ++i) {
@@ -1571,11 +1579,15 @@ bool Submit(const Decoded& d, Variant& v) {
                 for (u32 i = 0; shaped && i < v.images.size(); ++i) {
                     const u64 object = v.images[i].cls == Source::Class::Slot ? ObjectOf(d, v, d.images, i, v.images[i]) : 0;
                     Core::Vkb::ViewImage image;
-                    shaped = object != 0 && Core::Vkb::ViewImageFor(Rd<u64>(object, 0x10), image) && image.range.levelCount == 1 && image.range.layerCount == 1 && image.format == image.view_format;
+                    shaped = object != 0 && Core::Vkb::ViewImageFor(Rd<u64>(object, 0x10), image) &&
+                             (post ? image.range.baseArrayLayer==0 && image.samples==1 : image.range.levelCount==1) &&
+                             image.range.layerCount == 1 && image.format == image.view_format;
                     shapes.push_back({image.width, image.height, static_cast<u32>(image.format), image.type == vk::ImageType::e3D ? image.depth : 1u});
+                    if(post)post_views.push_back({shapes.back(),image.texture_id,image.range.baseMipLevel,image.range.levelCount});
                     if (v.info->images[i].is_written) write_images |= 1u << i;
                 }
-                const auto planned = shaped ? frame_passes::Plan(v.info->pgm_hash, sizes, shapes, particle_batch) : std::nullopt;
+                const auto planned = !shaped ? std::nullopt : post ? frame_passes::PlanPost(v.info->pgm_hash,sizes,post_views)
+                                                                    : frame_passes::Plan(v.info->pgm_hash, sizes, shapes, particle_batch);
                 const bool agree = planned && planned->groups == std::array<u32, 3>{x, y, z} && planned->writeBuffers == write_buffers && planned->writeImages == write_images &&
                                    planned->samplers == sampler_infos.size();
                 (!planned ? c.refused : agree ? c.agree : c.differ).fetch_add(1, std::memory_order_relaxed);
