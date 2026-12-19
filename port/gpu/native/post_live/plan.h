@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Depth of field and the two post programs of the cave as stages of our own frame planner. Header only: nothing of the library includes it yet
-// (no live path; see native plan/opus-m4-post.md for what an integration still needs).
+// The library and offline replay share these plans for depth of field and the two post programs.
 //
 // What the game runs, in the order the port receives it (recording m4ref1, six intervals; finding post-chain-spans-two-intervals-20261219):
 //   interval f+1, graphics context:  AA (S24) reads T, writes S | Post 2 cc9d059f reads S and the bloom of picture f, writes T |
@@ -70,7 +69,7 @@ struct PostFinishPlan {
 struct PostCarry {
     bool target{true};  ///< T keeps Post 1's picture over the frame mark (else: a resource made fresh by Post 2 of this interval)
     bool bloom{true};   ///< the bloom texture keeps picture f's bloom over the frame mark (else: made fresh by this interval's bloom chain)
-    u32 bloomMips{5};   ///< levels of the bloom texture whose contents are published before the interval (the chain writes 0..3)
+    u32 bloomMips{4};   ///< levels of the bloom texture whose contents are published before the interval (the chain writes 0..3)
 };
 
 namespace post_detail {
@@ -153,7 +152,7 @@ inline std::optional<PostAsyncPlan> PlanPostAsync(const PostFacts& f, const char
 
 /// Post 2 for one interval, or why not. Refused as above, and: an interval that is not the one after the picture's, a colour input that is not
 /// this interval's AA output, a bloom that is not the picture's (the interval before: the bloom chain of this interval runs after Post 2 and writes
-/// the same texture). The bloom is read as five levels, all of them published before the stage.
+/// the same texture). The view spans five levels. Both samples of cc9d059f explicitly request LOD zero.
 inline std::optional<PostFinishPlan> PlanPostFinish(const FinishFacts& f, const char*& why) {
     using namespace render;
     using namespace post_detail;
@@ -181,7 +180,7 @@ inline std::optional<PostFinishPlan> PlanPostFinish(const FinishFacts& f, const 
     Declare(table, GraphicsBlock, f.block, nullptr, 0, Owner::Borrowed);
     Declare(table, Target, f.target.storage, &f.target, 1, Owner::Persistent);
     PassUse bloom = Read(Bloom);
-    bloom.part.mip = 0, bloom.part.mip_end = f.bloom.levels, bloom.part.layer_end = 1;
+    bloom.part.mip = 0, bloom.part.mip_end = 1, bloom.part.layer_end = 1;
     PostFinishPlan plan{.pass = {"post 2", {Read(GraphicsBlock), Read(Colour), bloom, Read(Remap0), Read(Remap1), Whole(Target)}}, .compute = *w};
     const std::array<PassDecl, 1> passes{plan.pass};
     auto made = PlanFrame(passes, table);
@@ -231,9 +230,9 @@ inline std::optional<PostIntervalPlan> PlanPostInterval(const PostFacts& a, cons
     // T: Post 1's picture of the interval before, read by AA before Post 2 writes the texture again
     Declare(table, Target, a.target.storage, &a.target, carry.target ? 0 : IntervalPost2 + 1, Owner::Persistent);
     // the bloom: the picture's, read by Post 2 before this interval's chain writes it again; its fifth level is written by nobody here
-    Declare(table, Bloom, b.bloom.storage, &b.bloom, carry.bloom ? 0 : IntervalBloom + 1, Owner::Persistent, carry.bloomMips);
+    Declare(table, Bloom, b.bloom.storage, &b.bloom, carry.bloom && carry.bloomMips ? 0 : IntervalBloom + 1, Owner::Persistent);
     PassUse bloomRead = Read(Bloom);
-    bloomRead.part.mip = 0, bloomRead.part.mip_end = b.bloom.levels, bloomRead.part.layer_end = 1;
+    bloomRead.part.mip = 0, bloomRead.part.mip_end = 1, bloomRead.part.layer_end = 1;
     PassUse bloomWrite = Whole(Bloom);
     bloomWrite.part.mip = 0, bloomWrite.part.mip_end = 4, bloomWrite.part.layer_end = 1;
     PassUse aaWrite = Whole(Colour, Stage::ColorTarget), lateDraws = Whole(Target, Stage::ColorTarget);

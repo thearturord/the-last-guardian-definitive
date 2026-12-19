@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Engine ownership plan A10: see native_post_effects.h. Written from the engine's code read in Ghidra (no decompiler output copied).
 
+#include "native/post_live/own.h"
 #include "native/native_intrin.h"
 
 #include <algorithm>
@@ -1398,6 +1399,13 @@ void PostFilterBody(u64 out, u64 device, u64 ctx_object, u64 view, u32 mode, u32
     const u64 shared_constants[10] = {R<u64>(device + 0x2bc0), R<u64>(device + 0x2d00), R<u64>(device + 0x2db0), 0, R<u64>(device + 0x2e10),
                                       R<u64>(device + 0x3170), R<u64>(device + 0x3240), R<u64>(device + 0x34b0), R<u64>(device + 0x3500),
                                       R<u64>(device + 0x3640)};
+    const bool own = PostOwn::Mode() && !NativeCtxTrace::Active() && (mode == 0 || mode == 3);
+    if (own) PostOwn::Prepare({device,ctx_object,view,post,in.a,in.b,scene[0],scene[1],scene[2],scene[3],mode,in.flags,second});
+    const auto dispatch = [&](u32 step, u64 cs, u32 x, u32 y, u32 z) {
+        if (own && PostOwn::Dispatch(step,cs,x,y)) return;
+        ctx.Dispatch(x,y,z);
+        if (own) PostOwn::AfterGame();
+    };
     if (mode == 0) {
         // the luminance histogram
         u64 uav = R<u64>(post + 0x10), input = in.a;
@@ -1431,6 +1439,7 @@ void PostFilterBody(u64 out, u64 device, u64 ctx_object, u64 view, u32 mode, u32
             {
                 const u64 alternative = R<u64>(device + 0x4080);
                 const u64 inputs[5] = {colour, 0, R<u64>(R<u64>(R<u64>(in.set) + 0x38) + 0x48), R<u64>(device + 0x4060), alternative != 0 ? alternative : colour};
+                if (own) PostOwn::Pyramid(inputs,wide);
                 ctx.SetCsResources(0, 5, inputs);
                 u64 uavs[5];
                 std::memcpy(uavs, reinterpret_cast<const void*>(post + 0x148), sizeof(uavs));
@@ -1439,11 +1448,12 @@ void PostFilterBody(u64 out, u64 device, u64 ctx_object, u64 view, u32 mode, u32
             const u32 variant = (R<u8>(Global(0x06af6af4)) & 1) != 0 ? 0x31 : (R<u8>(device + 0x18a51) != 0 ? 0x2f : 0x2e);
             ctx.SetCsShader(R<u64>(device + 0x1008 + 0x10ull * variant));
             const u32 w0 = static_cast<u32>(size), h0 = static_cast<u32>(size >> 32);
-            ctx.Dispatch((w0 >> 4) + ((w0 & 0xe) != 0 ? 1 : 0), (h0 >> 4) + ((h0 & 0xe) != 0 ? 1 : 0), 1);
+            dispatch(0, R<u64>(device + 0x1008 + 0x10ull * variant), (w0 >> 4) + ((w0 & 0xe) != 0 ? 1 : 0), (h0 >> 4) + ((h0 & 0xe) != 0 ? 1 : 0), 1);
             ctx.SetCsResources(0, 5, none);
             ctx.SetCsUavs(0, 5, none, nullptr);
             const u32 levels = (wide != 0 ? 1 : 0) + 4;
             const u64 base = post + 0x280 + 8ull * (levels - 1);
+            u32 site = 1;
             for (u32 count = levels, step = 0; count != 0; --count, ++step) {
                 const u32 level = count - 1;
                 const u32 w = w0 >> level, h = h0 >> level;
@@ -1461,7 +1471,7 @@ void PostFilterBody(u64 out, u64 device, u64 ctx_object, u64 view, u32 mode, u32
                     const u64 inputs[2] = {R<u64>(post + 0x118), R<u64>(post + 0x180)};
                     ctx.SetCsResources(0, 2, inputs);
                     ctx.SetCsShader(R<u64>(device + 0x1308));
-                    ctx.Dispatch(gx, gy, 1);
+                    dispatch(site++, R<u64>(device + 0x1308), gx, gy, 1);
                     uav = 0;
                     ctx.SetCsUavs(0, 1, &uav, nullptr);
                     ctx.SetCsResources(0, 2, none);
@@ -1476,7 +1486,7 @@ void PostFilterBody(u64 out, u64 device, u64 ctx_object, u64 view, u32 mode, u32
                     ctx.SetCsResources(0, 2, inputs);
                 }
                 ctx.SetCsShader(R<u64>(device + 0x12c8));
-                ctx.Dispatch(gx, gy, 1);
+                dispatch(site++, R<u64>(device + 0x12c8), gx, gy, 1);
                 uav = 0;
                 ctx.SetCsUavs(0, 1, &uav, nullptr);
                 ctx.SetCsResources(0, 2, none);
@@ -1485,7 +1495,7 @@ void PostFilterBody(u64 out, u64 device, u64 ctx_object, u64 view, u32 mode, u32
                 const u64 inputs3[2] = {R<u64>(post + 0x1e8), 0};
                 ctx.SetCsResources(0, 2, inputs3);
                 ctx.SetCsShader(R<u64>(device + 0x12d8));
-                ctx.Dispatch(gx, gy, 1);
+                dispatch(site++, R<u64>(device + 0x12d8), gx, gy, 1);
                 uav = 0;
                 ctx.SetCsUavs(0, 1, &uav, nullptr);
                 ctx.SetCsResources(0, 2, none);
@@ -1503,14 +1513,14 @@ void PostFilterBody(u64 out, u64 device, u64 ctx_object, u64 view, u32 mode, u32
             ctx.SetCsUavs(0, 1, &uav, nullptr);
             ctx.SetCsResources(0, 8, inputs);
             ctx.SetCsShader(R<u64>(device + 0x1228));
-            ctx.Dispatch((w + 7) >> 3, (h + 7) >> 3, 1);
+            dispatch(12, R<u64>(device + 0x1228), (w + 7) >> 3, (h + 7) >> 3, 1);
             inputs[0] = R<u64>(post + 0x1538);
             inputs[1] = in.b;
             uav = R<u64>(post + 0x1568);
             ctx.SetCsUavs(0, 1, &uav, nullptr);
             ctx.SetCsResources(0, 8, inputs);
             ctx.SetCsShader(R<u64>(device + 0x1238));
-            ctx.Dispatch((w + 7) >> 3, (h + 7) >> 3, 1);
+            dispatch(13, R<u64>(device + 0x1238), (w + 7) >> 3, (h + 7) >> 3, 1);
             targets[0] = R<u64>(post + 0x1560);
             W<u64>(out + 8, fence());
             pf_lens.fetch_add(1, std::memory_order_relaxed);
@@ -1528,7 +1538,7 @@ void PostFilterBody(u64 out, u64 device, u64 ctx_object, u64 view, u32 mode, u32
         ctx.SetCsResources(0, 8, inputs);
     }
     ctx.SetCsShader(shader);
-    ctx.Dispatch(mode == 3 ? (w + 0xf) >> 4 : (w + 7) >> 3, (h + 7) >> 3, 1);
+    dispatch(mode == 3 ? 15 : 14, shader, mode == 3 ? (w + 0xf) >> 4 : (w + 7) >> 3, (h + 7) >> 3, 1);
     {
         u64 uav = 0;
         ctx.SetCsUavs(0, 1, &uav, nullptr);

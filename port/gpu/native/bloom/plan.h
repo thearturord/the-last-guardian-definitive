@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// The bloom of one view as a stage the renderer plans and builds itself: the bright pass and the twelve-step pyramid after it.
+// The bloom of one view as a stage the renderer plans and builds itself: the bright pass followed by eleven blur and add steps.
 // Header-only and engine-free: no device, no guest memory. The offline case (tests/bloom/bloom_replay.cpp) runs exactly these commands
-// against recordings; a live integration would take its commands from the same functions.
+// against recordings; the live hook takes its commands from the same functions.
 //
 // What the game does (recordings m4ref1, six intervals; KB gpu_shader_resources, layouts 03ac8394 bright pass, 01f64238 both blurs,
 // 1b8c3d4d add filter), all on its async compute context, in this order, once a picture:
-//   bright 1bc04615   InputTexture0 (scene colour 320x180, fmt 122), GBufParams (320x180, 122), InputTexture2 (320x180, 37)
+//   bright 1bc04615   InputTexture0 (scene colour 320x180, fmt 122), GBufParams (320x180, 37), InputTexture2 (320x180, 122)
 //                     -> four one-level views of one 160x90 pyramid B, mips 0..3. BlurConstBuf {Width, Height, MipLevel0, MipLevel1}
 //                     (Width, Height read) and BloomParams (a float4 of the game's settings)
 //   for m = 3, 2, 1, 0:
@@ -73,7 +73,7 @@ inline std::array<Step, Steps> Table(u32 width, u32 height, u32 fault = 0) {
     std::array<Step, Steps> s{};
     const auto level = [&](u32 m) { return std::pair{std::max(width >> m, 1u), std::max(height >> m, 1u)}; };
     const auto tiles = [](u32 n, u32 t) { return (n + t - 1) / t; };
-    s[0] = {.program = Bright, .out = Tex::B, .out_mip = 0, .reads = {{{Tex::Scene, 0}, {Tex::Params, 0}, {Tex::Input2, 0}}}, .read_count = 3,
+    s[0] = {.program = Bright, .out = Tex::B, .out_mip = 0, .reads = {{{Tex::Input2, 0}, {Tex::Scene, 0}, {Tex::Params, 0}}}, .read_count = 3,
             .groups = {tiles(width, 16), tiles(height, 16), 1}, .constants = {width, height, 0, 0}};
     u32 n = 1;
     for (u32 m = 4; m-- > 0;) {
@@ -101,7 +101,7 @@ inline std::array<Step, Steps> Table(u32 width, u32 height, u32 fault = 0) {
 
 /// The game's slots of one step, for building the command live (the translated RenderDev_PostFilterDriver 0x01c6ccb0, native_post_effects.cpp
 /// PostFilterBody, the bloom block): SRVs in slot order, UAV 0, CB 0 (BlurConstBuf, ours) and for the bright pass CB 1 (BloomParams, the game's
-/// 16 bytes at render device + 0x3270). The recordings list images in the program's binding order, which for the add is not the slot order:
+/// 16 bytes at render device + 0x3270). The recordings list images in the program's binding order, which for bright is slots 4, 0, 2. For the add:
 /// slot 0 is the bright pyramid (sampled at MipLevel0), slot 1 the bloom (at MipLevel1). Engine fields of the post object P (the driver's
 /// `post`): pyramid views B P + 0x118, Y P + 0x180, X P + 0x1e8, A P + 0x250; level views: B P + 0x148 [4], and for the level m written at loop
 /// step s (m = 3 - s): A at P + 0x298 - 8 s, X at that - 0x68, Y at that - 0xd0. The bright pass's inputs: slot 0 the colour (device + 0x2e8,
@@ -168,14 +168,14 @@ inline std::optional<Plan> PlanBloom(const Facts& f, const char*& why, u32 fault
     const auto& t = f.tex;
     const auto pic = [&](Tex x) -> const Facts::Picture& { return t[static_cast<u32>(x)]; };
     const Image base = pic(Tex::B).shape;
-    if (base.format != 122 || base.depth != 1 || base.width == 0 || base.height == 0) return refuse("pyramid_shape");
+    if (base != Image{160, 90, 122}) return refuse("pyramid_shape");
     for (Tex x : {Tex::B, Tex::X, Tex::A, Tex::Y}) {
         if (pic(x).shape != base) return refuse("pyramid_shape");
-        if (pic(x).mips < 4) return refuse("pyramid_levels");
+        if (pic(x).mips != 5) return refuse("pyramid_levels");
     }
     const Image scene = pic(Tex::Scene).shape;
-    if (scene.format != 122 || scene.width != 2 * base.width || scene.height != 2 * base.height) return refuse("scene_shape");
-    if (pic(Tex::Params).shape != scene || pic(Tex::Input2).shape != Image{scene.width, scene.height, 37}) return refuse("input_shape");
+    if (scene != Image{320, 180, 122} || pic(Tex::Scene).mips != 1) return refuse("scene_shape");
+    if (pic(Tex::Params).mips != 1 || pic(Tex::Input2).mips != 1 || pic(Tex::Input2).shape != scene || pic(Tex::Params).shape != Image{scene.width, scene.height, 37}) return refuse("input_shape");
     if (f.brightBytes != std::array<u64, 2>{16, 16}) return refuse("block_size");
     for (u64 b : f.blurBytes) if (b != 16) return refuse("block_size");
     // what the stage writes is its own: the four textures distinct, none of them an input
@@ -185,14 +185,17 @@ inline std::optional<Plan> PlanBloom(const Facts& f, const char*& why, u32 fault
             if (t[i].storage == t[j].storage) return refuse(i <= 4 && j <= 4 ? "targets_share_storage" : "target_is_an_input");
         }
     }
-    auto steps = Table(base.width, base.height, fault);
-    // Keys: the four pyramids Ready (their levels from before are published contents; mip 4 is never written); the inputs Ready
+    // Inject negative controls only after planning. No scratch level can
+    // satisfy a read on the strength of the preceding frame's contents.
+    auto steps = Table(base.width, base.height);
+    // First declaring pass numbers for B, X, A and Y, one-based.
+    constexpr std::array<u32, 8> first{0, 1, 2, 4, 3, 0, 0, 0};
     ResourceTable table({1, 1, 1});
     std::array<Key, 8> keys{};
     for (u32 i = 1; i < 8; ++i) {
         keys[i] = Key{1, i, 1, Kind::Resource};
         const auto& p = t[i];
-        table.Set({keys[i], 1, 1, std::make_shared<Backing>(Backing{p.storage, 0, u64{p.shape.width} * p.shape.height * 8, 1}), Readiness::Ready, 0, true,
+        table.Set({keys[i], 1, 1, std::make_shared<Backing>(Backing{p.storage, 0, u64{p.shape.width} * p.shape.height * 8, 1}), first[i] ? Readiness::Pending : Readiness::Ready, first[i], true,
                    Provenance::Fixture, Owner::Borrowed, p.shape.width, p.shape.height, p.shape.format, p.mips, 1});
     }
     const auto passes = Declare(steps, keys);
@@ -202,6 +205,6 @@ inline std::optional<Plan> PlanBloom(const Facts& f, const char*& why, u32 fault
     for (u32 i = 0; i < made.steps.size(); ++i) {
         if (made.steps[i].pass != i || made.steps[i].lane != Lane::Graphics) return refuse("frame_plan_order");
     }
-    return Plan{steps, made.barriers, made.after};
+    return Plan{fault ? Table(base.width, base.height, fault) : steps, made.barriers, made.after};
 }
 } // namespace bloom

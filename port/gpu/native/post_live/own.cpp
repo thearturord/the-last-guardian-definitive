@@ -1,0 +1,394 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include "native/post_live/api.h"
+
+namespace Core::PostOwn {
+extern "C" const Stages* TlgPostStages() {
+    static const Stages stages;
+    return &stages;
+}
+} // namespace Core::PostOwn
+
+#include "native/post_live/own.h"
+#include "native/post_live/site.h"
+#include "native/frame_passes/fullscreen.h"
+#include "native/frame_passes/private_issue.h"
+#include "native/native_c8.h"
+#include "native/native_debug_server.h"
+#include <atomic>
+#include <cstdlib>
+#include <mutex>
+#include <utility>
+#include <nlohmann/json.hpp>
+
+namespace Core::PostOwn {
+namespace {
+namespace CP = Vkb::Compute;
+namespace CG = Vkb::Graphics;
+namespace O = Vkb::Stream::Outcheck;
+using FrameFullscreen::Ref;
+using FrameFullscreen::R;
+using frame_passes::PostPicture;
+using bloom::Tex;
+constexpr u32 Total = bloom::Steps + Commands;
+struct Counts {
+    std::array<std::atomic<u64>, Total> seen{}, issued{}, checked{}, spoiled{}, discarded{}, equal{}, different{};
+    std::mutex mutex;
+    std::map<std::string,u64> refused;
+};
+Counts& Counters() { static Counts c; return c; }
+bool Fail(const std::string& reason) {
+    auto& c = Counters();
+    std::scoped_lock lock(c.mutex);
+    ++c.refused[reason];
+    return false;
+}
+
+PostPicture Picture(u64 view, u32 level = 0) {
+    Vkb::ViewImage image;
+    if (!view || !Vkb::ViewImageFor(R<u64>(view + 0x10), image) || image.samples != 1 ||
+        image.range.baseMipLevel != level || image.range.baseArrayLayer != 0 || image.range.layerCount != 1) return {};
+    return {{image.width,image.height,static_cast<u32>(image.format), image.type == vk::ImageType::e3D ? image.depth : 1u},
+            image.texture_id,image.range.levelCount};
+}
+
+struct Ticket {
+    u64 device{}, epoch{}, colour{}, depth{};
+};
+struct Scene {
+    u64 epoch{}, device{}, view{}, async{};
+    Ticket prior{}, published{};
+    u64 target{}, bloom{}, aa{};
+    u32 committed{};
+    bool prepared{};
+};
+thread_local Scene scene;
+struct Run {
+    Inputs in{};
+    const char* refused = "outside_site";
+    std::optional<bloom::Plan> pyramid;
+    std::optional<AsyncStage> async;
+    std::optional<FinishStage> finish;
+    std::array<u64,8> textures{};
+    std::array<u64,13> roles{};
+    u32 next{}, queue{}, probe{};
+    CP::DispatchDesc desc;
+    O::Check* check{};
+    bool spoil{};
+    C8::PassRecord ref;
+};
+thread_local Run run;
+
+bool On(const char* key) {
+    const char* p = std::getenv(key);
+    return p && std::string_view(p) == "1";
+}
+
+bool Describe(Run& r, u32 step, u64 cs, u32 x, u32 y) {
+    const bool async = step != Total - 1;
+    const auto& f = r.in;
+    const auto ctx = f.context;
+    auto& d = r.desc;
+    d.Clear();
+    if (!cs || !R<u64>(cs + 0x120)) return Fail("shader_unready");
+    const u64 srv = ctx + (async ? 0x1d18 : 0x1980), uav = ctx + (async ? 0x2118 : 0x2098);
+    const u64 cb = ctx + (async ? 0x21f8 : 0x500), sampler = ctx + (async ? 0x2178 : 0x2000);
+    std::array<u64,8> reads{};
+    std::array<u64,4> outputs{};
+    u32 count = 1, program = 0;
+    std::array<u32,3> groups{};
+    if (step < bloom::Steps) {
+        if (!r.pyramid) return Fail("no_pyramid");
+        const auto& s = r.pyramid->steps[step];
+        const auto slots = bloom::SlotsOf(s);
+        groups = s.groups;
+        program = static_cast<u32>(s.program);
+        for (u32 i = 0; i < slots.srv.size(); ++i)
+            reads[i] = r.textures[static_cast<u32>(slots.srv[i])];
+        count = slots.uav_count;
+        for (u32 i = 0; i < count; ++i) {
+            const u64 v = R<u64>(uav + 8*i);
+            const auto pic = Picture(v,slots.uav_mip+i);
+            const auto storage = Picture(r.textures[static_cast<u32>(slots.uav)]).storage;
+            if (!storage || pic.storage != storage || pic.levels != 1) return Fail("pyramid_target");
+            outputs[i] = v;
+        }
+        d.constants.resize(sizeof(s.constants));
+        std::memcpy(d.constants.data(),s.constants.data(),sizeof(s.constants));
+    } else {
+        const auto& c = async ? r.async->commands[step - bloom::Steps] : r.finish->command;
+        groups = c.groups;
+        program = c.program;
+        for (u32 i = 0; i < reads.size(); ++i) reads[i] = r.roles[static_cast<u32>(c.srvs[i])];
+        // The intermediate output is a UAV. The following dispatch reads
+        // a different view of that same texture, which is held in roles.
+        const u64 destination = r.roles[static_cast<u32>(c.uav)];
+        outputs[0] = destination;
+        if (c.uav == Role::DofX || c.uav == Role::DofY) {
+            outputs[0] = R<u64>(f.post + (c.uav == Role::DofX ? 0x1568 : 0x1540));
+            const auto view = Picture(outputs[0]);
+            if (view.levels != 1 || !view.storage || view.storage != Picture(destination).storage)
+                return Fail("scratch_views");
+        }
+    }
+    if (groups != std::array<u32,3>{x,y,1}) return Fail("groups");
+    d.x = groups[0], d.y = groups[1], d.z = groups[2];
+    d.cs = Ref(cs);
+    d.queue = async ? CP::DispatchDesc::Queue::Async : CP::DispatchDesc::Queue::Graphics;
+    d.gds_base = R<u32>(ctx + (async ? 0x22f8 : 0x130b8));
+    if (async) {
+        if (!R<u8>(ctx + 0x1c7c) || NativeDraw::AsyncContextQueue(ctx) != r.queue) return Fail("async_changed");
+        d.async_queue = r.queue;
+        d.counter_range = R<u32>(ctx + 0x1940);
+        d.immediate = R<u32>(ctx + 0x1944);
+        d.global_table = R<u64>(ctx + 0x118);
+        const u32 n = R<u16>(cs + 0x130);
+        if (n > 0x600) return Fail("staging_size");
+        d.staging.resize(n);
+        if (n) std::memcpy(d.staging.data(), reinterpret_cast<const void*>(ctx + 0x138), n * sizeof(u32));
+    }
+    for (u32 s=0; s<reads.size(); ++s) {
+        if (!reads[s]) continue;
+        if (R<u64>(srv + s*8) != reads[s]) return Fail("input_" + std::to_string(s));
+        d.slots.push_back({.kind=1, .slot=static_cast<u8>(s), .object=Ref(reads[s])});
+    }
+    for (u32 s=0; s<16; ++s) {
+        if (u64 v = R<u64>(sampler + s*8)) d.slots.push_back({.kind=2,.slot=static_cast<u8>(s),.object=Ref(v)});
+    }
+    for (u32 s=0; s<16; ++s) {
+        if (step < bloom::Steps ? s > (step == 0 ? 1u : 0u) : s != 7) continue;
+        const u64 v = R<u64>(cb + 8*s);
+        const bool own = !s;
+        if (!v || R<u32>(v + 0x180) != (s == 7 ? 608u : 16u)) return Fail("cb_size");
+        if (own && std::memcmp(d.constants.data(),reinterpret_cast<const void*>(f.post+0x2c0),16))
+            return Fail("blur_constants");
+        d.slots.push_back({.kind=3,.slot=static_cast<u8>(s),.cb={.kind=own ? CG::ConstRange::Kind::Owned : CG::ConstRange::Kind::Engine,
+            .offset=0,.size=own ? 16u : 0u,.buffer=Ref(v)}});
+    }
+    for (u32 s=0; s<count; ++s) {
+        if (!outputs[s] || R<u64>(uav + s*8) != outputs[s]) return Fail("target");
+        d.slots.push_back({.kind=4,.slot=static_cast<u8>(s),.object=Ref(outputs[s]),.initial_count=~0u});
+    }
+    C8::DrawRecord ours;
+    if (!CP::DescribeNative(d, ours)) {
+        CP::NativeWhy why{};
+        (void)CP::CanDispatchNative(d, &why);
+        return Fail("describe_" + std::to_string(step) + "_" + std::to_string(static_cast<unsigned>(why)));
+    }
+    if (static_cast<u32>(ours.vs) != program) return Fail("program_" + std::to_string(step));
+    return true;
+}
+
+bool Issue(Run& r, u32 step, bool effects) {
+    auto& d = r.desc;
+    auto& c = Counters();
+    static const bool exercise = On("TLG_M4_POST_EXERCISE");
+    const bool drop = effects && exercise && scene.epoch % 32 == step;
+    const auto* why = FramePasses::IssuePrivate<Vkb::Stream::Work::Dispatch>(r.queue, [&] {
+        return CP::DispatchNativeEx(d, {.ghidra=0x01c6ccb0, .family=static_cast<u8>(C8::Pass::Count)});
+    }, [&] {
+        if (!effects) return;
+        if (r.queue == Vkb::GraphicsQueue) NativeDraw::DispatchContextEffects(r.in.context,d.x,d.y,d.z,false,true);
+        else NativeDraw::AsyncContextEffects(r.in.context,d.x,d.y,d.z,true);
+    }, drop);
+    if (!why) return true;
+    if (std::string_view(why) == "exercise_discard") ++c.discarded[step];
+    return Fail(why);
+}
+} // namespace
+
+int Mode() {
+    static const int mode = [] {
+        const auto* env = std::getenv("TLG_M4_POST");
+        if (!env) return 0;
+        return std::string_view(env) == "check" ? 2 : std::string_view(env) == "1" ? 1 : 0;
+    }();
+    return mode;
+}
+
+void BeginScene(u64 device, u64 context, u64 view) {
+    const Ticket previous = scene.published;
+    scene = {.epoch=scene.epoch+1, .device=device, .view=view, .async=context, .prior=previous};
+    run.refused = "no_prepare";
+}
+
+void Lit(u64 device, u64 colour, u64 depth) {
+    if (device == scene.device)
+        scene.published = {device,scene.epoch,Picture(colour).storage,Picture(depth).storage};
+}
+
+void AntiAlias(u64 device, u64 source, u64 target, u32 mode) {
+    scene.aa = 0;
+    if (device == scene.device && mode == 2 && scene.target && scene.target == Picture(source).storage)
+        scene.aa = Picture(target).storage;
+}
+
+void Prepare(const Inputs& f) {
+    Run& r = run;
+    r.in = f;
+    r.async.reset();
+    r.pyramid.reset();
+    r.finish.reset();
+    r.roles = {};
+    r.next = f.mode == 3 ? Total-1 : 0;
+    r.refused = "outside_site";
+    if (!Vkb::On() || !scene.epoch || scene.device != f.device || f.second) return;
+    if (scene.view != f.view) { r.refused = "different_view"; return; }
+    r.refused = "output_route";
+    if (!SupportedSite(R<u8>(f.device+0x18a51) != 0, R<u64>(f.device+0x8930) != 0)) return;
+    r.refused = "bloom_off";
+    if (!(f.flags & 0x10)) return;
+    r.refused = "context";
+    const bool async = f.mode == 0;
+    if (async) {
+        if (f.context != scene.async || scene.prepared || !(f.flags & 0x20)) return;
+        scene.prepared = true;
+        r.queue = NativeDraw::AsyncContextQueue(f.context);
+        if (!r.queue || r.queue > 64) return;
+    } else {
+        if (f.mode != 3 || f.context != R<u64>(f.device+0x2d8)) return;
+        r.queue = Vkb::GraphicsQueue;
+    }
+    const auto role = [&](Role k, u64 v) {
+        r.roles[static_cast<u32>(k)] = v;
+        return Picture(v);
+    };
+    const u64 block = R<u64>(f.device+0x34b0);
+    if (!block) { r.refused = "missing_block"; return; }
+    const u64 bytes = R<u32>(block+0x180);
+    const u64 id = (1ull<<62) | R<u64>(block+0x10);
+    const auto target = role(Role::Target, R<u64>(f.post+0x1518));
+    r.refused = nullptr;
+    if (async) {
+        frame_passes::PostFacts a{.interval=scene.prior.epoch};
+        a.lit = role(Role::Lit, f.lit);
+        a.depth = role(Role::Depth, f.depth);
+        if (scene.prior.device == f.device && scene.prior.epoch+1 == scene.epoch) {
+            if (a.lit.storage == scene.prior.colour) a.lit.made = a.interval;
+            if (a.depth.storage == scene.prior.depth) a.depth.made = a.interval;
+        }
+        a.motion = role(Role::Motion, f.motion);
+        a.fog = role(Role::Fog, f.fog);
+        a.dofY = role(Role::DofY,R<u64>(f.post+0x1538));
+        a.dofX = role(Role::DofX,R<u64>(f.post+0x1560));
+        a.target = target;
+        a.block = id;
+        a.blockBytes = bytes;
+        r.async = TlgPostStages()->async(a,r.refused,0);
+        if (r.async) scene.target = target.storage;
+    } else {
+        frame_passes::FinishFacts b{.interval=scene.epoch,.picture=scene.prior.epoch};
+        b.colour = role(Role::Colour,f.lit);
+        b.bloom = role(Role::Bloom,R<u64>(f.post+0x180));
+        if (scene.aa && scene.aa == b.colour.storage) b.colour.made = b.interval;
+        if (scene.committed == (1u<<(Total-1))-1 && scene.bloom && scene.bloom == b.bloom.storage)
+            b.bloom.made = b.picture;
+        b.remap0 = role(Role::Remap0,f.remap0);
+        b.remap1 = role(Role::Remap1,f.remap1);
+        b.target = target;
+        b.block = id;
+        b.blockBytes = bytes;
+        if (scene.target != target.storage) r.refused = "target_replaced";
+        else r.finish = TlgPostStages()->finish(b,r.refused,0);
+        scene.aa = 0;
+    }
+}
+
+void Pyramid(const u64* inputs, u32 wide) {
+    auto& r = run;
+    if (!r.async || r.refused) return;
+    const auto p = r.in.post;
+    r.textures = {0, R<u64>(p+0x118), R<u64>(p+0x1e8), R<u64>(p+0x250), R<u64>(p+0x180), inputs[0], inputs[2], inputs[4]};
+    bloom::Facts f{};
+    for (u32 i=1;i<8;++i) {
+        const auto pic = Picture(r.textures[i]);
+        f.tex[i] = {pic.shape,pic.levels,pic.storage};
+    }
+    for (u32 i=0;i<2;++i) {
+        const u64 cb = R<u64>(p+0x2d0+i*0x20);
+        if (cb) f.brightBytes[i] = R<u32>(cb+0x180);
+    }
+    f.blurBytes.fill(f.brightBytes[0]);
+    r.pyramid = TlgPostStages()->pyramid(f,r.refused,0,{},wide!=0);
+    if (r.pyramid) scene.bloom = f.tex[static_cast<u32>(Tex::Y)].storage;
+}
+
+bool Dispatch(u32 step, u64 shader, u32 x, u32 y) {
+    Run& r = run;
+    auto& c = Counters();
+    if (step >= Total) return Fail("step_outside_table");
+    ++c.seen[step];
+    if (r.refused) return Fail(std::to_string(step)+"_"+r.refused);
+    if (step != r.next || (step < Total-1 ? !r.async : !r.finish)) {
+        r.refused = "step_order";
+        return Fail(r.refused);
+    }
+    ++r.next;
+    if (R<u64>(r.in.context + (r.queue ? 0x1d10 : 0x4670)) != shader) return Fail("shader_changed");
+    if (!Describe(r,step,shader,x,y)) return false;
+    const Vkb::QueueScope lane{r.queue};
+    NativeDraw::FlushPendingMaps();
+    if (Mode() == 1) {
+        if (!Issue(r,step,true)) return false;
+        ++c.issued[step];
+        scene.committed |= 1u<<step;
+        return true;
+    }
+    // Reference always wins in check mode. Sample one command per
+    // picture, rotating over all sites and alternating negative controls.
+    scene.committed |= 1u<<step;
+    if (scene.epoch % Total != step) return false;
+    r.probe = step;
+    static const bool controls = On("TLG_M4_POST_CONTROL");
+    r.spoil = controls && (scene.epoch / Total) % 2;
+    std::array<O::Target,4> targets{};
+    u32 count = 0;
+    for (auto& s : r.desc.slots) if (s.kind == 4)
+        targets[count++] = {.view_id=s.object.id, .label=step};
+    const O::Meta meta{.frame=DebugServer::PresentCount(),.view=0x150u+step,.seq=scene.epoch,
+                       .control=r.spoil,.queue=r.queue,.keep_reference=true};
+    const char* why = nullptr;
+    r.check = O::Begin(std::span(targets.data(),count),meta,why);
+    if (!r.check) return Fail(why ? why : "outcheck");
+    r.ref = {};
+    CP::SetReferenceSink(&r.ref, r.queue != Vkb::GraphicsQueue);
+    return false;
+}
+
+void AfterGame() {
+    auto& r = run;
+    if (!r.check) return;
+    CP::SetReferenceSink(nullptr);
+    auto* check = std::exchange(r.check,nullptr);
+    auto& c = Counters();
+    const auto step = r.probe;
+    const Vkb::QueueScope lane{r.queue};
+    O::Reference(check);
+    C8::DrawRecord ours;
+    if (r.ref.draws.size() != 1 || !CP::DescribeNative(r.desc,ours)) {
+        O::Abort(check,"reference_missing");
+        Fail("reference_missing");
+        return;
+    }
+    if (C8::SameContent(ours,r.ref.draws.front())) ++c.equal[step];
+    else ++c.different[step];
+    if (r.spoil) r.desc.x = r.desc.y = 1;
+    if (!Issue(r,step,false)) {
+        O::Abort(check,"post_failed");
+        return;
+    }
+    O::Finish(check);
+    ++c.checked[step];
+    if (r.spoil) ++c.spoiled[step];
+}
+
+nlohmann::json Report() {
+    auto& c = Counters();
+    std::scoped_lock lock(c.mutex);
+    nlohmann::json out{{"mode",Mode()},{"refused",c.refused}};
+    if (Mode() == 2) out["pictures"] = O::Report();
+    for (u32 i=0;i<Total;++i)
+        out["commands"].push_back({{"seen",c.seen[i].load()},{"issued",c.issued[i].load()},{"checked",c.checked[i].load()},
+            {"spoiled",c.spoiled[i].load()},{"discarded",c.discarded[i].load()},{"equal",c.equal[i].load()},{"different",c.different[i].load()}});
+    return out;
+}
+} // namespace Core::PostOwn

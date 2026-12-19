@@ -264,6 +264,8 @@
 // count * 16 or * 4), taken again while the ids are written, then the buffer is closed (virtual + 0xc8). At the hook r13 = the render device, rbx = the view;
 // after: r13 = the render device, rcx = rbx = the view.
 
+#include "native/post_live/own.h"
+#include "native/post_live/site.h"
 #include "native/native_intrin.h"
 #include "native/lighting_live/check.h"
 // the engine computes in plain float multiplies and adds (no fused multiply-add): keep ours the same, bit for bit
@@ -1702,6 +1704,7 @@ u64 PS4_SYSV_ABI GBufferFirst(GuestHooks::MidContext* c) {
     const u64 async_ctx = R<u64>(swapchain + 8ull * R<u32>(swapchain + 0x38) + 0x78);
     std::memset(reinterpret_cast<void*>(sp + 0x500), 0, 0x18);
     W<u64>(sp + 0xd8, async_ctx);
+    if (PostOwn::Mode()) PostOwn::BeginScene(rd,async_ctx,view);
     if ((R<u32>(sp + 0xb4) | R<u32>(sp + 0x9c)) == 0) {
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u32)>(Global(PostFilterDriver))(sp + 0x500, rd, async_ctx, view, 0, R<u32>(sp + 0x9c));
         s5_async_posts.fetch_add(1, std::memory_order_relaxed);
@@ -5711,6 +5714,8 @@ u64 PS4_SYSV_ABI PostFilters(GuestHooks::MidContext* c) {
     if (Core::GeometryCapture::GroupsOn())
         Core::GeometryCapture::Late(R<u64>(sp+0x3c0),"before23",R<u64>(sp+0x3b0),R<u32>(sp+0x9c),Core::GeometryCapture::Tap::None,true);
     W<u64>(rd + 0x2e0, R<u64>(R<u64>(R<u64>(sp + 0x3b0) + 0x20) + 0x48));
+    if (PostOwn::Mode() && !R<u32>(sp + 0x9c) && !R<u32>(sp + 0xb4))
+        PostOwn::Lit(rd, R<u64>(rd + 0x2e0), PostOwn::PublishedDepth(rd, [](u64 address) { return R<u64>(address); }));
     if (R<u32>(sp + 0x9c) != 0 && R<u32>(sp + 0xb4) == 0) {
         UnbindTargets(rd, 0);
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u32)>(Global(PostFilterDriver))(sp + 0x860, rd, R<u64>(rd + 0x2d8), R<u64>(sp + 0x3c0), 0,
@@ -6014,6 +6019,7 @@ u64 PS4_SYSV_ABI FinalAa(GuestHooks::MidContext* c) {
     c->r10 = view;
     c->r12 = e;
     c->r13 = rd;
+    if (PostOwn::Mode()) PostOwn::AntiAlias(rd,source,target,mode);
     s24_frames.fetch_add(1, std::memory_order_relaxed);
     return Global(0x01c69359);
 }

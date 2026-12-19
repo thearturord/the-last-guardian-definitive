@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Depth of field, Post 1 and Post 2 as commands over named resources: which program, how many groups, which resource in which of the game's
-// slots, which constant block and samplers, on which of the game's contexts. Pure: no engine, no device. Header only for now: the offline replay
-// (tests/m4/post_own/post_stage.cpp) takes its commands from here, so what it proves is this table. A live path would take the same table (as
-// native/fog_live/stage.h is shared by the fog's live path and its replay); that path is not written.
+// slots, which constant block and samplers, on which context. The library replay and live hook use the same commands.
 #pragma once
 #include <array>
 #include <cstdint>

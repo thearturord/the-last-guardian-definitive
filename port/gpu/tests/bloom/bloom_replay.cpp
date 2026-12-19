@@ -4,8 +4,7 @@
 //   1. the planner plans the stage from the interval's facts (shapes, levels, storage);
 //   2. each command of the table runs in the table's order with OUR 16-byte block (built from the table: the output level's size and the
 //      levels it samples), targets started as zeros, and every input pyramid holding only what the table says the program samples:
-//      that level is the one made earlier in this run (or, for a level the frame has not made, the recorded contents from before:
-//      published contents), and every other level is scrambled. Each level made is held against the game's, byte for byte;
+//      the level must come from this run. Missing levels are poisoned. Every other level is scrambled. Each level made is held against the game's, byte for byte;
 //   3. across the frame mark: the bloom made here is what the next interval's Post 2 read (levels 0..3), byte for byte.
 // Then, once (CORRUPT unset): which levels each program really samples, by scrambling one level of one input at a time with all else as
 // recorded, for the twelve dispatches of one interval and for every Post 2.
@@ -19,7 +18,7 @@
 #include <set>
 #include <string>
 #include "scene_replay/dispatch.h"
-#include "bloom/plan.h"
+#include "scene_replay/post_api.h"
 extern "C" { __thread void* runtime_fault_recover = nullptr; }
 namespace {
 using dataset::u32, dataset::u64, dataset::u8, dataset::json;
@@ -54,6 +53,7 @@ std::vector<u8> Block(const std::array<u32, 4>& words) {
 int main(int argc, char** argv) {
     if (argc < 2) return std::puts("bloom_replay DATASET"), 2;
     const u32 corrupt = std::getenv("CORRUPT") != nullptr ? static_cast<u32>(std::atoi(std::getenv("CORRUPT"))) : 0;
+    const auto& api = LoadPostStages();
     dataset::Set set;
     if (const std::string why = set.Open(argv[1]); !why.empty()) End(why);
     dataset::Content content;
@@ -93,7 +93,7 @@ int main(int argc, char** argv) {
         const auto picture = [&](const json& x, u32 mips) { return bloom::Facts::Picture{{x["size"][0], x["size"][1], x["format"], x["depth"]}, mips, x["texture"].get<u64>()}; };
         const json& bi = bright->whole.at("images");
         const auto tex = [&](bloom::Tex t) -> bloom::Facts::Picture& { return f.tex[static_cast<u32>(t)]; };
-        tex(bloom::Tex::Scene) = picture(bi[0], 1), tex(bloom::Tex::Params) = picture(bi[1], 1), tex(bloom::Tex::Input2) = picture(bi[2], 1);
+        tex(bloom::Tex::Input2) = picture(bi[0], 1), tex(bloom::Tex::Scene) = picture(bi[1], 1), tex(bloom::Tex::Params) = picture(bi[2], 1);
         // a pyramid's shape: its five-level views as the blurs and adds read them
         std::map<u64, json> pyramids;
         for (auto* d : list) for (const json& x : d->whole.at("images")) if (!x.at("written").get<bool>() && x.at("parts").size() > 1) pyramids.try_emplace(x.at("texture").get<u64>(), x);
@@ -106,7 +106,7 @@ int main(int argc, char** argv) {
         u32 k = 0;
         for (auto* d : list) if (d != bright && k < f.blurBytes.size()) f.blurBytes[k++] = d->bindings.at(0).bytes;
         const char* why = nullptr;
-        const auto plan = bloom::PlanBloom(f, why, corrupt);
+        const auto plan = api.pyramid(f, why, corrupt, {}, false);
         if (!plan) { Check(false, where + ": the planner plans no stage from the recording's facts: " + (why ? why : "?")); continue; }
         const auto storage = [&](bloom::Tex t) { return tex(t).storage; };
         std::map<std::pair<u64, u32>, std::vector<u8>> made; // (texture, level) -> what this run made
@@ -139,6 +139,13 @@ int main(int argc, char** argv) {
             json& images = d.whole["images"];
             std::map<u64, std::pair<bloom::Tex, u32>> outs; // the written view's texture -> (texture role, level)
             if (s.program == bloom::Bright) {
+                constexpr std::array<u32,3> slots{4,0,2};
+                const auto views = bloom::SlotsOf(s);
+                for (u32 i = 0; i < slots.size(); ++i) {
+                    const auto role = views.srv[slots[i]];
+                    Check(s.reads[i].first == role && images.at(i).at("texture") == storage(role),
+                          name + ": bright input assigned to the wrong game slot");
+                }
                 // four one-level views of one texture: each gets its own scratch name (the replay keeps one image per written texture)
                 u64 scratch = ~u64{0};
                 for (u32 i = 3; i < 7; ++i) {
@@ -160,7 +167,6 @@ int main(int argc, char** argv) {
                     }
                     // only the level the program samples, the rest scrambled
                     std::vector<u8> bytes = set.Bytes(dataset::Set::Of(x.at("before")));
-                    const std::vector<u8> recorded = bytes;
                     for (const json& p : x.at("parts")) Scramble(bytes, p.at(0).get<std::size_t>(), p.at(4).get<std::size_t>() * p.at(5).get<std::size_t>() * 4, 0x5eed0000u + r);
                     const auto [at, n] = LevelOf(x, level);
                     if (n == 0) { Check(false, name + ": the view has no level " + std::to_string(level)); break; }
@@ -168,9 +174,8 @@ int main(int argc, char** argv) {
                     if (m != made.end()) {
                         Check(m->second.size() == n, name + ": a level of the size made");
                         std::copy(m->second.begin(), m->second.end(), bytes.begin() + static_cast<std::ptrdiff_t>(at));
-                    } else { // (a level this frame has not made: its published contents, as recorded)
-                        std::copy(recorded.begin() + static_cast<std::ptrdiff_t>(at), recorded.begin() + static_cast<std::ptrdiff_t>(at + n), bytes.begin() + static_cast<std::ptrdiff_t>(at));
-                    }
+                    } else if (!corrupt) End("missing level from an earlier bloom dispatch");
+                    // Spoiled chains keep the scrambled bytes. Never repair with the game's output.
                     change.textures[want] = std::move(bytes);
                 }
             }
@@ -211,6 +216,13 @@ int main(int argc, char** argv) {
             const auto [at, n] = LevelOf(*view, m);
             const bool same = n == bytes.size() && std::equal(bytes.begin(), bytes.end(), read.begin() + static_cast<std::ptrdiff_t>(at));
             Picture(same, "frame " + std::to_string(frame + 1) + ": Post 2 read bloom mip " + std::to_string(m) + (same ? "" : " other than the bloom made in frame " + std::to_string(frame)));
+        }
+        if (const char* path = std::getenv("TLG_TEST_BLOOM_DIR")) {
+            const auto& base = levels_made.at(0);
+            std::ofstream file(std::string(path) + "/" + std::to_string(frame), std::ios::binary);
+            file.write(reinterpret_cast<const char*>(base.data()), base.size());
+            file.close();
+            if (!file) End("cannot carry bloom to Post 2");
         }
         ++carried;
     }
@@ -257,8 +269,15 @@ int main(int argc, char** argv) {
             else expected = " input 0: {" + std::to_string(out_mip) + "}";
             Check(text == expected, "the levels sampled by " + label + " (" + text + ") are the table's (" + expected + ")");
         }
-        for (const auto& [frame, d] : posts) matrix += "Post 2 frame " + std::to_string(frame) + ":" + sampled(*d) + "\n";
+        for (const auto& [frame, d] : posts) {
+            const auto result = sampled(*d);
+            Check(result == " input 2: {0}", "Post 2 must be sensitive to bloom level zero alone");
+            matrix += "Post 2 frame " + std::to_string(frame) + ":" + result + "\n";
+        }
     }
+#ifdef TLG_POST_LIBRARY
+    if (!corrupt) Check(ran == 72 && carried == 5 && levels == 90 && posts.size() == 6, "incomplete bloom replay");
+#endif
     Check(content.d.validation == 0, "no message of the validation layer");
     std::printf("%s", matrix.c_str());
     std::printf("%s the bloom stage of native/bloom/plan.h over a dataset: %zu intervals, %u dispatches run in the table's order with our blocks (%u the game's bytes; "

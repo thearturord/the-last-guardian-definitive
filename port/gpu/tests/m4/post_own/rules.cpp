@@ -185,7 +185,11 @@ int main() {
         };
         refusedI({.target = false}, post_detail::Target, "T made fresh by Post 2 (AA reads it first)");
         refusedI({.bloom = false}, post_detail::Bloom, "the bloom made fresh by this interval's chain (Post 2 reads it first)");
-        refusedI({.bloomMips = 4}, post_detail::Bloom, "a bloom with only the four levels the chain writes published (Post 2 reads five)");
+        refusedI({.bloomMips = 0}, post_detail::Bloom, "missing bloom mip zero");
+        Check(PlanPostInterval(CaveAsync(2), CaveFinish(2), why, {}, {.bloomMips = 1}).has_value(),
+              "Post 2 only needs mip zero published");
+        Check(b && b->pass.uses.at(2).part.mip_end == 1 &&
+              interval->passes[IntervalPost2].uses.at(2).part.mip_end == 1, "both declarations read only mip zero");
         auto wrong = CaveFinish(2);
         wrong.target.storage = 40000;
         const char* text = nullptr;

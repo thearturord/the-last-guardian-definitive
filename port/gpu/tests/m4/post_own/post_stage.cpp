@@ -24,7 +24,10 @@
 #include <optional>
 #include <string>
 #include "dispatch.h"
-#include "post_live/stage.h"
+#include "post_api.h"
+#ifdef TLG_POST_LIBRARY
+extern "C" { __thread void* runtime_fault_recover = nullptr; }
+#endif
 #include "render_gpu/plan_barriers.h"
 
 namespace {
@@ -66,6 +69,7 @@ std::string InputPiece(const json& late, const char* step, u64 texture) {
 int main(int argc, char** argv) {
     if (argc < 2) return std::puts("post_stage DATASET"), 2;
     const u32 corrupt = std::getenv("CORRUPT") != nullptr ? static_cast<u32>(std::atoi(std::getenv("CORRUPT"))) : 0;
+    const auto& api = LoadPostStages();
     dataset::Set set;
     if (const std::string why = set.Open(argv[1]); !why.empty()) End(why);
     if (!set.about.value("post_capture", false)) End("the recording was made without TLG_SCENE_CAPTURE_POST=1: no post verdict");
@@ -222,9 +226,9 @@ int main(int argc, char** argv) {
 
         // ---- the planner, the table and its refusals
         const char* why = nullptr;
-        const auto sa = PO::AsyncStageFor(a, why, corrupt & 7);
+        const auto sa = api.async(a, why, corrupt & 7);
         if (!sa) { Check(false, where + ": the async half plans nothing: " + std::string(why ? why : "?")); continue; }
-        const auto sb = PO::FinishStageFor(b, why, corrupt & 8);
+        const auto sb = api.finish(b, why, corrupt & 8);
         if (!sb && before) Check(false, where + ": Post 2 plans nothing: " + std::string(why ? why : "?"));
         if (!sb && !before) Check(why && std::string(why) == (frame == 0 ? "not_the_next_interval" : "bloom_not_of_the_picture"), where + ": Post 2 after no recorded interval is refused for its unproven bloom");
         if (sb && !before) Check(false, where + ": Post 2 planned without a recorded producer of its bloom");
@@ -233,7 +237,7 @@ int main(int argc, char** argv) {
                 PostFacts g = a;
                 change(g);
                 const char* text = nullptr;
-                const bool ok = !PO::AsyncStageFor(g, text) && text && std::string{text} == expected;
+                const bool ok = !api.async(g, text, 0) && text && std::string{text} == expected;
                 Check(ok, where + ": async refuses " + expected + ", says " + (text ? text : "nothing")), refusals += ok;
             };
             refusedA([&](PostFacts& g) { g.lit.made = frame - 1; }, "lit_not_this_interval");
@@ -247,7 +251,7 @@ int main(int argc, char** argv) {
                     FinishFacts g = b;
                     change(g);
                     const char* text = nullptr;
-                    const bool ok = !PO::FinishStageFor(g, text) && text && std::string{text} == expected;
+                    const bool ok = !api.finish(g, text, 0) && text && std::string{text} == expected;
                     Check(ok, where + ": Post 2 refuses " + expected + ", says " + (text ? text : "nothing")), refusals += ok;
                 };
                 refusedB([&](FinishFacts& g) { g.bloom.made = frame; }, "bloom_not_of_the_picture");
@@ -259,7 +263,7 @@ int main(int argc, char** argv) {
         // ---- the interval declaration, with what the interval before left
         if (sb && corrupt == 0) {
             const bool chained = lastInterval && lastIntervalFrame + 1 == frame;
-            const auto plan = frame_passes::PlanPostInterval(a, b, why, chained ? lastInterval->after : render::Carried{});
+            const auto plan = api.interval(a, b, why, chained ? lastInterval->after : render::Carried{}, {});
             Check(plan.has_value(), where + ": the interval plans: " + std::string(why ? why : ""));
             if (plan) {
                 ++intervalPlans;
@@ -327,7 +331,18 @@ int main(int argc, char** argv) {
         if (asyncOk) ++asyncRun, post1Made[frame] = made[a.target.storage];
         // Post 2
         if (sb) {
-            const auto out = run(sb->command, *p2, nullptr, &b, {}, nullptr);
+            std::map<u64, std::vector<u8>> supplied;
+            if (const char* path = std::getenv("TLG_TEST_BLOOM_DIR")) {
+                // Consume only the previous chain's output. Poison all other levels.
+                auto& bytes = supplied[b.bloom.storage];
+                bytes.resize(bytesOf(i2[2], "before").size(), 0xad);
+                const auto& mip = i2[2].at("parts").at(0);
+                const auto n = mip[4].get<u64>() * mip[5].get<u64>() * 4;
+                if (mip[0] != 0 || !n || n > bytes.size()) End("unexpected bloom level size");
+                std::ifstream file(std::string(path) + "/" + std::to_string(b.picture), std::ios::binary);
+                if (!file.read(reinterpret_cast<char*>(bytes.data()), n) || file.peek() != EOF) End("missing or wrong-size bloom output");
+            }
+            const auto out = run(sb->command, *p2, nullptr, &b, supplied, nullptr);
             if (out) {
                 const auto& t = out->left.at(b.target.storage);
                 if (held("post 2", *p2, t) == 0) ++finishRun;
@@ -419,6 +434,10 @@ int main(int argc, char** argv) {
             ++batches;
         }
     }
+#ifdef TLG_POST_LIBRARY
+    if (!corrupt) Check(std::getenv("TLG_TEST_BLOOM_DIR") && asyncRun == 6 && finishRun == 5 && intervalPlans == 5 && links == 10 &&
+                        omittedDetected == 2, "incomplete connected post replay");
+#endif
     Check(content.d.validation == 0, "no message of the validation layer");
     for (const auto& r : report) std::printf("  %s\n", r.c_str());
     std::printf("fifth bloom level: the same in %u of %zu intervals, all zero in %u\n", mip4Same, intervals.size(), mip4Zero);

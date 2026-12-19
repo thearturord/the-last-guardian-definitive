@@ -16,9 +16,9 @@ bloom::Facts Cave() {
     bloom::Facts f;
     const auto set = [&](Tex t, bloom::Image s, bloom::u32 mips, bloom::u64 storage) { f.tex[static_cast<bloom::u32>(t)] = {s, mips, storage}; };
     for (auto [t, s] : {std::pair{Tex::B, 31095ull}, {Tex::X, 31112ull}, {Tex::A, 31120ull}, {Tex::Y, 31104ull}}) set(t, {160, 90, 122}, 5, s);
-    set(Tex::Scene, {320, 180, 122}, 1, 31190);
-    set(Tex::Params, {320, 180, 122}, 1, 31027);
-    set(Tex::Input2, {320, 180, 37}, 1, 31024);
+    set(Tex::Input2, {320, 180, 122}, 1, 31190);
+    set(Tex::Scene, {320, 180, 122}, 1, 31027);
+    set(Tex::Params, {320, 180, 37}, 1, 31024);
     f.brightBytes = {16, 16};
     f.blurBytes.fill(16);
     return f;
@@ -48,7 +48,7 @@ int main() {
     Expect(refused([&](Facts& f) { at(f, Tex::X).mips = 3; }, "pyramid_levels"), "a pyramid with three levels");
     Expect(refused([&](Facts& f) { at(f, Tex::A).shape.format = 97; }, "pyramid_shape"), "another format");
     Expect(refused([&](Facts& f) { at(f, Tex::Scene).shape.width = 640; }, "scene_shape"), "another scene size");
-    Expect(refused([&](Facts& f) { at(f, Tex::Input2).shape.format = 122; }, "input_shape"), "another input format");
+    Expect(refused([&](Facts& f) { at(f, Tex::Params).shape.format = 122; }, "input_shape"), "another input format");
     Expect(refused([&](Facts& f) { f.blurBytes[4] = 32; }, "block_size"), "another block size");
     Expect(refused([&](Facts& f) { at(f, Tex::A).storage = at(f, Tex::X).storage; }, "targets_share_storage"), "two pyramids in one texture");
     Expect(refused([&](Facts& f) { at(f, Tex::Scene).storage = at(f, Tex::Y).storage; }, "target_is_an_input"), "the bloom as the scene");
@@ -80,7 +80,7 @@ int main() {
         ResourceTable table({1, 2, 1});
         table.Set({y, 1, 1, std::make_shared<Backing>(Backing{31104, 0, 160 * 90 * 8, 1}), Readiness::Ready, 0, true, Provenance::Fixture, Owner::Borrowed, 160, 90,
                    122, 5, 1});
-        const std::vector<PassDecl> next{{"post 2", {{.resource = y, .stage = Stage::Compute, .part = {.mip = 0, .mip_end = 4, .layer = 0, .layer_end = 1}}}}};
+        const std::vector<PassDecl> next{{"post 2", {{.resource = y, .stage = Stage::Compute, .part = {.mip = 0, .mip_end = 1, .layer = 0, .layer_end = 1}}}}};
         const auto p = PlanFrame(next, table, {}, plan->after);
         Expect(ok(p), "the next frame's Post 2 plans on the carried bloom");
         if (ok(p)) Expect(!std::get<FramePlan>(p).steps.at(0).before.empty(), "and waits for the bloom's writes of the frame before (a barrier on Y)");
@@ -93,8 +93,11 @@ int main() {
         Expect(blur.srv[0] == Tex::X && blur.uav == Tex::Y && blur.uav_mip == 3, "the first vertical blur's slots");
         Expect(refused([](Facts&) {}, "") == false && !PlanBloom(Cave(), why, 0, {}, true) && std::string_view{why} == "five_levels", "the five-level variant is refused");
     }
-    // faults stay planned (they are wrong contents, not wrong declarations): the offline case has to catch them at the picture
+    Expect(refused([&](Facts& f) { at(f, Tex::Y).mips = 4; }, "pyramid_levels"), "short sampling view");
+    Expect(refused([&](Facts& f) { at(f, Tex::Scene).mips = 2; }, "scene_shape"), "scene view over two levels");
+    Expect(refused([&](Facts& f) { std::swap(at(f, Tex::Params), at(f, Tex::Input2)); }, "input_shape"), "transposed input slots");
+    // Inject after planning so a wrong command reaches the picture check.
     for (u32 fault : {Fault::AddSameLevel, Fault::SkipBlurY2, Fault::BlurYFromAdd}) Expect(PlanBloom(Cave(), why, fault).has_value(), "a fault still plans");
-    std::printf("%s bloom planner: the cave's twelve dispatches, 9 refusals, the game's slots, single-level declarations, the bloom carried into the next frame\n", failed ? "FAIL" : "PASS");
+    std::printf("%s bloom planner: the cave's twelve dispatches, 11 refusals, the game's slots, single-level declarations, the bloom carried into the next frame\n", failed ? "FAIL" : "PASS");
     return failed ? 1 : 0;
 }

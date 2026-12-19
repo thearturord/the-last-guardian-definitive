@@ -71,6 +71,15 @@ def compute(skin=False):
 
 
 def sample(endpoint):
+    if endpoint == 'post':
+        stats = (get('stats') or {}).get('vkb', {}).get('compute', {})
+        report = stats.get('m4_post')
+        if report and report['mode'] == 2:
+            pictures = report.get('pictures') or stats.get('m4_fog', {}).get('check', {}).get('pictures')
+            if not pictures:
+                pictures = (get('c8') or {}).get('outcheck')
+            report['pictures'] = pictures
+        return report
     if endpoint == 'ao_fog':
         compute_stats = (get('stats') or {}).get('vkb', {}).get('compute', {})
         if not all(name in compute_stats for name in ('m4_ao', 'm4_fog')):
@@ -160,6 +169,6 @@ if __name__ == '__main__':
     parser.add_argument('out',type=Path)
     parser.add_argument('lib',type=Path)
     parser.add_argument('seconds',type=int)
-    parser.add_argument('--endpoint',choices=('m4_s21','m4_skin','ao_fog'),default='m4_s21')
+    parser.add_argument('--endpoint',choices=('m4_s21','m4_skin','ao_fog','post'),default='m4_s21')
     args=parser.parse_args()
     record(args.out,args.lib.resolve(),args.seconds,args.endpoint)
