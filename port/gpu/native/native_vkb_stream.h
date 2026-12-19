@@ -481,6 +481,9 @@ void GuestSectionEntered(u32 s);
 [[nodiscard]] bool StageBegin();
 [[nodiscard]] bool Staging();
 [[nodiscard]] u32 StagedJobs();
+/// True for a private, unsplit stage containing exactly one dispatch on this game queue.
+/// A pending upload or copy is not evidence that the dispatch survived resolution.
+[[nodiscard]] bool StagedDispatch(u32 queue);
 struct StageResult {
     u32 jobs{};
     bool split{};   ///< a placeholder bypassed the stage (the commit is not one position)

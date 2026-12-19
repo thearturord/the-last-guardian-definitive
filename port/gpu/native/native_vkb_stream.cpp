@@ -5014,6 +5014,16 @@ bool Staging() {
 u32 StagedJobs() {
     return static_cast<u32>(t_stage.jobs.size());
 }
+bool StagedDispatch(u32 queue) {
+    if (!t_stage.active || t_stage.split || queue == 0 || queue > 64) return false;
+    bool found = false;
+    for (const auto& job : t_stage.jobs) {
+        if (job->work != Work::Dispatch) continue;
+        if (found || job->queue != queue || job->mark != 0 || !job->locked) return false;
+        found = true;
+    }
+    return found;
+}
 StageResult StageCommit() {
     StageResult r{};
     if (!t_stage.active) {

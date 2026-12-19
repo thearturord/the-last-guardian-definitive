@@ -5,6 +5,7 @@
 #include "frame_passes/particles.h"
 #include "frame_passes/hdr.h"
 #include "frame_passes/occlusion.h"
+#include "frame_passes/fog.h"
 #include <iostream>
 #include <string_view>
 
@@ -358,6 +359,57 @@ int main() {
         auto shared=facts();
         shared.lighting[0]=shared.lighting[1];
         if(!PlanOcclusion(shared,why))return 1;
+    }
+    {   // the fog as one stage (frame_passes/fog.h): the cave's shapes plan; each deliberately broken version is refused for its reason
+        using namespace frame_passes;
+        const auto facts=[]{
+            FogFacts f;
+            for(unsigned k=0;k<4;k++)f.shadows[k]={{2048,2048,126},100+k};
+            f.shafts={FogFacts::Picture{{8,8,44},200},{{8,8,44},200},{{8,8,44},200},{{512,512,139},201}}; // (three slots, one texture)
+            f.history={{128,72,97,128},300};
+            f.volume={{128,72,97,128},301};
+            f.depth={{320,180,130},400};
+            f.raster={{160,90,122},500};
+            f.aberrated={{160,90,122},501};
+            f.viewBytes=688,f.lightBytes=192,f.postBytes=608,f.constantBytes=16,f.spotBytes=1472,f.goboBytes=94208;
+            f.spots=600,f.gobos=601,f.shadowed=true;
+            return f;
+        };
+        const char* why=nullptr;
+        const auto plan=PlanFog(facts(),why);
+        if(!plan || plan->stage.compute[0].groups!=std::array<u32,3>{16,9,1} || plan->stage.compute[1].groups!=std::array<u32,3>{20,12,1} ||
+           plan->stage.compute[2].groups!=std::array<u32,3>{20,12,1})return 1;
+        // the products are written whole; the history is read, never written
+        const auto writes=[&](unsigned pass){unsigned n=0;for(const auto& u:plan->stage.passes[pass].uses)n+=u.write?1:0;return n;};
+        if(writes(0)!=1 || writes(1)!=1 || writes(2)!=1)return 1;
+        const auto refused=[&](auto change,std::string_view expected){
+            auto f=facts();
+            change(f);
+            const char* text=nullptr;
+            return !PlanFog(f,text) && text && std::string_view{text}==expected;
+        };
+        // which slot holds the large shaft texture is the scene's: any slot plans; two large ones are not the census's shape
+        auto moved=facts();
+        std::swap(moved.shafts[0],moved.shafts[3]);
+        if(!PlanFog(moved,why))return 1;
+        // four default shaft textures (no projector light in the frame: seen live) plan too; a shaft of another shape does not
+        auto plain=facts();
+        plain.shafts[3]=plain.shafts[0];
+        if(!PlanFog(plain,why))return 1;
+        if(!refused([](FogFacts& f){f.shafts[1].shape={256,256,139};},"shape_without_a_rule"))return 1;
+        if(!refused([](FogFacts& f){f.shadowed=false;},"not_shadowed") ||
+           !refused([](FogFacts& f){f.followers=false;},"pixel_branch") ||
+           !refused([](FogFacts& f){f.lightBytes=208;},"block_size") ||
+           !refused([](FogFacts& f){f.volume.shape.depth=64;},"volume_shape") ||
+           !refused([](FogFacts& f){f.history.shape.format=96;},"volume_shape") ||
+           !refused([](FogFacts& f){f.raster.shape.height=96;},"picture_shape") ||
+           !refused([](FogFacts& f){f.depth.shape={640,360,130};},"depth_shape") ||
+           !refused([](FogFacts& f){f.shadows[1].shape={1024,1024,126};},"shape_without_a_rule") ||
+           !refused([](FogFacts& f){f.history.storage=f.volume.storage;},"history_is_the_volume") ||
+           !refused([](FogFacts& f){f.volume.storage=f.shafts[3].storage;},"target_is_an_input") ||
+           !refused([](FogFacts& f){f.aberrated.storage=f.history.storage;},"target_is_an_input") ||
+           !refused([](FogFacts& f){f.raster.storage=f.volume.storage;},"targets_share_storage") ||
+           !refused([](FogFacts& f){f.gobos=0;},"storage_unknown"))return 1;
     }
     {   // the census of shapes: one line a shape, counted; a shape or a program beyond the caps is counted and not kept
         using namespace frame_passes;

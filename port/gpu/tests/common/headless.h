@@ -31,17 +31,27 @@ struct Device {
     vk::CommandPool pool;
     VmaAllocator vma{};
     int validation{}; ///< messages so far
+    bool expectReadAfterWrite{}; ///< record-only negative control
+    int readAfterWrite{};
 
-    void Open(Pick pick, bool validate, Programs programs = Programs::Ours) {
+    void Open(Pick pick, bool validate, Programs programs = Programs::Ours, bool shaderHazards = false) {
         static vk::detail::DynamicLoader loader;
         VULKAN_HPP_DEFAULT_DISPATCHER.init(loader.getProcAddress<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr"));
         const vk::ApplicationInfo app{.apiVersion = VK_API_VERSION_1_3};
         const char* layer = "VK_LAYER_KHRONOS_validation";
-        const char* debug = "VK_EXT_debug_utils";
+        const char* extensions[] = {"VK_EXT_debug_utils", "VK_EXT_layer_settings"};
+        // Same opt-in shader access checks as tests/render_core/referee/khronos.cpp.
+        const VkBool32 yes = VK_TRUE;
+        const vk::LayerSettingEXT settings[] = {
+            {layer, "validate_sync", vk::LayerSettingTypeEXT::eBool32, 1, &yes},
+            {layer, "syncval_shader_accesses_heuristic", vk::LayerSettingTypeEXT::eBool32, 1, &yes},
+            {layer, "syncval_full_validation", vk::LayerSettingTypeEXT::eBool32, 1, &yes}};
+        const vk::LayerSettingsCreateInfoEXT full{.settingCount = 3, .pSettings = settings};
         const std::array<vk::ValidationFeatureEnableEXT, 1> sync{vk::ValidationFeatureEnableEXT::eSynchronizationValidation};
         const vk::ValidationFeaturesEXT more{.enabledValidationFeatureCount = 1, .pEnabledValidationFeatures = sync.data()};
         const std::uint32_t n = validate ? 1 : 0;
-        instance = Vk(vk::createInstance({.pNext = validate ? &more : nullptr, .pApplicationInfo = &app, .enabledLayerCount = n, .ppEnabledLayerNames = &layer, .enabledExtensionCount = n, .ppEnabledExtensionNames = &debug}));
+        const void* options = shaderHazards ? static_cast<const void*>(&full) : &more;
+        instance = Vk(vk::createInstance({.pNext = validate ? options : nullptr, .pApplicationInfo = &app, .enabledLayerCount = n, .ppEnabledLayerNames = &layer, .enabledExtensionCount = shaderHazards ? 2*n : n, .ppEnabledExtensionNames = extensions}));
         VULKAN_HPP_DEFAULT_DISPATCHER.init(instance);
         if (validate) {
             (void)Vk(instance.createDebugUtilsMessengerEXT({.messageSeverity = vk::DebugUtilsMessageSeverityFlagBitsEXT::eError | vk::DebugUtilsMessageSeverityFlagBitsEXT::eWarning,
@@ -126,7 +136,12 @@ struct Device {
 
 private:
     static VKAPI_ATTR vk::Bool32 VKAPI_CALL OnMessage(vk::DebugUtilsMessageSeverityFlagBitsEXT, vk::DebugUtilsMessageTypeFlagsEXT, const vk::DebugUtilsMessengerCallbackDataEXT* d, void* self) {
-        if (++static_cast<Device*>(self)->validation <= 5) std::printf("validation: %.700s\n", d->pMessage);
+        auto& device = *static_cast<Device*>(self);
+        if (device.expectReadAfterWrite && d->pMessageIdName && std::strstr(d->pMessageIdName, "SYNC-HAZARD-READ-AFTER-WRITE")) {
+            ++device.readAfterWrite;
+            return VK_FALSE;
+        }
+        if (++device.validation <= 5) std::printf("validation: %.700s\n", d->pMessage);
         return VK_FALSE;
     }
 };

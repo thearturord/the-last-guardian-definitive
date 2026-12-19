@@ -115,6 +115,7 @@ std::atomic<u64> c_light_fills{0}, c_light_fill_ns{0};
 std::atomic<bool> wide_cull2_on{[] { const char* e = std::getenv("TLG_VKB_WIDE_CULL2"); return e != nullptr && e[0] == '1'; }()};
 std::atomic<bool> m4_facing_on{true}; ///< (only where TLG_M4_FACING=1 built the pipeline)
 std::atomic<bool> m4_ao_on{true};     ///< (only with TLG_M4_AO=1: the occlusion stage ours or the game's)
+std::atomic<bool> m4_fog_on{true};    ///< (only with TLG_M4_FOG=1: the fog stage ours or the game's)
 std::atomic<u32> xshots_extra{0}, xshots_real{0}, xshots_total{0};
 std::atomic<bool> gbuf_half{false};
 std::atomic<bool> gskip{false};
@@ -759,6 +760,9 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     }
     if (const auto it = p.find("m4_ao"); it != p.end()) {
         m4_ao_on.store(it->second == "1", std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("m4_fog"); it != p.end()) {
+        m4_fog_on.store(it->second == "1", std::memory_order_relaxed);
     }
     if (const auto it = p.find("m4_facing"); it != p.end()) {
         m4_facing_on.store(it->second == "1", std::memory_order_relaxed);
@@ -1470,6 +1474,9 @@ bool M4Facing() {
 }
 bool M4Ao() {
     return m4_ao_on.load(std::memory_order_relaxed);
+}
+bool M4Fog() {
+    return m4_fog_on.load(std::memory_order_relaxed);
 }
 
 bool OwnCensusOn() {

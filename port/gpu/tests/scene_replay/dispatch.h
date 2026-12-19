@@ -35,7 +35,15 @@ public:
         replacement_ = std::move(program);
         words_ = words;
     }
-    Outcome Run(const Dispatch& d, const Change& change = {}) {
+    // Optionally keep the same bindings for a second, uninterrupted chain. The
+    // initial replay still supplies independent readbacks. The chain reads
+    // prior products directly by storage, never from their host copies.
+    struct Chain {
+        std::map<u64, vk::Image> products;
+        std::vector<std::function<void(vk::CommandBuffer)>> commands;
+        std::vector<std::vector<std::pair<vk::Image, bool>>> accesses;
+    };
+    Outcome Run(const Dispatch& d, const Change& change = {}, Chain* chain = nullptr) {
         Outcome o;
         const json& w = d.whole;
         if (const std::string m = w["missing"]; !m.empty()) return o.refused = "the capture lacks: " + m, o;
@@ -85,12 +93,27 @@ public:
             if (t != targets.end() && i["view"] != (*t->second)["view"]) return o.refused = "a written texture is read through another view", o;
         }
         std::vector<vk::DescriptorImageInfo> infos;
+        std::vector<std::pair<vk::Image, bool>> accesses;
+        std::map<size_t, vk::ImageView> linked;
         for (std::size_t i = 0; i < images.size(); ++i) {
             const json& x = images[i];
             const bool target = targets.contains(x["texture"]);
             const Picture* q = Image(x, target, (target && change.blank_targets) || change.image == static_cast<int>(i), target, change.textures.contains(x["texture"]) ? &change.textures.at(x["texture"]) : nullptr);
             if (q == nullptr) return o.refused = "image " + std::to_string(i) + " could not be made", o;
             infos.push_back({{}, q->View(c_.d.device, x), vk::ImageLayout::eGeneral});
+            if (chain) {
+                const u64 id = x["texture"];
+                if (target) {
+                    if (!chain->products.emplace(id, q->image).second) return o.refused = "duplicate chain writer", o;
+                } else if (chain->products.contains(id)) {
+                    auto key = x;
+                    key["written"] = true;
+                    const auto prev = targets_.find(Key(key));
+                    if (prev == targets_.end() || prev->second.image != chain->products.at(id)) return o.refused = "chain view mismatch", o;
+                    linked[i] = prev->second.View(c_.d.device, x);
+                }
+                accesses.emplace_back(linked.contains(i) ? chain->products.at(id) : q->image, target);
+            }
         }
         for (const json& s : w["samplers"]) infos.push_back({Sampler(s), {}, vk::ImageLayout::eUndefined});
         // the dispatch
@@ -102,6 +125,26 @@ public:
         for (std::size_t i = 0; i < infos.size(); ++i) {
             const auto type = i >= images.size() ? vk::DescriptorType::eSampler : images[i]["written"].get<bool>() ? vk::DescriptorType::eStorageImage : vk::DescriptorType::eSampledImage;
             writes.push_back({.dstBinding = at++, .descriptorCount = 1, .descriptorType = type, .pImageInfo = &infos[i]});
+        }
+        if (chain) {
+            if (change.omit || std::any_of(written.begin(), written.end(), [](const auto& b) { return bool(b); }))
+                return o.refused = "chain requires persistent read-only buffers", o;
+            auto bound = infos;
+            for (auto [i, view] : linked) bound[i].imageView = view;
+            chain->accesses.push_back(std::move(accesses));
+            chain->commands.emplace_back([p, buffers, bound, writes, push, groups = d.groups](vk::CommandBuffer cb) {
+                auto bindings = writes;
+                for (auto& b : bindings) {
+                    b.pBufferInfo = nullptr;
+                    b.pImageInfo = nullptr;
+                    if (b.dstBinding < buffers.size()) b.pBufferInfo = &buffers[b.dstBinding];
+                    else b.pImageInfo = &bound[b.dstBinding - buffers.size()];
+                }
+                cb.bindPipeline(vk::PipelineBindPoint::eCompute, p->pipeline);
+                cb.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, p->layout, 0, bindings);
+                cb.pushConstants(p->layout, vk::ShaderStageFlagBits::eCompute, 0, static_cast<u32>(push.size()), push.data());
+                cb.dispatch(groups[0], groups[1], groups[2]);
+            });
         }
         u64 room = 64;
         for (const auto& [texture, x] : targets) room += (Bytes(*x) + 63) & ~u64{63};

@@ -18,18 +18,24 @@ if [[ "$case" == lighting_live ]]; then
     done
 elif [[ "$case" == occlusion_live ]]; then
     sources=("-Wl,--version-script=$here/occlusion.map" "$here/$case.cpp")
+elif [[ "$case" == fog_live ]]; then
+    sources=("-Wl,--version-script=$here/fog.map" "$here/$case.cpp")
 elif [[ "$case" == registry ]]; then
     sources=("$gpu/tests/lighting/registry.cpp" "$gpu/native/render_core/flights.cpp")
 fi
 clang -Druntime_fault_recover=not_this_one -c "$stubs" -o "$out/stubs.o"
 flags() { grep -A8 'shadow_live/own.cpp.o:' "$gpu/../out/gpu/build.ninja" | sed -n "s/^  $1 = //p" | head -1 | sed 's/\$ / /g'; } # (the library's own, so that its classes are laid out the same)
 # shellcheck disable=SC2294
+if [[ "$case" == fog_live ]]; then
+    eval "clang++ -std=gnu++23 -O1 -w -fPIC -shared -ffp-contract=off -fms-extensions $(flags DEFINES | sed 's/-Dtlggpu_EXPORTS//') -DVIEW_KIND=${KIND:-$((kind - 1))} -DCOLOUR_KIND=$((colour_kind - 1)) -I\"$gpu/tests\" $(flags INCLUDES)" \
+        '"$here/fog_issue.cpp" -o "$out/fog_issue.so"'
+fi
 eval "clang++ -std=gnu++23 -O1 -w -fPIE -pie -ffp-contract=off -fms-extensions $(flags DEFINES | sed 's/-Dtlggpu_EXPORTS//') -DVIEW_KIND=${KIND:-$((kind - 1))} -DCOLOUR_KIND=$((colour_kind - 1)) -I\"$gpu/tests\" $(flags INCLUDES)" \
     '"${sources[@]}" "$gpu"/native/scene_replay/{pieces,memory}.cpp "$gpu"/native/render_core/image_diff.cpp "$gpu"/native/render_gpu/host_buffer.cpp "$gpu/shadps4/video_core/renderer_vulkan/vk_common.cpp" "$out/stubs.o" -lzstd -lfmt -lminiz -ldl -rdynamic -o "$bin"'
 fi
 export VK_LOADER_LAYERS_DISABLE='~implicit~'
 # the replay's word on the same frames, made anew (it fails by itself where it cannot explain a picture)
-if [[ "$case" == registry || "$case" == lighting_live || "$case" == occlusion_live || -n "${CORRUPT:-}" ]]; then :
+if [[ "$case" == registry || "$case" == lighting_live || "$case" == occlusion_live || "$case" == fog_live || -n "${CORRUPT:-}" ]]; then :
 elif [ "$case" = gbuffer_live ]; then
     rm -f "$out/verdictsg.txt"; bash "$here/gbuffer.sh" "$1" --verdicts "$out/verdictsg.txt" > "$out/verdictsg.log" 2>&1 || { echo "FAIL the replay of the G-buffer: $(tail -1 "$out/verdictsg.log")"; exit 1; }
 else
@@ -47,6 +53,11 @@ if [[ "$case" == lighting_live ]]; then
 fi
 if [[ "$case" == occlusion_live ]]; then # (the stage is asked of the library: the program must not carry one of its own under the library's names)
     if nm -D "$bin" | grep -Eq ' [TW] _Z(N4Core12OcclusionOwn|.*12frame_passes)'; then echo "FAIL executable interposes the occlusion stage"; exit 1; fi
+    GLIBC_TUNABLES=glibc.rtld.optional_static_tls=4000000 TLG_USER_DIR="$user" timeout 400 "$bin" "$lib" "$1"
+    exit
+fi
+if [[ "$case" == fog_live ]]; then # (the same for the fog stage)
+    if nm -D "$bin" | grep -Eq ' [TW] _Z(N4Core6FogOwn|.*12frame_passes)'; then echo "FAIL executable interposes the fog stage"; exit 1; fi
     GLIBC_TUNABLES=glibc.rtld.optional_static_tls=4000000 TLG_USER_DIR="$user" timeout 400 "$bin" "$lib" "$1"
     exit
 fi

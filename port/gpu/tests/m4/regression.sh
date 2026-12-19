@@ -20,7 +20,7 @@ set -uo pipefail
 cd "$(dirname "$0")/../.."
 lib="${M4_LIBRARY:-../out/gpu-shadow/libtlggpu.so}"; fixtures="${FIXTURES:-../../../../testdata/scene-replay}"
 logs="${LOGS:-../../../../testdata/graph-boundaries}"; tag="${TAG:-m4-regression}"; jobs="${JOBS:-4}"
-[ "$#" -gt 0 ] || set -- m4groups4 m4groups5 m4live1:live m4live2:live:facing m4live3:live:facing m4live5:live:facing m4ao1:live:facing:ao m4ref1:ao:post
+[ "$#" -gt 0 ] || set -- m4groups4 m4groups5 m4live1:live m4live2:live:facing m4live3:live:facing m4live5:live:facing m4ao1:live:facing:ao m4ref1:ao:post m4fog1
 [[ "$jobs" =~ ^[1-8]$ ]] || { echo "JOBS is 1 to 8" >&2; exit 2; }
 [ -f "$lib" ] || { echo "no library: $lib" >&2; exit 2; }
 [ -d "$logs" ] || { echo "no folder for the logs: $logs" >&2; exit 2; }
