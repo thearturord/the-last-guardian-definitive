@@ -10,8 +10,8 @@ shaders, as in camera_compute.py. Nothing is run and no time is measured.
 
     occlusion_lifetime.py INDEXED_CAPTURE_DIR MODULES OUT_DIR
 
-Draws are taken to read what they push and to write their targets. An indirect
-dispatch is taken to write every storage binding. Draws that bind descriptor
+Draws are taken to read what they push and to write their targets. A dispatch
+whose shader could not be read is taken to write every storage binding. Draws that bind descriptor
 sets are not followed command by command: instead every descriptor set update
 of the capture is checked for a reference to one of the followed ranges.
 """
@@ -39,9 +39,9 @@ def rights(root, modules, rows, cache):
         for k, ci in zip(a['pPipelines'], a['pCreateInfos'], strict=True):
             shaders[k] = ci['stage']['module']
     plans = {}
-    wanted = {r[2]: i for i, r in enumerate(rows) if r[3] == 'Dispatch' and not r[4]['sets']}
+    wanted = {r[2]: i for i, r in enumerate(rows) if r[3].startswith('Dispatch') and not r[4]['sets']}
     out = {}
-    for idx, layout, actual, slots in pushes(root / 'commands.jsonl', wanted):
+    for idx, layout, actual, slots in pushes(root / 'commands.jsonl', wanted, indirect=True):
         i = wanted[idx]
         b = rows[i][4]
         require(b['descriptors'] == actual and len(slots) == len(actual), 'wrong push contents')
@@ -113,6 +113,36 @@ def who(rows, i):
     return r[3] + (' ' + str(r[4]['pipeline']) if isinstance(r[4], dict) and 'pipeline' in r[4] else '')
 
 
+def touch(rows, memory, may_write):
+    """Every access of the capture, once, and the commands that bind descriptor sets."""
+    touched, unfollowed = [], Counter()
+    for i, r in enumerate(rows):
+        if isinstance(r[4], dict) and r[4].get('sets'):
+            unfollowed[r[3]] += 1
+        touched.append(list(accesses(memory, r, may_write.get(i) if r[3].startswith('Dispatch') else None)))
+    return touched, unfollowed
+
+
+def follow(touched, first, last, span):
+    """One range around the commands first..last: the last writer before, writers between, readers after and the next writer."""
+    mem, lo, hi = span
+
+    def hits(i):
+        return [(w, rd) for m, s, e, w, rd in touched[i] if m == mem and s < hi and lo < e]
+
+    before = next((j for j in range(first - 1, -1, -1) if any(w for w, _ in hits(j))), None)
+    between = [j for j in range(first + 1, last) if any(w for w, _ in hits(j))]
+    readers, after = [], None
+    for j in range(last + 1, len(touched)):
+        h = hits(j)
+        if any(w for w, _ in h):
+            after = j
+            break
+        if h:
+            readers.append(j)
+    return {'span': span, 'producer': before, 'between': between, 'readers': readers, 'next_writer': after}
+
+
 def study(rows, memory, may_write):
     """Follow every range of every pair. Returns the pairs with their findings."""
     pairs, pending = [], None
@@ -132,21 +162,11 @@ def study(rows, memory, may_write):
     require(pairs and pending is None, 'no complete pair')
     cull_pipe, ao_pipe = {rows[c][4]['pipeline'] for c, _ in pairs}, {rows[a][4]['pipeline'] for _, a in pairs}
     require(len(cull_pipe) == 1 and len(ao_pipe) == 1 and cull_pipe != ao_pipe, 'more than one program')
-    # every access of the capture, once
-    touched = []
-    unfollowed = Counter()
-    for i, r in enumerate(rows):
-        if isinstance(r[4], dict) and r[4].get('sets'):
-            unfollowed[r[3]] += 1
-        touched.append(list(accesses(memory, r, may_write.get(i) if r[3] == 'Dispatch' else None)))
+    touched, unfollowed = touch(rows, memory, may_write)
     for c, a in pairs:
         require(c in may_write and a in may_write, 'no shader rights for the pair')
         require(may_write[c] == [False, True, False, False, False], 'the tile cull writes something other than its list')
         require(may_write[a] == [False, False, False, True, False, False, False, False], 'the occlusion writes something other than its target')
-
-    def hits(i, span):
-        mem, lo, hi = span
-        return [(w, rd) for m, s, e, w, rd in touched[i] if m == mem and s < hi and lo < e]
 
     found = []
     for n, (c, a) in enumerate(pairs):
@@ -156,21 +176,9 @@ def study(rows, memory, may_write):
         for name, d in zip(OCCLUSION, rows[a][4]['descriptors']):
             span = physical(memory, d)
             require(roles.setdefault(name, span) == span, name + ' differs between the cull and the occlusion')
-        end = pairs[n + 1][0] if n + 1 < len(pairs) else len(rows)
         facts = {}
         for name, span in roles.items():
-            before = next((j for j in range(c - 1, -1, -1) if any(w for w, _ in hits(j, span))), None)
-            between = [j for j in range(c + 1, a) if any(w for w, _ in hits(j, span))]
-            readers, after = [], None
-            for j in range(a + 1, len(rows)):
-                h = hits(j, span)
-                if any(w for w, _ in h):
-                    after = j
-                    break
-                if h:
-                    readers.append(j)
-            facts[name] = {'span': span, 'producer': before, 'between': between, 'readers': readers, 'next_writer': after,
-                           'readers_this_frame': sum(j < end for j in readers)}
+            facts[name] = follow(touched, c, a, span)
         found.append({'cull': c, 'occlusion': a, 'roles': facts})
     return found, unfollowed, cull_pipe.pop(), ao_pipe.pop()
 
@@ -278,7 +286,7 @@ def main(root, modules, out):
     with (root / 'resolved.jsonl').open() as f:
         rows = list(map(json.loads, f))
     memory = rows.pop()['memory']
-    may_write = rights(root, modules, rows, out / 'rights.json')
+    may_write = rights(root, modules, rows, out / 'rights2.json')  # (2: with the indirect dispatches)
     found, unfollowed, cull_pipe, ao_pipe = study(rows, memory, may_write)
     copies_out(rows, memory, found)
     _, exposed, _ = allocations(root / 'mappings.jsonl')

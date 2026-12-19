@@ -53,7 +53,7 @@ def interface(path):
     return result
 
 
-def pushes(path,needed):
+def pushes(path,needed,indirect=False):
     views,state={},{}
     with path.open('rb') as f:
         for line in f:
@@ -72,7 +72,7 @@ def pushes(path,needed):
                 require(a['set']==0,'unknown push set')
                 state[cb]=a['pDescriptorWrites']
             elif row['index'] in needed:
-                require(name=='vkCmdDispatch','unexpected operation')
+                require(name=='vkCmdDispatch' or (indirect and name=='vkCmdDispatchIndirect'),'unexpected operation')
                 writes=state[cb]
                 layout={}
                 for w in writes:
