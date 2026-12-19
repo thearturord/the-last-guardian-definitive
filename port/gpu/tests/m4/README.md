@@ -114,7 +114,7 @@ For the opt-in display exercise, run
 `python3 -B tests/m4/transitions.py RUN resize` or replace `resize` with
 `restart`. Input is the launch folder containing the game log and
 samples.jsonl from drive-close.py. The command checks the off/on
-counters and target recreation, or the checkpoint jump and fade in the
+counters and target recreation, or the checkpoint scene ID and loading overlay in the
 game log. It measures increments after the final boundary only. An
 absent pass stays open even when its cumulative comparison count is high.
 The script can confirm that work resumed. It cannot certify history

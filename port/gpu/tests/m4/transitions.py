@@ -66,14 +66,19 @@ def report(rows, event, log):
                 issues.append('missing switch '+name)
     else:
         start=next(i for i,s in enumerate(rows) if s['events'].get('restart')=='JUMP')
-        cut=next(i for i,s in enumerate(rows) if i>start and s['events'].get('last')=='STAT')
+        cut=next(i for i,s in enumerate(rows) if i>start and s['events'].get('loaded')=='s02_01_Care_Step1_001')
         stage='s02_TricosCave'
-        scene='_010_Care_Step1'
+        scene='s02_01_Care_Step1_001'
         tail=log.split(f'Lua: warp jump {stage} {scene}')
         prefix=f'Lua: warp stat stage={stage} scene={scene} fade='
-        if (len(tail)!=2 or prefix+'0.00' not in tail[1] or
-                prefix+'1.00' not in tail[1].split(prefix+'0.00',1)[1]):
-            raise ValueError('no checkpoint fade in game log')
+        if len(tail)!=2 or prefix not in tail[0] or 'Lua: warp error' in tail[1]:
+            raise ValueError('missing or wrong scene')
+        _,opened,rest=tail[1].partition('blocking overlay started')
+        _,closed,rest=rest.partition('blocking overlay ended')
+        if not opened or not closed or prefix not in rest:
+            raise ValueError('no return to the same checkpoint in game log')
+    if rows[start]['others']['m4_fog']['ours_whole']==0:
+        issues.append('fog inactive before boundary')
     proof=window(rows[cut],rows[-1])
     return dict(event=event, issues=issues, after=proof)
 
@@ -83,6 +88,9 @@ if __name__=='__main__':
     a.add_argument('event',choices=['resize','restart'])
     args=a.parse_args()
     rows=[json.loads(line) for line in (args.folder/'samples.jsonl').read_text().splitlines()]
-    result=report(rows,args.event,(args.folder/(args.folder.name+'.log')).read_text(errors='replace'))
+    try:
+        result=report(rows,args.event,(args.folder/(args.folder.name+'.log')).read_text(errors='replace'))
+    except (ValueError, KeyError, StopIteration, IndexError) as error:
+        raise SystemExit('OPEN missing boundary, switch or picture evidence: '+str(error))
     print(json.dumps(result))
     raise SystemExit(int(bool(result['issues'] or result['after']['missing'])))
