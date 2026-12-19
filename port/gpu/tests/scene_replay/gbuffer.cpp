@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // The G-buffer of every captured frame, drawn again without the game.
-//   gbuffer DATASET [--cpu] [--frames A-B] [--import]
+//   gbuffer DATASET [--cpu] [--frames A-B] [--import] [--oracle-only] [--texels FILE] [--probe X,Y]
+// --oracle-only: the game's draws alone (for a private copy with a changed input, tests/m4/ties.py and consumer.py). --texels FILE: every texel they leave other
+// than the game's targets (frame, pass, x, y, the planes as bits: five colours, depth, stencil). --probe X,Y: that texel of theirs and of the game's, every plane.
 // Oracle: the game's own draws, as its backend bound them, through our encoder. They must give the game's targets bit for bit: only then does the capture hold
 // everything the pass reads, and only then is a difference of our own plan the plan's.
 // Ours: the capture's memory at its own addresses -> geometry_live/reader -> facts -> scene -> our selection and plan. Held against the game's draws one by
@@ -824,10 +826,13 @@ void Controls(const dataset::Set& set, const dataset::Frame& f, const Library& l
 int main(int argc, char** argv) {
     LiveWay live_way;
     std::setvbuf(stdout, nullptr, _IOLBF, 1 << 16);
-    if (argc < 2) return std::puts("gbuffer DATASET [--cpu] [--frames A-B] [--import]"), 2;
+    if (argc < 2) return std::puts("gbuffer DATASET [--cpu] [--frames A-B] [--import] [--oracle-only] [--texels FILE] [--probe X,Y]"), 2;
     headless::Pick pick = headless::Pick::Gpu;
     u64 first = 0, last = ~0ull;
     bool only_import = false; // (the persistent scene's checks alone: seconds)
+    bool oracle_only = false, probe = false;
+    std::ofstream texels;
+    u32 probe_x = 0, probe_y = 0; ///< one texel of the game's draws and of the game's targets, every plane, in hex
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--import") only_import = true;
@@ -836,6 +841,9 @@ int main(int argc, char** argv) {
         else if (a == "--uses" && i + 1 < argc) live_way.uses.open(argv[++i], std::ios::trunc);
         else if (a == "--verdicts" && i + 1 < argc) live_way.told.open(argv[++i], std::ios::trunc);
         else if (a == "--frames" && i + 1 < argc) { if (std::sscanf(argv[++i], "%lu-%lu", &first, &last) < 1) return 2; }
+        else if (a == "--texels" && i + 1 < argc) texels.open(argv[++i], std::ios::trunc); // (every texel the game's draws leave other than the game's: frame, pass, x, y, planes as bits)
+        else if (a == "--oracle-only") oracle_only = true; // (the game's own draws alone: for order experiments on a private copy)
+        else if (a == "--probe" && i + 1 < argc) { if (std::sscanf(argv[++i], "%u,%u", &probe_x, &probe_y) != 2) return 2; probe = true; }
         else return std::printf("unknown: %s\n", a.c_str()), 2;
     }
     dataset::Set set;
@@ -942,8 +950,26 @@ int main(int argc, char** argv) {
             draws += g.pass[c]->packets.size();
             const auto shot = Run(set, f, library, device, *g.names[c], *g.pass[c], g.text[c]["samplers"], c == 1 ? g.before : g.cleared, why);
             if (g_totals.Check("oracle: drawn from the capture alone", shot.has_value(), at + ": " + why)) Same(c == 1 ? "oracle: the game's draws give the game's targets" : "oracle: the game's depth draws give the game's depth", at, *shot, c == 1 ? g.after : g.before, device.width, c == 1);
+            if (texels.is_open() && shot) {
+                const Shot& game = c == 1 ? g.after : g.before;
+                for (std::size_t t = 0; t < shot->stencil.size() && shot->depth.size() == game.depth.size() && shot->stencil.size() == game.stencil.size(); ++t) {
+                    u32 planes = 0;
+                    if (c == 1) for (u32 i = 0; i < ColourCount; ++i) planes |= u32{std::memcmp(shot->colour[i].data() + t * 4, game.colour[i].data() + t * 4, 4) != 0} << i;
+                    planes |= u32{std::memcmp(shot->depth.data() + t * 4, game.depth.data() + t * 4, 4) != 0} << ColourCount | u32{shot->stencil[t] != game.stencil[t]} << (ColourCount + 1);
+                    if (planes != 0) texels << f.Number() << ' ' << (c == 1 ? "colour" : "depth") << ' ' << t % device.width << ' ' << t / device.width << ' ' << planes << '\n';
+                }
+                texels.flush();
+            }
+            if (probe && shot && probe_x < device.width && probe_y < device.height) {
+                const Shot& game = c == 1 ? g.after : g.before;
+                const std::size_t t = std::size_t{probe_y} * device.width + probe_x;
+                const auto word = [&](const std::vector<u8>& v) { u32 w = 0; std::memcpy(&w, v.data() + t * 4, 4); return w; };
+                std::printf("PROBE %s %s pass at %u,%u:", at.c_str(), c == 1 ? "colour" : "depth", probe_x, probe_y);
+                if (c == 1) for (u32 i = 0; i < ColourCount; ++i) std::printf(" %s %08x/%08x", TargetNames[i], word(shot->colour[i]), word(game.colour[i]));
+                std::printf(" depth %08x/%08x stencil %02x/%02x (the draws/the game)\n", word(shot->depth), word(game.depth), shot->stencil[t], game.stencil[t]);
+            }
         }
-        if (!g.pass[0] || !g.pass[1]) continue;
+        if (!g.pass[0] || !g.pass[1] || oracle_only) continue;
         // ours
         Ours o{readings[f.Number()], {}, {}, {}, {}};
         if (!g_totals.Check("ours: the readers find all they read in the capture", o.r.whole && o.r.missing.empty(), at + ": " + o.r.missing)) continue;

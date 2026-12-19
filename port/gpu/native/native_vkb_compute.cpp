@@ -4,6 +4,7 @@
 #include "native/native_gpu_costs.h"
 #include "native/frame_passes/work.h"
 #include "video_core/host_shaders/m4_sphere.h"
+#include "video_core/host_shaders/m4_facing.h"
 #include "native/lighting_live/check.h"
 #include "native/native_vkb_aa.h"
 #include "native/native_vkb_shader_dump.h"
@@ -88,6 +89,8 @@ struct Variant {
     vk::Pipeline pipeline{};
     vk::Pipeline sphere{}; // same descriptor layout and lifetime as the reference
     std::string sphere_module;
+    vk::Pipeline facing{}; // our own facing cull (facing.comp): the bindings of the game's a3c4525b, one group, the list in the order of the input
+    std::string facing_module;
     std::vector<Source> buffers, images, samplers;
     std::vector<vk::ImageViewType> image_types; ///< the view type the module declares for each image
     Core::NativeDraw::UserLayout live;            ///< the user data of the current dispatch (the flat user data buffer only)
@@ -127,6 +130,22 @@ bool SphereOn() {
     return on;
 }
 std::atomic<u64> sphere_recorded{}, sphere_fallback{};
+/// M4 (TEST, off: TLG_M4_FACING=1): the facing cull a3c4525b runs as our own program wherever our planner knows the dispatch; the game's (widened) one elsewhere
+bool FacingOn() {
+    static const bool on = [] { const char* e = std::getenv("TLG_M4_FACING"); return e && e[0] == '1'; }();
+    return on;
+}
+std::atomic<u64> facing_recorded{}, facing_fallback{};
+/// M4 (TEST, off: TLG_M4_PLAN=1): for every dispatch of a program our planner knows (frame_passes/work.h: skinning, both culls, wetness, particles, AO, fog),
+/// the groups and the written bindings it derives from what is bound, held against what the game dispatches. A comparison only: the game's dispatch runs as it is.
+bool PlanOn() {
+    static const bool on = [] { const char* e = std::getenv("TLG_M4_PLAN"); return e && e[0] == '1'; }();
+    return on;
+}
+constexpr std::array<u64, 15> PlannedPrograms{0xb5a91460, 0xbdcd8c92, 0xeb218825, 0xa3c4525b, 0x1930bb5e, 0x572b61b9, 0xcdb2ad36, 0x07d8296d,
+                                              0x08d09057, 0x3cc5f11c, 0x1171c360, 0xa4f2ed2d, 0x82c47ba4, 0x7a83ef95, 0x252f2091};
+struct PlanCount { std::atomic<u64> agree{}, differ{}, refused{}, indirect{}; std::atomic<u32> logged{}; };
+std::array<PlanCount, PlannedPrograms.size()> plan_counts;
 bool WideCull2Patch() {
     static const bool on = [] { const char* e = std::getenv("TLG_VKB_WIDE_CULL2"); return e != nullptr && e[0] == '1'; }();
     return on;
@@ -665,6 +684,20 @@ void Compile(u64 ctx, u64 shader, Variant& v) {
             if (made.result == vk::Result::eSuccess) {
                 v.sphere = made.value;
                 v.sphere_module = Core::SceneCapture::KeepModule(M4_SPHERE);
+            }
+        }
+    }
+    if (FacingOn() && (v.info->pgm_hash & 0xffffffffull) == WideLoopShaders[0] && !v.async &&
+        v.info->buffers.size() == 10 && v.info->images.empty() && v.info->samplers.empty()) {
+        auto [status, module] = device.createShaderModule({.codeSize = sizeof(M4_FACING), .pCode = M4_FACING});
+        if (status == vk::Result::eSuccess) {
+            auto native = ci;
+            native.stage.module = module;
+            auto made = device.createComputePipeline({}, native);
+            device.destroyShaderModule(module);
+            if (made.result == vk::Result::eSuccess) {
+                v.facing = made.value;
+                v.facing_module = Core::SceneCapture::KeepModule(M4_FACING);
             }
         }
     }
@@ -1445,6 +1478,43 @@ bool Submit(const Decoded& d, Variant& v) {
             declared.push_back(Stream::BufferUse(Stream::GdsBuffer(), 0, VK_WHOLE_SIZE, true));
         }
     }
+    if (PlanOn() && !no_dispatch) {
+        if (const auto known = std::ranges::find(PlannedPrograms, v.info->pgm_hash); known != PlannedPrograms.end()) {
+            PlanCount& c = plan_counts[known - PlannedPrograms.begin()];
+            if (indirect_address || args_buffer) {
+                c.indirect.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                boost::container::small_vector<frame_passes::u64, 16> sizes;
+                boost::container::small_vector<frame_passes::Image, 16> shapes;
+                u32 write_buffers = 0, write_images = 0;
+                bool shaped = buffer_infos.size() == v.info->buffers.size() && v.images.size() == v.info->images.size();
+                for (u32 i = 0; shaped && i < buffer_infos.size(); ++i) {
+                    const auto offset = push.buf_offsets[i];
+                    const auto& b = buffer_infos[i];
+                    sizes.push_back(b.buffer && b.range > offset && !(offset % 4) ? b.range - offset : 0); // (0: the planner refuses)
+                    if (v.info->buffers[i].is_written) write_buffers |= 1u << i;
+                }
+                for (u32 i = 0; shaped && i < v.images.size(); ++i) {
+                    const u64 object = v.images[i].cls == Source::Class::Slot ? ObjectOf(d, v, d.images, i, v.images[i]) : 0;
+                    Core::Vkb::ViewImage image;
+                    shaped = object != 0 && Core::Vkb::ViewImageFor(Rd<u64>(object, 0x10), image) && image.range.levelCount == 1 && image.range.layerCount == 1 && image.format == image.view_format;
+                    shapes.push_back({image.width, image.height, static_cast<u32>(image.format), image.type == vk::ImageType::e3D ? image.depth : 1u});
+                    if (v.info->images[i].is_written) write_images |= 1u << i;
+                }
+                const auto planned = shaped ? frame_passes::Plan(v.info->pgm_hash, sizes, shapes) : std::nullopt;
+                const bool agree = planned && planned->groups == std::array<u32, 3>{x, y, z} && planned->writeBuffers == write_buffers && planned->writeImages == write_images &&
+                                   planned->samplers == sampler_infos.size();
+                (!planned ? c.refused : agree ? c.agree : c.differ).fetch_add(1, std::memory_order_relaxed);
+                if (!agree && c.logged.fetch_add(1, std::memory_order_relaxed) < 6) {
+                    std::string text;
+                    for (const auto n : sizes) text += fmt::format(" {}", n);
+                    for (const auto& i : shapes) text += fmt::format(" {}x{}x{}:{}", i.width, i.height, i.depth, i.format);
+                    LOG_WARNING(Render_Vulkan, "m4 plan: {:#x} groups {}x{}x{} writes {:#x}/{:#x}: {}; bound:{}", v.info->pgm_hash, x, y, z, write_buffers, write_images,
+                                !planned ? std::string{"no plan"} : fmt::format("ours {}x{}x{} writes {:#x}/{:#x}", planned->groups[0], planned->groups[1], planned->groups[2], planned->writeBuffers, planned->writeImages), text);
+                }
+            }
+        }
+    }
     bool sphere = false;
     if (SphereOn() && v.info->pgm_hash == WideLoopShader2 && !no_dispatch) {
         if (v.sphere && !indirect_address && !args_buffer && buffer_infos.size()==6 &&
@@ -1462,6 +1532,24 @@ bool Submit(const Decoded& d, Variant& v) {
         }
         if (!sphere) sphere_fallback.fetch_add(1,std::memory_order_relaxed);
     }
+    bool facing = false;
+    if (FacingOn() && (v.info->pgm_hash & 0xffffffffull) == WideLoopShaders[0] && !no_dispatch) {
+        if (v.facing && !indirect_address && !args_buffer && buffer_infos.size()==10 && image_infos.empty() && sampler_infos.empty() &&
+            gds_inits.empty() && y==1 && z==1 && (x==1 || x==v.grid_x)) {
+            std::array<frame_passes::u64,10> sizes{};
+            u32 writes=0;
+            for (unsigned i=0;i<sizes.size();++i) {
+                const auto offset=push.buf_offsets[i];
+                const auto& b=buffer_infos[i];
+                if (b.buffer && b.range>offset && !(offset%4)) sizes[i]=b.range-offset;
+                if (v.info->buffers[i].is_written) writes|=1u<<i;
+            }
+            const auto planned=frame_passes::Plan(frame_passes::OwnFacing,sizes,{});
+            facing=planned && planned->groups==std::array<u32,3>{1,1,1} && planned->writeBuffers==writes;
+        }
+        if (facing) x = 1; // (ours walks the whole list in one group)
+        else facing_fallback.fetch_add(1,std::memory_order_relaxed);
+    }
     Core::SceneCapture::TapCopy tap; // (offline cave dataset, TLG_SCENE_CAPTURE: what the skinning read and wrote)
     if (Core::SceneCapture::g_tapping.load(std::memory_order_relaxed)) [[unlikely]] {
         boost::container::small_vector<Core::SceneCapture::TapBinding, 16> bindings;
@@ -1477,7 +1565,7 @@ bool Submit(const Decoded& d, Variant& v) {
             for (u32 i = 0; i < v.images.size(); ++i) tap_images.push_back({Rd<u64>(ObjectOf(d, v, d.images, i, v.images[i]), 0x10), static_cast<u32>(v.image_types[i]), v.info->images[i].is_written, i<image_infos.size() ? image_infos[i].imageView : vk::ImageView{}});
             for (const auto& s : sampler_infos) tap_samplers.push_back(Core::SceneCapture::SamplerJson(s.sampler));
             rest = {.images = tap_images, .samplers = tap_samplers, .push = {reinterpret_cast<const u8*>(&push), sizeof push}, .push_offsets_at = offsetof(VkbShader::PushData, buf_offsets),
-                    .push_offsets = static_cast<u32>(sizeof push.buf_offsets), .module = sphere ? v.sphere_module : v.tap_module, .subgroup = instance->IsSubgroupSize64Supported() ? 64u : 0u, .args = args_buffer, .args_at = args_offset, .args_address = indirect_address, .reference_module = sphere ? v.tap_module : std::string{}};
+                    .push_offsets = static_cast<u32>(sizeof push.buf_offsets), .module = sphere ? v.sphere_module : facing ? v.facing_module : v.tap_module, .subgroup = instance->IsSubgroupSize64Supported() ? 64u : 0u, .args = args_buffer, .args_at = args_offset, .args_address = indirect_address, .reference_module = sphere || facing ? v.tap_module : std::string{}};
         }
         if (tap = Core::SceneCapture::TapDispatch(v.info->pgm_hash, x, y, z, v.async, bindings, buffer_infos, whole ? &rest : nullptr); tap) {
             Stream::NoPrerecordNext();
@@ -1504,7 +1592,7 @@ bool Submit(const Decoded& d, Variant& v) {
         }
     }
     Stream::DeferDeclared(Stream::Work::Dispatch, std::move(declared), [trial=std::move(trial), tap_before = std::move(tap.before), tap = std::move(tap.copy), aa_jitter, aa_cut, fg_camera = std::move(fg_camera), dump_views = std::move(dump_views), dump_buffers, uses = std::move(uses), gds_inits = std::move(gds_inits), buffer_infos = std::move(buffer_infos), image_infos = std::move(image_infos),
-                                           sampler_infos = std::move(sampler_infos), image_types = std::move(image_types), sphere, pipeline = sphere ? v.sphere : v.pipeline, layout = v.pipeline_layout, push,
+                                           sampler_infos = std::move(sampler_infos), image_types = std::move(image_types), sphere, facing, pipeline = sphere ? v.sphere : facing ? v.facing : v.pipeline, layout = v.pipeline_layout, push,
                                            args_buffer, args_offset, x, y, z, sid = Rd<u64>(shader, 0x10), hash = v.info->pgm_hash,
                                            stageable = std::move(stageable), lantern, job_async = v.async, inputs = std::move(inputs)](vk::CommandBuffer cmd) mutable {
         // the async context's append / consume counters that start at a value: our GDS gets it in front of the dispatch (the engine's DMA packet on the console)
@@ -1562,6 +1650,7 @@ bool Submit(const Decoded& d, Variant& v) {
             } else {
                 cmd.dispatch(x, y, z);
                 if (sphere) sphere_recorded.fetch_add(1,std::memory_order_relaxed);
+                if (facing) facing_recorded.fetch_add(1,std::memory_order_relaxed);
             }
         }
         if (trial.run) trial.After(cmd);
@@ -2365,6 +2454,16 @@ nlohmann::json Report() {
             {"recorded_indirect", c_indirect.load()},
             {"write_windows", {{"on", WriteWindowsOn()}, {"narrowed", c_window_narrowed.load()}, {"kept_whole", c_window_whole.load()}, {"empty", c_window_empty.load()}, {"variants_with_a_window", VariantsWithAWindow()}}},
             {"m4_sphere", {{"on",SphereOn()},{"recorded",sphere_recorded.load()},{"fallback",sphere_fallback.load()}}},
+            {"m4_facing", {{"on",FacingOn()},{"recorded",facing_recorded.load()},{"fallback",facing_fallback.load()}}},
+            {"m4_plan", [] {
+                 nlohmann::json j{{"on", PlanOn()}};
+                 for (std::size_t i = 0; i < PlannedPrograms.size(); ++i) {
+                     const PlanCount& c = plan_counts[i];
+                     if (c.agree.load() + c.differ.load() + c.refused.load() + c.indirect.load() != 0)
+                         j["programs"][fmt::format("{:08x}", PlannedPrograms[i])] = {{"agree", c.agree.load()}, {"differ", c.differ.load()}, {"refused", c.refused.load()}, {"indirect", c.indirect.load()}};
+                 }
+                 return j;
+             }()},
             {"async_census", Core::Vkb::Census::Report()},
             {"async", {{"dispatches", c_async_dispatches.load()}, {"recorded", c_async_recorded.load()}, {"layouts_not_known", c_async_unsupported.load()},
                        {"gds_counter_inits", c_gds_inits.load()}}},

@@ -8,6 +8,7 @@ clang++ -std=c++23 -O1 -Wall -Inative tests/m4/rules.cpp native/render_core/fram
 "$out/rules"
 if [[ ${1:-} == --rules ]]; then exit 0; fi
 glslangValidator --target-env vulkan1.3 --vn M4_SPHERE -o "$out/sphere.h" native/frame_passes/sphere.comp
+glslangValidator --target-env vulkan1.3 --vn M4_FACING -o "$out/facing.h" native/frame_passes/facing.comp
 # When checking a build, refuse to test a different copy of the shader.
 link=()
 if [[ -n ${M4_LIBRARY:-} ]]; then
@@ -19,15 +20,16 @@ if [[ -n ${M4_LIBRARY:-} ]]; then
     echo '__thread void* runtime_fault_recover;' | clang -x c -c - -o "$out/tls.o"
     echo '{ global: runtime_*; tlg_*; local: *; };' > "$out/guest.map"
     link=("$out/stubs.o" "$out/tls.o" -rdynamic "-Wl,--version-script=$out/guest.map")
-    python3 - "$M4_LIBRARY" "$out/sphere.h" <<'SHADER'
+    python3 - "$M4_LIBRARY" "$out/sphere.h" "$out/facing.h" <<'SHADER'
 import mmap, re, struct, sys
 from pathlib import Path
-words = [int(x, 16) for x in re.findall(r'0x[0-9a-fA-F]+', Path(sys.argv[2]).read_text())]
-binary = struct.pack("<%dI" % len(words), *words)
 with open(sys.argv[1], "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as lib:
-    if not words or words[0] != 0x07230203 or lib.find(binary) < 0:
-        raise SystemExit("Library does not contain the tested sphere shader")
-print("Confirmed sphere module in", sys.argv[1])
+    for header in sys.argv[2:]:
+        words = [int(x, 16) for x in re.findall(r'0x[0-9a-fA-F]+', Path(header).read_text())]
+        binary = struct.pack("<%dI" % len(words), *words)
+        if not words or words[0] != 0x07230203 or lib.find(binary) < 0:
+            raise SystemExit("Library does not contain the tested shader " + Path(header).stem)
+        print("Confirmed", Path(header).stem, "module in", sys.argv[1])
 SHADER
 fi
 clang++ -I"$out" -std=c++23 -O1 -fPIE -pie -Wall -Wno-nullability-completeness -Wno-missing-designated-field-initializers -Itests -Inative -I. -Ishadps4 tests/m4/replay.cpp native/render_core/frame_plan.cpp native/scene_replay/{pieces,memory}.cpp native/render_gpu/host_buffer.cpp shadps4/video_core/renderer_vulkan/vk_common.cpp "${link[@]}" -lzstd -lfmt -ldl -o "$out/replay"

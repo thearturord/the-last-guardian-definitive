@@ -5,10 +5,12 @@
 #include <set>
 #include "finish.h"
 #include "sphere.h"
+#include "facing.h"
 
 namespace {
 using namespace frame_passes;
 using dataset::Dispatch;
+using u8=std::uint8_t;
 struct Stats {
     unsigned submitted{}, matched{}, changed{}, caught{}, dimensions{}, bad{}, reordered{};
 };
@@ -21,7 +23,8 @@ std::optional<Work> Derive(const Dispatch& d) {
         if(s.at(2)!=1 || s.at(3)!=1 || v.at("format")!=v.at("view_format"))return {};
         shapes.push_back({s.at(0),s.at(1),v.at("format"),v.at("depth")});
     }
-    return m4_test::selectWork(std::stoull(d.program,nullptr,16),amounts,shapes);
+    const bool own=d.program=="00000000a3c4525b" && !d.whole.is_null() && d.whole.contains("reference_module");
+    return m4_test::selectWork(own ? frame_passes::OwnFacing : std::stoull(d.program,nullptr,16),amounts,shapes);
 }
 bool Conforms(const Dispatch& d,Work p) {
     if(p.groups!=d.groups || p.buffers!=d.bindings.size()) return false;
@@ -34,22 +37,37 @@ bool Conforms(const Dispatch& d,Work p) {
 // Group append order varies across workgroups. Count, arguments,
 // untouched suffix and the multiset of live indices must all be exact.
 // This is a separate verdict. It cannot certify any consuming draw.
+u32 Camera(const dataset::Set& set,const Dispatch& d) {
+    const auto select=set.Bytes(d.bindings.at(0).piece);
+    u32 camera{};
+    std::memcpy(&camera,select.data()+8,4);
+    if(camera>8)throw std::runtime_error("unexpected culling camera");
+    return camera;
+}
+// The same arguments, the same visible instances whatever their order, the same bytes behind them.
+// `ascending`: and the second list holds them in the order of the input.
+bool SameMembers(std::vector<u8> wantedArgs,std::vector<u8> wanted,const std::vector<u8>& args,std::vector<u8> actual,u32 camera,bool ascending=false) {
+    if(args.size()<24*camera+24 || args!=wantedArgs)return false;
+    u32 count{};
+    std::memcpy(&count,args.data()+24*camera+4,4);
+    if(actual.size()!=wanted.size() || count>wanted.size()/4)return false;
+    auto order=[&](auto& bytes,bool check){
+        std::vector<u32> ids(count);
+        if(count)std::memcpy(ids.data(),bytes.data(),count*4);
+        if(check && std::adjacent_find(ids.begin(),ids.end(),std::greater_equal<u32>{})!=ids.end())return false;
+        std::sort(ids.begin(),ids.end());
+        if(count)std::memcpy(bytes.data(),ids.data(),count*4);
+        return true;
+    };
+    order(wanted,false);
+    return order(actual,ascending) && wanted==actual;
+}
 bool Permuted(const dataset::Set& set,const Dispatch& d,const dataset::Again::Outcome& out) {
     if(d.program!="00000000a3c4525b" || !out.refused.empty() || out.differ || !out.bytes_differ)return false;
-    const auto args=set.Bytes(d.bindings.at(7).piece);
-    if(args.size()<24 || args!=out.wrote.at(7))return false;
-    auto wanted=set.Bytes(d.bindings.at(8).piece),actual=out.wrote.at(8);
     u32 count{};
-    std::memcpy(&count,args.data()+4,4);
-    if(actual.size()!=wanted.size() || !count || count>wanted.size()/4)return false;
-    auto order=[&](auto& bytes){
-        std::vector<u32> ids(count);
-        std::memcpy(ids.data(),bytes.data(),count*4);
-        std::sort(ids.begin(),ids.end());
-        std::memcpy(bytes.data(),ids.data(),count*4);
-    };
-    order(wanted);order(actual);
-    return wanted==actual;
+    const auto args=set.Bytes(d.bindings.at(7).piece);
+    std::memcpy(&count,args.data()+24*Camera(set,d)+4,4);
+    return count && SameMembers(args,set.Bytes(d.bindings.at(8).piece),out.wrote.at(7),out.wrote.at(8),Camera(set,d));
 }
 }
 int main(int argc,char** argv) try {
@@ -61,7 +79,7 @@ int main(int argc,char** argv) try {
     std::ofstream changes(overlay+"/lists.jsonl");
     if(!changes)throw std::runtime_error("private list map");
     dataset::Set set;
-    auto emit=[&](const Dispatch& d,const dataset::Again::Outcome& out){
+    auto emit=[&](const Dispatch& d,const dataset::Again::Outcome& out,const std::vector<u8>* ordered=nullptr){
         // Only a candidate for use in the next frame. The consumer must
         // independently identify its matching recorded device buffer.
         const bool simple=d.program=="00000000eb218825";
@@ -78,7 +96,22 @@ int main(int argc,char** argv) try {
         auto wrong=bytes;
         std::fill(wrong.begin(),wrong.end(),0);
         const auto broken=extra.Put(std::move(wrong));
-        changes<<dataset::json::array({d.whole.at("frame"),b.address,b.bytes,b.piece.Text(),name.Text(),broken.Text(),simple ? "sphere" : "facing"})<<'\n';
+        // For a facing list also the same members backwards (every texel that depends on the order changes) and in our own order.
+        std::string backwards,own;
+        if(!simple){
+            if(!ordered)throw std::runtime_error("a facing list without our own");
+            auto turned=set.Bytes(b.piece);
+            u32 count{};
+            std::memcpy(&count,set.Bytes(d.bindings.at(7).piece).data()+24*Camera(set,d)+4,4);
+            if(count>turned.size()/4)throw std::runtime_error("facing count");
+            std::vector<u32> ids(count);
+            if(count)std::memcpy(ids.data(),turned.data(),count*4);
+            std::reverse(ids.begin(),ids.end());
+            if(count)std::memcpy(turned.data(),ids.data(),count*4);
+            backwards=extra.Put(std::move(turned)).Text();
+            own=extra.Put(*ordered).Text();
+        }
+        changes<<dataset::json::array({d.whole.at("frame"),b.address,b.bytes,b.piece.Text(),name.Text(),broken.Text(),simple ? "sphere" : "facing",backwards,own})<<'\n';
     };
     if(auto why=set.Open(argv[1]);!why.empty())throw std::runtime_error(why);
     dataset::Content content;
@@ -88,7 +121,92 @@ int main(int argc,char** argv) try {
     const bool always=size.minSubgroupSize==64 && size.maxSubgroupSize==64;
     dataset::Again again(set,content,asks || always ? 64 : 0, asks);
     dataset::Again sphere(set,content,asks || always ? 64 : 0, asks,"00000000eb218825",M4_SPHERE);
-    unsigned sphereChecks=0,liveSphere=0;
+    dataset::Again facing(set,content,asks || always ? 64 : 0, asks,"00000000a3c4525b",M4_FACING);
+    unsigned sphereChecks=0,liveSphere=0,facingChecks=0,liveFacing=0,facingOrdered=0,facingCut=0,facingOwnLimits=0;
+    // Our facing cull on what the game's program read: the same arguments and members as the game left, in the order
+    // of the input, the same twice. `reference`: the game's program on these inputs (a live recording of ours has it).
+    auto own_facing=[&](const Dispatch& d,const dataset::Again::Outcome* reference){
+        auto one=d;
+        one.groups={1,1,1};
+        const u32 camera=Camera(set,d);
+        auto mine=facing.Run(one);
+        const auto again_mine=facing.Run(one);
+        const auto wantArgs=reference ? reference->wrote.at(7) : set.Bytes(d.bindings.at(7).piece);
+        const auto wantList=reference ? reference->wrote.at(8) : set.Bytes(d.bindings.at(8).piece);
+        if(!mine.refused.empty() || !mine.bytes || mine.wrote!=again_mine.wrote ||
+           !SameMembers(wantArgs,wantList,mine.wrote.at(7),mine.wrote.at(8),camera,true))
+            throw std::runtime_error("native facing discrepancy "+std::to_string(d.order)+" "+mine.refused+" "+mine.first);
+        auto damaged=mine.wrote.at(8);
+        damaged.at(0)^=1;
+        u32 count{};
+        std::memcpy(&count,mine.wrote.at(7).data()+24*camera+4,4);
+        if(count && SameMembers(wantArgs,wantList,mine.wrote.at(7),damaged,camera))throw std::runtime_error("damaged facing list passed");
+        facingOrdered+=mine.wrote.at(8)!=wantList;
+        if(facingChecks%8<2){ // (two lists of every frame)
+            // Both tests, each to both ends, against the game's program on the same changed input: the planes
+            // moved (everything inside, nothing inside) and the view's direction turned round.
+            auto ref=d;
+            if(d.whole.contains("reference_module"))ref.whole["module"]=d.whole.at("reference_module"),ref.groups={64,1,1};
+            const auto planes=set.Bytes(d.bindings.at(2).piece);
+            const auto view=set.Bytes(d.bindings.at(1).piece);
+            std::vector<dataset::Change> trials;
+            for(float distance : {-100000.0f,100000.0f}){
+                auto moved=planes;
+                for(unsigned i=0;i<6;++i)std::memcpy(moved.data()+16+96*camera+16*i+12,&distance,4);
+                trials.push_back({.buffers={{2,moved}}});
+            }
+            auto turned=view;
+            for(unsigned word : {2u,6u,10u,14u})turned.at(4*word+3)^=0x80;
+            trials.push_back({.buffers={{1,turned}}});
+            // In the cave every limit lets every direction through. Stricter limits make the facing sum decide:
+            // a half space, the other half, and a narrow cone.
+            auto limits=set.Bytes(d.bindings.at(4).piece);
+            float loosest=-2.0f;
+            for(std::size_t at=0;at+4<=limits.size() && at/16<=d.bindings.at(8).bytes/4;at+=16){
+                float limit;
+                std::memcpy(&limit,limits.data()+at,4);
+                loosest=std::max(loosest,limit);
+            }
+            std::cout<<"facing limits at "<<d.order<<": the largest is "<<loosest<<"\n";
+            for(float limit : {0.0f,-0.75f}){
+                for(std::size_t at=0;at+4<=limits.size();at+=16)std::memcpy(limits.data()+at,&limit,4);
+                trials.push_back({.buffers={{4,limits}}});
+                trials.push_back({.buffers={{1,turned},{4,limits}}});
+            }
+            std::vector<u32> counts;
+            for(const auto& change : trials){
+                auto trial=facing.Run(one,change);
+                auto want=again.Run(ref,change);
+                if(!trial.refused.empty() || !want.refused.empty() ||
+                   !SameMembers(want.wrote.at(7),want.wrote.at(8),trial.wrote.at(7),trial.wrote.at(8),camera,true))
+                    throw std::runtime_error("facing control failed");
+                std::memcpy(&count,trial.wrote.at(7).data()+24*camera+4,4);
+                counts.push_back(count);
+            }
+            u32 kept{},base{}; // (a list can go on from a count another dispatch left)
+            std::memcpy(&kept,mine.wrote.at(7).data()+24*camera+4,4);
+            std::memcpy(&base,set.Bytes(dataset::Set::Of(d.whole.at("written_before").at(7))).data()+24*camera+4,4);
+            if(base>kept)throw std::runtime_error("facing count went down");
+            kept-=base;
+            for(auto& c : counts){
+                if(c<base)throw std::runtime_error("facing control count went down");
+                c-=base;
+            }
+            // No plane: only the facing test is left. A control that changes nothing shows nothing.
+            if(counts.at(0)<kept || (counts.at(0)==kept && counts.at(1)==kept && counts.at(2)==kept))
+                throw std::runtime_error("facing control counts");
+            // The two half spaces together hold what the planes hold, less those exactly across; the cone holds fewer.
+            std::cout<<"facing controls at "<<d.order<<": "<<kept<<" kept after "<<base<<"; no planes "<<counts.at(0)<<", planes that hold nothing "<<counts.at(1)<<", view turned round "<<counts.at(2)
+                     <<"; limit 0: "<<counts.at(3)<<" and turned "<<counts.at(4)<<"; limit -0.75: "<<counts.at(5)<<" and turned "<<counts.at(6)<<std::endl;
+            // (the game's own limits can be stricter than a half space for some instances: no rule ties `kept` to the trials)
+            if(counts.at(5)>counts.at(3) || counts.at(6)>counts.at(4) || counts.at(3)>counts.at(0) || counts.at(4)>counts.at(0))
+                throw std::runtime_error("facing limit controls");
+            facingCut+=counts.at(3)!=kept && counts.at(4)!=kept && counts.at(5)!=counts.at(3);
+            facingOwnLimits+=counts.at(2)!=kept;
+        }
+        ++facingChecks;
+        return mine;
+    };
     bool failedFinal=false;
     unsigned finalFrames=0;
     try{
@@ -178,6 +296,46 @@ int main(int argc,char** argv) try {
             emit(d,mine);
             ++sphereChecks;
         }
+        if(d.program=="00000000a3c4525b" && d.whole.contains("reference_module")){
+            // A live recording of our own program: the module that ran is the tested one, its result is exactly
+            // what the replay of it leaves, and the game's program on the same inputs keeps the same members.
+            const auto code=set.Bytes(dataset::Set::Of(d.whole.at("module")));
+            if(code.size()!=sizeof(M4_FACING) || std::memcmp(code.data(),M4_FACING,sizeof(M4_FACING)))
+                throw std::runtime_error("live facing module differs from tested program");
+            if(!out.refused.empty() || out.bytes_differ || !out.bytes)
+                throw std::runtime_error("live facing result is not what its program leaves: "+out.first);
+            auto original=d;
+            original.whole["module"]=d.whole.at("reference_module");
+            original.groups={64,1,1};
+            if(original.whole["module"]==d.whole["module"])throw std::runtime_error("identical facing modules");
+            const auto ref=again.Run(original);
+            if(!ref.refused.empty() || !ref.bytes)throw std::runtime_error("the game's facing program did not run: "+ref.refused);
+            const auto mine=own_facing(d,&ref);
+            if(mine.wrote!=out.wrote)throw std::runtime_error("our facing list is not the recorded one");
+            ++liveFacing;
+            ++s.matched;
+            emit(d,ref,&mine.wrote.at(8)); // (the consumer test also draws with the game's program's own list)
+            return;
+        }
+        if(d.program=="00000000a3c4525b"){
+            const auto mine=own_facing(d,nullptr);
+            if(Permuted(set,d,out)){
+                ++s.reordered;
+                emit(d,out,&mine.wrote.at(8));
+                auto wrong=out;
+                wrong.wrote.at(8).at(0)^=1;
+                if(Permuted(set,d,wrong))throw std::runtime_error("damaged instance list passed");
+                return;
+            }
+            if(!out.refused.empty() || out.differ || out.bytes_differ || !out.bytes){
+                if(!s.bad++)std::cerr<<d.program<<" failed at "<<d.order<<" "<<out.refused<<" "<<out.first<<"\n";
+                ++errors;
+                return;
+            }
+            ++s.matched;
+            emit(d,out,&mine.wrote.at(8));
+            return;
+        }
         if(Permuted(set,d,out)){
             ++s.reordered;
             emit(d,out);
@@ -192,7 +350,6 @@ int main(int argc,char** argv) try {
             return;
         }
         ++s.matched;
-        if(d.program=="00000000a3c4525b")emit(d,out);
         if(out.changed || out.bytes_changed) {
             ++s.changed;
             if(!s.caught){
@@ -253,7 +410,11 @@ int main(int argc,char** argv) try {
     }
     std::cout<<"Native sphere visibility: "<<sphereChecks<<" full argument and list comparisons\n";
     std::cout<<"Live native sphere dispatches compared to original shader: "<<liveSphere<<"\n";
+    std::cout<<"Native facing visibility: "<<facingChecks<<" argument and member comparisons, "<<facingOrdered<<" in another order than the game's, each in the order of the input\n";
+    std::cout<<"Live native facing dispatches compared to original shader: "<<liveFacing<<"\n";
     if(!sphereChecks || (std::getenv("M4_REQUIRE_LIVE") && liveSphere!=sphereChecks))++errors;
+    std::cout<<"Facing controls in which stricter limits decided: "<<facingCut<<"; lists whose own limits turn instances away: "<<facingOwnLimits<<"\n";
+    if(!facingChecks || facingCut<4 || (std::getenv("M4_REQUIRE_FACING") && liveFacing!=facingChecks))++errors;
     const unsigned planned=set.about.at("bursts").get<unsigned>()*set.about.at("frames_a_burst").get<unsigned>();
     if(planned<6 || frames!=planned || !numbers.contains(0) || *numbers.rbegin()!=frames-1 ||
        set.about.at("given_up")!=0 || finalFrames!=frames ||

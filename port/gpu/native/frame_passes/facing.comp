@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#version 460
+// Instances planted on a surface: one stays when the surface under it does not face away from the view by
+// more than its own limit and its sphere is inside the camera's six planes. One group per list, and the
+// visible instances are written in the order of the input, the same on every run: where two of them reach
+// one depth at a texel, the later one in the list is drawn last, so the order decides the picture there.
+// The port aligns buffer views down and passes the byte excess in its push block.
+layout(local_size_x=64) in;
+layout(push_constant) uniform Offsets { layout(offset=16) uint packedOffsets[3]; };
+layout(binding=0,std430) readonly buffer Selection { uint selectWords[]; };
+layout(binding=1,std430) readonly buffer View { uint viewWords[]; };
+layout(binding=2,std430) readonly buffer Cameras { uint cameraWords[]; };
+layout(binding=3,std430) readonly buffer Roots { uint rootWords[]; };
+layout(binding=4,std430) readonly buffer Limits { uint limitWords[]; };
+layout(binding=5,std430) readonly buffer Surface { uint surfaceWords[]; };
+layout(binding=6,std430) readonly buffer Instances { uint recordWords[]; };
+layout(binding=7,std430) buffer Draws { uint args[]; };
+layout(binding=8,std430) writeonly buffer Visible { uint ids[]; };
+layout(binding=9,std430) readonly buffer User { uint userWords[]; };
+
+uint start(uint bindingId) {
+    return bitfieldExtract(packedOffsets[bindingId/4],int(8*(bindingId%4)),8)/4;
+}
+float camera(uint at) { return uintBitsToFloat(cameraWords[start(2)+at]); }
+// The surface normal of one corner: three signed bytes
+vec3 corner(uint vertex) {
+    int packed=int(surfaceWords[min(start(5)+8*vertex+5,uint(surfaceWords.length())-1)]);
+    return vec3(float(bitfieldExtract(packed,0,8)),float(bitfieldExtract(packed,8,8)),float(bitfieldExtract(packed,16,8)));
+}
+// Every sum below is taken in one fixed order and never fused: the tests are comparisons of floats.
+bool facing(uint i, vec3 towards) {
+    uint r=start(3)+20*i;
+    vec3 w=vec3(uintBitsToFloat(rootWords[r]),uintBitsToFloat(rootWords[r+1]),uintBitsToFloat(rootWords[r+2]));
+    vec3 a=corner(rootWords[r+16]), b=corner(rootWords[r+17]), c=corner(rootWords[r+18]);
+    precise vec3 n=a*w.x;
+    n=b*w.y+n;
+    n=c*w.z+n;
+    n=0.00787401572*n;
+    precise float square=n.y*n.y+n.x*n.x;
+    square=n.z*n.z+square;
+    precise float along=towards.y*n.y+n.x*towards.x;
+    along=towards.z*n.z+along;
+    precise float cosine=inversesqrt(square)*along;
+    return cosine > -uintBitsToFloat(limitWords[start(4)+4*i]);
+}
+bool inside(uint i, uint view) {
+    uint r=start(6)+32*i;
+    vec3 centre=vec3(uintBitsToFloat(recordWords[r+3]),uintBitsToFloat(recordWords[r+7]),uintBitsToFloat(recordWords[r+11]));
+    precise float limit=1.0+uintBitsToFloat(recordWords[r+31]);
+    for(uint p=0;p<6;++p) {
+        uint at=4+24*view+4*p;
+        precise float d=camera(at)*centre.x+camera(at+3);
+        d=camera(at+1)*centre.y+d;
+        d=camera(at+2)*centre.z+d;
+        if(d>limit) return false;
+    }
+    return true;
+}
+shared uint ranks[64];
+shared uint total;
+void main(){
+    uint lane=gl_LocalInvocationIndex;
+    uint last=selectWords[start(0)+1];
+    uint view=selectWords[start(0)+2];
+    uint capacity=min(userWords[start(9)+26],uint(ids.length())-start(8));
+    if(view>=9 || last>=uint(recordWords.length()-int(start(6)))/32) return;
+    // The view's direction in the space of the surface normals
+    vec4 v=vec4(uintBitsToFloat(viewWords[start(1)+2]),uintBitsToFloat(viewWords[start(1)+6]),
+                uintBitsToFloat(viewWords[start(1)+10]),uintBitsToFloat(viewWords[start(1)+14]));
+    uint m=220+16*view;
+    precise vec3 towards=vec3(camera(m),camera(m+4),camera(m+8))*v.x;
+    towards=vec3(camera(m+1),camera(m+5),camera(m+9))*v.y+towards;
+    towards=vec3(camera(m+2),camera(m+6),camera(m+10))*v.z+towards;
+    towards=vec3(camera(m+3),camera(m+7),camera(m+11))*v.w+towards;
+    uint countIndex=start(7)+view*6+1;
+    if(lane==0) total=args[countIndex];
+    barrier();
+    for(uint base=0;base<=last;base+=64){
+        uint i=base+lane;
+        bool keep=i<=last && facing(i,towards) && inside(i,view);
+        ranks[lane]=keep ? 1 : 0;
+        barrier();
+        // Inclusive parallel prefix, then compact the surviving indices.
+        for(uint step=1;step<64;step*=2){
+            uint addend=lane>=step ? ranks[lane-step] : 0;
+            barrier();
+            ranks[lane]+=addend;
+            barrier();
+        }
+        uint end=total+ranks[lane];
+        if(keep && end<=capacity) ids[start(8)+end-1]=i;
+        barrier();
+        if(lane==63) total=end;
+        barrier();
+    }
+    // The count is the number that passed, also past the end of the list, as the game's program leaves it.
+    if(lane==0) args[countIndex]=total;
+}

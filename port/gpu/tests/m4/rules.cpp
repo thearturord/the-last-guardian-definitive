@@ -14,6 +14,27 @@ constexpr bool Cases() {
     if(Plan(0xcdb2ad36,wet,{})->groups[0]!=1)return false;
     wet[1]-=4;
     if(Plan(0xcdb2ad36,wet,{}))return false;
+    // A live binding has a half for every vertex, a descriptor whole words of them: 257 vertices are 514 or 512 bytes.
+    wet={257*32,514,16,64};
+    if(!Plan(0xcdb2ad36,wet,{}) || Plan(0xcdb2ad36,wet,{})->groups[0]!=2)return false;
+    wet[1]=516;
+    if(Plan(0xcdb2ad36,wet,{}))return false;
+    // The skinning with thirteen buffers: binding 10 has a byte a vertex, by the same two counts. 50 vertices.
+    std::array<u64,13> wide{384,800,256,3200,1798912,4194304,1600,1600,1200,1600,50,1600,208};
+    if(!Plan(0xbdcd8c92,wide,{}) || Plan(0xbdcd8c92,wide,{})->groups[0]!=1 || Plan(0xbdcd8c92,wide,{})->writeBuffers!=0xcc0)return false;
+    wide[10]=48;
+    if(!Plan(0xbdcd8c92,wide,{}))return false;
+    wide[10]=52;
+    if(Plan(0xbdcd8c92,wide,{}))return false;
+    // The wetness step that reads an image: seen at 4x4 and at 128x128, no other; the grid is of the vertices.
+    std::array<u64,4> blown{831808,192,51988,112};
+    constexpr Image small{4,4,100},large{128,128,100},other{64,64,100};
+    std::array<Image,1> read{large};
+    if(!Plan(0x07d8296d,blown,read) || Plan(0x07d8296d,blown,read)->groups[0]!=102)return false;
+    read[0]=small;
+    if(!Plan(0x07d8296d,blown,read))return false;
+    read[0]=other;
+    if(Plan(0x07d8296d,blown,read))return false;
     if(Plan(0,{},{}))return false;
     for(auto hash:{0x1171c360u,0xa4f2ed2du,0x82c47ba4u,0x7a83ef95u,0xb5a91460u,0xbdcd8c92u,
                   0xeb218825u,0xa3c4525bu,0x1930bb5eu,0x572b61b9u,0x252f2091u,0x07d8296du,0x3cc5f11cu,0x08d09057u})

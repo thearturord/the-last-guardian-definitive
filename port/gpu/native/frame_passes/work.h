@@ -12,6 +12,8 @@ namespace frame_passes {
 using u32=std::uint32_t;
 using u64=std::uint64_t;
 struct Image { u32 width{},height{},format{},depth{1}; };
+// Our own facing cull (facing.comp) takes the bindings of the game's a3c4525b and runs as one group.
+inline constexpr u64 OwnFacing=0x1a3c4525bull;
 struct Work {
     std::array<u32,3> groups;
     u32 buffers{}, images{}, samplers{}, writeBuffers{}, writeImages{};
@@ -42,11 +44,11 @@ constexpr std::optional<Work> Plan(u64 program, std::span<const u64> bytes, std:
         if(bytes.size()!=6 || bytes[0]!=32 || bytes[1]!=1456 || bytes[3]!=216 ||
            bytes[4]%4 || bytes[2]!=bytes[4]*32 || bytes[5]!=96) return {};
         return linear(1,1,0x18);
-    case 0xa3c4525b:
+    case 0xa3c4525b: case OwnFacing:
         if(bytes.size()!=10 || bytes[0]!=32 || bytes[1]!=64 || bytes[2]!=1456 ||
            bytes[4]!=135200 || bytes[5]!=270400 || (bytes[7]!=216 && bytes[7]!=432) ||
            bytes[8]%4 || bytes[3]!=20*bytes[8] || bytes[6]!=32*bytes[8] || bytes[9]!=160) return {};
-        return linear(64,1,0x180);
+        return linear(program==OwnFacing ? 1 : 64,1,0x180);
     // Per-emitter variants. Optional streams sit between the common
     // simulation records and the final output arrays.
     case 0x1171c360: case 0xa4f2ed2d: case 0x82c47ba4: case 0x7a83ef95: {
@@ -71,9 +73,10 @@ constexpr std::optional<Work> Plan(u64 program, std::span<const u64> bytes, std:
            bytes[first]!=bytes[first+1] || bytes[first]%32) return {};
         auto vertices=bytes[first]/32;
         if(wide) {
+            // (binding 10 has a byte a vertex: a descriptor reports whole words of it, a live binding all of it)
             if(bytes[1]!=vertices*16 || bytes[2]!=256 || bytes[3]!=vertices*64 || bytes[4]!=1798912 ||
                bytes[5]!=4194304 || bytes[8]!=vertices*24 || bytes[9]!=bytes[first] ||
-               bytes[10]!=vertices/4*4 || bytes[11]!=bytes[first] || bytes[12]!=208)return {};
+               (bytes[10]!=vertices/4*4 && bytes[10]!=vertices) || bytes[11]!=bytes[first] || bytes[12]!=208)return {};
         }else if(bytes[0]!=bytes[first] || bytes[2]<bytes[0] || bytes[3]!=4194304 || bytes[6]!=112)return {};
         return linear(vertices,64,wide?0xcc0u:0x30u);
     }
@@ -85,11 +88,13 @@ constexpr std::optional<Work> Plan(u64 program, std::span<const u64> bytes, std:
         // destination. A byte count is never proof a force cannot act.
         // The descriptor reports complete 4-byte words. In particular
         // N=39 has only 76 bytes reported in the packed-half descriptor.
+        // A live binding has all of them: 2 bytes a vertex.
         const auto count=bytes[0]/32;
-        if(bytes[paint?4:wet]!=(count/2)*4 || (paint && bytes[3]!=count*4))return {};
+        if((bytes[paint?4:wet]!=(count/2)*4 && bytes[paint?4:wet]!=count*2) || (paint && bytes[3]!=count*4))return {};
         if(force && (bytes[1]!=96 || bytes[2]!=8192 || bytes.back()!=(paint?96:64)))return {};
         if(program==0x07d8296d) {
-            if(bytes[1]!=192 || bytes[3]!=112 || images.size()!=1 || !exact(0,100,4,4))return {};
+            // (the image it reads has been seen at two sizes, in the cave: neither decides the grid)
+            if(bytes[1]!=192 || bytes[3]!=112 || images.size()!=1 || (!exact(0,100,4,4) && !exact(0,100,128,128)))return {};
             return Work{{u32((count+255)/256),1,1},4,1,1,4,0};
         }
         if(!force && (bytes[2]!=16 || bytes[3]!=64))return {};
