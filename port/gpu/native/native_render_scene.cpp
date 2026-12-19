@@ -302,7 +302,7 @@
 #include "native/native_vkb_aa.h"
 #include "native/native_shadow_census.h"
 #include "native/frame_passes/finish.h"
-#include "native/frame_passes/cascades.h"
+#include "native/frame_passes/cascade_program.h"
 #include "native/lighting_live/camera_depth.h"
 #include "native/native_vkb_stream.h"
 #include "native/shadps4/core/guest_heap.h"
@@ -560,17 +560,20 @@ bool WatchCascades() {
     return on;
 }
 struct CascadeCounts {
-    std::atomic<u64> agree{},differ{},zero{},one{},restore{},preserve{},select{},zpass{},missing_cache{};
+    std::atomic<u64> agree{},differ{},zero{},one{},restore{},preserve{},select{},zpass{},missing_cache{},missing_view{},empty{};
 };
 std::array<CascadeCounts,4> cascade_counts{};
 std::atomic<u64> cascade_unsupported{},cascade_inactive{};
+std::atomic<u64> cascade_sequence_equal{},cascade_sequence_different{};
 nlohmann::json CascadeReport() {
     nlohmann::json slots=nlohmann::json::array();
     for(const auto& s:cascade_counts)slots.push_back({
         {"agree",s.agree.load()},{"differ",s.differ.load()},{"clear_zero",s.zero.load()},
         {"clear_one",s.one.load()},{"restore",s.restore.load()},{"preserve",s.preserve.load()},
-        {"selected",s.select.load()},{"z_passes",s.zpass.load()},{"cache_lookup_missing",s.missing_cache.load()}});
+        {"selected",s.select.load()},{"z_passes",s.zpass.load()},{"cache_lookup_missing",s.missing_cache.load()},
+        {"cache_view_missing",s.missing_view.load()},{"empty_selected",s.empty.load()}});
     return {{"on",WatchCascades()},{"inactive",cascade_inactive.load()},
+            {"sequence_equal",cascade_sequence_equal.load()},{"sequence_different",cascade_sequence_different.load()},
             {"unsupported",cascade_unsupported.load()},{"slots",std::move(slots)}};
 }
 
@@ -696,6 +699,9 @@ u64 PS4_SYSV_ABI CascadeShadows(GuestHooks::MidContext* c) {
         using Cache=frame_passes::CascadeInputs::Cache;
         frame_passes::CascadeInputs request{cascades,near_on};
         frame_passes::Cascades seen{};
+        using Op=frame_passes::CascadeOp;
+        frame_passes::CascadeProgram observed;
+        u32 populated=0, suppressed=0;
         if(watch) {
             request.far[0]={draw2,cache2_valid};
             request.far[1]={cascade3,cache_mode};
@@ -707,15 +713,19 @@ u64 PS4_SYSV_ABI CascadeShadows(GuestHooks::MidContext* c) {
             reinterpret_cast<ClearDepthFn>(Global(ClearDepthStencil))(R<u64>(rd + 0x2d8), depth_target(i), 1, 0, depth);
             cleared |= 1u << i;
             if(watch)seen[i].start=depth==1.f ? Start::ClearOne : depth==0.f ? Start::ClearZero : Start::Inactive;
+            if(watch)observed.Add(depth==1.f ? Op::ClearOne : Op::ClearZero,i);
             s1_clears.fetch_add(1, std::memory_order_relaxed);
         };
         const auto copy_static = [&](u32 i, u64 texture) {
             const u64 gpu = reinterpret_cast<Call2>(Global(GetGpuTexture))(rd, texture);
-            reinterpret_cast<StaticCopyFn>(Global(StaticDepthCopy))(R<u64>(rd + 0x2d8), R<u32>(rd + 0x4118), depth_target(i), gpu != 0 ? R<u64>(gpu + 0x48) : 0);
+            const u64 srv = gpu != 0 ? R<u64>(gpu + 0x48) : 0;
+            reinterpret_cast<StaticCopyFn>(Global(StaticDepthCopy))(R<u64>(rd + 0x2d8), R<u32>(rd + 0x4118), depth_target(i), srv);
             s1_static_copies.fetch_add(1, std::memory_order_relaxed);
             if(watch) {
                 seen[i].start=Start::RestoreDepth;
+                observed.Add(Op::Restore,i);
                 if(!gpu)++cascade_counts[i].missing_cache;
+                else if(!srv)++cascade_counts[i].missing_view;
             }
         };
         for (u32 i = 0; i < cascades; ++i) {
@@ -778,10 +788,16 @@ u64 PS4_SYSV_ABI CascadeShadows(GuestHooks::MidContext* c) {
                 seen[i].cacheFlag=cached_flag;
             }
             ShadowPassTarget(rd, depth_target(i));
+            if(watch)observed.Add(Op::SetTarget,i);
             if (R<u32>(cascade_view + 0x480) == 0) {
+                if(watch)++cascade_counts[i].empty;
                 continue;
             }
             reinterpret_cast<ViewConstantsFn>(Global(ViewConstants))(rd + 0x2910, R<u64>(rd + 0x2d8), cascade_view, 0, lod);
+            if(watch) {
+                populated|=1u<<i;
+                observed.Add(Op::Constants,i);
+            }
             const u64 pass = sp + 0x860;
             W<u64>(pass + 0x00, cascade_view + 0x478);
             W<u32>(pass + 0x08, i + 5);
@@ -795,11 +811,15 @@ u64 PS4_SYSV_ABI CascadeShadows(GuestHooks::MidContext* c) {
             W<u32>(pass + 0x20, 3);
             W<u64>(pass + 0x28, 0);
             if ((Core::TestDelay::SkipShadows() & 1) != 0) [[unlikely]] { // shadow bound (test only): the cascade's z-pass not drawn
+                if(watch)suppressed|=1u<<i;
                 continue;
             }
             reinterpret_cast<Call2>(Global(DrawZPass))(rd, pass);
             s1_zpasses.fetch_add(1, std::memory_order_relaxed);
-            if(watch)++cascade_counts[i].zpass;
+            if(watch) {
+                observed.Add(Op::ZPass,i,cached_flag);
+                ++cascade_counts[i].zpass;
+            }
         }
         if(watch) {
             const auto wants=frame_passes::CascadeRequests(request);
@@ -820,7 +840,14 @@ u64 PS4_SYSV_ABI CascadeShadows(GuestHooks::MidContext* c) {
         for (u32 i = 0; i < cascades; ++i) {
             if ((cleared >> i & 1) != 0) {
                 reinterpret_cast<Call2>(Global(DecompressDepth))(R<u64>(rd + 0x2d8), R<u64>(depth_target(i) + 0x30));
+                if(watch)observed.Add(Op::Decompress,i);
             }
+        }
+        if(watch) {
+            const auto wants=frame_passes::CascadeRequests(request);
+            if(wants && !observed.overflow && frame_passes::Sequence(*wants,populated,suppressed)==observed)
+                ++cascade_sequence_equal;
+            else ++cascade_sequence_different;
         }
     }
     c->r13 = rd;

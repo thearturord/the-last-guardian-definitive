@@ -2,7 +2,8 @@
 
 Run in the development container from `port/gpu`. No game executable is needed.
 
-See [particles, effect colours, HDR and cascades](particles.md) and
+See [shadow array order and lifetimes](cascades/README.md),
+[particles, effect colours, HDR and cascades](particles.md) and
 [post-processing and bilateral blur](post.md) for the additional offline
 tests, optional recording switches and limits of each result.
 
