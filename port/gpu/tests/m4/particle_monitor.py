@@ -1,4 +1,4 @@
-"""Read-only report for one isolated S21 or skinning run. The launcher owns the game."""
+"""Read-only report for an isolated S21, skinning or AO/fog run. The launcher owns the game."""
 import argparse
 import glob
 import hashlib
@@ -70,6 +70,15 @@ def compute(skin=False):
                         recorded=passes.get("recorded",0)) if skin else {}))
 
 
+def sample(endpoint):
+    if endpoint == 'ao_fog':
+        compute_stats = (get('stats') or {}).get('vkb', {}).get('compute', {})
+        if not all(name in compute_stats for name in ('m4_ao', 'm4_fog')):
+            return None
+        return {name: compute_stats[name] for name in ('m4_ao', 'm4_fog')}
+    return get(endpoint)
+
+
 def record(out, lib, duration, endpoint="m4_s21"):
     # Use the same execution proof as every other cave driver.
     sys.path.insert(0,str(out.parent.parent/'gbuffer-own'))
@@ -90,7 +99,7 @@ def record(out, lib, duration, endpoint="m4_s21"):
     log = dict(library=hashlib.sha256(lib.read_bytes()).hexdigest(),pid=proc.name,windows=[])
     with (out/'reports.jsonl').open('x') as reports:
         while time.monotonic()<stop and proc.exists():
-            s = get(endpoint)
+            s = sample(endpoint)
             # A stats snapshot may occur between accepting and completing
             # one command. Ask again for a complete row, retaining the
             # mismatch on a persistent omission.
@@ -123,7 +132,7 @@ def record(out, lib, duration, endpoint="m4_s21"):
                 break
             z = measure(proc)
             fr = get('frames?n=400')
-            after = get(endpoint)
+            after = sample(endpoint)
             end = get('gbuffer_own')
             if not (fr and end):
                 continue
@@ -151,6 +160,6 @@ if __name__ == '__main__':
     parser.add_argument('out',type=Path)
     parser.add_argument('lib',type=Path)
     parser.add_argument('seconds',type=int)
-    parser.add_argument('--endpoint',choices=('m4_s21','m4_skin'),default='m4_s21')
+    parser.add_argument('--endpoint',choices=('m4_s21','m4_skin','ao_fog'),default='m4_s21')
     args=parser.parse_args()
     record(args.out,args.lib.resolve(),args.seconds,args.endpoint)
