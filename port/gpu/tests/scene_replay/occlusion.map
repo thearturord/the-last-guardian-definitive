@@ -1,0 +1,9 @@
+/* The executable needs its guest stubs in the dynamic symbol table. The
+   library's occlusion stage and the planner under it must resolve locally:
+   the case asks the built library, never a copy of its own. */
+{
+    local:
+        _ZN4Core12OcclusionOwn*;
+        _Z*12frame_passes*;
+        _Z*6render*;
+};

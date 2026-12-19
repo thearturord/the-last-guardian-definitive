@@ -26,6 +26,7 @@
 #include "native/native_guest.h"
 #include "native/native_hooks.h"
 #include "native/native_pass_loops.h"
+#include "native/occlusion_live/own.h"
 #include "native/geometry_live/capture.h"
 #include "native/native_vkb_graphics.h"
 #include "native/native_vkb_objects.h"
@@ -327,7 +328,9 @@ void DownsampleDepth(u64 rd, u64 target, u64 source, u32 w, u32 h) {
     W<u64>(ctx + 0x980, source);
     W<u64>(ctx + 0x68, 0);
     Topology(ctx, 5);
-    DrawAuto(ctx, 3, 0);
+    if (!Core::OcclusionOwn::HalfDepth(rd, ctx, target, source, w, h)) { // (M4, TLG_M4_AO: the occlusion stage's first command, when S17a armed it)
+        DrawAuto(ctx, 3, 0);
+    }
     W<u64>(ctx + 0x980, 0);
 }
 /// 0x01c71500: a full-screen triangle with pixel shader `shader` (+ 0x8e8 + 0x10 * shader) and up to four SRVs; the state set before.

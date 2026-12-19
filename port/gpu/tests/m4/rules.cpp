@@ -6,6 +6,7 @@
 #include "frame_passes/hdr.h"
 #include "frame_passes/occlusion.h"
 #include <iostream>
+#include <string_view>
 
 using namespace frame_passes;
 
@@ -306,6 +307,57 @@ int main() {
         auto asking=passes;
         asking[1].uses.push_back({k.capsules,Stage::Compute});
         if(ok(PlanFrame(asking,table(2,3,5))))return 1;
+    }
+    {   // The occlusion planned from one frame's facts (what native/occlusion_live does before it issues anything), and what it must refuse.
+        using namespace frame_passes;
+        const auto facts=[]{
+            OcclusionFacts f;
+            f.depth={{320,180,130},1};f.normals={{320,180,64},2};
+            f.halfDepth={{160,90,130},3};f.capsules={{160,90,9},4};f.lit={{320,180,122},5};
+            f.blur={{{{160,90,9},6},{{160,90,9},7}}};
+            f.tables={{{{90,1,103},8},{{128,1,103},9}}};
+            f.constantBytes=4416;f.tileBytes=480;f.tiles=10;f.occluders=true;
+            f.lighting={11,12,13,14,15};
+            return f;
+        };
+        const char* why=nullptr;
+        const auto plan=PlanOcclusion(facts(),why);
+        if(!plan || plan->stage.compute[0].groups!=std::array<u32,3>{5,3,1} || plan->stage.compute[1].groups!=std::array<u32,3>{10,6,1} ||
+           plan->stage.compute[2].groups!=std::array<u32,3>{20,12,1} || plan->stage.compute[3].groups!=std::array<u32,3>{20,12,1})return 1;
+        // the two colour draws write their targets whole; the half-depth draw keeps (its stencil plane)
+        if(!plan->stage.passes[0].uses[2].write || !plan->stage.passes[0].uses[2].keeps || !plan->stage.passes[3].uses[4].write ||
+           plan->stage.passes[3].uses[4].keeps || !plan->stage.passes[6].uses[6].write || plan->stage.passes[6].uses[6].keeps ||
+           plan->stage.passes[6].uses.back().write)return 1; // (the last use of the last pass is a caller's read)
+        const auto refused=[&](auto change,const char* expected){
+            auto f=facts();
+            change(f);
+            const char* text=nullptr;
+            return !PlanOcclusion(f,text) && text && std::string_view{text}==expected;
+        };
+        if(!refused([](OcclusionFacts& f){f.occluders=false;},"no_capsule_samples") ||
+           !refused([](OcclusionFacts& f){f.depth.shape={640,360,130};f.normals.shape={640,360,64};f.lit.shape={640,360,122};
+                                          f.halfDepth.shape={320,180,130};f.capsules.shape=f.blur[0].shape=f.blur[1].shape={320,180,9};},"shape_without_a_rule") ||
+           !refused([](OcclusionFacts& f){f.blur[1].shape={80,45,9};},"target_shape") ||
+           !refused([](OcclusionFacts& f){f.capsules.shape.format=37;},"target_shape") ||
+           !refused([](OcclusionFacts& f){f.tables[1].shape={256,1,103};},"table_shape") ||
+           !refused([](OcclusionFacts& f){f.lit.shape={160,90,122};},"picture_shape") ||
+           !refused([](OcclusionFacts& f){f.constantBytes=4400;},"block_size") ||
+           !refused([](OcclusionFacts& f){f.tileBytes=960;},"block_size") ||
+           !refused([](OcclusionFacts& f){f.lighting.clear();},"lighting_inputs") ||
+           !refused([](OcclusionFacts& f){f.blur[1].storage=0;},"storage_unknown") ||
+           !refused([](OcclusionFacts& f){f.lighting[2]=0;},"storage_unknown") ||
+           // both blur targets one picture: the second blur would read what it writes
+           !refused([](OcclusionFacts& f){f.blur[1].storage=f.blur[0].storage;},"targets_share_storage") ||
+           // the capsule target and the picture one image
+           !refused([](OcclusionFacts& f){f.lit.storage=f.capsules.storage;},"targets_share_storage") ||
+           // a target that is also what the stage reads: the half depth drawn into the view's own depth, the picture one of the last draw's inputs
+           !refused([](OcclusionFacts& f){f.halfDepth.storage=f.depth.storage;},"target_is_an_input") ||
+           !refused([](OcclusionFacts& f){f.lit.storage=f.lighting[4];},"target_is_an_input") ||
+           !refused([](OcclusionFacts& f){f.constants=f.tiles;},"target_is_an_input"))return 1;
+        // inputs may be one picture (two views of it): that is not refused
+        auto shared=facts();
+        shared.lighting[0]=shared.lighting[1];
+        if(!PlanOcclusion(shared,why))return 1;
     }
     {   // the census of shapes: one line a shape, counted; a shape or a program beyond the caps is counted and not kept
         using namespace frame_passes;

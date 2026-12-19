@@ -108,6 +108,8 @@ void XtickTag(u64 tag);
 [[nodiscard]] bool WideCull2();
 /// M4 (TLG_M4_FACING=1 builds our own facing cull; live /test_delay?m4_facing=0/1 dispatches ours or the game's widened program, for a cost comparison in one launch)
 [[nodiscard]] bool M4Facing();
+/// M4 (TLG_M4_AO=1: the occlusion stage is ours; live /test_delay?m4_ao=0/1 hands it to the game or to us, for both arms in one launch)
+[[nodiscard]] bool M4Ao();
 void NoteLightFill(u64 ns); ///< C7e.2 E4 sizing: one material light-buffer fill (LightWrites hook), counted while job_times is on
 /// Havok probe (TLG_HAVOK_PROBE=1): the runtime's per thread kind wait / yield meters (src/runtime_sema.c).
 nlohmann::json HavokRuntimeJson();

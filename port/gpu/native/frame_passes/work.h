@@ -12,7 +12,7 @@
 namespace frame_passes {
 using u32=std::uint32_t;
 using u64=std::uint64_t;
-struct Image { u32 width{},height{},format{},depth{1}; };
+struct Image { u32 width{},height{},format{},depth{1}; constexpr bool operator==(const Image&) const=default; };
 // Our own facing cull (facing.comp) takes the bindings of the game's a3c4525b and runs as one group.
 inline constexpr u64 OwnFacing=0x1a3c4525bull;
 struct Work {

@@ -307,6 +307,7 @@
 #include "native/native_zpass_gen.h" // C8j: the Post family (C8PostBegin / C8PostDraw / C8PostEnd)
 #include "native/geometry_live/capture.h" // (offline cave dataset)
 #include "native/geometry_live/own.h"     // (the geometry scene, TLG_GBUFFER_OWN)
+#include "native/occlusion_live/own.h"    // (M4: the occlusion stage, TLG_M4_AO)
 #include "native/native_c8_verify.h"  // r3p11: the AO downstream consumer (G's r3g7)
 #include "tlg_settings.h"
 
@@ -4859,8 +4860,10 @@ u64 PS4_SYSV_ABI FogConstants(GuestHooks::MidContext* c) {
         const u64 size = R<u64>(R<u64>(rd + 0x3b0) + 0x60);
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u32, u32)>(Global(0x01c7e430))(rd, static_cast<u32>(size), static_cast<u32>(size >> 32));
         const u64 shadow_size = R<u64>(rd + 0x4090);
+        Core::OcclusionOwn::Arm(rd, env_texture); // (M4, TLG_M4_AO: this downsample is the occlusion stage's first command)
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u32, u32)>(Global(0x01c6fd40))(rd, R<u64>(rd + 0x40b8), R<u64>(R<u64>(R<u64>(rd + 0x3b0) + 0x50) + 0x48),
                                                                                          static_cast<u32>(shadow_size), static_cast<u32>(shadow_size >> 32));
+        Core::OcclusionOwn::HalfDepthDone();
     }
     const u64 env = R<u64>(env_texture);
     const u64 fog = R<u64>(env_texture + 0x48);
@@ -4965,8 +4968,12 @@ void FogTileResources(u64 rd, u64 sp, u64 fog, u32 w, u32 h, u32 tiles) {
 
 u64 PS4_SYSV_ABI FogPasses(GuestHooks::MidContext* c) {
     if (LegacyOn("FogPasses")) {
+        Core::OcclusionOwn::Abandon();
         return 0;
     }
+    // M4 (TLG_M4_AO, default off): each of the stage's six commands below is ours when the occlusion stage planned the frame (occlusion_live/own.h);
+    // the context writes around them stay, so the context is left as the game's own stage leaves it. A refusal hands that command and the rest to the game.
+    using OcclusionStep = Core::OcclusionOwn::Step;
     const u64 g = c->r13, fog = c->r14, sp = c->rsp;
     const s32 samples = static_cast<s32>(c->rbx);
     const u64 rd = R<u64>(sp + 0x3c8);
@@ -4988,6 +4995,7 @@ u64 PS4_SYSV_ABI FogPasses(GuestHooks::MidContext* c) {
         if (tile == 0 || R<u32>(tile + 0x2c) != w || R<u32>(tile + 0x30) != h) {
             FogTileResources(rd, sp, fog, w, h, tiles_x * tiles_y);
         }
+        Core::OcclusionOwn::Begin(rd, fog, R<u64>(sp + 0xd0), samples, R<u32>(sp + 0x320));
         W<u64>(sp + 0x240, fog + 0x1490);
         W<u64>(sp + 0x290, fog + 0x1488);
         W<u64>(sp + 0x820, R<u64>(fog + 0x1450));
@@ -5001,19 +5009,24 @@ u64 PS4_SYSV_ABI FogPasses(GuestHooks::MidContext* c) {
         W<u64>(sp + 0x7c8, R<u64>(fog + 0x1490));
         uavs(2, sp + 0x7c0);
         shader(R<u64>(rd + 0x1818));
-        dispatch(tiles_x, tiles_y);
+        if (!Core::OcclusionOwn::Issue(OcclusionStep::TileCull)) {
+            dispatch(tiles_x, tiles_y);
+        }
         W<u64>(sp + 0x7c8, 0);
         W<u64>(sp + 0x880, R<u64>(fog + 0x1488));
         uavs(2, sp + 0x7c0);
         srvs(5, sp + 0x860);
         shader(R<u64>(rd + 0x1808));
-        dispatch((((w + 1) >> 1) + 7) >> 3, (((h + 1) >> 1) + 7) >> 3);
+        if (!Core::OcclusionOwn::Issue(OcclusionStep::Capsules)) {
+            dispatch((((w + 1) >> 1) + 7) >> 3, (((h + 1) >> 1) + 7) >> 3);
+        }
         std::memset(reinterpret_cast<void*>(sp + 0x860), 0, 0x28);
         srvs(5, sp + 0x860);
         std::memset(reinterpret_cast<void*>(sp + 0x7c0), 0, 0x10);
         uavs(2, sp + 0x7c0);
         s17b_march.fetch_add(1, std::memory_order_relaxed);
     }
+    Core::OcclusionOwn::Begin(rd, fog, R<u64>(sp + 0xd0), samples, R<u32>(sp + 0x320)); // (a frame without samples: nothing was planned above; it is refused there)
     const auto viewport_of = [&](u64 object) { Viewport(rd, R<u32>(object + 0x2c), R<u32>(object + 0x30)); };
     const auto one_target = [&](u64 target) {
         W<u32>(g + 0x4484, 1);
@@ -5045,7 +5058,9 @@ u64 PS4_SYSV_ABI FogPasses(GuestHooks::MidContext* c) {
                                R<u64>(sp + 0x310)};
         std::memcpy(reinterpret_cast<void*>(g + 0x980), inputs, sizeof(inputs));
     }
-    reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u32, u32)>(Global(DrawVertices))(g, 3, 0);
+    if (!Core::OcclusionOwn::Issue(OcclusionStep::Screen)) {
+        reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u32, u32)>(Global(DrawVertices))(g, 3, 0);
+    }
     W<u32>(g + 0x4484, 1);
     std::memset(reinterpret_cast<void*>(g + 0x4488), 0, 0x40);
     W<u8>(g + 0x44c8, 1);
@@ -5063,7 +5078,9 @@ u64 PS4_SYSV_ABI FogPasses(GuestHooks::MidContext* c) {
         W<u64>(sp + 0x840, R<u64>(blur + 0x50));
         uavs(1, sp + 0x840);
         shader(R<u64>(rd + 0x13e8));
-        dispatch(x, y);
+        if (!Core::OcclusionOwn::Issue(OcclusionStep::BlurX)) {
+            dispatch(x, y);
+        }
         W<u64>(sp + 0x840, 0);
         uavs(1, sp + 0x840);
         W<u64>(sp + 0x860, R<u64>(blur + 0x48));
@@ -5072,7 +5089,9 @@ u64 PS4_SYSV_ABI FogPasses(GuestHooks::MidContext* c) {
         W<u64>(sp + 0x840, R<u64>(half + 0x50));
         uavs(1, sp + 0x840);
         shader(R<u64>(rd + 0x13f8));
-        dispatch(x, y);
+        if (!Core::OcclusionOwn::Issue(OcclusionStep::BlurY)) {
+            dispatch(x, y);
+        }
         shader(0);
         W<u64>(sp + 0x840, 0);
         uavs(1, sp + 0x840);
@@ -5092,7 +5111,9 @@ u64 PS4_SYSV_ABI FogPasses(GuestHooks::MidContext* c) {
         const u32 index = samples > 0 ? (0x62u | (R<u32>(sp + 0x320) != 0 ? 1u : 0u)) : 100u;
         SetShader(g, 0x4690, R<u64>(rd + 0x8e8 + 0x10ull * index), 2);
     }
-    reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u32, u32)>(Global(DrawVertices))(g, 3, 0);
+    if (!Core::OcclusionOwn::Issue(OcclusionStep::Lighting)) {
+        reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u32, u32)>(Global(DrawVertices))(g, 3, 0);
+    }
     std::memset(reinterpret_cast<void*>(g + 0x980), 0, 0x48);
     W<u64>(g + 0x290, R<u64>(rd + 0x2db0));
     W<u64>(g + 0x310, R<u64>(rd + 0x2db0));
@@ -5106,6 +5127,7 @@ u64 PS4_SYSV_ABI FogPasses(GuestHooks::MidContext* c) {
     c->r12 = R<u64>(sp + 0xd0);
     c->rcx = R<u8>(sp + 0x270);
     c->rdx = 1;
+    Core::OcclusionOwn::End();
     s17b_frames.fetch_add(1, std::memory_order_relaxed);
     return Global(0x01c65e8e);
 }

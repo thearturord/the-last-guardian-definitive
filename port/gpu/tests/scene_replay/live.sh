@@ -16,6 +16,8 @@ if [[ "$case" == lighting_live ]]; then
         case "$src" in */image_diff.cpp|*/host_buffer.cpp) continue;; esac
         sources+=("$src")
     done
+elif [[ "$case" == occlusion_live ]]; then
+    sources=("-Wl,--version-script=$here/occlusion.map" "$here/$case.cpp")
 elif [[ "$case" == registry ]]; then
     sources=("$gpu/tests/lighting/registry.cpp" "$gpu/native/render_core/flights.cpp")
 fi
@@ -27,7 +29,7 @@ eval "clang++ -std=gnu++23 -O1 -w -fPIE -pie -ffp-contract=off -fms-extensions $
 fi
 export VK_LOADER_LAYERS_DISABLE='~implicit~'
 # the replay's word on the same frames, made anew (it fails by itself where it cannot explain a picture)
-if [[ "$case" == registry || "$case" == lighting_live || -n "${CORRUPT:-}" ]]; then :
+if [[ "$case" == registry || "$case" == lighting_live || "$case" == occlusion_live || -n "${CORRUPT:-}" ]]; then :
 elif [ "$case" = gbuffer_live ]; then
     rm -f "$out/verdictsg.txt"; bash "$here/gbuffer.sh" "$1" --verdicts "$out/verdictsg.txt" > "$out/verdictsg.log" 2>&1 || { echo "FAIL the replay of the G-buffer: $(tail -1 "$out/verdictsg.log")"; exit 1; }
 else
@@ -41,6 +43,11 @@ if [[ "$case" == lighting_live ]]; then
         echo "FAIL executable interposes native lighting"; exit 1
     fi
     GLIBC_TUNABLES=glibc.rtld.optional_static_tls=4000000 TLG_USER_DIR="$user" timeout 400 "$bin" "$1" "$lib"
+    exit
+fi
+if [[ "$case" == occlusion_live ]]; then # (the stage is asked of the library: the program must not carry one of its own under the library's names)
+    if nm -D "$bin" | grep -Eq ' [TW] _Z(N4Core12OcclusionOwn|.*12frame_passes)'; then echo "FAIL executable interposes the occlusion stage"; exit 1; fi
+    GLIBC_TUNABLES=glibc.rtld.optional_static_tls=4000000 TLG_USER_DIR="$user" timeout 400 "$bin" "$lib" "$1"
     exit
 fi
 GLIBC_TUNABLES=glibc.rtld.optional_static_tls=4000000 TLG_USER_DIR="$user" ${DEBUGGER:-} timeout 400 "$bin" "$lib" "$1" $([ "$case" = live ] && echo "verdicts1.txt verdicts2.txt" || echo verdictsg.txt)

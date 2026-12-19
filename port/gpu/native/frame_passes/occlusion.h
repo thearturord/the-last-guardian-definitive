@@ -5,8 +5,16 @@
 //   blends both occlusions into the picture.
 // Evidence: tests/vulkan_trace/occlusion_lifetime.py (15 of 15 groups of capture layouts11) and the M4 replay of the
 // recordings m4ao1 and m4ref1 (the four compute steps whole, in 6 of 6 intervals each).
-// This says what the stage touches. The game still chooses, records and submits the commands (issue 74).
+// What each draw covers: tests/vulkan_trace/occlusion_draws.py on the same capture (3,648, 3,269 and 583 draws): viewport and
+// scissor hold the whole render area, three vertices, no culling, no discard in a pixel shader, blending off and all four
+// channels written by the two colour draws, depth compare "always" with depth writes on and the stencil write mask 0 for the
+// half-depth draw. So the two colour targets are written whole; the half-depth draw writes every depth value and keeps the
+// stencil plane.
+// DeclareOcclusion says what the stage touches. PlanOcclusion decides from the facts of one frame whether the stage may be
+// recorded by us (native/occlusion_live). When work goes to the GPU stays the game's decision (issue 74).
 #pragma once
+#include <algorithm>
+#include <vector>
 #include "frame_passes/declare.h"
 
 namespace frame_passes {
@@ -30,9 +38,9 @@ struct OcclusionStage {
 };
 /// `lighting`: what the last draw touches besides the stage's own products (its view block, light table and the other
 /// G-buffer pictures). The stage cannot know them, and a draw that does not say all it reads must not be planned.
-/// Whole writes: the tile list, the capsule target and both blur targets. The replay starts them from other contents
-/// and gets the same bytes. The three draws keep what was in their targets: that a draw covers all of its target is
-/// not established, so those targets cannot be made new for a frame yet.
+/// Whole writes: the tile list, the capsule target and both blur targets (the replay starts them from other contents
+/// and gets the same bytes), the screen occlusion's target and the picture (their draws cover everything, see above).
+/// The half-depth draw keeps the stencil plane of its target: that image is not made new by the stage.
 inline std::optional<OcclusionStage> DeclareOcclusion(const OcclusionShapes& in,const OcclusionKeys& k,
                                                       std::span<const render::PassUse> lighting) {
     using render::Stage;
@@ -59,11 +67,11 @@ inline std::optional<OcclusionStage> DeclareOcclusion(const OcclusionShapes& in,
         {"occlusion tile cull",{read(k.constants,c),whole(k.tiles,c),read(k.descriptors,c),read(k.halfDepth,c)}},
         {"capsule occlusion",{read(k.tiles,c),read(k.constants,c),read(k.parameters,c),whole(k.capsules,c),read(k.halfDepth,c),
                               read(k.normals,c),read(k.tables[0],c),read(k.tables[1],c)}},
-        {"screen occlusion",{read(k.constants,p),read(k.normals,p),read(k.halfDepth,p),read(k.clip,v),over(k.blur[0],Stage::ColorTarget)}},
+        {"screen occlusion",{read(k.constants,p),read(k.normals,p),read(k.halfDepth,p),read(k.clip,v),whole(k.blur[0],Stage::ColorTarget)}},
         {"occlusion blur x",{read(k.blur[0],c),whole(k.blur[1],c)}},
         {"occlusion blur y",{read(k.blur[1],c),whole(k.blur[0],c)}},
         {"lighting with occlusion",{read(k.constants,p),read(k.normals,p),read(k.halfDepth,p),read(k.capsules,p),read(k.blur[0],p),
-                                    read(k.clip,v),over(k.lit,Stage::ColorTarget)}},
+                                    read(k.clip,v),whole(k.lit,Stage::ColorTarget)}},
     }},.compute={*cull,*occlusion,*x,*y}};
     for(const auto& use:lighting) {
         // (nothing the stage makes may be written by its consumer, and the picture has one declaration)
@@ -71,5 +79,89 @@ inline std::optional<OcclusionStage> DeclareOcclusion(const OcclusionShapes& in,
         stage.passes[6].uses.push_back(use);
     }
     return stage;
+}
+
+/// One frame's facts for the stage, as the renderer finds them: shapes, sizes in bytes and the storage each name stands for
+/// (a backend identity, never a guest address; 0: not known).
+struct OcclusionFacts {
+    struct Picture {
+        Image shape;
+        u64 storage{};
+    };
+    Picture depth, normals;          ///< in: the view's depth and normals
+    Picture halfDepth, capsules, lit; ///< the first draw's target, the capsule occlusion's target, the last draw's target
+    std::array<Picture,2> blur, tables;
+    u64 constantBytes{}, tileBytes{};
+    u64 constants{}, tiles{};        ///< storage of the constants block (0 allowed: our own copy) and of the tile list
+    bool occluders{};                ///< the frame has capsule samples: the tile cull and the capsule occlusion run
+    std::vector<u64> lighting;       ///< storage of what the last draw reads besides the stage's products (at least one)
+};
+struct OcclusionPlan {
+    OcclusionStage stage;
+    u32 barriers{};
+};
+/// The stage planned for one frame, or why not (a static text). Refused: another size or format than the recorded one,
+/// a frame without capsule samples (never recorded), a target that shares storage with an input or with another target,
+/// and whatever the frame planner refuses (a product read before it is made, a pass out of order).
+inline std::optional<OcclusionPlan> PlanOcclusion(const OcclusionFacts& f,const char*& why) {
+    using namespace render;
+    const auto refuse=[&](const char* text)->std::optional<OcclusionPlan>{why=text;return {};};
+    if(!f.occluders)return refuse("no_capsule_samples");
+    const Image half{f.depth.shape.width/2,f.depth.shape.height/2,130},mask{half.width,half.height,9};
+    if(f.halfDepth.shape!=half || f.capsules.shape!=mask || f.blur[0].shape!=mask || f.blur[1].shape!=mask)return refuse("target_shape");
+    if(f.tables[0].shape!=Image{90,1,103} || f.tables[1].shape!=Image{128,1,103})return refuse("table_shape");
+    if(f.lit.shape.width!=f.depth.shape.width || f.lit.shape.height!=f.depth.shape.height || !f.lit.shape.format || f.lit.shape.depth!=1)
+        return refuse("picture_shape");
+    if(f.constantBytes!=4416 || f.tileBytes!=480)return refuse("block_size");
+    if(f.lighting.empty())return refuse("lighting_inputs");
+    // What the stage writes must be its own memory: no target is an input, and no two targets are one.
+    const std::array<u64,6> written{f.halfDepth.storage,f.tiles,f.capsules.storage,f.blur[0].storage,f.blur[1].storage,f.lit.storage};
+    std::vector<u64> readOnly{f.depth.storage,f.normals.storage,f.tables[0].storage,f.tables[1].storage};
+    readOnly.insert(readOnly.end(),f.lighting.begin(),f.lighting.end());
+    for(const u64 s:readOnly)if(!s)return refuse("storage_unknown");
+    for(unsigned i=0;i<written.size();i++) {
+        if(!written[i])return refuse("storage_unknown");
+        for(unsigned j=0;j<i;j++)if(written[i]==written[j])return refuse("targets_share_storage");
+        if(std::ranges::find(readOnly,written[i])!=readOnly.end() || (f.constants && written[i]==f.constants))return refuse("target_is_an_input");
+    }
+    const auto key=[](u32 i){return Key{1,i,1,Kind::Resource};};
+    const u32 extras=static_cast<u32>(f.lighting.size());
+    const OcclusionKeys k{key(0),key(1),key(2),key(3),key(4),key(5),{key(6),key(7)},key(8),key(9),key(10),key(11),{key(12),key(13)}};
+    std::vector<PassUse> lighting;
+    for(u32 i=0;i<extras;i++)lighting.push_back({key(14+i),Stage::Pixel});
+    auto stage=DeclareOcclusion({f.depth.shape,f.normals.shape},k,lighting);
+    if(!stage)return refuse("shape_without_a_rule");
+    // The table: what exists before the stage is ready; what the stage makes is pending and names its maker (pass number + 1).
+    // All of it is the game's storage (borrowed): we give it contents, we never free or move it.
+    ResourceTable table({1,1,1});
+    const auto set=[&](u32 index,u64 storage,const Image* image,u32 maker){
+        table.Set({key(index),1,1,std::make_shared<Backing>(Backing{storage,0,image?u64{image->width}*image->height*4:4096,1}),
+                   maker?Readiness::Pending:Readiness::Ready,maker,image!=nullptr,Provenance::Fixture,Owner::Borrowed,
+                   image?image->width:0u,image?image->height:0u,image?image->format:0u,image?1u:0u,image?1u:0u});
+    };
+    // (storage numbers of blocks we only read and that have no backend object get private numbers above every object's)
+    const u64 own=~0ull-64;
+    set(0,f.depth.storage,&f.depth.shape,0);
+    set(1,f.normals.storage,&f.normals.shape,0);
+    set(2,f.lit.storage,&f.lit.shape,7);
+    set(3,f.constants?f.constants:own+3,nullptr,0);
+    set(4,own+4,nullptr,0);
+    set(5,own+5,nullptr,0);
+    set(6,f.tables[0].storage,&f.tables[0].shape,0);
+    set(7,f.tables[1].storage,&f.tables[1].shape,0);
+    set(8,own+8,nullptr,0);
+    set(9,f.halfDepth.storage,&f.halfDepth.shape,0); // (kept: its stencil plane is older than the stage)
+    set(10,f.tiles,nullptr,2);
+    set(11,f.capsules.storage,&f.capsules.shape,3);
+    set(12,f.blur[0].storage,&f.blur[0].shape,4);
+    set(13,f.blur[1].storage,&f.blur[1].shape,5);
+    for(u32 i=0;i<extras;i++)set(14+i,f.lighting[i],nullptr,0);
+    const std::vector<PassDecl> passes(stage->passes.begin(),stage->passes.end());
+    const auto plan=PlanFrame(passes,table);
+    if(!ok(plan))return refuse("frame_plan_refused");
+    const auto& made=std::get<FramePlan>(plan);
+    if(made.steps.size()!=7)return refuse("frame_plan_steps");
+    for(u32 i=0;i<7;i++)if(made.steps[i].pass!=i || made.steps[i].lane!=Lane::Graphics)return refuse("frame_plan_order");
+    return OcclusionPlan{std::move(*stage),made.barriers};
 }
 } // namespace frame_passes
