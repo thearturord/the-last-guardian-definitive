@@ -99,6 +99,31 @@ inline std::array<Step, Steps> Table(u32 width, u32 height, u32 fault = 0) {
     return s;
 }
 
+/// The game's slots of one step, for building the command live (the translated RenderDev_PostFilterDriver 0x01c6ccb0, native_post_effects.cpp
+/// PostFilterBody, the bloom block): SRVs in slot order, UAV 0, CB 0 (BlurConstBuf, ours) and for the bright pass CB 1 (BloomParams, the game's
+/// 16 bytes at render device + 0x3270). The recordings list images in the program's binding order, which for the add is not the slot order:
+/// slot 0 is the bright pyramid (sampled at MipLevel0), slot 1 the bloom (at MipLevel1). Engine fields of the post object P (the driver's
+/// `post`): pyramid views B P + 0x118, Y P + 0x180, X P + 0x1e8, A P + 0x250; level views: B P + 0x148 [4], and for the level m written at loop
+/// step s (m = 3 - s): A at P + 0x298 - 8 s, X at that - 0x68, Y at that - 0xd0. The bright pass's inputs: slot 0 the colour (device + 0x2e8,
+/// else + 0x2e0), slot 2 the env set's + 0x38 -> + 0x48, slot 4 device + 0x4080 (else the colour); slot 3 (device + 0x4060) is set and not read.
+struct Slots {
+    std::array<Tex, 5> srv{}; ///< by SRV slot (None: nothing the program reads)
+    Tex uav{};
+    u32 uav_mip{}, uav_count{1};
+};
+inline Slots SlotsOf(const Step& s) {
+    Slots out{.uav = s.out, .uav_mip = s.out_mip};
+    if (s.program == Bright) {
+        out.srv = {Tex::Scene, Tex::None, Tex::Params, Tex::None, Tex::Input2};
+        out.uav_count = 4;
+    } else if (s.program == Add) {
+        out.srv = {s.reads[1].first, s.reads[0].first}; // (slot 0 the bright pyramid, slot 1 the bloom)
+    } else {
+        out.srv = {s.reads[0].first};
+    }
+    return out;
+}
+
 /// The stage planned for one frame: the table and the frame planner's verdict on the declared uses
 struct Plan {
     std::array<Step, Steps> steps;
@@ -135,9 +160,11 @@ inline std::vector<render::PassDecl> Declare(const std::array<Step, Steps>& step
 /// The stage for one frame, or why not (a static text). Refused: shapes other than the census's, block sizes, a texture with fewer
 /// than four levels, two roles that share storage, a target that is an input, and whatever the frame planner refuses (a level read
 /// before this frame writes it; the planner knows of no write of mip 4). `before`: what the previous frame's plan left.
-inline std::optional<Plan> PlanBloom(const Facts& f, const char*& why, u32 fault = 0, const render::Carried& before = {}) {
+/// `wide`: the env set's + 0x2f4 (the driver then runs five levels and another bright-pass program: not this stage's)
+inline std::optional<Plan> PlanBloom(const Facts& f, const char*& why, u32 fault = 0, const render::Carried& before = {}, bool wide = false) {
     using namespace render;
     const auto refuse = [&](const char* text) -> std::optional<Plan> { why = text; return {}; };
+    if (wide) return refuse("five_levels");
     const auto& t = f.tex;
     const auto pic = [&](Tex x) -> const Facts::Picture& { return t[static_cast<u32>(x)]; };
     const Image base = pic(Tex::B).shape;

@@ -85,8 +85,16 @@ int main() {
         Expect(ok(p), "the next frame's Post 2 plans on the carried bloom");
         if (ok(p)) Expect(!std::get<FramePlan>(p).steps.at(0).before.empty(), "and waits for the bloom's writes of the frame before (a barrier on Y)");
     }
+    // the game's slots: the add binds the bright pyramid in slot 0 and the bloom in slot 1 (not the recordings' image order)
+    {
+        const Slots add = SlotsOf(plan->steps[3]), bright = SlotsOf(plan->steps[0]), blur = SlotsOf(plan->steps[2]);
+        Expect(add.srv[0] == Tex::B && add.srv[1] == Tex::Y && add.uav == Tex::A && add.uav_mip == 2, "the add's slots");
+        Expect(bright.srv[0] == Tex::Scene && bright.srv[2] == Tex::Params && bright.srv[4] == Tex::Input2 && bright.uav_count == 4, "the bright pass's slots");
+        Expect(blur.srv[0] == Tex::X && blur.uav == Tex::Y && blur.uav_mip == 3, "the first vertical blur's slots");
+        Expect(refused([](Facts&) {}, "") == false && !PlanBloom(Cave(), why, 0, {}, true) && std::string_view{why} == "five_levels", "the five-level variant is refused");
+    }
     // faults stay planned (they are wrong contents, not wrong declarations): the offline case has to catch them at the picture
     for (u32 fault : {Fault::AddSameLevel, Fault::SkipBlurY2, Fault::BlurYFromAdd}) Expect(PlanBloom(Cave(), why, fault).has_value(), "a fault still plans");
-    std::printf("%s bloom planner: the cave's twelve dispatches, 8 refusals, single-level declarations, the bloom carried into the next frame\n", failed ? "FAIL" : "PASS");
+    std::printf("%s bloom planner: the cave's twelve dispatches, 9 refusals, the game's slots, single-level declarations, the bloom carried into the next frame\n", failed ? "FAIL" : "PASS");
     return failed ? 1 : 0;
 }
