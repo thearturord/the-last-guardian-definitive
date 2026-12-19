@@ -72,7 +72,8 @@ int main(int argc, char** argv) {
     const auto rollback = reinterpret_cast<bool (*)()>(dlsym(probe, "FogRollback"));
     const auto depthWrite = reinterpret_cast<bool (*)(vk::CommandBuffer, vk::Image, vk::ImageView, bool)>(dlsym(probe, "FogDepth"));
     const auto record = reinterpret_cast<bool (*)(vk::CommandBuffer, const Images*, const Command*, u32, int)>(dlsym(probe, "FogRecord"));
-    if (!rollback || !record || !depthWrite || !rollback()) End("fog private dispatch rollback failed");
+    if (!rollback || !record || !depthWrite || !rollback()) End("graphics or async private command rollback failed");
+    std::puts("private issue: graphics draw, graphics dispatch and async dispatch rollback passed");
     u32 batches = 0, rescues = 0, hazards = 0;
     const auto size = content.d.gpu.getProperties2<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceSubgroupSizeControlProperties>().get<vk::PhysicalDeviceSubgroupSizeControlProperties>();
     const bool asks = size.maxSubgroupSize >= 64 && (size.requiredSubgroupSizeStages & vk::ShaderStageFlagBits::eCompute), always = size.minSubgroupSize == 64 && size.maxSubgroupSize == 64;

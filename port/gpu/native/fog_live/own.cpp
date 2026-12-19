@@ -102,6 +102,7 @@ struct Run {
     std::array<u32, Commands> x{}, y{}; ///< the game's groups at each site
     std::array<bool, Commands> built{}, issued{};
     u32 by_game{};
+    u32 exercise{Commands};
     std::array<O::Check*, 2> outcheck{};
     std::array<Core::C8::PassRecord, 2> ref;
 };
@@ -205,7 +206,7 @@ bool IssueDescribed(Run& run, u32 step, const CP::DispatchDesc& d, bool effects,
         return result;
     }, [&] {
         if (effects) NativeDraw::AsyncContextEffects(jcc, run.x[step], run.y[step], 1, true);
-    });
+    }, effects && run.exercise == step);
     if (failure) {
         why = std::string{Names[step]} + ":" + failure;
         return false;
@@ -519,6 +520,11 @@ bool Volume(u64 rd, u64 jcc, u64 env, u64 cs, const u64* views, u32 x, u32 y) {
     run.queue = NativeDraw::AsyncContextQueue(jcc);
     const u64 seq = frame_seq.fetch_add(1, std::memory_order_relaxed);
     run.ours = Mode() == 1 && Core::TestDelay::M4Fog();
+    static const bool exercise = [] {
+        const char* e = std::getenv("TLG_M4_FOG_EXERCISE");
+        return e && std::string_view{e} == "1";
+    }();
+    run.exercise = run.ours && exercise && seq % 8 == 3 ? static_cast<u32>((seq / 8) % Commands) : Commands;
     const bool check = Mode() == 2 && seq % Every() == 0;
     const bool control = check && ControlKind() != 0 && (seq / Every()) % 2 == 1;
     run.check = {check, check}, run.control = {control && (ControlKind() & 3) != 0, control && (ControlKind() & 4) != 0};

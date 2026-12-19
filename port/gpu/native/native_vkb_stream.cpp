@@ -5014,12 +5014,15 @@ bool Staging() {
 u32 StagedJobs() {
     return static_cast<u32>(t_stage.jobs.size());
 }
-bool StagedDispatch(u32 queue) {
-    if (!t_stage.active || t_stage.split || queue == 0 || queue > 64) return false;
+bool StagedCommand(Work expected, u32 queue) {
+    if (!t_stage.active || t_stage.split || queue > 64) return false;
+    if (expected != Work::Dispatch && (expected != Work::Draw || queue != GraphicsQueue)) return false;
     bool found = false;
     for (const auto& job : t_stage.jobs) {
-        if (job->work != Work::Dispatch) continue;
-        if (found || job->queue != queue || job->mark != 0 || !job->locked) return false;
+        if (job->mark != 0 || job->splice) return false;
+        if (job->work == Work::Upload || job->work == Work::UploadInitial || job->work == Work::UploadCpuWritten ||
+            job->work == Work::Copy || job->work == Work::CopyBuffer) continue;
+        if (found || job->work != expected || job->weight != 1 || job->queue != queue || !job->locked) return false;
         found = true;
     }
     return found;

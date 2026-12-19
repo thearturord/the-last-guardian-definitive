@@ -5,6 +5,8 @@
 //                     queue. Work still goes to the GPU only at the game's submit (issue 74). Whatever is refused is issued
 //                     by the game's code in the same frame: nothing is lost and nothing is issued twice.
 //                     Live: /test_delay?m4_ao=0|1 hands the stage to the game or to us (one launch, both arms).
+//   TLG_M4_AO_EXERCISE=1   In own mode only, discard a staged command every eighth stage, rotating through
+//                           all seven sites. The game must resume at that command in the same frame.
 //   TLG_M4_AO=check   the game issues the stage. Every TLG_M4_AO_EVERY-th stage (default 4) ours is described beside it, each
 //                     description is compared with the game's command (canonical records), then ours is run a second time
 //                     from the same contents and the six targets are compared texel by texel (the stream's output check).

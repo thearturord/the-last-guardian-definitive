@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "native/occlusion_live/own.h"
 #include "native/frame_passes/fullscreen.h"
+#include "native/frame_passes/private_issue.h"
 #include "native/occlusion_live/stage.h"
 #include <algorithm>
 #include <array>
@@ -99,6 +100,7 @@ struct Run {
     std::array<CP::DispatchDesc, 4> dispatches;
     std::array<bool, Commands> built{}, issued{};
     u32 by_game{};
+    u32 exercise{Commands};
     O::Check* outcheck{};
     Core::C8::PassRecord ref_draws, ref_dispatches;
 };
@@ -231,6 +233,13 @@ bool IssueDescribed(Run& run, u32 command, bool effects, std::string& why) {
     const u64 ctx = run.f.ctx;
     const CG::Site site{.ghidra = StageSite, .family = static_cast<u8>(Core::C8::Pass::Post)};
     NativeDraw::FlushPendingMaps(); // (as the captured command takes this thread's pending Map: the constants were sent just before)
+    const auto accepted = [&](const char* failure) {
+        if (!failure) return true;
+        why = std::string{Names[command]} + ":" + failure;
+        if (std::string_view{failure} == "dropped") C().dropped[command].fetch_add(1, std::memory_order_relaxed);
+        return false;
+    };
+    const bool exercise = effects && run.exercise == command;
     if (IsDraw[command]) {
         const CG::DrawDesc& d = run.draws[DrawOf(command)];
         CG::NativeWhy w{};
@@ -238,22 +247,15 @@ bool IssueDescribed(Run& run, u32 command, bool effects, std::string& why) {
             why = std::string{Names[command]} + ":" + DrawWhy(w);
             return false;
         }
-        if (effects) {
+        const u32 stamp = effects ? R<u32>(ctx + 0x47ac) : 0;
+        return accepted(FramePasses::IssuePrivate<Vkb::Stream::Work::Draw>(Vkb::GraphicsQueue, [&] {
+            return CG::DrawNativeEx(d, site);
+        }, [&] {
+            if (!effects) return;
             const std::array<u64, 7> views{d.rtv[0].object};
-            NativeDraw::TargetSideEffects(1, views.data(), d.dsv.object, R<u32>(ctx + 0x47ac));
-        }
-        const CG::DrawResult result = CG::DrawNativeEx(d, site);
-        if (!result.Issued()) {
-            why = std::string{Names[command]} + ":refused_at_draw";
-            return false;
-        }
-        if (result.outcome == CG::DrawOutcome::Dropped) {
-            C().dropped[command].fetch_add(1, std::memory_order_relaxed); // (dropped while resolved, as a captured draw would be: not issued again)
-        }
-        if (effects) {
+            NativeDraw::TargetSideEffects(1, views.data(), d.dsv.object, stamp);
             NativeDraw::DrawContextEffects(ctx, 1, 3, 0, 0, true);
-        }
-        return true;
+        }, exercise));
     }
     const CP::DispatchDesc& d = run.dispatches[DispatchOf(command)];
     CP::NativeWhy w{};
@@ -261,18 +263,11 @@ bool IssueDescribed(Run& run, u32 command, bool effects, std::string& why) {
         why = std::string{Names[command]} + ":" + DispatchWhy(w);
         return false;
     }
-    const CP::DispatchResult result = CP::DispatchNativeEx(d, site);
-    if (!result.Issued()) {
-        why = std::string{Names[command]} + ":refused_at_dispatch";
-        return false;
-    }
-    if (result.outcome == CG::DrawOutcome::Dropped) {
-        C().dropped[command].fetch_add(1, std::memory_order_relaxed);
-    }
-    if (effects) {
-        NativeDraw::DispatchContextEffects(ctx, d.x, d.y, d.z, false, true);
-    }
-    return true;
+    return accepted(FramePasses::IssuePrivate<Vkb::Stream::Work::Dispatch>(Vkb::GraphicsQueue, [&] {
+        return CP::DispatchNativeEx(d, site);
+    }, [&] {
+        if (effects) NativeDraw::DispatchContextEffects(ctx, d.x, d.y, d.z, false, true);
+    }, exercise));
 }
 
 /// A view object's picture: shape and storage (0 storage: not a picture the backend knows)
@@ -464,6 +459,11 @@ void Arm(u64 rd, u64 env_texture) {
     run.f.rd = rd, run.f.ctx = R<u64>(rd + 0x2d8), run.f.fog = R<u64>(env_texture + 0x48);
     const u64 seq = stage_seq.fetch_add(1, std::memory_order_relaxed);
     run.ours = Mode() == 1 && Core::TestDelay::M4Ao();
+    static const bool exercise = [] {
+        const char* e = std::getenv("TLG_M4_AO_EXERCISE");
+        return e && std::string_view{e} == "1";
+    }();
+    run.exercise = run.ours && exercise && seq % 8 == 7 ? static_cast<u32>((seq / 8) % Commands) : Commands;
     run.check = Mode() == 2 && seq % Every() == 0;
     run.control = run.check && ControlKind() != 0 && (seq / Every()) % 2 == 1;
     C().stages.fetch_add(1, std::memory_order_relaxed);

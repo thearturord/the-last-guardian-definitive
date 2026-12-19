@@ -6,6 +6,8 @@
 //                     order and in its queue's scope. Work still goes to the GPU only at that queue's submit (issue 74).
 //                     Whatever is refused is issued by the game's code in the same frame: nothing is lost and nothing is
 //                     issued twice. Live: /test_delay?m4_fog=0|1 hands the stage to the game or to us (one launch, both arms).
+//   TLG_M4_FOG_EXERCISE=1   In own mode only, discard one privately staged dispatch every eighth frame,
+//                            rotating through the three sites. The game must resume at that dispatch.
 //   TLG_M4_FOG=check  the game issues the stage. Every TLG_M4_FOG_EVERY-th frame (default 4) ours is described beside it,
 //                     each description is compared with the game's dispatch (canonical records), then ours is run a second
 //                     time from the same contents and the volume (all 128 slices) and both pictures are compared texel by
