@@ -120,7 +120,7 @@ int main(int argc, char** argv) {
         return bytes;
     };
 
-    u32 gaps = 0, asyncRun = 0, finishRun = 0, imported = 0, refusals = 0, intervalPlans = 0, carried = 0, links = 0, controls = 0;
+    u32 blocks = 0, gaps = 0, asyncRun = 0, finishRun = 0, imported = 0, refusals = 0, intervalPlans = 0, carried = 0, links = 0, controls = 0;
     u32 batches = 0, omittedDetected = 0;
     u64 texels = 0;
     std::map<u64, std::vector<u8>> post1Made; // frame -> T as our Post 1 left it
@@ -202,6 +202,21 @@ int main(int argc, char** argv) {
             Check(yi[2]["before"] == oy["after"] && xi[2]["before"] == ox["after"], where + ": nothing else wrote the two scratch targets since the interval before");
         }
         Check(xi[0]["before"] == yi[2]["after"] && i1[1]["before"] == xi[2]["after"], where + ": x reads what y wrote, Post 1 what x wrote (recorded)");
+        if (before && before->of.contains(PO::Programs[PO::Post1Step])) {
+            // the constants: Post 2's block (the graphics context's own range) is the picture's, the block the async half of the interval
+            // before used, but for word 99 (a value of its own each pass); it is not this interval's
+            const auto words = [&](const dataset::Dispatch& d) { return set.Bytes(d.bindings.at(0).piece); };
+            const auto mine = words(*p2), picture = words(*before->of.at(PO::Programs[PO::Post1Step])), current = words(*p1);
+            std::vector<u32> differ, differNow;
+            for (u32 w = 0; w * 4 + 4 <= std::min(mine.size(), picture.size()); w++) {
+                if (std::memcmp(&mine[w * 4], &picture[w * 4], 4) != 0) differ.push_back(w);
+                if (std::memcmp(&mine[w * 4], &current[w * 4], 4) != 0) differNow.push_back(w);
+            }
+            Check(mine.size() == 608 && picture.size() == 608 && differ == std::vector<u32>{99} && differNow.size() > 1,
+                  where + ": Post 2's constants are its picture's (the async block of the interval before but for word 99), " + std::to_string(differ.size()) +
+                      " words differ from the picture's, " + std::to_string(differNow.size()) + " from this interval's");
+            blocks += differ == std::vector<u32>{99};
+        }
         if (i2[0]["after"].get<std::string>() != Snapshot(late, "ui28") || Snapshot(late, "before26") != i2[0]["after"].get<std::string>())
             report.push_back(where + ": the late draws changed T between Post 2 and the display conversion");
 
@@ -407,6 +422,7 @@ int main(int argc, char** argv) {
     Check(content.d.validation == 0, "no message of the validation layer");
     for (const auto& r : report) std::printf("  %s\n", r.c_str());
     std::printf("fifth bloom level: the same in %u of %zu intervals, all zero in %u\n", mip4Same, intervals.size(), mip4Zero);
+    std::printf("constants: Post 2's block is its picture's in %u intervals\n", blocks);
     if (!corrupt) std::printf("connected post: %u command buffer, %u planned barriers left out and reported\n", batches, omittedDetected);
     std::printf("%s the post stage over %s: %zu intervals (%u not whole in the recording), %u async halves and %u Post 2 byte for byte the game's (targets started as zeros), %u Post 2 refused "
                 "for a bloom of no recorded producer (after no recorded interval), %llu texels, %u links, %u interval plans (%u with the carried wait), %u refusals, %u controls, %u checks, %u failed\n",
