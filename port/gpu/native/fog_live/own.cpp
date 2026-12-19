@@ -47,6 +47,7 @@ struct Counters {
     std::array<std::atomic<u64>, Commands> ours{}, game{}, dropped{};
     std::atomic<u64> planned{}, barriers{};
     std::array<std::atomic<u64>, 2> checks{}, complete{}, incomplete{}, controls{}; ///< [the volume, the followers]
+    std::array<std::atomic<u64>, 2> verified{}, verify_incomplete{};                ///< own mode, TLG_M4_FOG_VERIFY: [the volume, the followers]
     std::array<std::atomic<u64>, Commands> same{}, differs{}, undescribed{};
     std::mutex mutex;
     std::map<std::string, u64> refused; ///< why a command was left to the game
@@ -64,6 +65,12 @@ void Refuse(const std::string& why) {
 u32 Every() {
     static const u32 n = [] { const char* e = std::getenv("TLG_M4_FOG_EVERY"); return e != nullptr && e[0] != 0 ? std::max<u32>(std::strtoul(e, nullptr, 10), 1) : 4u; }();
     return n;
+}
+/// TLG_M4_FOG_VERIFY=1 with TLG_M4_FOG=1: on every TLG_M4_FOG_EVERY-th frame our issued dispatches (the frame's real output) are compared with the
+/// same descriptions run once more right after them. A difference means our issued run depends on when it ran (an order it lacks).
+bool VerifyOwn() {
+    static const bool on = [] { const char* e = std::getenv("TLG_M4_FOG_VERIFY"); return e != nullptr && e[0] == '1'; }();
+    return on;
 }
 u32 ControlKind() {
     static const u32 n = [] { const char* e = std::getenv("TLG_M4_FOG_CONTROL"); return e != nullptr ? static_cast<u32>(std::strtoul(e, nullptr, 10)) & 7u : 0u; }();
@@ -86,6 +93,7 @@ struct Facts {
 struct Run {
     bool open{}, ours{}, followers_seen{};
     std::array<bool, 2> check{}, control{}; ///< [the volume, the followers]
+    std::array<bool, 2> verify{};           ///< own mode: ours run once more after the issued ones and compared
     u32 queue{};
     Facts f;
     std::optional<Stage> stage;
@@ -406,6 +414,45 @@ bool BeginCheck(Run& run, u32 part, std::span<const O::Target> targets) {
     return true;
 }
 
+/// Own mode's verify: the targets saved before our issued dispatches (S0); the frame keeps our issued output (R)
+void VerifyBegin(Run& run, u32 part, std::span<const O::Target> targets) {
+    const O::Meta meta{.frame = Core::DebugServer::PresentCount(), .view = 0x0f2u + part, .seq = frame_seq.load(std::memory_order_relaxed),
+                       .queue = run.queue, .keep_reference = true};
+    const char* why = nullptr;
+    run.outcheck[part] = O::Begin(targets, meta, why);
+    if (run.outcheck[part] == nullptr) {
+        run.verify[part] = false;
+        Refuse(std::string{"verify:begin:"} + (why != nullptr ? why : "?"));
+    }
+}
+/// After our issued dispatches of a part: R saved, S0 back, the same descriptions once more (N), compared
+void VerifyEnd(Run& run, u32 part) {
+    O::Check* check = run.outcheck[part];
+    run.outcheck[part] = nullptr;
+    run.verify[part] = false;
+    if (check == nullptr) {
+        return;
+    }
+    const u32 first = part == 0 ? VolumeStep : Rasterize, last = part == 0 ? VolumeStep : Aberration;
+    bool ok = true;
+    for (u32 s = first; s <= last; ++s) {
+        ok = ok && run.issued[s];
+    }
+    O::Reference(check);
+    std::string failed = "not_ours";
+    for (u32 s = first; ok && s <= last; ++s) {
+        ok = IssueDescribed(run, s, run.d[s], false, failed);
+    }
+    if (!ok) {
+        O::Abort(check, "verify_incomplete");
+        C().verify_incomplete[part].fetch_add(1, std::memory_order_relaxed);
+        Refuse("verify:" + failed);
+        return;
+    }
+    O::Finish(check);
+    C().verified[part].fetch_add(1, std::memory_order_relaxed);
+}
+
 /// The frame's stage ends (the followers' site, or a new volume before it): counted
 void Close(Run& run) {
     if (!run.open) {
@@ -467,6 +514,7 @@ bool Volume(u64 rd, u64 jcc, u64 env, u64 cs, const u64* views, u32 x, u32 y) {
     const bool check = Mode() == 2 && seq % Every() == 0;
     const bool control = check && ControlKind() != 0 && (seq / Every()) % 2 == 1;
     run.check = {check, check}, run.control = {control && (ControlKind() & 3) != 0, control && (ControlKind() & 4) != 0};
+    run.verify = {run.ours && VerifyOwn() && seq % Every() == 0, run.ours && VerifyOwn() && seq % Every() == 0};
     C().frames.fetch_add(1, std::memory_order_relaxed);
     if (Mode() == 1 && !run.ours) {
         C().switched_off.fetch_add(1, std::memory_order_relaxed);
@@ -498,6 +546,10 @@ bool Volume(u64 rd, u64 jcc, u64 env, u64 cs, const u64* views, u32 x, u32 y) {
         return Game(run, VolumeStep);
     }
     std::string refused = "volume:not_described";
+    if (run.ours && run.built[VolumeStep] && run.verify[0]) {
+        const std::array<O::Target, 1> targets{O::Target{.view_id = R<u64>(run.f.volume_uav + 0x10), .label = VolumeStep}};
+        VerifyBegin(run, 0, targets);
+    }
     if (run.ours && run.built[VolumeStep] && IssueDescribed(run, VolumeStep, run.d[VolumeStep], true, refused)) {
         run.issued[VolumeStep] = true;
         C().ours[VolumeStep].fetch_add(1, std::memory_order_relaxed);
@@ -513,7 +565,11 @@ bool Volume(u64 rd, u64 jcc, u64 env, u64 cs, const u64* views, u32 x, u32 y) {
 void VolumeDone() {
     Run& run = t;
     if (run.open && run.outcheck[0] != nullptr) {
-        RunCheck(run, 0);
+        if (run.verify[0]) {
+            VerifyEnd(run, 0);
+        } else {
+            RunCheck(run, 0);
+        }
     }
 }
 
@@ -581,6 +637,11 @@ bool Follower(u32 step, u64 rd, u64 jcc, u64 env, u64 cs, u64 depth, u32 x, u32 
         return Game(run, step);
     }
     std::string refused = std::string{Names[step]} + ":not_described";
+    if (step == Rasterize && run.verify[1] && run.built[step]) {
+        const std::array<O::Target, 2> targets{O::Target{.view_id = R<u64>(run.f.raster_uav + 0x10), .label = Rasterize},
+                                               O::Target{.view_id = R<u64>(run.f.aberrated_uav + 0x10), .label = Aberration}};
+        VerifyBegin(run, 1, targets);
+    }
     if (run.built[step] && IssueDescribed(run, step, run.d[step], true, refused)) {
         run.issued[step] = true;
         C().ours[step].fetch_add(1, std::memory_order_relaxed);
@@ -597,7 +658,11 @@ void FollowersDone() {
         return;
     }
     if (run.outcheck[1] != nullptr) {
-        RunCheck(run, 1);
+        if (run.verify[1]) {
+            VerifyEnd(run, 1);
+        } else {
+            RunCheck(run, 1);
+        }
     }
     Close(run);
 }
@@ -636,6 +701,10 @@ nlohmann::json Report() {
                        {"barriers", v(c.barriers)},
                        {"refused", refused},
                        {"first_refusal", [&] { std::scoped_lock lock{c.mutex}; return c.first_refusal; }()}};
+    if (Mode() == 1 && VerifyOwn()) {
+        out["verify"] = {{"every", Every()}, {"volume", v(c.verified[0])}, {"followers", v(c.verified[1])}, {"volume_incomplete", v(c.verify_incomplete[0])},
+                         {"followers_incomplete", v(c.verify_incomplete[1])}, {"pictures", O::Report()}};
+    }
     if (Mode() == 2) {
         const auto part = [&](u32 p) {
             return nlohmann::json{{"begun", v(c.checks[p])}, {"complete", v(c.complete[p])}, {"incomplete", v(c.incomplete[p])}, {"controls", v(c.controls[p])}};
