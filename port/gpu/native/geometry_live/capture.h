@@ -9,6 +9,10 @@
 namespace Core::GeometryCapture {
 [[nodiscard]] bool On();
 [[nodiscard]] bool GroupsOn();
+[[nodiscard]] bool EffectsOn();
+// Armed only on the captured camera thread immediately after its UI.
+[[nodiscard]] bool BeginHdr(u64 ctx);
+void EndHdr();
 /// The cull's end, scene locked; `frame`: the dataset's number of it
 void NoteCull(u64 scene, u64 frame, u64 burst);
 /// Behind the batches of a camera view, scene locked

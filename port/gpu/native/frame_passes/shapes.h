@@ -10,8 +10,9 @@
 // each came. Evidence for writing a rule in work.h, never a decision. Bounded: a program or a shape beyond the caps is only counted.
 namespace frame_passes {
 /// One line for one shape: groups, bytes of each buffer, each image as width x height x depth:format, samplers and what is written.
+/// The written bindings are 64-bit masks: a program can have 40 buffers and 64 images, more than the planner's 31.
 inline std::string ShapeText(std::array<u32,3> groups, std::span<const u64> bytes, std::span<const Image> images,
-                             u32 samplers, u32 writeBuffers, u32 writeImages, bool indirect, bool shaped) {
+                             u32 samplers, u64 writeBuffers, u64 writeImages, bool indirect, bool shaped) {
     auto n=[](u64 v){ return std::to_string(v); };
     std::string t=indirect ? std::string{"indirect"} : "groups "+n(groups[0])+"x"+n(groups[1])+"x"+n(groups[2]);
     t+=" buffers";

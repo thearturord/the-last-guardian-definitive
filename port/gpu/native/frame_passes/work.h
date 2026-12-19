@@ -2,6 +2,7 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <span>
 
@@ -21,7 +22,23 @@ struct Work {
     constexpr bool WritesImage(unsigned i) const { return i<images && (writeImages & (1u<<i)); }
     constexpr bool operator==(const Work&) const=default;
 };
-constexpr std::optional<Work> Plan(u64 program, std::span<const u64> bytes, std::span<const Image> images) {
+// SimParticle's grid follows the batch, not the pool capacity or the number
+// alive. The zero value means no dispatch. Keep values, never a guest pointer.
+struct ParticleBatch {
+    u32 count{}, first{};
+    static ParticleBatch Read(std::span<const std::uint8_t> constants) {
+        // Ptcl_InstanceParam4 at byte 416 of binding 0. Word 105 is alive.
+        if(constants.size()<107*4) return {};
+        ParticleBatch batch;
+        std::memcpy(&batch.count,constants.data()+104*4,4);
+        std::memcpy(&batch.first,constants.data()+106*4,4);
+        return batch;
+    }
+};
+constexpr bool IsParticle(u64 program) {
+    return program==0x1171c360 || program==0xa4f2ed2d || program==0x82c47ba4 || program==0x7a83ef95;
+}
+constexpr std::optional<Work> Plan(u64 program, std::span<const u64> bytes, std::span<const Image> images, ParticleBatch batch={}) {
     // Limits are intentionally narrower than Vulkan's. Don't dispatch
     // unknown work on a merely plausible allocation size.
     if(bytes.size()>31 || images.size()>31) return {};
@@ -60,7 +77,9 @@ constexpr std::optional<Work> Plan(u64 program, std::span<const u64> bytes, std:
            bytes[tail+2]!=288 || bytes[tail+3]!=6881280 || bytes[tail+4]!=144+(tail-5)*16) return {};
         if(extra && (bytes[5]!=655360 || bytes[6]!=1310720 || bytes[7]!=48 || bytes[8]!=8192))return {};
         if(second && (bytes[tail-2]!=2621440 || bytes[tail-1]!=1310720))return {};
-        return linear(1,1,(1u<<4)|(extra?1u<<6:0)|(second?1u<<(tail-1):0)|(9u<<tail));
+        // The shader addresses first + thread index in a pool of 240-byte records.
+        if(u64(batch.first)+batch.count>bytes[1]/240) return {};
+        return linear(batch.count,64,(1u<<4)|(extra?1u<<6:0)|(second?1u<<(tail-1):0)|(9u<<tail));
     }
     case 0x252f2091:
         if(!bytes.empty() || images.size()!=2 || !exact(0,122,320,180) || !exact(1,100,16,16))return {};

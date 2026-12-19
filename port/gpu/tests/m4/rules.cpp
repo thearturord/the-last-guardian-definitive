@@ -1,9 +1,83 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "frame_passes/declare.h"
 #include "frame_passes/shapes.h"
+#include "frame_passes/cascades.h"
+#include "frame_passes/particles.h"
+#include "frame_passes/hdr.h"
 #include <iostream>
 
 using namespace frame_passes;
+
+constexpr bool CascadeCases() {
+    using enum Cascade::Start;
+    using enum CascadeInputs::Cache;
+    CascadeInputs in{};
+    if(PlanCascades(in)!=Cascades{})return false;
+    in.count=1;
+    if(PlanCascades(in))return false;
+    in.count=5;
+    if(PlanCascades(in))return false;
+    in.count=2;
+    in.far[1]={true,true,false,Pending}; // outside the active range
+    Cascades expected{{{ClearZero},{ClearZero}}};
+    if(PlanCascades(in)!=expected)return false;
+    in.nearEnabled=true;
+    expected[0]={ClearOne};
+    expected[1]={ClearOne,true};
+    if(PlanCascades(in)!=expected)return false;
+    in.firstInRange=true;
+    expected[0]={ClearOne,true};
+    in.count=3;
+    if(PlanCascades(in))return false; // no retained version
+    expected[2]={Preserve};
+    if(CascadeRequests(in)!=expected)return false;
+    in.far[0]={false,true,true,Pending};
+    if(PlanCascades(in)!=expected)return false;
+    in.count=4;
+    if(PlanCascades(in))return false; // pending cache now needed
+    expected[3]={RestoreDepth};
+    if(CascadeRequests(in)!=expected)return false;
+    in.far[1].texture=Ready;
+    if(PlanCascades(in)!=expected)return false;
+    in.far[0].refresh=true;
+    if(PlanCascades(in))return false; // old depth cannot replace a refresh
+    in.far[0].texture=Absent;
+    expected[2]={ClearOne,true,true};
+    if(PlanCascades(in)!=expected)return false;
+    in.far[0].texture=Ready;
+    in.far[1].useCache=false;
+    expected[2]={RestoreDepth};
+    expected[3]={ClearOne,true,false};
+    return PlanCascades(in)==expected;
+}
+static_assert(CascadeCases());
+
+constexpr bool ParticleCases() {
+    // The four recorded layouts and their independently recorded UAV masks.
+    constexpr std::array<u64,12> a{496,4915200,96,144,5242880,2621440,1310720,1966080,80,288,6881280,176};
+    constexpr std::array<u64,16> b{496,4915200,96,144,5242880,655360,1310720,48,8192,2621440,1310720,1966080,80,288,6881280,240};
+    constexpr std::array<u64,10> c{496,4915200,96,144,5242880,1966080,80,288,6881280,144};
+    constexpr std::array<u64,14> d{496,4915200,96,144,5242880,655360,1310720,48,8192,1966080,80,288,6881280,208};
+    auto check=[](u64 hash,auto sizes,u32 writes) {
+        if(!IsParticle(hash) || Plan(hash,sizes,{}))return false;
+        // Same capacities, same first index, different counts. Compute the
+        // expected group by walking the boundaries, not by calling Plan.
+        for(u32 groups=1;groups<=5;++groups) {
+            for(u32 count:{64*(groups-1)+1,64*groups}) {
+                const Work expected{{groups,1,1},u32(sizes.size()),0,0,writes,0};
+                if(Plan(hash,sizes,{}, {count,37})!=expected)return false;
+            }
+        }
+        if(!Plan(hash,sizes,{}, {1,20479}) || Plan(hash,sizes,{}, {2,20479}) ||
+           Plan(hash,sizes,{}, {0,1}) || Plan(hash,sizes,{}, {~0u,1}) ||
+           Plan(hash,sizes,{}, {1,~0u}))return false;
+        sizes[0]-=4;
+        return !Plan(hash,sizes,{}, {65,0});
+    };
+    return check(0x1171c360,a,0x4d0) && check(0xa4f2ed2d,b,0x4c50) &&
+           check(0x82c47ba4,c,0x130) && check(0x7a83ef95,d,0x1250);
+}
+static_assert(ParticleCases());
 
 constexpr bool Cases() {
     // At 257 vertices the 128 full wetness words hide the final vertex.
@@ -83,7 +157,44 @@ constexpr bool Cases() {
 }
 static_assert(Cases());
 int main() {
-    if(!Cases())return 1;
+    if(!Cases() || !ParticleCases())return 1;
+    const HdrInputs hdr{{320,180,122},{320,180,64},2,3,300,false};
+    auto conversion=PlanHdr(hdr);
+    if(!conversion || conversion->draw.linear || conversion->constants[0]!=300 ||
+       conversion->draw.target!=Surface::Display || conversion->draw.read[0]!=Surface::Scene)return 1;
+    for(unsigned i=0;i<8;i++){
+        auto bad=hdr;
+        switch(i){
+            case 0:bad.sceneStorage=bad.displayStorage;break;
+            case 1:bad.displayStorage=0;break;
+            case 2:bad.scene.format=64;break;
+            case 3:bad.display.format=122;break;
+            case 4:bad.display.width++;break;
+            case 5:bad.upscaling=true;break;
+            case 6:bad.white=0;break;
+            case 7:bad.white=std::numeric_limits<float>::quiet_NaN();break;
+        }
+        if(PlanHdr(bad))return 1;
+    }
+    std::array<std::uint8_t,496> constants{};
+    constants[416]=65; constants[420]=4; constants[424]=30;
+    const auto batch=ParticleBatch::Read(constants);
+    if(batch.count!=65 || batch.first!=30 || ParticleBatch::Read(std::span(constants).first(427)).count)return 1;
+    for(unsigned i=0;i<ParticlePrograms.size();++i) {
+        auto p=ParticlePrograms[i];
+        if(!IsParticle(p) || !ExtraParticleSample(i+1,p,2,false) || ExtraParticleSample(i+1,p,2,true) ||
+           ExtraParticleSample(i+1,p,1,false) || ExtraParticleSample(0,p,2,false) ||
+           ExtraParticleSample(5,p,2,false) || ExtraParticleSample(i+2,p,2,false))return 1;
+    }
+    constexpr std::array<u64,10> layout{496,4915200,96,144,5242880,1966080,80,288,6881280,144};
+    constexpr u64 shader=0x82c47ba4;
+    const auto packet=Particles(shader,layout,constants,0x130);
+    if(!packet || packet->work.groups[0]!=2 || Particles(shader,layout,constants,0x131) ||
+       Particles(shader,layout,std::span(constants).first(495),0x130) ||
+       Particles(0,layout,constants,0x130))return 1;
+    const auto first=constants;
+    constants.fill(0xff);
+    if(packet->constants!=first || Particles(shader,layout,constants,0x130))return 1;
     // The only write here is an update. It needs the old version even if
     // nobody reads its result within this frame.
     std::array<render::Key,2> keys{{{1,0,1,render::Kind::Resource},{1,1,1,render::Kind::Resource}}};
@@ -108,6 +219,8 @@ int main() {
         const auto one=ShapeText({2,1,1},blocks,views,1,2,0,false,true);
         if(one!="groups 2x1x1 buffers 384 2080 images 160x90x1:9 samplers 1 writes 2/0")return 1;
         if(ShapeText({0,0,0},blocks,{},0,0,0,true,false)!="indirect buffers 384 2080 images samplers 0 writes 0/0 (not every binding has a shape)")return 1;
+        // written bindings beyond the 32nd keep their bit
+        if(ShapeText({1,1,1},{},{},0,1ull<<39,1ull<<63,false,true)!="groups 1x1x1 buffers images samplers 0 writes 549755813888/9223372036854775808")return 1;
         ShapeCensus census{2,2};
         census.Add(7,one);
         census.Add(7,one);

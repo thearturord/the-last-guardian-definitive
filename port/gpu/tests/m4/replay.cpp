@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "frame_passes/work.h"
+#include "frame_passes/particles.h"
+#include "particle_trial.h"
+#include "post_links.h"
+#include <iomanip>
+#include <sstream>
 #include "scene_replay/dispatch.h"
 #include <iostream>
 #include <set>
@@ -16,17 +21,31 @@ using u8=std::uint8_t;
 struct Stats {
     unsigned submitted{}, matched{}, changed{}, caught{}, dimensions{}, bad{}, reordered{};
 };
-std::optional<Work> Derive(const Dispatch& d) {
+std::optional<Work> Derive(const dataset::Set& set,const Dispatch& d,std::vector<PostView>& post) {
     std::vector<u64> amounts;
     std::vector<Image> shapes;
+    const auto hash=std::stoull(d.program,nullptr,16);
     for(auto& b:d.bindings) amounts.push_back(b.bytes);
     if(!d.whole.is_null()) for(auto& v:d.whole.at("images")) {
         const auto& s=v.at("size");
-        if(s.at(2)!=1 || s.at(3)!=1 || v.at("format")!=v.at("view_format"))return {};
+        if(s.at(3)!=1 || v.at("format")!=v.at("view_format"))return {};
         shapes.push_back({s.at(0),s.at(1),v.at("format"),v.at("depth")});
+        if(PostCount(hash)){
+            if(v.at("base_layer")!=0 || d.whole.at("indirect"))return {};
+            post.push_back({shapes.back(),v.at("texture"),v.at("base_mip"),s.at(2)});
+        }else if(s.at(2)!=1)return {};
     }
+    if(PostCount(hash))return m4_test::selectPost(hash,amounts,post);
     const bool own=d.program=="00000000a3c4525b" && !d.whole.is_null() && d.whole.contains("reference_module");
-    return m4_test::selectWork(own ? frame_passes::OwnFacing : std::stoull(d.program,nullptr,16),amounts,shapes);
+    const auto program=own ? frame_passes::OwnFacing : std::stoull(d.program,nullptr,16);
+    ParticleBatch batch;
+    if(IsParticle(program)) {
+        if(d.bindings.empty() || d.bindings[0].written || d.whole.is_null() || d.whole.at("indirect"))return {};
+        const auto constants=set.Bytes(d.bindings[0].piece);
+        if(constants.size()!=amounts[0])return {};
+        batch=ParticleBatch::Read(constants);
+    }
+    return m4_test::selectWork(program,amounts,shapes,batch);
 }
 bool Conforms(const Dispatch& d,Work p) {
     if(p.groups!=d.groups || p.buffers!=d.bindings.size()) return false;
@@ -229,16 +248,30 @@ int main(int argc,char** argv) try {
         finish.Frame(frame.at("late"));
         ++finalFrames;
     }
+    if(finish.hdrTrials)std::cout<<"HDR conversion trials "<<finish.hdrTrials<<" repeats and controls passed, game pictures compared "<<finish.hdrMatched<<"\n";
+    for(auto& [step,n]:finish.colourChanges)
+        std::cout<<"Late colour to "<<step<<" from preceding snapshot: "<<n<<" changed texels (observed only)\n";
+    if((set.about.value("effects_capture",false) && finish.hdrMatched!=finalFrames) ||
+       (std::getenv("M4_HDR_TRIAL") && finish.hdrTrials!=finalFrames))failedFinal=true;
     std::cout<<"SMAA "<<finalFrames<<" frames, temporal colour exact, history links "<<finish.historyLinks<<", edge RG exact, raw differing B "<<finish.rawEdgeDifferences<<", weights and final colour exact with B=0 and B=1, "<<finalFrames*3<<" omission controls"<<std::endl;
     }catch(const std::exception& e){std::cerr<<e.what()<<std::endl;failedFinal=true;}
     std::map<std::string,Stats> stats;
     using Pair=std::pair<unsigned,std::string>;
     std::map<Pair,unsigned> counts;
     unsigned errors=failedFinal;
+    unsigned particleCount=0,largeParticles=0,ownedParticles=0,publishedParticles=0;
+    const bool requireParticles=std::getenv("M4_REQUIRE_PARTICLES")!=nullptr;
+    const bool trialParticles=std::getenv("M4_PARTICLE_TRIAL")!=nullptr;
+    std::set<u64> triedParticles;
+    const bool effects=set.about.value("effects_capture",false);
+    const bool capturedPost=set.about.value("post_capture",false);
+    if(!capturedPost && std::getenv("M4_REQUIRE_POST"))throw std::runtime_error("post capture required");
+    std::map<unsigned,m4_test::PostLinks> history;
     auto check=[&](const Dispatch& d){
         auto& s=stats[d.program];
         ++s.submitted;
-        const auto p=Derive(d);
+        std::vector<PostView> post;
+        const auto p=Derive(set,d,post);
         if(!p || !Conforms(d,*p)){
             if(!s.bad++) std::cerr<<d.program<<" unsupported or wrong shape at "<<d.order<<"\n";
             ++errors;
@@ -255,19 +288,65 @@ int main(int argc,char** argv) try {
         std::vector<render::Key> buffers,images;
         for(unsigned i=0;i<p->buffers;i++)buffers.push_back({1,i,1,render::Kind::Resource});
         for(unsigned i=0;i<p->images;i++)images.push_back({1,p->buffers+i,1,render::Kind::Resource});
-        const auto decl=frame_passes::Compute(d.program,*p,buffers,images);
+        for(unsigned i=0;i<post.size();++i)for(unsigned j=0;j<i;++j)
+            if(post[i].texture==post[j].texture)images[i]=images[j];
+        const auto decl=post.empty()?frame_passes::Compute(d.program,*p,buffers,images):
+            DeclarePost(d.program,*p,buffers,images,post);
         if(!decl || decl->uses.size()!=p->buffers+p->images)throw std::runtime_error("graph binding count");
         for(unsigned i=0;i<decl->uses.size();i++){
             const auto& use=decl->uses.at(i);
             const bool write=i<p->buffers?d.bindings.at(i).written:d.whole.at("images").at(i-p->buffers).at("written").get<bool>();
-            if(use.resource.index!=i || use.stage!=render::Stage::Compute || use.write!=write || use.keeps!=write)
+            if(use.resource!=(i<p->buffers?buffers[i]:images[i-p->buffers]) || use.stage!=render::Stage::Compute || use.write!=write || use.keeps!=write)
                 throw std::runtime_error("incorrect compute declaration");
         }
         ++s.dimensions;
         if(d.whole.is_null())return;
         auto native=d;
         native.groups=p->groups;
-        const auto out=again.Run(native);
+        dataset::Change change{};
+        const auto hash=std::stoull(d.program,nullptr,16);
+        if(!post.empty()){
+            if(!capturedPost)throw std::runtime_error("unexpected post dispatch");
+            auto& links=history[d.whole.at("frame").get<unsigned>()];
+            auto& list=native.whole.at("images");
+            for(unsigned i=0;i<post.size();++i)if(!p->WritesImage(i)){
+                const auto& v=list.at(i);
+                auto data=set.Bytes(dataset::Set::Of(v.at("before")));
+                if(links.supply(hash,i,post.back().mip,post[i],v.at("parts"),data))
+                    change.textures.emplace(post[i].texture,std::move(data));
+            }
+            if(hash==Bright)m4_test::PostLinks::splitBright(list);
+        }
+        if(IsParticle(hash)){
+            std::vector<u64> sizes;
+            u32 mask=0;
+            for(unsigned i=0;i<d.bindings.size();++i) {
+                sizes.push_back(d.bindings[i].bytes);
+                if(d.bindings[i].written)mask|=1u<<i;
+            }
+            const auto gpu=set.Bytes(d.bindings.at(0).piece);
+            auto input=gpu;
+            if(effects) {
+                input=set.Bytes(dataset::Set::Of(d.whole.at("particle_publication")));
+                const auto source=set.Bytes(dataset::Set::Of(d.whole.at("particle_source")));
+                if(input!=source)throw std::runtime_error("published particle constants differ from the original GPU range");
+                if(input!=gpu)throw std::runtime_error("published particle constants differ from binding 0");
+                ++publishedParticles;
+                ownedParticles+=d.whole.at("particle_owned").get<bool>();
+            }
+            auto command=Particles(hash,sizes,input,mask);
+            std::fill(input.begin(),input.end(),0xff); // overwrite the producer's version
+            if(!d.async || !command || command->work!=*p || command->work.groups!=d.groups ||
+               !std::ranges::equal(command->constants,gpu))
+                throw std::runtime_error("particle command version, layout or grid");
+            native.groups=command->work.groups;
+            change.buffers.emplace(0,std::vector<u8>(command->constants.begin(),command->constants.end()));
+            ++particleCount;
+            largeParticles+=d.groups[0]>1;
+            if(trialParticles && triedParticles.insert(hash).second)
+                m4_test::ParticleTrial(set,again,d,hash,sizes,mask);
+        }
+        const auto out=again.Run(native,change);
         if(d.program=="00000000eb218825"){
             if(d.whole.at("push_offsets").at(0)!=16)throw std::runtime_error("sphere push offset");
             auto mine=sphere.Run(native);
@@ -365,6 +444,11 @@ int main(int argc,char** argv) try {
             ++errors;
             return;
         }
+        if(!post.empty()){
+            auto& links=history.at(d.whole.at("frame").get<unsigned>());
+            for(unsigned i=0;i<post.size();++i)if(p->WritesImage(i))
+                links.put(hash,post[i],out.left.at(native.whole.at("images").at(i).at("texture").get<u64>()));
+        }
         ++s.matched;
         if(out.changed || out.bytes_changed) {
             ++s.changed;
@@ -440,11 +524,31 @@ int main(int argc,char** argv) try {
             }
         };
         for(auto id:{"1930bb5e","572b61b9","252f2091"}) require(std::string("00000000")+id,1);
+        if(capturedPost){
+            for(auto h:PostPrograms){
+                std::ostringstream key;
+                key<<std::hex<<std::setw(16)<<std::setfill('0')<<h;
+                require(key.str(),PostCount(h));
+                if(observed.at(key.str())!=PostCount(h))throw std::runtime_error("post dispatch count");
+            }
+            if(history.at(idx).connected!=18)throw std::runtime_error("missing post links");
+        }
         if(withTileCull)require("00000000b3400085",1);
         for(auto id:{"eb218825","a3c4525b"})require(std::string("00000000")+id,8);
         for(auto id:{"cdb2ad36","07d8296d","08d09057","3cc5f11c"})require(std::string("00000000")+id,3);
         if(n==0)for(auto id:{"1171c360","a4f2ed2d","82c47ba4","7a83ef95"})require(std::string("00000000")+id,1);
+        if(effects && n && n<=ParticlePrograms.size()) {
+            std::ostringstream key;
+            key<<std::hex<<std::setw(16)<<std::setfill('0')<<ParticlePrograms[n-1];
+            const auto id=key.str();
+            if(counts[{idx,id}]!=f.at("came_by").value(id,0u) || counts[{idx,id}]>1)++errors;
+        }
     }
+    std::cout<<"Particle commands "<<particleCount<<" larger "<<largeParticles<<" captured CPU publications "<<publishedParticles<<" recorded with private constants "<<ownedParticles<<"\n";
+    if(trialParticles && triedParticles.size()!=ParticlePrograms.size())
+        throw std::runtime_error("missing particle trial program");
+    if((effects && (!largeParticles || publishedParticles!=particleCount)) ||
+       (requireParticles && (!effects || ownedParticles!=particleCount)))++errors;
     std::cout<<"Native sphere visibility: "<<sphereChecks<<" full argument and list comparisons\n";
     std::cout<<"Live native sphere dispatches compared to original shader: "<<liveSphere<<"\n";
     std::cout<<"Native facing visibility: "<<facingChecks<<" argument and member comparisons, "<<facingOrdered<<" in another order than the game's, each in the order of the input\n";

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "frame_passes/declare.h"
+#include "frame_passes/hdr.h"
+#include "sweep.h"
 #include "selectors.h"
 #include "render_gpu/plan_barriers.h"
 #include "scene_replay/dispatch.h"
@@ -72,12 +74,14 @@ class Test {
     std::map<std::pair<std::string,std::string>,std::vector<std::string>> modules;
     std::map<unsigned,Pipeline> pipelines;
     std::array<Target,3> outputs;
+    Target display{};
+    std::map<u64,float> publishedWhite;
     vk::DescriptorPool pool;
     HostBuffer result,constants;
     bool request{};
     Pipeline Program(unsigned id,const frame_passes::FullScreen& step,bool temporal=false) {
         const auto& p=library.at(id);
-        const auto format=step.target==Surface::Weights?37:122;
+        const auto format=step.target==Surface::Display?64:step.target==Surface::Weights?37:122;
         const auto channel=json::array({format,15,false,0,0,0,0,0,0});
         const u32 n=temporal?2:1;
         need(p.at("colors")== (temporal?json::array({channel,channel}):json::array({channel})) &&
@@ -151,18 +155,30 @@ public:
                 .samples=vk::SampleCountFlagBits::e1,.usage=U::eColorAttachment|U::eSampled|U::eTransferSrc});
             o.view=Vk(d.device.createImageView({.image=o.image,.viewType=vk::ImageViewType::e2D,.format=fmt,.subresourceRange=all}));
         }
-        d.Run([&](vk::CommandBuffer cb){for(auto& o:outputs)d.ToGeneral(cb,o.image,all);});
+        if(set.about.value("effects_capture",false) || std::getenv("M4_HDR_TRIAL")) {
+            display.image=d.MakeImage({.imageType=vk::ImageType::e2D,.format=vk::Format(64),.extent={W,H,1},.mipLevels=1,.arrayLayers=1,
+                .samples=vk::SampleCountFlagBits::e1,.usage=vk::ImageUsageFlagBits::eColorAttachment|vk::ImageUsageFlagBits::eTransferSrc});
+            display.view=Vk(d.device.createImageView({.image=display.image,.viewType=vk::ImageViewType::e2D,.format=vk::Format(64),.subresourceRange=all}));
+        }
+        d.Run([&](vk::CommandBuffer cb){
+            for(auto& o:outputs)d.ToGeneral(cb,o.image,all);
+            if(display.image)d.ToGeneral(cb,display.image,all);
+        });
     }
     ~Test(){
         auto d=c.d.device;
         d.destroyDescriptorPool(pool);
         for(auto& [id,p]:pipelines){d.destroyPipeline(p.pipe);d.destroyPipelineLayout(p.layout);d.destroyDescriptorSetLayout(p.desc);}
         for(auto& o:outputs)d.destroyImageView(o.view);
+        if(display.view)d.destroyImageView(display.view);
     }
     unsigned rawEdgeDifferences{},historyLinks{};
     std::vector<u8> history;
     std::optional<u64> last;
     void Temporal(const json& late);
+    unsigned hdrTrials{},hdrMatched{};
+    std::map<std::string,u64> colourChanges;
+    void Hdr(const json& late);
     void Frame(const json& late);
 };
 void Test::Frame(const json& late){
@@ -170,7 +186,31 @@ void Test::Frame(const json& late){
     const auto& inputsByStep=late.at("inputs");
     unsigned next=0;
     for(const auto name:{"before19","after19","before20","after20","before23","before24","after24","before26","ui28"}){
+        if(std::string_view(name)=="before23"){
+            const auto view=late.at("targets").at("after20");
+            auto previous=set.Bytes(Set::Of(shot.at("after20").at(0).at("piece")));
+            auto delta=[&](const char* step){
+                const auto& pictures=shot.at(step);
+                const auto& sample=pictures.at(0);
+                need(pictures.size()==1 && sample.at("view")==view && late.at("targets").at(step)==view &&
+                     sample.at("format")==122 && sample.at("size")==json::array({W,H,1,1}),
+                     "different late colour target");
+                auto bytes=set.Bytes(Set::Of(sample.at("piece")));
+                need(previous.size()==Bytes && bytes.size()==Bytes,"short late colour");
+                auto& n=colourChanges[step];
+                for(unsigned pos=0;pos<Bytes;pos+=4)n+=std::memcmp(previous.data()+pos,bytes.data()+pos,4)!=0;
+                previous=std::move(bytes);
+            };
+            if(set.about.value("effects_capture",false)){
+                for(auto step:{"items21","fullscreen21","transparent21","after21"}){
+                    need(late.at("steps").at(next++)==step,"missing or unordered S21 snapshots");
+                    delta(step);
+                }
+            }
+            delta(name); // older recordings bracket all of S21 and S22
+        }
         if(late.at("steps").at(next)=="after25" && std::string_view(name)=="before26")++next;
+        if(late.at("steps").at(next)=="hdrScene" && std::string_view(name)=="ui28")++next;
         need(late.at("steps").at(next++)==name,"out of order or missing late boundary");
         const auto& sample=shot.at(name).at(0);
         need(sample.at("view")==late.at("targets").at(name) && sample.at("format")==122 &&
@@ -291,7 +331,8 @@ void Test::Frame(const json& late){
             }
         }
     }
-    for(int skip:{-1,-2,0,1,2}){
+    // Leave the unmodified output resident for the separate conversion trial.
+    for(int skip:{-2,0,1,2,-1}){
         c.d.Run([&](vk::CommandBuffer cb){
             c.d.Everything(cb);
             for(unsigned i=0;i<3;i++){
@@ -347,6 +388,7 @@ void Test::Frame(const json& late){
         }
         need(!failed,"AA difference");
     }
+    if(set.about.value("effects_capture",false) || std::getenv("M4_HDR_TRIAL"))Hdr(late);
 }
 // S20 in the cave has depth and stencil attached with both tests and
 // writes disabled. Exercise just the two colour outputs on private images.
@@ -444,3 +486,4 @@ void Test::Temporal(const json& late){
     last=n;
 }
 } // namespace final_test
+#include "hdr_test.h"

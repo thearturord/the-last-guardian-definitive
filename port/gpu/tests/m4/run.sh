@@ -22,6 +22,27 @@ if [[ -n ${M4_LIBRARY:-} ]]; then
     echo '__thread void* runtime_fault_recover;' | clang -x c -c - -o "$out/tls.o"
     echo '{ global: runtime_*; tlg_*; local: *; };' > "$out/guest.map"
     link=("$out/stubs.o" "$out/tls.o" -rdynamic "-Wl,--version-script=$out/guest.map")
+fi
+if [[ ${1:-} == --post ]]; then
+    shift
+    clang++ -std=c++23 -O1 -Wall -Inative -Itests tests/m4/post.cpp native/render_core/frame_plan.cpp "${link[@]}" -ldl -o "$out/post"
+    "$out/post" "$@"
+    if [[ -n ${M4_LIBRARY:-} ]]; then
+        "$out/post" --off "$out/disabled"
+        "$out/post" --on "$out/enabled"
+    fi
+    exit 0
+fi
+if [[ ${1:-} == --particles || ${1:-} == --late-views || ${1:-} == --sun ]]; then
+    test=particles
+    if [[ $1 == --late-views ]]; then test=late_views; fi
+    if [[ $1 == --sun ]]; then test=sun; fi
+    shift
+    clang++ -std=c++23 -O1 -Wall -Inative -Itests "tests/m4/$test.cpp" native/scene_replay/{pieces,memory}.cpp "${link[@]}" -lzstd -ldl -o "$out/$test"
+    "$out/$test" "$@"
+    exit 0
+fi
+if [[ -n ${M4_LIBRARY:-} ]]; then
     python3 - "$M4_LIBRARY" "$out/sphere.h" "$out/facing.h" <<'SHADER'
 import mmap, re, struct, sys
 from pathlib import Path
@@ -34,8 +55,29 @@ with open(sys.argv[1], "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_R
         print("Confirmed", Path(header).stem, "module in", sys.argv[1])
 SHADER
 fi
-clang++ -I"$out" -std=c++23 -O1 -fPIE -pie -Wall -Wno-nullability-completeness -Wno-missing-designated-field-initializers -Itests -Inative -I. -Ishadps4 tests/m4/replay.cpp native/render_core/frame_plan.cpp native/scene_replay/{pieces,memory}.cpp native/render_gpu/host_buffer.cpp shadps4/video_core/renderer_vulkan/vk_common.cpp "${link[@]}" -lzstd -lfmt -ldl -o "$out/replay"
+source=tests/m4/replay.cpp
+if [[ ${1:-} == --post-gpu ]]; then
+    [[ $# == 2 ]] || { echo "usage: tests/m4/run.sh --post-gpu MODULES" >&2; exit 2; }
+    source=tests/m4/post_gpu.cpp
+    # Pin the two buffer-free kernels whose interfaces we checked.
+    (cd "$2" && sha256sum --check <<'MODULES'
+bb163185c568afb568ca6338bc332fe7f15f90429bb1181b5d5336064f435d8f  sh3177
+4a1f156f55a8c9bb4a5f17270ace5105099a23c6f909f5fce619a3dd78b5624b  sh3181
+MODULES
+    )
+fi
+clang++ -I"$out" -std=c++23 -O1 -fPIE -pie -Wall -Wno-nullability-completeness -Wno-missing-designated-field-initializers -Itests -Inative -I. -Ishadps4 "$source" native/render_core/frame_plan.cpp native/scene_replay/{pieces,memory}.cpp native/render_gpu/host_buffer.cpp shadps4/video_core/renderer_vulkan/vk_common.cpp "${link[@]}" -lzstd -lfmt -ldl -o "$out/replay"
 export VK_LOADER_LAYERS_DISABLE='~implicit~'
+if [[ ${1:-} == --post-gpu ]]; then
+    "$out/replay" "$2" "$out/pieces"
+    exit 0
+fi
+if [[ ${1:-} == --effects ]]; then
+    [[ $# == 2 ]] || { echo "usage: tests/m4/run.sh --effects DATASET" >&2; exit 2; }
+    mkdir "$out/effects"
+    M4_HDR_TRIAL=1 M4_PARTICLE_TRIAL=1 "$out/replay" "$2" "$out/effects"
+    exit 0
+fi
 [ "$#" -gt 0 ] || { echo "usage: tests/m4/run.sh DATASET [DATASET ...]" >&2; exit 2; }
 for dataset do
     echo "fixture $dataset"
