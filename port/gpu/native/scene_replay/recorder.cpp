@@ -657,6 +657,9 @@ bool WantsWhole(u64 hash, u32 groups_x) {
         case 0x252f2091: return n==1;
         // The occlusion's tile cull: it writes the 480-byte list the occlusion dispatch (0x1930bb5e, a lighting tap) reads.
         case 0xb3400085: return n==1;
+        // The two programs that follow the fog volume (0x572b61b9, a lighting tap) in S22: the new volume over the depth, then its
+        // aberration. One each a frame; the fog's offline case (tests/scene_replay/fog_live.cpp) runs the three as one stage.
+        case 0x8bcef68b: case 0x8d146043: return n==1;
         }
     }
     return std::find(s.tapped_whole.begin(), s.tapped_whole.end(), hash) != s.tapped_whole.end();
