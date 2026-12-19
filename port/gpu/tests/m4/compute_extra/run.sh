@@ -13,3 +13,5 @@ clang++ -std=c++23 -O1 -Wall -Inative "$here/rules.cpp" -o "$out/rules"
 clang++ -std=c++23 -O1 -Wall -Inative "$here/stages.cpp" native/render_core/frame_plan.cpp -o "$out/stages"
 "$out/rules" "$out/shapes.txt" | grep -E '^(PASS|FAIL)'
 "$out/stages"
+clang++ -std=c++23 -O1 -Wall -Inative "$here/constants.cpp" -o "$out/constants"
+"$out/constants"

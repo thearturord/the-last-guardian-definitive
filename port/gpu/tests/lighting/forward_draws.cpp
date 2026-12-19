@@ -352,7 +352,30 @@ struct Replay {
                     render::gpu::BufferBinding value;
                     if(leading && declared==json::array({1,0,0,0,0,1,false})) {
                         require(b.at(0)=="flat" && b.at(3)==816,"unexpected flat buffer");
-                        value=mode==Mode::ZeroFlat?content.Blank(b.at(3)):load(b.at(4),b.at(3));
+                        if(mode==Mode::ZeroFlat) value=content.Blank(b.at(3));
+                        else if(!scene) value=load(b.at(4),b.at(3));
+                        else {
+                            // 33cc8957. PS slot 12 is renamed at upload. Its
+                            // actual ring reservation is an external input,
+                            // independent of the captured flat output.
+                            require(name[0]=='p' && section.pixel==0x33cc8957 &&
+                                schema.at("buffers").at(1).at(2)==12,"unexpected flat interface");
+                            const u64 addr=stage.at("buffers").at(1).at(2);
+                            const auto size=section.blocks.at(12).size();
+                            require(addr && !(addr&15) && addr<(1ull<<48) && size==112,"set allocation");
+                            Published data(816);
+                            const auto& image=late.view28.at({number,section.material});
+                            std::memcpy(data.data()+64*4,image.data(),32);
+                            const std::array<u32,3> setWords{u32(addr),u32(addr>>32)|(16u<<16),u32(size/16)};
+                            std::memcpy(data.data()+200*4,setWords.data(),12);
+                            const auto oracle=set.Bytes(Set::Of(b.at(4)));
+                            // 12..15 form dead table pointers. Do not retain
+                            // host addresses in the private shader input.
+                            require(oracle.size()==data.size() &&
+                                !std::memcmp(data.data()+64*4,oracle.data()+64*4,32) &&
+                                !std::memcmp(data.data()+200*4,oracle.data()+200*4,12),"wrong flat descriptor");
+                            value=Upload(data);
+                        }
                     } else if(leading && declared.at(0)==2) {
                         require(b.at(0)=="program" && b.at(3)==12288 && b.at(2)==declared.at(3) && b.at(3)==declared.at(4),"program constant");
                         if(scene) {

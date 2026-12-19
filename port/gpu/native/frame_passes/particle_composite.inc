@@ -13,6 +13,25 @@ struct Composition {
     std::shared_ptr<const PT::Plan> plan;
 };
 thread_local Composition composition;
+// Only the explicit exercise branch can arm a sample. The original
+// command runs through its usual caller before we read its output.
+struct RecoveryPicture {
+    PCheck::Check* check{};
+    std::vector<PGraphics::DrawDesc> draws;
+    u32 site{};
+};
+thread_local RecoveryPicture recovery;
+bool BeginRecovery(u32 site, u64 id) {
+    if (recovery.check) return false;
+    const PCheck::Target t{.view_id=id};
+    const PCheck::Meta m{.frame=DebugServer::PresentCount(),.view=0x1c0ull+site,
+        .seq=DebugServer::PresentCount(),.keep_reference=true};
+    const char* why=nullptr;
+    recovery.site=site;
+    recovery.check=PCheck::Begin({&t,1},m,why);
+    if(!recovery.check) ParticleData().Note(why ? why : "no_recovery_check");
+    return recovery.check!=nullptr;
+}
 constexpr PGraphics::Site CompositeSite{.ghidra=0x01c71500,.family=static_cast<u8>(Core::C8::Pass::Post)};
 
 void ComposedImage(const PCheck::PlaneView& p) {
@@ -101,6 +120,20 @@ ParticleScope::ParticleScope(bool eligible,u64 rd,u64 view,u64 set,u64 environme
         r.fault=n<4?0:n-3;
     }
 }
+void CheckParticleRecovery() {
+    if (!recovery.check) return;
+    auto& r=recovery;
+    const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue};
+    PGraphics::FlushBatch();
+    PCheck::Reference(r.check);
+    bool ok=r.site==2 ? (r.draws.size()==1 &&
+        PGraphics::DrawNativeEx(r.draws.front(),CompositeSite).outcome==PGraphics::DrawOutcome::Recorded)
+        : ReplayStrips(r.draws);
+    PGraphics::FlushBatch();
+    if(ok) PCheck::Finish(r.check);
+    else {PCheck::Abort(r.check,"s21_failed_recovery_probe");ParticleData().Note("recovery_aborted");}
+    r={};
+}
 ParticleScope::~ParticleScope() {
     if(!active)return;
     auto& r=composition;
@@ -158,6 +191,8 @@ bool CompositeTriangle(u64 rd,u64 ctx,u64 low,u64 smallDepth,u64 depth) {
         PStream::StageDiscard();
         if(ticket)s.timer.Give(ticket);
         ++c.discarded;
+        if(inject && result.outcome==PGraphics::DrawOutcome::Recorded && BeginRecovery(2,d.rtv[0].id))
+            recovery.draws.push_back(std::move(d));
         s.Note(inject?"composite-deliberate":"composite-discard");
         return false;
     }

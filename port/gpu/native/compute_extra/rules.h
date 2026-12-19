@@ -98,6 +98,47 @@ constexpr bool SizeFree(u64 program, unsigned image) {
     }
 }
 
+// Only predict dispatch dimensions at an existing recording site. The
+// indirect GPU arguments are offsets, never host-visible group counts.
+constexpr std::optional<u32> TileOffset(u64 program) {
+    switch (program) {
+    case 0xf3d1253d: case 0x2c06b143: return 0;
+    case 0xc7bc26c4: case 0xe9523c39: return 12;
+    default: return {};
+    }
+}
+inline std::optional<Work> FromConstants(u64 program, std::span<const std::uint8_t> block) {
+    u32 offset=0;
+    Work w{{0,1,1}};
+    switch (program) {
+    case 0x54b67dbe:
+        if (block.size()!=48) return {};
+        w={w.groups,6,1,1,32,0};
+        break;
+    case 0xc47e2cf0:
+        if (block.size()!=32) return {};
+        w={w.groups,9,0,0,4,0};
+        break;
+    case 0xe15f3156: case 0x9369a7f3: case 0xb664417a:
+        if (block.size()!=96) return {};
+        offset=8;
+        w={w.groups,program==0xe15f3156?7u:8u,0,0,
+           program==0xe15f3156?48u:program==0x9369a7f3?80u:96u,0};
+        break;
+    case 0x13c0900c:
+        if (block.size()!=496) return {};
+        offset=416;
+        w={w.groups,12,0,0,1380,0};
+        break;
+    default: return {}; // normals depend on the mesh, see skin::Schedule
+    }
+    u32 count{};
+    std::memcpy(&count,block.data()+offset,4);
+    if (!count || count > 65535u*64u) return {};
+    w.groups[0]=(count+63)/64;
+    return w;
+}
+
 /// The plan of one dispatch, or nothing (refused: the game keeps it). `batch`: only the two particle variants read it.
 constexpr std::optional<Work> Plan(u64 program, std::span<const u64> bytes, std::span<const Image> images, ParticleBatch batch = {}) {
     if (bytes.size() > 31 || images.size() > 31) return {};

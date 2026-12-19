@@ -4,6 +4,9 @@
 #include "native/display_stage/observe.h"
 #include "native/display_stage/target.h"
 #include "native/native_vkb_aa.h"
+#include "native/shadps4/video_core/renderer_vulkan/vk_instance.h"
+#include "native/vkb_core/vkb_device.h"
+#include "render_gpu/timer.h"
 #include "native/native_shadow_census.h"
 
 namespace display_stage {
@@ -47,6 +50,8 @@ struct Counts {
     std::mutex mutex;
     std::map<std::string,u64> refused, display, formats;
     std::map<std::string,std::array<u64,4>> triangles;
+    render::gpu::PassTimer timer;
+    std::once_flag clock;
 };
 Counts& Counters() { static Counts c; return c; }
 bool Fail(const std::string& reason) {
@@ -191,7 +196,7 @@ bool Describe(Run& r, u32 step, u64 cs, u32 x, u32 y) {
     return true;
 }
 
-bool Issue(Run& r, u32 step, bool effects) {
+bool Issue(Run& r, u32 step, bool effects, bool* discarded=nullptr) {
     auto& d = r.desc;
     auto& c = Counters();
     static const bool exercise = On("TLG_M4_POST_EXERCISE");
@@ -204,7 +209,10 @@ bool Issue(Run& r, u32 step, bool effects) {
         else NativeDraw::AsyncContextEffects(r.in.context,d.x,d.y,d.z,true);
     }, drop);
     if (!why) return true;
-    if (std::string_view(why) == "exercise_discard") ++c.discarded[step];
+    if (std::string_view(why) == "exercise_discard") {
+        ++c.discarded[step];
+        if (discarded) *discarded=true;
+    }
     return Fail(why);
 }
 // The existing post check describes each dispatch. This observer joins
@@ -531,7 +539,42 @@ bool DisplayDraw(u64 ctx,u64 smaa,u64 global) {
     const bool replace=DisplayMode()==3;
     const bool drop=replace && exercise && epoch%16==t.index;
     if (replace) {
+        // Timestamp only opt-in takeover attempts. Keep both timer
+        // commands outside the discardable stage. Refusals always close
+        // their ticket, but never count as a successful GPU sample.
+        static const bool timing=On("TLG_M4_DISPLAY_TIMERS");
+        render::gpu::PassTimer::Ticket sample;
+        const Vkb::QueueScope lane{Vkb::GraphicsQueue};
+        if(timing && Vkb::Device::Ready() && !drop && !Vkb::Stream::Staging()) {
+            auto& counters=Counters();
+            std::call_once(counters.clock,[&]{
+                const auto& d=Vkb::Device::Instance();
+                if(counters.timer.Make(d.GetDevice(),d.GetAllocator(),d.GetPhysicalDevice().getProperties().limits.timestampPeriod))
+                    CountDraw("no_timer");
+            });
+            counters.timer.Poll([&](u32 site,std::span<const u64> ns){
+                if(site>=4 || ns.empty())return;
+                std::scoped_lock lock(counters.mutex);
+                ++counters.triangles["gpu"][site];
+                counters.triangles["gpu_ns"][site]+=ns.front();
+            });
+            NativeDraw::FlushPendingMaps();
+            CG::FlushBatch();
+            sample=counters.timer.Take(t.index);
+            if(sample) Vkb::Stream::Defer(Vkb::Stream::Work::Other,[sample](vk::CommandBuffer cmd){
+                Vkb::Stream::BreakPass(cmd);
+                Counters().timer.Start(cmd,sample);
+            });
+        }
         const auto* why=IssueTriangle(true,drop);
+        if(sample) {
+            if(why) Counters().timer.Say(sample,4);
+            Vkb::Stream::Defer(Vkb::Stream::Work::Other,[sample](vk::CommandBuffer cmd){
+                Vkb::Stream::BreakPass(cmd);
+                Counters().timer.Mark(cmd,sample,1);
+                Counters().timer.Finish(cmd,sample,2);
+            });
+        }
         if (!why) {
             CountDraw("issued");
             if (!smaa) WatchHdrEnd(t.format);
@@ -708,24 +751,28 @@ bool Dispatch(u32 step, u64 shader, u32 x, u32 y) {
     if (!Describe(r,step,shader,x,y)) return false;
     const Vkb::QueueScope lane{r.queue};
     NativeDraw::FlushPendingMaps();
+    bool discarded=false;
     if (Mode() == 1) {
-        if (!Issue(r,step,true)) return false;
-        ++c.issued[step];
+        if (Issue(r,step,true,&discarded)) {
+            ++c.issued[step];
+            scene.committed |= 1u<<step;
+            return true;
+        }
+        // Never retry an unexpected refusal. In exercise mode a discarded
+        // private command is safe to compare to the actual game fallback.
+        if (!discarded) return false;
+    } else {
         scene.committed |= 1u<<step;
-        return true;
+        if (scene.epoch % Total != step) return false;
     }
-    // Reference always wins in check mode. Sample one command per
-    // picture, rotating over all sites and alternating negative controls.
-    scene.committed |= 1u<<step;
-    if (scene.epoch % Total != step) return false;
     r.probe = step;
     static const bool controls = On("TLG_M4_POST_CONTROL");
-    r.spoil = controls && (scene.epoch / Total) % 2;
+    r.spoil = !discarded && controls && (scene.epoch / Total) % 2;
     std::array<O::Target,4> targets{};
     u32 count = 0;
     for (auto& s : r.desc.slots) if (s.kind == 4)
         targets[count++] = {.view_id=s.object.id, .label=step};
-    const O::Meta meta{.frame=DebugServer::PresentCount(),.view=0x150u+step,.seq=scene.epoch,
+    const O::Meta meta{.frame=DebugServer::PresentCount(),.view=(discarded ? 0x190u : 0x150u)+step,.seq=scene.epoch,
                        .control=r.spoil,.queue=r.queue,.keep_reference=true};
     const char* why = nullptr;
     r.check = O::Begin(std::span(targets.data(),count),meta,why);
@@ -772,7 +819,7 @@ nlohmann::json Report() {
         out["display_mode"] = DisplayMode();
         out["triangles"] = c.triangles;
     }
-    if (Mode() == 2 || DisplayMode()==3) out["pictures"] = O::Report();
+    if (Mode() == 2 || DisplayMode()==3 || On("TLG_M4_POST_EXERCISE")) out["pictures"] = O::Report();
     for (u32 i=0;i<Total;++i)
         out["commands"].push_back({{"seen",c.seen[i].load()},{"issued",c.issued[i].load()},{"checked",c.checked[i].load()},
             {"spoiled",c.spoiled[i].load()},{"discarded",c.discarded[i].load()},{"equal",c.equal[i].load()},{"different",c.different[i].load()}});

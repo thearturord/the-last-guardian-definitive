@@ -34,5 +34,6 @@ public:
     ParticleScope& operator=(const ParticleScope&)=delete;
 };
 bool CompositeTriangle(u64 rd,u64 ctx,u64 low,u64 smallDepth,u64 depth);
+void CheckParticleRecovery();
 void PublishParticles(u64 scene,u64 camera,u64 frame);
 }

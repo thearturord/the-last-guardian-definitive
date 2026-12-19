@@ -347,6 +347,8 @@ void FullscreenTri(u64 rd, u32 shader, u64 s0, u64 s1, u64 s2, u64 s3) {
     if (shader != 0x70 || s3 || !NativeZPassGen::CompositeEnabled() ||
         !NativeZPassGen::CompositeTriangle(rd, c, s0, s1, s2)) {
         DrawAuto(R<u64>(rd + 0x2d8), 3, 0);
+        if (shader==0x70 && NativeZPassGen::Particles()==NativeZPassGen::ParticleMode::Exercise)
+            NativeZPassGen::CheckParticleRecovery();
     }
     ClearSrvs(R<u64>(rd + 0x2d8));
 }

@@ -560,6 +560,87 @@ bool WatchCascades() {
     }();
     return on;
 }
+// This probe only reads the queue. Pair each S1 request with that same
+// layer's GPU result before any downstream pass. Never wait for a submit
+// or retain a guest object on a worker. Bound the outstanding readbacks.
+namespace CascadeProbe {
+namespace O=Core::Vkb::Stream::Outcheck;
+using Start=frame_passes::Cascade::Start;
+bool Enabled() {
+    static const bool on=[] {
+        const auto* p=std::getenv("TLG_M4_CASCADE_DEPTH");
+        return p && p[0]=='1' && !p[1];
+    }();
+    return on && WatchCascades();
+}
+std::mutex mutex;
+nlohmann::json results=nlohmann::json::array();
+std::array<std::array<unsigned,5>,4> attempts{};
+struct Sample {
+    u64 dsv{},before{},pending{};
+    nlohmann::json facts;
+};
+std::array<Sample,4> slots{};
+void Record(Sample& s,const char* why) {
+    std::scoped_lock lock(mutex);
+    if(why)s.facts["failure"]=why;
+    results.push_back(std::move(s.facts));
+    s={};
+}
+void Poll() {
+    for(auto& s:slots)if(s.pending) {
+        O::SnapDiff d{};
+        const auto state=O::SnapshotDiffResult(s.pending,d);
+        if(state==O::ProbeState::Pending)continue;
+        if(state!=O::ProbeState::Ready || d.a_untaken || d.layers!=1) {
+            Record(s,"missing_or_wrong_layer");
+            continue;
+        }
+        s.facts["depth"]={{"before",d.hash_a},{"after",d.hash_b},{"texels",d.texels},
+            {"changed",d.differing},{"clear_to_drawn",d.a_clear_b_drawn},{"drawn_to_clear",d.b_clear_a_drawn}};
+        Record(s,nullptr);
+    }
+}
+void Begin(u32 i,u64 target,Start start) {
+    auto& s=slots[i];
+    auto& n=attempts[i][static_cast<unsigned>(start)];
+    if(!target || s.pending || s.before || n>=3)return;
+    ++n;
+    s.dsv=R<u64>(target+0x10);
+    s.facts={{"frame",s1_frames.load()},{"layer",i},{"initial",static_cast<unsigned>(start)},{"target",s.dsv}};
+    const char* why=nullptr;
+    Core::Vkb::Graphics::FlushBatch();
+    s.before=O::SnapshotTake(s.dsv,true,Core::Vkb::GraphicsQueue,why);
+    if(!s.before)Record(s,why?why:"before");
+}
+void Inputs(u32 i,u64 camera,u32 count) {
+    auto& s=slots[i];
+    if(!s.before)return;
+    s.facts["count"]=count;
+    std::array<u32,16> matrix{};
+    for(u32 j=0;j<16;++j)matrix[j]=R<u32>(camera+0x40+4*j);
+    s.facts["matrix"]=matrix;
+}
+void End(u32 i,bool z) {
+    auto& s=slots[i];
+    if(!s.before)return;
+    s.facts["z"]=z;
+    const char* why=nullptr;
+    Core::Vkb::Graphics::FlushBatch();
+    const u64 after=O::SnapshotTake(s.dsv,true,Core::Vkb::GraphicsQueue,why);
+    if(after) {
+        s.pending=O::SnapshotDiff(s.before,after,Core::Vkb::GraphicsQueue,why);
+        O::SnapshotDrop(after);
+    }
+    O::SnapshotDrop(s.before);
+    s.before=0;
+    if(!s.pending)Record(s,why?why:"after");
+}
+nlohmann::json Report() {
+    std::scoped_lock lock(mutex);
+    return results;
+}
+}
 struct CascadeCounts {
     std::atomic<u64> agree{},differ{},zero{},one{},restore{},preserve{},select{},zpass{},missing_cache{},missing_view{},empty{};
 };
@@ -573,7 +654,7 @@ nlohmann::json CascadeReport() {
         {"clear_one",s.one.load()},{"restore",s.restore.load()},{"preserve",s.preserve.load()},
         {"selected",s.select.load()},{"z_passes",s.zpass.load()},{"cache_lookup_missing",s.missing_cache.load()},
         {"cache_view_missing",s.missing_view.load()},{"empty_selected",s.empty.load()}});
-    return {{"on",WatchCascades()},{"inactive",cascade_inactive.load()},
+    return {{"depth_samples",CascadeProbe::Report()},{"on",WatchCascades()},{"inactive",cascade_inactive.load()},
             {"sequence_equal",cascade_sequence_equal.load()},{"sequence_different",cascade_sequence_different.load()},
             {"unsupported",cascade_unsupported.load()},{"slots",std::move(slots)}};
 }
@@ -685,6 +766,8 @@ u64 PS4_SYSV_ABI CascadeShadows(GuestHooks::MidContext* c) {
     const u64 rd = c->r13, view = c->r14, sp = c->rsp;
     const u32 cascades = R<u8>(view + 0xa49);
     const bool watch=WatchCascades() && cascades>=2 && cascades<=4;
+    const bool sample=CascadeProbe::Enabled();
+    if(sample)CascadeProbe::Poll();
     if(WatchCascades() && !watch) {
         if(cascades)++cascade_unsupported;
         else ++cascade_inactive;
@@ -718,6 +801,7 @@ u64 PS4_SYSV_ABI CascadeShadows(GuestHooks::MidContext* c) {
             s1_clears.fetch_add(1, std::memory_order_relaxed);
         };
         const auto copy_static = [&](u32 i, u64 texture) {
+            if(watch && sample) CascadeProbe::Begin(i,depth_target(i),Start::RestoreDepth);
             const u64 gpu = reinterpret_cast<Call2>(Global(GetGpuTexture))(rd, texture);
             const u64 srv = gpu != 0 ? R<u64>(gpu + 0x48) : 0;
             reinterpret_cast<StaticCopyFn>(Global(StaticDepthCopy))(R<u64>(rd + 0x2d8), R<u32>(rd + 0x4118), depth_target(i), srv);
@@ -760,6 +844,8 @@ u64 PS4_SYSV_ABI CascadeShadows(GuestHooks::MidContext* c) {
                 clear(i, one);
             }
         }
+        if(watch && sample)for(u32 i=0;i<cascades;++i)
+            if(seen[i].start!=Start::RestoreDepth) CascadeProbe::Begin(i,depth_target(i),seen[i].start);
         for (u32 i = 0; i < cascades; ++i) {
             bool cached_flag = false;
             if (i == 0) {
@@ -790,7 +876,9 @@ u64 PS4_SYSV_ABI CascadeShadows(GuestHooks::MidContext* c) {
             }
             ShadowPassTarget(rd, depth_target(i));
             if(watch)observed.Add(Op::SetTarget,i);
-            if (R<u32>(cascade_view + 0x480) == 0) {
+            const auto objects=R<u32>(cascade_view+0x480);
+            if(watch && sample)CascadeProbe::Inputs(i,cascade_view,objects);
+            if (objects == 0) {
                 if(watch)++cascade_counts[i].empty;
                 continue;
             }
@@ -825,6 +913,7 @@ u64 PS4_SYSV_ABI CascadeShadows(GuestHooks::MidContext* c) {
         if(watch) {
             const auto wants=frame_passes::CascadeRequests(request);
             for(u32 i=0;i<cascades;++i) {
+                if(sample)CascadeProbe::End(i,((populated & ~suppressed)>>i)&1);
                 auto& s=cascade_counts[i];
                 if(wants && (*wants)[i]==seen[i])++s.agree;
                 else ++s.differ;

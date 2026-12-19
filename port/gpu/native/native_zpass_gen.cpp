@@ -18217,6 +18217,7 @@ bool HandleDecal(u64 render_device, u64 view, u64 a3, u64 a4, u64 desc, u32 flag
         live.live = true;
         live.base = reinterpret_cast<u8*>(plan.ctx);
         Timed(CallId::PassDecal, [&] { GenerateDecal(live, plan); });
+        if ((type==9 || type==10) && Particles()==ParticleMode::Exercise) CheckParticleRecovery();
         std::scoped_lock lock{s.mutex};
         ++ds.v.generated;
         ds.v.generated_batches += plan.batches.size();

@@ -241,6 +241,8 @@ bool RunParticles(DPlan& ref) {
         PStream::StageDiscard();
         if(ticket)s.timer.Give(ticket);
         ++l.discarded;
+        if(inject && ref.Ok() && BeginRecovery(idx,first.rtv[0].id))
+            for(u32 j=0;j<pass.count;++j) recovery.draws.push_back(std::move(pass.draws[j].desc));
         return refuse(inject?"deliberate":"discard");
     }
     if(ticket)PStream::Defer(PStream::Work::Other,[ticket](vk::CommandBuffer cmd){

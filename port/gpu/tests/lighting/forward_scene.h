@@ -55,6 +55,7 @@ struct LeadingEvidence {
     // to the camera moment, never to the recorded draw used to judge it.
     u64 programAddress{};
     std::map<u64,Published> constants;
+    std::map<Key,std::array<u32,8>> view28;
 };
 inline u64 MaterialBuffer(u64 material) {
     using namespace Core::NativeGuest;
@@ -148,9 +149,25 @@ inline Plans Make(const dataset::Set& set,bool leading=false,LeadingEvidence* la
                     const auto data=R<std::array<u8,12288>>(late->programAddress);
                     late->constants.emplace(f.Number(),Published(data.begin(),data.end()));
                 }
-                for(const auto& part:list)
+                for(const auto& part:list) {
+                    if(part.pixel==0x33cc8957) {
+                        // Set entry 4 maps to PS28. Match the camera's
+                        // publication including the two stand-in cases.
+                        const auto resolve=[](u64 t)->u64 {
+                            const u64 data=t && !R<u32>(t+0x20)?R<u64>(t+0x38):0;
+                            return data?R<u64>(data+0x48):0;
+                        };
+                        const u64 m=part.material;
+                        const bool assigned=R<u32>(m+0x198)>4;
+                        u64 v=assigned?resolve(R<u64>(R<u64>(m+0x190)+32)):0;
+                        if(!v) v=resolve(R<u64>(R<u64>(R<u64>(Global(App))+0x38)+(assigned?0x38:0x30)));
+                        if(!v || R<u64>(v+0x10)!=part.textures.at(28))
+                            throw std::runtime_error("unpublished slot 28");
+                        late->view28.emplace(LeadingEvidence::Key{f.Number(),m},R<std::array<u32,8>>(v+0x58));
+                    }
                     late->publication.try_emplace(std::pair{f.Number(),part.material},
                         LateMaterial{MaterialBuffer(part.material),part.blocks.at(2)});
+                }
             })) throw std::runtime_error("missing material version");
             continue;
         }

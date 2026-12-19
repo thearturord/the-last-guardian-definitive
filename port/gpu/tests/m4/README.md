@@ -69,3 +69,59 @@ The five other skinning variants (`54e22353`, `dca25e50`, `06b8f121`,
 rule tests and the live comparison (`TLG_M4_PLAN=1`): every dispatch agreed
 in launches `skin1` and `fog1`.
 
+
+### Live evidence from the cave
+
+Use only with the isolated launch harness, the exact library's successful
+native replay stamp, and a quiet machine. Save the original responses
+before applying any checks. All options below default to off.
+
+* With TLG_C8_S25=1, use TLG_M4_POST=check and TLG_M4_DISPLAY=verify.
+  Compare one display stage per frame and retain the reference picture.
+  Omit a draw on every third visit. Use
+  `python3 -B tests/m4/display_stage/live.py stats.json verify`.
+* With TLG_M4_POST=1 and TLG_M4_DISPLAY=1, TLG_M4_DISPLAY_EXERCISE=1
+  injects staged failures. Pass `recovery` to the same test. For a
+  separate takeover window, disable injection and use
+  TLG_M4_DISPLAY_TIMERS=1 and `own`. GPU timers bracket the accepted
+  submission and include batch boundaries. Do not benchmark with them.
+* Use TLG_M4_POST_EXERCISE=1 and TLG_M4_FOG=1 with TLG_M4_FOG_EXERCISE=1
+  and TLG_M4_FOG_VERIFY=1 for the fallback image checks. Use
+  TLG_M4_S21=exercise and TLG_M4_S21_COMPOSE=1 with the usual decal and
+  particle switches. `python3 -B tests/m4/recovery.py stats.json`
+  checks all 22 outputs from the shared image checker. Collect this
+  report via m4_post with display ownership enabled. Each value pair
+  counts changed and unchanged reference outputs. A site with only
+  unchanged samples remains open.
+* With TLG_M4_PLAN=1 and TLG_M4_COUNTS=1 use
+  `python3 -B tests/m4/compute_extra/counts.py stats.json`. Read the
+  incomplete and unseen_large_batches arrays independently. Offset
+  checks on tile arguments say nothing about GPU completion. Normal
+  reconstruction counts belong to the separate mesh planner.
+* Use TLG_M4_CASCADES=1 with TLG_M4_CASCADE_DEPTH=1 only in a diagnostic
+  run. `python3 -B tests/m4/cascades/live.py zpassgen.json` reports the
+  layer numbers that were active, changed, retained or restored. A
+  sample after a clear starts with the cleared image. A sample for a
+  restore starts immediately before the copy. Neither the matrix nor
+  the list count proves independent selection. Unsupported or missing
+  slots must remain with the game.
+
+Run `python3 -B tests/m4/test_close.py` for the report controls. Always
+inspect raw counts, missing windows and skips separately. These tools
+make no decision on presentation or frame rate.
+
+For the opt-in display exercise, run
+`python3 -B tests/m4/transitions.py RUN resize` or replace `resize` with
+`restart`. Input is the launch folder containing the game log and
+samples.jsonl from drive-close.py. The command checks the off/on
+counters and target recreation, or the checkpoint jump and fade in the
+game log. It measures increments after the final boundary only. An
+absent pass stays open even when its cumulative comparison count is high.
+The script can confirm that work resumed. It cannot certify history
+contents after a reset, a pending cancellation or a change in resolution.
+
+The directional depth report assumes the four 2048-square D32 layers
+of the cave. A pair after a clear must start with the correct Hash64 for
+that clear. Exit zero requires visible writes in all four layers. This
+is a capture sanity check. Neither the restored contents nor a native
+directional renderer are validated by it.

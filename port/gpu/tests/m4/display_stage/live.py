@@ -28,6 +28,8 @@ def judge(post, mode):
         if not count('offered') or bool(count('issued')) != replace:
             why.append(label+' ownership')
         if mode == 'own':
+            if not 0 < count('gpu') <= count('issued') or not count('gpu_ns'):
+                why.append(label+' GPU execution unproved')
             if count('discarded') or count('issued') != count('offered'):
                 why.append(label+' incomplete')
             continue

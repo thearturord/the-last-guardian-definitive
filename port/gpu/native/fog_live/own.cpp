@@ -44,6 +44,7 @@ constexpr std::array<u64, Commands> Sites{0x01c63c52, 0x01c67866, 0x01c67866};
 constexpr u32 ConstantBytes = 16;
 
 struct Counters {
+    std::array<std::atomic<u64>, Commands> recovered{};
     std::atomic<u64> frames{}, switched_off{}, ours_whole{}, ours_part{}, game_whole{}, followers_missing{};
     std::array<std::atomic<u64>, Commands> ours{}, game{}, dropped{};
     std::atomic<u64> planned{}, barriers{};
@@ -103,6 +104,7 @@ struct Run {
     std::array<bool, Commands> built{}, issued{};
     u32 by_game{};
     u32 exercise{Commands};
+    bool discarded{};
     std::array<O::Check*, 2> outcheck{};
     std::array<Core::C8::PassRecord, 2> ref;
 };
@@ -208,6 +210,7 @@ bool IssueDescribed(Run& run, u32 step, const CP::DispatchDesc& d, bool effects,
         if (effects) NativeDraw::AsyncContextEffects(jcc, run.x[step], run.y[step], 1, true);
     }, effects && run.exercise == step);
     if (failure) {
+        if (effects && run.exercise == step && std::string_view(failure) == "exercise_discard") run.discarded = true;
         why = std::string{Names[step]} + ":" + failure;
         return false;
     }
@@ -421,7 +424,8 @@ bool BeginCheck(Run& run, u32 part, std::span<const O::Target> targets) {
 
 /// Own mode's verify: the targets saved before our issued dispatches (S0); the frame keeps our issued output (R)
 void VerifyBegin(Run& run, u32 part, std::span<const O::Target> targets) {
-    const O::Meta meta{.frame = Core::DebugServer::PresentCount(), .view = 0x0f2u + part, .seq = frame_seq.load(std::memory_order_relaxed),
+    const u32 label = run.exercise < Commands ? 0x1b0u + run.exercise : 0x0f2u + part;
+    const O::Meta meta{.frame = Core::DebugServer::PresentCount(), .view = label, .seq = frame_seq.load(std::memory_order_relaxed),
                        .queue = run.queue, .keep_reference = true};
     const char* why = nullptr;
     run.outcheck[part] = O::Begin(targets, meta, why);
@@ -441,7 +445,7 @@ void VerifyEnd(Run& run, u32 part) {
     const u32 first = part == 0 ? VolumeStep : Rasterize, last = part == 0 ? VolumeStep : Aberration;
     bool ok = true;
     for (u32 s = first; s <= last; ++s) {
-        ok = ok && run.issued[s];
+        ok = ok && run.built[s] && (run.issued[s] || (run.discarded && s >= run.exercise));
     }
     O::Reference(check);
     std::string failed = "not_ours";
@@ -455,7 +459,8 @@ void VerifyEnd(Run& run, u32 part) {
         return;
     }
     O::Finish(check);
-    C().verified[part].fetch_add(1, std::memory_order_relaxed);
+    if (run.discarded) ++C().recovered[run.exercise];
+    else ++C().verified[part];
 }
 
 /// The frame's stage ends (the followers' site, or a new volume before it): counted
@@ -514,6 +519,7 @@ bool Volume(u64 rd, u64 jcc, u64 env, u64 cs, const u64* views, u32 x, u32 y) {
     run.open = true, run.followers_seen = false;
     run.stage.reset();
     run.built = {}, run.issued = {}, run.by_game = 0;
+    run.discarded = false;
     run.x = {}, run.y = {};
     run.x[VolumeStep] = x, run.y[VolumeStep] = y;
     run.outcheck = {};
@@ -529,6 +535,11 @@ bool Volume(u64 rd, u64 jcc, u64 env, u64 cs, const u64* views, u32 x, u32 y) {
     const bool control = check && ControlKind() != 0 && (seq / Every()) % 2 == 1;
     run.check = {check, check}, run.control = {control && (ControlKind() & 3) != 0, control && (ControlKind() & 4) != 0};
     run.verify = {run.ours && VerifyOwn() && seq % Every() == 0, run.ours && VerifyOwn() && seq % Every() == 0};
+    if (run.exercise < Commands && VerifyOwn()) {
+        // Exercise one segment at a time. When the rasterizer falls
+        // back, its second dispatch must also run on the game path.
+        run.verify = {run.exercise == VolumeStep, run.exercise != VolumeStep};
+    }
     C().frames.fetch_add(1, std::memory_order_relaxed);
     if (Mode() == 1 && !run.ours) {
         C().switched_off.fetch_add(1, std::memory_order_relaxed);
@@ -600,7 +611,8 @@ bool Follower(u32 step, u64 rd, u64 jcc, u64 env, u64 cs, u64 depth, u32 x, u32 
         return false;
     }
     run.followers_seen = true;
-    if (!run.ours && !run.check[1]) {
+    const bool observe_tail = step == Aberration && run.discarded && run.exercise == Rasterize && run.outcheck[1];
+    if (!run.ours && !run.check[1] && !observe_tail) {
         return Game(run, step);
     }
     const u64 h = R<u64>(env + 0x50);
@@ -628,7 +640,7 @@ bool Follower(u32 step, u64 rd, u64 jcc, u64 env, u64 cs, u64 depth, u32 x, u32 
             }
         }
     }
-    if (!run.stage || (!run.ours && !run.check[1])) {
+    if (!run.stage || (!run.ours && !run.check[1] && !observe_tail)) {
         return Game(run, step);
     }
     if (run.stage->commands[step].groups != std::array<u32, 3>{x, y, 1}) {
@@ -721,7 +733,7 @@ nlohmann::json Report() {
                        {"refused", refused},
                        {"first_refusal", [&] { std::scoped_lock lock{c.mutex}; return c.first_refusal; }()}};
     if (Mode() == 1 && VerifyOwn()) {
-        out["verify"] = {{"every", Every()}, {"volume", v(c.verified[0])}, {"followers", v(c.verified[1])}, {"volume_incomplete", v(c.verify_incomplete[0])},
+        out["verify"] = {{"fallback_replayed", each(c.recovered)}, {"every", Every()}, {"volume", v(c.verified[0])}, {"followers", v(c.verified[1])}, {"volume_incomplete", v(c.verify_incomplete[0])},
                          {"followers_incomplete", v(c.verify_incomplete[1])}, {"pictures", O::Report()}};
     }
     if (Mode() == 2) {

@@ -1638,7 +1638,10 @@ bool Submit(const Decoded& d, Variant& v) {
                     const u32 offset=hash==0x13c0900c || p->basis==compute_extra::Basis::Batch ? 416u : 0u;
                     if (constant && guest_of[0].second>=offset+16) {
                         key[4]=static_cast<u32>(guest_of[0].second);
-                        std::memcpy(&key[5],published_cb+offset,std::min<u64>(32,guest_of[0].second-offset));
+                        // Do not retain unrelated constants, e.g. time or camera position.
+                        const bool ray=p->family==compute_extra::Family::Raycast;
+                        const unsigned index=ray?2:0;
+                        std::memcpy(&key[5+index],published_cb+offset+4*index,4);
                     } else missing=true;
                 }
                 CountsSeen().Add(hash,key,missing);
@@ -1691,7 +1694,15 @@ bool Submit(const Decoded& d, Variant& v) {
                         v.buffers[1].cls == Source::Class::Slot && v.buffers[1].kind == 1 &&
                         !v.info->buffers[0].is_written && gds_inits.empty())
                         batch = frame_passes::ParticleBatch::Read({published_cb,496});
-                    const auto work = shaped ? compute_extra::Plan(p->hash,sizes,shapes,batch) : std::nullopt;
+                    auto work = shaped ? compute_extra::Plan(p->hash,sizes,shapes,batch) : std::nullopt;
+                    if (shaped && p->basis==compute_extra::Basis::Constants &&
+                        published_cb && !sizes.empty() && sizes[0]<=496 &&
+                        !guest_of.empty() && guest_of[0].second>=sizes[0] &&
+                        !v.buffers.empty() && v.buffers[0].cls==Source::Class::Slot &&
+                        v.buffers[0].kind==3 && !v.info->buffers[0].is_written &&
+                        v.program.num_thread_x.full==64 && v.program.num_thread_y.full==1 &&
+                        v.program.num_thread_z.full==1)
+                        work=compute_extra::FromConstants(p->hash,{published_cb,sizes[0]});
                     if (!work) ++c.refused;
                     else if (work->groups != std::array<u32,3>{x,y,z} || work->writeBuffers != write_buffers ||
                              work->writeImages != write_images || work->samplers != sampler_infos.size() ||
