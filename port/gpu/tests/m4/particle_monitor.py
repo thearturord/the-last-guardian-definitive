@@ -22,7 +22,15 @@ def get(path):
         return None
 
 
-def pid_for(lib):
+def check_settings(env, manifest):
+    expected={b'TLG_RESOLUTION=320x180',b'TLG_VKB_AA=off'}
+    expected.update(x.encode() for x in manifest if x)
+    missing=expected.difference(env)
+    if missing:
+        raise RuntimeError('game process missing settings: '+str(sorted(missing)))
+
+
+def pid_for(lib, manifest):
     # Match the owner of the actual port. Never signal unrelated applications.
     who = subprocess.check_output(['ss', '-Hltnp', 'sport = :7777'], text=True)
     m = re.search(r'"tlg-probe",pid=(\d+),', who)
@@ -32,8 +40,7 @@ def pid_for(lib):
     if str(lib) not in (proc / 'maps').read_text():
         raise RuntimeError('debug port belongs to another library')
     env = (proc / 'environ').read_bytes().split(b'\0')
-    if b'TLG_RESOLUTION=320x180' not in env or b'TLG_VKB_AA=off' not in env:
-        raise RuntimeError('wrong camera settings')
+    check_settings(env,manifest)
     return proc
 
 
@@ -52,16 +59,26 @@ def measure(proc):
     return time.monotonic(), (int(game[11])+int(game[12]))/os.sysconf('SC_CLK_TCK'), sum(gpu.values())
 
 
+def compute():
+    report = get("stats") or {}
+    passes = report.get("vkb", {}).get("compute", {})
+    ao = passes.get("m4_ao", {})
+    return dict(ao={k:ao.get(k) for k in ("mode","live","ours_whole","ours_part","game_whole","dropped")},
+                simulation=passes.get("m4_particles", {}))
+
+
 def record(out, lib, duration):
     # Use the same execution proof as every other cave driver.
     sys.path.insert(0,str(out.parent.parent/'gbuffer-own'))
     import native_passes
     start = time.monotonic()
     stop = start + duration - 1
-    capture='TLG_SCENE_CAPTURE=' in (out/'env').read_text()
+    manifest=(out/'env').read_text().splitlines()
+    capture=any(line.startswith('TLG_SCENE_CAPTURE=') for line in manifest)
+    integrated='TLG_M4_AO=1' in manifest
     proc = None
     while time.monotonic()<stop and not proc:
-        proc = pid_for(lib)
+        proc = pid_for(lib,manifest)
         if not proc:
             time.sleep(.25)
     if not proc:
@@ -82,6 +99,7 @@ def record(out, lib, duration):
             if not g or g.get('frames',{}).get('published',0)<2 or time.monotonic()+2.3>=stop:
                 time.sleep(.45)
                 continue
+            first = compute() if integrated else None
             initial = native_passes.counters(get)
             a = measure(proc)
             clocks=[]
@@ -110,7 +128,8 @@ def record(out, lib, duration):
             log['windows'].append(dict(verified=native,owners=passes,at=z[0]-start,n=n,dt=dt,cave=stable,work=dg,
                   fps=1000*n/sum(vals),med=vals[n//2],p95=vals[int(.95*n)],p99=vals[int(.99*n)],
                   mhz=sum(clocks)/len(clocks) if clocks else None,cpu=(z[1]-a[1])*1000/n,
-                  gpu=(z[2]-a[2])/1e6/n,before=s,after=after))
+                  gpu=(z[2]-a[2])/1e6/n,before=s,after=after,
+                  first=first,last=compute() if integrated else None))
             (out/'windows.json').write_text(json.dumps(log))
     (out/'windows.json').write_text(json.dumps(log))
 

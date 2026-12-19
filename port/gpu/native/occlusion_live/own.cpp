@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "native/occlusion_live/own.h"
+#include "native/frame_passes/fullscreen.h"
 #include "native/occlusion_live/stage.h"
 #include <algorithm>
 #include <array>
@@ -36,21 +37,8 @@ T R(u64 address) {
     std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(T));
     return value;
 }
-u64 Global(u64 ghidra) {
-    return NativeDraw::ImageBase() + (ghidra - 0x1000000);
-}
-CG::ObjectRef Ref(u64 object) {
-    if (object == 0) {
-        return {};
-    }
-    return {.object = object, .id = R<u64>(object + 0x10), .pointer_gen = Core::Vkb::ObjectPointerGen(object)};
-}
-u32 FloatBits(u32 n) {
-    const float f = static_cast<float>(n);
-    u32 bits;
-    std::memcpy(&bits, &f, 4);
-    return bits;
-}
+using FrameFullscreen::Ref;
+using FrameFullscreen::DrawFacts;
 
 constexpr std::array<bool, Commands> IsDraw{true, false, false, true, false, false, true};
 constexpr u32 ConstantBytes = 0x1140;
@@ -121,69 +109,6 @@ constexpr u32 DrawOf(u32 command) { return command == HalfDepthDraw ? 0 : comman
 constexpr u32 DispatchOf(u32 command) { return command == TileCull ? 0 : command == Capsules ? 1 : command == BlurX ? 2 : 3; }
 
 
-/// A fullscreen draw of the stage: its own bindings by name, what earlier stages left in the context for the rest
-struct DrawFacts {
-    u64 ps{}, target{}, dsv{};
-    u32 width{}, height{};
-    u64 depth_state_field{}, factors{};
-    std::array<u64, 9> inputs{};
-    u32 input_count{};
-    bool own_constants{};
-};
-bool DescribeDraw(const Facts& f, const DrawFacts& in, CG::DrawDesc& d) {
-    const u64 rd = f.rd, ctx = f.ctx;
-    d.Clear();
-    d.kind = 1, d.count = 3, d.first = 0, d.instances = 1;
-    d.vs = Ref(R<u64>(rd + 0x838));
-    d.ps = Ref(in.ps);
-    NativeDraw::FixedInputs fixed;
-    fixed.blend = R<u64>(rd + 0x3ca8);
-    fixed.raster = R<u64>(rd + 0x3bf8);
-    fixed.depth_stencil = R<u64>(rd + in.depth_state_field);
-    fixed.dsv = in.dsv;
-    fixed.ps = in.ps;
-    fixed.topology = 5;
-    fixed.target7 = R<u64>(ctx + 0x130e0) != 0;
-    fixed.stencil_ref = 0;
-    for (u32 i = 0; i < 4; ++i) {
-        fixed.blend_factor[i] = R<u32>(Global(in.factors) + i * 4);
-    }
-    fixed.viewport = {0, 0, FloatBits(in.width), FloatBits(in.height), 0, 0x3f800000u};
-    d.fixed = NativeDraw::FixedStateFrom(fixed, &d.fixed_key);
-    if (d.fixed == nullptr) {
-        return false;
-    }
-    d.rtv_count = 1;
-    d.rtv[0] = Ref(in.target);
-    d.rtv[7] = Ref(R<u64>(ctx + 0x130e0));
-    d.dsv = Ref(in.dsv);
-    if (in.own_constants) {
-        d.constants.assign(f.block.begin(), f.block.end());
-    }
-    for (u8 s = 0; s < 2; ++s) {
-        for (u32 i = 0; i < 128; ++i) {
-            const u64 object = s == 1 && i < in.input_count ? in.inputs[i] : R<u64>(ctx + 0x580 + s * 0x400 + i * 8);
-            if (object != 0) {
-                d.slots.push_back({.stage = s, .kind = 1, .slot = static_cast<u8>(i), .object = Ref(object)});
-            }
-        }
-        for (u32 i = 0; i < 16; ++i) {
-            if (const u64 object = R<u64>(ctx + 0x1d80 + s * 0x80 + i * 8); object != 0) {
-                d.slots.push_back({.stage = s, .kind = 2, .slot = static_cast<u8>(i), .object = Ref(object)});
-            }
-        }
-        for (u32 i = 0; i < 16; ++i) {
-            CG::SlotBinding b{.stage = s, .kind = 3, .slot = static_cast<u8>(i)};
-            if (i == 2 && in.own_constants) {
-                b.cb.kind = CG::ConstRange::Kind::Owned, b.cb.offset = 0, b.cb.size = ConstantBytes, b.cb.buffer = Ref(f.constants);
-            } else if (const u64 object = R<u64>(ctx + 0x280 + s * 0x80 + i * 8); object != 0) {
-                b.cb.kind = CG::ConstRange::Kind::Engine, b.cb.buffer = Ref(object);
-            }
-            d.slots.push_back(b);
-        }
-    }
-    return true;
-}
 /// A dispatch of the stage: `srvs` from slot 0 and `uavs` from slot 0 are the stage's (0: nothing there), the block is our copy
 bool DescribeDispatch(const Facts& f, u64 shader, const std::array<u32, 3>& groups, std::span<const u64> srvs, std::span<const u64> uavs, bool constants,
                       CP::DispatchDesc& d) {
@@ -279,7 +204,7 @@ bool Describe(Run& run, const Command& c, std::pair<u32, u32> half_depth_size = 
         in.ps = c.step == Screen ? R<u64>(rd + 0xef8) : R<u64>(rd + 0x8e8 + 0x10ull * (0x62u | (f.shadowed != 0 ? 1u : 0u)));
         in.depth_state_field = 0x3c10, in.factors = 0x02523930, in.width = R<u32>(texture + 0x2c), in.height = R<u32>(texture + 0x30);
     }
-    return DescribeDraw(f, in, run.draws[DrawOf(c.step)]);
+    return FrameFullscreen::DescribeDraw(rd, f.ctx, in, run.draws[DrawOf(c.step)], f.constants, f.block);
 }
 const Command* CommandOf(const Stage& stage, u32 step) {
     for (u32 i = 0; i < stage.count; ++i) {

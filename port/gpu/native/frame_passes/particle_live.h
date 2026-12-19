@@ -17,5 +17,22 @@ inline ParticleMode Particles() {
     }();
     return mode;
 }
+inline bool CompositeEnabled() {
+    static const bool enabled=[]{
+        const char* e=std::getenv("TLG_M4_S21_COMPOSE");
+        return e && std::string_view(e)=="1";
+    }();
+    return enabled && Particles()!=ParticleMode::Off;
+}
+// Scope exists only during one TransparentListPass on this thread.
+class ParticleScope {
+    bool active{};
+public:
+    ParticleScope(bool eligible,u64 rd,u64 view,u64 set,u64 environment);
+    ~ParticleScope();
+    ParticleScope(const ParticleScope&)=delete;
+    ParticleScope& operator=(const ParticleScope&)=delete;
+};
+bool CompositeTriangle(u64 rd,u64 ctx,u64 low,u64 smallDepth,u64 depth);
 void PublishParticles(u64 scene,u64 camera,u64 frame);
 }

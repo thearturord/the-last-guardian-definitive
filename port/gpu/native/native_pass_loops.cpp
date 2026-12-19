@@ -27,6 +27,7 @@
 #include "native/native_hooks.h"
 #include "native/native_pass_loops.h"
 #include "native/occlusion_live/own.h"
+#include "native/frame_passes/particle_live.h"
 #include "native/geometry_live/capture.h"
 #include "native/native_vkb_graphics.h"
 #include "native/native_vkb_objects.h"
@@ -343,7 +344,10 @@ void FullscreenTri(u64 rd, u32 shader, u64 s0, u64 s1, u64 s2, u64 s3) {
     W<u64>(c + 0x988, s1);
     W<u64>(c + 0x990, s2);
     W<u64>(c + 0x998, s3);
-    DrawAuto(R<u64>(rd + 0x2d8), 3, 0);
+    if (shader != 0x70 || s3 || !NativeZPassGen::CompositeEnabled() ||
+        !NativeZPassGen::CompositeTriangle(rd, c, s0, s1, s2)) {
+        DrawAuto(R<u64>(rd + 0x2d8), 3, 0);
+    }
     ClearSrvs(R<u64>(rd + 0x2d8));
 }
 /// 0x01c6ffa0: a debug quad of texture `srv`: constants (+ 0x4590: the 0x024fdba0 block, (0, `level`, 0, 0), the 4x4 `matrix`, the rect)
@@ -1905,6 +1909,10 @@ void TransparentListPass(u64 rd, u64 set, u64 lights, u64 env_a, u64 env_b, u64 
     bool fur = R<u32>(view + 0x5a0) != 0 && second != 0;
     const auto count = [view](u32 k) { return R<u32>(view + 0x480 + 0x18ull * k); };
     const u32 n_half = count(k_half), n_low = count(k_low);
+    NativeZPassGen::ParticleScope particles(
+        second && !fur && !n_half && n_low && !keep_depth && !dry_snaps && !engine_recording &&
+        NativeZPassGen::CompositeEnabled() && count(k_full) && !Verify("fullscreen"),
+        rd, view, set, env_b);
     if (count(k_full) != 0) {
         const u32 targets = std::min(R<u32>(set + 0x80), 8u);
         const u64 ctx = R<u64>(rd + 0x2d8);

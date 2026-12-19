@@ -198,13 +198,33 @@ void check(const char* dir,bool samples) {
             hi=std::max(hi,changed);
         }
         const auto fault=memory.Guarded([&]{
+            // m4ref1 holds the persistent view objects but not the final
+            // triangle's temporary argument block. Check the three source
+            // names and destination size independently of its live hook.
+            if(samples) {
+                const u64 rd=f.line.at("rd");
+                need(rd && R<u32>(rd+0x4090)==160 && R<u32>(rd+0x4094)==90,"S21 reduced size");
+                const u64 env=R<u64>(rd+0x3a8);
+                need(env && R<u64>(env+0x50),"S21 source environment");
+                const u64 low=R<u64>(rd+0x40b0), smallZ=R<u64>(rd+0x40c8),
+                          sourceZ=R<u64>(R<u64>(env+0x50)+0x48);
+                need(low && smallZ && sourceZ && low!=smallZ && low!=sourceZ && smallZ!=sourceZ,
+                     "S21 absent or duplicate source view");
+                need(R<u64>(rd+0x40a0) && R<u64>(rd+0x838) && R<u64>(rd+0x8e8+0x70*16),
+                     "S21 render target or shader missing");
+                // VariantKeyCore includes both layout and fetch. This triangle
+                // uses the same slot-0 vertex stream as light mask shading.
+                const u64 layout=R<u64>(rd+0x3d68), vertices=R<u64>(rd+0x4018);
+                need(layout && vertices && vertices!=layout && R<u64>(R<u64>(rd+0x838)+0x110),
+                     "S21 missing triangle layout, vertices or fetch");
+            }
             const u64 v=f.line.at("frame_view");
             const View view{(R<u32>(R<u64>(v+0x448)+0x300)&4)!=0,R<u32>(v+0x5a0)!=0,R<u32>(v+0xa40)};
             const auto objects=readScene(f.line.at("scene"),f.line.at("view"));
             const auto plan=Schedule(view,objects);
             const auto full=reference(v,10),low=reference(v,9);
             need(plan.has_value(),"unsupported camera or material");
-            // Camera cull order is a test-only tie oracle. We require the
+            // Camera cull order supplies tie ranks. We require the
             // same IDs, category and priorities first. No visibility decision
             // or section count comes from the game's lists.
             auto ranked=objects;

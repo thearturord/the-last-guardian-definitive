@@ -18,7 +18,7 @@ Run `bash tests/m4/transparency.sh` in tlg-dev, under the shared heavy-work lock
 
 ## Evidence boundary
 
-The offline planner checks above end at draw arguments. The live comparison below checks both layer attachments before composition. To own the final triangle, capture the sampler, program, depth roles, pool version, material views, reduced colour and starting scene colour together. Compare the composite, including an intentional equal-priority overlap. The 496-byte simulation constants are tested separately by the effects replay.
+The offline planner checks above end at draw arguments. Independent live checks cover the two layer attachments. The optional connected check below also covers the resulting scene colour. A fully independent offline triangle replay still needs the starting colours, depth versions, samplers, material inputs and simulation buffers together. The 496-byte simulation constants are tested separately by the effects replay.
 
 ## S21 camera publication and the native strip path
 
@@ -66,3 +66,48 @@ vertex count, instance count and read-only depth. A private stream stage
 keeps rejected partial recording away from scene colour. The port still
 performs its original preparation and retains the material and texture
 adapters. Do not remove object pins or the fallback on this evidence.
+
+## Composed scene colour
+
+With the existing S21 switches, add `TLG_M4_S21_COMPOSE=1` for the
+ordinary 320×180 second list with both layers and a fresh depth reduction.
+Keep it off for the baseline. Both modes use the same strips. The final
+triangle uses the same typed fullscreen builder as AO. It names reduced
+colour, reduced depth and scene depth, checks the bound targets, shaders
+and fixed state and still uses inherited samplers and constant blocks.
+Unlike the AO helper draws, this triangle has an input layout, fetch and
+slot-zero buffer in the port variant key and draw description. The submitted
+shader can consume zero Vulkan vertex attributes. Check the original
+context bindings before trusting the pipeline.
+The legacy outer loop keeps the viewport and shader transitions. Release
+authority, depth reduction and clears are unchanged.
+
+* In check mode the original strips and triangle run once. Save scene
+  colour at the first layer and reduced colour after its clear. At the end
+  of this call save both results, rewind both colours and replay the
+  planned strips followed by the new triangle. Both versions sample the
+  same read-only depth attachments. Finish or abort restores the original
+  images. Missing layers and incomplete replays cannot earn an image pass.
+* Each group of eight completed checks has four ordinary pictures, then
+  one omission each of full strips, reduced strips and final triangle,
+  then one forced abort after replaying both layers. The three detected
+  counters refer to the **scene** result. An unchanged control is blind.
+  The two restored counters are byte checks on the rollback copies. They
+  do not measure the picture from a normal draw after a staged refusal.
+* Exercise mode starts in check mode. It needs changed exact images,
+  all three visible controls and restoration of both targets. It then
+  discards a staged draw once per layer and once at the final triangle.
+  The regular draw path handles refused work in the same frame. A missing
+  timer or absence of subsequent takeovers invalidates the run.
+* In direct replacement mode the counters on `/m4_s21` under `chain`
+  distinguish committed triangles and GPU timestamps. `chain_low` is the
+  reduced image checked within the connected replay. The per-layer
+  comparisons in the previous section use the independent mode only.
+
+Run `python3 -B tests/m4/particle_report_test.py` for negative verdict tests.
+The integrated monitor expects `TLG_M4_AO=1` in the launch manifest and
+checks the AO and simulation counters in addition to the two spotlights
+and geometry. Each comparison window must be free of fallback. Use
+`particle_report.py RUN_DIRECTORY` for its verdict. Timed runs report the
+cost with the GPU timers enabled. They do not measure the cost without
+instrumentation or represent a final post-processed frame.

@@ -8,10 +8,10 @@ namespace PGraphics = Core::Vkb::Graphics;
 namespace PCheck = PStream::Outcheck;
 struct ParticleLayer {
     std::atomic<u64> offered{}, checked{}, same{}, changed{}, wrong{}, caught{}, blind{},
-                     taken{}, draws{}, fallbacks{}, discarded{}, split{}, gpu{}, gpu_ns{}, cpu_ns{};
+                     taken{}, draws{}, fallbacks{}, discarded{}, split{}, gpu{}, gpu_ns{}, cpu_ns{}, restored{};
     nlohmann::json Report() const {
         return {{"offered",offered.load()},{"checked",checked.load()},{"same",same.load()},
-                {"changed_equal",changed.load()},{"wrong",wrong.load()},{"caught",caught.load()},
+                {"restored",restored.load()},{"changed_equal",changed.load()},{"wrong",wrong.load()},{"caught",caught.load()},
                 {"blind",blind.load()},{"taken",taken.load()},{"draws",draws.load()},
                 {"fallbacks",fallbacks.load()},{"discarded",discarded.load()},{"split",split.load()},
                 {"gpu",gpu.load()},{"gpu_ns",gpu_ns.load()},{"cpu_ns",cpu_ns.load()}};
@@ -23,7 +23,8 @@ struct ParticleState {
     std::unordered_map<u64,Entry> frames;
     std::map<std::string,u64> refused;
     std::atomic<u64> attempted{}, published{}, publish_ns{};
-    ParticleLayer layers[2];
+    ParticleLayer layers[2], composite, low;
+    std::atomic<u64> detected[3]{}, blind[3]{};
     render::gpu::PassTimer timer;
     std::once_flag endpoint, clock;
     void Note(const char* why) {
@@ -43,6 +44,7 @@ u64 ParticleNs(ParticleClock::time_point start) {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(ParticleClock::now()-start).count();
 }
 }
+#include "native/frame_passes/particle_composite.inc"
 void PublishParticles(u64 scene,u64 camera,u64 frame) {
     auto& s=ParticleData();
     std::call_once(s.endpoint,[]{
@@ -52,6 +54,9 @@ void PublishParticles(u64 scene,u64 camera,u64 frame) {
                 std::scoped_lock lock{state.mutex};
                 return {{"mode",static_cast<int>(Particles())},{"attempted",state.attempted.load()},
                     {"published",state.published.load()},{"publish_ns",state.publish_ns.load()},
+                    {"chain",state.composite.Report()},{"chain_low",state.low.Report()},
+                    {"detected",{state.detected[0].load(),state.detected[1].load(),state.detected[2].load()}},
+                    {"blind",{state.blind[0].load(),state.blind[1].load(),state.blind[2].load()}},
                     {"refused",state.refused},{"full",state.layers[1].Report()},{"reduced",state.layers[0].Report()}};
             });
     });
@@ -163,14 +168,29 @@ bool RunParticles(DPlan& ref) {
     }
     const auto mode=Particles();
     const bool exercise=mode==ParticleMode::Exercise;
-    if(l.wrong || l.split)return refuse("disabled");
+    if(l.wrong || l.split || s.composite.wrong || s.low.wrong || s.composite.split)return refuse("disabled");
+    auto& chain=composition;
+    if(chain.rd) {
+        if(chain.frame!=ref.desc || chain.rd!=ref.render_device ||
+           chain.layers!=(idx?0u:2u) || first.rtv[0].object!=(idx?chain.scene:chain.reduced) ||
+           (chain.plan && chain.plan!=pub) || pub->steps.empty() || pub->steps.back()!=PT::Step::Composite)
+            return refuse("chain-order");
+        chain.plan=pub;
+    }
     const bool compare=mode==ParticleMode::Compare || (exercise && (l.changed<8 || !l.caught));
     PGraphics::FlushBatch();
     Target live;
     live.live=true;
     live.base=reinterpret_cast<u8*>(ref.ctx);
     const PGraphics::Site site{.ghidra=DecalDrawSite,.family=static_cast<u8>(Core::C8::Pass::Decal)};
-    if(compare) {
+    if(chain.rd && chain.checking) {
+        if(!SaveLayer(idx,pass))return refuse("chain-save");
+        chain.layers|=1u<<idx;
+        GenerateDecal(live,ref);
+        PGraphics::FlushBatch();
+        return true;
+    }
+    if(!chain.rd && compare) {
         const auto seq=l.checked.load();
         const bool remove=(seq%4)==3;
         const PCheck::Target target{.view_id=R<u64>(first.rtv[0].object+0x10)};
@@ -198,6 +218,7 @@ bool RunParticles(DPlan& ref) {
             s.Note(error);
     });
     s.timer.Poll([&](u32 layer,std::span<const u64> ns){
+        if(layer==2 && !ns.empty()){++s.composite.gpu;s.composite.gpu_ns+=ns[0];}
         if(layer<2 && !ns.empty()){++s.layers[layer].gpu;s.layers[layer].gpu_ns+=ns[0];}
     });
     // Preserve pending map work outside the discardable stage. Only update
@@ -231,6 +252,7 @@ bool RunParticles(DPlan& ref) {
     if(PStream::StageCommit().split)++l.split;
     C8BoundaryDevice dev;
     C8DecalEnd(candidate,pass,pass.count,live,false,dev);
+    if(chain.rd)chain.layers|=1u<<idx;
     ++l.taken; l.draws+=pass.count; l.cpu_ns+=ParticleNs(start);
     return true;
 }

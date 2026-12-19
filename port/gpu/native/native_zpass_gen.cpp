@@ -92,6 +92,7 @@
 #include "native/native_vkb_objects.h"
 #include "native/native_vkb_stream.h"
 #include "native/frame_passes/particle_live.h"
+#include "native/frame_passes/fullscreen.h"
 #include "native/frame_passes/particle_scene.h"
 #include "native/shadps4/video_core/renderer_vulkan/vk_instance.h"
 #include "native/vkb_core/vkb_device.h"
