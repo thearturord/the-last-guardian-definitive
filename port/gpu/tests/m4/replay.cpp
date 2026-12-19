@@ -6,6 +6,8 @@
 #include "finish.h"
 #include "sphere.h"
 #include "facing.h"
+#include "facing_v1.h"
+#include "facing_shared.h"
 
 namespace {
 using namespace frame_passes;
@@ -122,7 +124,12 @@ int main(int argc,char** argv) try {
     dataset::Again again(set,content,asks || always ? 64 : 0, asks);
     dataset::Again sphere(set,content,asks || always ? 64 : 0, asks,"00000000eb218825",M4_SPHERE);
     dataset::Again facing(set,content,asks || always ? 64 : 0, asks,"00000000a3c4525b",M4_FACING);
-    unsigned sphereChecks=0,liveSphere=0,facingChecks=0,liveFacing=0,facingOrdered=0,facingCut=0,facingOwnLimits=0;
+    // The same program built with its other path alone (run.sh, ONLY_SHARED): the one for a device where a subgroup
+    // does not hold the whole group, which shares a sum and waits at every step.
+    dataset::Again facingShared(set,content,asks || always ? 64 : 0, asks,"00000000a3c4525b",M4_FACING_SHARED);
+    if(sizeof(M4_FACING_SHARED)==sizeof(M4_FACING) && !std::memcmp(M4_FACING_SHARED,M4_FACING,sizeof(M4_FACING)))
+        throw std::runtime_error("the two builds of the facing cull are one program");
+    unsigned sphereChecks=0,liveSphere=0,facingChecks=0,liveFacing=0,facingOrdered=0,facingCut=0,facingOwnLimits=0,facingNarrowChecks=0,liveFacingFirst=0;
     // Our facing cull on what the game's program read: the same arguments and members as the game left, in the order
     // of the input, the same twice. `reference`: the game's program on these inputs (a live recording of ours has it).
     auto own_facing=[&](const Dispatch& d,const dataset::Again::Outcome* reference){
@@ -136,6 +143,12 @@ int main(int argc,char** argv) try {
         if(!mine.refused.empty() || !mine.bytes || mine.wrote!=again_mine.wrote ||
            !SameMembers(wantArgs,wantList,mine.wrote.at(7),mine.wrote.at(8),camera,true))
             throw std::runtime_error("native facing discrepancy "+std::to_string(d.order)+" "+mine.refused+" "+mine.first);
+        {
+            const auto other=facingShared.Run(one);
+            if(!other.refused.empty() || other.wrote!=mine.wrote)
+                throw std::runtime_error("the two paths of the native facing cull differ at "+std::to_string(d.order)+" "+other.refused);
+            ++facingNarrowChecks;
+        }
         auto damaged=mine.wrote.at(8);
         damaged.at(0)^=1;
         u32 count{};
@@ -300,8 +313,11 @@ int main(int argc,char** argv) try {
             // A live recording of our own program: the module that ran is the tested one, its result is exactly
             // what the replay of it leaves, and the game's program on the same inputs keeps the same members.
             const auto code=set.Bytes(dataset::Set::Of(d.whole.at("module")));
-            if(code.size()!=sizeof(M4_FACING) || std::memcmp(code.data(),M4_FACING,sizeof(M4_FACING)))
-                throw std::runtime_error("live facing module differs from tested program");
+            const bool current=code.size()==sizeof(M4_FACING) && !std::memcmp(code.data(),M4_FACING,sizeof(M4_FACING));
+            const bool first=code.size()==sizeof(M4_FACING_V1) && !std::memcmp(code.data(),M4_FACING_V1,sizeof(M4_FACING_V1));
+            if(!current && !first)
+                throw std::runtime_error("live facing module is neither the tested program nor its first version");
+            liveFacingFirst+=first;
             if(!out.refused.empty() || out.bytes_differ || !out.bytes)
                 throw std::runtime_error("live facing result is not what its program leaves: "+out.first);
             auto original=d;
@@ -411,10 +427,11 @@ int main(int argc,char** argv) try {
     std::cout<<"Native sphere visibility: "<<sphereChecks<<" full argument and list comparisons\n";
     std::cout<<"Live native sphere dispatches compared to original shader: "<<liveSphere<<"\n";
     std::cout<<"Native facing visibility: "<<facingChecks<<" argument and member comparisons, "<<facingOrdered<<" in another order than the game's, each in the order of the input\n";
+    std::cout<<"Native facing, the path for smaller subgroups built alone: "<<facingNarrowChecks<<" results equal to the ballot path byte for byte"<<(size.maxSubgroupSize>=64 ? "" : " (no subgroup of 64 here: both builds ran the shared path)")<<"; recorded dispatches that ran the first version: "<<liveFacingFirst<<"\n";
     std::cout<<"Live native facing dispatches compared to original shader: "<<liveFacing<<"\n";
     if(!sphereChecks || (std::getenv("M4_REQUIRE_LIVE") && liveSphere!=sphereChecks))++errors;
     std::cout<<"Facing controls in which stricter limits decided: "<<facingCut<<"; lists whose own limits turn instances away: "<<facingOwnLimits<<"\n";
-    if(!facingChecks || facingCut<4 || (std::getenv("M4_REQUIRE_FACING") && liveFacing!=facingChecks))++errors;
+    if(!facingChecks || facingCut<4 || (std::getenv("M4_REQUIRE_FACING") && liveFacing!=facingChecks) || facingNarrowChecks!=facingChecks)++errors;
     const unsigned planned=set.about.at("bursts").get<unsigned>()*set.about.at("frames_a_burst").get<unsigned>();
     if(planned<6 || frames!=planned || !numbers.contains(0) || *numbers.rbegin()!=frames-1 ||
        set.about.at("given_up")!=0 || finalFrames!=frames ||

@@ -9,6 +9,8 @@ clang++ -std=c++23 -O1 -Wall -Inative tests/m4/rules.cpp native/render_core/fram
 if [[ ${1:-} == --rules ]]; then exit 0; fi
 glslangValidator --target-env vulkan1.3 --vn M4_SPHERE -o "$out/sphere.h" native/frame_passes/sphere.comp
 glslangValidator --target-env vulkan1.3 --vn M4_FACING -o "$out/facing.h" native/frame_passes/facing.comp
+glslangValidator --target-env vulkan1.3 --vn M4_FACING_V1 -o "$out/facing_v1.h" tests/m4/facing_v1.comp
+glslangValidator --target-env vulkan1.3 -DONLY_SHARED --vn M4_FACING_SHARED -o "$out/facing_shared.h" native/frame_passes/facing.comp
 # When checking a build, refuse to test a different copy of the shader.
 link=()
 if [[ -n ${M4_LIBRARY:-} ]]; then

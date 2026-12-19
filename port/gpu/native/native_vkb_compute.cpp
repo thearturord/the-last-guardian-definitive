@@ -135,7 +135,10 @@ bool FacingOn() {
     static const bool on = [] { const char* e = std::getenv("TLG_M4_FACING"); return e && e[0] == '1'; }();
     return on;
 }
-std::atomic<u64> facing_recorded{}, facing_fallback{};
+std::atomic<u64> facing_recorded{}, facing_fallback{}, facing_off{}; ///< (off: the live switch /test_delay?m4_facing=0 left it to the game's program)
+/// GPU time of the two cull programs by who ran them: [0 sphere eb218825, 1 facing a3c4525b][0 the game's program, 1 ours] (under timed_mutex)
+struct CullTime { u64 ns{}, n{}; };
+std::array<std::array<CullTime, 2>, 2> cull_time;
 /// M4 (TEST, off: TLG_M4_PLAN=1): for every dispatch of a program our planner knows (frame_passes/work.h: skinning, both culls, wetness, particles, AO, fog),
 /// the groups and the written bindings it derives from what is bound, held against what the game dispatches. A comparison only: the game's dispatch runs as it is.
 bool PlanOn() {
@@ -325,6 +328,7 @@ struct Timed {
     u32 begin{};
     u32 x{}, y{}, z{};
     bool indirect{};
+    u8 own{}; ///< 1 our sphere cull, 2 our facing cull, 0 the game's program
 };
 std::vector<Timed> frame_timed;
 std::mutex timed_mutex; ///< V4g: frame_timed, shader_time and the totals (the recording thread adds, the submit reads)
@@ -687,7 +691,14 @@ void Compile(u64 ctx, u64 shader, Variant& v) {
             }
         }
     }
-    if (FacingOn() && (v.info->pgm_hash & 0xffffffffull) == WideLoopShaders[0] && !v.async &&
+    // (ours is one group of 1,024 that counts places with subgroup ballots: the device must offer both to compute)
+    static const bool ballots = [] {
+        const auto p = instance->GetPhysicalDevice().getProperties2<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceSubgroupProperties>().get<vk::PhysicalDeviceSubgroupProperties>();
+        const auto& l = instance->GetPhysicalDevice().getProperties().limits; // (and a group of 1,024, which the specification does not promise)
+        return (p.supportedStages & vk::ShaderStageFlagBits::eCompute) && (p.supportedOperations & vk::SubgroupFeatureFlagBits::eBallot) &&
+               l.maxComputeWorkGroupInvocations >= 1024 && l.maxComputeWorkGroupSize[0] >= 1024 && l.maxComputeSharedMemorySize >= 8192;
+    }();
+    if (FacingOn() && ballots && (v.info->pgm_hash & 0xffffffffull) == WideLoopShaders[0] && !v.async &&
         v.info->buffers.size() == 10 && v.info->images.empty() && v.info->samplers.empty()) {
         auto [status, module] = device.createShaderModule({.codeSize = sizeof(M4_FACING), .pCode = M4_FACING});
         if (status == vk::Result::eSuccess) {
@@ -1533,7 +1544,9 @@ bool Submit(const Decoded& d, Variant& v) {
         if (!sphere) sphere_fallback.fetch_add(1,std::memory_order_relaxed);
     }
     bool facing = false;
-    if (FacingOn() && (v.info->pgm_hash & 0xffffffffull) == WideLoopShaders[0] && !no_dispatch) {
+    if (FacingOn() && (v.info->pgm_hash & 0xffffffffull) == WideLoopShaders[0] && !no_dispatch && !Core::TestDelay::M4Facing()) {
+        facing_off.fetch_add(1,std::memory_order_relaxed);
+    } else if (FacingOn() && (v.info->pgm_hash & 0xffffffffull) == WideLoopShaders[0] && !no_dispatch) {
         if (v.facing && !indirect_address && !args_buffer && buffer_infos.size()==10 && image_infos.empty() && sampler_infos.empty() &&
             gds_inits.empty() && y==1 && z==1 && (x==1 || x==v.grid_x)) {
             std::array<frame_passes::u64,10> sizes{};
@@ -1667,7 +1680,7 @@ bool Submit(const Decoded& d, Variant& v) {
         }
         if (stamp != ~0u && Stream::Stamp(cmd) == stamp + 1) {
             std::scoped_lock timed_lock{timed_mutex};
-            frame_timed.push_back({Stream::Generation(), sid, hash, stamp, x, y, z, args_buffer ? true : false});
+            frame_timed.push_back({Stream::Generation(), sid, hash, stamp, x, y, z, args_buffer ? true : false, static_cast<u8>(sphere ? 1 : facing ? 2 : 0)});
             if (Stream::Costing() != 0) [[unlikely]] {
                 Stream::CostLabel(Core::Vkb::GpuCosts::Dispatch, hash, args_buffer ? 0 : u64{x} | u64{y} << 20 | u64{z} << 40, static_cast<u32>(sid));
                 for (const auto& [i, bytes] : inputs) {
@@ -2324,6 +2337,12 @@ void DispatchAsync(u64 jcc, u32 x, u32 y, u32 z) {
     Record(jcc, shader, *it->second, x, y, z, 0);
 }
 
+/// (with TLG_VKB_STAMPS=1: the timed dispatches of one cull program, the game's and ours apart)
+nlohmann::json CullTimeReport(u32 program) {
+    std::scoped_lock lock{timed_mutex};
+    const auto& c = cull_time[program];
+    return {{"game_ns", c[0].ns}, {"game_n", c[0].n}, {"ours_ns", c[1].ns}, {"ours_n", c[1].n}};
+}
 nlohmann::json GpuTimeReport() {
     std::scoped_lock lock{timed_mutex};
     std::vector<std::pair<u64, ShaderTime>> all(shader_time.begin(), shader_time.end());
@@ -2377,6 +2396,10 @@ void FrameDone() {
             st.indirect += t.indirect ? 1 : 0;
             if (ns > st.max_ns) {
                 st.max_ns = ns, st.max_x = t.x, st.max_y = t.y, st.max_z = t.z;
+            }
+            if (const u64 low = t.pgm_hash & 0xffffffffull; low == WideLoopShader2 || low == WideLoopShaders[0]) {
+                CullTime& c = cull_time[low == WideLoopShaders[0]][t.own != 0];
+                c.ns += ns, ++c.n;
             }
         }
         std::erase_if(frame_timed, [&](const Timed& t) { return t.generation <= f.generation; });
@@ -2453,8 +2476,8 @@ nlohmann::json Report() {
             {"recorded", c_recorded.load()},
             {"recorded_indirect", c_indirect.load()},
             {"write_windows", {{"on", WriteWindowsOn()}, {"narrowed", c_window_narrowed.load()}, {"kept_whole", c_window_whole.load()}, {"empty", c_window_empty.load()}, {"variants_with_a_window", VariantsWithAWindow()}}},
-            {"m4_sphere", {{"on",SphereOn()},{"recorded",sphere_recorded.load()},{"fallback",sphere_fallback.load()}}},
-            {"m4_facing", {{"on",FacingOn()},{"recorded",facing_recorded.load()},{"fallback",facing_fallback.load()}}},
+            {"m4_sphere", {{"on",SphereOn()},{"recorded",sphere_recorded.load()},{"fallback",sphere_fallback.load()},{"gpu",CullTimeReport(0)}}},
+            {"m4_facing", {{"on",FacingOn()},{"live",Core::TestDelay::M4Facing()},{"recorded",facing_recorded.load()},{"fallback",facing_fallback.load()},{"off",facing_off.load()},{"gpu",CullTimeReport(1)}}},
             {"m4_plan", [] {
                  nlohmann::json j{{"on", PlanOn()}};
                  for (std::size_t i = 0; i < PlannedPrograms.size(); ++i) {

@@ -113,6 +113,7 @@ std::array<std::atomic<u64>, 2> xcensus_images{};
 std::atomic<bool> job_times_on{false};
 std::atomic<u64> c_light_fills{0}, c_light_fill_ns{0};
 std::atomic<bool> wide_cull2_on{[] { const char* e = std::getenv("TLG_VKB_WIDE_CULL2"); return e != nullptr && e[0] == '1'; }()};
+std::atomic<bool> m4_facing_on{true}; ///< (only where TLG_M4_FACING=1 built the pipeline)
 std::atomic<u32> xshots_extra{0}, xshots_real{0}, xshots_total{0};
 std::atomic<bool> gbuf_half{false};
 std::atomic<bool> gskip{false};
@@ -754,6 +755,9 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     }
     if (const auto it = p.find("wide_cull2"); it != p.end()) {
         wide_cull2_on.store(it->second == "1", std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("m4_facing"); it != p.end()) {
+        m4_facing_on.store(it->second == "1", std::memory_order_relaxed);
     }
     if (const auto it = p.find("stats_perthread"); it != p.end()) {
         NativeFrame::SetStatsPerThread(it->second == "1");
@@ -1456,6 +1460,9 @@ void NoteLightFill(u64 ns) {
 }
 bool WideCull2() {
     return wide_cull2_on.load(std::memory_order_relaxed);
+}
+bool M4Facing() {
+    return m4_facing_on.load(std::memory_order_relaxed);
 }
 
 bool OwnCensusOn() {
