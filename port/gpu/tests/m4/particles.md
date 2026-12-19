@@ -37,10 +37,44 @@ decoder and compares the output of the recorded shaders on the GPU.
   batches than the per-shader samples. The sweep has no guaranteed pairing
   to the GPU work. Its entries provide input coverage only.
 
-Before any takeover, verify that the version observed by the planner matches
-the one used by the GPU. Account for the previous contents of the shared
-particle pools, slot zero, uploads and all subsequent readers. Keep the
-existing waits and the original path available.
+### Synthetic large dispatch
+
+Run `bash tests/m4/run.sh --effects ../../../../testdata/scene-replay/m4live2`
+for a focused GPU check, or set `M4_PARTICLE_TRIAL=1` for the same check
+inside the full M4 replay. It requires the four audited shader modules.
+For each, clone an active emitter record into disjoint slots of a private
+pool. Compare the output of one 300-record command with the combined byte
+changes from six independent 50-record calls. Their boundaries deliberately
+differ from the GPU's groups of 64. Require a missing final group to change
+the result. This exercises the grid and the command on synthetic data.
+Report it separately from samples captured in the game. The focused run
+also enables the HDR trial and skips the downstream geometry replay.
+
+### Experimental batch commands
+
+`TLG_M4_PARTICLES=1` is separate from the comparison. It copies the
+published 496-byte constants, derives the grid, checks the write mask,
+and issues with a private host-ring block only if the existing grid and
+the dependency tracker's range agree. The shader, resource discovery,
+simulation pools, dependencies, uploads, scratch buffers and submission
+order remain inherited. Use `m4_particles` in the compute report. Verify
+positive `recorded` and `multi` deltas and report all `unpublished`,
+`unsupported` and `disagreed` fallbacks. None of these CPU counters prove
+GPU execution. The ordinary path remains the default.
+
+On a future short group capture, add `TLG_SCENE_CAPTURE_EFFECTS=1` to
+the existing whole/groups configuration. Start with the game dispatch,
+`TLG_M4_PLAN=1`, no upscale and the normal 320×180 HDR camera. The first
+frame keeps the usual four particle samples. Frames 1–4 can each keep
+one extra multi-group sample of a different program. The recorder saves
+the CPU publication, the original GPU range just before dispatch and
+the bound constants separately. A difference in any of the three rejects
+the check. The original range is sampled before any optional staging.
+Compare all bytes, including written pools' untouched portions, before using private
+constants. Repeat with the particle switch and require
+`M4_REQUIRE_PARTICLES=1` on that replay. Keep a capture gap, missing
+larger jobs or a fallback visible in the report. Do not benchmark a
+capture.
 
 ## Checking the later camera views
 
@@ -58,3 +92,37 @@ views had active shadow cascades, an S25 marker and matching overlay
 contents. It checks recorded piece identities, not the final display.
 The branch with a different environment slot, an alternate target,
 Pro or a different anti-aliasing mode needs its own evidence.
+
+In S21 the effects recording takes four extra 320×180 snapshots of the
+same colour target. In sequence, `items21` follows the first callbacks,
+`fullscreen21` follows fullscreen phase 1, `transparent21` follows the
+transparent list and `after21` follows the remaining callbacks and setup.
+The replay reports changed texels since the previous snapshot, including
+the gap from `after21` to `before23`. Old data can only show the combined
+change since `after20`. A zero delta alone cannot rule out commands,
+depth, velocity or history effects. These are observations only.
+
+The effects recording also snapshots the saved HDR source before overlays,
+the source bound after the UI, and both sides of the actual output draw.
+The normal replay checks this last conversion using the captured post-filter
+input, a privately recorded draw and the camera's published reference white.
+It checks the output attachment only. Presentation remains outside the test.
+
+`M4_HDR_TRIAL=1` on older M4 data exercises the same command using the
+private SMAA result. It checks repeatability and a deliberately wrong white
+level. This is a pipeline test with zero game output comparisons. It makes
+no assertion that the post-filter pass can be skipped.
+
+`bash tests/m4/run.sh --sun DATASET ...` finds camera sweeps with active
+directional cascades. It reports datasets without camera memory separately.
+An inactive view cannot validate a shadow draw.
+
+On a future sunlit scene, `TLG_M4_CASCADES=1` compares the model's requests
+against the existing S1 path without changing any draws. Check the
+`m4_cascade_requests` deltas per slot. Each active slot requests clear to
+zero, clear to one, preserve, or restore. Selection can still yield an empty
+list, so the report counts actual Z-pass calls separately. A texture handle
+alone proves neither residency nor a valid previous depth. The planner
+still refuses unready inputs. Reject a missing cache lookup or disagreement
+and report unsupported counts and inactive frames separately. A matching
+decision cannot verify depth contents or authorize takeover.

@@ -23,6 +23,11 @@ struct AaKeys {
     std::array<render::Key,6> surfaces;
     render::Key metrics, user, clip;
 };
+inline render::PassDecl DeclareHdr(render::Key scene,render::Key constants,render::Key clip,render::Key display) {
+    using render::Stage;
+    return {"HDR display conversion",{{scene,Stage::Pixel},{constants,Stage::Pixel},
+            {clip,Stage::Vertex},{display,Stage::ColorTarget,true}}};
+}
 inline std::array<render::PassDecl,3> Declare(const Finish& finish,const AaKeys& keys) {
     using render::Stage;
     std::array<render::PassDecl,3> result{{{"SMAA edges",{}},{"SMAA weights",{}},{"SMAA blend",{}}}};

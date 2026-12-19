@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "frame_passes/declare.h"
 #include "frame_passes/cascades.h"
+#include "frame_passes/particles.h"
+#include "frame_passes/hdr.h"
 #include <iostream>
 
 using namespace frame_passes;
@@ -26,13 +28,15 @@ constexpr bool CascadeCases() {
     expected[0]={ClearOne,true};
     in.count=3;
     if(PlanCascades(in))return false; // no retained version
-    in.far[0]={false,true,true,Pending};
     expected[2]={Preserve};
+    if(CascadeRequests(in)!=expected)return false;
+    in.far[0]={false,true,true,Pending};
     if(PlanCascades(in)!=expected)return false;
     in.count=4;
     if(PlanCascades(in))return false; // pending cache now needed
-    in.far[1].texture=Ready;
     expected[3]={RestoreDepth};
+    if(CascadeRequests(in)!=expected)return false;
+    in.far[1].texture=Ready;
     if(PlanCascades(in)!=expected)return false;
     in.far[0].refresh=true;
     if(PlanCascades(in))return false; // old depth cannot replace a refresh
@@ -141,10 +145,43 @@ constexpr bool Cases() {
 static_assert(Cases());
 int main() {
     if(!Cases() || !ParticleCases())return 1;
+    const HdrInputs hdr{{320,180,122},{320,180,64},2,3,300,false};
+    auto conversion=PlanHdr(hdr);
+    if(!conversion || conversion->draw.linear || conversion->constants[0]!=300 ||
+       conversion->draw.target!=Surface::Display || conversion->draw.read[0]!=Surface::Scene)return 1;
+    for(unsigned i=0;i<8;i++){
+        auto bad=hdr;
+        switch(i){
+            case 0:bad.sceneStorage=bad.displayStorage;break;
+            case 1:bad.displayStorage=0;break;
+            case 2:bad.scene.format=64;break;
+            case 3:bad.display.format=122;break;
+            case 4:bad.display.width++;break;
+            case 5:bad.upscaling=true;break;
+            case 6:bad.white=0;break;
+            case 7:bad.white=std::numeric_limits<float>::quiet_NaN();break;
+        }
+        if(PlanHdr(bad))return 1;
+    }
     std::array<std::uint8_t,496> constants{};
     constants[416]=65; constants[420]=4; constants[424]=30;
     const auto batch=ParticleBatch::Read(constants);
     if(batch.count!=65 || batch.first!=30 || ParticleBatch::Read(std::span(constants).first(427)).count)return 1;
+    for(unsigned i=0;i<ParticlePrograms.size();++i) {
+        auto p=ParticlePrograms[i];
+        if(!IsParticle(p) || !ExtraParticleSample(i+1,p,2,false) || ExtraParticleSample(i+1,p,2,true) ||
+           ExtraParticleSample(i+1,p,1,false) || ExtraParticleSample(0,p,2,false) ||
+           ExtraParticleSample(5,p,2,false) || ExtraParticleSample(i+2,p,2,false))return 1;
+    }
+    constexpr std::array<u64,10> layout{496,4915200,96,144,5242880,1966080,80,288,6881280,144};
+    constexpr u64 shader=0x82c47ba4;
+    const auto packet=Particles(shader,layout,constants,0x130);
+    if(!packet || packet->work.groups[0]!=2 || Particles(shader,layout,constants,0x131) ||
+       Particles(shader,layout,std::span(constants).first(495),0x130) ||
+       Particles(0,layout,constants,0x130))return 1;
+    const auto first=constants;
+    constants.fill(0xff);
+    if(packet->constants!=first || Particles(shader,layout,constants,0x130))return 1;
     // The only write here is an update. It needs the old version even if
     // nobody reads its result within this frame.
     std::array<render::Key,2> keys{{{1,0,1,render::Kind::Resource},{1,1,1,render::Kind::Resource}}};

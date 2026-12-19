@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "native/shadps4/video_core/renderer_vulkan/vk_common.h"
 #include "scene_replay/recorder.h"
+#include "frame_passes/particles.h"
 #include "wetness/live.h"
 #include "scene_replay/upload_versions.h"
 #include <algorithm>
@@ -78,6 +79,8 @@ struct Tapped {
     json rest;
     vk::Buffer args;
     u64 args_at{}, args_to{};
+    vk::DescriptorBufferInfo particle_source{};
+    u64 particle_to{};
     std::string missing; ///< what a replay would lack
 };
 struct Flight {
@@ -442,6 +445,13 @@ bool GroupsOn() {
     }();
     return on;
 }
+bool EffectsOn() {
+    static const bool on=[] {
+        const auto* p=std::getenv("TLG_SCENE_CAPTURE_EFFECTS");
+        return GroupsOn() && p && std::string_view(p)=="1";
+    }();
+    return on;
+}
 void Recorder::TapWhole(std::span<const u64> programs) {
     if (!WholeOn()) return;
     const std::scoped_lock lock{s_->m};
@@ -614,7 +624,7 @@ void Recorder::LateInputs(u64 view,const char* name,json reference,Wanted inputs
     if(const auto why=Finish(evidence,std::move(inputs)); !why.empty()) evidence->line["error"]=why;
 }
 
-bool WantsWhole(u64 hash) {
+bool WantsWhole(u64 hash, u32 groups_x) {
     if (!WholeOn()) return false;
     Recorder::State& s = *Recorder::Instance().s_;
     const std::scoped_lock lock{s.m};
@@ -628,9 +638,11 @@ bool WantsWhole(u64 hash) {
         case Core::Vkb::Wet::Force: case Core::Vkb::Wet::ForcePaint:
             return n<=3;
         // Each of these four saves whole multi-megabyte simulation pools.
-        // Sample once per dataset to leave room for every lighting tap.
+        // Preserve the usual coverage. The effects capture selects larger
+        // batches separately, at most one extra dispatch per later frame.
         case 0x1171c360: case 0xa4f2ed2d: case 0x82c47ba4: case 0x7a83ef95:
-            return n==1 && *s.lit.back().number==0;
+            return (n==1 && *s.lit.back().number==0) ||
+                   (EffectsOn() && frame_passes::ExtraParticleSample(*s.lit.back().number,hash,groups_x,s.lit.back().came.contains(hash)));
         case 0x252f2091: return n==1;
         }
     }
@@ -687,6 +699,21 @@ TapCopy TapDispatch(u64 hash, u32 x, u32 y, u32 z, bool async, std::span<const T
         t.rest = {{"samplers", std::move(samplers)}, {"push", std::vector<u32>(rest->push.begin(), rest->push.end())}, {"push_offsets", {rest->push_offsets_at, rest->push_offsets}}, {"module", rest->module},
                   {"subgroup", rest->subgroup}, {"frame", s.in_frame ? json(s.lit.size() - 1) : json()}, {"indirect", static_cast<bool>(rest->args)}};
         if (!rest->reference_module.empty()) t.rest["reference_module"] = rest->reference_module;
+        if (EffectsOn() && frame_passes::IsParticle(hash)) {
+            if (rest->particle_constants.size()!=496) lack("particle publication");
+            else t.rest["particle_publication"]=s.pieces.Put(rest->particle_constants).Text();
+            t.rest["particle_owned"]=rest->particle_owned;
+            // A check of the private descriptor alone would compare a
+            // publication against a copy of itself. Save the original
+            // descriptor range before the dispatch as an independent check.
+            const auto& src=rest->particle_source;
+            if(!src.buffer || (src.offset&3) || src.range!=496)lack("original particle binding");
+            else {
+                t.particle_source=src;
+                t.particle_to=used;
+                used+=512;
+            }
+        }
         if (uploads::Enabled()) {
             using namespace Core::Vkb;
             TrackContents();
@@ -750,6 +777,8 @@ TapCopy TapDispatch(u64 hash, u32 x, u32 y, u32 z, bool async, std::span<const T
         }
         for (const auto& x : t.images) if (!x.before.regions.empty()) cmd.copyImageToBuffer(x.before.image.image, vk::ImageLayout::eGeneral, f->host.Handle(), x.before.regions);
         if (t.args) cmd.copyBuffer(t.args, f->host.Handle(), vk::BufferCopy{.srcOffset = t.args_at, .dstOffset = t.args_to, .size = 12});
+        if(t.particle_source.buffer)cmd.copyBuffer(t.particle_source.buffer,f->host.Handle(),
+            vk::BufferCopy{.srcOffset=t.particle_source.offset,.dstOffset=t.particle_to,.size=t.particle_source.range});
         Behind(cmd);
     };
     return {std::move(before), [f](vk::CommandBuffer cmd, std::span<const vk::DescriptorBufferInfo> now) {
@@ -792,6 +821,7 @@ void Recorder::State::WriteDispatch(Flight& f) {
             line["groups"] = {n[0], n[1], n[2]};
         }
         line["whole"] = d.rest, line["whole"]["images"] = std::move(images), line["whole"]["written_before"] = std::move(before), line["whole"]["missing"] = d.missing;
+        if(d.particle_source.buffer)line["whole"]["particle_source"]=keep(d.particle_to,d.particle_source.range);
         if (d.rest.contains("device_borrow")) {
             auto& b=line["whole"]["device_borrow"];
             b["held"]=static_cast<bool>(f.borrowed);
@@ -921,6 +951,7 @@ void Recorder::State::Close() {
     json came_by = json::object();
     for (const auto& [program, n] : came) came_by[fmt::format("{:016x}", program)] = n;
     j["whole_came_by"] = std::move(came_by);
+    if(EffectsOn()) j["effects_capture"]=true;
     json by_frame = json::array(); // ("whole": {"frame"} of a dispatch is the place in this list)
     for (const Lit& f : lit) {
         json in = json::object();

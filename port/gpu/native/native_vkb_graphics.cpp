@@ -8,6 +8,7 @@
 #include "native/native_vkb_postfx.h"
 #include "native/native_vkb_shader_dump.h"
 #include "native/geometry_live/own.h"
+#include "native/geometry_live/capture.h"
 #include "native/scene_replay/draw_tap.h"
 #include "native/scene_replay/indexed_tap.h"
 #include "native/scene_replay/tap.h"
@@ -6032,7 +6033,12 @@ void Draw(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
         c_dc_draw_ns.fetch_add(NowNs() - t0, std::memory_order_relaxed);
         return;
     }
+    // Both snapshots surround the actual draw outside the graphics
+    // mutex. Leave the game's normal draw and its side effects intact.
+    const bool hdr=kind==1 && a1==3 && !a2 && Core::SceneCapture::g_tapping.load(std::memory_order_relaxed)
+        && Core::GeometryCapture::BeginHdr(ctx);
     DrawImpl(ctx, kind, a1, a2, a3);
+    if(hdr)Core::GeometryCapture::EndHdr();
 }
 void DrawImplBody(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3);
 void DrawImpl(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {

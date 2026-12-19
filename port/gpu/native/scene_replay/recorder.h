@@ -80,7 +80,7 @@ public:
 
 private:
     friend TapCopy TapDispatch(u64, u32, u32, u32, bool, std::span<const TapBinding>, std::span<const vk::DescriptorBufferInfo>, const TapRest*);
-    friend bool WantsWhole(u64);
+    friend bool WantsWhole(u64,u32);
     friend std::string KeepModule(std::span<const u32>);
     Recorder();
     struct State;

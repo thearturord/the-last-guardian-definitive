@@ -29,6 +29,8 @@ struct Shot {
 std::mutex g_m;
 std::vector<std::unique_ptr<Shot>> g_culled, g_batched; ///< (g_m) the next frame's cull comes before this one's pass
 std::unique_ptr<Shot> g_drawing;                        ///< the render thread's
+struct HdrWatch { u64 view{}, target{}; u32 mode{}; };
+thread_local HdrWatch hdr;
 void GiveUp(std::unique_ptr<Shot> s, const std::string& why) {
     Recorder::Instance().GiveUp(s->frame, why);
     ShadowCapture::Release();
@@ -91,6 +93,7 @@ void NoteBatches(u64 view, u64 frame_view) {
     g_batched.push_back(std::move(s));
 }
 void BeforeDepth(u64 rd, u64 frame_view) {
+    hdr={};
     g_drawing = Take(g_batched, &Shot::frame_view, frame_view);
     Recorder::Instance().FrameLit(g_drawing != nullptr ? std::optional<u64>{g_drawing->frame->line["n"].get<u64>()} : std::nullopt);
     if (g_drawing == nullptr) return;
@@ -110,6 +113,7 @@ void MaskStep(u64 view,u64 target,u64 depth,u32 slot,bool shade) {
 }
 void MaskBoundary(u64 view, u64 attachment, bool before) { Recorder::Instance().MaskBoundary(view, attachment, before); }
 bool GroupsOn() { return Core::SceneCapture::GroupsOn(); }
+bool EffectsOn() { return Core::SceneCapture::EffectsOn(); }
 void Late(u64 view,const char* name,u64 object,u32 mode,Tap tap,bool list,bool planned) {
     if(!Core::SceneCapture::GroupsOn()) return;
     static thread_local std::unique_ptr<DrawSink> sink;
@@ -121,6 +125,8 @@ void Late(u64 view,const char* name,u64 object,u32 mode,Tap tap,bool list,bool p
     });
     auto& r=Recorder::Instance();
     const bool paired=r.LateBoundary(view,name,id,mode);
+    if(std::string_view(name)=="ui28" && EffectsOn())
+        hdr=paired ? HdrWatch{view,0,mode} : HdrWatch{};
     if(tap==Tap::Start && paired && !Core::SceneCapture::t_draws) {
         sink=std::make_unique<DrawSink>();
         Open(*sink);
@@ -135,6 +141,27 @@ void Late(u64 view,const char* name,u64 object,u32 mode,Tap tap,bool list,bool p
         if (planned) ref["planned_smaa"]=true;
         r.LateInputs(view,name,std::move(ref),std::move(w));
     }
+}
+bool BeginHdr(u64 ctx) {
+    if(!hdr.view || hdr.target || Core::SceneCapture::t_draws)return false;
+    u64 source{},target{};
+    if(!Guarded([&]{
+        const auto rd=R<u64>(NativeGuest::Global(0x0689eed8));
+        if(!rd || R<u64>(rd+0x2d8)!=ctx || !R<u8>(rd+0x18a51) || R<u64>(rd+0x8930))return;
+        const auto ps=R<u64>(rd+0xff8),vs=R<u64>(rd+0x838);
+        if(!ps || !vs || R<u64>(ctx+0x4690)!=ps || R<u64>(ctx+0x4698)!=vs || !R<u32>(ctx+0x4484))return;
+        source=R<u64>(ctx+0x980);
+        target=R<u64>(ctx+0x4488);
+    }) || !source || !target)return false;
+    hdr.target=target;
+    Late(hdr.view,"hdrRead",source,hdr.mode);
+    Late(hdr.view,"hdrBefore",target,hdr.mode,Tap::Start);
+    return true;
+}
+void EndHdr() {
+    const auto done=hdr;
+    hdr={};
+    Late(done.view,"hdrAfter",done.target,done.mode,Tap::Finish);
 }
 void ForwardBoundary(u64 rd, u64 view, bool second, bool after) {
     static const int enabled=[] {

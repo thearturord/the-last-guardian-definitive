@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "native/native_gpu_costs.h"
-#include "native/frame_passes/work.h"
+#include "native/frame_passes/particles.h"
 #include "video_core/host_shaders/m4_sphere.h"
 #include "video_core/host_shaders/m4_facing.h"
 #include "native/lighting_live/check.h"
@@ -142,6 +142,11 @@ bool PlanOn() {
     static const bool on = [] { const char* e = std::getenv("TLG_M4_PLAN"); return e && e[0] == '1'; }();
     return on;
 }
+bool ParticlesOn() {
+    static const bool on=[] { const char* e=std::getenv("TLG_M4_PARTICLES"); return e && e[0]=='1' && !e[1]; }();
+    return on;
+}
+std::atomic<u64> particle_recorded{},particle_large{},particle_refused{},particle_unpublished{},particle_disagreed{};
 constexpr std::array<u64, 15> PlannedPrograms{0xb5a91460, 0xbdcd8c92, 0xeb218825, 0xa3c4525b, 0x1930bb5e, 0x572b61b9, 0xcdb2ad36, 0x07d8296d,
                                               0x08d09057, 0x3cc5f11c, 0x1171c360, 0xa4f2ed2d, 0x82c47ba4, 0x7a83ef95, 0x252f2091};
 struct PlanCount { std::atomic<u64> agree{}, differ{}, refused{}, indirect{}, multi_agree{}; std::atomic<u32> logged{}; };
@@ -1078,6 +1083,9 @@ bool Submit(const Decoded& d, Variant& v) {
     // R5 (note 38): per binding, its guest range and its entry in `uses` (the written range is narrowed below when the shader proves a write window)
     boost::container::small_vector<std::pair<u64, u64>, 16> guest_of(v.buffers.size(), {0, 0});
     boost::container::small_vector<u32, 16> use_of(v.buffers.size(), ~0u);
+    // Keep the address of the dispatch's actual constants until its job
+    // is enqueued. R7 can already have made a private copy at this point.
+    const u8* published_cb=nullptr;
     Core::Vkb::DispatchWrites announced; // (exp-shadow-scene S9: until the job below is in the stream)
     const auto bind_window = [&](u32 index, u64 address, u64 size, const Core::Vkb::BufferWindow& w) {
         if (v.info->buffers[index].is_written) {
@@ -1138,6 +1146,7 @@ bool Submit(const Decoded& d, Variant& v) {
         Core::TestDelay::TwinRead(4, address, size); // stage 2 census: R7 copy at the dispatch
         const Stream::Slice slice = Stream::HostRing(size, alignment);
         std::memcpy(slice.data, reinterpret_cast<const void*>(address), size);
+        if(index==0)published_cb=static_cast<const u8*>(slice.data);
         if (index < guest_of.size()) {
             guest_of[index] = {address, size};
         }
@@ -1154,6 +1163,7 @@ bool Submit(const Decoded& d, Variant& v) {
             // points at the caller's bytes, so the lantern footprint and the write windows read the same words as for a captured dispatch (here, synchronously).
             const Stream::Slice slice = Stream::HostRing(own.size(), alignment);
             std::memcpy(slice.data, own.data(), own.size());
+            if(index==0)published_cb=static_cast<const u8*>(slice.data);
             if (index < guest_of.size()) {
                 guest_of[index] = {reinterpret_cast<u64>(own.data()), own.size()};
             }
@@ -1176,6 +1186,7 @@ bool Submit(const Decoded& d, Variant& v) {
                 return false;
             }
             if (Core::Vkb::ConstantInRing(address, size, w)) {
+                if(index==0)published_cb=reinterpret_cast<const u8*>(address);
                 Core::TestDelay::TwinRead(7, address, size); // stage 2 census: compute frame-ring constants
                 return bind_window(index, address, size, w);
             }
@@ -1481,6 +1492,55 @@ bool Submit(const Decoded& d, Variant& v) {
             declared.push_back(Stream::BufferUse(Stream::GdsBuffer(), 0, VK_WHOLE_SIZE, true));
         }
     }
+    // The original job keeps its queue, resource dependencies and hazard
+    // tracking. Change only the immutable batch block and dispatch decision.
+    bool particle=false;
+    vk::DescriptorBufferInfo particle_source{};
+    std::optional<frame_passes::ParticleCommand> particle_cmd;
+    if (!no_dispatch && frame_passes::IsParticle(v.info->pgm_hash) &&
+        (ParticlesOn() || Core::SceneCapture::EffectsOn())) {
+        const auto n=buffer_infos.size();
+        if (published_cb && v.async && !args_buffer && !indirect_address && n>1 && n<=16 &&
+            n==v.info->buffers.size() && image_infos.empty() && sampler_infos.empty() && gds_inits.empty() &&
+            guest_of.size()>=2 && guest_of[0].second==496 && v.buffers[0].kind==3 && v.buffers[1].kind==1 &&
+            v.buffers[0].cls==Source::Class::Slot && v.buffers[1].cls==Source::Class::Slot) {
+            std::array<frame_passes::u64,16> sizes{};
+            u32 mask=0;
+            for(unsigned i=0;i<n;++i) {
+                const auto& b=buffer_infos[i];
+                const auto offset=push.buf_offsets[i];
+                if(b.buffer && b.range>offset && !(offset%4))sizes[i]=b.range-offset;
+                if(v.info->buffers[i].is_written)mask|=1u<<i;
+            }
+            particle_cmd=frame_passes::Particles(v.info->pgm_hash,{sizes.data(),n},{published_cb,496},mask);
+            if(particle_cmd && Core::SceneCapture::EffectsOn()) {
+                particle_source=buffer_infos[0];
+                particle_source.offset+=push.buf_offsets[0];
+                particle_source.range=sizes[0];
+            }
+        }
+        if(ParticlesOn()) {
+            if(!published_cb)++particle_unpublished;
+            else if(!particle_cmd)++particle_refused;
+            else {
+                const auto& cmd=*particle_cmd;
+                const auto batch=frame_passes::ParticleBatch::Read(cmd.constants);
+                if(cmd.work.groups!=std::array<u32,3>{x,y,z} || batch.first!=particle_batch.first || batch.count!=particle_batch.count) {
+                    ++particle_disagreed;
+                } else {
+                    // Same D24 pin as a native owned CB. Keep the original
+                    // use too so no existing wait can be weakened.
+                    const auto slice=Stream::HostRing(cmd.constants.size(),alignment);
+                    std::memcpy(slice.data,cmd.constants.data(),cmd.constants.size());
+                    buffer_infos[0]=vk::DescriptorBufferInfo{slice.buffer,slice.offset,cmd.constants.size()};
+                    stageable[0]=0;
+                    push.buf_offsets[0]=0;
+                    x=cmd.work.groups[0],y=cmd.work.groups[1],z=cmd.work.groups[2];
+                    particle=true;
+                }
+            }
+        }
+    }
     if (PlanOn() && !no_dispatch) {
         if (const auto known = std::ranges::find(PlannedPrograms, v.info->pgm_hash); known != PlannedPrograms.end()) {
             PlanCount& c = plan_counts[known - PlannedPrograms.begin()];
@@ -1567,12 +1627,17 @@ bool Submit(const Decoded& d, Variant& v) {
         Core::SceneCapture::TapRest rest;
         std::vector<Core::SceneCapture::TapImage> tap_images;
         std::vector<std::string> tap_samplers;
-        const bool whole = Core::SceneCapture::WantsWhole(v.info->pgm_hash);
+        const bool whole = Core::SceneCapture::WantsWhole(v.info->pgm_hash,x);
         if (whole) {
             for (u32 i = 0; i < v.images.size(); ++i) tap_images.push_back({Rd<u64>(ObjectOf(d, v, d.images, i, v.images[i]), 0x10), static_cast<u32>(v.image_types[i]), v.info->images[i].is_written, i<image_infos.size() ? image_infos[i].imageView : vk::ImageView{}});
             for (const auto& s : sampler_infos) tap_samplers.push_back(Core::SceneCapture::SamplerJson(s.sampler));
             rest = {.images = tap_images, .samplers = tap_samplers, .push = {reinterpret_cast<const u8*>(&push), sizeof push}, .push_offsets_at = offsetof(VkbShader::PushData, buf_offsets),
                     .push_offsets = static_cast<u32>(sizeof push.buf_offsets), .module = sphere ? v.sphere_module : facing ? v.facing_module : v.tap_module, .subgroup = instance->IsSubgroupSize64Supported() ? 64u : 0u, .args = args_buffer, .args_at = args_offset, .args_address = indirect_address, .reference_module = sphere || facing ? v.tap_module : std::string{}};
+        }
+        if(whole && particle_cmd) {
+            rest.particle_constants=particle_cmd->constants;
+            rest.particle_owned=particle;
+            rest.particle_source=particle_source;
         }
         if (tap = Core::SceneCapture::TapDispatch(v.info->pgm_hash, x, y, z, v.async, bindings, buffer_infos, whole ? &rest : nullptr); tap) {
             Stream::NoPrerecordNext();
@@ -1600,7 +1665,7 @@ bool Submit(const Decoded& d, Variant& v) {
     }
     Stream::DeferDeclared(Stream::Work::Dispatch, std::move(declared), [trial=std::move(trial), tap_before = std::move(tap.before), tap = std::move(tap.copy), aa_jitter, aa_cut, fg_camera = std::move(fg_camera), dump_views = std::move(dump_views), dump_buffers, uses = std::move(uses), gds_inits = std::move(gds_inits), buffer_infos = std::move(buffer_infos), image_infos = std::move(image_infos),
                                            sampler_infos = std::move(sampler_infos), image_types = std::move(image_types), sphere, facing, pipeline = sphere ? v.sphere : facing ? v.facing : v.pipeline, layout = v.pipeline_layout, push,
-                                           args_buffer, args_offset, x, y, z, sid = Rd<u64>(shader, 0x10), hash = v.info->pgm_hash,
+                                           args_buffer, args_offset, x, y, z, particle, sid = Rd<u64>(shader, 0x10), hash = v.info->pgm_hash,
                                            stageable = std::move(stageable), lantern, job_async = v.async, inputs = std::move(inputs)](vk::CommandBuffer cmd) mutable {
         // the async context's append / consume counters that start at a value: our GDS gets it in front of the dispatch (the engine's DMA packet on the console)
         for (const auto& [offset, init] : gds_inits) {
@@ -1658,6 +1723,10 @@ bool Submit(const Decoded& d, Variant& v) {
                 cmd.dispatch(x, y, z);
                 if (sphere) sphere_recorded.fetch_add(1,std::memory_order_relaxed);
                 if (facing) facing_recorded.fetch_add(1,std::memory_order_relaxed);
+                if (particle) {
+                    particle_recorded.fetch_add(1,std::memory_order_relaxed);
+                    if(x>1)particle_large.fetch_add(1,std::memory_order_relaxed);
+                }
             }
         }
         if (trial.run) trial.After(cmd);
@@ -2474,6 +2543,8 @@ nlohmann::json Report() {
                  return j;
              }()},
             {"async_census", Core::Vkb::Census::Report()},
+            {"m4_particles", {{"on",ParticlesOn()},{"recorded",particle_recorded.load()},{"multi",particle_large.load()},
+                              {"unpublished",particle_unpublished.load()},{"unsupported",particle_refused.load()},{"disagreed",particle_disagreed.load()}}},
             {"async", {{"dispatches", c_async_dispatches.load()}, {"recorded", c_async_recorded.load()}, {"layouts_not_known", c_async_unsupported.load()},
                        {"gds_counter_inits", c_gds_inits.load()}}},
             {"record_us_mean", c_recorded.load() ? static_cast<double>(c_record_ns.load()) / 1e3 / static_cast<double>(c_recorded.load()) : 0.0},

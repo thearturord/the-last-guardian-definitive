@@ -5,7 +5,7 @@
 namespace frame_passes {
 // These are logical resources, not rotated engine view IDs. Edges and
 // weights never appear as inputs until a full-screen writer produces them.
-enum class Surface : unsigned { Scene, Area, Search, Edges, Weights, Colour };
+enum class Surface : unsigned { Scene, Area, Search, Edges, Weights, Colour, Display };
 struct FullScreen {
     u32 vertex, fragment;
     Surface target;

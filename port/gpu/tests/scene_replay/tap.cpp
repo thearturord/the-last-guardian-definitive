@@ -28,7 +28,7 @@ int main(int, char** argv) {
     auto& d = port.content.d;
     auto* recorder = Find<S::Recorder&()>(lib, "_ZN4Core12SceneCapture8Recorder8InstanceEv");
     auto* keep = Find<std::string(std::span<const u32>)>(lib, "_ZN4Core12SceneCapture10KeepModuleB5cxx11ESt4spanIKjLm18446744073709551615EE");
-    auto* wants = Find<bool(u64)>(lib, "_ZN4Core12SceneCapture10WantsWholeEm");
+    auto* wants = Find<decltype(S::WantsWhole)>(lib, "_ZN4Core12SceneCapture10WantsWholeEmj");
     auto* lit = Find<void(S::Recorder*, std::optional<u64>)>(lib, "_ZN4Core12SceneCapture8Recorder8FrameLitESt8optionalImE");
     auto* whole = Find<void(S::Recorder*, std::span<const u64>)>(lib, "_ZN4Core12SceneCapture8Recorder8TapWholeESt4spanIKmLm18446744073709551615EE");
     auto* tap = Find<S::TapCopy(u64, u32, u32, u32, bool, std::span<const S::TapBinding>, std::span<const vk::DescriptorBufferInfo>, const S::TapRest*)>(
@@ -44,14 +44,14 @@ int main(int, char** argv) {
         spv.resize(t.size() / 4), std::memcpy(spv.data(), t.data(), spv.size() * 4);
     }
     constexpr u64 Hash = 0x1234, Other = 0x1235;
+    constexpr u32 W = 61, H = 35, GroupsX = (W + 7) / 8;
     const std::string module = keep(spv);
-    Check(!module.empty() && !wants(Hash), "a program is kept as it is compiled, and nothing is tapped before it is asked for");
+    Check(!module.empty() && !wants(Hash, GroupsX), "a program is kept as it is compiled, and nothing is tapped before it is asked for");
     whole(&recorder(), std::span<const u64>{&Hash, 1});
-    Check(wants(Hash) && !wants(Other), "just the programs asked for");
+    Check(wants(Hash, GroupsX) && !wants(Other, GroupsX), "just the programs asked for");
     // the images, each filled with its own noise
     u32 seed = 7;
     const auto noise = [&] { return seed = seed * 1664525 + 1013904223, seed >> 8; };
-    constexpr u32 W = 61, H = 35;
     struct Made { vk::Image image; vk::ImageView view; };
     const auto make = [&](u64 id, vk::Format f, vk::ImageType type, vk::ImageViewType as, u32 w, u32 h, u32 depth, u32 mips, u32 layers, vk::ImageAspectFlags all, vk::ImageAspectFlagBits seen, u32 base_layer) {
         Made m;

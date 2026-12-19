@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "frame_passes/work.h"
+#include "frame_passes/particles.h"
+#include "particle_trial.h"
+#include <iomanip>
+#include <sstream>
 #include "scene_replay/dispatch.h"
 #include <iostream>
 #include <set>
@@ -224,12 +228,22 @@ int main(int argc,char** argv) try {
         finish.Frame(frame.at("late"));
         ++finalFrames;
     }
+    if(finish.hdrTrials)std::cout<<"HDR conversion trials "<<finish.hdrTrials<<" repeats and controls passed, game pictures compared "<<finish.hdrMatched<<"\n";
+    for(auto& [step,n]:finish.colourChanges)
+        std::cout<<"Late colour to "<<step<<" from preceding snapshot: "<<n<<" changed texels (observed only)\n";
+    if((set.about.value("effects_capture",false) && finish.hdrMatched!=finalFrames) ||
+       (std::getenv("M4_HDR_TRIAL") && finish.hdrTrials!=finalFrames))failedFinal=true;
     std::cout<<"SMAA "<<finalFrames<<" frames, temporal colour exact, history links "<<finish.historyLinks<<", edge RG exact, raw differing B "<<finish.rawEdgeDifferences<<", weights and final colour exact with B=0 and B=1, "<<finalFrames*3<<" omission controls"<<std::endl;
     }catch(const std::exception& e){std::cerr<<e.what()<<std::endl;failedFinal=true;}
     std::map<std::string,Stats> stats;
     using Pair=std::pair<unsigned,std::string>;
     std::map<Pair,unsigned> counts;
     unsigned errors=failedFinal;
+    unsigned particleCount=0,largeParticles=0,ownedParticles=0,publishedParticles=0;
+    const bool requireParticles=std::getenv("M4_REQUIRE_PARTICLES")!=nullptr;
+    const bool trialParticles=std::getenv("M4_PARTICLE_TRIAL")!=nullptr;
+    std::set<u64> triedParticles;
+    const bool effects=set.about.value("effects_capture",false);
     auto check=[&](const Dispatch& d){
         auto& s=stats[d.program];
         ++s.submitted;
@@ -262,7 +276,38 @@ int main(int argc,char** argv) try {
         if(d.whole.is_null())return;
         auto native=d;
         native.groups=p->groups;
-        const auto out=again.Run(native);
+        dataset::Change change{};
+        const auto hash=std::stoull(d.program,nullptr,16);
+        if(IsParticle(hash)){
+            std::vector<u64> sizes;
+            u32 mask=0;
+            for(unsigned i=0;i<d.bindings.size();++i) {
+                sizes.push_back(d.bindings[i].bytes);
+                if(d.bindings[i].written)mask|=1u<<i;
+            }
+            const auto gpu=set.Bytes(d.bindings.at(0).piece);
+            auto input=gpu;
+            if(effects) {
+                input=set.Bytes(dataset::Set::Of(d.whole.at("particle_publication")));
+                const auto source=set.Bytes(dataset::Set::Of(d.whole.at("particle_source")));
+                if(input!=source)throw std::runtime_error("published particle constants differ from the original GPU range");
+                if(input!=gpu)throw std::runtime_error("published particle constants differ from binding 0");
+                ++publishedParticles;
+                ownedParticles+=d.whole.at("particle_owned").get<bool>();
+            }
+            auto command=Particles(hash,sizes,input,mask);
+            std::fill(input.begin(),input.end(),0xff); // overwrite the producer's version
+            if(!d.async || !command || command->work!=*p || command->work.groups!=d.groups ||
+               !std::ranges::equal(command->constants,gpu))
+                throw std::runtime_error("particle command version, layout or grid");
+            native.groups=command->work.groups;
+            change.buffers.emplace(0,std::vector<u8>(command->constants.begin(),command->constants.end()));
+            ++particleCount;
+            largeParticles+=d.groups[0]>1;
+            if(trialParticles && triedParticles.insert(hash).second)
+                m4_test::ParticleTrial(set,again,d,hash,sizes,mask);
+        }
+        const auto out=again.Run(native,change);
         if(d.program=="00000000eb218825"){
             if(d.whole.at("push_offsets").at(0)!=16)throw std::runtime_error("sphere push offset");
             auto mine=sphere.Run(native);
@@ -415,7 +460,18 @@ int main(int argc,char** argv) try {
         for(auto id:{"eb218825","a3c4525b"})require(std::string("00000000")+id,8);
         for(auto id:{"cdb2ad36","07d8296d","08d09057","3cc5f11c"})require(std::string("00000000")+id,3);
         if(n==0)for(auto id:{"1171c360","a4f2ed2d","82c47ba4","7a83ef95"})require(std::string("00000000")+id,1);
+        if(effects && n && n<=ParticlePrograms.size()) {
+            std::ostringstream key;
+            key<<std::hex<<std::setw(16)<<std::setfill('0')<<ParticlePrograms[n-1];
+            const auto id=key.str();
+            if(counts[{idx,id}]!=f.at("came_by").value(id,0u) || counts[{idx,id}]>1)++errors;
+        }
     }
+    std::cout<<"Particle commands "<<particleCount<<" larger "<<largeParticles<<" captured CPU publications "<<publishedParticles<<" recorded with private constants "<<ownedParticles<<"\n";
+    if(trialParticles && triedParticles.size()!=ParticlePrograms.size())
+        throw std::runtime_error("missing particle trial program");
+    if((effects && (!largeParticles || publishedParticles!=particleCount)) ||
+       (requireParticles && (!effects || ownedParticles!=particleCount)))++errors;
     std::cout<<"Native sphere visibility: "<<sphereChecks<<" full argument and list comparisons\n";
     std::cout<<"Live native sphere dispatches compared to original shader: "<<liveSphere<<"\n";
     std::cout<<"Native facing visibility: "<<facingChecks<<" argument and member comparisons, "<<facingOrdered<<" in another order than the game's, each in the order of the input\n";

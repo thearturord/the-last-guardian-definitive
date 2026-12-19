@@ -300,6 +300,7 @@
 #include "native/native_vkb_aa.h"
 #include "native/native_shadow_census.h"
 #include "native/frame_passes/finish.h"
+#include "native/frame_passes/cascades.h"
 #include "native/lighting_live/camera_depth.h"
 #include "native/native_vkb_stream.h"
 #include "native/shadps4/core/guest_heap.h"
@@ -545,6 +546,29 @@ constexpr u64 SceneRecordsEnd = 0x01c5c67d, SortFn = 0x024bd948, ItemCompare = 0
               FrameHook = 0x01d4c160, FrameHookObject = 0x069a3838;
 constexpr u64 SceneSetupEnd = 0x01c5a1d0, DefaultEnvTexture = 0x01c58e50, JitterTable = 0x01c92420;
 std::atomic<u64> s1_frames{0}, s1_clears{0}, s1_static_copies{0}, s1_zpasses{0};
+// Observe decisions only. Reuse S1's existing reads, without requesting
+// another cache lookup, any texture transitions or any command changes.
+bool WatchCascades() {
+    static const bool on=[] {
+        const char* p=std::getenv("TLG_M4_CASCADES");
+        return p && p[0]=='1' && !p[1];
+    }();
+    return on;
+}
+struct CascadeCounts {
+    std::atomic<u64> agree{},differ{},zero{},one{},restore{},preserve{},select{},zpass{},missing_cache{};
+};
+std::array<CascadeCounts,4> cascade_counts{};
+std::atomic<u64> cascade_unsupported{},cascade_inactive{};
+nlohmann::json CascadeReport() {
+    nlohmann::json slots=nlohmann::json::array();
+    for(const auto& s:cascade_counts)slots.push_back({
+        {"agree",s.agree.load()},{"differ",s.differ.load()},{"clear_zero",s.zero.load()},
+        {"clear_one",s.one.load()},{"restore",s.restore.load()},{"preserve",s.preserve.load()},
+        {"selected",s.select.load()},{"z_passes",s.zpass.load()},{"cache_lookup_missing",s.missing_cache.load()}});
+    return {{"on",WatchCascades()},{"inactive",cascade_inactive.load()},
+            {"unsupported",cascade_unsupported.load()},{"slots",std::move(slots)}};
+}
 
 constexpr u64 CascadeShadowsEnd = 0x01c59cbd, ShadowClearDepth = 0x024f151c, ShadowBlendFactors = 0x02523930;
 constexpr u64 ClearDepthStencil = 0x024860c0, StaticDepthCopy = 0x01c6ca70, GetGpuTexture = 0x01c59060, ViewConstants = 0x01c90e20, DrawZPass = 0x01c74a00,
@@ -652,6 +676,11 @@ u64 PS4_SYSV_ABI CascadeShadows(GuestHooks::MidContext* c) {
     }
     const u64 rd = c->r13, view = c->r14, sp = c->rsp;
     const u32 cascades = R<u8>(view + 0xa49);
+    const bool watch=WatchCascades() && cascades>=2 && cascades<=4;
+    if(WatchCascades() && !watch) {
+        if(cascades)++cascade_unsupported;
+        else ++cascade_inactive;
+    }
     if (cascades != 0) {
         const bool cache2_valid = R<u32>(view + 0xa14) != 0, cache_mode = R<u32>(view + 0xa18) != 0;
         bool cascade3 = R<u32>(view + 0xa20) != 0;
@@ -659,17 +688,31 @@ u64 PS4_SYSV_ABI CascadeShadows(GuestHooks::MidContext* c) {
         const float lod = R<float>(view + 0x360);
         const float one = R<float>(Global(ShadowClearDepth));
         const bool near_on = R<u32>(view + 0xa10) != 0;
+        using Start=frame_passes::Cascade::Start;
+        using Cache=frame_passes::CascadeInputs::Cache;
+        frame_passes::CascadeInputs request{cascades,near_on};
+        frame_passes::Cascades seen{};
+        if(watch) {
+            request.far[0]={draw2,cache2_valid};
+            request.far[1]={cascade3,cache_mode};
+            for(u32 i=2;i<cascades;++i)seen[i].start=Start::Preserve;
+        }
         u32 cleared = 0;
         const auto depth_target = [&](u32 i) { return R<u64>(rd + 0x41b8 + 8ull * i); };
         const auto clear = [&](u32 i, float depth) {
             reinterpret_cast<ClearDepthFn>(Global(ClearDepthStencil))(R<u64>(rd + 0x2d8), depth_target(i), 1, 0, depth);
             cleared |= 1u << i;
+            if(watch)seen[i].start=depth==1.f ? Start::ClearOne : depth==0.f ? Start::ClearZero : Start::Inactive;
             s1_clears.fetch_add(1, std::memory_order_relaxed);
         };
         const auto copy_static = [&](u32 i, u64 texture) {
             const u64 gpu = reinterpret_cast<Call2>(Global(GetGpuTexture))(rd, texture);
             reinterpret_cast<StaticCopyFn>(Global(StaticDepthCopy))(R<u64>(rd + 0x2d8), R<u32>(rd + 0x4118), depth_target(i), gpu != 0 ? R<u64>(gpu + 0x48) : 0);
             s1_static_copies.fetch_add(1, std::memory_order_relaxed);
+            if(watch) {
+                seen[i].start=Start::RestoreDepth;
+                if(!gpu)++cascade_counts[i].missing_cache;
+            }
         };
         for (u32 i = 0; i < cascades; ++i) {
             if (i < 2) {
@@ -679,6 +722,7 @@ u64 PS4_SYSV_ABI CascadeShadows(GuestHooks::MidContext* c) {
                     continue;
                 }
                 const u64 cached = R<u64>(view + 0xa28);
+                if(watch && cached)request.far[0].texture=Cache::Pending;
                 if (!cache2_valid || cached == 0) {
                     clear(2, one);
                 } else {
@@ -690,6 +734,7 @@ u64 PS4_SYSV_ABI CascadeShadows(GuestHooks::MidContext* c) {
                     continue;
                 }
                 const u64 cached = R<u64>(view + 0xa30);
+                if(watch && cached)request.far[1].texture=Cache::Pending;
                 if (cache_mode && cached != 0) {
                     copy_static(3, cached);
                     cascade3 = false;
@@ -703,7 +748,9 @@ u64 PS4_SYSV_ABI CascadeShadows(GuestHooks::MidContext* c) {
         for (u32 i = 0; i < cascades; ++i) {
             bool cached_flag = false;
             if (i == 0) {
-                if (0.0f > R<float>(view + 0x9d0) || !near_on) {
+                const bool outside=0.0f > R<float>(view + 0x9d0);
+                if(watch)request.firstInRange=!outside;
+                if (outside || !near_on) {
                     continue;
                 }
             } else if (i == 1) {
@@ -722,6 +769,10 @@ u64 PS4_SYSV_ABI CascadeShadows(GuestHooks::MidContext* c) {
                 cached_flag = cache_mode;
             }
             const u64 cascade_view = R<u64>(view + 0x7a8 + 8ull * i);
+            if(watch) {
+                seen[i].selectCasters=true;
+                seen[i].cacheFlag=cached_flag;
+            }
             ShadowPassTarget(rd, depth_target(i));
             if (R<u32>(cascade_view + 0x480) == 0) {
                 continue;
@@ -744,6 +795,23 @@ u64 PS4_SYSV_ABI CascadeShadows(GuestHooks::MidContext* c) {
             }
             reinterpret_cast<Call2>(Global(DrawZPass))(rd, pass);
             s1_zpasses.fetch_add(1, std::memory_order_relaxed);
+            if(watch)++cascade_counts[i].zpass;
+        }
+        if(watch) {
+            const auto wants=frame_passes::CascadeRequests(request);
+            for(u32 i=0;i<cascades;++i) {
+                auto& s=cascade_counts[i];
+                if(wants && (*wants)[i]==seen[i])++s.agree;
+                else ++s.differ;
+                if(seen[i].selectCasters)++s.select;
+                switch(seen[i].start) {
+                case Start::ClearZero: ++s.zero; break;
+                case Start::ClearOne: ++s.one; break;
+                case Start::RestoreDepth: ++s.restore; break;
+                case Start::Preserve: ++s.preserve; break;
+                case Start::Inactive: break;
+                }
+            }
         }
         for (u32 i = 0; i < cascades; ++i) {
             if ((cleared >> i & 1) != 0) {
@@ -5392,6 +5460,12 @@ u64 PS4_SYSV_ABI LateCallbacks(GuestHooks::MidContext* c) {
         s21_engine_path.fetch_add(1, std::memory_order_relaxed); // (C8o diagnostic: the engine's own S21 loop calls the items, unseen by the census)
         return 0; // the engine's assert path
     }
+    // Measure S21 separately from the later bent-normal pass. Snapshot
+    // the same output list as after20/before23, even on an empty phase.
+    const auto sample=[&](const char* name,u32 kind){
+        if(Core::GeometryCapture::EffectsOn())
+            Core::GeometryCapture::Late(view,name,out,kind,Core::GeometryCapture::Tap::None,true);
+    };
     const auto items = [&](u8 bit, u32 kind) {
         for (u32 i = 0; i < R<u32>(view + 0x438); ++i) {
             const u64 item = R<u64>(R<u64>(view + 0x430) + 8ull * static_cast<s32>(i));
@@ -5413,18 +5487,21 @@ u64 PS4_SYSV_ABI LateCallbacks(GuestHooks::MidContext* c) {
         SetBlend(rd, 0x3d18);
         items(8, 8);
     }
+    sample("items21",8);
     if (R<u32>(sp + 0x368) == 0) {
         const u64 previous = R<u64>(rd + 0x3a8);
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u64, u32)>(Global(0x01c782a0))(rd, e, out, R<u64>(previous + 0x48), view,
                                                                                                   R<u64>(R<u64>(previous + 0x50) + 0x48), 1);
         s21_fullscreen.fetch_add(1, std::memory_order_relaxed);
     }
+    sample("fullscreen21",1);
     reinterpret_cast<void(PS4_SYSV_ABI*)(u64)>(Global(ProOff))(rd);
     {
         const u32 not_bit2 = ((R<u32>(R<u64>(view + 0x448) + 0x300) >> 2) & 1) ^ 1;
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u64, u64, u64, u64)>(Global(0x01c72a20))(rd, out, e, R<u64>(rd + 0x3a8), R<u64>(rd + 0x3a8), view,
                                                                                                             R<u32>(sp + 0x380), not_bit2, 0);
     }
+    sample("transparent21",0);
     {
         bool any = false;
         for (u32 i = 0; i < R<u32>(view + 0x438) && !any; ++i) {
@@ -5462,6 +5539,7 @@ u64 PS4_SYSV_ABI LateCallbacks(GuestHooks::MidContext* c) {
     }
     c->r12 = e;
     c->r13 = rd;
+    sample("after21",16);
     s21_frames.fetch_add(1, std::memory_order_relaxed);
     return Global(0x01c67866);
 }
@@ -6061,6 +6139,10 @@ u64 PS4_SYSV_ABI OverlayItems(GuestHooks::MidContext* c) {
     if (Core::GeometryCapture::GroupsOn()) {
         const auto ctx=R<u64>(rd+0x2d8);
         Core::GeometryCapture::Late(view,"before26",R<u32>(ctx+0x4484)?R<u64>(ctx+0x4488):0,R<u32>(sp+0x94));
+        // S25 restored the view table. The saved source survives until the
+        // actual HDR draw, including when S25 itself ran in the game.
+        if(Core::GeometryCapture::EffectsOn() && R<u8>(rd+0x18a51) && !R<u64>(rd+0x8930))
+            Core::GeometryCapture::Late(view,"hdrScene",R<u64>(sp+0x310),R<u32>(sp+0x94));
     }
     s26_frames.fetch_add(1, std::memory_order_relaxed);
     if (R<u32>(view + 0x690) == 0 && R<u32>(view + 0x618) == 0 && R<u32>(view + 0x630) == 0) {
@@ -6765,6 +6847,7 @@ nlohmann::json Report() {
                                   {"decal_lights", s4_decal_lights.load()}}},
             {"s2_scene_setup", {{"frames", s2_frames.load()}}},
             {"s1_cascade_shadows", {{"frames", s1_frames.load()}, {"clears", s1_clears.load()}, {"static_copies", s1_static_copies.load()}, {"z_passes", s1_zpasses.load()}}},
+            {"m4_cascade_requests",CascadeReport()},
             {"a6b_a_object_ids", {{"frames", ids_frames.load()}, {"items", ids_items.load()}, {"items_image0", ids_items_image[0].load()}, {"items_image1", ids_items_image[1].load()}, {"list", {{"tick_n", {ol_tick_n[0].load(), ol_tick_n[1].load(), ol_tick_n[2].load()}}, {"tick_sum", {ol_tick_sum[0].load(), ol_tick_sum[1].load(), ol_tick_sum[2].load()}}, {"img_n", {ol_img_n[0].load(), ol_img_n[1].load(), ol_img_n[2].load()}}, {"img_sum", {ol_img_sum[0].load(), ol_img_sum[1].load(), ol_img_sum[2].load()}}, {"published", {{"made", pub_made.load()}, {"used", pub_used.load()}, {"no_slot", pub_no_slot.load()}}}, {"prefix_same", ol_prefix_same.load()}, {"prefix_differ", ol_prefix_differ.load()}, {"shrunk", ol_shrunk.load()}}}, {"map_failed", ids_map_failed.load()}}}};
 }
 
