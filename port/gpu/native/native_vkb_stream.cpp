@@ -7120,7 +7120,12 @@ std::vector<Use> UsesOf(const Check& c, Step step) {
             switch (step) {
             case Step::Save: target(c.meta.poison && t.poison_count != 0), buffer(p, 3, true), buffer(p, 2, true); break;
             case Step::Reference: target(true), buffer(p, 0, true), buffer(p, 3, false); break;
-            case Step::Finish: target(c.meta.poison), buffer(p, 1, true), buffer(p, 3, false); break;
+            case Step::Finish:
+                target(c.meta.poison || c.meta.keep_reference);
+                buffer(p, 1, true);
+                buffer(p, 3, false);
+                if (c.meta.keep_reference && !c.meta.poison) buffer(p, 0, false);
+                break;
             case Step::Abort: target(true), buffer(p, 0, false), buffer(p, 3, false); break;
             }
             continue;
@@ -7258,9 +7263,10 @@ void RecordStep(vk::CommandBuffer cmd, Check& c, Step step) {
                 Hazard(cmd, {BufferUse(t.buf, t.buf_offset, p.bytes, false), BufferUse(buffer, region(1), p.bytes, true)});
                 copy(t.buf, t.buf_offset, buffer, region(1));
                 bytes += p.bytes;
-                if (c.meta.poison) { // C8f: the true pre-state back (the caller runs the pass again from it)
-                    Hazard(cmd, {BufferUse(buffer, region(3), p.bytes, false), BufferUse(t.buf, t.buf_offset, p.bytes, true)});
-                    copy(buffer, region(3), t.buf, t.buf_offset);
+                if (c.meta.poison || c.meta.keep_reference) {
+                    const auto saved = region(c.meta.poison ? 3 : 0); // pre-poison or reference result
+                    Hazard(cmd, {BufferUse(buffer, saved, p.bytes, false), BufferUse(t.buf, t.buf_offset, p.bytes, true)});
+                    copy(buffer, saved, t.buf, t.buf_offset);
                     bytes += p.bytes;
                 }
                 break;

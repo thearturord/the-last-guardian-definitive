@@ -92,6 +92,7 @@
 #include "native/native_vkb_objects.h"
 #include "native/native_vkb_stream.h"
 #include "native/frame_passes/particle_live.h"
+#include "native/frame_passes/skin.h"
 #include "native/frame_passes/fullscreen.h"
 #include "native/frame_passes/particle_scene.h"
 #include "native/shadps4/video_core/renderer_vulkan/vk_instance.h"
@@ -9865,7 +9866,23 @@ bool C8SkDispatch(C8SkRun& run, const Target& t, u32 x, u64 site);
 void C8SkAfter(C8SkRun& run);
 
 /// `c8` (C8 async, the async context's pass only; null: the generator alone): the skinning family's run
-void GenerateSkin(Target& t, const SkinPlan& p, C8SkRun* c8 = nullptr) {
+struct M4SkinRun {
+    const SkinPlan& plan;
+    std::vector<frame_passes::skin::Command> commands;
+    size_t cursor{};
+    u64 mesh{};
+    u32 matrix{};
+    std::array<u64,15> srv{};
+    std::array<u64,8> uav{};
+    std::array<u64,3> cb{};
+    struct Upload { u64 object; std::vector<u8> bytes; };
+    std::array<Upload,3> updates{};
+    bool Init(u64 matrix_bytes);
+    void Update(u64 object,const u8* data,u32 limit);
+    bool Issue(u32 groups,bool fenced,u64 site);
+};
+
+void GenerateSkin(Target& t, const SkinPlan& p, C8SkRun* c8 = nullptr, M4SkinRun* own = nullptr) {
     const u64 device = p.device, scene = p.scene, S_live = p.system;
     const u64 ctx = p.ctx;
     // the system object: live, the loop's own; verify, a private copy of the first 0x400 bytes (its staging area is written by the loop)
@@ -9897,6 +9914,7 @@ void GenerateSkin(Target& t, const SkinPlan& p, C8SkRun* c8 = nullptr) {
     const std::array<u64, 3> cb_array{R<u64>(S_live + 0x1d0), R<u64>(S_live + 0x230), R<u64>(S_live + 0x340)};
     const u32 set_shader_offset = p.async ? 0x1d10 : 0x4670, cb_table = p.async ? 0x21f8 : 0x500, srv_table = p.async ? 0x1d18 : 0x1980, uav_table = p.async ? 0x2118 : 0x2098;
     const auto update_subresource = [&](u64 buffer, u32 source_offset, u32 bytes) {
+        if (own) own->Update(buffer,sb+source_offset,0x400-source_offset);
         if (c8 != nullptr) { // (the bytes the update sends: the resource's size from the source; a dry run's source is its 0x400-byte copy)
             C8SkUpdate(*c8, buffer, sb + source_offset, t.live ? ~0u : static_cast<u32>(shadow_system.size()) - source_offset);
         }
@@ -9912,6 +9930,7 @@ void GenerateSkin(Target& t, const SkinPlan& p, C8SkRun* c8 = nullptr) {
     };
     const auto dispatch = [&](u32 x, bool fenced, u64 site) {
         if (t.live) {
+            if (own && own->Issue(x,fenced,site)) { ++t.draws; return; }
             if (c8 == nullptr || !C8SkDispatch(*c8, t, x, site)) { // C8 async: taken natively, or the legacy dispatch (the verify's reference)
                 Timed(CallId::DrawIssue, [&] { NativeDraw::IssueDispatch(ctx, x, 1, 1, fenced, site, p.async); });
                 if (c8 != nullptr) {
@@ -9944,14 +9963,17 @@ void GenerateSkin(Target& t, const SkinPlan& p, C8SkRun* c8 = nullptr) {
         }
     };
     const auto set_cb = [&](u32 start, u32 count, const u64* values) {
+        if (own) std::copy_n(values,count,own->cb.begin()+start);
         t.Put(cb_table + start * 8, values, count * 8);
         note_put();
     };
     const auto set_srv = [&](u32 start, u32 count, const u64* values) {
+        if (own) std::copy_n(values,count,own->srv.begin()+start);
         t.Put(srv_table + start * 8, values, count * 8);
         note_put();
     };
     const auto set_uav = [&](u32 start, u32 count, const u64* values) {
+        if (own) std::copy_n(values,count,own->uav.begin()+start);
         t.Put(uav_table + start * 8, values, count * 8);
         note_put();
         if (p.async && t.live) {
@@ -9974,6 +9996,7 @@ void GenerateSkin(Target& t, const SkinPlan& p, C8SkRun* c8 = nullptr) {
             continue;
         }
         const u64 node = n.node;
+        if (own) { own->mesh=node; own->matrix=matrix_offset; }
         set_shader(R<u64>(device + 0x1008 + u64{n.variant} * 0x10));
         if (n.b70) {
             u32 dwords = R<u32>(node + 0x110);
@@ -10084,6 +10107,7 @@ void GenerateSkin(Target& t, const SkinPlan& p, C8SkRun* c8 = nullptr) {
             }
             const u64 node = n.node;
             const u64 object = R<u64>(node + 0x20);
+            if (own) own->mesh=node;
             const u64 rd = n.normals_rd;
             const u64 w38 = R<u64>(node + 0x38);
             const u32 triangles = static_cast<u32>(w38 >> 32), vertices = R<u32>(node + 0x34);
@@ -13123,6 +13147,7 @@ void C8Skin(Target& live, const SkinPlan& plan) {
                                       .view_aa = C8SkViewAA};
     C8AsyncPass(family, live, plan.async, plan.ctx, [&](Target& t, C8SkRun* c8) { GenerateSkin(t, plan, c8); });
 }
+#include "native/frame_passes/skin_live.inc"
 nlohmann::json C8SkinReport() {
     return C8AsyncReport(C8Sk());
 }
@@ -18211,7 +18236,7 @@ bool SkinEnabled() {
     return SCfg().on;
 }
 
-bool HandleSkin(u64 system, u64 scene, u64 async_flag, u64 original_loop) {
+bool HandleSkin(u64 system, u64 scene, u64 async_flag, u64 original_loop, u64 matrix_bytes) {
     const SConfig& cfg = SCfg();
     if (!cfg.on || original_loop == 0) {
         return false;
@@ -18260,6 +18285,14 @@ bool HandleSkin(u64 system, u64 scene, u64 async_flag, u64 original_loop) {
         Timed(CallId::PassSkin, [&] {
             if (Core::C8::PassOn(Core::C8::Pass::Skin)) { // C8 async (TLG_C8_PASSES=skin)
                 C8Skin(live, plan);
+            } else if (SkinMode() != M4SkinMode::Off) {
+                M4SkinRun run{plan};
+                const auto start=std::chrono::steady_clock::now();
+                const bool ready=run.Init(matrix_bytes);
+                GenerateSkin(live, plan, nullptr, ready ? &run : nullptr);
+                auto& stats=SkinCounters();
+                if (ready && run.cursor!=run.commands.size()) ++stats.diverged;
+                stats.cpu_ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count();
             } else {
                 GenerateSkin(live, plan);
             }

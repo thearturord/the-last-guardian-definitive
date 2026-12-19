@@ -9389,7 +9389,7 @@ u64 PS4_SYSV_ABI SkinWrites(u64 ring, u64 scene, u64 flag, u64 a3, u64 a4, u64 a
         static const u64 loop_entry = Core::GuestHooks::OriginalEntry("SkinWrites");
         if (work && loop_entry != 0) {
             const SkinRename renamed = SkinRingRename(ring, scene);
-            if (!(NativeZPassGen::SkinEnabled() && NativeZPassGen::HandleSkin(ring, scene, flag, loop_entry))) {
+            if (!(NativeZPassGen::SkinEnabled() && NativeZPassGen::HandleSkin(ring, scene, flag, loop_entry, renamed.block ? renamed.bytes : 0))) {
                 reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64)>(loop_entry)(ring, scene, flag);
             }
             SkinRingRestore(renamed);

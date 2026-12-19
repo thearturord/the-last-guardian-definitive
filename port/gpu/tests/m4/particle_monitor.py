@@ -1,4 +1,4 @@
-"""Read-only report for one isolated S21 run. The launcher owns the game."""
+"""Read-only report for one isolated S21 or skinning run. The launcher owns the game."""
 import argparse
 import glob
 import hashlib
@@ -59,15 +59,18 @@ def measure(proc):
     return time.monotonic(), (int(game[11])+int(game[12]))/os.sysconf('SC_CLK_TCK'), sum(gpu.values())
 
 
-def compute():
+def compute(skin=False):
     report = get("stats") or {}
     passes = report.get("vkb", {}).get("compute", {})
     ao = passes.get("m4_ao", {})
     return dict(ao={k:ao.get(k) for k in ("mode","live","ours_whole","ours_part","game_whole","dropped")},
-                simulation=passes.get("m4_particles", {}))
+                simulation=passes.get("m4_particles", {}),
+                **(dict(generator=(get("zpassgen") or {}).get("skinning", {}),
+                        matrices=report.get("skin_ring", {}), native=passes.get("native", {}),
+                        recorded=passes.get("recorded",0)) if skin else {}))
 
 
-def record(out, lib, duration):
+def record(out, lib, duration, endpoint="m4_s21"):
     # Use the same execution proof as every other cave driver.
     sys.path.insert(0,str(out.parent.parent/'gbuffer-own'))
     import native_passes
@@ -87,7 +90,16 @@ def record(out, lib, duration):
     log = dict(library=hashlib.sha256(lib.read_bytes()).hexdigest(),pid=proc.name,windows=[])
     with (out/'reports.jsonl').open('x') as reports:
         while time.monotonic()<stop and proc.exists():
-            s = get('m4_s21')
+            s = get(endpoint)
+            # A stats snapshot may occur between accepting and completing
+            # one command. Ask again for a complete row, retaining the
+            # mismatch on a persistent omission.
+            if endpoint=='m4_skin' and s:
+                for _ in range(3):
+                    if all(r['offered']==r['taken']+r['same']+r['wrong']+r['discarded']
+                           for r in s['programs'].values()):
+                        break
+                    s=get(endpoint) or s
             if s:
                 reports.write(json.dumps([time.monotonic()-start,s])+'\n')
                 reports.flush()
@@ -99,7 +111,7 @@ def record(out, lib, duration):
             if not g or g.get('frames',{}).get('published',0)<2 or time.monotonic()+2.3>=stop:
                 time.sleep(.45)
                 continue
-            first = compute() if integrated else None
+            first = compute(endpoint=="m4_skin") if integrated else None
             initial = native_passes.counters(get)
             a = measure(proc)
             clocks=[]
@@ -111,7 +123,7 @@ def record(out, lib, duration):
                 break
             z = measure(proc)
             fr = get('frames?n=400')
-            after = get('m4_s21')
+            after = get(endpoint)
             end = get('gbuffer_own')
             if not (fr and end):
                 continue
@@ -129,7 +141,7 @@ def record(out, lib, duration):
                   fps=1000*n/sum(vals),med=vals[n//2],p95=vals[int(.95*n)],p99=vals[int(.99*n)],
                   mhz=sum(clocks)/len(clocks) if clocks else None,cpu=(z[1]-a[1])*1000/n,
                   gpu=(z[2]-a[2])/1e6/n,before=s,after=after,
-                  first=first,last=compute() if integrated else None))
+                  first=first,last=compute(endpoint=="m4_skin") if integrated else None))
             (out/'windows.json').write_text(json.dumps(log))
     (out/'windows.json').write_text(json.dumps(log))
 
@@ -139,5 +151,6 @@ if __name__ == '__main__':
     parser.add_argument('out',type=Path)
     parser.add_argument('lib',type=Path)
     parser.add_argument('seconds',type=int)
+    parser.add_argument('--endpoint',choices=('m4_s21','m4_skin'),default='m4_s21')
     args=parser.parse_args()
-    record(args.out,args.lib.resolve(),args.seconds)
+    record(args.out,args.lib.resolve(),args.seconds,args.endpoint)

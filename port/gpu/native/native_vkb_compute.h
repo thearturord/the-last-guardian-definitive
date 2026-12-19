@@ -83,6 +83,10 @@ enum class NativeWhy : u32 { NotReady, NoShader, VariantMissing, SlotMissing, Fl
 [[nodiscard]] bool DispatchNative(const DispatchDesc& desc, Site site); ///< (C8 rev. 3: DispatchNativeEx(...).Issued())
 /// What DispatchNative checks before it does anything, with no side effect beyond counters (a whole pass is checked before its first dispatch)
 [[nodiscard]] bool CanDispatchNative(const DispatchDesc& desc, NativeWhy* why = nullptr);
+// Read the actual pipeline interface before accepting a typed producer.
+// Conservative subset: all writes are known buffer UAV slots.
+struct BufferWrites { u64 program{}; u32 buffers{}, images{}, samplers{}, mask{}, uavs{}; };
+[[nodiscard]] bool InspectBuffers(const DispatchDesc&, BufferWrites&, NativeWhy&);
 /// C8f verify: the candidate's canonical record (no side effect); false: refused
 bool DescribeNative(const DispatchDesc& desc, Core::C8::DrawRecord& out);
 /// C8f verify: while set on this thread, every captured device dispatch appends its canonical record (built before resolution) to `sink` (null: off).

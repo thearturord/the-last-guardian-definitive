@@ -2721,6 +2721,25 @@ DispatchResult DispatchNativeExImpl(const DispatchDesc& desc, const Site& site) 
     return recorded(false);
 }
 } // namespace
+bool InspectBuffers(const DispatchDesc& desc, BufferWrites& out, NativeWhy& why) {
+    std::scoped_lock lock{mutex};
+    Variant* v = nullptr;
+    u64 key = 0;
+    const ForgetNative forget{t_probe};
+    if (!Ready() || !CanDispatchNativeLocked(desc, v, key, why) || !DecodeFromDesc(desc, *v, false, t_probe, why)) return false;
+    why = NativeWhy::Unsupported;
+    if (!v->info || v->buffers.size() > 31 || v->buffers.size() != v->info->buffers.size()) return false;
+    out = {v->info->pgm_hash, u32(v->buffers.size()), u32(v->images.size()), u32(v->samplers.size())};
+    for (const auto& image : v->info->images) if (image.is_written) return false;
+    for (u32 i = 0; i < out.buffers; ++i) {
+        if (!v->info->buffers[i].is_written) continue;
+        const auto& src = v->buffers[i];
+        if (src.cls != Source::Class::Slot || src.kind != 4 || src.slot >= 8) return false;
+        out.mask |= 1u << i;
+        out.uavs |= 1u << src.slot;
+    }
+    return out.mask != 0;
+}
 bool CanDispatchNative(const DispatchDesc& desc, NativeWhy* why) {
     std::scoped_lock lock{mutex};
     Variant* v = nullptr;
