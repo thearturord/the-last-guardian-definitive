@@ -19,7 +19,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "vulkan_trace"))
 from camera_compute import physical  # noqa: E402
-from occlusion_lifetime import follow, rights, touch  # noqa: E402
+from occlusion_lifetime import check_output_sets, contiguous_bounds, follow, rights, touch  # noqa: E402
 from rows import require  # noqa: E402
 
 NAMES = {'0cb316f0': 'dof y', '0d3c17fd': 'dof x', '1ebf41f2': 'post 1', 'cc9d059f': 'post 2', '4a263042': 'bloom y',
@@ -50,14 +50,18 @@ def main(root, modules, out):
     out.mkdir(exist_ok=True)
     with (root / 'resolved.jsonl').open() as f:
         rows = list(map(json.loads, f))
-    memory = rows.pop()['memory']
+    meta = rows.pop()
+    require(len(meta['queues']) == 1, 'needs separate cross-queue analysis')
+    memory = meta['memory']
+    bounds = contiguous_bounds(rows)
     may_write = rights(root, modules, rows, out / 'rights2.json')
     touched, _ = touch(rows, memory, may_write)
     pipe = programs(root, modules)
     name = lambda i: (pipe.get(rows[i][4].get('pipeline')) or rows[i][3] + ' ' + str(rows[i][4].get('pipeline'))) if isinstance(rows[i][4], dict) else rows[i][3]
     disp = [i for i, r in enumerate(rows) if r[3] == 'Dispatch' and isinstance(r[4], dict) and pipe.get(r[4]['pipeline']) in ROLES]
-    require(disp, 'no post dispatch in the capture')
+    require({name(i) for i in disp} == set(ROLES), 'incomplete post program coverage')
     stats = defaultdict(Counter)
+    outputs = set()
     for i in disp:
         prog = name(i)
         d = rows[i][4]['descriptors']
@@ -66,13 +70,14 @@ def main(root, modules, out):
         buffers = [x for x in d if x[0] == 'STORAGE_BUFFER']
         require(len(buffers) == 1 and len(images) == len(roles) - 1, f'{prog}: unexpected bindings')
         writes = may_write.get(i)
-        require(writes is not None, f'{prog}: no shader rights')
-        for k, (role, x) in zip(range(len(roles)), zip(roles, buffers + images)):
+        require(writes is not None and len(writes) == len(d) and sum(writes) == 1, f'{prog}: expected one output')
+        for role, x in zip(roles, buffers + images, strict=True):
             span = physical(memory, x)
-            f = follow(touched, i, i, span)
+            f = follow(touched, i, i, span, bounds=bounds)
             written = writes[next(n for n, y in enumerate(d) if y is x)]
             if written:
                 require(role == OUTPUT[prog], f'{prog} writes {role}')
+                outputs.add((role, span))
                 readers = [name(j) for j in f['readers']]
                 stats[f'{prog} {role}: read by'][', '.join(sorted(set(readers))) or 'nobody'] += 1
                 stats[f'{prog} {role}: next written by'][name(f['next_writer']) if f['next_writer'] is not None else 'none to the end'] += 1
@@ -103,8 +108,12 @@ def main(root, modules, out):
             if any(not x.startswith('Draw') for x in value.split(', ')):
                 bad[f'{key}: {value}'] += n
     for value, n in stats.get('post 2 AA colour: made by', {}).items():
-        if not value.startswith('Draw'):
+        if value != 'nothing recorded' and not value.startswith('Draw'):
             bad[f'post 2 AA colour made by {value}'] += n
+    for key, producer in [('post 2 bloom: made by', 'bloom y'), ('post 1 fog picture: made by', 'fog aberration'),
+                          ('post 1 dof x target: made by', 'dof x'), ('dof x dof y target: made by', 'dof y')]:
+        require(stats[key][producer] > 0, 'no uninterrupted evidence for ' + key)
+    check_output_sets(root, memory, rows, outputs, out)
     (out / 'post-lifetime.json').write_text(json.dumps({k: dict(v) for k, v in stats.items()}, indent=1))
     print('post dispatches', Counter(name(i) for i in disp))
     for k, c in sorted(stats.items()):

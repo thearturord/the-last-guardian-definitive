@@ -123,17 +123,30 @@ def touch(rows, memory, may_write):
     return touched, unfollowed
 
 
-def follow(touched, first, last, span):
+def contiguous_bounds(rows):
+    """For every index, the half-open slice with no missing submitted command."""
+    bounds = []
+    for i in range(1, len(rows)):
+        require(rows[i][0] > rows[i-1][0], 'repeated or reversed submission index')
+        if rows[i][0] != rows[i-1][0] + 1:
+            bounds.extend([(len(bounds), i)] * (i - len(bounds)))
+    bounds.extend([(len(bounds), len(rows))] * (len(rows) - len(bounds)))
+    return bounds
+
+
+def follow(touched, first, last, span, *, bounds=None):
     """One range around the commands first..last: the last writer before, writers between, readers after and the next writer."""
     mem, lo, hi = span
 
     def hits(i):
         return [(w, rd) for m, s, e, w, rd in touched[i] if m == mem and s < hi and lo < e]
 
-    before = next((j for j in range(first - 1, -1, -1) if any(w for w, _ in hits(j))), None)
+    begin, end = bounds[first] if bounds is not None else (0, len(touched))
+    require(begin <= first <= last < end, 'chain crosses a gap in the capture')
+    before = next((j for j in range(first - 1, begin - 1, -1) if any(w for w, _ in hits(j))), None)
     between = [j for j in range(first + 1, last) if any(w for w, _ in hits(j))]
     readers, after = [], None
-    for j in range(last + 1, len(touched)):
+    for j in range(last + 1, end):
         h = hits(j)
         if any(w for w, _ in h):
             after = j
@@ -215,6 +228,22 @@ def set_references(root, memory, spans, cache):
                         if m == mem and s < hi and lo < e:
                             hit[w['dstSet']].add(name)
     return hit, updates
+
+
+def check_output_sets(root, memory, rows, spans, out):
+    """Conservative supplement for passes that write images through pushed descriptors.
+
+    Set updates have no version in these tables. Even a possible additional
+    user prevents a claim about a private image's final consumer.
+    """
+    sets, updates = set_references(root, memory, sorted(spans), out / 'views.json')
+    bound = Counter(role for r in rows if isinstance(r[4], dict)
+                    for key in r[4].get('sets') or () for role in sets.get(key, ()))
+    print('descriptor writes', updates, 'sets possibly naming outputs', len(sets),
+          'potential consumers through bound sets', dict(bound))
+    require(updates or not any(isinstance(r[4], dict) and r[4].get('sets') for r in rows),
+            'no updates for submitted descriptor sets')
+    require(not bound, 'unresolved set reference to a stage output')
 
 
 def verdict(rows, found, cull_pipe, ao_pipe, exposed=None):
