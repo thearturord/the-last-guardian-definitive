@@ -61,11 +61,14 @@ inline std::optional<FogPlan> PlanFog(const FogFacts& f,const char*& why) {
     if(f.raster.shape!=f.aberrated.shape || f.raster.shape.format!=122 || f.raster.shape.depth!=1)return refuse("picture_shape");
     if(f.depth.shape.width!=2*f.raster.shape.width || f.depth.shape.height!=2*f.raster.shape.height || f.depth.shape.format!=130)
         return refuse("depth_shape");
-    // The three rules of the census (work.h), with the images in the order the recorded programs bind them
+    // The three rules of the census (work.h), with the images in the order the recorded programs bind them. The census saw
+    // the four shaft textures as three 8x8 and one 512x512 in that order; which slot holds which is the scene's (each light's
+    // projector texture): the rule is asked for them as a set, smaller first.
+    std::array<Image,4> shafts{f.shafts[0].shape,f.shafts[1].shape,f.shafts[2].shape,f.shafts[3].shape};
+    std::ranges::stable_sort(shafts,{},[](const Image& i){return u64{i.width}*i.height;});
     const std::array<u64,6> volumeBytes{688,608,16,192,1472,94208};
     const std::array<Image,10> volumeImages{f.shadows[0].shape,f.shadows[1].shape,f.shadows[2].shape,f.shadows[3].shape,
-                                            f.shafts[0].shape,f.shafts[1].shape,f.shafts[2].shape,f.shafts[3].shape,
-                                            f.history.shape,f.volume.shape};
+                                            shafts[0],shafts[1],shafts[2],shafts[3],f.history.shape,f.volume.shape};
     const std::array<u64,3> rasterBytes{16,688,608};
     const std::array<Image,3> rasterImages{f.raster.shape,f.depth.shape,f.volume.shape};
     const std::array<u64,1> aberrationBytes{608};

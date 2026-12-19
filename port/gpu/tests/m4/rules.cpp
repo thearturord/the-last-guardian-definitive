@@ -388,6 +388,15 @@ int main() {
             const char* text=nullptr;
             return !PlanFog(f,text) && text && std::string_view{text}==expected;
         };
+        // which slot holds the large shaft texture is the scene's: any slot plans; two large ones are not the census's shape
+        auto moved=facts();
+        std::swap(moved.shafts[0],moved.shafts[3]);
+        if(!PlanFog(moved,why))return 1;
+        // four default shaft textures (no projector light in the frame: seen live) plan too; a shaft of another shape does not
+        auto plain=facts();
+        plain.shafts[3]=plain.shafts[0];
+        if(!PlanFog(plain,why))return 1;
+        if(!refused([](FogFacts& f){f.shafts[1].shape={256,256,139};},"shape_without_a_rule"))return 1;
         if(!refused([](FogFacts& f){f.shadowed=false;},"not_shadowed") ||
            !refused([](FogFacts& f){f.followers=false;},"pixel_branch") ||
            !refused([](FogFacts& f){f.lightBytes=208;},"block_size") ||

@@ -51,6 +51,7 @@ struct Counters {
     std::mutex mutex;
     std::map<std::string, u64> refused; ///< why a command was left to the game
     std::string first_difference;
+    std::string first_refusal; ///< the facts of the first frame the planner refused (shapes and sizes)
 };
 Counters& C() {
     static Counters c;
@@ -302,7 +303,21 @@ std::optional<Stage> PlanStage(const Facts& f, const char*& why, u32 fault = 0) 
     if (!PlannerFacts(f, facts, why)) {
         return {};
     }
-    return StageFor(facts, why, fault);
+    auto stage = StageFor(facts, why, fault);
+    if (!stage && fault == 0) {
+        std::scoped_lock lock{C().mutex};
+        if (C().first_refusal.empty()) {
+            const auto p = [](const frame_passes::FogFacts::Picture& x) {
+                return fmt::format("{}x{}x{}:{}@{}", x.shape.width, x.shape.height, x.shape.depth, x.shape.format, x.storage);
+            };
+            C().first_refusal = fmt::format("{}: shafts {} {} {} {}, shadows {} {} {} {}, history {}, volume {}, depth {}, raster {}, aberrated {}, blocks {} {} {} {} {} {}",
+                                            why != nullptr ? why : "?", p(facts.shafts[0]), p(facts.shafts[1]), p(facts.shafts[2]), p(facts.shafts[3]),
+                                            p(facts.shadows[0]), p(facts.shadows[1]), p(facts.shadows[2]), p(facts.shadows[3]), p(facts.history), p(facts.volume),
+                                            p(facts.depth), p(facts.raster), p(facts.aberrated), facts.viewBytes, facts.lightBytes, facts.postBytes,
+                                            facts.constantBytes, facts.spotBytes, facts.goboBytes);
+        }
+    }
+    return stage;
 }
 
 /// The check's comparison of one part (0 the volume, 1 the followers), after the game's dispatches: each description against
@@ -507,7 +522,7 @@ bool Follower(u32 step, u64 rd, u64 jcc, u64 env, u64 cs, u64 depth, u32 x, u32 
     if (Mode() == 0 || step < Rasterize || step > Aberration) {
         return false;
     }
-    if (!run.open || run.f.jcc != jcc || run.f.rd != rd || R<u64>(env + 0x50) != run.f.h) {
+    if (!run.open) { // (no fog volume this frame: the followers stay the game's)
         if (step == Rasterize) {
             Refuse("followers:no_volume_this_frame");
         }
@@ -515,6 +530,14 @@ bool Follower(u32 step, u64 rd, u64 jcc, u64 env, u64 cs, u64 depth, u32 x, u32 
         return false;
     }
     run.followers_seen = true;
+    if (!run.ours && !run.check[1]) {
+        return Game(run, step);
+    }
+    if (run.f.jcc != jcc || run.f.rd != rd || R<u64>(env + 0x50) != run.f.h) {
+        Refuse(std::string{Names[step]} + ":objects_changed"); // (another context, device or history pair than the volume's)
+        run.ours = false, run.check[1] = false;
+        return Game(run, step);
+    }
     run.x[step] = x, run.y[step] = y;
     run.f.cs[step] = cs;
     if (step == Rasterize) {
@@ -611,7 +634,8 @@ nlohmann::json Report() {
                        {"dropped", each(c.dropped)},
                        {"planned", v(c.planned)},
                        {"barriers", v(c.barriers)},
-                       {"refused", refused}};
+                       {"refused", refused},
+                       {"first_refusal", [&] { std::scoped_lock lock{c.mutex}; return c.first_refusal; }()}};
     if (Mode() == 2) {
         const auto part = [&](u32 p) {
             return nlohmann::json{{"begun", v(c.checks[p])}, {"complete", v(c.complete[p])}, {"incomplete", v(c.incomplete[p])}, {"controls", v(c.controls[p])}};
