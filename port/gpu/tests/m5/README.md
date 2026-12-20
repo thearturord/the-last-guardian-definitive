@@ -115,3 +115,48 @@ were fully overwritten, or whether the ranges include unused bytes.
 `spans.py --prefix` restricts the simulation to the graphics timeline
 covered by observed completions. Zero-ID uses before the first flip are
 reported separately. Later missing mappings fail the check.
+
+## Compute producers before release
+
+On top of the live M5 trace configuration, `TLG_COORD_DECLARE=1` makes
+the existing dispatch descriptions available. Add `TLG_M5_INPUTS=1`
+to record them and the native external bindings after resolution. This
+audit is off by default. It cannot authorize earlier submission.
+
+Use the same trace and run folder as judge.py. For older captures use
+`--reference-only` without `--plans`. Never count those as predictions.
+
+```sh
+python3 -B tests/m5/versions.py "$trace" "$dir" --jobs "$dir/writers.json" --plans "$dir/plans.txt"
+g++ -std=c++20 -O2 -Inative tests/m5/routes.cpp native/render_core/frame_plan.cpp -o /tmp/m5-routes
+/tmp/m5-routes < "$dir/plans.txt"
+```
+
+* Replay only job creation, pre-record declarations and Hold. No grant,
+  release, submit ID, timestamps or shader labels enter this prediction.
+  A second walk starts with the recorded Add order and actual buffer
+  declarations. It subtracts earlier coverage backwards. Per-job agreement
+  includes direction, range, the most recent declared writer of each
+  subrange and remaining imports. The joined shader names and timeline
+  values in the report are retrospective. `whole_stream_differs` identifies
+  reads for which other writers also need to be modeled.
+* One reported edge is one ordered pair of jobs. A whole-buffer argument
+  declaration can span several independent view slots. A write may be
+  sparse. Earlier writers are kept in the dependency chain. The first
+  observed sample may already depend on a producer outside the capture.
+* The frame planner test takes direct buffer overlaps since the preceding
+  camera job, treats prior state as imported and every write as potentially
+  partial, and checks that every overlapping writer reaches its consumer.
+  It also removes a required import and leaves an outside writer pending.
+  The generic graphics read stage is for dependency testing only.
+* This slice does not certify allocations behind unrelated device handles,
+  undeclared access, transitions, private constants, query or queue effects,
+  CPU mutation, the full frame graph or a change to the issue 74 rule.
+* The separate `logical_queues` section compares dispatch IDs from Hold
+  on logical queues 0–64 against the final observed writer set for each
+  native draw. Physical queue splits are rejected. This diagnostic can
+  expose wetness work on another logical queue and opaque jobs even when
+  the graphics check passes. It never grants graph export or release.
+  Unqueued CPU uploads have no Hold. Count their recording ends relative
+  to each consumer, separately from prediction. Even an earlier recording
+  end cannot prove the GPU finished or that host bytes are stable.

@@ -24,6 +24,7 @@
 #include "native/native_c8_verify.h"
 #include "native/native_c8_view.h"
 #include "native/native_coord_trace.h"
+#include "native/native_m5_inputs.h"
 #include "native/native_debug_server.h"
 #include "native/native_draw.h"
 #include "native/native_guest.h"
@@ -299,6 +300,15 @@ struct OwnJob final : VStream::Job {
             }
         }
         s.lost_buffers.fetch_add(found.missing, std::memory_order_relaxed), s.host_buffers.fetch_add(found.in_place, std::memory_order_relaxed);
+        if (Core::Vkb::CoordTrace::Inputs::Watching(coord_id)) {
+            Core::Vkb::CoordTrace::Inputs inputs{coord_id};
+            inputs.Add(VStream::ImageUse(slot.image, true));
+            for (const auto& x : rest.buffers)
+                if (x.buffer) inputs.Add(VStream::BufferUse(x.buffer, x.offset, x.bytes, false));
+            for (const auto& x : rest.textures)
+                if (x.image) inputs.Add(VStream::ImageUse(x.image, false));
+            inputs.Finish(1, !found.missing && !plan->layer && !control);
+        }
         s.prepare.Add(Since(t));
     }
     void Run(vk::CommandBuffer cmd) override {

@@ -44,6 +44,7 @@
 #include "native/native_query_trace.h"
 #include "native/native_g0_census.h"
 #include "native/native_coord_trace.h"
+#include "native/native_m5_inputs.h"
 #include "native/render_core/submission.h"
 #include "native/native_gpu_costs.h"
 #include "render_core/hazards.h"
@@ -3902,6 +3903,11 @@ template <class Emit>
 bool Hold(std::unique_ptr<Job>& job, Emit&& emit) {
     if (!Holds(*job)) {
         return false;
+    }
+    if (job->work == Work::Dispatch && CoordTrace::Inputs::Watching(job->coord_id)) {
+        CoordTrace::Inputs inputs{job->coord_id};
+        const bool known = job->Publish(inputs);
+        inputs.Finish(0, known && job->copies_first.empty());
     }
     if (!job->transitions.empty()) {
         auto t = std::make_unique<TransitionJob>();

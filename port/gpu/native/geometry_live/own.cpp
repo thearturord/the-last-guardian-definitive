@@ -27,6 +27,7 @@
 #include "native/native_c8.h"
 #include "native/native_c8_view.h"
 #include "native/native_coord_trace.h"
+#include "native/native_m5_inputs.h"
 #include "native/native_debug_server.h"
 #include "native/native_draw.h"
 #include "native/native_guest.h"
@@ -433,7 +434,22 @@ struct DrawJob final : VStream::Job {
     [[nodiscard]] u8 PassKind() const override { return 1; }
     void Prepare() override {
         const auto t = Clock::now();
-        prepared = true, S().lost_buffers += FindBuffers(*plan, alignment, plan->streams, bound), S().prepare.Add(Since(t));
+        prepared = true;
+        const auto missing = FindBuffers(*plan, alignment, plan->streams, bound);
+        S().lost_buffers += missing;
+        if (Core::Vkb::CoordTrace::Inputs::Watching(coord_id)) {
+            Core::Vkb::CoordTrace::Inputs inputs{coord_id};
+            for (const auto& x : bound.buffers)
+                if (x.buffer) inputs.Add(VStream::BufferUse(x.buffer, x.offset, x.bytes, false));
+            for (const auto& x : bound.images)
+                if (x.image) inputs.Add(VStream::ImageUse(x.image, false));
+            if (plan->ours[0].schedule || plan->ours[1].schedule)
+                inputs.Add(VStream::ImageUse(targets[DepthTarget].image, true));
+            if (plan->ours[1].schedule)
+                for (u32 c = 0; c < Colours; ++c) inputs.Add(VStream::ImageUse(targets[c].image, true));
+            inputs.Finish(2, !missing);
+        }
+        S().prepare.Add(Since(t));
     }
     void Run(vk::CommandBuffer cmd) override {
         if (!prepared) Prepare();

@@ -57,6 +57,8 @@ enum Type : u8 {
     Display,      ///< a: ready tick, b: presenter frame, c: 1 prepared, 2 sampled, 3 submitted, 4 presented, 5 fence, 6 skipped, 7 present failed
     Decision,     ///< a: queue, b: publication sequence, c: scheduler mode
     ReturnTable,  ///< id: query sequence, a: version, b: family, c: invalid lookups
+    PreparedUse,  ///< id: job, same encoding as Use before recording
+    Prepared,     ///< id: job, a: native tag (0 dispatch), b: count, c: bindings available
 };
 
 extern std::atomic<bool> g_armed;
