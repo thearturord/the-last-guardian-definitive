@@ -258,7 +258,7 @@ int main(int argc, char** argv) {
     Check(nobody == reads_out && nobody_judged == nobody, "and by the judge, where no pass declares it");
     Check(tried_out != 0 && seen_out == tried_out, "every barrier left out is seen");
     Check(looked != 0, "the library was watched");
-    std::printf("OPEN for L2.5: the lighting programs, the GPU cull that writes group lists, uploads and clears are not in this recording\n");
+    std::printf("Scope: this check ends at geometry. Verify lighting, GPU group culling, uploads and clears separately.\n");
     std::printf("%s recorded chain, skinning to G-buffer: %zu frames, %u checks, %u failed\n", failed == 0 ? "PASS" : "FAIL", frames.size(), checks, failed);
     return failed != 0;
 }

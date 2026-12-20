@@ -19,12 +19,15 @@
 namespace Core::SceneCapture {
 using json = nlohmann::json;
 [[nodiscard]] bool On();
+[[nodiscard]] bool WholeOn();
+[[nodiscard]] bool GroupsOn();
 
 /// Device resources to copy at one place of the command stream
 struct Wanted {
     struct Buffer { u64 address{}, bytes{}; };
     std::vector<Buffer> buffers; ///< copied every time: a replay may hold the stamps against the bytes
     std::vector<u64> textures;   ///< engine view ids; copied when their stamp or handle is another one than at the last copy
+    bool forward_inputs{};       ///< auxiliary S16 data, never a camera or a source for other passes
     bool all_textures{};         ///< copied whatever the stamps say (a burst's ends: is a stamp to be believed?)
     u64 reference_view{};        ///< a depth target as it stands there (0: none)
     std::vector<Buffer> once_buffers; ///< for coverage: once in the whole capture, some with every frame (ExtraBytes), the rest is counted as left over
@@ -62,7 +65,14 @@ public:
     /// None: no longer from the first frame on that is not captured (FrameLit): what lights the last one comes behind its own passes
     void TapWhole(std::span<const u64> programs);
     /// The render thread, at the G-buffer of every frame, captured or not: what comes by from here to the next call lights this frame. `number`: the captured frame's "n"
+    void MaskStep(u64 view, u64 target, u64 depth, u32 slot, bool shade);
     void MaskBoundary(u64 view, u64 attachment, bool before);
+    bool ForwardBoundary(u64 view, const char* name, std::span<const u64> targets);
+    // Ordered camera observations after forward shading. The snapshot
+    // and its optional draw references belong to this camera only.
+    bool LateBoundary(u64 view, const char* name, u64 target, u32 mode);
+    void LateInputs(u64 view, const char* name, json reference, Wanted inputs);
+    void ForwardInputs(u64 view,bool second, json reference, Wanted inputs);
     void FrameLit(std::optional<u64> number);
     void GiveUp(std::shared_ptr<Frame> f, const std::string& why);
     /// No more frames: shaders, totals, dataset.json. Waits for the frames on their way, on the recorder's thread, and for the last one's light (TapWhole)
@@ -70,7 +80,7 @@ public:
 
 private:
     friend TapCopy TapDispatch(u64, u32, u32, u32, bool, std::span<const TapBinding>, std::span<const vk::DescriptorBufferInfo>, const TapRest*);
-    friend bool WantsWhole(u64);
+    friend bool WantsWhole(u64,u32);
     friend std::string KeepModule(std::span<const u32>);
     Recorder();
     struct State;

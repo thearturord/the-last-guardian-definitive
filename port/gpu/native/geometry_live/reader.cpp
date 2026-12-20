@@ -3,6 +3,9 @@
 #include "geometry_live/reader.h"
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include "geometry_live/colour.h"
 #include "shadow_live/reader.h"
 #ifdef SHADOW_READER_OFFLINE
 #include "scene_replay/guest.h"
@@ -67,6 +70,7 @@ ProgramName ReadPrograms(u64 variant, std::map<u64, u32>& known) {
 SurfaceFact ReadSurface(u64 material) {
     SurfaceFact s;
     SurfaceRec& v = s.values;
+    v.sort_key = R<u32>(material + 0x160);
     v.code = R<u32>(material + 0x15c), v.sub = R<u32>(material + 0x158), v.flags = R<u32>(material + 0xd4);
     v.has_set = R<u32>(material + 0x1bc) != 0 || R<u64>(material + 0x48) != 0;
     if (v.has_set) {
@@ -171,9 +175,145 @@ std::optional<Refusal> ReadFirst(u64 scene, u64 cull_view, Facts& f, u32& seen) 
     spent(ReadTimes().sections);
     return std::nullopt;
 }
+namespace {
+// 01c822c0. The optional fourth word identifies the material template
+// or technique. Resolve only single names while the scene is published.
+std::optional<u32> MaterialName(u64 material, bool sorted_forward=false) {
+    const auto templ = R<u64>(material + 0x48);
+    const auto tech = R<u32>(material + 0x1bc);
+    if (!templ && !tech) return 0;
+    // 01c82444 reloads the token entry after formatting the compound
+    // display name. The key hashes the token alone at 01c82470.
+    if (templ && tech && !sorted_forward) return {};
+    const u32 id = tech ? tech : R<u32>(templ + 0x24);
+    if (!id) return {};
+    const auto entry = Global(0x02716230) + 32ull * id;
+    const auto text = R<u64>(entry);
+    if (!text) return {};
+    auto name = ColourName([&](u32 i) { return R<u8>(text + i); });
+    return R<u64>(entry) == text ? name : std::nullopt;
+}
+} // namespace
+std::optional<ForwardVariant> ReadForwardVariant(const BodyFact& body, const SurfaceFact& s, u64 material, bool extra) {
+    const auto& o=body.object;
+    if (!o.model || !material) return {};
+    const auto name=MaterialName(material,true);
+    if (!name) return {};
+    const auto key=SortedColour(o,s.values,R<u32>(material+0x164),R<u32>(o.model+0x78),extra,
+        R<u64>(material+0x18)==R<u64>(Global(0x069ae968)),*name,body.previous_pose!=0);
+    if (!key) return {};
+    return ReadCachedForward(material,*key);
+}
+std::optional<ForwardVariant> ReadCachedForward(u64 material,const ColourKey& expected) {
+    if (!material) return {};
+    const auto v=R<u64>(material+0x1d0);
+    if (!v || R<ColourKey>(v+0x20)!=expected) return {};
+    ForwardVariant result{expected,R<u64>(v+8),R<u64>(v+0x18)};
+    if (!result.vertex || !result.pixel) return {};
+    result.program={static_cast<u32>(ShadowLive::ReadShaderHash(result.vertex)),
+                    static_cast<u32>(ShadowLive::ReadShaderHash(result.pixel))};
+    if (!result.program.vertex || !result.program.pixel || R<u64>(material+0x1d0)!=v ||
+        R<ColourKey>(v+0x20)!=expected || R<u64>(v+8)!=result.vertex || R<u64>(v+0x18)!=result.pixel) return {};
+    return result;
+}
+ColourAudit ResolveColours(Facts& f, int withheld) {
+    ColourAudit stats;
+    ColourChoices choices;
+    struct Request { ColourKey key; ProgramName* destination; };
+    std::vector<Request> requests;
+    std::map<u64, u32> shaders;
+    const auto special = R<u64>(Global(0x069ae968));
+    std::map<u64, std::optional<u32>> names;
+    const auto ready = [&](u64 slot, u64 variant, const ColourKey& key) {
+        if (!variant || R<ColourKey>(variant + 0x20) != key) return ProgramName{};
+        const auto pair = ReadPrograms(variant, shaders);
+        if (R<u64>(slot) != variant || R<ColourKey>(variant + 0x20) != key) return ProgramName{};
+        return pair;
+    };
+    for (BodyFact& b : f.bodies) {
+        const auto& o = b.object;
+        if (!o.detailed || !o.component || !o.state_low || o.path > 1 || o.group || !o.model) continue;
+        const auto model = f.models.find(o.model);
+        if (model == f.models.end() || !model->second.render_data) continue;
+        if (o.path == 1) {
+            const auto prior = f.models.find(b.previous_pose);
+            if (!b.previous_pose || prior == f.models.end() || !prior->second.render_data || !prior->second.vertices.address) continue;
+        }
+        const auto layout = R<u32>(o.model + 0x78);
+        // 01c76dc9 sets the extra-stream bit on holder presence. A
+        // holder whose view is not ready cannot prove a plain layout.
+        const u64 inner = R<u64>(R<u64>(o.model + 0x38) + 0x20);
+        const u64 first = R<u32>(inner + 0x68) ? R<u64>(R<u64>(inner + 0x60)) : 0;
+        const bool extra = first && first != R<u64>(R<u64>(R<u64>(Global(App)) + 0x38) + 0x20) && R<u64>(first + 0x38);
+        if (extra != (model->second.streams[0].address != 0)) continue;
+        for (std::size_t i = 0; i < o.sections.size(); ++i) {
+            const auto& section = o.sections[i];
+            const auto material = section.material;
+            if (!material) continue;
+            const auto& surface = f.surfaces.at(material).values;
+            if (surface.code || surface.sub || LayerOf(surface) != Layer::Solid) continue;
+            const auto [it, fresh] = names.try_emplace(material);
+            if (fresh) it->second = MaterialName(material);
+            if (!it->second) continue;
+            const auto key = SolidColour(o, surface, R<u32>(material + 0x164),
+                                          layout, extra, R<u64>(material + 0x18) == special, *it->second, b.previous_pose != 0);
+            if (!key) continue;
+            const u64 slot = section.id + 0x40, variant = R<u64>(slot);
+            auto& pair = b.programs[i].colour;
+            if (withheld >= 0 && int((section.id >> 6) & 1) == withheld) {
+                if (pair.vertex && pair.pixel) {
+                    if (ready(slot, variant, *key) != pair) ++stats.different;
+                    const u64 cached = material + 0x1d0;
+                    const auto other = ready(cached, R<u64>(cached), *key);
+                    if (other.vertex && other.pixel) {
+                        ++stats.cache_hits;
+                        stats.different += other != pair;
+                    }
+                    requests.push_back({*key, &pair});
+                }
+            } else if (variant && pair.vertex && pair.pixel) {
+                // Refuse a stale selection, a changed pointer or an incomplete pair.
+                if (ready(slot, variant, *key) == pair) choices.See(*key, pair);
+            } else if (withheld < 0 && !variant && pair == ProgramName{}) {
+                // A material can serve several layouts. Never take its last
+                // ready variant on pointer alone (01c82497). Exclude this
+                // cache in the holdout test so it cannot leak the answer.
+                const u64 cached = material + 0x1d0;
+                choices.See(*key, ready(cached, R<u64>(cached), *key));
+                requests.push_back({*key, &pair});
+            }
+        }
+    }
+    for (const auto& r : requests) {
+        const auto found = choices.Lookup(r.key);
+        if (!found.vertex) ++stats.unresolved;
+        else if (withheld >= 0) ++stats.compared, stats.different += found != *r.destination;
+        else {
+            *r.destination = found;
+            ++stats.filled;
+            if (r.key[3]) ++stats.named;
+            if (r.key[1] & 0x80000000u) ++stats.posed;
+        }
+    }
+    return stats;
+}
 void ReadBodies(Facts& f, std::vector<ShadowLive::Signature>* states) {
     Spent spent;
-    ReadShown(f), spent(ReadTimes().batches);
+    ReadShown(f);
+    static const bool resolve = [] { const auto* p = std::getenv("TLG_GBUFFER_VARIANTS"); return p && *p == '1'; }();
+    if (resolve) {
+        const bool missing = std::any_of(f.bodies.begin(), f.bodies.end(), [](const BodyFact& b) {
+            return b.object.detailed && b.object.path <= 1 && !b.object.group &&
+                   std::any_of(b.programs.begin(), b.programs.end(), [](const SectionExtra& p) { return p.colour == ProgramName{}; });
+        });
+        if (missing) {
+            const auto report = ResolveColours(f);
+            static const bool trace = [] { const auto* p = std::getenv("TLG_GBUFFER_MISSES"); return p && *p == '1'; }();
+            if (trace && (report.filled || report.unresolved))
+                std::fprintf(stderr, "gb-colour frame=%llu filled=%u unresolved=%u named=%u posed=%u\n", (unsigned long long)f.frame, report.filled, report.unresolved, report.named, report.posed);
+        }
+    }
+    spent(ReadTimes().batches);
     if (states == nullptr) return;
     states->clear();
     for (const BodyFact& b : f.bodies) if (b.object.detailed) states->push_back(ShadowLive::ReadSignature(b.object.id));

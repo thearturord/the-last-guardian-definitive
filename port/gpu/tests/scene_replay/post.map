@@ -1,0 +1,8 @@
+{
+    local:
+        _Z*7PostOwn*;
+        _Z*13display_stage*;
+        _Z*5bloom*;
+        _Z*12frame_passes*;
+        _Z*6render*;
+};

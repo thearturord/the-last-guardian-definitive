@@ -16,6 +16,7 @@
 #include "shadow_live/offline.h"
 #include "shadow_live/reader.h"
 #include "verdicts.h"
+#include "connected.h"
 #include "accesses.h"
 
 using namespace shadow;
@@ -23,6 +24,10 @@ using namespace shadow::live;
 using dataset::json;
 namespace {
 constexpr u32 N = Gpu::Size;
+// Captured packed vertex modules and shadow_live/depth.vert index four vec4 rows.
+// A 48-byte slice can join parts of two matrices and misattribute a change.
+constexpr std::size_t MatrixBytes = 4 * 4 * sizeof(float);
+static_assert(MatrixBytes == 64);
 struct Totals {
     std::map<std::string, std::array<u64, 2>> n; ///< check -> held, failed
     bool Check(const std::string& what, bool ok, const std::string& detail = {}) {
@@ -295,10 +300,10 @@ Pieces PiecesOf(const dataset::Set& set, const dataset::Frame& f, const dataset:
         // runs of neighbours too: links that stand over the same texels bring the picture nearer only together
         for (bool better = out.left != 0; better && out.left != 0;) {
             better = false;
-            for (const std::size_t run : {1, 2, 3, 4, 6, 8}) for (std::size_t m = 0; out.left != 0 && (m + run) * 48 <= mixed.size(); ++m) {
-                if (std::memcmp(mixed.data() + m * 48, other.data() + m * 48, run * 48) == 0) continue;
+            for (const std::size_t run : {1, 2, 3, 4, 6, 8}) for (std::size_t m = 0; out.left != 0 && (m + run) * MatrixBytes <= mixed.size(); ++m) {
+                if (std::memcmp(mixed.data() + m * MatrixBytes, other.data() + m * MatrixBytes, run * MatrixBytes) == 0) continue;
                 auto t = mixed;
-                std::memcpy(t.data() + m * 48, other.data() + m * 48, run * 48);
+                std::memcpy(t.data() + m * MatrixBytes, other.data() + m * MatrixBytes, run * MatrixBytes);
                 const u64 n = left(Change{std::pair{k, std::function<void(std::vector<u8>&)>{[&](std::vector<u8>& to) { to = t; }}}});
                 if (n < out.left) better = true, out.left = n, mixed = std::move(t), out.taken += " " + Hex(b.address) + "[" + std::to_string(m) + (run > 1 ? ".." + std::to_string(m + run - 1) : "") + "]";
             }
@@ -402,7 +407,7 @@ void Earlier(const dataset::Set& set, const dataset::Frame& f, replay::Mapped& m
             const auto bytes = set.Bytes(from.second);
             const auto x = device.Draw(set, f, whole, *whole.scene, why, Change{std::pair{k, std::function<void(std::vector<u8>&)>{[&](std::vector<u8>& to) { to = bytes; }}}});
             u32 moved = 0;
-            for (std::size_t m = 0; !before.empty() && m + 48 <= bytes.size(); m += 48) moved += std::memcmp(bytes.data() + m, before.data() + m, 48) != 0;
+            for (std::size_t m = 0; !before.empty() && m + MatrixBytes <= bytes.size(); m += MatrixBytes) moved += std::memcmp(bytes.data() + m, before.data() + m, MatrixBytes) != 0;
             std::printf("  written %llu (%s): %llu texels from this frame's, %llu from the version before, %u pieces moved;", static_cast<unsigned long long>(at.first), from.first.c_str(), static_cast<unsigned long long>(CompareDepth(x, own, N, 1.f).differing),
                         static_cast<unsigned long long>(last.empty() ? 0 : CompareDepth(x, last, N, 1.f).differing), moved);
             for (const auto& t : texels) std::printf(" (%u,%u) %.6f", t[0], t[1], double(x[std::size_t{t[1]} * N + t[0]]));
@@ -453,16 +458,32 @@ void Away(const dataset::Set& set, const dataset::Frame& f, u64 object, replay::
         say("matrices all zero", device.Draw(set, f, with, *with.scene, why, Change{std::pair{matrices, std::function<void(std::vector<u8>&)>{[&](std::vector<u8>& to) { std::fill(to.begin(), to.end(), u8{0}); }}}}));
     }
 }
+// Replay page deltas in recording order. Different runs can overlap, so
+// address-sorted runs can revert newer bytes or count them twice.
+struct MatrixSnapshot {
+    std::vector<u8> bytes, valid;
+    explicit MatrixSnapshot(std::size_t n) : bytes(n), valid(n) {}
+    void Apply(const dataset::Set& set, const std::string& name, u64 address) {
+        for (const dataset::Run& run : set.Runs(name)) {
+            const auto length = set.pieces.Bytes(run.name);
+            if (!length || run.address >= address + bytes.size() ||
+                (run.address <= address && address - run.address >= *length)) continue;
+            const auto b = set.Bytes(run.name);
+            const auto first = std::max(run.address,address);
+            const auto count = std::min(b.size()-(first-run.address),bytes.size()-(first-address));
+            std::copy_n(b.begin()+(first-run.address),count,bytes.begin()+(first-address));
+            std::fill_n(valid.begin()+(first-address),count,1);
+        }
+    }
+    std::size_t Count() const { return std::count(valid.begin(),valid.end(),1); }
+};
 /// One object alone with a version of its matrices taken from a look at the memory: the bits at the launches' texels
 void AloneAt(const dataset::Set& set, const dataset::Frame& f, u64 object, replay::Mapped& memory, Device& device, u64 address, u64 look, std::span<const std::array<u32, 2>> texels) {
-    std::vector<u8> bytes(1920);
-    std::map<u64, std::string> looks = set.memory;
-    looks.emplace(0, set.about["base"]["runs"].get<std::string>());
-    for (const auto& [order, name] : looks) if (order <= look) for (const dataset::Run& run : set.Runs(name)) {
-        if (run.address + (u64{1} << 24) <= address || run.address >= address + bytes.size()) continue;
-        const auto b = set.Bytes(run.name);
-        for (u64 k = std::max(run.address, address); k < std::min(run.address + b.size(), address + bytes.size()); ++k) bytes[k - address] = b[k - run.address];
-    }
+    MatrixSnapshot snap(1920);
+    const auto& bytes=snap.bytes;
+    snap.Apply(set,set.about["base"]["runs"].get<std::string>(),address);
+    for (const auto& [order,name] : set.memory) if (order<=look) snap.Apply(set,name,address);
+    if (!g_totals.Check("pose history covers every byte",snap.Count()==bytes.size(),Hex(address))) return;
     const Read r = ReadFrame(set, f, memory);
     OfflineView whole, alone;
     std::string why;
@@ -470,29 +491,30 @@ void AloneAt(const dataset::Set& set, const dataset::Frame& f, u64 object, repla
     Pass one = whole.schedule->pass;
     Key matrices;
     std::erase_if(one.packets, [&](const Packet& p) { const bool it = r.facts.objects[whole.scene->ObjectOf(p.instance)].id == object; if (it) matrices = p.packed_matrices; return !it; });
+    if (!g_totals.Check("pose belongs to this object",matrices.valid() &&
+        whole.scene->buffers.at(matrices).address==address && whole.scene->buffers.at(matrices).bytes==bytes.size(),Hex(object))) return;
     if (!alone.Finish(std::move(one), *whole.scene).empty()) return;
     const auto y = device.Draw(set, f, alone, *whole.scene, why, Change{std::pair{matrices, std::function<void(std::vector<u8>&)>{[&](std::vector<u8>& to) { to = bytes; }}}});
+    if (!g_totals.Check("pose image available",y.size()==std::size_t{N}*N,why)) return;
     std::printf("  matrices of look %llu (%s), the object alone:", static_cast<unsigned long long>(look), replay::NameOf(bytes).Text().substr(0, 8).c_str());
     for (const auto& t : texels) { const float v = y[std::size_t{t[1]} * N + t[0]]; std::printf(" (%u,%u) %.7f %08x", t[0], t[1], double(v), std::bit_cast<u32>(v)); }
     std::printf("\n");
 }
 /// Memory at one address in every look at the whole memory the set has, frames that were given up included
 void History(const dataset::Set& set, u64 address, u64 bytes) {
-    std::map<u64, std::vector<u8>> pages;
-    std::map<u64, std::string> looks = set.memory;
-    looks.emplace(0, set.about["base"]["runs"].get<std::string>()); // (before the first frame)
-    for (const auto& [order, name] : looks) {
-        for (const dataset::Run& run : set.Runs(name)) {
-            if (run.address + (u64{1} << 24) <= address || run.address >= address + bytes) continue;
-            const auto b = set.Bytes(run.name);
-            if (run.address + b.size() <= address) continue;
-            pages[run.address] = b;
+    MatrixSnapshot snap(bytes);
+    const auto& at=snap.bytes;
+    std::map<u64,std::string> looks=set.memory;
+    looks.emplace(0,set.about["base"]["runs"].get<std::string>());
+    for (const auto& [order,name] : looks) {
+        snap.Apply(set,name,address);
+        const auto held=snap.Count();
+        if (held!=bytes) {
+            std::printf("  look %llu: %zu of %zu bytes held, UNAVAILABLE\n",static_cast<unsigned long long>(order),held,at.size());
+            continue;
         }
-        std::vector<u8> at(bytes);
-        u64 held = 0;
-        for (const auto& [from, b] : pages) for (u64 k = std::max(from, address); k < std::min(from + b.size(), address + bytes); ++k) at[k - address] = b[k - from], ++held;
         std::printf("  look %llu: %llu of %llu bytes held, %s, first matrix", static_cast<unsigned long long>(order), static_cast<unsigned long long>(held), static_cast<unsigned long long>(bytes), std::all_of(at.begin(), at.end(), [](u8 x) { return x == 0; }) ? "ALL ZERO" : replay::NameOf(at).Text().substr(0, 8).c_str());
-        for (u32 k = 0; k < 12; ++k) { float x; std::memcpy(&x, at.data() + 4 * k, 4); std::printf(" %.3f", double(x)); }
+        for (u32 k = 0; k < 16; ++k) { float x; std::memcpy(&x, at.data() + 4 * k, 4); std::printf(" %.3f", double(x)); }
         std::printf("\n");
     }
 }
@@ -508,10 +530,10 @@ void PiecesControl(const dataset::Set& set, const dataset::Frame& f, const datas
         if (!k.valid()) continue;
         const BufferFact& b = whole.scene->buffers.at(k);
         const auto a = f.buffers.find({b.address, b.bytes}), c = g.buffers.find({b.address, b.bytes});
-        if (b.bytes < 9 * 48 || a == f.buffers.end() || c == g.buffers.end() || a->second.piece == c->second.piece) continue;
+        if (b.bytes < 9 * MatrixBytes || a == f.buffers.end() || c == g.buffers.end() || a->second.piece == c->second.piece) continue;
         const auto mixed = device.Draw(set, f, whole, *whole.scene, why, Change{std::pair{k, std::function<void(std::vector<u8>&)>{[&](std::vector<u8>& to) {
             const auto other = set.Bytes(c->second.piece);
-            std::memcpy(to.data() + 4 * 48, other.data() + 4 * 48, 5 * 48);
+            std::memcpy(to.data() + 4 * MatrixBytes, other.data() + 4 * MatrixBytes, 5 * MatrixBytes);
         }}}});
         const Pieces found = PiecesOf(set, f, g, whole, mixed, device), none = PiecesOf(set, f, g, whole, own, device);
         std::printf("%s, pieces 4 to 8 of %s as in frame %llu on purpose: %llu texels, then %llu with%s\n", At(f).c_str(), Hex(b.address).c_str(), static_cast<unsigned long long>(g.Number()), static_cast<unsigned long long>(found.before), static_cast<unsigned long long>(found.left), found.taken.c_str());
@@ -548,10 +570,10 @@ void Late(const dataset::Set& set, const dataset::Frame& f, const dataset::Frame
             const BufferFact& b = whole.scene->buffers.at(k);
             const auto a = f.buffers.find({b.address, b.bytes}), c = g.buffers.find({b.address, b.bytes});
             if (a == f.buffers.end() || c == g.buffers.end() || a->second.piece == c->second.piece) continue;
-            if (k == p.packed_matrices) for (std::size_t m = 0, all = b.bytes / 48; m < all; ++m) { // (one piece alone: a write that was only partly there)
+            if (k == p.packed_matrices) for (std::size_t m = 0, all = b.bytes / MatrixBytes; m < all; ++m) { // (one piece alone: a write that was only partly there)
                 say("  matrix " + std::to_string(m) + " of " + std::to_string(all) + " of " + Hex(r.facts.objects[whole.scene->ObjectOf(p.instance)].id), device.Draw(set, f, whole, *whole.scene, why, Change{std::pair{k, std::function<void(std::vector<u8>&)>{[&, m](std::vector<u8>& to) {
                     const auto other = set.Bytes(c->second.piece);
-                    std::memcpy(to.data() + m * 48, other.data() + m * 48, 48);
+                    std::memcpy(to.data() + m * MatrixBytes, other.data() + m * MatrixBytes, MatrixBytes);
                 }}}}));
             }
             say(std::string(what) + " of " + Hex(r.facts.objects[whole.scene->ObjectOf(p.instance)].id), device.Draw(set, f, whole, *whole.scene, why, Change{std::pair{k, std::function<void(std::vector<u8>&)>{[&](std::vector<u8>& to) { to = set.Bytes(c->second.piece); }}}}));
@@ -753,19 +775,19 @@ int main(int argc, char** argv) {
     if (history != 0 && object == 0) { History(set, history, 1920); return 0; }
     if (earlier) {
         if (object != 0) {
-            static constexpr std::array<std::array<u32, 2>, 3> seen{{{382, 518}, {382, 520}, {393, 517}}}; // (launches two1, two3, two4)
-            if (history != 0) { for (const u64 look : {1, 6, 9, 27, 33, 36}) for (const dataset::Frame& f : set.frames) if (f.Number() == *earlier) AloneAt(set, f, object, memory, device, history, look, seen); return 0; }
+            static constexpr std::array<std::array<u32, 2>, 4> seen{{{382, 518}, {382, 520}, {393, 517}, {392, 522}}}; // two1, two3, two4, rope1
+            if (history != 0) { for (const u64 look : {1, 6, 9, 27, 33, 36}) for (const dataset::Frame& f : set.frames) if (f.Number() == *earlier) AloneAt(set, f, object, memory, device, history, look, seen); return g_totals.Failed()!=0 || g_totals.n.empty(); }
             for (const dataset::Frame& f : set.frames) if (f.Number() == *earlier) Away(set, f, object, memory, device);
             return 0;
         }
-        static constexpr std::array<std::array<u32, 2>, 3> seen{{{382, 518}, {382, 520}, {393, 517}}}; // (launches two1, two3, two4)
+        static constexpr std::array<std::array<u32, 2>, 4> seen{{{382, 518}, {382, 520}, {393, 517}, {392, 522}}}; // two1, two3, two4, rope1
         for (const dataset::Frame& f : set.frames) if (f.Number() == *earlier) Earlier(set, f, memory, device, seen);
         return 0;
     }
     if (explain) {
         for (std::size_t i = 0; i + 1 < set.frames.size(); ++i) if (set.frames[i].Number() == *explain) PiecesControl(set, set.frames[i], set.frames[i + 1], memory, device);
         for (const dataset::Frame& f : set.frames) if (f.Number() == *explain) Explain(set, f, memory, device);
-        std::fflush(stdout), std::_Exit(0);
+        std::fflush(stdout), std::_Exit(g_totals.Failed() != 0);
     }
     Mirror kept;
     u64 in_kept = 0, not_drawn = 0, exact = 0, mixes = 0, another = 0, same_texels = 0, near_texels = 0;
@@ -903,6 +925,36 @@ int main(int argc, char** argv) {
                 if (is) said.kind = verdicts::Kind::Mix;
                 if (is) ++mixes, std::printf("%s: %llu texels are not the game's: its pass read a material while it was replaced, %llu of its later draws used the next frame's values. With just these drawn so: 0 differ\n", at.c_str(), static_cast<unsigned long long>(diff.differing), static_cast<unsigned long long>(m.late));
             }
+            // Build the published-material oracle from the original object's
+            // draw list, in its order. It never uses the live library's image.
+            // Unlike the native plan, exclude even those extra hidden sections
+            // that would be legal to draw. Require the exact timing proof above.
+            if (told.is_open() && connected::Directory() && std::getenv("TLG_PUBLISHED_REFERENCE")) {
+                Pass ordered = fresh.schedule->pass;
+                ordered.packets.clear();
+                bool valid = !lost && !matrices && !ranges && !extra && !game_draws.empty()
+                    && said.kind != verdicts::Kind::Unexplained && !f.line["game"]["unread"].get<u64>();
+                if (valid) for (const json& d : game_draws) {
+                    Packet p = *by_section.at({d[0],d[1]});
+                    const std::array<u32,16> words = d[8];
+                    for (int row=0; row<4; ++row) for (int col=0; col<4; ++col)
+                        std::memcpy(&p.clip_from_object[4*row+col], &words[4*col+row], 4);
+                    ordered.packets.push_back(p);
+                }
+                OfflineView oracle;
+                valid = valid && oracle.Finish(std::move(ordered), *fresh.scene).empty();
+                if (valid) {
+                    auto expected = device.Draw(set, f, oracle, *fresh.scene, why);
+                    valid = expected.size()==reference.size() &&
+                        !std::memcmp(expected.data(),picture.data(),expected.size()*sizeof(float));
+                    if (valid) {
+                        const u64 type=f.line.at("view_type");
+                        connected::Write(f.Number(),"published",type,expected);
+                        connected::Write(f.Number(),"original",type,bytes);
+                    }
+                }
+                g_totals.Check("recorded draw order with published values", valid, at+" invalid published reference "+why);
+            }
             if (told.is_open()) told << verdicts::Line(f.Number(), said) << std::endl;
         }
         if (object != 0) {
@@ -957,8 +1009,30 @@ int main(int argc, char** argv) {
                     const auto h = device.Draw(set, f, without, *without.scene, why);
                     if (h.empty() || h[k] == front) continue;
                     if (layer == 0) std::printf("  its absence changes %llu texels\n", static_cast<unsigned long long>(CompareDepth(h, picture, N, 1.f).differing));
-                    std::printf("  layer %u: depth %.6f, object %s model %s path %u group %s flags %x sections %zu cutout %d skinned %d may_skip %d component %d, box %.2f %.2f %.2f .. %.2f %.2f %.2f, behind it %.6f, vertices %s\n", layer, double(front), Hex(o.id).c_str(), Hex(o.model).c_str(), o.path, Hex(o.group).c_str(), o.flags,
+                    std::printf("  layer %u: depth %.6f, object %s model %s path %u group %s flags %x sections %zu first_packet_cutout %d first_packet_skinned %d may_skip %d component %d, box %.2f %.2f %.2f .. %.2f %.2f %.2f, behind it %.6f, vertices %s\n", layer, double(front), Hex(o.id).c_str(), Hex(o.model).c_str(), o.path, Hex(o.group).c_str(), o.flags,
                                 o.sections.size(), int(p.alpha_texture.valid()), int(p.posed), int(o.may_skip), int(o.component), double(o.box[0]), double(o.box[1]), double(o.box[2]), double(o.box[4]), double(o.box[5]), double(o.box[6]), double(h[k]), Hex(v.models.contains(o.model) ? v.models.at(o.model).vertices.address : 0).c_str());
+                    // The first packet is not necessarily the section
+                    // covering this texel. Keep the other sections in place.
+                    if (layer == 0) {
+                        const Pass& all = now.schedule->pass;
+                        bool located = false;
+                        for (std::size_t j=0; j<all.packets.size(); ++j) {
+                            const auto& q = all.packets[j];
+                            if (q.instance != p.instance) continue;
+                            Pass reduced = all;
+                            reduced.packets.erase(reduced.packets.begin()+j);
+                            OfflineView trial;
+                            if (!trial.Finish(std::move(reduced), *now.scene).empty()) continue;
+                            const auto image = device.Draw(set, f, trial, *now.scene, why);
+                            if (image.empty() || image[k] == front) continue;
+                            located = true;
+                            std::printf("  contributing packet %zu section %u first %u count %u cutout %d posed %d material %s without %.9f changed %llu\n",
+                                j, q.section, q.first_index, q.index_count, int(q.alpha_texture.valid()), int(q.posed),
+                                Hex(o.sections.at(q.section).material).c_str(), double(image[k]),
+                                static_cast<unsigned long long>(CompareDepth(image, picture, N, 1.f).differing));
+                        }
+                        if (!located) std::puts("  no individual packet identified");
+                    }
                     front = h[k], less = std::move(one), found = true;
                     break;
                 }

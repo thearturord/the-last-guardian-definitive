@@ -109,8 +109,19 @@ int main(int argc, char** argv) {
                         round("loaded", false);
                         for (u32 n = 0; n < 2; ++n) {
                             const auto mine = picture(lights[n].dsv);
-                            const auto d = mine.empty() ? render::DepthDiff{.differing = ~0ull} : render::CompareDepth(mine, reference(n), N, 1.f);
-                            wrong[n] = std::max<u64>(wrong[n], d.differing);
+                            const auto theirs = reference(n);
+                            if (mine.empty() || mine.size()!=theirs.size()) { wrong[n]=~0ull; continue; }
+                            const auto d = render::CompareDepth(mine, theirs, N, 1.f);
+                            if (d.differing) {
+                                // A mixed material version can also occur on the first frame.
+                                // Apply the exact same independent verdict to each recovery draw.
+                                const auto word=told[n].find(f.Number());
+                                const auto why=verdicts::Wrong(d.differing,verdicts::Print(mine),verdicts::Print(theirs),
+                                    word==told[n].end()?nullptr:&word->second);
+                                std::printf("loaded +%u light %u raw %llu: %s\n", i,n,
+                                    static_cast<unsigned long long>(d.differing),why.empty()?"exact replay mix":why.c_str());
+                                if (!why.empty()) wrong[n]=std::max<u64>(wrong[n],d.differing);
+                            }
                             if (const char* at_texel = std::getenv("TEXEL"); at_texel != nullptr && !mine.empty()) { u32 x = 0, y = 0; std::sscanf(at_texel, "%u,%u", &x, &y); std::printf("  loaded +%u, light %u, texel %u,%u: ours %.6f, the game's %.6f, %llu texels differ\n", i, n, x, y, double(mine[y * N + x]), double(reference(n)[y * N + x]), static_cast<unsigned long long>(d.differing)); }
                         }
                     }

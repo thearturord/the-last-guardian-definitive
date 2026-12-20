@@ -38,6 +38,7 @@
 #include "native/native_linux.h" // Linux side of the Windows calls (empty on Windows)
 #include "native/shadps4/core/guest_heap.h"
 #include "native/native_primitive.h"
+#include "shadow_live/serial.h"
 #include "native/native_log.h"
 #include "native/native_config.h"
 #include "common/logging/log.h"
@@ -53,6 +54,7 @@
 #include "native/native_image_desc.h"
 #include "native/native_view_table.h"
 #include "native/native_draw.h"
+#include "native/native_light_publish.h"
 #include "native/native_hook_diff.h"
 #include "native/native_flight.h"
 #include "native/native_invariant.h"
@@ -95,6 +97,7 @@
 #include "native/native_vkb_work_census.h"
 #include "native/native_vkb_side_census.h"
 #include "native/native_vkb_objects.h"
+#include "native/lighting_live/camera_depth.h"
 #include "native/native_vkb_aa.h"
 #include "native/native_zpass_gen.h"
 #include "native/native_draw.h"
@@ -7780,6 +7783,10 @@ u64 PS4_SYSV_ABI RingDiscover(u64 allocator, u64 a1, u64 a2, u64 a3, u64 a4, u64
 }
 
 u64 PS4_SYSV_ABI TagIndexed(u64 ctx, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 ret) {
+    if (leadingDraw && leadingDraw(ctx,a1,a2,a3,ret)) [[unlikely]] return 1ull<<63;
+    if (auto* capture=ShadowOwn::serialBindings) [[unlikely]]
+        capture->push_back({Rd<u64>(ctx,0x288),Rd<u64>(ctx,0x290),Rd<u64>(ctx,0x310),
+                            static_cast<u32>(a1),static_cast<u32>(a2)});
     if (NativePassLoops::engine_recording) { // A5b verify: the engine's draw
         if (NativePassLoops::EngineDraw(ctx, 0, a1 & 0xffffffffu, a2 & 0xffffffffu, a3 & 0xffffffffu)) {
             return 1ull << 63;
@@ -9383,7 +9390,7 @@ u64 PS4_SYSV_ABI SkinWrites(u64 ring, u64 scene, u64 flag, u64 a3, u64 a4, u64 a
         static const u64 loop_entry = Core::GuestHooks::OriginalEntry("SkinWrites");
         if (work && loop_entry != 0) {
             const SkinRename renamed = SkinRingRename(ring, scene);
-            if (!(NativeZPassGen::SkinEnabled() && NativeZPassGen::HandleSkin(ring, scene, flag, loop_entry))) {
+            if (!(NativeZPassGen::SkinEnabled() && NativeZPassGen::HandleSkin(ring, scene, flag, loop_entry, renamed.block ? renamed.bytes : 0))) {
                 reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64)>(loop_entry)(ring, scene, flag);
             }
             SkinRingRestore(renamed);
@@ -11179,6 +11186,18 @@ u64 PS4_SYSV_ABI TagMap(u64 ctx, u64 resource, u64 subresource, u64 type, u64 a4
     return value;
 }
 
+void DepthCopyExit(u64 ctx,u64 destination,u64 source) {
+    Wr<u64>(ctx, 0x20f8, 0);
+    Wr<u64>(ctx, 0x2478, 0);
+    Wr<u64>(ctx, 0x43f8, 0);
+    Wr<u32>(ctx, 0x278, 0x8000);
+    Wr<u32>(destination, 0x144, Rd<u32>(source, 0x144));
+    Wr<u32>(destination, 0x158, Rd<u32>(source, 0x158));
+    Wr<u8>(destination, 0x15c, Rd<u8>(source, 0x15c));
+    Wr<u32>(destination, 0x178, Rd<u32>(source, 0x178));
+    Wr<u32>(destination, 0x17c, Rd<u32>(source, 0x17c));
+}
+
 /// JsDeviceContext::ExCsDepthCopy(context, destination, source): the depth surface and its HTILE surface copied as raw
 /// dwords with the device's copy shader, two dispatches (the buffer copy of CsCopyBufferDwords), with event and scratch
 /// label fences in between. With execution: two copy records, the fields the function sets at its end, nothing else.
@@ -11193,15 +11212,7 @@ u64 PS4_SYSV_ABI TagExCsDepthCopy(u64 ctx, u64 destination, u64 source, u64 a3, 
         Core::Vkb::WorkCensus::Note("depth_copy", ret); // D2 census (debug)
         const Core::Vkb::QueueScope queue_scope{Core::Vkb::GraphicsQueue}; // issue 74: the device context's work
         Core::Vkb::CopyTextureAll(Rd<u64>(destination, 0x10), Rd<u64>(source, 0x10));
-        Wr<u64>(ctx, 0x20f8, 0);
-        Wr<u64>(ctx, 0x2478, 0);
-        Wr<u64>(ctx, 0x43f8, 0);
-        Wr<u32>(ctx, 0x278, 0x8000);
-        Wr<u32>(destination, 0x144, Rd<u32>(source, 0x144));
-        Wr<u32>(destination, 0x158, Rd<u32>(source, 0x158));
-        Wr<u8>(destination, 0x15c, Rd<u8>(source, 0x15c));
-        Wr<u32>(destination, 0x178, Rd<u32>(source, 0x178));
-        Wr<u32>(destination, 0x17c, Rd<u32>(source, 0x17c));
+        DepthCopyExit(ctx,destination,source);
         return 1;
     }
     const std::array<u64, 2> surfaces{0x30, 0x48};
@@ -14222,6 +14233,18 @@ void PrepareBuffer(u64 begin, u64 end, u32 depth) {
 }
 } // namespace
 
+// S6 may bypass the guest API only after proving this exact, single transfer.
+// Keep the original hook's exit writes and graphics release scope.
+bool CameraDepth(u64 ctx,u64 destination,u64 source,LightingOwn::DepthCopy& proof,LightingOwn::DepthCount& count) {
+    if (!ctx || !IsHeapPointer(destination) || !IsHeapPointer(source) || ((source|destination)&7) ||
+        destination==source || (Rd<u8>(ctx,0x13009)&1) || !Vkb::On()) return false;
+    const Core::Vkb::QueueScope lane{Core::Vkb::GraphicsQueue};
+    if (!Core::Vkb::CopyCameraDepth(Rd<u64>(destination,0x10),Rd<u64>(source,0x10),proof,count)) return false;
+    Core::Vkb::WorkCensus::Note("depth_copy",0);
+    DepthCopyExit(ctx,destination,source);
+    return true;
+}
+
 void PrepareSubmittedBuffer(const u32* dcb, u32 dwords) {
     if (dcb == nullptr) {
         return;
@@ -15605,6 +15628,23 @@ u64 NextSeq() {
 } // namespace Core::NativeDraw
 
 namespace Core::NativeDraw {
+u64 DetachLightMap(u64 resource, u64 pointer, u64 bytes) {
+    static const bool enabled = [] {
+        const auto* e=std::getenv("TLG_LIGHT_PUBLISH");
+        return e && e[0]=='1';
+    }();
+    if (!enabled || !resource || !pointer || t_dyn_map.resource!=resource ||
+        t_dyn_map.memory!=pointer || t_dyn_map.bytes!=bytes) return 0;
+    t_dyn_map={};
+    ::tlg_ptrtrace_pending_caller=0;
+    return pointer;
+}
+void FinishLightMap(u64 memory, u64 bytes) {
+    if (!memory) return;
+    Core::Vkb::DynamicCheck(memory,bytes,true);
+    Core::Vkb::PublishLightMap(memory,bytes);
+}
+
 bool GraphicsLabelFence(u64 address) {
     if (!Core::Vkb::On()) {
         return false;

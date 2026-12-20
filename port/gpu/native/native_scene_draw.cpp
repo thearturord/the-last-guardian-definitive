@@ -27,10 +27,16 @@
 #include "native/native_guest.h"
 #include "native/native_shadow_census.h"
 #include "native/shadow_live/capture.h"
+#include "native/shadow_live/sun.h"
+#include "native/shadow_live/reader.h"
+#include "native/native_draw.h"
+#include "native/frame_passes/sun_casters.h"
 #include "native/geometry_live/capture.h"
 #include "native/geometry_live/own.h"
+#include "native/frame_passes/particle_live.h"
 #include "native/shadow_live/live.h"
 #include "native/shadow_live/own.h"
+#include "native/frame_passes/shadow_extent.h"
 #include "native/native_hooks.h"
 #include "native/native_scene_draw.h"
 #include "native/vkb_core/vkb_reflex.h"
@@ -214,9 +220,73 @@ M4 Inverse4(const M4& e) {
     r.m[3][3] = inv * (((t450 * a[2]) + (t441 * c[2])) - (t445 * b[2]));
     return r;
 }
+// A split is prepared on the scene thread under the scene lock. Keep
+// the original nomination, cache decisions, bounds refresh and BatchCall
+// side effects. An unsupported or differently ordered list stays external.
+int SunMode() {
+    static const int mode=[] {
+        const auto* v=std::getenv("TLG_M4_SUN_CASTERS");
+        return !v?0:!std::strcmp(v,"1")?2:!std::strcmp(v,"check")?1:0;
+    }();
+    return mode;
+}
+std::optional<frame_passes::SunList> SunPlan(u64 scene,u64 node,u32 layer,u32 mask) {
+    struct Read {
+        u64 scene,node;
+        u32 layer;
+        u32 category{~0u};
+        shadow::live::ViewFacts facts;
+        std::vector<u64> original;
+        bool active{},ready{};
+    } r{scene,node,layer};
+    const bool read=NativeDraw::GuardedCall([](void* ptr) {
+        auto& r=*static_cast<Read*>(ptr);
+        if(r.layer>3 || R<u32>(r.node+0x6d0)!=3) return;
+        r.active=true;
+        r.category=R<u32>(Global(0x025de0c0));
+        if(r.category || R<u32>(r.scene+0x90)>65536 || R<u32>(r.node+0x1b8)>65536 ||
+           R<u32>(r.node+0x190)>256) return;
+        // No spotlight object at +198 is required for a directional split.
+        r.facts.eye=R<std::array<float,3>>(r.node+0x150);
+        r.facts.clip_from_world=R<std::array<float,16>>(r.node+0x10);
+        r.facts.occluders=ShadowLive::ReadOccluders(r.node);
+        ShadowLive::ReadHeads(r.scene,[&](u32 n){r.facts.objects.resize(n);},
+            [&](u32 i)->shadow::live::ObjectFact& {return r.facts.objects[i];});
+        r.ready=true;
+    },&r);
+    if(!read || !r.ready) {
+        if(!read || r.active) std::fprintf(stderr,"S1-plan layer=%u refused=reader category=%u\n",layer,r.category);
+        return {};
+    }
+    auto result=frame_passes::PlanSun(std::move(r.facts),r.category);
+    if(!result) {
+        std::fprintf(stderr,"S1-plan layer=%u refused=inputs\n",layer);
+        return {};
+    }
+    if(!NativeDraw::GuardedCall([](void* ptr) {
+        auto& current=*static_cast<Read*>(ptr);
+        current.original=ShadowLive::ReadEngineSelection(current.node);
+    },&r)) return {};
+    const bool raw=result->Matches(r.original);
+    const bool match=raw || (result->ApplyTies(r.original) && result->Matches(r.original));
+    bool same=match;
+    if(!match) {
+        std::vector<u64> actual;
+        for(auto c:result->ordered) actual.push_back(c.object);
+        std::ranges::sort(actual);
+        std::ranges::sort(r.original);
+        same=actual==r.original;
+    }
+    const bool take=match && SunMode()==2;
+    std::fprintf(stderr,"S1-plan layer=%u original=%zu selected=%zu set=%u ordered=%u own=%u extra=%u details=%u sources=%u once=%u mask=%u raw=%u\n",
+        layer,r.original.size(),result->ordered.size(),unsigned(same),unsigned(match),unsigned(take),
+        result->excluded,result->details,result->sources,result->forceOnce,mask,unsigned(raw));
+    if(!take) return {};
+    return result;
+}
 /// One cascade-split record (main view node `n`, 0x50..0xd0 two matrices): view = node matrix A (0x50) times B (0x90) into + 0x40, the
 /// camera position from A's last row, default matrices, the slot under the parent record (+ 0x7a8, count + 0xa49).
-void SplitView(u64 fd, u64 n, u32 flags, u32 mask) {
+void SplitView(u64 fd, u64 n, u32 flags, u32 mask, u64 scene) {
     const u64 cur = R<u64>(fd + 0x31e20);
     W<u64>(fd + 0x31e28, cur);
     const u32 idx = R<u32>(fd + 0x29dd0);
@@ -244,7 +314,14 @@ void SplitView(u64 fd, u64 n, u32 flags, u32 mask) {
     W<u64>(fd + 0x31e20, rec);
     const u64 list = R<u64>(n + 0x1b0);
     const u32 count = R<u32>(n + 0x1b8);
-    for (u32 i = 0; i < count; ++i) {
+    const auto plan=SunMode()?SunPlan(scene,n,R<u32>(rec+0x794),mask):std::nullopt;
+    if(Core::ShadowLive::CompareSun()) {
+        const bool eligible=!Core::ShadowLive::SunZ() || (plan && mask==2);
+        Core::ShadowLive::PublishSun(scene,eligible?n:0,rec,R<u32>(rec+0x794));
+    }
+    if(plan) {
+        for(const auto& item:plan->ordered) BatchCall(fd,0,item.object,mask,0.f);
+    } else for (u32 i = 0; i < count; ++i) {
         BatchCall(fd, 0, R<u64>(list + 16ull * i), mask, 0.f);
     }
     W<u64>(fd + 0x31e20, R<u64>(fd + 0x31e28));
@@ -440,7 +517,7 @@ void MainView(u64 fd, u64 scene, u64 p, u64 main) {
             if (u64 n = R<u64>(p + 0x328); n != 0) {
                 const u32 flags = (R<u32>(sh2 + 0x238) & 0x400) * 8 + 0xc;
                 for (; n != 0; n = R<u64>(n)) {
-                    SplitView(fd, n, flags, mask);
+                    SplitView(fd, n, flags, mask, scene);
                 }
             }
         }
@@ -524,6 +601,8 @@ void MainView(u64 fd, u64 scene, u64 p, u64 main) {
             }
         }
         part(Core::GeometryOwn::Part::OtherLists);
+        if (p == main && Core::NativeZPassGen::Particles() != Core::NativeZPassGen::ParticleMode::Off) [[unlikely]]
+            Core::NativeZPassGen::PublishParticles(scene, p, R<u64>(fd + 0x31e20));
         if (R<u32>(scene + 0x290) != 0) {
             W<u64>(R<u64>(fd + 0x31e20) + 0x458, R<u64>(R<u64>(scene + 0x288)));
         }
@@ -3528,13 +3607,19 @@ void SceneSnapshot(u64 scene, u64 fd) {
         if (own_place) [[unlikely]] { // (exp-shadow-scene: a view ours draws is prepared only as far as other passes need it)
             OwnLight& own = own_lights[light];
             auto t0 = std::chrono::steady_clock::now();
-            own_taken = Core::ShadowOwn::Take(scene, p, R<u64>(fd + 0x31e20), own.rest);
+            // The late DSV check cannot rebuild skipped batches. Hold the
+            // complete game list whenever this scene requests another size.
+            const auto extent=R<u32>(R<u64>(R<u64>(R<u64>(Global(App))+0x48)+0x130)+0x44);
+            own_taken = frame_passes::shadow_extent::CanShorten(extent) &&
+                        Core::ShadowOwn::Take(scene, p, R<u64>(fd + 0x31e20), own.rest);
             if (own_taken) { // (published first: a frame that cannot be is prepared whole)
                 const auto t1 = std::chrono::steady_clock::now();
                 own_taken = Core::ShadowOwn::Publish(scene, p, R<u64>(fd + 0x31e20), true);
                 t0 += std::chrono::steady_clock::now() - t1; // (it has its own meter)
             }
             if (own_taken) {
+                if (frame_passes::shadow_extent::Exercise() && light<2)
+                    ++frame_passes::shadow_extent::shortened[light];
                 own.view = p, own.record = R<u64>(fd + 0x31e20);
                 for (const u64 obj : own.rest) {
                     BatchCall(fd, 0, obj, 0, 0.f);

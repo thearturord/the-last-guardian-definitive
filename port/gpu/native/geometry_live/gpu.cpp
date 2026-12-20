@@ -25,7 +25,7 @@ const char* Gpu::AddProgram(u32 number, const ProgramCode& c) {
         const auto add = [&](u32 n, vk::DescriptorType type) { for (u32 i = 0; i < n; ++i) slots.push_back({static_cast<u32>(slots.size()), type, 1, flag}); };
         add(c.buffers[stage], vk::DescriptorType::eStorageBuffer), add(c.images[stage], vk::DescriptorType::eSampledImage), add(c.samplers[stage], vk::DescriptorType::eSampler);
     }
-    const auto set = device_.createDescriptorSetLayout({.flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR, .bindingCount = static_cast<u32>(slots.size()), .pBindings = slots.data()});
+    const auto set = device_.createDescriptorSetLayout({.flags = (c.sorted_colour || c.leading_colour) ? vk::DescriptorSetLayoutCreateFlags{} : vk::DescriptorSetLayoutCreateFlags{vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR}, .bindingCount = static_cast<u32>(slots.size()), .pBindings = slots.data()});
     if (set.result != vk::Result::eSuccess) return "a descriptor set layout";
     m.set = set.value;
     const vk::PushConstantRange push{.stageFlags = Stages, .size = sizeof(Push)};
@@ -41,7 +41,19 @@ const char* Gpu::AddProgram(u32 number, const ProgramCode& c) {
         made[i] = device_.createShaderModule(modules[i]).value;
         stages[i] = {.pNext = subgroup64_ ? &wide : nullptr, .stage = i == 0 ? vk::ShaderStageFlagBits::eVertex : vk::ShaderStageFlagBits::eFragment, .module = made[i], .pName = "main"};
     }
-    const vk::PipelineVertexInputStateCreateInfo vertex{};
+    // 69e47a1d uses one interleaved model stream. All other supported
+    // forward programs pull their attributes through storage buffers.
+    const vk::VertexInputBindingDescription binding{0,32,vk::VertexInputRate::eVertex};
+    const vk::VertexInputAttributeDescription attrs[]{
+        {0,0,vk::Format(106),0},{1,0,vk::Format(38),12},
+        {2,0,vk::Format(38),20},{3,0,vk::Format(103),24}};
+    vk::PipelineVertexInputStateCreateInfo vertex{};
+    if(c.packed_vertices) {
+        vertex.vertexBindingDescriptionCount=1;
+        vertex.pVertexBindingDescriptions=&binding;
+        vertex.vertexAttributeDescriptionCount=4;
+        vertex.pVertexAttributeDescriptions=attrs;
+    }
     const vk::PipelineInputAssemblyStateCreateInfo assembly{.topology = vk::PrimitiveTopology::eTriangleList};
     const vk::PipelineViewportDepthClipControlCreateInfoEXT control{.negativeOneToOne = c.negative_one_to_one};
     const vk::PipelineViewportStateCreateInfo viewport{.pNext = &control};
@@ -51,7 +63,13 @@ const char* Gpu::AddProgram(u32 number, const ProgramCode& c) {
     const vk::PipelineMultisampleStateCreateInfo samples{.rasterizationSamples = vk::SampleCountFlagBits::e1};
     const vk::PipelineDepthStencilStateCreateInfo depth{};
     using W = vk::ColorComponentFlagBits;
-    const std::vector<vk::PipelineColorBlendAttachmentState> blend(c.colour_formats.size(), {.colorWriteMask = W::eR | W::eG | W::eB | W::eA});
+    std::vector<vk::PipelineColorBlendAttachmentState> blend(c.colour_formats.size(), {.colorWriteMask = W::eR | W::eG | W::eB | W::eA});
+    if (c.sorted_colour && blend.size()==6) {
+        blend[0].blendEnable=true;
+        blend[0].srcColorBlendFactor=vk::BlendFactor::eSrcAlpha;
+        blend[0].dstColorBlendFactor=vk::BlendFactor::eOneMinusSrcAlpha;
+        blend[0].srcAlphaBlendFactor=vk::BlendFactor::eOne;
+    }
     const vk::PipelineColorBlendStateCreateInfo colour{.attachmentCount = static_cast<u32>(blend.size()), .pAttachments = blend.data()};
     using D = vk::DynamicState;
     const std::array dynamic{D::eViewportWithCount, D::eScissorWithCount, D::eDepthTestEnable, D::eDepthWriteEnable, D::eDepthCompareOp, D::eStencilTestEnable, D::eStencilReference, D::eStencilCompareMask, D::eStencilWriteMask, D::eStencilOp, D::eCullMode, D::eFrontFace};

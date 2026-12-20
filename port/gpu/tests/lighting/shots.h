@@ -39,14 +39,14 @@ struct Shot {
         return cull != nullptr && std::stoull(cull->program, nullptr, 16) == p.hash ? cull : nullptr;
     }
 };
-inline std::vector<Shot> Read(const Set& set, replay::Mapped& m) {
+inline std::vector<Shot> Read(const Set& set, replay::Mapped& m, bool reserved=false) {
     std::map<u64, const dataset::Frame*> at;
     for (const auto& f : set.passes) if (f.line["pass"] == "gbuffer") at[Set::Order(f.line, "memory_pass")] = &f;
     std::vector<replay::Range> ranges;
     for (const auto& r : set.about["base"]["ranges"]) ranges.push_back({r[0], r[1]});
     std::vector<Shot> out;
     const auto put = [&](const std::vector<replay::Run>& runs) { if (const auto w = m.Put(runs, set.pieces); !w.empty()) std::printf("FAIL memory: %s\n", w.c_str()), std::exit(1); };
-    if (const auto w = m.Reserve(ranges); !w.empty()) std::printf("FAIL memory: %s\n", w.c_str()), std::exit(1);
+    if (!reserved) if (const auto w = m.Reserve(ranges); !w.empty()) std::printf("FAIL memory: %s\n", w.c_str()), std::exit(1);
     put(set.Runs(set.about["base"]["runs"]));
     Core::NativeGuest::g_image_base = set.about["image_base"];
     for (const auto& [order, runs] : set.memory) {

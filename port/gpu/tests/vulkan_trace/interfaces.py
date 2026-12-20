@@ -13,6 +13,7 @@ def inspect(trace, states, modules):
     rows = list(map(json.loads, trace.open()))
     rows.pop()
     draws, mask = set(), set()
+    observed = []
     windows = 0
     for i,(_,_,_,op,b) in enumerate(rows):
         if op != 'DispatchIndirect' or b['offset'] != 12:
@@ -24,8 +25,11 @@ def inspect(trace, states, modules):
         if len(seq)<4:
             raise ValueError('incomplete mask')
         mask.update(seq[:4])
-        draws.update(seq)
+        early = next(j for j in range(start-1,i-600,-1) if rows[j][3]=='CopyImage')
+        observed.extend(x[4] for x in rows[early+1:i] if x[3].startswith('Draw'))
+        draws.update(d['pipeline'] for d in observed)
         windows+=1
+    owners = {}
     shaders = {}
     seen=set()
     for line in states.open():
@@ -38,6 +42,7 @@ def inspect(trace, states, modules):
             seen.add(pipeline)
             for s in p['pStages']:
                 shader=s['module']
+                owners.setdefault(shader,set()).add(pipeline)
                 shaders[shader]=shaders.get(shader,False) or pipeline in mask
     if seen!=draws or windows!=12 or not shaders:
         raise ValueError('unknown pipeline or missing sample')
@@ -69,7 +74,14 @@ def inspect(trace, states, modules):
             clips+=1
     print('PASS',windows,'windows,',len(draws),'pipelines,',len(shaders),
           'graphics modules restricted to set 0,',clips,'unused mask clip declarations')
-    if indexed:
+    selected = [d for d in observed if 'selected' in d]
+    expected = set().union(*(owners[k] for k in indexed))
+    if selected:
+        for d in observed:
+            if ('selected' in d)!=(d['pipeline'] in expected) or d['sets']:
+                raise ValueError(('row coverage',d['pipeline']))
+        print('PASS selected rows for',len(selected),'indexed draws,',len(indexed),'indexed modules')
+    elif indexed:
         print('OPEN indirect table selections in set 0 of intervening modules',sorted(indexed))
 
 

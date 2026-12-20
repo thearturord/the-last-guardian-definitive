@@ -95,6 +95,46 @@ void BrokenBoundsAreRefused() {
     w.Make(b), w.Seal();
     CHECK(!ok(Select(w.frame, Eye(), 0)));
 }
+void SortedDepth() {
+    World w;
+    auto material=[&](u32 key,u32 flags) {
+        auto s=w.Surface(2,flags);
+        s.sort_key=key;
+        s.sub=1;
+        return w.Make(s);
+    };
+    const auto late=material(~0u-2,2), first=material(0,0), never=material(1,0x200);
+    ModelRec mixed;
+    mixed.vertices=w.vertices;
+    mixed.indices=w.indices;
+    mixed.sections={{0,3,never,0,1},{3,6,late,0,1},{9,3,first,0,1}};
+    const auto a=w.Make(w.Body(4,w.Make(mixed)));
+    const auto b=w.Make(w.Body(5,w.Model(first)));
+    const auto c=w.Make(w.Body(6,w.Model(first)));
+    w.Make(w.Body(7,w.Model(w.early)));
+    w.Make(w.Body(8));
+    w.Seal();
+    const auto camera=Eye();
+    auto selection=Select(w.frame,camera,0);
+    CHECK(ok(selection));
+    auto plan=[&] { return ForwardDepth(w.frame,camera,std::get<Selection>(selection),w.programs,w.targets); };
+    auto p=plan();
+    CHECK(ok(p));
+    if (!ok(p)) return;
+    auto& pass=std::get<Pass>(p);
+    CHECK(!pass.Coloured() && pass.depth==w.targets.depth);
+    CHECK(pass.packets.size()==4);
+    if (pass.packets.size()!=4) return;
+    const auto& d=pass.packets;
+    CHECK(d[0].instance==c && d[1].instance==b);
+    CHECK(d[2].instance==a && d[2].first_index==9 && d[3].instance==a && d[3].first_index==3);
+    CHECK(d[2].raster.cull==Cull::Back && d[3].raster.cull==Cull::None);
+    CHECK(d[0].raster.stencil_write==32 && d[0].raster.stencil_reference==32);
+    w.programs[1].instanced=true;
+    CHECK(!ok(plan()));
+    w.programs.clear();
+    CHECK(!ok(plan()));
+}
 void Routes() {
     SurfaceRec s;
     const auto of = [&](u32 code, u32 sub, u32 flags) { s.code = code, s.sub = sub, s.flags = flags; return LayerOf(s); };
@@ -210,7 +250,7 @@ void Records() { // compiled, recorded in spans in any order, committed once
 } // namespace
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    Selects(), BrokenBoundsAreRefused(), Routes(), Plans(), Clusters(), Refuses(), Constants(), Records();
+    Selects(), BrokenBoundsAreRefused(), SortedDepth(), Routes(), Plans(), Clusters(), Refuses(), Constants(), Records();
     std::printf("%s geometry scene: %d checks, %d failed\n", g_failed == 0 ? "PASS" : "FAIL", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

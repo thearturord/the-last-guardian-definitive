@@ -22,6 +22,8 @@ public:
     [[nodiscard]] bool Resolves(const Mask& plan, const MaskBindings& b, std::string& why) const;
     /// The pass, whole; its barriers are recorded already. Outside a rendering
     void Encode(vk::CommandBuffer cb, const Mask& plan, const MaskBindings& b) const;
+    // Replay a prefix from the clear. Zero draws leaves the cleared mask.
+    void Prefix(vk::CommandBuffer cb,const Mask& plan,const MaskBindings& b,u32 draws) const;
 
 private:
     vk::Device device_;

@@ -2,11 +2,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "native/native_coord.h"
+#include "native/native_m5_inputs.h"
 #include "native/vkb_core/vkb_device.h"
 #include "native/native_a18_phantom.h"
 #include "render_core/content.h"
 #include "native/native_vkb_objects.h"
+#include "native/lighting_live/camera_depth.h"
+#include "native/native_vkb_pins.h"
+#include "native/native_light_publish.h"
+#include "scene_replay/upload_versions.h"
+#include "render_core/device_pins.h"
 #include "native/native_content.h"
+#include "frame_passes/initial.h"
 #include "native/native_vkb_indexed.h"
 #include "native/native_gpu_read_trap.h"
 #include "native/native_desc.h"
@@ -307,12 +314,20 @@ std::unordered_map<u64, u64> devbuf_hash; ///< api-contract.md Y7 census: device
 std::unordered_map<u64, std::string> devbuf_desc; ///< api-contract.md Y7 census: device buffer start -> its engine description (under `mutex`)
 std::unordered_map<u64, u64> device_buffer_start; ///< engine id -> start address
 std::deque<Doomed> doomed;
+render::DevicePins borrowed;
+bool Kept(const Doomed& d) {
+    using T = render::DevicePins::Type;
+    return (d.view && borrowed.Busy({T::View, reinterpret_cast<u64>(static_cast<VkImageView>(d.view))})) ||
+           (d.image && borrowed.Busy({T::Image, reinterpret_cast<u64>(static_cast<VkImage>(d.image))})) ||
+           (d.buffer && borrowed.Busy({T::Buffer, reinterpret_cast<u64>(d.buffer)}));
+}
 std::unique_ptr<VkbVulkan::HostImport> host_import;
 bool device_ready = false;
 const VkbVulkan::Instance* instance = nullptr;
 
 std::atomic<u64> c_images_created{0}, c_images_failed{0}, c_images_unmapped_format{0}, c_images_destroyed{0}, c_image_bytes{0}, c_image_ns{0};
 std::atomic<u64> c_views_created{0}, c_views_failed{0}, c_views_clamped{0}, c_views_no_image{0}, c_views_destroyed{0}, c_views_buffer{0};
+std::atomic<u64> c_initial_issued{}, c_initial_bytes{}, c_initial_unstable{}, c_initial_excluded{};
 std::atomic<u64> c_dev_buffers{0}, c_dev_failed{0}, c_dev_bytes{0}, c_dev_destroyed{0}, c_dev_no_initial{0}, c_dev_replaced{0}, c_find_straddle{0}, c_find_none{0};
 std::map<std::string, u64> refused_pairs; ///< (mutex) our view's type, the type a module wanted
 std::atomic<u64> c_other_views{0}, c_other_view_refused{0}, c_tex_copies{0}, c_tex_copy_no_image{0}, c_tex_copy_mismatch{0};
@@ -699,7 +714,12 @@ void DestroyDue(u32 now, bool all) {
         std::scoped_lock lock{mutex};
         // V4g: an object goes once the GPU has done the graphics submit after its delete (the last one that may use it); the submits are counted where the engine makes them,
         // our recording thread may still be one behind
+        // Keep the existing completion check and FIFO destruction order. A
+        // borrowed view must retire before its parent. Pins cover any extra
+        // delay between a graph plan and the game's eventual submission.
+        if (!borrowed.Empty()) borrowed.Sweep();
         while (!doomed.empty() && (all || (doomed.front().due_submit <= now && GraphicsSubmitDone(doomed.front().due_submit - 2)))) {
+            if (!borrowed.Empty() && Kept(doomed.front())) break;
             due.push_back(doomed.front());
             doomed.pop_front();
         }
@@ -1827,23 +1847,31 @@ nlohmann::json Report() {
             {"runs_per_job", c_runs.load() / j}, {"compare_us_per_job", c_compare_ns.load() / j / 1000.0}};
 }
 } // namespace Changed
-void DynamicUnmapped(u64 memory, u64 bytes) {
+static void CpuWritten(u64 address, u64 size, bool freeze);
+static void Unmapped(u64 memory, u64 bytes, bool freeze) {
     const Rewrite rewrite{memory, bytes};
     c_dyn_unmaps.fetch_add(1, std::memory_order_relaxed);
     c_dyn_unmap_mb.fetch_add(bytes, std::memory_order_relaxed);
     PageCensus(memory, bytes);
-    if (Changed::Unmapped(memory, bytes)) {
-        return;
-    }
+    // A changed-page job reads the source later, after the producer
+    // may have reused it. Keep normal maps of these sizes out of the
+    // same page cache while publication is enabled, too. Otherwise the
+    // cache may compare against a version preceding a frozen update.
+    static const bool light_publish = [] {
+        const auto* e = std::getenv("TLG_LIGHT_PUBLISH");
+        return e && e[0] == '1';
+    }();
+    const bool direct = freeze || (light_publish && (bytes == 16384 || bytes == 94208));
+    if (!direct && Changed::Unmapped(memory, bytes)) return;
 #ifdef _WIN32
-    if (Dirty::Unmapped(memory, bytes)) {
-        return;
-    }
+    if (!direct && Dirty::Unmapped(memory, bytes)) return;
 #endif
     t_cpu_write_kind = 0;
-    BufferCpuWritten(memory, bytes);
+    CpuWritten(memory, bytes, freeze);
     t_cpu_write_kind = 2;
 }
+void DynamicUnmapped(u64 memory, u64 bytes) { Unmapped(memory,bytes,false); }
+void PublishLightMap(u64 memory, u64 bytes) { Unmapped(memory,bytes,true); }
 void SetCpuWriteKind(u32 kind) {
     t_cpu_write_kind = kind;
 }
@@ -1937,6 +1965,33 @@ void BufferCreated(const Object& buffer) {
         }
         const u64 bytes = buffer.bytes;
         Stream::NoteBytes(Stream::Work::UploadInitial, bytes);
+        // Startup uploads may be queued past the first change of the CPU
+        // allocation. Keep the stream position and destination hazard.
+        static const bool freeze = [] { const auto* e = std::getenv("TLG_M4_FREEZE_INITIAL"); return e && *e == '1'; }();
+        if (freeze && GraphicsSubmits() < 2) {
+            const auto* src = w.buffer && !phantom && !GpuReadTrap::On()
+                ? InPlaceBytes(reinterpret_cast<u64>(static_cast<VkBuffer>(w.buffer)), w.offset, bytes) : nullptr;
+            const frame_passes::Initial init{bytes, buffer.usage, buffer.cpu_access, buffer.misc,
+                                             src && src == reinterpret_cast<const u8*>(buffer.address)};
+            auto data = init.capture([src](void* dest, u64 n) { return NativeContent::CopyGuarded(src, dest, n); });
+            static const bool audit = [] { const auto* e = std::getenv("TLG_COORD_LATE_AUDIT"); return e && *e == '1'; }();
+            if (audit)
+                std::fprintf(stderr, "m4-initial address=%llx bytes=%llu offset=%llu usage=%u cpu=%x misc=%x eligible=%d frozen=%d\n",
+                             (unsigned long long)buffer.address, (unsigned long long)bytes, (unsigned long long)w.offset,
+                             unsigned(buffer.usage), unsigned(buffer.cpu_access), unsigned(buffer.misc), init.eligible(), !data.empty());
+            if (!data.empty()) {
+                Stream::DeferDeclared(Stream::Work::UploadInitial,
+                    Stream::DeclareIf({Stream::BufferUse(vk::Buffer{handle}, 0, bytes, true)}),
+                    [data=std::move(data), handle, bytes](vk::CommandBuffer cmd) {
+                        Stream::Hazard(cmd,{Stream::BufferUse(vk::Buffer{handle}, 0, bytes, true)});
+                        cmd.updateBuffer(vk::Buffer{handle}, 0, bytes, data.data());
+                        c_initial_issued.fetch_add(1, std::memory_order_relaxed);
+                        c_initial_bytes.fetch_add(bytes, std::memory_order_relaxed);
+                    });
+                return;
+            }
+            (init.eligible() ? c_initial_unstable : c_initial_excluded).fetch_add(1, std::memory_order_relaxed);
+        }
         Stream::DeferDeclared(Stream::Work::UploadInitial,
                               w.buffer ? Stream::DeclareIf({Stream::BufferUse(w.buffer, w.offset, bytes, false), Stream::BufferUse(vk::Buffer{handle}, 0, bytes, true)})
                                        : Stream::DeclareIf({Stream::BufferUse(vk::Buffer{handle}, 0, bytes, true)}),
@@ -3475,7 +3530,7 @@ void CopyTextureAll(u64 destination_id, u64 source_id) {
 namespace {
 u32 TexelBytes(vk::Format f); // defined further down
 }
-bool CopyTexture(u64 destination_id, u32 destination_sub, u64 source_id, u32 source_sub) {
+static bool CopyOne(u64 destination_id, u32 destination_sub, u64 source_id, u32 source_sub, LightingOwn::DepthCopy* proof, LightingOwn::DepthCount* count) {
     if (!On() || !device_ready) {
         return false;
     }
@@ -3489,6 +3544,24 @@ bool CopyTexture(u64 destination_id, u32 destination_sub, u64 source_id, u32 sou
     }
     Image& to = d->second;
     Image& from = s->second;
+    std::shared_ptr<const void> hold;
+    if (proof) {
+        const auto eligible=[](const Image& img) {
+            return !img.deleted && img.image && img.is_depth && img.type==vk::ImageType::e2D &&
+                   img.format==vk::Format::eD32SfloatS8Uint && img.samples==1 && img.mips==1 &&
+                   img.layers==1 && img.width==320 && img.height==180 && img.depth==1;
+        };
+        if (!eligible(to) || !eligible(from) || from.image==to.image || !to.content || to.content!=rewrite.stamp) return false;
+        using Type=render::DevicePins::Type;
+        const auto handle=[](const Image& i){return reinterpret_cast<u64>(static_cast<VkImage>(i.image));};
+        hold=borrowed.Pin({{Type::Image,handle(from)},{Type::Image,handle(to)}});
+        if (!hold) return false;
+        proof->source=source_id;
+        proof->destination=destination_id;
+        proof->srcImage=handle(from);
+        proof->dstImage=handle(to);
+        proof->version=to.content;
+    }
     const u32 to_mip = destination_sub % std::max(to.mips, 1u), to_layer = destination_sub / std::max(to.mips, 1u);
     const u32 from_mip = source_sub % std::max(from.mips, 1u), from_layer = source_sub / std::max(from.mips, 1u);
     const auto extent = [](const Image& img, u32 mip) {
@@ -3525,20 +3598,39 @@ bool CopyTexture(u64 destination_id, u32 destination_sub, u64 source_id, u32 sou
         }
         SetPackKey(to, from_mip == 0 && from_layer == 0 ? from.pack_key : 0); // texture packs: the same rule
     }
+    const auto src=from.image, dst=to.image;
+    const auto sf=from.format, df=to.format;
     lock.unlock(); // (no job is made under this module's lock: the recording thread's tick takes it)
     if (ContractCensusOn()) {
         std::scoped_lock census_lock{contract_mutex};
         contract_copy_destinations.insert(destination_id);
-        ++contract_counts[fmt::format("W texture copy {} -> {}", vk::to_string(from.format), vk::to_string(to.format))];
+        ++contract_counts[fmt::format("W texture copy {} -> {}", vk::to_string(sf), vk::to_string(df))];
     }
-    Stream::NoteBytes(Stream::Work::Copy, static_cast<u64>(region.extent.width) * region.extent.height * region.extent.depth * TexelBytes(to.format));
-    Stream::DeferDeclared(Stream::Work::Copy, Stream::DeclareIf({Stream::ImageUse(from.image, false), Stream::ImageUse(to.image, true)}),
-                          [src = from.image, dst = to.image, region](vk::CommandBuffer cmd) {
-        Stream::Hazard(cmd, {Stream::ImageUse(src, false), Stream::ImageUse(dst, true)});
-        cmd.copyImage(src, vk::ImageLayout::eGeneral, dst, vk::ImageLayout::eGeneral, region);
-    });
+    Stream::NoteBytes(Stream::Work::Copy, static_cast<u64>(region.extent.width) * region.extent.height * region.extent.depth * TexelBytes(df));
+    auto record=[src,dst,region](vk::CommandBuffer cmd) {
+        Stream::Hazard(cmd,{Stream::ImageUse(src,false),Stream::ImageUse(dst,true)});
+        cmd.copyImage(src,vk::ImageLayout::eGeneral,dst,vk::ImageLayout::eGeneral,region);
+    };
+    auto uses=Stream::DeclareIf({Stream::ImageUse(src,false),Stream::ImageUse(dst,true)});
+    if (proof) {
+        Stream::DeferDeclared(Stream::Work::Copy,std::move(uses),[record,count,hold=std::move(hold)](vk::CommandBuffer cb) {
+            Stream::KeepForCommand(hold);
+            record(cb);
+            ++count->recorded;
+            Stream::WhenValue([count](u64 value){count->last=value; ++count->submitted;});
+        });
+    } else Stream::DeferDeclared(Stream::Work::Copy,std::move(uses),std::move(record));
     c_tex_copies.fetch_add(1, std::memory_order_relaxed);
     return true;
+}
+
+bool CopyTexture(u64 destination_id,u32 destination_sub,u64 source_id,u32 source_sub) {
+    return CopyOne(destination_id,destination_sub,source_id,source_sub,nullptr,nullptr);
+}
+bool CopyCameraDepth(u64 dst,u64 src,LightingOwn::DepthCopy& proof,LightingOwn::DepthCount& count) {
+    if (!src || !dst || src==dst || !proof.publication || !proof.camera || proof.version) return false;
+    TrackContents();
+    return CopyOne(dst,0,src,0,&proof,&count);
 }
 
 namespace {
@@ -3672,6 +3764,41 @@ void PeekTexture(u64 view_id, ContentFacts& out) { // (mutex held)
     }
 }
 } // namespace
+std::shared_ptr<const void> PinDeviceObjects(std::span<const DeviceBorrow> batch) {
+    if (!device_ready || batch.empty() || !track_contents.load(std::memory_order_relaxed)) return {};
+    using T = render::DevicePins::Type;
+    render::DevicePins::List pins;
+    pins.reserve(2 * batch.size());
+    std::scoped_lock lock{mutex};
+    for (const auto& b : batch) {
+        const auto& a = b.ask;
+        const auto& expected = b.expected;
+        if (!expected.there || !expected.id || !expected.handle) return {};
+        ContentFacts now{};
+        if (a.view) {
+            if (!b.view || a.size || a.address) return {};
+            const auto v = views.find(a.view);
+            if (v == views.end()) return {};
+            const auto img = images.find(v->second.texture_id);
+            if (img == images.end() || img->second.deleted) return {};
+            const View& view = v->second;
+            if (b.view != view.view &&
+                std::find(view.other.begin(),view.other.end(),b.view)==view.other.end() &&
+                std::none_of(view.formatted.begin(),view.formatted.end(),[&](const auto& x){return x.second == b.view;}))
+                return {};
+            PeekTexture(a.view, now);
+            pins.push_back({T::View, reinterpret_cast<u64>(static_cast<VkImageView>(b.view))});
+            pins.push_back({T::Image, now.handle});
+        } else {
+            if (b.view || !a.size || !a.address || a.address > ~u64{} - a.size ||
+                !PeekBuffer(a.address,a.size,now)) return {};
+            pins.push_back({T::Buffer,now.handle});
+        }
+        if (!now.there || now.id != expected.id || now.handle != expected.handle || now.offset != expected.offset ||
+            now.stamp != expected.stamp || now.watchable != expected.watchable) return {};
+    }
+    return borrowed.Pin(std::move(pins));
+}
 void PeekContents(std::span<const ContentAsk> asks, std::span<ContentFacts> out) {
     if (!device_ready) {
         std::fill(out.begin(), out.end(), ContentFacts{});
@@ -3828,7 +3955,34 @@ bool BufferHasDeviceCopy(u64 address, u64 size) {
     const Watched* w = WatchedAt(address, size);
     return w != nullptr && w->state == Watched::State::Device;
 }
-void BufferCpuWritten(u64 address, u64 size) {
+// Full, CPU-authored updates only. Host ownership ends at publication.
+// The inline command makes a second copy, so no host pointer is retained.
+struct M5Upload final : Stream::Job {
+    render::publication::Frozen data;
+    Stream::Use dst;
+    u64 address,id;
+    u32 kind;
+    M5Upload(std::span<const u8> bytes, vk::Buffer buffer, u64 guest, u64 generation, u32 source)
+        :data(bytes),dst(Stream::BufferUse(buffer,0,bytes.size(),true)),
+         address(guest),id(generation),kind(source) {
+        work=Stream::Work::UploadCpuWritten;
+        declared=std::make_unique<std::vector<Stream::Use>>(1,dst);
+    }
+    void Prepare() override {
+        if (CoordTrace::Inputs::Watching(coord_id)) {
+            CoordTrace::Ev(CoordTrace::UploadSource,coord_id,address,id,kind);
+            CoordTrace::Ev(CoordTrace::UploadFrozen,coord_id,dst.handle,data.bytes.size(),data.Tag());
+        }
+    }
+    void Run(vk::CommandBuffer cb) override {
+        Stream::Hazard(cb,{dst},Stream::Agent::Transfer);
+        cb.updateBuffer(vk::Buffer{reinterpret_cast<VkBuffer>(dst.handle)},0,data.bytes.size(),data.bytes.data());
+        if (CoordTrace::Inputs::Watching(coord_id))
+            CoordTrace::Ev(CoordTrace::UploadInline,coord_id,dst.handle,data.bytes.size(),data.Tag());
+    }
+};
+void BufferCpuWritten(u64 address, u64 size) { CpuWritten(address,size,false); }
+static void CpuWritten(u64 address, u64 size, bool freeze) {
     R3dTrace("UpdateSubresource", address, size);
     if (!On() || !device_ready || size == 0) {
         return;
@@ -3891,6 +4045,7 @@ void BufferCpuWritten(u64 address, u64 size) {
     }
     VkBuffer device_buffer{};
     u64 offset = 0;
+    DeviceBuffer target{};
     {
         std::scoped_lock lock{mutex};
         u64 start = 0;
@@ -3900,10 +4055,15 @@ void BufferCpuWritten(u64 address, u64 size) {
             return;
         }
         device_buffer = d->buffer, offset = address - start;
+        target=*d;
         devbuf_hash.erase(start); // Y7 census: an announced write
     }
-    const BufferWindow w = SourceWindow(address, size);
-    if (!w.buffer) {
+    // DetachLightMap verified the in-place CPU mapping and FinishLightMap
+    // runs before returning it to the producer. No imported Vulkan window
+    // is required to copy these bytes into the inline command payload.
+    const bool snapshot = freeze && !(offset & 3) && (size == 16384 || size == 94208);
+    const BufferWindow w = snapshot ? BufferWindow{} : SourceWindow(address, size);
+    if (!snapshot && !w.buffer) {
         c_copy_unresolved.fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -3914,15 +4074,57 @@ void BufferCpuWritten(u64 address, u64 size) {
     }
     census_at_end.copied = true;
     Stream::NoteBytes(Stream::Work::UploadCpuWritten, size);
-    Stream::DeferDeclared(Stream::Work::UploadCpuWritten,
-                          Stream::DeclareIf({Stream::BufferUse(w.buffer, w.offset, size, false), Stream::BufferUse(vk::Buffer{device_buffer}, offset, size, true)}),
-                          [w, device_buffer, offset, size](vk::CommandBuffer cmd) {
-        if (Stream::HoistCopy(w.buffer, w.offset, vk::Buffer{device_buffer}, offset, size)) {
+    const bool observe = replay::uploads::Enabled() && (size==16384 || size==94208);
+    const auto src = reinterpret_cast<u64>(static_cast<VkBuffer>(w.buffer));
+    const auto* host = snapshot ? reinterpret_cast<const u8*>(address) :
+                       observe ? InPlaceBytes(src,w.offset,size) : nullptr;
+    if (render::publication::Candidate(size) && CoordTrace::Boundaries()) {
+        const auto* mapped=InPlaceBytes(src,w.offset,size);
+        // SourceWindow resolves the guest address through the backing
+        // window. Its host alias need not have the same virtual address.
+        const bool same=mapped!=nullptr;
+        const bool gpu=target.gpu_writes || target.draws_write;
+        if (CoordTrace::Armed())
+            CoordTrace::Ev(CoordTrace::UploadCandidate,0,address,t_cpu_write_kind,
+                           (u64{gpu}<<2)|(u64{same}<<1)|(target.end==address+size && !offset));
+        if (render::publication::Eligible(size,target.end-address,offset,target.id,gpu,t_cpu_write_kind,same)) {
+            Stream::Enqueue(std::make_unique<M5Upload>(std::span<const u8>{mapped,size},
+                vk::Buffer{device_buffer},address,target.id,t_cpu_write_kind));
+            c_cpu_writes.fetch_add(1,std::memory_order_relaxed);
+            c_cpu_write_bytes.fetch_add(size,std::memory_order_relaxed);
             return;
         }
-        Stream::Hazard(cmd, {Stream::BufferUse(w.buffer, w.offset, size, false), Stream::BufferUse(vk::Buffer{device_buffer}, offset, size, true)});
-        cmd.copyBuffer(w.buffer, vk::Buffer{device_buffer}, vk::BufferCopy{w.offset, offset, size});
-    });
+    }
+    auto sample = observe ? replay::uploads::Publish(address,host,size) : replay::uploads::Sample{};
+    if (snapshot) {
+        // Copy now, before the next scene can edit the mapped allocation.
+        // Vulkan copies updateBuffer data into the command buffer at record.
+        std::vector<u8> bytes(host,host+size);
+        sample.frozen=true;
+        Stream::DeferDeclared(Stream::Work::UploadCpuWritten,
+            Stream::DeclareIf({Stream::BufferUse(vk::Buffer{device_buffer}, offset, size, true)}),
+            [bytes=std::move(bytes), device_buffer, offset, size, sample](vk::CommandBuffer cmd) {
+                if (sample.serial)
+                    replay::uploads::Record({reinterpret_cast<u64>(device_buffer),offset,size},sample,bytes.data());
+                Stream::Hazard(cmd,{Stream::BufferUse(vk::Buffer{device_buffer}, offset, size, true)});
+                for (u64 at=0; at<size; at+=65536)
+                    cmd.updateBuffer(vk::Buffer{device_buffer}, offset+at, std::min<u64>(65536,size-at),bytes.data()+at);
+            });
+    } else {
+        const auto copy = [w, device_buffer, offset, size](vk::CommandBuffer cmd) {
+            if (Stream::HoistCopy(w.buffer, w.offset, vk::Buffer{device_buffer}, offset, size)) return;
+            Stream::Hazard(cmd, {Stream::BufferUse(w.buffer, w.offset, size, false), Stream::BufferUse(vk::Buffer{device_buffer}, offset, size, true)});
+            cmd.copyBuffer(w.buffer, vk::Buffer{device_buffer}, vk::BufferCopy{w.offset, offset, size});
+        };
+        auto uses = Stream::DeclareIf({Stream::BufferUse(w.buffer, w.offset, size, false), Stream::BufferUse(vk::Buffer{device_buffer}, offset, size, true)});
+        if (sample.serial) {
+            Stream::DeferDeclared(Stream::Work::UploadCpuWritten, std::move(uses),
+                [copy, device_buffer, offset, size, sample, host](vk::CommandBuffer cmd) {
+                    replay::uploads::Record({reinterpret_cast<u64>(device_buffer),offset,size},sample,host);
+                    copy(cmd);
+                });
+        } else Stream::DeferDeclared(Stream::Work::UploadCpuWritten, std::move(uses), copy);
+    }
     c_cpu_writes.fetch_add(1, std::memory_order_relaxed);
     c_cpu_write_bytes.fetch_add(size, std::memory_order_relaxed);
 }
@@ -4638,18 +4840,65 @@ vk::Sampler SamplerForLookup(u64 object, u64 id, u64 key, bool compare, s32 bias
 }
 
 std::atomic<u64> g_display_texture{0}; ///< note 44: the engine texture id of the last image handed to the presenter
+namespace {
+struct PendingConversion {
+    u64 id{};
+    vk::Image image{};
+    std::shared_ptr<const void> pin;
+};
+PendingConversion conversion;
+std::atomic<u64> offered{}, unavailable{}, replaced{}, missedFlip{}, acquired{};
+std::array<std::atomic<u64>,4> consumed{};
+bool DisplayAudit() {
+    static const bool on=[] {
+        const auto* s=std::getenv("TLG_M4_PRESENT_LIFETIME");
+        return s && s[0]=='1' && !s[1];
+    }();
+    return on;
+}
+}
+void DisplayDone(DisplayReceipt receipt) {
+    ++consumed[static_cast<unsigned>(receipt)];
+}
+void PublishConversion(u64 targetView) {
+    if(!DisplayAudit())return;
+    std::scoped_lock lock{mutex};
+    ++offered;
+    if(conversion.pin) {
+        ++replaced;
+        conversion={};
+    }
+    const auto v=views.find(targetView);
+    if(v!=views.end()) {
+        const auto it=images.find(v->second.texture_id);
+        if(it!=images.end() && it->second.image && !it->second.deleted && !it->second.is_depth) {
+            const auto image=it->second.image;
+            const auto handle=reinterpret_cast<u64>(static_cast<VkImage>(image));
+            auto pin=borrowed.Pin({{render::DevicePins::Type::Image,handle}});
+            if(pin) {
+                conversion={it->first,image,std::move(pin)};
+                return;
+            }
+        }
+    }
+    ++unavailable;
+}
+
 bool DisplayImageAt(u64 address, DisplayImage& out) {
     if (!On() || !device_ready) {
         return false;
     }
     std::scoped_lock lock{mutex};
+    auto receipt=std::exchange(conversion,{});
     const auto at = image_at_address.find(address);
     if (at == image_at_address.end()) {
+        if(receipt.pin) ++missedFlip;
         c_display_missed.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
     const auto i = images.find(at->second);
     if (i == images.end() || i->second.is_depth) {
+        if(receipt.pin) ++missedFlip;
         c_display_missed.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
@@ -4659,7 +4908,13 @@ bool DisplayImageAt(u64 address, DisplayImage& out) {
         img.layout = vk::ImageLayout::eGeneral;
         Core::Vkb::Coord::NoteImageLayout(reinterpret_cast<u64>(static_cast<VkImage>(img.image)), static_cast<u32>(img.layout)); // C6 D10
     }
-    out = {img.image, img.format, img.width, img.height, img.mutable_format};
+    out = {img.image, img.format, img.width, img.height, {}, img.mutable_format};
+    if(receipt.pin) {
+        if(receipt.id==at->second && receipt.image==img.image && !img.deleted) {
+            ++acquired;
+            out.conversion=std::move(receipt.pin);
+        } else ++missedFlip;
+    }
     g_display_width.store(img.width, std::memory_order_relaxed), g_display_height.store(img.height, std::memory_order_relaxed);
     g_display_texture.store(at->second, std::memory_order_relaxed);
     c_display_found.fetch_add(1, std::memory_order_relaxed);
@@ -4782,7 +5037,32 @@ bool SamplerInfoOf(vk::Sampler sampler, vk::SamplerCreateInfo& out) {
     return true;
 }
 
-bool ClearColor(u64 view_id, const float* color) {
+// Caller holds the deletion lock. Defer the guest call unchanged on any
+// unsupported shape or missing registration. Only the image is used by a clear.
+static std::shared_ptr<const void> PinCameraClear(const Image& img,const View& view) {
+    const auto& r=view.range;
+    if (!img.image || img.deleted || img.type!=vk::ImageType::e2D || img.samples!=1 ||
+        img.width!=320 || img.height!=180 || img.depth!=1 || img.mips!=1 || img.layers!=1 ||
+        !view.view || r.baseMipLevel || r.baseArrayLayer || r.layerCount!=1 || r.levelCount!=1 ||
+        (img.is_depth && img.format!=vk::Format::eD32SfloatS8Uint)) return {};
+    return borrowed.Pin({{render::DevicePins::Type::Image,reinterpret_cast<u64>(static_cast<VkImage>(img.image))}});
+}
+template<class F>
+static void EnqueueClear(vk::Image image,LightingOwn::DepthCount* count,std::shared_ptr<const void> hold,F record) {
+    auto uses=Stream::DeclareIf({Stream::ImageUse(image,true)});
+    if (!count) {
+        Stream::DeferDeclared(Stream::Work::Clear,std::move(uses),std::move(record));
+        return;
+    }
+    Stream::DeferDeclared(Stream::Work::Clear,std::move(uses),[count,hold=std::move(hold),record](vk::CommandBuffer cb) {
+        Stream::KeepForCommand(hold);
+        record(cb);
+        ++count->recorded;
+        Stream::WhenValue([count](u64 value){count->last=value; ++count->submitted;});
+    });
+}
+
+static bool ClearColorImpl(u64 view_id, const float* color,LightingOwn::DepthCount* camera) {
     if (!On() || !device_ready) {
         return false;
     }
@@ -4793,6 +5073,8 @@ bool ClearColor(u64 view_id, const float* color) {
         c_clear_no_view.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
+    std::shared_ptr<const void> hold;
+    if (camera && !(hold=PinCameraClear(i->second,v->second))) return false;
     vk::ClearColorValue value{};
     std::memcpy(value.float32.data(), color, 4 * sizeof(float));
     vk::ImageSubresourceRange range = v->second.range;
@@ -4805,7 +5087,7 @@ bool ClearColor(u64 view_id, const float* color) {
     }
     lock.unlock();
     const RewriteTexture rewrite{cleared_id};
-    Stream::DeferDeclared(Stream::Work::Clear, Stream::DeclareIf({Stream::ImageUse(clear_image, true)}), [image = clear_image, value, range](vk::CommandBuffer cmd) {
+    EnqueueClear(clear_image,camera,std::move(hold),[image = clear_image, value, range](vk::CommandBuffer cmd) {
         Stream::Hazard(cmd, {Stream::ImageUse(image, true)});
         cmd.clearColorImage(image, vk::ImageLayout::eGeneral, value, range);
     });
@@ -4813,7 +5095,7 @@ bool ClearColor(u64 view_id, const float* color) {
     return true;
 }
 
-bool ClearDepthStencil(u64 view_id, u32 flags, float depth, u32 stencil) {
+static bool ClearDepthStencilImpl(u64 view_id, u32 flags, float depth, u32 stencil,LightingOwn::DepthCount* camera, const u32* sunLayer=nullptr) {
     if (!On() || !device_ready || (flags & 3) == 0) {
         return false;
     }
@@ -4843,14 +5125,41 @@ bool ClearDepthStencil(u64 view_id, u32 flags, float depth, u32 stencil) {
     if (!range.aspectMask) {
         return false;
     }
+    std::shared_ptr<const void> hold;
+    if (sunLayer) {
+        const auto& img=i->second;
+        if(!camera || !img.image || img.deleted || img.type!=vk::ImageType::e2D || img.samples!=1 ||
+           img.width!=2048 || img.height!=2048 || img.depth!=1 || img.mips!=1 || img.layers!=4 ||
+           img.format!=vk::Format::eD32Sfloat || !v->second.view ||
+           *sunLayer>=4 || range.baseArrayLayer!=*sunLayer || range.layerCount!=1 ||
+           range.baseMipLevel || range.levelCount!=1 || flags!=1) return false;
+        hold=borrowed.Pin({{render::DevicePins::Type::Image,reinterpret_cast<u64>(static_cast<VkImage>(img.image))}});
+        if(!hold) return false;
+    } else if (camera && !(hold=PinCameraClear(i->second,v->second))) return false;
     const vk::Image clear_image = i->second.image;
     lock.unlock();
-    Stream::DeferDeclared(Stream::Work::Clear, Stream::DeclareIf({Stream::ImageUse(clear_image, true)}), [image = clear_image, depth, stencil, range](vk::CommandBuffer cmd) {
+    EnqueueClear(clear_image,camera,std::move(hold),[image = clear_image, depth, stencil, range](vk::CommandBuffer cmd) {
         Stream::Hazard(cmd, {Stream::ImageUse(image, true)});
         cmd.clearDepthStencilImage(image, vk::ImageLayout::eGeneral, vk::ClearDepthStencilValue{depth, stencil}, range);
     });
     c_clears_depth.fetch_add(1, std::memory_order_relaxed);
     return true;
+}
+
+bool ClearColor(u64 view_id, const float* color) {
+    return ClearColorImpl(view_id,color,nullptr);
+}
+bool ClearDepthStencil(u64 view_id, u32 flags, float depth, u32 stencil) {
+    return ClearDepthStencilImpl(view_id,flags,depth,stencil,nullptr);
+}
+bool ClearSunLayer(u64 id,u32 layer,float depth,LightingOwn::DepthCount& count) {
+    if(!SkipEnginePs4() || (depth!=0.f && depth!=1.f)) return false;
+    const QueueScope scope{GraphicsQueue};
+    return ClearDepthStencilImpl(id,1,depth,0,&count,&layer);
+}
+bool ClearCamera(u64 viewId,bool depth,LightingOwn::DepthCount& count) {
+    constexpr float zero[4]{};
+    return depth ? ClearDepthStencilImpl(viewId,3,1.0f,0x80,&count) : ClearColorImpl(viewId,zero,&count);
 }
 
 std::atomic<u64> c_tex_map_copies{0}, c_tex_map_bytes{0}, c_tex_map_no_image{0}, c_tex_map_bad_layout{0}, c_tex_map_bad_pitch{0}, c_tex_map_size_mismatch{0}, c_tex_map_into_gpu_written{0},
@@ -6069,12 +6378,18 @@ nlohmann::json ObjectsReport() {
                           {"a18_no_guest", A18::Report()},
                           {"device_buffers", {{"made", c_dev_buffers.load()}, {"failed", c_dev_failed.load()}, {"mb_live", c_dev_bytes.load() >> 20},
                                               {"destroyed", c_dev_destroyed.load()}, {"replaced_at_same_memory", c_dev_replaced.load()},
+                                              {"initial_frozen", c_initial_issued.load()}, {"initial_bytes", c_initial_bytes.load()},
+                                              {"initial_unstable", c_initial_unstable.load()}, {"initial_excluded", c_initial_excluded.load()},
                                               {"no_initial_data", c_dev_no_initial.load()}, {"cpu_writes_copied", c_cpu_writes.load()},
                                               {"cpu_write_kb", c_cpu_write_bytes.load() >> 10}}},
                           {"other_view_types", {{"made", c_other_views.load()}, {"refused", c_other_view_refused.load()}, {"refused_pairs", refused}}},
                           {"cube_bindings_as_array", c_cube_as_array.load()},
                           {"xbox_pad", XboxPad::Report()},
                           {"texture_pack", TexturePack::Report()},
+                          {"conversion_lifetime", {{"enabled", DisplayAudit()}, {"published", offered.load()},
+                               {"unavailable", unavailable.load()}, {"replaced", replaced.load()}, {"wrong_buffer", missedFlip.load()},
+                               {"acquired", acquired.load()}, {"sample_completed", consumed[0].load()},
+                               {"frame_submitted", consumed[1].load()}, {"fence_completed", consumed[2].load()}, {"skipped", consumed[3].load()}}},
                           {"display", {{"presented_image_size", fmt::format("{}x{}", g_display_width.load(), g_display_height.load())},
                                        {"presented_from_our_image", c_display_found.load()}, {"no_image_at_the_display_buffer", c_display_missed.load()},
                                        {"never_drawn_into", c_display_not_general.load()}}},

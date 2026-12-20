@@ -55,6 +55,13 @@ MaterialRec Convert(const MaterialFact& m, const ViewFacts& v, Key texture) {
 }
 } // namespace
 
+AlphaTest BoundAlpha(const MaterialFact& material, const AlphaTest& published) {
+    ViewFacts v;
+    v.sampler = published.sampler;
+    v.second_reference = published.floor;
+    return Convert(material, v, {}).alpha_test;
+}
+
 namespace {
 template <class T>
 bool Bits(const T& a, const T& b) {

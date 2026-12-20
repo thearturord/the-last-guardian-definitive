@@ -8,6 +8,8 @@
 /// engine-to-Vulkan backend. Kept: the guarded hashes of guest memory the debug tools use (byte audit, UI trace, N0 census, resource audit).
 namespace Core::NativeContent {
 
+[[nodiscard]] bool CopyGuarded(const u8* source, void* dest, u64 size);
+
 /// The low 32 bits of XXH3 of `count` consecutive chunks of `chunk_bytes` bytes of guest memory from `address`, into `out`; false if the memory is not readable
 [[nodiscard]] bool HashChunksGuarded(u64 address, u64 count, u64 chunk_bytes, u32* out);
 /// XXH64 of `size` bytes of guest memory; false if the memory is not readable

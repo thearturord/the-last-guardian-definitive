@@ -20,6 +20,8 @@
 #include "shadow_live/gpu.h"
 #include "render_core/image_diff.h"
 #include "shadow_live/live.h"
+#include "shadow_live/sun.h"
+#include "shadow_live/depth_choice.h"
 #include "shadow_live/reader.h"
 #include "native/native_draw.h"
 #include "native/native_guest.h"
@@ -96,6 +98,10 @@ struct State {
     u64 after{}, every{}, cap{}, dumps{}, probes{};
     std::atomic<u64> light_views{0}, cull_calls{0}, number{0};
     std::atomic<bool> busy{false}; ///< a sampled view is on its way, from the cull to its report
+    std::map<u64,std::shared_ptr<Shot>> splits;
+    std::array<unsigned,4> sunSeen{},sunUsed{};
+    PassTimer sunTimer;
+    bool timerMade{};
     std::shared_ptr<Shot> culled;  ///< (m) taken at the cull, waiting for its batches
     u64 culled_view{};
     std::shared_ptr<Shot> batched; ///< (m) waiting for its spot pass
@@ -114,6 +120,7 @@ State& S() {
     static State* s = [] {
         auto* n = new State;
         if (const char* d = std::getenv("TLG_SHADOW_LIVE"); d != nullptr) n->folder = d;
+        if (CompareSun()) n->folder=std::getenv("TLG_M4_SUN_COMPARE");
         std::error_code ignored;
         std::filesystem::create_directories(n->folder, ignored);
         n->after = EnvU64("TLG_SHADOW_LIVE_AFTER", 150), n->every = std::max<u64>(EnvU64("TLG_SHADOW_LIVE_EVERY", 30), 1);
@@ -407,7 +414,113 @@ void Probes(Shot& shot, const Pass& pass, std::vector<Packet> packets, const Vie
     for (std::size_t i = 0; i < cutout.size(); i += 12) add({cutout.begin() + i, cutout.begin() + std::min(i + 12, cutout.size())}, {{"what", "cutouts"}, {"from", i}});
 }
 
-/// The whole comparison on the spot worker: plan, check against the game's draws, our units, the job. An answer: why not.
+// No references into the mutable pipeline vector on the resolver.
+struct SunAlternative final : VStream::DepthChoice {
+    CompareJob source;
+    u32 layer{};
+    std::vector<std::pair<PipelineKey,vk::Pipeline>> pipes;
+    Bindings bound;
+    PassTimer::Ticket time;
+    bool injected{};
+    bool Resolve() override {
+        auto& shot=*source.shot;
+        source.Prepare();
+        bound=BindingsOf(shot,S().gpu);
+        bound.pipeline=[this](const PipelineKey& k) {
+            for(const auto& [key,handle]:pipes)if(k==key)return handle;
+            return vk::Pipeline{};
+        };
+        std::string why;
+        if(!Resolves(*shot.drawings.front().schedule,bound,why) || injected) {
+            shot.report["event"]="fallback";
+            shot.report["why"]=why.empty()?"injected":why;
+            Write(shot.report);
+            return false;
+        }
+        time=S().sunTimer.Take(layer);
+        return true;
+    }
+    void Record(vk::CommandBuffer cb) override {
+        auto& shot=*source.shot;
+        auto& timer=S().sunTimer;
+        std::vector<VStream::Use> uses;
+        for(const auto& [k,x]:shot.buffers)uses.push_back(VStream::BufferUse(x.buffer,x.offset,x.bytes,false));
+        for(const auto& [k,x]:shot.images)uses.push_back(VStream::ImageUse(x.image,k==shot.scene.atlas));
+        VStream::BreakPass(cb);
+        (void)VStream::Hazard(cb,uses,VStream::Agent::Graphics);
+        timer.Start(cb,time);
+        const auto missing=Encode(cb,shot.drawings.front().commands,bound);
+        Vkb::Graphics::ForgetDrawState();
+        timer.Mark(cb,time,1);
+        timer.Finish(cb,time,2);
+        shot.report["event"]="record";
+        shot.report["missing"]=missing;
+        shot.report["ticket"]=time.number;
+        Write(shot.report);
+    }
+};
+std::string StageSunDraw(const std::shared_ptr<Shot>& shot,u64 dsv,u32 layer) {
+    auto& s=S();
+    Vkb::Attachment target;
+    if(!Vkb::AttachmentFor(dsv,vk::Format::eUndefined,{},target) || !target.view ||
+       target.image!=shot->slot.image)return "stale depth";
+    if(!s.timerMade){
+        const auto& d=Core::Vkb::Device::Instance();
+        if(auto why=s.sunTimer.Make(d.GetDevice(),d.GetAllocator(),d.GetPhysicalDevice().getProperties().limits.timestampPeriod))return why;
+        s.timerMade=true;
+    }
+    auto job=std::make_shared<SunAlternative>();
+    shot->images[shot->scene.atlas]={target.image,target.view,vk::ImageLayout::eGeneral};
+    shot->report["n"]=shot->number;
+    const auto& pass=shot->drawings.front().schedule->pass;
+    for(const auto& p:pass.packets){
+        const auto key=KeyOf(PipelineOf(pass,p));
+        if(!std::ranges::any_of(job->pipes,[&](const auto& pair){return pair.first==key;}))
+            job->pipes.emplace_back(key,s.gpu.Find(key));
+    }
+    job->layer=layer;
+    job->source.shot=shot;
+    job->injected=SunZ()==2 && (shot->number/2)%5==2;
+    if(const auto why=VStream::StageDepthChoice(target.view,job))return why;
+    return {};
+}
+std::string EnqueueCompare(const std::shared_ptr<Shot>& shot,u64 dsv_view,std::optional<u32> sun={}) {
+    State& s=S();
+    Scene& scene=shot->scene;
+    // the device side
+    if (!Core::Vkb::Device::Ready()) return "no device";
+    const VkbVulkan::Instance& device = Core::Vkb::Device::Instance();
+    if (const char* why = s.gpu.Make({device.GetDevice(), device.GetAllocator(), device.IsDepthClipEnableSupported(), SunZ()?0u:s.gpu_images})) return why;
+    if (!Core::Vkb::ViewImageFor(dsv_view, shot->slot)) return "the slot's depth view is not known";
+    const auto& slot = shot->slot;
+    if (slot.width != Size || slot.height != Size || slot.samples != 1 || (slot.format != vk::Format::eD32Sfloat && slot.format != vk::Format::eD32SfloatS8Uint)) return "the slot is not 2048 x 2048 D32";
+    if (sun && (slot.range.baseArrayLayer!=*sun || slot.range.layerCount!=1 ||
+                slot.range.baseMipLevel || slot.format!=vk::Format::eD32Sfloat))
+        return "wrong directional view";
+    shot->images[scene.atlas] = s.gpu.Target();
+    const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue};
+    for (const Drawing& d : shot->drawings) {
+        for (const Packet& p : d.schedule->pass.packets) {
+            s.gpu.MakePipeline(KeyOf(PipelineOf(d.schedule->pass, p)));
+            if (!p.alpha_texture.valid() || shot->images.contains(p.alpha_texture)) continue;
+            ImageBinding i{.layout = vk::ImageLayout::eGeneral};
+            if (!Core::Vkb::ViewForCompute(scene.textures.at(p.alpha_texture), vk::ImageViewType::e2D, vk::CommandBuffer{}, i.view, &i.image)) return "an alpha texture has no 2D view";
+            shot->images[p.alpha_texture] = i;
+        }
+    }
+    if(sun && SunZ())return StageSunDraw(shot,dsv_view,*sun);
+    auto job = std::make_unique<CompareJob>();
+    job->work = VStream::Work::Other, job->no_prerecord = true, job->shot = shot;
+    VStream::Enqueue(std::move(job));
+    {
+        const std::scoped_lock lock{s.m};
+        if (!s.thread) s.thread = true, std::thread(CompareMain).detach();
+        s.done.push_back(shot);
+    }
+    s.wake.notify_one();
+    return {};
+}
+
 std::string Compare(const std::shared_ptr<Shot>& shot, u32 view_type, u64 pass_block, u64 dsv_view, const std::array<u64, 16>& pass_samplers, const std::vector<EngineDraw>& draws) {
     State& s = S();
     ViewFacts& v = shot->facts;
@@ -700,34 +813,7 @@ std::string Compare(const std::shared_ptr<Shot>& shot, u32 view_type, u64 pass_b
         Probes(*shot, pass, std::vector<Packet>(drew), v, s.gpu_images);
     }
 
-    // the device side
-    if (!Core::Vkb::Device::Ready()) return "no device";
-    const VkbVulkan::Instance& device = Core::Vkb::Device::Instance();
-    if (const char* why = s.gpu.Make({device.GetDevice(), device.GetAllocator(), device.IsDepthClipEnableSupported(), s.gpu_images})) return why;
-    if (!Core::Vkb::ViewImageFor(dsv_view, shot->slot)) return "the slot's depth view is not known";
-    const auto& slot = shot->slot;
-    if (slot.width != Size || slot.height != Size || slot.samples != 1 || (slot.format != vk::Format::eD32Sfloat && slot.format != vk::Format::eD32SfloatS8Uint)) return "the slot is not 2048 x 2048 D32";
-    shot->images[scene.atlas] = s.gpu.Target();
-    const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue};
-    for (const Drawing& d : shot->drawings) {
-        for (const Packet& p : d.schedule->pass.packets) {
-            s.gpu.MakePipeline(KeyOf(PipelineOf(d.schedule->pass, p)));
-            if (!p.alpha_texture.valid() || shot->images.contains(p.alpha_texture)) continue;
-            ImageBinding i{.layout = vk::ImageLayout::eGeneral};
-            if (!Core::Vkb::ViewForCompute(scene.textures.at(p.alpha_texture), vk::ImageViewType::e2D, vk::CommandBuffer{}, i.view, &i.image)) return "an alpha texture has no 2D view";
-            shot->images[p.alpha_texture] = i;
-        }
-    }
-    auto job = std::make_unique<CompareJob>();
-    job->work = VStream::Work::Other, job->no_prerecord = true, job->shot = shot;
-    VStream::Enqueue(std::move(job));
-    {
-        const std::scoped_lock lock{s.m};
-        if (!s.thread) s.thread = true, std::thread(CompareMain).detach();
-        s.done.push_back(shot);
-    }
-    s.wake.notify_one();
-    return {};
+    return EnqueueCompare(shot,dsv_view);
 }
 } // namespace
 
@@ -737,6 +823,167 @@ bool On() {
         return d != nullptr && *d != 0;
     }();
     return on;
+}
+
+// This comparison has no dependency on the spot worker, the Z scanner,
+// or the list it generated. Only one private target is ever in flight.
+void PublishSun(u64 scene,u64 node,u64 frameView,u32 layer) {
+    if(!frameView || layer>=4) return;
+    auto& s=S();
+    {
+        const std::scoped_lock lock{s.m};
+        s.splits.erase(frameView); // a previous empty or cached view
+        // The cull clears this word and sets 3 only for a refreshed split.
+        if(!node || NativeGuest::R<u32>(node+0x6d0)!=3)return;
+        static const auto only=EnvU64("TLG_M4_SUN_LAYER",4);
+        if(only<4 && only!=layer)return;
+        const auto n=s.sunSeen[layer]++;
+        if(s.splits.size()>=16)return;
+        if(SunZ()) {
+            // Keep initial training, cached and partially populated work external.
+            if(n<2)return;
+        } else {
+            if(s.number.load()>=s.cap || s.busy.load())return;
+            // Near layers recur. Far layers can appear just once while loading.
+            if(layer<2 && ((n%8)!=0 || (only>=4 && s.sunUsed[layer]>=s.cap/2)))return;
+        }
+    }
+    auto shot=std::make_shared<Shot>();
+    auto& facts=shot->facts;
+    auto& report=shot->report;
+    report={{"layer",layer},{"frame_view",frameView}};
+    bool ready=false;
+    using NativeGuest::R;
+    if(!Guarded([&]{
+        if(R<u32>(node+0x6d0)!=3 || R<u32>(scene+0x90)>65536 || R<u32>(node+0x190)>256 ||
+           R<u32>(NativeGuest::Global(0x025de0c0))) return;
+        facts.eye=R<std::array<float,3>>(node+0x150);
+        facts.clip_from_world=R<std::array<float,16>>(node+0x10);
+        facts.occluders=ReadOccluders(node);
+        ReadHeads(scene,[&](u32 n){facts.objects.resize(n);},[&](u32 i)->ObjectFact&{return facts.objects[i];});
+        ready=true;
+    }) || !ready) {report["refused"]="scene read"; Write(report);return;}
+    std::erase_if(facts.objects,[](const auto& obj){return obj.flags&0x8000u;});
+    Scene heads;
+    if(auto bad=Import(facts,heads)){report["refused"]=Text(*bad);Write(report);return;}
+    auto sel=Select(heads.snap,RequestOf(facts,heads));
+    if(!ok(sel)){report["refused"]=Text(std::get<Refusal>(sel));Write(report);return;}
+    const auto& chosen=std::get<Selection>(sel).casters;
+    if(chosen.empty())return;
+    std::vector<ObjectFact> picked;
+    for(auto k:chosen){
+        const auto& obj=facts.objects.at(heads.ObjectOf(k));
+        if(obj.detail_lists || obj.source || obj.section_count>4096){
+            report["refused"]="unsupported section source";Write(report);return;
+        }
+        picked.push_back(obj);
+    }
+    facts.objects=std::move(picked);
+    u32 torn=0;
+    if(!Guarded([&]{
+        for(auto& obj:facts.objects)ReadSections(obj.id,obj);
+        torn=ReadAtBatches(frameView,facts);
+    }) || torn){report["refused"]="material or batch read";Write(report);return;}
+    // SplitView clears +0x290, the directional pass consumes list zero.
+    if(facts.list_owner){report["refused"]="owner changed";Write(report);return;}
+    facts.list_owner=2;
+    report["casters"]=facts.objects.size();
+    const std::scoped_lock lock{s.m};
+    s.splits[frameView]=std::move(shot);
+}
+
+bool StageSun(u64 view,u32 layer) {
+    auto& s=S();
+    {
+        const std::scoped_lock lock{s.m};
+        const auto it=s.splits.find(view);
+        if(it==s.splits.end() || it->second->report["layer"]!=layer)return false;
+    }
+    Vkb::Graphics::FlushBatch();
+    return VStream::StageBegin();
+}
+
+void PollSun() {
+    auto& s=S();
+    if(s.timerMade)s.sunTimer.Poll([](u32 layer,std::span<const u64> ns){
+        if(!ns.empty())Write({{"event","gpu"},{"layer",layer},{"ns",ns.front()}});
+    });
+}
+
+void CompareSunDepth(u64 rd,u64 frameView,u64 target,u32 layer,bool cached) {
+    auto& s=S();
+    std::shared_ptr<Shot> shot;
+    {
+        const std::scoped_lock lock{s.m};
+        const auto it=s.splits.find(frameView);
+        if(it==s.splits.end()) {
+            if(layer==3)std::fprintf(stderr,"S1-far missing publication view=%llu cache=%d\n",
+                                    (unsigned long long)frameView,int(cached));
+            return;
+        }
+        shot=std::move(it->second);
+        s.splits.erase(it);
+        // Cache preference with no cached image is still a full clear
+        // and draw. A real restore never calls this function. Only
+        // evaluate such a miss privately until it has its own proof.
+        shot->report["cache_request"]=cached;
+        if((cached && SunZ()) || !target || layer>=4)return;
+        if(!SunZ() && (s.number.load()>=s.cap || s.busy.exchange(true)))return;
+        ++s.sunUsed[layer];
+        shot->number=++s.number;
+    }
+    const auto run=[&]()->std::string {
+        auto& v=shot->facts;
+        if(shot->report["layer"]!=layer || !v.camera)return "wrong layer or missing camera";
+        u64 dsv{},sampler{};
+        bool ready=false;
+        using NativeGuest::R;
+        if(!Guarded([&]{
+            ViewFacts now;
+            ReadCamera(frameView,now);
+            if(!now.camera || std::memcmp(&*now.camera,&*v.camera,sizeof *v.camera)!=0 ||
+               R<u32>(rd+0x4118)!=Size || R<u32>(frameView+0x794)!=layer)return;
+            ReadAtPass(rd+0x2910,5+layer,v);
+            v.slot=layer;
+            dsv=R<u64>(target+0x10);
+            sampler=R<u64>(R<u64>(rd+0x2d8)+0x1e28);
+            ready=true;
+        }) || !ready || !dsv)return "view, pass or extent changed";
+        const auto look=Vkb::Aa::LookFor(0);
+        if(sampler && (!Guarded([&]{shot->sampler=Vkb::SamplerFor(sampler,false,look.bias_q,look.aniso);}) ||
+                       !shot->sampler))return "sampler unavailable";
+        v.sampler=shot->sampler?1:0;
+        Scene& scene=shot->scene;
+        if(auto bad=Import(v,scene))return Text(*bad);
+        auto sel=Select(scene.snap,RequestOf(v,scene));
+        if(!ok(sel))return Text(std::get<Refusal>(sel));
+        auto& chosen=std::get<Selection>(sel);
+        if(chosen.casters.size()!=v.objects.size())return "selection changed";
+        auto description=Describe(scene.snap,chosen,scene.target);
+        if(!ok(description))return Text(std::get<Refusal>(description));
+        auto& full=std::get<Pass>(description);
+        if(full.packets.empty())return "empty candidate";
+        shot->report["draw_count"]=full.packets.size();
+        shot->report["group_count"]=v.groups.size();
+        if(SunZ()){
+            auto d=MakeDrawing(scene,std::move(full));
+            if(!ok(d))return Text(std::get<Refusal>(d));
+            shot->drawings.push_back(std::get<Drawing>(std::move(d)));
+            return EnqueueCompare(shot,dsv,layer);
+        }
+        // Clear-only negative control in a second private render.
+        auto control=full;
+        control.packets.clear();
+        shot->control=true;
+        for(auto* pass:{&full,&control}){
+            auto d=MakeDrawing(scene,std::move(*pass));
+            if(!ok(d))return Text(std::get<Refusal>(d));
+            shot->drawings.push_back(std::get<Drawing>(std::move(d)));
+        }
+        Vkb::Graphics::FlushBatch();
+        return EnqueueCompare(shot,dsv,layer);
+    };
+    if(const auto why=run();!why.empty())GiveUp(*shot,why);
 }
 
 void NoteCull(u64 scene) {

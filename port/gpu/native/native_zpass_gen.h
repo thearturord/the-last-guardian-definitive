@@ -30,6 +30,12 @@ bool SpotClearOwnable();
 /// exp-shadow-scene: the hand-over of a light view the game has not prepared (ShadowOwn::Owns): ours draws it into slot view_type - 1, in this place of the frame
 void OwnShadowKick(u64 rd, u64 frame_view, u32 view_type);
 void ArmSpotClear(u64 view_id, float depth);
+/// S6 keeps the context writes for later passes. No draw and no writes on refusal.
+// S16 sorted list. Only validates the CPU handoff unless apply is set.
+// Before applying, the caller must already hold its complete GPU work.
+bool SortedForwardState(u64 rd,u64 camera,u64 env,u32 count,bool apply);
+using ForwardMatch = std::function<bool(u32, u64, u64, u32, u32, bool)>;
+bool ForwardDepthState(u64 rd, u64 camera, u32 draws, const ForwardMatch& matches, bool apply);
 /// The geometry scene drew the camera's depth lists and this main list itself: the device context and the group buffers as the game's own path leaves them
 void GBufferDrawnByOurs(u64 render_device, u64 list, u64 flags, u32 draws, u64 triangles);
 bool DisarmSpotClear(bool count_lost = true);
@@ -57,7 +63,7 @@ bool HandleDecal(u64 render_device, u64 view, u64 a3, u64 a4, u64 desc, u32 flag
 
 /// B3, the skinning loop (`FUN_01c93730(system, scene, async)`): `TLG_SKIN_GEN=1`. Same contract.
 [[nodiscard]] bool SkinEnabled();
-bool HandleSkin(u64 system, u64 scene, u64 async_flag, u64 original_loop);
+bool HandleSkin(u64 system, u64 scene, u64 async_flag, u64 original_loop, u64 matrix_bytes = 0);
 [[nodiscard]] bool WetEnabled();
 bool HandleWet(u64 system, u64 ctx, u64 scene, u64 original_loop);
 [[nodiscard]] bool InstEnabled();

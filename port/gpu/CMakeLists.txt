@@ -164,6 +164,8 @@ add_host_shader(depth_resample.frag depth_resample_frag)
 add_host_shader(depth_resample.frag depth_stencil_resample_frag HAS_STENCIL=1)
 add_host_shader(depth_resample.frag depth_stencil_bits_frag STENCIL_BITS=1)
 add_host_shader(camera_motion.comp camera_motion_debug_comp DEBUG_OVERLAY=1)
+add_host_shader(../../../native/frame_passes/sphere.comp m4_sphere)
+add_host_shader(../../../native/frame_passes/facing.comp m4_facing)
 # the shadow scene's own depth shaders, one vertex shader per DepthVariant (native/shadow_live)
 add_host_shader(../../../native/shadow_live/depth.vert shadow_rigid_vert)
 add_host_shader(../../../native/shadow_live/depth.vert shadow_cutout_vert CUTOUT)
@@ -241,8 +243,9 @@ file(GLOB SHIM_SOURCES CONFIGURE_DEPENDS shim/*.cpp shim/*/*.cpp)
 file(GLOB_RECURSE NATIVE_CORE CONFIGURE_DEPENDS native/*.cpp)
 # the shadow scene (native/shadow_scene, its live feed native/shadow_live; default off: TLG_SHADOW_LIVE) names its headers from native/
 file(GLOB SHADOW_SCENE CONFIGURE_DEPENDS native/render_core/*.cpp native/render_gpu/*.cpp native/scene_replay/*.cpp native/wetness/*.cpp native/shadow_scene/*.cpp native/shadow_live/*.cpp
-     native/geometry_scene/*.cpp native/geometry_live/*.cpp native/lighting/*.cpp)
+     native/geometry_scene/*.cpp native/geometry_live/*.cpp native/lighting/*.cpp native/lighting_live/*.cpp native/occlusion_live/*.cpp native/fog_live/*.cpp native/post_live/*.cpp)
 set_source_files_properties(${SHADOW_SCENE} PROPERTIES INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/native COMPILE_OPTIONS -ffp-contract=off)
+set_property(SOURCE native/native_zpass_gen.cpp native/native_scene_draw.cpp APPEND PROPERTY INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/native)
 find_package(absl REQUIRED) # VKB: native code uses absl::flat_hash_map
 # Windows: a DLL cannot leave the runtime_* symbols for tlg-probe.exe to resolve, so the
 # library is static there and linked into the executable.

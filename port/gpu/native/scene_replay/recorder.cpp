@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "native/shadps4/video_core/renderer_vulkan/vk_common.h"
 #include "scene_replay/recorder.h"
+#include "frame_passes/particles.h"
+#include "frame_passes/post.h"
+#include "wetness/live.h"
+#include "scene_replay/upload_versions.h"
+#include <algorithm>
+#include <string_view>
 #include <bit>
 #include <atomic>
 #include <chrono>
@@ -18,7 +24,9 @@
 #include "common/thread.h"
 #include "native/native_draw.h"
 #include "native/native_vkb.h"
+#include "native/native_vkb_graphics.h"
 #include "native/native_vkb_objects.h"
+#include "native/native_vkb_pins.h"
 #include "native/native_vkb_shader_dump.h"
 #include "native/native_vkb_stream.h"
 #include "native/shadps4/video_core/renderer_vulkan/vk_instance.h"
@@ -72,9 +80,15 @@ struct Tapped {
     json rest;
     vk::Buffer args;
     u64 args_at{}, args_to{};
+    vk::DescriptorBufferInfo particle_source{};
+    u64 particle_to{};
     std::string missing; ///< what a replay would lack
 };
 struct Flight {
+    // Recorder owns this ticket through CompletedValue(), including timeout
+    // quarantine. This exercises the actual registry without changing release.
+    std::shared_ptr<const void> borrowed;
+    std::atomic<u64> released{};
     std::shared_ptr<Frame> frame;     ///< a frame's copies ...
     std::unique_ptr<Tapped> dispatch; ///< ... or one dispatch's
     std::atomic<u64> order{0};        ///< a dispatch's number; a frame's: of the last one before it
@@ -216,6 +230,8 @@ json WholeFacts(const TextureCopy& t) { // (parts: offset, aspect, mip and layer
                                                      v.type == vk::ImageType::e3D ? 0u : r.imageSubresource.baseArrayLayer - v.range.baseArrayLayer, r.imageExtent.width, r.imageExtent.height, r.imageExtent.depth});
     j["parts"] = std::move(parts), j["dimensions"] = static_cast<u32>(v.type), j["depth"] = v.type == vk::ImageType::e3D ? v.depth : 1u;
     j["aspect"] = static_cast<u32>(static_cast<VkImageAspectFlags>(v.range.aspectMask)), j["texture"] = v.texture_id;
+    j["base_mip"]=v.range.baseMipLevel;
+    j["base_layer"]=v.range.baseArrayLayer;
     return j;
 }
 } // namespace
@@ -240,7 +256,10 @@ struct Recorder::State {
     std::vector<u64> tapped_whole;       ///< (m) programs
     u64 whole{}, whole_missing{};        ///< (m)
     std::map<u64, u64> came;             ///< (m) every program ever asked for whole -> its dispatches that came by meanwhile, kept or not
-    struct Lit { std::optional<u64> number; bool seen_to_the_end{}; std::map<u64, u64> came; std::shared_ptr<Frame> mask; };
+    struct Lit { std::optional<u64> number; bool seen_to_the_end{}; std::map<u64, u64> came; std::shared_ptr<Frame> mask, forward, inputs, late;
+        std::map<std::string,std::shared_ptr<Frame>> references;
+        std::map<u64,u64> observed;
+     };
     std::vector<Lit> lit;                ///< (m) the same frame by frame (FrameLit); what came by in front of the first or between two bursts is in `came` only
     bool in_frame{}, no_more_whole{}, end_wanted{}; ///< (m) the last of `lit` is the current frame; TapWhole({}) was called; End was, and waits for that frame
     std::atomic<u64> tap_bytes{0};       ///< in copies on their way
@@ -349,12 +368,12 @@ std::string Recorder::Finish(std::shared_ptr<Frame> frame, Wanted wanted) {
     {
         const std::scoped_lock lock{s_->copying};
         Wanted& w = f->wanted;
-        for (const auto& b : w.buffers) s_->had_buffers.emplace(b.address, b.bytes), s_->waiting_buffers.erase({b.address, b.bytes});
-        for (const u64 t : w.textures) s_->had_textures.insert(t), s_->waiting_textures.erase(t);
+        if (!w.forward_inputs) for (const auto& b : w.buffers) s_->had_buffers.emplace(b.address, b.bytes), s_->waiting_buffers.erase({b.address, b.bytes});
+        if (!w.forward_inputs) for (const u64 t : w.textures) s_->had_textures.insert(t), s_->waiting_textures.erase(t);
         for (const auto& b : w.once_buffers) if (s_->had_buffers.emplace(b.address, b.bytes).second) s_->waiting_buffers.emplace(b.address, b.bytes);
         for (const u64 t : w.once_textures) if (s_->had_textures.insert(t).second) s_->waiting_textures.insert(t);
         u64 extra = 0;
-        while (!s_->waiting_buffers.empty() && extra < ExtraBytes) {
+        while (!w.forward_inputs && !s_->waiting_buffers.empty() && extra < ExtraBytes) {
             const auto [address, bytes] = *s_->waiting_buffers.begin();
             s_->waiting_buffers.erase(s_->waiting_buffers.begin());
             w.buffers.push_back({address, bytes}), extra += bytes;
@@ -363,19 +382,31 @@ std::string Recorder::Finish(std::shared_ptr<Frame> frame, Wanted wanted) {
         const auto add = [&](u64 view) {
             TextureCopy t{.view = view};
             vk::ImageView ignored{};
-            if (Core::Vkb::ViewImageFor(view, t.image) && Core::Vkb::ViewForCompute(view, vk::ImageViewType::e2D, vk::CommandBuffer{}, ignored)) { // (brought to the general layout)
+            const bool found = Core::Vkb::ViewImageFor(view, t.image);
+            auto type = vk::ImageViewType::e2D;
+            if (found && w.forward_inputs) {
+                if (t.image.type == vk::ImageType::e3D) type = vk::ImageViewType::e3D;
+                else if (t.image.range.layerCount > 1) type = vk::ImageViewType::e2DArray;
+            }
+            if (found && Core::Vkb::ViewForCompute(view, type, vk::CommandBuffer{}, ignored)) { // (brought to the general layout)
                 const Core::Vkb::ContentAsk ask{.view = view};
                 Core::Vkb::ContentFacts now{};
                 Core::Vkb::PeekContents({&ask, 1}, {&now, 1});
-                const auto [it, fresh] = s_->asked.try_emplace(view, LabelOf(now));
-                t.kept = !fresh && it->second == LabelOf(now) && !w.all_textures;
-                it->second = LabelOf(now);
-                if (!t.kept) (void)Layout(t, used, t.image.is_depth);
+                if (!w.forward_inputs) {
+                    const auto [it, fresh] = s_->asked.try_emplace(view, LabelOf(now));
+                    t.kept = !fresh && it->second == LabelOf(now) && !w.all_textures;
+                    it->second = LabelOf(now);
+                }
+                // Forward materials also read volumes. Keep their slices and
+                // aspects in the same format as whole dispatch recordings.
+                if (w.forward_inputs) {
+                    if (!LayoutWhole(t, used).empty()) t.regions.clear();
+                } else if (!t.kept) (void)Layout(t, used, t.image.is_depth);
             }
             f->textures.push_back(std::move(t));
         };
         for (const u64 view : w.textures) add(view);
-        while (!s_->waiting_textures.empty() && extra < ExtraBytes) {
+        while (!w.forward_inputs && !s_->waiting_textures.empty() && extra < ExtraBytes) {
             const u64 view = *s_->waiting_textures.begin(), before = used;
             s_->waiting_textures.erase(s_->waiting_textures.begin());
             add(view), extra += used - before;
@@ -408,6 +439,27 @@ void Recorder::Tap(std::span<const u64> programs, u64 most_read) {
 }
 bool WholeOn() {
     static const bool on = [] { const char* e = std::getenv("TLG_SCENE_CAPTURE_WHOLE"); return On() && e != nullptr && e[0] == '1'; }();
+    return on;
+}
+bool GroupsOn() {
+    static const bool on=[] {
+        const auto* p=std::getenv("TLG_SCENE_CAPTURE_GROUPS");
+        return WholeOn() && p && std::string_view(p)=="1";
+    }();
+    return on;
+}
+static bool PostOn() {
+    static const bool on=[] {
+        const auto* p=std::getenv("TLG_SCENE_CAPTURE_POST");
+        return GroupsOn() && p && std::string_view(p)=="1";
+    }();
+    return on;
+}
+bool EffectsOn() {
+    static const bool on=[] {
+        const auto* p=std::getenv("TLG_SCENE_CAPTURE_EFFECTS");
+        return GroupsOn() && p && std::string_view(p)=="1";
+    }();
     return on;
 }
 void Recorder::TapWhole(std::span<const u64> programs) {
@@ -445,6 +497,84 @@ void Recorder::MaskBoundary(u64 view, u64 attachment, bool before) {
     const auto why = Snapshot(shot, before ? "depth" : "mask", targets);
     if (!why.empty()) shot->line["error"] = why;
 }
+// Save both attachments, in draw order, including the clear. Never
+// attribute S18b (or another view of the same target) to this pass.
+void Recorder::MaskStep(u64 view,u64 target,u64 depth,u32 slot,bool shade) {
+    if (!WholeOn()) return;
+    std::shared_ptr<Frame> shot;
+    std::string name;
+    {
+        const std::scoped_lock lock{s_->m};
+        if (!s_->in_frame || s_->ending || s_->lit.empty()) return;
+        shot=s_->lit.back().mask;
+        if (!shot || shot->line.contains("mask_view")) return;
+        if (shot->line["view"]!=view || !depth || !target || shot->line["depth_view"]!=depth) {
+            shot->line["error"]="unpaired S11 draw";
+            return;
+        }
+        auto& steps=shot->line["steps"];
+        name="step"+std::to_string(steps.size());
+        steps.push_back({{"slot",slot},{"shade",shade},{"name",name}});
+    }
+    const std::array<u64,2> targets{target,depth};
+    const auto why=Snapshot(shot,name.c_str(),targets);
+    if (!why.empty()) shot->line["error"]=why;
+}
+// The same camera can have two depth views of a single image. Save both
+// boundaries separately so a change of attachment cannot masquerade as a write.
+bool Recorder::ForwardBoundary(u64 view, const char* name, std::span<const u64> targets) {
+    if (!WholeOn()) return false;
+    std::shared_ptr<Frame> shot;
+    {
+        const std::scoped_lock lock{s_->m};
+        if (!s_->in_frame || s_->ending || s_->lit.empty() || !s_->lit.back().number) return false;
+        auto& current=s_->lit.back();
+        if (!current.forward) {
+            current.forward=std::make_shared<Frame>();
+            current.forward->line={{"n",*current.number},{"view",view},{"steps",json::array()}};
+        }
+        shot=current.forward;
+        auto& steps=shot->line["steps"];
+        static constexpr const char* order[]={"before700","after700","before760","after760"};
+        if (!current.mask || current.mask->line.value("view",0ull)!=view ||
+            !view || shot->line["view"]!=view || steps.size()>=4 ||
+            std::string_view{name}!=order[steps.size()] || targets.size()!=7 ||
+            std::find(targets.begin(),targets.end(),0)!=targets.end()) {
+            shot->line["error"]="incomplete, duplicate or unpaired S16";
+            return false;
+        }
+        steps.push_back(name);
+    }
+    Core::Vkb::Graphics::FlushBatch();
+    const auto why=Snapshot(shot,name,targets);
+    if (!why.empty()) shot->line["error"]=why;
+    return why.empty();
+}
+
+// Keep draw evidence separate from all published data used to derive the plan.
+// Its final copy follows the list in stream order. The writer attaches it to
+// this camera only, without adding a frame to frames.jsonl.
+void Recorder::ForwardInputs(u64 view,bool second,json reference,Wanted inputs) {
+    auto evidence=std::make_shared<Frame>();
+    {
+        const std::scoped_lock lock{s_->m};
+        if (!s_->in_frame || s_->ending || s_->lit.empty()) return;
+        auto& current=s_->lit.back();
+        if (!current.forward || !current.number || current.inputs ||
+            current.forward->line.at("view")!=view || current.forward->line.contains("error")) return;
+        const auto& steps=current.forward->line.at("steps");
+        if (steps.size()!=(second ? 4u : 2u) || steps.back()!=(second ? "after760" : "after700")) {
+            current.forward->line["error"]="S16 inputs at wrong boundary";
+            return;
+        }
+        evidence->line={{"n",*current.number},{"view",view},{"list",second ? "760" : "700"},{"reference",std::move(reference)}};
+        current.inputs=evidence;
+    }
+    inputs.forward_inputs=true;
+    inputs.all_textures=true;
+    if (const auto why=Finish(evidence,std::move(inputs)); !why.empty()) evidence->line["error"]=why;
+}
+
 void Recorder::FrameLit(std::optional<u64> number) {
     if (!WholeOn()) return;
     const std::scoped_lock lock{s_->m};
@@ -460,10 +590,78 @@ void Recorder::FrameLit(std::optional<u64> number) {
     }
     s.lit.push_back({.number = number}), s.in_frame = true;
 }
-bool WantsWhole(u64 hash) {
+bool Recorder::LateBoundary(u64 view,const char* name,u64 target,u32 mode) {
+    std::shared_ptr<Frame> shot;
+    {
+        const std::scoped_lock lock{s_->m};
+        if(!s_->in_frame || s_->ending || !s_->lit.back().number) return false;
+        auto& current=s_->lit.back();
+        if(!current.late) {
+            current.late=std::make_shared<Frame>();
+            current.late->line={{"n",*current.number},{"view",view},{"steps",json::array()}};
+        }
+        shot=current.late;
+        if(!view || !current.mask || current.mask->line.value("view",0ull)!=view ||
+           shot->line.at("view")!=view || shot->line["targets"].contains(name)) {
+            shot->line["error"]="unpaired or duplicate late boundary";
+            return false;
+        }
+        shot->line["steps"].push_back(name);
+        shot->line["targets"][name]=target;
+        shot->line["modes"][name]=mode;
+    }
+    if(!target) return false;
+    Core::Vkb::Graphics::FlushBatch();
+    const auto why=Snapshot(shot,name,std::span<const u64>{&target,1});
+    if(!why.empty()) shot->line["error"]=why;
+    return why.empty();
+}
+void Recorder::LateInputs(u64 view,const char* name,json reference,Wanted inputs) {
+    auto evidence=std::make_shared<Frame>();
+    {
+        const std::scoped_lock lock{s_->m};
+        if(!s_->in_frame || s_->ending || !s_->lit.back().number) return;
+        auto& current=s_->lit.back();
+        if(!current.late || current.late->line.at("view")!=view ||
+           current.late->line.at("steps").back()!=name ||
+           !current.references.emplace(name,evidence).second) {
+            if(current.late) current.late->line["error"]="late draw pairing";
+            return;
+        }
+        evidence->line={{"n",*current.number},{"view",view},{"reference",std::move(reference)}};
+    }
+    inputs.forward_inputs=inputs.all_textures=true;
+    if(const auto why=Finish(evidence,std::move(inputs)); !why.empty()) evidence->line["error"]=why;
+}
+
+bool WantsWhole(u64 hash, u32 groups_x) {
     if (!WholeOn()) return false;
     Recorder::State& s = *Recorder::Instance().s_;
     const std::scoped_lock lock{s.m};
+    if(GroupsOn() && s.in_frame && s.lit.back().number && !s.ending) {
+        // Count all arrivals. Bound the heavy copies for recurring jobs.
+        // An interval is not a producer ID for a different queue.
+        const auto n=++s.lit.back().observed[hash];
+        if(PostOn() && frame_passes::PostCount(hash))return n<=frame_passes::PostCount(hash);
+        switch(hash) {
+        case 0xeb218825: case 0xa3c4525b: return n<=8;
+        case Core::Vkb::Wet::Elapse: case Core::Vkb::Wet::Intersect:
+        case Core::Vkb::Wet::Force: case Core::Vkb::Wet::ForcePaint:
+            return n<=3;
+        // Each of these four saves whole multi-megabyte simulation pools.
+        // Preserve the usual coverage. The effects capture selects larger
+        // batches separately, at most one extra dispatch per later frame.
+        case 0x1171c360: case 0xa4f2ed2d: case 0x82c47ba4: case 0x7a83ef95:
+            return (n==1 && *s.lit.back().number==0) ||
+                   (EffectsOn() && frame_passes::ExtraParticleSample(*s.lit.back().number,hash,groups_x,s.lit.back().came.contains(hash)));
+        case 0x252f2091: return n==1;
+        // The occlusion's tile cull: it writes the 480-byte list the occlusion dispatch (0x1930bb5e, a lighting tap) reads.
+        case 0xb3400085: return n==1;
+        // The two programs that follow the fog volume (0x572b61b9, a lighting tap) in S22: the new volume over the depth, then its
+        // aberration. One each a frame; the fog's offline case (tests/scene_replay/fog_live.cpp) runs the three as one stage.
+        case 0x8bcef68b: case 0x8d146043: return n==1;
+        }
+    }
     return std::find(s.tapped_whole.begin(), s.tapped_whole.end(), hash) != s.tapped_whole.end();
 }
 std::string KeepModule(std::span<const u32> spv) {
@@ -516,6 +714,56 @@ TapCopy TapDispatch(u64 hash, u32 x, u32 y, u32 z, bool async, std::span<const T
         used += 64;
         t.rest = {{"samplers", std::move(samplers)}, {"push", std::vector<u32>(rest->push.begin(), rest->push.end())}, {"push_offsets", {rest->push_offsets_at, rest->push_offsets}}, {"module", rest->module},
                   {"subgroup", rest->subgroup}, {"frame", s.in_frame ? json(s.lit.size() - 1) : json()}, {"indirect", static_cast<bool>(rest->args)}};
+        if (!rest->reference_module.empty()) t.rest["reference_module"] = rest->reference_module;
+        if (EffectsOn() && frame_passes::IsParticle(hash)) {
+            if (rest->particle_constants.size()!=496) lack("particle publication");
+            else t.rest["particle_publication"]=s.pieces.Put(rest->particle_constants).Text();
+            t.rest["particle_owned"]=rest->particle_owned;
+            // A check of the private descriptor alone would compare a
+            // publication against a copy of itself. Save the original
+            // descriptor range before the dispatch as an independent check.
+            const auto& src=rest->particle_source;
+            if(!src.buffer || (src.offset&3) || src.range!=496)lack("original particle binding");
+            else {
+                t.particle_source=src;
+                t.particle_to=used;
+                used+=512;
+            }
+        }
+        if (uploads::Enabled()) {
+            using namespace Core::Vkb;
+            TrackContents();
+            std::vector<DeviceBorrow> batch;
+            json rows=json::array();
+            const auto observe=[&](ContentAsk ask, vk::ImageView image, u64 slot, u64 handle, u64 offset) {
+                ContentFacts got{};
+                PeekContents({&ask,1},{&got,1});
+                const bool matches=got.there && got.id && got.handle &&
+                    (image ? (ask.view!=0 && got.handle==handle) :
+                             (!ask.view && got.handle==handle && got.offset==offset));
+                rows.push_back({ask.view?"image":"buffer",slot,got.id,got.stamp,matches});
+                if (matches) batch.push_back({ask,got,image});
+            };
+            for (std::size_t i=0;i<infos.size() && i<bindings.size();++i) {
+                auto b=bindings[i];
+                if (!b.address || !t.at[i].second) continue;
+                observe({.address=b.address,.size=t.at[i].second},{},i,
+                        reinterpret_cast<u64>(static_cast<VkBuffer>(infos[i].buffer)),infos[i].offset+b.offset);
+            }
+            for (std::size_t i=0;i<t.images.size();++i) {
+                const auto& x=t.images[i];
+                observe({.view=x.ask.view},x.ask.bound,i,reinterpret_cast<u64>(static_cast<VkImage>(x.before.image.image)),0);
+            }
+            if (rest->args) observe({.address=rest->args_address,.size=12},{},infos.size(),
+                reinterpret_cast<u64>(static_cast<VkBuffer>(rest->args)),rest->args_at);
+            f->borrowed=PinDeviceObjects(batch);
+            bool stale=false;
+            if (f->borrowed) {
+                batch.back().expected.stamp ^= 1;
+                stale=!PinDeviceObjects(batch);
+            }
+            t.rest["device_borrow"]={{"rows",std::move(rows)},{"count",batch.size()},{"stale_refused",stale}};
+        }
         ++s.whole, s.whole_missing += !t.missing.empty();
     }
     if (used == 0 || s.tap_bytes.load(std::memory_order_relaxed) + used > (u64{1536} << 20) || !f->host.Make(Core::Vkb::Device::Instance().GetAllocator(), used, render::gpu::HostBuffer::For::Reading)) {
@@ -526,13 +774,27 @@ TapCopy TapDispatch(u64 hash, u32 x, u32 y, u32 z, bool async, std::span<const T
     s.Fly(f);
     std::function<void(vk::CommandBuffer, std::span<const vk::DescriptorBufferInfo>)> before;
     if (rest != nullptr) before = [f](vk::CommandBuffer cmd, std::span<const vk::DescriptorBufferInfo> now) {
-        const Tapped& t = *f->dispatch;
+        Tapped& t = *f->dispatch;
+        if (uploads::Enabled()) {
+            VStream::WhenValue([f](u64 value){f->released.store(value,std::memory_order_release);});
+            auto& versions=t.rest["upload_versions"];
+            versions=json::array();
+            for (std::size_t i=0;i<now.size() && i<t.bindings.size() && i<t.at.size();++i) {
+                const auto n=t.at[i].second;
+                if (t.bindings[i].written || (n!=16384 && n!=94208)) continue;
+                const auto buffer=reinterpret_cast<u64>(static_cast<VkBuffer>(now[i].buffer));
+                const auto v=uploads::Lookup({buffer,now[i].offset+t.bindings[i].offset,n},t.bindings[i].address);
+                if (v.serial) versions.push_back({i,v.serial,v.published.Text(),v.recorded.Text(),v.frozen});
+            }
+        }
         Before(cmd);
         for (std::size_t i = 0; i < now.size() && i < t.written_before.size(); ++i) {
             if (const auto [at, bytes] = t.written_before[i]; bytes != 0) cmd.copyBuffer(now[i].buffer, f->host.Handle(), vk::BufferCopy{.srcOffset = now[i].offset + t.bindings[i].offset, .dstOffset = at, .size = bytes});
         }
         for (const auto& x : t.images) if (!x.before.regions.empty()) cmd.copyImageToBuffer(x.before.image.image, vk::ImageLayout::eGeneral, f->host.Handle(), x.before.regions);
         if (t.args) cmd.copyBuffer(t.args, f->host.Handle(), vk::BufferCopy{.srcOffset = t.args_at, .dstOffset = t.args_to, .size = 12});
+        if(t.particle_source.buffer)cmd.copyBuffer(t.particle_source.buffer,f->host.Handle(),
+            vk::BufferCopy{.srcOffset=t.particle_source.offset,.dstOffset=t.particle_to,.size=t.particle_source.range});
         Behind(cmd);
     };
     return {std::move(before), [f](vk::CommandBuffer cmd, std::span<const vk::DescriptorBufferInfo> now) {
@@ -575,6 +837,14 @@ void Recorder::State::WriteDispatch(Flight& f) {
             line["groups"] = {n[0], n[1], n[2]};
         }
         line["whole"] = d.rest, line["whole"]["images"] = std::move(images), line["whole"]["written_before"] = std::move(before), line["whole"]["missing"] = d.missing;
+        if(d.particle_source.buffer)line["whole"]["particle_source"]=keep(d.particle_to,d.particle_source.range);
+        if (d.rest.contains("device_borrow")) {
+            auto& b=line["whole"]["device_borrow"];
+            b["held"]=static_cast<bool>(f.borrowed);
+            b["release"]=f.released.load();
+            b["submit"]=f.value.load();
+            b["completed"]=VStream::CompletedValue();
+        }
     }
     const std::string t = line.dump() + "\n";
     if (dispatches != nullptr) std::fwrite(t.data(), 1, t.size(), dispatches);
@@ -655,9 +925,9 @@ void Recorder::State::Write(Flight& f) {
             j = same ? it->second.second : json{{"piece", ""}, {"stale", true}};
             j["view"] = t.view, j["kept"] = true, stale += !same;
         } else {
-            j = FormatFacts(t);
+            j = f.wanted.forward_inputs ? WholeFacts(t) : FormatFacts(t);
             j["view"] = t.view, j["piece"] = t.regions.empty() ? "" : pieces.Put(std::span<const u8>{host + t.at, t.bytes}).Text();
-            if (!t.regions.empty()) copied[t.view] = {LabelOf(c), j};
+            if (!f.wanted.forward_inputs && !t.regions.empty()) copied[t.view] = {LabelOf(c), j};
         }
         j["content"] = {c.id, c.stamp, c.handle, c.watchable};
         textures.push_back(std::move(j));
@@ -669,6 +939,7 @@ void Recorder::State::Write(Flight& f) {
         line["reference"] = {{"piece", pieces.Put(std::span<const u8>{host + f.reference.at, u64{v.width} * v.height * 4}).Text()}, {"size", {v.width, v.height}}, {"format", static_cast<u32>(v.format)}};
     }
     for (const auto& [name, text] : f.frame->texts) texts[name] = pieces.Put(std::span<const u8>{reinterpret_cast<const u8*>(text.data()), text.size()}).Text();
+    if (f.wanted.forward_inputs) return;
     line["texts"] = std::move(texts);
     if (!f.frame->snapshots.is_null()) line["snapshots"] = std::move(f.frame->snapshots);
     const bool good = pieces.Flush();
@@ -696,11 +967,31 @@ void Recorder::State::Close() {
     json came_by = json::object();
     for (const auto& [program, n] : came) came_by[fmt::format("{:016x}", program)] = n;
     j["whole_came_by"] = std::move(came_by);
+    if(EffectsOn()) j["effects_capture"]=true;
+    if(PostOn()) j["post_capture"]=true;
     json by_frame = json::array(); // ("whole": {"frame"} of a dispatch is the place in this list)
     for (const Lit& f : lit) {
         json in = json::object();
         for (const auto& [program, n] : f.came) in[fmt::format("{:016x}", program)] = n;
         by_frame.push_back({{"n", f.number ? json(*f.number) : json()}, {"seen_to_the_end", f.seen_to_the_end}, {"came_by", std::move(in)}});
+        if(GroupsOn()) {
+            auto& observed=by_frame.back()["observed"]=json::object();
+            for(auto [program,n]:f.observed) observed[fmt::format("{:016x}",program)]=n;
+            if(f.late) {
+                auto& out=by_frame.back()["late"];
+                out=f.late->line;
+                out["snapshots"]=f.late->snapshots;
+                for(auto& [name,captured]:f.references) out["inputs"][name]=captured->line;
+            }
+        }
+        if (f.forward) {
+            auto& out=by_frame.back()["s16"];
+            out=f.forward->line;
+            out["snapshots"]=f.forward->snapshots;
+            if (f.inputs) out[f.inputs->line.at("list")=="700" ? "leading_inputs" : "inputs"]=f.inputs->line;
+            if (out["steps"].size()!=4 || out["snapshots"].size()!=4)
+                out["error"]="incomplete S16 boundaries";
+        }
         if (f.mask) {
             by_frame.back()["s11"] = f.mask->line;
             by_frame.back()["s11"]["snapshots"] = f.mask->snapshots;

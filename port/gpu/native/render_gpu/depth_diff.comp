@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#version 450
+// Raw D32 transfer copies preserve bits, including the sign of zero.
+// One record per pair. Caller zeros it before recording and reads after completion.
+layout(local_size_x=128) in;
+layout(push_constant) uniform Dimensions { uint width; uint count; };
+layout(set=0,binding=0,std430) readonly buffer Reference { uint reference[]; };
+layout(set=0,binding=1,std430) readonly buffer Candidate { uint candidate[]; };
+layout(set=0,binding=2,std430) buffer Result {
+    uint checked, different, inverseFirst, inverseLeft, inverseTop, right, bottom, maxGap;
+};
+shared uint n, first, left, top, lastX, lastY, gap;
+void main() {
+    uint lane=gl_LocalInvocationIndex;
+    if (lane==0) {
+        n=0; first=0; left=0; top=0; lastX=0; lastY=0; gap=0;
+    }
+    barrier();
+    uint base=gl_WorkGroupID.x*512;
+    for (uint j=0;j<512;j+=128) {
+        uint p=base+j+lane;
+        if (p>=count) break;
+        uint a=reference[p], b=candidate[p];
+        if (a==b) continue;
+        uint x=p%width, y=p/width;
+        atomicAdd(n,1);
+        atomicMax(first,~p);
+        atomicMax(left,~x); atomicMax(top,~y);
+        atomicMax(lastX,x); atomicMax(lastY,y);
+        float delta=abs(uintBitsToFloat(a)-uintBitsToFloat(b));
+        atomicMax(gap,isnan(delta)?0x7fc00000u:floatBitsToUint(delta));
+    }
+    barrier();
+    if (lane==0) {
+        atomicAdd(checked,min(count-base,512u));
+        if (n==0) return;
+        atomicAdd(different,n);
+        atomicMax(inverseFirst,first);
+        atomicMax(inverseLeft,left); atomicMax(inverseTop,top);
+        atomicMax(right,lastX); atomicMax(bottom,lastY);
+        atomicMax(maxGap,gap);
+    }
+}

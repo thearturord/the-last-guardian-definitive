@@ -14,8 +14,10 @@ sha256sum "$trace" > "$out/trace.sha256"
 # Split the large stream once. The capture has push descriptors, one queue,
 # dynamic rendering and no secondary buffers. Keep all submissions in order.
 gfxrecon-convert --format jsonl --output stdout --log-level fatal "$trace" |
-    LC_ALL=C awk -v cmds="$out/commands.jsonl" -v states="$out/states.jsonl" '
-    /"name":"vk(CmdSet(ColorWrite|DepthWrite|Stencil)|UpdateDescriptorSets|CreateGraphicsPipelines)/ {print > states; next}
+    LC_ALL=C awk -v compute="$out/compute.jsonl" -v maps="$out/mappings.jsonl" -v cmds="$out/commands.jsonl" -v states="$out/states.jsonl" '
+    /"name":"vkCreateComputePipelines"/ {print > compute; next}
+    /"name":"vk(AllocateMemory|MapMemory|UnmapMemory|GetMemoryFdKHR|FreeMemory|FlushMappedMemoryRanges|GetMemoryHostPointerPropertiesEXT)/ {print > maps}
+    /"name":"vk(CmdSet(ColorWrite|DepthWrite|DepthTest|DepthCompare|DepthBoundsTest|Stencil|VertexInput)|UpdateDescriptorSets|CreateGraphicsPipelines)/ {print > states; next}
     /"name":"vk(Cmd(PushDescriptor|Bind|Clear|Copy|Blit|Fill|Update|BeginRendering|EndRendering|Draw|Dispatch|Execute|Resolve)|QueueSubmit|BeginCommandBuffer|Create(Image|Buffer)|Bind(Image|Buffer)Memory|Get(Image|Buffer)MemoryRequirements|AllocateMemory)/ {print > cmds}'
 python3 -B "$here/submitted.py" "$out/commands.jsonl" "$out/active.jsonl" "$out/states.jsonl"
 python3 -B "$here/boundaries.py" "$data" "$out/active.jsonl" "$out/states.jsonl" "$out/bounds.txt"

@@ -8,13 +8,17 @@
 #include "native/native_vkb_postfx.h"
 #include "native/native_vkb_shader_dump.h"
 #include "native/geometry_live/own.h"
+#include "native/geometry_live/capture.h"
 #include "native/scene_replay/draw_tap.h"
+#include "native/scene_replay/indexed_tap.h"
 #include "native/scene_replay/tap.h"
 #include "native/native_framewalk.h"
 #include "native/native_debug_server.h"
 #include "native/native_c_path.h"
 #include "native/native_marker.h"
 #include "native/native_vkb_graphics.h"
+#include "native/lighting_live/check.h"
+#include "native/display_stage/target.h"
 #include "native/native_vkb_indexed.h"
 #include "native/native_vkb_compute.h"
 #include "native/native_zpass_gen.h"
@@ -61,6 +65,7 @@
 #include "native/native_vkb_objects.h"
 #include "native/native_coord.h"
 #include "native/native_vkb_stream.h"
+#include "native/shadow_live/depth_choice.h"
 #include "native/native_test_delay.h"
 #include "native/native_vkb_util.h"
 #include "native/shadps4/shader_recompiler/ir/passes/ir_passes.h"
@@ -1420,6 +1425,14 @@ void Compile(u64 ctx, u64 vs, u64 ps, u64 fetch_object, const VkbVulkan::FixedSt
         return;
     }
     v.ok = true;
+    if (Core::LightingOwn::GraphOn() && v.vs.info) {
+        // The same strip vertex program has different bindings when paired
+        // with pixel program 85df4ad2. Select the complete S11 pair.
+        const auto vs=static_cast<u32>(v.vs.info->pgm_hash);
+        const auto ps=v.has_ps && v.ps.info ? static_cast<u32>(v.ps.info->pgm_hash) : 0;
+        if (v.has_ps==bool(ps))
+            Core::LightingOwn::MaskPairSeen(vs,ps,v.vs.spirv,v.ps.spirv);
+    }
     if (!record && Core::SceneCapture::On()) [[unlikely]] {
         NoteProgram(v, indirect);
     }
@@ -1429,6 +1442,7 @@ void Compile(u64 ctx, u64 vs, u64 ps, u64 fetch_object, const VkbVulkan::FixedSt
     c_compiled.fetch_add(1, std::memory_order_relaxed);
     if (record) {
         c_rec_compiled.fetch_add(1, std::memory_order_relaxed);
+        if (Core::SceneCapture::IndexedTap::Path()) [[unlikely]] Core::SceneCapture::IndexedTap::Describe(v);
     }
     Core::Vkb::FrameNote(fmt::format("new graphics variant: vs {:#x} ps {:#x} colors {} depth {}", v.vs.info ? v.vs.info->pgm_hash : 0ull,
                                      v.has_ps && v.ps.info ? v.ps.info->pgm_hash : 0ull, key.num_color_attachments, v.depth_format != vk::Format::eUndefined ? 1 : 0)); // note 44
@@ -3921,14 +3935,26 @@ void KeepForGeometry(Variant& v, bool indirect) {
     using Core::GeometryOwn::Program;
     Program p;
     const auto& k = v.key;
-    const char* why = !v.attributes.empty() ? "vertex attributes" : k.num_samples != 1 || k.logic_op_enable || static_cast<u32>(k.polygon_mode) != 0 || static_cast<u32>(k.prim_type) != 4 ? "a raster setup" : nullptr;
+    const bool forward=k.num_color_attachments==6 && Core::GeometryOwn::ForwardColourOn();
+    p.leading=forward && Core::GeometryOwn::LeadingOn() && !k.blend[0].enable;
+    if (p.leading && v.vs.info->pgm_hash==0x69e47a1d && v.attributes.size()==4 && v.fetch.attributes.size()==4) {
+        p.vertices=true;
+        constexpr u32 slots[]{0,1,3,4};
+        for(u32 j=0;j<4;++j) {
+            const auto& a=v.fetch.attributes[j];
+            if(v.attributes[j].cls!=Source::Class::Slot || v.attributes[j].slot!=slots[j] ||
+               a.data_format || a.num_format || a.inst_offset || a.instance_data) return;
+        }
+    }
+    const char* why = !v.attributes.empty() && !p.vertices ? "vertex attributes" : k.num_samples != 1 || k.logic_op_enable || static_cast<u32>(k.polygon_mode) != 0 || static_cast<u32>(k.prim_type) != 4 ? "a raster setup" : nullptr;
     u32 binding = 0;
     for (Stage* st : {&v.ps, &v.vs}) { // (one counter over both, the pixel stage first)
         if (st == &v.ps && !v.has_ps) {
             continue;
         }
         Program::Stage& to = st == &v.vs ? p.vertex : p.pixel;
-        if (st->start_in.unified != binding || st->has_flat) {
+        const bool special=p.leading && st==&v.ps && st->info->pgm_hash==0x33cc8957;
+        if (st->start_in.unified != binding || (st->has_flat && !special)) {
             why = "flat user data or another layout";
         }
         for (u32 i = 0; i < st->buffers.size(); ++i) {
@@ -3936,15 +3962,28 @@ void KeepForGeometry(Variant& v, bool indirect) {
             const auto& b = st->info->buffers[i];
             const bool slot = s.cls == Source::Class::Slot && (s.kind == 3 || s.kind == 1);
             const bool unused = static_cast<u32>(s.cls) == 1 && static_cast<u32>(b.buffer_type) == 6;
+            if (special && !b.is_written && !slot && !unused) {
+                if (b.buffer_type==VkbShader::BufferType::Flatbuf && st->info->flattened_ud_buf.size()==204) {
+                    to.buffers.emplace_back(Program::Reads::Flat,0);
+                    continue;
+                }
+                if(s.cls==Source::Class::ProgramConstant && s.size==12288 && s.address && !to.literal) {
+                    to.literal=s.address;
+                    to.buffers.emplace_back(Program::Reads::Literal,0);
+                    continue;
+                }
+            }
             if (b.is_written || (!slot && !unused)) {
                 why = "a buffer of another kind";
             }
             to.buffers.emplace_back(!slot ? Program::Reads::Nothing : s.kind == 3 ? Program::Reads::Constants : Program::Reads::Stream, s.slot);
         }
         for (u32 i = 0; i < st->images.size(); ++i) {
-            if (st->images[i].cls != Source::Class::Slot || st->image_types[i] != vk::ImageViewType::e2D || st->info->images[i].is_written || st->info->images[i].NumBindings(*st->info) != 1) {
+            if (st->images[i].cls != Source::Class::Slot || (st->image_types[i] != vk::ImageViewType::e2D &&
+                (!forward || (st->image_types[i]!=vk::ImageViewType::e3D && st->image_types[i]!=vk::ImageViewType::e2DArray))) || st->info->images[i].is_written || st->info->images[i].NumBindings(*st->info) != 1) {
                 why = "an image of another kind";
             }
+            if (forward) to.image_types.push_back(static_cast<u32>(st->image_types[i]));
             to.images.push_back(st->images[i].slot);
         }
         for (u32 i = 0; i < st->samplers.size(); ++i) {
@@ -3958,7 +3997,11 @@ void KeepForGeometry(Variant& v, bool indirect) {
         to.spirv = std::move(st->spirv), st->spirv = {};
     }
     for (u32 i = 0; i < k.num_color_attachments; ++i) {
-        if (static_cast<u32>(static_cast<VkColorComponentFlags>(k.write_masks[i])) != 15 || k.blend[i].enable) {
+        const auto& b=k.blend[i];
+        const bool alpha=forward && !p.leading && i==0;
+        if (static_cast<u32>(static_cast<VkColorComponentFlags>(k.write_masks[i])) != 15 ||
+            bool(b.enable)!=alpha || (alpha && (u32(b.src_color)!=6 || u32(b.dst_color)!=7 ||
+                u32(b.color_op)!=0 || u32(b.src_alpha)!=1 || u32(b.dst_alpha)!=0 || u32(b.alpha_op)!=0))) {
             why = "blending or a colour mask";
         }
         p.colour_formats.push_back(static_cast<u32>(v.color_formats[i]));
@@ -3968,6 +4011,7 @@ void KeepForGeometry(Variant& v, bool indirect) {
     }
     p.instanced = indirect, p.depth_format = static_cast<u32>(v.depth_format), p.depth_clamp = k.depth_clamp_enable != 0, p.depth_clip = k.depth_clip_enable != 0;
     p.negative_one_to_one = k.negative_one_to_one != 0, p.provoking_first = k.provoking_first != 0;
+    if (forward) return Core::GeometryOwn::KeepForward(std::move(p));
     Core::GeometryOwn::KeepProgram(std::move(p));
 }
 TapJson SamplerText(vk::Sampler s) {
@@ -4084,7 +4128,9 @@ void Record(u64 ctx, Variant& v, const VkbVulkan::FixedState& fixed, u32 kind, u
         Core::SceneCapture::t_draws->draws.back()["submitted"] = Submit(t_decoded, v, fixed);
         return;
     }
-    (void)Submit(t_decoded, v, fixed);
+    const bool submitted=Submit(t_decoded, v, fixed);
+    if (display_stage::observing && submitted) [[unlikely]]
+        display_stage::observing->Draw(ctx,t_decoded.rtv0,static_cast<u32>(v.color_formats[0]));
     if (noted && v.record && t_row_failed) { // R3: the row could not be built: the caller records the same draw again the plain way (and notes it then)
         sink->draws.pop_back();
     }
@@ -4461,6 +4507,8 @@ struct BatchJob final : Stream::Job {
         };
         const auto draw_one = [&](const BatchDraw& d) { // the per-draw way
             state_of(d, d.pipeline);
+            if (Core::SceneCapture::IndexedTap::Path()) [[unlikely]]
+                Core::SceneCapture::IndexedTap::Draw(d.pipeline, pass, d.push.row_base, bool(d.args_buffer), d.args_buffer ? d.args_offset : d.first, d.args_buffer ? 0u : d.count);
             if (d.index_buffer != index_buffer || d.index_offset != index_offset || d.index_type != index_type) {
                 cmd.bindIndexBuffer(d.index_buffer, d.index_offset, d.index_type);
                 index_buffer = d.index_buffer, index_offset = d.index_offset, index_type = d.index_type;
@@ -5578,12 +5626,16 @@ void DrawJob::Run(vk::CommandBuffer cmd) {
             cmd.bindIndexBuffer(index_buffer, index_offset, index_type);
             state.index_buffer = static_cast<VkBuffer>(index_buffer), state.index_offset = index_offset, state.index_type = index_type;
         }
+        if (record && Core::SceneCapture::IndexedTap::Path()) [[unlikely]]
+            Core::SceneCapture::IndexedTap::Draw(pipeline, *use_pass, push.row_base, false, static_cast<u32>(a2), static_cast<u32>(a1));
         cmd.drawIndexed(static_cast<u32>(a1), instances, static_cast<u32>(a2), static_cast<s32>(first_vertex), 0);
     } else if (kind == 2) {
         if (state.index_buffer != static_cast<VkBuffer>(index_buffer) || state.index_offset != index_offset || state.index_type != index_type) {
             cmd.bindIndexBuffer(index_buffer, index_offset, index_type);
             state.index_buffer = static_cast<VkBuffer>(index_buffer), state.index_offset = index_offset, state.index_type = index_type;
         }
+        if (record && Core::SceneCapture::IndexedTap::Path()) [[unlikely]]
+            Core::SceneCapture::IndexedTap::Draw(pipeline, *use_pass, push.row_base, true, args_offset, 0);
         cmd.drawIndexedIndirect(args_buffer, args_offset, 1, 20);
     } else {
         cmd.draw(static_cast<u32>(a1), instances, first_vertex, 0);
@@ -6007,7 +6059,12 @@ void Draw(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
         c_dc_draw_ns.fetch_add(NowNs() - t0, std::memory_order_relaxed);
         return;
     }
+    // Both snapshots surround the actual draw outside the graphics
+    // mutex. Leave the game's normal draw and its side effects intact.
+    const bool hdr=kind==1 && a1==3 && !a2 && Core::SceneCapture::g_tapping.load(std::memory_order_relaxed)
+        && Core::GeometryCapture::BeginHdr(ctx);
     DrawImpl(ctx, kind, a1, a2, a3);
+    if(hdr)Core::GeometryCapture::EndHdr();
 }
 void DrawImplBody(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3);
 void DrawImpl(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
@@ -6093,6 +6150,8 @@ void DrawImplBody(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
                 }
             }
             if (LeanAppend(ctx, cv, *slot.fixed, kind, a1, a2, a3)) {
+                if (display_stage::observing) [[unlikely]]
+                    display_stage::observing->Draw(ctx,Rd<u64>(ctx,CtxRenderTargets),static_cast<u32>(cv.color_formats[0]));
                 if (t_census_tag != 0) [[unlikely]] {
                     CensusCount(CensusKey::Lean);
                 }
@@ -7872,6 +7931,10 @@ bool WritesDepthStencil(const VkbVulkan::FixedState& fixed) {
            (fixed.stencil_test && (fixed.stencil_write_mask[0] | fixed.stencil_write_mask[1]) != 0);
 }
 bool DescribeNative(const DrawDesc& desc, Core::C8::DrawRecord& out) {
+    u32 unused{};
+    return DescribeWithColour(desc,out,unused);
+}
+bool DescribeWithColour(const DrawDesc& desc, Core::C8::DrawRecord& out, u32& format) {
     const ReadSite read_site{RS::Describe}; // r3g5 H1
     std::scoped_lock lock{mutex};
     NoteNativeLock();
@@ -7891,8 +7954,19 @@ bool DescribeNative(const DrawDesc& desc, Core::C8::DrawRecord& out) {
     } else if (!CanDrawNativeLocked(desc, v, key, why) || !DecodeFromDesc(desc, *v, t_probe, why)) {
         return false;
     }
+    format=static_cast<u32>(v->color_formats[0]);
     Canonical(t_probe, *v, *desc.fixed, key, desc.fixed_key, out); // section 10 order; owned bytes from the description
     return true;
+}
+
+bool MatchesDepth(const Stream::Job& job,vk::ImageView expected) {
+    const auto same=[&](const Stream::Pass& pass) {
+        return !pass.color_count && pass.depth==expected && !pass.depth_has_stencil &&
+               pass.layers==1 && pass.extent==vk::Extent2D{2048,2048};
+    };
+    if(const auto* b=dynamic_cast<const BatchJob*>(&job))return !b->draws.empty() && same(b->pass);
+    if(const auto* d=dynamic_cast<const DrawJob*>(&job))return !d->AnyLate() && same(d->pass);
+    return false;
 }
 
 void ForgetDrawState() {

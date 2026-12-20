@@ -20,6 +20,7 @@ struct TapImage {
     u64 view{}; ///< engine view id
     u32 as{};   ///< vk::ImageViewType the module declares
     bool written{};
+    vk::ImageView bound{}; ///< actual descriptor view for the borrow audit
 };
 struct TapRest {
     std::span<const TapImage> images;
@@ -30,6 +31,11 @@ struct TapRest {
     u32 subgroup{};                        ///< required size (0: none)
     vk::Buffer args;                       ///< indirect: three counts
     u64 args_at{};
+    u64 args_address{};
+    std::string reference_module; // original when the recorded dispatch ran a replacement
+    std::span<const u8> particle_constants{}; // optional CPU publication for comparison to binding 0
+    bool particle_owned{};
+    vk::DescriptorBufferInfo particle_source{}; // binding 0 before private rebinding and optional staging
 };
 struct TapCopy {
     std::function<void(vk::CommandBuffer, std::span<const vk::DescriptorBufferInfo>)> before; ///< empty but for such a one: right in front of the dispatch, in its job
@@ -39,10 +45,11 @@ struct TapCopy {
     explicit operator bool() const { return static_cast<bool>(copy); }
 };
 extern std::atomic<bool> g_tapping; ///< false unless a capture is in a burst
+[[nodiscard]] bool EffectsOn();
 /// Empty: this dispatch is not wanted
 TapCopy TapDispatch(u64 hash, u32 x, u32 y, u32 z, bool async, std::span<const TapBinding> bindings, std::span<const vk::DescriptorBufferInfo> infos, const TapRest* rest = nullptr);
 /// Is this program one of those? (asked at each of its dispatches while tapping)
-bool WantsWhole(u64 hash);
+bool WantsWhole(u64 hash, u32 groups_x);
 /// At compile time; "" unless this session captures whole dispatches
 std::string KeepModule(std::span<const u32> spv);
 /// What one of the backend's samplers was made with (native_vkb_graphics.cpp); "null": not one of them

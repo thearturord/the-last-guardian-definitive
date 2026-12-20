@@ -94,6 +94,7 @@ struct ViewFacts {
 };
 
 /// The converted view, with the way back from our keys to the caller's names
+AlphaTest BoundAlpha(const MaterialFact& material, const AlphaTest& published);
 struct Scene {
     SceneStore store{1};
     Snapshot snap;

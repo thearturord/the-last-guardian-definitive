@@ -44,6 +44,7 @@ struct ModelRec {
 struct SurfaceRec {
     static constexpr Kind RecordKind = Kind::Material;
     u32 code{}, sub{}, flags{}; ///< material + 0x15c, + 0x158, + 0xd4
+    u32 sort_key{}; ///< first eligible section orders each sorted group (material + 0x160)
     Published constants, second; ///< 160 bytes each; empty: it has none
     std::array<Key, 9> textures{}, more{};
     std::vector<Key> vertex_textures, extra;

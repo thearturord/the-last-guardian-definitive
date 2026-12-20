@@ -185,8 +185,9 @@
 //
 // S20 (L7957-8195). View + 0x780: targets = the lighting set with the current env + 0x48, blend + 0x3ca8, depth-stencil default, rasterizer + 0x3c40,
 // ctx + 0xb10 .. = (0, 0, E[8] -> + 0x90 -> + 0x48, scene textures settings + 0x140 / + 0x148), the forward pass of view + 0x778 (mode 0). The Pro LOD bias.
-// Temporal resolve when (no debug flag and env features 0x88) or settings + 0x268 > 0: output O = E[1] (E[2] when E[1] is the lighting set), depth-stencil
-// + 0x3bf8, blend + 0x3ca8, rasterizer + 0x3c18, topology 5, targets (O + 0x50, the history V9 + 0x14d0 [index ^ 1]) with the previous env + 0x48, 14 inputs
+// S20 field correction: +0x3bf8 supplies raster state at context +0x46c8. SetRasterizer sets depth/stencil at +0x46e0.
+// Temporal resolve when (no debug flag and env features 0x88) or settings + 0x268 > 0: output O = E[1] (E[2] when E[1] is the lighting set), rasterizer
+// + 0x3bf8, blend + 0x3ca8, depth-stencil + 0x3c18, topology 5, targets (O + 0x50, the history V9 + 0x14d0 [index ^ 1]) with the previous env + 0x48, 14 inputs
 // (the lighting set + 0x20 view, previous depth view, E[0] + 0x20, E[8] + 0x90, scene textures, current depth view, history V9 + 0x14c0 [index], E[0] + 0x28 /
 // + 0x30, the motion texture rsp + 0x58, probes + 0x87e8, + 0x4460, E[7] + 0x38 -> + 0x38), the variant cache shader (kind 2: key rsp + 0x520, or rsp + 0x380 with
 // | 0x200 for HDR and & ~0x40 with rsp + 0x7c), 3 vertices, inputs cleared, the history index V9 + 0x1580 flips; else O = the lighting set. O goes to rsp + 0x3b0.
@@ -264,7 +265,11 @@
 // count * 16 or * 4), taken again while the ids are written, then the buffer is closed (virtual + 0xc8). At the hook r13 = the render device, rbx = the view;
 // after: r13 = the render device, rcx = rbx = the view.
 
+#include "native/post_live/own.h"
+#include "native/display_stage/target.h"
+#include "native/post_live/site.h"
 #include "native/native_intrin.h"
+#include "native/lighting_live/check.h"
 // the engine computes in plain float multiplies and adds (no fused multiply-add): keep ours the same, bit for bit
 #pragma clang fp contract(off)
 #include <algorithm>
@@ -285,8 +290,10 @@
 #include "common/logging/log.h"
 #include "native/native_c_path.h"
 #include "native/native_draw.h"
+#include "native/native_light_publish.h"
 #include "native/native_hooks.h"
 #include "native/native_render_scene.h"
+#include "native/shadow_live/sun.h"
 #include "native/native_test_delay.h"
 #include "native/native_vkb.h"
 #include "native/native_vkb_fg_camera.h"
@@ -295,13 +302,21 @@
 #include "native/native_vkb_graphics.h"
 #include "native/native_vkb_compute.h" // C8p: DispatchNative
 #include "native/native_vkb_objects.h"
+#include "native/native_vkb_aa.h"
+#include "native/native_shadow_census.h"
+#include "native/frame_passes/finish.h"
+#include "native/frame_passes/cascade_program.h"
+#include "native/lighting_live/camera_depth.h"
 #include "native/native_vkb_stream.h"
 #include "native/shadps4/core/guest_heap.h"
 #include "native/native_zpass_gen.h" // C8j: the Post family (C8PostBegin / C8PostDraw / C8PostEnd)
 #include "native/geometry_live/capture.h" // (offline cave dataset)
 #include "native/geometry_live/own.h"     // (the geometry scene, TLG_GBUFFER_OWN)
+#include "native/fog_live/own.h"
+#include "native/occlusion_live/own.h"    // (M4: the occlusion stage, TLG_M4_AO)
 #include "native/native_c8_verify.h"  // r3p11: the AO downstream consumer (G's r3g7)
 #include "tlg_settings.h"
+#include "native/post_live/temporal.h"
 
 namespace Core::NativeRenderScene {
 /// Decoupling stage 1: the frame's draw lists that RenderScene CONSUMES (S26 overlay items, S28 UI sprites: each drawn item drops the frame's
@@ -539,6 +554,128 @@ constexpr u64 SceneRecordsEnd = 0x01c5c67d, SortFn = 0x024bd948, ItemCompare = 0
               FrameHook = 0x01d4c160, FrameHookObject = 0x069a3838;
 constexpr u64 SceneSetupEnd = 0x01c5a1d0, DefaultEnvTexture = 0x01c58e50, JitterTable = 0x01c92420;
 std::atomic<u64> s1_frames{0}, s1_clears{0}, s1_static_copies{0}, s1_zpasses{0};
+// Observe decisions only. Reuse S1's existing reads, without requesting
+// another cache lookup, any texture transitions or any command changes.
+bool WatchCascades() {
+    static const bool on=[] {
+        const char* p=std::getenv("TLG_M4_CASCADES");
+        return p && p[0]=='1' && !p[1];
+    }();
+    return on;
+}
+// This probe only reads the queue. Pair each S1 request with that same
+// layer's GPU result before any downstream pass. Never wait for a submit
+// or retain a guest object on a worker. Bound the outstanding readbacks.
+namespace CascadeProbe {
+namespace O=Core::Vkb::Stream::Outcheck;
+using Start=frame_passes::Cascade::Start;
+bool Enabled() {
+    static const bool on=[] {
+        const auto* p=std::getenv("TLG_M4_CASCADE_DEPTH");
+        return p && p[0]=='1' && !p[1];
+    }();
+    return on && WatchCascades();
+}
+std::mutex mutex;
+nlohmann::json results=nlohmann::json::array();
+std::array<std::array<unsigned,5>,4> attempts{};
+struct Sample {
+    u64 dsv{},before{},pending{};
+    nlohmann::json facts;
+};
+std::array<Sample,4> slots{};
+void Record(Sample& s,const char* why) {
+    std::scoped_lock lock(mutex);
+    if(why)s.facts["failure"]=why;
+    results.push_back(std::move(s.facts));
+    s={};
+}
+void Poll() {
+    for(auto& s:slots)if(s.pending) {
+        O::SnapDiff d{};
+        const auto state=O::SnapshotDiffResult(s.pending,d);
+        if(state==O::ProbeState::Pending)continue;
+        if(state!=O::ProbeState::Ready || d.a_untaken || d.layers!=1) {
+            Record(s,"missing_or_wrong_layer");
+            continue;
+        }
+        s.facts["depth"]={{"before",d.hash_a},{"after",d.hash_b},{"texels",d.texels},
+            {"changed",d.differing},{"clear_to_drawn",d.a_clear_b_drawn},{"drawn_to_clear",d.b_clear_a_drawn}};
+        Record(s,nullptr);
+    }
+}
+void Begin(u32 i,u64 target,Start start,bool nativeClear=false) {
+    auto& s=slots[i];
+    auto& n=attempts[i][static_cast<unsigned>(start)];
+    if(!target || s.pending || s.before || n>=3)return;
+    ++n;
+    s.dsv=R<u64>(target+0x10);
+    s.facts={{"frame",s1_frames.load()},{"layer",i},{"initial",static_cast<unsigned>(start)},{"target",s.dsv}};
+    s.facts["native_clear"]=nativeClear;
+    const char* why=nullptr;
+    Core::Vkb::Graphics::FlushBatch();
+    s.before=O::SnapshotTake(s.dsv,true,Core::Vkb::GraphicsQueue,why);
+    if(!s.before)Record(s,why?why:"before");
+}
+void Inputs(u32 i,u64 camera,u32 count) {
+    auto& s=slots[i];
+    if(!s.before)return;
+    s.facts["count"]=count;
+    std::array<u32,16> matrix{};
+    for(u32 j=0;j<16;++j)matrix[j]=R<u32>(camera+0x40+4*j);
+    s.facts["matrix"]=matrix;
+}
+void End(u32 i,bool z) {
+    auto& s=slots[i];
+    if(!s.before)return;
+    s.facts["z"]=z;
+    const char* why=nullptr;
+    Core::Vkb::Graphics::FlushBatch();
+    const u64 after=O::SnapshotTake(s.dsv,true,Core::Vkb::GraphicsQueue,why);
+    if(after) {
+        s.pending=O::SnapshotDiff(s.before,after,Core::Vkb::GraphicsQueue,why);
+        O::SnapshotDrop(after);
+    }
+    O::SnapshotDrop(s.before);
+    s.before=0;
+    if(!s.pending)Record(s,why?why:"after");
+}
+nlohmann::json Report() {
+    std::scoped_lock lock(mutex);
+    return results;
+}
+}
+struct CascadeCounts {
+    std::atomic<u64> agree{},differ{},zero{},one{},restore{},preserve{},select{},zpass{},missing_cache{},missing_view{},empty{};
+};
+std::array<CascadeCounts,4> cascade_counts{};
+std::array<LightingOwn::DepthCount,4> sunClear{};
+std::atomic<u64> sunAccepted{},sunRefused{},sunDiscarded{};
+int SunClearMode() {
+    static const int mode=[] {
+        const auto* v=std::getenv("TLG_M4_SUN_CLEAR");
+        return !v?0:!std::strcmp(v,"1")?1:!std::strcmp(v,"exercise")?2:0;
+    }();
+    return mode;
+}
+std::atomic<u64> cascade_unsupported{},cascade_inactive{};
+std::atomic<u64> cascade_sequence_equal{},cascade_sequence_different{};
+nlohmann::json CascadeReport() {
+    nlohmann::json slots=nlohmann::json::array();
+    for(const auto& s:cascade_counts)slots.push_back({
+        {"agree",s.agree.load()},{"differ",s.differ.load()},{"clear_zero",s.zero.load()},
+        {"clear_one",s.one.load()},{"restore",s.restore.load()},{"preserve",s.preserve.load()},
+        {"selected",s.select.load()},{"z_passes",s.zpass.load()},{"cache_lookup_missing",s.missing_cache.load()},
+        {"cache_view_missing",s.missing_view.load()},{"empty_selected",s.empty.load()}});
+    nlohmann::json reports=nlohmann::json::array();
+    for(const auto& counts:sunClear) reports.push_back({{"recorded",counts.recorded.load()},
+        {"submitted",counts.submitted.load()},{"last",counts.last.load()}});
+    return {{"native_clear",{{"accepted",sunAccepted.load()},{"refused",sunRefused.load()},
+        {"discarded",sunDiscarded.load()},{"completed",SunClearMode()?Vkb::Stream::CompletedValue():0},{"layers",reports}}},
+        {"depth_samples",CascadeProbe::Report()},{"on",WatchCascades()},{"inactive",cascade_inactive.load()},
+            {"sequence_equal",cascade_sequence_equal.load()},{"sequence_different",cascade_sequence_different.load()},
+            {"unsupported",cascade_unsupported.load()},{"slots",std::move(slots)}};
+}
 
 constexpr u64 CascadeShadowsEnd = 0x01c59cbd, ShadowClearDepth = 0x024f151c, ShadowBlendFactors = 0x02523930;
 constexpr u64 ClearDepthStencil = 0x024860c0, StaticDepthCopy = 0x01c6ca70, GetGpuTexture = 0x01c59060, ViewConstants = 0x01c90e20, DrawZPass = 0x01c74a00,
@@ -646,6 +783,14 @@ u64 PS4_SYSV_ABI CascadeShadows(GuestHooks::MidContext* c) {
     }
     const u64 rd = c->r13, view = c->r14, sp = c->rsp;
     const u32 cascades = R<u8>(view + 0xa49);
+    const bool watch=WatchCascades() && cascades>=2 && cascades<=4;
+    const bool sample=CascadeProbe::Enabled();
+    if(sample)CascadeProbe::Poll();
+    if(Core::ShadowLive::SunZ())Core::ShadowLive::PollSun();
+    if(WatchCascades() && !watch) {
+        if(cascades)++cascade_unsupported;
+        else ++cascade_inactive;
+    }
     if (cascades != 0) {
         const bool cache2_valid = R<u32>(view + 0xa14) != 0, cache_mode = R<u32>(view + 0xa18) != 0;
         bool cascade3 = R<u32>(view + 0xa20) != 0;
@@ -653,17 +798,66 @@ u64 PS4_SYSV_ABI CascadeShadows(GuestHooks::MidContext* c) {
         const float lod = R<float>(view + 0x360);
         const float one = R<float>(Global(ShadowClearDepth));
         const bool near_on = R<u32>(view + 0xa10) != 0;
+        using Start=frame_passes::Cascade::Start;
+        using Cache=frame_passes::CascadeInputs::Cache;
+        frame_passes::CascadeInputs request{cascades,near_on};
+        frame_passes::Cascades seen{};
+        using Op=frame_passes::CascadeOp;
+        frame_passes::CascadeProgram observed;
+        u32 populated=0, suppressed=0;
+        if(watch) {
+            request.far[0]={draw2,cache2_valid};
+            request.far[1]={cascade3,cache_mode};
+            for(u32 i=2;i<cascades;++i)seen[i].start=Start::Preserve;
+        }
         u32 cleared = 0;
         const auto depth_target = [&](u32 i) { return R<u64>(rd + 0x41b8 + 8ull * i); };
+        // A preserved layer and a texture restore are external producers.
+        // Never announce either as initialized by a clear.
+        std::optional<frame_passes::Cascades> native;
+        u32 ourClears{};
+        if(SunClearMode() && cascades>=2 && cascades<=4 && one==1.f) {
+            auto facts=request;
+            facts.firstInRange=!(R<float>(view+0x9d0)<0.f);
+            facts.far[0]={draw2,cache2_valid};
+            facts.far[1]={cascade3,cache_mode};
+            for(u32 layer=2;layer<cascades;++layer) {
+                auto& f=facts.far[layer-2];
+                if(f.refresh && f.useCache && R<u64>(view+0xa28+8ull*(layer-2))) f.texture=Cache::Pending;
+            }
+            native=frame_passes::CascadeRequests(facts);
+        }
         const auto clear = [&](u32 i, float depth) {
-            reinterpret_cast<ClearDepthFn>(Global(ClearDepthStencil))(R<u64>(rd + 0x2d8), depth_target(i), 1, 0, depth);
+            bool done=false;
+            if(native && ((*native)[i].start==Start::ClearOne || (*native)[i].start==Start::ClearZero)) {
+                const auto planned=(*native)[i].start==Start::ClearOne?1.f:0.f;
+                const bool discard=SunClearMode()==2 && (s1_frames.load()+i)%5==0;
+                if(discard) ++sunDiscarded;
+                else if(planned==depth && depth_target(i) &&
+                        Vkb::ClearSunLayer(R<u64>(depth_target(i)+0x10),i,planned,sunClear[i])) {
+                    done=true;
+                    ourClears|=1u<<i;
+                    ++sunAccepted;
+                } else ++sunRefused;
+            }
+            if(!done) reinterpret_cast<ClearDepthFn>(Global(ClearDepthStencil))(R<u64>(rd + 0x2d8), depth_target(i), 1, 0, depth);
             cleared |= 1u << i;
+            if(watch)seen[i].start=depth==1.f ? Start::ClearOne : depth==0.f ? Start::ClearZero : Start::Inactive;
+            if(watch)observed.Add(depth==1.f ? Op::ClearOne : Op::ClearZero,i);
             s1_clears.fetch_add(1, std::memory_order_relaxed);
         };
         const auto copy_static = [&](u32 i, u64 texture) {
+            if(watch && sample) CascadeProbe::Begin(i,depth_target(i),Start::RestoreDepth);
             const u64 gpu = reinterpret_cast<Call2>(Global(GetGpuTexture))(rd, texture);
-            reinterpret_cast<StaticCopyFn>(Global(StaticDepthCopy))(R<u64>(rd + 0x2d8), R<u32>(rd + 0x4118), depth_target(i), gpu != 0 ? R<u64>(gpu + 0x48) : 0);
+            const u64 srv = gpu != 0 ? R<u64>(gpu + 0x48) : 0;
+            reinterpret_cast<StaticCopyFn>(Global(StaticDepthCopy))(R<u64>(rd + 0x2d8), R<u32>(rd + 0x4118), depth_target(i), srv);
             s1_static_copies.fetch_add(1, std::memory_order_relaxed);
+            if(watch) {
+                seen[i].start=Start::RestoreDepth;
+                observed.Add(Op::Restore,i);
+                if(!gpu)++cascade_counts[i].missing_cache;
+                else if(!srv)++cascade_counts[i].missing_view;
+            }
         };
         for (u32 i = 0; i < cascades; ++i) {
             if (i < 2) {
@@ -673,6 +867,7 @@ u64 PS4_SYSV_ABI CascadeShadows(GuestHooks::MidContext* c) {
                     continue;
                 }
                 const u64 cached = R<u64>(view + 0xa28);
+                if(watch && cached)request.far[0].texture=Cache::Pending;
                 if (!cache2_valid || cached == 0) {
                     clear(2, one);
                 } else {
@@ -684,6 +879,7 @@ u64 PS4_SYSV_ABI CascadeShadows(GuestHooks::MidContext* c) {
                     continue;
                 }
                 const u64 cached = R<u64>(view + 0xa30);
+                if(watch && cached)request.far[1].texture=Cache::Pending;
                 if (cache_mode && cached != 0) {
                     copy_static(3, cached);
                     cascade3 = false;
@@ -694,10 +890,14 @@ u64 PS4_SYSV_ABI CascadeShadows(GuestHooks::MidContext* c) {
                 clear(i, one);
             }
         }
+        if(watch && sample)for(u32 i=0;i<cascades;++i)
+            if(seen[i].start!=Start::RestoreDepth) CascadeProbe::Begin(i,depth_target(i),seen[i].start,bool(ourClears&(1u<<i)));
         for (u32 i = 0; i < cascades; ++i) {
             bool cached_flag = false;
             if (i == 0) {
-                if (0.0f > R<float>(view + 0x9d0) || !near_on) {
+                const bool outside=0.0f > R<float>(view + 0x9d0);
+                if(watch)request.firstInRange=!outside;
+                if (outside || !near_on) {
                     continue;
                 }
             } else if (i == 1) {
@@ -716,11 +916,23 @@ u64 PS4_SYSV_ABI CascadeShadows(GuestHooks::MidContext* c) {
                 cached_flag = cache_mode;
             }
             const u64 cascade_view = R<u64>(view + 0x7a8 + 8ull * i);
+            if(watch) {
+                seen[i].selectCasters=true;
+                seen[i].cacheFlag=cached_flag;
+            }
             ShadowPassTarget(rd, depth_target(i));
-            if (R<u32>(cascade_view + 0x480) == 0) {
+            if(watch)observed.Add(Op::SetTarget,i);
+            const auto objects=R<u32>(cascade_view+0x480);
+            if(watch && sample)CascadeProbe::Inputs(i,cascade_view,objects);
+            if (objects == 0) {
+                if(watch)++cascade_counts[i].empty;
                 continue;
             }
             reinterpret_cast<ViewConstantsFn>(Global(ViewConstants))(rd + 0x2910, R<u64>(rd + 0x2d8), cascade_view, 0, lod);
+            if(watch) {
+                populated|=1u<<i;
+                observed.Add(Op::Constants,i);
+            }
             const u64 pass = sp + 0x860;
             W<u64>(pass + 0x00, cascade_view + 0x478);
             W<u32>(pass + 0x08, i + 5);
@@ -734,15 +946,52 @@ u64 PS4_SYSV_ABI CascadeShadows(GuestHooks::MidContext* c) {
             W<u32>(pass + 0x20, 3);
             W<u64>(pass + 0x28, 0);
             if ((Core::TestDelay::SkipShadows() & 1) != 0) [[unlikely]] { // shadow bound (test only): the cascade's z-pass not drawn
+                if(watch)suppressed|=1u<<i;
                 continue;
             }
+            const bool stage=Core::ShadowLive::SunZ() && !cached_flag && one==1.f &&
+                (ourClears & (1u<<i)) && Core::ShadowLive::StageSun(cascade_view,i);
             reinterpret_cast<Call2>(Global(DrawZPass))(rd, pass);
             s1_zpasses.fetch_add(1, std::memory_order_relaxed);
+            if(stage) {
+                Core::Vkb::Graphics::FlushBatch();
+                Core::ShadowLive::CompareSunDepth(rd,cascade_view,depth_target(i),i,false);
+                Core::Vkb::Stream::StageCommit(); // on any refusal this still contains the original commands
+            } else if(Core::ShadowLive::CompareSun() && !Core::ShadowLive::SunZ())
+                Core::ShadowLive::CompareSunDepth(rd,cascade_view,depth_target(i),i,cached_flag);
+            if(watch) {
+                observed.Add(Op::ZPass,i,cached_flag);
+                ++cascade_counts[i].zpass;
+            }
+        }
+        if(watch) {
+            const auto wants=frame_passes::CascadeRequests(request);
+            for(u32 i=0;i<cascades;++i) {
+                if(sample)CascadeProbe::End(i,((populated & ~suppressed)>>i)&1);
+                auto& s=cascade_counts[i];
+                if(wants && (*wants)[i]==seen[i])++s.agree;
+                else ++s.differ;
+                if(seen[i].selectCasters)++s.select;
+                switch(seen[i].start) {
+                case Start::ClearZero: ++s.zero; break;
+                case Start::ClearOne: ++s.one; break;
+                case Start::RestoreDepth: ++s.restore; break;
+                case Start::Preserve: ++s.preserve; break;
+                case Start::Inactive: break;
+                }
+            }
         }
         for (u32 i = 0; i < cascades; ++i) {
             if ((cleared >> i & 1) != 0) {
                 reinterpret_cast<Call2>(Global(DecompressDepth))(R<u64>(rd + 0x2d8), R<u64>(depth_target(i) + 0x30));
+                if(watch)observed.Add(Op::Decompress,i);
             }
+        }
+        if(watch) {
+            const auto wants=frame_passes::CascadeRequests(request);
+            if(wants && !observed.overflow && frame_passes::Sequence(*wants,populated,suppressed)==observed)
+                ++cascade_sequence_equal;
+            else ++cascade_sequence_different;
         }
     }
     c->r13 = rd;
@@ -766,7 +1015,10 @@ u64 PS4_SYSV_ABI SceneSetup(GuestHooks::MidContext* c) {
     const u64 env_texture = reinterpret_cast<Call2>(Global(DefaultEnvTexture))(rd, R<u64>(view + 0x290));
     W<u64>(sp + 0xb8, R<u64>(env_texture + 8));
     W<u64>(sp + 0xa0, R<u64>(env_texture));
-    reinterpret_cast<ClearDepthFn>(Global(ClearDepthStencil))(R<u64>(rd + 0x2d8), R<u64>(R<u64>(rd + 0x3a8) + 0x30), 3, 0x80, R<float>(Global(ShadowClearDepth)));
+    const u64 camera_depth=R<u64>(R<u64>(rd+0x3a8)+0x30);
+    const float clear_depth=R<float>(Global(ShadowClearDepth));
+    if (!LightingOwn::TryCameraClear(LightingOwn::ClearSlot::Depth,camera_depth,clear_depth))
+        reinterpret_cast<ClearDepthFn>(Global(ClearDepthStencil))(R<u64>(rd+0x2d8),camera_depth,3,0x80,clear_depth);
     const u32 bits = R<u32>(env + 0x2e4);
     W<u64>(sp + 0xa8, bits);
     // the final AA mode (01c59dba): PostProcessSettings.aaType (+0x230) when its features (+0x2e4) have AA (bit 2), 0 when renderDev + 0x128 is set,
@@ -1059,6 +1311,9 @@ u64 PS4_SYSV_ABI LightRecords(GuestHooks::MidContext* c) {
     if (count != 0) {
         const u64 ctx = R<u64>(rd + 0x2d8);
         const s32 a = reinterpret_cast<MapFn>(Global(0x0247f990))(ctx, R<u64>(rd + 0x4418), 0, 4, 0, count * 0x170, sp + 0x550);
+        // A second Map normally publishes the first. Here LightLoop has
+        // not written a single record yet. Keep that map local until it has.
+        const u64 held = a>=0 ? NativeDraw::DetachLightMap(R<u64>(rd + 0x4418), R<u64>(sp + 0x550), 94208) : 0;
         const s32 b = reinterpret_cast<MapFn>(Global(0x0247f990))(R<u64>(rd + 0x2d8), R<u64>(rd + 0x4420), 0, 4, 0, 0, sp + 0x540);
         W<u64>(sp + 0x3c8, rd);
         if ((a | b) >= 0) {
@@ -1069,6 +1324,7 @@ u64 PS4_SYSV_ABI LightRecords(GuestHooks::MidContext* c) {
             s3_lights.fetch_add(count, std::memory_order_relaxed);
             s3_second.fetch_add(second, std::memory_order_relaxed);
         }
+        NativeDraw::FinishLightMap(held,94208);
     }
     c->r11 = view;
     c->r13 = rd;
@@ -1180,6 +1436,7 @@ void BuildSceneRecords(u64 rd, u64 view, u64 sp, S4Out& o) {
                 std::memcpy(reinterpret_cast<void*>(out + 0x20), reinterpret_cast<const void*>(src + 0x20), 0x40);
                 std::memset(reinterpret_cast<void*>(out + 0x60), 0, 0x20);
             }
+            if (o.live) NativeDraw::FinishLightMap(NativeDraw::DetachLightMap(R<u64>(rd+0x4428),o.probes,16384),16384);
             s4_probes.fetch_add(o.live ? probes : 0, std::memory_order_relaxed);
         }
     }
@@ -1239,6 +1496,7 @@ void BuildSceneRecords(u64 rd, u64 view, u64 sp, S4Out& o) {
                 }
                 ++n;
             }
+            if (o.live) NativeDraw::FinishLightMap(NativeDraw::DetachLightMap(R<u64>(rd+0x4430+8*pass),o.items[pass],16384),16384);
             o.item_count[pass] = n;
             s4_items.fetch_add(o.live ? n : 0, std::memory_order_relaxed);
         }
@@ -1601,8 +1859,9 @@ void LabelWait(u64 label) {
     Core::Vkb::Census::GraphicsWait(low | high << 32); // R6 census (note 36), as the InlineWait hooks
     s5_waits.fetch_add(1, std::memory_order_relaxed);
 }
-void Clear(u64 rd, u64 view_object, u64 color_slot) {
+void Clear(u64 rd, u64 view_object, u64 color_slot, LightingOwn::ClearSlot slot=LightingOwn::ClearSlot::Count) {
     std::memset(reinterpret_cast<void*>(color_slot), 0, 0x10);
+    if (slot!=LightingOwn::ClearSlot::Count && LightingOwn::TryCameraClear(slot,view_object)) return;
     reinterpret_cast<ClearRtvFn>(Global(ClearRtv))(R<u64>(rd + 0x2d8), view_object, color_slot);
 }
 } // namespace
@@ -1616,6 +1875,7 @@ u64 PS4_SYSV_ABI GBufferFirst(GuestHooks::MidContext* c) {
     const u64 async_ctx = R<u64>(swapchain + 8ull * R<u32>(swapchain + 0x38) + 0x78);
     std::memset(reinterpret_cast<void*>(sp + 0x500), 0, 0x18);
     W<u64>(sp + 0xd8, async_ctx);
+    if (PostOwn::Mode()) PostOwn::BeginScene(rd,async_ctx,view);
     if ((R<u32>(sp + 0xb4) | R<u32>(sp + 0x9c)) == 0) {
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u32)>(Global(PostFilterDriver))(sp + 0x500, rd, async_ctx, view, 0, R<u32>(sp + 0x9c));
         s5_async_posts.fetch_add(1, std::memory_order_relaxed);
@@ -1648,7 +1908,7 @@ u64 PS4_SYSV_ABI GBufferFirst(GuestHooks::MidContext* c) {
         W<u64>(ctx + 0x44d0, depth);
         W<u8>(ctx + 0x44d8, 1);
     }
-    Clear(rd, velocity_target(), sp + 0x860);
+    Clear(rd, velocity_target(), sp + 0x860, LightingOwn::ClearSlot::Velocity);
     if (Core::GeometryCapture::On()) [[unlikely]] {
         Core::GeometryCapture::BeforeDepth(rd, view); // (offline cave dataset, TLG_SCENE_CAPTURE)
     }
@@ -1665,7 +1925,8 @@ u64 PS4_SYSV_ABI GBufferFirst(GuestHooks::MidContext* c) {
     }
     W<u64>(sp + 0x50, view + 0x700);
     reinterpret_cast<void(PS4_SYSV_ABI*)(u64)>(Global(ProOff))(rd);
-    if (R<u32>(view + 0x480) != 0) {
+    const auto* exit=own ? Core::GeometryOwn::ExitFor(view) : nullptr;
+    if (exit ? exit->last.has_value() : R<u32>(view + 0x480) != 0) {
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64)>(Global(ProOn))(rd);
         SetDefaultDepthStencil(rd);
         SetBlend(rd, 0x3ce0);
@@ -1690,8 +1951,8 @@ u64 PS4_SYSV_ABI GBufferFirst(GuestHooks::MidContext* c) {
         LabelWait(label);
     }
     W<u64>(sp + 0x370, env);
-    Clear(rd, R<u64>(env + 0x60), sp + 0x7c0);
-    Clear(rd, R<u64>(env + 0x68), sp + 0x820);
+    Clear(rd, R<u64>(env + 0x60), sp + 0x7c0, LightingOwn::ClearSlot::Surface2);
+    Clear(rd, R<u64>(env + 0x68), sp + 0x820, LightingOwn::ClearSlot::Surface3);
     reinterpret_cast<void(PS4_SYSV_ABI*)(u64)>(Global(ProOn))(rd);
     const u32 velocity_on = (R<u32>(env_texture + 0x58) & 0x100) == 0 ? 1 : 0;
     if (Core::GeometryCapture::On()) [[unlikely]] {
@@ -1702,6 +1963,7 @@ u64 PS4_SYSV_ABI GBufferFirst(GuestHooks::MidContext* c) {
     }
     if (own) [[unlikely]] {
         const auto drawn = Core::GeometryOwn::Draw();
+        if (drawn.draws && Core::LightingOwn::Checking()) Core::LightingOwn::Geometry(view);
         Core::NativeZPassGen::GBufferDrawnByOurs(rd, view + 0x478, 0x20, drawn.draws, drawn.triangles);
     } else if (R<u32>(view + 0x480) != 0) {
         reinterpret_cast<DrawGBufferFn>(Global(DrawGBufferPrimitives))(rd, 0, view + 0x478, R<u64>(view + 0x448), 0x20, 0, velocity_on);
@@ -1794,8 +2056,9 @@ u64 PS4_SYSV_ABI GBufferSecond(GuestHooks::MidContext* c) {
     {
         const u64 current = R<u64>(rd + 0x3b0), previous = R<u64>(rd + 0x3a8);
         const u64 field = R<u64>(current + 0x28) != 0 ? 0x58 : 0x50;
-        reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64)>(Global(ExCsDepthCopy))(R<u64>(rd + 0x2d8), R<u64>(R<u64>(current + field) + 0x40),
-                                                                                    R<u64>(R<u64>(previous + field) + 0x40));
+        const u64 ctx=R<u64>(rd+0x2d8), dst=R<u64>(R<u64>(current+field)+0x40), src=R<u64>(R<u64>(previous+field)+0x40);
+        if (!Core::LightingOwn::TryCameraDepth(view,ctx,dst,src))
+            reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64)>(Global(ExCsDepthCopy))(ctx,dst,src);
     }
     SetRasterizer(rd, 0x3c30, 0x20);
     if (R<u64>(rd + 0x8930) != 0) {
@@ -1804,7 +2067,8 @@ u64 PS4_SYSV_ABI GBufferSecond(GuestHooks::MidContext* c) {
     }
     W<u64>(sp + 0x80, view + 0x760);
     if (R<u32>(view + 0x768) != 0) {
-        if (const u64 d = depth(); d != 0) {
+        const u64 forward_depth=depth();
+        if (const u64 d = forward_depth; d != 0) {
             const u64 ctx = R<u64>(rd + 0x2d8);
             W<u32>(ctx + 0x4484, 5);
             std::memset(reinterpret_cast<void*>(ctx + 0x4488), 0, 0x40);
@@ -1814,7 +2078,10 @@ u64 PS4_SYSV_ABI GBufferSecond(GuestHooks::MidContext* c) {
         }
         SetDefaultDepthStencil(rd);
         SetBlend(rd, 0x3ca8);
-        ZPass(rd, sp, view + 0x760, 0);
+        if (!Core::GeometryOwn::BeginForwardDepth(rd,view,forward_depth)) {
+            ZPass(rd, sp, view + 0x760, 0);
+            Core::GeometryOwn::EndForwardDepth();
+        }
         s6_zpasses.fetch_add(1, std::memory_order_relaxed);
     }
     reinterpret_cast<void(PS4_SYSV_ABI*)(u64)>(Global(ProOff))(rd);
@@ -2947,19 +3214,24 @@ u64 PS4_SYSV_ABI ShadowMasks(GuestHooks::MidContext* c) {
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64, float)>(Global(ProLodBias))(R<u64>(rd + 0x2d8), bias);
     }
     std::memset(reinterpret_cast<void*>(sp + 0x860), 0, 0x10); // the clear color: zero, as the engine writes it right before
-    Clear(rd, R<u64>(R<u64>(env_texture + 0x20) + 0x50), sp + 0x860);
+    const bool graph=Core::LightingOwn::GraphOn() && !Core::GeometryCapture::On();
+    const bool native=graph && Core::LightingOwn::BeginMask(rd,view,env_texture,depth,depth_view);
+    if (!native) Clear(rd, R<u64>(R<u64>(env_texture + 0x20) + 0x50), sp + 0x860);
     const u64 mask = R<u64>(env_texture + 0x20);
     if (Core::GeometryCapture::On()) [[unlikely]] {
         Core::Vkb::Graphics::FlushBatch();
         Core::GeometryCapture::MaskBoundary(view, depth ? R<u64>(depth + 0x10) : 0, true);
+        const auto target=R<u64>(mask+0x50);
+        Core::GeometryCapture::MaskStep(view,target?R<u64>(target+0x10):0,depth?R<u64>(depth+0x10):0,~0u,false);
     }
     if (R<u8>(view + 0xa49) != 0) {
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64)>(Global(0x01c6eaa0))(rd, mask, depth, depth_view, view); // 5 arguments: r8 = the view (the engine loads it right before)
     }
-    for (u32 i = 0; i < R<u32>(rd + 0x4400); ++i) {
+    if (!native) for (u32 i = 0; i < R<u32>(rd + 0x4400); ++i) {
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u32, u32)>(Global(0x01c6ed40))(rd, view, mask, depth, depth_view, R<u32>(rd + 0x43f0 + 4ull * i), 0);
         s11_spot_boxes.fetch_add(1, std::memory_order_relaxed);
     }
+    if (graph) Core::LightingOwn::EndMask();
     if (Core::GeometryCapture::On()) [[unlikely]] {
         Core::Vkb::Graphics::FlushBatch();
         const u64 target = R<u64>(mask + 0x50);
@@ -4264,8 +4536,10 @@ u64 PS4_SYSV_ABI LightCull(GuestHooks::MidContext* c) {
     const u64 env_texture = R<u64>(sp + 0xd0);
     const u64 current_depth = R<u64>(R<u64>(R<u64>(rd + 0x3b0) + 0x50) + 0x48), prior_depth = R<u64>(R<u64>(R<u64>(rd + 0x3a8) + 0x50) + 0x48);
     UnbindTargets(rd, 0);
+    if (Core::LightingOwn::GraphOn()) Core::LightingOwn::StartTiles(rd,view,env_texture);
     reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u64, u64)>(Global(0x01c98c50))(R<u64>(env_texture + 0x38), R<u64>(rd + 0x2d8), current_depth, prior_depth,
                                                                                          R<u64>(R<u64>(R<u64>(sp + 0xa0) + 0x38) + 0x48), R<u64>(sp + 0x60), view);
+    if (Core::LightingOwn::GraphOn()) Core::LightingOwn::FinishTiles();
     {
         const u64 object = R<u64>(sp + 0x68);
         Viewport(rd, R<u32>(object + 0x4c), R<u32>(object + 0x50));
@@ -4320,7 +4594,8 @@ u64 PS4_SYSV_ABI DeferredLighting(GuestHooks::MidContext* c) {
     W<u64>(R<u64>(rd + 0x2d8) + 0x68, 0);
     Topology(rd, 5);
     const u32 second_list = R<u32>(view + 0x6d8);
-    if ((R<u32>(view + 0x480) | second_list) != 0) {
+    const auto* publishedExit=Core::GeometryOwn::On() ? Core::GeometryOwn::ExitFor(view) : nullptr;
+    if (publishedExit ? publishedExit->Lit() : (R<u32>(view + 0x480) | second_list) != 0) {
         s14_lit.fetch_add(1, std::memory_order_relaxed);
         const u32 flags = R<u32>(scene + 0x300);
         const u32 b0 = flags & 1, b1 = flags & 2;
@@ -4337,6 +4612,7 @@ u64 PS4_SYSV_ABI DeferredLighting(GuestHooks::MidContext* c) {
                                     R<u64>(R<u64>(R<u64>(env_texture + 0x20) + 0x20) + 0x48), R<u64>(rd + 0x4448), R<u64>(rd + 0x4458), R<u64>(holder7 + 0x18),
                                     R<u64>(holder7 + 0x90), 0, 0, R<u64>(rd + 0x4060)};
             if (compute) {
+                Core::LightingOwn::Start(rd,view,env_texture);
                 const u32 shader = b0 * 2 + (second_list != 0 ? 4 : 0);
                 const u64 buffers[10] = {R<u64>(rd + 0x2bc0), R<u64>(rd + 0x2d00), R<u64>(rd + 0x2db0), 0, R<u64>(rd + 0x2e10), R<u64>(rd + 0x3170),
                                          R<u64>(rd + 0x3240), R<u64>(rd + 0x34b0), R<u64>(rd + 0x3500), R<u64>(rd + 0x3640)};
@@ -4405,6 +4681,7 @@ u64 PS4_SYSV_ABI DeferredLighting(GuestHooks::MidContext* c) {
                                                                                           (R<u32>(lights + 0x88) + 7) >> 3, 1);
             W<u64>(R<u64>(rd + 0x2d8) + 0x2098, 0);
             SetTargetList(rd, lights, R<u64>(R<u64>(rd + 0x3a8) + 0x48));
+            Core::LightingOwn::Finish();
             s14_second_compute.fetch_add(1, std::memory_order_relaxed);
         } else {
             SetShader(R<u64>(rd + 0x2d8), 0x4698, R<u64>(rd + 0x6a8), 1);
@@ -4425,6 +4702,8 @@ u64 PS4_SYSV_ABI DeferredLighting(GuestHooks::MidContext* c) {
 }
 
 u64 PS4_SYSV_ABI AmbientOcclusion(GuestHooks::MidContext* c) {
+    // Close any abandoned S15 even if the new view has no shadowed volume.
+    Core::FogOwn::BeginView();
     if (LegacyOn("AmbientOcclusion") || !Core::Vkb::On()) {
         return 0; // the PS4 path needs the engine's wait packet
     }
@@ -4541,7 +4820,16 @@ u64 PS4_SYSV_ABI AmbientOcclusion(GuestHooks::MidContext* c) {
                                                      (static_cast<u32>(size >> 32) + 7) >> 3, R<u64>(history(R<u32>(h + 0x14)) + 0x50), R<u64>(rd + 0x4188),
                                                      R<u64>(history(R<u32>(h + 0x14)) + 0x48));
             }
-            dispatch(R<u64>(globals + 0x1008 + 0x10ull * shader));
+            {   // (M4 fog, TLG_M4_FOG: the shader set as the game sets it, then the volume's dispatch ours or the game's)
+                const u64 fog_cs = R<u64>(globals + 0x1008 + 0x10ull * shader);
+                reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u32)>(Virtual(async_ctx, 0x38))(async_ctx, fog_cs, 0, 0);
+                const u64 size = R<u64>(h);
+                const u32 gx = (static_cast<u32>(size) + 7) >> 3, gy = (static_cast<u32>(size >> 32) + 7) >> 3;
+                if (!Core::FogOwn::Volume(rd, async_ctx, env2_texture, fog_cs, reinterpret_cast<const u64*>(sp + 0x860), gx, gy)) {
+                    reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u32, u32, u32)>(Virtual(async_ctx, 0x58))(async_ctx, gx, gy, 1);
+                }
+                Core::FogOwn::VolumeDone();
+            }
             Core::NativeZPassGen::C8AoEdge(async_ctx, true);
             set_uav(0);
             W<u64>(sp + 0x860, 0);
@@ -4590,7 +4878,17 @@ u64 PS4_SYSV_ABI ForwardPasses(GuestHooks::MidContext* c) {
         W<u8>(ctx + 0x44c8, 1);
         W<u64>(ctx + 0x44d0, R<u64>(R<u64>(rd + 0x3b0) + depth_field));
         W<u8>(ctx + 0x44d8, 1);
-        reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u32)>(Global(0x01c779a0))(rd, env_texture, view, list, 0);
+        const bool capture=Core::GeometryCapture::On();
+        if (capture) Core::GeometryCapture::ForwardBoundary(rd,view,depth_field==0x30,false);
+        const bool leading=depth_field==0x48 && Core::GeometryOwn::LeadingOn();
+        if(leading) Core::GeometryOwn::BeginLeading(rd,view,env_texture);
+        const bool checkColour=depth_field==0x30 && Core::GeometryOwn::ForwardColourOn();
+        if (!checkColour || !Core::GeometryOwn::BeginForwardColour(rd,view,env_texture)) {
+            reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u32)>(Global(0x01c779a0))(rd, env_texture, view, list, 0);
+            if (checkColour) Core::GeometryOwn::EndForwardColour();
+            if(leading) Core::GeometryOwn::EndLeading();
+        }
+        if (capture) Core::GeometryCapture::ForwardBoundary(rd,view,depth_field==0x30,true);
         s16_forward.fetch_add(1, std::memory_order_relaxed);
     };
     if (R<u32>(view + 0x708) != 0) {
@@ -4751,8 +5049,10 @@ u64 PS4_SYSV_ABI FogConstants(GuestHooks::MidContext* c) {
         const u64 size = R<u64>(R<u64>(rd + 0x3b0) + 0x60);
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u32, u32)>(Global(0x01c7e430))(rd, static_cast<u32>(size), static_cast<u32>(size >> 32));
         const u64 shadow_size = R<u64>(rd + 0x4090);
+        Core::OcclusionOwn::Arm(rd, env_texture); // (M4, TLG_M4_AO: this downsample is the occlusion stage's first command)
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u32, u32)>(Global(0x01c6fd40))(rd, R<u64>(rd + 0x40b8), R<u64>(R<u64>(R<u64>(rd + 0x3b0) + 0x50) + 0x48),
                                                                                          static_cast<u32>(shadow_size), static_cast<u32>(shadow_size >> 32));
+        Core::OcclusionOwn::HalfDepthDone();
     }
     const u64 env = R<u64>(env_texture);
     const u64 fog = R<u64>(env_texture + 0x48);
@@ -4857,10 +5157,14 @@ void FogTileResources(u64 rd, u64 sp, u64 fog, u32 w, u32 h, u32 tiles) {
 
 u64 PS4_SYSV_ABI FogPasses(GuestHooks::MidContext* c) {
     if (LegacyOn("FogPasses")) {
+        Core::OcclusionOwn::Abandon();
         return 0;
     }
+    // M4 (TLG_M4_AO, default off): each of the stage's six commands below is ours when the occlusion stage planned the frame (occlusion_live/own.h);
+    // the context writes around them stay, so the context is left as the game's own stage leaves it. A refusal hands that command and the rest to the game.
+    using OcclusionStep = Core::OcclusionOwn::Step;
     const u64 g = c->r13, fog = c->r14, sp = c->rsp;
-    const s32 samples = static_cast<s32>(c->rbx);
+    const s32 samples = Core::OcclusionOwn::ReferenceSamples(static_cast<s32>(c->rbx));
     const u64 rd = R<u64>(sp + 0x3c8);
     using Set = void(PS4_SYSV_ABI*)(u64, u32, u32, u64);
     using SetUav = void(PS4_SYSV_ABI*)(u64, u32, u32, u64, u64);
@@ -4880,6 +5184,7 @@ u64 PS4_SYSV_ABI FogPasses(GuestHooks::MidContext* c) {
         if (tile == 0 || R<u32>(tile + 0x2c) != w || R<u32>(tile + 0x30) != h) {
             FogTileResources(rd, sp, fog, w, h, tiles_x * tiles_y);
         }
+        Core::OcclusionOwn::Begin(rd, fog, R<u64>(sp + 0xd0), samples, R<u32>(sp + 0x320));
         W<u64>(sp + 0x240, fog + 0x1490);
         W<u64>(sp + 0x290, fog + 0x1488);
         W<u64>(sp + 0x820, R<u64>(fog + 0x1450));
@@ -4893,19 +5198,24 @@ u64 PS4_SYSV_ABI FogPasses(GuestHooks::MidContext* c) {
         W<u64>(sp + 0x7c8, R<u64>(fog + 0x1490));
         uavs(2, sp + 0x7c0);
         shader(R<u64>(rd + 0x1818));
-        dispatch(tiles_x, tiles_y);
+        if (!Core::OcclusionOwn::Issue(OcclusionStep::TileCull)) {
+            dispatch(tiles_x, tiles_y);
+        }
         W<u64>(sp + 0x7c8, 0);
         W<u64>(sp + 0x880, R<u64>(fog + 0x1488));
         uavs(2, sp + 0x7c0);
         srvs(5, sp + 0x860);
         shader(R<u64>(rd + 0x1808));
-        dispatch((((w + 1) >> 1) + 7) >> 3, (((h + 1) >> 1) + 7) >> 3);
+        if (!Core::OcclusionOwn::Issue(OcclusionStep::Capsules)) {
+            dispatch((((w + 1) >> 1) + 7) >> 3, (((h + 1) >> 1) + 7) >> 3);
+        }
         std::memset(reinterpret_cast<void*>(sp + 0x860), 0, 0x28);
         srvs(5, sp + 0x860);
         std::memset(reinterpret_cast<void*>(sp + 0x7c0), 0, 0x10);
         uavs(2, sp + 0x7c0);
         s17b_march.fetch_add(1, std::memory_order_relaxed);
     }
+    Core::OcclusionOwn::Begin(rd, fog, R<u64>(sp + 0xd0), samples, R<u32>(sp + 0x320)); // The zero-sample branch selects pixel program 100 below.
     const auto viewport_of = [&](u64 object) { Viewport(rd, R<u32>(object + 0x2c), R<u32>(object + 0x30)); };
     const auto one_target = [&](u64 target) {
         W<u32>(g + 0x4484, 1);
@@ -4937,7 +5247,9 @@ u64 PS4_SYSV_ABI FogPasses(GuestHooks::MidContext* c) {
                                R<u64>(sp + 0x310)};
         std::memcpy(reinterpret_cast<void*>(g + 0x980), inputs, sizeof(inputs));
     }
-    reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u32, u32)>(Global(DrawVertices))(g, 3, 0);
+    if (!Core::OcclusionOwn::Issue(OcclusionStep::Screen)) {
+        reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u32, u32)>(Global(DrawVertices))(g, 3, 0);
+    }
     W<u32>(g + 0x4484, 1);
     std::memset(reinterpret_cast<void*>(g + 0x4488), 0, 0x40);
     W<u8>(g + 0x44c8, 1);
@@ -4955,7 +5267,9 @@ u64 PS4_SYSV_ABI FogPasses(GuestHooks::MidContext* c) {
         W<u64>(sp + 0x840, R<u64>(blur + 0x50));
         uavs(1, sp + 0x840);
         shader(R<u64>(rd + 0x13e8));
-        dispatch(x, y);
+        if (!Core::OcclusionOwn::Issue(OcclusionStep::BlurX)) {
+            dispatch(x, y);
+        }
         W<u64>(sp + 0x840, 0);
         uavs(1, sp + 0x840);
         W<u64>(sp + 0x860, R<u64>(blur + 0x48));
@@ -4964,7 +5278,9 @@ u64 PS4_SYSV_ABI FogPasses(GuestHooks::MidContext* c) {
         W<u64>(sp + 0x840, R<u64>(half + 0x50));
         uavs(1, sp + 0x840);
         shader(R<u64>(rd + 0x13f8));
-        dispatch(x, y);
+        if (!Core::OcclusionOwn::Issue(OcclusionStep::BlurY)) {
+            dispatch(x, y);
+        }
         shader(0);
         W<u64>(sp + 0x840, 0);
         uavs(1, sp + 0x840);
@@ -4984,7 +5300,9 @@ u64 PS4_SYSV_ABI FogPasses(GuestHooks::MidContext* c) {
         const u32 index = samples > 0 ? (0x62u | (R<u32>(sp + 0x320) != 0 ? 1u : 0u)) : 100u;
         SetShader(g, 0x4690, R<u64>(rd + 0x8e8 + 0x10ull * index), 2);
     }
-    reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u32, u32)>(Global(DrawVertices))(g, 3, 0);
+    if (!Core::OcclusionOwn::Issue(OcclusionStep::Lighting)) {
+        reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u32, u32)>(Global(DrawVertices))(g, 3, 0);
+    }
     std::memset(reinterpret_cast<void*>(g + 0x980), 0, 0x48);
     W<u64>(g + 0x290, R<u64>(rd + 0x2db0));
     W<u64>(g + 0x310, R<u64>(rd + 0x2db0));
@@ -4998,6 +5316,7 @@ u64 PS4_SYSV_ABI FogPasses(GuestHooks::MidContext* c) {
     c->r12 = R<u64>(sp + 0xd0);
     c->rcx = R<u8>(sp + 0x270);
     c->rdx = 1;
+    Core::OcclusionOwn::End();
     s17b_frames.fetch_add(1, std::memory_order_relaxed);
     return Global(0x01c65e8e);
 }
@@ -5171,6 +5490,8 @@ u64 PS4_SYSV_ABI Transparents(GuestHooks::MidContext* c) {
     }
     const u64 rd = c->r13, view = c->rcx, sp = c->rsp;
     const u64 lights = R<u64>(sp + 0xb8);
+    if (Core::GeometryCapture::GroupsOn() && lights && R<u32>(lights+0x80)<9)
+        Core::GeometryCapture::Late(view,"before19",lights,0,Core::GeometryCapture::Tap::Start,true);
     if (R<u32>(view + 0x438) != 0) {
         if (!SetTargetList(rd, lights, R<u64>(R<u64>(rd + 0x3b0) + 0x48))) {
             return 0; // the engine's assert path
@@ -5219,6 +5540,8 @@ u64 PS4_SYSV_ABI Transparents(GuestHooks::MidContext* c) {
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u64, u64, u64, u64)>(Global(0x01c72a20))(rd, lights, R<u64>(sp + 0xd0), R<u64>(rd + 0x3b0),
                                                                                                             R<u64>(rd + 0x3a8), view, flag, bit2, fog_applied);
     }
+    if (Core::GeometryCapture::GroupsOn())
+        Core::GeometryCapture::Late(view,"after19",lights,0,Core::GeometryCapture::Tap::Finish,true);
     c->r13 = rd;
     c->r14 = view;
     c->r12 = R<u64>(sp + 0xd0); // the env set, read again at 0x01c66f1c
@@ -5255,6 +5578,8 @@ u64 PS4_SYSV_ABI TemporalResolve(GuestHooks::MidContext* c) {
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64, float)>(Global(ProLodBias))(R<u64>(rd + 0x2d8), bias);
     }
     const bool resolve = (R<u32>(sp + 0xb4) == 0 && (R<u64>(sp + 0xa8) & 0x88) != 0) || R<float>(settings + 0x268) > 0.0f;
+    if (Core::GeometryCapture::GroupsOn())
+        Core::GeometryCapture::Late(view,"before20",lights,resolve,Core::GeometryCapture::Tap::Start,true);
     if (resolve) {
         u64 out = R<u64>(e + 0x8);
         if (lights == out) {
@@ -5319,7 +5644,14 @@ u64 PS4_SYSV_ABI TemporalResolve(GuestHooks::MidContext* c) {
         if (c8) {
             Core::NativeZPassGen::C8PostAdapter(0); // (the engine's variant cache)
         }
-        Core::NativeZPassGen::C8PostDraw(R<u64>(rd + 0x2d8), 3, 0, 0x01c6723c, Global(DrawVertices));
+        auto original=[&]{Core::NativeZPassGen::C8PostDraw(R<u64>(rd + 0x2d8), 3, 0, 0x01c6723c, Global(DrawVertices));};
+        if(!c8 && Core::TemporalOwn::Mode()){
+            Core::TemporalOwn::Step step;
+            if(!Core::TemporalOwn::Begin(step,rd,ctx,e,lights,v9,index,inputs)){
+                original();
+                Core::TemporalOwn::Finish(step);
+            }
+        } else original();
         Core::NativeZPassGen::C8PostEnd();
         std::memset(reinterpret_cast<void*>(R<u64>(rd + 0x2d8) + 0x980), 0, 0x70);
         W<u32>(R<u64>(e + 0x48) + 0x1580, R<u32>(R<u64>(e + 0x48) + 0x1580) ^ 1);
@@ -5327,6 +5659,8 @@ u64 PS4_SYSV_ABI TemporalResolve(GuestHooks::MidContext* c) {
     } else {
         W<u64>(sp + 0x3b0, lights);
     }
+    if (Core::GeometryCapture::GroupsOn())
+        Core::GeometryCapture::Late(view,"after20",R<u64>(sp+0x3b0),resolve,Core::GeometryCapture::Tap::Finish,true);
     c->rcx = view;
     c->r12 = e;
     c->r13 = rd;
@@ -5344,6 +5678,12 @@ u64 PS4_SYSV_ABI LateCallbacks(GuestHooks::MidContext* c) {
         s21_engine_path.fetch_add(1, std::memory_order_relaxed); // (C8o diagnostic: the engine's own S21 loop calls the items, unseen by the census)
         return 0; // the engine's assert path
     }
+    // Measure S21 separately from the later bent-normal pass. Snapshot
+    // the same output list as after20/before23, even on an empty phase.
+    const auto sample=[&](const char* name,u32 kind){
+        if(Core::GeometryCapture::EffectsOn())
+            Core::GeometryCapture::Late(view,name,out,kind,Core::GeometryCapture::Tap::None,true);
+    };
     const auto items = [&](u8 bit, u32 kind) {
         for (u32 i = 0; i < R<u32>(view + 0x438); ++i) {
             const u64 item = R<u64>(R<u64>(view + 0x430) + 8ull * static_cast<s32>(i));
@@ -5365,18 +5705,21 @@ u64 PS4_SYSV_ABI LateCallbacks(GuestHooks::MidContext* c) {
         SetBlend(rd, 0x3d18);
         items(8, 8);
     }
+    sample("items21",8);
     if (R<u32>(sp + 0x368) == 0) {
         const u64 previous = R<u64>(rd + 0x3a8);
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u64, u32)>(Global(0x01c782a0))(rd, e, out, R<u64>(previous + 0x48), view,
                                                                                                   R<u64>(R<u64>(previous + 0x50) + 0x48), 1);
         s21_fullscreen.fetch_add(1, std::memory_order_relaxed);
     }
+    sample("fullscreen21",1);
     reinterpret_cast<void(PS4_SYSV_ABI*)(u64)>(Global(ProOff))(rd);
     {
         const u32 not_bit2 = ((R<u32>(R<u64>(view + 0x448) + 0x300) >> 2) & 1) ^ 1;
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u64, u64, u64, u64)>(Global(0x01c72a20))(rd, out, e, R<u64>(rd + 0x3a8), R<u64>(rd + 0x3a8), view,
                                                                                                             R<u32>(sp + 0x380), not_bit2, 0);
     }
+    sample("transparent21",0);
     {
         bool any = false;
         for (u32 i = 0; i < R<u32>(view + 0x438) && !any; ++i) {
@@ -5414,6 +5757,7 @@ u64 PS4_SYSV_ABI LateCallbacks(GuestHooks::MidContext* c) {
     }
     c->r12 = e;
     c->r13 = rd;
+    sample("after21",16);
     s21_frames.fetch_add(1, std::memory_order_relaxed);
     return Global(0x01c67866);
 }
@@ -5516,17 +5860,20 @@ u64 PS4_SYSV_ABI BentNormals(GuestHooks::MidContext* c) {
             W<u64>(sp + 0x878, history());
             reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u32, u32, u64)>(Virtual(x, 0x40))(x, 0, 4, sp + 0x860);
         };
-        const auto dispatch = [&](u64 shader) {
+        const auto dispatch = [&](u64 shader, u32 step) { // (M4 fog, TLG_M4_FOG: step 1 the rasterize, 2 the aberration, ours or the game's)
             reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64)>(Virtual(x, 0x38))(x, shader, 0, 0);
-            reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u32, u32, u32)>(Virtual(x, 0x50))(x, gx, gy, 1);
+            if (!Core::FogOwn::Follower(step, rd, x, e, shader, depth_view, gx, gy)) {
+                reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u32, u32, u32)>(Virtual(x, 0x50))(x, gx, gy, 1);
+            }
         };
         uav(sp + 0x840, R<u64>(R<u64>(t + 0x20) + 0x50));
         srvs(0, 0);
-        dispatch(R<u64>(rd + 0x1148));
+        dispatch(R<u64>(rd + 0x1148), 1);
         uav(sp + 0x840, 0);
         uav(sp + 0x820, R<u64>(R<u64>(R<u64>(a + 0x28) + 0x28) + 0x50));
         srvs(R<u64>(R<u64>(R<u64>(a + 0x28) + 0x20) + 0x48), holder);
-        dispatch(R<u64>(rd + 0x1158));
+        dispatch(R<u64>(rd + 0x1158), 2);
+        Core::FogOwn::FollowersDone();
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64)>(Virtual(x, 0xa0))(x);
         s22_compute.fetch_add(1, std::memory_order_relaxed);
     }
@@ -5545,7 +5892,11 @@ u64 PS4_SYSV_ABI PostFilters(GuestHooks::MidContext* c) {
     if (R<u32>(e3 + 0x80) >= 9) {
         return 0; // the engine's assert path
     }
+    if (Core::GeometryCapture::GroupsOn())
+        Core::GeometryCapture::Late(R<u64>(sp+0x3c0),"before23",R<u64>(sp+0x3b0),R<u32>(sp+0x9c),Core::GeometryCapture::Tap::None,true);
     W<u64>(rd + 0x2e0, R<u64>(R<u64>(R<u64>(sp + 0x3b0) + 0x20) + 0x48));
+    if (PostOwn::Mode() && !R<u32>(sp + 0x9c) && !R<u32>(sp + 0xb4))
+        PostOwn::Lit(rd, R<u64>(rd + 0x2e0), PostOwn::PublishedDepth(rd, [](u64 address) { return R<u64>(address); }));
     if (R<u32>(sp + 0x9c) != 0 && R<u32>(sp + 0xb4) == 0) {
         UnbindTargets(rd, 0);
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u32)>(Global(PostFilterDriver))(sp + 0x860, rd, R<u64>(rd + 0x2d8), R<u64>(sp + 0x3c0), 0,
@@ -5576,7 +5927,8 @@ u64 PS4_SYSV_ABI PostFilters(GuestHooks::MidContext* c) {
 }
 
 namespace {
-void Smaa(u64 rd, u64 sp, u64 e, u64 target, u64 source) {
+std::atomic<u64> s24_planned{}, s24_fallback{};
+bool Smaa(u64 rd, u64 sp, u64 e, u64 target, u64 source,u32 mode) {
     const u64 g = R<u64>(rd + 0x2d8);
     const bool c8 = Core::NativeZPassGen::C8PostBegin(Core::NativeZPassGen::C8PostSmaa); // (C8j: the draws below through the Post family)
     const u64 s = R<u64>(e + 0x48);
@@ -5614,6 +5966,55 @@ void Smaa(u64 rd, u64 sp, u64 e, u64 target, u64 source) {
     W<s64>(sp + 0x270, index);
     W<s64>(sp + 0x340, k);
     const auto edges = [&](s32 n) { return R<u64>(s + 0x90 + 8ll * n); };
+    const auto table = [&](u64 base) { return R<u32>(Global(base) + 4ull * q); };
+    static const bool choose=[] { const char* p=std::getenv("TLG_M4_SMAA"); return p && p[0]=='1'; }();
+    std::array<u64,6> inputs{},outputs{};
+    std::array<u64,3> vertex{},pixel{};
+    std::optional<frame_passes::Finish> planned;
+    // Decide before either clear. Keep the port's context changes, clears,
+    // uploads and DrawVertices bridge on both paths.
+    const bool observe=PostOwn::WatchDisplay() && !choose;
+    if ((choose || observe) && !c8 && mode==2 && kind==2 && (k==0 || k==1) && q>=0 && q<3 &&
+        R<u64>(s+0x100)==(320ull | (180ull<<32)) && !Core::Vkb::Aa::WouldClearGameSmaa()) {
+        frame_passes::FinishInputs facts{};
+        std::array<u64,8> views{};
+        auto read=[&] {
+            inputs={source,R<u64>(s+0x80),R<u64>(s+0x88),R<u64>(edges(k)+0x48),weights_view,0};
+            outputs={0,0,0,R<u64>(edges(k)+0x60),weights_target,target};
+            vertex={R<u64>(rd+0x888),R<u64>(rd+0x3f8+0x10ull*table(0x025dd76c)),R<u64>(rd+0x898)};
+            pixel={R<u64>(rd+0x8e8+0x10ull*table(0x025dd760)),R<u64>(rd+0x8e8+0x10ull*table(0x025dd778)),R<u64>(rd+0xf48)};
+            for (unsigned i=0;i<3;++i) {
+                if (vertex[i]) facts.vertex[i]=static_cast<u32>(Core::ShadowCensus::ShaderHash(vertex[i]));
+                if (pixel[i]) facts.fragment[i]=static_cast<u32>(Core::ShadowCensus::ShaderHash(pixel[i]));
+            }
+            for (unsigned i=0;i<8;++i) {
+                const u64 object=i<5 ? inputs[i] : outputs[i==5 ? 5 : i-3];
+                if (object) views[i]=R<u64>(object+0x10);
+            }
+        };
+        auto prepare=[&]() -> std::optional<frame_passes::Finish> {
+            if (!Core::NativeDraw::GuardedCall([](void* p){ (*static_cast<decltype(read)*>(p))(); },&read))return {};
+            std::array<frame_passes::Image*,6> images{&facts.scene,&facts.area,&facts.search,&facts.edges,&facts.weights,&facts.target};
+            for (unsigned i=0;i<8;++i) {
+                Core::Vkb::ViewImage image;
+                if (!views[i] || !Core::Vkb::ViewImageFor(views[i],image) || image.samples!=1 ||
+                    image.range.levelCount!=1 || image.range.layerCount!=1 || image.format!=image.view_format) return {};
+                if (i>=6) {
+                    if (image.texture_id!=facts.storage[i-3] || image.range.baseMipLevel || image.range.baseArrayLayer) return {};
+                } else {
+                    if (image.range.baseMipLevel || image.range.baseArrayLayer) return {};
+                    facts.storage[i]=image.texture_id;
+                    *images[i]={image.width,image.height,static_cast<u32>(image.format),image.depth};
+                }
+            }
+            return frame_passes::PlanFinish(mode,facts);
+        };
+        auto available=prepare();
+        if (observe && available) PostOwn::WatchAa(rd,R<u64>(sp+0x3c0),g,facts,
+            inputs.data(),outputs.data(),vertex.data(),pixel.data());
+        if (choose) planned=std::move(available);
+    }
+    if (choose && !planned) s24_fallback.fetch_add(1,std::memory_order_relaxed);
     using ClearFn = void(PS4_SYSV_ABI*)(u64, u64, u64);
     reinterpret_cast<ClearFn>(Global(ClearRtv))(g, R<u64>(edges(k) + 0x60), sp + 0x860);
     reinterpret_cast<ClearFn>(Global(ClearRtv))(g, weights_target, sp + 0x860);
@@ -5637,14 +6038,16 @@ void Smaa(u64 rd, u64 sp, u64 e, u64 target, u64 source) {
     };
     viewport();
     const u64 cb = R<u64>(s + 0xd0);
-    if (kind == 3) {
+    if (planned) {
+        std::memcpy(reinterpret_cast<void*>(s+0xb0),planned->constants.data(),sizeof(planned->constants));
+    } else if (kind == 3) {
         const bool bit = (R<u32>(sp + 0x368) & 2) != 0;
         const bool flag = bit ? (k != 0) : (k == 0);
         std::memcpy(reinterpret_cast<void*>(s + 0xb0), reinterpret_cast<const void*>(Global(flag ? 0x025239c0 : 0x025239b0)), 0x10);
     } else {
         std::memset(reinterpret_cast<void*>(s + 0xb0), 0, 0x10);
     }
-    {
+    if (!planned) {
         const u64 size = R<u64>(s + 0x100);
         const float w = static_cast<float>(static_cast<u32>(size)), h = static_cast<float>(static_cast<u32>(size >> 32));
         const float one = R<float>(Global(0x024f151c));
@@ -5667,55 +6070,83 @@ void Smaa(u64 rd, u64 sp, u64 e, u64 target, u64 source) {
         W<u64>(g + 0x44d0, 0);
         W<u8>(g + 0x44d8, 1);
     };
-    const auto table = [&](u64 base) { return R<u32>(Global(base) + 4ull * q); };
-    const auto draw = [&] { Core::NativeZPassGen::C8PostDraw(g, 3, 0, 0x01c69359, Global(DrawVertices)); }; // (C8j; the family off: DrawVertices as before)
-    // edges
-    bind(R<u64>(edges(k) + 0x60));
-    SetShader(g, 0x4698, R<u64>(rd + 0x888), 1);
-    SetShader(g, 0x4690, R<u64>(rd + 0x8e8 + 0x10ull * table(0x025dd760)), 2);
-    W<u64>(g + 0x980, source);
-    draw();
-    // blend weights
-    bind(weights_target);
-    SetShader(g, 0x4698, R<u64>(rd + 0x3f8 + 0x10ull * table(0x025dd76c)), 1);
-    SetShader(g, 0x4690, R<u64>(rd + 0x8e8 + 0x10ull * table(0x025dd778)), 2);
-    W<u64>(g + 0x980, R<u64>(edges(k) + 0x48));
-    std::memcpy(reinterpret_cast<void*>(g + 0x988), reinterpret_cast<const void*>(s + 0x80), 0x10);
-    draw();
-    // neighbourhood blend
-    if (kind == 3) {
-        bind(R<u64>(edges(k) + 0x60));
-        SetShader(g, 0x4698, R<u64>(rd + 0x898), 1);
-        SetShader(g, 0x4690, R<u64>(rd + 0xfb8), 2);
-        W<u64>(s + 0x108, frame);
+    const auto draw = [&] {
+        if (observe) {
+            PostOwn::WatchDraw(g,s);
+            if (PostOwn::DisplayDraw(g,s,0)) return;
+        }
+        Core::NativeZPassGen::C8PostDraw(g, 3, 0, 0x01c69359, Global(DrawVertices));
+        if (observe) PostOwn::DisplayReferenceDone();
+    }; // (C8j; the family off: DrawVertices as before)
+    if (planned) {
+        for (unsigned i=0;i<planned->draws.size();++i) {
+            const auto& step=planned->draws[i];
+            bind(outputs[static_cast<unsigned>(step.target)]);
+            const bool final=step.target==frame_passes::Surface::Colour;
+            if (final) viewport();
+            SetShader(g,0x4698,vertex[i],1);
+            SetShader(g,0x4690,pixel[i],2);
+            for (unsigned j=0;j<step.count;++j) {
+                W<u64>(g+0x980+8*frame_passes::ContextSlot(step,j),inputs[static_cast<unsigned>(step.read[j])]);
+            }
+            if (final) {
+                W<u64>(g+0x990,velocity); // preserve the context for the next pass
+                W<u64>(g+0x46e0,R<u64>(s+0xe8));
+                W<u32>(g+0x46e8,0);
+                W<u8>(g+0x46ec,1);
+            }
+            draw();
+        }
+        s24_planned.fetch_add(1,std::memory_order_relaxed);
     } else {
-        bind(target);
-        viewport();
-        SetShader(g, 0x4698, R<u64>(rd + 0x898), 1);
-        SetShader(g, 0x4690, R<u64>(rd + 0xf48), 2);
-    }
-    W<u64>(g + 0x980, source);
-    W<u64>(g + 0x988, weights_view);
-    W<u64>(g + 0x990, velocity);
-    W<u64>(g + 0x46e0, R<u64>(s + 0xe8));
-    W<u32>(g + 0x46e8, 0);
-    W<u8>(g + 0x46ec, 1);
-    draw();
-    if (kind == 3) {
-        bind(target);
-        viewport();
-        SetShader(g, 0x4698, R<u64>(rd + 0x898), 1);
-        SetShader(g, 0x4690, R<u64>(rd + 0xfc8), 2);
-        const u64 now = R<u64>(edges(k) + 0x48);
-        const u64 before = previous_counter + 1 == frame ? R<u64>(edges(index) + 0x48) : now;
-        W<u64>(g + 0x980, now);
-        W<u64>(g + 0x988, before);
+        // edges
+        bind(R<u64>(edges(k) + 0x60));
+        SetShader(g, 0x4698, R<u64>(rd + 0x888), 1);
+        SetShader(g, 0x4690, R<u64>(rd + 0x8e8 + 0x10ull * table(0x025dd760)), 2);
+        W<u64>(g + 0x980, source);
+        draw();
+        // blend weights
+        bind(weights_target);
+        SetShader(g, 0x4698, R<u64>(rd + 0x3f8 + 0x10ull * table(0x025dd76c)), 1);
+        SetShader(g, 0x4690, R<u64>(rd + 0x8e8 + 0x10ull * table(0x025dd778)), 2);
+        W<u64>(g + 0x980, R<u64>(edges(k) + 0x48));
+        std::memcpy(reinterpret_cast<void*>(g + 0x988), reinterpret_cast<const void*>(s + 0x80), 0x10);
+        draw();
+        // neighbourhood blend
+        if (kind == 3) {
+            bind(R<u64>(edges(k) + 0x60));
+            SetShader(g, 0x4698, R<u64>(rd + 0x898), 1);
+            SetShader(g, 0x4690, R<u64>(rd + 0xfb8), 2);
+            W<u64>(s + 0x108, frame);
+        } else {
+            bind(target);
+            viewport();
+            SetShader(g, 0x4698, R<u64>(rd + 0x898), 1);
+            SetShader(g, 0x4690, R<u64>(rd + 0xf48), 2);
+        }
+        W<u64>(g + 0x980, source);
+        W<u64>(g + 0x988, weights_view);
         W<u64>(g + 0x990, velocity);
         W<u64>(g + 0x46e0, R<u64>(s + 0xe8));
         W<u32>(g + 0x46e8, 0);
         W<u8>(g + 0x46ec, 1);
         draw();
-        s24_temporal.fetch_add(1, std::memory_order_relaxed);
+        if (kind == 3) {
+            bind(target);
+            viewport();
+            SetShader(g, 0x4698, R<u64>(rd + 0x898), 1);
+            SetShader(g, 0x4690, R<u64>(rd + 0xfc8), 2);
+            const u64 now = R<u64>(edges(k) + 0x48);
+            const u64 before = previous_counter + 1 == frame ? R<u64>(edges(index) + 0x48) : now;
+            W<u64>(g + 0x980, now);
+            W<u64>(g + 0x988, before);
+            W<u64>(g + 0x990, velocity);
+            W<u64>(g + 0x46e0, R<u64>(s + 0xe8));
+            W<u32>(g + 0x46e8, 0);
+            W<u8>(g + 0x46ec, 1);
+            draw();
+            s24_temporal.fetch_add(1, std::memory_order_relaxed);
+        }
     }
     W<u32>(g + 0x4484, 1);
     W<u64>(g + 0x4488, target);
@@ -5728,6 +6159,7 @@ void Smaa(u64 rd, u64 sp, u64 e, u64 target, u64 source) {
     W<u64>(g + 0x290, R<u64>(rd + 0x2db0));
     W<u64>(g + 0x310, R<u64>(rd + 0x2db0));
     Core::NativeZPassGen::C8PostEnd();
+    return planned.has_value();
 }
 } // namespace
 
@@ -5764,16 +6196,22 @@ u64 PS4_SYSV_ABI FinalAa(GuestHooks::MidContext* c) {
         W<u8>(g + 0x44d8, 1);
         W<u64>(g + 0x68, 0);
     }
+    if (Core::GeometryCapture::GroupsOn())
+        Core::GeometryCapture::Late(view,"before24",source,mode,Core::GeometryCapture::Tap::Start);
+    bool planned=false;
     if (mode == 2 || mode == 3) {
-        Smaa(rd, sp, e, target, source);
+        planned=Smaa(rd, sp, e, target, source,mode);
         s24_smaa.fetch_add(1, std::memory_order_relaxed);
     } else if (mode <= 4) {
         const u32 shader = mode == 0 ? 0x50 : (mode == 1 ? 0x5f : 0x4e);
         reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u32, u64, u64, u64, u64)>(Global(0x01c71500))(rd, shader, source, 0, 0, 0);
     }
+    if (Core::GeometryCapture::GroupsOn())
+        Core::GeometryCapture::Late(view,"after24",target,mode,Core::GeometryCapture::Tap::Finish,false,planned);
     c->r10 = view;
     c->r12 = e;
     c->r13 = rd;
+    if (PostOwn::Mode()) PostOwn::AntiAlias(rd,source,target,mode);
     s24_frames.fetch_add(1, std::memory_order_relaxed);
     return Global(0x01c69359);
 }
@@ -5907,6 +6345,10 @@ u64 PS4_SYSV_ABI FinalCopy(GuestHooks::MidContext* c) {
             s25_post.fetch_add(1, std::memory_order_relaxed);
         }
     } // (the non-HDR branch)
+    if (Core::GeometryCapture::GroupsOn()) {
+        const auto ctx=R<u64>(rd+0x2d8);
+        Core::GeometryCapture::Late(view,"after25",R<u32>(ctx+0x4484)?R<u64>(ctx+0x4488):0,R<u32>(sp+0x94));
+    }
     s25_frames.fetch_add(1, std::memory_order_relaxed);
     const u32 debug_view = R<u32>(R<u64>(sp + 0x88) + 0x304);
     if (debug_view - 1 <= 0x16) {
@@ -5929,6 +6371,15 @@ u64 PS4_SYSV_ABI OverlayItems(GuestHooks::MidContext* c) {
     }
     const u64 rd = c->r13, sp = c->rsp, e = c->r12;
     const u64 view = R<u64>(sp + 0x3c0);
+    if (Core::GeometryCapture::GroupsOn()) {
+        const auto ctx=R<u64>(rd+0x2d8);
+        Core::GeometryCapture::Late(view,"before26",R<u32>(ctx+0x4484)?R<u64>(ctx+0x4488):0,R<u32>(sp+0x94));
+        // S25 restored the view table. The saved source survives until the
+        // actual HDR draw, including when S25 itself ran in the game.
+        if(Core::GeometryCapture::EffectsOn() && R<u8>(rd+0x18a51) && !R<u64>(rd+0x8930))
+            Core::GeometryCapture::Late(view,"hdrScene",R<u64>(sp+0x310),R<u32>(sp+0x94));
+    }
+    if (PostOwn::WatchDisplay()) PostOwn::WatchOverlays(rd,view);
     s26_frames.fetch_add(1, std::memory_order_relaxed);
     if (R<u32>(view + 0x690) == 0 && R<u32>(view + 0x618) == 0 && R<u32>(view + 0x630) == 0) {
         c->r10 = view;
@@ -6187,7 +6638,7 @@ void BindMesh(u64 rd, u64 mesh) {
 namespace {
 /// C8n (TLG_C8_S25=1): the HDR output tail of RenderScene (0x01c6c5a3-0x01c6ca38, after S28; HDR only): the final targets (4 from render device + 0x2f8 at
 /// the display viewport with + 0x3c8, else the final set (the view's slot + 0xa4c, or the whole set) with depth + 0x3b0 -> + 0x48 at the set's size), the HDR
-/// output constants (UpdateSubresource of + 0x18a70 from + 0x18a60), depth-stencil + 0x3bf8, blend + 0x3ca8, rasterizer (render device global) + 0x3c20, no
+/// output constants (UpdateSubresource of + 0x18a70 from + 0x18a60), rasterizer + 0x3bf8, blend + 0x3ca8, depth-stencil (render device global) + 0x3c20, no
 /// input layout, topology 5, VS / PS (render device global) + 0x838 / + 0xff8, stage CB + 0x310 = + 0x18a70, SRV 0x980 = rsp + 0x310 (the HDR scene result,
 /// S25), DrawAuto(3) through the C8 Post family (effect HdrOutput), SRV cleared. False (nothing written): the engine runs the tail (over 8 targets: its assert).
 bool HdrOutput(u64 rd, u64 view, u64 sp, u64 e) {
@@ -6236,7 +6687,7 @@ bool HdrOutput(u64 rd, u64 view, u64 sp, u64 e) {
         W<u8>(g + 0x46d8, 1);
     }
     SetBlend(rd, 0x3ca8);
-    const u64 device = R<u64>(Global(0x0689eed8)); // (the engine reads the rasterizer and the shaders through the global, not r13)
+    const u64 device = R<u64>(Global(0x0689eed8)); // Depth-stencil and both shaders come from the global device.
     W<u64>(g + 0x46e0, R<u64>(device + 0x3c20));
     W<u32>(g + 0x46e8, 0);
     W<u8>(g + 0x46ec, 1);
@@ -6247,7 +6698,21 @@ bool HdrOutput(u64 rd, u64 view, u64 sp, u64 e) {
     const u64 source = R<u64>(sp + 0x310);
     W<u64>(g + 0x310, R<u64>(rd + 0x18a70));
     W<u64>(g + 0x980, source);
-    Core::NativeZPassGen::C8PostDraw(g, 3, 0, 0x01c6ca21, Global(DrawVertices)); // (the family off: DrawVertices as the engine)
+    const auto issue=[&]{ Core::NativeZPassGen::C8PostDraw(g, 3, 0, 0x01c6ca21, Global(DrawVertices)); };
+    if (PostOwn::WatchDisplay()) {
+        PostOwn::WatchHdr(rd,view,device,c8);
+        if (!PostOwn::DisplayDraw(g,0,device)) {
+            display_stage::TargetObservation target{g,R<u64>(g+0x4488)};
+            {
+                display_stage::Scope observe(target);
+                issue();
+            }
+            PostOwn::DisplayReferenceDone();
+            PostOwn::WatchHdrEnd(target.Selected());
+        }
+    } else {
+        issue();
+    }
     W<u64>(R<u64>(rd + 0x2d8) + 0x980, 0);
     if (c8) {
         Core::NativeZPassGen::C8PostEnd();
@@ -6352,6 +6817,10 @@ u64 PS4_SYSV_ABI UiSprites(GuestHooks::MidContext* c) {
     c->r12 = R<u64>(sp + 0xd0);
     c->r13 = rd;
     (void)e;
+    if (Core::GeometryCapture::GroupsOn()) {
+        const auto ctx=R<u64>(rd+0x2d8);
+        Core::GeometryCapture::Late(view,"ui28",R<u32>(ctx+0x4484)?R<u64>(ctx+0x4488):0,R<u32>(sp+0x94));
+    }
     s28_frames.fetch_add(1, std::memory_order_relaxed);
     if (R<u8>(rd + 0x18a51) != 0 && S25PortOn()) {
         if (HdrOutput(rd, view, sp, R<u64>(sp + 0xd0))) {
@@ -6584,7 +7053,7 @@ nlohmann::json Report() {
                                 {"hdr_skip", s25_hdr_skip.load()}, {"pro", s25_pro.load()}, {"out", s25_out.load()}, {"out_engine", s25_out_engine.load()}}},
             {"s24_final_aa", {{"frames", s24_frames.load()}, {"pro", s24_pro.load()}, {"mode0", s24_modes[0].load()}, {"mode1", s24_modes[1].load()},
                               {"mode2", s24_modes[2].load()}, {"mode3", s24_modes[3].load()}, {"mode4", s24_modes[4].load()}, {"other", s24_modes[5].load()},
-                              {"smaa", s24_smaa.load()}, {"temporal", s24_temporal.load()}}},
+                              {"smaa", s24_smaa.load()}, {"planned",s24_planned.load()}, {"fallback",s24_fallback.load()}, {"temporal", s24_temporal.load()}}},
             {"s23_post_filters", {{"frames", s23_frames.load()}, {"filters", s23_filters.load()}}},
             {"s22_bent_normals", {{"frames", s22_frames.load()}, {"pixel", s22_pixel.load()}, {"compute", s22_compute.load()}, {"cleared", s22_cleared.load()},
                                   {"resized", s22_resized.load()}}},
@@ -6628,6 +7097,7 @@ nlohmann::json Report() {
                                   {"decal_lights", s4_decal_lights.load()}}},
             {"s2_scene_setup", {{"frames", s2_frames.load()}}},
             {"s1_cascade_shadows", {{"frames", s1_frames.load()}, {"clears", s1_clears.load()}, {"static_copies", s1_static_copies.load()}, {"z_passes", s1_zpasses.load()}}},
+            {"m4_cascade_requests",CascadeReport()},
             {"a6b_a_object_ids", {{"frames", ids_frames.load()}, {"items", ids_items.load()}, {"items_image0", ids_items_image[0].load()}, {"items_image1", ids_items_image[1].load()}, {"list", {{"tick_n", {ol_tick_n[0].load(), ol_tick_n[1].load(), ol_tick_n[2].load()}}, {"tick_sum", {ol_tick_sum[0].load(), ol_tick_sum[1].load(), ol_tick_sum[2].load()}}, {"img_n", {ol_img_n[0].load(), ol_img_n[1].load(), ol_img_n[2].load()}}, {"img_sum", {ol_img_sum[0].load(), ol_img_sum[1].load(), ol_img_sum[2].load()}}, {"published", {{"made", pub_made.load()}, {"used", pub_used.load()}, {"no_slot", pub_no_slot.load()}}}, {"prefix_same", ol_prefix_same.load()}, {"prefix_differ", ol_prefix_differ.load()}, {"shrunk", ol_shrunk.load()}}}, {"map_failed", ids_map_failed.load()}}}};
 }
 

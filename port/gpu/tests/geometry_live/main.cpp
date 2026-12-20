@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <functional>
 #include "geometry_live/plan.h"
+#include "geometry_live/colour.h"
 #include "render_core/takeover.h"
 
 using namespace geometry;
@@ -128,12 +129,53 @@ void ComeAndGo() {
     --w.f.frame;
     CHECK(w.m.Sync(w.f, w.programs, 320, 180).has_value()); // a frame that is not later
 }
+void SortedEvidence() {
+    World w;
+    CHECK(!w.Next());
+    Planned p;
+    p.generation=w.m.Generation();
+    p.sections={{10,Stone,0,3,7,Cull::None},{11,Stone,3,3,7,Cull::None},
+                {12,Stone,6,3,8,Cull::Back},{13,Stone,9,3,7,Cull::None}};
+    ForwardProof proof;
+    proof.Observe(p);
+    for (unsigned i=0;i<12;++i) {
+        std::swap(p.sections[0],p.sections[1]);
+        CHECK(!proof.Ready());
+        proof.Observe(p);
+        ++proof.equal;
+    }
+    proof.controls=4;
+    CHECK(!proof.Ready());
+    proof.controls=5;
+    CHECK(proof.Ready());
+    const auto original=p.sections;
+    for (int i=0;i<7;++i) {
+        auto& x=p.sections.front();
+        if (i==0) ++x.material;
+        if (i==1) ++x.program;
+        if (i==2) x.cull=Cull::Back;
+        if (i==3) ++x.first;
+        if (i==4) ++x.count;
+        if (i==5) x=p.sections[1];
+        if (i==6) std::swap(x,p.sections.back()); // same material but across another program
+        CHECK(!proof.Same(p));
+        p.sections=original;
+    }
+    CHECK(!w.Next() && w.m.Generation()==p.generation);
+    Planned next;
+    next.generation=std::make_shared<const u8>(0);
+    next.sections=p.sections;
+    proof.Observe(next);
+    CHECK(!proof.Ready() && !proof.Same(p) && proof.equal==0 && proof.controls==0);
+}
 void StartsAgain() {
     World w;
+    std::shared_ptr<const u8> generation;
     for (u32 i = 0; i < 9000; ++i) {
         w.f.surfaces[Stone].textures[0] = 1000 + i;
         if (w.Next()) { CHECK(false); return; }
-        if (w.m.Last().resets != 0) { CHECK(i > 8000 && w.m.Last().bodies == 2 && w.m.Get().frame.Get<SurfaceRec>(w.ModelOf(Wall)->sections[0].surface)->textures[0].valid()); return; }
+        if (!generation) generation=w.m.Generation();
+        if (w.m.Last().resets != 0) { CHECK(generation!=w.m.Generation()); CHECK(i > 8000 && w.m.Last().bodies == 2 && w.m.Get().frame.Get<SurfaceRec>(w.ModelOf(Wall)->sections[0].surface)->textures[0].valid()); return; }
     }
     CHECK(false);
 }
@@ -178,6 +220,36 @@ void ShapesDecide() {
     const auto before = shapes(base.f);
     const std::string good = plan(base);
     CHECK(good.empty());
+    // An unknown program must refuse the entire view. Look up the exact
+    // role again on publication, even when only the catalogue has changed.
+    for (const bool cluster_depth : {false, true}) {
+        World w;
+        whole(w);
+        Shelf online = shelf;
+        const auto key = std::tuple{ProgramName{1, 7}, cluster_depth, !cluster_depth};
+        CHECK(online.numbers.erase(key) == 1);
+        PlanTimes times;
+        Mirror mirror;
+        auto step = [&]() {
+            ++w.f.frame;
+            Planned out;
+            auto why = MakePlan(w.f, mirror, online, 320, 180, nullptr, 0, out, &times);
+            if (!why.empty()) CHECK(out.ours[0].commands.empty() && out.ours[1].commands.empty());
+            return why;
+        };
+        CHECK(step() == "no_program: section 0");
+        ++online.edition; // unrelated program added
+        CHECK(step() == "no_program: section 0");
+        online.numbers.emplace(key, shelf.numbers.at(key));
+        ++online.edition;
+        CHECK(step().empty());
+        auto& programs = w.f.bodies[cluster_depth ? 1 : 0].programs[0];
+        auto& pair = cluster_depth ? programs.depth : programs.colour;
+        pair = {};
+        CHECK(step() == "no_program: section 0");
+        pair = {1, 7};
+        CHECK(step().empty());
+    }
     u32 seen = 0;
     CHECK(!MarkSeen(base.f, seen) && seen == 3); // (all three are in the plan: a change of one nobody sees would prove nothing)
     if (!good.empty()) std::printf("  %s\n", good.c_str());
@@ -256,9 +328,71 @@ void WhoPrepares() {
     CHECK(a.fresh == 1 && a.changed == 1 && !a.AllKnown());
     CHECK(ask({}).AllKnown() && rest.empty() && left.empty());
 }
+void FirstColour() {
+    ObjectFact o;
+    SurfaceRec s;
+    const ColourKey expected{15, 0x10000100, 67, 0};
+    const ProgramName good{9, 12};
+    ColourChoices index;
+    CHECK(SolidColour(o, s, 15, 0x10043, true, false) == expected);
+    CHECK(SolidColour(o, s, 15, 67, false, false) != expected);
+    CHECK(SolidColour(o, s, 15, 67, true, true) != expected);
+    const auto allowed = [&] { return SolidColour(o, s, 15, 67, true, false).has_value(); };
+    o.group = 1; CHECK(!allowed()); o.group = 0;
+    const auto posed = [&] { return SolidColour(o, s, 15, 64, false, false, 0, true); };
+    CHECK(!posed());
+    o.path = 1;
+    CHECK(!allowed());
+    const ColourKey secondary{15, 0x90000000, 64, 0};
+    CHECK(posed() == secondary);
+    index.See(secondary, good);
+    CHECK(index.Lookup({15, 0x10000000, 64, 0}) == ProgramName{});
+    o.path = 2;
+    CHECK(!posed() && !allowed());
+    o.path = 0;
+    o.flags = 1; CHECK(!allowed()); o.flags = 0;
+    o.source = true; CHECK(!allowed()); o.source = false;
+    o.material_override = true; CHECK(!allowed()); o.material_override = false;
+    constexpr auto named = "CustomAlphaTest_GBuffer";
+    const auto hash = ColourName([&](u32 i) { return static_cast<u8>(named[i]); });
+    CHECK(hash == 0x41fb8c76u);
+    CHECK(!ColourName([](u32) { return 0; }));
+    CHECK(!ColourName([](u32) { return 255; }));
+    CHECK(!ColourName([](u32) { return 'a'; }));
+    CHECK(!SolidColour(o, s, 15, 67, true, false, 1));
+    s.has_set = true;
+    CHECK(!allowed());
+    auto named_key = expected;
+    named_key[3] = 0x41fb8c76u;
+    CHECK(SolidColour(o, s, 15, 67, true, false, hash.value_or(0)) == named_key);
+    index.See(named_key, good);
+    CHECK(index.Lookup(expected) == ProgramName{});
+    CHECK(index.Lookup(named_key) == good);
+    s.has_set = false;
+    s.code = 2; CHECK(!allowed()); s.code = 0;
+    s.sub = 1; CHECK(!allowed()); s.sub = 0;
+    s.flags = 0x200; CHECK(!allowed());
+    index.See(expected, {0, 12});
+    index.See(expected, {9, 0});
+    CHECK(index.Lookup(expected) == ProgramName{});
+    index.See(expected, good);
+    index.See(expected, good);
+    CHECK(index.Lookup(expected) == good);
+    for (u32 i = 0; i < 4; ++i) {
+        auto wrong = expected;
+        wrong[i] ^= 1;
+        CHECK(index.Lookup(wrong) == ProgramName{});
+    }
+    index.See(expected, {9, 13});
+    index.See(expected, good);
+    CHECK(index.Lookup(expected) == ProgramName{});
+    CHECK(ColourChoices{}.Lookup(expected) == ProgramName{});
+}
 } // namespace
 
 int main() {
+    FirstColour();
+    SortedEvidence();
     ShapesDecide(), WhoPrepares(), EditsOnlyWhatChanged(), RingsStep(), OutOfSight(), LatePrograms(), ComeAndGo(), StartsAgain();
     std::printf("%s persistent geometry scene: %d checks, %d failed\n", g_failed == 0 ? "PASS" : "FAIL", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;

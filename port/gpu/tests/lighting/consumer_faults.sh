@@ -16,9 +16,9 @@ for stage in mask shadow; do
     for f in "$src"/*; do
         name="${f##*/}"
         case "$stage:$name" in
-            shadow:*-mask-*) continue ;;
+            shadow:*-mask-*|shadow:*-expectedmask-*) continue ;;
             mask:0-mask-*|shadow:0-shadow-*)
-                truncate -s "$(stat -c %s "$f")" "$TLG_REPLAY_CHAIN/$name"
+                truncate -s "$(stat -Lc %s "$f")" "$TLG_REPLAY_CHAIN/$name"
                 ((changed+=1)) ;;
             *) ln -s "$f" "$TLG_REPLAY_CHAIN/$name" ;;
         esac

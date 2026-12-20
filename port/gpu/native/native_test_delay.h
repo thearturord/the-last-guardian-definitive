@@ -106,6 +106,12 @@ void XtickTag(u64 tag);
 [[nodiscard]] bool JobTimesOn();
 /// C7e E1 (TLG_VKB_WIDE_CULL2=1 patches InstanceCull 0xeb218825 for the wide loop; live /test_delay?wide_cull2=0/1 dispatches it wide or as the game's 1x1x1)
 [[nodiscard]] bool WideCull2();
+/// M4 (TLG_M4_FACING=1 builds our own facing cull; live /test_delay?m4_facing=0/1 dispatches ours or the game's widened program, for a cost comparison in one launch)
+[[nodiscard]] bool M4Facing();
+/// M4 (TLG_M4_AO=1: the occlusion stage is ours; live /test_delay?m4_ao=0/1 hands it to the game or to us, for both arms in one launch)
+[[nodiscard]] bool M4Ao();
+/// M4 (TLG_M4_FOG=1: the fog stage is ours; live /test_delay?m4_fog=0/1 hands it to the game or to us)
+[[nodiscard]] bool M4Fog();
 void NoteLightFill(u64 ns); ///< C7e.2 E4 sizing: one material light-buffer fill (LightWrites hook), counted while job_times is on
 /// Havok probe (TLG_HAVOK_PROBE=1): the runtime's per thread kind wait / yield meters (src/runtime_sema.c).
 nlohmann::json HavokRuntimeJson();

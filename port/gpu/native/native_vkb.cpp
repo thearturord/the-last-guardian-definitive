@@ -470,6 +470,7 @@ u64 BeginLabelUnit(u64 address) {
     std::memcpy(reinterpret_cast<void*>(address), &pending, sizeof(pending));
     c_label_units.fetch_add(1, std::memory_order_relaxed);
     if (Core::QueryTrace::CurrentSubmit() != 0) {
+        CoordTrace::Ev(CoordTrace::Unit,Core::QueryTrace::CurrentSubmit(),unit);
         Core::QueryTrace::NoteLabelUnit(unit); // query round trip trace (TLG_QUERY_TRACE=1, off): the explicit unit number of this B5 unit
     }
     return unit;
@@ -546,6 +547,7 @@ void CompletionThread(bool lane) {
         if (!lane || !Stream::WaitLane(job.value)) {
             Stream::Wait(job.value);
         }
+        CoordTrace::Ev(CoordTrace::Complete,job.query_seq,job.value,lane,job.entries.size());
         Core::QueryTrace::NoteWaited(job.query_seq);
         // sensitivity experiment: TLG_VKB_COMPUTE_DELAY_US=N runs the records of a compute submit N us later (is the compute round trip on the frame's critical path)
         static const u64 compute_delay_us = [] { const char* e = std::getenv("TLG_VKB_COMPUTE_DELAY_US"); return e != nullptr ? std::strtoull(e, nullptr, 10) : 0ull; }();

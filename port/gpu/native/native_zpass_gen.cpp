@@ -43,6 +43,8 @@
 #include "native/scene_replay/draw_tap.h"
 #include "native/shadow_live/live.h"
 #include "native/shadow_live/own.h"
+#include "native/geometry_live/own.h"
+#include "native/lighting_live/check.h"
 #include "native/native_test_delay.h"
 #include "native/native_linux.h" // Linux side of the Windows calls (empty on Windows)
 #include <fmt/format.h>
@@ -50,8 +52,10 @@
 #include "common/thread.h"
 #include "common/logging/log.h"
 #include "native/native_draw.h"
+#include "shadow_live/serial.h"
 #include "native/native_log.h"
 #include "native/native_zpass_gen.h"
+#include "native/shadow_live/packed_check.h"
 #include "native/native_c8_view.h"
 #include "native/native_c8_graph.h"
 #include "native/native_c8_verify.h"
@@ -87,6 +91,13 @@
 #include "native/native_vkb_graphics.h"
 #include "native/native_vkb_objects.h"
 #include "native/native_vkb_stream.h"
+#include "native/frame_passes/particle_live.h"
+#include "native/frame_passes/skin.h"
+#include "native/frame_passes/fullscreen.h"
+#include "native/frame_passes/particle_scene.h"
+#include "native/shadps4/video_core/renderer_vulkan/vk_instance.h"
+#include "native/vkb_core/vkb_device.h"
+#include "render_gpu/timer.h"
 #include "native/shadps4/core/guest_heap.h"
 #include <chrono>
 #include <condition_variable>
@@ -383,6 +394,11 @@ struct Mark {
 
 /// Where the generator writes: the live device context, or a private copy of it that logs every write (the verify run).
 struct Target {
+    std::vector<ShadowOwn::BoundVersion>* versions{};
+    std::vector<ShadowOwn::MissingDraw>* missing{};
+    bool trace_sections{};
+    u32 probe_indices{49320};
+    u64 trace_packed_seq{~u64{0}}; // only the matched check's reference worker
     bool live{true};
     bool worker{false}; // P1: the worker's run (a private copy of the context; lanes 1 and 2; no engine-visible side effects but its draws)
     bool split{false};  // P1: the engine's thread's run of a handed-over pass (lanes 0 and 2's state)
@@ -1140,7 +1156,23 @@ void Generate(Target& t, const Plan& plan) {
             if (t.split && step.lane == 1) {
                 continue; // P1: the other thread's primitive
             }
+            const bool packed_probe=t.trace_packed_seq!=~u64{0} && !level.group &&
+                ((R<u32>(step.record+0x14)==t.probe_indices/3 && R<u32>(step.record+0x10)==0) ||
+                 (t.trace_sections && R<u32>(step.record+0x14)==509 && R<u32>(step.record+0x10)==48));
+            if (packed_probe) {
+                std::fprintf(stderr,"packed-reference seq=%llu object=%llx key=%llx variant=%llx visibility=%d\n",
+                    (unsigned long long)t.trace_packed_seq,(unsigned long long)R<u64>(level.batch+0x70),
+                    (unsigned long long)step.key,(unsigned long long)step.variant,int(level.visibility));
+            }
             if (t.worker && (step.variant == 0 || R<u64>(step.variant + 8) == 0 || R<u64>(step.variant + 0x18) == 0)) {
+                if (t.missing && !level.group) {
+                    const auto& d=t.missing->emplace_back(ShadowOwn::MissingDraw{
+                        R<u64>(level.batch+0x70),R<u32>(step.record+0x10),R<u32>(step.record+0x14)*3u});
+                    std::fprintf(stderr,"unlearned-draw light=%d seq=%llu object=%llx first=%u count=%u key=%llx\n",
+                        int(t.probe_indices==990),(unsigned long long)t.trace_packed_seq,(unsigned long long)d.object,d.first,d.count,
+                        (unsigned long long)step.key);
+                }
+                if (packed_probe) std::fprintf(stderr,"packed-reference seq=%llu skipped=unlearned\n",(unsigned long long)t.trace_packed_seq);
                 ++t.unlearned; // P1b: the scan has no variant for it (first use: the engine's loop runs the next frame of this view and learns it)
                 continue;
             }
@@ -1163,6 +1195,10 @@ void Generate(Target& t, const Plan& plan) {
                 Timed(CallId::ResourceSet, [&] { ResourceSetStep(t, rd, step.material, level.special, pure_pass); });
             }
             BindMaterial(t, step.material);
+            if (t.versions && !level.group) {
+                t.versions->push_back({R<u64>(level.batch+0x70), step.material, t.Get<u64>(0x290),
+                                       R<u32>(step.record+0x10), R<u32>(step.record+0x14)*3u});
+            }
             t.slot_material = 0;
             if (t.live) {
                 W<u64>(R<u64>(step.record + 0x28) + 0x48, step.variant); // the loop stores the variant it chose behind the primitive record
@@ -1208,6 +1244,7 @@ void Generate(Target& t, const Plan& plan) {
                 IssueDraw(t, 1, level.indirect_buffer, (u64{step.index} * 9 + plan.view_type) * 0x18);
             } else {
                 IssueDraw(t, 0, static_cast<u32>(triangles * 3), R<u32>(step.record + 0x10));
+                if (packed_probe) std::fprintf(stderr,"packed-reference seq=%llu issued=1 object=%llx first=%u\n",(unsigned long long)t.trace_packed_seq,(unsigned long long)R<u64>(level.batch+0x70),R<u32>(step.record+0x10));
             }
             if (t.live) {
                 Core::Vkb::Graphics::ClearStepHint();
@@ -3054,6 +3091,7 @@ constexpr u32 DecalStageBase = 0x3990;                        // renderDev + 0x3
 struct DStep {
     u64 record{}, decal{};
     u32 index{};
+    const frame_passes::transparency::Packet* particle{}; // S21 only, owned by this camera
 };
 struct DBatch {
     u64 batch{};
@@ -3231,7 +3269,7 @@ void DecalPassBlock(u8* stage, const DPlan& plan) {
 
 /// The primitive's part of the constant block (every other byte of renderDev + 0x3990 .. 0x3b3f): decal object `d`, primitive record `record`, its first image object, the
 /// target set of the view and the 0x3a80 / 0x3a84 scale. With DecalPassBlock it writes every byte of the block.
-void DecalStepBlock(u8* stage, u64 d, u64 record, u64 image_object, u64 target_set, float scale, u32 vertices) {
+void DecalStepBlock(u8* stage, u64 d, u32 first, u64 image_object, u64 target_set, float scale, u32 vertices) {
     const auto put32 = [&](u32 offset, u32 value) { std::memcpy(stage + (offset - DecalStageBase), &value, 4); };
     const auto putf = [&](u32 offset, float value) { std::memcpy(stage + (offset - DecalStageBase), &value, 4); };
     const auto put_from = [&](u32 offset, u64 source, u32 bytes) { std::memcpy(stage + (offset - DecalStageBase), reinterpret_cast<const void*>(source), bytes); };
@@ -3254,7 +3292,6 @@ void DecalStepBlock(u8* stage, u64 d, u64 record, u64 image_object, u64 target_s
     put32(0x3a68, 0);
     put32(0x3a6c, 0);
     put_from(0x3a90, d + 0x2d0, 0x40);
-    const u32 first = R<u32>(record + 0x10);
     put32(0x3990, R<u32>(d + 0x29c));
     put32(0x3994, R<u32>(d + 0x284));
     put32(0x3998, R<u32>(d + 0x294));
@@ -3452,7 +3489,7 @@ void GenerateDecal(Target& t, const DPlan& plan) {
             }
             // the constant block
             const u32 vertices = DecalVertices(d);
-            DecalStepBlock(stage, d, record, image_object, target_set, scale, vertices);
+            DecalStepBlock(stage, d, R<u32>(record + 0x10), image_object, target_set, scale, vertices);
             if (t.live) {
                 note(Core::C8::LegacyKind::UpdateSubresource);
                 Timed(CallId::DecalUpdate, [&] {
@@ -3947,7 +3984,7 @@ bool C8BuildDecalPass(const DPlan& plan, C8DecalPass& out) {
             if (data_e == 0 || view_e == 0) {
                 continue;
             }
-            const u32 flag_byte = R<u8>(record + 0x21);
+            const u32 flag_byte = step.particle ? step.particle->flags : R<u8>(record + 0x21);
             if (flag_byte != last_state) {
                 if (wide_state) {
                     blend = (flag_byte & 1) != 0 ? R<u64>(rd + 0x3cb0) : (flag_byte & 2) != 0 ? R<u64>(rd + 0x3b90) : (flag_byte & 4) != 0 ? R<u64>(rd + 0x3b98) : R<u64>(rd + 0x3ca8);
@@ -3956,8 +3993,8 @@ bool C8BuildDecalPass(const DPlan& plan, C8DecalPass& out) {
                 }
                 last_state = flag_byte;
             }
-            const u32 vertices = DecalVertices(d);
-            DecalStepBlock(out.block.data(), d, record, image_object, target_set, scale, vertices);
+            const u32 vertices = step.particle ? step.particle->vertices : DecalVertices(d);
+            DecalStepBlock(out.block.data(), d, step.particle ? step.particle->firstParticle : R<u32>(record + 0x10), image_object, target_set, scale, vertices);
             out.updated = true;
             u64 vs = 0, ps = 0;
             if (C8DecalVariant(rd, d, vs, ps) == 0) {
@@ -3971,7 +4008,7 @@ bool C8BuildDecalPass(const DPlan& plan, C8DecalPass& out) {
             out.ps_changed = out.ps_changed || ps != cur_ps;
             cur_vs = vs, cur_ps = ps;
             out.last_vs = vs, out.last_ps = ps;
-            const s32 instances = R<s32>(record + 0x14);
+            const s32 instances = step.particle ? static_cast<s32>(step.particle->instances) : R<s32>(record + 0x14);
             out.last_instances = instances;
             // the fixed state of (blend, pixel shader), once per pass
             const C8FixedEntry* fixed = nullptr;
@@ -9829,7 +9866,23 @@ bool C8SkDispatch(C8SkRun& run, const Target& t, u32 x, u64 site);
 void C8SkAfter(C8SkRun& run);
 
 /// `c8` (C8 async, the async context's pass only; null: the generator alone): the skinning family's run
-void GenerateSkin(Target& t, const SkinPlan& p, C8SkRun* c8 = nullptr) {
+struct M4SkinRun {
+    const SkinPlan& plan;
+    std::vector<frame_passes::skin::Command> commands;
+    size_t cursor{};
+    u64 mesh{};
+    u32 matrix{};
+    std::array<u64,15> srv{};
+    std::array<u64,8> uav{};
+    std::array<u64,3> cb{};
+    struct Upload { u64 object; std::vector<u8> bytes; };
+    std::array<Upload,3> updates{};
+    bool Init(u64 matrix_bytes);
+    void Update(u64 object,const u8* data,u32 limit);
+    bool Issue(u32 groups,bool fenced,u64 site);
+};
+
+void GenerateSkin(Target& t, const SkinPlan& p, C8SkRun* c8 = nullptr, M4SkinRun* own = nullptr) {
     const u64 device = p.device, scene = p.scene, S_live = p.system;
     const u64 ctx = p.ctx;
     // the system object: live, the loop's own; verify, a private copy of the first 0x400 bytes (its staging area is written by the loop)
@@ -9861,6 +9914,7 @@ void GenerateSkin(Target& t, const SkinPlan& p, C8SkRun* c8 = nullptr) {
     const std::array<u64, 3> cb_array{R<u64>(S_live + 0x1d0), R<u64>(S_live + 0x230), R<u64>(S_live + 0x340)};
     const u32 set_shader_offset = p.async ? 0x1d10 : 0x4670, cb_table = p.async ? 0x21f8 : 0x500, srv_table = p.async ? 0x1d18 : 0x1980, uav_table = p.async ? 0x2118 : 0x2098;
     const auto update_subresource = [&](u64 buffer, u32 source_offset, u32 bytes) {
+        if (own) own->Update(buffer,sb+source_offset,0x400-source_offset);
         if (c8 != nullptr) { // (the bytes the update sends: the resource's size from the source; a dry run's source is its 0x400-byte copy)
             C8SkUpdate(*c8, buffer, sb + source_offset, t.live ? ~0u : static_cast<u32>(shadow_system.size()) - source_offset);
         }
@@ -9876,6 +9930,7 @@ void GenerateSkin(Target& t, const SkinPlan& p, C8SkRun* c8 = nullptr) {
     };
     const auto dispatch = [&](u32 x, bool fenced, u64 site) {
         if (t.live) {
+            if (own && own->Issue(x,fenced,site)) { ++t.draws; return; }
             if (c8 == nullptr || !C8SkDispatch(*c8, t, x, site)) { // C8 async: taken natively, or the legacy dispatch (the verify's reference)
                 Timed(CallId::DrawIssue, [&] { NativeDraw::IssueDispatch(ctx, x, 1, 1, fenced, site, p.async); });
                 if (c8 != nullptr) {
@@ -9908,14 +9963,17 @@ void GenerateSkin(Target& t, const SkinPlan& p, C8SkRun* c8 = nullptr) {
         }
     };
     const auto set_cb = [&](u32 start, u32 count, const u64* values) {
+        if (own) std::copy_n(values,count,own->cb.begin()+start);
         t.Put(cb_table + start * 8, values, count * 8);
         note_put();
     };
     const auto set_srv = [&](u32 start, u32 count, const u64* values) {
+        if (own) std::copy_n(values,count,own->srv.begin()+start);
         t.Put(srv_table + start * 8, values, count * 8);
         note_put();
     };
     const auto set_uav = [&](u32 start, u32 count, const u64* values) {
+        if (own) std::copy_n(values,count,own->uav.begin()+start);
         t.Put(uav_table + start * 8, values, count * 8);
         note_put();
         if (p.async && t.live) {
@@ -9938,6 +9996,7 @@ void GenerateSkin(Target& t, const SkinPlan& p, C8SkRun* c8 = nullptr) {
             continue;
         }
         const u64 node = n.node;
+        if (own) { own->mesh=node; own->matrix=matrix_offset; }
         set_shader(R<u64>(device + 0x1008 + u64{n.variant} * 0x10));
         if (n.b70) {
             u32 dwords = R<u32>(node + 0x110);
@@ -10048,6 +10107,7 @@ void GenerateSkin(Target& t, const SkinPlan& p, C8SkRun* c8 = nullptr) {
             }
             const u64 node = n.node;
             const u64 object = R<u64>(node + 0x20);
+            if (own) own->mesh=node;
             const u64 rd = n.normals_rd;
             const u64 w38 = R<u64>(node + 0x38);
             const u32 triangles = static_cast<u32>(w38 >> 32), vertices = R<u32>(node + 0x34);
@@ -13087,6 +13147,7 @@ void C8Skin(Target& live, const SkinPlan& plan) {
                                       .view_aa = C8SkViewAA};
     C8AsyncPass(family, live, plan.async, plan.ctx, [&](Target& t, C8SkRun* c8) { GenerateSkin(t, plan, c8); });
 }
+#include "native/frame_passes/skin_live.inc"
 nlohmann::json C8SkinReport() {
     return C8AsyncReport(C8Sk());
 }
@@ -13527,6 +13588,7 @@ struct ParTask {
     bool view_oc_verify_frame{false}; ///< the check was forced by a C8v downstream / final-image frame (Meta.view carries 0x40000 then)
     Core::C8::Verify::SpotDecision view_verify{}; ///< C8v (revision after sv4ds): decided at the kick (want, control, keep_legacy, the snapshot reservation)
     bool own_taken{false};  ///< exp-shadow-scene: the game has not prepared the view: nothing of it is copied, only ours can draw it
+    std::shared_ptr<Core::LightingOwn::Producers> lighting_frame;
     u32 own_light{};                   ///< exp-shadow-scene: which of the scene's light views (own_shadow)
     Core::ShadowOwn::PassIn own_in{}; ///< what ours takes from the pass then
     u64 own_seq{0};         ///< its number in check mode (the downstream check joins on it)
@@ -15836,7 +15898,9 @@ void OwnShadowInputs(Core::ShadowOwn::PassIn& in, u64 ctx, u64 rd) {
     }, &a);
 }
 /// The pass from its copies (handed over as the game's). False: the caller draws the view as before
-bool OwnShadowDraw(const ParTask& task) {
+bool OwnShadowDraw(const ParTask& task, Core::Vkb::Stream::Outcheck::Check** packed_probe = nullptr, u32 count = 1,
+                   const std::vector<ShadowOwn::MissingDraw>* missing = nullptr,
+                   const std::vector<ShadowOwn::BoundVersion>* versions = nullptr) {
     ParState& ps = PS();
     Core::ShadowOwn::PassIn in{.view_type = task.view, .leave_one_out = task.view_verify.want && task.view_verify.control == Core::C8::Verify::SpotControl::RemoveCaster};
     struct A { u64 desc, frame_view; } a{ParListFor(task.slot, true), 0};
@@ -15844,6 +15908,12 @@ bool OwnShadowDraw(const ParTask& task) {
         return false;
     }
     in.frame_view = a.frame_view;
+    in.packed_probe = packed_probe;
+    in.probe_count = count;
+    in.probe_indices = task.own_light == 1 ? 13536 : 49320;
+    in.missing=missing;
+    in.versions=versions;
+    if (missing && task.own_light==1) in.probe_indices=990;
     if (task.view_verify.want) {
         in.check = task.own_seq;
     }
@@ -15855,16 +15925,35 @@ u64 OwnShadowSlotView(const ParTask& task) {
     (void)NativeDraw::GuardedCall([](void* p) { auto* a = static_cast<A*>(p); a->id = R<u64>(R<u64>(a->ctx + 0x44d0) + 0x10); }, &a);
     return a.id;
 }
+static void PackedRegion(const Core::Vkb::Stream::Outcheck::PlaneView& v) {
+    if (v.stencil) return;
+    if (v.meta->view == 0x60001 || (v.meta->view >= 0x6f002 && v.meta->view <= 0x6f004)) {
+        if (v.width != 2048 || v.height != 2048 || v.layers != 1 || v.texel != 4) return;
+        constexpr u32 at = (1052 * 2048 + 1030) * 4;
+        u32 ref{}, candidate{};
+        std::memcpy(&ref, v.ref + at, 4);
+        std::memcpy(&candidate, v.native + at, 4);
+        std::fprintf(stderr,"section-depth seq=%llu omitted=%d ref=%08x candidate=%08x exact=%d slot=%u\n",
+                     (unsigned long long)v.meta->seq,int(v.meta->control),ref,candidate,int(v.exact_equal),v.meta->control ? u32(v.meta->view-0x6f002) : 0u);
+        return;
+    }
+    const auto c = packed_check::Compare(v.ref, v.native, v.width, v.height, v.layers, v.texel);
+    std::fprintf(stderr, "packed-region seq=%llu omitted=%d available=%d inside=%u outside=%u exact=%d\n",
+                 (unsigned long long)v.meta->seq, int(v.meta->control), int(c.available),
+                 c.inside, c.outside, int(v.exact_equal));
+}
+
 void ParWork(ParTask& task, u32 index) {
     if (task.kind == 1) {
         ParWorkG(task, index);
         return;
     }
     if (task.own_taken) { // (what ours cannot draw after all is cleared and counted there)
-        (void)OwnShadowDrawIn(task.own_in);
+        if (OwnShadowDrawIn(task.own_in) && task.lighting_frame) task.lighting_frame->Shadow(task.own_light);
         return;
     }
     if (task.own_shadow && !task.view_verify.want && OwnShadowDraw(task)) {
+        if (task.lighting_frame) task.lighting_frame->Shadow(task.own_light);
         return;
     }
     struct OriginalTime { // (only with the experiment on: what the same view costs its own path)
@@ -15893,10 +15982,28 @@ void ParWork(ParTask& task, u32 index) {
     Core::Vkb::Stream::Outcheck::Check* own_check = nullptr;
     const u64 own_dsv = task.own_shadow && task.view_verify.want ? OwnShadowSlotView(task) : 0;
     const bool own_control = task.view_verify.control == Core::C8::Verify::SpotControl::RemoveCaster;
+    static const int probe_light = [] {
+        const char* p = std::getenv("TLG_SHADOW_PACKED_PROBE");
+        return p && p[0]=='1' ? 0 : p && p[0]=='2' ? 1 : -1;
+    }();
+    static const bool trace_sections = [] {
+        const char* p=std::getenv("TLG_SHADOW_PACKED_PROBE");
+        return p && std::strcmp(p,"2-sections")==0;
+    }();
+    static const bool trace_missing=[] {
+        const char* p=std::getenv("TLG_SHADOW_PACKED_PROBE");
+        return p && std::strcmp(p,"unlearned")==0;
+    }();
+    static const bool trace_versions=[] {
+        const char* p=std::getenv("TLG_SHADOW_PACKED_PROBE");
+        return p && std::strcmp(p,"versions")==0;
+    }();
+    const bool trace_packed = trace_versions || trace_missing || (probe_light >= 0 && task.own_light == static_cast<u32>(probe_light));
     if (own_dsv != 0) {
         namespace O = Core::Vkb::Stream::Outcheck;
         const std::array<O::Target, 1> targets = {O::Target{.view_id = own_dsv, .depth = true}};
         O::Meta meta{.frame = Core::DebugServer::PresentCount(), .view = 0x60000u | task.own_light, .seq = task.own_seq, .control = own_control}; // (0x60000: the key native_c8_verify joins on, the first light)
+        if (trace_packed && !own_control) meta.tolerant = PackedRegion;
         const char* why = nullptr;
         own_check = O::Begin(std::span<const O::Target>{targets.data(), targets.size()}, meta, why);
         if (own_check == nullptr || !Core::C8::Verify::AttachToCheck(task.view_verify, own_check)) {
@@ -16033,6 +16140,19 @@ void ParWork(ParTask& task, u32 index) {
     } args{};
     Target& t = args.t;
     ParArenaLazy(task); // (C8 owned arena: a native instance's legacy run)
+    std::vector<ShadowOwn::MissingDraw> missing;
+    std::vector<ShadowOwn::BoundVersion> versions;
+    if (trace_packed && own_check && !own_control) {
+        t.trace_packed_seq=task.own_seq;
+        t.trace_sections=trace_sections;
+        t.probe_indices=task.own_light == 1 ? 13536 : 49320;
+        if (trace_versions) t.versions=&versions;
+        if (trace_versions || trace_missing) {
+            t.missing=&missing;
+            t.trace_sections=true;
+            if (task.own_light==1) t.probe_indices=990;
+        }
+    }
     ParTarget(t, task, index);
     args.plan = &plan;
     args.rd = rd;
@@ -16101,10 +16221,32 @@ void ParWork(ParTask& task, u32 index) {
     if (task.own_shadow && task.view_verify.want) { // exp-shadow-scene S7, check: the game's slot is the reference; ours over the slot as it was cleared
         namespace O = Core::Vkb::Stream::Outcheck;
         Core::Vkb::Graphics::FlushBatch(); // (the game's last draws go into the stream before the copy)
+        O::Check* extra[3]{};
+        const u32 probes = trace_sections && trace_packed ? 3 : 1;
+        for (u32 slot=0; slot<probes; ++slot) if (trace_packed && own_check && !reference_faulted && !own_control &&
+            (trace_versions || plan.steps.size()>200)) {
+            // R is still in the slot. Take a second copy, independent of
+            // the normal R vs N comparison, for an omission control only.
+            const std::array<O::Target,1> target{O::Target{.view_id=own_dsv,.depth=true}};
+            O::Meta meta{.frame=Core::DebugServer::PresentCount(),.view=0x6f001u + task.own_light + slot,
+                         .seq=task.own_seq,.control=true,.tolerant=[](const O::PlaneView& v){
+                PackedRegion(v);
+                if (!v.stencil) std::fprintf(stderr,"packed-probe seq=%llu equal_without=%d view=%x\n",
+                    (unsigned long long)v.meta->seq,int(v.exact_equal),unsigned(v.meta->view));
+            },.keep_reference=true};
+            const char* why=nullptr;
+            extra[slot]=O::Begin(target,meta,why);
+            if (extra[slot]) O::Reference(extra[slot]);
+            else std::fprintf(stderr,"packed-probe unavailable %s\n",why?why:"unknown");
+        }
         if (own_check != nullptr) {
             O::Reference(own_check);
         }
-        const bool drew = OwnShadowDraw(task);
+        if (t.missing) std::fprintf(stderr,"unlearned-pass light=%u seq=%llu total=%u named=%zu\n",
+            task.own_light,(unsigned long long)task.own_seq,t.unlearned,missing.size());
+        const bool complete=!t.missing || missing.size()==t.unlearned;
+        const bool drew = OwnShadowDraw(task, trace_packed && complete ? extra : nullptr,probes,t.missing,t.versions);
+        for (auto* check : extra) if (check) O::Abort(check,"no unique packed draw");
         if (own_check != nullptr) {
             if (drew && !reference_faulted) {
                 Core::C8::Verify::NativeSlotDoneFor(task.view_verify, own_dsv);
@@ -17226,6 +17368,7 @@ bool ParKick(u64 rd, u64 desc, u32 view) {
         (void)C8SpotKind(desc, view, &scale, &cache_bits);
         task.own_shadow = cache_bits == 0 && scale <= 1.0f;
         task.own_light = *own_light;
+        if (Core::LightingOwn::Checking()) task.lighting_frame=Core::LightingOwn::Atlas();
         if (task.own_shadow && Core::ShadowOwn::CheckOn()) {
             static std::array<std::atomic<u64>, Core::ShadowOwn::MostLights> seq{};
             task.own_seq = seq[*own_light].fetch_add(1, std::memory_order_relaxed);
@@ -17262,6 +17405,10 @@ void OwnShadowKick(u64 rd, u64 frame_view, u32 view_type) {
     ParState& ps = PS();
     ParTask task;
     task.rd = rd, task.desc = 0, task.kind = 0, task.view = view_type, task.own_taken = true;
+    if (Core::LightingOwn::Checking()) {
+        task.lighting_frame=Core::LightingOwn::Atlas();
+        task.own_light=Core::ShadowOwn::LightOf(frame_view).value_or(~0u);
+    }
     task.own_in = {.frame_view = frame_view, .view_type = view_type, .only_ours = true};
     const u64 ctx = R<u64>(rd + 0x2d8);
     OwnShadowInputs(task.own_in, ctx, rd);
@@ -17283,7 +17430,86 @@ void OwnShadowKick(u64 rd, u64 frame_view, u32 view_type) {
     }
     ps.no_slot.fetch_add(1, std::memory_order_relaxed);
     Core::Vkb::Graphics::FlushBatch(); // (no place: on this thread, behind what it has recorded)
-    (void)OwnShadowDrawIn(task.own_in);
+    if (OwnShadowDrawIn(task.own_in) && task.lighting_frame) task.lighting_frame->Shadow(task.own_light);
+}
+bool SortedForwardState(u64 rd,u64 camera,u64 env,u32 count,bool apply) {
+    if (!rd || !camera || !env || !count || Core::C8::PassOn(Core::C8::Pass::Forward)) return false;
+    FPlan plan;
+    plan.render_device=rd;
+    plan.a1=env;
+    plan.a2=camera;
+    FScanArgs scan{&plan,camera+0x760};
+    {
+        std::scoped_lock lock{S().mutex};
+        if(!NativeDraw::GuardedCall([](void* data){ScanForwardPass(*static_cast<FScanArgs*>(data));},&scan) ||
+           !plan.Ok() || plan.batches.size()!=count || plan.steps.size()!=count) return false;
+        for(u32 i=0;i<count;++i) {
+            const auto& b=plan.batches[i];
+            if(b.special || b.level.first_step!=i || b.level.step_count!=1 ||
+               (!b.valid_first && b.base_vertex)) return false;
+        }
+    }
+    if(!apply) return true;
+    // Keep the original prologue, refs, material updates, counters and exit
+    // state. This adapter cannot issue any of the legacy indexed draws.
+    Target live;
+    live.live=true;
+    live.base=reinterpret_cast<u8*>(plan.ctx);
+    live.indexed_site=ForwardIndexedSite;
+    live.indexed_a4=1;
+    live.c8_z_fn=[](void*,Target& t,u32,u32 kind,u64 n,u64 first,u64 base) {
+        const auto ctx=reinterpret_cast<u64>(t.base);
+        NativeDraw::TargetSideEffects(6,reinterpret_cast<const u64*>(ctx+0x4488),R<u64>(ctx+0x44d0),R<u32>(ctx+0x47ac));
+        NativeDraw::DrawContextEffects(ctx,kind,n,first,base,true);
+        return true;
+    };
+    GenerateForward(live,plan);
+    return true;
+}
+bool ForwardDepthState(u64 rd, u64 camera, u32 draws, const ForwardMatch& matches, bool apply) {
+    // The camera loop is serial. Reuse its exact per-draw CPU effects, including
+    // material bindings, shader references, variant stores and statistics.
+    // The +760 list stays live for S16 and is a veto, never the source of our plan.
+    if (!Enabled() || !draws) return false;
+    const std::array<u64,6> desc{camera+0x760,0,0,0,3,0};
+    auto& s=S();
+    Plan plan;
+    struct Check {
+        ScanArgs scan;
+        u32 draws;
+        const ForwardMatch& match;
+        bool valid{};
+    } check{{&plan,rd,reinterpret_cast<u64>(desc.data()),&s.table},draws,matches};
+    {
+        std::scoped_lock lock{s.mutex};
+        if (!NativeDraw::GuardedCall([](void* data){
+            auto& c=*static_cast<Check*>(data);
+            ScanImpl(c.scan);
+            const auto& p=*c.scan.plan;
+            if (!p.Ok() || p.batches.size()!=c.draws || p.steps.size()!=c.draws ||
+                p.group_batches || p.group_batches_skipped) return;
+            for (u32 i=0;i<c.draws;++i) {
+                const auto& b=p.batches[i];
+                const auto& step=p.steps[i];
+                if (b.only_580 || b.group || b.special || b.visibility || b.first_step!=i || b.step_count!=1 ||
+                    !step.variant || step.variant!=R<u64>(R<u64>(step.record+0x28)+0x48) ||
+                    !c.match(i,R<u64>(b.batch+0x70),step.material,R<u32>(step.record+0x10),
+                             R<u32>(step.record+0x14)*3u,(R<u32>(step.material+0xd4)&0x2e)!=0)) return;
+            }
+            c.valid=true;
+        },&check) || !check.valid) return false;
+    }
+    if (!apply) return true;
+    NativeDraw::TargetSideEffects(0,nullptr,R<u64>(plan.ctx+0x44d0),R<u32>(plan.ctx+0x47ac));
+    Target live;
+    live.live=true;
+    live.base=reinterpret_cast<u8*>(plan.ctx);
+    live.c8_z_fn=[](void*,Target& t,u32,u32,u64 count,u64 first,u64 a3) {
+        NativeDraw::DrawContextEffects(reinterpret_cast<u64>(t.base),0,count,first,a3,true);
+        return true;
+    };
+    Generate(live,plan);
+    return true;
 }
 void GBufferDrawnByOurs(u64 rd, u64 list, u64 flags, u32 draws, u64 triangles) {
     struct Head {
@@ -17293,6 +17519,16 @@ void GBufferDrawnByOurs(u64 rd, u64 list, u64 flags, u32 draws, u64 triangles) {
     if (!NativeDraw::GuardedCall([](void* p) { // (what ParKickG takes from the list for the end state)
             auto* h = static_cast<Head*>(p);
             h->ctx = R<u64>(h->rd + 0x2d8), h->v68 = R<u64>(h->rd + 0x3d90), h->last_flags = static_cast<u32>(h->flags);
+            if (const auto* end=Core::GeometryOwn::ExitFor(h->list-0x478)) {
+                using Slot=lighting::GeometryExit::Slot;
+                h->last_flags=end->Stencil(h->last_flags);
+                switch (end->Binding(R<s32>(h->rd+0x38e0)==0)) {
+                case Slot::Clear: h->v68=0; break;
+                case Slot::Group: h->v68=R<u64>(h->rd+0x3da8); break;
+                case Slot::Default: break;
+                }
+                return;
+            }
             const u64 array = R<u64>(h->list);
             const u32 count = std::min(R<u32>(h->list + 8), 100000u);
             for (u32 b = count; b-- > 0;) {
@@ -17345,6 +17581,169 @@ bool DisarmSpotClear(bool count_lost) {
     }
     return true;
 }
+// P1b can omit an unknown StepKey until a later serial
+// call learns it. Invoke the original entry on the render thread *before*
+// ParKick, when the complete camera list is still available. Keep R in
+// the game, including on an aborted check or a deliberately damaged N.
+static bool SerialSpotReference(u64 rd,u64 desc,u64 original) {
+    namespace O=Core::Vkb::Stream::Outcheck;
+    namespace G=Core::Vkb::Graphics;
+    static const bool enabled=[] {
+        const auto* e=std::getenv("TLG_SHADOW_SERIAL_REFERENCE");
+        return e && e[0]=='1';
+    }();
+    if (!Core::ShadowOwn::On() || !Core::ShadowOwn::Live() || Core::SceneCapture::t_draws) return false;
+    const bool compare=enabled && Core::ShadowOwn::CheckOn();
+    struct Read {
+        u64 rd,desc,ctx{},camera{};
+        u32 view{};
+    } a{rd,desc};
+    if (!NativeDraw::GuardedCall([](void* p){
+        auto& a=*static_cast<Read*>(p);
+        a.view=R<u32>(a.desc+8);
+        if ((a.view==1 || a.view==2) && R<u32>(a.desc+0x10)==3 && R<u64>(a.desc)) {
+            a.ctx=R<u64>(a.rd+0x2d8);
+            a.camera=R<u64>(a.desc+0x28);
+        }
+    },&a) || !a.ctx || !a.camera) return false;
+    float scale{};
+    u32 cache_bits{};
+    (void)C8SpotKind(desc,a.view,&scale,&cache_bits);
+    if (cache_bits || !(scale<=1.0f)) return false;
+    const auto light=Core::ShadowOwn::LightOf(a.camera);
+    if (!light || *light>=2 || Core::ShadowOwn::Owns(a.camera)) return false;
+    // If the planner declined, the scene thread kept the original list.
+    // Send it through the complete loop even outside the diagnostic.
+    const bool fallback=!Core::ShadowOwn::PublishedFor(*light,a.camera);
+    if (!compare && !fallback) return false;
+    static std::array<std::atomic<u64>,2> counters{};
+    const u64 seq=++counters[*light];
+    bool control=!fallback && (seq%16)==0;
+    Core::ShadowOwn::PassIn pass{.frame_view=a.camera,.view_type=a.view,.check=seq,.leave_one_out=control};
+    OwnShadowInputs(pass,a.ctx,rd);
+    if (!pass.dsv_view) return false;
+    // Query only. Never use the scan to supply the reference or candidate.
+    State& state=S();
+    Plan observation;
+    ScanArgs scan{&observation,rd,desc,&state.table,true};
+    struct Tally {
+        ScanArgs* scan;
+        size_t unknown{},ambiguous{},incomplete{};
+    } tally{&scan};
+    {
+        std::scoped_lock lock{state.mutex};
+        CacheArgs cache{&state,rd};
+        if (NativeDraw::GuardedCall([](void* p){CheckCacheImpl(*static_cast<CacheArgs*>(p));},&cache))
+            if (!NativeDraw::GuardedCall([](void* p){
+                auto& t=*static_cast<Tally*>(p);
+                ScanImpl(*t.scan);
+                for (const auto& step:t.scan->plan->steps) {
+                    if (!step.variant) {
+                        if (t.scan->table->contains(step.key)) ++t.ambiguous;
+                        else ++t.unknown;
+                    } else if (!R<u64>(step.variant+8) || !R<u64>(step.variant+0x18)) ++t.incomplete;
+                }
+            },&tally)) observation.scanned=false;
+    }
+    const size_t missing=tally.unknown+tally.ambiguous+tally.incomplete;
+    // Keep first-use samples intact. Controls belong on warm frames.
+    if (missing) pass.leave_one_out=control=false;
+    if (compare && !fallback && !missing && observation.scanned && seq%4) return false;
+    SpotClearNow();
+    G::FlushBatch();
+    const O::Target target{.view_id=pass.dsv_view,.depth=true};
+    const O::Meta meta{.frame=Core::DebugServer::PresentCount(),.view=0x6d000u+*light,
+        .seq=seq,.control=control,.tolerant=[](const O::PlaneView& v) {
+            if (v.stencil) return;
+            size_t diff=0,active=0;
+            if (v.texel==4 && v.layers==1 && v.width==2048 && v.height==2048) {
+                for (u64 k=0;k<2048ull*2048;++k) {
+                    u32 r{},n{};
+                    std::memcpy(&r,v.ref+4*k,4);
+                    std::memcpy(&n,v.native+4*k,4);
+                    diff+=r!=n;
+                    active+=r!=0x3f800000u;
+                }
+            }
+            std::fprintf(stderr,"serial-depth light=%u seq=%llu control=%d exact=%d pixels=%zu active=%zu\n",
+                unsigned(v.meta->view-0x6d000u),(unsigned long long)v.meta->seq,int(v.meta->control),
+                int(v.exact_equal),diff,active);
+        },.tag=missing||fallback ? 1u : 0u,.keep_reference=true,.verify_restored=true};
+    const char* why=nullptr;
+    auto* check=compare ? O::Begin({&target,1},meta,why) : nullptr;
+    using Loop=void(PS4_SYSV_ABI*)(u64,u64);
+    std::vector<ShadowOwn::SerialBinding> bound;
+    if (check && !fallback && !control && observation.scanned) {
+        bound.reserve(observation.steps.size());
+        ShadowOwn::serialBindings=&bound;
+    }
+    {
+        // This fallback precedes ParKick, so the worker timer never runs.
+        // Never credit a comparison-only reference as a fallback.
+        const ShadowOwn::GameTimer gpu_time{fallback && !compare ? *light : ~0u};
+        reinterpret_cast<Loop>(original)(rd,desc);
+        ShadowOwn::serialBindings=nullptr;
+        G::FlushBatch();
+    }
+    if (observation.scanned && !observation.steps.empty()) {
+        std::scoped_lock lock{state.mutex};
+        CacheArgs cache{&state,rd};
+        LearnArgs learn{&observation,&state};
+        if (NativeDraw::GuardedCall([](void* p){CheckCacheImpl(*static_cast<CacheArgs*>(p));},&cache))
+            (void)NativeDraw::GuardedCall([](void* p){LearnImpl(*static_cast<LearnArgs*>(p));},&learn);
+    }
+    const bool learned=fallback && Core::ShadowOwn::ObserveFallback(*light,pass);
+    if (!compare) return true;
+    bool drew=false;
+    if (check) {
+        O::Check* extra{};
+        std::vector<ShadowOwn::BoundVersion> versions;
+        auto join=std::tie(observation,bound,versions);
+        if (!bound.empty() && NativeDraw::GuardedCall([](void* arg) {
+            auto& [plan,records,out]=*static_cast<std::tuple<Plan&,decltype(bound)&,decltype(versions)&>*>(arg);
+            for (const auto& batch:plan.batches) if (!batch.group) {
+                for (u32 j=0;j<batch.step_count;++j) {
+                    const auto& step=plan.steps[batch.first_step+j];
+                    const u32 first=R<u32>(step.record+0x10), count=R<u32>(step.record+0x14)*3u;
+                    const u64 owner=R<u64>(step.material+0x38);
+                    if (!owner) continue;
+                    for (const auto& b:records) {
+                        if (b.object!=batch.pass_object_288 || !b.vertex || b.vertex!=b.pixel ||
+                            b.count!=count || b.first!=first) continue;
+                        for (unsigned slot=0;slot<3;++slot) if (b.vertex==R<u64>(owner+0xc0+slot*0xb0)) {
+                            out.push_back({R<u64>(batch.batch+0x70),step.material,b.vertex,first,count});
+                            break;
+                        }
+                    }
+                }
+            }
+        },&join) && !versions.empty()) {
+            O::Meta side{.frame=meta.frame,.view=0x6e000u+*light,.seq=seq,.control=true,
+                .tolerant=[](const O::PlaneView& v) {
+                    if (!v.stencil) std::fprintf(stderr,"serial-version light=%u seq=%llu exact=%d\n",
+                        unsigned(v.meta->view-0x6e000u),(unsigned long long)v.meta->seq,int(v.exact_equal));
+                },.keep_reference=true};
+            extra=O::Begin({&target,1},side,why);
+            if (extra) {
+                O::Reference(extra);
+                pass.packed_probe=&extra;
+                pass.versions=&versions;
+            }
+        }
+        O::Reference(check);
+        Core::ShadowOwn::Drawn result;
+        drew=!fallback && Core::ShadowOwn::Draw(pass,result);
+        if (extra) O::Abort(extra,"declined serial material diagnostic");
+        if (drew) O::Finish(check);
+        else O::Abort(check,fallback?"serial_unplanned":"serial_native_refused");
+    }
+    std::fprintf(stderr,"serial-engine entry=01c74a00 light=%u seq=%llu frame=%llu control=%d scanned=%d steps=%zu missing=%zu unknown=%zu ambiguous=%zu incomplete=%zu fallback=%d observed=%d compared=%d reason=%s\n",
+        unsigned(*light),(unsigned long long)seq,(unsigned long long)meta.frame,int(control),
+        int(observation.scanned),observation.steps.size(),missing,
+        tally.unknown,tally.ambiguous,tally.incomplete,int(fallback),int(learned),int(drew),
+        check?(drew?"none":fallback?"unplanned":"native-refused"):(why?why:"no-check"));
+    return true;
+}
 bool HandlePass(u64 render_device, u64 desc, u64 original_loop) {
     const Config& cfg = Cfg();
     if (!cfg.on || original_loop == 0) {
@@ -17352,6 +17751,7 @@ bool HandlePass(u64 render_device, u64 desc, u64 original_loop) {
         return false;
     }
     using Loop = void(PS4_SYSV_ABI*)(u64, u64);
+    if (SerialSpotReference(render_device,desc,original_loop)) return true;
     if (ParOn() && Core::Vkb::Stream::RecorderOn()) { // P1: the cascades on the worker
         struct ViewArgs {
             u64 desc;
@@ -17629,6 +18029,8 @@ bool C8FurOn() {
     return on;
 }
 
+#include "native/frame_passes/particle_live.inc"
+
 bool HandleDecal(u64 render_device, u64 view, u64 a3, u64 a4, u64 desc, u32 flags, s32 type, u32 width, u32 height, u64 original_loop) {
     const DConfig& cfg = DCfg();
     if (!cfg.on || original_loop == 0) {
@@ -17694,6 +18096,8 @@ bool HandleDecal(u64 render_device, u64 view, u64 a3, u64 a4, u64 desc, u32 flag
         std::scoped_lock lock{s.mutex};
         ++ds.eligible;
     }
+    if (!c8 && (type == 9 || type == 10) && Particles() != ParticleMode::Off &&
+        RunParticles(plan)) return true;
     if (c8) {
         const bool pilot = Core::C8::PilotOn(Core::C8::Pass::Decal);
         C8DecalPass& pass = t_c8_decal;
@@ -17813,6 +18217,7 @@ bool HandleDecal(u64 render_device, u64 view, u64 a3, u64 a4, u64 desc, u32 flag
         live.live = true;
         live.base = reinterpret_cast<u8*>(plan.ctx);
         Timed(CallId::PassDecal, [&] { GenerateDecal(live, plan); });
+        if ((type==9 || type==10) && Particles()==ParticleMode::Exercise) CheckParticleRecovery();
         std::scoped_lock lock{s.mutex};
         ++ds.v.generated;
         ds.v.generated_batches += plan.batches.size();
@@ -17832,7 +18237,7 @@ bool SkinEnabled() {
     return SCfg().on;
 }
 
-bool HandleSkin(u64 system, u64 scene, u64 async_flag, u64 original_loop) {
+bool HandleSkin(u64 system, u64 scene, u64 async_flag, u64 original_loop, u64 matrix_bytes) {
     const SConfig& cfg = SCfg();
     if (!cfg.on || original_loop == 0) {
         return false;
@@ -17881,6 +18286,14 @@ bool HandleSkin(u64 system, u64 scene, u64 async_flag, u64 original_loop) {
         Timed(CallId::PassSkin, [&] {
             if (Core::C8::PassOn(Core::C8::Pass::Skin)) { // C8 async (TLG_C8_PASSES=skin)
                 C8Skin(live, plan);
+            } else if (SkinMode() != M4SkinMode::Off) {
+                M4SkinRun run{plan};
+                const auto start=std::chrono::steady_clock::now();
+                const bool ready=run.Init(matrix_bytes);
+                GenerateSkin(live, plan, nullptr, ready ? &run : nullptr);
+                auto& stats=SkinCounters();
+                if (ready && run.cursor!=run.commands.size()) ++stats.diverged;
+                stats.cpu_ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count();
             } else {
                 GenerateSkin(live, plan);
             }

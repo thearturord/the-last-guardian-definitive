@@ -13,6 +13,7 @@ struct Change { ///< for controls: what is not as it was kept
     int image{-1}, buffer{-1}; ///< this read one is zeros
     std::map<int, std::vector<u8>> buffers{};  ///< or this read one is these bytes: what another replayed dispatch left
     std::map<u64, std::vector<u8>> textures{}; ///< supplied input or prior target contents
+    bool scrub_written{}; ///< written buffers start as 0xa5 bytes, not as they were (with blank_targets: nothing of an output's old contents is given)
 };
 class Again {
 public:
@@ -27,7 +28,22 @@ public:
     /// `subgroup`: the size programs run with here; `asks`: because it is asked for (otherwise the device has no other)
     Again(const Set& set, Content& content, u32 subgroup, bool asks) : set_(set), c_(content), subgroup_(subgroup), asks_(asks) {}
 
-    Outcome Run(const Dispatch& d, const Change& change = {}) {
+    // A separate replay instance for one replacement program. Never reuse
+    // a reference pipeline cache entry as an implementation under test.
+    Again(const Set& set, Content& content, u32 subgroup, bool asks, std::string program, std::span<const u32> words)
+        : Again(set, content, subgroup, asks) {
+        replacement_ = std::move(program);
+        words_ = words;
+    }
+    // Optionally keep the same bindings for a second, uninterrupted chain. The
+    // initial replay still supplies independent readbacks. The chain reads
+    // prior products directly by storage, never from their host copies.
+    struct Chain {
+        std::map<u64, vk::Image> products;
+        std::vector<std::function<void(vk::CommandBuffer)>> commands;
+        std::vector<std::vector<std::pair<vk::Image, bool>>> accesses;
+    };
+    Outcome Run(const Dispatch& d, const Change& change = {}, Chain* chain = nullptr) {
         Outcome o;
         const json& w = d.whole;
         if (const std::string m = w["missing"]; !m.empty()) return o.refused = "the capture lacks: " + m, o;
@@ -47,6 +63,7 @@ public:
                 written[i] = std::make_unique<render::gpu::HostBuffer>();
                 if (!written[i]->Make(c_.d.vma, bytes.size(), render::gpu::HostBuffer::For::Shaders)) return o.refused = "no memory", o;
                 std::memcpy(written[i]->As<u8>(), bytes.data(), bytes.size());
+                if (change.scrub_written) std::memset(written[i]->As<u8>(), 0xa5, bytes.size());
                 if (change.dirty_word == static_cast<int>(i)) {
                     if (bytes.size() < 4) return o.refused = "short control target", o;
                     for (int j = 0; j < 4; ++j) written[i]->As<u8>()[j] ^= 0xff;
@@ -76,12 +93,27 @@ public:
             if (t != targets.end() && i["view"] != (*t->second)["view"]) return o.refused = "a written texture is read through another view", o;
         }
         std::vector<vk::DescriptorImageInfo> infos;
+        std::vector<std::pair<vk::Image, bool>> accesses;
+        std::map<size_t, vk::ImageView> linked;
         for (std::size_t i = 0; i < images.size(); ++i) {
             const json& x = images[i];
             const bool target = targets.contains(x["texture"]);
             const Picture* q = Image(x, target, (target && change.blank_targets) || change.image == static_cast<int>(i), target, change.textures.contains(x["texture"]) ? &change.textures.at(x["texture"]) : nullptr);
             if (q == nullptr) return o.refused = "image " + std::to_string(i) + " could not be made", o;
             infos.push_back({{}, q->View(c_.d.device, x), vk::ImageLayout::eGeneral});
+            if (chain) {
+                const u64 id = x["texture"];
+                if (target) {
+                    if (!chain->products.emplace(id, q->image).second) return o.refused = "duplicate chain writer", o;
+                } else if (chain->products.contains(id)) {
+                    auto key = x;
+                    key["written"] = true;
+                    const auto prev = targets_.find(Key(key));
+                    if (prev == targets_.end() || prev->second.image != chain->products.at(id)) return o.refused = "chain view mismatch", o;
+                    linked[i] = prev->second.View(c_.d.device, x);
+                }
+                accesses.emplace_back(linked.contains(i) ? chain->products.at(id) : q->image, target);
+            }
         }
         for (const json& s : w["samplers"]) infos.push_back({Sampler(s), {}, vk::ImageLayout::eUndefined});
         // the dispatch
@@ -93,6 +125,26 @@ public:
         for (std::size_t i = 0; i < infos.size(); ++i) {
             const auto type = i >= images.size() ? vk::DescriptorType::eSampler : images[i]["written"].get<bool>() ? vk::DescriptorType::eStorageImage : vk::DescriptorType::eSampledImage;
             writes.push_back({.dstBinding = at++, .descriptorCount = 1, .descriptorType = type, .pImageInfo = &infos[i]});
+        }
+        if (chain) {
+            if (change.omit || std::any_of(written.begin(), written.end(), [](const auto& b) { return bool(b); }))
+                return o.refused = "chain requires persistent read-only buffers", o;
+            auto bound = infos;
+            for (auto [i, view] : linked) bound[i].imageView = view;
+            chain->accesses.push_back(std::move(accesses));
+            chain->commands.emplace_back([p, buffers, bound, writes, push, groups = d.groups](vk::CommandBuffer cb) {
+                auto bindings = writes;
+                for (auto& b : bindings) {
+                    b.pBufferInfo = nullptr;
+                    b.pImageInfo = nullptr;
+                    if (b.dstBinding < buffers.size()) b.pBufferInfo = &buffers[b.dstBinding];
+                    else b.pImageInfo = &bound[b.dstBinding - buffers.size()];
+                }
+                cb.bindPipeline(vk::PipelineBindPoint::eCompute, p->pipeline);
+                cb.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, p->layout, 0, bindings);
+                cb.pushConstants(p->layout, vk::ShaderStageFlagBits::eCompute, 0, static_cast<u32>(push.size()), push.data());
+                cb.dispatch(groups[0], groups[1], groups[2]);
+            });
         }
         u64 room = 64;
         for (const auto& [texture, x] : targets) room += (Bytes(*x) + 63) & ~u64{63};
@@ -240,13 +292,21 @@ private:
                                                                   .maxAnisotropy = s[8], .compareEnable = s[11].get<bool>(), .compareOp = s[12], .minLod = s[9], .maxLod = s[10], .borderColor = s[13]}));
         return made;
     }
+    std::string replacement_;
+    std::span<const u32> words_;
     const Program* Make(const Dispatch& d, std::string& why) {
+        if (!replacement_.empty() && (d.program != replacement_ || words_.empty())) {
+            why = "replacement shader does not cover this dispatch";
+            return nullptr;
+        }
         const json& w = d.whole;
         const auto [it, fresh] = programs_.try_emplace(w["module"].get<std::string>());
         Program& p = it->second;
         if (!fresh) return &p;
-        const auto code = set_.Bytes(Set::Of(w["module"]));
-        const auto module = headless::Vk(c_.d.device.createShaderModule({.codeSize = code.size(), .pCode = reinterpret_cast<const u32*>(code.data())}));
+        const auto code = replacement_.empty() ? set_.Bytes(Set::Of(w["module"])) : std::vector<u8>{};
+        const auto module = headless::Vk(c_.d.device.createShaderModule({
+            .codeSize = replacement_.empty() ? code.size() : words_.size_bytes(),
+            .pCode = replacement_.empty() ? reinterpret_cast<const u32*>(code.data()) : words_.data()}));
         std::vector<vk::DescriptorSetLayoutBinding> b;
         const auto add = [&](vk::DescriptorType t) { b.push_back({.binding = static_cast<u32>(b.size()), .descriptorType = t, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute}); };
         for (std::size_t i = 0; i < d.bindings.size(); ++i) add(vk::DescriptorType::eStorageBuffer);

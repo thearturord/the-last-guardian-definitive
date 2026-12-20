@@ -2,6 +2,7 @@
 // own: see own.h. Scene thread: object heads, camera and material values of the frame -> Input. Planner thread, the scene still locked: the casters' details,
 // the persistent scene, selection, plan, commands -> Planned. Spot worker: one job. Resolver: the buffers, the still layer's state. Recording thread: the draws.
 #include "shadow_live/own.h"
+#include "shadow_live/serial.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -23,6 +24,7 @@
 #include "native/native_c8_verify.h"
 #include "native/native_c8_view.h"
 #include "native/native_coord_trace.h"
+#include "native/native_m5_inputs.h"
 #include "native/native_debug_server.h"
 #include "native/native_draw.h"
 #include "native/native_guest.h"
@@ -43,6 +45,7 @@
 #include "shadow_live/reader.h"
 #include "shadow_scene/hidden.h"
 
+#include "native/frame_passes/shadow_extent.h"
 namespace Core::ShadowOwn {
 using namespace shadow;
 using namespace shadow::live;
@@ -87,7 +90,7 @@ struct Planned {
     u64 measure{};                       ///< with `probes` queries
     u32 probes{};
     std::vector<std::pair<u64, GroupFact>> groups; ///< as planned: their buffers change places until the pass comes
-    struct Note { u64 object{}, material{}; bool compared{}, posed{}; std::array<float, 16> clip_from_object{}; json place; std::optional<std::array<float, 40>> constants; u64 model{}; BufferFact vertices, indices, pieces; };
+    struct Note { Key instance{}; u64 object{}, material{}; bool compared{}, posed{}; std::array<float, 16> clip_from_object{}; json place; std::optional<std::array<float, 40>> constants; u64 model{}; BufferFact vertices, indices, pieces; u32 section{}; MaterialFact fact{}; };
     std::vector<Note> notes; ///< check mode: what NoteCheck compares
 };
 /// One frame's light view as the scene thread saw it
@@ -211,6 +214,7 @@ struct OwnState {
 
     Meter preparation_theirs, preparation_ours, hand_over_theirs, hand_over_ours, take{.task = 2};
     Meter planner{.task = 4}, settle{.task = 3}, completion, late_plan{.task = 5};
+    std::atomic<u64> serial_calls{0}, serial_unobserved{0};
     std::atomic<u64> completed_refused{0}, completed_for_check{0}, checks_missed{0}, replanned{0}, replan_refused{0}, cleared{0}, groups_moved{0}, draws_left_out{0};
     std::atomic<u64> taken{0}, not_taken_new{0}, not_taken_changed{0}, not_taken_other{0}, still_prepared{0}, left_out{0}, rested{0}, woken{0}, edited_instances{0}, edited_meshes{0}, edited_materials{0}, left_out_triangles{0}, measuring{0};
     Meter plan_lists, plan_describe, plan_hidden, plan_contents, plan_compile;
@@ -296,6 +300,24 @@ struct OwnJob final : VStream::Job {
             }
         }
         s.lost_buffers.fetch_add(found.missing, std::memory_order_relaxed), s.host_buffers.fetch_add(found.in_place, std::memory_order_relaxed);
+        if (Core::Vkb::CoordTrace::Inputs::Watching(coord_id)) {
+            Core::Vkb::CoordTrace::Inputs inputs{coord_id};
+            inputs.Add(VStream::ImageUse(slot.image, true));
+            for (std::size_t n=0;n<rest.buffers.size();++n) {
+                const auto& x=rest.buffers[n];
+                if (!x.buffer) continue;
+                const auto u=VStream::BufferUse(x.buffer,x.offset,x.bytes,false);
+                inputs.Add(u);
+                if (Core::Vkb::CoordTrace::Boundaries() && render::publication::Candidate(x.bytes)) {
+                    const auto& b=plan->rest.buffers[n];
+                    Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::DrawSource,coord_id,
+                                              u.handle,b.at.address,b.packedOwner);
+                }
+            }
+            for (const auto& x : rest.textures)
+                if (x.image) inputs.Add(VStream::ImageUse(x.image, false));
+            inputs.Finish(1, !found.missing && !plan->layer && !control);
+        }
         s.prepare.Add(Since(t));
     }
     void Run(vk::CommandBuffer cmd) override {
@@ -402,12 +424,67 @@ void KeepNotes(Planned& to, const ViewFacts& v, const shadow::live::Scene& scene
     };
     for (const Packet& p : drawing.packets) {
         const ObjectFact& o = v.objects[scene.ObjectOf(p.instance)];
-        Planned::Note n{.object = o.id, .material = p.alpha_texture.valid() ? scene.materials.at(p.material) : 0, .compared = o.group == 0, .posed = p.posed, .clip_from_object = p.clip_from_object, .place = place(o)};
-        if (const auto m = v.materials.find(n.material); m != v.materials.end()) n.constants = m->second.constants;
+        Planned::Note n{.instance = p.instance, .object = o.id, .material = p.alpha_texture.valid() ? scene.materials.at(p.material) : 0, .compared = o.group == 0, .posed = p.posed, .clip_from_object = p.clip_from_object, .place = place(o)};
+        n.section = p.section;
+        if (const auto m = v.materials.find(n.material); m != v.materials.end()) {
+            n.constants = m->second.constants;
+            n.fact = m->second;
+        }
         if (o.group == 0) n.model = o.model, n.vertices = scene.buffers.at(p.vertex_buffer), n.indices = scene.buffers.at(p.index_buffer), n.pieces = p.packed_matrices.valid() ? scene.buffers.at(p.packed_matrices) : BufferFact{};
         to.notes.push_back(std::move(n));
     }
 }
+// Only on a diagnostic copy. Use the buffer object actually bound by this
+// worker for this primitive. Re-reading a material's current index would miss
+// switches halfway through the pass. Restore even a coalesced alpha binding.
+static bool ProbeVersions(std::vector<Command>& commands, const Planned& plan, const PassIn& pass, u32 light) {
+    std::vector<Command> out;
+    std::optional<cmd::Alpha> published;
+    unsigned changes=0, ambiguous=0, examined=0;
+    for (const auto& c : commands) {
+        if (const auto* a=std::get_if<cmd::Alpha>(&c)) published=*a;
+        const auto* d=std::get_if<cmd::Draw>(&c);
+        if (!d || !published) { out.push_back(c); continue; }
+        const auto n=std::find_if(plan.notes.begin(),plan.notes.end(),[&](const auto& note){
+            return note.instance==d->instance && note.section==d->section;
+        });
+        if (n==plan.notes.end() || !n->constants) { out.push_back(c); continue; }
+        u64 buffer=0;
+        for (const auto& b:*pass.versions) {
+            if (n->object!=b.object || n->material!=b.material || d->first!=b.first || d->count!=b.count) continue;
+            if (buffer && buffer!=b.buffer) { buffer=0; ++ambiguous; break; }
+            buffer=b.buffer;
+        }
+        if (!buffer) { out.push_back(c); continue; }
+        auto fact=n->fact;
+        bool valid=false;
+        if (!Guarded([&]{
+            using NativeGuest::R;
+            const auto v=DecodeBuffer(R<std::array<u32,4>>(buffer+0x60));
+            if (!v.address || v.bytes<sizeof(*fact.constants)) return;
+            fact.constants=R<std::array<float,40>>(v.address);
+            valid=v==DecodeBuffer(R<std::array<u32,4>>(buffer+0x60));
+        }) || !valid) return false;
+        ++examined;
+        const auto a=BoundAlpha(fact,published->test);
+        if (a==published->test) { out.push_back(c); continue; }
+        if (!std::isfinite(a.reference) || !std::all_of(a.uv_transform.begin(),a.uv_transform.end(),
+            [](float f){ return std::isfinite(f); })) return false;
+        out.emplace_back(cmd::Alpha{published->texture,a});
+        out.push_back(c);
+        out.emplace_back(*published);
+        ++changes;
+        std::fprintf(stderr,"version-draw seq=%llu object=%llx material=%llx section=%u from=%llx to=%llx light=%u\n",
+            (unsigned long long)pass.check,(unsigned long long)n->object,(unsigned long long)n->material,
+            d->section,(unsigned long long)n->fact.constants_from,(unsigned long long)buffer,light);
+    }
+    std::fprintf(stderr,"version-test seq=%llu examined=%u changed=%u ambiguous=%u light=%u\n",
+        (unsigned long long)pass.check,examined,changes,ambiguous,light);
+    if (!changes || ambiguous) return false;
+    commands.swap(out);
+    return true;
+}
+
 /// The spot worker: where the game's own inputs, read now that its pass has run, are not the planned ones
 void NoteCheck(OwnState& s, const Input& in, const PassIn& pass, const Planned& plan) {
     std::unordered_map<u64, std::array<float, 16>> theirs;
@@ -487,6 +564,9 @@ std::string MakeSet(OwnState& s, Pass&& pass, const shadow::live::Scene& scene, 
     for (const auto& b : out.buffers) out.places.Put(b.key, static_cast<std::size_t>(&b - out.buffers.data()));
     for (const auto& x : out.textures) out.places.Put(x.key, out.buffers.size() + static_cast<std::size_t>(&x - out.textures.data())); // (what is gone when the job comes to it: its draws are left out)
     for (const Packet& p : schedule->pass.packets) {
+        if (p.packed_matrices.valid() && Core::Vkb::CoordTrace::Boundaries())
+            for (auto& b:out.buffers) if (b.key==p.packed_matrices)
+                b.packedOwner=b.packedOwner && b.packedOwner!=p.instance.index+1 ? ~0u : p.instance.index+1;
         if (p.vertex_stride % 4 != 0 || p.position_offset % 4 != 0 || (p.uv_offset != ~0u && p.uv_offset % 4 != 0)) return "a vertex layout that is not whole words";
         if (p.probe != 0 && !s.probes.pool) return "no queries for the probes";
         const PipelineKey key = KeyOf(PipelineOf(schedule->pass, p));
@@ -852,6 +932,86 @@ std::string Submit(OwnState& s, const Input& in, const PassIn& pass, const PassV
         }
         if (a != plan->rest.commands.end()) plan->rest.commands.erase(a);
     }
+    for (u32 slot=0; pass.packed_probe && slot<pass.probe_count; ++slot) {
+        if (!pass.packed_probe[slot] || pass.only_ours || pass.leave_one_out ||
+            plan->layer || !rest || pass.check==~u64{}) continue;
+        // rope2: the one draw using the otherwise absent index buffer.
+        // Never mutate the ordinary plan or issue its occlusion queries twice.
+        auto side=std::make_unique<Planned>(*plan);
+        auto& commands=side->rest.commands;
+        std::erase_if(commands,[](const Command& c){return std::holds_alternative<cmd::Probe>(c);});
+        // The two moving sections share an index range. Use distinct instance
+        // keys within THIS plan and trace their game IDs, never a saved address.
+        std::vector<Key> targets;
+        for (const Command& c : commands) {
+            const auto* d=std::get_if<cmd::Draw>(&c);
+            if (d && d->first==48 && d->count==1527) targets.push_back(d->instance);
+        }
+        if (slot && (targets.size()<slot || targets.size()>2)) continue;
+        if (slot) {
+            const auto note=std::find_if(plan->notes.begin(),plan->notes.end(),
+                [&](const auto& n){ return n.instance==targets[slot-1]; });
+            if (note==plan->notes.end()) continue;
+            std::fprintf(stderr,"section-object seq=%llu slot=%u object=%llx box=%s\n",
+                (unsigned long long)pass.check,slot,(unsigned long long)note->object,note->place.dump().c_str());
+        }
+        // A fresh worker may lack several variants. Test that exact set on a
+        // separate image only. Never match by mesh size alone or change the
+        // ordinary comparison. Refuse ambiguous or incomplete attribution.
+        const bool byObject=pass.missing && !pass.missing->empty();
+        std::vector<unsigned> hits(byObject ? pass.missing->size() : 0);
+        const auto removed=std::erase_if(commands,[&](const Command& c){
+            const auto* d=std::get_if<cmd::Draw>(&c);
+            if (byObject && d) {
+                for (std::size_t i=0;i<hits.size();++i) {
+                    const auto& m=(*pass.missing)[i];
+                    if (m.first!=d->first || m.count!=d->count) continue;
+                    if (std::any_of(plan->notes.begin(),plan->notes.end(),[&](const auto& n){
+                        return n.instance==d->instance && n.object==m.object;
+                    })) {
+                        ++hits[i];
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if (pass.versions) return false;
+            if (slot) return d && d->first==48 && d->count==1527 && d->instance==targets[slot-1];
+            return d && d->count==pass.probe_indices && d->first==0;
+        });
+        const bool matched=byObject ? removed==hits.size() &&
+            std::all_of(hits.begin(),hits.end(),[](unsigned n){return n==1;}) : pass.versions ? ProbeVersions(commands,*plan,pass,unsigned(&s==&S(1))) : removed==1;
+        if (pass.missing) std::fprintf(stderr,"unlearned-test seq=%llu named=%zu removed=%zu matched=%d light=%u\n",
+            (unsigned long long)pass.check,hits.size(),std::size_t(removed),int(matched),unsigned(&s==&S(1)));
+        if (matched && std::any_of(commands.begin(),commands.end(),[](const Command& c){
+                return std::holds_alternative<cmd::Clear>(c);
+            })) {
+            side->measure=0;
+            side->probes=0;
+            auto test=std::make_unique<OwnJob>(s);
+            test->slot=job->slot;
+            test->slot_place=job->slot_place;
+            test->layout=job->layout;
+            test->sampler=job->sampler;
+            test->alignment=job->alignment;
+            test->serial=job->serial;
+            test->label=job->label;
+            test->control=true;
+            test->rest=job->rest;
+            test->work=VStream::Work::Draw;
+            test->weight=std::max(1u,side->rest.draws);
+            test->native=1;
+            test->plan=std::move(side);
+            VStream::Enqueue(std::move(test));
+            VStream::Outcheck::Finish(std::exchange(pass.packed_probe[slot],nullptr));
+        }
+    }
+    // Abort restores the diagnostic reference. That must happen BEFORE
+    // the real candidate, or it would replace the result being judged.
+    // The caller handles any refusal before reaching this point.
+    for (u32 slot=0; pass.packed_probe && slot<pass.probe_count; ++slot)
+        if (auto* unused=std::exchange(pass.packed_probe[slot],nullptr))
+            VStream::Outcheck::Abort(unused,"unused shadow diagnostic");
     drawn.draws = plan->rest.draws, drawn.triangles = plan->rest.triangles;
     job->work = VStream::Work::Draw, job->weight = std::max(1u, drawn.draws), job->native = 1;
     job->plan = std::move(plan);
@@ -976,6 +1136,17 @@ std::optional<u32> LightOf(u64 frame_view) {
     }
     return std::nullopt;
 }
+bool HasShortenedView(u64 first, u32 count) {
+    static_assert(Gpu::Size==frame_passes::shadow_extent::Supported);
+    for (u32 light=0;light<MostLights;++light) {
+        OwnState& s=S(light);
+        const std::scoped_lock lock{s.m};
+        for(const auto& in:s.inputs)
+            if(in.state==Input::State::Published && in.owned &&
+               frame_passes::shadow_extent::InFrame(in.frame_view,first,count)) return true;
+    }
+    return false;
+}
 bool Owns(u64 frame_view) {
     const auto light = LightOf(frame_view);
     if (!light) return false;
@@ -1067,6 +1238,47 @@ bool Publish(u64 scene, u64 view, u64 frame_view, bool taken) {
     s.publish.Add(Since(t));
     return read;
 }
+bool BothStarted() {
+    return Live() && S(0).views.load()>=32 && S(1).views.load()>=32;
+}
+bool PublishedFor(u32 light, u64 frame_view) {
+    OwnState& s = S(light);
+    const std::scoped_lock lock{s.m};
+    return std::any_of(s.inputs.begin(), s.inputs.end(), [&](const Input& i) {
+        return i.state == Input::State::Published && i.frame_view == frame_view;
+    });
+}
+static void ReadPass(OwnState& s, const PassIn& pass, PassValues& now, Core::Vkb::ViewImage& slot,
+                     Core::Vkb::Attachment& target, std::string& why) {
+    if (!Core::Vkb::ViewImageFor(pass.dsv_view, slot) || !Core::Vkb::AttachmentFor(pass.dsv_view, vk::Format::eUndefined, {}, target) || !target.view) {
+        why = "the slot's depth view is not known";
+    } else if (slot.width != Gpu::Size || slot.height != Gpu::Size || slot.samples != 1 || (slot.format != vk::Format::eD32Sfloat && slot.format != vk::Format::eD32SfloatS8Uint)) {
+        why = "the slot is not 2048 x 2048 D32";
+    } else {
+        now.format = slot.format;
+        const auto look = Core::Vkb::Aa::LookFor(0);
+        if (pass.sampler_object != 0 && !Guarded([&] { now.sampler = static_cast<VkSampler>(Core::Vkb::SamplerFor(pass.sampler_object, false, look.bias_q, look.aniso)); })) {
+            why = "the sampler could not be made";
+        } else {
+            const std::scoped_lock lock{s.m};
+            s.values = now;
+        }
+    }
+}
+bool ObserveFallback(u32 light, const PassIn& pass) {
+    OwnState& s = S(light);
+    PassValues now{.view_type=pass.view_type,.second_reference=pass.second_reference};
+    Core::Vkb::ViewImage slot;
+    Core::Vkb::Attachment target;
+    std::string why;
+    ReadPass(s,pass,now,slot,target,why);
+    const std::scoped_lock lock{s.m};
+    // Settle already counts the refusal. Measure actual serial calls separately.
+    ++s.serial_calls;
+    if (!why.empty()) ++s.serial_unobserved;
+    s.streak=0;
+    return why.empty();
+}
 bool Draw(const PassIn& pass, Drawn& out) {
     OwnState& s = S(LightOf(pass.frame_view).value_or(0)); // (a view nobody planned: counted with the first light's refusals)
     const auto t = Clock::now();
@@ -1092,20 +1304,7 @@ bool Draw(const PassIn& pass, Drawn& out) {
     Core::Vkb::Attachment target;
     std::string why = in == nullptr ? "the frame was not planned" : "";
     u64 measure = in != nullptr && in->plan != nullptr ? in->plan->measure : 0;
-    if (!Core::Vkb::ViewImageFor(pass.dsv_view, slot) || !Core::Vkb::AttachmentFor(pass.dsv_view, vk::Format::eUndefined, {}, target) || !target.view) {
-        why = "the slot's depth view is not known";
-    } else if (slot.width != Gpu::Size || slot.height != Gpu::Size || slot.samples != 1 || (slot.format != vk::Format::eD32Sfloat && slot.format != vk::Format::eD32SfloatS8Uint)) {
-        why = "the slot is not 2048 x 2048 D32";
-    } else {
-        now.format = slot.format;
-        const auto look = Core::Vkb::Aa::LookFor(0);
-        if (pass.sampler_object != 0 && !Guarded([&] { now.sampler = static_cast<VkSampler>(Core::Vkb::SamplerFor(pass.sampler_object, false, look.bias_q, look.aniso)); })) {
-            why = "the sampler could not be made";
-        } else {
-            const std::scoped_lock lock{s.m};
-            s.values = now;
-        }
-    }
+    ReadPass(s,pass,now,slot,target,why);
     if (why.empty() && pass.only_ours && Fault(8)) why = "a fault was asked for";
     if (why.empty()) {
         std::unique_ptr<Planned> plan = std::move(in->plan);
@@ -1209,7 +1408,7 @@ json ReportOf(OwnState& s) {
     }
     const auto per_view = [&](const std::atomic<u64>& a) { return s.views != 0 ? static_cast<double>(a) / static_cast<double>(s.views) : 0.0; };
     return {{"on", On()}, {"live", Live()}, {"check", CheckOn()}, {"published", s.published.load()}, {"not_published", s.not_published.load()}, {"views_drawn", s.views.load()},
-            {"views_left_to_the_game", refused}, {"draws_per_view", per_view(s.draws)}, {"second_selection", s.second_selection.load()}, {"late_materials", s.late_materials.load()}, {"lists_made", s.rebuilt.load()},
+            {"views_left_to_the_game", refused}, {"serial_calls", s.serial_calls.load()}, {"serial_unobserved", s.serial_unobserved.load()}, {"draws_per_view", per_view(s.draws)}, {"second_selection", s.second_selection.load()}, {"late_materials", s.late_materials.load()}, {"lists_made", s.rebuilt.load()},
             {"lost_buffers", s.lost_buffers.load()}, {"views_without_a_texture", s.lost_textures.load()}, {"host_buffers_per_view", per_view(s.host_buffers)}, {"records_edited_per_view", {{"all", per_view(s.edits)}, {"instances", per_view(s.edited_instances)}, {"meshes", per_view(s.edited_meshes)}, {"materials", per_view(s.edited_materials)}}},
             {"parts", g_parts.load()}, {"taken", s.taken.load()}, {"lost_views", s.cleared.load()}, {"faults", g_faults.load()},
             {"recovery", {{"preparation_completed_in_the_frame", s.completed_refused.load()}, {"planned_again_for_other_values", s.replanned.load()}, {"planned_again_in_vain", s.replan_refused.load()}, {"slots_cleared", s.cleared.load()},

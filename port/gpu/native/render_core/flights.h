@@ -93,7 +93,7 @@ private:
         bool image{};
         u32 width{}, height{}, format{}, mips{}, layers{};
     };
-    struct Flight { Id id{}; FrameStamp stamp; std::vector<Held> held; std::array<u64, 2> until{}; bool going{}, closed{}; Key written{}; };
+    struct Flight { Id id{}; FrameStamp stamp; std::vector<Held> held; std::array<u64, 2> until{}; bool going{}, closed{}; Key written{}; std::optional<Refusal> invalid; };
     struct Range { u64 allocation{}, begin{}, end{}, at{}; }; ///< at: an open claim's number; the clock when it was over
     static bool Meets(const Held& h, const Range& r) { return h.lease->allocation == r.allocation && h.lease->base < r.end && r.begin < h.lease->base + h.lease->bytes; }
     std::optional<Refusal> Look(const Flight&, const ResourceTable& now) const;

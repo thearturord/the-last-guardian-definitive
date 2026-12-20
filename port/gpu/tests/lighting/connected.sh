@@ -14,6 +14,19 @@ bash "$here/../scene_replay/lighting.sh" "$data" --expect 9c667237,d3bcee20,6337
 export TLG_REPLAY_CHAIN="$out"
 unset CORRUPT KEPT CASE BUILT
 bash "$here/../scene_replay/chain.sh" "$data" "$lib"
-bash "$here/mask.sh" "$data"
+if [[ "${TLG_MASK_ATTRIBUTION:-}" == 1 ]]; then
+    # Propagate a wrong mask only for diagnosis in this isolated directory.
+    # Preserve the original failure even if deferred happens to match.
+    rc=0
+    bash "$here/mask.sh" "$data" || rc=$?
+    if (( rc )); then
+        if (( rc == 1 )) && compgen -G "$out/*-mask-*" >/dev/null; then
+            bash "$here/deferred.sh" "$data" || echo "Diagnostic deferred replay also failed" >&2
+        fi
+        exit "$rc"
+    fi
+else
+    bash "$here/mask.sh" "$data"
+fi
 bash "$here/deferred.sh" "$data"
 bash "$here/consumer_faults.sh" "$data" "$out"

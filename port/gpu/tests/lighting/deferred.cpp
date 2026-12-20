@@ -15,15 +15,29 @@
 #include <set>
 #include <tuple>
 #include "render_core/flights.h"
+#include "render_core/release_value.h"
+#include "render_core/retained.h"
 #include "lighting/gpu.h"
+#include "lighting/packet.h"
+#include "lighting/tiles.h"
+#include "lighting/constants.h"
+#include "render_gpu/published_buffer.h"
 #include "render_gpu/plan_barriers.h"
 #include "scene_replay/dispatch.h"
 #include "scene_replay/survivors.h"
 #include "scene_replay/tile_lists.h"
 #include "shots.h"
+#include "lighting_live/own.h"
+#ifdef TLG_LIBRARY_CASE
+lighting::Handoff FromTickets(const lighting::Shot&, const lighting::Deferred&, lighting::Handoff);
+dataset::Content& OpenLighting(const char*,const char*,replay::Mapped*&,
+                               std::shared_ptr<Core::LightingOwn::Encoder>&);
+#endif
+static std::shared_ptr<Core::LightingOwn::Encoder> libraryEncoder;
 using namespace lighting;
 namespace {
 #include "access_check.h"
+#include "vulkan_trace/lighting_push.h"
 /// 1. Everything our plan says against everything the game did
 struct Agreed { u64 images{}, buffers{}, groups{}, samplers{}, words{}, constants{}, constants_later{}, tile_constants{}, tile_constants_later{}, unrecorded{}; };
 void Compare(const Set& set, const Shot& f, const Deferred& plan, Agreed& a) {
@@ -116,6 +130,10 @@ struct Spec {
     int silent{-1};                          ///< this pass of ours does not say what it writes
     std::function<void(Deferred&)> change{}; ///< other storage behind a plan
     std::function<void(Deferred&)> behind{}; ///< the same, and the planner is not told
+    bool packet{};
+    bool seedTiles{}; // single-frame test with the real contents before the first write
+    bool sharedAliasTest{};
+    bool omitPrivateBarrier{};
     bool rehearse{};                         ///< record it, and do not give it to the device: for all that is wrong on purpose
     bool show{};                             ///< say what is planned
 };
@@ -149,6 +167,7 @@ public:
             std::vector<u32> words(code.size() / 4);
             std::memcpy(words.data(), code.data(), words.size() * 4);
             if (const char* why = gpu_.AddProgram(p->hash, words)) Fail(std::string{p->name} + ": cannot make " + why);
+            if (libraryEncoder) if (const char* why=libraryEncoder->Add(p->hash,words)) Fail(why);
             ++programs;
         }
         // the buffers' memory, as it lies in the game: what is near each other there is one buffer here
@@ -156,7 +175,10 @@ public:
         std::map<u64, std::set<std::pair<u64, u64>>> of;
         for (const Deferred& p : plans) for (std::size_t i = 0; i < Buffers; ++i) if (const BufferFact& b = p.buffers[i]; b.base != 0) ranges.insert({b.base, b.base + b.whole}), of[b.owner].insert({b.base, b.base + b.whole});
         for (const auto& [b, e] : ranges) {
-            if (arenas_.empty() || b > arenas_.back().end + 65536) arenas_.push_back({b & ~u64{255}, e, {}});
+            // Match the backend's one device buffer per guest allocation when
+            // exercising the real source bridge. Do not separate overlaps.
+            if (arenas_.empty() || (libraryEncoder ? b >= arenas_.back().end : b > arenas_.back().end + 65536))
+                arenas_.push_back({libraryEncoder ? b : (b & ~u64{255}), e, {}});
             arenas_.back().end = std::max(arenas_.back().end, e);
         }
         owners = of.size(), places = ranges.size(), memories = arenas_.size();
@@ -174,13 +196,19 @@ public:
     /// What each frame left; empty: refused, and `refusal` says why
     std::vector<Outcome> Run(const Spec& q) {
         refusal.clear();
-        struct CopyIn { u64 from{}, bytes{}; vk::Buffer buffer; u64 to{}; vk::Image image; const json* picture{}; };
+        struct CopyIn { u64 from{}, bytes{}; vk::Buffer buffer; u64 to{}; vk::Image image; const json* picture{}; std::vector<u8> frozen{}; };
         struct CopyOut { vk::Buffer buffer; u64 from{}, bytes{}, to{}; vk::Image image; const json* picture{}; std::size_t frame{}; int tile{-1}; };
-        struct Made { Deferred plan; Bindings b; std::vector<render::PassDecl> decls; render::FramePlan planned; std::vector<std::vector<CopyIn>> in; std::map<u32, std::vector<CopyOut>> out; std::map<render::Key, render::gpu::Home> homes; u32 first_own{}; std::vector<int> own; };
+        struct Made {
+            std::weak_ptr<const TilePacket> tiles;
+            std::shared_ptr<Schedule> schedule;
+            vk::Image sceneColour; std::weak_ptr<const Packet> packet; Deferred plan; Bindings b; std::vector<render::PassDecl> decls; render::FramePlan planned; std::vector<std::vector<CopyIn>> in; std::map<u32, std::vector<CopyOut>> out; std::map<render::Key, render::gpu::Home> homes; u32 first_own{}; std::vector<int> own; };
         std::vector<Made> made(q.count);
         std::vector<u8> staged;
         std::vector<CopyIn> ahead;
-        std::vector<std::unique_ptr<render::gpu::HostBuffer>> blocks;
+        using Blocks = std::vector<std::unique_ptr<render::gpu::HostBuffer>>;
+        auto retained = std::make_shared<Blocks>();
+        std::weak_ptr<Blocks> probe = retained;
+        auto& blocks = *retained;
         u64 back = 0;
         const auto stage = [&](const std::vector<u8>& bytes) { const u64 at = (staged.size() + 255) & ~std::size_t{255}; staged.resize(at), staged.insert(staged.end(), bytes.begin(), bytes.end()); return at; };
         const auto block = [&](const void* p, u64 bytes) {
@@ -194,6 +222,13 @@ public:
         render::Flights flights;
         std::vector<render::Flights::Going> going;
         std::vector<render::Backing> checked;
+        const bool isolate = !q.packet && !q.sharedAliasTest && std::getenv("TLG_TEST_PRIVATE_LIGHTING") != nullptr;
+        std::vector<std::weak_ptr<const render::Backing>> versions;
+        std::vector<render::Backing> privateRanges;
+        const bool audit = isolate && q.looks && !q.rehearse &&
+            !q.change && !q.behind && q.buffer<0 && q.image<0 &&
+            frames_[q.first].clear && frames_[q.first].populate;
+        std::vector<pushed::Capture> traces(audit ? q.count : 0);
         const auto try_claim = [&](const render::Backing& b, render::Flights::For mode, bool allow) {
             const bool got = flights.Claim(b.allocation, b.base, b.base+b.bytes, mode).has_value();
             if (got != allow) Fail("lease check on allocation " + std::to_string(b.allocation));
@@ -253,11 +288,16 @@ public:
                 const u64 token = Token(std::string{bytes.begin(), bytes.end()}), place = m.plan.buffers[At(b)].address;
                 u64& was = stood_buffers[At(b)];
                 const u64 now = token ^ place * 0x9e3779b97f4a7c15ull;
-                const bool same = was == now; // (the same bytes in the same place: nobody wrote it since)
+                // A transfer can rewrite identical bytes. Keep repeated table uploads
+                // and private constant updates visible to the barrier planner.
+                const bool tableCopy = (isolate && b == Buffer::Spots) || b == Buffer::Lights || b == Buffer::Probes ||
+                                       b == Buffer::MoreProbes || b == Buffer::Table;
+                const bool perFrame = tableCopy || b == Buffer::ViewConstants || b == Buffer::LightConstants;
+                const bool same = !perFrame && was == now;
                 was = now;
                 if (IsTile(b)) return buffers[b] = {Tiles, std::move(bytes), nullptr}, render::Imports::Content{.token = token, .pending = true, .writer = Tiles + 1};
                 if (same) return {.token = token};
-                if (k == 0 && b != Buffer::ViewConstants && b != Buffer::LightConstants) return buffers[b] = {Nobody, std::move(bytes), nullptr}, render::Imports::Content{.token = token}; // (written before this stretch)
+                if (k == 0 && !perFrame) return buffers[b] = {Nobody, std::move(bytes), nullptr}, render::Imports::Content{.token = token}; // (written before this stretch)
                 ++uploads[b];
                 return buffers[b] = {Uploads, std::move(bytes), nullptr}, render::Imports::Content{.token = token, .pending = true, .writer = Uploads + 1};
             };
@@ -285,7 +325,31 @@ public:
                 const auto a = std::find_if(arenas_.begin(), arenas_.end(), [&](const Arena& x) { return b.base >= x.begin && b.base + b.whole <= x.end; });
                 if (a == arenas_.end()) return refusal = "a buffer outside all memory", std::vector<Outcome>{};
                 m.b.buffers[i] = {a->buffer, b.address - a->begin, b.bytes}, m.homes[names.buffers[i]] = {.buffer = a->buffer, .offset = b.base - a->begin};
+                if (q.seedTiles && IsTile(Buffer(i))) {
+                    if (q.count!=1 || !f.clear || !f.populate || !f.cull)
+                        return refusal="incomplete tile reference", std::vector<Outcome>{};
+                    const auto* src=i==At(Buffer::Arguments) ? f.clear :
+                                    i==At(Buffer::TileDepths) || i==At(Buffer::TileLists) ? f.cull : f.populate;
+                    auto roles=Find(static_cast<u32>(std::stoull(src->program,nullptr,16)))->buffers;
+                    auto slot=std::find(roles.begin(),roles.end(),Buffer(i))-roles.begin();
+                    if (std::size_t(slot)>=roles.size() || !src->bindings.at(slot).written)
+                        return refusal="missing tile writer", std::vector<Outcome>{};
+                    auto prior=set_.Bytes(Set::Of(src->whole.at("written_before").at(slot)));
+                    if (prior.size()!=b.bytes) return refusal="bad tile entry size", std::vector<Outcome>{};
+                    ahead.push_back({stage(prior),b.bytes,a->buffer,b.address-a->begin});
+                }
                 if (const auto fill = buffers.find(static_cast<Buffer>(i)); fill != buffers.end()) {
+                    const Buffer blockId = static_cast<Buffer>(i);
+                    if ((isolate && blockId == Buffer::Spots) || blockId == Buffer::ViewConstants || blockId == Buffer::LightConstants ||
+                        blockId == Buffer::Lights || blockId == Buffer::Probes ||
+                        blockId == Buffer::MoreProbes || blockId == Buffer::Table) {
+                        if (fill->second.by != Uploads || !ConstantCopy::Valid(blockId, m.b.buffers[i], fill->second.bytes))
+                            return refusal = "invalid private constant destination", std::vector<Outcome>{};
+                        m.decls[Uploads].uses.push_back({names.buffers[i], render::Stage::Copy, true, names.parts[i]});
+                        m.in[Uploads].push_back({.bytes = b.bytes, .buffer = a->buffer, .to = b.address-a->begin,
+                                                .frozen = std::move(fill->second.bytes)});
+                        continue;
+                    }
                     const CopyIn in{.from = stage(fill->second.bytes), .bytes = fill->second.bytes.size(), .buffer = a->buffer, .to = b.address - a->begin};
                     if (fill->second.by == Nobody) { ahead.push_back(in); continue; }
                     m.decls[fill->second.by].uses.push_back({names.buffers[i], render::Stage::Copy, true, names.parts[i]});
@@ -304,6 +368,43 @@ public:
             if (q.reach==Reach::Tiles && q.looks && !q.rehearse && !q.change && !q.behind &&
                 q.buffer<0 && q.image<0 && f.clear && f.populate) {
                 if (ours.size()!=6) Fail("unexpected tile and lighting pass count");
+                // Emit only the planned writes. The independent capture resolves
+                // guest addresses from the actual dispatch and transfer ranges.
+                if (std::getenv("TLG_TEST_TABLE_WRITES")) {
+                    // Inspect the declarations actually passed to the planner.
+                    // The trace judge derives last potential writers from attachment
+                    // history, independently of MadeBy and pixel equality.
+                    constexpr Image roles[]{Image::Surface0, Image::Depth, Image::Surface1,
+                        Image::Surface2, Image::Surface3, Image::SceneColour, Image::Mask, Image::DepthDrawn};
+                    constexpr const char* owner[]{"uploads", "geometry", "mask", "overlay", "later", "tiles"};
+                    static_assert(std::size(owner) == Producers);
+                    for (std::size_t role=0; role<std::size(roles); ++role) {
+                        const auto key = names.images[At(roles[role])];
+                        if (!key.valid()) { Fail("absent camera image"); continue; }
+                        for (int by=0; by<Producers; ++by) for (const auto& use : m.decls[by].uses) {
+                            if (use.resource != key) continue;
+                            if (!use.write || use.stage != render::Stage::Copy) Fail("unexpected import access");
+                            std::printf("image-writer %zu %zu %s\n", q.first+k, role, owner[by]);
+                        }
+                    }
+                    for (const auto& use : m.decls[Uploads].uses) {
+                        // This line reports original host transfers only. The spot table
+                        // comes from the device and has no corresponding host upload.
+                        if (use.resource == names.buffers[At(Buffer::Spots)] ||
+                            use.resource == names.buffers[At(Buffer::ViewConstants)] ||
+                            use.resource == names.buffers[At(Buffer::LightConstants)]) continue;
+                        const auto* r = table.Find(use.resource);
+                        if (!r || !r->lease || use.stage != render::Stage::Copy || !use.write) {
+                            Fail("invalid table producer");
+                            continue;
+                        }
+                        const auto& home = *r->lease;
+                        const u64 end = use.part.end == ~0ull ? home.bytes : use.part.end;
+                        std::printf("table-write %zu %llu %llu\n", q.first+k,
+                                    (unsigned long long)(home.base+use.part.begin),
+                                    (unsigned long long)(end-use.part.begin));
+                    }
+                }
                 for (std::size_t j=0; j<std::min<std::size_t>(6,ours.size()); ++j) {
                     const auto actual=access_check::Observed(f,j);
                     if (access_check::Declared(ours[j],table)!=actual)
@@ -355,12 +456,137 @@ public:
                 look({CopyOut{.bytes = dataset::Again::Bytes(x), .to = back, .image = m.homes.at(key).image, .picture = &x, .frame = k}}, {key});
                 back += (dataset::Again::Bytes(x) + 255) & ~u64{255};
             }
+            // The comparison above checks original guest ranges before remapping.
+            // Keep each complete upload as a graph producer, then make its
+            // destination, every descriptor and the barriers use the same lease.
+            if (isolate) {
+                // Refuse an inconsistent source plan before remapping. Splitting
+                // destinations must not conceal a read/write alias in one pass.
+                auto sourcePlan=render::PlanFrame(m.decls,table,{},{});
+                if (!render::ok(sourcePlan))
+                    return refusal="source contract: "+std::get<render::Refusal>(sourcePlan).detail,
+                           std::vector<Outcome>{};
+                for (auto role : {Buffer::ViewConstants,Buffer::LightConstants,Buffer::Lights,
+                                  Buffer::Probes,Buffer::MoreProbes,Buffer::Table,Buffer::Spots}) {
+                    const auto i=At(role);
+                    const auto key=names.buffers[i];
+                    if (!key.valid()) continue;
+                    auto& bound=m.b.buffers[i];
+                    const auto* original=table.Find(key);
+                    if (!original || original->writer!=Uploads+1 || !bound.bytes)
+                        return refusal="missing private upload source",std::vector<Outcome>{};
+                    const auto copy=render::gpu::PublishedBuffer::Destination(c_.d.vma,table.Stamp(),
+                        key,original->content,1+k*Buffers+i,bound.bytes,Uploads+1);
+                    if (!copy.state.lease) return refusal="private allocation failed",std::vector<Outcome>{};
+                    unsigned writes=0,reads=0,transfers=0;
+                    for (auto& x : m.in[Uploads]) {
+                        if (x.buffer!=bound.buffer || x.to!=bound.offset || x.bytes!=bound.bytes) continue;
+                        if (!ConstantCopy::Valid(role,copy.binding,x.frozen))
+                            return refusal="invalid private source",std::vector<Outcome>{};
+                        x.buffer=copy.binding.buffer;
+                        x.to=0;
+                        ++transfers;
+                    }
+                    for (auto& pass:m.decls) for (auto& use:pass.uses) if (use.resource==key) {
+                        if (!(use.part==names.parts[i]) || (use.write && &pass!=&m.decls[Uploads]))
+                            return refusal="unexpected private access",std::vector<Outcome>{};
+                        use.part={0,bound.bytes};
+                        if (use.write) ++writes; else ++reads;
+                    }
+                    if (writes!=1 || !reads || transfers!=1)
+                        return refusal="ambiguous private transfer",std::vector<Outcome>{};
+                    if (audit && !traces[k].versions.emplace(static_cast<VkBuffer>(copy.binding.buffer),
+                            pushed::Version{m.plan.buffers[i].address,bound.bytes}).second)
+                        Fail("duplicate private handle");
+                    bound=copy.binding;
+                    m.homes[key]={.buffer=bound.buffer};
+                    table.Set(copy.state);
+                    versions.push_back(copy.state.lease);
+                    privateRanges.push_back(*copy.state.lease);
+                }
+                if (!gpu_.Resolves(m.plan,m.b,why))
+                    return refusal="private binding: "+why,std::vector<Outcome>{};
+            }
             auto planned = render::PlanFrame(m.decls, table, {}, q.handed_on ? carried : render::Carried{});
             if (!render::ok(planned)) return refusal = std::get<render::Refusal>(planned).detail, std::vector<Outcome>{};
             m.planned = std::move(std::get<render::FramePlan>(planned)), carried = m.planned.after;
             barriers = 0;
             for (const auto& s : m.planned.steps) if (const int p = m.own[s.pass]; p >= 0) barriers += static_cast<u32>(s.before.size());
             // the frame holds its storage from here to the end of its work on the device
+            // The scene-colour write belongs to every lighting submission.
+            // Retain the block pool for all consumers, including the last one.
+            if (!render::Retain(table, names.images[At(Image::SceneColour)], retained))
+                return refusal = "missing scene colour lifetime", std::vector<Outcome>{};
+            if (q.seedTiles) {
+                Handoff input{.stamp=f.facts.stamp,.pins=retained,.bound=m.b};
+                Versions v;
+                for (std::size_t i=0;i<Images;++i) if (auto key=names.images[i];key.valid()) {
+                    input.images[i]=m.homes.at(key);
+                    v.images[i].token=input.imageVersions[i]=table.Find(key)->content;
+                }
+                for (std::size_t i=0;i<Buffers;++i) if (auto key=names.buffers[i];key.valid())
+                    v.buffers[i].token=input.bufferVersions[i]=table.Find(key)->content;
+                for (auto& s:v.shadows) s.token=f.n+1;
+                auto mask=Plan(f.mask);
+                if (!ok(mask)) return refusal="missing mask plan",std::vector<Outcome>{};
+                auto joined=Connect(std::get<Mask>(mask),m.plan,v);
+                if (!ok(joined)) return refusal=std::get<Refusal>(joined).detail,std::vector<Outcome>{};
+                m.schedule=std::make_shared<Schedule>(std::move(std::get<Chain>(joined)));
+                for (u32 j=0;j<Chain::Clear;++j)
+                    if (!m.schedule->Begin(Chain::Step(j))) return refusal="unordered camera",std::vector<Outcome>{};
+                auto invalid=input;
+                invalid.pins={};
+                if (TilePacket::Prepare(c_.d.vma,gpu_,m.plan,std::move(invalid),why)) Fail("lost pin accepted");
+                invalid=input;
+                invalid.bufferVersions[At(Buffer::TileMarks)]=0;
+                if (TilePacket::Prepare(c_.d.vma,gpu_,m.plan,std::move(invalid),why)) Fail("lost mark storage accepted");
+                auto tiles=TilePacket::Prepare(c_.d.vma,gpu_,m.plan,std::move(input),why);
+                if (!tiles || !render::Retain(table,names.buffers[At(Buffer::TileMarks)],tiles))
+                    return refusal="retain tile packet: "+why,std::vector<Outcome>{};
+                m.tiles=tiles;
+            }
+            if (q.packet) {
+                m.sceneColour=m.homes.at(names.images[At(Image::SceneColour)]).image;
+                Handoff input{.stamp=f.facts.stamp,.pins=retained,.bound=m.b};
+                for (std::size_t i=0;i<Images;++i) if (auto key=names.images[i];key.valid()) {
+                    input.images[i]=m.homes.at(key);
+                    input.imageVersions[i]=table.Find(key)->content;
+                }
+                for (std::size_t i=0;i<Buffers;++i) if (auto key=names.buffers[i];key.valid())
+                    input.bufferVersions[i]=table.Find(key)->content;
+                for (std::size_t i=0;i<2;++i) input.constants[i]=Contents(f,static_cast<Buffer>(i));
+#ifdef TLG_LIBRARY_CASE
+                if (libraryEncoder) {
+                    input=FromTickets(f,m.plan,std::move(input));
+                    if (!input.pins) return refusal="unsealed captured device tickets",std::vector<Outcome>{};
+                }
+#endif
+                const auto prepare=[&](Handoff h,std::string& reason) {
+                    if (libraryEncoder) return libraryEncoder->Prepare(f.facts,std::move(h),reason);
+                    return Packet::Prepare(c_.d.vma,gpu_,f.facts,std::move(h),reason);
+                };
+                if (!k) {
+                    const auto rejected=[&](auto change) {
+                        auto broken=input;
+                        change(broken);
+                        std::string reason;
+                        if (prepare(std::move(broken),reason) || reason.empty())
+                            Fail("lighting packet accepted invalid handoff");
+                    };
+                    rejected([](auto& h){h.pins.reset();});
+                    rejected([](auto& h){++h.stamp.load;});
+                    rejected([](auto& h){++h.stamp.material;});
+                    rejected([](auto& h){h.imageVersions[At(Image::SceneColour)]=0;});
+                    rejected([](auto& h){h.images[At(Image::Mask)]=h.images[At(Image::SceneColour)];});
+                    rejected([](auto& h){h.bufferVersions[At(Buffer::Spots)]=0;});
+                    rejected([](auto& h){h.bound.buffers[At(Buffer::Arguments)].bytes=12;});
+                    rejected([](auto& h){h.constants[0].pop_back();});
+                }
+                auto packet=prepare(std::move(input),why);
+                if (!packet || !render::Retain(table,names.images[At(Image::SceneColour)],packet))
+                    return refusal="packet: "+why,std::vector<Outcome>{};
+                m.packet=packet;
+            }
             const auto held = flights.Hold(m.decls, table, mark);
             if (q.looks && !q.rehearse) {
                 std::set<render::Key> seen;
@@ -377,11 +603,24 @@ public:
             if (!render::ok(reserved)) return refusal = "the lifetime of its storage: " + std::get<render::Refusal>(reserved).detail, std::vector<Outcome>{};
             going.push_back(std::move(std::get<render::Flights::Going>(reserved)));
         }
+        // From here the reservation alone must keep the actual Vulkan
+        // descriptor words and private tile blocks alive. No test-side owner.
+        retained.reset();
+        if (probe.expired()) std::puts("FAIL private buffers lost before recording"), std::exit(1);
         render::gpu::HostBuffer in, out;
         if (staged.empty() || !in.Make(c_.d.vma, staged.size(), render::gpu::HostBuffer::For::Writing) || !out.Make(c_.d.vma, back, render::gpu::HostBuffer::For::Reading)) std::puts("FAIL no memory for copies"), std::exit(1);
         std::memcpy(in.As<u8>(), staged.data(), staged.size());
         const auto copy = [&](vk::CommandBuffer cb, const CopyIn& x) {
-            if (x.image) cb.copyBufferToImage(in.Handle(), x.image, vk::ImageLayout::eGeneral, dataset::Again::Regions(*x.picture, x.from));
+            if (!x.frozen.empty()) {
+                auto source = x.frozen;
+                ConstantCopy::Record(cb, {x.buffer, x.to, x.bytes}, source);
+                // Replace the CPU version before submission. The full image
+                // comparison must still see the published values.
+                for (volatile u8& byte : source) byte = 0xa5;
+                if (x.bytes==32768) ++privateSpots;
+                else if (x.bytes >= 16384) ++privateTables;
+                else ++frozen;
+            } else if (x.image) cb.copyBufferToImage(in.Handle(), x.image, vk::ImageLayout::eGeneral, dataset::Again::Regions(*x.picture, x.from));
             else { const vk::BufferCopy r{x.from, x.to, x.bytes}; cb.copyBuffer(in.Handle(), x.buffer, r); }
         };
         if (q.show) for (const Made& m : made) for (const auto& step : m.planned.steps) {
@@ -402,36 +641,174 @@ public:
         const auto all = [&](vk::CommandBuffer cb) {
             for (std::size_t k = 0; k < made.size(); ++k) {
                 const Made& m = made[k];
+                pushed::Scope scope{audit ? &traces[k] : nullptr};
                 for (const auto& step : m.planned.steps) {
+                    if (q.packet && m.own[step.pass]>=0) {
+                        if (!m.own[step.pass]) {
+                            auto packet=m.packet.lock();
+                            if (!packet) Fail("lighting packet lost before recording");
+                            else if (libraryEncoder) {
+                                libraryEncoder->Record(cb,*packet);
+                                ++packetChecks;
+                                if (q.first+k==0 && std::getenv("CORRUPT")) {
+                                    headless::Device::Everything(cb);
+                                    cb.clearColorImage(m.sceneColour,
+                                        vk::ImageLayout::eGeneral,vk::ClearColorValue{},
+                                        vk::ImageSubresourceRange{vk::ImageAspectFlagBits::eColor,0,1,0,1});
+                                    headless::Device::Everything(cb);
+                                }
+                            } else {
+                                pushed::Capture observed;
+                                observed.packet=true;
+                                {
+                                    pushed::Scope watch(&observed);
+                                    packet->Record(cb,gpu_);
+                                }
+                                const auto accepts=[&] {
+                                    return pushed::Ordered(observed,frames_[q.first+k],m.plan,m.b,
+                                                           packet->DescriptorBlock(),again_);
+                                };
+                                if (!accepts()) Fail("packet source, dispatch or consumer binding");
+                                else {
+                                    for (auto& x:observed.moves) {
+                                        x.region.srcOffset^=4;
+                                        if (accepts()) Fail("shifted packet copy passed");
+                                        x.region.srcOffset^=4;
+                                    }
+                                    for (auto& [dst,v]:observed.versions) {
+                                        v.data.back()^=1;
+                                        if (accepts()) Fail("incorrect packet update passed");
+                                        v.data.back()^=1;
+                                    }
+                                    std::swap(observed.moves[2].dst,observed.moves[3].dst);
+                                    if (accepts()) Fail("exchanged packet destinations passed");
+                                    ++packetChecks;
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     render::gpu::BarrierBatch batch;
-                    for (const auto& x : step.before) batch.Add(x, [&](const render::Key& key) { return m.homes.at(key); });
+                    for (const auto& x : step.before) {
+                        if (q.rehearse && q.omitPrivateBarrier && !x.image &&
+                            m.homes.at(x.resource).buffer==m.b.buffers[At(Buffer::Table)].buffer) {
+                            ++left_out;
+                            continue;
+                        }
+                        batch.Add(x, [&](const render::Key& key) { return m.homes.at(key); });
+                    }
                     if (static_cast<int>(k) != q.without[0] || static_cast<int>(step.pass) != q.without[1]) batch.Record(cb);
                     else left_out = step.before.size();
                     if (step.pass < Producers) for (const CopyIn& x : m.in[step.pass]) copy(cb, x);
                     else if (const auto o = m.out.find(step.pass); o != m.out.end()) for (const CopyOut& x : o->second) {
                         if (x.image) cb.copyImageToBuffer(x.image, vk::ImageLayout::eGeneral, out.Handle(), dataset::Again::Regions(*x.picture, x.to));
                         else { const vk::BufferCopy r{x.from, x.to, x.bytes}; cb.copyBuffer(x.buffer, out.Handle(), r); }
+                    } else if (q.seedTiles) {
+                        auto index=static_cast<u32>(m.own[step.pass]);
+                        const auto node=Chain::Step(Chain::Clear+index);
+                        if (!m.schedule->Begin(node)) Fail("missing prerequisite on GPU");
+                        m.schedule->Sync(cb,node);
+                        if (index<3) {
+                            auto tiles=m.tiles.lock();
+                            if (!tiles) { Fail("tile packet released before recording"); return; }
+                            if (audit) traces[k].tileCopies=true;
+                            tiles->Record(cb,gpu_,index);
+                            if (audit) traces[k].tileCopies=false;
+                        }
+                        else gpu_.Encode(cb,m.plan.passes.at(index),m.b);
                     } else gpu_.Encode(cb, m.plan.passes[static_cast<std::size_t>(m.own[step.pass])], m.b);
                 }
             }
+            if (audit && q.seedTiles) {
+                // Check the actual command operands, then follow each copy
+                // back to the original binding for the independent judge.
+                auto& trace=traces.at(0);
+                const auto& m=made.at(0);
+                auto tiles=m.tiles.lock();
+                if (!tiles || trace.moves.size()!=4 || trace.pushes.size()!=6) {
+                    Fail("incomplete tile command observation"); return;
+                }
+                std::set<VkBuffer> targets;
+                for (auto& move:trace.moves) {
+                    if (!targets.insert(move.dst).second || move.region.dstOffset ||
+                        trace.versions.contains(move.dst) || !trace.versions.contains(move.src)) {
+                        Fail("invalid table copy"); continue;
+                    }
+                    unsigned hits=0;
+                    for (auto& [slot,b]:trace.pushes.at(2)) if (b.buffer==move.dst) {
+                        if (b.offset || b.range!=move.region.size) Fail("tile copy length");
+                        b.buffer=move.src; b.offset=move.region.srcOffset; ++hits;
+                    }
+                    if (hits!=1) Fail("unconsumed tile copy");
+                }
+                const auto check=[&](unsigned j,unsigned slot,unsigned host,const auto& bytes,const auto& outer) {
+                    const auto& src=tiles->Published(host);
+                    auto& b=trace.pushes.at(j).at(slot);
+                    if (src.Bytes()!=bytes.size()*4 || b.range!=src.Bytes() || b.offset ||
+                        b.buffer!=static_cast<VkBuffer>(src.Handle()) ||
+                        std::memcmp(src.As<u8>(),bytes.data(),src.Bytes())) Fail("wrong tile words");
+                    b={static_cast<VkBuffer>(outer.buffer),outer.offset,outer.bytes};
+                };
+                for (unsigned j:{1u,2u}) {
+                    check(j,j==1?2:0,0,m.plan.tile_constants,m.b.buffers[At(Buffer::TileConstants)]);
+                    const auto& spec=*m.plan.passes[j].program;
+                    check(j,spec.buffers.size(),j,DescriptorWords(spec,m.plan),m.b.words.at(spec.hash));
+                }
+            }
             headless::Device::Everything(cb);
-            // the lifetime contract, while all of it is on its way: nobody gets to write what a frame uses
-            for (std::size_t k = 0; k < going.size(); ++k) going[k].Submitted(render::Lane::Graphics, k + 1);
-            for (const Made& m : made) for (const Buffer b : {Buffer::Lights, Buffer::ViewConstants, Buffer::TileLights}) ++claims, refused_claims += !flights.Claim(render::ResourceNames::Memory, m.plan.buffers[At(b)].address, m.plan.buffers[At(b)].address + 16);
+        };
+        const auto submitted = [&] {
+            // A whole burst shares one submission, including the last frame.
+            for (auto& ticket : going) render::AtRelease(std::move(ticket), render::Lane::Graphics)(1);
+            going.clear();
+            for (const Made& m : made) for (const Buffer b : {Buffer::Lights, Buffer::ViewConstants, Buffer::TileLights}) if (!isolate || b==Buffer::TileLights) ++claims, refused_claims += !flights.Claim(render::ResourceNames::Memory, m.plan.buffers[At(b)].address, m.plan.buffers[At(b)].address + 16);
             for (const Made& m : made) for (const Image i : {Image::SceneColour, Image::Depth}) ++claims, refused_claims += !flights.Claim(1ull << 63 | m.plan.images[At(i)].texture, 0, 1);
         };
-        if (q.rehearse) c_.d.Rehearse(all); else c_.d.Run(all);
-        going.clear();
+        if (q.rehearse) {
+            c_.d.Rehearse(all);
+            submitted(); // synthetic completion for deliberate broken plans only
+        } else {
+            // Exercise the outstanding lifetime after queue acceptance, not
+            // during recording. Do not rely on an idle device to retire it.
+            auto& d = c_.d;
+            const auto cb = headless::Vk(d.device.allocateCommandBuffers({
+                .commandPool=d.pool, .level=vk::CommandBufferLevel::ePrimary, .commandBufferCount=1}))[0];
+            headless::Vk(cb.begin({.flags=vk::CommandBufferUsageFlagBits::eOneTimeSubmit}));
+            all(cb);
+            headless::Vk(cb.end());
+            const auto fence = headless::Vk(d.device.createFence(vk::FenceCreateInfo{}));
+            const vk::CommandBufferSubmitInfo one{.commandBuffer=cb};
+            headless::Vk(d.queue.submit2(vk::SubmitInfo2{.commandBufferInfoCount=1, .pCommandBufferInfos=&one}, fence));
+            submitted();
+            const auto state = d.device.getFenceStatus(fence);
+            if (state == vk::Result::eNotReady) ++pending;
+            else headless::Vk(state);
+            headless::Vk(d.device.waitForFences(fence, true, ~0ull));
+            ++completed;
+            d.device.destroyFence(fence);
+            d.device.freeCommandBuffers(d.pool, cb);
+        }
         // Device completion alone cannot retire a version until the owning
         // queue reports it. Check every declared allocation on both sides.
         for (const bool done : {false,true}) {
-            if (done) flights.Reached(render::Lane::Graphics, q.count);
+            if (done) flights.Reached(render::Lane::Graphics, 1);
+            for (const auto& v:versions) if (v.expired()!=done) Fail("private input released at wrong time");
+            for (const auto& r:privateRanges)
+                if (flights.Claim(r.allocation,r.base,r.base+r.bytes).has_value()!=done)
+                    Fail("private range reservation disagrees with completion");
+            if (q.packet) for (const auto& m:made)
+                if (m.packet.expired()!=done) Fail("lighting packet lost through queue lifetime");
+            if (q.seedTiles && made.front().tiles.expired()!=done) Fail("tile packet lifetime");
+            if (probe.expired()!=done) Fail("private block lifetime disagrees with queue completion");
             for (const auto& b : checked) {
                 try_claim(b, render::Flights::For::Writing, done);
                 try_claim(b, render::Flights::For::Giving, done);
             }
         }
         for (const Made& m : made) ++done_claims, granted_claims += flights.Claim(render::ResourceNames::Memory, m.plan.buffers[At(Buffer::Lights)].address, m.plan.buffers[At(Buffer::Lights)].address + 16).has_value();
+        if (audit) for (std::size_t k=0;k<q.count;++k)
+            (q.reach==Reach::Tiles ? pushedInputs : deferredInputs) += pushed::Judge(traces[k],set_,frames_[q.first+k],made[k].plan,made[k].b,again_);
+        isolated += versions.size();
         steps = 0;
         for (const Made& m : made) steps += m.planned.steps.size();
         resources = imports.Size();
@@ -478,8 +855,9 @@ public:
     u8 more_probes{};
     std::size_t left_out{};
     std::size_t owners{}, places{}, memories{}, overlapping{}, resources{}, steps{};
+    u64 packetChecks{}, isolated{}, pushedInputs{}, deferredInputs{}, privateSpots{};
     u64 claims{}, refused_claims{}, done_claims{}, granted_claims{};
-    u64 accesses{};
+    u64 accesses{}, pending{}, completed{}, frozen{}, privateTables{};
     u64 lease_buffers{}, lease_images{}, lease_checks{};
     std::map<Buffer, u64> uploads;
     std::string refusal;
@@ -522,8 +900,16 @@ const json& Colour(const dataset::Dispatch& d) {
 int main(int argc, char** argv) {
     Set set;
     if (const std::string why = argc < 2 ? "deferred DATASET" : set.Open(argv[1]); !why.empty()) return std::printf("FAIL %s\n", why.c_str()), 1;
+#ifdef TLG_LIBRARY_CASE
+    if (argc<3) return 2;
+    replay::Mapped* mapped{};
+    auto& content=OpenLighting(argv[2],argv[1],mapped,libraryEncoder);
+    auto& memory=*mapped;
+    const auto frames=Read(set,memory,true);
+#else
     replay::Mapped memory;
     const auto frames = Read(set, memory);
+#endif
     if (frames.empty()) return std::puts("UNAVAILABLE no G-buffer moment in this dataset"), 3;
     for (const Shot& f : frames) if (f.game.size() != 3 || f.cull == nullptr) return std::printf("UNAVAILABLE frame %" PRIu64 " does not hold the cull and three lighting passes\n", f.n), 3;
     const std::size_t Texel = vk::blockSize(static_cast<vk::Format>(Colour(*frames[0].game[0])["format"].get<u32>()));
@@ -549,18 +935,21 @@ int main(int argc, char** argv) {
     const std::size_t a_burst = set.about.value("frames_a_burst", 1u);
     for (std::size_t i = 0; i < n; i += a_burst) bursts.emplace_back(i, std::min(a_burst, n - i));
 
+#ifndef TLG_LIBRARY_CASE
     dataset::Content content;
     setenv("VK_LAYER_SYNCVAL_SHADER_ACCESSES_HEURISTIC", "1", 1); // (without it the layer leaves out what programs read and write)
     setenv("VK_LAYER_ENABLE_MESSAGE_LIMIT", "0", 1);              // (with it the eleventh hazard of a kind goes by in silence)
     content.d.Open(headless::Pick::Gpu, true, headless::Programs::Materials);
+#endif
     dataset::Again again(set, content, 64, false);
     World ours(set, content, again, frames, plans);
     if (ours.programs != 6) Fail("the recording holds " + std::to_string(ours.programs) + " modules of our six programs");
     const auto recorded = [&](std::size_t i, std::size_t k) { return set.Bytes(Set::Of(Colour(*frames[i].game[k])["after"])); };
     const auto differing = [&](const std::vector<u8>& x, const std::vector<u8>& y) { u64 d = x.size() != y.size(); for (std::size_t b = 0; b < std::min(x.size(), y.size()); b += Texel) d += std::memcmp(&x[b], &y[b], Texel) != 0; return d; };
     // Independent counterfactual. Run the captured dispatches with their original
-    // descriptors, arguments and lists. Only the two verified surface exports may
-    // differ. Never accept a change to the mask, depth, or original replay here.
+    // descriptors, arguments and lists. For a published-material comparison
+    // use the independently generated expected mask, never the candidate mask.
+    const bool published = connected::Directory() && std::getenv("TLG_PUBLISHED_REFERENCE");
     std::vector<std::array<std::vector<u8>, 3>> reference(n);
     if (connected::Directory()) {
         u64 changed[2]{}, raw[3]{};
@@ -577,6 +966,10 @@ int main(int argc, char** argv) {
                     return std::puts("FAIL recorded dispatch on its original inputs"), 1;
                 for (const auto& x : d.whole["images"]) {
                     const u64 id = x.at("texture");
+                    if (published && id==f.facts.images[At(Image::Mask)].texture) {
+                        auto original=set.Bytes(Set::Of(x.at("before")));
+                        incoming.textures[id]=connected::Read(f.n,"expectedmask",id,original.size());
+                    }
                     if (id == f.facts.images[At(Image::Surface0)].texture || id == f.facts.images[At(Image::Surface1)].texture) {
                         auto original = set.Bytes(Set::Of(x.at("before")));
                         auto bytes = connected::Read(f.n, "surface", id, original.size());
@@ -592,8 +985,27 @@ int main(int argc, char** argv) {
             }
             if (seen.size()!=2) return std::puts("FAIL missing geometry inputs"), 1;
         }
-        std::printf("Recorded commands with only native geometry surfaces changed (%zu and %zu frames): raw differences %zu, %zu, %zu pixels\n",
+        std::printf("Recorded commands with native geometry (%zu and %zu frames): reference vs raw %zu, %zu, %zu pixels\n",
             std::size_t(changed[0]),std::size_t(changed[1]),std::size_t(raw[0]),std::size_t(raw[1]),std::size_t(raw[2]));
+    }
+    if (libraryEncoder) {
+        if (n!=12 || bursts.size()!=2) Fail("incomplete light11 data");
+        u64 exact=0;
+        for (const auto& [first,count]:bursts) {
+            const auto got=ours.Run({.first=first,.count=count,.reach=Reach::Lighting,.packet=true});
+            if (got.size()!=count) { Fail("library packet: "+ours.refusal); continue; }
+            for (std::size_t k=0;k<count;++k) {
+                if (got[k].colours.size()!=1) { Fail("lighting readback missing"); continue; }
+                const auto wrong=differing(got[k].colours[0],recorded(first+k,2));
+                if (!wrong) ++exact;
+                else Fail("the picture, lighting frame "+std::to_string(first+k)+" differs in "+std::to_string(wrong)+" texels");
+            }
+        }
+        if (ours.packetChecks!=n) Fail("incomplete library lighting");
+        std::printf("%s library lighting %zu/%zu, invalid handoffs checked %zu\n",
+                    bad?"FAIL with":"PASS",std::size_t(exact),n,bursts.size()*8);
+        std::fflush(stdout);
+        std::_Exit(bad!=0);
     }
     const auto picture = [&](std::size_t i, std::size_t k) { return connected::Directory() ? reference[i][k] : recorded(i,k); };
     // what the tile passes left against what the game's lighting found. Unsaid words: never written by us since the rubbish the stretch began with, and the game's are from earlier frames
@@ -645,22 +1057,137 @@ int main(int argc, char** argv) {
                 for (std::size_t p = 0; p < left[k].colours.size(); ++p) here += differing(left[k].colours[p], picture(first + k, p)), texels += left[k].colours[p].size() / Texel;
                 if (reach == Reach::Tiles) wrong += judge(first + k, left[k], true);
                 differ += here, equal_frames += here == 0;
+                // Diagnostic only. The strict comparison below still fails.
+                // Keep the accepted geometry inputs and substitute the complete
+                // upstream mask into the recorded dispatches, never our output.
+                if (here && connected::Directory() && std::getenv("TLG_MASK_ATTRIBUTION")
+                    && left[k].colours.size()==3) {
+                    const auto& f = frames[first+k];
+                    dataset::Change changed;
+                    const auto mask = f.facts.images[At(Image::Mask)].texture;
+                    for (std::size_t step=0; step<3; ++step) {
+                        const auto& d = *f.game[step];
+                        const auto colour = Colour(d).at("texture").get<u64>();
+                        for (const auto& x : d.whole["images"]) {
+                            const auto id = x.at("texture").get<u64>();
+                            const bool surface = id == f.facts.images[At(Image::Surface0)].texture ||
+                                                 id == f.facts.images[At(Image::Surface1)].texture;
+                            if (id!=mask && !surface) continue;
+                            const auto size = set.Bytes(Set::Of(x.at("before"))).size();
+                            changed.textures[id] = connected::Read(f.n,id==mask ? "mask" : "surface",id,size);
+                        }
+                        auto trial = again.Run(d,changed);
+                        if (!trial.refused.empty() || !trial.left.contains(colour) ||
+                            trial.left.at(colour).size()!=left[k].colours[step].size()) {
+                            Fail("mask counterfactual unavailable");
+                            break;
+                        }
+                        const auto& actual = left[k].colours[step];
+                        const auto delta = differing(actual,trial.left.at(colour));
+                        std::printf("frame %zu step %zu native vs recorded %llu, vs geometry reference %llu, vs matching mask %llu\n",
+                            first+k,step,(unsigned long long)differing(actual,recorded(first+k,step)),
+                            (unsigned long long)differing(actual,picture(first+k,step)),(unsigned long long)delta);
+                        if (delta) Fail("mask alone does not explain scene colour");
+                        changed.textures[colour] = std::move(trial.left.at(colour));
+                    }
+                }
                 if (here != 0) Fail("frame " + std::to_string(frames[first + k].n) + ": " + std::to_string(here) + " texels of the scene colour differ");
             }
         }
         if (wrong != 0) Fail(std::to_string(wrong) + " differences in what the tile passes leave");
         std::printf("%s %s: %" PRIu64 " of %zu frames equal, %" PRIu64 " texels looked at, %" PRIu64 " differ; %zu steps in a command buffer, %u barriers of ours a frame\n", differ + wrong == 0 && texels != 0 ? "ok  " : "FAIL", reach == Reach::Tiles ? "tile passes and lighting ours, connected" : "lighting ours, tile lists recorded", equal_frames, n, texels, differ, ours.steps, ours.barriers);
     }
-    std::printf("the tile passes against what the game's left: group counts %" PRIu64 " equal, lists %" PRIu64 " equal and %" PRIu64 " but for their order (%" PRIu64 " bytes behind the ends are others), depths %" PRIu64 " equal; lights and probes of the tiles %" PRIu64 " words equal, %" PRIu64 " never written, %" PRIu64 " differ. Not held against anything: the marks of the second kind of probes\n",
+    std::printf("the tile passes against what the game's left: group counts %" PRIu64 " equal, lists %" PRIu64 " equal and %" PRIu64 " but for their order (%" PRIu64 " bytes behind the ends are others), depths %" PRIu64 " equal; lights and probes of the tiles %" PRIu64 " words equal, %" PRIu64 " never written, %" PRIu64 " differ. Auxiliary marks checked separately with recorded initial bytes\n",
                 tiles.args, tiles.lists, tiles.reordered, tiles.tails, tiles.depths, tiles.words, tiles.unsaid, tiles.differ);
     std::printf("storage: %zu buffers in %zu places of %zu stretches of memory, %zu pairs of them overlap over the recording; %zu resources a burst; uploads:", ours.owners, ours.places, ours.memories, ours.overlapping, ours.resources);
     for (const auto& [b, times] : ours.uploads) std::printf(" %s %" PRIu64 "x", NameOf(b), times);
     std::printf("\nlifetime: %" PRIu64 " of %" PRIu64 " writers refused while the frames were on their way, %" PRIu64 " of %" PRIu64 " let in behind them\n", ours.refused_claims, ours.claims, ours.granted_claims, ours.done_claims);
+    std::printf("GPU submissions fenced %zu, still pending after claim checks %zu\n",std::size_t(ours.completed),std::size_t(ours.pending));
+    if (!ours.completed) Fail("no GPU completion");
+    std::printf("private constant updates %zu\n",std::size_t(ours.frozen));
+    std::printf("private table updates %zu\n",std::size_t(ours.privateTables));
+    // Three tables for deferred alone. Tile-list generation needs a fourth.
+    if (std::getenv("TLG_TEST_PRIVATE_LIGHTING")) {
+        std::printf("private destinations %zu\n",std::size_t(ours.isolated));
+        std::printf("private descriptors matched to recorded bytes %zu\n",std::size_t(ours.pushedInputs));
+        if (frames.front().populate && ours.pushedInputs!=17*frames.size()) Fail("missing descriptor trace");
+        std::printf("private spot copies %zu\n",std::size_t(ours.privateSpots));
+        if (frames.front().populate && ours.deferredInputs!=13*frames.size()) Fail("missing L3 descriptor trace");
+        std::printf("private L3 bindings %zu, L4 bindings %zu, %zu substitutions checked\n",std::size_t(ours.deferredInputs),std::size_t(ours.pushedInputs),8*frames.size());
+        if (ours.privateSpots!=2*frames.size()) Fail("missing spot copies");
+        if (ours.isolated!=ours.frozen+ours.privateTables+ours.privateSpots) Fail("uncovered private destination");
+    }
+    if (ours.privateTables != 7*frames.size()) Fail("missing private table transfers");
+    if (ours.frozen != 4*frames.size()) Fail("missing private constants");
     std::printf("lease tests: %zu buffer and %zu image uses, %zu checks\n", std::size_t(ours.lease_buffers), std::size_t(ours.lease_images), std::size_t(ours.lease_checks));
     std::printf("dispatch ranges checked against capture and reversed individually: %zu\n",std::size_t(ours.accesses));
     if (connected::Directory() && !ours.accesses) Fail("no declared ranges checked");
     if (!ours.lease_buffers || !ours.lease_images || ours.lease_checks != 5*(ours.lease_buffers+ours.lease_images)) Fail("incomplete lease checks");
     if (ours.refused_claims != ours.claims || ours.granted_claims != ours.done_claims || ours.claims == 0) Fail("the lifetime contract");
+    if (frames.front().populate) {
+        std::size_t edges=0;
+        for (const auto& f:frames) {
+            auto a=Plan(f.mask);
+            auto b=Plan(f.facts,Reach::Tiles);
+            if (!ok(a) || !ok(b)) { Fail("missing chain plan"); continue; }
+            auto& m=std::get<Mask>(a);
+            auto& d=std::get<Deferred>(b);
+            Versions v;
+            const Imports::Content published{.token=f.n+1};
+            v.images.fill(published); v.buffers.fill(published); v.shadows.fill(published);
+            auto chain=Connect(m,d,v);
+            if (!ok(chain)) { Fail("connected graph: "+std::get<Refusal>(chain).detail); continue; }
+            const auto& c=std::get<Chain>(chain);
+            for (const auto& node:c.graph.needs) {
+                const auto step=Chain::Step(node.id-1);
+                const u32 before=(1u<<step)-1;
+                if (!c.Ordered(step,before) || c.Ordered(step,before|(1u<<step))) Fail("chain execution order");
+                for (auto k:node.after) {
+                    if (c.Ordered(step,before^(1u<<(k-1)))) Fail("missing prerequisite ignored");
+                    ++edges;
+                }
+            }
+            const auto reject=[&]{if (ok(Connect(m,d,v))) Fail("invalid handoff accepted");};
+            ++m.stamp.frame; reject(); m.stamp=f.mask.stamp;
+            ++m.target.texture; reject(); m.target=f.mask.target;
+            for (auto& s:v.shadows) {s={}; reject(); s=published;}
+            for (auto r:{Image::SceneColour,Image::Depth,Image::DepthDrawn,Image::Mask}) {
+                v.images[At(r)].pending=true; reject(); v.images[At(r)]=published;
+            }
+            for (auto r:TileMade) {
+                v.buffers[At(r)]={}; reject(); v.buffers[At(r)]=published;
+            }
+        }
+        std::printf("connected graph missing-edge refusals %zu\n",edges);
+        std::size_t ranges=0;
+        for (std::size_t i=0;i<n;++i) {
+            const auto one=ours.Run({.first=i,.looks=true,.seedTiles=true});
+            if (one.size()!=1) { Fail("tile entry replay refused: "+ours.refusal); continue; }
+            if (one[0].colours.size()!=3) Fail("tile packet missing final lighting");
+            else for (unsigned j=0;j<3;++j) if (differing(one[0].colours[j],picture(i,j))) Fail("tile packet changed lighting");
+            for (auto role:TileMade) {
+                const auto& got=one[0].tiles.at(role);
+                const auto expected=ours.Contents(frames[i],role);
+                // Lists are unordered only inside the two counted prefixes.
+                // All padding and unused entries must survive untouched.
+                bool same=got==expected && !got.empty();
+                if (role==Buffer::TileLists && got.size()==expected.size() && !got.empty()) {
+                    auto args=ours.Contents(frames[i],Buffer::Arguments);
+                    same=tile_lists::ButForOrder(args,expected,got).empty();
+                    for (unsigned j=0;same && j<2;++j) {
+                        u32 length{};
+                        std::memcpy(&length,args.data()+12*j,4);
+                        const auto half=got.size()/2;
+                        same=length<=half/4 && std::equal(got.begin()+j*half+length*4,
+                            got.begin()+(j+1)*half,expected.begin()+j*half+length*4);
+                    }
+                }
+                if (same) ++ranges;
+                else Fail("tile storage mismatch frame "+std::to_string(i)+" "+NameOf(role));
+            }
+        }
+        std::printf("tile ranges including marks and untouched tails %zu/%zu\n",ranges,n*std::size(TileMade));
+    }
     if (!frames.front().populate) {
     ours.more_probes = 0x3f; // (the made-up table otherwise: many small probes in front of the camera instead of none)
     const auto otherwise = ours.Run({.count = 2, .looks = true});
@@ -671,6 +1198,21 @@ int main(int argc, char** argv) {
     if (bad != 0) return std::puts("FAIL deferred lighting: not the game's picture"), std::fflush(stdout), std::_Exit(1), 1;
     if (content.d.validation != 0) Fail(std::to_string(content.d.validation) + " messages of the validation layer");
 
+    if (std::getenv("TLG_TEST_LIGHT_PACKET")) {
+        u64 exact=0;
+        for (const auto& [first,count]:bursts) {
+            const auto got=ours.Run({.first=first,.count=count,.reach=Reach::Lighting,.packet=true});
+            if (got.size()!=count) { Fail("lighting packet: "+ours.refusal); continue; }
+            for (std::size_t k=0;k<count;++k)
+                if (got[k].colours.size()==1 && got[k].colours[0]==picture(first+k,2)) ++exact;
+        }
+        if (ours.packetChecks!=n) Fail("incomplete packet observations");
+        std::printf("packet Vulkan observations %zu, damaged transfers rejected %zu\n",
+                    std::size_t(ours.packetChecks),std::size_t(ours.packetChecks*7));
+        if (exact!=n || content.d.validation) Fail("ordered packet output or synchronization");
+        std::printf("ordered packet exact %zu/%zu, invalid handoffs checked %zu, validation %d\n",
+                    std::size_t(exact),n,bursts.size()*8,content.d.validation);
+    }
     // 3. inputs as zeros: felt in the last picture (or, for the tile passes, in what they leave), in any of the frames looked at
     const std::size_t some[] = {0, n / 2, n - 1};
     const auto last = [&](std::size_t i) { return picture(i, 2); };
@@ -734,8 +1276,16 @@ int main(int argc, char** argv) {
     no_plan("a pass writing over what it reads, under another name", {.change = [](Deferred& d) { auto &x = d.buffers[At(Buffer::TileMarks)], &y = d.buffers[At(Buffer::Spots)]; x.address = x.base = y.base; }});
     // two owners on the same memory: what the lists leave lies where the second lighting pass looks its table up. The planner has to see it by the memory, the names are two
     const auto same_memory = [](Deferred& d) { auto &x = d.buffers[At(Buffer::TileMarks)], &y = d.buffers[At(Buffer::Table)]; x.address = x.base = y.base; };
-    const bool told = heard({.change = same_memory, .rehearse = true}) != 0, untold = heard({.behind = same_memory, .rehearse = true}) != 0;
+    const bool told = heard({.change = same_memory, .sharedAliasTest=true, .rehearse = true}) != 0, untold = heard({.behind = same_memory, .sharedAliasTest=true, .rehearse = true}) != 0;
     std::printf("storage that does not hold: %" PRIu64 " of %" PRIu64 " refused; two owners on the same memory: %s, and when the planner is not told: %s\n", refused_plans, asked_plans, told ? "HAZARD" : "kept apart", untold ? "caught" : "NOT caught");
+    if (std::getenv("TLG_TEST_PRIVATE_LIGHTING")) {
+        // With isolated destinations the same guest alias must disappear.
+        if (heard({.behind=same_memory, .rehearse=true})) Fail("private table still aliases the guest");
+        ours.left_out=0;
+        if (!heard({.omitPrivateBarrier=true, .rehearse=true}) || !ours.left_out)
+            Fail("missing private transfer barrier went unnoticed");
+        else std::puts("private table separated from alias, missing transfer barrier caught");
+    }
     if (told || !untold) Fail("two owners on the same memory");
 
     // 4. refusals
@@ -750,6 +1300,8 @@ int main(int argc, char** argv) {
     refused("another program", [](Facts& f) { f.programs[2] = 0x720f6273; });
     refused("no program", [](Facts& f) { f.programs[9] = 0; });
     refused("no size", [](Facts& f) { f.width = 0; });
+    refused("truncated camera", [](Facts& f) { f.buffers[At(Buffer::ViewConstants)].bytes = 684; });
+    refused("truncated light", [](Facts& f) { f.buffers[At(Buffer::LightConstants)].bytes = 188; });
     refused("group counts outside their buffer", [](Facts& f) { f.buffers[At(Buffer::Arguments)].bytes = 12; });
     refused("the tile programs in another order", [](Facts& f) { std::swap(f.tile_programs[0], f.tile_programs[2]); });
     refused("tiles of another picture", [](Facts& f) { f.tiles[0] = 60; });

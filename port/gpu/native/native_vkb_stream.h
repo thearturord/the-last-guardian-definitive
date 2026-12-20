@@ -434,6 +434,10 @@ void WaitInTurn();
 /// From a job's recording: `then(value)` with the timeline value the recording goes out with: now when it is known, otherwise (recorded ahead) after the release and
 /// before anything of it is submitted. For records that say when a copy is there: until then they say it is not
 void WhenValue(std::function<void(u64)> then);
+/// Hold an allocation with the current command buffer until its actual
+/// completion, including held and partially submitted recordings. Call
+/// from Job::Run. An unrecorded Job retains its own cancellation semantics.
+void KeepForCommand(std::shared_ptr<const void> owner);
 /// The next job this thread enqueues is never recorded ahead (its recording reads the exact timeline value; false: it does not, only its place is kept)
 void NoPrerecordNext(bool reads_value = true);
 /// Waits until the GPU has passed `value`
@@ -446,6 +450,9 @@ struct Slice {
     void* data{};
 };
 [[nodiscard]] Slice HostRing(u64 size, u64 alignment);
+/// For prepared jobs that may be enqueued after other work. Attach the
+/// allocation directly to that job, independent of the next enqueue.
+[[nodiscard]] Slice HostRingFor(RingPins& owner, u64 size, u64 alignment);
 /// Scene on the GPU R1: the host ring's buffer (the record-mode row table)
 vk::Buffer HostRingBuffer();
 /// R3c: changes when the host ring wraps or skips a section (a per-thread chunk taken before is not used further)
@@ -474,6 +481,9 @@ void GuestSectionEntered(u32 s);
 [[nodiscard]] bool StageBegin();
 [[nodiscard]] bool Staging();
 [[nodiscard]] u32 StagedJobs();
+/// One draw or dispatch on the expected game queue, still private and unsplit.
+/// Resource preparation alone is insufficient. A batch must contain only this draw.
+[[nodiscard]] bool StagedCommand(Work expected, u32 queue);
 struct StageResult {
     u32 jobs{};
     bool split{};   ///< a placeholder bypassed the stage (the commit is not one position)
@@ -613,6 +623,9 @@ struct Meta {
     bool restore_after{};
     /// C8 rev. 3: Finish copies N and then puts R back into the targets (the frame keeps the reference run's output, e.g. the legacy slot contents)
     bool keep_reference{};
+    // Image-only fallback audit. On Abort, read the restored engine output
+    // for the observer. Never promote an abort to a native match.
+    bool verify_restored{};
 };
 struct Check;
 /// Resolves `targets` and saves them (S0). Null: skipped, `why` set (static storage, counted).

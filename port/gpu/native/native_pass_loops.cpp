@@ -26,6 +26,9 @@
 #include "native/native_guest.h"
 #include "native/native_hooks.h"
 #include "native/native_pass_loops.h"
+#include "native/occlusion_live/own.h"
+#include "native/frame_passes/particle_live.h"
+#include "native/geometry_live/capture.h"
 #include "native/native_vkb_graphics.h"
 #include "native/native_vkb_objects.h"
 #include "native/native_vkb_stream.h"
@@ -326,7 +329,9 @@ void DownsampleDepth(u64 rd, u64 target, u64 source, u32 w, u32 h) {
     W<u64>(ctx + 0x980, source);
     W<u64>(ctx + 0x68, 0);
     Topology(ctx, 5);
-    DrawAuto(ctx, 3, 0);
+    if (!Core::OcclusionOwn::HalfDepth(rd, ctx, target, source, w, h)) { // (M4, TLG_M4_AO: the occlusion stage's first command, when S17a armed it)
+        DrawAuto(ctx, 3, 0);
+    }
     W<u64>(ctx + 0x980, 0);
 }
 /// 0x01c71500: a full-screen triangle with pixel shader `shader` (+ 0x8e8 + 0x10 * shader) and up to four SRVs; the state set before.
@@ -339,7 +344,12 @@ void FullscreenTri(u64 rd, u32 shader, u64 s0, u64 s1, u64 s2, u64 s3) {
     W<u64>(c + 0x988, s1);
     W<u64>(c + 0x990, s2);
     W<u64>(c + 0x998, s3);
-    DrawAuto(R<u64>(rd + 0x2d8), 3, 0);
+    if (shader != 0x70 || s3 || !NativeZPassGen::CompositeEnabled() ||
+        !NativeZPassGen::CompositeTriangle(rd, c, s0, s1, s2)) {
+        DrawAuto(R<u64>(rd + 0x2d8), 3, 0);
+        if (shader==0x70 && NativeZPassGen::Particles()==NativeZPassGen::ParticleMode::Exercise)
+            NativeZPassGen::CheckParticleRecovery();
+    }
     ClearSrvs(R<u64>(rd + 0x2d8));
 }
 /// 0x01c6ffa0: a debug quad of texture `srv`: constants (+ 0x4590: the 0x024fdba0 block, (0, `level`, 0, 0), the 4x4 `matrix`, the rect)
@@ -822,6 +832,13 @@ void LightMaskConstants(u64 rd, u64 light, u64 view) {
 /// (stencil 1), cascade constants + 0x4018, sampler + 0x3d68, strip, vertex shader + 0x7b8, pixel shader + 0xbf8, SRVs = the depth view
 /// and the atlas texture + 0x4188 [index], 4 vertices.
 void ShadowedLightMask(u64 rd, u64 view, u64 mask, u64 depth, u64 depth_view, u32 slot, u32 from_volume) {
+    const auto capture=[&](bool shade){
+        if (from_volume==0 && Core::GeometryCapture::On()) {
+            Core::Vkb::Graphics::FlushBatch();
+            const auto target=R<u64>(mask+0x50);
+            Core::GeometryCapture::MaskStep(view,target?R<u64>(target+0x10):0,depth?R<u64>(depth+0x10):0,slot,shade);
+        }
+    };
     const u64 entry = rd + 0x41f0 + (u64{slot} << 4);
     const u64 light = R<u64>(R<u64>(entry) + 0x2c8);
     Viewport(R<u64>(rd + 0x2d8), R<u32>(mask + 0x84), R<u32>(mask + 0x88));
@@ -843,6 +860,7 @@ void ShadowedLightMask(u64 rd, u64 view, u64 mask, u64 depth, u64 depth_view, u3
         VertexShader(R<u64>(rd + 0x2d8), R<u64>(rd + 0x7a8));
         PixelShader(R<u64>(rd + 0x2d8), 0);
         DrawAuto(R<u64>(rd + 0x2d8), 0x24, R<u32>(entry + 0xc));
+        capture(false);
     }
     LightMaskConstants(rd, light, view);
     {
@@ -871,6 +889,7 @@ void ShadowedLightMask(u64 rd, u64 view, u64 mask, u64 depth, u64 depth_view, u3
     W<u64>(ctx + 0x980, depth_view);
     W<u64>(ctx + 0x988, R<u64>(rd + 0x4188 + 8ull * R<u32>(entry + 8)));
     DrawAuto(R<u64>(rd + 0x2d8), 4, 0);
+    capture(true);
     ClearSrvs(R<u64>(rd + 0x2d8));
 }
 
@@ -1892,6 +1911,10 @@ void TransparentListPass(u64 rd, u64 set, u64 lights, u64 env_a, u64 env_b, u64 
     bool fur = R<u32>(view + 0x5a0) != 0 && second != 0;
     const auto count = [view](u32 k) { return R<u32>(view + 0x480 + 0x18ull * k); };
     const u32 n_half = count(k_half), n_low = count(k_low);
+    NativeZPassGen::ParticleScope particles(
+        second && !fur && !n_half && n_low && !keep_depth && !dry_snaps && !engine_recording &&
+        NativeZPassGen::CompositeEnabled() && count(k_full) && !Verify("fullscreen"),
+        rd, view, set, env_b);
     if (count(k_full) != 0) {
         const u32 targets = std::min(R<u32>(set + 0x80), 8u);
         const u64 ctx = R<u64>(rd + 0x2d8);
@@ -2127,6 +2150,17 @@ u64 PS4_SYSV_ABI TransparentListHook(u64 rd, u64 set, u64 lights, u64 env_a, u64
                [&] { TransparentListPass(rd, set, lights, env_a, env_b, view, flags, second, keep_depth); });
 }
 } // namespace
+
+bool CanPublishMask() {
+    return !Off("light_mask") && !Verify("light_mask") && !engine_recording &&
+        !C8::PassOn(C8::Pass::LightMask) && !C8::Verify::DownstreamOn();
+}
+void PublishMask(u64 rd,u64 view,u64 mask,u64 depth,u64 depth_view,u32 slot,const void* constants) {
+    C8LightMask state;
+    std::memcpy(state.cb.data(),constants,state.cb.size());
+    C8LmBoundary boundary;
+    C8LightMaskEnd({rd,view,mask,depth,depth_view,slot,0},state,R<u64>(rd+0x2d8),false,boundary);
+}
 
 bool EngineDraw(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
     if (dry_snaps != nullptr) {

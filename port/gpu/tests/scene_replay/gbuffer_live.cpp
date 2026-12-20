@@ -59,6 +59,9 @@ int main(int argc, char** argv) {
     auto &d = port.content.d;
     void* const lib = port.lib;
     std::erase_if(set.passes, [](const dataset::Frame& f) { return f.line.value("pass", "") != "gbuffer"; });
+    const bool nativeExit=std::getenv("TLG_LIGHT_EXIT") && *std::getenv("TLG_LIGHT_EXIT")=='1';
+    auto* getExit=nativeExit ? Find<const lighting::GeometryExit*(u64)>(lib,"_ZN4Core11GeometryOwn7ExitForEm") : nullptr;
+    u32 checkedExits{};
     auto* on = Find<bool()>(lib, "_ZN4Core11GeometryOwn2OnEv"); auto* keep = Find<void(G::Program&&)>(lib, "_ZN4Core11GeometryOwn11KeepProgramEONS0_7ProgramE");
     auto* look = Find<void(u64, u64)>(lib, "_ZN4Core11GeometryOwn4LookEmm"); auto* take = Find<bool(std::vector<u32>&)>(lib, "_ZN4Core11GeometryOwn4TakeERSt6vectorIjSaIjEE");
     auto* ready = Find<void(u64, u64, u64, bool)>(lib, "_ZN4Core11GeometryOwn5ReadyEmmmb"); auto* settle = Find<bool(std::vector<u32>&)>(lib, "_ZN4Core11GeometryOwn6SettleERSt6vectorIjSaIjEE");
@@ -162,11 +165,51 @@ int main(int argc, char** argv) {
         const auto step = [&] { // one frame of the game
             std::vector<u32> rest, complete;
             if (up.Handle()) write(start);
-            look(scene, view), taken = take(rest), ready(scene, view, record, false), returned = settle(complete);
+            look(scene,view);
+            taken=take(rest);
+            // The recording contains a full list. Model what the scene
+            // thread would prepare using only the actual Take decision.
+            // Keep the full list independent as an exit-state oracle.
+            alignas(16) std::array<u8,0xa50> copy;
+            std::vector<u64> shared;
+            u64 key=record;
+            lighting::GeometryExit expected;
+            if (taken && nativeExit) {
+                std::set<u64> retained;
+                auto list=R<u64>(view+0x1b0);
+                for (auto index:rest) retained.insert(R<u64>(list+16ull*index));
+                const auto heads=R<u64>(record+0x478);
+                const auto size=R<u32>(record+0x480);
+                for (u32 j=0;j<size;++j) {
+                    const auto b=R<u64>(heads+8ull*j);
+                    if (retained.contains(R<u64>(b+0x70))) shared.push_back(b);
+                    expected.Shared(j,(R<u16>(b+0x66)&4)!=0,R<u64>(b+0x20)!=0,R<u64>(b+0x38)!=0);
+                }
+                expected.secondary=R<u32>(record+0x6d8)!=0;
+                std::memcpy(copy.data(),reinterpret_cast<const void*>(record),copy.size());
+                const auto ptr=reinterpret_cast<u64>(shared.data());
+                const u32 n=shared.size();
+                std::memcpy(copy.data()+0x478,&ptr,sizeof ptr);
+                std::memcpy(copy.data()+0x480,&n,sizeof n);
+                key=reinterpret_cast<u64>(copy.data());
+            }
+            ready(scene,view,key,false);
+            returned=settle(complete);
             at_the_pass();
             std::set<std::tuple<bool, u64, u64>> looked;
             if (asking) { const std::scoped_lock lock{g_lookup}; g_asked = &looked; }
-            ours = begin(rd, record);
+            ours = begin(rd, key);
+            if (nativeExit) {
+                const auto* actual=getExit(key);
+                if (ours && taken && !returned) {
+                    Check(actual && actual->Lit()==expected.Lit() &&
+                          actual->Stencil(32)==expected.Stencil(32) &&
+                          actual->Binding(false)==expected.Binding(false) &&
+                          actual->Binding(true)==expected.Binding(true) && !getExit(record),
+                          at+": exit differs from complete preparation");
+                    if (actual) ++checkedExits;
+                } else Check(!actual,at+": stale exit on original preparation");
+            }
             if (ours) drawn = draw();
             else before_colour(), after(); // (here the game draws)
             port.Submit();
@@ -257,6 +300,10 @@ int main(int argc, char** argv) {
     std::printf("frames drawn by ours %llu, timed by the GPU %llu (depth), %llu (colour); refused %s; lost %s; bypass %s\n", static_cast<unsigned long long>(drawn), static_cast<unsigned long long>(depth), static_cast<unsigned long long>(colour), r["refused"].dump().c_str(),
                 r["lost"].dump().c_str(), r["bypass"].dump().c_str());
     Check(drawn != 0 && colour + 8 >= drawn && depth + 8 >= drawn, "the GPU reports what was recorded");
+    if (nativeExit) {
+        Check(checkedExits && checkedExits==r["bypass"]["native_exits"].get<u64>(),"no proven camera exits");
+        std::printf("camera exits compared with full preparation %u\n",checkedExits);
+    }
     Check(r["lost"]["buffers"] == 0 && r["lost"]["draws_left_out"] == 0 && r["bypass"]["lost_frames"] == 0, "nothing was left out, no frame lost");
     Check(frames == set.passes.size(), "every recorded frame was drawn: " + std::to_string(frames) + " of " + std::to_string(set.passes.size()));
     std::printf("pictures, all seven targets: %llu the game's bit for bit, %llu exactly the ones the replay explains, %llu neither; lookups not in the dataset: %llu\n", static_cast<unsigned long long>(same), static_cast<unsigned long long>(explained),

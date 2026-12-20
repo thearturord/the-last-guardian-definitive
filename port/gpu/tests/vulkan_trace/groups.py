@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Direct-binding control only. Match cull inputs and outputs to indirect draws.
+"""Direct bindings or rows resolved by rows.py. Match cull inputs and outputs to indirect draws.
 Descriptor compatibility and order are necessary. They cannot establish
 that a particular shader lane wrote a particular instance.
 """
@@ -57,7 +57,7 @@ def check(trace):
             require(b['offset']<216 or len(uses)==5,'missing section fixup')
             counts['draws']+=1
     require(counts['frames']==12,'incomplete sample')
-    print('PASS direct argument and list bindings in submission order',dict(counts))
+    print('PASS argument and list bindings in submission order',dict(counts))
 
 
 if __name__=='__main__':

@@ -16,6 +16,11 @@ inline thread_local bool engine_recording = false;
 /// From the backend's draw hooks (TagAuto / TagIndexed) while engine_recording: the context state at an engine draw.
 bool EngineDraw(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3); ///< true: our dry run's draw (recorded, not drawn)
 
+// Apply the two real context transitions and the forward constant upload.
+// Does not generate a graphics command for either draw.
+bool CanPublishMask();
+void PublishMask(u64 rd,u64 view,u64 mask,u64 depth,u64 depth_view,u32 slot,const void* constants);
+
 u64 FindHandler(const char* name);
 [[nodiscard]] nlohmann::json Report();
 

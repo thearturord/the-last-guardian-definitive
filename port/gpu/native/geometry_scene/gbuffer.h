@@ -35,6 +35,8 @@ enum class Layer : u8 { Solid, Early, Elsewhere, Never, SecondSet };
 Layer LayerOf(const SurfaceRec& s);
 
 struct Targets { std::array<Key, Colours> colour{}; Key depth{}; u32 width{}, height{}; };
+// Separate sorted forward depth. Its consumer still needs the original forward list.
+Result<Pass> ForwardDepth(const SceneFrame&, const Camera&, const Selection&, std::span<const ProgramRec>, const Targets&);
 struct Passes {
     Pass depth, colour;
     u32 elsewhere{}; ///< sections seen here that other passes draw

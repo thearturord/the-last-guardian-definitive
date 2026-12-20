@@ -4,10 +4,13 @@
 #pragma once
 #include <atomic>
 #include "common/types.h"
-#include "geometry_live/facts.h"
+#include "geometry_live/colour.h"
 #include "shadow_live/reader.h"
 
 namespace Core::GeometryLive {
+std::optional<geometry::live::ForwardVariant> ReadCachedForward(u64 material,const geometry::live::ColourKey& expected);
+std::optional<geometry::live::ForwardVariant> ReadForwardVariant(const geometry::live::BodyFact& body,
+    const geometry::live::SurfaceFact& surface, u64 material, bool extra);
 /// All of one frame that the scene knows, in one look behind the batches, scene locked: the heads of all bodies, then the rest of those the camera will draw
 /// (geometry::live::MarkSeen). What the cull used is still there then, unchanged (held over every captured frame). `f` keeps its storage from frame to frame.
 /// Empty, or why the frame cannot be read
@@ -17,6 +20,10 @@ std::optional<render::Refusal> ReadFrame(u64 scene, u64 cull_view, u64 frame_vie
 /// View: the drawing camera's record is written; the clusters too
 std::optional<render::Refusal> ReadFirst(u64 scene, u64 cull_view, geometry::live::Facts& f, u32& seen);
 void ReadBodies(geometry::live::Facts& f, std::vector<ShadowLive::Signature>* states);
+/// Offline audit withholds one half of the primitive IDs at a time.
+/// The live reader only fills absent colour slots and never changes guest memory.
+struct ColourAudit { u32 compared{}, different{}, filled{}, unresolved{}, named{}, posed{}, cache_hits{}; };
+ColourAudit ResolveColours(geometry::live::Facts& f, int withheld = -1);
 void ReadView(u64 frame_view, geometry::live::Facts& f);
 /// The clusters again, as they are now
 void ReadClustersAgain(geometry::live::Facts& f);

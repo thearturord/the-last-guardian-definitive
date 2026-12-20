@@ -26,8 +26,11 @@
 #include <nlohmann/json_fwd.hpp>
 #include "common/types.h"
 
+namespace Core::Vkb::Stream::Outcheck { struct Check; }
 namespace Core::ShadowOwn {
 [[nodiscard]] bool On();
+/// Side-effect free. A scene with shortened light lists still needs 2048 targets.
+[[nodiscard]] bool HasShortenedView(u64 first, u32 count);
 [[nodiscard]] bool CheckOn();
 [[nodiscard]] bool Live(); ///< On and not switched off
 void SetLive(bool on);
@@ -52,12 +55,21 @@ void Plan(u32 light);
 [[nodiscard]] bool Owns(u64 frame_view);
 /// The render thread: the light whose facts of this frame are there, drawn by ours or not (its place in the chain)
 [[nodiscard]] std::optional<u32> LightOf(u64 frame_view);
+struct BoundVersion { u64 object, material, buffer; u32 first, count; };
+struct MissingDraw { u64 object; u32 first, count; };
 struct PassIn {
     u64 frame_view{};
     u64 sampler_object{};     ///< the cutout programs' sampler (context, pixel slot 5)
     float second_reference{}; ///< the pass's constants + 0x1a0
     u64 dsv_view{};           ///< the slot's depth view id
     u32 view_type{};
+    // Check-only, borrowed for synchronous Draw. Null the caller's slot
+    // when the secondary comparison is enqueued. Never copied into a job.
+    Core::Vkb::Stream::Outcheck::Check** packed_probe{};
+    u32 probe_count{1}; // caller holds this many consecutive omission checks
+    u32 probe_indices{49320}; // cave rope or second light posed section
+    const std::vector<MissingDraw>* missing{}; // diagnostic copy only, synchronous
+    const std::vector<BoundVersion>* versions{}; // actual worker bindings on this stack, never retained
     u64 check{~u64{0}};   ///< check mode: this frame's number; the game's pass ran before ours
     bool leave_one_out{}; ///< the downstream check's control: our largest section is not drawn (it must show)
     bool only_ours{};     ///< the game's path cannot draw the view: a slot ours cannot draw is cleared
@@ -68,6 +80,9 @@ struct Drawn {
 };
 /// The spot worker, inside the pass's place in the stream. True: the slot is drawn by one job. False: it is not (only_ours: it is cleared).
 [[nodiscard]] bool Draw(const PassIn& in, Drawn& out);
+// A declined plan leaves the full list available for serial fallback.
+[[nodiscard]] bool PublishedFor(u32 light, u64 frame_view);
+[[nodiscard]] bool ObserveFallback(u32 light, const PassIn& pass);
 /// The times of the same view's other parts, for the report: the game's own worker; the preparation; the render thread's hand-over
 void NoteOriginal(u64 ns);
 void NotePreparation(u32 light, u64 ns, bool taken);

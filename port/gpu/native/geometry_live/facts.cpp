@@ -12,7 +12,7 @@ bool Bits(const T& a, const T& b) {
 }
 bool Same(const SurfaceFact& a, const SurfaceFact& b) {
     const SurfaceRec &x = a.values, &y = b.values;
-    return x.code == y.code && x.sub == y.sub && x.flags == y.flags && x.has_set == y.has_set && x.set_stages == y.set_stages && x.constants == y.constants && x.second == y.second && Bits(x.parameters, y.parameters) &&
+    return x.sort_key == y.sort_key && x.code == y.code && x.sub == y.sub && x.flags == y.flags && x.has_set == y.has_set && x.set_stages == y.set_stages && x.constants == y.constants && x.second == y.second && Bits(x.parameters, y.parameters) &&
            a.textures == b.textures && a.more == b.more && a.vertex_textures == b.vertex_textures && a.extra == b.extra && a.set == b.set;
 }
 /// What every pass knows of a body. The model and the group are keys, set by the caller
@@ -129,7 +129,12 @@ std::optional<Refusal> Mirror::Sync(const Facts& f, const Catalogue& programs, u
     if (f.list_owner && *f.list_owner > 1) return Refusal{Code::UnprovenFeature, {}, "a view whose batches are not split by surface"};
     // names are only ever added while the scene lives (what nobody reads any more costs a record): it starts again before that grows large
     if (scene_ != nullptr && (names_.Buffers() > 16384 || names_.Images() > 8192 || surfaces_.size() > 8192 || clusters_.size() > 4096)) scene_.reset(), edits_.resets = 1;
-    if (scene_ == nullptr) scene_ = std::make_unique<Scene>(), bodies_.clear(), order_.clear(), surfaces_.clear(), clusters_.clear(), names_ = {}, next_rank_ = 1;
+    if (scene_ == nullptr) {
+        generation_=std::make_shared<const u8>(0);
+        scene_=std::make_unique<Scene>();
+        bodies_.clear(); order_.clear(); surfaces_.clear(); clusters_.clear();
+        names_={}; next_rank_=1;
+    }
     scene_->frame = {}; // (the last frame's pages are written in place once nobody else holds them)
     const auto bad = Edit(f, programs, width, height, {1, f.frame, f.frame});
     if (bad) scene_.reset(); // (nothing half edited survives)

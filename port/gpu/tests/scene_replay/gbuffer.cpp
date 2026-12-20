@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // The G-buffer of every captured frame, drawn again without the game.
-//   gbuffer DATASET [--cpu] [--frames A-B] [--import]
+//   gbuffer DATASET [--cpu] [--frames A-B] [--import] [--oracle-only] [--texels FILE] [--probe X,Y]
+// --oracle-only: the game's draws alone (for a private copy with a changed input, tests/m4/ties.py and consumer.py). --texels FILE: every texel they leave other
+// than the game's targets (frame, pass, x, y, the planes as bits: five colours, depth, stencil). --probe X,Y: that texel of theirs and of the game's, every plane.
 // Oracle: the game's own draws, as its backend bound them, through our encoder. They must give the game's targets bit for bit: only then does the capture hold
 // everything the pass reads, and only then is a difference of our own plan the plan's.
 // Ours: the capture's memory at its own addresses -> geometry_live/reader -> facts -> scene -> our selection and plan. Held against the game's draws one by
@@ -359,7 +361,7 @@ static u32 g_bench = 0;
 // ----- the frame as our reader saw it
 struct Reading { Facts facts, lean; /* what the live reader takes: one look behind the batches, details of seen bodies only */ std::vector<Core::GeometryLive::RingNow> rings; bool same_clusters{}; std::optional<Refusal> unread;
                  std::map<u64, SurfaceFact> later; /* the surfaces as they are behind the pass */ std::vector<u64> selection; std::array<u64, 16> samplers{}; std::string missing; bool whole{};
-                 std::map<u64, std::set<u32>> filed; /* the engine's batches: object -> the view lists they are in */ std::vector<u64> main_order; std::string unfiled; };
+                 std::map<u64, std::set<u32>> filed; /* the engine's batches: object -> the view lists they are in */ std::vector<u64> main_order; std::vector<std::tuple<u64,u32,u32,u64>> sorted; std::string unfiled; };
 void Read(const dataset::Set& set, replay::Mapped& memory, std::map<u64, Reading>& out) {
     std::map<u64, std::pair<const dataset::Frame*, int>> at;
     for (const dataset::Frame& f : set.passes) {
@@ -383,6 +385,14 @@ void Read(const dataset::Set& set, replay::Mapped& memory, std::map<u64, Reading
                 ReadAtBatches(line["frame_view"], r.facts);
                 u32 seen = 0;
                 r.lean.frame = r.facts.frame, r.unread = ReadFrame(line["scene"], line["view"], line["frame_view"], r.lean, seen);
+                if (!r.unread) {
+                    const auto a = ResolveColours(r.lean, 0), b = ResolveColours(r.lean, 1);
+                    const auto compared = a.compared + b.compared;
+                    std::printf("gb-colour held out: %u compared, %u different, %u unavailable, %u cache checks\n",
+                                compared, a.different + b.different, a.unresolved + b.unresolved, a.cache_hits + b.cache_hits);
+                    g_totals.Check("colour choices from disjoint primitives", compared > 0 && a.different + b.different == 0,
+                                   "frame " + std::to_string(r.lean.frame));
+                }
             } else {
                 r.same_clusters = ReadRings(r.lean.clusters, r.rings);
                 ReadAtPass(r.facts), r.samplers = ReadSamplers(line["rd"]), r.whole = true;
@@ -435,6 +445,11 @@ void Read(const dataset::Set& set, replay::Mapped& memory, std::map<u64, Reading
                     for (u32 i = 0, n = *reinterpret_cast<const u32*>(record + list + 8); i < n; ++i) {
                         const u64 head = reinterpret_cast<const u64*>(*reinterpret_cast<const u64*>(record + list))[i], object = *reinterpret_cast<const u64*>(head + 0x70);
                         r.filed[object].insert(list);
+                        if (list==0x760 && std::getenv("TLG_TEST_FORWARD_DEPTH")) {
+                            using Core::NativeGuest::R;
+                            const u64 group=R<u64>(head+0x58);
+                            r.sorted.emplace_back(object,R<u32>(group+0x10),3*R<u32>(group+0x14),R<u64>(group+0x18));
+                        }
                         if (list == 0x478) r.main_order.push_back(object);
                     }
                 });
@@ -811,10 +826,13 @@ void Controls(const dataset::Set& set, const dataset::Frame& f, const Library& l
 int main(int argc, char** argv) {
     LiveWay live_way;
     std::setvbuf(stdout, nullptr, _IOLBF, 1 << 16);
-    if (argc < 2) return std::puts("gbuffer DATASET [--cpu] [--frames A-B] [--import]"), 2;
+    if (argc < 2) return std::puts("gbuffer DATASET [--cpu] [--frames A-B] [--import] [--oracle-only] [--texels FILE] [--probe X,Y]"), 2;
     headless::Pick pick = headless::Pick::Gpu;
     u64 first = 0, last = ~0ull;
     bool only_import = false; // (the persistent scene's checks alone: seconds)
+    bool oracle_only = false, probe = false;
+    std::ofstream texels;
+    u32 probe_x = 0, probe_y = 0; ///< one texel of the game's draws and of the game's targets, every plane, in hex
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--import") only_import = true;
@@ -823,6 +841,9 @@ int main(int argc, char** argv) {
         else if (a == "--uses" && i + 1 < argc) live_way.uses.open(argv[++i], std::ios::trunc);
         else if (a == "--verdicts" && i + 1 < argc) live_way.told.open(argv[++i], std::ios::trunc);
         else if (a == "--frames" && i + 1 < argc) { if (std::sscanf(argv[++i], "%lu-%lu", &first, &last) < 1) return 2; }
+        else if (a == "--texels" && i + 1 < argc) texels.open(argv[++i], std::ios::trunc); // (every texel the game's draws leave other than the game's: frame, pass, x, y, planes as bits)
+        else if (a == "--oracle-only") oracle_only = true; // (the game's own draws alone: for order experiments on a private copy)
+        else if (a == "--probe" && i + 1 < argc) { if (std::sscanf(argv[++i], "%u,%u", &probe_x, &probe_y) != 2) return 2; probe = true; }
         else return std::printf("unknown: %s\n", a.c_str()), 2;
     }
     dataset::Set set;
@@ -845,6 +866,70 @@ int main(int argc, char** argv) {
         const auto v = Device::Views(set.passes.front().line["snapshots"]["before"]);
         Persistent{}.Over(readings, records, catalogue, (*v[0])["size"][0], (*v[0])["size"][1]);
     }
+    // A structural test only. No reference shaders, textures or pixels are
+    // inferred from a missing capture. Compare independently published bodies
+    // and section geometry with the real list, including duplicate sections.
+    if (std::getenv("TLG_TEST_FORWARD_DEPTH")) {
+        u32 complete=0, draws=0;
+        Mirror sorted_mirror;
+        ForwardProof evidence;
+        for (auto& [n,r] : readings) {
+            Catalogue stub{[](ProgramName, bool, bool){return 0u;},1};
+            const std::array<ProgramRec,1> empty{};
+            if (!r.unfiled.empty() || !r.whole || r.unread || sorted_mirror.Sync(r.lean,stub,320,180)) continue;
+            const auto& scene=sorted_mirror.Get();
+            Planned sorted_plan;
+            sorted_plan.generation=sorted_mirror.Generation();
+            auto selection=Select(scene.frame,r.lean.camera,0);
+            if (!ok(selection)) continue;
+            auto plan=ForwardDepth(scene.frame,r.lean.camera,std::get<Selection>(selection),empty,scene.targets);
+            if (!ok(plan)) {
+                std::printf("sorted refusal: %s\n",std::get<Refusal>(plan).detail.c_str());
+                continue;
+            }
+            decltype(r.sorted) actual;
+            for (const auto& packet:std::get<Pass>(plan).packets) {
+                const auto& b=*scene.frame.Get<BodyRec>(packet.instance);
+                const auto& m=*scene.frame.Get<ModelRec>(b.placed.mesh);
+                sorted_plan.sections.push_back({scene.bodies.at(packet.instance),
+                    scene.surfaces.at(m.sections.at(packet.section).surface),packet.first_index,
+                    packet.index_count,packet.program,packet.raster.cull});
+                actual.emplace_back(scene.bodies.at(packet.instance),packet.first_index,packet.index_count,
+                                    scene.surfaces.at(m.sections.at(packet.section).surface));
+            }
+            evidence.Observe(sorted_plan);
+            ++evidence.equal;
+            if (complete<5) ++evidence.controls; // simulated visibility for the readiness test only
+            if (sorted_plan.sections.size()>1) {
+                auto& s=sorted_plan.sections;
+                const auto before=s;
+                ++s.front().count;
+                g_totals.Check("range resets evidence",!evidence.Same(sorted_plan));
+                s=before;
+                s.front()=s.back();
+                g_totals.Check("duplicate resets evidence",!evidence.Same(sorted_plan));
+                s=before;
+                ++s.front().program;
+                g_totals.Check("new shader resets evidence",!evidence.Same(sorted_plan));
+                s=before;
+                sorted_plan.generation=std::make_shared<const u8>(0);
+                g_totals.Check("new import resets evidence",!evidence.Same(sorted_plan));
+            }
+            const bool exact=actual==r.sorted;
+            g_totals.Check("sorted depth order",exact,"frame "+std::to_string(n));
+            auto broken=actual;
+            if (!broken.empty()) ++std::get<1>(broken.front());
+            g_totals.Check("changed range must fail",broken!=r.sorted);
+            std::ranges::sort(actual); std::ranges::sort(r.sorted);
+            const bool equal=actual==r.sorted && !actual.empty();
+            g_totals.Check("sorted depth membership",equal,"frame "+std::to_string(n));
+            std::printf("sorted frame %llu planned %zu original %zu order %s membership %d\n",
+                static_cast<unsigned long long>(n),actual.size(),r.sorted.size(),exact?"same":"different",equal);
+            ++complete; draws+=actual.size();
+        }
+        g_totals.Check("sorted depth frames",complete==set.passes.size() && draws!=0);
+        g_totals.Check("sorted depth cohort",evidence.Ready());
+    }
     if (only_import) std::fflush(stdout), std::_Exit(g_totals.Failed() == 0 ? 0 : 1);
     u64 draws = 0, late_total = 0;
     const Shelf shelf = library.AsShelf();
@@ -865,8 +950,26 @@ int main(int argc, char** argv) {
             draws += g.pass[c]->packets.size();
             const auto shot = Run(set, f, library, device, *g.names[c], *g.pass[c], g.text[c]["samplers"], c == 1 ? g.before : g.cleared, why);
             if (g_totals.Check("oracle: drawn from the capture alone", shot.has_value(), at + ": " + why)) Same(c == 1 ? "oracle: the game's draws give the game's targets" : "oracle: the game's depth draws give the game's depth", at, *shot, c == 1 ? g.after : g.before, device.width, c == 1);
+            if (texels.is_open() && shot) {
+                const Shot& game = c == 1 ? g.after : g.before;
+                for (std::size_t t = 0; t < shot->stencil.size() && shot->depth.size() == game.depth.size() && shot->stencil.size() == game.stencil.size(); ++t) {
+                    u32 planes = 0;
+                    if (c == 1) for (u32 i = 0; i < ColourCount; ++i) planes |= u32{std::memcmp(shot->colour[i].data() + t * 4, game.colour[i].data() + t * 4, 4) != 0} << i;
+                    planes |= u32{std::memcmp(shot->depth.data() + t * 4, game.depth.data() + t * 4, 4) != 0} << ColourCount | u32{shot->stencil[t] != game.stencil[t]} << (ColourCount + 1);
+                    if (planes != 0) texels << f.Number() << ' ' << (c == 1 ? "colour" : "depth") << ' ' << t % device.width << ' ' << t / device.width << ' ' << planes << '\n';
+                }
+                texels.flush();
+            }
+            if (probe && shot && probe_x < device.width && probe_y < device.height) {
+                const Shot& game = c == 1 ? g.after : g.before;
+                const std::size_t t = std::size_t{probe_y} * device.width + probe_x;
+                const auto word = [&](const std::vector<u8>& v) { u32 w = 0; std::memcpy(&w, v.data() + t * 4, 4); return w; };
+                std::printf("PROBE %s %s pass at %u,%u:", at.c_str(), c == 1 ? "colour" : "depth", probe_x, probe_y);
+                if (c == 1) for (u32 i = 0; i < ColourCount; ++i) std::printf(" %s %08x/%08x", TargetNames[i], word(shot->colour[i]), word(game.colour[i]));
+                std::printf(" depth %08x/%08x stencil %02x/%02x (the draws/the game)\n", word(shot->depth), word(game.depth), shot->stencil[t], game.stencil[t]);
+            }
         }
-        if (!g.pass[0] || !g.pass[1]) continue;
+        if (!g.pass[0] || !g.pass[1] || oracle_only) continue;
         // ours
         Ours o{readings[f.Number()], {}, {}, {}, {}};
         if (!g_totals.Check("ours: the readers find all they read in the capture", o.r.whole && o.r.missing.empty(), at + ": " + o.r.missing)) continue;

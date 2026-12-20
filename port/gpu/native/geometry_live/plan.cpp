@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "geometry_live/plan.h"
+#include "geometry_live/leading_scene.h"
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 
 namespace geometry::live {
 namespace {
@@ -59,10 +62,24 @@ std::vector<Planned::Material> MaterialsOf(const Pair& pair, const Scene& scene,
     return all;
 }
 } // namespace
+static void NameInputs(const Scene& scene, Planned& out) {
+    for (const bool images : {false, true}) for (const Drawn& d : out.ours) {
+        if (d.schedule == nullptr) continue;
+        for (const Use& u : d.schedule->uses) {
+            const bool image = u.stage == Stage::Pixel;
+            if (u.write || u.stage == Stage::DepthTarget || u.stage == Stage::ColorTarget || image != images || out.used.Place(u.resource) != ~0u) continue;
+            if (out.used.at.size() <= u.resource.index) out.used.at.resize(u.resource.index + 1, 0);
+            if (image) out.used.images.emplace_back(u.resource, scene.textures.at(u.resource));
+            else out.used.buffers.emplace_back(u.resource, scene.buffers.at(u.resource));
+            out.used.at[u.resource.index] = static_cast<u32>(out.used.buffers.size() + out.used.images.size());
+        }
+    }
+    for (const Drawn& d : out.ours) if (d.schedule != nullptr) for (const Use& u : d.schedule->uses) if (u.stage == Stage::Vertex) out.streams.insert(u.resource);
+}
 Catalogue Shelf::Numbers() const {
     return {[this](const ProgramName& p, bool instanced, bool coloured) { const auto it = numbers.find({p, instanced, coloured}); return it != numbers.end() ? it->second : NoProgram; }, edition};
 }
-std::string MakePlan(const Facts& f, Mirror& mirror, const Shelf& shelf, u32 width, u32 height, const std::vector<u64>* engine_order, u32 faults, Planned& out, PlanTimes* times) {
+std::string MakePlan(const Facts& f, Mirror& mirror, const Shelf& shelf, u32 width, u32 height, const std::vector<u64>* engine_order, u32 faults, Planned& out, PlanTimes* times, bool forward) {
     auto since = std::chrono::steady_clock::now();
     const auto spent = [&](std::atomic<u64> PlanTimes::* part) {
         const auto now = std::chrono::steady_clock::now();
@@ -80,7 +97,39 @@ std::string MakePlan(const Facts& f, Mirror& mirror, const Shelf& shelf, u32 wid
     Selection& selection = std::get<Selection>(selected);
     spent(&PlanTimes::select);
     auto planned = Plan(scene.frame, camera, selection, shelf.records, scene.targets);
-    if (!ok(planned)) return Text(std::get<Refusal>(planned));
+    if (!ok(planned)) {
+        const auto& bad = std::get<Refusal>(planned);
+        // TLG_GBUFFER_MISSES=1 diagnoses program lookup failures against the
+        // same publication. Never consult a later scene or substitute a shader.
+        static const bool trace = [] { const auto* p = std::getenv("TLG_GBUFFER_MISSES"); return p && *p == '1'; }();
+        if (trace && times && bad.code == code::NoProgramYet && scene.bodies.contains(bad.subject)) {
+            const auto id = scene.bodies.at(bad.subject);
+            Mirror fresh;
+            Planned rebuilt;
+            const auto reason = MakePlan(f, fresh, shelf, width, height, nullptr, 0, rebuilt, nullptr);
+            const auto* body = scene.frame.Get<BodyRec>(bad.subject);
+            const auto* mesh = body ? scene.frame.Get<ModelRec>(body->placed.mesh) : nullptr;
+            for (const auto& b : f.bodies) if (b.object.id == id && mesh) {
+                for (u32 i = 0; i < b.object.sections.size() && i < mesh->sections.size(); ++i) {
+                    if (bad.detail != "section " + std::to_string(i)) continue;
+                    const auto& s = b.object.sections[i];
+                    const auto& m = mesh->sections[i];
+                    const auto p = i < b.programs.size() ? b.programs[i] : SectionExtra{};
+                    const auto* surface = scene.frame.Get<SurfaceRec>(m.surface);
+                    const bool inst = b.object.group != 0;
+                    const auto names = shelf.Numbers();
+                    std::fprintf(stderr, "gb-miss frame=%llu body=%llx model=%llx primitive=%llx material=%llx section=%u layer=%u group=%d colour=%08x/%08x:%u/%u depth=%08x/%08x:%u/%u shelf=%llu path=%u flags=%x pose=%d set=%d sub=%u fresh=%s\n",
+                        (unsigned long long)f.frame, (unsigned long long)id, (unsigned long long)b.object.model,
+                        (unsigned long long)s.id, (unsigned long long)s.material, i, surface ? unsigned(LayerOf(*surface)) : ~0u, int(inst),
+                        p.colour.vertex, p.colour.pixel, m.colour, names.number(p.colour, inst, true),
+                        p.depth.vertex, p.depth.pixel, m.depth, names.number(p.depth, inst, false),
+                        (unsigned long long)shelf.edition, b.object.path, b.object.flags, int(b.previous_pose != 0),
+                        int(surface && surface->has_set), surface ? surface->sub : ~0u, reason.empty() ? "ok" : reason.c_str());
+                }
+            }
+        }
+        return Text(bad);
+    }
     Passes& passes = std::get<Passes>(planned);
     Wrong(passes, faults);
     spent(&PlanTimes::plan);
@@ -94,18 +143,45 @@ std::string MakePlan(const Facts& f, Mirror& mirror, const Shelf& shelf, u32 wid
     if (const std::string why = Finish(std::move(passes), scene.table, out.ours); !why.empty()) return why;
     spent(&PlanTimes::finish);
 
-    for (const bool images : {false, true}) for (const Drawn& d : out.ours) {
-        if (d.schedule == nullptr) continue;
-        for (const Use& u : d.schedule->uses) {
-            const bool image = u.stage == Stage::Pixel;
-            if (u.write || u.stage == Stage::DepthTarget || u.stage == Stage::ColorTarget || image != images || out.used.Place(u.resource) != ~0u) continue;
-            if (out.used.at.size() <= u.resource.index) out.used.at.resize(u.resource.index + 1, 0);
-            if (image) out.used.images.emplace_back(u.resource, scene.textures.at(u.resource));
-            else out.used.buffers.emplace_back(u.resource, scene.buffers.at(u.resource));
-            out.used.at[u.resource.index] = static_cast<u32>(out.used.buffers.size() + out.used.images.size());
+    NameInputs(scene,out);
+    if (forward) {
+        auto after=ForwardDepth(scene.frame,camera,selection,shelf.records,scene.targets);
+        if (!ok(after)) out.forward_refusal=Text(std::get<Refusal>(after));
+        else {
+            auto job=std::make_shared<Planned>();
+            job->targets=scene.targets;
+            job->stamp=scene.frame.Stamp();
+            job->generation=mirror.Generation();
+            auto& depth=std::get<Pass>(after);
+            for (const Packet& x:depth.packets) {
+                const auto& body=*scene.frame.Get<BodyRec>(x.instance);
+                const auto& mesh=*scene.frame.Get<ModelRec>(body.placed.mesh);
+                const Key surface=mesh.sections.at(x.section).surface;
+                job->sections.push_back({scene.bodies.at(x.instance),scene.surfaces.at(surface),
+                                         x.first_index,x.index_count,x.program,x.raster.cull});
+            }
+            if (!f.sorted_variants.empty()) {
+                if(f.leading) {
+                    auto first=std::make_shared<std::vector<forward_scene::Section>>();
+                    if(forward_scene::Build(f,scene,forward_scene::Leading(scene,selection),*first)) {
+                        for(auto& d:*first) {
+                            const auto& more=f.surfaces.at(d.material).more;
+                            for(u32 j=0;j<more.size();++j) if(more[j]) d.textures[10+j]=more[j];
+                        }
+                        out.leading_colour=std::move(first);
+                    }
+                }
+                auto sorted=std::make_shared<std::vector<forward_scene::Section>>();
+                if (forward_scene::Build(f,scene,depth,*sorted)) out.sorted_colour=std::move(sorted);
+            }
+            job->draws=static_cast<u32>(depth.packets.size());
+            out.forward_refusal=Finish(std::move(depth),scene.table,3,job->ours[0]);
+            if (out.forward_refusal.empty() && job->draws) {
+                NameInputs(scene,*job);
+                out.forward=std::move(job);
+            }
         }
     }
-    for (const Drawn& d : out.ours) if (d.schedule != nullptr) for (const Use& u : d.schedule->uses) if (u.stage == Stage::Vertex) out.streams.insert(u.resource);
     spent(&PlanTimes::names);
     if (engine_order == nullptr) return {};
     out.materials[0] = MaterialsOf(out.ours, scene, shelf);

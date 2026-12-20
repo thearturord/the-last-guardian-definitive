@@ -3,7 +3,7 @@
 // and every order of ours that comes from an image has to be one in RPS. RPS is not told about shared memory, parts of buffers and undeclared passes: the judge of plan.cpp covers those.
 #include <cstring>
 #include "rps/rps.h"
-#include "../plan_cases.h"
+#include "recorded.h"
 namespace {
 using namespace cases;
 Case g_case;
@@ -108,6 +108,7 @@ Theirs Plan(RpsDevice dev) {
 constexpr RpsAccessFlags Writes = RPS_ACCESS_UNORDERED_ACCESS_BIT | RPS_ACCESS_RENDER_TARGET_BIT | RPS_ACCESS_DEPTH_WRITE_BIT | RPS_ACCESS_COPY_DEST_BIT;
 } // namespace
 int main(int argc, char** argv) {
+    const char* capture=std::getenv("TLG_TEST_LIGHTING_DISPATCHES");
     const u32 n = argc > 1 ? static_cast<u32>(std::atoi(argv[1])) : 1000;
     RpsDeviceCreateInfo dc{};
     RpsNullRuntimeDeviceCreateInfo nc{};
@@ -116,7 +117,7 @@ int main(int argc, char** argv) {
     if (rpsNullRuntimeDeviceCreate(&nc, &dev) != RPS_OK) return std::puts("FAIL no RPS device"), 1;
     u64 frames = 0, refused = 0, changes = 0, missing = 0, ours = 0, unseen = 0, control = 0, around = 0, same_uav = 0;
     for (u32 seed = 0; seed <= n; ++seed) {
-        g_case = seed == 0 ? Cave(3) : Random(seed, {.plain = true}); // (three frames of the cave in a row: each starts from what the one before left)
+        g_case = seed == 0 ? (capture ? Recorded(capture) : Cave(3)) : Random(seed, {.plain = true}); // (three frames of the cave in a row: each starts from what the one before left)
         const auto made = PlanFrame(g_case.passes, g_case.table, {});
         const Theirs t = Plan(dev);
         if (!ok(made) || !t.ok || t.order.size() < g_case.passes.size()) { ++refused; std::printf("seed %u: %s, RPS %s (%zu of %zu passes)\n", seed, ok(made) ? "ours planned" : "ours refused", t.ok ? "planned" : "refused", t.order.size(), g_case.passes.size()); continue; }

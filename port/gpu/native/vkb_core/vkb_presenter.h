@@ -38,6 +38,7 @@ struct Frame {
     vk::Fence present_done{};
     vk::Semaphore ready_semaphore{};
     u64 ready_tick{};
+    bool from_conversion{}, conversion_sent{};
     u8 id{};
     /// the frame's pixel format and whether it holds the HDR10 signal (BT.2020, PQ): 10-bit while HDR is on, else the swapchain's SDR format
     vk::Format format{};
@@ -123,6 +124,12 @@ private:
     std::mutex free_mutex;
     std::condition_variable free_cv;
     Frame* last_submit_frame{};
+    struct Read {
+        u64 tick;
+        vk::ImageView view;
+        std::shared_ptr<const void> pin;
+    };
+    std::deque<Read> retired_reads;
     std::deque<u64> recent_frame_ticks;
     float expected_ratio{16.0f / 9.0f};
     s32 expected_frame_width{1920};

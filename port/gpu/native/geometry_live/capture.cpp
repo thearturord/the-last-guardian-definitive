@@ -2,6 +2,7 @@
 #include "native/shadps4/video_core/renderer_vulkan/vk_common.h"
 #include "geometry_live/capture.h"
 #include <algorithm>
+#include <cstdlib>
 #include <mutex>
 #include "native/native_draw.h"
 #include "native/native_guest.h"
@@ -28,6 +29,8 @@ struct Shot {
 std::mutex g_m;
 std::vector<std::unique_ptr<Shot>> g_culled, g_batched; ///< (g_m) the next frame's cull comes before this one's pass
 std::unique_ptr<Shot> g_drawing;                        ///< the render thread's
+struct HdrWatch { u64 view{}, target{}; u32 mode{}; };
+thread_local HdrWatch hdr;
 void GiveUp(std::unique_ptr<Shot> s, const std::string& why) {
     Recorder::Instance().GiveUp(s->frame, why);
     ShadowCapture::Release();
@@ -90,6 +93,7 @@ void NoteBatches(u64 view, u64 frame_view) {
     g_batched.push_back(std::move(s));
 }
 void BeforeDepth(u64 rd, u64 frame_view) {
+    hdr={};
     g_drawing = Take(g_batched, &Shot::frame_view, frame_view);
     Recorder::Instance().FrameLit(g_drawing != nullptr ? std::optional<u64>{g_drawing->frame->line["n"].get<u64>()} : std::nullopt);
     if (g_drawing == nullptr) return;
@@ -104,7 +108,91 @@ void BeforeColour(u64 rd, u64, u64 env_texture, bool velocity) {
     line["rd"] = rd, line["env_texture"] = env_texture, line["velocity"] = velocity, line["ctx"] = R<u64>(rd + 0x2d8);
     Open(g_drawing->colour);
 }
+void MaskStep(u64 view,u64 target,u64 depth,u32 slot,bool shade) {
+    Recorder::Instance().MaskStep(view,target,depth,slot,shade);
+}
 void MaskBoundary(u64 view, u64 attachment, bool before) { Recorder::Instance().MaskBoundary(view, attachment, before); }
+bool GroupsOn() { return Core::SceneCapture::GroupsOn(); }
+bool EffectsOn() { return Core::SceneCapture::EffectsOn(); }
+void Late(u64 view,const char* name,u64 object,u32 mode,Tap tap,bool list,bool planned) {
+    if(!Core::SceneCapture::GroupsOn()) return;
+    static thread_local std::unique_ptr<DrawSink> sink;
+    if(tap==Tap::Finish && sink) Core::SceneCapture::t_draws=nullptr;
+    u64 id{};
+    if(object) Guarded([&]{
+        if(list) object=R<u32>(object+0x80) ? R<u64>(object+0x50) : 0;
+        if(object) id=R<u64>(object+0x10);
+    });
+    auto& r=Recorder::Instance();
+    const bool paired=r.LateBoundary(view,name,id,mode);
+    if(std::string_view(name)=="ui28" && EffectsOn())
+        hdr=paired ? HdrWatch{view,0,mode} : HdrWatch{};
+    if(tap==Tap::Start && paired && !Core::SceneCapture::t_draws) {
+        sink=std::make_unique<DrawSink>();
+        Open(*sink);
+    } else if(tap==Tap::Finish) {
+        auto done=std::move(sink);
+        if(!paired || !done) return;
+        Core::SceneCapture::Wanted w;
+        for(auto [at,bytes]:done->buffers) w.buffers.push_back({at,bytes});
+        w.textures.assign(done->textures.begin(),done->textures.end());
+        auto ref=json::parse(SinkText(*done));
+        ref["unread"]=done->unread;
+        if (planned) ref["planned_smaa"]=true;
+        r.LateInputs(view,name,std::move(ref),std::move(w));
+    }
+}
+bool BeginHdr(u64 ctx) {
+    if(!hdr.view || hdr.target || Core::SceneCapture::t_draws)return false;
+    u64 source{},target{};
+    if(!Guarded([&]{
+        const auto rd=R<u64>(NativeGuest::Global(0x0689eed8));
+        if(!rd || R<u64>(rd+0x2d8)!=ctx || !R<u8>(rd+0x18a51) || R<u64>(rd+0x8930))return;
+        const auto ps=R<u64>(rd+0xff8),vs=R<u64>(rd+0x838);
+        if(!ps || !vs || R<u64>(ctx+0x4690)!=ps || R<u64>(ctx+0x4698)!=vs || !R<u32>(ctx+0x4484))return;
+        source=R<u64>(ctx+0x980);
+        target=R<u64>(ctx+0x4488);
+    }) || !source || !target)return false;
+    hdr.target=target;
+    Late(hdr.view,"hdrRead",source,hdr.mode);
+    Late(hdr.view,"hdrBefore",target,hdr.mode,Tap::Start);
+    return true;
+}
+void EndHdr() {
+    const auto done=hdr;
+    hdr={};
+    Late(done.view,"hdrAfter",done.target,done.mode,Tap::Finish);
+}
+void ForwardBoundary(u64 rd, u64 view, bool second, bool after) {
+    static const int enabled=[] {
+        const auto* p=std::getenv("TLG_SCENE_CAPTURE_FORWARD");
+        // 1 snapshots only, 2 sorted list bindings, 3 leading list bindings.
+        return p && (p[0]=='1' || p[0]=='2' || p[0]=='3') && !p[1] && Core::SceneCapture::WholeOn() ? p[0]-'0' : 0;
+    }();
+    if (!enabled) return;
+    static thread_local std::unique_ptr<DrawSink> sink;
+    const bool record = second ? enabled == 2 : enabled == 3;
+    if (record && after && sink) Core::SceneCapture::t_draws=nullptr;
+    auto ids=Targets(rd);
+    ids[6]=ids[7]; // six colours, then depth with stencil
+    const bool paired=Recorder::Instance().ForwardBoundary(view,
+        second ? (after ? "after760" : "before760") : (after ? "after700" : "before700"),
+        std::span<const u64>{ids.data(),7});
+    if (!record) return;
+    if (!after) {
+        if (paired && !Core::SceneCapture::t_draws) {
+            sink=std::make_unique<DrawSink>();
+            Open(*sink);
+        }
+    } else if (auto done=std::move(sink); paired && done) {
+        Core::SceneCapture::Wanted w;
+        for (const auto& [address,bytes]:done->buffers) w.buffers.push_back({address,bytes});
+        w.textures.assign(done->textures.begin(),done->textures.end());
+        auto ref=json::parse(SinkText(*done));
+        ref["unread"]=done->unread;
+        Recorder::Instance().ForwardInputs(view,second,std::move(ref),std::move(w));
+    }
+}
 void After(u64 rd, u64) {
     Core::SceneCapture::t_draws = nullptr;
     if (g_drawing == nullptr) return;

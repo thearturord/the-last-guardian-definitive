@@ -7,6 +7,8 @@
 #include "native/native_timeline.h"
 #include "native/native_framewalk.h"
 #include "native/native_vkb_stream.h"
+#include "native/shadow_live/depth_choice.h"
+#include "native/frame_passes/depth_stage.h"
 #include "native/native_vkb_aa.h"
 #include "native/vkb_core/vkb_reflex.h"
 #include "native/native_test_delay.h"
@@ -42,6 +44,8 @@
 #include "native/native_query_trace.h"
 #include "native/native_g0_census.h"
 #include "native/native_coord_trace.h"
+#include "native/native_m5_inputs.h"
+#include "native/render_core/submission.h"
 #include "native/native_gpu_costs.h"
 #include "render_core/hazards.h"
 #include "render_core/release.h"
@@ -584,7 +588,13 @@ struct Rec {
     vk::CommandPool pool{};
     vk::CommandBuffer current{};
     bool current_has_work = false;
-    std::deque<std::pair<u64, vk::CommandBuffer>> in_flight;
+    struct Submitted {
+        u64 value;
+        vk::CommandBuffer cmd;
+        std::vector<std::shared_ptr<const void>> keep{};
+    };
+    std::vector<std::shared_ptr<const void>> keep;
+    std::deque<Submitted> in_flight;
     vk::CommandBuffer stage_cmd{}; ///< the copies for `current`, submitted in front of it
     std::unordered_map<StageKey, u64, StageKeyHash> stage_map; ///< this submission's copies
     /// issue 111 (TLG_VKB_STAGE_MERGE): this submission's copies as regions that do not overlap: (buffer handle, start in it) -> (end, offset in the ring)
@@ -958,8 +968,8 @@ void MarkWork(vk::CommandBuffer cmd, Work work) {
 
 void Collect() {
     const u64 done = SafeCompleted(); // (C5b: a routed unit's command buffers and staging live until its compute work is done)
-    while (!t_rec->in_flight.empty() && t_rec->in_flight.front().first <= done) {
-        instance->GetDevice().freeCommandBuffers(t_rec->pool, t_rec->in_flight.front().second);
+    while (!t_rec->in_flight.empty() && t_rec->in_flight.front().value <= done) {
+        instance->GetDevice().freeCommandBuffers(t_rec->pool, t_rec->in_flight.front().cmd);
         t_rec->in_flight.pop_front();
     }
 }
@@ -2646,7 +2656,7 @@ u64 SubmitLocked(bool partial) {
             item.cmds[i] = cmd_infos[i].commandBuffer;
         }
         if (t_rec->current) {
-            t_rec->in_flight.emplace_back(value, t_rec->current); // (freed once the value is done: not before the owner submitted it)
+            t_rec->in_flight.emplace_back(value, t_rec->current, std::exchange(t_rec->keep, {})); // (freed once the value is done: not before the owner submitted it)
         }
         {
             std::scoped_lock ring_lock{ring_mutex};
@@ -2683,7 +2693,7 @@ u64 SubmitLocked(bool partial) {
     TraceSubmitted(value);
     Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::QueueSubmit, 0, value);
     if (t_rec->current) {
-        t_rec->in_flight.emplace_back(value, t_rec->current);
+        t_rec->in_flight.emplace_back(value, t_rec->current, std::exchange(t_rec->keep, {}));
     }
     {
         std::scoped_lock ring_lock{ring_mutex};
@@ -2771,6 +2781,9 @@ u64 RecordingValueOrTicket() {
 }
 u64 ResolveValue(u64 value) {
     return ResolveTicket(value);
+}
+void KeepForCommand(std::shared_ptr<const void> owner) {
+    if (owner) t_rec->keep.push_back(std::move(owner));
 }
 void WhenValue(std::function<void(u64)> then) {
     if (t_rec->value == 0 && t_rec->ticket != 0) {
@@ -3466,7 +3479,7 @@ void PrerecSubmit(Lane& l, PrerecSegment* seg, u64 value) {
     c_prerec_submit_wait_us.fetch_add((RecNs() - w0) / 1000, std::memory_order_relaxed);
     Rec& home = seg->rec.pool_compute ? l.compute_home : l.home; // (C5b: a command buffer goes back to the pool it came from)
     for (auto& f : seg->rec.in_flight) {
-        home.in_flight.push_back(f);
+        home.in_flight.push_back(std::move(f));
     }
     seg->rec.in_flight.clear();
     if (l.compute_home.pool && !l.compute_home.in_flight.empty()) {
@@ -3493,7 +3506,7 @@ void PrerecSubmitPart(Lane& l, PrerecSegment* seg, u64 value) {
     t_rec->chunk_weight = 0;
     t_rec->chunk_held_noted = false;
     for (auto& f : seg->rec.in_flight) {
-        l.home.in_flight.push_back(f);
+        l.home.in_flight.push_back(std::move(f));
     }
     seg->rec.in_flight.clear();
     t_rec = &l.home;
@@ -3756,6 +3769,80 @@ std::vector<std::unique_ptr<Job>> Pump() {
     }
 }
 /// At the game's submit of `queue`: its held work (and a compute queue's work held over a graphics submit, at the next one) is submitted; what can go, in order
+// TLG_M5_SCHEDULE=check compares against Pump without changing a release.
+// =1 chooses the ready set and owns physical packet boundaries. Imported
+// mutable inputs still require publication at their existing queue submit.
+enum class Scheduling : u8 { Legacy, Check, Native };
+Scheduling ScheduleMode() {
+    static const auto mode=[] {
+        const auto* v=std::getenv("TLG_M5_SCHEDULE");
+        if (v && std::string_view(v)=="check") return Scheduling::Check;
+        if (v && std::string_view(v)=="1") return Scheduling::Native;
+        return Scheduling::Legacy;
+    }();
+    return mode;
+}
+std::atomic<u64> plans{}, selected{}, compared{}, differences{}, fallback{}, packets{};
+std::vector<std::unique_ptr<Job>> Scheduled(bool emergency) {
+    using Plan=render::SubmissionPlan;
+    using R=Plan::Result;
+    const auto mode=ScheduleMode();
+    if (mode==Scheduling::Legacy || held.empty()) return Pump();
+    if (emergency || c_released_early.load() || differences.load()) {
+        ++fallback;
+        return Pump();
+    }
+    Plan plan;
+    std::vector<R> actions;
+    actions.reserve(held.size());
+    for (const Held& h : held) {
+        const Job& j=*h.job;
+        const auto r=plan.Add(j.queue,Plan::Kind(j.mark),j.mark ? LabelOf(j) : 0,h.seq!=0);
+        if (r==R::Invalid) {
+            ++fallback;
+            return Pump();
+        }
+        actions.push_back(r);
+    }
+    ++plans;
+    if (mode==Scheduling::Check) {
+        std::vector<Job*> send, keep;
+        for (size_t i=0;i<actions.size();++i) {
+            if (actions[i]==R::Send) send.push_back(held[i].job.get());
+            else if (actions[i]!=R::Consume) keep.push_back(held[i].job.get());
+        }
+        auto legacy=Pump();
+        ++compared;
+        if (!std::equal(send.begin(),send.end(),legacy.begin(),legacy.end(),
+                       [](Job* a,const auto& b){return a==b.get();}) ||
+            !std::equal(keep.begin(),keep.end(),held.begin(),held.end(),
+                       [](Job* a,const Held& b){return a==b.job.get();})) ++differences;
+        return legacy;
+    }
+    std::deque<Held> keep;
+    std::vector<std::unique_ptr<Job>> out;
+    for (size_t i=0;i<actions.size();++i) {
+        auto& h=held[i];
+        auto& j=*h.job;
+        const auto r=actions[i];
+        if (r==R::Blocked) ++c_wait_blocks;
+        if (r==R::Blocked || r==R::Defer) {
+            keep.push_back(std::move(h));
+            continue;
+        }
+        Forget(j);
+        if (r==R::Send) {
+            CoordTrace::Ev(CoordTrace::Release,j.coord_id);
+            out.push_back(std::move(h.job));
+        } else if (j.mark==MarkWait && held_signals.contains(LabelOf(j))) {
+            ++c_wait_before_signal;
+        }
+    }
+    selected.fetch_add(out.size(),std::memory_order_relaxed);
+    c_released.fetch_add(out.size(),std::memory_order_relaxed);
+    held.swap(keep);
+    return out;
+}
 std::vector<std::unique_ptr<Job>> TakeReleased(u32 queue) {
     if (queue > 64) {
         c_submit_no_queue.fetch_add(1, std::memory_order_relaxed); // a cut that is no game submit releases nothing
@@ -3766,11 +3853,13 @@ std::vector<std::unique_ptr<Job>> TakeReleased(u32 queue) {
         ++graphics_cuts;
     }
     snapshot.seq = ++submit_seq[queue];
+    CoordTrace::Ev(CoordTrace::Decision,0,queue,snapshot.seq,static_cast<u8>(ScheduleMode()));
     snapshot.oldest_waiting.fill(~0ull);
     if (held.empty()) {
         graphics_waiting.store(false, std::memory_order_release);
         return {};
     }
+    bool emergency=false;
     u64 left = 0;
     for (Held& h : held) {
         if (h.seq != 0) {
@@ -3778,6 +3867,7 @@ std::vector<std::unique_ptr<Job>> TakeReleased(u32 queue) {
         }
         if (h.job->queue == queue) {
             h.seq = snapshot.seq;
+            CoordTrace::Ev(CoordTrace::Grant,h.job->coord_id,queue,h.seq);
             // Pump may also release older jobs from other queues. Carry the
             // authorizing unit on the token, independent of the eventual pump.
             if (h.job->token && Core::QueryTrace::CurrentSubmit()) {
@@ -3791,13 +3881,15 @@ std::vector<std::unique_ptr<Job>> TakeReleased(u32 queue) {
         } else if (graphics && graphics_cuts - h.graphics_cut >= 2) {
             h.seq = ++submit_seq[h.job->queue]; // as if its queue had submitted
             c_released_early.fetch_add(1, std::memory_order_relaxed);
+            emergency=true;
+            CoordTrace::Ev(CoordTrace::Grant,h.job->coord_id,h.job->queue,h.seq,1);
             WarnEarly("a compute queue's work held over a graphics submit");
         } else {
             ++left;
         }
     }
     (graphics ? c_held_at_graphics_cut : c_held_at_compute_cut).fetch_add(left, std::memory_order_relaxed);
-    std::vector<std::unique_ptr<Job>> out = Pump();
+    std::vector<std::unique_ptr<Job>> out = Scheduled(emergency);
     for (const Held& h : held) {
         if (h.seq != 0) {
             snapshot.oldest_waiting[h.job->queue] = std::min(snapshot.oldest_waiting[h.job->queue], h.seq);
@@ -3811,6 +3903,11 @@ template <class Emit>
 bool Hold(std::unique_ptr<Job>& job, Emit&& emit) {
     if (!Holds(*job)) {
         return false;
+    }
+    if (job->work == Work::Dispatch && CoordTrace::Inputs::Watching(job->coord_id)) {
+        CoordTrace::Inputs inputs{job->coord_id};
+        const bool known = job->Publish(inputs);
+        inputs.Finish(0, known && job->copies_first.empty());
     }
     if (!job->transitions.empty()) {
         auto t = std::make_unique<TransitionJob>();
@@ -3855,6 +3952,12 @@ bool Hold(std::unique_ptr<Job>& job, Emit&& emit) {
         if (!held_signals.contains(LabelOf(*job))) {
             job.reset(); // no signal of the label is held: met at once
             return true;
+        }
+        if (CoordTrace::Armed()) {
+            for (const auto& earlier : held) {
+                if (earlier.job->mark==MarkSignal && LabelOf(*earlier.job)==LabelOf(*job))
+                    CoordTrace::Ev(CoordTrace::Needs,job->coord_id,earlier.job->coord_id);
+            }
         }
         c_waits_held.fetch_add(1, std::memory_order_relaxed);
     } else {
@@ -4338,9 +4441,19 @@ void AddToSubmission(std::unique_ptr<Job> job) {
         }
     }
     Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Add, job->coord_id, open_value);
+    const auto tag=job->native;
+    const auto id=job->coord_id;
+    const bool packet=tag && ScheduleMode()==Scheduling::Native && !c_released_early.load() &&
+        !differences.load() && ReleaseAtSubmitOn() && render::SubmissionPlan::EndPacket(
+            tag,counts && job->queue==GraphicsQueue && !job->query && !job->no_prerecord,
+            open_query || resume_query,open_lane,open_task!=nullptr);
     batch.push_back({job.release(), open_value});
     c_r4a_jobs.fetch_add(1, std::memory_order_relaxed);
-    if (const u32 split = SplitJobs(); counts && split != 0 && (open_jobs += weight) >= split && !open_query && !open_lane) {
+    if (packet) {
+        const u64 stamp=CloseSubmission();
+        CoordTrace::Ev(CoordTrace::Packet,id,stamp,tag);
+        ++packets;
+    } else if (const u32 split = SplitJobs(); counts && split != 0 && (open_jobs += weight) >= split && !open_query && !open_lane) {
         (void)CloseSubmission();
         c_splits.fetch_add(1, std::memory_order_relaxed);
         c_held_at_split.fetch_add(held.size(), std::memory_order_relaxed); // issue 74: held work stays out of a split
@@ -5005,6 +5118,76 @@ bool Staging() {
 u32 StagedJobs() {
     return static_cast<u32>(t_stage.jobs.size());
 }
+bool StagedCommand(Work expected, u32 queue) {
+    if (!t_stage.active || t_stage.split || queue > 64) return false;
+    if (expected != Work::Dispatch && (expected != Work::Draw || queue != GraphicsQueue)) return false;
+    bool found = false;
+    for (const auto& job : t_stage.jobs) {
+        if (job->mark != 0 || job->splice) return false;
+        if (job->work == Work::Upload || job->work == Work::UploadInitial || job->work == Work::UploadCpuWritten ||
+            job->work == Work::Copy || job->work == Work::CopyBuffer) continue;
+        if (found || job->work != expected || job->weight != 1 || job->queue != queue || !job->locked) return false;
+        found = true;
+    }
+    return found;
+}
+// Keep the fallback commands, including the original release cuts and
+// their individual ring pin transfers. An undeclared job is a boundary.
+namespace {
+struct DepthPart final : Job {
+    std::shared_ptr<DepthChoice> choice;
+    std::unique_ptr<Job> game;
+    bool first;
+    DepthPart(std::shared_ptr<DepthChoice> pick, std::unique_ptr<Job> old, bool starts)
+        : choice(std::move(pick)), game(std::move(old)), first(starts) {
+        queue=game->queue;
+        work=game->work;
+        weight=game->weight;
+        transitions=std::move(game->transitions);
+        ring_pins.mask=std::exchange(game->ring_pins.mask,0);
+        ring_pins.guest=std::exchange(game->ring_pins.guest,0);
+        coord_id=game->coord_id;
+        coord_frame=game->coord_frame;
+        coord_index=game->coord_index;
+        g0_class=game->g0_class;
+        census_tag=game->census_tag;
+        census_program=game->census_program;
+        no_prerecord=true;
+    }
+    u8 PassKind() const override { return 0; }
+    u16 PassShape() const override { return 1; }
+    bool Publish(UseSink&) const override { return false; }
+    void Prepare() override {
+        if(first)choice->accepted.store(choice->Resolve(),std::memory_order_release);
+        if(!choice->accepted.load(std::memory_order_acquire))game->Prepare();
+    }
+    void Run(vk::CommandBuffer cb) override {
+        if(!choice->accepted.load(std::memory_order_acquire))game->Run(cb);
+        else if(first)choice->Record(cb);
+    }
+};
+}
+const char* StageDepthChoice(vk::ImageView target,const std::shared_ptr<DepthChoice>& choice) {
+    if(!target || !choice || !t_stage.active || t_stage.split)return "incomplete depth stage";
+    frame_passes::DepthStage stage;
+    for(const auto& j:t_stage.jobs) {
+        const bool sideEffect=j->mark || j->query || j->splice || j->token || j->native ||
+            j->producer_authorized || j->c8_guard || !j->locked || !j->copies_first.empty();
+        const bool upload=j->work==Work::Upload || j->work==Work::UploadInitial ||
+            j->work==Work::UploadCpuWritten || j->work==Work::CopyBuffer;
+        const bool draw=j->work==Work::Draw;
+        if(const auto why=stage.Add(sideEffect,upload,draw,j->queue==GraphicsQueue,
+                                    !j->transitions.empty(),draw && Graphics::MatchesDepth(*j,target)))return why;
+    }
+    if(!stage.draws)return "no fallback draws";
+    bool first=true;
+    for(auto& j:t_stage.jobs)if(j->work==Work::Draw) {
+        j=std::make_unique<DepthPart>(choice,std::move(j),first);
+        first=false;
+    }
+    return nullptr;
+}
+
 StageResult StageCommit() {
     StageResult r{};
     if (!t_stage.active) {
@@ -5150,6 +5333,7 @@ void SubmitQueue(u32 queue, std::function<void(u64)> done) {
                 ++it;
                 continue;
             }
+            CoordTrace::Ev(CoordTrace::Callback,0,it->queue,it->seq,value);
             ready.push_back(std::move(it->done));
             it = pending_dones.erase(it);
         }
@@ -5314,6 +5498,9 @@ bool RingSectionFree(u32 s) {
     return false;
 }
 Slice HostRing(u64 size, u64 alignment) {
+    return HostRingFor(RingOwner(), size, alignment);
+}
+Slice HostRingFor(RingPins& owner, u64 size, u64 alignment) {
     std::unique_lock lock{ring_mutex};
     alignment = std::max<u64>(alignment, 16);
     const auto t0 = std::chrono::steady_clock::now();
@@ -5379,7 +5566,6 @@ Slice HostRing(u64 size, u64 alignment) {
     }
     ring_head = at + size;
     c_ring_bytes.fetch_add(size, std::memory_order_relaxed);
-    RingPins& owner = RingOwner();
     for (u32 sec = first; sec <= last; ++sec) {
         PinSection(owner, sec);
     }
@@ -6340,6 +6526,8 @@ nlohmann::json ReleaseReport() {
             {"held_jobs_left_at_graphics_submits", c_held_at_graphics_cut.load()},
             {"held_jobs_left_at_splits", c_held_at_split.load()},
             {"released_early", c_released_early.load()},
+            {"m5", {{"mode", static_cast<u8>(ScheduleMode())}, {"plans",plans.load()}, {"selected",selected.load()},
+                    {"compared",compared.load()}, {"differences",differences.load()}, {"fallback",fallback.load()}, {"packets",packets.load()}}},
             {"cross_queue", {{"what", "the game's GPU waits between its queues (a queue's work behind a wait for a held signal stays held)"},
                              {"signals_held", c_signals_held.load()},
                              {"waits_held", c_waits_held.load()},
@@ -7109,7 +7297,12 @@ std::vector<Use> UsesOf(const Check& c, Step step) {
             switch (step) {
             case Step::Save: target(c.meta.poison && t.poison_count != 0), buffer(p, 3, true), buffer(p, 2, true); break;
             case Step::Reference: target(true), buffer(p, 0, true), buffer(p, 3, false); break;
-            case Step::Finish: target(c.meta.poison), buffer(p, 1, true), buffer(p, 3, false); break;
+            case Step::Finish:
+                target(c.meta.poison || c.meta.keep_reference);
+                buffer(p, 1, true);
+                buffer(p, 3, false);
+                if (c.meta.keep_reference && !c.meta.poison) buffer(p, 0, false);
+                break;
             case Step::Abort: target(true), buffer(p, 0, false), buffer(p, 3, false); break;
             }
             continue;
@@ -7146,6 +7339,7 @@ std::vector<Use> UsesOf(const Check& c, Step step) {
             uses.push_back(ImageUse(t.image, true));
             for (u32 i = 0; i < t.plane_count; ++i) {
                 buffer(t.planes[i], 0, false);
+                if (c.meta.verify_restored) buffer(t.planes[i], 1, true);
             }
             break;
         }
@@ -7246,9 +7440,10 @@ void RecordStep(vk::CommandBuffer cmd, Check& c, Step step) {
                 Hazard(cmd, {BufferUse(t.buf, t.buf_offset, p.bytes, false), BufferUse(buffer, region(1), p.bytes, true)});
                 copy(t.buf, t.buf_offset, buffer, region(1));
                 bytes += p.bytes;
-                if (c.meta.poison) { // C8f: the true pre-state back (the caller runs the pass again from it)
-                    Hazard(cmd, {BufferUse(buffer, region(3), p.bytes, false), BufferUse(t.buf, t.buf_offset, p.bytes, true)});
-                    copy(buffer, region(3), t.buf, t.buf_offset);
+                if (c.meta.poison || c.meta.keep_reference) {
+                    const auto saved = region(c.meta.poison ? 3 : 0); // pre-poison or reference result
+                    Hazard(cmd, {BufferUse(buffer, saved, p.bytes, false), BufferUse(t.buf, t.buf_offset, p.bytes, true)});
+                    copy(buffer, saved, t.buf, t.buf_offset);
                     bytes += p.bytes;
                 }
                 break;
@@ -7346,11 +7541,20 @@ void RecordStep(vk::CommandBuffer cmd, Check& c, Step step) {
                 cmd.copyBufferToImage(buffer, t.image, vk::ImageLayout::eGeneral, PlaneCopy(t, t.planes[k], 0));
             }
             bytes += target_bytes;
+            if (c.meta.verify_restored) {
+                std::array<Use, 3> read{ImageUse(t.image,false)};
+                for (u32 k=0;k<t.plane_count;++k)
+                    read[k+1]=BufferUse(buffer,c.half+t.planes[k].offset,t.planes[k].bytes,true);
+                Hazard(cmd,std::span<const Use>{read.data(),1u+t.plane_count});
+                for (u32 k=0;k<t.plane_count;++k)
+                    cmd.copyImageToBuffer(t.image,vk::ImageLayout::eGeneral,buffer,PlaneCopy(t,t.planes[k],c.half));
+                bytes+=target_bytes;
+            }
             break;
         }
         }
     }
-    if (step == Step::Save || step == Step::Reference || step == Step::Finish) {
+    if (step == Step::Save || step == Step::Reference || step == Step::Finish || c.meta.verify_restored) {
         HostBarrier(cmd);
     }
     s.bytes_copied.fetch_add(bytes, std::memory_order_relaxed);
@@ -7662,6 +7866,18 @@ void CompareLoop() {
         }
         Wait(c->value);
         if (c->aborted) {
+            if (c->meta.verify_restored && c->meta.tolerant && c->value) {
+                vmaInvalidateAllocation(instance->GetAllocator(),c->allocation,0,VK_WHOLE_SIZE);
+                const auto* base=static_cast<const u8*>(c->mapped);
+                for (const Saved& t:c->targets) if (!t.is_buffer) for (u32 k=0;k<t.plane_count;++k) {
+                    const auto& p=t.planes[k];
+                    const auto* r=base+p.offset;
+                    c->meta.tolerant(PlaneView{.meta=&c->meta,.view_id=t.view_id,.format=static_cast<u32>(t.format),
+                        .stencil=p.aspect==vk::ImageAspectFlagBits::eStencil,.width=t.width,.height=t.height,
+                        .layers=t.layers,.texel=p.texel,.ref=r,.native=r+c->half,.before=r+2*c->half,
+                        .exact_equal=std::memcmp(r,r+c->half,p.bytes)==0});
+                }
+            }
             std::scoped_lock lock{s.mutex};
             ++s.dropped[c->why != nullptr ? c->why : "aborted"];
         } else {
@@ -7932,7 +8148,26 @@ Check* Begin(std::span<const Target> targets, const Meta& meta, const char*& why
                                  .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     instance->ShareBuffer(bci);
     std::unique_lock lock{s.mutex};
-    if (s.in_flight >= PendingMax) {
+    // Two additional standalone omission images for the distinct 48/1527
+    // draws or the worker omissions from two simultaneous light views.
+    // PoolMax and the byte budget still guard every allocation below.
+    static const bool worker_omissions = [] {
+        const char* mode = std::getenv("TLG_SHADOW_PACKED_PROBE");
+        return mode && (std::strcmp(mode, "unlearned") == 0 || std::strcmp(mode, "versions") == 0);
+    }();
+    const bool section = c->meta.control && (c->meta.view==0x6f003u || c->meta.view==0x6f004u ||
+        (worker_omissions && (c->meta.view==0x6f001u || c->meta.view==0x6f002u)));
+    // Bound first-use comparisons separately. PoolMax and the byte limit
+    // still apply to every image, including concurrent light views.
+    const bool serial = meta.verify_restored && meta.keep_reference &&
+                        (meta.view==0x6d000u || meta.view==0x6d001u);
+    const bool materials = meta.control && meta.keep_reference &&
+                           (meta.view==0x6e000u || meta.view==0x6e001u);
+    // Two lights can each contribute an ordinary and a material check
+    // while prior copies retire. Leave four more slots for startup.
+    const u32 limit = serial ? (meta.tag ? PoolMax : 12u) :
+                      materials ? 10u : PendingMax + (section ? 2u : 0u);
+    if (s.in_flight >= limit) {
         lock.unlock();
         return skip("checks_in_flight");
     }
@@ -8284,8 +8519,10 @@ struct SnapJob final : Job {
         }
     }
 };
-void PutSnapJob(std::unique_ptr<SnapJob> job, u32 queue) {
-    const Core::Vkb::QueueScope scope{queue}; // issue 74: the pass's queue
+// Job::queue is captured at construction. Each caller must already be
+// in the requested queue scope when it creates the job, even for a
+// standalone take on the scene thread. TagQueue keeps that original tag.
+void PutSnapJob(std::unique_ptr<SnapJob> job) {
     job->work = Work::Other;
     static const bool prerec = [] { const char* e = std::getenv("TLG_C8_SNAP_PRERECORD"); return e != nullptr && e[0] == '1'; }();
     job->no_prerecord = !(prerec && job->take); // main r3m1 diagnosis: a take prerecordable like the outcheck's Save / Reference copies
@@ -8313,6 +8550,7 @@ u64 SnapshotTake(u64 view_id, bool depth, u32 queue, const char*& why) {
         LOG_WARNING(Render_Vulkan, "c8diag snapshot take view {:#x} image {:#x} layer {} layers {} {}x{} fmt {} queue {}", t.view_id,
                  reinterpret_cast<u64>(static_cast<VkImage>(t.image)), t.layer, t.layers, t.width, t.height, vk::to_string(t.format), queue);
     }
+    const Core::Vkb::QueueScope scope{queue};
     auto job = std::make_unique<SnapJob>();
     u64 handle = 0;
     {
@@ -8335,7 +8573,7 @@ u64 SnapshotTake(u64 view_id, bool depth, u32 queue, const char*& why) {
         NoteHighWater(s);
     }
     job->handle = handle, job->take = true;
-    PutSnapJob(std::move(job), queue);
+    PutSnapJob(std::move(job));
     c_snap_taken.fetch_add(1, std::memory_order_relaxed);
     return handle;
 }
@@ -8382,6 +8620,7 @@ bool SnapshotTakeInto(u64 handle, u64 view_id, bool depth, u32 queue, const char
         c_snap_refused.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
+    const Core::Vkb::QueueScope scope{queue};
     auto job = std::make_unique<SnapJob>();
     {
         std::scoped_lock lock{s.mutex};
@@ -8408,7 +8647,7 @@ bool SnapshotTakeInto(u64 handle, u64 view_id, bool depth, u32 queue, const char
         job->src = t, job->dst = e, job->fresh = it->second.fresh;
     }
     job->handle = handle, job->take = true;
-    PutSnapJob(std::move(job), queue);
+    PutSnapJob(std::move(job));
     c_snap_taken.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -8429,9 +8668,9 @@ bool ImageClearDepth(u64 view_id, float depth, u32 queue, const char*& why) {
         c_snap_refused.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
+    const Core::Vkb::QueueScope scope{queue};
     auto job = std::make_unique<ClearJob>();
     job->t = t, job->depth = depth;
-    const Core::Vkb::QueueScope scope{queue};
     job->work = Work::Other;
     Enqueue(std::move(job));
     c_snap_cleared.fetch_add(1, std::memory_order_relaxed);
@@ -8447,6 +8686,7 @@ bool SnapshotPutRect(u64 handle, u64 view_id, bool depth, s32 dx, s32 dy, u32 rx
         c_snap_refused.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
+    const Core::Vkb::QueueScope scope{queue};
     auto job = std::make_unique<SnapJob>();
     {
         std::scoped_lock lock{s.mutex};
@@ -8467,7 +8707,7 @@ bool SnapshotPutRect(u64 handle, u64 view_id, bool depth, s32 dx, s32 dy, u32 rx
     }
     job->handle = handle, job->take = false, job->dx = dx, job->dy = dy;
     job->rx = rx, job->ry = ry, job->rw = rh != 0 ? rw : 0, job->rh = rh;
-    PutSnapJob(std::move(job), queue);
+    PutSnapJob(std::move(job));
     c_snap_put.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -8517,6 +8757,7 @@ bool ImageFillDepthRect(u64 view_id, float depth, u32 rx, u32 ry, u32 rw, u32 rh
     }
     const bool d16 = t.format == vk::Format::eD16Unorm;
     const u64 texel = d16 ? 2 : 4, bytes = u64{rw} * rh * t.layers * texel;
+    const Core::Vkb::QueueScope scope{queue};
     auto job = std::make_unique<FillJob>();
     {
         std::scoped_lock lock{s.mutex};
@@ -8555,7 +8796,6 @@ bool ImageFillDepthRect(u64 view_id, float depth, u32 rx, u32 ry, u32 rw, u32 rh
         fill_buffers.push_back(f);
         job->t = t, job->buffer = f.buffer, job->rx = rx, job->ry = ry, job->rw = rw, job->rh = rh;
     }
-    const Core::Vkb::QueueScope scope{queue};
     job->work = Work::Other;
     job->no_prerecord = true;
     Enqueue(std::move(job));
@@ -8632,6 +8872,7 @@ u64 ProbeTexelImpl(u64 view_id, u32 fx, u32 fy, bool absolute, u32 queue, const 
         c_probe_refused.fetch_add(1, std::memory_order_relaxed);
         return 0;
     }
+    const Core::Vkb::QueueScope scope{queue};
     auto job = std::make_unique<ProbeJob>();
     {
         std::scoped_lock lock{s.mutex};
@@ -8658,7 +8899,6 @@ u64 ProbeTexelImpl(u64 view_id, u32 fx, u32 fy, bool absolute, u32 queue, const 
         job->t = t, job->x = std::min(x, t.width - 1), job->y = std::min(y, t.height - 1), job->slot = slot, job->handle = handle;
     }
     const u64 handle = job->handle;
-    const Core::Vkb::QueueScope scope{queue};
     job->work = Work::Other;
     job->no_prerecord = true;
     Enqueue(std::move(job));
@@ -8746,6 +8986,7 @@ u64 SnapshotDiffRect(u64 a, u64 b, u32 rx, u32 ry, u32 rw, u32 rh, u32 queue, co
         why = "stream_not_ready";
         return 0;
     }
+    const Core::Vkb::QueueScope scope{queue};
     auto job = std::make_unique<DiffJob>();
     {
         std::scoped_lock lock{s.mutex};
@@ -8788,7 +9029,6 @@ u64 SnapshotDiffRect(u64 a, u64 b, u32 rx, u32 ry, u32 rw, u32 rh, u32 queue, co
         diffs.emplace(job->id, e);
     }
     const u64 id = job->id;
-    const Core::Vkb::QueueScope scope{queue};
     job->work = Work::Other;
     job->no_prerecord = true;
     Enqueue(std::move(job));

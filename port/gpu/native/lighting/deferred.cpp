@@ -52,6 +52,11 @@ Result<Deferred> Plan(const Facts& f, Reach reach) {
     if (f.second_list != 0) return no("a second list of lights");
     if ((f.options & 1) == 0 || !f.volumes) return no("a level without baked light");
     if (f.width == 0 || f.height == 0) return Refusal{Code::NoTarget, {}, "no scene colour"};
+    // These are the only two published constant layouts verified for this path.
+    // Refuse a truncated block before planning any writes to scene colour.
+    if (f.buffers[static_cast<std::size_t>(Buffer::ViewConstants)].bytes != 688 ||
+        f.buffers[static_cast<std::size_t>(Buffer::LightConstants)].bytes != 192)
+        return Refusal{Code::RangeOutOfLease, {}, "unsupported lighting constant layout"};
     std::optional<Refusal> lacks;
     const auto whole = [&](const Program* p) {
         if (p == nullptr) { lacks = no("a lighting program nobody has compared yet"); return false; }
@@ -59,9 +64,25 @@ Result<Deferred> Plan(const Facts& f, Reach reach) {
         for (const Buffer b : p->buffers) if (b != Buffer::TileConstants && (f.buffers[static_cast<std::size_t>(b)].address == 0 || f.buffers[static_cast<std::size_t>(b)].bytes == 0)) { lacks = Refusal{Code::MissingProducer, {}, std::string{p->name} + " has no " + NameOf(b)}; return false; }
         return true;
     };
+    // Importing the lists still requires the exact consumer ABI. A known
+    // shader at the wrong index can clear storage instead of reading it.
+    if (f.programs[2]!=0xc7bc26c4 || f.programs[3]!=0xf3d1253d || f.programs[9]!=0x775d0654)
+        return no("unverified deferred program order");
+    const auto bytes = [&](Buffer b) { return f.buffers[static_cast<std::size_t>(b)].bytes; };
+    if (bytes(Buffer::Lights)!=94208 || bytes(Buffer::Spots)!=32768 ||
+        bytes(Buffer::Table)!=16384 || bytes(Buffer::Probes)!=16384 ||
+        (reach==Reach::Tiles && bytes(Buffer::MoreProbes)!=16384))
+        return Refusal{Code::RangeOutOfLease, {}, "unsupported lighting table layout"};
+    const u64 n = u64{f.tiles[0]} * f.tiles[1];
+    if (n == 0 || f.width>~u32{}-31 || f.height>~u32{}-31 ||
+        f.tiles[0] != (f.width + 31) / 32 || f.tiles[1] != (f.height + 31) / 32)
+        return no("tiles of another size than the picture's");
+    if (bytes(Buffer::Arguments)!=24 || bytes(Buffer::TileLists)<n*16*2*4 ||
+        bytes(Buffer::TileLights)<n*ListedLights || bytes(Buffer::TileProbes)<n*ListedProbes)
+        return Refusal{Code::RangeOutOfLease, {}, "a deferred input does not hold every tile"};
     if (reach == Reach::Tiles) {
-        const u64 n = u64{f.tiles[0]} * f.tiles[1];
-        if (n == 0 || f.tiles[0] != (f.width + 31) / 32 || f.tiles[1] != (f.height + 31) / 32 || f.tile_groups != (f.tiles[0] + 63) / 64 || f.tile_constants[32] != f.tiles[0] || f.tile_constants[33] != f.tiles[1]) return no("tiles of another size than the picture's");
+        if (f.tile_groups != (f.tiles[0]+63)/64 || f.tile_constants[32] != f.tiles[0] ||
+            f.tile_constants[33] != f.tiles[1]) return no("tile dispatch of another size");
         constexpr u32 as[] = {0x9c667237, 0xd3bcee20, 0x63375a84}; // (what each of the three is taken for, and no other way round)
         const std::array<std::array<u32, 3>, 3> groups{{{1, 1, 1}, {f.tiles[0], f.tiles[1], 1}, {f.tile_groups, f.tiles[1], 1}}};
         for (u32 i = 0; i < 3; ++i) {
@@ -69,8 +90,7 @@ Result<Deferred> Plan(const Facts& f, Reach reach) {
             if (!whole(p)) return *lacks;
             d.passes.push_back({.program = p, .groups = groups[i]});
         }
-        const auto bytes = [&](Buffer b) { return f.buffers[static_cast<std::size_t>(b)].bytes; };
-        if (bytes(Buffer::Arguments) != 24 || bytes(Buffer::TileLists) < n * 16 * 2 * 4 || bytes(Buffer::TileDepths) != n * 8 || bytes(Buffer::TileLights) < n * ListedLights || bytes(Buffer::TileProbes) < n * ListedProbes || bytes(Buffer::TileMarks) < n * ListedMarks) return Refusal{Code::RangeOutOfLease, {}, "a tile buffer that does not hold every tile"};
+        if (bytes(Buffer::TileDepths) != n * 8 || bytes(Buffer::TileMarks) < n * ListedMarks) return Refusal{Code::RangeOutOfLease, {}, "a tile buffer that does not hold every tile"};
     }
     const u32 direct = (f.options & 1) * 2;
     for (const auto& [number, at] : {std::pair{direct, 12}, std::pair{direct + 1, 0}, std::pair{9u, -1}}) {
@@ -80,6 +100,16 @@ Result<Deferred> Plan(const Facts& f, Reach reach) {
         if (at >= 0) d.passes.push_back({.program = p, .indirect = true, .arguments = static_cast<u64>(at)});
         else d.passes.push_back({.program = p, .groups = {(f.width + 7) / 8, (f.height + 7) / 8, 1}});
     }
+    for (const Pass& pass : d.passes) for (Buffer b : pass.program->buffers) {
+        if (b==Buffer::TileConstants) continue;
+        const auto& range=d.buffers[static_cast<std::size_t>(b)];
+        if (range.address>~u64{}-range.bytes || range.base>~u64{}-range.whole ||
+            range.address<range.base || range.address+range.bytes>range.base+range.whole)
+            return Refusal{Code::RangeOutOfLease, {}, "wrapped or unowned lighting range"};
+    }
+    const auto& args=d.buffers[static_cast<std::size_t>(Buffer::Arguments)];
+    if (!args.address || args.address!=args.base || args.whole!=args.bytes || args.base>~u64{}-args.whole)
+        return Refusal{Code::RangeOutOfLease, {}, "invalid indirect argument range"};
     return d;
 }
 Imports::Fact StorageOf(const ImageFact& i) { return {.owner = i.texture, .image = true, .width = i.width, .height = i.height, .mips = i.mips, .layers = i.layers}; }
@@ -92,7 +122,7 @@ Result<Names> Import(const Deferred& plan, Imports& imports, ResourceTable& tabl
         const BufferFact& f = plan.buffers[i];
         if (no || n.buffers[i].valid()) return;
         if (b == Buffer::TileConstants) { n.buffers[i] = imports.Own(table, static_cast<u32>(i), f.bytes); return; }
-        if (f.address < f.base || f.address + f.bytes > f.base + f.whole) { no = Refusal{Code::RangeOutOfLease, {}, std::string{NameOf(b)} + " reaches out of its buffer"}; return; }
+        if (f.address > ~u64{} - f.bytes || f.base > ~u64{} - f.whole || f.address < f.base || f.address + f.bytes > f.base + f.whole) { no = Refusal{Code::RangeOutOfLease, {}, std::string{NameOf(b)} + " reaches out of its buffer"}; return; }
         n.buffers[i] = imports.Put(table, StorageOf(f), buffer(b)), n.parts[i] = {f.address - f.base, f.address - f.base + f.bytes};
     };
     for (const Pass& p : plan.passes) {

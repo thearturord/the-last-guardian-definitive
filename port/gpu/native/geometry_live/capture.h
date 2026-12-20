@@ -8,6 +8,11 @@
 
 namespace Core::GeometryCapture {
 [[nodiscard]] bool On();
+[[nodiscard]] bool GroupsOn();
+[[nodiscard]] bool EffectsOn();
+// Armed only on the captured camera thread immediately after its UI.
+[[nodiscard]] bool BeginHdr(u64 ctx);
+void EndHdr();
 /// The cull's end, scene locked; `frame`: the dataset's number of it
 void NoteCull(u64 scene, u64 frame, u64 burst);
 /// Behind the batches of a camera view, scene locked
@@ -15,6 +20,10 @@ void NoteBatches(u64 view, u64 frame_view);
 /// The render thread, GBufferFirst: targets bound and velocity cleared; the depth passes done and the colour targets cleared; the main list drawn
 void BeforeDepth(u64 rd, u64 frame_view);
 void BeforeColour(u64 rd, u64 frame_view, u64 env_texture, bool velocity);
+void MaskStep(u64 view,u64 target,u64 depth,u32 slot,bool shade);
 void MaskBoundary(u64 view, u64 attachment, bool before);
+enum class Tap { None, Start, Finish };
+void Late(u64 view,const char* name,u64 object,u32 mode,Tap tap=Tap::None,bool list=false,bool planned=false);
+void ForwardBoundary(u64 rd, u64 view, bool second, bool after);
 void After(u64 rd, u64 frame_view);
 } // namespace Core::GeometryCapture
