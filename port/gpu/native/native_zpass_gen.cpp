@@ -91,6 +91,7 @@
 #include "native/native_vkb_graphics.h"
 #include "native/native_vkb_objects.h"
 #include "native/native_vkb_stream.h"
+#include "native/native_m5_snapshots.h"
 #include "native/frame_passes/particle_live.h"
 #include "native/frame_passes/skin.h"
 #include "native/frame_passes/fullscreen.h"
@@ -9877,6 +9878,7 @@ struct M4SkinRun {
     std::array<u64,3> cb{};
     struct Upload { u64 object; std::vector<u8> bytes; };
     std::array<Upload,3> updates{};
+    u64 matrix_capacity{};
     bool Init(u64 matrix_bytes);
     void Update(u64 object,const u8* data,u32 limit);
     bool Issue(u32 groups,bool fenced,u64 site);
@@ -9902,6 +9904,7 @@ void GenerateSkin(Target& t, const SkinPlan& p, C8SkRun* c8 = nullptr, M4SkinRun
         W<s32>(S_live + 0x40, index);
     }
     const u64 ring_memory = R<u64>(R<u64>(S_live + u64{static_cast<u32>(index)} * 8) + 0x30);
+    u64 published_pose_bytes=0;
     if (t.live) {
         u32 offset = 0;
         for (const SkinNode& n : p.nodes) {
@@ -9910,7 +9913,10 @@ void GenerateSkin(Target& t, const SkinPlan& p, C8SkRun* c8 = nullptr, M4SkinRun
                 offset += R<u32>(n.node + 0x50);
             }
         }
+        published_pose_bytes=u64{offset}*64;
     }
+    Core::Vkb::CoordTrace::PoseScope pose_scope{ring_memory,
+        own && !p.async && published_pose_bytes<=own->matrix_capacity ? published_pose_bytes : 0};
     const std::array<u64, 3> cb_array{R<u64>(S_live + 0x1d0), R<u64>(S_live + 0x230), R<u64>(S_live + 0x340)};
     const u32 set_shader_offset = p.async ? 0x1d10 : 0x4670, cb_table = p.async ? 0x21f8 : 0x500, srv_table = p.async ? 0x1d18 : 0x1980, uav_table = p.async ? 0x2118 : 0x2098;
     const auto update_subresource = [&](u64 buffer, u32 source_offset, u32 bytes) {
@@ -18290,6 +18296,7 @@ bool HandleSkin(u64 system, u64 scene, u64 async_flag, u64 original_loop, u64 ma
                 M4SkinRun run{plan};
                 const auto start=std::chrono::steady_clock::now();
                 const bool ready=run.Init(matrix_bytes);
+                run.matrix_capacity=matrix_bytes;
                 GenerateSkin(live, plan, nullptr, ready ? &run : nullptr);
                 auto& stats=SkinCounters();
                 if (ready && run.cursor!=run.commands.size()) ++stats.diverged;

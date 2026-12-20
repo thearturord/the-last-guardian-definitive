@@ -539,3 +539,44 @@ unobserved aliases, CPU overwrites or a later write to still-live memory.
 Verify submission order, callbacks, queries and actual producer reads
 separately. The final completion sample may follow the trace. Never use
 this diagnostic to set producer_authorized or report an FPS gain.
+
+### Which decision actually controls a draw?
+
+Run these on a complete M5 graphics trace with native scheduling and
+`TLG_M5_DRAW_GRAPH=1`. Use the ordinary graphics route for the camera.
+A camera recording token has a different release contract.
+
+```sh
+f=../../../../testdata/gbuffer-own/m5own1
+python3 -B tests/m5/grant_control.py "$f"
+```
+
+The counterfactual restores a grant at the next graphics decision for every
+admitted draw. Check actual ordered releases and callbacks with both policies.
+Then flip one bit of each admission's buffer handle. The queue can still
+produce exactly that order. The binding check must independently reject
+the false handles. An admission count alone cannot show changed timing.
+The projected planner test in routes.cpp also holds pass order fixed and
+moves a read by a single byte into and out of a selected writer's range.
+
+### Read-only inputs of graphics dispatches
+
+Use the producer configuration above and set `TLG_M5_SNAPSHOTS=check` to
+compare private copies with the original frame ring at graphics handoff.
+Mode `reject` damages the private copies and requires the original binding.
+Mode `1` permits exact copies under the normal graphics guard. The original
+ranges stay in the hazard tracker. Pose copies cover the published active
+matrices, even when the descriptor covers a larger reserved range.
+The two additional trace records are 62 (handoff comparison) and 63
+(binding used by the recorder). The offline checker reconstructs expected
+coverage from the original declarations, ring mapping and shader ids.
+
+```sh
+python3 -B tests/m5/snapshots.py "$f" check  # use a snapshot capture and its actual mode
+python3 -B tests/m5/pose_prefix.py "$f"
+```
+
+The prefix report uses later observations to locate the actual pose batch
+in physical queue order. It estimates the interval from the final Hold to
+graphics publication. An earlier job without declared accesses is unknown.
+The report gives no permission to reorder jobs or bypass issue 74.

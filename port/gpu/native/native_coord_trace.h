@@ -79,6 +79,8 @@ enum Type : u8 {
     ProducerVersion, ///< a: index | observation flags << 32, b: original stamp, c: stamp at cut
     ProducerCut, ///< a: graphics cut, b/c: completed write labels at bind and cut
     ProducerKeep, ///< a: graphics cut, b: count of retained reads, c: all declared reads
+    SnapshotRead, ///< a: index | slot<<32 | pose<<62 | equal<<63, b: ring address, c: active bytes
+    SnapshotBind, ///< a: index | replaced<<63, b/c: actual descriptor buffer and offset at record
 };
 
 extern std::atomic<bool> g_armed;

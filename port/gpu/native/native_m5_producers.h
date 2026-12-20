@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
-#include "native/native_m5_inputs.h"
+#include "native/native_m5_snapshots.h"
 #include "native/native_vkb_pins.h"
 
 namespace Core::Vkb::CoordTrace {
@@ -20,6 +20,7 @@ struct Producer : Stream::Job {
     std::vector<Read> reads;
     u64 label{},cut{};
     size_t kept{};
+    std::shared_ptr<SnapshotsForJob> snapshots;
     std::shared_ptr<const void> ticket;
 
     void Bind(std::vector<Stream::Use> uses, std::span<const ContentAsk> asks,

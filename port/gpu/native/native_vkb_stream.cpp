@@ -3785,7 +3785,7 @@ Scheduling ScheduleMode() {
     }();
     return mode;
 }
-std::atomic<u64> plans{}, selected{}, compared{}, differences{}, fallback{}, packets{};
+std::atomic<u64> plans{}, selected{}, compared{}, differences{}, fallback{}, fallback_cuts{}, packets{};
 // Only the resolver writes this state. Physical timeline values strictly
 // increase, including after an empty cut or a fallback to the normal path.
 render::publication::UploadPacket upload_packet;
@@ -3795,20 +3795,22 @@ std::vector<std::unique_ptr<Job>> Scheduled(bool emergency) {
     using R=Plan::Result;
     const auto mode=ScheduleMode();
     if (mode==Scheduling::Legacy || held.empty()) return Pump();
-    if (emergency || c_released_early.load() || differences.load()) {
-        ++fallback;
+    // A native scheduler failure latches the ordinary pump for this process.
+    // Count entry separately from the number of cuts served in fallback.
+    const auto legacy_cut=[] {
+        fallback.store(1);
+        ++fallback_cuts;
         return Pump();
-    }
+    };
+    if (emergency || c_released_early.load() || differences.load() || fallback.load())
+        return legacy_cut();
     Plan plan;
     std::vector<R> actions;
     actions.reserve(held.size());
     for (const Held& h : held) {
         const Job& j=*h.job;
         const auto r=plan.Add(j.queue,Plan::Kind(j.mark),j.mark ? LabelOf(j) : 0,h.Ready());
-        if (r==R::Invalid) {
-            ++fallback;
-            return Pump();
-        }
+        if (r==R::Invalid) return legacy_cut();
         actions.push_back(r);
     }
     ++plans;
@@ -3871,6 +3873,9 @@ void RetainProducerGroup(u64 seq) {
     size_t i=0;
     for (auto* p:jobs) {
         p->cut=seq;
+        if (p->snapshots) p->snapshots->Compare(p->coord_id,
+            ScheduleMode()==Scheduling::Native && !fallback.load() && !differences.load() &&
+            !c_released_early.load() && !open_query && !resume_query && !open_lane);
         for (const auto& r:p->reads) {
             const auto& b=batch[i++];
             const auto& a=b.binding.ask;
@@ -4557,7 +4562,7 @@ void AddToSubmission(std::unique_ptr<Job> job) {
     Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Add, job->coord_id, open_value);
     const auto tag=job->native;
     const auto id=job->coord_id;
-    const bool packet=tag && ScheduleMode()==Scheduling::Native && !c_released_early.load() &&
+    const bool packet=tag && ScheduleMode()==Scheduling::Native && !fallback.load() && !c_released_early.load() &&
         !differences.load() && ReleaseAtSubmitOn() && render::SubmissionPlan::EndPacket(
             tag,counts && job->queue==GraphicsQueue && !job->query && !job->no_prerecord,
             open_query || resume_query,open_lane,open_task!=nullptr);
@@ -5637,6 +5642,9 @@ bool RingSectionFree(u32 s) {
     }
     return false;
 }
+void ShareHostPins(RingPins& dst,const RingPins& src) {
+    ForEachPin(src.mask,[&](u32 section){ PinSection(dst,section); });
+}
 Slice HostRing(u64 size, u64 alignment) {
     return HostRingFor(RingOwner(), size, alignment);
 }
@@ -6674,7 +6682,7 @@ nlohmann::json ReleaseReport() {
                                             Ready() && timeline ? CompletedValue() : 0}}},
             {"m5", {{"mode", static_cast<u8>(ScheduleMode())}, {"plans",plans.load()}, {"selected",selected.load()},
                     {"draw_graph",CoordTrace::DrawGraph()}, {"draw_admitted",draw_admitted.load()}, {"draw_external",draw_external.load()},
-                    {"compared",compared.load()}, {"differences",differences.load()}, {"fallback",fallback.load()}, {"packets",packets.load()}}},
+                    {"compared",compared.load()}, {"differences",differences.load()}, {"fallback",fallback.load()}, {"fallback_cuts",fallback_cuts.load()}, {"packets",packets.load()}}},
             {"cross_queue", {{"what", "the game's GPU waits between its queues (a queue's work behind a wait for a held signal stays held)"},
                              {"signals_held", c_signals_held.load()},
                              {"waits_held", c_waits_held.load()},
