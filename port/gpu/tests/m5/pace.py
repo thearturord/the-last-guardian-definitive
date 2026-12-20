@@ -20,7 +20,11 @@ def meters():
     stats=get('stats')
     recorder=stats['vkb']['compute']['stream']['recorder']
     stream=recorder['release_at_submit']
-    return dict(seal=stream.get('frame_seal',{}),ahead=recorder['record_ahead'], transfer=stream.get('transfer_plan',{}),m5=stream['m5'], early=stream['released_early'], display=stats['vkb_objects']['conversion_lifetime'])
+    workers=recorder['r4a_recorders_submissions_jobs_transition_jobs_worker_waits_batches'][0]
+    return dict(workers=workers,splits=recorder['split_submits'],turn=recorder['in_turn'],
+                seal=stream.get('frame_seal',{}),ahead=recorder['record_ahead'],
+                transfer=stream.get('transfer_plan',{}),m5=stream['m5'],
+                early=stream['released_early'],display=stats['vkb_objects']['conversion_lifetime'])
 
 
 def load(proc):
@@ -91,6 +95,8 @@ def main():
                          gpu_busy=statistics.mean(busy),
                          ahead=cur['ahead']['command_buffers']-prev['ahead']['command_buffers'],
                          ahead_levels=[m['ahead']['level'] for m in (prev,cur)],
+                         splits=cur['splits']-prev['splits'],
+                         turn={k:v-prev['turn'][k] for k,v in cur['turn'].items()},
                          seal={k:v-prev['seal'][k] for k,v in cur['seal'].items() if k!='mode'},
                          transfers={k:current[k]-previous[k] for k in current if k!='mode'},
                          n=n,count=len(ms),ok=verdict['ok'],clock=statistics.mean(clocks),
