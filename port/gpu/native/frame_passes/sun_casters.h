@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <bit>
 #include <span>
+#include <unordered_map>
 
 namespace frame_passes {
 using render::u32;
@@ -19,6 +20,24 @@ struct SunCaster {
 struct SunList {
     std::vector<SunCaster> ordered;
     unsigned excluded{},details{},sources{},forceOnce{};
+    // Import only the published rank *among ties*, as for camera emitters.
+    // The independently selected IDs must be a bijection. A priority
+    // inversion cannot be repaired by consulting the reference.
+    bool ApplyTies(std::span<const u64> actual) {
+        if(actual.size()!=ordered.size()) return false;
+        std::unordered_map<u64,SunCaster> byId;
+        for(auto c:ordered) if(!c.object || !byId.emplace(c.object,c).second)return false;
+        std::vector<SunCaster> tied;
+        tied.reserve(ordered.size());
+        for(auto id:actual) {
+            const auto it=byId.find(id);
+            if(it==byId.end() || it->second.flags!=ordered[tied.size()].flags) return false;
+            tied.push_back(it->second);
+            byId.erase(it);
+        }
+        ordered.swap(tied);
+        return true;
+    }
     bool Matches(std::span<const u64> actual) const {
         return std::ranges::equal(ordered,actual,{},&SunCaster::object);
     }

@@ -29,6 +29,13 @@ int main() {
     CHECK(!a->Matches(std::array<u64,3>{5,3,1}));
     CHECK(!a->Matches(std::array<u64,2>{3,1}));
     CHECK(!a->Matches(std::array<u64,4>{3,5,1,1}));
+    CHECK(!a->ApplyTies(std::array<u64,3>{3,1,5}));
+    CHECK(!a->ApplyTies(std::array<u64,3>{3,3,1}));
+    CHECK(!a->ApplyTies(std::array<u64,3>{3,7,1}));
+    CHECK(!a->ApplyTies(std::array<u64,2>{3,1}));
+    CHECK(a->Matches(ids));
+    CHECK(a->ApplyTies(std::array<u64,3>{5,3,1}));
+    CHECK(a->Matches(std::array<u64,3>{5,3,1}));
     CHECK(!PlanSun(f,1));
     f.cached=true;
     CHECK(!PlanSun(f,0));

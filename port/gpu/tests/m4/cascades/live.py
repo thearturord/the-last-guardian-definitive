@@ -100,15 +100,37 @@ def compare(report, reference, exercise=False):
         errors.append('no native clear sample on every layer')
     return checks
 
+def casters(lines):
+    layers=[0]*4
+    ties=0
+    for line in lines:
+        if 'S1-plan ' not in line:
+            continue
+        row=dict(item.split('=',1) for item in line.split('S1-plan ')[1].split() if '=' in item)
+        if ('refused' in row or not all(row.get(k)=='1' for k in ('ordered','own','set')) or
+                row.get('raw') not in ('0','1') or row['original']!=row['selected'] or
+                int(row['layer']) not in range(4)):
+            raise ValueError(f'not a complete takeover {row}')
+        layers[int(row['layer'])]+=1
+        ties+=row['raw']=='0'
+    if not all(layers):
+        raise ValueError('incomplete directional coverage')
+    return dict(selected=layers, imported_ties=ties)
+
+
 if __name__=='__main__':
     a=argparse.ArgumentParser(description=__doc__)
     a.add_argument('zpassgen',type=Path)
     a.add_argument('--reference',type=Path)
+    a.add_argument('--caster-log',type=Path)
     a.add_argument('--exercise',action='store_true')
     args=a.parse_args()
     def read(path):
         return json.loads(path.read_text())['render_scene']['m4_cascade_requests']
     data=read(args.zpassgen)
     result=compare(data, read(args.reference),args.exercise) if args.reference else judge(data)
+    if args.caster_log:
+        with args.caster_log.open(errors='replace') as f:
+            result.update(casters(f))
     print(json.dumps(result))
     raise SystemExit(int(bool(result['invalid'] or not result['pairs'] or len(result['visible'])!=4)))

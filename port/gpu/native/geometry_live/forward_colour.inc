@@ -84,7 +84,7 @@ struct SortedProof {
     using Key=std::tuple<u64,u64,u32,u32,u32,ProgramName,std::array<u32,4>>;
     std::shared_ptr<const u8> generation;
     std::vector<Key> keys;
-    u32 equal{},visible{};
+    u32 equal{},visible{},warm{};
     bool Ready() const { return equal>=12 && visible>=5; }
 };
 thread_local std::shared_ptr<SortedProof> sortedProof;
@@ -92,6 +92,7 @@ thread_local Clock::time_point colourStart;
 struct ColourJob {
     std::shared_ptr<SortedProof> evidence;
     bool own{},leading{};
+    u32 lateMaterials{};
     std::shared_ptr<std::vector<forward_scene::Section>> plan;
     std::map<u32,u64> flatOffsets;
     u64 context{};
@@ -221,7 +222,20 @@ void PollColour() {
                 ++job->evidence->equal;
                 if(changed) {++LS().visible; ++job->evidence->visible;}
             }
-            if(wrong) std::fprintf(stderr,"S16 first-list comparison failed\n");
+            if(wrong) {
+                std::fprintf(stderr,"S16 first-list comparison failed draws=%zu late=%u",job->draws.size(),job->lateMaterials);
+                for(u32 i=0;i<8;++i) {
+                    const u32 stride=i==7?1:4;
+                    const auto base=i*4*ColourJob::pixels;
+                    u32 diff=0;
+                    for(u64 j=0;j<ColourJob::pixels;++j) {
+                        auto off=base+j*stride;
+                        diff+=std::memcmp(ours+off,game+off,stride)!=0;
+                    }
+                    std::fprintf(stderr," p%u=%u",i,diff);
+                }
+                std::fprintf(stderr,"\n");
+            }
             return true;
         }
         ++colourChecked;
@@ -272,7 +286,17 @@ static bool TrySorted(u64 rd,u64 camera,u64 env,bool leading=false) {
             std::fprintf(stderr,"S16 %s refused %s %llx\n",leading?"leading":"sorted",why,static_cast<unsigned long long>(slot));
         return false;
     };
-    if (!plan || plan->empty() || plan->size()>64 || !env || !camera || camera!=colourCamera) return refuse("scene");
+    if (!plan || plan->empty() || plan->size()>64 || !env || !camera || camera!=colourCamera) {
+        if(leading) proof.reset();
+        return refuse("scene");
+    }
+    // firstfps1 changed membership while loading. Only the complete
+    // cave list has evidence for the flat-constant reservation protocol.
+    if(leading && (plan->size()!=15 ||
+       std::ranges::count_if(*plan,[](const auto& part){return part.variant.program.pixel==0x33cc8957;})!=2)) {
+        proof.reset();
+        return refuse("loading or unsupported membership");
+    }
     std::vector<SortedProof::Key> signature;
     for(const auto& part:*plan)
         signature.emplace_back(part.object,part.material,part.first,part.count,part.cull,part.variant.program,part.variant.key);
@@ -293,6 +317,9 @@ static bool TrySorted(u64 rd,u64 camera,u64 env,bool leading=false) {
         if(leading) ++LS().signatures;
         proof=std::make_shared<SortedProof>(SortedProof{colourGeneration,std::move(signature)});
     }
+    // A settled membership is only eligibility for private comparison.
+    // Never use it to bypass the pixel gate or the individual draw veto.
+    if(leading && proof->warm<30) { ++proof->warm; return false; }
     const bool own=mode==2 && setting==2 && proof->Ready() && pendingColour.empty();
     if(mode==2 && setting==2 && proof->Ready() && !own) return false;
     std::array<u64,7> ids{};
@@ -544,7 +571,7 @@ static bool LeadingDraw(u64 ctx,u64 count,u64 first,u64 base,u64 ret) {
             if(buffer && R<u32>(buffer+0x180)==published.size() && reservation(buffer)) {
                 ++LS().materials;
                 if(std::memcmp(reinterpret_cast<const void*>(reservation(buffer)),published.data(),published.size()))
-                    ++LS().lateMaterials;
+                    ++LS().lateMaterials, ++j->lateMaterials;
             }
         }
         if(flat!=j->flatOffsets.end()) {

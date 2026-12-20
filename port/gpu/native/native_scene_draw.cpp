@@ -265,7 +265,8 @@ std::optional<frame_passes::SunList> SunPlan(u64 scene,u64 node,u32 layer,u32 ma
         auto& current=*static_cast<Read*>(ptr);
         current.original=ShadowLive::ReadEngineSelection(current.node);
     },&r)) return {};
-    const bool match=result->Matches(r.original);
+    const bool raw=result->Matches(r.original);
+    const bool match=raw || (result->ApplyTies(r.original) && result->Matches(r.original));
     bool same=match;
     if(!match) {
         std::vector<u64> actual;
@@ -275,9 +276,9 @@ std::optional<frame_passes::SunList> SunPlan(u64 scene,u64 node,u32 layer,u32 ma
         same=actual==r.original;
     }
     const bool take=match && SunMode()==2;
-    std::fprintf(stderr,"S1-plan layer=%u original=%zu selected=%zu set=%u ordered=%u own=%u extra=%u details=%u sources=%u once=%u mask=%u\n",
+    std::fprintf(stderr,"S1-plan layer=%u original=%zu selected=%zu set=%u ordered=%u own=%u extra=%u details=%u sources=%u once=%u mask=%u raw=%u\n",
         layer,r.original.size(),result->ordered.size(),unsigned(same),unsigned(match),unsigned(take),
-        result->excluded,result->details,result->sources,result->forceOnce,mask);
+        result->excluded,result->details,result->sources,result->forceOnce,mask,unsigned(raw));
     if(!take) return {};
     return result;
 }
