@@ -44,6 +44,7 @@
 #include "shadow_live/reader.h"
 #include "shadow_scene/hidden.h"
 
+#include "native/frame_passes/shadow_extent.h"
 namespace Core::ShadowOwn {
 using namespace shadow;
 using namespace shadow::live;
@@ -1112,6 +1113,17 @@ std::optional<u32> LightOf(u64 frame_view) {
         if (frame_view != 0 && std::find(s.records.begin(), s.records.end(), frame_view) != s.records.end()) return light;
     }
     return std::nullopt;
+}
+bool HasShortenedView(u64 first, u32 count) {
+    static_assert(Gpu::Size==frame_passes::shadow_extent::Supported);
+    for (u32 light=0;light<MostLights;++light) {
+        OwnState& s=S(light);
+        const std::scoped_lock lock{s.m};
+        for(const auto& in:s.inputs)
+            if(in.state==Input::State::Published && in.owned &&
+               frame_passes::shadow_extent::InFrame(in.frame_view,first,count)) return true;
+    }
+    return false;
 }
 bool Owns(u64 frame_view) {
     const auto light = LightOf(frame_view);

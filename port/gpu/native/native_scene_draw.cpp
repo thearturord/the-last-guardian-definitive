@@ -27,6 +27,7 @@
 #include "native/native_guest.h"
 #include "native/native_shadow_census.h"
 #include "native/shadow_live/capture.h"
+#include "native/shadow_live/sun.h"
 #include "native/shadow_live/reader.h"
 #include "native/native_draw.h"
 #include "native/frame_passes/sun_casters.h"
@@ -35,6 +36,7 @@
 #include "native/frame_passes/particle_live.h"
 #include "native/shadow_live/live.h"
 #include "native/shadow_live/own.h"
+#include "native/frame_passes/shadow_extent.h"
 #include "native/native_hooks.h"
 #include "native/native_scene_draw.h"
 #include "native/vkb_core/vkb_reflex.h"
@@ -312,6 +314,8 @@ void SplitView(u64 fd, u64 n, u32 flags, u32 mask, u64 scene) {
     W<u64>(fd + 0x31e20, rec);
     const u64 list = R<u64>(n + 0x1b0);
     const u32 count = R<u32>(n + 0x1b8);
+    if(Core::ShadowLive::CompareSun())
+        Core::ShadowLive::PublishSun(scene,n,rec,R<u32>(rec+0x794));
     const auto plan=SunMode()?SunPlan(scene,n,R<u32>(rec+0x794),mask):std::nullopt;
     if(plan) {
         for(const auto& item:plan->ordered) BatchCall(fd,0,item.object,mask,0.f);
@@ -3601,13 +3605,19 @@ void SceneSnapshot(u64 scene, u64 fd) {
         if (own_place) [[unlikely]] { // (exp-shadow-scene: a view ours draws is prepared only as far as other passes need it)
             OwnLight& own = own_lights[light];
             auto t0 = std::chrono::steady_clock::now();
-            own_taken = Core::ShadowOwn::Take(scene, p, R<u64>(fd + 0x31e20), own.rest);
+            // The late DSV check cannot rebuild skipped batches. Hold the
+            // complete game list whenever this scene requests another size.
+            const auto extent=R<u32>(R<u64>(R<u64>(R<u64>(Global(App))+0x48)+0x130)+0x44);
+            own_taken = frame_passes::shadow_extent::CanShorten(extent) &&
+                        Core::ShadowOwn::Take(scene, p, R<u64>(fd + 0x31e20), own.rest);
             if (own_taken) { // (published first: a frame that cannot be is prepared whole)
                 const auto t1 = std::chrono::steady_clock::now();
                 own_taken = Core::ShadowOwn::Publish(scene, p, R<u64>(fd + 0x31e20), true);
                 t0 += std::chrono::steady_clock::now() - t1; // (it has its own meter)
             }
             if (own_taken) {
+                if (frame_passes::shadow_extent::Exercise() && light<2)
+                    ++frame_passes::shadow_extent::shortened[light];
                 own.view = p, own.record = R<u64>(fd + 0x31e20);
                 for (const u64 obj : own.rest) {
                     BatchCall(fd, 0, obj, 0, 0.f);

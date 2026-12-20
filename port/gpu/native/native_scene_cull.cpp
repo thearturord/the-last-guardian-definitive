@@ -19,6 +19,7 @@
 #include "native/native_c_path.h"
 #include "native/native_guest.h"
 #include "native/native_scene_cull.h"
+#include "native/frame_passes/shadow_extent.h"
 #include "native/shadow_live/own.h"
 #include "native/native_shadow_census.h"
 #include "native/shadow_live/capture.h"
@@ -644,8 +645,10 @@ u32 ShadowMapSize() {
     if (now != shadow_written.load(std::memory_order_relaxed) || shadow_base.load(std::memory_order_relaxed) == 0) {
         shadow_base.store(now, std::memory_order_relaxed);
     }
-    const u32 scale = static_cast<u32>(std::clamp(TlgSettings::Get().shadow_scale.load(), 1, 4));
+    u32 scale = static_cast<u32>(std::clamp(TlgSettings::Get().shadow_scale.load(), 1, 4));
     const u32 base = shadow_base.load(std::memory_order_relaxed);
+    if (frame_passes::shadow_extent::Exercise() && scale==1 && base==2048 &&
+        frame_passes::shadow_extent::ResizeStep()) scale=2;
     const u32 want = base >= 64 && base <= 4096 ? base * (scale >= 4 ? 4 : scale >= 2 ? 2 : 1) : base;
     if (want != now) {
         W<u32>(field, want);
@@ -2105,6 +2108,10 @@ void CullViews(u64 p) {
         std::memcpy(reinterpret_cast<void*>(v0 + 0x310), found, 16);
         if (const u64 sun = R<u64>(v0 + 0x2e8); sun != 0) {
             Cascades(p, v0, sun);
+        } else if (frame_passes::shadow_extent::Exercise()) {
+            // The cave stops nominating a sun before its second spotlight
+            // settles. Exercise the same size publication on those frames.
+            (void)ShadowMapSize();
         }
     }
 

@@ -128,6 +128,7 @@
 #include "native/native_vkb_objects.h"
 #include "native/native_vkb_work_census.h"
 #include "native/shadow_live/own.h"
+#include "native/frame_passes/shadow_extent.h"
 #include "native/lighting_live/check.h"
 #include "native/native_zpass_gen.h"
 
@@ -865,7 +866,14 @@ u64 PS4_SYSV_ABI ViewScan(GuestHooks::MidContext* c) {
     W<u32>(Global(ParityCounter), parity);
     W<u32>(Global(ParityBit), parity & 1);
     W<u32>(R<u64>(rd + 0x2d8) + 0x130d8, parity & 1);
-    const u32 resolution = R<u32>(R<u64>(R<u64>(R<u64>(Global(EngineCore)) + 0x48) + 0x130) + 0x44);
+    const u32 requested = R<u32>(R<u64>(R<u64>(R<u64>(Global(EngineCore)) + 0x48) + 0x130) + 0x44);
+    const bool shortened=Core::ShadowOwn::On() && !frame_passes::shadow_extent::CanShorten(requested) &&
+                         Core::ShadowOwn::HasShortenedView(frame_data+0x5d0,views);
+    const u32 resolution=frame_passes::shadow_extent::ForFrame(requested,shortened);
+    if(frame_passes::shadow_extent::Exercise() && (shortened || R<u32>(rd+0x4118)!=resolution ||
+                                                 !frame_passes::shadow_extent::CanShorten(resolution)))
+        std::fprintf(stderr,"m4-resize previous=%u requested=%u applied=%u shortened=%u step=%u\n",
+            R<u32>(rd+0x4118),requested,resolution,unsigned(shortened),frame_passes::shadow_extent::steps.load());
     const bool forced = Core::C8::Graph::TakeResizeRequest(); // r3g5 H4 test hook (/c8_resize?engine=1): as a change to the same resolution
     if (R<u32>(rd + 0x4118) != resolution || forced) {
         if (Core::C8::Graph::On()) { // C8 rev3: unstarted units name the old targets: cancelled (their fallback runs) before the engine releases them
@@ -1197,6 +1205,9 @@ u64 PS4_SYSV_ABI ShadowAtlas(GuestHooks::MidContext* c) {
                         native_leaves |= 2; // (the decompress after the pass: decided now, so the hand-over can count it)
                     }
                     const bool own_taken = Core::ShadowOwn::On() && Core::ShadowOwn::Owns(view); // (exp-shadow-scene: the game has not prepared this view)
+                    if (frame_passes::shadow_extent::Exercise() && frame_passes::shadow_extent::steps.load())
+                        std::fprintf(stderr,"m4-resize-pass size=%u slot=%u shortened=%u batches=%u\n",
+                            R<u32>(rd+0x4118),unsigned(slot),unsigned(own_taken),R<u32>(view+0x480));
                     if (own_taken || R<u32>(view + 0x480) != 0) {
                         const auto own_t0 = own_light ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                         Core::NativeZPassGen::C8SpotViewConstants(rd + 0x2910, R<u64>(rd + 0x2d8), view, 0, R<float>(data + 4)); // (C8 native leaves; else the engine's 0x01c90e20)

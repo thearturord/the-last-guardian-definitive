@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "frame_passes/declare.h"
 #include "frame_passes/initial.h"
+#include "frame_passes/shadow_extent.h"
 #include "frame_passes/shapes.h"
 #include "frame_passes/cascades.h"
 #include "frame_passes/particles.h"
@@ -194,6 +195,18 @@ constexpr bool Cases() {
 }
 static_assert(Cases());
 int main() {
+    {
+        using namespace shadow_extent;
+        static_assert(CanShorten(2048) && !CanShorten(0) && !CanShorten(4096));
+        static_assert(ForFrame(4096,true)==2048 && ForFrame(4096,false)==4096);
+        static_assert(InFrame(0x1a60,0x1000,2) && !InFrame(0x1a60,0x1000,1));
+        static_assert(!InFrame(0xfff,0x1000,4) && !InFrame(0x1001,0x1000,4));
+        shortened[0]=50;
+        if(ResizeStep())return 1;
+        shortened[1]=50;
+        for(unsigned i=0;i<24;++i)if(!ResizeStep())return 1;
+        if(ResizeStep())return 1;
+    }
     {
         const Initial init{65536,0,0,0,true};
         unsigned n=0, value=42;

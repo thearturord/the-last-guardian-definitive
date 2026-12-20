@@ -292,6 +292,7 @@
 #include "native/native_light_publish.h"
 #include "native/native_hooks.h"
 #include "native/native_render_scene.h"
+#include "native/shadow_live/sun.h"
 #include "native/native_test_delay.h"
 #include "native/native_vkb.h"
 #include "native/native_vkb_fg_camera.h"
@@ -947,6 +948,8 @@ u64 PS4_SYSV_ABI CascadeShadows(GuestHooks::MidContext* c) {
             }
             reinterpret_cast<Call2>(Global(DrawZPass))(rd, pass);
             s1_zpasses.fetch_add(1, std::memory_order_relaxed);
+            if(Core::ShadowLive::CompareSun())
+                Core::ShadowLive::CompareSunDepth(rd,cascade_view,depth_target(i),i,cached_flag);
             if(watch) {
                 observed.Add(Op::ZPass,i,cached_flag);
                 ++cascade_counts[i].zpass;

@@ -29,6 +29,8 @@
 namespace Core::Vkb::Stream::Outcheck { struct Check; }
 namespace Core::ShadowOwn {
 [[nodiscard]] bool On();
+/// Side-effect free. A scene with shortened light lists still needs 2048 targets.
+[[nodiscard]] bool HasShortenedView(u64 first, u32 count);
 [[nodiscard]] bool CheckOn();
 [[nodiscard]] bool Live(); ///< On and not switched off
 void SetLive(bool on);
