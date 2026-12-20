@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import sys
+import urllib.parse
 import time
 
 folder = Path(sys.argv[1]).resolve()
@@ -39,6 +40,8 @@ def main():
             break
         a = b
     require(proof['gate'], 'missing two-light takeover')
+    windows = get('query_lane?windows=1')
+    (folder/'buffers-before.json').write_text(json.dumps((windows or {}).get('windows')))
     start = snapshot('before')
     end_window = passes_window('two')
     arm = get('coord_trace?frames=40&events=3000000')
@@ -59,6 +62,10 @@ def main():
     require(data and data.get('written') and data['events'] == status['events'] and
             data['events'] and data['dropped']==0 and status['frames_left']==0 and
             status['event_bytes']==40, 'missing, truncated or dropped trace')
+    windows = get('query_lane?windows=1')
+    (folder/'windows.json').write_text(json.dumps((windows or {}).get('windows')))
+    (folder/'queries.json').write_text(json.dumps(get('query_trace')))
+    get('gbuffer_own?shot='+urllib.parse.quote(str(folder/'output.png')))
     print(data, flush=True)
 
 

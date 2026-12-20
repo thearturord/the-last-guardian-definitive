@@ -17,6 +17,7 @@
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "native/native_capture.h"
+#include "native/native_coord_trace.h"
 #include "native/native_debug_server.h"
 #include "native/native_frame_gate.h"
 #include "native/native_hooks.h"
@@ -265,6 +266,7 @@ Frame* Presenter::GetRenderFrame() {
         WaitFence(instance.GetDevice(), frame->present_done);
         if(frame->from_conversion) {
             Core::Vkb::DisplayDone(frame->conversion_sent ? Core::Vkb::DisplayReceipt::Fence : Core::Vkb::DisplayReceipt::Skipped);
+            Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Display,0,frame->ready_tick,frame->id,frame->conversion_sent ? 5 : 6);
             frame->from_conversion=false;
             frame->conversion_sent=false;
         }
@@ -444,12 +446,16 @@ Frame* Presenter::PrepareFrame(const Libraries::VkbVideoOut::BufferAttributeGrou
     // the view lives until the GPU has read it: kept with its tick, destroyed by a later frame
     {
         frame->from_conversion=bool(display.conversion);
+        if(frame->from_conversion) Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Display,0,frame->ready_tick,frame->id,1);
         retired_reads.push_back({frame->ready_tick, image_view, std::move(display.conversion)});
         if (hudless_view) retired_reads.push_back({frame->ready_tick, hudless_view, {}});
         while (!retired_reads.empty() && frame_scheduler.IsFree(retired_reads.front().tick)) {
             const auto& read=retired_reads.front();
             device.destroyImageView(read.view);
-            if(read.pin)Core::Vkb::DisplayDone(Core::Vkb::DisplayReceipt::Sampled);
+            if (read.pin) {
+                Core::Vkb::DisplayDone(Core::Vkb::DisplayReceipt::Sampled);
+                Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Display,0,read.tick,0,2);
+            }
             retired_reads.pop_front();
         }
     }
@@ -731,10 +737,14 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool real, bool is_
     if(real && !is_reusing_frame && frame->from_conversion) {
         frame->conversion_sent=true;
         Core::Vkb::DisplayDone(Core::Vkb::DisplayReceipt::Submitted);
+        Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Display,0,frame->ready_tick,frame->id,3);
     }
     {
         std::scoped_lock submit_lock{Scheduler::submit_mutex};
-        if (!swapchain.Present(present_id) && window.GetWidth() != 0 && window.GetHeight() != 0) {
+        const bool ok=swapchain.Present(present_id);
+        if (real && !is_reusing_frame && frame->from_conversion)
+            Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Display,0,frame->ready_tick,frame->id,ok ? 4 : 7);
+        if (!ok && window.GetWidth() != 0 && window.GetHeight() != 0) {
             swapchain.Recreate(window.GetWidth(), window.GetHeight());
         }
     }

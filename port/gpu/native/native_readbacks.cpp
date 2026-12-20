@@ -23,6 +23,7 @@
 #include "native/native_log.h"
 #include "native/native_readbacks.h"
 #include "native/native_query_trace.h"
+#include "native/native_coord_trace.h"
 #include "native/native_vkb.h"
 
 namespace Core::NativeReadbacks {
@@ -214,6 +215,7 @@ void ReleaseRef32(u64 object) {
 }
 /// One family's table at one recording: its groups, each with one reference of ours (given back when the copy goes, on the guest thread that drops it last).
 struct TableCopy {
+    u32 family{};
     u32 trace_seq = 0;
     u64 recording = 0; ///< the number of the submit that carried the records (0 until submitted)
     std::vector<u64> groups;
@@ -221,6 +223,7 @@ struct TableCopy {
     TableCopy(const TableCopy&) = delete;
     TableCopy& operator=(const TableCopy&) = delete;
     ~TableCopy() {
+        if (recording) Vkb::CoordTrace::Ev(Vkb::CoordTrace::DropTable,trace_seq,recording,family);
         for (const u64 group : groups) {
             ReleaseRef32(group);
         }
@@ -299,6 +302,10 @@ public:
     Resolver(const Resolver&) = delete;
     Resolver& operator=(const Resolver&) = delete;
     ~Resolver() {
+        if (copy_ && Vkb::CoordTrace::Armed()) {
+            Vkb::CoordTrace::Ev(Vkb::CoordTrace::ReadTable,copy_->trace_seq,copy_->recording,family_,records_);
+            Vkb::CoordTrace::Ev(Vkb::CoordTrace::ReturnTable,copy_->trace_seq,copy_->recording,family_,invalid_);
+        }
         auto& s = rt_stats[family_];
         s.records.fetch_add(records_, std::memory_order_relaxed);
         s.past_live.fetch_add(past_live_, std::memory_order_relaxed);
@@ -324,6 +331,7 @@ public:
             }
         }
         if (index >= copy_->groups.size()) {
+            ++invalid_;
             if (rt_stats[family_].past_copy.fetch_add(1, std::memory_order_relaxed) < 8) {
                 TLG_LOG(CP, Error, "staging reader: a {} record names group {} of a recording whose table held {} groups: record not read (issue 295)",
                         FamilyNames[family_], index, copy_->groups.size());
@@ -338,10 +346,11 @@ private:
     u64 table_;
     std::shared_ptr<TableCopy> copy_;
     bool table_locked_;
-    mutable u64 records_ = 0, past_live_ = 0, other_live_ = 0;
+    mutable u64 invalid_ = 0, records_ = 0, past_live_ = 0, other_live_ = 0;
 };
 
 void ReaderBody(u64 rd, u64 frame, Sink& sink, StackMirror& stack) {
+    u64 unit=0;
     if (!sink.dry && R<u64>(rd + 0x2c0) != 0) {
         if (QueryNoWait()) {
             if ((R<u32>(R<u64>(rd + 0x2c0)) & 1) != 0) { // the unit is not done (0x11): skip this tick, no wait
@@ -354,11 +363,13 @@ void ReaderBody(u64 rd, u64 frame, Sink& sink, StackMirror& stack) {
         }
         Core::QueryTrace::NoteReaderEnter(); // query round trip trace (TLG_QUERY_TRACE=1, off)
         Call1(0x02473180, R<u64>(rd + 0x2c0)); // the CPU waits the async queue's label
-        Core::QueryTrace::NoteReaderRead(Core::QueryTrace::On() ? Core::Vkb::LabelUnitOf(R<u64>(rd + 0x2c0) & 0xfffffffffffcull) : 0);
+        unit=Core::QueryTrace::On() ? Core::Vkb::LabelUnitOf(R<u64>(rd + 0x2c0) & 0xfffffffffffcull) : 0;
+        Core::QueryTrace::NoteReaderRead(unit);
         W<u64>(R<u64>(rd + 0x2c0), 0x11);
         Call1(0x0246e8e0, R<u64>(R<u64>(R<u64>(Global(RenderDevice)) + 0x2c8) + 0x30258)); // a new async batch
     }
-    const ReaderCopies copies = TakeCopies(); // issue 295: after the label wait, once for the three families
+    const ReaderCopies copies = TakeCopies();
+    if (!sink.dry) Vkb::CoordTrace::Ev(Vkb::CoordTrace::ReadUnit,0,unit,copies.latest); // issue 295: after the label wait, once for the three families
     u64 result = R<u64>(frame + 0x31e90);
     // block 1: the ray hits (0x70-byte records, at most 0x400) into each group's list (+ 0x58, 0x80-byte entries)
     if (R<u32>(rd + 0x2710) != 0) {
@@ -680,6 +691,8 @@ void NoteRecordingSubmitted() {
             if (copies.pending[f] != nullptr) {
                 copies.pending[f]->recording = copies.submits;
                 copies.pending[f]->trace_seq = Core::QueryTrace::CurrentSubmit();
+                copies.pending[f]->family=f;
+                Vkb::CoordTrace::Ev(Vkb::CoordTrace::Table,copies.pending[f]->trace_seq,copies.submits,f,copies.pending[f]->groups.size());
                 old[f] = std::move(copies.submitted[f]);
                 copies.submitted[f] = std::move(copies.pending[f]);
             }

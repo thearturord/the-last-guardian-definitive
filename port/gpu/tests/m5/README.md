@@ -41,3 +41,77 @@ writes before.json, after.json, passes.json and capture.json to the run
 directory. The binary stays under the isolated user profile's log folder.
 The reports are sampled asynchronously. Do not equate their time windows
 or infer FPS. See the M5 release audit in the workspace plan.
+
+## Release scheduling experiment
+
+`TLG_M5_SCHEDULE` defaults to the existing path. Run separate processes.
+
+* `check` computes the candidate list at each publication. Pump still decides.
+  Both its output order and the exact jobs and marks held back must agree.
+* `1` uses SubmissionPlan for eligible lists. Earlier blocked jobs stop their
+  queue. Every named, unresolved signal blocks the matching wait. No reordering
+  across opaque producers, new queue or change to the publication contract.
+  The PC also closes a submission at eligible native spotlight and camera
+  packet ends. Never cut inside a query, on a side queue or in a graph task.
+  An emergency falls back to Pump and excludes the run from acceptance.
+* The authorizing publication of mutable game work remains necessary. The
+  solver accepts a published bit as input. A native tag alone does not seal a
+  guest resource. The two-cut and capacity exceptions are inherited hazards.
+
+Run these in the shared heavy-work lock. Use the existing native replay stamp
+for the exact binary and rehearse the launch guard. Keep separate recording,
+display verification and untraced measurement runs. In the workspace launcher
+use the M4 profile with both lights and the camera native. For a trace set
+`TLG_QUERY_TRACE=1` and `TLG_M4_PRESENT_LIFETIME=1`. For display verification
+use `TLG_M4_DISPLAY=verify TLG_M4_POST=check TLG_M4_POST_CONTROL=1`, which
+retains the original display result. The presenter lifetime check instead
+needs live replacement. For pace.py leave the query and coordination traces
+off. Both scripts run under the same driver protocol as capture.py.
+
+```sh
+python3 -B -m unittest discover -s tests/m5
+g++ -std=c++20 -O2 tests/m5/submission.cpp -o /tmp/m5-schedule
+/tmp/m5-schedule
+g++ -std=c++20 -O2 -Inative tests/m5/lifetime.cpp native/render_core/flights.cpp -o /tmp/m5-lifetime
+root=../../../../testdata
+dir="$root/gbuffer-own/$name"
+trace="$root/user-coord/log/$name.bin"
+python3 -B tests/m5/judge.py "$dir" check  # native for takeover, add --picture for display verification
+python3 -B tests/m5/spans.py "$trace" "$dir"
+/tmp/m5-lifetime < "$dir/ranges.txt"
+```
+
+Receipts use capture-local signal job IDs. This preserves reuse without
+exporting guest label pointers. Every retained wait names all of its earlier
+still-held producers. Already satisfied marks do not enter the held list.
+The offline check reconstructs the release point and order from named edges
+and publication events. The final partial cut is excluded. It checks deferred
+callbacks against their covering timeline, actual table lookups after the
+label wait and separate sampling and fence receipts per presenter tick. A
+successful present call only proves acceptance by the presentation API.
+
+Ranges are split wherever an observed use starts or ends. Host-import aliases
+are tracked by mapped allocation and byte range. Other handles lack physical
+identity. A graphics timeline completion covering the last observed use is
+required. Each range goes through Flights separately, with failed reuse
+attempts before completion and a successful claim afterwards. This is a
+simulation on observed input. It cannot certify unobserved writes, descriptor
+completeness, other queues or guest memory through a rename.
+
+For timing, use the same M4 configuration in all four launches and the
+pace.py driver with coordination capture, late audits and query tracing off.
+Retain the run folders and the original library. Pass four independent
+directories in chronological order (legacy, native, native, legacy) to
+`python3 -B tests/m5/compare_pace.py`. The report checks takeover and
+build identity, requires three windows per run and pools the observed
+frame intervals. Clocks are sampled per window. These are frame intervals
+from the game, not measurements of physical scanout or GPU throughput.
+
+`python3 -B tests/m5/writers.py "$trace" "$dir"` counts untagged jobs
+on the same queue whose declared buffer writes overlap each tagged job's
+reads and were still unpublished at Hold. Each pair counts once. Work IDs
+use native_vkb_stream.h. The trace cannot tell whether earlier writes
+were fully overwritten, or whether the ranges include unused bytes.
+`spans.py --prefix` restricts the simulation to the graphics timeline
+covered by observed completions. Zero-ID uses before the first flip are
+reported separately. Later missing mappings fail the check.

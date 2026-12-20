@@ -44,6 +44,7 @@
 #include "native/native_query_trace.h"
 #include "native/native_g0_census.h"
 #include "native/native_coord_trace.h"
+#include "native/render_core/submission.h"
 #include "native/native_gpu_costs.h"
 #include "render_core/hazards.h"
 #include "render_core/release.h"
@@ -3767,6 +3768,80 @@ std::vector<std::unique_ptr<Job>> Pump() {
     }
 }
 /// At the game's submit of `queue`: its held work (and a compute queue's work held over a graphics submit, at the next one) is submitted; what can go, in order
+// TLG_M5_SCHEDULE=check compares against Pump without changing a release.
+// =1 chooses the ready set and owns physical packet boundaries. Imported
+// mutable inputs still require publication at their existing queue submit.
+enum class Scheduling : u8 { Legacy, Check, Native };
+Scheduling ScheduleMode() {
+    static const auto mode=[] {
+        const auto* v=std::getenv("TLG_M5_SCHEDULE");
+        if (v && std::string_view(v)=="check") return Scheduling::Check;
+        if (v && std::string_view(v)=="1") return Scheduling::Native;
+        return Scheduling::Legacy;
+    }();
+    return mode;
+}
+std::atomic<u64> plans{}, selected{}, compared{}, differences{}, fallback{}, packets{};
+std::vector<std::unique_ptr<Job>> Scheduled(bool emergency) {
+    using Plan=render::SubmissionPlan;
+    using R=Plan::Result;
+    const auto mode=ScheduleMode();
+    if (mode==Scheduling::Legacy || held.empty()) return Pump();
+    if (emergency || c_released_early.load() || differences.load()) {
+        ++fallback;
+        return Pump();
+    }
+    Plan plan;
+    std::vector<R> actions;
+    actions.reserve(held.size());
+    for (const Held& h : held) {
+        const Job& j=*h.job;
+        const auto r=plan.Add(j.queue,Plan::Kind(j.mark),j.mark ? LabelOf(j) : 0,h.seq!=0);
+        if (r==R::Invalid) {
+            ++fallback;
+            return Pump();
+        }
+        actions.push_back(r);
+    }
+    ++plans;
+    if (mode==Scheduling::Check) {
+        std::vector<Job*> send, keep;
+        for (size_t i=0;i<actions.size();++i) {
+            if (actions[i]==R::Send) send.push_back(held[i].job.get());
+            else if (actions[i]!=R::Consume) keep.push_back(held[i].job.get());
+        }
+        auto legacy=Pump();
+        ++compared;
+        if (!std::equal(send.begin(),send.end(),legacy.begin(),legacy.end(),
+                       [](Job* a,const auto& b){return a==b.get();}) ||
+            !std::equal(keep.begin(),keep.end(),held.begin(),held.end(),
+                       [](Job* a,const Held& b){return a==b.job.get();})) ++differences;
+        return legacy;
+    }
+    std::deque<Held> keep;
+    std::vector<std::unique_ptr<Job>> out;
+    for (size_t i=0;i<actions.size();++i) {
+        auto& h=held[i];
+        auto& j=*h.job;
+        const auto r=actions[i];
+        if (r==R::Blocked) ++c_wait_blocks;
+        if (r==R::Blocked || r==R::Defer) {
+            keep.push_back(std::move(h));
+            continue;
+        }
+        Forget(j);
+        if (r==R::Send) {
+            CoordTrace::Ev(CoordTrace::Release,j.coord_id);
+            out.push_back(std::move(h.job));
+        } else if (j.mark==MarkWait && held_signals.contains(LabelOf(j))) {
+            ++c_wait_before_signal;
+        }
+    }
+    selected.fetch_add(out.size(),std::memory_order_relaxed);
+    c_released.fetch_add(out.size(),std::memory_order_relaxed);
+    held.swap(keep);
+    return out;
+}
 std::vector<std::unique_ptr<Job>> TakeReleased(u32 queue) {
     if (queue > 64) {
         c_submit_no_queue.fetch_add(1, std::memory_order_relaxed); // a cut that is no game submit releases nothing
@@ -3777,11 +3852,13 @@ std::vector<std::unique_ptr<Job>> TakeReleased(u32 queue) {
         ++graphics_cuts;
     }
     snapshot.seq = ++submit_seq[queue];
+    CoordTrace::Ev(CoordTrace::Decision,0,queue,snapshot.seq,static_cast<u8>(ScheduleMode()));
     snapshot.oldest_waiting.fill(~0ull);
     if (held.empty()) {
         graphics_waiting.store(false, std::memory_order_release);
         return {};
     }
+    bool emergency=false;
     u64 left = 0;
     for (Held& h : held) {
         if (h.seq != 0) {
@@ -3789,6 +3866,7 @@ std::vector<std::unique_ptr<Job>> TakeReleased(u32 queue) {
         }
         if (h.job->queue == queue) {
             h.seq = snapshot.seq;
+            CoordTrace::Ev(CoordTrace::Grant,h.job->coord_id,queue,h.seq);
             // Pump may also release older jobs from other queues. Carry the
             // authorizing unit on the token, independent of the eventual pump.
             if (h.job->token && Core::QueryTrace::CurrentSubmit()) {
@@ -3802,13 +3880,15 @@ std::vector<std::unique_ptr<Job>> TakeReleased(u32 queue) {
         } else if (graphics && graphics_cuts - h.graphics_cut >= 2) {
             h.seq = ++submit_seq[h.job->queue]; // as if its queue had submitted
             c_released_early.fetch_add(1, std::memory_order_relaxed);
+            emergency=true;
+            CoordTrace::Ev(CoordTrace::Grant,h.job->coord_id,h.job->queue,h.seq,1);
             WarnEarly("a compute queue's work held over a graphics submit");
         } else {
             ++left;
         }
     }
     (graphics ? c_held_at_graphics_cut : c_held_at_compute_cut).fetch_add(left, std::memory_order_relaxed);
-    std::vector<std::unique_ptr<Job>> out = Pump();
+    std::vector<std::unique_ptr<Job>> out = Scheduled(emergency);
     for (const Held& h : held) {
         if (h.seq != 0) {
             snapshot.oldest_waiting[h.job->queue] = std::min(snapshot.oldest_waiting[h.job->queue], h.seq);
@@ -3866,6 +3946,12 @@ bool Hold(std::unique_ptr<Job>& job, Emit&& emit) {
         if (!held_signals.contains(LabelOf(*job))) {
             job.reset(); // no signal of the label is held: met at once
             return true;
+        }
+        if (CoordTrace::Armed()) {
+            for (const auto& earlier : held) {
+                if (earlier.job->mark==MarkSignal && LabelOf(*earlier.job)==LabelOf(*job))
+                    CoordTrace::Ev(CoordTrace::Needs,job->coord_id,earlier.job->coord_id);
+            }
         }
         c_waits_held.fetch_add(1, std::memory_order_relaxed);
     } else {
@@ -4349,9 +4435,19 @@ void AddToSubmission(std::unique_ptr<Job> job) {
         }
     }
     Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Add, job->coord_id, open_value);
+    const auto tag=job->native;
+    const auto id=job->coord_id;
+    const bool packet=tag && ScheduleMode()==Scheduling::Native && !c_released_early.load() &&
+        !differences.load() && ReleaseAtSubmitOn() && render::SubmissionPlan::EndPacket(
+            tag,counts && job->queue==GraphicsQueue && !job->query && !job->no_prerecord,
+            open_query || resume_query,open_lane,open_task!=nullptr);
     batch.push_back({job.release(), open_value});
     c_r4a_jobs.fetch_add(1, std::memory_order_relaxed);
-    if (const u32 split = SplitJobs(); counts && split != 0 && (open_jobs += weight) >= split && !open_query && !open_lane) {
+    if (packet) {
+        const u64 stamp=CloseSubmission();
+        CoordTrace::Ev(CoordTrace::Packet,id,stamp,tag);
+        ++packets;
+    } else if (const u32 split = SplitJobs(); counts && split != 0 && (open_jobs += weight) >= split && !open_query && !open_lane) {
         (void)CloseSubmission();
         c_splits.fetch_add(1, std::memory_order_relaxed);
         c_held_at_split.fetch_add(held.size(), std::memory_order_relaxed); // issue 74: held work stays out of a split
@@ -5231,6 +5327,7 @@ void SubmitQueue(u32 queue, std::function<void(u64)> done) {
                 ++it;
                 continue;
             }
+            CoordTrace::Ev(CoordTrace::Callback,0,it->queue,it->seq,value);
             ready.push_back(std::move(it->done));
             it = pending_dones.erase(it);
         }
@@ -6423,6 +6520,8 @@ nlohmann::json ReleaseReport() {
             {"held_jobs_left_at_graphics_submits", c_held_at_graphics_cut.load()},
             {"held_jobs_left_at_splits", c_held_at_split.load()},
             {"released_early", c_released_early.load()},
+            {"m5", {{"mode", static_cast<u8>(ScheduleMode())}, {"plans",plans.load()}, {"selected",selected.load()},
+                    {"compared",compared.load()}, {"differences",differences.load()}, {"fallback",fallback.load()}, {"packets",packets.load()}}},
             {"cross_queue", {{"what", "the game's GPU waits between its queues (a queue's work behind a wait for a held signal stays held)"},
                              {"signals_held", c_signals_held.load()},
                              {"waits_held", c_waits_held.load()},

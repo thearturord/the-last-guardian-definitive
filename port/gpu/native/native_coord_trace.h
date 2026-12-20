@@ -43,6 +43,20 @@ enum Type : u8 {
     Checked,      ///< id: the barrier rule decided (Hazard): a: waited for | serves << 8 (kinds; 0: no barrier) | the command's kind << 16 | lantern << 24 | begin of a command buffer << 25; b: how many of the
                   ///< Use events before it, on this thread, are its command's; c: the program. The barrier is in front of that command
     Input,        ///< id: a dispatch; a: which of its buffers it only reads, b: a hash of the bytes (0: the CPU cannot see them, or too many), c: how many (native_gpu_costs.h)
+    // M5. Keep the 40-byte format. All identities are local to the capture.
+    Needs,        ///< id: wait, a: earlier matching signal job id (one per held generation)
+    Grant,        ///< id: held item, a: queue, b: publication sequence, c: emergency
+    Callback,     ///< a: queue, b: publication sequence, c: covering timeline
+    Packet,       ///< id: native job, a: closed timeline, b: native tag
+    Unit,         ///< id: query sequence, a: label unit
+    Complete,     ///< id: query sequence or 0, a: timeline, b: lane, c: number of entries
+    Table,        ///< id: query sequence, a: table version, b: family, c: groups
+    ReadUnit,     ///< a: waited label unit, b: latest recording
+    ReadTable,    ///< id: query sequence, a: table version, b: family, c: number of record lookups
+    DropTable,    ///< id: query sequence, a: table version, b: family
+    Display,      ///< a: ready tick, b: presenter frame, c: 1 prepared, 2 sampled, 3 submitted, 4 presented, 5 fence, 6 skipped, 7 present failed
+    Decision,     ///< a: queue, b: publication sequence, c: scheduler mode
+    ReturnTable,  ///< id: query sequence, a: version, b: family, c: invalid lookups
 };
 
 extern std::atomic<bool> g_armed;
