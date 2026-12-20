@@ -815,6 +815,84 @@ int main(int argc, char** argv) {
         drop(small.id); drop(asColor.id); drop(color.id); drop(asDepth.id);
         drop(wrong.id); drop(780003); drop(780004); drop(780001); drop(780002); port.Submit();
     }
+    // Real S1 array and stream. Leave the far layers untouched across a
+    // release, then refresh just one. Inspect all four planes each time.
+    {
+        auto* clear=Find<decltype(V::ClearSunLayer)>(port.lib,
+            "_ZN4Core3Vkb13ClearSunLayerEmjfRNS_11LightingOwn10DepthCountE");
+        constexpr u32 edge=2048, pixels=edge*edge;
+        D::Object array=image;
+        array.id=781000;
+        array.width=array.height=edge;
+        array.format=39;
+        array.layers=4;
+        array.bind=0x48;
+        array.bytes=4*pixels*sizeof(float);
+        std::vector<u8> storage(array.bytes);
+        array.address=reinterpret_cast<u64>(storage.data());
+        texture(array);
+        for(u32 i=0;i<5;++i){
+            auto dsv=array;
+            dsv.kind=D::Kind::DepthStencilView;
+            dsv.resource_kind=array.kind;
+            dsv.resource_id=array.id;
+            dsv.id=array.id+1+i;
+            dsv.has_desc=true;
+            dsv.format=dsv.desc[0]=40;
+            dsv.desc[1]=4;
+            dsv.desc[4]=i%4;
+            dsv.desc[5]=i==4 ? 4 : 1;
+            view(dsv,array);
+        }
+        port.Submit();
+        V::ContentAsk query{.view=array.id+1};
+        V::ContentFacts found{};
+        peek({&query,1},{&found,1});
+        if(!found.handle) Library::End("missing directional image");
+        const auto h=vk::Image{reinterpret_cast<VkImage>(found.handle)};
+        gpu::HostBuffer out;
+        if(!out.Make(port.content.d.vma,array.bytes,gpu::HostBuffer::For::Reading))
+            Library::End("directional readback");
+        defer(S::Work::Copy,[=](vk::CommandBuffer cb){
+            headless::Device::Everything(cb);
+            for (u32 i=0;i<4;++i)
+                cb.clearDepthStencilImage(h,vk::ImageLayout::eGeneral,vk::ClearDepthStencilValue{(i+1)*.125f,0},
+                    vk::ImageSubresourceRange{vk::ImageAspectFlagBits::eDepth,0,1,i,1});
+            headless::Device::Everything(cb);
+        });
+        auto verify=[&](std::array<float,4> values){
+            defer(S::Work::Copy,[&](vk::CommandBuffer cb){
+                headless::Device::Everything(cb);
+                cb.copyImageToBuffer(h,vk::ImageLayout::eGeneral,out.Handle(),
+                    vk::BufferImageCopy{.imageSubresource={vk::ImageAspectFlagBits::eDepth,0,0,4},
+                                        .imageExtent={edge,edge,1}});
+                headless::Device::Everything(cb);
+            });
+            port.Submit();
+            for(u32 i=0;i<4;++i){
+                const auto* base=out.As<float>()+i*pixels;
+                Check(std::all_of(base,base+pixels,[&](float v){return v==values[i];}),
+                      "only the requested sun planes change");
+            }
+        };
+        Core::LightingOwn::DepthCount counts;
+        Check(!clear(array.id+1,1,1.f,counts),"wrong sun layer refused");
+        Check(!clear(array.id+5,0,1.f,counts),"multi-layer sun view refused");
+        Check(!clear(array.id+1,0,.5f,counts),"noncanonical sun depth refused");
+        Check(!clear(array.id+1,4,0.f,counts),"invalid sun layer refused");
+        verify({.125f,.25f,.375f,.5f});
+        Check(clear(array.id+1,0,1.f,counts) && clear(array.id+2,1,0.f,counts),"sun near pair");
+        verify({1,0,.375f,.5f});
+        Check(clear(array.id+3,2,1.f,counts),"sun third split");
+        verify({1,0,1,.5f});
+        Check(clear(array.id+4,3,1.f,counts),"sun last split");
+        verify({1,0,1,1});
+        Check(counts.submitted==4 && counts.recorded==4 && counts.last && counts.last<=completed(),
+              "sun clear receipts after the last split");
+        for(u32 i=1;i<=5;++i)drop(array.id+i);
+        drop(array.id);
+        port.Submit();
+    }
     Find<void(void*)>(port.lib,"_ZN4Core3Vkb10QueueScopeD1Ev")(scope);
     std::printf("%s registry %u checks, %u failed\n",failed?"FAIL":"PASS",checks,failed);
     std::fflush(stdout);
