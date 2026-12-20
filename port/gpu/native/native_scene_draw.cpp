@@ -314,9 +314,11 @@ void SplitView(u64 fd, u64 n, u32 flags, u32 mask, u64 scene) {
     W<u64>(fd + 0x31e20, rec);
     const u64 list = R<u64>(n + 0x1b0);
     const u32 count = R<u32>(n + 0x1b8);
-    if(Core::ShadowLive::CompareSun())
-        Core::ShadowLive::PublishSun(scene,n,rec,R<u32>(rec+0x794));
     const auto plan=SunMode()?SunPlan(scene,n,R<u32>(rec+0x794),mask):std::nullopt;
+    if(Core::ShadowLive::CompareSun()) {
+        const bool eligible=!Core::ShadowLive::SunZ() || (plan && mask==2);
+        Core::ShadowLive::PublishSun(scene,eligible?n:0,rec,R<u32>(rec+0x794));
+    }
     if(plan) {
         for(const auto& item:plan->ordered) BatchCall(fd,0,item.object,mask,0.f);
     } else for (u32 i = 0; i < count; ++i) {

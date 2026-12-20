@@ -2,6 +2,7 @@
 #include "frame_passes/declare.h"
 #include "frame_passes/initial.h"
 #include "frame_passes/shadow_extent.h"
+#include "frame_passes/depth_stage.h"
 #include "frame_passes/shapes.h"
 #include "frame_passes/cascades.h"
 #include "frame_passes/particles.h"
@@ -194,6 +195,18 @@ constexpr bool Cases() {
     return !Plan(0x252f2091,{},post);
 }
 static_assert(Cases());
+static_assert([] {
+    DepthStage stage;
+    if(stage.Add(false,true,false,false,true,false) || stage.draws)return false;
+    if(stage.Add(false,false,true,true,true,true) || !stage.draws)return false;
+    if(stage.Add(false,false,true,true,false,true))return false;
+    return stage.Add(true,false,true,true,false,true) &&
+           stage.Add(false,true,false,false,false,false) &&
+           stage.Add(false,false,false,true,false,true) &&
+           stage.Add(false,false,true,false,false,true) &&
+           stage.Add(false,false,true,true,true,true) &&
+           stage.Add(false,false,true,true,false,false);
+}());
 int main() {
     {
         using namespace shadow_extent;

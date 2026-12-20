@@ -784,6 +784,7 @@ u64 PS4_SYSV_ABI CascadeShadows(GuestHooks::MidContext* c) {
     const bool watch=WatchCascades() && cascades>=2 && cascades<=4;
     const bool sample=CascadeProbe::Enabled();
     if(sample)CascadeProbe::Poll();
+    if(Core::ShadowLive::SunZ())Core::ShadowLive::PollSun();
     if(WatchCascades() && !watch) {
         if(cascades)++cascade_unsupported;
         else ++cascade_inactive;
@@ -946,9 +947,15 @@ u64 PS4_SYSV_ABI CascadeShadows(GuestHooks::MidContext* c) {
                 if(watch)suppressed|=1u<<i;
                 continue;
             }
+            const bool stage=Core::ShadowLive::SunZ() && !cached_flag && one==1.f &&
+                (ourClears & (1u<<i)) && Core::ShadowLive::StageSun(cascade_view,i);
             reinterpret_cast<Call2>(Global(DrawZPass))(rd, pass);
             s1_zpasses.fetch_add(1, std::memory_order_relaxed);
-            if(Core::ShadowLive::CompareSun())
+            if(stage) {
+                Core::Vkb::Graphics::FlushBatch();
+                Core::ShadowLive::CompareSunDepth(rd,cascade_view,depth_target(i),i,false);
+                Core::Vkb::Stream::StageCommit(); // on any refusal this still contains the original commands
+            } else if(Core::ShadowLive::CompareSun() && !Core::ShadowLive::SunZ())
                 Core::ShadowLive::CompareSunDepth(rd,cascade_view,depth_target(i),i,cached_flag);
             if(watch) {
                 observed.Add(Op::ZPass,i,cached_flag);

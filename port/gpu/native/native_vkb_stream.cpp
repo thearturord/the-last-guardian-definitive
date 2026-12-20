@@ -7,6 +7,8 @@
 #include "native/native_timeline.h"
 #include "native/native_framewalk.h"
 #include "native/native_vkb_stream.h"
+#include "native/shadow_live/depth_choice.h"
+#include "native/frame_passes/depth_stage.h"
 #include "native/native_vkb_aa.h"
 #include "native/vkb_core/vkb_reflex.h"
 #include "native/native_test_delay.h"
@@ -5027,6 +5029,63 @@ bool StagedCommand(Work expected, u32 queue) {
     }
     return found;
 }
+// Keep the fallback commands, including the original release cuts and
+// their individual ring pin transfers. An undeclared job is a boundary.
+namespace {
+struct DepthPart final : Job {
+    std::shared_ptr<DepthChoice> choice;
+    std::unique_ptr<Job> game;
+    bool first;
+    DepthPart(std::shared_ptr<DepthChoice> pick, std::unique_ptr<Job> old, bool starts)
+        : choice(std::move(pick)), game(std::move(old)), first(starts) {
+        queue=game->queue;
+        work=game->work;
+        weight=game->weight;
+        transitions=std::move(game->transitions);
+        ring_pins.mask=std::exchange(game->ring_pins.mask,0);
+        ring_pins.guest=std::exchange(game->ring_pins.guest,0);
+        coord_id=game->coord_id;
+        coord_frame=game->coord_frame;
+        coord_index=game->coord_index;
+        g0_class=game->g0_class;
+        census_tag=game->census_tag;
+        census_program=game->census_program;
+        no_prerecord=true;
+    }
+    u8 PassKind() const override { return 0; }
+    u16 PassShape() const override { return 1; }
+    bool Publish(UseSink&) const override { return false; }
+    void Prepare() override {
+        if(first)choice->accepted.store(choice->Resolve(),std::memory_order_release);
+        if(!choice->accepted.load(std::memory_order_acquire))game->Prepare();
+    }
+    void Run(vk::CommandBuffer cb) override {
+        if(!choice->accepted.load(std::memory_order_acquire))game->Run(cb);
+        else if(first)choice->Record(cb);
+    }
+};
+}
+const char* StageDepthChoice(vk::ImageView target,const std::shared_ptr<DepthChoice>& choice) {
+    if(!target || !choice || !t_stage.active || t_stage.split)return "incomplete depth stage";
+    frame_passes::DepthStage stage;
+    for(const auto& j:t_stage.jobs) {
+        const bool sideEffect=j->mark || j->query || j->splice || j->token || j->native ||
+            j->producer_authorized || j->c8_guard || !j->locked || !j->copies_first.empty();
+        const bool upload=j->work==Work::Upload || j->work==Work::UploadInitial ||
+            j->work==Work::UploadCpuWritten || j->work==Work::CopyBuffer;
+        const bool draw=j->work==Work::Draw;
+        if(const auto why=stage.Add(sideEffect,upload,draw,j->queue==GraphicsQueue,
+                                    !j->transitions.empty(),draw && Graphics::MatchesDepth(*j,target)))return why;
+    }
+    if(!stage.draws)return "no fallback draws";
+    bool first=true;
+    for(auto& j:t_stage.jobs)if(j->work==Work::Draw) {
+        j=std::make_unique<DepthPart>(choice,std::move(j),first);
+        first=false;
+    }
+    return nullptr;
+}
+
 StageResult StageCommit() {
     StageResult r{};
     if (!t_stage.active) {

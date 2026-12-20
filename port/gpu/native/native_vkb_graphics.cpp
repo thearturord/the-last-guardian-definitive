@@ -65,6 +65,7 @@
 #include "native/native_vkb_objects.h"
 #include "native/native_coord.h"
 #include "native/native_vkb_stream.h"
+#include "native/shadow_live/depth_choice.h"
 #include "native/native_test_delay.h"
 #include "native/native_vkb_util.h"
 #include "native/shadps4/shader_recompiler/ir/passes/ir_passes.h"
@@ -7956,6 +7957,16 @@ bool DescribeWithColour(const DrawDesc& desc, Core::C8::DrawRecord& out, u32& fo
     format=static_cast<u32>(v->color_formats[0]);
     Canonical(t_probe, *v, *desc.fixed, key, desc.fixed_key, out); // section 10 order; owned bytes from the description
     return true;
+}
+
+bool MatchesDepth(const Stream::Job& job,vk::ImageView expected) {
+    const auto same=[&](const Stream::Pass& pass) {
+        return !pass.color_count && pass.depth==expected && !pass.depth_has_stencil &&
+               pass.layers==1 && pass.extent==vk::Extent2D{2048,2048};
+    };
+    if(const auto* b=dynamic_cast<const BatchJob*>(&job))return !b->draws.empty() && same(b->pass);
+    if(const auto* d=dynamic_cast<const DrawJob*>(&job))return !d->AnyLate() && same(d->pass);
+    return false;
 }
 
 void ForgetDrawState() {
