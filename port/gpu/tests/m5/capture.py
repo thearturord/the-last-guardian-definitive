@@ -78,6 +78,9 @@ def align():
 def main():
     save_proof()
     require(_cave(48), 'camera never reached cave')
+    if os.environ.get('M5_THROUGHPUT'):
+        import throughput
+        throughput.start()
     a = native_passes.counters(get)
     while now() < 51:
         time.sleep(0.75)
@@ -141,6 +144,8 @@ def main():
         require(resumed and all(x['native']['gpu']>y['native']['gpu']
                                 for x,y in [(resumed,restored),(resumed['tiles'],restored['tiles'])]),
                 'both lighting stages must resume on GPU')
+    if os.environ.get('M5_THROUGHPUT'):
+        throughput.sample('end',0)
     print(data, flush=True)
 
 

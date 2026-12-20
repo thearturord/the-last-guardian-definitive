@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "native/native_gpu_costs.h"
+#include "native/frame_passes/particle_rows.h"
 #include "native/native_vkb_aa.h"
 #include "native/native_guest.h"
 #include "native/native_vkb_dlss_glue.h"
@@ -3263,7 +3264,7 @@ bool ReferenceRecordOf(u64 ctx, const Variant& v, const VkbVulkan::FixedState& f
 
 /// C8b: the old body of Record: resolves, publishes and enqueues the decoded draw (captured or native). It reads the device context only in the debug tools
 /// (`d.ctx` set) and for a record-mode variant's rows. False: the draw was dropped (each reason counted as before); every early return of the old body is here.
-bool Submit(const Decoded& d, Variant& v, const VkbVulkan::FixedState& fixed) {
+bool Submit(const Decoded& d, Variant& v, const VkbVulkan::FixedState& fixed, bool particle_row=false) {
     const ReadSite read_site{RS::Submit}; // r3g5 H1
     const u32 kind = d.kind;
     const u64 a1 = d.a1, a2 = d.a2, a3 = d.a3;
@@ -3492,7 +3493,7 @@ bool Submit(const Decoded& d, Variant& v, const VkbVulkan::FixedState& fixed) {
         // C8d (P-A5): a native draw has a record-mode variant only through the native lean row: its row from the decoded objects (every hazard pushed)
         const u64 native_serial = d.ctx == 0 ? NativeRowSerial() : 0;
         const bool built = d.ctx != 0 ? (!v.has_ps || BuildRow(d.ctx, v.ps, row, uses)) && BuildRow(d.ctx, v.vs, row, uses)
-                                      : d.native != nullptr && NativeLeanOn() && (!v.has_ps || NativeRow(d, v.ps, row, uses, native_serial)) &&
+                                      : d.native != nullptr && (NativeLeanOn() || particle_row) && (!v.has_ps || NativeRow(d, v.ps, row, uses, native_serial)) &&
                                             NativeRow(d, v.vs, row, uses, native_serial);
         if (!built) {
             c_rec_row_fail.fetch_add(1, std::memory_order_relaxed);
@@ -6262,6 +6263,17 @@ void DrawImplBody(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3) {
         (void)sized;
         Core::NativeZPassGen::R7Check(ctx, kind, a1, a2, it->second.get(), fixed);
     }
+    // A non-indexed S21 fallback can teach the same record twin used by
+    // NativeRow. Leave Record(ctx,...) below on its original plain variant.
+    if (kind==1 && frame_passes::transparency::learn_rows && RecordAll() && RecordOn() &&
+        FastRowOn() && Core::Vkb::Indexed::On() && !Core::SceneCapture::t_draws) {
+        auto [row,create]=record_variants.try_emplace(key);
+        if (create) {
+            row->second=std::make_unique<Variant>();
+            Compile(ctx,vs,ps,fetch,*fixed,*row->second,false,true);
+            c_record_twins_made.fetch_add(1,std::memory_order_relaxed);
+        }
+    }
     if ((t_depth_pass || RecordAll()) && RecordOn() && (kind == 0 || kind == 2) && Core::Vkb::Indexed::On() && Core::SceneCapture::t_draws == nullptr) { // R2 / R3: the cascades' indexed draws through their record-mode twin when it exists
         auto [rit, rfresh] = record_variants.try_emplace(key);
         if (rfresh) {
@@ -6767,7 +6779,10 @@ std::atomic<u64> c_native_rt_not_eligible{0}, c_native_rt_refused{0};
 /// captured record-mode draw does. True: taken (appended, issued, or dropped by Submit as the current path drops it, counted the same way). False: nothing
 /// was enqueued; the current path runs (a refusal, no twin, a decode the twin refuses, or a row that cannot be built: drawn the plain way, as Record does).
 bool DrawNativeLean(const DrawDesc& desc, Site site) {
-    if (!(t_depth_pass || RecordAll()) || !RecordOn() || !Core::Vkb::Indexed::On() || (desc.kind != 0 && desc.kind != 2) || t_reference_sink != nullptr ||
+    // S21 is ordered, direct and non-indexed. Reuse the GPU resource table
+    // and record twin, never the indexed batcher or the unlocked submit.
+    const bool particle_row=site.particle_rows && desc.kind==1;
+    if (!(t_depth_pass || RecordAll()) || !RecordOn() || !Core::Vkb::Indexed::On() || (!particle_row && desc.kind != 0 && desc.kind != 2) || t_reference_sink != nullptr ||
         !FastRowOn() || FastRowVerify()) {
         c_native_lean_not_eligible.fetch_add(1, std::memory_order_relaxed);
         return false;
@@ -6794,7 +6809,7 @@ bool DrawNativeLean(const DrawDesc& desc, Site site) {
         c_native_lean_engine_cb.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
-    if (NativeLeanAppend(t_decoded, twin, *desc.fixed)) {
+    if (!particle_row && NativeLeanAppend(t_decoded, twin, *desc.fixed)) {
         c_native_engine_constants.fetch_add(t_decoded.engine_cbs, std::memory_order_relaxed);
         c_native_draws.fetch_add(1, std::memory_order_relaxed);
         NotePath(NativePath::LeanAppend);
@@ -6802,7 +6817,7 @@ bool DrawNativeLean(const DrawDesc& desc, Site site) {
     }
     c_native_lean_refused.fetch_add(1, std::memory_order_relaxed);
     // W2 (TLG_C8_NATIVE_LEAN_RT=1): the twin has no flat stage (RecordEligibleStage), so its Submit writes no variant-shared state: no mutex
-    const bool lock_free = NativeLeanRtOn() && !s->twin_flat;
+    const bool lock_free = !particle_row && NativeLeanRtOn() && !s->twin_flat;
     std::unique_lock<decltype(mutex)> lock{mutex, std::defer_lock};
     if (!lock_free) {
         lock.lock(); // (as the current path's Submit; once per batch)
@@ -6810,7 +6825,7 @@ bool DrawNativeLean(const DrawDesc& desc, Site site) {
     }
     t_submit_why = SubmitWhy::None;
     t_row_failed = false;
-    const bool ok = Submit(t_decoded, twin, *desc.fixed);
+    const bool ok = Submit(t_decoded, twin, *desc.fixed, particle_row);
     if (!ok && t_row_failed) { // nothing was enqueued (ring slices may be pinned): drawn the plain way
         t_row_failed = false;
         c_native_lean_row_fallback.fetch_add(1, std::memory_order_relaxed);
@@ -6823,6 +6838,7 @@ bool DrawNativeLean(const DrawDesc& desc, Site site) {
         t_last_drop = t_submit_why;
         return true;
     }
+    if (particle_row) site.particle_rows->fetch_add(1,std::memory_order_relaxed);
     c_native_lean_opened.fetch_add(1, std::memory_order_relaxed);
     c_native_draws.fetch_add(1, std::memory_order_relaxed);
     NotePath(lock_free ? NativePath::LeanOpenFree : NativePath::LeanOpenLocked);
@@ -7785,7 +7801,7 @@ DrawResult DrawNativeExImpl(const DrawDesc& desc, const Site& site) {
     Core::Vkb::WorkCensus::Note("draw_native", base != 0 && site.ghidra != 0 ? base + site.ghidra - 0x1000000 : 0); // (its own name: "draw_inline" stays 0 for a migrated draw)
     const NativeDrawScope draw_scope;
     const PortDraw* const port = PortHandlesOn() ? desc.port.get() : nullptr; // r3g8: the publication's handles (the plain path; no engine-object read)
-    if (port == nullptr && NativeLeanOn() && DrawNativeLean(desc, site)) { // C8d (P-A5)
+    if (port == nullptr && (NativeLeanOn() || (site.particle_rows && desc.kind==1)) && DrawNativeLean(desc, site)) { // C8d (P-A5)
         return issued();
     }
     if (port == nullptr && NativeLeanRtOn() && DrawNativeRt(desc, site)) { // W2

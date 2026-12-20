@@ -6,6 +6,10 @@ namespace PT = frame_passes::transparency;
 namespace PStream = Core::Vkb::Stream;
 namespace PGraphics = Core::Vkb::Graphics;
 namespace PCheck = PStream::Outcheck;
+bool ParticleParallel() {
+    static const char* e=std::getenv("TLG_M5_PARTICLE_PLAN");
+    return e && e[0]=='1';
+}
 struct ParticleLayer {
     std::atomic<u64> offered{}, checked{}, same{}, changed{}, wrong{}, caught{}, blind{},
                      taken{}, draws{}, fallbacks{}, discarded{}, split{}, gpu{}, gpu_ns{}, cpu_ns{}, restored{};
@@ -18,11 +22,12 @@ struct ParticleLayer {
     }
 };
 struct ParticleState {
-    struct Entry { std::shared_ptr<const PT::Plan> plan; unsigned pending{}; };
+    struct Entry { std::shared_ptr<const PT::Plan> plan; unsigned pending{}; std::shared_ptr<PT::ParticlePlan> task; };
     std::mutex mutex;
     std::unordered_map<u64,Entry> frames;
     std::map<std::string,u64> refused;
     std::atomic<u64> attempted{}, published{}, publish_ns{};
+    std::atomic<u64> queued{}, ready{}, resolved{}, fused{}, rows{};
     ParticleLayer layers[2], composite, low;
     std::atomic<u64> detected[3]{}, blind[3]{};
     render::gpu::PassTimer timer;
@@ -54,6 +59,8 @@ void PublishParticles(u64 scene,u64 camera,u64 frame) {
                 std::scoped_lock lock{state.mutex};
                 return {{"mode",static_cast<int>(Particles())},{"attempted",state.attempted.load()},
                     {"published",state.published.load()},{"publish_ns",state.publish_ns.load()},
+                    {"queued",state.queued.load()},{"ready",state.ready.load()},{"resolved",state.resolved.load()},
+                    {"fused",state.fused.load()},{"rows",state.rows.load()},
                     {"chain",state.composite.Report()},{"chain_low",state.low.Report()},
                     {"detected",{state.detected[0].load(),state.detected[1].load(),state.detected[2].load()}},
                     {"blind",{state.blind[0].load(),state.blind[1].load(),state.blind[2].load()}},
@@ -69,16 +76,25 @@ void PublishParticles(u64 scene,u64 camera,u64 frame) {
     }
     PT::Publication pub;
     const char* why=nullptr;
-    auto read=[&]{why=pub.Read(scene,camera,frame);};
+    auto task=ParticleParallel()?std::make_shared<PT::ParticlePlan>():nullptr;
+    auto read=[&]{why=pub.Read(scene,camera,frame,task?&task->values:nullptr);};
     if(!ParticleRead(read))why="scene-fault";
     if(why)s.Note(why);
-    else {
+    else if(task) {
+        if(Core::GeometryOwn::TryPlanValues([task]{task->Resolve();})) ++s.queued;
+        std::scoped_lock lock{s.mutex};
+        if(s.frames.size()>=8)s.frames.clear();
+        // Both readers can consume once. The result can still reject either
+        // layer. Re-publication replaces the entry even on a failed read.
+        s.frames[frame]={nullptr,3,std::move(task)};
+        ++s.published;
+    } else {
         const unsigned pending=(!pub.plan->reduced.empty()?1u:0u)|(!pub.plan->full.empty()?2u:0u);
         if(pending) {
             auto saved=std::make_shared<PT::Plan>(std::move(*pub.plan));
             std::scoped_lock lock{s.mutex};
             if(s.frames.size()>=8)s.frames.clear(); // overflow -> fallback
-            s.frames[frame]={std::move(saved),pending};
+            s.frames[frame]={std::move(saved),pending,nullptr};
             ++s.published;
         }
     }
@@ -129,13 +145,22 @@ bool RunParticles(DPlan& ref) {
     const auto start=ParticleClock::now();
     const auto refuse=[&](const char* why){++l.fallbacks;s.Note(why);return false;};
     std::shared_ptr<const PT::Plan> pub;
+    std::shared_ptr<PT::ParticlePlan> task;
     {
         std::scoped_lock lock{s.mutex};
         const auto i=s.frames.find(ref.desc);
         if(i!=s.frames.end() && (i->second.pending&(1u<<idx))) {
             pub=i->second.plan;
+            task=i->second.task;
             if(!(i->second.pending&=~(1u<<idx)))s.frames.erase(i);
         }
+    }
+    if(task) {
+        ++s.resolved;
+        if(task->ready.load(std::memory_order_acquire)) ++s.ready;
+        pub=task->Resolve();
+        if(!pub)return refuse("unsupported");
+        if((idx?pub->full:pub->reduced).empty())return refuse("unpublished");
     }
     if(!pub)return refuse("unpublished");
     if(!ref.Ok() || !Core::Vkb::Device::Ready() || PStream::Staging())return refuse("not-ready");
@@ -153,6 +178,14 @@ bool RunParticles(DPlan& ref) {
     auto& pass=t_c8_decal;
     if(!C8BuildDecalPass(candidate,pass))return refuse(pass.reason);
     if(pass.count!=candidate.steps.size())return refuse("incomplete");
+    const auto mode=Particles();
+    const bool exercise=mode==ParticleMode::Exercise;
+    const bool compare=mode==ParticleMode::Compare || (exercise && (l.changed<8 || !l.caught));
+    // The own path stages the whole layer. DrawNativeEx already checks
+    // every live generation, descriptor and decode before Submit. Keep the
+    // extra non-mutating probe when the reference loop will run first.
+    static const char* fuse=std::getenv("TLG_M5_PARTICLE_FUSE");
+    const bool fused=fuse && fuse[0]=='1' && !compare && !composition.checking;
     auto& first=pass.draws[0].desc;
     if(first.rtv_count!=1 || !first.rtv[0].object || first.rtv[7].object)return refuse("targets");
     for(u32 i=0;i<pass.count;++i) {
@@ -164,10 +197,8 @@ bool RunParticles(DPlan& ref) {
         if(pass.draws[i].step!=i || d.count!=packet.vertices || d.instances!=packet.instances ||
            base!=packet.firstParticle || !d.fixed || PGraphics::WritesDepthStencil(*d.fixed))return refuse("shape");
         PGraphics::NativeWhy w{};
-        if(!PGraphics::CanDrawNative(d,&w))return refuse(C8WhyName(w));
+        if(!fused && !PGraphics::CanDrawNative(d,&w))return refuse(C8WhyName(w));
     }
-    const auto mode=Particles();
-    const bool exercise=mode==ParticleMode::Exercise;
     if(l.wrong || l.split || s.composite.wrong || s.low.wrong || s.composite.split)return refuse("disabled");
     auto& chain=composition;
     if(chain.rd) {
@@ -177,12 +208,12 @@ bool RunParticles(DPlan& ref) {
             return refuse("chain-order");
         chain.plan=pub;
     }
-    const bool compare=mode==ParticleMode::Compare || (exercise && (l.changed<8 || !l.caught));
     PGraphics::FlushBatch();
     Target live;
     live.live=true;
     live.base=reinterpret_cast<u8*>(ref.ctx);
-    const PGraphics::Site site{.ghidra=DecalDrawSite,.family=static_cast<u8>(Core::C8::Pass::Decal)};
+    const PGraphics::Site site{.ghidra=DecalDrawSite,.family=static_cast<u8>(Core::C8::Pass::Decal),
+        .particle_rows=PT::RowsEnabled() ? &s.rows : nullptr};
     if(chain.rd && chain.checking) {
         if(!SaveLayer(idx,pass))return refuse("chain-save");
         chain.layers|=1u<<idx;
@@ -230,6 +261,7 @@ bool RunParticles(DPlan& ref) {
     if(ticket)PStream::Defer(PStream::Work::Other,[ticket](vk::CommandBuffer cmd){
         PStream::BreakPass(cmd); ParticleData().timer.Start(cmd,ticket);
     });
+    if(fused) ++s.fused;
     const bool inject=exercise && l.taken==3 && !l.discarded;
     bool ok=true;
     for(u32 i=0;i<pass.count;++i) {

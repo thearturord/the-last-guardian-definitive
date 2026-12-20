@@ -193,6 +193,11 @@ public:
         const State s = Now();
         return of_the_test ? s == State::Testing : s == State::Passed && wanted;
     }
+    // Only the dedicated query path uses the physical-range watch and ordered
+    // graphics ticket. Never infer safety from the absence of a busy queue.
+    [[nodiscard]] bool AllowsSeal(bool dedicated, bool started, bool failed, bool generic) const {
+        return dedicated && started && !failed && !generic && Now()==State::Passed;
+    }
     /// The frame's units have to note what they touch
     [[nodiscard]] bool Notes(bool wanted) const { return Takes(true, wanted) || Takes(false, wanted); }
 

@@ -22,13 +22,13 @@ void need(bool good,const char* why) {
 
 // A dynamic run must reach the built library, including the refusal path.
 // No executable-side renderer symbols are exported (see transparency.sh).
-using ReadFn=const char*(*)(Publication*,u64,u64,u64);
+using ReadFn=const char*(*)(Publication*,u64,u64,u64,Values*);
 ReadFn readPublished;
 auto checkLayer=&CheckLayer;
 void linkLibrary(const char* path) {
     auto* lib=dlopen(path,RTLD_NOW|RTLD_LOCAL);
     if(!lib)throw std::runtime_error(dlerror());
-    readPublished=reinterpret_cast<ReadFn>(dlsym(lib,"_ZN12frame_passes12transparency11Publication4ReadEmmm"));
+    readPublished=reinterpret_cast<ReadFn>(dlsym(lib,"_ZN12frame_passes12transparency11Publication4ReadEmmmPNS0_6ValuesE"));
     checkLayer=reinterpret_cast<decltype(checkLayer)>(dlsym(lib,
         "_ZN12frame_passes12transparency10CheckLayerEmjRKSt6vectorINS0_5BatchESaIS2_EE"));
     need(readPublished && checkLayer && checkLayer!=&CheckLayer,"missing library S21 functions");
@@ -263,8 +263,18 @@ void check(const char* dir,bool samples) {
             need(tied.full==full && tied.reduced==low && reference(v,11).empty(),"unexplained batch difference");
             need(plan->steps==tied.steps && !plan->full.empty() && !plan->reduced.empty(),"unexpected phase sequence");
             Publication pub;
-            if(auto why=readPublished ? readPublished(&pub,f.line.at("scene"),c,v) : pub.Read(f.line.at("scene"),c,v))throw std::runtime_error(why);
+            if(auto why=readPublished ? readPublished(&pub,f.line.at("scene"),c,v,nullptr) : pub.Read(f.line.at("scene"),c,v))throw std::runtime_error(why);
             need(pub.plan==tied,"published plan");
+            ParticlePlan deferred;
+            {
+                Publication copy;
+                const auto scene=f.line.at("scene").get<u64>();
+                if(auto why=readPublished ? readPublished(&copy,scene,c,v,&deferred.values)
+                                          : copy.Read(scene,c,v,&deferred.values))throw std::runtime_error(why);
+                need(!copy.plan,"deferred publication did inline work");
+            }
+            const auto planned=deferred.Resolve();
+            need(planned && *planned==*pub.plan && planned==deferred.Resolve(),"parallel plan");
             for(u32 kind:{9,10}) {
                 auto layer=kind==9?pub.plan->reduced:pub.plan->full;
                 if(auto why=checkLayer(v,kind,layer))throw std::runtime_error(why);

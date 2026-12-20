@@ -16,12 +16,15 @@
 //   resolver and recording thread  buffers as they are in the stream then; the draws
 #pragma once
 #include <array>
+#include <functional>
 #include "native/lighting/exit_state.h"
 #include <string_view>
 #include <vector>
 #include "common/types.h"
 
 namespace Core::GeometryOwn {
+/// One optional value-only task behind camera work. Caller must have an inline fallback.
+bool TryPlanValues(std::function<void()> work);
 /// The module was asked for at the start (programs are kept as they are made). One relaxed look
 [[nodiscard]] bool On();
 // S6 after the early depth copy. Only a fully prepared real draw returns true.

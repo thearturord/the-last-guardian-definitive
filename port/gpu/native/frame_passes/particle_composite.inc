@@ -64,7 +64,8 @@ bool SaveLayer(unsigned idx,C8DecalPass& pass) {
     return true;
 }
 bool ReplayStrips(const std::vector<PGraphics::DrawDesc>& draws) {
-    const PGraphics::Site site{.ghidra=DecalDrawSite,.family=static_cast<u8>(Core::C8::Pass::Decal)};
+    const PGraphics::Site site{.ghidra=DecalDrawSite,.family=static_cast<u8>(Core::C8::Pass::Decal),
+        .particle_rows=PT::RowsEnabled() ? &ParticleData().rows : nullptr};
     for(const auto& d:draws)
         if(PGraphics::DrawNativeEx(d,site).outcome!=PGraphics::DrawOutcome::Recorded)return false;
     return !draws.empty();

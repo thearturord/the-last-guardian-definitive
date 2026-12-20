@@ -9,6 +9,7 @@
 #include "native/native_guest.h"
 #endif
 #include <unordered_map>
+#include "frame_passes/particle_plan.h"
 
 namespace frame_passes::transparency {
 // Read on the scene thread under the guest read guard. Only the resulting
@@ -21,7 +22,7 @@ struct Publication {
     std::unordered_map<u64,u32> rank;
     std::optional<Plan> plan;
 
-    const char* Read(u64 scene,u64 camera,u64 frame) {
+    const char* Read(u64 scene,u64 camera,u64 frame,Values* deferred=nullptr) {
         using Core::NativeGuest::R;
         if(!scene || !camera || !frame || !R<u64>(frame+0x448) ||
            (R<u32>(R<u64>(frame+0x448)+0x300)&4) || R<u32>(frame+0x5a0))return "view";
@@ -71,6 +72,12 @@ struct Publication {
             }
         }
         if(seen!=emitters.size())return "count";
+        if(deferred) {
+            deferred->view={false,false,R<u32>(frame+0xa40)};
+            deferred->emitters=std::move(emitters);
+            deferred->rank=std::move(rank);
+            return nullptr;
+        }
         std::sort(emitters.begin(),emitters.end(),[&](const auto& a,const auto& b){
             return rank.at(a.id)<rank.at(b.id);
         });

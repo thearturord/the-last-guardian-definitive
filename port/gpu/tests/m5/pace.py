@@ -50,6 +50,9 @@ def main(observer=None):
     save_proof()
     if not _cave(46):
         raise SystemExit('cave unavailable')
+    if os.environ.get('M5_THROUGHPUT'):
+        import throughput
+        throughput.start()
     first=native_passes.counters(get)
     while now()<50:
         time.sleep(1)
@@ -66,13 +69,15 @@ def main(observer=None):
     pid,=subprocess.check_output(['pgrep','-x','tlg-probe'],text=True).split()
     proc=Path('/proc')/pid
     before=meters()
-    time.sleep(1.0)
+    time.sleep(3.0 if os.environ.get("M5_THROUGHPUT") else 1.0)
     rows=[]
     for n in range(3):
-        if now()>52:
+        if now()>(55 if os.environ.get("M5_THROUGHPUT") else 52):
             break
         if observer and n==1:
             observer.begin(proc)
+        if os.environ.get('M5_THROUGHPUT'):
+            throughput.sample('start',n)
         close=passes_window('two')
         prev=meters()
         previous=prev.get('transfer',{})
@@ -80,7 +85,8 @@ def main(observer=None):
         a=get('frames?n=1')['now_ms']
         clocks=[]
         busy=[]
-        for _ in range(20):
+        # Reserve time for the queue self-test, takeover and server polling.
+        for _ in range(12 if os.environ.get("M5_THROUGHPUT") else 20):
             clocks.append(struct.unpack_from('<H',metrics.read_bytes(),64)[0])
             busy.append(int((metrics.parent/'gpu_busy_percent').read_text()))
             time.sleep(.2)
@@ -96,6 +102,8 @@ def main(observer=None):
         if observer and n==1:
             observer.finish()
         verdict=close(len(ms))
+        if os.environ.get('M5_THROUGHPUT'):
+            throughput.sample('end',n)
         rows.append(dict(cpu_ms=1000*elapsed[0]/len(ms),other_cpu_ms=1000*elapsed[1]/len(ms),
                          gfx_ms=1000*elapsed[2]/len(ms) if elapsed[2]>0 else None,
                          gpu_busy=statistics.mean(busy),

@@ -96,6 +96,7 @@
 #include "native/frame_passes/skin.h"
 #include "native/frame_passes/fullscreen.h"
 #include "native/frame_passes/particle_scene.h"
+#include "native/frame_passes/particle_rows.h"
 #include "native/shadps4/video_core/renderer_vulkan/vk_instance.h"
 #include "native/vkb_core/vkb_device.h"
 #include "render_gpu/timer.h"
@@ -3341,6 +3342,8 @@ u32 DecalVertices(u64 d) {
 }
 
 void GenerateDecal(Target& t, const DPlan& plan) {
+    const frame_passes::transparency::LearnRows learn{
+        t.live && (plan.type==9 || plan.type==10) && Particles()!=ParticleMode::Off};
     const u64 rd = plan.render_device, desc = plan.desc;
     // C8: the original calls of a selected instance are counted where they are made (the bypassed sites of the native pass)
     const auto note = [&](Core::C8::LegacyKind kind) {

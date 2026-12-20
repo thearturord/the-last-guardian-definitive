@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <memory>
 #include <span>
 #include <utility>
@@ -37,6 +38,7 @@ void Draw(u64 ctx, u32 kind, u64 a1, u64 a2, u64 a3);
 struct Site {
     u64 ghidra{}; ///< the original draw site this draw replaces (the decal loop's 0x01c727a7); 0: none
     u8 family{};  ///< Core::C8::Pass
+    std::atomic<u64>* particle_rows{}; ///< opt in to S21 record twins, count issued rows
 };
 struct ObjectRef {
     u64 object{};

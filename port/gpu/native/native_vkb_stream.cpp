@@ -137,6 +137,8 @@ u64 ComputeNeededFor(u64 value) {
 constexpr u8 LaneQueue = 1, LaneTestQueue = 55; ///< the game's queue of the physics queries; the self-test's
 bool lane_started = false;  ///< (Init) TLG_QUERY_LANE=1 at the start and there is a compute queue: the lane could be used. Whether it is: lane_gate
 render::LaneGate lane_gate;
+bool dedicated_lane = false; // immutable after stream initialization
+std::atomic<u64> lane_seals{};
 std::atomic<u32> lane_unsent{0}; ///< lane units opened by the resolver and not yet on the queue (from then on route_active says it)
 render::Watch lane_watch;
 std::condition_variable lane_sent;
@@ -1022,6 +1024,8 @@ void Init(const VkbVulkan::Instance& instance_) {
         route_ready = true;
         const char* e = std::getenv("TLG_QUERY_LANE");
         lane_started = e != nullptr && e[0] == '1' && Recorders() > 1;
+        const char* dedicated = std::getenv("TLG_M5_QUERY_LANE");
+        dedicated_lane = lane_started && dedicated && dedicated[0] == '1';
     }
     Core::Vkb::Coord::SetComputeQueue(route_ready, route_family, route_same_family);
     RegisterCoordSelfTest();
@@ -3221,7 +3225,7 @@ void PrerecClose(std::atomic<u64>& why) {
 /// COORD-1212-bazzite C5b (resolver): a held job of a game compute queue that may run on our compute queue: buffer and dispatch work only (no pass, no image
 /// copy or clear: those need the graphics queue for some formats), no layout change, not read back. Its segment holds only such jobs.
 bool Routable(const Job& job) {
-    if (!Core::Vkb::Coord::ComputeRoute()) {
+    if (dedicated_lane || !Core::Vkb::Coord::ComputeRoute()) {
         return false;
     }
     using F = Core::Vkb::Coord::RouteFallback;
@@ -5014,7 +5018,9 @@ void ResolveFrameSeal(u64 frame,bool valid) {
     else if (seal_frame || seal_seq>=frame || !ReleaseAtSubmitOn() ||
         ScheduleMode()!=Scheduling::Native || !Core::Vkb::Seal::VolumesReady() ||
         open_query || resume_query || open_lane || open_seg || PrerecordOn() ||
-        route_ready || route_active.load() || Core::TestDelay::RecordAhead() ||
+        ((route_ready || route_active.load()) && !lane_gate.AllowsSeal(
+            dedicated_lane, lane_started, route_failed.load(), Core::Vkb::Coord::ComputeRoute())) ||
+        Core::TestDelay::RecordAhead() ||
         Core::Vkb::Coord::Graph::On() || Core::Vkb::Coord::ProducerAuthorizationOn() ||
         c_released_early.load() || differences.load() || fallback.load() || seal_failed.load())
         stop=SealStop::Gate;
@@ -5047,6 +5053,7 @@ void ResolveFrameSeal(u64 frame,bool valid) {
     // The existing graphics and compute callbacks stay on their original
     // path. No increment of submit_seq, fake grant, or early label write.
     seal_frame=seal_seq=frame;
+    if (dedicated_lane) ++lane_seals;
     ++plans;
     selected.fetch_add(test.graphics+test.external,std::memory_order_relaxed);
     if (CoordTrace::WatchProducers()) RetainProducerGroup(frame|(1ull<<61));
@@ -6769,7 +6776,7 @@ nlohmann::json LaneReport() { // exp-shadow-scene: the query lane
         }
     }
     static constexpr const char* states[] = {"untested", "testing", "passed", "failed"};
-    return {{"queue_made", lane_started}, {"gate", states[static_cast<size_t>(lane_gate.Now())]}, {"asked_for", Core::TestDelay::QueryLane()}, {"takes_the_games_queries", LaneMayTake(LaneQueue)},
+    return {{"dedicated", dedicated_lane}, {"frame_seals",lane_seals.load()}, {"queue_made", lane_started}, {"gate", states[static_cast<size_t>(lane_gate.Now())]}, {"asked_for", Core::TestDelay::QueryLane()}, {"takes_the_games_queries", LaneMayTake(LaneQueue)},
             {"units", c_lane_units.load()}, {"units_of_the_game", c_lane_game_units.load()},
             {"waited_for", {{"nothing_running", c_lane_waits[0].load()}, {"a_conflict", c_lane_waits[1].load()}, {"work_not_described", c_lane_waits[2].load()}, {"an_upload_batch", c_lane_behind_upload.load()}}},
             {"frame_waited_for_it", c_lane_joins.load()}, {"frame_found_it_done", c_lane_joins_free.load()}, {"with_an_image", c_lane_images.load()},
@@ -7159,7 +7166,7 @@ nlohmann::json SelfTest(const Core::DebugServer::Params& params) {
     {
         nlohmann::json t;
         OwnedBuffer dev, host;
-        if (!Core::Vkb::Coord::ComputeRoute() || !route_ready) {
+        if (dedicated_lane || !Core::Vkb::Coord::ComputeRoute() || !route_ready) {
             t["skipped"] = !route_ready ? "no compute queue (TLG_COORD_COMPUTE_QUEUE=1 at start)" : "compute_route=0";
         } else if (MakeTestBuffer(4096, false, dev) && MakeTestBuffer(4096, true, host)) {
             const nlohmann::json r0 = Core::Vkb::Coord::Report();

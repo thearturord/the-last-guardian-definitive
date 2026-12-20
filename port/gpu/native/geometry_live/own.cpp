@@ -187,6 +187,7 @@ struct OwnState {
     std::condition_variable planned, wanted;
     std::array<Input, 4> inputs;
     std::deque<Input*> to_plan;
+    std::function<void()> extra_plan;
     u64 serial{};
     bool runs{};
     u32 width{}, height{}; ///< of the targets the last pass had
@@ -270,7 +271,13 @@ void PlannerThread() {
         u32 width = 0, height = 0;
         {
             std::unique_lock lock{s.m};
-            s.wanted.wait(lock, [&] { return !s.to_plan.empty(); });
+            s.wanted.wait(lock, [&] { return !s.to_plan.empty() || s.extra_plan; });
+            if (s.to_plan.empty()) {
+                auto work=std::exchange(s.extra_plan,{});
+                lock.unlock();
+                work();
+                continue;
+            }
             in = s.to_plan.front(), s.to_plan.pop_front(), width = s.width, height = s.height;
         }
         if (in->state == Input::State::Reading && !ReadHere(*in)) continue; // (its state is this thread's until it is Pending)
@@ -1474,5 +1481,14 @@ Counted Draw() {
     ++s.drawn, ++s.streak;
     Release();
     return c;
+}
+bool TryPlanValues(std::function<void()> work) {
+    auto& s=S();
+    std::unique_lock lock{s.m,std::try_to_lock};
+    if (!lock || s.extra_plan) return false;
+    s.extra_plan=std::move(work);
+    lock.unlock();
+    s.wanted.notify_one();
+    return true;
 }
 } // namespace Core::GeometryOwn
