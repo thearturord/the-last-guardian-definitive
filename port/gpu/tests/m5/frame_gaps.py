@@ -134,6 +134,12 @@ def timeline(path):
             waits[h] = ((t-(a & ((1<<56)-1)))/1e6,t/1e6)
         elif k == 35 and h in waits:
             events['wait',h].append((*waits.pop(h),hex(a)))
+            if a==0x800c546e9:
+                events['request',h].append(b)
+        elif k==11:
+            events['signal',b].append((t/1e6,h))
+        elif k==28 and b&255==2:
+            events['task',names.get(str(a))].append(t/1e6)
         elif k == 3:
             events['render'].append(h)
             events[k].append((t/1e6, a, b))
@@ -235,7 +241,7 @@ def link(jobs, capture, heads, commands):
         checked=checked, min_fence_lag=min(diffs), max_fence_lag=max(diffs))
 
 
-def frames(seq, others, heads, commands, stages, events, weight, running):
+def frames(seq, others, heads, commands, stages, events, weight, running, intervals_out=None):
     # Classify by actual submitter. The cave has a repeatable pattern around
     # the flip, occasionally coalescing the two post-display stream submits.
     render, = set(events['render'])
@@ -266,6 +272,7 @@ def frames(seq, others, heads, commands, stages, events, weight, running):
     rows = []
     skipped = Counter()
     for i,n in zip(marks,marks[1:]):
+        exposed = []
         block = seq[i:n]
         v,w = seq[i]['value'],seq[n]['value']
         p = heads[w]
@@ -305,6 +312,7 @@ def frames(seq, others, heads, commands, stages, events, weight, running):
                 continue
             until = min(r,flips[0])
             if l<until:
+                exposed.append((l,until,kind))
                 row['pre_flip_render_on_cpu'] += overlap(l,until,running[render])
                 for fn,intervals in active.items():
                     task_ms[fn] += sum(min(end,until)-max(start,l)
@@ -319,6 +327,16 @@ def frames(seq, others, heads, commands, stages, events, weight, running):
                             ('decision',p['decision']/1e6)]:
                 row['before_'+key] += max(0,min(r,cut)-l)
             row['in_first_record'] += max(0,min(r,p['end']/1e6)-max(l,p['begin']/1e6))
+        # Partition CPU time between guest kick 2 and SubmitFlip. Guest
+        # wait spans include entry/exit CPU, so keep the OS timing separate.
+        start,flip = kicks[0][0],flips[0]
+        row['kick2_to_flip'] = flip-start
+        row['kick2_to_flip_running'] = overlap(start,flip,running[render])
+        row['kick2_to_flip_request'] = overlap(start,flip,waits.get('0x800c546e9',[]))
+        row['kick2_to_flip_hold'] = overlap(start,flip,waits.get('0x800c4e27f',[]))
+        row['kick2_to_query'] = kicks[1][0]-start
+        row['head_to_kick2'] = start-a
+        row['head_to_display_fence'] = block[stream]['done']-a
         row['main'] = sum(commands[t][1]-commands[t][0] for t in range(v,w))
         row['stage'] = sum(stages[t][1]-stages[t][0] for t in range(v,w) if t in stages)
         row['post1_gpu'] = commands[v+stream][1]-commands[v+stream][0]
@@ -327,12 +345,17 @@ def frames(seq, others, heads, commands, stages, events, weight, running):
         row['query_kick_to_post1'] = next(j['cs'] for j in block
                          if j.get('value')==v+stream)-kicks[1][0]
         require(row['query_kick_to_post1']>=0, 'query not yet issued')
+        if intervals_out is not None:
+            intervals_out.append((a,b,flips[0],render,exposed,row))
+            first = next(j for j in block if j.get('value')==v+stream)
+            prev = max(j['done'] for j in block[:block.index(first)])
+            events['joined',a] = (kicks[1][0],first,prev, row['post1_gpu'])
         rows.append(row)
     require(len(rows)>=30, 'too few joined frames')
     return rows,skipped,{k:v/len(rows) for k,v in task_ms.most_common(8)}
 
 
-def report(folder, profile, kernel_text):
+def report(folder, profile, kernel_text, intervals_out=None, timeline_out=None):
     import first_batch
     pace = json.loads((folder/'pace.json').read_text())
     weight = pace['before']['head']['weight']
@@ -348,7 +371,9 @@ def report(folder, profile, kernel_text):
     jobs,cal,running = kernel(kernel_text,capture)
     commands,stages,events = timeline(profile/'log'/('timeline_'+folder.name+'.bin'))
     seq,others,matched = link(jobs,capture,heads,commands)
-    rows,skipped,workers = frames(seq,others,heads,commands,stages,events,weight,running)
+    rows,skipped,workers = frames(seq,others,heads,commands,stages,events,weight,running,intervals_out)
+    if timeline_out is not None:
+        timeline_out.update(events)
     separate = sum(r.pop('post2_separate') for r in rows)
     keys = sorted(set().union(*rows))
     # Group by the enclosing kernel interval so long gaps stay with their frame.
