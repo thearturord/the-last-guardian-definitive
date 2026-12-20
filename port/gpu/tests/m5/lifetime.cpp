@@ -17,14 +17,45 @@ int main() {
         inputs.Set({.resource=key,.content=1,.storage=1,
             .lease=std::make_shared<Backing>(Backing{allocation,lo,hi-lo,1}),
             .provenance=Provenance::EngineImport});
+        // Replay cancellation before reservation, under a changed load and
+        // under a changed extent without a generation change.
+        const auto cancelled=registry.Hold(plan,inputs,registry.Mark());
+        registry.Cancel(cancelled);
+        const auto refused=[&](auto ticket,const ResourceTable& now,Code code) {
+            auto attempt=registry.Reserve(ticket,now);
+            const auto* why=std::get_if<Refusal>(&attempt);
+            return why && why->code==code;
+        };
+        if (registry.Open() || !refused(cancelled,inputs,Code::Cancelled)) return 9;
+        ResourceTable loaded{{2,1,1}};
+        loaded.Set(*inputs.Find(key));
+        const auto stale=registry.Hold(plan,inputs,registry.Mark());
+        if (!refused(stale,loaded,Code::WrongEpoch)) return 10;
+        registry.Cancel(stale);
+        auto image=*inputs.Find(key);
+        image.image=true;
+        image.width=image.height=2048;
+        ResourceTable original{{1,1,1}}, resized{{1,1,1}};
+        original.Set(image);
+        image.width=image.height=1024;
+        resized.Set(image);
+        for (auto* initial:{&original,&resized}) {
+            const auto held=registry.Hold(plan,*initial,registry.Mark());
+            if (!refused(held,initial==&original?resized:original,Code::Stale)) return 11;
+            registry.Cancel(held);
+        }
+        if (registry.Open()) return 12;
         const auto id=registry.Hold(plan,inputs,registry.Mark());
         auto r=registry.Reserve(id,inputs);
         if (!std::holds_alternative<Flights::Going>(r)) return 3;
         auto& pending=std::get<Flights::Going>(r);
         if (registry.Claim(allocation,lo,hi)) return 4;
         pending.Submitted(Lane::Graphics,first);
+        registry.Cancel(id);
+        if (!registry.Open() || registry.Claim(allocation,lo,hi)) return 13;
         pending.Submitted(Lane::Graphics,last);
         pending.Done();
+        registry.Cancel(id);
         registry.Reached(Lane::Compute,last);
         registry.Reached(Lane::Graphics,last-1);
         if (registry.Claim(allocation,hi-1,hi) ||
@@ -37,5 +68,5 @@ int main() {
     }
     if (!std::cin.eof() || !passed || !across) return 8;
     std::cout << "PASS " << passed << " observed intervals, " << across
-              << " span multiple submission values, early reuse refused and final reuse admitted\n";
+              << " span multiple submission values, pending cancellation, reload and resize checked, early reuse refused and final reuse admitted\n";
 }
