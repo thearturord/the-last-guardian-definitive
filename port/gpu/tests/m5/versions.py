@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 import json
 from pathlib import Path
 
+import boundaries as bb
 import release_audit as r
 from receipts import GRANT
 from spans import ALL
@@ -43,9 +44,17 @@ class Source:
     uses: dict = field(default_factory=lambda: defaultdict(set))
     draws: dict = field(default_factory=dict)
     unknown: set = field(default_factory=set)
+    uploads: set = field(default_factory=set)
 
 
-def early(events, maps, *, logical_queues=False):
+def prediction_events(raw,contracts):
+    rows=r.EVENT.iter_unpack(raw)
+    if contracts:
+        return bb.prepared(rows)
+    return (v for v in rows if v[5] in (r.ENQ,r.HOLD,PREPARED_USE,PREPARED))
+
+
+def early(events, maps, *, logical_queues=False, uploads=False):
     """Only receives creation, prepared bindings and logical Hold order."""
     out = Source()
     enq, counts, declared, held = {}, Counter(), {}, set()
@@ -56,6 +65,12 @@ def early(events, maps, *, logical_queues=False):
             if i in enq:
                 raise ValueError('duplicate job')
             enq[i] = a
+        elif k == bb.FROZEN and uploads:
+            if i in out.uploads or i in held or i not in enq:
+                raise ValueError('duplicate or late upload')
+            out.uploads.add(i)
+            out.uses[i].add(decode(a,1<<63,b,maps))
+            out.order.append(i)
         elif k == PREPARED_USE:
             if i in held or i in declared:
                 raise ValueError('late binding')
@@ -133,7 +148,7 @@ def predict(source):
     return deps, roots
 
 
-def observe(events, maps):
+def observe(events, maps, contracts=False):
     out = Source()
     programs = defaultdict(set)
     work, added, grants, times = {}, {}, {}, {}
@@ -151,7 +166,7 @@ def observe(events, maps):
             added[i] = a
         elif k==r.NATIVE:
             out.draws[i] = a
-        elif k==r.USE and a:
+        elif (k==r.USE or (contracts and k==bb.CHOSEN_USE)) and a:
             out.uses[i].add(decode(a,b,c,maps))
         elif k==CHECKED and not (a >> 25 & 1):
             programs[i].add(c)
@@ -226,14 +241,12 @@ def all_writers(source, values):
     return deps,imports
 
 
-def extended_audit(raw, maps, observed, whole, values, positions, name):
+def extended_audit(raw, maps, observed, whole, values, positions, name, contracts):
     """Diagnostic only. Predict from all logical dispatch queues, then
     classify gaps in the observed stream. RecEnd can never prove a GPU
     write completed or that its source remained immutable.
     """
-    allowed=(r.ENQ,r.HOLD,PREPARED_USE,PREPARED)
-    prepared=early((v for v in r.EVENT.iter_unpack(raw) if v[5] in allowed),
-                   maps,logical_queues=True)
+    prepared=early(prediction_events(raw,contracts),maps,logical_queues=True,uploads=contracts)
     predicted,_=predict(prepared)
     # Only now read observed job kinds and upload timing.
     kinds,ends={},{}
@@ -263,6 +276,8 @@ def extended_audit(raw, maps, observed, whole, values, positions, name):
                 if queue:
                     others[name(j)]+=1
             elif (queue,work)==(255,UPLOAD):
+                if contracts:
+                    stats['matched_snapshot_pairs' if j in seen else 'missed_upload_pairs']+=1
                 sizes=tuple(sorted(hi-lo for k,lo,hi,w in observed.uses[j]
                                    if w and k[0]!='image'))
                 uploads[str(sizes)].add(j)
@@ -275,20 +290,19 @@ def extended_audit(raw, maps, observed, whole, values, positions, name):
                     late[j].append(i)
             else:
                 stats['unclassified_pairs']+=1
-    return dict(observed_pairs=stats,other_dispatches=others,opaque=unknown,
+    return prepared,dict(observed_pairs=stats,other_dispatches=others,opaque=unknown,
                 upload_jobs_by_write_sizes={k:len(v) for k,v in uploads.items()},
                 late_upload_consumers=dict(late))
 
 
-def summarize(raw, maps, reference_only=False):
+def summarize(raw, maps, reference_only=False, contracts=False, reference=None):
     # A physical queue split would require timeline edges between the queues.
     if any(v[5]==r.ROUTE for v in r.EVENT.iter_unpack(raw)):
         raise ValueError('side lane not modeled')
     if not reference_only:
-        prepared = early((v for v in r.EVENT.iter_unpack(raw)
-                          if v[5] in (r.ENQ,r.HOLD,PREPARED_USE,PREPARED)), maps)
+        prepared=early(prediction_events(raw,contracts),maps)
         expected, pending = predict(prepared)
-    observed, programs, values, grants, positions = observe(r.EVENT.iter_unpack(raw), maps)
+    observed, programs, values, grants, positions = observe(r.EVENT.iter_unpack(raw), maps, contracts)
     actual, external = oracle(observed)
     whole, unresolved = all_writers(observed, values)
     errors, metrics = Counter(), Counter()
@@ -377,10 +391,22 @@ def summarize(raw, maps, reference_only=False):
         for j in parents:
             for prev in actual[j]:
                 follows[name(prev)+' -> '+name(j)]+=1
-    extended=None if reference_only else extended_audit(
-        raw,maps,observed,whole,values,positions,name)
+    extended=boundary=None
+    if not reference_only:
+        projected,extended=extended_audit(raw,maps,observed,whole,values,positions,name,contracts)
+        if contracts:
+            boundary=bb.verify(raw,maps,observed,programs,values,positions,projected,whole,decode,reference)
+            errors.update(boundary['errors'])
+            if boundary['paths'].get('fallback') or boundary['paths'].get('comparison'):
+                fail(0,'non_native_branch')
+            if extended['opaque']:
+                fail(0,'opaque_programs')
+            for key in ('extra_pairs','missed_dispatch_pairs','changed_producer_pairs',
+                        'missed_upload_pairs','unclassified_pairs','unverified_draws'):
+                if extended['observed_pairs'][key]:
+                    fail(0,key)
     return dict(reference_only=reference_only,metrics=metrics,groups=dict(groups),
-                logical_queues=extended,
+                logical_queues=extended,boundaries=boundary,
                 programs=dict(writers),previous=follows,errors=errors,examples=failures), cases
 
 
@@ -421,9 +447,8 @@ def slices(source):
             writes.clear()
 
 
-def export(raw,maps,path):
-    prepared=early((v for v in r.EVENT.iter_unpack(raw)
-                    if v[5] in (r.ENQ,r.HOLD,PREPARED_USE,PREPARED)), maps)
+def export(raw,maps,path,contracts=False):
+    prepared=early(prediction_events(raw,contracts),maps,logical_queues=contracts,uploads=contracts)
     # No retrospective selection. Even a draw pending at the end of
     # the trace is included if it reached Hold.
     plans=list(slices(prepared))
@@ -433,7 +458,9 @@ def export(raw,maps,path):
             print(tag,len(rows),file=stream)
             keys={}
             for job,uses in rows:
-                print(job,len(uses),file=stream)
+                if job>=1<<31:
+                    raise ValueError('job id cannot encode transfer')
+                print(job | ((job in prepared.uploads)<<31),len(uses),file=stream)
                 for k,lo,hi in uses:
                     print(keys.setdefault(k,len(keys)+1),lo,hi,file=stream)
 
@@ -446,7 +473,12 @@ def main():
                         help='describe older captures without early declarations, never certify them')
     parser.add_argument('--jobs',type=Path,help='write trace-local producer/consumer IDs and timeline values')
     parser.add_argument('--plans',type=Path,help='write early buffer slices for routes.cpp')
+    parser.add_argument('--boundaries',action='store_true',
+                        help='require all logical dispatch queues, composite decisions and shared CPU uploads')
+    parser.add_argument('--datasets',type=Path,help='root containing light11 and m4ref1')
     args=parser.parse_args()
+    if args.boundaries and args.reference_only:
+        parser.error('boundary checks require early observations')
     def mappings(name):
         return {k:(m,o,n) for k,m,o,n in json.loads((args.folder/name).read_text())}
     maps=mappings('buffers-before.json')
@@ -458,14 +490,17 @@ def main():
             or meta['status']['dropped'] or meta['status']['frames_left']
             or len(raw)!=meta['dump']['events']*r.EVENT.size):
         raise ValueError('wrong or incomplete capture')
-    summary,cases=summarize(raw,maps,args.reference_only)
+    refs=None
+    if args.boundaries:
+        refs=bb.recipes(args.datasets or args.folder.resolve().parents[1]/'scene-replay')
+    summary,cases=summarize(raw,maps,args.reference_only,args.boundaries,refs)
     if args.jobs:
         args.jobs.write_text(json.dumps(cases)+'\n')
     print(json.dumps(summary,indent=2))
     if args.plans:
         if args.reference_only or summary['errors']:
             raise ValueError('cannot export an unverified prediction')
-        export(raw,maps,args.plans)
+        export(raw,maps,args.plans,args.boundaries)
     return int(bool(summary['errors']))
 
 

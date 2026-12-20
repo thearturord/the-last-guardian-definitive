@@ -96,6 +96,18 @@ public:
         if (!gpu.Resolves(plan,b,why)) return {};
         return p;
     }
+    // Extra storage used by this packet, over the externally validated
+    // descriptor set. The caller retains the original bindings for fallback.
+    template<class Visit> void VisitBuffers(unsigned index, Visit visit) const {
+        if (index==2) {
+            for (const auto& x:copies_) {
+                if (x.src.buffer) visit(x.src,false);
+                visit(x.dst.binding,true);
+            }
+        }
+        VisitStageBuffers(plan_.passes.at(index),bound_,visit);
+    }
+
     const gpu::HostBuffer& Published(unsigned i) const { return host_.at(i); }
     void Record(vk::CommandBuffer cb,const Gpu& gpu,unsigned index) const {
         if (index==2) {

@@ -29,6 +29,7 @@ struct DrawSet {
         shadow::Key key;
         shadow::live::BufferFact at;
         u64 align{1};
+        u32 packedOwner{};
     };
     struct Texture {
         shadow::Key key;

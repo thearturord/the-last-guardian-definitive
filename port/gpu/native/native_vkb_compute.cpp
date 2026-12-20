@@ -58,6 +58,7 @@
 #include "native/native_vkb_write_window.h"
 #include "native/native_vkb_objects.h"
 #include "native/native_coord.h"
+#include "native/native_m5_inputs.h"
 #include "native/native_vkb_stream.h"
 #include "native/native_test_delay.h"
 #include "native/native_query_trace.h"
@@ -1820,7 +1821,22 @@ bool Submit(const Decoded& d, Variant& v) {
             declared.clear(); // opaque composite, including transfer and readback
         }
     }
-    Stream::DeferDeclared(Stream::Work::Dispatch, std::move(declared), [trial=std::move(trial), tap_before = std::move(tap.before), tap = std::move(tap.copy), aa_jitter, aa_cut, fg_camera = std::move(fg_camera), dump_views = std::move(dump_views), dump_buffers, uses = std::move(uses), gds_inits = std::move(gds_inits), buffer_infos = std::move(buffer_infos), image_infos = std::move(image_infos),
+    // A branch-dependent footprint is never sent to the ordinary
+    // coordinator. Hold only provides M5 evidence. No change to release.
+    struct More final : Stream::UseSink {
+        std::vector<Stream::Use> items;
+        void Add(const Stream::Use& u) override { items.push_back(u); }
+    } possible;
+    const bool combine=v.info->pgm_hash==Core::Vkb::Aa::CombineCs;
+    const bool contract=(trial.run || combine) && CoordTrace::Boundaries() &&
+        CoordTrace::Inputs::Active() && Core::Vkb::Coord::DeclareOn() &&
+        !no_dispatch && !no_barrier && !tap.before && !tap.copy && !dump_buffers &&
+        dump_views.empty() && gds_inits.empty() &&
+        (combine ? render::publication::PlainCombine(aa_combine,fg_combine,Core::Vkb::Aa::SwitchDue())
+                 : trial.Describe(possible));
+    std::vector<Stream::Use> ordinary;
+    if (contract) ordinary.assign(uses.begin(),uses.end());
+    auto record=[contract, trial=std::move(trial), tap_before = std::move(tap.before), tap = std::move(tap.copy), aa_jitter, aa_cut, fg_camera = std::move(fg_camera), dump_views = std::move(dump_views), dump_buffers, uses = std::move(uses), gds_inits = std::move(gds_inits), buffer_infos = std::move(buffer_infos), image_infos = std::move(image_infos),
                                            sampler_infos = std::move(sampler_infos), image_types = std::move(image_types), sphere, facing, pipeline = sphere ? v.sphere : facing ? v.facing : v.pipeline, layout = v.pipeline_layout, push,
                                            args_buffer, args_offset, x, y, z, particle, sid = Rd<u64>(shader, 0x10), hash = v.info->pgm_hash,
                                            stageable = std::move(stageable), lantern, job_async = v.async, inputs = std::move(inputs), typed = d.native != nullptr](vk::CommandBuffer cmd) mutable {
@@ -1829,7 +1845,9 @@ bool Submit(const Decoded& d, Variant& v) {
             Stream::Hazard(cmd, {Stream::BufferUse(Stream::GdsBuffer(), offset, 4, true)}, Stream::Agent::Transfer);
             cmd.fillBuffer(Stream::GdsBuffer(), offset, 4, init);
         }
-        if (hash == Core::Vkb::Aa::CombineCs && (Core::Vkb::Aa::FgInputsWanted() || Core::Vkb::Aa::SwitchDue())) [[unlikely]] { // F1: native AA writes the scene colour the combine reads
+        const bool extraAA=hash == Core::Vkb::Aa::CombineCs &&
+            (Core::Vkb::Aa::FgInputsWanted() || Core::Vkb::Aa::SwitchDue());
+        if (extraAA) [[unlikely]] { // F1: native AA writes the scene colour the combine reads
             Core::Vkb::Aa::BeforeCombine(cmd, aa_jitter, aa_cut, fg_camera);
         }
         // V4d: a barrier only when the dispatch touches what earlier work since the last barrier wrote (or writes what it read)
@@ -1887,6 +1905,14 @@ bool Submit(const Decoded& d, Variant& v) {
             }
         }
         if (trial.run) trial.After(cmd);
+        if (contract && CoordTrace::Inputs::Watching(CoordTrace::Current())) {
+            const auto id=CoordTrace::Current();
+            More selected;
+            u32 path=extraAA ? 4 : !trial.run ? 3 : trial.Comparing() ? 2 : replaced ? 1 : 0;
+            if ((path==1 || path==2) && !trial.Describe(selected)) path=4;
+            for (const auto& u:selected.items) CoordTrace::Inputs::Note(CoordTrace::SelectedUse,id,u);
+            CoordTrace::Ev(CoordTrace::Selected,id,hash,path,selected.items.size());
+        }
         if (tap) [[unlikely]] {
             tap(cmd, buffer_infos);
         }
@@ -1909,7 +1935,13 @@ bool Submit(const Decoded& d, Variant& v) {
                 }
             }
         }
-    });
+    };
+    if (contract) {
+        Stream::Enqueue(std::make_unique<CoordTrace::Composite<decltype(record)>>(
+            std::move(record),static_cast<u32>(v.info->pgm_hash),std::move(ordinary),std::move(possible.items)));
+    } else {
+        Stream::DeferDeclared(Stream::Work::Dispatch,std::move(declared),std::move(record));
+    }
     if (tap_queued) [[unlikely]] {
         tap_queued();
     }

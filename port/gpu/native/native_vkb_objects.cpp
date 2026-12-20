@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "native/native_coord.h"
+#include "native/native_m5_inputs.h"
 #include "native/vkb_core/vkb_device.h"
 #include "native/native_a18_phantom.h"
 #include "render_core/content.h"
@@ -3954,6 +3955,32 @@ bool BufferHasDeviceCopy(u64 address, u64 size) {
     const Watched* w = WatchedAt(address, size);
     return w != nullptr && w->state == Watched::State::Device;
 }
+// Full, CPU-authored updates only. Host ownership ends at publication.
+// The inline command makes a second copy, so no host pointer is retained.
+struct M5Upload final : Stream::Job {
+    render::publication::Frozen data;
+    Stream::Use dst;
+    u64 address,id;
+    u32 kind;
+    M5Upload(std::span<const u8> bytes, vk::Buffer buffer, u64 guest, u64 generation, u32 source)
+        :data(bytes),dst(Stream::BufferUse(buffer,0,bytes.size(),true)),
+         address(guest),id(generation),kind(source) {
+        work=Stream::Work::UploadCpuWritten;
+        declared=std::make_unique<std::vector<Stream::Use>>(1,dst);
+    }
+    void Prepare() override {
+        if (CoordTrace::Inputs::Watching(coord_id)) {
+            CoordTrace::Ev(CoordTrace::UploadSource,coord_id,address,id,kind);
+            CoordTrace::Ev(CoordTrace::UploadFrozen,coord_id,dst.handle,data.bytes.size(),data.Tag());
+        }
+    }
+    void Run(vk::CommandBuffer cb) override {
+        Stream::Hazard(cb,{dst},Stream::Agent::Transfer);
+        cb.updateBuffer(vk::Buffer{reinterpret_cast<VkBuffer>(dst.handle)},0,data.bytes.size(),data.bytes.data());
+        if (CoordTrace::Inputs::Watching(coord_id))
+            CoordTrace::Ev(CoordTrace::UploadInline,coord_id,dst.handle,data.bytes.size(),data.Tag());
+    }
+};
 void BufferCpuWritten(u64 address, u64 size) { CpuWritten(address,size,false); }
 static void CpuWritten(u64 address, u64 size, bool freeze) {
     R3dTrace("UpdateSubresource", address, size);
@@ -4018,6 +4045,7 @@ static void CpuWritten(u64 address, u64 size, bool freeze) {
     }
     VkBuffer device_buffer{};
     u64 offset = 0;
+    DeviceBuffer target{};
     {
         std::scoped_lock lock{mutex};
         u64 start = 0;
@@ -4027,6 +4055,7 @@ static void CpuWritten(u64 address, u64 size, bool freeze) {
             return;
         }
         device_buffer = d->buffer, offset = address - start;
+        target=*d;
         devbuf_hash.erase(start); // Y7 census: an announced write
     }
     // DetachLightMap verified the in-place CPU mapping and FinishLightMap
@@ -4049,6 +4078,23 @@ static void CpuWritten(u64 address, u64 size, bool freeze) {
     const auto src = reinterpret_cast<u64>(static_cast<VkBuffer>(w.buffer));
     const auto* host = snapshot ? reinterpret_cast<const u8*>(address) :
                        observe ? InPlaceBytes(src,w.offset,size) : nullptr;
+    if (render::publication::Candidate(size) && CoordTrace::Boundaries()) {
+        const auto* mapped=InPlaceBytes(src,w.offset,size);
+        // SourceWindow resolves the guest address through the backing
+        // window. Its host alias need not have the same virtual address.
+        const bool same=mapped!=nullptr;
+        const bool gpu=target.gpu_writes || target.draws_write;
+        if (CoordTrace::Armed())
+            CoordTrace::Ev(CoordTrace::UploadCandidate,0,address,t_cpu_write_kind,
+                           (u64{gpu}<<2)|(u64{same}<<1)|(target.end==address+size && !offset));
+        if (render::publication::Eligible(size,target.end-address,offset,target.id,gpu,t_cpu_write_kind,same)) {
+            Stream::Enqueue(std::make_unique<M5Upload>(std::span<const u8>{mapped,size},
+                vk::Buffer{device_buffer},address,target.id,t_cpu_write_kind));
+            c_cpu_writes.fetch_add(1,std::memory_order_relaxed);
+            c_cpu_write_bytes.fetch_add(size,std::memory_order_relaxed);
+            return;
+        }
+    }
     auto sample = observe ? replay::uploads::Publish(address,host,size) : replay::uploads::Sample{};
     if (snapshot) {
         // Copy now, before the next scene can edit the mapped allocation.

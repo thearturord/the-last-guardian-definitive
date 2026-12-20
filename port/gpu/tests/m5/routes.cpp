@@ -32,6 +32,9 @@ int main() {
             u32 id,uses;
             if (!(std::cin>>id>>uses) || !id || !uses) return 3;
             const bool writer=j+1<jobs;
+            const bool transfer=id>>31;
+            id&=0x7fffffffu;
+            if (!id || (transfer && !writer)) return 3;
             PassDecl pass{std::to_string(id),{}};
             while (uses--) {
                 u32 key;
@@ -41,7 +44,7 @@ int main() {
                 // Vertex is a stand-in for a graphics read. No barrier scopes from
                 // this reduced model are used to record real commands.
                 pass.uses.push_back({{1,key,1,Kind::Resource},
-                    writer ? Stage::Compute : Stage::Vertex,writer,{lo,hi},writer});
+                    transfer ? Stage::Copy : writer ? Stage::Compute : Stage::Vertex,writer,{lo,hi},writer});
             }
             plan.push_back(std::move(pass));
         }

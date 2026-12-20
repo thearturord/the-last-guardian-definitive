@@ -525,6 +525,34 @@ Pair Attach(u32 program,bool async,std::span<const vk::DescriptorImageInfo> imag
     return {current,next++};
 }
 
+bool Pair::Comparing() const { return run && run->mode==Compare; }
+
+bool Pair::Describe(S::UseSink& sink) const {
+    // Attach checked external image views and sampler identity. The
+    // original resource list stays in the contract on either decision.
+    if (!run || stage>=3) return false;
+    if (run->mode==Game || run->mode==Early) return true;
+    const auto visit=[&](const auto& b,bool write) {
+        sink.Add(S::BufferUse(b.buffer,b.offset,b.bytes,write));
+    };
+    if (run->tile) {
+        if (!run->route || !run->route->tiles) return false;
+        run->route->tiles->VisitBuffers(stage,visit);
+    } else {
+        if (!run->packet || !run->original) return false;
+        run->packet->VisitBuffers(stage,visit);
+        // Deferred colour preserves pixels of the prior version.
+        sink.Add(S::ImageUse(run->original,false));
+        if (Comparing()) {
+            if (!run->scratch || !run->read.Handle()) return false;
+            sink.Add(S::ImageUse(run->scratch,true));
+            sink.Add(S::ImageUse(run->scratch,false));
+            sink.Add(S::BufferUse(run->read.Handle(),2*stage*Size,2*Size,true));
+        }
+    }
+    return true;
+}
+
 bool Pair::Replace(vk::CommandBuffer cb,u32& stamp) const {
     if (run->mode==Compare) return false;
     S::KeepForCommand(run);

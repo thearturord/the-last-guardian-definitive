@@ -6,6 +6,7 @@
 #include "native/shadps4/video_core/renderer_vulkan/vk_common.h"
 #include "native/render_core/core.h"
 
+namespace Core::Vkb::Stream { struct UseSink; }
 namespace Core::LightingOwn {
 // Default off. Original jobs stay available until the entire interval is sealed.
 void BeginAtlas();
@@ -25,6 +26,8 @@ class Trial;
 struct Pair {
     std::shared_ptr<Trial> run;
     unsigned stage{};
+    bool Describe(Vkb::Stream::UseSink&) const;
+    bool Comparing() const;
     bool Replace(vk::CommandBuffer,render::u32& stamp) const;
     void Before(vk::CommandBuffer) const;
     void After(vk::CommandBuffer) const;

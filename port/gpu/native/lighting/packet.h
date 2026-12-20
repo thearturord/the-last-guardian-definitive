@@ -22,6 +22,27 @@ struct Handoff {
     std::array<std::vector<u8>,2> constants; // published CPU bytes
 };
 
+// Include each direction for storage updated in place. The indirect
+// command consumes a distinct twelve-byte subrange.
+template<class Visit>
+void VisitStageBuffers(const Pass& pass,const Bindings& bindings,Visit visit) {
+    const auto& spec=*pass.program;
+    unsigned bit=0;
+    for (auto role:spec.buffers) {
+        const auto& b=bindings.buffers[static_cast<unsigned>(role)];
+        if (!((spec.writes>>bit)&1) || ((spec.keeps>>bit)&1)) visit(b,false);
+        if ((spec.writes>>bit)&1) visit(b,true);
+        ++bit;
+    }
+    if (spec.descriptor_words) visit(bindings.words.at(spec.hash),false);
+    if (pass.indirect) {
+        auto a=bindings.buffers[static_cast<unsigned>(Buffer::Arguments)];
+        a.offset+=pass.arguments;
+        a.bytes=12;
+        visit(a,false);
+    }
+}
+
 class Packet {
     struct Copy {
         gpu::BufferBinding src;
@@ -137,6 +158,18 @@ public:
             }
         }
         return p;
+    }
+
+    // Extra storage used by this packet, over the externally validated
+    // descriptor set. The caller retains the original bindings for fallback.
+    template<class Visit> void VisitBuffers(unsigned index, Visit visit) const {
+        if (index==0) {
+            for (const auto& x:copies_) {
+                if (x.src.buffer) visit(x.src,false);
+                visit(x.dst.binding,true);
+            }
+        }
+        VisitStageBuffers(plan_.passes.at(index),bind_,visit);
     }
 
     // The encoder owns this storage. The command observer checks both

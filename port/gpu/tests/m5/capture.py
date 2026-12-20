@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Read-only /coord_trace adapter for the workspace gbuffer-own/run.sh driver."""
+"""/coord_trace adapter. Optional late lighting refusal only in the test window."""
 import json
+import os
 from pathlib import Path
 import sys
 import urllib.parse
@@ -26,6 +27,32 @@ def snapshot(name):
     return counters
 
 
+def flip():
+    event = get('frame_events')
+    require(event and 'signals' in event.get('flip_ready', {}), 'missing flip counter')
+    return event['flip_ready']['signals']
+
+
+def align():
+    # Allocate the fixed trace ring before the measured interval. Let the
+    # short warmup stop by itself, then retire its jobs before reusing IDs.
+    warm = get('coord_trace?frames=1&events=3000000')
+    require(warm and warm.get('armed'), 'cannot prime trace')
+    deadline = now() + 1
+    while now() < deadline:
+        time.sleep(0.02)
+        done = get('coord_trace')
+        if done and not done.get('armed'):
+            break
+    else:
+        require(False, 'trace warmup incomplete')
+    first = flip()
+    while now() < deadline and flip() < first + 8:
+        time.sleep(0.01)
+    require(flip() >= first + 8, 'no interval after warmup')
+    (folder/'warmup.json').write_text(json.dumps(done))
+
+
 def main():
     save_proof()
     require(_cave(48), 'camera never reached cave')
@@ -42,8 +69,21 @@ def main():
     require(proof['gate'], 'missing two-light takeover')
     windows = get('query_lane?windows=1')
     (folder/'buffers-before.json').write_text(json.dumps((windows or {}).get('windows')))
+    recovery=os.environ.get('TLG_M5_CHECK_LATE')=='1'
+    if recovery:
+        late=get('light_own?mode=late')
+        require(late and late.get('mode')=='late','cannot inject late lighting refusal')
+        time.sleep(0.35)
+    aligned = os.environ.get('TLG_M5_ALIGN') == '1'
+    if aligned:
+        align()
     start = snapshot('before')
     end_window = passes_window('two')
+    if aligned:
+        last = flip()
+        deadline = now() + 0.3
+        while flip() == last:
+            require(now() < deadline, 'no flip before trace')
     arm = get('coord_trace?frames=40&events=3000000')
     require(arm and arm.get('armed'), 'could not arm')
     while now() < 56:
@@ -66,6 +106,15 @@ def main():
     (folder/'windows.json').write_text(json.dumps((windows or {}).get('windows')))
     (folder/'queries.json').write_text(json.dumps(get('query_trace')))
     get('gbuffer_own?shot='+urllib.parse.quote(str(folder/'output.png')))
+    if recovery:
+        restored=get('light_own?mode=own')
+        require(restored and restored.get('mode')=='own','cannot restore lighting')
+        time.sleep(0.5)
+        resumed=get('light_own')
+        (folder/'lighting-resume.json').write_text(json.dumps([restored,resumed]))
+        require(resumed and all(x['native']['gpu']>y['native']['gpu']
+                                for x,y in [(resumed,restored),(resumed['tiles'],restored['tiles'])]),
+                'both lighting stages must resume on GPU')
     print(data, flush=True)
 
 

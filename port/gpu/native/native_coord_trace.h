@@ -59,6 +59,16 @@ enum Type : u8 {
     ReturnTable,  ///< id: query sequence, a: version, b: family, c: invalid lookups
     PreparedUse,  ///< id: job, same encoding as Use before recording
     Prepared,     ///< id: job, a: native tag (0 dispatch), b: count, c: bindings available
+    ContractBase, ///< same encoding as Use, original dispatch
+    ContractExtra,///< same encoding as Use, possible native or comparison work
+    Contract,     ///< program, base count, extra count
+    SelectedUse,  ///< same encoding as Use, selected additional work
+    Selected,     ///< program, path (0 fallback, 1 native, 2 compare, 3 plain, 4 blocked), extra count
+    UploadSource, ///< guest address, engine buffer id, CPU write kind
+    UploadFrozen, ///< device handle, bytes, payload tag at Prepare
+    UploadInline, ///< device handle, bytes, payload tag at record
+    DrawSource,   ///< device handle, guest stream address, packed matrix owner index or 0
+    UploadCandidate, ///< guest address, update kind, device flags for diagnosis
 };
 
 extern std::atomic<bool> g_armed;

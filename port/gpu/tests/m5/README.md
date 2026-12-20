@@ -160,3 +160,93 @@ g++ -std=c++20 -O2 -Inative tests/m5/routes.cpp native/render_core/frame_plan.cp
   Unqueued CPU uploads have no Hold. Count their recording ends relative
   to each consumer, separately from prediction. Even an earlier recording
   end cannot prove the GPU finished or that host bytes are stable.
+
+## M5 upload, lighting and post-combine audit
+
+`TLG_M5_BOUNDARIES=1` is a separate opt-in. It replaces the source of
+eligible small CPU uploads even outside the trace. Leave it off for the
+baseline. Full, aligned 448- or 1,920-byte updates must come from the normal
+CPU unmap or explicit CPU update path with a known device allocation, no
+device writer flag and a mapped source. Other writes retain the old path.
+A snapshot belongs to its queued job, then vkCmdUpdateBuffer copies it
+into the recording. The destination still needs its normal lifetime and
+synchronization. Never infer the semantic role from length alone.
+
+Use the same trace configuration as above, including `TLG_M5_INPUTS=1`
+and `TLG_COORD_DECLARE=1`. The current coverage is the 320×180 cave, one
+physical queue, AA and frame generation off. Only an armed trace asks for
+conditional declarations. The normal scheduler still sees these jobs as
+opaque and still honors NoPrerecordNext and the game's release decision.
+The graph audit receives both branches before Hold. It conservatively
+includes the original commands, the tile and deferred table copies, native
+descriptors, indirect arguments, prior scene colour and any comparison
+image and readback. Selection is reported separately during recording.
+A pending AA change, additional AA/FG work, debug tap, dump or unmodeled
+copy blocks acceptance. Nothing in these reports constitutes authority
+to submit early.
+
+Run the GPU replay and launch rehearsal first. For the offline unit tests
+and a captured native window, from port/gpu under the shared lock, run
+
+```sh
+g++ -std=c++20 -O2 -Inative tests/m5/publication.cpp -o /tmp/m5-publish
+/tmp/m5-publish
+python3 -B -m unittest discover -s tests/m5
+python3 -B tests/m5/versions.py "$trace" "$dir" --boundaries --datasets "$root/scene-replay" \
+    --jobs "$dir/writers.json" --plans "$dir/verified.txt"
+g++ -std=c++20 -O2 -Inative tests/m5/routes.cpp native/render_core/frame_plan.cpp -o /tmp/m5-routes
+/tmp/m5-routes < "$dir/verified.txt"
+```
+
+* `--boundaries` requires all seven programs and checks logical queues
+  0–64 against the same physical stream. It consumes snapshots at Prepare
+  and dispatches at Hold, without grants, Add values or recorded decisions.
+  The exported graph slice includes frozen transfers (bit 31 on a writer ID)
+  and logical dispatches. The drop, trace identity and stable window checks
+  still apply. Use a fresh output name and only consume it after success.
+* Inspect the raw verdict and the nested `boundaries` verdict. The latter
+  checks source and device-buffer identity, the two packed matrix bindings,
+  publication versus command tags, ordinary dispatch declarations, chosen
+  branch and descriptor sizes. It derives counts from light11 and m4ref1
+  and includes the separate native transfer and indirect operations. Tags
+  are diagnostic checks for mutation. The stored bytes are authoritative.
+* Selected extras come from the actual packet description used by the
+  recorder. This is not a second Vulkan command capture. An independent
+  recorded shader layout checks sizes and multiplicities. Test faults
+  include a removed descriptor, an AA change at record time and stale
+  upload data. Multiple instances may reference one packed stream.
+* Recovery can choose fewer accesses than the conservative union.
+  Such a window can explain fallback behavior but cannot pass an exact
+  plan export. Do not waive strict differences or infer full image parity
+  from an access check.
+
+For a live capture use `TLG_M5_ALIGN=1` with the capture driver. This
+allocates the ring in a separate short warmup, lets eight flips go by and
+arms the normal 40-interval trace on the next flip signal. Keep the warmup
+status separately. The alignment is best effort. A leading unidentifiable
+packet, missing producer or truncated capture still fails. Use both the
+release judge and the versions judge. One passing never excuses the other.
+For leases run `spans.py` on both the full capture and its `--prefix`.
+A receipt for the prefix says nothing about work still in flight at the end.
+
+For a separate late-refusal trial use `TLG_M5_CHECK_LATE=1` as well.
+After capture the driver restores own mode and requires new GPU counts for
+both stages. Run the normal release check, then from port/gpu run
+
+```sh
+python3 -B tests/m5/versions.py "$trace" "$dir" --boundaries > "$dir/refused.json"
+# The strict command above must reject the non-native capture.
+python3 -B tests/m5/recovery.py "$dir" "$dir/refused.json"
+```
+
+The recovery judge requires all six programs to take the ordinary path,
+refuses unrelated errors and independently predicts that path's complete
+graphics job order, bindings, writers and imports without private extras.
+It cannot issue native evidence. Keep the original errors. A natural mix
+of early refusals and native work also fails full-native certification.
+
+The hazard tag is thread-local. In a verification trace an adjacent
+Work::Other job may repeat the preceding dispatch tag on the same thread.
+The report counts these separately as `other_with_shader_tag` for the
+observed broad hazard class. A real dispatch still requires its own
+contract. No resource use is dropped from the observed writer audit.

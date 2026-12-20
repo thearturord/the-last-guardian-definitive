@@ -303,8 +303,17 @@ struct OwnJob final : VStream::Job {
         if (Core::Vkb::CoordTrace::Inputs::Watching(coord_id)) {
             Core::Vkb::CoordTrace::Inputs inputs{coord_id};
             inputs.Add(VStream::ImageUse(slot.image, true));
-            for (const auto& x : rest.buffers)
-                if (x.buffer) inputs.Add(VStream::BufferUse(x.buffer, x.offset, x.bytes, false));
+            for (std::size_t n=0;n<rest.buffers.size();++n) {
+                const auto& x=rest.buffers[n];
+                if (!x.buffer) continue;
+                const auto u=VStream::BufferUse(x.buffer,x.offset,x.bytes,false);
+                inputs.Add(u);
+                if (Core::Vkb::CoordTrace::Boundaries() && render::publication::Candidate(x.bytes)) {
+                    const auto& b=plan->rest.buffers[n];
+                    Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::DrawSource,coord_id,
+                                              u.handle,b.at.address,b.packedOwner);
+                }
+            }
             for (const auto& x : rest.textures)
                 if (x.image) inputs.Add(VStream::ImageUse(x.image, false));
             inputs.Finish(1, !found.missing && !plan->layer && !control);
@@ -555,6 +564,9 @@ std::string MakeSet(OwnState& s, Pass&& pass, const shadow::live::Scene& scene, 
     for (const auto& b : out.buffers) out.places.Put(b.key, static_cast<std::size_t>(&b - out.buffers.data()));
     for (const auto& x : out.textures) out.places.Put(x.key, out.buffers.size() + static_cast<std::size_t>(&x - out.textures.data())); // (what is gone when the job comes to it: its draws are left out)
     for (const Packet& p : schedule->pass.packets) {
+        if (p.packed_matrices.valid() && Core::Vkb::CoordTrace::Boundaries())
+            for (auto& b:out.buffers) if (b.key==p.packed_matrices)
+                b.packedOwner=b.packedOwner && b.packedOwner!=p.instance.index+1 ? ~0u : p.instance.index+1;
         if (p.vertex_stride % 4 != 0 || p.position_offset % 4 != 0 || (p.uv_offset != ~0u && p.uv_offset % 4 != 0)) return "a vertex layout that is not whole words";
         if (p.probe != 0 && !s.probes.pool) return "no queries for the probes";
         const PipelineKey key = KeyOf(PipelineOf(schedule->pass, p));
