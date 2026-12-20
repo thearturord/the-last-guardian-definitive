@@ -69,6 +69,7 @@ enum Type : u8 {
     UploadInline, ///< device handle, bytes, payload tag at record
     DrawSource,   ///< device handle, guest stream address, packed matrix owner index or 0
     UploadCandidate, ///< guest address, update kind, device flags for diagnosis
+    UploadPacket, ///< last job, physical value, count, bytes (only when sent independently)
 };
 
 extern std::atomic<bool> g_armed;

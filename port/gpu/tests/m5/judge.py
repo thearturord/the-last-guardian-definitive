@@ -36,7 +36,8 @@ def report(folder,mode,picture=False):
         before,after=data['before'],data['after']
         need(len(data['windows'])==len(passes['windows']) and all(w['ok'] for w in data['windows']),
              'unqualified measurement')
-        result['pace']=[{k:round(v,3) for k,v in row.items() if k!='ms'} for row in data['windows']]
+        result['pace']=[{k:round(v,3) if isinstance(v,float) else v
+                         for k,v in row.items() if k!='ms'} for row in data['windows']]
     else:
         def meters(stats):
             s=stats['vkb']['compute']['stream']['recorder']['release_at_submit']

@@ -250,3 +250,74 @@ Work::Other job may repeat the preceding dispatch tag on the same thread.
 The report counts these separately as `other_with_shader_tag` for the
 observed broad hazard class. A real dispatch still requires its own
 contract. No resource use is dropped from the observed writer audit.
+
+## Physical upload packets and cross-frame imports
+
+The opt-in candidate runs on one physical queue with both
+`TLG_M5_SCHEDULE=1` and `TLG_M5_BOUNDARIES=1`. Existing game work retains
+its publication and completion protocol. Never disable release-at-submit.
+The transfer modes extend the set of frozen source sizes to include
+6,400, 65,536 and 491,520 bytes. The same full unmap or explicit update,
+generation, backing and writer checks apply. vkCmdUpdateBuffer consumes
+the private bytes in chunks of at most 64 KiB.
+
+| TLG_M5_PACKET | Scope |
+|---|---|
+| unset or 0 | Existing matrix trial with no extra copies or cuts |
+| check | Freeze the additional sources. Count eligible batches. Keep normal cuts. |
+| reject | Same copies. Inject refusal at each eligible cut. |
+| 1 | Finish a verified upload-only batch on the existing timeline. |
+
+A frozen upload is already an unqueued job. It never grants a queued
+draw permission to run. The new decision concerns when to close and
+deliver that physical batch. It cannot reach into the held list. A mixed
+batch, active query, an extra operation on a transfer, another queue or
+an emergency blocks the cut. Native attachments, transitions, imported
+images and CPU callbacks stay on their original path.
+
+Run the exact binary replay and launch rehearsal, then use the aligned
+capture procedure above, starting with check mode. Run the existing
+release, receipt, order and boundary judges before these additional checks.
+From port/gpu, use a fresh output directory for each report.
+
+```sh
+g++ -std=c++20 -Wall -Wextra -Werror -Inative tests/m5/packet.cpp -o /tmp/m5-packets
+/tmp/m5-packets
+python3 -B -m unittest discover -s tests/m5
+python3 -B tests/m5/imports.py "$dir" --manifest "$out/imports.jsonl" --leases "$out/leases.txt"
+/tmp/m5-lifetime < "$out/leases.txt"
+python3 -B tests/m5/transfer.py "$dir" "$mode"
+```
+
+The manifest uses trace-local identities, split byte intervals and
+graphics timeline values. Epochs follow observed flips. For every read
+that still needs external contents it lists the latest overlapping
+declared writers and any gaps. Partial image writes keep prior contents.
+Only a verified full upload can initialize a range in this audit.
+Mapped aliases share an identity. Device-only handles without allocation
+records are opaque to alias analysis. The post-capture graphics completion
+must cover the observed tail. A lease check cannot prove the absence of
+a later undisclosed reader. Leave the live destruction guards in place.
+
+The offline candidate uses only enqueue, resolve, flip, prepare and hold
+events, including publication metadata. No grants, game submit points or
+recording results enter it. Check proposed ends independently against
+all physical members, command payloads, submission and completion. Report
+end decisions separately from queue submissions before the next game cut.
+When timing, use pace.py on four independent launches in 0,1,1,0 order
+and compare_pace.py --transfers. Both arms keep M5 scheduling and the
+matrix snapshots. This comparison includes the additional copies.
+
+The flip-only forecast is retained. The second forecast treats unlocked
+Other work at Resolve as a *possible* fresh prefix. Neither forecast
+authorizes submission. A single unexpected member, missed cut or extra
+cut fails the physical check. In check and reject modes the packet stays
+open, so several threshold hits can describe the same batch.
+
+The default lease export rejects all missing IDs. With --pin-start only,
+an anonymous prefix must be confined to a single submitted value before
+the first flip. Pin every overlapping observed allocation range through
+the final value and give those touches no producer credit. Keep the
+anonymous counts visible. This cannot prove their individual identities.
+The draw test compares a frozen early writer model to the later grant
+records to count draws that could not be issued immediately at Hold.

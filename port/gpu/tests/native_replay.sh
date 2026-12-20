@@ -73,7 +73,10 @@ for own in "$gpu"/native/*_live/own.cpp; do
         # and is this check able to say no: each picture spoiled on purpose has to end it, at the picture and nowhere else
         for spoil in ${spoils[$pass]:-}; do
             rc=0; CASE="${cases[$pass]}" BUILT=1 CORRUPT=$spoil bash "$here/scene_replay/live.sh" "$case_data" "$lib" > "$out/$pass-spoiled-$spoil.txt" 2>&1 || rc=$?
-            at="$(grep -E '^FAIL the picture, ' "$out/$pass-spoiled-$spoil.txt" | head -1)"; other="$(grep -E '^FAIL ' "$out/$pass-spoiled-$spoil.txt" | grep -vcE '^FAIL (the picture, |with )' || true)"
+            # Read the first mismatch without a pipe that can kill grep on a long diagnostic.
+            report="$out/$pass-spoiled-$spoil.txt"
+            at="$(grep -m1 -E '^FAIL the picture, ' "$report" || test "$?" = 1)"
+            other="$(awk '/^FAIL / && !/^FAIL (the picture, |with )/ {n++} END {print n+0}' "$report")"
             if [ "$rc" = 1 ] && [ -n "$at" ] && [ "$other" = 0 ]; then echo "ok    $pass spoiled ($spoil) is refused: ${at#FAIL }"; said+="$pass spoiled $spoil refused"$'\n'
             else bad=1; echo "FAIL  $pass spoiled ($spoil) was not refused for its picture (rc $rc, other failures $other)"; fi
         done

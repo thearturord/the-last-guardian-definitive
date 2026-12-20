@@ -3783,6 +3783,10 @@ Scheduling ScheduleMode() {
     return mode;
 }
 std::atomic<u64> plans{}, selected{}, compared{}, differences{}, fallback{}, packets{};
+// Only the resolver writes this state. Physical timeline values strictly
+// increase, including after an empty cut or a fallback to the normal path.
+render::publication::UploadPacket upload_packet;
+std::atomic<u64> upload_seen{},upload_ready{},upload_sent{},upload_bytes{},upload_refused{};
 std::vector<std::unique_ptr<Job>> Scheduled(bool emergency) {
     using Plan=render::SubmissionPlan;
     using R=Plan::Result;
@@ -4447,9 +4451,35 @@ void AddToSubmission(std::unique_ptr<Job> job) {
         !differences.load() && ReleaseAtSubmitOn() && render::SubmissionPlan::EndPacket(
             tag,counts && job->queue==GraphicsQueue && !job->query && !job->no_prerecord,
             open_query || resume_query,open_lane,open_task!=nullptr);
+    bool send_upload=false;
+    const auto upload_mode=CoordTrace::UploadMode();
+    if (upload_mode!=CoordTrace::PacketMode::Off && ScheduleMode()==Scheduling::Native) {
+        const auto* frozen=job->work==Work::UploadCpuWritten ?
+            dynamic_cast<const CoordTrace::FrozenTransfer*>(job.get()) : nullptr;
+        const u64 bytes=frozen ? frozen->PayloadBytes() : 0;
+        if (frozen) ++upload_seen;
+        const bool safe=frozen && job->queue==Core::Vkb::NoQueue && counts &&
+            !job->mark && !job->query && !job->splice && !job->no_prerecord &&
+            job->copies_first.empty() && job->transitions.empty() &&
+            !open_query && !resume_query && !open_lane && !open_task &&
+            !route_active.load() && !route_ready && !c_released_early.load() &&
+            !differences.load() && !fallback.load() && ReleaseAtSubmitOn();
+        if (upload_packet.Add(open_value,bytes,safe)) {
+            ++upload_ready;
+            send_upload=upload_mode==CoordTrace::PacketMode::Send;
+            if (upload_mode==CoordTrace::PacketMode::Reject) ++upload_refused;
+        }
+    }
     batch.push_back({job.release(), open_value});
     c_r4a_jobs.fetch_add(1, std::memory_order_relaxed);
-    if (packet) {
+    if (send_upload) {
+        // Only closes existing in-order work. Never touches held jobs,
+        // grants, completion callbacks, or a game submission sequence.
+        const u64 stamp=CloseSubmission();
+        CoordTrace::Ev(CoordTrace::UploadPacket,id,stamp,upload_packet.Count(),upload_packet.Bytes());
+        ++upload_sent;
+        upload_bytes.fetch_add(upload_packet.Bytes(),std::memory_order_relaxed);
+    } else if (packet) {
         const u64 stamp=CloseSubmission();
         CoordTrace::Ev(CoordTrace::Packet,id,stamp,tag);
         ++packets;
@@ -6526,6 +6556,12 @@ nlohmann::json ReleaseReport() {
             {"held_jobs_left_at_graphics_submits", c_held_at_graphics_cut.load()},
             {"held_jobs_left_at_splits", c_held_at_split.load()},
             {"released_early", c_released_early.load()},
+            {"transfer_plan", {{"mode",static_cast<unsigned>(CoordTrace::UploadMode())},
+                               {"owned",upload_seen.load()},{"ready",upload_ready.load()},
+                               {"sent",upload_sent.load()},{"bytes",upload_bytes.load()},
+                               {"refused",upload_refused.load()},
+                               {"completed",CoordTrace::UploadMode()!=CoordTrace::PacketMode::Off &&
+                                            Ready() && timeline ? CompletedValue() : 0}}},
             {"m5", {{"mode", static_cast<u8>(ScheduleMode())}, {"plans",plans.load()}, {"selected",selected.load()},
                     {"compared",compared.load()}, {"differences",differences.load()}, {"fallback",fallback.load()}, {"packets",packets.load()}}},
             {"cross_queue", {{"what", "the game's GPU waits between its queues (a queue's work behind a wait for a held signal stays held)"},

@@ -33,12 +33,33 @@ def flip():
     return event['flip_ready']['signals']
 
 
+def await_completion_sample():
+    # NativeDraw::Publish is throttled. Two consecutive advances put
+    # the sample beyond even a publication in progress at trace end.
+    sample=None
+    advances=0
+    deadline=min(57,now()+3.8)
+    while now()<deadline:
+        stats=get('stats')
+        if stats:
+            release=stats['vkb']['compute']['stream']['recorder']['release_at_submit']
+            value=release['transfer_plan']['completed']
+            if sample is not None:
+                require(value>=sample,'timeline regressed')
+                advances+=value>sample
+            if advances==2:
+                return
+            sample=value
+        time.sleep(0.15)
+    require(False,'no fresh GPU completion after capture')
+
+
 def align():
     # Allocate the fixed trace ring before the measured interval. Let the
     # short warmup stop by itself, then retire its jobs before reusing IDs.
     warm = get('coord_trace?frames=1&events=3000000')
     require(warm and warm.get('armed'), 'cannot prime trace')
-    deadline = now() + 1
+    deadline = min(now() + 2, 51)
     while now() < deadline:
         time.sleep(0.02)
         done = get('coord_trace')
@@ -47,6 +68,7 @@ def align():
     else:
         require(False, 'trace warmup incomplete')
     first = flip()
+    deadline = min(now() + 2, 52)
     while now() < deadline and flip() < first + 8:
         time.sleep(0.01)
     require(flip() >= first + 8, 'no interval after warmup')
@@ -67,6 +89,8 @@ def main():
             break
         a = b
     require(proof['gate'], 'missing two-light takeover')
+    if os.environ.get('TLG_M5_PACKET') in ('check','reject','1') and now()<46:
+        time.sleep(2)  # let deferred lighting settle after camera takeover
     windows = get('query_lane?windows=1')
     (folder/'buffers-before.json').write_text(json.dumps((windows or {}).get('windows')))
     recovery=os.environ.get('TLG_M5_CHECK_LATE')=='1'
@@ -95,6 +119,8 @@ def main():
         require(False,'trace incomplete')
     time.sleep(0.2)
     end_window()
+    if os.environ.get('TLG_M5_PACKET') in ('check','reject','1'):
+        await_completion_sample()
     end = snapshot('after')
     require(native_passes.right(native_passes.verdict(start,end),'two'), 'changed arms')
     data = get('coord_trace?dump=1&name='+folder.name)
