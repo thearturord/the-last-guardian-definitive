@@ -61,6 +61,7 @@
 #include "common/path_util.h"
 #include "native/native_debug_server.h"
 #include "native/native_vkb.h"
+#include "native/native_m5_seal.h"
 #include "native/native_vkb_stream.h"
 #include "native/native_vkb_upload.h"
 #include "native/native_vkb_texture_pack.h"
@@ -2923,6 +2924,10 @@ void DeviceBufferWriteCheck() {
 }
 } // namespace
 
+bool Seal::VolumesReady() {
+    std::scoped_lock lock{mutex};
+    return volumes_first_copy.empty();
+}
 void VolumeFirstCopy();
 void ObjectsTick() {
     if (!On() || !device_ready) {

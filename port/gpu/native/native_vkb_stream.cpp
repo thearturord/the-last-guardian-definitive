@@ -13,6 +13,7 @@
 #include "native/vkb_core/vkb_reflex.h"
 #include "native/native_test_delay.h"
 #include "native/native_vkb.h"
+#include "native/native_m5_seal.h"
 
 #include <ctime>
 #include <cmath>
@@ -46,6 +47,7 @@
 #include "native/native_coord_trace.h"
 #include "native/native_m5_inputs.h"
 #include "native/native_m5_producers.h"
+#include "render_core/frame_seal.h"
 #include "native/render_core/submission.h"
 #include "native/native_gpu_costs.h"
 #include "render_core/hazards.h"
@@ -3949,6 +3951,16 @@ std::vector<std::unique_ptr<Job>> TakeReleased(u32 queue) {
     graphics_waiting.store(snapshot.oldest_waiting[Core::Vkb::GraphicsQueue] != ~0ull, std::memory_order_release);
     return out;
 }
+using SealStop=render::FrameSeal::Stop;
+std::array<std::atomic<u64>,static_cast<size_t>(SealStop::Count)> seal_stops{};
+std::atomic<u64> seal_offers{},seal_released{},seal_matched{},seal_after{},seal_failed{};
+u64 seal_frame{},seal_value{},seal_seq{}; // shared recorder only
+struct SealSample {
+    u64 address;
+    std::vector<unsigned char> bytes;
+};
+std::vector<SealSample> seal_samples;
+std::atomic<u64> sample_same{},sample_changed{};
 std::atomic<u64> draw_admitted{}, draw_external{};
 // Only look at earlier unresolved jobs on this ordered queue. This is
 // a witness for an obligatory edge, not a replacement for other edges.
@@ -4080,7 +4092,7 @@ bool Hold(std::unique_ptr<Job>& job, Emit&& emit) {
     }
     ++held_count[q];
     Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Hold, job->coord_id);
-    const bool consumer=AdmitDraw(*job);
+    const bool consumer=Seal::Setting()==Seal::Mode::Off && AdmitDraw(*job);
     held.push_back({std::move(job), graphics_cuts, 0, consumer});
     if (held.size() > c_held_most.load(std::memory_order_relaxed)) {
         c_held_most.store(held.size(), std::memory_order_relaxed);
@@ -4981,6 +4993,69 @@ void RecorderThread() {
 }
 } // namespace
 
+void ResolveFrameSeal(u64 frame,bool valid) {
+    if (Recorders()<=1 || !on_recorder || t_rec!=&shared_rec) return;
+    const auto mode=Seal::Setting();
+    ++seal_offers;
+    render::FrameSeal test;
+    auto stop=SealStop::Ready;
+    if (!valid) stop=SealStop::Previous;
+    else if (seal_frame || seal_seq>=frame || !ReleaseAtSubmitOn() ||
+        ScheduleMode()!=Scheduling::Native || !Core::Vkb::Seal::VolumesReady() ||
+        open_query || resume_query || open_lane || open_seg || PrerecordOn() ||
+        route_ready || route_active.load() || Core::TestDelay::RecordAhead() ||
+        Core::Vkb::Coord::Graph::On() || Core::Vkb::Coord::ProducerAuthorizationOn() ||
+        c_released_early.load() || differences.load() || fallback.load() || seal_failed.load())
+        stop=SealStop::Gate;
+    else {
+        for (auto& h:held) {
+            const auto& j=*h.job;
+            if (!test.Add(j.queue,j.mark,j.mark?LabelOf(j):0,h.seq!=0,j.native,j.query,
+                          j.token || j.splice || h.consumer || (j.native && j.work!=Work::Draw))) break;
+        }
+        stop=test.Finish();
+    }
+    if (stop==SealStop::Ready) {
+        if (mode==Seal::Mode::Check) {
+            stop=SealStop::Observe;
+            // Keep a CPU-only independent sample until the ordinary grant.
+            std::map<u64,u64> sources;
+            for (auto& h:held) if (auto* p=dynamic_cast<CoordTrace::Producer*>(h.job.get()))
+                if (p->snapshots) for (auto& e:p->snapshots->entries)
+                    sources[e.address]=std::max(sources[e.address],e.size);
+            for (auto [addr,n]:sources) {
+                auto* src=reinterpret_cast<const unsigned char*>(addr);
+                seal_samples.push_back({addr,{src,src+n}});
+            }
+        } else if (mode==Seal::Mode::Pulse && !(frame%4)) stop=SealStop::Injected;
+    }
+    ++seal_stops[static_cast<size_t>(stop)];
+    CoordTrace::Ev(Seal::Verdict,0,frame,static_cast<u64>(stop),
+                   u64{test.graphics}|(u64{test.external}<<32));
+    if (stop!=SealStop::Ready) return;
+    // The existing graphics and compute callbacks stay on their original
+    // path. No increment of submit_seq, fake grant, or early label write.
+    seal_frame=seal_seq=frame;
+    ++plans;
+    selected.fetch_add(test.graphics+test.external,std::memory_order_relaxed);
+    if (CoordTrace::WatchProducers()) RetainProducerGroup(frame|(1ull<<61));
+    record_ahead.Released();
+    while (!held.empty()) {
+        auto job=std::move(held.front().job);
+        held.pop_front();
+        Forget(*job);
+        if (!job->mark) {
+            CoordTrace::Ev(CoordTrace::Release,job->coord_id);
+            ++c_released;
+            ++seal_released;
+            AddToSubmission(std::move(job));
+        }
+    }
+    seal_value=CloseSubmission();
+    if (held_count[GraphicsQueue] || !held_signals.empty()) ++seal_failed;
+    CoordTrace::Ev(Seal::Closed,0,frame,seal_value,test.markers);
+}
+
 u64 AheadSeqNow() {
     return g_ahead_open.load(std::memory_order_acquire) != 0 ? g_ahead_seq.load(std::memory_order_acquire) : 0;
 }
@@ -5462,7 +5537,26 @@ void SubmitQueue(u32 queue, std::function<void(u64)> done) {
     }
     const u64 release_ns = MarkNs();
     Snapshot snap{};
+    const bool ack=queue==GraphicsQueue && Seal::Setting()!=Seal::Mode::Off &&
+                   Recorders()>1 && on_recorder && t_rec==&shared_rec;
+    if (ack && !seal_samples.empty()) {
+        u64 same=0;
+        for (auto& sample:seal_samples)
+            same+=std::memcmp(sample.bytes.data(),reinterpret_cast<const void*>(sample.address),sample.bytes.size())==0;
+        sample_same+=same;
+        sample_changed+=seal_samples.size()-same;
+        CoordTrace::Ev(Seal::RingCompare,0,GraphicsSubmits(),same,seal_samples.size()-same);
+        seal_samples.clear();
+    }
+    const auto extra=ack && seal_frame ? held.size() : 0;
     const u64 value = SubmitImpl(queue, &snap);
+    if (ack && seal_frame) {
+        CoordTrace::Ev(Seal::Ack,0,seal_frame,value,extra);
+        seal_after+=extra;
+        if (extra || value<seal_value || !seal_value) ++seal_failed;
+        else ++seal_matched;
+        seal_frame=seal_value=0;
+    }
     {
         std::scoped_lock lock{release_marks_mutex};
         const u64 seq = ++release_seq[queue];
@@ -6680,6 +6774,12 @@ nlohmann::json ReleaseReport() {
                                {"refused",upload_refused.load()},
                                {"completed",CoordTrace::UploadMode()!=CoordTrace::PacketMode::Off &&
                                             Ready() && timeline ? CompletedValue() : 0}}},
+            {"frame_seal",{{"mode",static_cast<u8>(Seal::Setting())},{"offered",seal_offers.load()},
+                {"sent",seal_stops[0].load()},{"gate",seal_stops[1].load()},{"previous",seal_stops[2].load()},{"engine",seal_stops[3].load()},
+                {"label",seal_stops[4].load()},{"query",seal_stops[5].load()},{"shape",seal_stops[6].load()},
+                {"missing",seal_stops[7].load()},{"injected",seal_stops[8].load()},{"checked",seal_stops[9].load()},
+                {"jobs",seal_released.load()},{"ack",seal_matched.load()},{"after",seal_after.load()},
+                {"failed",seal_failed.load()},{"same",sample_same.load()},{"changed",sample_changed.load()}}},
             {"m5", {{"mode", static_cast<u8>(ScheduleMode())}, {"plans",plans.load()}, {"selected",selected.load()},
                     {"draw_graph",CoordTrace::DrawGraph()}, {"draw_admitted",draw_admitted.load()}, {"draw_external",draw_external.load()},
                     {"compared",compared.load()}, {"differences",differences.load()}, {"fallback",fallback.load()}, {"fallback_cuts",fallback_cuts.load()}, {"packets",packets.load()}}},

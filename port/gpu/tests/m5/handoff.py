@@ -125,7 +125,18 @@ def audit(raw,maps,completed,ring=None):
             raise ValueError('duplicate evidence')
         d[k]=x
 
+    active_seal=None
+    sealed=set()
     for _,a,b,c,i,k,_,_ in r.EVENT.iter_unpack(raw):
+        if k==receipts.VERDICT and b==0:
+            active_seal=a | (1<<61)
+        if k==receipts.CLOSED:
+            active_seal=None
+        if k==CUT and a>>61:
+            if active_seal!=a:
+                raise ValueError('receipt outside the frame seal')
+            sealed.add(i)
+            put(grant,i,(0,a,0))  # publication identity, no game grant event
         if k==r.FLIP:
             epoch+=1
         if k==r.ROUTE:
@@ -188,13 +199,14 @@ def audit(raw,maps,completed,ring=None):
             state=v.Frontier()
         if i in selected:
             out=check_job(i,decl[i],actual[i],readings[i],versions[i],cuts,grant,keep)
-            if stages[i] != [r.HOLD,CUT,receipts.GRANT,r.RELEASE,r.ADD,r.BEGIN]+([KEEP] if i in keep else [])+[r.END]:
+            if stages[i] != [r.HOLD,CUT]+([] if i in sealed else [receipts.GRANT])+[r.RELEASE,r.ADD,r.BEGIN]+([KEEP] if i in keep else [])+[r.END]:
                 raise ValueError('producer lifetime order')
             value=timeline.get(i,0)
             if not value or value>completed or value not in submitted:
                 raise ValueError('no GPU completion for producer')
             seq=cuts[i][0]
             final_by_cut[seq]=max(final_by_cut[seq],value)
+            stats['sealed_dispatches']+=i in sealed
             stats['dispatches']+=1
             stats['jobs_retained']+=i in keep
             stats['jobs_with_reads']+=bool(out)
@@ -255,7 +267,7 @@ def audit(raw,maps,completed,ring=None):
                 reads=all_reads,external_reads=external,external_by_program=programs,
                 frequent_external=[(*k,c) for k,c in examples.most_common(16)],
                 last_gpu_value=max(final_by_cut.values()),completed=completed,
-                scope='graphics publication and allocation lifetime only, no early release')
+                scope='graphics publication and allocation lifetime only, test independent submission with seal.py')
 
 
 if __name__=='__main__':

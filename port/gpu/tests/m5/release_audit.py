@@ -39,7 +39,13 @@ def audit(events):
     cuts, cut_indices, held = [], defaultdict(list), []
     counts, bad, queues, routes = Counter(), Counter(), defaultdict(Counter), Counter()
     for t, a, b, c, i, kind, _, _ in events:
-        if kind == REACH:
+        # A successful frame seal publishes graphics only. The separate
+        # receipt checker verifies the typed pair and callback boundary.
+        if kind==65 and b==0:
+            counts['renderer_publications']+=1
+            cut_indices[GRAPHICS].append(len(cuts))
+            cuts.append((GRAPHICS,t))
+        elif kind == REACH:
             if a <= 64:  # an internal cut on NoQueue cannot authorize work
                 cut_indices[a].append(len(cuts))
                 cuts.append((a,t))

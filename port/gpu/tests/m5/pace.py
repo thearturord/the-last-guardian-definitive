@@ -20,7 +20,7 @@ def meters():
     stats=get('stats')
     recorder=stats['vkb']['compute']['stream']['recorder']
     stream=recorder['release_at_submit']
-    return dict(ahead=recorder['record_ahead'], transfer=stream.get('transfer_plan',{}),m5=stream['m5'], early=stream['released_early'], display=stats['vkb_objects']['conversion_lifetime'])
+    return dict(seal=stream.get('frame_seal',{}),ahead=recorder['record_ahead'], transfer=stream.get('transfer_plan',{}),m5=stream['m5'], early=stream['released_early'], display=stats['vkb_objects']['conversion_lifetime'])
 
 
 def load(proc):
@@ -91,6 +91,7 @@ def main():
                          gpu_busy=statistics.mean(busy),
                          ahead=cur['ahead']['command_buffers']-prev['ahead']['command_buffers'],
                          ahead_levels=[m['ahead']['level'] for m in (prev,cur)],
+                         seal={k:v-prev['seal'][k] for k,v in cur['seal'].items() if k!='mode'},
                          transfers={k:current[k]-previous[k] for k in current if k!='mode'},
                          n=n,count=len(ms),ok=verdict['ok'],clock=statistics.mean(clocks),
                          fps=1000/statistics.mean(ms),median=statistics.median(ms),

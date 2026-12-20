@@ -588,3 +588,61 @@ the first interleaved command or unexplained input. The prefix uses facts
 from the ordinary handoff. No early decision can rely on those future facts.
 The trace emits QueueSubmit after submission. A later event establishes
 neither GPU start time nor time saved. Report split predecessors separately.
+
+## Graphics release at the end of scene publication
+
+The optional `TLG_M5_SEAL` experiment works with `TLG_M5_SCHEDULE=1`,
+both native lights, native camera and the normal parallel recorder. Leave
+`TLG_M5_DRAW_GRAPH`, early recording, the side queue and speculative
+authorization off. This path requires the two typed flip sites enclosing
+one compute kick on the producing thread. It checks the previous graphics
+completion, input closure and the entire ordered list before removing even
+one job. Native pass tags identify the supported shape. They cannot grant
+permission to execute earlier writes. Compute still needs its own publication.
+The later graphics submit acknowledges the timeline and releases the game's
+completion notifications. An absent producer or incompatible list leaves
+the normal pump in charge.
+
+* Unset or `off` keeps the conventional graphics handoff.
+* `check` observes readiness. With `TLG_M5_SNAPSHOTS=check` and the producer
+  trace enabled, it also compares sampled ring contents at both points.
+* `probe` delays entry to the original submit for 35 ms while a trace
+  is armed. Count the returns from real queue submissions before that entry,
+  along with the time when the resolver closed the work. Do not time this arm.
+* `pulse` intentionally refuses every fourth eligible publication to exercise
+  whole-frame fallback and subsequent takeover.
+* `1` sends the eligible list without the diagnostic delay.
+
+The flip events in the coordination trace are 64 (final inputs), 65 (reason
+and work counts), 66 (last physical timeline and marker count), 67 (original
+caller), 68 (acknowledgment), 69 (presentation comparison), 70 (ring sample).
+`TLG_M5_PIXELS=1` needs the live display path, an armed trace and matching
+1 to 1 SDR or packed HDR10 formats. The acquired swapchain image includes the game's own UI.
+The destination is copied before the optional PC overlay. The audit checks
+the entire destination including bars, a one-bit control and the reuse fence.
+It cannot measure what the desktop compositor shows or input-to-photon time.
+
+From port/gpu, use the shared workload lock. Rebuild the library and pass the
+full replay and driver rehearsal before any launch. For an ordinary capture
+`held.cpp` uses the real preflight on the work list, withholding graphics
+grants. It cannot infer query nesting or label addresses from that file.
+Use the separate edge walk and the scope tests too.
+
+```sh
+g++ -std=c++20 -Wall -Wextra -Werror -O2 -Inative tests/m5/frame_seal.cpp -o /tmp/m5-frame-seal
+/tmp/m5-frame-seal
+g++ -std=c++20 -Wall -Wextra -Werror -O2 -Inative tests/m5/held.cpp -o /tmp/m5-held
+/tmp/m5-held < "$trace"
+python3 -B tests/m5/receipts.py "$trace" --mode 1
+python3 -B tests/m5/seal.py "$f" probe --pixels
+python3 -B tests/m5/seal.py "$f" 1 --picture
+```
+
+Use a different directory for each arm. The picture check runs against
+the original display programs on shared input. Use live replacement for the
+pixel check. To compare four uninstrumented pace directories in off, on,
+on, off order, without the diagnostics, use the following command.
+
+```sh
+PYTHONPATH=tests/m5 python3 -B -c 'from pathlib import Path; import seal,sys,json; print(json.dumps(seal.compare([Path(p) for p in sys.argv[1:]]),indent=2))' "$a" "$b" "$c" "$d"
+```
