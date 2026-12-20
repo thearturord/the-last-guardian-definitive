@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <mutex>
+#include <string_view>
 #include "native/native_draw.h"
 #include "native/native_guest.h"
 #include "native/native_vkb_graphics.h"
@@ -17,6 +18,15 @@ using Core::SceneCapture::json;
 using Core::SceneCapture::Recorder;
 using NativeGuest::R;
 namespace {
+// TLG_SCENE_CAPTURE_FORWARD=4 keeps both S16 references and S21 in one
+// burst. Mode 5 adds fog application and the following decal draws.
+bool ConnectedCapture() {
+    static const bool both=[] {
+        const auto* p=std::getenv("TLG_SCENE_CAPTURE_FORWARD");
+        return p && (std::string_view(p)=="4" || std::string_view(p)=="5") && Core::SceneCapture::EffectsOn();
+    }();
+    return both;
+}
 template <class F>
 bool Guarded(F&& fn) {
     return NativeDraw::GuardedCall([](void* p) { (*static_cast<std::remove_reference_t<F>*>(p))(); }, &fn);
@@ -114,9 +124,22 @@ void MaskStep(u64 view,u64 target,u64 depth,u32 slot,bool shade) {
 void MaskBoundary(u64 view, u64 attachment, bool before) { Recorder::Instance().MaskBoundary(view, attachment, before); }
 bool GroupsOn() { return Core::SceneCapture::GroupsOn(); }
 bool EffectsOn() { return Core::SceneCapture::EffectsOn(); }
+bool FogDraws() {
+    static const bool capture=[] {
+        const auto* p=std::getenv("TLG_SCENE_CAPTURE_FORWARD");
+        return p && std::string_view(p)=="5" && Core::SceneCapture::EffectsOn();
+    }();
+    return capture;
+}
 void Late(u64 view,const char* name,u64 object,u32 mode,Tap tap,bool list,bool planned) {
     if(!Core::SceneCapture::GroupsOn()) return;
     static thread_local std::unique_ptr<DrawSink> sink;
+    if (tap==Tap::None && ConnectedCapture()) {
+        // Both sample calls are on this thread. Keep separate boundaries
+        // for item and fullscreen work. Only the changing interval is tapped.
+        if (std::string_view(name)=="fullscreen21") tap=Tap::Start;
+        if (std::string_view(name)=="transparent21") tap=Tap::Finish;
+    }
     if(tap==Tap::Finish && sink) Core::SceneCapture::t_draws=nullptr;
     u64 id{};
     if(object) Guarded([&]{
@@ -166,12 +189,13 @@ void EndHdr() {
 void ForwardBoundary(u64 rd, u64 view, bool second, bool after) {
     static const int enabled=[] {
         const auto* p=std::getenv("TLG_SCENE_CAPTURE_FORWARD");
+        if (ConnectedCapture()) return 4;
         // 1 snapshots only, 2 sorted list bindings, 3 leading list bindings.
         return p && (p[0]=='1' || p[0]=='2' || p[0]=='3') && !p[1] && Core::SceneCapture::WholeOn() ? p[0]-'0' : 0;
     }();
     if (!enabled) return;
     static thread_local std::unique_ptr<DrawSink> sink;
-    const bool record = second ? enabled == 2 : enabled == 3;
+    const bool record = enabled == 4 || (second ? enabled == 2 : enabled == 3);
     if (record && after && sink) Core::SceneCapture::t_draws=nullptr;
     auto ids=Targets(rd);
     ids[6]=ids[7]; // six colours, then depth with stencil

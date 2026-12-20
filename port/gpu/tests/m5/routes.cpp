@@ -20,6 +20,35 @@ static ResourceTable ImportedResources(const Names& names, u32 unready, bool pen
     return table;
 }
 
+// Keep pass order fixed. Translate all writes into disjoint slices of one
+// backing and move a single read between a gap and one selected writer.
+// Serial scheduling or an allocation-wide dependency would fail this test.
+static bool Probe(std::vector<PassDecl> plan, u32 selected) {
+    const auto key=plan.back().uses.front().resource;
+    const u32 writers=plan.size()-1;
+    const Names names{{key.index,64ull*writers}};
+    for (u32 j=0;j<writers;++j) {
+        auto& uses=plan[j].uses;
+        uses.resize(1);
+        uses[0].resource=key;
+        uses[0].part={64ull*j,64ull*j+32};
+    }
+    auto& reads=plan.back().uses;
+    reads.resize(1);
+    const u64 border=64ull*selected+32;
+    for (bool inside : {false,true}) {
+        reads[0].part={border-inside,border+32};
+        auto built=PlanFrame(plan,ImportedResources(names,0,false));
+        auto* graph=std::get_if<FramePlan>(&built);
+        if (!graph || graph->needs.size()!=plan.size()) return false;
+        for (u32 j=0;j<writers;++j)
+            if (!graph->needs[j].after.empty()) return false;
+        const auto& deps=graph->needs.back().after;
+        if (inside ? deps!=std::vector<u32>{selected+1} : !deps.empty()) return false;
+    }
+    return true;
+}
+
 int main() {
     u32 count, passes=0, edges=0, controls=0, draws[3]{};
     if (!(std::cin>>count) || !count) return 1;
@@ -73,6 +102,7 @@ int main() {
                 why->code!=(pending ? Code::PendingWriter : Code::MissingProducer)) return 9;
             ++controls;
         }
+        if (!Probe(plan,(n*37u)%(jobs-1))) return 11;
         ++draws[tag];
         ++passes;
         edges+=jobs-1;
@@ -81,5 +111,5 @@ int main() {
     if (!std::cin.eof() || !draws[1] || !draws[2]) return 10;
     std::cout << "PASS " << passes << " projected buffer plans (" << draws[1] << " spot, "
               << draws[2] << " camera), " << edges << " writer pairs ordered, " << controls
-              << " unpublished or pending inputs refused\n";
+              << " unpublished or pending inputs refused, " << count << " gap/one-byte overlap controls passed\n";
 }

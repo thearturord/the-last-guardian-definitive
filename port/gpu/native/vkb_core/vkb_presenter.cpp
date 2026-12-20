@@ -18,6 +18,8 @@
 #include "core/emulator_settings.h"
 #include "native/native_capture.h"
 #include "native/native_coord_trace.h"
+#include "native/native_m5_seal.h"
+#include "native/render_core/present_pixels.h"
 #include "native/native_debug_server.h"
 #include "native/native_frame_gate.h"
 #include "native/native_hooks.h"
@@ -71,6 +73,69 @@ vk::ImageBlit BlitFit(s32 frame_width, s32 frame_height, s32 swapchain_width, s3
         .dstSubresource = layers,
         .dstOffsets = std::array{vk::Offset3D{x, y, 0}, vk::Offset3D{x + dst_width, y + dst_height, 1}},
     };
+}
+
+// TLG_M5_PIXELS=1. Read the actual destination while it is still acquired.
+// Use only the fenced presentation frame for storage. Never wait here.
+static void AuditImage(VmaAllocator allocator,Frame& f,vk::CommandBuffer cmd,
+                       vk::Image dst,vk::Extent2D size,vk::Format format,bool overlay) {
+    auto& a=f.audit;
+    const bool hdr=format==vk::Format::eA2B10G10R10UnormPack32;
+    if (a.buffer || f.format!=format || f.is_hdr!=hdr ||
+        (!hdr && format!=vk::Format::eB8G8R8A8Unorm && format!=vk::Format::eR8G8B8A8Unorm &&
+         format!=vk::Format::eB8G8R8A8Srgb && format!=vk::Format::eR8G8B8A8Srgb) ||
+        size.width>4096 || size.height>4096 || f.width>size.width || f.height>size.height)
+        return;
+    const auto fit=BlitFit(f.width,f.height,size.width,size.height);
+    if (fit.dstOffsets[1].x-fit.dstOffsets[0].x!=int(f.width) ||
+        fit.dstOffsets[1].y-fit.dstOffsets[0].y!=int(f.height)) return;
+    const u64 bytes=u64{f.width}*f.height*4;
+    VkBufferCreateInfo b{.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size=bytes+u64{size.width}*size.height*4,.usage=VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    VmaAllocationCreateInfo host{.flags=VMA_ALLOCATION_CREATE_MAPPED_BIT |
+        VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT,.usage=VMA_MEMORY_USAGE_AUTO_PREFER_HOST};
+    VmaAllocationInfo info{};
+    if (vmaCreateBuffer(allocator,&b,&host,&a.buffer,&a.allocation,&info)!=VK_SUCCESS) {
+        a={};
+        return;
+    }
+    a.data=static_cast<u32*>(info.pMappedData);
+    a.width=size.width;
+    a.height=size.height;
+    a.overlay=overlay;
+    using L=vk::ImageLayout;
+    using A=vk::AccessFlagBits;
+    using S=vk::PipelineStageFlagBits;
+    vk::ImageMemoryBarrier barrier{
+        .srcAccessMask=A::eTransferWrite,.dstAccessMask=A::eTransferRead,
+        .oldLayout=L::eTransferDstOptimal,.newLayout=L::eTransferSrcOptimal,
+        .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
+        .image=dst,.subresourceRange=ColorRange};
+    cmd.pipelineBarrier(S::eTransfer,S::eTransfer,{}, {},{},barrier);
+    const vk::BufferImageCopy first{.imageSubresource={vk::ImageAspectFlagBits::eColor,0,0,1},
+                                    .imageExtent={f.width,f.height,1}};
+    const vk::BufferImageCopy second{.bufferOffset=bytes,.imageSubresource=first.imageSubresource,
+                                     .imageExtent={size.width,size.height,1}};
+    cmd.copyImageToBuffer(f.image,L::eTransferSrcOptimal,a.buffer,first);
+    cmd.copyImageToBuffer(dst,L::eTransferSrcOptimal,a.buffer,second);
+    std::swap(barrier.oldLayout,barrier.newLayout);
+    std::swap(barrier.srcAccessMask,barrier.dstAccessMask);
+    vk::MemoryBarrier visible{.srcAccessMask=A::eTransferWrite,.dstAccessMask=A::eHostRead};
+    cmd.pipelineBarrier(S::eTransfer,S::eTransfer|S::eHost,{},visible,{},barrier);
+}
+
+static void ReadAudit(VmaAllocator allocator,Frame& f) {
+    auto& a=f.audit;
+    if (!a.buffer) return;
+    const u64 n=u64{f.width}*f.height,m=u64{a.width}*a.height;
+    u64 status=~0ull;
+    if (a.data && vmaInvalidateAllocation(allocator,a.allocation,0,VK_WHOLE_SIZE)==VK_SUCCESS) {
+        const auto r=render::CheckPresent({a.data,n},f.width,f.height,{a.data+n,m},a.width,a.height,f.is_hdr);
+        status=(r.different&0xffffffffull)|(r.visible<<32)|(u64{r.control==1}<<62)|(u64{a.overlay}<<63);
+    }
+    Core::Vkb::CoordTrace::Ev(Core::Vkb::Seal::Pixels,0,f.ready_tick,m,status);
+    vmaDestroyBuffer(allocator,a.buffer,a.allocation);
+    a={};
 }
 
 void WaitFence(vk::Device device, vk::Fence fence) {
@@ -189,6 +254,7 @@ Presenter::~Presenter() {
             vmaDestroyImage(instance.GetAllocator(), frame.image, frame.allocation);
             device.destroyImageView(frame.image_view);
         }
+        ReadAudit(instance.GetAllocator(),frame);
         device.destroyFence(frame.present_done);
     }
 }
@@ -264,6 +330,7 @@ Frame* Presenter::GetRenderFrame() {
     {
         TLG_PROF("present.wait_present_done");
         WaitFence(instance.GetDevice(), frame->present_done);
+        ReadAudit(instance.GetAllocator(),*frame);
         if(frame->from_conversion) {
             Core::Vkb::DisplayDone(frame->conversion_sent ? Core::Vkb::DisplayReceipt::Fence : Core::Vkb::DisplayReceipt::Skipped);
             Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Display,0,frame->ready_tick,frame->id,frame->conversion_sent ? 5 : 6);
@@ -676,6 +743,14 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool real, bool is_
     }
     // the overlay (menu, save dialogs, frame counter) over the frame, at the window's resolution
     const bool overlay = TlgOverlay::Visible();
+    static const bool pixels=[] {
+        const auto* v=std::getenv("TLG_M5_PIXELS");
+        return v && std::string_view(v)=="1";
+    }();
+    if (pixels && real && !is_reusing_frame && frame->from_conversion &&
+        Core::Vkb::CoordTrace::Armed() && source==frame->image)
+        AuditImage(instance.GetAllocator(),*frame,cmdbuf,swapchain_image,extent,
+                   swapchain.ImageFormat(),overlay);
     const std::array post_barriers{
         vk::ImageMemoryBarrier{
             .srcAccessMask = vk::AccessFlagBits::eTransferWrite,

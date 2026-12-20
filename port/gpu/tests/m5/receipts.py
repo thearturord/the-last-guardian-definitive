@@ -10,7 +10,12 @@ import release_audit as r
  READ_TABLE, DROP_TABLE, DISPLAY, DECISION, RETURN_TABLE) = range(27,40)
 
 
+ADMITTED = 57
+PUBLISH, VERDICT, CLOSED, LEGACY, ACK, PIXELS, RING_COMPARE = range(64,71)
+
+
 def audit(events, mode):
+    consumer, kinds, seen_hold = {}, {}, set()
     counts, bad = Counter(), Counter()
     held, enq, grant, releases, timeline, end, packet = [], {}, {}, {}, {}, {}, {}
     deps, decisions, called, required = defaultdict(list), {}, {}, {}
@@ -20,6 +25,12 @@ def audit(events, mode):
     prior,previous={},{}
     native={}
     cut = -1
+    seal_at={}
+    covered={}
+    pending_graphics=[]
+    own={}
+    waiting_ack=None
+    offers=set()
     def check(ok, name):
         if not ok:
             bad[name] += 1
@@ -28,17 +39,46 @@ def audit(events, mode):
     for _,a,b,c,i,k,w,_ in events:
         if k == r.ENQ and i:
             enq[i] = (a>>8 & 255, a>>16 & 255)
+            kinds[i] = a&255
         elif k == r.HOLD and i in enq:
             held.append((i,cut))
+            seen_hold.add(i)
+            if enq[i][0]==0:
+                pending_graphics.append(i)
+        elif k==PUBLISH and c&1 and b:
+            offers.add(a)
+        elif k==VERDICT and b==0:
+            check(a in offers and mode==2 and waiting_ack is None, 'missing_end_of_frame')
+            cut+=1
+            waiting_ack=(0,-a)
+            decisions[waiting_ack]=cut
+            seal_at[cut]=a
+            for j in pending_graphics:
+                check(j not in grant and j not in consumer,'duplicate_authority')
+                own[j]=waiting_ack
+            pending_graphics.clear()
+            counts['renderer_decisions']+=1
+        elif k==ADMITTED and i:
+            check(mode==2 and i in seen_hold and i not in consumer and
+                  enq.get(i)==(0,0) and kinds.get(i)==0 and b in (1,2) and c,
+                  'consumer_shape')
+            check(a in seen_hold and enq.get(a)==(0,0) and kinds.get(a)==1 and
+                  a not in grant and i!=a, 'consumer_parent')
+            consumer[i]=(a,b)
         elif k == r.REACH and a<=64:
             cut += 1
         elif k == DECISION:
             check(c == mode, 'wrong_mode')
             check((a,b) not in decisions, 'duplicate_publication')
             decisions[a,b] = cut
+            if a==0:
+                pending_graphics.clear()
+                if waiting_ack:
+                    covered[waiting_ack]=(a,b)
+                    waiting_ack=None
         elif k == GRANT and i in enq:
             check(not c, 'emergency')
-            check(i not in grant and decisions.get((a,b)) == cut and enq[i][0] == a, 'grant')
+            check(i not in grant and i not in own and decisions.get((a,b)) == cut and enq[i][0] == a, 'grant')
             grant[i] = (a,b)
         elif k == NEEDS and i:
             deps[i].append(a)
@@ -133,7 +173,18 @@ def audit(events, mode):
             if q in prior and prior[q]>created:
                 counts['behind_untagged'] += 1
                 counts['still_unpublished'] += decisions.get(grant.get(previous[q]),cut+1)>created
-        pub = grant.get(i)
+        pub = own.get(i,grant.get(i))
+        if i in consumer:
+            parent,tag=consumer[i]
+            check(pub is None, 'duplicate_authority')
+            if i in releases:
+                check(native.get(i)==tag and parent in ready and parent in grant and
+                      ready[parent]>created and ready[parent]<=prefix.get(q,-1),
+                      'consumer_without_producer')
+                counts['consumer_'+str(tag)]+=1
+            # This publication is only used to check the callback. Predict
+            # consumer eligibility below solely from the preceding prefix.
+            pub=grant.get(parent)
         if pub is None:
             if i in releases:
                 bad['unpublished'] += 1
@@ -143,7 +194,7 @@ def audit(events, mode):
             continue
         at = decisions.get(pub,-1)
         check(at>created, 'grant_before_hold')
-        when = max(at,prefix.get(q,-1))
+        when = prefix.get(q,-1) if i in consumer else max(at,prefix.get(q,-1))
         if m==r.WAIT:
             check(bool(deps[i]), 'no_signal')
             for producer in deps[i]:
@@ -157,8 +208,13 @@ def audit(events, mode):
         ready[i]=prefix[q]=when
         if not m and i not in native:
             prior[q],previous[q]=when,i
-        latest,stamp = required.get(pub,(-1,0))
-        required[pub] = (max(when,latest),max(stamp,timeline.get(i,0)))
+        # A seal consumes no callbacks. Even an already published compute
+        # queue unblocked by a graphics signal waits for the next real cut.
+        if when in seal_at:
+            when+=1
+        latest,stamp = required.get(covered.get(pub,pub),(-1,0))
+        required[covered.get(pub,pub)] = (max(when,latest),max(stamp,timeline.get(i,0)))
+        when=ready[i]
         if not m and when<cut:
             expected[when].append(i)
         if not m and created>=0 and when<cut:

@@ -9,8 +9,14 @@ lib="${2:?pass a tested GPU library}"
 out="$(mktemp -d)"
 trap 'rm -rf -- "$out"' EXIT
 bash "$here/../native_replay.sh" --accepted "$lib"
-python3 -B "$here/reference.py" "$data"
-bash "$here/../scene_replay/lighting.sh" "$data" --expect 9c667237,d3bcee20,63375a84,c7bc26c4,f3d1253d,775d0654,572b61b9,1930bb5e
+extra=()
+if [[ $# == 3 && $3 == --extended ]]; then
+    extra+=(--extended)
+elif [[ $# != 2 ]]; then
+    exit 2
+fi
+python3 -B "$here/reference.py" "$data" "${extra[@]}"
+bash "$here/../scene_replay/lighting.sh" "$data" --expect 9c667237,d3bcee20,63375a84,c7bc26c4,f3d1253d,775d0654,572b61b9,1930bb5e "${extra[@]}"
 export TLG_REPLAY_CHAIN="$out"
 unset CORRUPT KEPT CASE BUILT
 bash "$here/../scene_replay/chain.sh" "$data" "$lib"
@@ -30,3 +36,8 @@ else
 fi
 bash "$here/deferred.sh" "$data"
 bash "$here/consumer_faults.sh" "$data" "$out"
+if [[ "${TLG_M5_FORWARD_CHAIN:-}" == 1 ]]; then
+    [[ "${3:-}" == --extended && "${TLG_PUBLISHED_REFERENCE:-}" == 1 ]]
+    mkdir "${TLG_M5_SCENE_OUT:?fresh handoff directory}"
+    cp -- "$out"/*-scene-{reference,native}-1 "$TLG_M5_SCENE_OUT/"
+fi

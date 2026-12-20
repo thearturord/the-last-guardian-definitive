@@ -13,7 +13,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'m4'/'display_stage'))
 from live import judge as display_judge
 
 
-def report(folder,mode,picture=False):
+def report(folder,mode,picture=False,draw_graph=False):
     mode={'legacy':0,'check':1,'native':2}[mode]
     result={}
     def need(ok,why):
@@ -36,7 +36,8 @@ def report(folder,mode,picture=False):
         before,after=data['before'],data['after']
         need(len(data['windows'])==len(passes['windows']) and all(w['ok'] for w in data['windows']),
              'unqualified measurement')
-        result['pace']=[{k:round(v,3) for k,v in row.items() if k!='ms'} for row in data['windows']]
+        result['pace']=[{k:round(v,3) if isinstance(v,float) else v
+                         for k,v in row.items() if k!='ms'} for row in data['windows']]
     else:
         def meters(stats):
             s=stats['vkb']['compute']['stream']['recorder']['release_at_submit']
@@ -64,7 +65,16 @@ def report(folder,mode,picture=False):
         need(bool(v['counts']['packets'])==(mode==2),'wrong packet mode')
     need(not after['early'] and not after['m5']['differences'] and not after['m5']['fallback'],'fallback or dispute')
     need(before['m5']['mode']==after['m5']['mode']==mode,'wrong mode')
-    delta={k:v-before['m5'][k] for k,v in after['m5'].items() if k!='mode'}
+    need(all(row['m5'].get('draw_graph',False)==draw_graph for row in (before,after)),
+         'wrong draw admission mode')
+    delta={k:v-before['m5'][k] for k,v in after['m5'].items() if k not in ('mode','draw_graph')}
+    if draw_graph:
+        need(mode==2 and delta['draw_admitted']>0 and delta['draw_external']==0,'partial draw admission')
+        if 'receipts' in result:
+            import admission
+            result['admission']=admission.verify(raw)
+        else:
+            need(all(w['ahead']==0 for w in data['windows']),'conflicting camera driver')
     result['m5']=delta
     if mode==1:
         need(delta['compared']==delta['plans']>0 and not delta['packets'] and not delta['selected'],'inactive comparison')
@@ -92,5 +102,6 @@ if __name__=='__main__':
     p.add_argument('folder',type=Path)
     p.add_argument('mode',choices=('legacy','check','native'))
     p.add_argument('--picture',action='store_true')
+    p.add_argument('--draw-graph',action='store_true')
     a=p.parse_args()
-    print(json.dumps(report(a.folder,a.mode,a.picture),indent=2))
+    print(json.dumps(report(a.folder,a.mode,a.picture,a.draw_graph),indent=2))

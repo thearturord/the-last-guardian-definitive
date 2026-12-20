@@ -144,6 +144,23 @@ std::string MakePlan(const Facts& f, Mirror& mirror, const Shelf& shelf, u32 wid
     spent(&PlanTimes::finish);
 
     NameInputs(scene,out);
+    // Keep shader role separate from resource identity. The other ring
+    // slot is not necessarily the last completed pose.
+    static const bool traceRoles = [] {
+        const char* e = std::getenv("TLG_M5_INPUTS");
+        return e && std::string_view(e) == "1";
+    }();
+    if (traceRoles) for (const Drawn& d : out.ours) if (d.schedule) {
+        const Pass& pass = d.schedule->pass;
+        for (const auto& packet : pass.packets) {
+            u32 at = packet.buffers_at;
+            for (const auto& slot : shelf.records[packet.program].vertex.buffers) {
+                const auto& binding = pass.buffers[at++];
+                if (slot.kind == BufferKind::Stream && slot.slot == 88 && binding.from == Bound::From::Resource)
+                    out.history.insert(binding.resource);
+            }
+        }
+    }
     if (forward) {
         auto after=ForwardDepth(scene.frame,camera,selection,shelf.records,scene.targets);
         if (!ok(after)) out.forward_refusal=Text(std::get<Refusal>(after));

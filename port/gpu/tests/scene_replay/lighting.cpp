@@ -6,7 +6,7 @@
 // its raw differences are printed all the same.
 // Then the frames connected: cull -> first -> indirect -> ambient, each on what OUR replay of the one before it left, not on the game's copy. Each step is compared.
 // Then what is needed to own them: which of them stands on what was there before, and which takes up where the last one left off.
-#include "dispatch.h"
+#include "facing_members.h"
 #include <algorithm>
 #include <cinttypes>
 #include <functional>
@@ -42,10 +42,11 @@ int Reads(const dataset::Dispatch& writer, std::size_t from, const dataset::Disp
 }
 } // namespace
 int main(int argc, char** argv) {
-    bool cpu = false, programs = false;
+    bool cpu = false, programs = false, extended = false;
     std::map<std::string, std::string> expected; // program -> what it is
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
+        extended |= a == "--extended";
         cpu |= a == "--cpu", programs |= a == "--programs";
         if (a == "--expect" && i + 1 < argc) {
             std::stringstream list{argv[++i]};
@@ -85,7 +86,26 @@ int main(int argc, char** argv) {
     for (const auto& [program, what] : expected) by[program];
     std::map<u64, std::pair<std::string, std::vector<u8>>> last; // texture -> who wrote it last, and what it left (the kept one)
     std::map<std::string, std::array<u64, 2>> chain;             // "a -> b": taken up unchanged, not
+    u64 facing{}, permuted{}, broken{};
     for (const dataset::Dispatch& d : set.whole) {
+        // Only on a mixed capture. Never relax the byte checks for a
+        // requested program. M4 checks facing separately because GPU
+        // workgroups append the same survivors in a different order.
+        if (extended && d.program == "00000000a3c4525b" && !expected.contains(d.program)) {
+            const auto o = again.Run(d);
+            ++facing;
+            if (Equal(o) && o.bytes) continue;
+            if (!facing_members::Permuted(set, d, o)) {
+                std::printf("FAIL facing membership at order %" PRIu64 "\n", d.order);
+                return 1;
+            }
+            ++permuted;
+            auto bad = o;
+            bad.wrote.at(8).at(0) ^= 1;
+            if (facing_members::Permuted(set, d, bad)) return std::puts("FAIL damaged facing membership accepted"), 1;
+            ++broken;
+            continue;
+        }
         Sum& s = by[d.program];
         ++s.seen.captured;
         const auto frame = d.whole.contains("frame") && d.whole["frame"].is_number() ? std::optional<u64>{d.whole["frame"].get<u64>()} : std::nullopt;
@@ -255,6 +275,12 @@ int main(int argc, char** argv) {
     }
     for (const auto& [pair, n] : chain) std::printf("%s: takes up what it left %" PRIu64 " times, something came between %" PRIu64 " times\n", pair.c_str(), n[0], n[1]);
     for (const auto& [input, from] : comes_from) for (const auto& [who, n] : from) std::printf("%s: %s (%" PRIu64 ")\n", input.c_str(), who.c_str(), n);
+    if (extended) {
+        const auto& requested = set.about.at("whole_came_by");
+        if (!facing || facing != requested.value("00000000a3c4525b", 0ull) || broken != permuted)
+            return std::puts("FAIL missing facing dispatches"), 1;
+        std::printf("Facing membership only: %" PRIu64 " dispatches, %" PRIu64 " reordered, %" PRIu64 " damaged lists refused. Consumer order untested.\n", facing, permuted, broken);
+    }
     auto verdict = coverage::Whole(names, judged);
     std::printf("%s connected, cull -> first -> indirect -> ambient on our own results: %" PRIu64 " of %" PRIu64 " frames, %" PRIu64 " steps, %" PRIu64 " texels, %" PRIu64 " differ; spoiled on the way: %" PRIu64 " of %" PRIu64 " seen in the last colour\n",
                 con.wrong != 0 ? "FAILED" : con.frames == 0 || con.frames != all_frames || con.spoiled_seen != con.spoiled || !con.through.Good() ? "UNAVAILABLE" : "SHOWN", con.frames, all_frames, con.steps, con.texels, con.differ, con.spoiled_seen, con.spoiled);

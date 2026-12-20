@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "native/native_vkb.h"
+#include "native/native_m5_seal.h"
 
 #include <array>
 #include <atomic>
@@ -604,7 +605,38 @@ std::vector<Entry> Take(u32 queue) {
 
 std::atomic<u64> c_lap_waits{0}, c_lap_wait_us{0}, c_lap_gave_up{0};
 
+// Only the two typed sites in JsSwapChain_SubmitAndFlip publish an EOP
+// pair. The compute kick and the previous-frame token wait lie between
+// them. The DCB chunk lists that follow are never read by this renderer.
+namespace Seal {
+struct Tail { u64 prior,compute,label,stamp; };
+static thread_local Tail tail{};
+static thread_local u64 last_kick{};
+void Begin(u64 address,u64 value) {
+    tail={GraphicsSubmits(),last_kick,address,value};
+}
+void End() {
+    const auto t=std::exchange(tail,Tail{});
+    if (!OverlapOn() || !Stream::Ready() || !ReleaseAtSubmit() || Core::FrameGate::Depth()!=1) return;
+    const u64 frame=GraphicsSubmits()+1;
+    const bool valid=t.label && t.stamp && t.prior && t.prior+1==frame &&
+                     last_kick==t.compute+1 && GraphicsSubmitDone(t.prior);
+    CoordTrace::Ev(Publish,0,frame,t.label,valid | (u64{t.stamp!=0}<<1) |
+        (u64{t.prior+1==frame}<<2) | ((last_kick-t.compute)<<8));
+    Stream::DeferUnlocked([frame,valid](vk::CommandBuffer) {
+        Stream::ResolveFrameSeal(frame,valid);
+    });
+    // Diagnostic arm only. Hold the caller independently of the resolver.
+    // In particular, closing a list does not mean that submit2 has run.
+    if (valid && Setting()==Mode::Probe && CoordTrace::Armed())
+        std::this_thread::sleep_for(std::chrono::milliseconds(35));
+}
+}
 void SubmitGraphics() {
+    if (Seal::Setting()!=Seal::Mode::Off) {
+        Seal::tail={};
+        CoordTrace::Ev(Seal::LegacyEntry,0,GraphicsSubmits()+1);
+    }
     c_submits[0].fetch_add(1, std::memory_order_relaxed);
     // note 44 test (TLG_VKB_LAP_FENCE=<submits>, default 0 = off): the engine's thread waits here until the GPU has finished the graphics submit that many submits back.
     // The game rewrites its per-object constants (lights, scene slots, instance data) in rings of three a few frames later and reads them in place on our GPU; if the
@@ -691,6 +723,7 @@ void SubmitGraphics() {
 }
 
 void SubmitCompute(u32 queue, u32 pipe_id) {
+    if (Seal::Setting()!=Seal::Mode::Off && queue && queue<=64) ++Seal::last_kick;
     c_submits[1].fetch_add(1, std::memory_order_relaxed);
     if (Stream::Ready() && OverlapOn()) {
         const u32 query_seq = Core::QueryTrace::CurrentSubmit(); // query round trip trace (TLG_QUERY_TRACE=1, off)

@@ -8,13 +8,16 @@
 # picture spoiled on purpose. An older gate's stamp does not count: until ac9adba5 it let pictures pass that were not the game's.
 # DATASET: another dataset than scene-replay/two1 (proprietary data: it stays in testdata, outside the repository).
 set -euo pipefail
+# No externally supplied alternate pictures may serve as a launch stamp.
+unset TLG_M5_POST_MATCH TLG_M5_FORWARD_CHAIN TLG_M5_SCENE_OUT TLG_M5_MATCHED
+unset TLG_M5_TAIL_REFERENCE TLG_REPLAY_CHAIN TLG_PUBLISHED_REFERENCE
 accepted=""; [ "${1:-}" = --accepted ] && { accepted=1; shift; }
 here="$(cd "$(dirname "$0")" && pwd)"; gpu="$(cd "$here/.." && pwd)"; lib="${1:-$gpu/../out/gpu/libtlggpu.so}"; out="$gpu/../out/native-replay"; mkdir -p "$out"
 data="${DATASET:-$(cd "$gpu/../../../.." && pwd)/testdata/scene-replay/two1}"
 declare -A cases=([shadow_live]="live" [geometry_live]="gbuffer_live" [lighting_live]="lighting_live" [occlusion_live]="occlusion_live" [fog_live]="fog_live" [post_live]="post_live")
 declare -A spoils=([shadow_live]="1 2" [geometry_live]="1 2 4 8" [lighting_live]="1" [occlusion_live]="1 2" [fog_live]="1 2 4" [post_live]="1 2 4 8 16 32 64") # (what CORRUPT means is the case's: a light; the faults of geometry_live/plan.h, which reach all seven targets between them)
 sum="$(sha256sum "$lib" | cut -d' ' -f1)"; mark="$out/$sum"
-tests="$(cd "$here" && cat native_replay.sh m4/{finish.h,replay.cpp,run.sh,temporal_report.py,test_temporal_report.py} ../native/frame_passes/{fullscreen,temporal,depth_stage}.h ../native/geometry_live/{leading_scene.h,forward_scene.h,forward_gpu.h} ../native/fog_live/issue.h ../native/frame_passes/private_issue.h scene_replay/* common/* bloom/bloom_replay.cpp m4/post_own/post_stage.cpp m4/display_stage/{run.sh,rules.cpp,display_replay.cpp,gpu.h} m4/sweep.h ../native/display_stage/*.h ../native/post_live/{api,stage,plan}.h ../native/render_gpu/plan_barriers.h lighting/{port.cpp,deferred.cpp,access_check.h,shots.h,forward_draws.cpp,forward_scene.h,leading_scene.h,forward_draws.sh} vulkan_trace/lighting_push.h | sha256sum | cut -d' ' -f1)"
+tests="$(cd "$here" && cat native_replay.sh m5/published.h m4/post_links.h m4/{finish.h,replay.cpp,run.sh,temporal_report.py,test_temporal_report.py} ../native/frame_passes/{fullscreen,temporal,depth_stage}.h ../native/geometry_live/{leading_scene.h,forward_scene.h,forward_gpu.h} ../native/fog_live/issue.h ../native/frame_passes/private_issue.h scene_replay/* common/* bloom/bloom_replay.cpp m4/post_own/post_stage.cpp m4/display_stage/{run.sh,rules.cpp,display_replay.cpp,gpu.h} m4/sweep.h ../native/display_stage/*.h ../native/post_live/{api,stage,plan}.h ../native/render_gpu/plan_barriers.h lighting/{port.cpp,deferred.cpp,access_check.h,shots.h,forward_draws.cpp,forward_scene.h,leading_scene.h,forward_draws.sh} vulkan_trace/lighting_push.h | sha256sum | cut -d' ' -f1)"
 display_spoils=(1 2 4 8 16)
 wanted() { # the stamp's lines, each at its start
     echo "tests $tests"; echo "recorder PASS"; echo "fog_connected PASS"; echo "private_issue PASS"
@@ -73,7 +76,10 @@ for own in "$gpu"/native/*_live/own.cpp; do
         # and is this check able to say no: each picture spoiled on purpose has to end it, at the picture and nowhere else
         for spoil in ${spoils[$pass]:-}; do
             rc=0; CASE="${cases[$pass]}" BUILT=1 CORRUPT=$spoil bash "$here/scene_replay/live.sh" "$case_data" "$lib" > "$out/$pass-spoiled-$spoil.txt" 2>&1 || rc=$?
-            at="$(grep -E '^FAIL the picture, ' "$out/$pass-spoiled-$spoil.txt" | head -1)"; other="$(grep -E '^FAIL ' "$out/$pass-spoiled-$spoil.txt" | grep -vcE '^FAIL (the picture, |with )' || true)"
+            # Read the first mismatch without a pipe that can kill grep on a long diagnostic.
+            report="$out/$pass-spoiled-$spoil.txt"
+            at="$(grep -m1 -E '^FAIL the picture, ' "$report" || test "$?" = 1)"
+            other="$(awk '/^FAIL / && !/^FAIL (the picture, |with )/ {n++} END {print n+0}' "$report")"
             if [ "$rc" = 1 ] && [ -n "$at" ] && [ "$other" = 0 ]; then echo "ok    $pass spoiled ($spoil) is refused: ${at#FAIL }"; said+="$pass spoiled $spoil refused"$'\n'
             else bad=1; echo "FAIL  $pass spoiled ($spoil) was not refused for its picture (rc $rc, other failures $other)"; fi
         done

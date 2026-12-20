@@ -59,6 +59,7 @@
 #include "native/native_vkb_objects.h"
 #include "native/native_coord.h"
 #include "native/native_m5_inputs.h"
+#include "native/native_m5_producers.h"
 #include "native/native_vkb_stream.h"
 #include "native/native_test_delay.h"
 #include "native/native_query_trace.h"
@@ -1160,6 +1161,8 @@ bool Submit(const Decoded& d, Variant& v) {
     // Keep the address of the dispatch's actual constants until its job
     // is enqueued. R7 can already have made a private copy at this point.
     const u8* published_cb=nullptr;
+    const bool observe=CoordTrace::WatchProducers() && CurrentQueue()==GraphicsQueue;
+    if (observe) TrackContents();
     Core::Vkb::DispatchWrites announced; // (exp-shadow-scene S9: until the job below is in the stream)
     const auto bind_window = [&](u32 index, u64 address, u64 size, const Core::Vkb::BufferWindow& w) {
         if (v.info->buffers[index].is_written) {
@@ -1407,13 +1410,25 @@ bool Submit(const Decoded& d, Variant& v) {
             }
         }
     }
+    const size_t image_start=uses.size();
+    std::vector<ContentAsk> observed;
+    if (observe) {
+        observed.resize(image_start+v.images.size()+(indirect_address!=0));
+        for (size_t i=0;i<use_of.size();++i) {
+            if (use_of[i]<image_start && !uses[use_of[i]].write)
+                observed[use_of[i]]={guest_of[i].first,guest_of[i].second};
+        }
+        if (indirect_address) observed.back()={indirect_address,12};
+    }
     // images: our view of the engine view in the slot (its image in the general layout)
     for (u32 i = 0; i < v.images.size(); ++i) {
         const Source& src = v.images[i];
         const u64 object = src.cls == Source::Class::Slot ? ObjectOf(d, v, d.images, i, src) : 0;
         vk::ImageView view{};
         vk::Image image{};
-        if (object == 0 || !Core::Vkb::ViewForCompute(Rd<u64>(object, 0x10), v.image_types[i], cmd, view, &image)) {
+        const u64 view_id=object ? Rd<u64>(object,0x10) : 0;
+        if (observe) observed[image_start+i].view=view_id;
+        if (object == 0 || !Core::Vkb::ViewForCompute(view_id, v.image_types[i], cmd, view, &image)) {
             c_skip_image.fetch_add(1, std::memory_order_relaxed);
             t_dispatch_drop = DispatchDrop::Image;
             return false;
@@ -1564,6 +1579,7 @@ bool Submit(const Decoded& d, Variant& v) {
         declared.assign(uses.begin(), uses.end());
         if (!gds_inits.empty()) {
             declared.push_back(Stream::BufferUse(Stream::GdsBuffer(), 0, VK_WHOLE_SIZE, true));
+            if (observe) observed.emplace_back();
         }
     }
     // The original job keeps its queue, resource dependencies and hazard
@@ -1836,10 +1852,32 @@ bool Submit(const Decoded& d, Variant& v) {
                  : trial.Describe(possible));
     std::vector<Stream::Use> ordinary;
     if (contract) ordinary.assign(uses.begin(),uses.end());
-    auto record=[contract, trial=std::move(trial), tap_before = std::move(tap.before), tap = std::move(tap.copy), aa_jitter, aa_cut, fg_camera = std::move(fg_camera), dump_views = std::move(dump_views), dump_buffers, uses = std::move(uses), gds_inits = std::move(gds_inits), buffer_infos = std::move(buffer_infos), image_infos = std::move(image_infos),
+    std::vector<vk::DescriptorImageInfo> bound_images;
+    if (observe && !declared.empty()) bound_images.assign(image_infos.begin(),image_infos.end());
+    std::shared_ptr<CoordTrace::SnapshotsForJob> snapshots;
+    if (observe && CoordTrace::Snapshots()!=CoordTrace::SnapshotMode::Off &&
+        !declared.empty() && observed.size()==declared.size() && !no_dispatch && !no_barrier &&
+        !contract && !trial.run && !tap.before && !tap.copy && !dump_buffers && dump_views.empty() &&
+        !indirect_address && !particle) {
+        snapshots=std::make_shared<CoordTrace::SnapshotsForJob>();
+        for (u32 slot=0;slot<use_of.size() && slot<buffer_infos.size();++slot) {
+            const auto idx=use_of[slot];
+            if (idx>=image_start || idx>=declared.size() || declared[idx].write) continue;
+            const auto& b=buffer_infos[slot];
+            const u64 offset=push.buf_offsets[slot];
+            if (b.range<=offset || b.offset+offset!=declared[idx].begin ||
+                b.range-offset!=guest_of[slot].second ||
+                Stream::BufferUse(b.buffer,b.offset,b.range,false).handle!=declared[idx].handle) continue;
+            snapshots->Capture(static_cast<u32>(v.info->pgm_hash),idx,slot,
+                guest_of[slot].first,guest_of[slot].second,declared[idx],alignment);
+        }
+        if (snapshots->entries.empty()) snapshots.reset();
+    }
+    auto record=[snapshots,contract, trial=std::move(trial), tap_before = std::move(tap.before), tap = std::move(tap.copy), aa_jitter, aa_cut, fg_camera = std::move(fg_camera), dump_views = std::move(dump_views), dump_buffers, uses = std::move(uses), gds_inits = std::move(gds_inits), buffer_infos = std::move(buffer_infos), image_infos = std::move(image_infos),
                                            sampler_infos = std::move(sampler_infos), image_types = std::move(image_types), sphere, facing, pipeline = sphere ? v.sphere : facing ? v.facing : v.pipeline, layout = v.pipeline_layout, push,
                                            args_buffer, args_offset, x, y, z, particle, sid = Rd<u64>(shader, 0x10), hash = v.info->pgm_hash,
                                            stageable = std::move(stageable), lantern, job_async = v.async, inputs = std::move(inputs), typed = d.native != nullptr](vk::CommandBuffer cmd) mutable {
+        if (snapshots) snapshots->Record(buffer_infos,push);
         // the async context's append / consume counters that start at a value: our GDS gets it in front of the dispatch (the engine's DMA packet on the console)
         for (const auto& [offset, init] : gds_inits) {
             Stream::Hazard(cmd, {Stream::BufferUse(Stream::GdsBuffer(), offset, 4, true)}, Stream::Agent::Transfer);
@@ -1939,6 +1977,14 @@ bool Submit(const Decoded& d, Variant& v) {
     if (contract) {
         Stream::Enqueue(std::make_unique<CoordTrace::Composite<decltype(record)>>(
             std::move(record),static_cast<u32>(v.info->pgm_hash),std::move(ordinary),std::move(possible.items)));
+    } else if (observe && !declared.empty() && observed.size()==declared.size() && !no_dispatch && !no_barrier) {
+        auto job=std::make_unique<CoordTrace::ProducerDispatch<decltype(record)>>(std::move(record));
+        job->Bind(std::move(declared),observed,bound_images,image_start);
+        if (snapshots) {
+            job->ring_pins.mask=std::exchange(snapshots->pins.mask,0);
+            job->snapshots=std::move(snapshots);
+        }
+        Stream::Enqueue(std::move(job));
     } else {
         Stream::DeferDeclared(Stream::Work::Dispatch,std::move(declared),std::move(record));
     }

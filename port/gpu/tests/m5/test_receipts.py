@@ -66,5 +66,46 @@ class Receipts(unittest.TestCase):
         self.assertIn('retired_table_read',x.audit(events,2)['errors'])
 
 
+class OwnedDraw(unittest.TestCase):
+    def events(self):
+        return [*publication(0,1),event(r.ENQ,1,1),event(r.HOLD,1),
+                *hold(2,0),event(x.ADMITTED,2,1,2,201),
+                *publication(3,1),*publication(0,2),event(x.GRANT,1,0,2),
+                event(r.RELEASE,1),event(r.RELEASE,2),
+                event(r.ADD,1,41),event(r.ADD,2,42),event(r.NATIVE,2,2),
+                event(x.PACKET,2,42,2),event(x.CALLBACK,0,0,2,42),*publication(0,3)]
+
+    def test_draw_has_no_grant(self):
+        a=x.audit(self.events(),2)
+        self.assertFalse(a['errors'])
+        self.assertEqual(a['counts']['consumer_2'],1)
+
+    def test_broken_admission(self):
+        for kind,replacement,reason in (
+            (x.ADMITTED,None,'unpublished'),
+            (x.ADMITTED,event(x.ADMITTED,2,1,1,201),'consumer_without_producer'),
+            (x.ADMITTED,event(x.ADMITTED,2,1,2,0),'consumer_shape'),
+            (x.ADMITTED,event(x.ADMITTED,2,3,2,201),'consumer_parent'),
+            (x.CALLBACK,event(x.CALLBACK,0,0,2,41),'wrong_callback'),
+            (r.ENQ,event(r.ENQ,1,0x101),'consumer_parent')):
+            with self.subTest(reason=reason):
+                items=self.events()
+                i=next(n for n,v in enumerate(items) if v[5]==kind)
+                items[i:i+1]=[replacement] if replacement else []
+                self.assertIn(reason,x.audit(items,2)['errors'])
+
+    def test_duplicate_grant(self):
+        items=self.events()
+        items.insert(items.index(event(x.GRANT,1,0,2)),event(x.GRANT,2,0,2))
+        self.assertIn('duplicate_authority',x.audit(items,2)['errors'])
+
+    def test_early(self):
+        items=self.events()
+        release=event(r.RELEASE,2)
+        items.remove(release)
+        items.insert(items.index(event(x.DECISION,0,0,2,2))-1,release)
+        self.assertIn('wrong_release',x.audit(items,2)['errors'])
+
+
 if __name__=='__main__':
     unittest.main()

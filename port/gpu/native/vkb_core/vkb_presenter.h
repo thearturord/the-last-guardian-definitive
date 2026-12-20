@@ -39,6 +39,13 @@ struct Frame {
     vk::Semaphore ready_semaphore{};
     u64 ready_tick{};
     bool from_conversion{}, conversion_sent{};
+    struct {
+        VmaAllocation allocation{};
+        VkBuffer buffer{};
+        u32* data{};
+        u32 width{},height{};
+        bool overlay{};
+    } audit;
     u8 id{};
     /// the frame's pixel format and whether it holds the HDR10 signal (BT.2020, PQ): 10-bit while HDR is on, else the swapchain's SDR format
     vk::Format format{};

@@ -40,7 +40,7 @@ public:
     // Keep imported levels, including the last level of the bloom chain.
     // Compare only texels. Capture padding between mip levels is undefined.
     // `earlier`: the interval right before this one in the same burst, or null.
-    bool supply(u64 shader,unsigned slot,u32 outMip,View v,const json& parts,Bytes& input,const PostLinks* earlier) {
+    bool supply(u64 shader,unsigned slot,u32 outMip,View v,const json& parts,Bytes& input,const PostLinks* earlier,bool substitutedScene=false) {
         using namespace frame_passes;
         u64 producer=0;
         u32 mip=0;
@@ -66,7 +66,7 @@ public:
             auto& out=it->second;
             const auto start=r.at(0).get<u64>();
             if(out.format!=v.size.format || start>input.size() || out.bytes.size()>input.size()-start ||
-               !std::equal(out.bytes.begin(),out.bytes.end(),input.begin()+start))
+               (!substitutedScene && !std::equal(out.bytes.begin(),out.bytes.end(),input.begin()+start)))
                 throw std::runtime_error("post input version mismatch");
             if(v.mip+j==mip && out.shader==producer)seen=true;
             std::copy(out.bytes.begin(),out.bytes.end(),input.begin()+start);

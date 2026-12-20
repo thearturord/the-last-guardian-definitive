@@ -13,6 +13,9 @@
 #include "native/vkb_core/vkb_reflex.h"
 #include "native/native_test_delay.h"
 #include "native/native_vkb.h"
+#include "native/native_m5_seal.h"
+#include "native/native_m5_head.h"
+#include "render_core/first_batch.h"
 
 #include <ctime>
 #include <cmath>
@@ -45,6 +48,8 @@
 #include "native/native_g0_census.h"
 #include "native/native_coord_trace.h"
 #include "native/native_m5_inputs.h"
+#include "native/native_m5_producers.h"
+#include "render_core/frame_seal.h"
 #include "native/render_core/submission.h"
 #include "native/native_gpu_costs.h"
 #include "render_core/hazards.h"
@@ -2485,6 +2490,7 @@ void SubmitterThread() {
                 continue;
             }
             TraceSubmitted(item.value);
+            if (Head::Timing()) Head::Mark(item.value, [now=SteadyNs()](auto& p){ p.sent=now; });
             Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::QueueSubmit, 0, item.value);
             if (item.lane) {
                 LaneSent(item.value);
@@ -2691,6 +2697,7 @@ u64 SubmitLocked(bool partial) {
         }
     }
     TraceSubmitted(value);
+    if (Head::Timing()) Head::Mark(value, [now=SteadyNs()](auto& p){ p.sent=now; });
     Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::QueueSubmit, 0, value);
     if (t_rec->current) {
         t_rec->in_flight.emplace_back(value, t_rec->current, std::exchange(t_rec->keep, {}));
@@ -3079,7 +3086,9 @@ u64 LabelOf(const Job& job) {
 struct Held {
     std::unique_ptr<Job> job;
     u64 graphics_cut; ///< the graphics submits that released before it was held
-    u64 seq;          ///< the game's submit of its queue that released it (its number, per queue); 0: not yet
+    u64 seq;          ///< external publication only (also covers its callback)
+    bool consumer{};  ///< admitted by the port behind an unpublished same-queue producer
+    bool Ready() const { return consumer || seq!=0; }
 };
 std::deque<Held> held;
 std::array<u32, 65> held_count{};          ///< held entries per queue
@@ -3732,7 +3741,7 @@ std::vector<std::unique_ptr<Job>> Pump() {
         for (Held& h : held) {
             const Job& j = *h.job;
             const u8 q = j.queue;
-            if (!stopped[q] && h.seq != 0) {
+            if (!stopped[q] && h.Ready()) {
                 if (j.mark == MarkWait) {
                     if (!signals_before.contains(LabelOf(j))) {
                         if (held_signals.contains(LabelOf(j))) {
@@ -3782,26 +3791,32 @@ Scheduling ScheduleMode() {
     }();
     return mode;
 }
-std::atomic<u64> plans{}, selected{}, compared{}, differences{}, fallback{}, packets{};
+std::atomic<u64> plans{}, selected{}, compared{}, differences{}, fallback{}, fallback_cuts{}, packets{};
+// Only the resolver writes this state. Physical timeline values strictly
+// increase, including after an empty cut or a fallback to the normal path.
+render::publication::UploadPacket upload_packet;
+std::atomic<u64> upload_seen{},upload_ready{},upload_sent{},upload_bytes{},upload_refused{};
 std::vector<std::unique_ptr<Job>> Scheduled(bool emergency) {
     using Plan=render::SubmissionPlan;
     using R=Plan::Result;
     const auto mode=ScheduleMode();
     if (mode==Scheduling::Legacy || held.empty()) return Pump();
-    if (emergency || c_released_early.load() || differences.load()) {
-        ++fallback;
+    // A native scheduler failure latches the ordinary pump for this process.
+    // Count entry separately from the number of cuts served in fallback.
+    const auto legacy_cut=[] {
+        fallback.store(1);
+        ++fallback_cuts;
         return Pump();
-    }
+    };
+    if (emergency || c_released_early.load() || differences.load() || fallback.load())
+        return legacy_cut();
     Plan plan;
     std::vector<R> actions;
     actions.reserve(held.size());
     for (const Held& h : held) {
         const Job& j=*h.job;
-        const auto r=plan.Add(j.queue,Plan::Kind(j.mark),j.mark ? LabelOf(j) : 0,h.seq!=0);
-        if (r==R::Invalid) {
-            ++fallback;
-            return Pump();
-        }
+        const auto r=plan.Add(j.queue,Plan::Kind(j.mark),j.mark ? LabelOf(j) : 0,h.Ready());
+        if (r==R::Invalid) return legacy_cut();
         actions.push_back(r);
     }
     ++plans;
@@ -3843,6 +3858,43 @@ std::vector<std::unique_ptr<Job>> Scheduled(bool emergency) {
     held.swap(keep);
     return out;
 }
+// One registry transaction for this graphics publication. Carry the
+// resulting ticket through every command that uses any matching object.
+// Only the resolver inspects the held list, before release. Prerecorded
+// tokens are ineligible. A miss does not relax the normal release rules.
+void RetainProducerGroup(u64 seq) {
+    std::vector<CoordTrace::Producer*> jobs;
+    std::vector<CutRead> batch;
+    for (auto& h:held) {
+        auto& j=*h.job;
+        if (h.Ready() || j.queue!=GraphicsQueue || !j.coord_id || j.token ||
+            j.work!=Work::Dispatch || !j.copies_first.empty()) continue;
+        if (auto* p=dynamic_cast<CoordTrace::Producer*>(&j)) {
+            jobs.push_back(p);
+            for (const auto& r:p->reads) batch.push_back({r.binding});
+        }
+    }
+    const auto label=ContentLabel();
+    const auto ticket=TryPinCut(batch);
+    size_t i=0;
+    for (auto* p:jobs) {
+        p->cut=seq;
+        if (p->snapshots) p->snapshots->Compare(p->coord_id,
+            ScheduleMode()==Scheduling::Native && !fallback.load() && !differences.load() &&
+            !c_released_early.load() && !open_query && !resume_query && !open_lane);
+        for (const auto& r:p->reads) {
+            const auto& b=batch[i++];
+            const auto& a=b.binding.ask;
+            CoordTrace::Ev(CoordTrace::ProducerRead,p->coord_id,r.index,
+                           a.view ? a.view : a.address,b.binding.expected.id);
+            CoordTrace::Ev(CoordTrace::ProducerVersion,p->coord_id,r.index|(u64{b.flags}<<32),
+                           b.binding.expected.stamp,b.at_cut);
+            if (b.flags & CutRead::Matched) ++p->kept;
+        }
+        if (p->kept) p->ticket=ticket;
+        CoordTrace::Ev(CoordTrace::ProducerCut,p->coord_id,seq,p->label,label);
+    }
+}
 std::vector<std::unique_ptr<Job>> TakeReleased(u32 queue) {
     if (queue > 64) {
         c_submit_no_queue.fetch_add(1, std::memory_order_relaxed); // a cut that is no game submit releases nothing
@@ -3859,10 +3911,15 @@ std::vector<std::unique_ptr<Job>> TakeReleased(u32 queue) {
         graphics_waiting.store(false, std::memory_order_release);
         return {};
     }
+    if (graphics && CoordTrace::WatchProducers() && Recorders()>1 && on_recorder && t_rec==&shared_rec)
+        RetainProducerGroup(snapshot.seq);
     bool emergency=false;
     u64 left = 0;
     for (Held& h : held) {
-        if (h.seq != 0) {
+        // An admitted consumer never takes a grant, even if a different
+        // queue pumps the stream first. Any unresolved wait ahead of it
+        // retains the publication sequence that protects the callback.
+        if (h.Ready()) {
             continue;
         }
         if (h.job->queue == queue) {
@@ -3897,6 +3954,62 @@ std::vector<std::unique_ptr<Job>> TakeReleased(u32 queue) {
     }
     graphics_waiting.store(snapshot.oldest_waiting[Core::Vkb::GraphicsQueue] != ~0ull, std::memory_order_release);
     return out;
+}
+using SealStop=render::FrameSeal::Stop;
+std::array<std::atomic<u64>,static_cast<size_t>(SealStop::Count)> seal_stops{};
+std::atomic<u64> seal_offers{},seal_released{},seal_matched{},seal_after{},seal_failed{};
+u64 seal_frame{},seal_value{},seal_seq{}; // shared recorder only
+struct SealSample {
+    u64 address;
+    std::vector<unsigned char> bytes;
+};
+std::vector<SealSample> seal_samples;
+std::atomic<u64> sample_same{},sample_changed{};
+std::atomic<u64> draw_admitted{}, draw_external{};
+// Only look at earlier unresolved jobs on this ordered queue. This is
+// a witness for an obligatory edge, not a replacement for other edges.
+// The entire prefix (including unknown writers and signal waits) stays
+// ordered. Thus a draw cannot escape before the external data handoff,
+// even when a different queue wakes the resolver or Pump takes over.
+bool AdmitDraw(const Job& job) {
+    if (!job.native || !CoordTrace::DrawGraph() || ScheduleMode()!=Scheduling::Native) return false;
+    const auto* draw=dynamic_cast<const CoordTrace::DrawConsumer*>(&job);
+    if (draw && draw->resolved && job.queue==GraphicsQueue && job.work==Work::Draw &&
+        !job.mark && !job.token && !job.query && !job.splice && job.copies_first.empty() &&
+        !open_query && !resume_query && !open_lane && !route_active.load() && !route_ready &&
+        !c_released_early.load() && !differences.load() && !fallback.load()) {
+        struct Buffers final : UseSink {
+            std::unordered_map<u64,std::vector<std::pair<u64,u64>>> reads;
+            u64 match{};
+            void Add(const Use& u) override {
+                if (u.image || !u.handle || u.begin>=u.end) return;
+                if (!u.write) { reads[u.handle].emplace_back(u.begin,u.end); return; }
+                if (const auto it=reads.find(u.handle); it!=reads.end())
+                    for (auto [lo,hi]:it->second)
+                        if (lo<u.end && u.begin<hi) { match=u.handle; return; }
+            }
+        } sink;
+        draw->ReadBuffers(sink);
+        struct Writer final : UseSink {
+            Buffers& into;
+            explicit Writer(Buffers& b):into(b) {}
+            void Add(const Use& u) override { if (u.write) into.Add(u); }
+        } writer{sink};
+        for (auto it=held.rbegin();it!=held.rend();++it) {
+            const Job& j=*it->job;
+            if (j.queue!=GraphicsQueue) continue;
+            if (it->graphics_cut!=graphics_cuts || it->seq) break;
+            if (j.mark || j.token || j.work!=Work::Dispatch || !j.copies_first.empty()) continue;
+            sink.match=0;
+            if (j.Publish(writer) && sink.match) {
+                CoordTrace::Ev(CoordTrace::DrawAdmitted,job.coord_id,j.coord_id,job.native,sink.match);
+                ++draw_admitted;
+                return true;
+            }
+        }
+    }
+    ++draw_external;
+    return false;
 }
 /// Holds `job` (work or a mark); true: taken. `emit` sends a job now (the layout changes of a held job, and everything when too much is held).
 template <class Emit>
@@ -3936,6 +4049,23 @@ bool Hold(std::unique_ptr<Job>& job, Emit&& emit) {
                     PrerecClose(c_prerec_cut_old);
                 }
             }
+        } else if (CoordTrace::CameraRecord() && ScheduleMode()==Scheduling::Native) {
+            // Isolate only the prepared camera command buffer. The encoder
+            // binds the resolved windows but never reads their GPU contents.
+            // No implicit copies or callbacks move with it. Leave all queue
+            // markers in place. The normal grant supplies the timeline value.
+            if (open_seg) PrerecClose(c_prerec_cut_old);
+            if (job->query) held_query_open[job->queue]=job->query>0;
+            if (job->native==2 && job->work==Work::Draw && job->queue==GraphicsQueue &&
+                !job->mark && !job->query && !job->no_prerecord && !job->splice && !job->token &&
+                !held_query_open[job->queue] && !open_query && !resume_query && !open_lane &&
+                job->copies_first.empty() && !route_active.load() && !route_ready &&
+                !c_released_early.load() && !differences.load() && !fallback.load() &&
+                PrerecTake(job,1,true)) {
+                job->native=2; // only this single-job token, never a shared segment
+                CoordTrace::Ev(CoordTrace::CameraLane,job->coord_id);
+                PrerecClose(c_prerec_cut_old);
+            }
         } else if (open_seg != nullptr) {
             PrerecClose(c_prerec_cut_old); // (switched off live: the open segment ends before this job)
         }
@@ -3966,7 +4096,8 @@ bool Hold(std::unique_ptr<Job>& job, Emit&& emit) {
     }
     ++held_count[q];
     Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Hold, job->coord_id);
-    held.push_back({std::move(job), graphics_cuts, 0});
+    const bool consumer=Seal::Setting()==Seal::Mode::Off && AdmitDraw(*job);
+    held.push_back({std::move(job), graphics_cuts, 0, consumer});
     if (held.size() > c_held_most.load(std::memory_order_relaxed)) {
         c_held_most.store(held.size(), std::memory_order_relaxed);
     }
@@ -4367,6 +4498,10 @@ void LaneClose() {
 void AddToSubmission(std::unique_ptr<Job> job) {
     if (job->token) [[unlikely]] { // COORD-1212 C3: a released token: its segment (recorded ahead) gets its place and value here
         PrerecRelease(job.get());
+        if (job->native==2) {
+            CoordTrace::Ev(CoordTrace::Packet,job->coord_id,last_released_value,2);
+            ++packets;
+        }
         return;
     }
     if (open_task != nullptr && job->locked && !open_query && Core::Vkb::Coord::Graph::PassCut() != 0 && open_task_kind_jobs >= Core::Vkb::Coord::Graph::PassCut() &&
@@ -4443,13 +4578,39 @@ void AddToSubmission(std::unique_ptr<Job> job) {
     Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Add, job->coord_id, open_value);
     const auto tag=job->native;
     const auto id=job->coord_id;
-    const bool packet=tag && ScheduleMode()==Scheduling::Native && !c_released_early.load() &&
+    const bool packet=tag && ScheduleMode()==Scheduling::Native && !fallback.load() && !c_released_early.load() &&
         !differences.load() && ReleaseAtSubmitOn() && render::SubmissionPlan::EndPacket(
             tag,counts && job->queue==GraphicsQueue && !job->query && !job->no_prerecord,
             open_query || resume_query,open_lane,open_task!=nullptr);
+    bool send_upload=false;
+    const auto upload_mode=CoordTrace::UploadMode();
+    if (upload_mode!=CoordTrace::PacketMode::Off && ScheduleMode()==Scheduling::Native) {
+        const auto* frozen=job->work==Work::UploadCpuWritten ?
+            dynamic_cast<const CoordTrace::FrozenTransfer*>(job.get()) : nullptr;
+        const u64 bytes=frozen ? frozen->PayloadBytes() : 0;
+        if (frozen) ++upload_seen;
+        const bool safe=frozen && job->queue==Core::Vkb::NoQueue && counts &&
+            !job->mark && !job->query && !job->splice && !job->no_prerecord &&
+            job->copies_first.empty() && job->transitions.empty() &&
+            !open_query && !resume_query && !open_lane && !open_task &&
+            !route_active.load() && !route_ready && !c_released_early.load() &&
+            !differences.load() && !fallback.load() && ReleaseAtSubmitOn();
+        if (upload_packet.Add(open_value,bytes,safe)) {
+            ++upload_ready;
+            send_upload=upload_mode==CoordTrace::PacketMode::Send;
+            if (upload_mode==CoordTrace::PacketMode::Reject) ++upload_refused;
+        }
+    }
     batch.push_back({job.release(), open_value});
     c_r4a_jobs.fetch_add(1, std::memory_order_relaxed);
-    if (packet) {
+    if (send_upload) {
+        // Only closes existing in-order work. Never touches held jobs,
+        // grants, completion callbacks, or a game submission sequence.
+        const u64 stamp=CloseSubmission();
+        CoordTrace::Ev(CoordTrace::UploadPacket,id,stamp,upload_packet.Count(),upload_packet.Bytes());
+        ++upload_sent;
+        upload_bytes.fetch_add(upload_packet.Bytes(),std::memory_order_relaxed);
+    } else if (packet) {
         const u64 stamp=CloseSubmission();
         CoordTrace::Ev(CoordTrace::Packet,id,stamp,tag);
         ++packets;
@@ -4527,6 +4688,8 @@ void ResolveBody(std::unique_ptr<Job> job) {
 void WorkerThread(u32 index) {
     Common::SetCurrentThreadName(index == MaxWorkers ? "vkb:Queries" : index == 0 ? "vkb:Record1" : index == 1 ? "vkb:Record2" : index == 2 ? "vkb:Record3" : "vkb:Record4");
     on_recorder = true;
+    u64 measured=0;
+    const bool timing=Head::Timing();
     Worker& w = index == MaxWorkers ? lane_worker : workers[index];
     t_rec = &w.rec;
     std::vector<Item> mine;
@@ -4543,10 +4706,15 @@ void WorkerThread(u32 index) {
         }
         for (const Item& item : mine) {
             t_rec->value = item.value;
+            if (timing && item.value!=measured) {
+                measured=item.value;
+                Head::Mark(measured,[now=SteadyNs()](auto& p){ p.begin=now; });
+            }
             if (item.job != nullptr) {
                 RunJob(*item.job);
                 delete item.job;
             } else {
+                if (timing) Head::Mark(item.value,[now=SteadyNs()](auto& p){ p.end=now; });
                 (void)SubmitLocked();
             }
         }
@@ -4835,6 +5003,83 @@ void RecorderThread() {
     }
 }
 } // namespace
+
+void ResolveFrameSeal(u64 frame,bool valid) {
+    if (Recorders()<=1 || !on_recorder || t_rec!=&shared_rec) return;
+    const auto mode=Seal::Setting();
+    ++seal_offers;
+    render::FrameSeal test;
+    auto stop=SealStop::Ready;
+    if (!valid) stop=SealStop::Previous;
+    else if (seal_frame || seal_seq>=frame || !ReleaseAtSubmitOn() ||
+        ScheduleMode()!=Scheduling::Native || !Core::Vkb::Seal::VolumesReady() ||
+        open_query || resume_query || open_lane || open_seg || PrerecordOn() ||
+        route_ready || route_active.load() || Core::TestDelay::RecordAhead() ||
+        Core::Vkb::Coord::Graph::On() || Core::Vkb::Coord::ProducerAuthorizationOn() ||
+        c_released_early.load() || differences.load() || fallback.load() || seal_failed.load())
+        stop=SealStop::Gate;
+    else {
+        for (auto& h:held) {
+            const auto& j=*h.job;
+            if (!test.Add(j.queue,j.mark,j.mark?LabelOf(j):0,h.seq!=0,j.native,j.query,
+                          j.token || j.splice || h.consumer || (j.native && j.work!=Work::Draw))) break;
+        }
+        stop=test.Finish();
+    }
+    if (stop==SealStop::Ready) {
+        if (mode==Seal::Mode::Check) {
+            stop=SealStop::Observe;
+            // Keep a CPU-only independent sample until the ordinary grant.
+            std::map<u64,u64> sources;
+            for (auto& h:held) if (auto* p=dynamic_cast<CoordTrace::Producer*>(h.job.get()))
+                if (p->snapshots) for (auto& e:p->snapshots->entries)
+                    sources[e.address]=std::max(sources[e.address],e.size);
+            for (auto [addr,n]:sources) {
+                auto* src=reinterpret_cast<const unsigned char*>(addr);
+                seal_samples.push_back({addr,{src,src+n}});
+            }
+        } else if (mode==Seal::Mode::Pulse && !(frame%4)) stop=SealStop::Injected;
+    }
+    ++seal_stops[static_cast<size_t>(stop)];
+    CoordTrace::Ev(Seal::Verdict,0,frame,static_cast<u64>(stop),
+                   u64{test.graphics}|(u64{test.external}<<32));
+    if (stop!=SealStop::Ready) return;
+    // The existing graphics and compute callbacks stay on their original
+    // path. No increment of submit_seq, fake grant, or early label write.
+    seal_frame=seal_seq=frame;
+    ++plans;
+    selected.fetch_add(test.graphics+test.external,std::memory_order_relaxed);
+    if (CoordTrace::WatchProducers()) RetainProducerGroup(frame|(1ull<<61));
+    record_ahead.Released();
+    // Only the first new command buffer of this fully authorized list.
+    // Never split an inherited prefix or change the fallback schedule.
+    const bool fresh=!open_worker && !open_jobs && !open_task;
+    render::FirstBatch prefix(Head::Weight(),fresh);
+    const u64 decision=Head::Timing() && fresh ? SteadyNs() : 0;
+    u32 remaining=test.graphics+test.external;
+    while (!held.empty()) {
+        auto job=std::move(held.front().job);
+        held.pop_front();
+        Forget(*job);
+        if (!job->mark) {
+            CoordTrace::Ev(CoordTrace::Release,job->coord_id);
+            ++c_released;
+            ++seal_released;
+            AddToSubmission(std::move(job));
+            if (decision && remaining==test.graphics+test.external)
+                Head::Mark(open_value,[=](auto& p){ p.frame=frame; p.decision=decision; });
+            --remaining;
+            if (prefix.After(open_worker!=nullptr,open_jobs,
+                             open_query || resume_query || open_lane || open_task,remaining!=0)) {
+                (void)CloseSubmission();
+                ++Head::cuts;
+            }
+        }
+    }
+    seal_value=CloseSubmission();
+    if (held_count[GraphicsQueue] || !held_signals.empty()) ++seal_failed;
+    CoordTrace::Ev(Seal::Closed,0,frame,seal_value,test.markers);
+}
 
 u64 AheadSeqNow() {
     return g_ahead_open.load(std::memory_order_acquire) != 0 ? g_ahead_seq.load(std::memory_order_acquire) : 0;
@@ -5317,7 +5562,26 @@ void SubmitQueue(u32 queue, std::function<void(u64)> done) {
     }
     const u64 release_ns = MarkNs();
     Snapshot snap{};
+    const bool ack=queue==GraphicsQueue && Seal::Setting()!=Seal::Mode::Off &&
+                   Recorders()>1 && on_recorder && t_rec==&shared_rec;
+    if (ack && !seal_samples.empty()) {
+        u64 same=0;
+        for (auto& sample:seal_samples)
+            same+=std::memcmp(sample.bytes.data(),reinterpret_cast<const void*>(sample.address),sample.bytes.size())==0;
+        sample_same+=same;
+        sample_changed+=seal_samples.size()-same;
+        CoordTrace::Ev(Seal::RingCompare,0,GraphicsSubmits(),same,seal_samples.size()-same);
+        seal_samples.clear();
+    }
+    const auto extra=ack && seal_frame ? held.size() : 0;
     const u64 value = SubmitImpl(queue, &snap);
+    if (ack && seal_frame) {
+        CoordTrace::Ev(Seal::Ack,0,seal_frame,value,extra);
+        seal_after+=extra;
+        if (extra || value<seal_value || !seal_value) ++seal_failed;
+        else ++seal_matched;
+        seal_frame=seal_value=0;
+    }
     {
         std::scoped_lock lock{release_marks_mutex};
         const u64 seq = ++release_seq[queue];
@@ -5496,6 +5760,9 @@ bool RingSectionFree(u32 s) {
         return true;
     }
     return false;
+}
+void ShareHostPins(RingPins& dst,const RingPins& src) {
+    ForEachPin(src.mask,[&](u32 section){ PinSection(dst,section); });
 }
 Slice HostRing(u64 size, u64 alignment) {
     return HostRingFor(RingOwner(), size, alignment);
@@ -6356,7 +6623,7 @@ std::vector<Stamps> FinishedStamps() {
     }
     const u64 done = instance->GetDevice().getSemaphoreCounterValue(timeline).value;
     const bool capture = FrameTimeline::capture_active.load(std::memory_order_relaxed);
-    if (capture || Core::QueryTrace::On() || Core::Vkb::CoordTrace::Armed() || Core::Vkb::GpuCosts::Level() != 0) { // (COORD-1212 trace: calibrated GPU stamps)
+    if (capture || Head::Timing() || Core::QueryTrace::On() || Core::Vkb::CoordTrace::Armed() || Core::Vkb::GpuCosts::Level() != 0) { // (COORD-1212 trace: calibrated GPU stamps)
         CalibrateGpuClockLocked();
     }
     std::unique_lock stage_lock{stage_mutex};
@@ -6367,6 +6634,11 @@ std::vector<Stamps> FinishedStamps() {
             t[1] >= t[0]) {
             stage_gpu_ns_total += static_cast<u64>(static_cast<double>(t[1] - t[0]) * stamp_period_ns);
             ++stage_gpu_timed;
+            if (Head::Timing() && gpu_clock.valid)
+                Head::Mark(stage_stamped.front().value,[&](auto& p){
+                    p.stage0=GpuToCpuNs(static_cast<u64>(static_cast<double>(t[0])*stamp_period_ns));
+                    p.stage1=GpuToCpuNs(static_cast<u64>(static_cast<double>(t[1])*stamp_period_ns));
+                });
             if (capture && gpu_clock.valid) {
                 TimelineGpuPass(GpuKindStaging, static_cast<u64>(static_cast<double>(t[0]) * stamp_period_ns), static_cast<u64>(static_cast<double>(t[1]) * stamp_period_ns),
                                 stage_stamped.front().value);
@@ -6385,6 +6657,11 @@ std::vector<Stamps> FinishedStamps() {
         for (u64& t : r.ns) {
             t = static_cast<u64>(static_cast<double>(t) * stamp_period_ns);
         }
+        if (Head::Timing() && r.ns.size()>=2 && gpu_clock.valid)
+            Head::Mark(s.value,[&](auto& p){
+                p.gpu0=GpuToCpuNs(r.ns.front());
+                p.gpu1=GpuToCpuNs(r.ns.back());
+            });
         if (Core::Vkb::CoordTrace::Armed() && !r.ns.empty() && gpu_clock.valid) { // COORD-1212 trace: the submission's GPU interval
             Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Gpu, 0, s.value, GpuToCpuNs(r.ns.front()), GpuToCpuNs(r.ns.back()));
         }
@@ -6526,8 +6803,22 @@ nlohmann::json ReleaseReport() {
             {"held_jobs_left_at_graphics_submits", c_held_at_graphics_cut.load()},
             {"held_jobs_left_at_splits", c_held_at_split.load()},
             {"released_early", c_released_early.load()},
+            {"transfer_plan", {{"mode",static_cast<unsigned>(CoordTrace::UploadMode())},
+                               {"owned",upload_seen.load()},{"ready",upload_ready.load()},
+                               {"sent",upload_sent.load()},{"bytes",upload_bytes.load()},
+                               {"refused",upload_refused.load()},
+                               {"completed",CoordTrace::UploadMode()!=CoordTrace::PacketMode::Off &&
+                                            Ready() && timeline ? CompletedValue() : 0}}},
+            {"first_batch",Head::Report()},
+            {"frame_seal",{{"mode",static_cast<u8>(Seal::Setting())},{"offered",seal_offers.load()},
+                {"sent",seal_stops[0].load()},{"gate",seal_stops[1].load()},{"previous",seal_stops[2].load()},{"engine",seal_stops[3].load()},
+                {"label",seal_stops[4].load()},{"query",seal_stops[5].load()},{"shape",seal_stops[6].load()},
+                {"missing",seal_stops[7].load()},{"injected",seal_stops[8].load()},{"checked",seal_stops[9].load()},
+                {"jobs",seal_released.load()},{"ack",seal_matched.load()},{"after",seal_after.load()},
+                {"failed",seal_failed.load()},{"same",sample_same.load()},{"changed",sample_changed.load()}}},
             {"m5", {{"mode", static_cast<u8>(ScheduleMode())}, {"plans",plans.load()}, {"selected",selected.load()},
-                    {"compared",compared.load()}, {"differences",differences.load()}, {"fallback",fallback.load()}, {"packets",packets.load()}}},
+                    {"draw_graph",CoordTrace::DrawGraph()}, {"draw_admitted",draw_admitted.load()}, {"draw_external",draw_external.load()},
+                    {"compared",compared.load()}, {"differences",differences.load()}, {"fallback",fallback.load()}, {"fallback_cuts",fallback_cuts.load()}, {"packets",packets.load()}}},
             {"cross_queue", {{"what", "the game's GPU waits between its queues (a queue's work behind a wait for a held signal stays held)"},
                              {"signals_held", c_signals_held.load()},
                              {"waits_held", c_waits_held.load()},

@@ -2,6 +2,7 @@
 #pragma once
 #include <cstdlib>
 #include "render_core/m5_publication.h"
+#include "render_core/upload_packet.h"
 #include <string_view>
 #include "native/native_coord_trace.h"
 #include "native/native_vkb_stream.h"
@@ -37,6 +38,29 @@ struct Inputs final : Stream::UseSink {
     u64 count{};
 };
 
+// This contract can only be used behind a real ungranted writer in
+// the same ordered graphics stream. It never certifies external data
+// for speculative execution, or feeds C5's producer_authorized bit.
+struct DrawConsumer : Stream::Job {
+    bool resolved{};
+    virtual void ReadBuffers(Stream::UseSink&) const = 0;
+};
+inline bool DrawGraph() {
+    static const bool on=[] {
+        const auto* v=std::getenv("TLG_M5_DRAW_GRAPH");
+        return v && std::string_view(v)=="1";
+    }();
+    return on;
+}
+
+inline bool CameraRecord() {
+    static const bool on=[] {
+        const auto* v=std::getenv("TLG_M5_CAMERA_RECORD");
+        return v && std::string_view(v)=="1";
+    }();
+    return on;
+}
+
 inline bool Boundaries() {
     static const bool on=[] {
         const auto* v=std::getenv("TLG_M5_BOUNDARIES");
@@ -44,6 +68,25 @@ inline bool Boundaries() {
     }();
     return on;
 }
+
+enum class PacketMode : unsigned { Off, Observe, Send, Reject };
+inline PacketMode UploadMode() {
+    static const auto mode=[] {
+        const auto* v=std::getenv("TLG_M5_PACKET");
+        if (!v || !Boundaries()) return PacketMode::Off;
+        const std::string_view name(v);
+        if (name=="check") return PacketMode::Observe;
+        if (name=="1") return PacketMode::Send;
+        if (name=="reject") return PacketMode::Reject;
+        return PacketMode::Off;
+    }();
+    return mode;
+}
+// A positive type test distinguishes an owned command payload from
+// deferred host reads with the same Work code or destination length.
+struct FrozenTransfer : Stream::Job {
+    virtual u64 PayloadBytes() const = 0;
+};
 
 // A conditional contract is deliberately separate from Job::Publish.
 // It can be consumed by the M5 graph audit, never the older scheduler

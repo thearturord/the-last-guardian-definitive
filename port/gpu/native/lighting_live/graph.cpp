@@ -11,6 +11,7 @@
 #include "native/native_vkb.h"
 #include "native/native_vkb_aa.h"
 #include "native/native_vkb_stream.h"
+#include "native/native_m5_inputs.h"
 #include "native/native_vkb_graphics.h"
 #include "native/native_vkb_lighting.h"
 #include "native/shadps4/video_core/renderer_vulkan/vk_instance.h"
@@ -72,7 +73,8 @@ struct MaskJob {
     gpu::HostBuffer camera,block;
     std::shared_ptr<Route> route;
     gpu::PassTimer::Ticket time;
-    vk::Image target{},depth{};
+    vk::Image target{},depth{},shadows[2]{};
+    u64 colourHandle{};
     ~MaskJob(){if(time) device().timer.Give(time);}
 };
 thread_local std::shared_ptr<Route> route;
@@ -175,6 +177,7 @@ bool Prepare(MaskJob& j,u64 rd,u64 view,u64 targets,u64 depth) {
     for (unsigned i=0;i<2;++i) {
         auto& s=m.spots[i].shadow;
         if (!bind(s.view,s,b.shadows.emplace_back(),sampled,false,true)) return Note("shadow"),false;
+        j.shadows[i]=sampled;
         v.shadows[i].token=source->id;
     }
     for (unsigned i=0;i<Images;++i) {
@@ -182,6 +185,7 @@ bool Prepare(MaskJob& j,u64 rd,u64 view,u64 targets,u64 depth) {
         if (!x.view) continue;
         auto ticket=Observe({.view=x.view});
         if (!ticket.there || !ticket.handle || ticket.id!=x.texture) return Note(NameOf(Image(i))),false;
+        if (i==ix(Image::SceneColour)) j.colourHandle=ticket.handle;
         v.images[i].token=source->id;
     }
     for (unsigned i=0;i<Buffers;++i) {
@@ -437,6 +441,20 @@ bool BeginMask(u64 rd,u64 camera,u64 targets,u64 depth,u64 depthView) {
         Schedule::Fence(cb);
         j->route->order->Sync(cb,Chain::Shade);
         j->gpu->Encode(cb,j->plan,j->bindings);
+        // This custom job uses Schedule fences. Export its actual bindings
+        // separately so an older draw cannot get credit for the new mask.
+        namespace CT = Vkb::CoordTrace;
+        if (const auto id=CT::Current(); CT::Inputs::Watching(id)) {
+            auto note=[&](auto use) { CT::Inputs::Note(CT::MaskUse,id,use); };
+            for (const auto& b : {j->bindings.camera,j->bindings.block})
+                note(S::BufferUse(b.buffer,b.offset,b.bytes,false));
+            for (auto shadow : j->shadows) note(S::ImageUse(shadow,false));
+            note(S::ImageUse(j->depth,false));
+            note(S::ImageUse(j->depth,true)); // stencil, same physical image
+            note(S::ImageUse(j->target,true));
+            CT::Ev(CT::MaskTargets,id,S::ImageUse(j->target,true).handle,
+                   S::ImageUse(j->depth,false).handle,j->colourHandle);
+        }
         Schedule::Fence(cb);
         Mark(cb,j,false,true);
         ++device().native;

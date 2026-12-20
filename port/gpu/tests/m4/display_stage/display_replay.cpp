@@ -12,8 +12,8 @@
 //      Held against the game: the edges (R and G: the program leaves B undefined), the weights, S, T after Post 2, the display image, byte for byte;
 //   4. sensitivity controls: AA from this interval's Post 1 (a picture too new), Post 2 with this interval's bloom, a 32x16 overlay block in T
 //      before the conversion, half the white level: each must change the display image.
-// Once per dataset (CORRUPT unset): the same command buffer with the async half of f-1 recorded in front of it (Post 1 writes T, the edges read
-// it, with the carried barrier the planner gives), compared again, and each planned barrier left out once has to be reported by the Khronos
+// For each connected pair (CORRUPT unset): repeat and split from the async half of f-1 (Post 1 writes T, the edges read
+// it, with the carried barrier the planner gives), then once per dataset each planned barrier left out has to be reported by the Khronos
 // synchronization validation.
 // CORRUPT=1|2|4|8|16 (commands.h Fault): the table wrong on purpose; the run has to end in FAIL at the picture and nowhere else.
 #include <cstdio>
@@ -25,6 +25,7 @@
 #include <optional>
 #include <string>
 #include "dispatch.h"
+#include "m5/published.h"
 #include "post_api.h"
 #include "display_stage/api.h"
 #include "render_gpu/plan_barriers.h"
@@ -196,6 +197,7 @@ int main(int argc, char** argv) {
     std::map<u64, Async> asyncs;
     u32 asyncRun = 0;
     const auto runAsync = [&](const Interval& in, dataset::Again::Chain* chain) -> const Async* {
+        const bool matched=m5_test::Active() && (in.frame+1)%burst;
         Async out;
         out.facts = asyncFacts(in);
         const char* why = nullptr;
@@ -203,6 +205,7 @@ int main(int argc, char** argv) {
         const std::string where = "frame " + std::to_string(in.frame);
         if (!out.stage) { Check(false, where + ": the async half plans nothing: " + (why ? why : "?")); return nullptr; }
         std::map<u64, std::vector<u8>> made;
+        if(matched)made[out.facts.lit.storage]=m5_test::Read(in.frame,"matched",Bytes);
         for (u32 n = 0; n < 3; n++) {
             const PO::Command& c = out.stage->commands[n];
             const dataset::Dispatch& rec = *in.of.at(PO::Programs[n]);
@@ -221,7 +224,8 @@ int main(int argc, char** argv) {
             if (!o.refused.empty()) { Check(false, where + " " + PO::Names[n] + " could not be run: " + o.refused); return nullptr; }
             const u64 target = PO::StorageOf(&out.facts, nullptr, c.uav);
             made[target] = o.left.at(target);
-            const auto want = bytesOf(writtenOf(rec), "after");
+            auto want = bytesOf(writtenOf(rec), "after");
+            if(matched)want=m5_test::Read(in.frame,n==PO::DofYStep?"dofy":n==PO::DofXStep?"dofx":"post1",want.size());
             Picture(made[target] == want, where + ", " + PO::Names[n] + ": our command left the game's bytes");
         }
         out.t = made.at(out.facts.target.storage);
@@ -253,7 +257,7 @@ int main(int argc, char** argv) {
 
     u32 displayed = 0, imported = 0, gaps = 0, refusals = 0, controls = 0, omittedDetected = 0, omittedCovered = 0, omittedPlanned = 0, connectedFull = 0, links = 0;
     u32 overlaysByMemory = 0, overlaysByPictures = 0, rawEdgeB = 0;
-    bool fullDone = corrupt != 0;
+    u32 repeated = 0, split = 0;
     for (auto& [frame, in] : intervals) {
         const std::string where = "frame " + std::to_string(frame);
         if (!complete(in)) {
@@ -301,7 +305,7 @@ int main(int argc, char** argv) {
         a.source = Pic(aaTex[DS::Role::T]), a.area = Pic(aaTex[DS::Role::Area]), a.search = Pic(aaTex[DS::Role::Search]);
         a.edges = Pic(aaTex[DS::Role::Edges]), a.weights = Pic(aaTex[DS::Role::Weights]);
         // T as AA reads it: our Post 1 of the interval before, byte for byte what the game's AA read
-        const auto before24 = snapshotBytes(late, "before24");
+        const auto before24 = m5_test::Active()?m5_test::Read(frame-1,"post1",Bytes):snapshotBytes(late,"before24");
         const bool tLink = prev->second.t == before24 && aaTex[DS::Role::T]["piece"] == Snapshot(late, "before24");
         Picture(tLink, where + ": T as AA reads it is our Post 1 of frame " + std::to_string(frame - 1));
         links += tLink;
@@ -545,7 +549,10 @@ int main(int argc, char** argv) {
             vk::Image t_image{};
             vk::ImageView t_view{};
         };
-        const auto record = [&](vk::CommandBuffer cb, const Variant& v) {
+        // M5: optional continuation buffers. Keep identical resource
+        // versions and exactly the same planned barriers across cuts.
+        const auto record = [&](vk::CommandBuffer cb, const Variant& v,
+                                const vk::CommandBuffer* continuation = nullptr) {
             const vk::Image timage = v.t_image ? v.t_image : tPic.image;
             const vk::ImageView tview = v.t_view ? v.t_view : tPic.view;
             int k = 0;
@@ -592,6 +599,7 @@ int main(int argc, char** argv) {
             };
             const auto& steps = v.displayPlan->steps;
             for (u32 s = 0; s < DS::StepPresenter; s++) {
+                if (continuation) cb = continuation[s];
                 barriers(steps[s]);
                 if (s <= DS::StepBlend) draw(draws[s]);
                 else if (s == DS::StepPost2) {
@@ -629,11 +637,21 @@ int main(int argc, char** argv) {
                 cb.copyImageToBuffer(image, general, back.Handle(), vk::BufferImageCopy{.bufferOffset = at, .imageSubresource = {colour, 0, 0, 1}, .imageExtent = {W, H, 1}}), at += Bytes;
             headless::Device::Everything(cb);
         };
+        if(m5_test::Active())std::printf("Published display input %llu\n",static_cast<unsigned long long>(frame-1));
         const auto plain = Variant{.t = &prev->second.t, .displayPlan = &plan->frame};
         const auto out = [&](u32 i) { return back.As<u8>() + i * Bytes; };
-        // the game's results
-        const auto edges = bytesOf(aaTex[DS::Role::Edges], "piece"), weights = bytesOf(aaTex[DS::Role::Weights], "piece");
-        const auto s = snapshotBytes(late, "after24"), t = bytesOf(i2[0], "after"), display = snapshotBytes(late, "hdrAfter");
+        // Ordinary runs use the game recording. The additional published
+        // run checks the original commands on the matched input instead.
+        auto edges = bytesOf(aaTex[DS::Role::Edges], "piece"), weights = bytesOf(aaTex[DS::Role::Weights], "piece");
+        auto s = snapshotBytes(late, "after24"), t = bytesOf(i2[0], "after"), display = snapshotBytes(late, "hdrAfter");
+        if(m5_test::Active()){
+            if(!bloomDir)End("published comparison requires native bloom");
+            edges=m5_test::Read(frame-1,"aa0",Bytes);
+            weights=m5_test::Read(frame-1,"aa1",Bytes);
+            s=m5_test::Read(frame-1,"aa2",Bytes);
+            t=m5_test::Read(frame-1,"post2",Bytes);
+            display=m5_test::Read(frame-1,"hdr",Bytes);
+        }
         if (edges.size() != Bytes || weights.size() != Bytes || s.size() != Bytes || t.size() != Bytes || display.size() != Bytes) { Check(false, where + ": short recorded pictures"); continue; }
         const auto held = [&](const std::string& tag) {
             const u64 ne = Differing(out(0), edges.data(), Bytes, 0x003fffffu), nw = Differing(out(1), weights.data(), Bytes), ns = Differing(out(2), s.data(), Bytes),
@@ -642,7 +660,7 @@ int main(int argc, char** argv) {
             Picture(nw == 0, where + tag + ", SMAA weights: " + std::to_string(nw) + " texels are not the game's");
             Picture(ns == 0, where + tag + ", SMAA blend (S): " + std::to_string(ns) + " texels are not the game's");
             Picture(nt == 0, where + tag + ", post 2 (T): " + std::to_string(nt) + " texels are not the game's");
-            Picture(nd == 0, where + tag + ", HDR conversion (display): " + std::to_string(nd) + " texels are not the game's");
+            Picture(nd == 0, where + tag + ", HDR conversion (display): " + std::to_string(nd) + " texels differ from the reference");
             return ne + nw + ns + nt + nd == 0;
         };
         device.Run([&](vk::CommandBuffer cb) { record(cb, plain); });
@@ -670,9 +688,8 @@ int main(int argc, char** argv) {
             control(plain, "half the white level");
             std::memcpy(white.As<u8>(), plan->hdr.constants.data(), 16);
         }
-        // ---- once: Post 1 of the interval before in the same command buffer, the carried barrier, and every barrier left out once
-        if (!fullDone) {
-            fullDone = true;
+        // ---- connected from the prior interval, on every available pair
+        {
             auto chain = std::make_unique<dataset::Again::Chain>();
             runAsync(before, chain.get());
             const auto& async = asyncs.at(frame - 1);
@@ -692,6 +709,30 @@ int main(int argc, char** argv) {
                   where + ": the edges wait for the carried Post 1 write of T");
             device.Run([&](vk::CommandBuffer cb) { record(cb, full); });
             if (held(" (connected from Post 1 of frame " + std::to_string(frame - 1) + ")")) ++connectedFull;
+            // Reference is the captured HDR attachment. First prove A/A
+            // repeatability on the unsplit encoder, then A/B on one queue
+            // with no game, no intermediate waits and no captured Post 1
+            // output. Both arms reinitialize the scratch images.
+            const std::vector<u8> baseline(out(4), out(4) + Bytes);
+            device.Run([&](vk::CommandBuffer cb) { record(cb, full); });
+            if (held(" (repeat)") && std::equal(baseline.begin(), baseline.end(), out(4))) ++repeated;
+            constexpr u32 count = DS::StepPresenter + 1;
+            const auto buffers = headless::Vk(device.device.allocateCommandBuffers(
+                {.commandPool=device.pool, .level=vk::CommandBufferLevel::ePrimary, .commandBufferCount=count}));
+            for (auto cb : buffers) headless::Vk(cb.begin({.flags=vk::CommandBufferUsageFlagBits::eOneTimeSubmit}));
+            record(buffers.front(), full, buffers.data()+1);
+            for (auto cb : buffers) headless::Vk(cb.end());
+            for (auto cb : buffers) {
+                const vk::CommandBufferSubmitInfo one{.commandBuffer=cb};
+                headless::Vk(device.queue.submit2(vk::SubmitInfo2{.commandBufferInfoCount=1, .pCommandBufferInfos=&one}));
+            }
+            headless::Vk(device.queue.waitIdle());
+            device.device.freeCommandBuffers(device.pool, buffers);
+            if (held(" (separate submissions)") && std::equal(baseline.begin(), baseline.end(), out(4))) ++split;
+            if (omittedPlanned) {
+                device.device.destroyImageView(tview);
+                continue;
+            }
             // every planned barrier in recording order, with its step and the others of its batch
             struct Planned { std::string step; render::PlannedBarrier b; std::vector<render::PlannedBarrier> batch; };
             std::vector<Planned> list;
@@ -742,7 +783,9 @@ int main(int argc, char** argv) {
         Check(content.d.validation == 0, "no message of the validation layer");
         Check(intervals.size() == set.about.at("whole_frames").size() && links == displayed &&
               asyncRun + gaps == intervals.size() && imported + displayed == asyncRun, "display coverage");
-        Check(displayed > 0 && connectedFull == 1 && omittedDetected + omittedCovered == omittedPlanned && omittedDetected > 0, "a connected display replay");
+        std::printf("M5 HDR: %u reference, %u repeat, %u separate submissions, %u texels each\n",
+                    connectedFull, repeated, split, W*H);
+        Check(displayed > 0 && connectedFull == displayed && repeated == displayed && split == displayed && omittedDetected + omittedCovered == omittedPlanned && omittedDetected > 0, "a connected display replay");
     } else report.push_back("CORRUPT=" + std::to_string(corrupt) + ": validation messages not judged (" + std::to_string(content.d.validation) + ")");
     for (const auto& r : report) std::printf("  %s\n", r.c_str());
     std::printf("overlay counts read from the recorded memory in %u intervals, by the pictures only in %u; raw edge words differing in B only: %u\n", overlaysByMemory,

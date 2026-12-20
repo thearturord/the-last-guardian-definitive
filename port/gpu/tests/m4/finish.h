@@ -176,7 +176,9 @@ public:
     unsigned rawEdgeDifferences{},historyLinks{};
     std::vector<u8> history;
     std::optional<u64> last;
-    void Temporal(const json& late);
+    // A second, isolated replay can carry a different published scene.
+    // Always validate the unmodified recording in the first replay.
+    std::vector<u8> Temporal(const json& late,const std::vector<u8>* published=nullptr);
     unsigned hdrTrials{},hdrMatched{};
     std::map<std::string,u64> colourChanges;
     void Hdr(const json& late);
@@ -186,6 +188,9 @@ void Test::Frame(const json& late){
     const auto& shot=late.at("snapshots");
     const auto& inputsByStep=late.at("inputs");
     unsigned next=0;
+    if(late.at("steps").at(0)=="before18a")
+        for(auto step:{"before18a","after18a","before18b","after18b"})
+            need(late.at("steps").at(next++)==step,"missing fog or late-decal boundary");
     for(const auto name:{"before19","after19","before20","after20","before23","before24","after24","before26","ui28"}){
         if(std::string_view(name)=="before23"){
             const auto view=late.at("targets").at("after20");
@@ -393,7 +398,7 @@ void Test::Frame(const json& late){
 }
 // S20 in the cave has depth and stencil attached with both tests and
 // writes disabled. Exercise just the two colour outputs on private images.
-void Test::Temporal(const json& late){
+std::vector<u8> Test::Temporal(const json& late,const std::vector<u8>* published){
     const auto& a=late.at("inputs").at("after20");
     const auto& ref=a.at("reference");
     need(late.at("modes").at("after20")==1 && ref.at("draws").size()==1,"temporal shape");
@@ -448,8 +453,13 @@ void Test::Temporal(const json& late){
         inputs[slot]={x.at("texture").get<u64>(),part.at(4).get<unsigned>(),part.at(5).get<unsigned>(),formats[slot]};
         if(slot==0)need(x.at("piece")==late.at("snapshots").at("before20").at(0).at("piece"),"lit source changed");
         const std::vector<u8>* previous=nullptr;
+        if(slot==0 && published) {
+            need(published->size()==Bytes,"incomplete published colour");
+            previous=published;
+        }
         if(slot==7 && last) {
-            need(n==*last+1 && set.Bytes(Set::Of(x.at("piece")))==history,"wrong temporal history");
+            need(n==*last+1 && history.size()==Bytes &&
+                 (published || set.Bytes(Set::Of(x.at("piece")))==history),"wrong temporal history");
             previous=&history;
             ++historyLinks;
         }
@@ -494,9 +504,10 @@ void Test::Temporal(const json& late){
         c.d.Everything(cb);
     });
     const auto expected=set.Bytes(Set::Of(late.at("snapshots").at("after20").at(0).at("piece")));
-    need(expected.size()==Bytes && !std::memcmp(expected.data(),result.As<u8>(),Bytes),"temporal output differs");
+    need(expected.size()==Bytes && (published || !std::memcmp(expected.data(),result.As<u8>(),Bytes)),"temporal output differs");
     history.assign(result.As<u8>()+Bytes,result.As<u8>()+2*Bytes);
     last=n;
+    return {result.As<u8>(),result.As<u8>()+Bytes};
 }
 } // namespace final_test
 #include "hdr_test.h"

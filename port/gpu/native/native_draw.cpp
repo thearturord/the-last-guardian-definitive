@@ -92,6 +92,7 @@
 #include "native/native_texture_version.h"
 #include "native/native_sync.h"
 #include "native/native_vkb.h"
+#include "native/native_m5_seal.h"
 #include "native/native_vkb_compute.h"
 #include "native/native_vkb_graphics.h"
 #include "native/native_vkb_work_census.h"
@@ -8625,6 +8626,8 @@ u64 PS4_SYSV_ABI FlipFrameFence(Core::GuestHooks::MidContext* c) {
     }
     if (Core::Vkb::On()) {
         VkbGraphicsFence(c->r15, c->r14, false);
+        if (Core::Vkb::Seal::Setting()!=Core::Vkb::Seal::Mode::Off)
+            Core::Vkb::Seal::Begin(c->r15,c->r14);
         return 0;
     }
     const u64 packet = Rd<u64>(c->rbx, 0x47d0);
@@ -8764,6 +8767,8 @@ u64 PS4_SYSV_ABI FlipInterrupt(Core::GuestHooks::MidContext* c) {
     }
     if (Core::Vkb::On()) {
         VkbGraphicsFence(0, 0, true, Core::NativeSync::Source::None);
+        if (Core::Vkb::Seal::Setting()!=Core::Vkb::Seal::Mode::Off)
+            Core::Vkb::Seal::End();
         return 0;
     }
     const u64 packet = Rd<u64>(c->r13, 0x47d0);

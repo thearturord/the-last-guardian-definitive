@@ -61,6 +61,7 @@
 #include "common/path_util.h"
 #include "native/native_debug_server.h"
 #include "native/native_vkb.h"
+#include "native/native_m5_seal.h"
 #include "native/native_vkb_stream.h"
 #include "native/native_vkb_upload.h"
 #include "native/native_vkb_texture_pack.h"
@@ -2923,6 +2924,10 @@ void DeviceBufferWriteCheck() {
 }
 } // namespace
 
+bool Seal::VolumesReady() {
+    std::scoped_lock lock{mutex};
+    return volumes_first_copy.empty();
+}
 void VolumeFirstCopy();
 void ObjectsTick() {
     if (!On() || !device_ready) {
@@ -3764,38 +3769,69 @@ void PeekTexture(u64 view_id, ContentFacts& out) { // (mutex held)
     }
 }
 } // namespace
+namespace {
+// The deletion lock covers both the lookup and registration of the ticket.
+bool BorrowFacts(const DeviceBorrow& b, ContentFacts& now) {
+    const auto& a = b.ask;
+    const auto& expected = b.expected;
+    if (!expected.there || !expected.id || !expected.handle) return false;
+    if (a.view) {
+        if (!b.view || a.size || a.address) return false;
+        const auto v = views.find(a.view);
+        if (v == views.end()) return false;
+        const auto img = images.find(v->second.texture_id);
+        if (img == images.end() || img->second.deleted) return false;
+        const View& view = v->second;
+        if (b.view != view.view &&
+            std::find(view.other.begin(),view.other.end(),b.view)==view.other.end() &&
+            std::none_of(view.formatted.begin(),view.formatted.end(),[&](const auto& x){return x.second == b.view;}))
+            return false;
+        PeekTexture(a.view, now);
+    } else {
+        if (b.view || !a.size || !a.address || a.address > ~u64{} - a.size ||
+            !PeekBuffer(a.address,a.size,now)) return false;
+    }
+    return now.there && now.id == expected.id && now.handle == expected.handle &&
+           now.offset == expected.offset && now.watchable == expected.watchable;
+}
+void AppendBorrow(const DeviceBorrow& b, render::DevicePins::List& pins) {
+    using T = render::DevicePins::Type;
+    if (b.ask.view)
+        pins.push_back({T::View, reinterpret_cast<u64>(static_cast<VkImageView>(b.view))});
+    pins.push_back({b.ask.view ? T::Image : T::Buffer, b.expected.handle});
+}
+} // namespace
 std::shared_ptr<const void> PinDeviceObjects(std::span<const DeviceBorrow> batch) {
     if (!device_ready || batch.empty() || !track_contents.load(std::memory_order_relaxed)) return {};
-    using T = render::DevicePins::Type;
     render::DevicePins::List pins;
     pins.reserve(2 * batch.size());
     std::scoped_lock lock{mutex};
     for (const auto& b : batch) {
-        const auto& a = b.ask;
-        const auto& expected = b.expected;
-        if (!expected.there || !expected.id || !expected.handle) return {};
         ContentFacts now{};
-        if (a.view) {
-            if (!b.view || a.size || a.address) return {};
-            const auto v = views.find(a.view);
-            if (v == views.end()) return {};
-            const auto img = images.find(v->second.texture_id);
-            if (img == images.end() || img->second.deleted) return {};
-            const View& view = v->second;
-            if (b.view != view.view &&
-                std::find(view.other.begin(),view.other.end(),b.view)==view.other.end() &&
-                std::none_of(view.formatted.begin(),view.formatted.end(),[&](const auto& x){return x.second == b.view;}))
-                return {};
-            PeekTexture(a.view, now);
-            pins.push_back({T::View, reinterpret_cast<u64>(static_cast<VkImageView>(b.view))});
-            pins.push_back({T::Image, now.handle});
-        } else {
-            if (b.view || !a.size || !a.address || a.address > ~u64{} - a.size ||
-                !PeekBuffer(a.address,a.size,now)) return {};
-            pins.push_back({T::Buffer,now.handle});
-        }
-        if (!now.there || now.id != expected.id || now.handle != expected.handle || now.offset != expected.offset ||
-            now.stamp != expected.stamp || now.watchable != expected.watchable) return {};
+        if (!BorrowFacts(b,now) || now.stamp != b.expected.stamp) return {};
+        AppendBorrow(b,pins);
+    }
+    return borrowed.Pin(std::move(pins));
+}
+
+std::shared_ptr<const void> TryPinCut(std::span<CutRead> reads) {
+    if (reads.empty()) return {};
+    render::DevicePins::List pins;
+    pins.reserve(2 * reads.size());
+    // The resolver must never wait for an object owner to finish enqueueing.
+    std::unique_lock lock{mutex, std::try_to_lock};
+    for (auto& r : reads) {
+        r.at_cut=0;
+        r.flags=CutRead::Unknown;
+        if (!lock) { r.flags=CutRead::Busy; continue; }
+        if (!device_ready || !track_contents.load(std::memory_order_relaxed) ||
+            !r.binding.expected.there || !r.binding.expected.handle) continue;
+        ContentFacts now{};
+        if (!BorrowFacts(r.binding,now)) { r.flags=CutRead::Rebound; continue; }
+        r.at_cut=now.stamp;
+        if (now.stamp!=r.binding.expected.stamp) { r.flags=CutRead::Changed; continue; }
+        r.flags=CutRead::Matched | (now.watchable ? CutRead::Watched : 0u);
+        AppendBorrow(r.binding,pins);
     }
     return borrowed.Pin(std::move(pins));
 }
@@ -3957,7 +3993,8 @@ bool BufferHasDeviceCopy(u64 address, u64 size) {
 }
 // Full, CPU-authored updates only. Host ownership ends at publication.
 // The inline command makes a second copy, so no host pointer is retained.
-struct M5Upload final : Stream::Job {
+struct M5Upload final : CoordTrace::FrozenTransfer {
+    u64 PayloadBytes() const override { return data.bytes.size(); }
     render::publication::Frozen data;
     Stream::Use dst;
     u64 address,id;
@@ -3976,7 +4013,9 @@ struct M5Upload final : Stream::Job {
     }
     void Run(vk::CommandBuffer cb) override {
         Stream::Hazard(cb,{dst},Stream::Agent::Transfer);
-        cb.updateBuffer(vk::Buffer{reinterpret_cast<VkBuffer>(dst.handle)},0,data.bytes.size(),data.bytes.data());
+        for (u64 at=0; at<data.bytes.size(); at+=65536)
+            cb.updateBuffer(vk::Buffer{reinterpret_cast<VkBuffer>(dst.handle)},at,
+                            std::min<u64>(65536,data.bytes.size()-at),data.bytes.data()+at);
         if (CoordTrace::Inputs::Watching(coord_id))
             CoordTrace::Ev(CoordTrace::UploadInline,coord_id,dst.handle,data.bytes.size(),data.Tag());
     }
@@ -4078,7 +4117,9 @@ static void CpuWritten(u64 address, u64 size, bool freeze) {
     const auto src = reinterpret_cast<u64>(static_cast<VkBuffer>(w.buffer));
     const auto* host = snapshot ? reinterpret_cast<const u8*>(address) :
                        observe ? InPlaceBytes(src,w.offset,size) : nullptr;
-    if (render::publication::Candidate(size) && CoordTrace::Boundaries()) {
+    const bool prefix=render::publication::PrefixSize(size) &&
+        CoordTrace::UploadMode()!=CoordTrace::PacketMode::Off;
+    if ((prefix || render::publication::Candidate(size)) && CoordTrace::Boundaries()) {
         const auto* mapped=InPlaceBytes(src,w.offset,size);
         // SourceWindow resolves the guest address through the backing
         // window. Its host alias need not have the same virtual address.
@@ -4087,7 +4128,7 @@ static void CpuWritten(u64 address, u64 size, bool freeze) {
         if (CoordTrace::Armed())
             CoordTrace::Ev(CoordTrace::UploadCandidate,0,address,t_cpu_write_kind,
                            (u64{gpu}<<2)|(u64{same}<<1)|(target.end==address+size && !offset));
-        if (render::publication::Eligible(size,target.end-address,offset,target.id,gpu,t_cpu_write_kind,same)) {
+        if (render::publication::Eligible(size,target.end-address,offset,target.id,gpu,t_cpu_write_kind,same,prefix)) {
             Stream::Enqueue(std::make_unique<M5Upload>(std::span<const u8>{mapped,size},
                 vk::Buffer{device_buffer},address,target.id,t_cpu_write_kind));
             c_cpu_writes.fetch_add(1,std::memory_order_relaxed);

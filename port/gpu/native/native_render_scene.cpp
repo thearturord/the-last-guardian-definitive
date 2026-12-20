@@ -5391,7 +5391,13 @@ u64 PS4_SYSV_ABI FogApply(GuestHooks::MidContext* c) {
         key = sp + 0x7c0;
     }
     reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u32, u64)>(Global(0x01c8ffd0))(rd + 0x3e8, ctx, 1, key);
+    // The source lighting set changes after this triangle. Sample each
+    // side while it still names the image used by this camera.
+    if (Core::GeometryCapture::FogDraws())
+        Core::GeometryCapture::Late(R<u64>(sp + 0x3c0), "before18a", R<u64>(sp + 0xb8), features, Core::GeometryCapture::Tap::Start, true);
     reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u32, u32)>(Global(DrawVertices))(ctx, 3, 0);
+    if (Core::GeometryCapture::FogDraws())
+        Core::GeometryCapture::Late(R<u64>(sp + 0x3c0), "after18a", R<u64>(e + 0x10), features, Core::GeometryCapture::Tap::Finish, true);
     std::memset(reinterpret_cast<void*>(ctx + 0x980), 0, 0x50);
     W<u64>(sp + 0xb8, R<u64>(e + 0x10));
     s18a_applied.fetch_add(1, std::memory_order_relaxed);
@@ -5405,6 +5411,8 @@ u64 PS4_SYSV_ABI LateDecals(GuestHooks::MidContext* c) {
     const u64 rd = c->r13, sp = c->rsp;
     const u64 view = R<u64>(sp + 0x3c0);
     s18b_frames.fetch_add(1, std::memory_order_relaxed);
+    if (Core::GeometryCapture::FogDraws())
+        Core::GeometryCapture::Late(view, "before18b", R<u64>(sp + 0xb8), 0, Core::GeometryCapture::Tap::Start, true);
     if (R<u8>(sp + 0x9b) != 0) {
         if (R<u64>(rd + 0x8930) != 0) {
             const float bias = R<u32>(Global(ProFrameParity)) != 0 ? R<float>(Global(0x024f1530)) : R<float>(Global(0x024f152c));
@@ -5478,6 +5486,8 @@ u64 PS4_SYSV_ABI LateDecals(GuestHooks::MidContext* c) {
         reinterpret_cast<Call2>(Global(EnvFinish))(R<u64>(rd + 0x3a8), R<u64>(rd + 0x2d8));
         s18b_depth_flag.fetch_add(1, std::memory_order_relaxed);
     }
+    if (Core::GeometryCapture::FogDraws())
+        Core::GeometryCapture::Late(view, "after18b", R<u64>(sp + 0xb8), 0, Core::GeometryCapture::Tap::Finish, true);
     c->rcx = view;
     c->r12 = R<u64>(sp + 0xc0);
     c->r13 = rd;

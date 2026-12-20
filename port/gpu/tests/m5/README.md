@@ -250,3 +250,426 @@ Work::Other job may repeat the preceding dispatch tag on the same thread.
 The report counts these separately as `other_with_shader_tag` for the
 observed broad hazard class. A real dispatch still requires its own
 contract. No resource use is dropped from the observed writer audit.
+
+## Physical upload packets and cross-frame imports
+
+The opt-in candidate runs on one physical queue with both
+`TLG_M5_SCHEDULE=1` and `TLG_M5_BOUNDARIES=1`. Existing game work retains
+its publication and completion protocol. Never disable release-at-submit.
+The transfer modes extend the set of frozen source sizes to include
+6,400, 65,536 and 491,520 bytes. The same full unmap or explicit update,
+generation, backing and writer checks apply. vkCmdUpdateBuffer consumes
+the private bytes in chunks of at most 64 KiB.
+
+| TLG_M5_PACKET | Scope |
+|---|---|
+| unset or 0 | Existing matrix trial with no extra copies or cuts |
+| check | Freeze the additional sources. Count eligible batches. Keep normal cuts. |
+| reject | Same copies. Inject refusal at each eligible cut. |
+| 1 | Finish a verified upload-only batch on the existing timeline. |
+
+A frozen upload is already an unqueued job. It never grants a queued
+draw permission to run. The new decision concerns when to close and
+deliver that physical batch. It cannot reach into the held list. A mixed
+batch, active query, an extra operation on a transfer, another queue or
+an emergency blocks the cut. Native attachments, transitions, imported
+images and CPU callbacks stay on their original path.
+
+Run the exact binary replay and launch rehearsal, then use the aligned
+capture procedure above, starting with check mode. Run the existing
+release, receipt, order and boundary judges before these additional checks.
+From port/gpu, use a fresh output directory for each report.
+
+```sh
+g++ -std=c++20 -Wall -Wextra -Werror -Inative tests/m5/packet.cpp -o /tmp/m5-packets
+/tmp/m5-packets
+python3 -B -m unittest discover -s tests/m5
+python3 -B tests/m5/imports.py "$dir" --manifest "$out/imports.jsonl" --leases "$out/leases.txt"
+/tmp/m5-lifetime < "$out/leases.txt"
+python3 -B tests/m5/transfer.py "$dir" "$mode"
+```
+
+The manifest uses trace-local identities, split byte intervals and
+graphics timeline values. Epochs follow observed flips. For every read
+that still needs external contents it lists the latest overlapping
+declared writers and any gaps. Partial image writes keep prior contents.
+Only a verified full upload can initialize a range in this audit.
+Mapped aliases share an identity. Device-only handles without allocation
+records are opaque to alias analysis. The post-capture graphics completion
+must cover the observed tail. A lease check cannot prove the absence of
+a later undisclosed reader. Leave the live destruction guards in place.
+
+The offline candidate uses only enqueue, resolve, flip, prepare and hold
+events, including publication metadata. No grants, game submit points or
+recording results enter it. Check proposed ends independently against
+all physical members, command payloads, submission and completion. Report
+end decisions separately from queue submissions before the next game cut.
+When timing, use pace.py on four independent launches in 0,1,1,0 order
+and compare_pace.py --transfers. Both arms keep M5 scheduling and the
+matrix snapshots. This comparison includes the additional copies.
+
+The flip-only forecast is retained. The second forecast treats unlocked
+Other work at Resolve as a *possible* fresh prefix. Neither forecast
+authorizes submission. A single unexpected member, missed cut or extra
+cut fails the physical check. In check and reject modes the packet stays
+open, so several threshold hits can describe the same batch.
+
+The default lease export rejects all missing IDs. With --pin-start only,
+an anonymous prefix must be confined to a single submitted value before
+the first flip. Pin every overlapping observed allocation range through
+the final value and give those touches no producer credit. Keep the
+anonymous counts visible. This cannot prove their individual identities.
+The draw test compares a frozen early writer model to the later grant
+records to count draws that could not be issued immediately at Hold.
+
+### Camera history, light mask and scene colour
+
+Run from port/gpu. Use the existing whole-recording store and the shared
+heavy-work lock. The Python piece reader uses Python 3.14+ compression.zstd.
+Keep private inputs, device addresses and dumps outside Git.
+
+```bash
+python3 -B tests/m5/history.py "$root/scene-replay/light11"
+python3 -B tests/m5/carry.py "$root/scene-replay/m4ref1"
+bash tests/m5/carry.sh "$root/scene-replay/m4ref1"
+python3 -B -m unittest discover -s tests/m5
+```
+
+history.py checks bytes sampled from the skinning output and the subsequent
+camera input within each of two bursts. It does not infer a link from equal
+addresses. carry.py checks the previous interval before post and reports
+whether the recording also has the end of S21. Earlier recordings lack S21.
+The GPU control uses the game's tile data and three deferred programs. It
+runs twice on the original seed, then with the previous transparency result
+and finally with the earlier temporal draw. Outside the marked pixels it
+requires exact original output even under the change. These controls don't
+include the game simulation or a second full rendering of the entire frame.
+
+For both arms keep TLG_M5_SCHEDULE=1, TLG_M5_INPUTS=1,
+TLG_M5_BOUNDARIES=1 and TLG_M5_PACKET=check. The last switch observes
+transfer candidates with snapshots and no independent upload cuts. Leave
+record-ahead, general pre-recording and the query lane off. Change only
+TLG_M5_CAMERA_RECORD from 0 to 1. Capture the coordinated trace and a fresh
+GPU completion via capture.py. Keep the existing order, receipt, versions,
+lease and takeover tests. Also run the following, adding --lane only for 1.
+
+```bash
+python3 -B tests/m5/chain.py "$dir" --manifest "$out/roles.jsonl"
+python3 -B tests/m5/compare_pace.py --camera "$a1" "$b1" "$b2" "$a2"
+```
+
+The role check needs capture events 53–56 and a complete standard cave
+sequence. Follow submitted Add order, including when a camera worker
+records earlier. The resolver can prepare graphics bindings on its own.
+A command buffer reaches the GPU only after a normal queue grant. Handle
+identity on device-only storage cannot exclude an unobserved allocation
+alias. The last reader here means the last observed overlapping reader
+before an overwrite, bounded by the recording. Keep the lifetime guards.
+
+The display test repeats the same unsplit native path against captured HDR
+bytes, then divides the connected commands into seven primary buffers on
+one queue. No idle wait is inserted between buffers. The display replay
+starts at recorded post inputs, includes no non-empty overlay and stops
+at conversion. It cannot certify scanout or whole-frame equivalence.
+
+### Draw decisions at Hold
+
+Set TLG_M5_DRAW_GRAPH=1 alongside the standard M5 native trace configuration
+with both lights and the camera taken over. Keep TLG_M5_CAMERA_RECORD=0,
+TLG_M5_PACKET=check, TLG_M5_ALIGN=1, TLG_M5_INPUTS=1 and
+TLG_M5_BOUNDARIES=1. Use the same marker, lifetime and callback checks
+as the camera trial. Do not combine with record-ahead or the query lane.
+
+```bash
+python3 -B tests/m5/admission.py --original "$original"
+python3 -B tests/m5/judge.py "$trace" native --draw-graph
+python3 -B tests/m5/judge.py "$private" native --draw-graph --picture
+```
+
+The first command withholds all grants, submissions and recorded accesses
+until the prediction is complete. It requires the old per-draw grant to
+have the same publication as a mandatory earlier writer. The other two
+commands require event 57 at Hold, that writer and buffer range, and
+zero separate grants for the native draws. Run versions.py with
+--boundaries as well. This second check uses observed accesses and mapped
+aliases. A matching buffer is a positive dependency only. Never infer that
+other buffers are independent. The producer's external publication and the
+entire earlier stream prefix still gate release. The camera timestamps in
+chain.py use that producer's grant when grant_scope is producer.
+
+### Matched display inputs
+
+Run this from the workspace in tlg-dev under the shared lock. Keep the
+dataset, generated programs and results local.
+
+```bash
+bazzite-tools/bin/tlg-heavy --who m5 bash wt/shadow-scene/port/gpu/tests/m5/paired.sh \
+  testdata/scene-replay/m4ref1 wt/shadow-scene/port/out/gpu-shadow/libtlggpu.so
+```
+
+The reference program uses the recorded shader choices, grids, descriptors
+and constants. It recomputes bloom, depth of field, Post 1, three SMAA
+draws, Post 2 and conversion twice, then corrupts the carried colour.
+The second branch uses the built library and the existing display replay.
+Both branches must reproduce the same five recorded HDR attachments.
+Compare within one burst. Keep exposure, history, depth and ancillary
+textures fixed. The first interval has no previous picture in this burst.
+A change between Post 2 and conversion invalidates this comparison.
+This covers every output pixel from the recorded post inputs, excluding
+upstream scene construction, active UI and swapchain presentation.
+
+### Publication groups
+
+Run producer_groups.py TRACE and producer_groups.py TRACE --preserve after
+the admission and receipt checks. The first projects full overwrites.
+The second follows earlier overlapping writers as well. Both reset on
+each flip and keep unmapped histories external. The prediction uses no
+grant, submit or completion. Recorded grants then show how many earlier
+jobs were pending at each draw and how many distinct publications they
+shared. Do not infer independence from distinct handles, declare an image
+initialized, release work or recycle memory based on either projection.
+
+### Extended reference
+
+In the existing isolated cave recorder set TLG_SCENE_CAPTURE_FORWARD to 4
+for both S16 lists and the camera transparency draws, or 5 to also sample
+fog application and late decals. Keep GROUPS, WHOLE, POST and EFFECTS on
+under TLG_SCENE_CAPTURE_, with TLG_DECAL_GEN=0 for the recorded commands.
+Use four bursts of three with a gap of seven, 60 views after loading in the
+supported scene. Keep UI enabled. A single missing dispatch, an intervening
+overlay or an unpaired camera invalidates the combined no-overlay result.
+
+Run each command serially in tlg-dev from the workspace. Use the same
+verified library and dataset for both. Use an unused directory for
+$handoff. The directory holds private colour readbacks for this test.
+
+```bash
+gpu=wt/shadow-scene/port/gpu
+lib=wt/shadow-scene/port/out/gpu-shadow/libtlggpu.so
+set -euo pipefail
+export TLG_FORWARD_COLOUR=1 TLG_FORWARD_LEADING=1
+bazzite-tools/bin/tlg-heavy --who m5 bash "$gpu/tests/m5/scene.sh" "$data" "$lib" "$handoff" >"$upstream_log"
+bazzite-tools/bin/tlg-heavy --who m5 bash "$gpu/tests/m5/paired.sh" "$data" "$lib" --layers "$handoff/scene" >"$display_log"
+```
+
+scene.sh checks the complete dispatch inventory before the eight-program
+lighting projection. The additional facing cull can only vary in the order
+of its live IDs. Report counts separately and require exact arguments,
+multiset and unused bytes. The two forward groups have different depth
+views. Check attachments and stencil whenever a pass hands them back.
+
+paired.sh --layers verifies adjacent history within each burst. S21 uses
+the library plan, with captured shaders, depth reduction and textures.
+Compare the reduced target and the full scene to the capture. Repeat the
+original draws and omit each strip family and the composite separately.
+Carry the resulting full colour into the post reference. The library display
+arm uses the same content at that boundary. Exposure, history at each new
+burst, masks, auxiliary inputs, occupied UI and physical presentation
+remain separate evidence. Two matching stage tests do not establish the
+lifetime or release of the original shared GPU images.
+
+Mode 5 adds the two colour changes between S16 and S20. Check the S16
+output against the fog input, both fog outputs against their captured
+consumers, then the late shadow mask and indexed decals. The constant
+sampler for the fog triangle comes from the actual descriptor push in
+the light11 trace (pipeline 3295, sampler 3291, binding 12). See layers.cpp.
+The two box draws consume the recorded shadow versions. A matching late
+shadow input alone does not establish that the independently published
+version would always produce identical masks.
+
+The scene test uses the published-material reference. At a burst end
+TLG_M5_TAIL_REFERENCE=1 also permits a diagnostic using the same interval's
+camera memory to obtain a later version of the very same material. Require
+an exact reproduction in draw order and retain the original pixel count.
+Never publish the later version in place of the chosen scene version.
+This diagnostic does not date a shader read.
+
+To check the boundary between the two runs, save complete stdout from
+scene.sh and paired.sh --layers separately, without terminal decorations.
+Use set -o pipefail if using tee. Run the following with both logs.
+
+```bash
+python3 -B "$gpu/tests/m5/join.py" "$data" "$lib" "$upstream_log" "$display_log"
+```
+
+The join requires mode 5, all identities and all late boundaries. It
+compares original commands on published inputs with native results.
+Keep the raw branch. The matched branch carries the actual two S16
+colours for independent checks. Fog, decals and temporal use the same
+recorded commands on the resulting colour with separate temporal histories.
+Each burst imports its first history. The reference and native particle
+orders must still agree on the new temporal output. The reference then
+rebuilds every bloom level, depth of field, AA, Post 1, Post 2 and HDR
+twice. The library receives the scene at the exit from transparency and
+must reproduce those outputs, including split submissions. A one-bit fault
+in the expected HDR readback must fail on all four display comparisons.
+join.py reports the raw count beside the result for published inputs.
+Fresh matched references are private to the run. The ordinary launch gate
+clears the alternate inputs. Use the mode without $handoff only for
+separate partial replays.
+These tests share recorded versions across process boundaries. They do
+not drive presentation or prove cross-queue lifetime.
+
+### Producer allocation lifetime
+
+Enable TLG_M5_PRODUCERS=1 for the aligned M5 coordination capture with
+TLG_M5_INPUTS=1, TLG_COORD_DECLARE=1, TLG_M5_DRAW_GRAPH=1 and
+TLG_M5_SCHEDULE=1. Use the normal multi-recorder graphics path. Turn off
+early recording of dispatches. A token that has already been recorded
+cannot take a new ticket. Run the normal replay gate and rehearsal first.
+The following commands analyze an existing capture from this directory.
+
+```sh
+python3 -B judge.py "$folder" native --draw-graph
+python3 -B admission.py "$folder"
+python3 -B producer_groups.py "$folder" --preserve
+python3 -B handoff.py "$folder"
+```
+
+Events 58–61 associate the original declaration index with the request,
+registry ID, paired write stamps, graphics sequence and recording ticket.
+Keep per-job counts separate from unique handles. A matched watchable
+object can have no observed write, an open announcement or a closed
+stamp. None proves complete initialization. A busy deletion lock, a
+different backing or a rewritten version gets no additional retention.
+The normal queue release and original destruction rules remain in force.
+
+A ticket covers matching device inputs in a batch. It cannot cover
+unobserved aliases, CPU overwrites or a later write to still-live memory.
+Verify submission order, callbacks, queries and actual producer reads
+separately. The final completion sample may follow the trace. Never use
+this diagnostic to set producer_authorized or report an FPS gain.
+
+### Which decision actually controls a draw?
+
+Run these on a complete M5 graphics trace with native scheduling and
+`TLG_M5_DRAW_GRAPH=1`. Use the ordinary graphics route for the camera.
+A camera recording token has a different release contract.
+
+```sh
+f=../../../../testdata/gbuffer-own/m5own1
+python3 -B tests/m5/grant_control.py "$f"
+```
+
+The counterfactual restores a grant at the next graphics decision for every
+admitted draw. Check actual ordered releases and callbacks with both policies.
+Then flip one bit of each admission's buffer handle. The queue can still
+produce exactly that order. The binding check must independently reject
+the false handles. An admission count alone cannot show changed timing.
+The projected planner test in routes.cpp also holds pass order fixed and
+moves a read by a single byte into and out of a selected writer's range.
+
+### Read-only inputs of graphics dispatches
+
+Use the producer configuration above and set `TLG_M5_SNAPSHOTS=check` to
+compare private copies with the original frame ring at graphics handoff.
+Mode `reject` damages the private copies and requires the original binding.
+Mode `1` permits exact copies under the normal graphics guard. The original
+ranges stay in the hazard tracker. Pose copies cover the published active
+matrices, even when the descriptor covers a larger reserved range.
+The two additional trace records are 62 (handoff comparison) and 63
+(binding used by the recorder). The offline checker reconstructs expected
+coverage from the original declarations, ring mapping and shader ids.
+
+```sh
+python3 -B tests/m5/snapshots.py "$f" check  # use a snapshot capture and its actual mode
+python3 -B tests/m5/pose_prefix.py "$f"
+```
+
+The prefix report uses later observations to locate the actual pose batch
+in physical queue order. It estimates the interval from the final Hold to
+graphics publication. An earlier job without declared accesses is unknown.
+The report gives no permission to reorder jobs or bypass issue 74.
+
+For the pose prefix, run snapshots.py and handoff.py first on the same
+trace. The projection uses actual order, a retained ticket, closed input
+stamps and a private pose to estimate a contiguous prefix. It stops at
+the first interleaved command or unexplained input. The prefix uses facts
+from the ordinary handoff. No early decision can rely on those future facts.
+The trace emits QueueSubmit after submission. A later event establishes
+neither GPU start time nor time saved. Report split predecessors separately.
+
+## Graphics release at the end of scene publication
+
+The optional `TLG_M5_SEAL` experiment works with `TLG_M5_SCHEDULE=1`,
+both native lights, native camera and the normal parallel recorder. Leave
+`TLG_M5_DRAW_GRAPH`, early recording, the side queue and speculative
+authorization off. This path requires the two typed flip sites enclosing
+one compute kick on the producing thread. It checks the previous graphics
+completion, input closure and the entire ordered list before removing even
+one job. Native pass tags identify the supported shape. They cannot grant
+permission to execute earlier writes. Compute still needs its own publication.
+The later graphics submit acknowledges the timeline and releases the game's
+completion notifications. An absent producer or incompatible list leaves
+the normal pump in charge.
+
+* Unset or `off` keeps the conventional graphics handoff.
+* `check` observes readiness. With `TLG_M5_SNAPSHOTS=check` and the producer
+  trace enabled, it also compares sampled ring contents at both points.
+* `probe` delays entry to the original submit for 35 ms while a trace
+  is armed. Count the returns from real queue submissions before that entry,
+  along with the time when the resolver closed the work. Do not time this arm.
+* `pulse` intentionally refuses every fourth eligible publication to exercise
+  whole-frame fallback and subsequent takeover.
+* `1` sends the eligible list without the diagnostic delay.
+
+The flip events in the coordination trace are 64 (final inputs), 65 (reason
+and work counts), 66 (last physical timeline and marker count), 67 (original
+caller), 68 (acknowledgment), 69 (presentation comparison), 70 (ring sample).
+`TLG_M5_PIXELS=1` needs the live display path, an armed trace and matching
+1 to 1 SDR or packed HDR10 formats. The acquired swapchain image includes the game's own UI.
+The destination is copied before the optional PC overlay. The audit checks
+the entire destination including bars, a one-bit control and the reuse fence.
+It cannot measure what the desktop compositor shows or input-to-photon time.
+
+From port/gpu, use the shared workload lock. Rebuild the library and pass the
+full replay and driver rehearsal before any launch. For an ordinary capture
+`held.cpp` uses the real preflight on the work list, withholding graphics
+grants. It cannot infer query nesting or label addresses from that file.
+Use the separate edge walk and the scope tests too.
+
+```sh
+g++ -std=c++20 -Wall -Wextra -Werror -O2 -Inative tests/m5/frame_seal.cpp -o /tmp/m5-frame-seal
+/tmp/m5-frame-seal
+g++ -std=c++20 -Wall -Wextra -Werror -O2 -Inative tests/m5/held.cpp -o /tmp/m5-held
+/tmp/m5-held < "$trace"
+python3 -B tests/m5/receipts.py "$trace" --mode 1
+python3 -B tests/m5/seal.py "$f" probe --pixels
+python3 -B tests/m5/seal.py "$f" 1 --picture
+```
+
+Use a different directory for each arm. The picture check runs against
+the original display programs on shared input. Use live replacement for the
+pixel check. To compare four uninstrumented pace directories in off, on,
+on, off order, without the diagnostics, use the following command.
+
+```sh
+PYTHONPATH=tests/m5 python3 -B -c 'from pathlib import Path; import seal,sys,json; print(json.dumps(seal.compare([Path(p) for p in sys.argv[1:]]),indent=2))' "$a" "$b" "$c" "$d"
+```
+
+## Short first submission
+
+Use the normal replay gate on the built library, then the native seal profile.
+Keep both spotlight passes, geometry, release, split threshold 512 and two
+recorders fixed. TLG_M5_FIRST_BATCH is off unless set to 16, 32, 64 or 96
+with TLG_M5_SEAL=1. The experimental unit is closed once after preflight.
+TLG_M5_HEAD_TIMING=1 records recent CPU and calibrated GPU intervals. Keep
+that observer off for throughput measurements. The trace and picture cases
+use capture.py, and the timing and throughput cases use pace.py.
+
+From port/gpu, use the saved launch directories as follows.
+
+```sh
+python3 -B tests/m5/first_trace.py "$trace" --weight 32
+python3 -B tests/m5/first_trace.py "$picture" --weight 32 --picture
+python3 -B tests/m5/first_batch.py --weight 0 --timed "$normal_timing"
+python3 -B tests/m5/first_batch.py --weight 32 --timed "$trial_timing"
+python3 -B tests/m5/first_batch.py --weight 32 "$a1" "$b1" "$b2" "$a2"
+```
+
+A and B use identical libraries with the switch off and on respectively.
+The check rejects mixed release authority, missed cuts, stale presentation
+and cross-build comparisons. A job holding resolved bindings is not evidence
+that the buffers can be read before their producers publish them. CPU job
+scopes may contain waits. GPU gaps between stamped commands can include
+presentation and other work. Never use instrumented traces to claim FPS.

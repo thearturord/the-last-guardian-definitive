@@ -277,6 +277,61 @@ Mixed MixedVersions(const dataset::Set& set, const dataset::Frame& f, const View
     out.in_order = out.late != 0 && std::all_of(edge.begin(), edge.end(), [](const auto& e) { return e.second[0] < e.second[1]; });
     return out;
 }
+// A burst has no successor at its last interval, but the same camera
+// recording has a second, later CPU memory sweep. Only offer that one
+// actual material version. Do not extrapolate animated UVs, draw from
+// another burst, change geometry, or use the delta to infer constants.
+Mixed CameraMaterial(const dataset::Set& set, const dataset::Frame& f, const ViewFacts& now,
+                     replay::Mapped& memory, std::span<const float> game, Device& device) {
+    const dataset::Frame* camera=nullptr;
+    for(const auto& p:set.passes){
+        if(!p.line.is_object() || p.line.at("pass")!="gbuffer" || p.Number()!=f.Number())continue;
+        if(camera || p.line.at("burst")!=f.line.at("burst") || !p.line.contains("memory_pass"))return {};
+        camera=&p;
+    }
+    if(!camera || !f.line.contains("memory") || !set.given_up.empty())return {};
+    const auto& g=camera->line;
+    const auto first=dataset::Set::Order(f.line);
+    const auto end=dataset::Set::Order(g,"memory_pass");
+    if(!g.contains("memory_batches") || first+1!=dataset::Set::Order(g,"memory_batches") ||
+       first+2!=end || !set.memory.contains(end) || set.memory.at(end)!=g.at("memory_pass").at("runs").get<std::string>() ||
+       g.at("memory_pass").at("unreadable")!=0)return {};
+    memory.Clear();
+    if(!memory.Put(set.Runs(set.about.at("base").at("runs")),set.pieces).empty())return {};
+    for(u64 i=1;i<=end;i++){
+        if(!set.memory.contains(i) || !memory.Put(set.Runs(set.memory.at(i)),set.pieces).empty())return {};
+    }
+    ViewFacts late=now;
+    u64 changed=0;
+    bool valid=true;
+    const auto fault=memory.Guarded([&]{
+        for(auto& [id,m]:late.materials){
+            if(!m.constants)continue;
+            MaterialFact candidate{};
+            if(!Core::ShadowLive::ReadMaterial(id,candidate) || !candidate.constants ||
+               m.surface_code!=candidate.surface_code || m.surface_sub!=candidate.surface_sub ||
+               m.flags!=candidate.flags || m.word_d0!=candidate.word_d0 ||
+               m.own_word!=candidate.own_word || m.texture!=candidate.texture ||
+               m.columns!=candidate.columns){valid=false;return;}
+            if(m.constants!=candidate.constants)++changed;
+            m.constants=candidate.constants;
+        }
+    });
+    memory.Clear();
+    if(fault || !valid || !changed)return {};
+    auto test=MixedVersions(set,f,now,late,game,device,{},true);
+    if(!test.left && test.in_order){
+        // A one-pixel error outside the shadow depth range cannot be
+        // explained by cutting out more or less of any mesh.
+        std::vector<float> damaged(game.begin(),game.end());
+        damaged.at(0)=-1.f;
+        const auto control=MixedVersions(set,f,now,late,damaged,device);
+        if(!control.left || control.left==~0ull || control.tried!=test.tried)return {};
+        std::printf("frame %llu: same camera sweep %llu, %llu materials changed, damaged depth refused\n",
+            (unsigned long long)f.Number(),(unsigned long long)end,(unsigned long long)changed);
+    }
+    return test;
+}
 /// Meshes made of pieces: their matrices stand in one buffer that is written in place every frame. Does the game's picture have some pieces as they were in frame g? Each piece of
 /// f's that brings the picture nearer takes g's matrix and keeps it. `left` 0: the picture is exactly f with those pieces of g
 struct Pieces { u64 before{~0ull}, left{~0ull}; std::string taken; };
@@ -920,10 +975,12 @@ int main(int argc, char** argv) {
                 const auto next = std::find_if(set.frames.begin(), set.frames.end(), [&](const auto& g) { return g.Number() == f.Number() + 1 && g.line["burst"] == f.line["burst"]; });
                 Mixed m;
                 if (next != set.frames.end()) m = MixedVersions(set, f, v, ReadFrame(set, *next, memory).facts, reference, device);
+                const bool tail=next==set.frames.end() && std::getenv("TLG_M5_TAIL_REFERENCE");
+                if(tail)m=CameraMaterial(set,f,v,memory,reference,device);
                 const bool is = m.left == 0 && m.in_order;
-                g_totals.Check("the picture is the game's, bit for bit, or an exact mix of two versions", is, at + ": " + std::to_string(diff.differing) + " texels differ (largest " + std::to_string(diff.max_abs) + "), " + std::to_string(m.left) + " with the next frame's values in the draws they help");
+                g_totals.Check("the picture is the game's, bit for bit, or an exact mix of two versions", is, at + ": " + std::to_string(diff.differing) + " texels differ (largest " + std::to_string(diff.max_abs) + "), " + (m.left==~0ull ? "no paired later version" : std::to_string(m.left)+" with the recorded later values"));
                 if (is) said.kind = verdicts::Kind::Mix;
-                if (is) ++mixes, std::printf("%s: %llu texels are not the game's: its pass read a material while it was replaced, %llu of its later draws used the next frame's values. With just these drawn so: 0 differ\n", at.c_str(), static_cast<unsigned long long>(diff.differing), static_cast<unsigned long long>(m.late));
+                if (is) ++mixes, std::printf("%s: %llu raw differing texels. Substituting %s values on %llu later draws in game order reproduces every bit.\n", at.c_str(), static_cast<unsigned long long>(diff.differing), tail ? "same-interval camera" : "next-frame", static_cast<unsigned long long>(m.late));
             }
             // Build the published-material oracle from the original object's
             // draw list, in its order. It never uses the live library's image.

@@ -256,7 +256,7 @@ struct Recorder::State {
     std::vector<u64> tapped_whole;       ///< (m) programs
     u64 whole{}, whole_missing{};        ///< (m)
     std::map<u64, u64> came;             ///< (m) every program ever asked for whole -> its dispatches that came by meanwhile, kept or not
-    struct Lit { std::optional<u64> number; bool seen_to_the_end{}; std::map<u64, u64> came; std::shared_ptr<Frame> mask, forward, inputs, late;
+    struct Lit { std::optional<u64> number; bool seen_to_the_end{}; std::map<u64, u64> came; std::shared_ptr<Frame> mask, forward, leading, sorted, late;
         std::map<std::string,std::shared_ptr<Frame>> references;
         std::map<u64,u64> observed;
      };
@@ -560,15 +560,16 @@ void Recorder::ForwardInputs(u64 view,bool second,json reference,Wanted inputs) 
         const std::scoped_lock lock{s_->m};
         if (!s_->in_frame || s_->ending || s_->lit.empty()) return;
         auto& current=s_->lit.back();
-        if (!current.forward || !current.number || current.inputs ||
+        auto& slot=second ? current.sorted : current.leading;
+        if (!current.forward || !current.number ||
             current.forward->line.at("view")!=view || current.forward->line.contains("error")) return;
         const auto& steps=current.forward->line.at("steps");
-        if (steps.size()!=(second ? 4u : 2u) || steps.back()!=(second ? "after760" : "after700")) {
+        if (slot || steps.size()!=(second ? 4u : 2u) || steps.back()!=(second ? "after760" : "after700")) {
             current.forward->line["error"]="S16 inputs at wrong boundary";
             return;
         }
         evidence->line={{"n",*current.number},{"view",view},{"list",second ? "760" : "700"},{"reference",std::move(reference)}};
-        current.inputs=evidence;
+        slot=evidence;
     }
     inputs.forward_inputs=true;
     inputs.all_textures=true;
@@ -988,7 +989,8 @@ void Recorder::State::Close() {
             auto& out=by_frame.back()["s16"];
             out=f.forward->line;
             out["snapshots"]=f.forward->snapshots;
-            if (f.inputs) out[f.inputs->line.at("list")=="700" ? "leading_inputs" : "inputs"]=f.inputs->line;
+            if (f.leading) out["leading_inputs"]=f.leading->line;
+            if (f.sorted) out["inputs"]=f.sorted->line;
             if (out["steps"].size()!=4 || out["snapshots"].size()!=4)
                 out["error"]="incomplete S16 boundaries";
         }

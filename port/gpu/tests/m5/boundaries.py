@@ -15,6 +15,7 @@ COMBINE=0x252f2091
 LIGHTS={0x9c667237,0xd3bcee20,0x63375a84,0xc7bc26c4,0xf3d1253d,0x775d0654}
 UPLOAD=10
 SIZES={448,1920}
+PREFIX_SIZES={6400,65536,491520}
 EARLY=(r.ENQ,r.HOLD,PREPARED_USE,PREPARED,BASE,EXTRA,CONTRACT,SOURCE,FROZEN)
 
 
@@ -85,7 +86,7 @@ def prepared(events):
             sources.add(i)
             continue
         if k==FROZEN:
-            if i not in sources or not a or b not in SIZES:
+            if i not in sources or not a or b not in SIZES|PREFIX_SIZES:
                 raise ValueError('invalid snapshot')
             sources.remove(i)
             yield row
@@ -240,12 +241,16 @@ def verify(raw,maps,observed,programs,values,positions,prepared_source,edges,dec
             if j not in frozen:
                 continue
             pub,handle,size,_=frozen[j]
-            reads[size]+=1
+            if size in SIZES:
+                reads[size]+=1
             if j not in origin or pub>=positions[i] or j not in upload_ids:
                 error(i,'late_snapshot')
                 continue
             if values[j]>values[i]:
                 error(i,'future_upload')
+            if size in PREFIX_SIZES:
+                stats['prefix_pairs']+=1
+                continue
             stats['frozen_pairs']+=1
             stats['recorded_later']+=ends.get(j,0)>positions[i]
             unique[size].add(j)

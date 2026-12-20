@@ -198,6 +198,7 @@ void check(const char* dir,bool samples) {
             hi=std::max(hi,changed);
         }
         const auto fault=memory.Guarded([&]{
+            json roles;
             // m4ref1 holds the persistent view objects but not the final
             // triangle's temporary argument block. Check the three source
             // names and destination size independently of its live hook.
@@ -212,6 +213,19 @@ void check(const char* dir,bool samples) {
                      "S21 absent or duplicate source view");
                 need(R<u64>(rd+0x40a0) && R<u64>(rd+0x838) && R<u64>(rd+0x8e8+0x70*16),
                      "S21 render target or shader missing");
+                if(std::getenv("S21_BINDING_ROLES")) {
+                    const u64 dst=R<u64>(rd+0x3b0);
+                    const auto id=[](u64 v){ need(v!=0,"missing view");return R<u64>(v+0x10); };
+                    need(dst && R<u64>(dst+0x50),"missing depth owner");
+                    // EnvPingPong can change the two RD slots between
+                    // the memory sweep and S20. Keep the paired DSV/SRV
+                    // identities, select the active one by the S20 draw.
+                    roles={{"low_sample",id(low)},{"low_target",id(R<u64>(rd+0x40a0))},
+                           {"zlow_sample",id(smallZ)},{"zlow_target",id(R<u64>(rd+0x40b8))},
+                           {"zlow_attachment",id(R<u64>(rd+0x40c0))}};
+                    for(u64 e:{env,dst})
+                        roles["depth"].push_back({id(R<u64>(e+0x48)),id(R<u64>(R<u64>(e+0x50)+0x48)),id(R<u64>(e+0x30))});
+                }
                 // VariantKeyCore includes both layout and fetch. This triangle
                 // uses the same slot-0 vertex stream as light mask shading.
                 const u64 layout=R<u64>(rd+0x3d68), vertices=R<u64>(rd+0x4018);
@@ -298,6 +312,7 @@ void check(const char* dir,bool samples) {
             }
             json record{{"camera",v},{"frame",f.Number()},{"phases",phases},{"composite",factors(CompositeBlend)},{"full",stream(plan->full)},
                         {"reduced",stream(plan->reduced)},{"ties",{{"full",stream(tied.full)},{"reduced",stream(tied.reduced)}}}};
+            if(!roles.is_null())record["roles"]=roles;
             raw+=*plan==tied;
             batches+=full.size()+low.size();
             draws+=record.at("full").size()+record.at("reduced").size();

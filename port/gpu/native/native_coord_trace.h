@@ -69,6 +69,18 @@ enum Type : u8 {
     UploadInline, ///< device handle, bytes, payload tag at record
     DrawSource,   ///< device handle, guest stream address, packed matrix owner index or 0
     UploadCandidate, ///< guest address, update kind, device flags for diagnosis
+    UploadPacket, ///< last job, physical value, count, bytes (only when sent independently)
+    PriorPose,    ///< slot 88 as resolved in the camera job, Use encoding
+    MaskUse,      ///< native S11 actual bindings, Use encoding, not a second barrier
+    MaskTargets,  ///< S11 recorded, a target, b depth/stencil, c expected scene colour
+    CameraLane,   ///< single camera recording token held for normal release
+    DrawAdmitted, ///< id owns its release after queue predecessors. a: pending dispatch, b: pass, c: shared buffer
+    ProducerRead, ///< a: declaration index, b: guest address or view id, c: original allocation id
+    ProducerVersion, ///< a: index | observation flags << 32, b: original stamp, c: stamp at cut
+    ProducerCut, ///< a: graphics cut, b/c: completed write labels at bind and cut
+    ProducerKeep, ///< a: graphics cut, b: count of retained reads, c: all declared reads
+    SnapshotRead, ///< a: index | slot<<32 | pose<<62 | equal<<63, b: ring address, c: active bytes
+    SnapshotBind, ///< a: index | replaced<<63, b/c: actual descriptor buffer and offset at record
 };
 
 extern std::atomic<bool> g_armed;
