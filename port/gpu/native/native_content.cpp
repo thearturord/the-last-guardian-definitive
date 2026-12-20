@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <xxhash.h>
+#include <cstring>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -16,12 +17,14 @@ using Thunk = void (*)(void*);
 #if defined(TLG_PORT)
 __declspec(noinline) bool RunGuarded(Thunk thunk, void* argument) {
     sigjmp_buf recovery;
+    const auto previous = runtime_fault_recover;
     if (tlg_setjmp(recovery) != 0) {
+        runtime_fault_recover = previous;
         return false;
     }
     runtime_fault_recover = &recovery;
     thunk(argument);
-    runtime_fault_recover = nullptr;
+    runtime_fault_recover = previous;
     return true;
 }
 #elif defined(_WIN32)
@@ -47,6 +50,14 @@ struct HashJob {
     u32* out;
 };
 } // namespace
+
+bool CopyGuarded(const u8* source, void* dest, u64 size) {
+    struct Copy { const u8* source; void* dest; u64 size; } job{source, dest, size};
+    return RunGuarded([](void* p) {
+        const auto& j = *static_cast<Copy*>(p);
+        std::memcpy(j.dest, j.source, j.size);
+    }, &job);
+}
 
 bool HashChunksGuarded(u64 address, u64 count, u64 chunk_bytes, u32* out) {
     HashJob job{address, count, chunk_bytes, out};

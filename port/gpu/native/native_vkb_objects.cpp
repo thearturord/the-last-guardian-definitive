@@ -12,6 +12,7 @@
 #include "scene_replay/upload_versions.h"
 #include "render_core/device_pins.h"
 #include "native/native_content.h"
+#include "frame_passes/initial.h"
 #include "native/native_vkb_indexed.h"
 #include "native/native_gpu_read_trap.h"
 #include "native/native_desc.h"
@@ -325,6 +326,7 @@ const VkbVulkan::Instance* instance = nullptr;
 
 std::atomic<u64> c_images_created{0}, c_images_failed{0}, c_images_unmapped_format{0}, c_images_destroyed{0}, c_image_bytes{0}, c_image_ns{0};
 std::atomic<u64> c_views_created{0}, c_views_failed{0}, c_views_clamped{0}, c_views_no_image{0}, c_views_destroyed{0}, c_views_buffer{0};
+std::atomic<u64> c_initial_issued{}, c_initial_bytes{}, c_initial_unstable{}, c_initial_excluded{};
 std::atomic<u64> c_dev_buffers{0}, c_dev_failed{0}, c_dev_bytes{0}, c_dev_destroyed{0}, c_dev_no_initial{0}, c_dev_replaced{0}, c_find_straddle{0}, c_find_none{0};
 std::map<std::string, u64> refused_pairs; ///< (mutex) our view's type, the type a module wanted
 std::atomic<u64> c_other_views{0}, c_other_view_refused{0}, c_tex_copies{0}, c_tex_copy_no_image{0}, c_tex_copy_mismatch{0};
@@ -1962,6 +1964,33 @@ void BufferCreated(const Object& buffer) {
         }
         const u64 bytes = buffer.bytes;
         Stream::NoteBytes(Stream::Work::UploadInitial, bytes);
+        // Startup uploads may be queued past the first change of the CPU
+        // allocation. Keep the stream position and destination hazard.
+        static const bool freeze = [] { const auto* e = std::getenv("TLG_M4_FREEZE_INITIAL"); return e && *e == '1'; }();
+        if (freeze && GraphicsSubmits() < 2) {
+            const auto* src = w.buffer && !phantom && !GpuReadTrap::On()
+                ? InPlaceBytes(reinterpret_cast<u64>(static_cast<VkBuffer>(w.buffer)), w.offset, bytes) : nullptr;
+            const frame_passes::Initial init{bytes, buffer.usage, buffer.cpu_access, buffer.misc,
+                                             src && src == reinterpret_cast<const u8*>(buffer.address)};
+            auto data = init.capture([src](void* dest, u64 n) { return NativeContent::CopyGuarded(src, dest, n); });
+            static const bool audit = [] { const auto* e = std::getenv("TLG_COORD_LATE_AUDIT"); return e && *e == '1'; }();
+            if (audit)
+                std::fprintf(stderr, "m4-initial address=%llx bytes=%llu offset=%llu usage=%u cpu=%x misc=%x eligible=%d frozen=%d\n",
+                             (unsigned long long)buffer.address, (unsigned long long)bytes, (unsigned long long)w.offset,
+                             unsigned(buffer.usage), unsigned(buffer.cpu_access), unsigned(buffer.misc), init.eligible(), !data.empty());
+            if (!data.empty()) {
+                Stream::DeferDeclared(Stream::Work::UploadInitial,
+                    Stream::DeclareIf({Stream::BufferUse(vk::Buffer{handle}, 0, bytes, true)}),
+                    [data=std::move(data), handle, bytes](vk::CommandBuffer cmd) {
+                        Stream::Hazard(cmd,{Stream::BufferUse(vk::Buffer{handle}, 0, bytes, true)});
+                        cmd.updateBuffer(vk::Buffer{handle}, 0, bytes, data.data());
+                        c_initial_issued.fetch_add(1, std::memory_order_relaxed);
+                        c_initial_bytes.fetch_add(bytes, std::memory_order_relaxed);
+                    });
+                return;
+            }
+            (init.eligible() ? c_initial_unstable : c_initial_excluded).fetch_add(1, std::memory_order_relaxed);
+        }
         Stream::DeferDeclared(Stream::Work::UploadInitial,
                               w.buffer ? Stream::DeclareIf({Stream::BufferUse(w.buffer, w.offset, bytes, false), Stream::BufferUse(vk::Buffer{handle}, 0, bytes, true)})
                                        : Stream::DeclareIf({Stream::BufferUse(vk::Buffer{handle}, 0, bytes, true)}),
@@ -6303,6 +6332,8 @@ nlohmann::json ObjectsReport() {
                           {"a18_no_guest", A18::Report()},
                           {"device_buffers", {{"made", c_dev_buffers.load()}, {"failed", c_dev_failed.load()}, {"mb_live", c_dev_bytes.load() >> 20},
                                               {"destroyed", c_dev_destroyed.load()}, {"replaced_at_same_memory", c_dev_replaced.load()},
+                                              {"initial_frozen", c_initial_issued.load()}, {"initial_bytes", c_initial_bytes.load()},
+                                              {"initial_unstable", c_initial_unstable.load()}, {"initial_excluded", c_initial_excluded.load()},
                                               {"no_initial_data", c_dev_no_initial.load()}, {"cpu_writes_copied", c_cpu_writes.load()},
                                               {"cpu_write_kb", c_cpu_write_bytes.load() >> 10}}},
                           {"other_view_types", {{"made", c_other_views.load()}, {"refused", c_other_view_refused.load()}, {"refused_pairs", refused}}},

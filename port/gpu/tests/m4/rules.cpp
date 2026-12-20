@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "frame_passes/declare.h"
+#include "frame_passes/initial.h"
 #include "frame_passes/shapes.h"
 #include "frame_passes/cascades.h"
 #include "frame_passes/particles.h"
@@ -193,6 +194,19 @@ constexpr bool Cases() {
 }
 static_assert(Cases());
 int main() {
+    {
+        const Initial init{65536,0,0,0,true};
+        unsigned n=0, value=42;
+        auto good=init.capture([&](auto* out,auto size){out[size/4-1]=value; return true;});
+        value=1;
+        if(good.size()!=16384 || good.back()!=42)return 1;
+        if(!init.capture([&](auto* out,auto size){out[size/4-1]=++n; return true;}).empty())return 1;
+        if(!init.capture([](auto*,auto){return false;}).empty())return 1;
+        for(auto bad : {Initial{0,0,0,0,true},Initial{3,0,0,0,true},Initial{65540,0,0,0,true},
+                        Initial{4,3,0,0,true},Initial{4,0,0x20000,0,true},Initial{4,0,0,0x80000,true},
+                        Initial{4,2,0,0,false}})
+            if(bad.eligible())return 1;
+    }
     if(!Cases() || !ParticleCases())return 1;
     const HdrInputs hdr{{320,180,122},{320,180,64},2,3,300,false};
     auto conversion=PlanHdr(hdr);
