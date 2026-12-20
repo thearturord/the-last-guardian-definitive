@@ -916,10 +916,18 @@ void CompareSunDepth(u64 rd,u64 frameView,u64 target,u32 layer,bool cached) {
     {
         const std::scoped_lock lock{s.m};
         const auto it=s.splits.find(frameView);
-        if(it==s.splits.end())return;
+        if(it==s.splits.end()) {
+            if(layer==3)std::fprintf(stderr,"S1-far missing publication view=%llu cache=%d\n",
+                                    (unsigned long long)frameView,int(cached));
+            return;
+        }
         shot=std::move(it->second);
         s.splits.erase(it);
-        if(cached || !target || layer>=4)return;
+        // Cache preference with no cached image is still a full clear
+        // and draw. A real restore never calls this function. Only
+        // evaluate such a miss privately until it has its own proof.
+        shot->report["cache_request"]=cached;
+        if((cached && SunZ()) || !target || layer>=4)return;
         if(!SunZ() && (s.number.load()>=s.cap || s.busy.exchange(true)))return;
         ++s.sunUsed[layer];
         shot->number=++s.number;
