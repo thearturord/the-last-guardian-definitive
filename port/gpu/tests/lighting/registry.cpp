@@ -261,11 +261,72 @@ int main(int argc, char** argv) {
                 (unsigned long long)before,(unsigned long long)released.load(),(unsigned long long)done);
     Check(std::all_of(read.As<u32>(),read.As<u32>()+bytes.size(),[](u32 n){return n==marker;}),"old data survived replacement");
     held.reset();
+    // A CPU write announces a stamp even when the fixture's byte array
+    // has no imported SourceWindow. Seed and verify the actual device
+    // buffer before deleting its entry. Never infer its bytes from the CPU.
+    constexpr u32 groupMarker=0xbafecafe;
     auto final=sample();
+    auto srcGroup=vk::Buffer{reinterpret_cast<VkBuffer>(final.expected.handle)};
+    auto checkMarker=[&] {
+        auto* p=read.As<u32>();
+        return std::all_of(p,p+bytes.size(),[](u32 n){return n==groupMarker;});
+    };
+    port.content.d.Run([&](vk::CommandBuffer cb) {
+        headless::Device::Everything(cb);
+        cb.fillBuffer(srcGroup,0,obj.bytes,groupMarker);
+        headless::Device::Everything(cb);
+        cb.copyBuffer(srcGroup,read.Handle(),vk::BufferCopy{0,0,obj.bytes});
+        headless::Device::Everything(cb);
+    });
+    if (!checkMarker()) Library::End("group marker absent before deletion");
+    using Cut = V::CutRead;
+    auto* sample_cut=Find<decltype(V::TryPinCut)>(port.lib,
+        "_ZN4Core3Vkb9TryPinCutESt4spanINS0_7CutReadELm18446744073709551615EE");
+    Cut stale[]={{old},{next},{}};
+    Check(!sample_cut(stale) && stale[0].flags==Cut::Rebound &&
+          stale[1].flags==Cut::Changed && stale[2].flags==Cut::Unknown,
+          "no ticket on replaced, rewritten or missing storage");
+    Cut batch[]={{final},{old},{next},{final}};
+    batch[3].binding.expected.offset=4;
+    auto group=sample_cut(batch);
+    if (!group || !(batch[0].flags & Cut::Matched)) Library::End("no current group binding");
+    Check(batch[1].flags==Cut::Rebound && batch[2].flags==Cut::Changed &&
+          batch[3].flags==Cut::Rebound && batch[0].at_cut==final.expected.stamp,
+          "mixed publication retains only the current range");
     drop(obj.id);
     // Deletion follows earlier recorded work in the stream.
     port.Submit();
     Check(!pin({&final,1}),"deleted entry refused");
+    {
+        auto* keep=Find<decltype(S::KeepForCommand)>(port.lib,
+            "_ZN4Core3Vkb6Stream14KeepForCommandESt10shared_ptrIKvE");
+        auto last=group;
+        std::weak_ptr<const void> shared=last;
+        // Hold the second reader past the deletion delay and a completed
+        // first command. Both must still see the contents of the old buffer.
+        for (auto* reader:{&group,&last}) {
+            for (int n=0;n<6;++n) port.Submit();
+            std::atomic<u64> sent{};
+            defer(S::Work::CopyBuffer,[&,owner=std::move(*reader)](vk::CommandBuffer cb) mutable {
+                keep(std::move(owner));
+                if (shared.expired()) Library::End("lost group before recording");
+                headless::Device::Everything(cb);
+                cb.fillBuffer(read.Handle(),0,obj.bytes,0);
+                headless::Device::Everything(cb);
+                cb.copyBuffer(srcGroup,read.Handle(),vk::BufferCopy{0,0,obj.bytes});
+                headless::Device::Everything(cb);
+                when([&](u64 value){sent.store(value);});
+            });
+            port.Submit();
+            Check(sent.load() && sent.load()<=completed(),"group command completed");
+            Check(checkMarker(),"shared pin survived deletion");
+        }
+        for (int n=0;n<16 && !shared.expired();++n) {
+            defer(S::Work::CopyBuffer,[](vk::CommandBuffer cb){headless::Device::Everything(cb);});
+            port.Submit();
+        }
+        Check(shared.expired(),"group retired after its last command");
+    }
     auto* texture = Find<decltype(V::TextureCreated)>(port.lib,"_ZN4Core3Vkb14TextureCreatedERKNS_12NativeDevice6ObjectE");
     auto* view = Find<decltype(V::ViewCreated)>(port.lib,"_ZN4Core3Vkb11ViewCreatedERKNS_12NativeDevice6ObjectES4_");
     auto* lookup = Find<decltype(V::ViewForCompute)>(port.lib,"_ZN4Core3Vkb14ViewForComputeEmN2vk13ImageViewTypeENS1_13CommandBufferERNS1_9ImageViewEPNS1_5ImageE");

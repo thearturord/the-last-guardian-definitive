@@ -59,6 +59,7 @@
 #include "native/native_vkb_objects.h"
 #include "native/native_coord.h"
 #include "native/native_m5_inputs.h"
+#include "native/native_m5_producers.h"
 #include "native/native_vkb_stream.h"
 #include "native/native_test_delay.h"
 #include "native/native_query_trace.h"
@@ -1160,6 +1161,8 @@ bool Submit(const Decoded& d, Variant& v) {
     // Keep the address of the dispatch's actual constants until its job
     // is enqueued. R7 can already have made a private copy at this point.
     const u8* published_cb=nullptr;
+    const bool observe=CoordTrace::WatchProducers() && CurrentQueue()==GraphicsQueue;
+    if (observe) TrackContents();
     Core::Vkb::DispatchWrites announced; // (exp-shadow-scene S9: until the job below is in the stream)
     const auto bind_window = [&](u32 index, u64 address, u64 size, const Core::Vkb::BufferWindow& w) {
         if (v.info->buffers[index].is_written) {
@@ -1407,13 +1410,25 @@ bool Submit(const Decoded& d, Variant& v) {
             }
         }
     }
+    const size_t image_start=uses.size();
+    std::vector<ContentAsk> observed;
+    if (observe) {
+        observed.resize(image_start+v.images.size()+(indirect_address!=0));
+        for (size_t i=0;i<use_of.size();++i) {
+            if (use_of[i]<image_start && !uses[use_of[i]].write)
+                observed[use_of[i]]={guest_of[i].first,guest_of[i].second};
+        }
+        if (indirect_address) observed.back()={indirect_address,12};
+    }
     // images: our view of the engine view in the slot (its image in the general layout)
     for (u32 i = 0; i < v.images.size(); ++i) {
         const Source& src = v.images[i];
         const u64 object = src.cls == Source::Class::Slot ? ObjectOf(d, v, d.images, i, src) : 0;
         vk::ImageView view{};
         vk::Image image{};
-        if (object == 0 || !Core::Vkb::ViewForCompute(Rd<u64>(object, 0x10), v.image_types[i], cmd, view, &image)) {
+        const u64 view_id=object ? Rd<u64>(object,0x10) : 0;
+        if (observe) observed[image_start+i].view=view_id;
+        if (object == 0 || !Core::Vkb::ViewForCompute(view_id, v.image_types[i], cmd, view, &image)) {
             c_skip_image.fetch_add(1, std::memory_order_relaxed);
             t_dispatch_drop = DispatchDrop::Image;
             return false;
@@ -1564,6 +1579,7 @@ bool Submit(const Decoded& d, Variant& v) {
         declared.assign(uses.begin(), uses.end());
         if (!gds_inits.empty()) {
             declared.push_back(Stream::BufferUse(Stream::GdsBuffer(), 0, VK_WHOLE_SIZE, true));
+            if (observe) observed.emplace_back();
         }
     }
     // The original job keeps its queue, resource dependencies and hazard
@@ -1836,6 +1852,8 @@ bool Submit(const Decoded& d, Variant& v) {
                  : trial.Describe(possible));
     std::vector<Stream::Use> ordinary;
     if (contract) ordinary.assign(uses.begin(),uses.end());
+    std::vector<vk::DescriptorImageInfo> bound_images;
+    if (observe && !declared.empty()) bound_images.assign(image_infos.begin(),image_infos.end());
     auto record=[contract, trial=std::move(trial), tap_before = std::move(tap.before), tap = std::move(tap.copy), aa_jitter, aa_cut, fg_camera = std::move(fg_camera), dump_views = std::move(dump_views), dump_buffers, uses = std::move(uses), gds_inits = std::move(gds_inits), buffer_infos = std::move(buffer_infos), image_infos = std::move(image_infos),
                                            sampler_infos = std::move(sampler_infos), image_types = std::move(image_types), sphere, facing, pipeline = sphere ? v.sphere : facing ? v.facing : v.pipeline, layout = v.pipeline_layout, push,
                                            args_buffer, args_offset, x, y, z, particle, sid = Rd<u64>(shader, 0x10), hash = v.info->pgm_hash,
@@ -1939,6 +1957,10 @@ bool Submit(const Decoded& d, Variant& v) {
     if (contract) {
         Stream::Enqueue(std::make_unique<CoordTrace::Composite<decltype(record)>>(
             std::move(record),static_cast<u32>(v.info->pgm_hash),std::move(ordinary),std::move(possible.items)));
+    } else if (observe && !declared.empty() && observed.size()==declared.size() && !no_dispatch && !no_barrier) {
+        auto job=std::make_unique<CoordTrace::ProducerDispatch<decltype(record)>>(std::move(record));
+        job->Bind(std::move(declared),observed,bound_images,image_start);
+        Stream::Enqueue(std::move(job));
     } else {
         Stream::DeferDeclared(Stream::Work::Dispatch,std::move(declared),std::move(record));
     }

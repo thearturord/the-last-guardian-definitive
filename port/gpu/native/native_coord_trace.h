@@ -75,6 +75,10 @@ enum Type : u8 {
     MaskTargets,  ///< S11 recorded, a target, b depth/stencil, c expected scene colour
     CameraLane,   ///< single camera recording token held for normal release
     DrawAdmitted, ///< id owns its release after queue predecessors. a: pending dispatch, b: pass, c: shared buffer
+    ProducerRead, ///< a: declaration index, b: guest address or view id, c: original allocation id
+    ProducerVersion, ///< a: index | observation flags << 32, b: original stamp, c: stamp at cut
+    ProducerCut, ///< a: graphics cut, b/c: completed write labels at bind and cut
+    ProducerKeep, ///< a: graphics cut, b: count of retained reads, c: all declared reads
 };
 
 extern std::atomic<bool> g_armed;

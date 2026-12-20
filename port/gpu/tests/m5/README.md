@@ -509,3 +509,33 @@ clears the alternate inputs. Use the mode without $handoff only for
 separate partial replays.
 These tests share recorded versions across process boundaries. They do
 not drive presentation or prove cross-queue lifetime.
+
+### Producer allocation lifetime
+
+Enable TLG_M5_PRODUCERS=1 for the aligned M5 coordination capture with
+TLG_M5_INPUTS=1, TLG_COORD_DECLARE=1, TLG_M5_DRAW_GRAPH=1 and
+TLG_M5_SCHEDULE=1. Use the normal multi-recorder graphics path. Turn off
+early recording of dispatches. A token that has already been recorded
+cannot take a new ticket. Run the normal replay gate and rehearsal first.
+The following commands analyze an existing capture from this directory.
+
+```sh
+python3 -B judge.py "$folder" native --draw-graph
+python3 -B admission.py "$folder"
+python3 -B producer_groups.py "$folder" --preserve
+python3 -B handoff.py "$folder"
+```
+
+Events 58–61 associate the original declaration index with the request,
+registry ID, paired write stamps, graphics sequence and recording ticket.
+Keep per-job counts separate from unique handles. A matched watchable
+object can have no observed write, an open announcement or a closed
+stamp. None proves complete initialization. A busy deletion lock, a
+different backing or a rewritten version gets no additional retention.
+The normal queue release and original destruction rules remain in force.
+
+A ticket covers matching device inputs in a batch. It cannot cover
+unobserved aliases, CPU overwrites or a later write to still-live memory.
+Verify submission order, callbacks, queries and actual producer reads
+separately. The final completion sample may follow the trace. Never use
+this diagnostic to set producer_authorized or report an FPS gain.

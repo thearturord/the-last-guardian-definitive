@@ -45,6 +45,7 @@
 #include "native/native_g0_census.h"
 #include "native/native_coord_trace.h"
 #include "native/native_m5_inputs.h"
+#include "native/native_m5_producers.h"
 #include "native/render_core/submission.h"
 #include "native/native_gpu_costs.h"
 #include "render_core/hazards.h"
@@ -3849,6 +3850,40 @@ std::vector<std::unique_ptr<Job>> Scheduled(bool emergency) {
     held.swap(keep);
     return out;
 }
+// One registry transaction for this graphics publication. Carry the
+// resulting ticket through every command that uses any matching object.
+// Only the resolver inspects the held list, before release. Prerecorded
+// tokens are ineligible. A miss does not relax the normal release rules.
+void RetainProducerGroup(u64 seq) {
+    std::vector<CoordTrace::Producer*> jobs;
+    std::vector<CutRead> batch;
+    for (auto& h:held) {
+        auto& j=*h.job;
+        if (h.Ready() || j.queue!=GraphicsQueue || !j.coord_id || j.token ||
+            j.work!=Work::Dispatch || !j.copies_first.empty()) continue;
+        if (auto* p=dynamic_cast<CoordTrace::Producer*>(&j)) {
+            jobs.push_back(p);
+            for (const auto& r:p->reads) batch.push_back({r.binding});
+        }
+    }
+    const auto label=ContentLabel();
+    const auto ticket=TryPinCut(batch);
+    size_t i=0;
+    for (auto* p:jobs) {
+        p->cut=seq;
+        for (const auto& r:p->reads) {
+            const auto& b=batch[i++];
+            const auto& a=b.binding.ask;
+            CoordTrace::Ev(CoordTrace::ProducerRead,p->coord_id,r.index,
+                           a.view ? a.view : a.address,b.binding.expected.id);
+            CoordTrace::Ev(CoordTrace::ProducerVersion,p->coord_id,r.index|(u64{b.flags}<<32),
+                           b.binding.expected.stamp,b.at_cut);
+            if (b.flags & CutRead::Matched) ++p->kept;
+        }
+        if (p->kept) p->ticket=ticket;
+        CoordTrace::Ev(CoordTrace::ProducerCut,p->coord_id,seq,p->label,label);
+    }
+}
 std::vector<std::unique_ptr<Job>> TakeReleased(u32 queue) {
     if (queue > 64) {
         c_submit_no_queue.fetch_add(1, std::memory_order_relaxed); // a cut that is no game submit releases nothing
@@ -3865,6 +3900,8 @@ std::vector<std::unique_ptr<Job>> TakeReleased(u32 queue) {
         graphics_waiting.store(false, std::memory_order_release);
         return {};
     }
+    if (graphics && CoordTrace::WatchProducers() && Recorders()>1 && on_recorder && t_rec==&shared_rec)
+        RetainProducerGroup(snapshot.seq);
     bool emergency=false;
     u64 left = 0;
     for (Held& h : held) {

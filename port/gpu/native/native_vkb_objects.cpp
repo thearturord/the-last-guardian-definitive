@@ -3764,38 +3764,69 @@ void PeekTexture(u64 view_id, ContentFacts& out) { // (mutex held)
     }
 }
 } // namespace
+namespace {
+// The deletion lock covers both the lookup and registration of the ticket.
+bool BorrowFacts(const DeviceBorrow& b, ContentFacts& now) {
+    const auto& a = b.ask;
+    const auto& expected = b.expected;
+    if (!expected.there || !expected.id || !expected.handle) return false;
+    if (a.view) {
+        if (!b.view || a.size || a.address) return false;
+        const auto v = views.find(a.view);
+        if (v == views.end()) return false;
+        const auto img = images.find(v->second.texture_id);
+        if (img == images.end() || img->second.deleted) return false;
+        const View& view = v->second;
+        if (b.view != view.view &&
+            std::find(view.other.begin(),view.other.end(),b.view)==view.other.end() &&
+            std::none_of(view.formatted.begin(),view.formatted.end(),[&](const auto& x){return x.second == b.view;}))
+            return false;
+        PeekTexture(a.view, now);
+    } else {
+        if (b.view || !a.size || !a.address || a.address > ~u64{} - a.size ||
+            !PeekBuffer(a.address,a.size,now)) return false;
+    }
+    return now.there && now.id == expected.id && now.handle == expected.handle &&
+           now.offset == expected.offset && now.watchable == expected.watchable;
+}
+void AppendBorrow(const DeviceBorrow& b, render::DevicePins::List& pins) {
+    using T = render::DevicePins::Type;
+    if (b.ask.view)
+        pins.push_back({T::View, reinterpret_cast<u64>(static_cast<VkImageView>(b.view))});
+    pins.push_back({b.ask.view ? T::Image : T::Buffer, b.expected.handle});
+}
+} // namespace
 std::shared_ptr<const void> PinDeviceObjects(std::span<const DeviceBorrow> batch) {
     if (!device_ready || batch.empty() || !track_contents.load(std::memory_order_relaxed)) return {};
-    using T = render::DevicePins::Type;
     render::DevicePins::List pins;
     pins.reserve(2 * batch.size());
     std::scoped_lock lock{mutex};
     for (const auto& b : batch) {
-        const auto& a = b.ask;
-        const auto& expected = b.expected;
-        if (!expected.there || !expected.id || !expected.handle) return {};
         ContentFacts now{};
-        if (a.view) {
-            if (!b.view || a.size || a.address) return {};
-            const auto v = views.find(a.view);
-            if (v == views.end()) return {};
-            const auto img = images.find(v->second.texture_id);
-            if (img == images.end() || img->second.deleted) return {};
-            const View& view = v->second;
-            if (b.view != view.view &&
-                std::find(view.other.begin(),view.other.end(),b.view)==view.other.end() &&
-                std::none_of(view.formatted.begin(),view.formatted.end(),[&](const auto& x){return x.second == b.view;}))
-                return {};
-            PeekTexture(a.view, now);
-            pins.push_back({T::View, reinterpret_cast<u64>(static_cast<VkImageView>(b.view))});
-            pins.push_back({T::Image, now.handle});
-        } else {
-            if (b.view || !a.size || !a.address || a.address > ~u64{} - a.size ||
-                !PeekBuffer(a.address,a.size,now)) return {};
-            pins.push_back({T::Buffer,now.handle});
-        }
-        if (!now.there || now.id != expected.id || now.handle != expected.handle || now.offset != expected.offset ||
-            now.stamp != expected.stamp || now.watchable != expected.watchable) return {};
+        if (!BorrowFacts(b,now) || now.stamp != b.expected.stamp) return {};
+        AppendBorrow(b,pins);
+    }
+    return borrowed.Pin(std::move(pins));
+}
+
+std::shared_ptr<const void> TryPinCut(std::span<CutRead> reads) {
+    if (reads.empty()) return {};
+    render::DevicePins::List pins;
+    pins.reserve(2 * reads.size());
+    // The resolver must never wait for an object owner to finish enqueueing.
+    std::unique_lock lock{mutex, std::try_to_lock};
+    for (auto& r : reads) {
+        r.at_cut=0;
+        r.flags=CutRead::Unknown;
+        if (!lock) { r.flags=CutRead::Busy; continue; }
+        if (!device_ready || !track_contents.load(std::memory_order_relaxed) ||
+            !r.binding.expected.there || !r.binding.expected.handle) continue;
+        ContentFacts now{};
+        if (!BorrowFacts(r.binding,now)) { r.flags=CutRead::Rebound; continue; }
+        r.at_cut=now.stamp;
+        if (now.stamp!=r.binding.expected.stamp) { r.flags=CutRead::Changed; continue; }
+        r.flags=CutRead::Matched | (now.watchable ? CutRead::Watched : 0u);
+        AppendBorrow(r.binding,pins);
     }
     return borrowed.Pin(std::move(pins));
 }
