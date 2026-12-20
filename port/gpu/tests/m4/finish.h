@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "frame_passes/declare.h"
+#include "frame_passes/temporal.h"
 #include "frame_passes/hdr.h"
 #include "sweep.h"
 #include "selectors.h"
@@ -433,6 +434,8 @@ void Test::Temporal(const json& late){
     const u64 n=late.at("n");
     std::map<u64,json> images;
     for(auto& x:a.at("device").at("textures"))images.emplace(x.at("view"),x);
+    using T=frame_passes::Temporal;
+    std::array<T::Image,10> inputs{};
     constexpr std::array<unsigned,10> slots{2,1,0,9,8,7,6,3,4,5};
     constexpr std::array<unsigned,10> formats{122,130,64,76,97,97,130,122,122,37};
     for(unsigned i=0;i<slots.size();++i){
@@ -441,6 +444,8 @@ void Test::Temporal(const json& late){
         const auto& src=desc.at("images").at(i);
         need(src.at(2)==slot && src.at(6)==false && x.at("format")==formats[slot],"temporal resource role");
         x["as"]=src.at(5);x["written"]=false;x["before"]=x.at("piece");
+        const auto& part=x.at("parts").at(0);
+        inputs[slot]={x.at("texture").get<u64>(),part.at(4).get<unsigned>(),part.at(5).get<unsigned>(),formats[slot]};
         if(slot==0)need(x.at("piece")==late.at("snapshots").at("before20").at(0).at("piece"),"lit source changed");
         const std::vector<u8>* previous=nullptr;
         if(slot==7 && last) {
@@ -460,11 +465,19 @@ void Test::Temporal(const json& late){
         const vk::DescriptorImageInfo data{io.SamplerOf(it->at(1))};
         put(vk::DescriptorType::eSampler,nullptr,&data);
     }
+    // Separate Vulkan outputs are allocated here. The captures supply
+    // input allocations and target views, not the output allocation IDs.
+    const T::Image colourOut{~u64{0},W,H,122}, historyOut{~u64{1},W,H,122};
+    need(T::Roles(colourOut,historyOut,inputs),"temporal plan refused inputs");
+    need(!T::Roles(colourOut,inputs[7],inputs) && !T::Roles(inputs[0],historyOut,inputs),
+         "temporal output alias accepted");
     bind(c.Blank(256));
     c.d.Run([&](vk::CommandBuffer cb){
         std::array<vk::RenderingAttachmentInfo,2> targets;
         for(unsigned i=0;i<2;i++)targets[i]=vk::RenderingAttachmentInfo{.imageView=outputs[i*2].view,.imageLayout=general,
             .loadOp=vk::AttachmentLoadOp::eClear,.storeOp=vk::AttachmentStoreOp::eStore};
+        // A missing second write also produces black on a zeroed allocation.
+        targets[1].clearValue.color=vk::ClearColorValue{std::array{1.f,1.f,1.f,1.f}};
         c.d.Everything(cb);
         cb.beginRendering({.renderArea={{0,0},{W,H}},.layerCount=1,.colorAttachmentCount=2,.pColorAttachments=targets.data()});
         const std::array<float,32> push{W/2.f,H/2.f,W/2.f,-H/2.f};

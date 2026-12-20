@@ -3,6 +3,7 @@
 #include "frame_passes/initial.h"
 #include "frame_passes/shadow_extent.h"
 #include "frame_passes/depth_stage.h"
+#include "frame_passes/temporal.h"
 #include "frame_passes/shapes.h"
 #include "frame_passes/cascades.h"
 #include "frame_passes/particles.h"
@@ -207,6 +208,34 @@ static_assert([] {
            stage.Add(false,false,true,true,true,true) &&
            stage.Add(false,false,true,true,false,false);
 }());
+static_assert([] {
+    Temporal::Request r{{10,20},10,{30,40},0};
+    auto p=Temporal::Plan(r);
+    if(!p || p->colour!=20 || p->history!=40 || p->next!=1)return false;
+    r.current=1; r.lit=20;
+    p=Temporal::Plan(r);
+    if(!p || p->colour!=10 || p->history!=30 || p->next!=0)return false;
+    r.current=2;
+    if(Temporal::Plan(r))return false;
+    r.current=0; r.history[1]=30;
+    if(Temporal::Plan(r))return false;
+    std::array<Temporal::Image,10> inputs;
+    constexpr unsigned formats[]{122,130,64,76,97,97,130,122,122,37};
+    for(unsigned i=0;i<10;++i)inputs[i]={i+1,320,180,formats[i]};
+    Temporal::Image c{42,320,180,122},h{43,320,180,122};
+    if(!Temporal::Roles(c,h,inputs) || Temporal::Roles(c,c,inputs))return false;
+    for(auto& image:inputs) {
+        const auto copy=image;
+        image.storage=43;
+        if(Temporal::Roles(c,h,inputs))return false;
+        image=copy; ++image.format;
+        if(Temporal::Roles(c,h,inputs))return false;
+        image=copy;
+    }
+    inputs[7].height=181;
+    return !Temporal::Roles(c,h,inputs);
+}());
+
 int main() {
     {
         using namespace shadow_extent;

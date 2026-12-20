@@ -185,8 +185,9 @@
 //
 // S20 (L7957-8195). View + 0x780: targets = the lighting set with the current env + 0x48, blend + 0x3ca8, depth-stencil default, rasterizer + 0x3c40,
 // ctx + 0xb10 .. = (0, 0, E[8] -> + 0x90 -> + 0x48, scene textures settings + 0x140 / + 0x148), the forward pass of view + 0x778 (mode 0). The Pro LOD bias.
-// Temporal resolve when (no debug flag and env features 0x88) or settings + 0x268 > 0: output O = E[1] (E[2] when E[1] is the lighting set), depth-stencil
-// + 0x3bf8, blend + 0x3ca8, rasterizer + 0x3c18, topology 5, targets (O + 0x50, the history V9 + 0x14d0 [index ^ 1]) with the previous env + 0x48, 14 inputs
+// S20 field correction: +0x3bf8 supplies raster state at context +0x46c8. SetRasterizer sets depth/stencil at +0x46e0.
+// Temporal resolve when (no debug flag and env features 0x88) or settings + 0x268 > 0: output O = E[1] (E[2] when E[1] is the lighting set), rasterizer
+// + 0x3bf8, blend + 0x3ca8, depth-stencil + 0x3c18, topology 5, targets (O + 0x50, the history V9 + 0x14d0 [index ^ 1]) with the previous env + 0x48, 14 inputs
 // (the lighting set + 0x20 view, previous depth view, E[0] + 0x20, E[8] + 0x90, scene textures, current depth view, history V9 + 0x14c0 [index], E[0] + 0x28 /
 // + 0x30, the motion texture rsp + 0x58, probes + 0x87e8, + 0x4460, E[7] + 0x38 -> + 0x38), the variant cache shader (kind 2: key rsp + 0x520, or rsp + 0x380 with
 // | 0x200 for HDR and & ~0x40 with rsp + 0x7c), 3 vertices, inputs cleared, the history index V9 + 0x1580 flips; else O = the lighting set. O goes to rsp + 0x3b0.
@@ -315,6 +316,7 @@
 #include "native/occlusion_live/own.h"    // (M4: the occlusion stage, TLG_M4_AO)
 #include "native/native_c8_verify.h"  // r3p11: the AO downstream consumer (G's r3g7)
 #include "tlg_settings.h"
+#include "native/post_live/temporal.h"
 
 namespace Core::NativeRenderScene {
 /// Decoupling stage 1: the frame's draw lists that RenderScene CONSUMES (S26 overlay items, S28 UI sprites: each drawn item drops the frame's
@@ -5642,7 +5644,14 @@ u64 PS4_SYSV_ABI TemporalResolve(GuestHooks::MidContext* c) {
         if (c8) {
             Core::NativeZPassGen::C8PostAdapter(0); // (the engine's variant cache)
         }
-        Core::NativeZPassGen::C8PostDraw(R<u64>(rd + 0x2d8), 3, 0, 0x01c6723c, Global(DrawVertices));
+        auto original=[&]{Core::NativeZPassGen::C8PostDraw(R<u64>(rd + 0x2d8), 3, 0, 0x01c6723c, Global(DrawVertices));};
+        if(!c8 && Core::TemporalOwn::Mode()){
+            Core::TemporalOwn::Step step;
+            if(!Core::TemporalOwn::Begin(step,rd,ctx,e,lights,v9,index,inputs)){
+                original();
+                Core::TemporalOwn::Finish(step);
+            }
+        } else original();
         Core::NativeZPassGen::C8PostEnd();
         std::memset(reinterpret_cast<void*>(R<u64>(rd + 0x2d8) + 0x980), 0, 0x70);
         W<u32>(R<u64>(e + 0x48) + 0x1580, R<u32>(R<u64>(e + 0x48) + 0x1580) ^ 1);

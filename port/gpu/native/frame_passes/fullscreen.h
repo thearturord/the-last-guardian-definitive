@@ -35,7 +35,7 @@ struct DrawFacts {
     u64 ps{}, target{}, dsv{};
     u32 width{}, height{};
     u64 depth_state_field{}, factors{}, blend_field{0x3ca8};
-    std::array<u64, 9> inputs{};
+    std::array<u64, 14> inputs{};
     u32 input_count{};
     bool own_constants{};
     struct State {
@@ -45,7 +45,7 @@ struct DrawFacts {
     const State* state{};
 };
 inline bool DescribeDraw(u64 rd, u64 ctx, const DrawFacts& in, CG::DrawDesc& d,
-                         u64 constants=0, std::span<const u8> block={}) {
+                         u64 constants=0, std::span<const u8> block={}, u64 history=0) {
     if (in.input_count > in.inputs.size() || (in.own_constants && (!constants || block.empty()))) return false;
     d.Clear();
     d.kind = 1, d.count = 3, d.first = 0, d.instances = 1;
@@ -70,8 +70,10 @@ inline bool DescribeDraw(u64 rd, u64 ctx, const DrawFacts& in, CG::DrawDesc& d,
     }
     d.rtv_count = in.state ? in.state->targets : 1;
     if (!d.rtv_count || d.rtv_count > 7) return false;
+    if (history && d.rtv_count!=2) return false;
     for (u32 slot=1;slot<d.rtv_count;++slot)
-        if (R<u64>(ctx+0x4488+8*slot)) return false;
+        if (R<u64>(ctx+0x4488+8*slot)!=(slot==1 ? history : 0)) return false;
+    if (history) d.rtv[1]=Ref(history);
     d.rtv[0] = Ref(in.target);
     d.rtv[7] = Ref(R<u64>(ctx + 0x130e0));
     d.dsv = Ref(in.dsv);

@@ -830,3 +830,5 @@ nlohmann::json Report() {
     return out;
 }
 } // namespace Core::PostOwn
+
+#include "native/post_live/temporal.inc"

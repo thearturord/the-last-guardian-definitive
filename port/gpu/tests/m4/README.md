@@ -125,3 +125,19 @@ of the cave. A pair after a clear must start with the correct Hash64 for
 that clear. Exit zero requires visible writes in all four layers. This
 is a capture sanity check. Neither the restored contents nor a native
 directional renderer are validated by it.
+
+## Temporal resolve and combined cave evidence
+
+Use the default-off `TLG_M4_TEMPORAL=check` to compare the colour and history targets at the S20 site. With `fault`, discard one of every 17 attempted plans before committing, retain the original in that case, and compare the candidate against the actual fallback. With `1`, issue the supported native draw. The game still selects the program, publishes prior inputs and flips the history. These modes do not implement TAA or FSR. The original C8 post adapter takes precedence.
+
+The cave writes black history. The comparison saves the untouched reference, seeds the candidate history output white, and restores the reference on finish or abort. Every fifth call is eligible for comparison and every third of those for omission. This exercises both alternating images. Report unchanged scene colour and blind scene controls separately. A white result on a normal draw, a failed omission or a broken adjacent link cannot qualify.
+
+Use `python3 -B tests/m4/temporal_report.py GAME.log` for check, or add `--fault` for the injected mode. Neither is an acceptance test of an execution-only log. The combined report takes five isolated runs with the same tested build. Supply the paired comparison, injected recovery, native execution, same-scene restart and shadow resize, in that order. The latter two use temporal comparison. Use the existing sampled statistics driver with camera, light, skin, transparency, display, late-read and view counters. The native and fault runs require directional recording evidence under private/comparisons.jsonl. Instructions and saved run identifiers are in the workspace document m4-closeout.md.
+
+```sh
+runs=(../../../../testdata/gbuffer-own/suncheckdepth{10,11,12,13,14})
+python3 -B tests/m4/integrated.py "${runs[@]}"
+python3 -B tests/m4/test_integrated.py "${runs[@]}"
+```
+
+The joint intervals cover both spotlights and the solid camera. Other measurements establish activity during the same launch. They do not identify a common final picture, authorize submission, or measure FPS. Counter samples may end with work in flight. Do not silently include the tail.
