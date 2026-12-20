@@ -371,3 +371,49 @@ bytes, then divides the connected commands into seven primary buffers on
 one queue. No idle wait is inserted between buffers. The display replay
 starts at recorded post inputs, includes no non-empty overlay and stops
 at conversion. It cannot certify scanout or whole-frame equivalence.
+
+### Draw decisions at Hold
+
+Set TLG_M5_DRAW_GRAPH=1 alongside the standard M5 native trace configuration
+with both lights and the camera taken over. Keep TLG_M5_CAMERA_RECORD=0,
+TLG_M5_PACKET=check, TLG_M5_ALIGN=1, TLG_M5_INPUTS=1 and
+TLG_M5_BOUNDARIES=1. Use the same marker, lifetime and callback checks
+as the camera trial. Do not combine with record-ahead or the query lane.
+
+```bash
+python3 -B tests/m5/admission.py --original "$original"
+python3 -B tests/m5/judge.py "$trace" native --draw-graph
+python3 -B tests/m5/judge.py "$private" native --draw-graph --picture
+```
+
+The first command withholds all grants, submissions and recorded accesses
+until the prediction is complete. It requires the old per-draw grant to
+have the same publication as a mandatory earlier writer. The other two
+commands require event 57 at Hold, that writer and buffer range, and
+zero separate grants for the native draws. Run versions.py with
+--boundaries as well. This second check uses observed accesses and mapped
+aliases. A matching buffer is a positive dependency only. Never infer that
+other buffers are independent. The producer's external publication and the
+entire earlier stream prefix still gate release. The camera timestamps in
+chain.py use that producer's grant when grant_scope is producer.
+
+### Matched display inputs
+
+Run this from the workspace in tlg-dev under the shared lock. Keep the
+dataset, generated programs and results local.
+
+```bash
+bazzite-tools/bin/tlg-heavy --who m5 bash wt/shadow-scene/port/gpu/tests/m5/paired.sh \
+  testdata/scene-replay/m4ref1 wt/shadow-scene/port/out/gpu-shadow/libtlggpu.so
+```
+
+The reference program uses the recorded shader choices, grids, descriptors
+and constants. It recomputes bloom, depth of field, Post 1, three SMAA
+draws, Post 2 and conversion twice, then corrupts the carried colour.
+The second branch uses the built library and the existing display replay.
+Both branches must reproduce the same five recorded HDR attachments.
+Compare within one burst. Keep exposure, history, depth and ancillary
+textures fixed. The first interval has no previous picture in this burst.
+A change between Post 2 and conversion invalidates this comparison.
+This covers every output pixel from the recorded post inputs, excluding
+upstream scene construction, active UI and swapchain presentation.

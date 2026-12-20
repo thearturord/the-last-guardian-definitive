@@ -266,7 +266,11 @@ const char* MakeDevice(OwnState& s, vk::Format format) {
     return nullptr;
 }
 
-struct OwnJob final : VStream::Job {
+struct OwnJob final : Core::Vkb::CoordTrace::DrawConsumer {
+    void ReadBuffers(VStream::UseSink& sink) const override {
+        for (const auto& x : rest.buffers)
+            if (x.buffer) sink.Add(VStream::BufferUse(x.buffer,x.offset,x.bytes,false));
+    }
     explicit OwnJob(OwnState& of) : s(of) {}
     OwnState& s; ///< the light's
     std::unique_ptr<Planned> plan;
@@ -300,6 +304,7 @@ struct OwnJob final : VStream::Job {
             }
         }
         s.lost_buffers.fetch_add(found.missing, std::memory_order_relaxed), s.host_buffers.fetch_add(found.in_place, std::memory_order_relaxed);
+        resolved = !found.missing && !plan->layer && !control;
         if (Core::Vkb::CoordTrace::Inputs::Watching(coord_id)) {
             Core::Vkb::CoordTrace::Inputs inputs{coord_id};
             inputs.Add(VStream::ImageUse(slot.image, true));

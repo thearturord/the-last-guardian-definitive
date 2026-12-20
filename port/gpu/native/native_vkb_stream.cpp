@@ -3079,7 +3079,9 @@ u64 LabelOf(const Job& job) {
 struct Held {
     std::unique_ptr<Job> job;
     u64 graphics_cut; ///< the graphics submits that released before it was held
-    u64 seq;          ///< the game's submit of its queue that released it (its number, per queue); 0: not yet
+    u64 seq;          ///< external publication only (also covers its callback)
+    bool consumer{};  ///< admitted by the port behind an unpublished same-queue producer
+    bool Ready() const { return consumer || seq!=0; }
 };
 std::deque<Held> held;
 std::array<u32, 65> held_count{};          ///< held entries per queue
@@ -3732,7 +3734,7 @@ std::vector<std::unique_ptr<Job>> Pump() {
         for (Held& h : held) {
             const Job& j = *h.job;
             const u8 q = j.queue;
-            if (!stopped[q] && h.seq != 0) {
+            if (!stopped[q] && h.Ready()) {
                 if (j.mark == MarkWait) {
                     if (!signals_before.contains(LabelOf(j))) {
                         if (held_signals.contains(LabelOf(j))) {
@@ -3801,7 +3803,7 @@ std::vector<std::unique_ptr<Job>> Scheduled(bool emergency) {
     actions.reserve(held.size());
     for (const Held& h : held) {
         const Job& j=*h.job;
-        const auto r=plan.Add(j.queue,Plan::Kind(j.mark),j.mark ? LabelOf(j) : 0,h.seq!=0);
+        const auto r=plan.Add(j.queue,Plan::Kind(j.mark),j.mark ? LabelOf(j) : 0,h.Ready());
         if (r==R::Invalid) {
             ++fallback;
             return Pump();
@@ -3866,7 +3868,10 @@ std::vector<std::unique_ptr<Job>> TakeReleased(u32 queue) {
     bool emergency=false;
     u64 left = 0;
     for (Held& h : held) {
-        if (h.seq != 0) {
+        // An admitted consumer never takes a grant, even if a different
+        // queue pumps the stream first. Any unresolved wait ahead of it
+        // retains the publication sequence that protects the callback.
+        if (h.Ready()) {
             continue;
         }
         if (h.job->queue == queue) {
@@ -3901,6 +3906,52 @@ std::vector<std::unique_ptr<Job>> TakeReleased(u32 queue) {
     }
     graphics_waiting.store(snapshot.oldest_waiting[Core::Vkb::GraphicsQueue] != ~0ull, std::memory_order_release);
     return out;
+}
+std::atomic<u64> draw_admitted{}, draw_external{};
+// Only look at earlier unresolved jobs on this ordered queue. This is
+// a witness for an obligatory edge, not a replacement for other edges.
+// The entire prefix (including unknown writers and signal waits) stays
+// ordered. Thus a draw cannot escape before the external data handoff,
+// even when a different queue wakes the resolver or Pump takes over.
+bool AdmitDraw(const Job& job) {
+    if (!job.native || !CoordTrace::DrawGraph() || ScheduleMode()!=Scheduling::Native) return false;
+    const auto* draw=dynamic_cast<const CoordTrace::DrawConsumer*>(&job);
+    if (draw && draw->resolved && job.queue==GraphicsQueue && job.work==Work::Draw &&
+        !job.mark && !job.token && !job.query && !job.splice && job.copies_first.empty() &&
+        !open_query && !resume_query && !open_lane && !route_active.load() && !route_ready &&
+        !c_released_early.load() && !differences.load() && !fallback.load()) {
+        struct Buffers final : UseSink {
+            std::unordered_map<u64,std::vector<std::pair<u64,u64>>> reads;
+            u64 match{};
+            void Add(const Use& u) override {
+                if (u.image || !u.handle || u.begin>=u.end) return;
+                if (!u.write) { reads[u.handle].emplace_back(u.begin,u.end); return; }
+                if (const auto it=reads.find(u.handle); it!=reads.end())
+                    for (auto [lo,hi]:it->second)
+                        if (lo<u.end && u.begin<hi) { match=u.handle; return; }
+            }
+        } sink;
+        draw->ReadBuffers(sink);
+        struct Writer final : UseSink {
+            Buffers& into;
+            explicit Writer(Buffers& b):into(b) {}
+            void Add(const Use& u) override { if (u.write) into.Add(u); }
+        } writer{sink};
+        for (auto it=held.rbegin();it!=held.rend();++it) {
+            const Job& j=*it->job;
+            if (j.queue!=GraphicsQueue) continue;
+            if (it->graphics_cut!=graphics_cuts || it->seq) break;
+            if (j.mark || j.token || j.work!=Work::Dispatch || !j.copies_first.empty()) continue;
+            sink.match=0;
+            if (j.Publish(writer) && sink.match) {
+                CoordTrace::Ev(CoordTrace::DrawAdmitted,job.coord_id,j.coord_id,job.native,sink.match);
+                ++draw_admitted;
+                return true;
+            }
+        }
+    }
+    ++draw_external;
+    return false;
 }
 /// Holds `job` (work or a mark); true: taken. `emit` sends a job now (the layout changes of a held job, and everything when too much is held).
 template <class Emit>
@@ -3987,7 +4038,8 @@ bool Hold(std::unique_ptr<Job>& job, Emit&& emit) {
     }
     ++held_count[q];
     Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Hold, job->coord_id);
-    held.push_back({std::move(job), graphics_cuts, 0});
+    const bool consumer=AdmitDraw(*job);
+    held.push_back({std::move(job), graphics_cuts, 0, consumer});
     if (held.size() > c_held_most.load(std::memory_order_relaxed)) {
         c_held_most.store(held.size(), std::memory_order_relaxed);
     }
@@ -6584,6 +6636,7 @@ nlohmann::json ReleaseReport() {
                                {"completed",CoordTrace::UploadMode()!=CoordTrace::PacketMode::Off &&
                                             Ready() && timeline ? CompletedValue() : 0}}},
             {"m5", {{"mode", static_cast<u8>(ScheduleMode())}, {"plans",plans.load()}, {"selected",selected.load()},
+                    {"draw_graph",CoordTrace::DrawGraph()}, {"draw_admitted",draw_admitted.load()}, {"draw_external",draw_external.load()},
                     {"compared",compared.load()}, {"differences",differences.load()}, {"fallback",fallback.load()}, {"packets",packets.load()}}},
             {"cross_queue", {{"what", "the game's GPU waits between its queues (a queue's work behind a wait for a held signal stays held)"},
                              {"signals_held", c_signals_held.load()},

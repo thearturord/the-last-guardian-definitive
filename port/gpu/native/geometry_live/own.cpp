@@ -422,7 +422,11 @@ std::vector<VStream::Use> ReadsOf(const Bound& b) {
 }
 
 /// Ours in the game's targets
-struct DrawJob final : VStream::Job {
+struct DrawJob final : Core::Vkb::CoordTrace::DrawConsumer {
+    void ReadBuffers(VStream::UseSink& sink) const override {
+        for (const auto& x : bound.buffers)
+            if (x.buffer) sink.Add(VStream::BufferUse(x.buffer,x.offset,x.bytes,false));
+    }
     std::shared_ptr<Planned> plan;
     Bound bound;
     std::array<ImageBinding, TargetCount> targets;
@@ -437,6 +441,7 @@ struct DrawJob final : VStream::Job {
         prepared = true;
         const auto missing = FindBuffers(*plan, alignment, plan->streams, bound);
         S().lost_buffers += missing;
+        resolved = !missing && plan->ours[0].schedule && plan->ours[1].schedule;
         if (Core::Vkb::CoordTrace::CameraRecord() && missing) no_prerecord = true;
         if (Core::Vkb::CoordTrace::Inputs::Watching(coord_id)) {
             namespace CT = Core::Vkb::CoordTrace;

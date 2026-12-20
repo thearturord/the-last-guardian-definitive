@@ -65,6 +65,7 @@ def audit(raw, maps, completed, lane, manifest=None):
     uses = defaultdict(set)
     pose, masks, lanes = defaultdict(set), {}, set()
     scenes, native, kinds, tags, selected = {}, {}, {}, {}, {}
+    admitted = {}
     stamp, epoch, submit = {}, {}, {}
     times = defaultdict(dict)
     counter, sources, delay, history = Counter(), Counter(), [], Counter()
@@ -89,6 +90,9 @@ def audit(raw, maps, completed, lane, manifest=None):
             tags[i] = c
         elif k==bb.CHOSEN:
             selected[i] = a
+        elif k==receipts.ADMITTED:
+            require(i not in admitted,'duplicate graph admission')
+            admitted[i]=a
         elif k==LANE:
             require(i not in lanes, 'duplicated token')
             lanes.add(i)
@@ -137,10 +141,16 @@ def audit(raw, maps, completed, lane, manifest=None):
         if native.get(i)==2:
             camera = i
             require(i in pose and pose[i] <= u, 'pose absent from camera accesses')
-            check_order(times[i], value, submit)
+            if i in admitted:
+                require(receipts.GRANT not in times[i],'duplicate camera publication')
+                order={**times[i], receipts.GRANT: times[admitted[i]][receipts.GRANT]}
+                counter['camera_graph']+=1
+            else:
+                order=times[i]
+            check_order(order, value, submit)
             counter['camera'] += 1
             counter['isolated'] += i in lanes
-            dt = (times[i][receipts.GRANT]-times[i][r.END])/1e6
+            dt = (order[receipts.GRANT]-times[i][r.END])/1e6
             delay.append(dt)
             counter['recorded_before_grant'] += dt>0
             for key,x,y,w in u:
@@ -226,6 +236,8 @@ def audit(raw, maps, completed, lane, manifest=None):
     require(not pending and counter['masks']==counter['camera']>=40 and
             counter['colour_links']==3*counter['masks'] and sources,'incomplete sample')
     return dict(counts=counter,pose_sources=sources,history=history,end_to_grant_ms=round(statistics.median(delay),4),
+                grant_scope=('producer' if counter['camera_graph']==counter['camera'] else
+                             'mixed' if counter['camera_graph'] else 'draw'),
                 completed=completed,last=last)
 
 

@@ -38,6 +38,21 @@ struct Inputs final : Stream::UseSink {
     u64 count{};
 };
 
+// This contract can only be used behind a real ungranted writer in
+// the same ordered graphics stream. It never certifies external data
+// for speculative execution, or feeds C5's producer_authorized bit.
+struct DrawConsumer : Stream::Job {
+    bool resolved{};
+    virtual void ReadBuffers(Stream::UseSink&) const = 0;
+};
+inline bool DrawGraph() {
+    static const bool on=[] {
+        const auto* v=std::getenv("TLG_M5_DRAW_GRAPH");
+        return v && std::string_view(v)=="1";
+    }();
+    return on;
+}
+
 inline bool CameraRecord() {
     static const bool on=[] {
         const auto* v=std::getenv("TLG_M5_CAMERA_RECORD");

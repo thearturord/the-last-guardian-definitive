@@ -10,7 +10,11 @@ import release_audit as r
  READ_TABLE, DROP_TABLE, DISPLAY, DECISION, RETURN_TABLE) = range(27,40)
 
 
+ADMITTED = 57
+
+
 def audit(events, mode):
+    consumer, kinds, seen_hold = {}, {}, set()
     counts, bad = Counter(), Counter()
     held, enq, grant, releases, timeline, end, packet = [], {}, {}, {}, {}, {}, {}
     deps, decisions, called, required = defaultdict(list), {}, {}, {}
@@ -28,8 +32,17 @@ def audit(events, mode):
     for _,a,b,c,i,k,w,_ in events:
         if k == r.ENQ and i:
             enq[i] = (a>>8 & 255, a>>16 & 255)
+            kinds[i] = a&255
         elif k == r.HOLD and i in enq:
             held.append((i,cut))
+            seen_hold.add(i)
+        elif k==ADMITTED and i:
+            check(mode==2 and i in seen_hold and i not in consumer and
+                  enq.get(i)==(0,0) and kinds.get(i)==0 and b in (1,2) and c,
+                  'consumer_shape')
+            check(a in seen_hold and enq.get(a)==(0,0) and kinds.get(a)==1 and
+                  a not in grant and i!=a, 'consumer_parent')
+            consumer[i]=(a,b)
         elif k == r.REACH and a<=64:
             cut += 1
         elif k == DECISION:
@@ -134,6 +147,17 @@ def audit(events, mode):
                 counts['behind_untagged'] += 1
                 counts['still_unpublished'] += decisions.get(grant.get(previous[q]),cut+1)>created
         pub = grant.get(i)
+        if i in consumer:
+            parent,tag=consumer[i]
+            check(pub is None, 'duplicate_authority')
+            if i in releases:
+                check(native.get(i)==tag and parent in ready and parent in grant and
+                      ready[parent]>created and ready[parent]<=prefix.get(q,-1),
+                      'consumer_without_producer')
+                counts['consumer_'+str(tag)]+=1
+            # This publication is only used to check the callback. Predict
+            # consumer eligibility below solely from the preceding prefix.
+            pub=grant.get(parent)
         if pub is None:
             if i in releases:
                 bad['unpublished'] += 1
@@ -143,7 +167,7 @@ def audit(events, mode):
             continue
         at = decisions.get(pub,-1)
         check(at>created, 'grant_before_hold')
-        when = max(at,prefix.get(q,-1))
+        when = prefix.get(q,-1) if i in consumer else max(at,prefix.get(q,-1))
         if m==r.WAIT:
             check(bool(deps[i]), 'no_signal')
             for producer in deps[i]:

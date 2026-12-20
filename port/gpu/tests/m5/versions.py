@@ -12,7 +12,7 @@ from pathlib import Path
 
 import boundaries as bb
 import release_audit as r
-from receipts import GRANT
+from receipts import GRANT, ADMITTED
 from spans import ALL
 
 CHECKED, PREPARED_USE, PREPARED = 25, 40, 41
@@ -304,6 +304,18 @@ def summarize(raw, maps, reference_only=False, contracts=False, reference=None):
         expected, pending = predict(prepared)
     observed, programs, values, grants, positions = observe(r.EVENT.iter_unpack(raw), maps, contracts)
     actual, external = oracle(observed)
+    consumers={}
+    for _,a,b,c,i,k,_,_ in r.EVENT.iter_unpack(raw):
+        if k==ADMITTED and i in observed.draws:
+            if i in consumers or i in grants or a not in actual[i] or observed.draws[i]!=b:
+                raise ValueError('invalid native predecessor or duplicate authority')
+            if a not in grants or grants[a][0]<=positions[i]:
+                raise ValueError('predecessor outside publication')
+            key=decode(c,0,1,maps)[0]
+            if not any(w and z==key and not rw and rk==z and x<hi and y>lo
+                       for z,x,y,w in observed.uses[a] for rk,lo,hi,rw in observed.uses[i]):
+                raise ValueError('unrelated anchor')
+            consumers[i]=a
     whole, unresolved = all_writers(observed, values)
     errors, metrics = Counter(), Counter()
     groups, writers, follows = defaultdict(Counter), defaultdict(Counter), Counter()
@@ -371,14 +383,17 @@ def summarize(raw, maps, reference_only=False, contracts=False, reference=None):
             group['draws_without_unresolved_read_ranges']+=1
         row=[]
         for j in sorted(parents):
-            if j not in grants or i not in grants:
+            if j not in grants or consumers.get(i,i) not in grants:
                 fail(i,'no_grant')
                 continue
             if name(j)=='unknown':
                 fail(i,'unknown_program')
             writers[tag][name(j)]+=1
             group['pending_at_hold']+=grants[j][0]>positions[i]
-            group['same_grant']+=grants[j][1:]==grants[i][1:]
+            if i in consumers:
+                group['same_parent_publication']+=grants[j][1:]==grants[consumers[i]][1:]
+            else:
+                group['same_grant']+=grants[j][1:]==grants[i][1:]
             group['same_timeline']+=values[j]==values[i]
             group['earlier_timeline']+=values[j]<values[i]
             if values[j]>values[i]:

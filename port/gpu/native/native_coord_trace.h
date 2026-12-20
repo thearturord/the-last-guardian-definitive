@@ -74,6 +74,7 @@ enum Type : u8 {
     MaskUse,      ///< native S11 actual bindings, Use encoding, not a second barrier
     MaskTargets,  ///< S11 recorded, a target, b depth/stencil, c expected scene colour
     CameraLane,   ///< single camera recording token held for normal release
+    DrawAdmitted, ///< id owns its release after queue predecessors. a: pending dispatch, b: pass, c: shared buffer
 };
 
 extern std::atomic<bool> g_armed;
