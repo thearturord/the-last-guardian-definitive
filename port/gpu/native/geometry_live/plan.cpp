@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "geometry_live/plan.h"
-#include "geometry_live/forward_scene.h"
+#include "geometry_live/leading_scene.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -161,6 +161,16 @@ std::string MakePlan(const Facts& f, Mirror& mirror, const Shelf& shelf, u32 wid
                                          x.first_index,x.index_count,x.program,x.raster.cull});
             }
             if (!f.sorted_variants.empty()) {
+                if(f.leading) {
+                    auto first=std::make_shared<std::vector<forward_scene::Section>>();
+                    if(forward_scene::Build(f,scene,forward_scene::Leading(scene,selection),*first)) {
+                        for(auto& d:*first) {
+                            const auto& more=f.surfaces.at(d.material).more;
+                            for(u32 j=0;j<more.size();++j) if(more[j]) d.textures[10+j]=more[j];
+                        }
+                        out.leading_colour=std::move(first);
+                    }
+                }
                 auto sorted=std::make_shared<std::vector<forward_scene::Section>>();
                 if (forward_scene::Build(f,scene,depth,*sorted)) out.sorted_colour=std::move(sorted);
             }

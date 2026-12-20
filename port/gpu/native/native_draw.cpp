@@ -7783,6 +7783,7 @@ u64 PS4_SYSV_ABI RingDiscover(u64 allocator, u64 a1, u64 a2, u64 a3, u64 a4, u64
 }
 
 u64 PS4_SYSV_ABI TagIndexed(u64 ctx, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 ret) {
+    if (leadingDraw && leadingDraw(ctx,a1,a2,a3,ret)) [[unlikely]] return 1ull<<63;
     if (auto* capture=ShadowOwn::serialBindings) [[unlikely]]
         capture->push_back({Rd<u64>(ctx,0x288),Rd<u64>(ctx,0x290),Rd<u64>(ctx,0x310),
                             static_cast<u32>(a1),static_cast<u32>(a2)});

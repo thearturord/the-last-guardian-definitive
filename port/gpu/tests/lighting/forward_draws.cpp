@@ -134,7 +134,9 @@ struct Replay {
     Program Native(u32 index) {
         if(!backend.Has(index)) {
             geometry::live::ProgramCode code;
-            code.sorted_colour=true;
+            code.sorted_colour=!leading;
+            code.leading_colour=leading;
+            code.packed_vertices=leading && !library.at(index).at("attributes").empty();
             code.colour_formats.assign(formats.begin(),formats.begin()+6);
             code.depth_format=formats.back();
             code.depth_clamp=true;
@@ -303,7 +305,7 @@ struct Replay {
             Draw draw{};
             CheckState(state);
             draw.cull=scene?section.cull:state.at("cull").get<u32>();
-            draw.dynamic=scene && !leading && mode!=Mode::BadBlend;
+            draw.dynamic=scene && mode!=Mode::BadBlend;
             json streams=json::array();
             if(scene && !prog.at("attributes").empty()) {
                 require(planned && section.vertex==0x69e47a1d && section.pixel==0xdc052640,"unsupported vertex fetch");
@@ -363,11 +365,11 @@ struct Replay {
                             const u64 addr=stage.at("buffers").at(1).at(2);
                             const auto size=section.blocks.at(12).size();
                             require(addr && !(addr&15) && addr<(1ull<<48) && size==112,"set allocation");
-                            Published data(816);
+                            Published data;
                             const auto& image=late.view28.at({number,section.material});
-                            std::memcpy(data.data()+64*4,image.data(),32);
-                            const std::array<u32,3> setWords{u32(addr),u32(addr>>32)|(16u<<16),u32(size/16)};
-                            std::memcpy(data.data()+200*4,setWords.data(),12);
+                            require(!forward_scene::FlatFields(data,image,addr+1,size) &&
+                                    !forward_scene::FlatFields(data,image,addr,size-16) &&
+                                    forward_scene::FlatFields(data,image,addr,size),"bad allocation accepted");
                             const auto oracle=set.Bytes(Set::Of(b.at(4)));
                             // 12..15 form dead table pointers. Do not retain
                             // host addresses in the private shader input.
@@ -488,8 +490,9 @@ struct Replay {
                 for(int i=0;i<int(list.size());++i) if(i!=omit) {
                     const auto& d=list.at(i);
                     sorted.push_back({{d.program.set,d.program.layout,d.program.pipeline},d.set,d.indices,0,d.count,d.first,d.cull});
+                    if(!d.vertices.empty()) sorted.back().vertex=d.vertices.front();
                 }
-                geometry::live::EncodeSorted(cb,sorted);
+                geometry::live::EncodeSorted(cb,sorted,leading);
                 targets.End(cb);
                 return;
             }

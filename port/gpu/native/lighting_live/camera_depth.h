@@ -24,6 +24,7 @@ bool CameraSource(u64 camera,u64 texture,u64 image);
 bool TryCameraDepth(u64 view,u64 context,u64 destination,u64 source);
 } // namespace Core::LightingOwn
 namespace Core::Vkb {
+bool ClearSunLayer(u64 id,u32 layer,float depth,LightingOwn::DepthCount&);
 bool ClearCamera(u64 viewId,bool depth,LightingOwn::DepthCount&);
 bool CopyCameraDepth(u64 destination,u64 source,LightingOwn::DepthCopy&,LightingOwn::DepthCount&);
 }

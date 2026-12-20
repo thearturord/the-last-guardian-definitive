@@ -22,7 +22,7 @@ struct ProgramCode {
     std::vector<u32> colour_formats; ///< VkFormat
     u32 depth_format{};
     bool depth_clamp{}, depth_clip{true}, negative_one_to_one{}, provoking_first{true};
-    bool sorted_colour{};
+    bool sorted_colour{},leading_colour{},packed_vertices{};
 };
 struct Bindings {
     std::function<std::optional<BufferBinding>(const Key&)> buffer;

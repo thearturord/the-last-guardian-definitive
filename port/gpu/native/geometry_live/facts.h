@@ -59,6 +59,7 @@ struct Facts {
     u64 frame{1};
     Camera camera;
     std::optional<int> list_owner; ///< the view owner's + 0x40: above 1 its batches are not split by surface
+    bool leading{};
     ForwardVariants sorted_variants; ///< sealed when the camera is published
     std::vector<BodyFact> bodies; ///< category 0, in the engine's order; without `object.detailed` only what selection asks for was read
     std::map<u64, ModelFact> models;

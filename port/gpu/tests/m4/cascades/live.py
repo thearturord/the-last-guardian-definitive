@@ -56,9 +56,59 @@ def judge(report):
     return dict(pairs=len(seen), active=sorted(active), visible=sorted(changed),
                 retained=sorted(retained), restored=sorted(restored), invalid=failures)
 
+def compare(report, reference, exercise=False):
+    """Match only identical input fingerprints. Report the rest as uncovered."""
+    checks = judge(report)
+    errors = checks['invalid']
+    counts = report['native_clear']
+    if (not counts['accepted'] or counts['refused'] or
+            bool(counts['discarded']) != exercise or len(counts['layers']) != 4):
+        errors.append("clear coverage")
+    submitted = 0
+    for layer in counts['layers']:
+        if not (layer['recorded'] == layer['submitted'] > 0 and
+                0 < layer['last'] <= counts['completed']):
+            errors.append(layer)
+        submitted += layer['submitted']
+    if submitted != counts['accepted']:
+        errors.append("clear retirement")
+    def key(s):
+        return s["layer"], s["initial"], s["count"], tuple(s["matrix"])
+    refs = {}
+    if judge(reference)['invalid']:
+        errors.append('bad reference')
+    for s in reference['depth_samples']:
+        if s['z'] and not s.get('native_clear'):
+            refs.setdefault(key(s),set()).add(s["depth"]["after"])
+    tested, native = set(),set()
+    unequal = 0
+    for s in report["depth_samples"]:
+        if s["native_clear"] and s["initial"] not in CLEAR:
+            errors.append("cleared preserved layer")
+        if not s['z'] or not s['native_clear']:
+            continue
+        native.add(s['layer'])
+        if len(refs.get(key(s),())) == 1:
+            if s['depth']['after'] in refs[key(s)]:
+                tested.add(s["layer"])
+            else:
+                unequal += 1
+    # A matrix and count alone do not identify a pose. These cross-run
+    # comparisons are supporting evidence only, never a same-frame oracle.
+    checks.update(native=sorted(native), matching_hash=sorted(tested), unmatched_hashes=unequal)
+    if not exercise and len(native)!=4:
+        errors.append('no native clear sample on every layer')
+    return checks
+
 if __name__=='__main__':
     a=argparse.ArgumentParser(description=__doc__)
     a.add_argument('zpassgen',type=Path)
-    result=judge(json.loads(a.parse_args().zpassgen.read_text())['render_scene']['m4_cascade_requests'])
+    a.add_argument('--reference',type=Path)
+    a.add_argument('--exercise',action='store_true')
+    args=a.parse_args()
+    def read(path):
+        return json.loads(path.read_text())['render_scene']['m4_cascade_requests']
+    data=read(args.zpassgen)
+    result=compare(data, read(args.reference),args.exercise) if args.reference else judge(data)
     print(json.dumps(result))
     raise SystemExit(int(bool(result['invalid'] or not result['pairs'] or len(result['visible'])!=4)))

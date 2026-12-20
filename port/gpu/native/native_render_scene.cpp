@@ -601,13 +601,14 @@ void Poll() {
         Record(s,nullptr);
     }
 }
-void Begin(u32 i,u64 target,Start start) {
+void Begin(u32 i,u64 target,Start start,bool nativeClear=false) {
     auto& s=slots[i];
     auto& n=attempts[i][static_cast<unsigned>(start)];
     if(!target || s.pending || s.before || n>=3)return;
     ++n;
     s.dsv=R<u64>(target+0x10);
     s.facts={{"frame",s1_frames.load()},{"layer",i},{"initial",static_cast<unsigned>(start)},{"target",s.dsv}};
+    s.facts["native_clear"]=nativeClear;
     const char* why=nullptr;
     Core::Vkb::Graphics::FlushBatch();
     s.before=O::SnapshotTake(s.dsv,true,Core::Vkb::GraphicsQueue,why);
@@ -645,6 +646,15 @@ struct CascadeCounts {
     std::atomic<u64> agree{},differ{},zero{},one{},restore{},preserve{},select{},zpass{},missing_cache{},missing_view{},empty{};
 };
 std::array<CascadeCounts,4> cascade_counts{};
+std::array<LightingOwn::DepthCount,4> sunClear{};
+std::atomic<u64> sunAccepted{},sunRefused{},sunDiscarded{};
+int SunClearMode() {
+    static const int mode=[] {
+        const auto* v=std::getenv("TLG_M4_SUN_CLEAR");
+        return !v?0:!std::strcmp(v,"1")?1:!std::strcmp(v,"exercise")?2:0;
+    }();
+    return mode;
+}
 std::atomic<u64> cascade_unsupported{},cascade_inactive{};
 std::atomic<u64> cascade_sequence_equal{},cascade_sequence_different{};
 nlohmann::json CascadeReport() {
@@ -654,7 +664,12 @@ nlohmann::json CascadeReport() {
         {"clear_one",s.one.load()},{"restore",s.restore.load()},{"preserve",s.preserve.load()},
         {"selected",s.select.load()},{"z_passes",s.zpass.load()},{"cache_lookup_missing",s.missing_cache.load()},
         {"cache_view_missing",s.missing_view.load()},{"empty_selected",s.empty.load()}});
-    return {{"depth_samples",CascadeProbe::Report()},{"on",WatchCascades()},{"inactive",cascade_inactive.load()},
+    nlohmann::json reports=nlohmann::json::array();
+    for(const auto& counts:sunClear) reports.push_back({{"recorded",counts.recorded.load()},
+        {"submitted",counts.submitted.load()},{"last",counts.last.load()}});
+    return {{"native_clear",{{"accepted",sunAccepted.load()},{"refused",sunRefused.load()},
+        {"discarded",sunDiscarded.load()},{"completed",SunClearMode()?Vkb::Stream::CompletedValue():0},{"layers",reports}}},
+        {"depth_samples",CascadeProbe::Report()},{"on",WatchCascades()},{"inactive",cascade_inactive.load()},
             {"sequence_equal",cascade_sequence_equal.load()},{"sequence_different",cascade_sequence_different.load()},
             {"unsupported",cascade_unsupported.load()},{"slots",std::move(slots)}};
 }
@@ -793,8 +808,35 @@ u64 PS4_SYSV_ABI CascadeShadows(GuestHooks::MidContext* c) {
         }
         u32 cleared = 0;
         const auto depth_target = [&](u32 i) { return R<u64>(rd + 0x41b8 + 8ull * i); };
+        // A preserved layer and a texture restore are external producers.
+        // Never announce either as initialized by a clear.
+        std::optional<frame_passes::Cascades> native;
+        u32 ourClears{};
+        if(SunClearMode() && cascades>=2 && cascades<=4 && one==1.f) {
+            auto facts=request;
+            facts.firstInRange=!(R<float>(view+0x9d0)<0.f);
+            facts.far[0]={draw2,cache2_valid};
+            facts.far[1]={cascade3,cache_mode};
+            for(u32 layer=2;layer<cascades;++layer) {
+                auto& f=facts.far[layer-2];
+                if(f.refresh && f.useCache && R<u64>(view+0xa28+8ull*(layer-2))) f.texture=Cache::Pending;
+            }
+            native=frame_passes::CascadeRequests(facts);
+        }
         const auto clear = [&](u32 i, float depth) {
-            reinterpret_cast<ClearDepthFn>(Global(ClearDepthStencil))(R<u64>(rd + 0x2d8), depth_target(i), 1, 0, depth);
+            bool done=false;
+            if(native && ((*native)[i].start==Start::ClearOne || (*native)[i].start==Start::ClearZero)) {
+                const auto planned=(*native)[i].start==Start::ClearOne?1.f:0.f;
+                const bool discard=SunClearMode()==2 && (s1_frames.load()+i)%5==0;
+                if(discard) ++sunDiscarded;
+                else if(planned==depth && depth_target(i) &&
+                        Vkb::ClearSunLayer(R<u64>(depth_target(i)+0x10),i,planned,sunClear[i])) {
+                    done=true;
+                    ourClears|=1u<<i;
+                    ++sunAccepted;
+                } else ++sunRefused;
+            }
+            if(!done) reinterpret_cast<ClearDepthFn>(Global(ClearDepthStencil))(R<u64>(rd + 0x2d8), depth_target(i), 1, 0, depth);
             cleared |= 1u << i;
             if(watch)seen[i].start=depth==1.f ? Start::ClearOne : depth==0.f ? Start::ClearZero : Start::Inactive;
             if(watch)observed.Add(depth==1.f ? Op::ClearOne : Op::ClearZero,i);
@@ -845,7 +887,7 @@ u64 PS4_SYSV_ABI CascadeShadows(GuestHooks::MidContext* c) {
             }
         }
         if(watch && sample)for(u32 i=0;i<cascades;++i)
-            if(seen[i].start!=Start::RestoreDepth) CascadeProbe::Begin(i,depth_target(i),seen[i].start);
+            if(seen[i].start!=Start::RestoreDepth) CascadeProbe::Begin(i,depth_target(i),seen[i].start,bool(ourClears&(1u<<i)));
         for (u32 i = 0; i < cascades; ++i) {
             bool cached_flag = false;
             if (i == 0) {
@@ -4826,10 +4868,13 @@ u64 PS4_SYSV_ABI ForwardPasses(GuestHooks::MidContext* c) {
         W<u8>(ctx + 0x44d8, 1);
         const bool capture=Core::GeometryCapture::On();
         if (capture) Core::GeometryCapture::ForwardBoundary(rd,view,depth_field==0x30,false);
+        const bool leading=depth_field==0x48 && Core::GeometryOwn::LeadingOn();
+        if(leading) Core::GeometryOwn::BeginLeading(rd,view,env_texture);
         const bool checkColour=depth_field==0x30 && Core::GeometryOwn::ForwardColourOn();
         if (!checkColour || !Core::GeometryOwn::BeginForwardColour(rd,view,env_texture)) {
             reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u64, u32)>(Global(0x01c779a0))(rd, env_texture, view, list, 0);
             if (checkColour) Core::GeometryOwn::EndForwardColour();
+            if(leading) Core::GeometryOwn::EndLeading();
         }
         if (capture) Core::GeometryCapture::ForwardBoundary(rd,view,depth_field==0x30,true);
         s16_forward.fetch_add(1, std::memory_order_relaxed);

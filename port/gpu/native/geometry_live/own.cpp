@@ -20,7 +20,7 @@
 #include "geometry_live/plan.h"
 #include "geometry_live/programs.h"
 #include "geometry_live/reader.h"
-#include "geometry_live/forward_scene.h"
+#include "geometry_live/leading_scene.h"
 #include "geometry_live/forward_gpu.h"
 #include "geometry_live/verdict.h"
 #include "native/native_gpu_costs.h"
@@ -77,7 +77,7 @@ int ForwardMode() {
     return mode;
 }
 thread_local std::shared_ptr<Planned> forwardPlan;
-thread_local std::shared_ptr<std::vector<forward_scene::Section>> colourPlan;
+thread_local std::shared_ptr<std::vector<forward_scene::Section>> colourPlan,leadingPlan;
 thread_local u64 colourCamera{};
 thread_local std::shared_ptr<const u8> colourGeneration;
 struct SortedStats {
@@ -85,6 +85,10 @@ struct SortedStats {
     Meter nativeCpu,gameCpu;
 };
 SortedStats& CS() {static auto* counters=new SortedStats;return *counters;}
+struct LeadingStats : SortedStats {
+    std::atomic<u64> draws{},fallback{},reservations{},materials{},lateMaterials{},signatures{};
+};
+LeadingStats& LS() {static auto* counters=new LeadingStats;return *counters;}
 struct ForwardStats {
     std::atomic<u64> checks{}, wrong{}, controls{}, effect{}, issued{}, recorded{}, completedValue{}, refused{}, failed{}, early{}, late{};
 };
@@ -92,7 +96,7 @@ ForwardStats& FS() { static auto* f=new ForwardStats; return *f; }
 constexpr u32 TargetCount = Colours + 1, DepthTarget = Colours;
 enum class Mode : u8 { Off, Check, Own, Verify };
 constexpr u32 PartTake = 1, PartRead = 2, PartTwice = 4; ///< TLG_GBUFFER_PARTS
-enum Timed : u32 { GameDepth, GameColour, OurDepth, OurColour, OurSorted, GameSorted, TimedCount };
+enum Timed : u32 { GameDepth, GameColour, OurDepth, OurColour, OurSorted, GameSorted, OurLeading, GameLeading, TimedCount };
 
 thread_local u64 exitView{};
 thread_local std::optional<lighting::GeometryExit> publishedExit;
@@ -315,6 +319,9 @@ bool ReadHere(Input& in) {
     in.facts.sorted_variants.clear();
     if (why.empty() && ForwardColourOn() && !Guarded([&]{forward_scene::Publish(in.facts);}))
         in.facts.sorted_variants.clear();
+    in.facts.leading=why.empty() && LeadingOn();
+    if(in.facts.leading && !Guarded([&]{forward_scene::PublishLeading(in.facts);}))
+        in.facts.leading=false;
     s.publish.Add(spent + Since(t));
     if (early && in.twice && why.empty()) { // (tests: the same once more, now that the scene thread is through with the view)
         auto again = std::make_unique<Facts>();
@@ -831,6 +838,13 @@ json Report() {
     static constexpr const char* modes[] = {"off", "check", "own", "verify"};
     auto& z=FS();
     return {{"mode", modes[static_cast<u32>(s.mode.load())]},
+            {"leading_colour",{{"draws",LS().draws.load()},{"fallback",LS().fallback.load()},
+              {"signatures",LS().signatures.load()},{"reservations",LS().reservations.load()},{"materials",LS().materials.load()},{"late_materials",LS().lateMaterials.load()},
+              {"checks",LS().checks.load()},{"wrong",LS().wrong.load()},{"visible",LS().visible.load()},
+              {"issued",LS().issued.load()},{"recorded",LS().recorded.load()},{"last",LS().last.load()},
+              {"game",LS().game.load()},{"refused",LS().refused.load()},{"early",LS().early.load()},{"late",LS().late.load()},
+              {"native_gpu",s.gpu[OurLeading].Total()},{"game_gpu",s.gpu[GameLeading].Total()},
+              {"native_cpu",LS().nativeCpu.Total()},{"game_cpu",LS().gameCpu.Total()}}},
             {"forward_colour",{{"checks",CS().checks.load()},{"wrong",CS().wrong.load()},{"visible",CS().visible.load()},
               {"issued",CS().issued.load()},{"recorded",CS().recorded.load()},{"last",CS().last.load()},
               {"game",CS().game.load()},{"refused",CS().refused.load()},{"early",CS().early.load()},{"late",CS().late.load()},
@@ -1073,6 +1087,7 @@ const lighting::GeometryExit* ExitFor(u64 view) {
 bool Begin(u64 rd, u64 frame_view) {
     forwardPlan.reset();
     colourPlan.reset();
+    leadingPlan.reset();
     colourCamera=0;
     colourGeneration.reset();
     exitView=0;
@@ -1415,6 +1430,7 @@ Counted Draw() {
         forwardPlan=p.forward;
         if (ForwardColourOn() && forwardPlan) {
             colourPlan=p.sorted_colour;
+            leadingPlan=p.leading_colour;
             colourCamera=s.current->frame_view;
             colourGeneration=forwardPlan->generation;
         }

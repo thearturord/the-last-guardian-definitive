@@ -29,6 +29,9 @@ namespace Core::GeometryOwn {
 bool BeginForwardDepth(u64 rd, u64 camera, u64 dsv);
 void EndForwardDepth();
 bool ForwardColourOn();
+bool LeadingOn();
+void BeginLeading(u64 rd,u64 camera,u64 env);
+void EndLeading();
 [[nodiscard]] bool BeginForwardColour(u64 rd,u64 camera,u64 env);
 void EndForwardColour();
 // Render thread only. Bound to a single invocation of Begin and reset at
@@ -39,16 +42,17 @@ void SetFaults(u32 bits);
 void SetParts(u32 bits);
 /// A recompiled material program as the backend made it. (The native files include this header without native/ in their path, so it names nothing of the folder)
 struct Program {
-    enum class Reads : u32 { Constants, Stream, Nothing };
+    enum class Reads : u32 { Constants, Stream, Nothing, Flat, Literal };
     struct Stage {
         u64 hash{};
+        u64 literal{};
         std::vector<u32> spirv;
         std::vector<std::pair<Reads, u32>> buffers; ///< and the engine's slot
         std::vector<u32> image_types;
         std::vector<u32> images, samplers;          ///< slots
     };
     Stage vertex, pixel; ///< pixel without code: depth only
-    bool instanced{};
+    bool instanced{},leading{},vertices{};
     std::vector<u32> colour_formats; ///< VkFormat
     u32 depth_format{};
     bool depth_clamp{}, depth_clip{}, negative_one_to_one{}, provoking_first{};

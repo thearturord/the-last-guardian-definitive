@@ -42,7 +42,7 @@ struct Planned {
     };
     std::vector<Section> sections; ///< validate the residual CPU state path before retiring GPU draws
     std::shared_ptr<const u8> generation;
-    std::shared_ptr<std::vector<forward_scene::Section>> sorted_colour;
+    std::shared_ptr<std::vector<forward_scene::Section>> sorted_colour,leading_colour;
     std::string forward_refusal;
     std::set<Key> streams;                 ///< buffers bound as storage, which the device wants aligned
     std::map<u64, ClusterFact> clusters;   ///< as planned; their rings may step until the pass (reader.h ReadRings)

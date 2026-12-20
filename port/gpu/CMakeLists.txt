@@ -245,7 +245,7 @@ file(GLOB_RECURSE NATIVE_CORE CONFIGURE_DEPENDS native/*.cpp)
 file(GLOB SHADOW_SCENE CONFIGURE_DEPENDS native/render_core/*.cpp native/render_gpu/*.cpp native/scene_replay/*.cpp native/wetness/*.cpp native/shadow_scene/*.cpp native/shadow_live/*.cpp
      native/geometry_scene/*.cpp native/geometry_live/*.cpp native/lighting/*.cpp native/lighting_live/*.cpp native/occlusion_live/*.cpp native/fog_live/*.cpp native/post_live/*.cpp)
 set_source_files_properties(${SHADOW_SCENE} PROPERTIES INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/native COMPILE_OPTIONS -ffp-contract=off)
-set_property(SOURCE native/native_zpass_gen.cpp APPEND PROPERTY INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/native)
+set_property(SOURCE native/native_zpass_gen.cpp native/native_scene_draw.cpp APPEND PROPERTY INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/native)
 find_package(absl REQUIRED) # VKB: native code uses absl::flat_hash_map
 # Windows: a DLL cannot leave the runtime_* symbols for tlg-probe.exe to resolve, so the
 # library is static there and linked into the executable.

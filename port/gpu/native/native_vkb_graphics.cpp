@@ -3935,14 +3935,25 @@ void KeepForGeometry(Variant& v, bool indirect) {
     Program p;
     const auto& k = v.key;
     const bool forward=k.num_color_attachments==6 && Core::GeometryOwn::ForwardColourOn();
-    const char* why = !v.attributes.empty() ? "vertex attributes" : k.num_samples != 1 || k.logic_op_enable || static_cast<u32>(k.polygon_mode) != 0 || static_cast<u32>(k.prim_type) != 4 ? "a raster setup" : nullptr;
+    p.leading=forward && Core::GeometryOwn::LeadingOn() && !k.blend[0].enable;
+    if (p.leading && v.vs.info->pgm_hash==0x69e47a1d && v.attributes.size()==4 && v.fetch.attributes.size()==4) {
+        p.vertices=true;
+        constexpr u32 slots[]{0,1,3,4};
+        for(u32 j=0;j<4;++j) {
+            const auto& a=v.fetch.attributes[j];
+            if(v.attributes[j].cls!=Source::Class::Slot || v.attributes[j].slot!=slots[j] ||
+               a.data_format || a.num_format || a.inst_offset || a.instance_data) return;
+        }
+    }
+    const char* why = !v.attributes.empty() && !p.vertices ? "vertex attributes" : k.num_samples != 1 || k.logic_op_enable || static_cast<u32>(k.polygon_mode) != 0 || static_cast<u32>(k.prim_type) != 4 ? "a raster setup" : nullptr;
     u32 binding = 0;
     for (Stage* st : {&v.ps, &v.vs}) { // (one counter over both, the pixel stage first)
         if (st == &v.ps && !v.has_ps) {
             continue;
         }
         Program::Stage& to = st == &v.vs ? p.vertex : p.pixel;
-        if (st->start_in.unified != binding || st->has_flat) {
+        const bool special=p.leading && st==&v.ps && st->info->pgm_hash==0x33cc8957;
+        if (st->start_in.unified != binding || (st->has_flat && !special)) {
             why = "flat user data or another layout";
         }
         for (u32 i = 0; i < st->buffers.size(); ++i) {
@@ -3950,6 +3961,17 @@ void KeepForGeometry(Variant& v, bool indirect) {
             const auto& b = st->info->buffers[i];
             const bool slot = s.cls == Source::Class::Slot && (s.kind == 3 || s.kind == 1);
             const bool unused = static_cast<u32>(s.cls) == 1 && static_cast<u32>(b.buffer_type) == 6;
+            if (special && !b.is_written && !slot && !unused) {
+                if (b.buffer_type==VkbShader::BufferType::Flatbuf && st->info->flattened_ud_buf.size()==204) {
+                    to.buffers.emplace_back(Program::Reads::Flat,0);
+                    continue;
+                }
+                if(s.cls==Source::Class::ProgramConstant && s.size==12288 && s.address && !to.literal) {
+                    to.literal=s.address;
+                    to.buffers.emplace_back(Program::Reads::Literal,0);
+                    continue;
+                }
+            }
             if (b.is_written || (!slot && !unused)) {
                 why = "a buffer of another kind";
             }
@@ -3975,7 +3997,7 @@ void KeepForGeometry(Variant& v, bool indirect) {
     }
     for (u32 i = 0; i < k.num_color_attachments; ++i) {
         const auto& b=k.blend[i];
-        const bool alpha=forward && i==0;
+        const bool alpha=forward && !p.leading && i==0;
         if (static_cast<u32>(static_cast<VkColorComponentFlags>(k.write_masks[i])) != 15 ||
             bool(b.enable)!=alpha || (alpha && (u32(b.src_color)!=6 || u32(b.dst_color)!=7 ||
                 u32(b.color_op)!=0 || u32(b.src_alpha)!=1 || u32(b.dst_alpha)!=0 || u32(b.alpha_op)!=0))) {

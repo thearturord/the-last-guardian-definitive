@@ -13,37 +13,6 @@ using namespace geometry::live;
 using json=nlohmann::json;
 
 using Plans=std::map<u64,std::vector<Section>>;
-// Keep the first-list experiment private. Select ordinary early-depth
-// sections using the camera order. The sorted plan uses a different set.
-inline Pass Leading(const Scene& scene,const Selection& selection) {
-    Pass result;
-    for(const auto& item:selection.bodies) {
-        const auto& body=*scene.frame.Get<BodyRec>(item.body);
-        if(body.placed.flags&0x101020 || body.placed.instance_group) continue;
-        const auto& model=*scene.frame.Get<ModelRec>(body.placed.mesh);
-        for(u32 j=0;j<model.sections.size();++j) {
-            const auto& part=model.sections[j];
-            if(LayerOf(*scene.frame.Get<SurfaceRec>(part.surface))!=Layer::Early) continue;
-            result.packets.push_back({.instance=item.body,.section=j,.first_index=part.first,.index_count=part.count});
-        }
-    }
-    return result;
-}
-
-inline void PublishLeading(Facts& facts) {
-    for(const auto& b:facts.bodies) {
-        const auto& o=b.object;
-        if(!o.detailed || !o.component || !o.state_low || o.group || !facts.models.contains(o.model)) continue;
-        for(const auto& p:o.sections) {
-            if(!p.material || !facts.surfaces.contains(p.material) ||
-                LayerOf(facts.surfaces.at(p.material).values)!=Layer::Early) continue;
-            const auto key=LeadingKey(facts,b,p.material);
-            if(auto v=Core::GeometryLive::ReadCachedForward(p.material,key))
-                facts.sorted_variants.emplace(std::pair{o.id,p.material},*v);
-        }
-    }
-}
-
 struct LateMaterial {
     u64 constantBuffer{};
     Published bytes;
@@ -122,14 +91,7 @@ inline Plans Make(const dataset::Set& set,bool leading=false,LeadingEvidence* la
         if(memory.Guarded([&]{
             Globals(rd,camera,env,shared);
             if(leading) {
-                // ForwardPrologue at camera mode 0, before the second list.
-                shared.globals[37]=R<u64>(rd+0x4460);
-                shared.globals[38]=R<u64>(R<u64>(env+0x38)+0x38);
-                for(u32 j:{37,38}) shared.sharedBuffers[j]=Core::ShadowLive::View(shared.globals.at(j));
-                const auto t=R<u64>(R<u64>(camera+0x448)+0x240);
-                if(t) shared.textures[21]=R<u64>(R<u64>(R<u64>(t+0x38)+0x48)+0x10);
-                const auto tex=R<u64>(rd+0x87e8);
-                if(tex) shared.textures[36]=R<u64>(tex+0x10);
+                LeadingGlobals(rd,camera,env,shared);
             }
         })) throw std::runtime_error("missing camera globals");
         auto selected=Select(s.frame,facts.camera,0);
@@ -145,6 +107,10 @@ inline Plans Make(const dataset::Set& set,bool leading=false,LeadingEvidence* la
         }
         if(leading) {
             if(late && memory.Guarded([&]{
+                if(!ConfirmLeading(camera,list)) throw std::runtime_error("leading list veto");
+                ++list.front().count;
+                if(ConfirmLeading(camera,list)) throw std::runtime_error("missed wrong leading count");
+                --list.front().count;
                 if(late->programAddress) {
                     const auto data=R<std::array<u8,12288>>(late->programAddress);
                     late->constants.emplace(f.Number(),Published(data.begin(),data.end()));

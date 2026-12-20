@@ -4967,7 +4967,7 @@ static bool ClearColorImpl(u64 view_id, const float* color,LightingOwn::DepthCou
     return true;
 }
 
-static bool ClearDepthStencilImpl(u64 view_id, u32 flags, float depth, u32 stencil,LightingOwn::DepthCount* camera) {
+static bool ClearDepthStencilImpl(u64 view_id, u32 flags, float depth, u32 stencil,LightingOwn::DepthCount* camera, const u32* sunLayer=nullptr) {
     if (!On() || !device_ready || (flags & 3) == 0) {
         return false;
     }
@@ -4998,7 +4998,16 @@ static bool ClearDepthStencilImpl(u64 view_id, u32 flags, float depth, u32 stenc
         return false;
     }
     std::shared_ptr<const void> hold;
-    if (camera && !(hold=PinCameraClear(i->second,v->second))) return false;
+    if (sunLayer) {
+        const auto& img=i->second;
+        if(!camera || !img.image || img.deleted || img.type!=vk::ImageType::e2D || img.samples!=1 ||
+           img.width!=2048 || img.height!=2048 || img.depth!=1 || img.mips!=1 || img.layers!=4 ||
+           img.format!=vk::Format::eD32Sfloat || !v->second.view ||
+           *sunLayer>=4 || range.baseArrayLayer!=*sunLayer || range.layerCount!=1 ||
+           range.baseMipLevel || range.levelCount!=1 || flags!=1) return false;
+        hold=borrowed.Pin({{render::DevicePins::Type::Image,reinterpret_cast<u64>(static_cast<VkImage>(img.image))}});
+        if(!hold) return false;
+    } else if (camera && !(hold=PinCameraClear(i->second,v->second))) return false;
     const vk::Image clear_image = i->second.image;
     lock.unlock();
     EnqueueClear(clear_image,camera,std::move(hold),[image = clear_image, depth, stencil, range](vk::CommandBuffer cmd) {
@@ -5014,6 +5023,11 @@ bool ClearColor(u64 view_id, const float* color) {
 }
 bool ClearDepthStencil(u64 view_id, u32 flags, float depth, u32 stencil) {
     return ClearDepthStencilImpl(view_id,flags,depth,stencil,nullptr);
+}
+bool ClearSunLayer(u64 id,u32 layer,float depth,LightingOwn::DepthCount& count) {
+    if(!SkipEnginePs4() || (depth!=0.f && depth!=1.f)) return false;
+    const QueueScope scope{GraphicsQueue};
+    return ClearDepthStencilImpl(id,1,depth,0,&count,&layer);
 }
 bool ClearCamera(u64 viewId,bool depth,LightingOwn::DepthCount& count) {
     constexpr float zero[4]{};

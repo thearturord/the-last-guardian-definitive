@@ -31,6 +31,8 @@ struct TargetSet;
 }
 
 namespace Core::NativeDraw {
+// Set only for the S16 camera +700 loop, on the render thread.
+inline thread_local bool (*leadingDraw)(u64,u64,u64,u64,u64){};
 
 /// Register groups of the draw state: the group of a register is fixed by its index in the PS4 register file. The registers of a record are stored by group.
 enum RegisterGroup : u32 {

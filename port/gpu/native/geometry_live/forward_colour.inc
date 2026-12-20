@@ -9,6 +9,15 @@ static int SortedMode() {
     }();
     return enabled;
 }
+static int LeadingMode() {
+    static const int enabled=[]{
+        const char* mode=std::getenv("TLG_FORWARD_LEADING");
+        if(!mode || !SortedMode()) return 0;
+        return !std::strcmp(mode,"check") ? 1 : !std::strcmp(mode,"1") ? 2 : 0;
+    }();
+    return enabled;
+}
+bool LeadingOn() {return LeadingMode()!=0;}
 bool ForwardColourOn() {return SortedMode()!=0;}
 namespace {
 constexpr std::array<u32,7> SortedFormats{122,64,122,37,37,83,130};
@@ -28,7 +37,8 @@ struct SortedPrograms {
         }
         ProgramCode code{.vertex=p.vertex.spirv,.pixel=p.pixel.spirv,.colour_formats=p.colour_formats,
             .depth_format=p.depth_format,.depth_clamp=p.depth_clamp,.depth_clip=p.depth_clip,
-            .negative_one_to_one=p.negative_one_to_one,.provoking_first=p.provoking_first,.sorted_colour=true};
+            .negative_one_to_one=p.negative_one_to_one,.provoking_first=p.provoking_first,.sorted_colour=!p.leading,
+            .leading_colour=p.leading,.packed_vertices=p.vertices};
         for(u32 i=0;i<2;++i) {
             auto& stage=i?p.pixel:p.vertex;
             code.buffers[i]=stage.buffers.size();
@@ -48,14 +58,22 @@ void KeepForward(Program&& p) {
        !std::equal(p.colour_formats.begin(),p.colour_formats.end(),SortedFormats.begin()) ||
        p.pixel.spirv.empty() || p.vertex.spirv.empty()) return;
     const ProgramName name{u32(p.vertex.hash),u32(p.pixel.hash)};
-    if(!((name.vertex==0x758fcfb2 && name.pixel==0xb3dcc236) ||
+    if(p.leading) {
+        constexpr ProgramName supported[]{{0x625ce577,0x2116e64a},{0x843807aa,0x324f4b2c},
+            {0x625ce577,0x7d2987bc},{0x625ce577,0xf4d41dd5},{0xfa3a1efa,0xfd5cd50e},
+            {0x8e266383,0x33cc8957},{0x701651dd,0xad35adc8},{0x69e47a1d,0xdc052640}};
+        if(std::ranges::find(supported,name)==std::end(supported) ||
+           p.vertices!=(name.vertex==0x69e47a1d)) return;
+        if(name.pixel==0x33cc8957 && (!p.pixel.literal ||
+           std::ranges::count(p.pixel.buffers,std::pair{Program::Reads::Flat,0u})!=1)) return;
+    } else if(!((name.vertex==0x758fcfb2 && name.pixel==0xb3dcc236) ||
         (name.vertex==0x625ce577 && (name.pixel==0x8e659e11 || name.pixel==0x0c61141f)))) return;
     auto& lib=SortedLibrary();
     std::lock_guard lock(lib.mutex);
     auto [it,added]=lib.source.try_emplace(name,std::move(p));
     if(!added) {
         const auto same=[](const Program::Stage& a,const Program::Stage& b) {
-            return a.hash==b.hash && a.spirv==b.spirv && a.samplers==b.samplers && a.images==b.images &&
+            return a.hash==b.hash && a.literal==b.literal && a.spirv==b.spirv && a.samplers==b.samplers && a.images==b.images &&
                    a.image_types==b.image_types && a.buffers==b.buffers;
         };
         if(!same(it->second.vertex,p.vertex) || !same(it->second.pixel,p.pixel)) lib.ambiguous.insert(name);
@@ -73,7 +91,12 @@ thread_local std::shared_ptr<SortedProof> sortedProof;
 thread_local Clock::time_point colourStart;
 struct ColourJob {
     std::shared_ptr<SortedProof> evidence;
-    bool own{};
+    bool own{},leading{};
+    std::shared_ptr<std::vector<forward_scene::Section>> plan;
+    std::map<u32,u64> flatOffsets;
+    u64 context{};
+    u32 visited{};
+    bool invalid{};
     static constexpr u64 pixels=320*180, size=29*pixels;
     std::array<vk::Image,7> original{},copy{};
     std::array<vk::ImageView,7> view{};
@@ -163,19 +186,22 @@ struct ColourJob {
         Read(cb,0);
         Everything(cb);
     }
-    void Draw(vk::CommandBuffer cb) {
+    void Draw(vk::CommandBuffer cb,u32 index=~0u) {
         std::array<vk::RenderingAttachmentInfo,7> targets;
         for(u32 i=0;i<7;++i) targets[i]=vk::RenderingAttachmentInfo{.imageView=view[i],.imageLayout=vk::ImageLayout::eGeneral,
             .loadOp=vk::AttachmentLoadOp::eLoad,.storeOp=vk::AttachmentStoreOp::eStore};
         const vk::Rect2D area{{0,0},{320,180}};
         cb.beginRendering({.renderArea=area,.layerCount=1,.colorAttachmentCount=6,.pColorAttachments=targets.data(),
             .pDepthAttachment=&targets[6],.pStencilAttachment=&targets[6]});
-        EncodeSorted(cb,draws);
+        if(index==~0u) EncodeSorted(cb,draws);
+        else EncodeSorted(cb,std::span<const SortedDraw>(draws).subspan(index,1),true);
         cb.endRendering();
         Vkb::Graphics::ForgetDrawState();
     }
 };
-thread_local std::shared_ptr<ColourJob> colourCompare;
+thread_local std::shared_ptr<ColourJob> colourCompare,leadingJob;
+thread_local std::shared_ptr<SortedProof> leadingProof;
+thread_local u32 leadingRefused{};
 thread_local std::vector<std::shared_ptr<ColourJob>> pendingColour;
 thread_local u32 colourChecked{},colourWrong{},colourVisible{},colourRefused{};
 void PollColour() {
@@ -188,6 +214,16 @@ void PollColour() {
         const auto* game=ours+ColourJob::size;
         const bool changed=std::memcmp(start,game,ColourJob::size)!=0;
         const bool wrong=std::memcmp(ours,game,ColourJob::size)!=0;
+        if(job->leading) {
+            ++LS().checks;
+            if(wrong) ++LS().wrong;
+            else {
+                ++job->evidence->equal;
+                if(changed) {++LS().visible; ++job->evidence->visible;}
+            }
+            if(wrong) std::fprintf(stderr,"S16 first-list comparison failed\n");
+            return true;
+        }
         ++colourChecked;
         colourWrong+=wrong;
         colourVisible+=changed;
@@ -213,23 +249,27 @@ void PollColour() {
     });
 }
 } // namespace
-static bool TrySorted(u64 rd,u64 camera,u64 env) {
+static bool TrySorted(u64 rd,u64 camera,u64 env,bool leading=false) {
     using NativeGuest::R;
     PollColour();
-    auto plan=std::exchange(colourPlan,{});
+    auto& stats=leading?static_cast<SortedStats&>(LS()):CS();
+    auto& proof=leading?leadingProof:sortedProof;
+    auto& refused=leading?leadingRefused:colourRefused;
+    auto plan=std::exchange(leading?leadingPlan:colourPlan,{});
+    const int setting=leading?LeadingMode():SortedMode();
     const int mode=LightingOwn::GraphMode();
     // G-buffer parts bit 8 holds only this colour list on the original
     // path for an A/B window. The upstream graph stays in the same mode.
     if (!LightingOwn::GraphOn() || mode==0 || mode==1 || Vkb::Aa::On() ||
-        CS().wrong || FS().wrong || FS().failed || (S().parts.load()&8)) return false;
-    if(mode==3) { ++CS().early; return false; }
+        stats.wrong || FS().wrong || FS().failed || (S().parts.load()&(leading?16:8))) return false;
+    if(mode==3) { ++stats.early; return false; }
     if (pendingColour.size()>=2 ||
-        (SortedMode()==1 && colourChecked+pendingColour.size()>=24)) return false;
-    const auto refuse=[](const char* why,u64 slot=0) {
-        ++CS().refused;
-        ++colourRefused;
-        if(colourRefused<12 || colourRefused%60==0)
-            std::fprintf(stderr,"S16 refused %s %llx\n",why,static_cast<unsigned long long>(slot));
+        (setting==1 && stats.checks.load()+pendingColour.size()>=24)) return false;
+    const auto refuse=[&](const char* why,u64 slot=0) {
+        ++stats.refused;
+        ++refused;
+        if(refused<12 || refused%60==0)
+            std::fprintf(stderr,"S16 %s refused %s %llx\n",leading?"leading":"sorted",why,static_cast<unsigned long long>(slot));
         return false;
     };
     if (!plan || plan->empty() || plan->size()>64 || !env || !camera || camera!=colourCamera) return refuse("scene");
@@ -239,28 +279,37 @@ static bool TrySorted(u64 rd,u64 camera,u64 env) {
     // Membership may persist through a tie permutation. Confirm checks
     // the actual order against this frame again on every call.
     const auto run=[](const auto& k) {return std::tuple{std::get<1>(k),std::get<4>(k),std::get<5>(k)};};
-    for(auto at=signature.begin();at!=signature.end();) {
+    // The leading list has equal-distance ties across different programs.
+    // Normalize only this membership key. The actual packets stay ordered
+    // and ConfirmLeading plus LeadingDraw veto every positional mismatch.
+    if(leading) std::sort(signature.begin(),signature.end());
+    else for(auto at=signature.begin();at!=signature.end();) {
         auto end=std::find_if(at,signature.end(),[&](const auto& k){return run(k)!=run(*at);});
         std::sort(at,end);
         at=end;
     }
     if(!colourGeneration) return refuse("generation");
-    if(!sortedProof || sortedProof->generation!=colourGeneration || sortedProof->keys!=signature)
-        sortedProof=std::make_shared<SortedProof>(SortedProof{colourGeneration,std::move(signature)});
-    const bool own=mode==2 && SortedMode()==2 && sortedProof->Ready() && pendingColour.empty();
-    if(mode==2 && SortedMode()==2 && sortedProof->Ready() && !own) return false;
+    if(!proof || proof->generation!=colourGeneration || proof->keys!=signature) {
+        if(leading) ++LS().signatures;
+        proof=std::make_shared<SortedProof>(SortedProof{colourGeneration,std::move(signature)});
+    }
+    const bool own=mode==2 && setting==2 && proof->Ready() && pendingColour.empty();
+    if(mode==2 && setting==2 && proof->Ready() && !own) return false;
     std::array<u64,7> ids{};
     forward_scene::Section shared;
+    u64 context=0;
     bool complete=false;
     if (!Guarded([&]{
-        if (R<u64>(rd+0x8930) || !forward_scene::Confirm(camera,*plan)) return;
+        if (R<u64>(rd+0x8930) || !(leading?forward_scene::ConfirmLeading(camera,*plan):forward_scene::Confirm(camera,*plan))) return;
         const u64 ctx=R<u64>(rd+0x2d8);
         if (!ctx || R<u32>(ctx+0x4484)!=6) return;
         for(u32 i=0;i<7;++i) {
             const u64 obj=R<u64>(ctx+(i==6?0x44d0:0x4488+8*i));
             if(!obj || !(ids[i]=R<u64>(obj+0x10))) return;
         }
+        context=ctx;
         forward_scene::Globals(rd,camera,env,shared);
+        if(leading) forward_scene::LeadingGlobals(rd,camera,env,shared);
         const auto light=R<u64>(rd+0x3240);
         if(!light || R<u32>(light+0x180)!=192) return;
         const auto addr=u64(R<u32>(light+0x60)) | (u64(R<u32>(light+0x64)&255)<<32);
@@ -280,6 +329,7 @@ static bool TrySorted(u64 rd,u64 camera,u64 env) {
             return refuse("program",u64(name.vertex)<<32|name.pixel);
         if(selected.contains(name)) continue;
         const auto& p=lib.source.at(name);
+        if(p.leading!=leading) return refuse("wrong list");
         auto h=lib.Pipeline(name,p);
         if(!h) return refuse("pipeline");
         selected.emplace(name,std::pair{&p,*h});
@@ -287,7 +337,9 @@ static bool TrySorted(u64 rd,u64 camera,u64 env) {
     lock.unlock();
     auto j=std::make_shared<ColourJob>();
     j->own=own;
-    j->evidence=sortedProof;
+    j->leading=leading;
+    j->context=context;
+    j->evidence=proof;
     std::vector<Vkb::DeviceBorrow> refs;
     auto observe=[&](Vkb::ContentAsk ask,vk::ImageView v={}) {
         Vkb::ContentFacts c{};
@@ -342,6 +394,13 @@ static bool TrySorted(u64 rd,u64 camera,u64 env) {
         if(!part.count || (u64(part.first)+part.count)*2>part.index.bytes || !resolve(part.index,true,index))
             return refuse("index",part.index.address);
         j->draws.push_back({*pipeline,set,index.buffer,index.offset,part.count,part.first,part.cull});
+        if(p.vertices) {
+            vk::DescriptorBufferInfo vertex;
+            if(!part.streams.contains(0) || !resolve(part.streams.at(0),false,vertex))
+                return refuse("vertex stream");
+            j->draws.back().vertex=vertex.buffer;
+            j->draws.back().vertex_offset=vertex.offset;
+        }
         u32 binding=0;
         const auto put=[&](vk::DescriptorType type,const vk::DescriptorBufferInfo* b,const vk::DescriptorImageInfo* i) {
             dev.updateDescriptorSets(vk::WriteDescriptorSet{.dstSet=set,.dstBinding=binding++,
@@ -356,10 +415,21 @@ static bool TrySorted(u64 rd,u64 camera,u64 env) {
                 } else {
                     if(kind==Program::Reads::Constants && !part.blocks.contains(slot)) return refuse("constant",slot);
                     const auto* block=kind==Program::Reads::Constants?&part.blocks.at(slot):nullptr;
-                    const u64 bytes=block?block->size():256;
+                    const bool flat=kind==Program::Reads::Flat;
+                    const bool literal=kind==Program::Reads::Literal;
+                    const u64 bytes=block?block->size():flat?816:literal?12288:256;
                     cursor=(cursor+align-1)/align*align;
                     if(!bytes || cursor+bytes>j->blocks.Bytes()) return refuse("constant size",slot);
-                    if(block) std::memcpy(j->blocks.As<u8>()+cursor,block->data(),bytes);
+                    auto* dest=j->blocks.As<u8>()+cursor;
+                    if(block) std::memcpy(dest,block->data(),bytes);
+                    else if(literal) {
+                        if(!stage->literal || !Guarded([&]{std::memcpy(dest,reinterpret_cast<const void*>(stage->literal),bytes);}))
+                            return refuse("program data");
+                    } else if(flat) {
+                        if(!part.blocks.contains(12) || part.blocks.at(12).size()!=112 ||
+                           !part.textures.contains(28)) return refuse("flat fields");
+                        j->flatOffsets.emplace(j->draws.size()-1,cursor);
+                    } else std::memset(dest,0,bytes);
                     info=vk::DescriptorBufferInfo{j->blocks.Handle(),cursor,bytes};
                     cursor+=bytes;
                 }
@@ -390,6 +460,12 @@ static bool TrySorted(u64 rd,u64 camera,u64 env) {
         }
     }
     if(!(j->pins=Vkb::PinDeviceObjects(refs))) return refuse("retirement");
+    if(leading) {
+        if(mode==4) { ++stats.late; return false; }
+        j->plan=std::move(plan);
+        leadingJob=j;
+        return true;
+    }
     if(!NativeZPassGen::SortedForwardState(rd,camera,env,j->draws.size(),own)) return refuse("CPU handoff");
     if(mode==4) { ++CS().late; return false; }
     Vkb::Graphics::FlushBatch();
@@ -429,6 +505,134 @@ void EndForwardColour() {
         for(auto image:j->original) uses.push_back(VStream::ImageUse(image,false));
         VStream::Hazard(cb,uses,VStream::Agent::Transfer);
         Everything(cb);
+        j->Read(cb,2);
+        Everything(cb);
+        VStream::WhenValue([j](u64 v){j->done=v;});
+    });
+    pendingColour.push_back(std::move(j));
+}
+
+// S16 leading. The CPU loop still performs its renames and all reference,
+// counter and exit effects. A scheduled draw consumes exactly one published
+// section. A failed veto leaves this draw and the rest of the loop alone.
+static bool LeadingDraw(u64 ctx,u64 count,u64 first,u64 base,u64 ret) {
+    using namespace Core::NativeGuest;
+    auto j=leadingJob;
+    if(!j || j->invalid) return false;
+    const u32 i=j->visited++;
+    const auto fail=[&](const char* reason) {
+        j->invalid=true;
+        const auto n=++LS().fallback;
+        if(n<=8 || n%60==0) std::fprintf(stderr,"S16 leading fallback %s draw=%u site=%llx\n",
+            reason,i,static_cast<unsigned long long>(ret-NativeDraw::ImageBase()+0x1000000));
+        return false;
+    };
+    if(ctx!=j->context || ret!=Global(0x01c7819d) || i>=j->draws.size()) return fail("scope");
+    const auto& d=j->plan->at(i);
+    if(u32(count)!=d.count || u32(first)!=d.first || u32(base) ||
+       R<u64>(ctx+0x4698)!=d.vs || R<u64>(ctx+0x4690)!=d.ps) return fail("draw veto");
+    const auto flat=j->flatOffsets.find(i);
+    bool valid=false;
+    const auto reservation=[](u64 buffer) {
+        return u64(R<u32>(buffer+0x60)) | (u64(R<u32>(buffer+0x64)&0xfff)<<32);
+    };
+    if(!Guarded([&]{
+        // A late slot 2 value is evidence only. Always keep the camera publication.
+        if(!j->own && d.blocks.contains(2) && !d.blocks.at(2).empty()) {
+            const auto buffer=R<u64>(ctx+0x310);
+            const auto& published=d.blocks.at(2);
+            if(buffer && R<u32>(buffer+0x180)==published.size() && reservation(buffer)) {
+                ++LS().materials;
+                if(std::memcmp(reinterpret_cast<const void*>(reservation(buffer)),published.data(),published.size()))
+                    ++LS().lateMaterials;
+            }
+        }
+        if(flat!=j->flatOffsets.end()) {
+            const auto set=R<u64>(ctx+0x360);
+            if(!set || set!=R<u64>(ctx+0x2e0)) return;
+            const auto address=reservation(set);
+            const auto resolve=[](u64 t)->u64 {
+                const auto data=t && !R<u32>(t+0x20)?R<u64>(t+0x38):0;
+                return data?R<u64>(data+0x48):0;
+            };
+            const bool assigned=R<u32>(d.material+0x198)>4;
+            u64 v=assigned?resolve(R<u64>(R<u64>(d.material+0x190)+32)):0;
+            if(!v) v=resolve(R<u64>(R<u64>(R<u64>(Global(App))+0x38)+(assigned?0x38:0x30)));
+            if(!v || R<u64>(v+0x10)!=d.textures.at(28)) return;
+            geometry::Published data;
+            if(!forward_scene::FlatFields(data,R<std::array<u32,8>>(v+0x58),address,R<u32>(set+0x180)) ||
+               std::memcmp(data.data()+200*4,reinterpret_cast<const void*>(set+0x60),12) ||
+               std::memcmp(d.blocks.at(12).data(),reinterpret_cast<const void*>(address),112)) return;
+            std::memcpy(j->blocks.As<u8>()+flat->second,data.data(),data.size());
+            ++LS().reservations;
+        }
+        valid=true;
+    }) || !valid) return fail("reservation");
+    // All reservations have distinct host ranges. Each command sees only
+    // the set for this draw. Do not move any draw across a split upload.
+    Vkb::Graphics::FlushBatch();
+    VStream::NoPrerecordNext();
+    Defer([j,i](vk::CommandBuffer cb) {
+        VStream::KeepForCommand(j);
+        VStream::BreakPass(cb);
+        VStream::Hazard(cb,j->uses,VStream::Agent::Graphics);
+        if(!j->own) Everything(cb);
+        j->Draw(cb,i);
+        if(j->own) {
+            ++LS().draws;
+            if(i+1==j->draws.size()) {
+                ++LS().recorded;
+                VStream::WhenValue([](u64 v){LS().last=v;});
+            }
+        }
+    });
+    if(!j->own) return false;
+    NativeDraw::TargetSideEffects(6,reinterpret_cast<const u64*>(ctx+0x4488),R<u64>(ctx+0x44d0),R<u32>(ctx+0x47ac));
+    NativeDraw::DrawContextEffects(ctx,0,count,first,base,true);
+    return true;
+}
+void BeginLeading(u64 rd,u64 camera,u64 env) {
+    colourStart=Clock::now();
+    if(TrySorted(rd,camera,env,true)) {
+        auto j=leadingJob;
+        if(!j->own) {
+            Vkb::Graphics::FlushBatch();
+            VStream::NoPrerecordNext();
+            Defer([j](vk::CommandBuffer cb){
+                VStream::KeepForCommand(j);
+                VStream::BreakPass(cb);
+                j->Before(cb);
+            });
+        }
+        NativeDraw::leadingDraw=LeadingDraw;
+    }
+    Vkb::Graphics::FlushBatch();
+    StartGameTime(leadingJob && leadingJob->own ? OurLeading : GameLeading);
+}
+void EndLeading() {
+    NativeDraw::leadingDraw=nullptr;
+    auto j=std::exchange(leadingJob,{});
+    const bool complete=j && !j->invalid && j->visited==j->draws.size();
+    if(complete && j->own) {
+        StopGameTime();
+        ++LS().issued;
+        LS().nativeCpu.Add(Since(colourStart));
+        return;
+    }
+    if(j && !complete && !j->invalid) ++LS().fallback;
+    if(!j || !j->own) {
+        ++LS().game;
+        LS().gameCpu.Add(Since(colourStart));
+    }
+    StopGameTime();
+    if(!complete) return;
+    Vkb::Graphics::FlushBatch();
+    VStream::NoPrerecordNext();
+    Defer([j](vk::CommandBuffer cb){
+        VStream::KeepForCommand(j);
+        VStream::BreakPass(cb);
+        Everything(cb);
+        j->Read(cb,1);
         j->Read(cb,2);
         Everything(cb);
         VStream::WhenValue([j](u64 v){j->done=v;});

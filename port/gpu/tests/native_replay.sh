@@ -14,13 +14,14 @@ data="${DATASET:-$(cd "$gpu/../../../.." && pwd)/testdata/scene-replay/two1}"
 declare -A cases=([shadow_live]="live" [geometry_live]="gbuffer_live" [lighting_live]="lighting_live" [occlusion_live]="occlusion_live" [fog_live]="fog_live" [post_live]="post_live")
 declare -A spoils=([shadow_live]="1 2" [geometry_live]="1 2 4 8" [lighting_live]="1" [occlusion_live]="1 2" [fog_live]="1 2 4" [post_live]="1 2 4 8 16 32 64") # (what CORRUPT means is the case's: a light; the faults of geometry_live/plan.h, which reach all seven targets between them)
 sum="$(sha256sum "$lib" | cut -d' ' -f1)"; mark="$out/$sum"
-tests="$(cd "$here" && cat native_replay.sh ../native/fog_live/issue.h ../native/frame_passes/private_issue.h scene_replay/* common/* bloom/bloom_replay.cpp m4/post_own/post_stage.cpp m4/display_stage/{run.sh,rules.cpp,display_replay.cpp,gpu.h} m4/sweep.h ../native/display_stage/*.h ../native/post_live/{api,stage,plan}.h ../native/render_gpu/plan_barriers.h lighting/{port.cpp,deferred.cpp,access_check.h,shots.h,forward_draws.cpp,forward_scene.h,leading_scene.h,forward_draws.sh} vulkan_trace/lighting_push.h | sha256sum | cut -d' ' -f1)"
+tests="$(cd "$here" && cat native_replay.sh ../native/geometry_live/{leading_scene.h,forward_scene.h,forward_gpu.h} ../native/fog_live/issue.h ../native/frame_passes/private_issue.h scene_replay/* common/* bloom/bloom_replay.cpp m4/post_own/post_stage.cpp m4/display_stage/{run.sh,rules.cpp,display_replay.cpp,gpu.h} m4/sweep.h ../native/display_stage/*.h ../native/post_live/{api,stage,plan}.h ../native/render_gpu/plan_barriers.h lighting/{port.cpp,deferred.cpp,access_check.h,shots.h,forward_draws.cpp,forward_scene.h,leading_scene.h,forward_draws.sh} vulkan_trace/lighting_push.h | sha256sum | cut -d' ' -f1)"
 display_spoils=(1 2 4 8 16)
 wanted() { # the stamp's lines, each at its start
     echo "tests $tests"; echo "recorder PASS"; echo "fog_connected PASS"; echo "private_issue PASS"
     echo "display_stage PASS TlgDisplayStagesV1 m4ref1 5"
     for s in "${display_spoils[@]}"; do echo "display_stage spoiled $s refused"; done
     if [[ "${TLG_FORWARD_COLOUR:-0}" == 1 || "${TLG_FORWARD_COLOUR:-0}" == check ]]; then echo "sorted_colour PASS"; fi
+    if [[ "${TLG_FORWARD_LEADING:-0}" == 1 || "${TLG_FORWARD_LEADING:-0}" == check ]]; then echo "leading_colour PASS"; fi
     for own in "$gpu"/native/*_live/own.cpp; do
         p="$(basename "$(dirname "$own")")"; echo "$p PASS"
         [ -n "${spoils[$p]:-}" ] || echo "$p has nothing spoiled on purpose"
@@ -114,5 +115,13 @@ if [[ "${TLG_FORWARD_COLOUR:-0}" == 1 || "${TLG_FORWARD_COLOUR:-0}" == check ]];
     last="$(grep '^PASS S16 reference and private scene 12 frames, omitted 12, wrong blend 12, stale scene 11$' "$out/sorted_colour.txt")"
     echo "ok    sorted_colour: $last"
     said+="sorted_colour PASS $last"$'\n'
+fi
+if [[ "${TLG_FORWARD_LEADING:-0}" == 1 || "${TLG_FORWARD_LEADING:-0}" == check ]]; then
+    leading_data="${LEADING_DATASET:-$(dirname "$data")/m4s16leading}"
+    bash "$here/lighting/forward_draws.sh" "$leading_data" --leading-scene > "$out/leading_colour.txt" 2>&1 || { tail -12 "$out/leading_colour.txt"; exit 1; }
+    grep -Fxq 'leading S16 reference 12 frames, omitted 12, stale scene 11' "$out/leading_colour.txt"
+    grep -q '^PASS S16 leading scene pixels only,' "$out/leading_colour.txt"
+    echo "ok    leading_colour: 12 frames, 12 omissions and 11 stale controls (pixels only)"
+    said+="leading_colour PASS pixels only"$'\n'
 fi
 printf '%s' "$said" > "$mark"; echo "PASS native replay of ${sum:0:8}"
