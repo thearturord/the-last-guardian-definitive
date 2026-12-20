@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Where the 12 unplanned compute programs take their thread count from. Offline, nothing is launched.
 
-  count_sources.py spirv MODULES DISASM   which constant word bounds each program (the shader's own early exit)
+  count_sources.py spirv MODULES DISASM   which word is compared with the global invocation index
   count_sources.py survey STATS.json      the TLG_M4_COUNTS survey: groups against that word, and what the other words hold
-  count_sources.py indirect DISASM        what the tile cull's 24-byte argument buffer holds (clear values, atomics)
+  count_sources.py indirect MODULES DISASM        what the tile cull's 24-byte argument buffer holds (clear values, atomics)
 
 MODULES: the capture's SPIR-V modules (shNNN files, named by an embedded "0x<hash>" string, as skin_lifetime.names).
 DISASM: the same modules disassembled with `spirv-dis --raw-id shNNN -o DISASM/shNNN.spvasm` (tlg-dev distrobox).
@@ -17,7 +17,7 @@ from pathlib import Path
 
 CONSTANT = ('54b67dbe', 'c47e2cf0', 'e15f3156', '9369a7f3', 'b664417a', '13c0900c', '48ff2aab', '9a6cbac7')
 INDIRECT = ('f3d1253d', 'c7bc26c4', '2c06b143', 'e9523c39')
-# Expected bound: (binding, 32-bit word) of the constant block. None = no early exit (the grid must be exact).
+# None means this comparison pattern was not found. It cannot prove the grid size.
 EXPECT = {'54b67dbe': (0, 0), 'c47e2cf0': (0, 0), 'e15f3156': (0, 2), '9369a7f3': (0, 2), 'b664417a': (0, 2),
           '13c0900c': (0, 104), '48ff2aab': None, '9a6cbac7': None}
 TILE_CLEAR, TILE_RANGE = '9c667237', 'd3bcee20'
@@ -38,11 +38,14 @@ class Module:
     def __init__(self, path):
         self.defs, self.binding, self.builtin, self.const, self.composite = {}, {}, {}, {}, {}
         self.body = []
+        self.local_size = None
         inside = False
         for line in Path(path).read_text().splitlines():
             t = line.split()
             if not t:
                 continue
+            if t[0] == 'OpExecutionMode' and t[2] == 'LocalSize':
+                self.local_size = tuple(map(int,t[3:]))
             if t[0] == 'OpDecorate' and len(t) >= 4:
                 if t[2] == 'Binding':
                     self.binding[t[1]] = int(t[3])
@@ -100,8 +103,29 @@ class Module:
                 x, y = t[4], t[5]
                 for c, g in ((x, y), (y, x)):
                     if self.word(c) and self.is_gid(g):
-                        return self.word(c), t[2], 'count first' if c == x else 'gid first'
+                        return self.word(c), t[2], 'count first' if c == x else 'gid first', t[0]
         return None
+
+    def guards_body(self, bound):
+        # Check the two actual structured branches in these captures.
+        # This is not a proof of dominance for arbitrary shader programs.
+        _, op, order, pred = bound
+        if order != 'count first':
+            return False
+        for j,t in enumerate(self.body):
+            if t[0] != 'OpBranchConditional' or j == 0:
+                continue
+            merge = self.body[j-1]
+            if merge[0] != 'OpSelectionMerge' or merge[1] != t[3] or t[2] == t[3]:
+                continue
+            if op == 'OpUGreaterThan' and pred == t[1]:
+                return True
+            inv, args = self.defs.get(t[1], (None, []))
+            if op == 'OpULessThanEqual' and inv == 'OpLogicalNot':
+                either, sides = self.defs.get(args[1], (None, []))
+                if either == 'OpLogicalOr' and pred in sides[1:]:
+                    return True
+        return False
 
     def stores(self, binding):
         out = []
@@ -133,7 +157,7 @@ class Module:
             if len(t) >= 4 and t[1] == '=' and t[2].startswith('OpAtomic'):
                 op, a = self.defs.get(t[4], (None, []))
                 if op == 'OpAccessChain' and self.binding.get(a[1]) == binding:
-                    hits[(t[2], self.index(a[3]))] += 1
+                    hits[(t[2], self.index(a[3]), self.num(t[-1]))] += 1
         return hits
 
 
@@ -144,11 +168,13 @@ def spirv(modules, disasm):
         m = Module(Path(disasm) / f'{names[h]}.spvasm')
         b = m.bound()
         got = b[0] if b else None
-        ok = got == EXPECT[h]
+        ok = bool(m.body) and m.local_size is not None and got == EXPECT[h]
+        if EXPECT[h] is not None:
+            ok = ok and m.local_size == (64,1,1) and m.guards_body(b)
         bad += not ok
-        print(f'{h} {names[h]:>8}: bound {got} ({b[1] + ", " + b[2] if b else "no early exit"})'
+        print(f'{h} {names[h]:>8}: bound {got} ({b[1] + ", " + b[2] if b else "pattern absent"})'
               f' expected {EXPECT[h]} {"ok" if ok else "DIFFERS"}')
-    print('FAIL' if bad else 'PASS', f'{len(CONSTANT) - bad} of {len(CONSTANT)} bounds as expected')
+    print('FAIL' if bad else 'PASS', f'{len(CONSTANT) - bad} of {len(CONSTANT)} comparison patterns as expected')
     return bad
 
 
@@ -160,7 +186,7 @@ def indirect(modules, disasm):
     atom = rng.atomics(0)
     print(f'{TILE_CLEAR} clear writes binding 0 words {writes}')
     print(f'{TILE_RANGE} atomics on binding 0: {dict(atom)}')
-    ok = writes == [(0, 0), (1, 1), (2, 1), (3, 0), (4, 1), (5, 1)] and set(k[1] for k in atom) == {0, 3}
+    ok = writes == [(0, 0), (1, 1), (2, 1), (3, 0), (4, 1), (5, 1)] and atom == Counter({('OpAtomicIAdd',0,1):16, ('OpAtomicIAdd',3,1):16})
     print('PASS' if ok else 'FAIL', 'two (X,1,1) argument triplets at bytes 0 and 12; X counted by the GPU')
     return not ok
 
@@ -170,11 +196,16 @@ def survey(stats):
     bad = 0
     for h in CONSTANT[:6]:
         row = plan.get(h)
-        if not row:
-            print(h, 'not in survey')
+        if not row or not row.get("samples"):
+            bad += 1
+            print(h, "missing samples")
             continue
         w = EXPECT[h][1] - (104 if h == '13c0900c' else 0)
         n = sum(c for _, c in row['samples'])
+        if (n <= 0 or any(c <= 0 for _, c in row['samples']) or
+                n + row['missing'] + row['overflow'] != row['total']):
+            print(h, 'invalid sample counts')
+            bad += 1
         wrong = sum(c for s, c in row['samples'] if s[0] != (s[5 + w] + 63) // 64 or s[1:4] != [1, 1, 64])
         words = [Counter() for _ in range(8)]
         for s, c in row['samples']:
