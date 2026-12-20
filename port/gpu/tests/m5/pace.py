@@ -18,8 +18,9 @@ import native_passes
 
 def meters():
     stats=get('stats')
-    stream=stats['vkb']['compute']['stream']['recorder']['release_at_submit']
-    return dict(transfer=stream.get('transfer_plan',{}),m5=stream['m5'], early=stream['released_early'], display=stats['vkb_objects']['conversion_lifetime'])
+    recorder=stats['vkb']['compute']['stream']['recorder']
+    stream=recorder['release_at_submit']
+    return dict(ahead=recorder['record_ahead'], transfer=stream.get('transfer_plan',{}),m5=stream['m5'], early=stream['released_early'], display=stats['vkb_objects']['conversion_lifetime'])
 
 
 def load(proc):
@@ -67,7 +68,8 @@ def main():
         if now()>52:
             break
         close=passes_window('two')
-        previous=meters().get('transfer',{})
+        prev=meters()
+        previous=prev.get('transfer',{})
         start=load(proc)
         a=get('frames?n=1')['now_ms']
         clocks=[]
@@ -78,7 +80,8 @@ def main():
             time.sleep(.2)
         b=get('frames?n=1000')
         elapsed=[x-y for x,y in zip(load(proc),start)]
-        current=meters().get('transfer',{})
+        cur=meters()
+        current=cur.get('transfer',{})
         ms=sorted(d for t,d in b['frames'] if a<t<=b['now_ms'])
         if len(ms)<30 or not all(0<d<2000 for d in ms):
             raise SystemExit('missing frame samples')
@@ -86,6 +89,8 @@ def main():
         rows.append(dict(cpu_ms=1000*elapsed[0]/len(ms),other_cpu_ms=1000*elapsed[1]/len(ms),
                          gfx_ms=1000*elapsed[2]/len(ms) if elapsed[2]>0 else None,
                          gpu_busy=statistics.mean(busy),
+                         ahead=cur['ahead']['command_buffers']-prev['ahead']['command_buffers'],
+                         ahead_levels=[m['ahead']['level'] for m in (prev,cur)],
                          transfers={k:current[k]-previous[k] for k in current if k!='mode'},
                          n=n,count=len(ms),ok=verdict['ok'],clock=statistics.mean(clocks),
                          fps=1000/statistics.mean(ms),median=statistics.median(ms),

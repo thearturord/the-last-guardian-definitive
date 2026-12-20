@@ -38,6 +38,14 @@ struct Inputs final : Stream::UseSink {
     u64 count{};
 };
 
+inline bool CameraRecord() {
+    static const bool on=[] {
+        const auto* v=std::getenv("TLG_M5_CAMERA_RECORD");
+        return v && std::string_view(v)=="1";
+    }();
+    return on;
+}
+
 inline bool Boundaries() {
     static const bool on=[] {
         const auto* v=std::getenv("TLG_M5_BOUNDARIES");

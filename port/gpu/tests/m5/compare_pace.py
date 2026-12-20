@@ -15,7 +15,18 @@ def stats(rows):
                 clock_mhz=statistics.mean(w['clock'] for w in rows))
 
 
-def transfers(folders):
+def verify_camera(data, active):
+    # Head recording and the transfer trial would confound this comparison.
+    if any(data[p]['transfer']['mode']!=1 or data[p]['ahead']['level']
+           for p in ('before','after')):
+        raise ValueError('incompatible recording or transfer mode')
+    for w in data['windows']:
+        if (w['ahead_levels']!=[0,0] or w['transfers']['sent'] or w['transfers']['refused'] or
+                (w['ahead']<=0 if active else w['ahead']!=0)):
+            raise ValueError('wrong recording arm')
+
+
+def transfers(folders, camera=False):
     if len(set(p.resolve() for p in folders))!=4:
         raise ValueError('reused runs')
     builds=set()
@@ -25,11 +36,13 @@ def transfers(folders):
         builds.add((path/'lib.sha256').read_text().split()[0])
         data=json.loads((path/'pace.json').read_text())
         rows=data['windows']
-        if (len(rows)!=3 or any(data[phase]['transfer']['mode']!=mode for phase in ('before','after')) or
+        if camera:
+            verify_camera(data, bool(mode))
+        if (len(rows)!=3 or (not camera and any(data[phase]['transfer']['mode']!=mode for phase in ('before','after'))) or
             any(len(r['ms'])!=r['count'] or r['count']<30 or min(r['ms'])<=0 or max(r['ms'])>=2000
                 or not 0<=r['gpu_busy']<=100 or r['cpu_ms']<=0
-                or r['transfers']['refused'] or r['transfers']['sent']!=r['transfers']['ready']
-                or bool(r['transfers']['sent'])!=bool(mode) for r in rows)):
+                or (not camera and (r['transfers']['refused'] or r['transfers']['sent']!=r['transfers']['ready']
+                or bool(r['transfers']['sent'])!=bool(mode))) for r in rows)):
             raise ValueError(f'{path} incomplete or wrong arm')
         runs.append(rows)
     if len(builds)!=1:
@@ -40,6 +53,8 @@ def transfers(folders):
             if all(r[k] is not None for r in rows):
                 out[k]=sum(r[k]*r['count'] for r in rows)/out['frames']
         out['sent']=sum(r['transfers']['sent'] for r in rows)
+        if camera:
+            out['early_buffers']=sum(r['ahead'] for r in rows)
         # Device-wide sampled activity includes unrelated desktop clients.
         out['sampled_gpu_idle_pct']=100-out['gpu_busy']
         return out
@@ -72,7 +87,14 @@ def compare(folders):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--transfers',action='store_true')
+    modes=parser.add_mutually_exclusive_group()
+    modes.add_argument('--transfers',action='store_true')
+    modes.add_argument('--camera',action='store_true')
     parser.add_argument('folders', nargs=4, type=Path)
     args=parser.parse_args()
-    print(json.dumps((transfers if args.transfers else compare)(args.folders), indent=2))
+    if args.camera:
+        report=transfers(args.folders, camera=True)
+        report['camera']=report.pop('packets')
+    else:
+        report=(transfers if args.transfers else compare)(args.folders)
+    print(json.dumps(report, indent=2))

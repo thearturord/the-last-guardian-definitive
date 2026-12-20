@@ -321,3 +321,53 @@ the final value and give those touches no producer credit. Keep the
 anonymous counts visible. This cannot prove their individual identities.
 The draw test compares a frozen early writer model to the later grant
 records to count draws that could not be issued immediately at Hold.
+
+### Camera history, light mask and scene colour
+
+Run from port/gpu. Use the existing whole-recording store and the shared
+heavy-work lock. The Python piece reader uses Python 3.14+ compression.zstd.
+Keep private inputs, device addresses and dumps outside Git.
+
+```bash
+python3 -B tests/m5/history.py "$root/scene-replay/light11"
+python3 -B tests/m5/carry.py "$root/scene-replay/m4ref1"
+bash tests/m5/carry.sh "$root/scene-replay/m4ref1"
+python3 -B -m unittest discover -s tests/m5
+```
+
+history.py checks bytes sampled from the skinning output and the subsequent
+camera input within each of two bursts. It does not infer a link from equal
+addresses. carry.py checks the previous interval before post and reports
+whether the recording also has the end of S21. Earlier recordings lack S21.
+The GPU control uses the game's tile data and three deferred programs. It
+runs twice on the original seed, then with the previous transparency result
+and finally with the earlier temporal draw. Outside the marked pixels it
+requires exact original output even under the change. These controls don't
+include the game simulation or a second full rendering of the entire frame.
+
+For both arms keep TLG_M5_SCHEDULE=1, TLG_M5_INPUTS=1,
+TLG_M5_BOUNDARIES=1 and TLG_M5_PACKET=check. The last switch observes
+transfer candidates with snapshots and no independent upload cuts. Leave
+record-ahead, general pre-recording and the query lane off. Change only
+TLG_M5_CAMERA_RECORD from 0 to 1. Capture the coordinated trace and a fresh
+GPU completion via capture.py. Keep the existing order, receipt, versions,
+lease and takeover tests. Also run the following, adding --lane only for 1.
+
+```bash
+python3 -B tests/m5/chain.py "$dir" --manifest "$out/roles.jsonl"
+python3 -B tests/m5/compare_pace.py --camera "$a1" "$b1" "$b2" "$a2"
+```
+
+The role check needs capture events 53–56 and a complete standard cave
+sequence. Follow submitted Add order, including when a camera worker
+records earlier. The resolver can prepare graphics bindings on its own.
+A command buffer reaches the GPU only after a normal queue grant. Handle
+identity on device-only storage cannot exclude an unobserved allocation
+alias. The last reader here means the last observed overlapping reader
+before an overwrite, bounded by the recording. Keep the lifetime guards.
+
+The display test repeats the same unsplit native path against captured HDR
+bytes, then divides the connected commands into seven primary buffers on
+one queue. No idle wait is inserted between buffers. The display replay
+starts at recorded post inputs, includes no non-empty overlay and stops
+at conversion. It cannot certify scanout or whole-frame equivalence.

@@ -3940,6 +3940,23 @@ bool Hold(std::unique_ptr<Job>& job, Emit&& emit) {
                     PrerecClose(c_prerec_cut_old);
                 }
             }
+        } else if (CoordTrace::CameraRecord() && ScheduleMode()==Scheduling::Native) {
+            // Isolate only the prepared camera command buffer. The encoder
+            // binds the resolved windows but never reads their GPU contents.
+            // No implicit copies or callbacks move with it. Leave all queue
+            // markers in place. The normal grant supplies the timeline value.
+            if (open_seg) PrerecClose(c_prerec_cut_old);
+            if (job->query) held_query_open[job->queue]=job->query>0;
+            if (job->native==2 && job->work==Work::Draw && job->queue==GraphicsQueue &&
+                !job->mark && !job->query && !job->no_prerecord && !job->splice && !job->token &&
+                !held_query_open[job->queue] && !open_query && !resume_query && !open_lane &&
+                job->copies_first.empty() && !route_active.load() && !route_ready &&
+                !c_released_early.load() && !differences.load() && !fallback.load() &&
+                PrerecTake(job,1,true)) {
+                job->native=2; // only this single-job token, never a shared segment
+                CoordTrace::Ev(CoordTrace::CameraLane,job->coord_id);
+                PrerecClose(c_prerec_cut_old);
+            }
         } else if (open_seg != nullptr) {
             PrerecClose(c_prerec_cut_old); // (switched off live: the open segment ends before this job)
         }
@@ -4371,6 +4388,10 @@ void LaneClose() {
 void AddToSubmission(std::unique_ptr<Job> job) {
     if (job->token) [[unlikely]] { // COORD-1212 C3: a released token: its segment (recorded ahead) gets its place and value here
         PrerecRelease(job.get());
+        if (job->native==2) {
+            CoordTrace::Ev(CoordTrace::Packet,job->coord_id,last_released_value,2);
+            ++packets;
+        }
         return;
     }
     if (open_task != nullptr && job->locked && !open_query && Core::Vkb::Coord::Graph::PassCut() != 0 && open_task_kind_jobs >= Core::Vkb::Coord::Graph::PassCut() &&

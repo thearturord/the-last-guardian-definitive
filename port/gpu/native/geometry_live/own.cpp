@@ -437,7 +437,15 @@ struct DrawJob final : VStream::Job {
         prepared = true;
         const auto missing = FindBuffers(*plan, alignment, plan->streams, bound);
         S().lost_buffers += missing;
+        if (Core::Vkb::CoordTrace::CameraRecord() && missing) no_prerecord = true;
         if (Core::Vkb::CoordTrace::Inputs::Watching(coord_id)) {
+            namespace CT = Core::Vkb::CoordTrace;
+            for (const Key& k : plan->history) {
+                const auto i = plan->used.Place(k);
+                if (i >= bound.buffers.size() || !bound.buffers[i].buffer) continue;
+                const auto& x = bound.buffers[i];
+                CT::Inputs::Note(CT::PriorPose,coord_id,VStream::BufferUse(x.buffer,x.offset,x.bytes,false));
+            }
             Core::Vkb::CoordTrace::Inputs inputs{coord_id};
             for (const auto& x : bound.buffers)
                 if (x.buffer) inputs.Add(VStream::BufferUse(x.buffer, x.offset, x.bytes, false));

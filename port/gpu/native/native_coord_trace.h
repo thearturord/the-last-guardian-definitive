@@ -70,6 +70,10 @@ enum Type : u8 {
     DrawSource,   ///< device handle, guest stream address, packed matrix owner index or 0
     UploadCandidate, ///< guest address, update kind, device flags for diagnosis
     UploadPacket, ///< last job, physical value, count, bytes (only when sent independently)
+    PriorPose,    ///< slot 88 as resolved in the camera job, Use encoding
+    MaskUse,      ///< native S11 actual bindings, Use encoding, not a second barrier
+    MaskTargets,  ///< S11 recorded, a target, b depth/stencil, c expected scene colour
+    CameraLane,   ///< single camera recording token held for normal release
 };
 
 extern std::atomic<bool> g_armed;

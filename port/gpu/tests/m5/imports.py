@@ -12,6 +12,8 @@ import receipts
 import spans
 import versions as v
 
+MASK_USE, MASK_TARGETS = 54, 55
+
 
 def read(folder,name):
     return json.loads((folder/(name+'.json')).read_text())
@@ -96,7 +98,7 @@ def inventory(raw,maps,after=0,manifest=None,*,pin_start=False):
                 aliases['inherited_adds']+=1
             if anonymous and k==r.SUBMIT and a==anonymous:
                 closed=True
-            if k in (r.USE,bb.CHOSEN_USE):
+            if k in (r.USE,bb.CHOSEN_USE,MASK_USE):
                 aliases['unknown_id']+=1
                 if pin_start:
                     if epoch or closed or not anonymous or not a or k!=r.USE:
@@ -121,10 +123,12 @@ def inventory(raw,maps,after=0,manifest=None,*,pin_start=False):
             roles[i]='shadow' if a==1 else 'camera'
         if k==bb.CHOSEN:
             roles[i]='combine' if a==bb.COMBINE else 'lighting'
+        if k==MASK_TARGETS:
+            roles[i]='mask'
         if k==bb.FROZEN:
             frozen[i]=(a,b)
             roles[i]='upload'
-        if k in (r.USE,bb.CHOSEN_USE):
+        if k in (r.USE,bb.CHOSEN_USE,MASK_USE):
             if not a:
                 aliases['unknown_handle']+=1
                 continue

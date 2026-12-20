@@ -12,8 +12,8 @@
 //      Held against the game: the edges (R and G: the program leaves B undefined), the weights, S, T after Post 2, the display image, byte for byte;
 //   4. sensitivity controls: AA from this interval's Post 1 (a picture too new), Post 2 with this interval's bloom, a 32x16 overlay block in T
 //      before the conversion, half the white level: each must change the display image.
-// Once per dataset (CORRUPT unset): the same command buffer with the async half of f-1 recorded in front of it (Post 1 writes T, the edges read
-// it, with the carried barrier the planner gives), compared again, and each planned barrier left out once has to be reported by the Khronos
+// For each connected pair (CORRUPT unset): repeat and split from the async half of f-1 (Post 1 writes T, the edges read
+// it, with the carried barrier the planner gives), then once per dataset each planned barrier left out has to be reported by the Khronos
 // synchronization validation.
 // CORRUPT=1|2|4|8|16 (commands.h Fault): the table wrong on purpose; the run has to end in FAIL at the picture and nowhere else.
 #include <cstdio>
@@ -253,7 +253,7 @@ int main(int argc, char** argv) {
 
     u32 displayed = 0, imported = 0, gaps = 0, refusals = 0, controls = 0, omittedDetected = 0, omittedCovered = 0, omittedPlanned = 0, connectedFull = 0, links = 0;
     u32 overlaysByMemory = 0, overlaysByPictures = 0, rawEdgeB = 0;
-    bool fullDone = corrupt != 0;
+    u32 repeated = 0, split = 0;
     for (auto& [frame, in] : intervals) {
         const std::string where = "frame " + std::to_string(frame);
         if (!complete(in)) {
@@ -545,7 +545,10 @@ int main(int argc, char** argv) {
             vk::Image t_image{};
             vk::ImageView t_view{};
         };
-        const auto record = [&](vk::CommandBuffer cb, const Variant& v) {
+        // M5: optional continuation buffers. Keep identical resource
+        // versions and exactly the same planned barriers across cuts.
+        const auto record = [&](vk::CommandBuffer cb, const Variant& v,
+                                const vk::CommandBuffer* continuation = nullptr) {
             const vk::Image timage = v.t_image ? v.t_image : tPic.image;
             const vk::ImageView tview = v.t_view ? v.t_view : tPic.view;
             int k = 0;
@@ -592,6 +595,7 @@ int main(int argc, char** argv) {
             };
             const auto& steps = v.displayPlan->steps;
             for (u32 s = 0; s < DS::StepPresenter; s++) {
+                if (continuation) cb = continuation[s];
                 barriers(steps[s]);
                 if (s <= DS::StepBlend) draw(draws[s]);
                 else if (s == DS::StepPost2) {
@@ -670,9 +674,8 @@ int main(int argc, char** argv) {
             control(plain, "half the white level");
             std::memcpy(white.As<u8>(), plan->hdr.constants.data(), 16);
         }
-        // ---- once: Post 1 of the interval before in the same command buffer, the carried barrier, and every barrier left out once
-        if (!fullDone) {
-            fullDone = true;
+        // ---- connected from the prior interval, on every available pair
+        {
             auto chain = std::make_unique<dataset::Again::Chain>();
             runAsync(before, chain.get());
             const auto& async = asyncs.at(frame - 1);
@@ -692,6 +695,30 @@ int main(int argc, char** argv) {
                   where + ": the edges wait for the carried Post 1 write of T");
             device.Run([&](vk::CommandBuffer cb) { record(cb, full); });
             if (held(" (connected from Post 1 of frame " + std::to_string(frame - 1) + ")")) ++connectedFull;
+            // Reference is the captured HDR attachment. First prove A/A
+            // repeatability on the unsplit encoder, then A/B on one queue
+            // with no game, no intermediate waits and no captured Post 1
+            // output. Both arms reinitialize the scratch images.
+            const std::vector<u8> baseline(out(4), out(4) + Bytes);
+            device.Run([&](vk::CommandBuffer cb) { record(cb, full); });
+            if (held(" (repeat)") && std::equal(baseline.begin(), baseline.end(), out(4))) ++repeated;
+            constexpr u32 count = DS::StepPresenter + 1;
+            const auto buffers = headless::Vk(device.device.allocateCommandBuffers(
+                {.commandPool=device.pool, .level=vk::CommandBufferLevel::ePrimary, .commandBufferCount=count}));
+            for (auto cb : buffers) headless::Vk(cb.begin({.flags=vk::CommandBufferUsageFlagBits::eOneTimeSubmit}));
+            record(buffers.front(), full, buffers.data()+1);
+            for (auto cb : buffers) headless::Vk(cb.end());
+            for (auto cb : buffers) {
+                const vk::CommandBufferSubmitInfo one{.commandBuffer=cb};
+                headless::Vk(device.queue.submit2(vk::SubmitInfo2{.commandBufferInfoCount=1, .pCommandBufferInfos=&one}));
+            }
+            headless::Vk(device.queue.waitIdle());
+            device.device.freeCommandBuffers(device.pool, buffers);
+            if (held(" (separate submissions)") && std::equal(baseline.begin(), baseline.end(), out(4))) ++split;
+            if (omittedPlanned) {
+                device.device.destroyImageView(tview);
+                continue;
+            }
             // every planned barrier in recording order, with its step and the others of its batch
             struct Planned { std::string step; render::PlannedBarrier b; std::vector<render::PlannedBarrier> batch; };
             std::vector<Planned> list;
@@ -742,7 +769,9 @@ int main(int argc, char** argv) {
         Check(content.d.validation == 0, "no message of the validation layer");
         Check(intervals.size() == set.about.at("whole_frames").size() && links == displayed &&
               asyncRun + gaps == intervals.size() && imported + displayed == asyncRun, "display coverage");
-        Check(displayed > 0 && connectedFull == 1 && omittedDetected + omittedCovered == omittedPlanned && omittedDetected > 0, "a connected display replay");
+        std::printf("M5 HDR: %u reference, %u repeat, %u separate submissions, %u texels each\n",
+                    connectedFull, repeated, split, W*H);
+        Check(displayed > 0 && connectedFull == displayed && repeated == displayed && split == displayed && omittedDetected + omittedCovered == omittedPlanned && omittedDetected > 0, "a connected display replay");
     } else report.push_back("CORRUPT=" + std::to_string(corrupt) + ": validation messages not judged (" + std::to_string(content.d.validation) + ")");
     for (const auto& r : report) std::printf("  %s\n", r.c_str());
     std::printf("overlay counts read from the recorded memory in %u intervals, by the pictures only in %u; raw edge words differing in B only: %u\n", overlaysByMemory,

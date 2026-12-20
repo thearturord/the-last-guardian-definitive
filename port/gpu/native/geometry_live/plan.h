@@ -44,6 +44,7 @@ struct Planned {
     std::shared_ptr<const u8> generation;
     std::shared_ptr<std::vector<forward_scene::Section>> sorted_colour,leading_colour;
     std::string forward_refusal;
+    std::set<Key> history; ///< slot 88 resources actually bound to the camera
     std::set<Key> streams;                 ///< buffers bound as storage, which the device wants aligned
     std::map<u64, ClusterFact> clusters;   ///< as planned; their rings may step until the pass (reader.h ReadRings)
     std::map<u64, Mirror::Ring> rings;
