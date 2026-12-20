@@ -646,3 +646,30 @@ on, off order, without the diagnostics, use the following command.
 ```sh
 PYTHONPATH=tests/m5 python3 -B -c 'from pathlib import Path; import seal,sys,json; print(json.dumps(seal.compare([Path(p) for p in sys.argv[1:]]),indent=2))' "$a" "$b" "$c" "$d"
 ```
+
+## Short first submission
+
+Use the normal replay gate on the built library, then the native seal profile.
+Keep both spotlight passes, geometry, release, split threshold 512 and two
+recorders fixed. TLG_M5_FIRST_BATCH is off unless set to 16, 32, 64 or 96
+with TLG_M5_SEAL=1. The experimental unit is closed once after preflight.
+TLG_M5_HEAD_TIMING=1 records recent CPU and calibrated GPU intervals. Keep
+that observer off for throughput measurements. The trace and picture cases
+use capture.py, and the timing and throughput cases use pace.py.
+
+From port/gpu, use the saved launch directories as follows.
+
+```sh
+python3 -B tests/m5/first_trace.py "$trace" --weight 32
+python3 -B tests/m5/first_trace.py "$picture" --weight 32 --picture
+python3 -B tests/m5/first_batch.py --weight 0 --timed "$normal_timing"
+python3 -B tests/m5/first_batch.py --weight 32 --timed "$trial_timing"
+python3 -B tests/m5/first_batch.py --weight 32 "$a1" "$b1" "$b2" "$a2"
+```
+
+A and B use identical libraries with the switch off and on respectively.
+The check rejects mixed release authority, missed cuts, stale presentation
+and cross-build comparisons. A job holding resolved bindings is not evidence
+that the buffers can be read before their producers publish them. CPU job
+scopes may contain waits. GPU gaps between stamped commands can include
+presentation and other work. Never use instrumented traces to claim FPS.

@@ -14,6 +14,8 @@
 #include "native/native_test_delay.h"
 #include "native/native_vkb.h"
 #include "native/native_m5_seal.h"
+#include "native/native_m5_head.h"
+#include "render_core/first_batch.h"
 
 #include <ctime>
 #include <cmath>
@@ -2488,6 +2490,7 @@ void SubmitterThread() {
                 continue;
             }
             TraceSubmitted(item.value);
+            if (Head::Timing()) Head::Mark(item.value, [now=SteadyNs()](auto& p){ p.sent=now; });
             Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::QueueSubmit, 0, item.value);
             if (item.lane) {
                 LaneSent(item.value);
@@ -2694,6 +2697,7 @@ u64 SubmitLocked(bool partial) {
         }
     }
     TraceSubmitted(value);
+    if (Head::Timing()) Head::Mark(value, [now=SteadyNs()](auto& p){ p.sent=now; });
     Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::QueueSubmit, 0, value);
     if (t_rec->current) {
         t_rec->in_flight.emplace_back(value, t_rec->current, std::exchange(t_rec->keep, {}));
@@ -4684,6 +4688,8 @@ void ResolveBody(std::unique_ptr<Job> job) {
 void WorkerThread(u32 index) {
     Common::SetCurrentThreadName(index == MaxWorkers ? "vkb:Queries" : index == 0 ? "vkb:Record1" : index == 1 ? "vkb:Record2" : index == 2 ? "vkb:Record3" : "vkb:Record4");
     on_recorder = true;
+    u64 measured=0;
+    const bool timing=Head::Timing();
     Worker& w = index == MaxWorkers ? lane_worker : workers[index];
     t_rec = &w.rec;
     std::vector<Item> mine;
@@ -4700,10 +4706,15 @@ void WorkerThread(u32 index) {
         }
         for (const Item& item : mine) {
             t_rec->value = item.value;
+            if (timing && item.value!=measured) {
+                measured=item.value;
+                Head::Mark(measured,[now=SteadyNs()](auto& p){ p.begin=now; });
+            }
             if (item.job != nullptr) {
                 RunJob(*item.job);
                 delete item.job;
             } else {
+                if (timing) Head::Mark(item.value,[now=SteadyNs()](auto& p){ p.end=now; });
                 (void)SubmitLocked();
             }
         }
@@ -5040,6 +5051,12 @@ void ResolveFrameSeal(u64 frame,bool valid) {
     selected.fetch_add(test.graphics+test.external,std::memory_order_relaxed);
     if (CoordTrace::WatchProducers()) RetainProducerGroup(frame|(1ull<<61));
     record_ahead.Released();
+    // Only the first new command buffer of this fully authorized list.
+    // Never split an inherited prefix or change the fallback schedule.
+    const bool fresh=!open_worker && !open_jobs && !open_task;
+    render::FirstBatch prefix(Head::Weight(),fresh);
+    const u64 decision=Head::Timing() && fresh ? SteadyNs() : 0;
+    u32 remaining=test.graphics+test.external;
     while (!held.empty()) {
         auto job=std::move(held.front().job);
         held.pop_front();
@@ -5049,6 +5066,14 @@ void ResolveFrameSeal(u64 frame,bool valid) {
             ++c_released;
             ++seal_released;
             AddToSubmission(std::move(job));
+            if (decision && remaining==test.graphics+test.external)
+                Head::Mark(open_value,[=](auto& p){ p.frame=frame; p.decision=decision; });
+            --remaining;
+            if (prefix.After(open_worker!=nullptr,open_jobs,
+                             open_query || resume_query || open_lane || open_task,remaining!=0)) {
+                (void)CloseSubmission();
+                ++Head::cuts;
+            }
         }
     }
     seal_value=CloseSubmission();
@@ -6598,7 +6623,7 @@ std::vector<Stamps> FinishedStamps() {
     }
     const u64 done = instance->GetDevice().getSemaphoreCounterValue(timeline).value;
     const bool capture = FrameTimeline::capture_active.load(std::memory_order_relaxed);
-    if (capture || Core::QueryTrace::On() || Core::Vkb::CoordTrace::Armed() || Core::Vkb::GpuCosts::Level() != 0) { // (COORD-1212 trace: calibrated GPU stamps)
+    if (capture || Head::Timing() || Core::QueryTrace::On() || Core::Vkb::CoordTrace::Armed() || Core::Vkb::GpuCosts::Level() != 0) { // (COORD-1212 trace: calibrated GPU stamps)
         CalibrateGpuClockLocked();
     }
     std::unique_lock stage_lock{stage_mutex};
@@ -6609,6 +6634,11 @@ std::vector<Stamps> FinishedStamps() {
             t[1] >= t[0]) {
             stage_gpu_ns_total += static_cast<u64>(static_cast<double>(t[1] - t[0]) * stamp_period_ns);
             ++stage_gpu_timed;
+            if (Head::Timing() && gpu_clock.valid)
+                Head::Mark(stage_stamped.front().value,[&](auto& p){
+                    p.stage0=GpuToCpuNs(static_cast<u64>(static_cast<double>(t[0])*stamp_period_ns));
+                    p.stage1=GpuToCpuNs(static_cast<u64>(static_cast<double>(t[1])*stamp_period_ns));
+                });
             if (capture && gpu_clock.valid) {
                 TimelineGpuPass(GpuKindStaging, static_cast<u64>(static_cast<double>(t[0]) * stamp_period_ns), static_cast<u64>(static_cast<double>(t[1]) * stamp_period_ns),
                                 stage_stamped.front().value);
@@ -6627,6 +6657,11 @@ std::vector<Stamps> FinishedStamps() {
         for (u64& t : r.ns) {
             t = static_cast<u64>(static_cast<double>(t) * stamp_period_ns);
         }
+        if (Head::Timing() && r.ns.size()>=2 && gpu_clock.valid)
+            Head::Mark(s.value,[&](auto& p){
+                p.gpu0=GpuToCpuNs(r.ns.front());
+                p.gpu1=GpuToCpuNs(r.ns.back());
+            });
         if (Core::Vkb::CoordTrace::Armed() && !r.ns.empty() && gpu_clock.valid) { // COORD-1212 trace: the submission's GPU interval
             Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Gpu, 0, s.value, GpuToCpuNs(r.ns.front()), GpuToCpuNs(r.ns.back()));
         }
@@ -6774,6 +6809,7 @@ nlohmann::json ReleaseReport() {
                                {"refused",upload_refused.load()},
                                {"completed",CoordTrace::UploadMode()!=CoordTrace::PacketMode::Off &&
                                             Ready() && timeline ? CompletedValue() : 0}}},
+            {"first_batch",Head::Report()},
             {"frame_seal",{{"mode",static_cast<u8>(Seal::Setting())},{"offered",seal_offers.load()},
                 {"sent",seal_stops[0].load()},{"gate",seal_stops[1].load()},{"previous",seal_stops[2].load()},{"engine",seal_stops[3].load()},
                 {"label",seal_stops[4].load()},{"query",seal_stops[5].load()},{"shape",seal_stops[6].load()},
