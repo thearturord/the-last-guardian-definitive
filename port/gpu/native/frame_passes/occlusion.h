@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // The ambient occlusion of one view, declared as one stage for the frame planner.
-// The game always issues seven commands together, in this order and in one submission:
+// With capsule samples the game issues seven commands together in one submission:
 //   half-depth draw, tile cull, capsule occlusion, screen occlusion draw, blur x, blur y, and the lighting draw that
 //   blends both occlusions into the picture.
 // Evidence: tests/vulkan_trace/occlusion_lifetime.py (15 of 15 groups of capture layouts11) and the M4 replay of the
@@ -94,6 +94,9 @@ struct OcclusionFacts {
     u64 constantBytes{}, tileBytes{};
     u64 constants{}, tiles{};        ///< storage of the constants block (0 allowed: our own copy) and of the tile list
     bool occluders{};                ///< the frame has capsule samples: the tile cull and the capsule occlusion run
+    // Separate opt-in for the branch that selects PS 100. Only supports
+    // resident tables and a retained capsule view, as on a warm camera.
+    bool screenOnlyAllowed{};
     std::vector<u64> lighting;       ///< storage of what the last draw reads besides the stage's products (at least one)
 };
 struct OcclusionPlan {
@@ -101,12 +104,12 @@ struct OcclusionPlan {
     u32 barriers{};
 };
 /// The stage planned for one frame, or why not (a static text). Refused: another size or format than the recorded one,
-/// a frame without capsule samples (never recorded), a target that shares storage with an input or with another target,
+/// a frame without capsule samples unless explicitly enabled, a target that shares storage with an input or with another target,
 /// and whatever the frame planner refuses (a product read before it is made, a pass out of order).
 inline std::optional<OcclusionPlan> PlanOcclusion(const OcclusionFacts& f,const char*& why) {
     using namespace render;
     const auto refuse=[&](const char* text)->std::optional<OcclusionPlan>{why=text;return {};};
-    if(!f.occluders)return refuse("no_capsule_samples");
+    if(!f.occluders && !f.screenOnlyAllowed)return refuse("no_capsule_samples");
     const Image half{f.depth.shape.width/2,f.depth.shape.height/2,130},mask{half.width,half.height,9};
     if(f.halfDepth.shape!=half || f.capsules.shape!=mask || f.blur[0].shape!=mask || f.blur[1].shape!=mask)return refuse("target_shape");
     if(f.tables[0].shape!=Image{90,1,103} || f.tables[1].shape!=Image{128,1,103})return refuse("table_shape");
@@ -143,7 +146,7 @@ inline std::optional<OcclusionPlan> PlanOcclusion(const OcclusionFacts& f,const 
     const u64 own=~0ull-64;
     set(0,f.depth.storage,&f.depth.shape,0);
     set(1,f.normals.storage,&f.normals.shape,0);
-    set(2,f.lit.storage,&f.lit.shape,7);
+    set(2,f.lit.storage,&f.lit.shape,f.occluders?7:5);
     set(3,f.constants?f.constants:own+3,nullptr,0);
     set(4,own+4,nullptr,0);
     set(5,own+5,nullptr,0);
@@ -151,17 +154,26 @@ inline std::optional<OcclusionPlan> PlanOcclusion(const OcclusionFacts& f,const 
     set(7,f.tables[1].storage,&f.tables[1].shape,0);
     set(8,own+8,nullptr,0);
     set(9,f.halfDepth.storage,&f.halfDepth.shape,0); // (kept: its stencil plane is older than the stage)
-    set(10,f.tiles,nullptr,2);
-    set(11,f.capsules.storage,&f.capsules.shape,3);
-    set(12,f.blur[0].storage,&f.blur[0].shape,4);
-    set(13,f.blur[1].storage,&f.blur[1].shape,5);
+    if(f.occluders) set(10,f.tiles,nullptr,2);
+    // Without capsules, slot 2 remains bound but the texture is not
+    // produced. Conservatively keep its existing contents through lighting.
+    set(11,f.capsules.storage,&f.capsules.shape,f.occluders?3:0);
+    set(12,f.blur[0].storage,&f.blur[0].shape,f.occluders?4:2);
+    set(13,f.blur[1].storage,&f.blur[1].shape,f.occluders?5:3);
     for(u32 i=0;i<extras;i++)set(14+i,f.lighting[i],nullptr,0);
-    const std::vector<PassDecl> passes(stage->passes.begin(),stage->passes.end());
+    if(!f.occluders) {
+        stage->passes[1]={};
+        stage->passes[2]={};
+        stage->compute[0]={};
+        stage->compute[1]={};
+    }
+    std::vector<PassDecl> passes;
+    for(const auto& pass:stage->passes)if(!pass.name.empty())passes.push_back(pass);
     const auto plan=PlanFrame(passes,table);
     if(!ok(plan))return refuse("frame_plan_refused");
     const auto& made=std::get<FramePlan>(plan);
-    if(made.steps.size()!=7)return refuse("frame_plan_steps");
-    for(u32 i=0;i<7;i++)if(made.steps[i].pass!=i || made.steps[i].lane!=Lane::Graphics)return refuse("frame_plan_order");
+    if(made.steps.size()!=(f.occluders?7:5))return refuse("frame_plan_steps");
+    for(u32 i=0;i<made.steps.size();i++)if(made.steps[i].pass!=i || made.steps[i].lane!=Lane::Graphics)return refuse("frame_plan_order");
     return OcclusionPlan{std::move(*stage),made.barriers};
 }
 } // namespace frame_passes

@@ -45,7 +45,17 @@ constexpr std::array<bool, Commands> IsDraw{true, false, false, true, false, fal
 constexpr u32 ConstantBytes = 0x1140;
 constexpr u64 StageSite = 0x01c650a3; ///< S17b in the game's render function (census only)
 
+static int ScreenOnlyMode() {
+    static const int mode=[] {
+        const auto* v=std::getenv("TLG_M4_AO_SCREEN");
+        if(!v)return 0;
+        return std::string_view{v}=="check"?2:std::string_view{v}=="1"?1:0;
+    }();
+    return mode;
+}
 struct Counters {
+    std::atomic<u64> injected{};
+    std::atomic<u64> screen_plans{}, screen_checks{}, screen_controls{}, screen_whole{}, screen_partial{};
     std::atomic<u64> stages{}, ours_whole{}, ours_part{}, game_whole{}, switched_off{};
     std::array<std::atomic<u64>, Commands> ours{}, game{}, dropped{};
     std::atomic<u64> planned{}, barriers{};
@@ -83,6 +93,7 @@ struct Facts {
     u64 half{}, blur{}, lit{};                        ///< the three render textures
     std::array<u64, 5> other{};                       ///< the last draw's other inputs (slots 3, 4, 5, 6 and 8)
     u32 shadowed{};
+    bool screenOnly{};
     std::array<u8, ConstantBytes> block{};
     /// Every object the stage names (two gatherings of one stage must agree)
     std::array<u64, 18> Objects() const {
@@ -203,7 +214,7 @@ bool Describe(Run& run, const Command& c, std::pair<u32, u32> half_depth_size = 
         in.ps = R<u64>(rd + 0xe38), in.depth_state_field = 0x3c20, in.factors = 0x02523aa0, in.width = half_depth_size.first, in.height = half_depth_size.second;
     } else {
         const u64 texture = c.step == Screen ? f.half : f.lit;
-        in.ps = c.step == Screen ? R<u64>(rd + 0xef8) : R<u64>(rd + 0x8e8 + 0x10ull * (0x62u | (f.shadowed != 0 ? 1u : 0u)));
+        in.ps = c.step == Screen ? R<u64>(rd + 0xef8) : R<u64>(rd + 0x8e8 + 0x10ull * (f.screenOnly ? 100u : (0x62u | (f.shadowed != 0 ? 1u : 0u))));
         in.depth_state_field = 0x3c10, in.factors = 0x02523930, in.width = R<u32>(texture + 0x2c), in.height = R<u32>(texture + 0x30);
     }
     return FrameFullscreen::DescribeDraw(rd, f.ctx, in, run.draws[DrawOf(c.step)], f.constants, f.block);
@@ -325,6 +336,7 @@ bool PlannerFacts(const Facts& f, s32 samples, frame_passes::OcclusionFacts& out
     out.constants = 0; // (our own copy)
     out.tiles = (1ull << 62) | R<u64>(f.tile_buffer + 0x10);
     out.occluders = samples > 0;
+    out.screenOnlyAllowed = !samples && ScreenOnlyMode() == Mode() && Mode() != 0;
     out.lighting.clear();
     for (const u64 object : f.other) {
         if (object != 0) {
@@ -367,18 +379,20 @@ void RunCheck(Run& run) {
     Counters& c = C();
     CG::SetReferenceSink(nullptr);
     CP::SetReferenceSink(nullptr);
-    bool complete = run.stage.has_value() && run.stage->count == Commands && run.ref_draws.draws.size() == 3 && run.ref_dispatches.draws.size() == 4;
-    for (u32 i = 0; complete && i < Commands; ++i) {
-        complete = run.built[i];
+    const u32 skipped=run.f.screenOnly ? 2 : 0;
+    bool complete = run.stage.has_value() && run.stage->count == Commands-skipped && run.ref_draws.draws.size() == 3 && run.ref_dispatches.draws.size() == 4-skipped;
+    for (u32 i = 0; complete && i < run.stage->count; ++i) {
+        complete = run.built[run.stage->commands[i].step];
     }
     if (!complete) {
         CloseCheck(run, "stage_incomplete");
         return;
     }
-    for (u32 i = 0; i < Commands; ++i) {
+    for (u32 n = 0; n < run.stage->count; ++n) {
+        const u32 i=run.stage->commands[n].step;
         Core::C8::DrawRecord ours;
         const bool described = IsDraw[i] ? CG::DescribeNative(run.draws[DrawOf(i)], ours) : CP::DescribeNative(run.dispatches[DispatchOf(i)], ours);
-        const Core::C8::DrawRecord& game = IsDraw[i] ? run.ref_draws.draws[DrawOf(i)] : run.ref_dispatches.draws[DispatchOf(i)];
+        const Core::C8::DrawRecord& game = IsDraw[i] ? run.ref_draws.draws[DrawOf(i)] : run.ref_dispatches.draws[DispatchOf(i)-skipped];
         if (!described) {
             c.undescribed[i].fetch_add(1, std::memory_order_relaxed);
         } else if (Core::C8::SameContent(ours, game)) {
@@ -428,6 +442,10 @@ void RunCheck(Run& run) {
         return;
     }
     O::Finish(check);
+    if(run.f.screenOnly) {
+        ++c.screen_checks;
+        if(run.control) ++c.screen_controls;
+    }
     c.check_complete.fetch_add(1, std::memory_order_relaxed);
 }
 } // namespace
@@ -546,6 +564,21 @@ bool HalfDepth(u64 rd, u64 ctx, u64 target, u64 source, u32 w, u32 h) {
     return game();
 }
 
+s32 ReferenceSamples(s32 actual) {
+    // Select the game's existing zero-sample branch only on a test
+    // comparison. Never edit guest memory or force the replacement.
+    static const bool exercise=[] {
+        const auto* v=std::getenv("TLG_M4_AO_EMPTY_TEST");
+        return v && std::string_view{v}=="1";
+    }();
+    if(exercise && actual>0 && Mode()==2 && ScreenOnlyMode()==2 &&
+       t.stage_open && !t.begun && t.check && t.outcheck) {
+        ++C().injected;
+        return 0;
+    }
+    return actual;
+}
+
 void Begin(u64 rd, u64 fog, u64 env_texture, s32 samples, u32 shadowed) {
     Run& run = t;
     if (!run.stage_open || run.begun) {
@@ -563,7 +596,9 @@ void Begin(u64 rd, u64 fog, u64 env_texture, s32 samples, u32 shadowed) {
     if (run.f.Objects() != run.first_objects) {
         why = "objects_changed_in_the_stage"; // (made or replaced after the half-depth draw: a first frame, a new size)
     } else {
+        run.f.screenOnly = samples==0;
         run.stage = PlanStage(run.f, samples, why);
+        if(run.stage && run.f.screenOnly) ++C().screen_plans;
     }
     if (!run.stage) {
         Refuse(std::string{"plan:"} + (why != nullptr ? why : "?"));
@@ -621,7 +656,12 @@ void End() {
     for (const bool issued : run.issued) {
         ours += issued ? 1 : 0;
     }
-    (ours == Commands && run.by_game == 0 ? C().ours_whole : ours == 0 ? C().game_whole : C().ours_part).fetch_add(1, std::memory_order_relaxed);
+    const u32 expected=run.f.screenOnly ? Commands-2 : Commands;
+    if(run.stage && run.f.screenOnly) {
+        if(ours==expected && !run.by_game) ++C().screen_whole;
+        else if(ours) ++C().screen_partial;
+    }
+    (ours == expected && run.by_game == 0 ? C().ours_whole : ours == 0 ? C().game_whole : C().ours_part).fetch_add(1, std::memory_order_relaxed);
 }
 
 void Abandon() {
@@ -657,6 +697,8 @@ nlohmann::json Report() {
     }
     nlohmann::json out{{"mode", Mode() == 2 ? "check" : Mode() == 1 ? "own" : "off"},
                        {"live", Core::TestDelay::M4Ao()},
+                       {"screen_only", {{"mode",ScreenOnlyMode()},{"injected",v(c.injected)},{"plans",v(c.screen_plans)},{"checks",v(c.screen_checks)},
+                                        {"controls",v(c.screen_controls)},{"whole",v(c.screen_whole)},{"partial",v(c.screen_partial)}}},
                        {"stages", v(c.stages)},
                        {"ours_whole", v(c.ours_whole)},
                        {"ours_part", v(c.ours_part)},

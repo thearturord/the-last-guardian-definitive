@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 import unittest
+from screen import review as screen_review
+from retirement import verify, audit
 from cascades.live import judge as layers
 from display_stage.live import judge
 from recovery import check
@@ -11,6 +13,53 @@ def picture():
                 different=0,equal_changed=1,equal_unchanged=0)
 
 class TestClose(unittest.TestCase):
+    def test_display_receipts(self):
+        def row(n):
+            return dict(more=dict(conversion=dict(enabled=True,published=n,acquired=n,
+                frame_submitted=n,fence_completed=n-1,sample_completed=n-1,
+                unavailable=0,replaced=0,skipped=0,wrong_buffer=0),
+                presenter=dict(frames_shown=n),
+                late=dict(on=True,units=n,units_reading_in_place=n,checked=n,ranges_hashed=n,
+                          bytes_hashed=n*4,ranges_too_large=0,unreadable=0,dropped=0,
+                          changed_ranges=0,changed_units=0)),
+                post=dict(triangles=dict(offered=[n]*4,issued=[n]*4,gpu=[n]*4)))
+        rows=[row(4),row(8)]
+        self.assertEqual(verify(rows)['unconfirmed'],1)
+        self.assertEqual(audit(rows)['checked'],8)
+        for key in ('unavailable','replaced','skipped','wrong_buffer','frame_submitted','fence_completed','sample_completed'):
+            bad=row(8)
+            bad['more']['conversion'][key]=1
+            with self.assertRaises(ValueError):
+                verify([row(4),bad])
+        under=row(8)
+        under['post']['triangles']['gpu'][3]=4
+        with self.assertRaises(ValueError):
+            verify([row(4),under])
+        under=row(8)
+        under['post']['triangles']['issued'][3]-=1
+        with self.assertRaises(ValueError):
+            verify([row(4),under])
+        rows[-1]['more']['late']['changed_ranges']=1
+        with self.assertRaises(ValueError):
+            audit(rows)
+
+    def test_five_commands(self):
+        c=picture()
+        c.update(equal_changed=6,control_caught=5)
+        names=dict(half_depth=12,tile_cull=3,capsules=3,screen=12,blur_x=12,blur_y=12,lighting=12)
+        a=dict(mode="check",dropped={},screen_only=dict(plans=9,mode=2,checks=9,controls=4),
+               check=dict(complete=12,same_command=names,different_command={},undescribed={},
+                          first_difference="",pictures=dict(by_view={"160":c})))
+        self.assertEqual(screen_review(a)['caught_at_least'],2)
+        for k in names:
+            names[k]-=1
+            with self.assertRaises(ValueError):
+                screen_review(a)
+            names[k]+=1
+        c["control_caught"]=3
+        with self.assertRaises(ValueError):
+            screen_review(a)
+
     def test_require_picture(self):
         for mode in ('verify','recovery','own'):
             self.assertTrue(judge({},mode)['problems'])

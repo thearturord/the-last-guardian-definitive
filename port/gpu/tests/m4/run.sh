@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 out=$(mktemp -d)
 trap 'rm -rf -- "$out"' EXIT
-clang++ -std=c++23 -O1 -Wall -Inative tests/m4/rules.cpp native/render_core/frame_plan.cpp -o "$out/rules"
+clang++ -std=c++23 -O1 -Wall -Inative tests/m4/rules.cpp native/occlusion_live/stage.cpp native/render_core/frame_plan.cpp -o "$out/rules"
 "$out/rules"
 if [[ ${1:-} == --rules ]]; then exit 0; fi
 glslangValidator --target-env vulkan1.3 --vn M4_SPHERE -o "$out/sphere.h" native/frame_passes/sphere.comp

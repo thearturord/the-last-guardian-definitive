@@ -33,6 +33,16 @@ std::optional<Stage> StageFor(const frame_passes::OcclusionFacts& facts, const c
         s.commands[BlurY] = s.commands[Lighting];
         --s.count;
     }
+    if (!facts.occluders) {
+        if (fault & Fault::ShortCapsules) {
+            why = "missing_fault_target";
+            return {};
+        }
+        // Keep site IDs (and the slot numbers) stable. Only compact the
+        // live commands, after applying any test control by site.
+        for (u32 i = Screen; i < s.count; ++i) s.commands[i - 2] = s.commands[i];
+        s.count -= 2;
+    }
     s.plan = std::move(*plan);
     return s;
 }

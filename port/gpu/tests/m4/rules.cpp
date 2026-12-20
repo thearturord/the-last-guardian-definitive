@@ -5,6 +5,7 @@
 #include "frame_passes/particles.h"
 #include "frame_passes/hdr.h"
 #include "frame_passes/occlusion.h"
+#include "occlusion_live/stage.h"
 #include "frame_passes/fog.h"
 #include <iostream>
 #include <string_view>
@@ -335,6 +336,26 @@ int main() {
             const char* text=nullptr;
             return !PlanOcclusion(f,text) && text && std::string_view{text}==expected;
         };
+        auto plain=facts();
+        plain.occluders=false;
+        plain.screenOnlyAllowed=true;
+        const auto noTile=PlanOcclusion(plain,why);
+        if(!noTile || !noTile->stage.passes[1].uses.empty() || !noTile->stage.passes[2].uses.empty() ||
+           noTile->stage.passes[6].uses.empty())return 1;
+        {
+            namespace ao=Core::OcclusionOwn;
+            constexpr u32 sequence[]{ao::HalfDepthDraw,ao::Screen,ao::BlurX,ao::BlurY,ao::Lighting};
+            auto five=ao::StageFor(plain,why);
+            if(!five || five->count!=5)return 1;
+            for(u32 i=0;i<5;++i)if(five->commands[i].step!=sequence[i])return 1;
+            if(five->commands[4].reads[7]!=ao::Role::BlurA ||
+               five->commands[2].program!=0xa78f138eu || five->commands[3].program!=0x3face583u ||
+               ao::StageFor(plain,why,ao::Fault::ShortCapsules))return 1;
+            auto cut=ao::StageFor(plain,why,ao::Fault::NoBlurY);
+            if(!cut || cut->count!=4 || cut->commands[3].step!=ao::Lighting)return 1;
+        }
+        plain.capsules.storage=plain.blur[1].storage;
+        if(PlanOcclusion(plain,why) || std::string_view{why}!="targets_share_storage")return 1;
         if(!refused([](OcclusionFacts& f){f.occluders=false;},"no_capsule_samples") ||
            !refused([](OcclusionFacts& f){f.depth.shape={640,360,130};f.normals.shape={640,360,64};f.lit.shape={640,360,122};
                                           f.halfDepth.shape={320,180,130};f.capsules.shape=f.blur[0].shape=f.blur[1].shape={320,180,9};},"shape_without_a_rule") ||

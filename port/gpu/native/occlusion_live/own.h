@@ -22,6 +22,9 @@
 namespace Core::OcclusionOwn {
 /// 0 off, 1 ours, 2 check (TLG_M4_AO, read once)
 [[nodiscard]] int Mode();
+/// Test input for the five-command branch. Only in private check mode on
+/// checked frames. The original and the candidate see the same zero count.
+s32 ReferenceSamples(s32 actual);
 /// S17a, around its depth downsample (the transparent pass's downsample is not this stage's)
 void Arm(u64 rd, u64 env_texture);
 void HalfDepthDone();

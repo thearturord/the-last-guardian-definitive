@@ -5152,7 +5152,7 @@ u64 PS4_SYSV_ABI FogPasses(GuestHooks::MidContext* c) {
     // the context writes around them stay, so the context is left as the game's own stage leaves it. A refusal hands that command and the rest to the game.
     using OcclusionStep = Core::OcclusionOwn::Step;
     const u64 g = c->r13, fog = c->r14, sp = c->rsp;
-    const s32 samples = static_cast<s32>(c->rbx);
+    const s32 samples = Core::OcclusionOwn::ReferenceSamples(static_cast<s32>(c->rbx));
     const u64 rd = R<u64>(sp + 0x3c8);
     using Set = void(PS4_SYSV_ABI*)(u64, u32, u32, u64);
     using SetUav = void(PS4_SYSV_ABI*)(u64, u32, u32, u64, u64);
@@ -5203,7 +5203,7 @@ u64 PS4_SYSV_ABI FogPasses(GuestHooks::MidContext* c) {
         uavs(2, sp + 0x7c0);
         s17b_march.fetch_add(1, std::memory_order_relaxed);
     }
-    Core::OcclusionOwn::Begin(rd, fog, R<u64>(sp + 0xd0), samples, R<u32>(sp + 0x320)); // (a frame without samples: nothing was planned above; it is refused there)
+    Core::OcclusionOwn::Begin(rd, fog, R<u64>(sp + 0xd0), samples, R<u32>(sp + 0x320)); // The zero-sample branch selects pixel program 100 below.
     const auto viewport_of = [&](u64 object) { Viewport(rd, R<u32>(object + 0x2c), R<u32>(object + 0x30)); };
     const auto one_target = [&](u64 target) {
         W<u32>(g + 0x4484, 1);
