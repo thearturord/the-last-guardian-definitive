@@ -43,7 +43,7 @@ def dispatch(bindings, args):
             return 'aberration', images
 
 
-def submitted(lines):
+def submitted(lines, *, tile_rules=None):
     # No assumption that host recording and submit order agree.
     views, buffers, pushes, depths = {}, {}, {}, {}
     wanted = re.compile(rb'"name":"vk(CreateImageView|QueueSubmit|BeginCommandBuffer|Cmd(BeginRendering|EndRendering|PushDescriptorSet|Dispatch|ExecuteCommands|PipelineBarrier))')
@@ -66,13 +66,15 @@ def submitted(lines):
         elif name.startswith('CmdPipelineBarrier2'):
             info = args['pDependencyInfo']
             for b in info.get('pMemoryBarriers') or ():
-                mask = sources(b)
+                mask = tile_rules.sources(b) if tile_rules else sources(b)
                 if mask:
                     buffers[cb].append(('barrier', (mask,)))
         elif name.startswith('CmdPushDescriptorSet') and 'COMPUTE' in args.get('pipelineBindPoint', ''):
             pushes[cb] = descriptors(args['pDescriptorWrites'], views)
+        elif name == 'CmdDispatchIndirect' and tile_rules:
+            buffers[cb].append(('indirect', (args['buffer'], args['offset'])))
         elif name == 'CmdDispatch':
-            event = dispatch(pushes[cb], args)
+            event = (tile_rules.dispatch if tile_rules else dispatch)(pushes[cb], args)
             if event:
                 buffers[cb].append(event)
         elif name == 'CmdExecuteCommands':
