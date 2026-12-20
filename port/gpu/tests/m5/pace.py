@@ -46,7 +46,7 @@ def load(proc):
     return cpu,rest,sum(clients.values())/1e9
 
 
-def main():
+def main(observer=None):
     save_proof()
     if not _cave(46):
         raise SystemExit('cave unavailable')
@@ -71,6 +71,8 @@ def main():
     for n in range(3):
         if now()>52:
             break
+        if observer and n==1:
+            observer.begin(proc)
         close=passes_window('two')
         prev=meters()
         previous=prev.get('transfer',{})
@@ -82,6 +84,8 @@ def main():
             clocks.append(struct.unpack_from('<H',metrics.read_bytes(),64)[0])
             busy.append(int((metrics.parent/'gpu_busy_percent').read_text()))
             time.sleep(.2)
+            if observer and n==1 and _==9:
+                observer.middle()
         b=get('frames?n=1000')
         elapsed=[x-y for x,y in zip(load(proc),start)]
         cur=meters()
@@ -89,6 +93,8 @@ def main():
         ms=sorted(d for t,d in b['frames'] if a<t<=b['now_ms'])
         if len(ms)<30 or not all(0<d<2000 for d in ms):
             raise SystemExit('missing frame samples')
+        if observer and n==1:
+            observer.finish()
         verdict=close(len(ms))
         rows.append(dict(cpu_ms=1000*elapsed[0]/len(ms),other_cpu_ms=1000*elapsed[1]/len(ms),
                          gfx_ms=1000*elapsed[2]/len(ms) if elapsed[2]>0 else None,
