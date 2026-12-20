@@ -6,6 +6,9 @@ import json
 from pathlib import Path
 import sys
 
+if len(sys.argv) not in (2,3) or (len(sys.argv)==3 and sys.argv[2]!='--extended'):
+    sys.exit("usage: reference.py DATASET [--extended]")
+extended = len(sys.argv)==3
 root = Path(sys.argv[1])
 about = json.loads((root / "dataset.json").read_text())
 frames = about["whole_frames"]
@@ -25,7 +28,8 @@ for line in (root / "dispatches.jsonl").open():
         errors.append(("unpaired or incomplete", idx, row["program"]))
         continue
     seen[idx][row["program"]] += 1
-    commands[idx].append(row)
+    if not extended or row["program"] in programs:
+        commands[idx].append(row)
     if row["program"].endswith("c7bc26c4"):
         inputs[idx] = [x.get("before") for x in w["images"]]
 rows = [json.loads(line) for line in (root / "frames.jsonl").open()]
@@ -71,7 +75,10 @@ for i, frame in enumerate(frames):
     n = frame["n"]
     if n is None:
         continue
-    if n in ids or not frame["seen_to_the_end"] or seen[i] != expected or collections.Counter(frame["came_by"]) != expected:
+    # Extended captures keep additional programs. Verify all multiplicities
+    # before projecting onto the lighting chain. Never ignore a missing row.
+    observed = collections.Counter({k:v for k,v in seen[i].items() if k in programs}) if extended else seen[i]
+    if n in ids or not frame["seen_to_the_end"] or observed != expected or collections.Counter(frame["came_by"]) != seen[i]:
         errors.append(("dispatches", n, frame["came_by"], seen[i]))
     ids.add(n)
     rows_in_order = sorted(commands[i], key=lambda r: r["order"])
@@ -121,6 +128,9 @@ for i, frame in enumerate(frames):
                 (role=="depth" and not x[0]["stencil"])):
             errors.append(("attachment", n, role))
     print("frame", n, "camera", camera["frame_view"], "depth/mask", ref.get("depth_view"), ref.get("mask_view"), "dispatches", sum(seen[i].values()))
+if extended and (about["dispatches"]["left_out"] or about["dispatches"]["whole_missing_something"]
+                 or sum(sum(counts.values()) for counts in seen.values()) != about["dispatches"]["whole"]):
+    errors.append("incomplete extended program inventory")
 if (not ids or ids != {r["n"] for r in rows if "given_up" not in r} or
         ids != set(range(about["bursts"] * about["frames_a_burst"])) or
         len(rows) != len(ids)*3 or about["given_up"] or about["frames"] != len(rows)):

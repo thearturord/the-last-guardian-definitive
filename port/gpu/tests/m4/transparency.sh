@@ -19,9 +19,14 @@ clang++ -std=c++23 -O1 -Wall -ffp-contract=off -ffunction-sections -fdata-sectio
 python3 -B tests/m4/transparency_trace.py "$base/graph-boundaries/layouts11" \
     "$base/graph-boundaries/check-11/modules" "$out/plans.jsonl"
 "$out/transparency" "$base/scene-replay/m4ref1" --colour >/dev/null
-for dataset in "$@"; do
-    "$out/transparency" "$dataset" >/dev/null
-done
+if [[ -n ${S21_PLAN_FILE:-} ]]; then
+    [[ $# == 1 && ! -e $S21_PLAN_FILE && -n ${S21_LIBRARY:-} ]] || exit 2
+    S21_BINDING_ROLES=1 "$out/transparency" "$1" --colour > "$S21_PLAN_FILE"
+else
+    for dataset in "$@"; do
+        "$out/transparency" "$dataset" >/dev/null
+    done
+fi
 if [[ -n ${S21_LIBRARY:-} ]]; then
     hash=$(sha256sum "$S21_LIBRARY" | cut -d' ' -f1)
     mkdir -p ../out/native-replay

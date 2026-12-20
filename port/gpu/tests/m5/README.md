@@ -417,3 +417,95 @@ textures fixed. The first interval has no previous picture in this burst.
 A change between Post 2 and conversion invalidates this comparison.
 This covers every output pixel from the recorded post inputs, excluding
 upstream scene construction, active UI and swapchain presentation.
+
+### Publication groups
+
+Run producer_groups.py TRACE and producer_groups.py TRACE --preserve after
+the admission and receipt checks. The first projects full overwrites.
+The second follows earlier overlapping writers as well. Both reset on
+each flip and keep unmapped histories external. The prediction uses no
+grant, submit or completion. Recorded grants then show how many earlier
+jobs were pending at each draw and how many distinct publications they
+shared. Do not infer independence from distinct handles, declare an image
+initialized, release work or recycle memory based on either projection.
+
+### Extended reference
+
+In the existing isolated cave recorder set TLG_SCENE_CAPTURE_FORWARD to 4
+for both S16 lists and the camera transparency draws, or 5 to also sample
+fog application and late decals. Keep GROUPS, WHOLE, POST and EFFECTS on
+under TLG_SCENE_CAPTURE_, with TLG_DECAL_GEN=0 for the recorded commands.
+Use four bursts of three with a gap of seven, 60 views after loading in the
+supported scene. Keep UI enabled. A single missing dispatch, an intervening
+overlay or an unpaired camera invalidates the combined no-overlay result.
+
+Run each command serially in tlg-dev from the workspace. Use the same
+verified library and dataset for both. Use an unused directory for
+$handoff. The directory holds private colour readbacks for this test.
+
+```bash
+gpu=wt/shadow-scene/port/gpu
+lib=wt/shadow-scene/port/out/gpu-shadow/libtlggpu.so
+set -euo pipefail
+export TLG_FORWARD_COLOUR=1 TLG_FORWARD_LEADING=1
+bazzite-tools/bin/tlg-heavy --who m5 bash "$gpu/tests/m5/scene.sh" "$data" "$lib" "$handoff" >"$upstream_log"
+bazzite-tools/bin/tlg-heavy --who m5 bash "$gpu/tests/m5/paired.sh" "$data" "$lib" --layers "$handoff/scene" >"$display_log"
+```
+
+scene.sh checks the complete dispatch inventory before the eight-program
+lighting projection. The additional facing cull can only vary in the order
+of its live IDs. Report counts separately and require exact arguments,
+multiset and unused bytes. The two forward groups have different depth
+views. Check attachments and stencil whenever a pass hands them back.
+
+paired.sh --layers verifies adjacent history within each burst. S21 uses
+the library plan, with captured shaders, depth reduction and textures.
+Compare the reduced target and the full scene to the capture. Repeat the
+original draws and omit each strip family and the composite separately.
+Carry the resulting full colour into the post reference. The library display
+arm uses the same content at that boundary. Exposure, history at each new
+burst, masks, auxiliary inputs, occupied UI and physical presentation
+remain separate evidence. Two matching stage tests do not establish the
+lifetime or release of the original shared GPU images.
+
+Mode 5 adds the two colour changes between S16 and S20. Check the S16
+output against the fog input, both fog outputs against their captured
+consumers, then the late shadow mask and indexed decals. The constant
+sampler for the fog triangle comes from the actual descriptor push in
+the light11 trace (pipeline 3295, sampler 3291, binding 12). See layers.cpp.
+The two box draws consume the recorded shadow versions. A matching late
+shadow input alone does not establish that the independently published
+version would always produce identical masks.
+
+The scene test uses the published-material reference. At a burst end
+TLG_M5_TAIL_REFERENCE=1 also permits a diagnostic using the same interval's
+camera memory to obtain a later version of the very same material. Require
+an exact reproduction in draw order and retain the original pixel count.
+Never publish the later version in place of the chosen scene version.
+This diagnostic does not date a shader read.
+
+To check the boundary between the two runs, save complete stdout from
+scene.sh and paired.sh --layers separately, without terminal decorations.
+Use set -o pipefail if using tee. Run the following with both logs.
+
+```bash
+python3 -B "$gpu/tests/m5/join.py" "$data" "$lib" "$upstream_log" "$display_log"
+```
+
+The join requires mode 5, all identities and all late boundaries. It
+compares original commands on published inputs with native results.
+Keep the raw branch. The matched branch carries the actual two S16
+colours for independent checks. Fog, decals and temporal use the same
+recorded commands on the resulting colour with separate temporal histories.
+Each burst imports its first history. The reference and native particle
+orders must still agree on the new temporal output. The reference then
+rebuilds every bloom level, depth of field, AA, Post 1, Post 2 and HDR
+twice. The library receives the scene at the exit from transparency and
+must reproduce those outputs, including split submissions. A one-bit fault
+in the expected HDR readback must fail on all four display comparisons.
+join.py reports the raw count beside the result for published inputs.
+Fresh matched references are private to the run. The ordinary launch gate
+clears the alternate inputs. Use the mode without $handoff only for
+separate partial replays.
+These tests share recorded versions across process boundaries. They do
+not drive presentation or prove cross-queue lifetime.

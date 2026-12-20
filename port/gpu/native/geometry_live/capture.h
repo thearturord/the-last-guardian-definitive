@@ -10,6 +10,7 @@ namespace Core::GeometryCapture {
 [[nodiscard]] bool On();
 [[nodiscard]] bool GroupsOn();
 [[nodiscard]] bool EffectsOn();
+[[nodiscard]] bool FogDraws();
 // Armed only on the captured camera thread immediately after its UI.
 [[nodiscard]] bool BeginHdr(u64 ctx);
 void EndHdr();

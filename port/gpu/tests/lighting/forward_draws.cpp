@@ -6,6 +6,7 @@
 #include <set>
 #include "scene_replay/dispatch.h"
 #include "forward_scene.h"
+#include "scene_replay/connected.h"
 #include "geometry_live/forward_gpu.h"
 
 namespace {
@@ -428,10 +429,16 @@ struct Replay {
                                 };
                                 changed.insert(key);
                                 const auto& pass=late.pass.at(key);
+                                // The next stored frame after a gap is not a later observation
+                                // of this interval. At every burst end keep unknown bytes OPEN.
+                                const auto width=set.about.at("frames_a_burst").get<u64>();
+                                require(width!=0,"empty camera burst");
+                                const bool tail=(number+1)%width==0;
                                 const auto next=late.publication.find({number+1,section.material});
-                                if(!match(pass) && (next==late.publication.end() || !match(next->second))) {
-                                    require(pass.constantBuffer==b.at(1) && plans.upper_bound(number)==plans.end(),
-                                            "unexplained material buffer or contents");
+                                if(!match(pass) && (tail || next==late.publication.end() || !match(next->second))) {
+                                    require(pass.constantBuffer==b.at(1) && tail,
+                                            "unexplained material buffer or contents at frame "+std::to_string(number)+
+                                            " draw "+std::to_string(k)+" id "+std::to_string(section.material));
                                     unconfirmed.insert(key);
                                 }
                             }
@@ -472,7 +479,8 @@ struct Replay {
         }
         return list;
     }
-    std::array<u32,8> Run(const json& s,const std::vector<Draw>& list,int omit=-1,const json* stale=nullptr) {
+    std::array<u32,8> Run(const json& s,const std::vector<Draw>& list,int omit=-1,const json* stale=nullptr,
+                          const std::vector<u8>* incoming=nullptr) {
         std::vector<u8> expected;
         for(u32 i=0;i<7;++i) {
             const auto& a=(stale && i==0?*stale:s).at("snapshots").at(leading?"before700":"before760").at(i);
@@ -480,7 +488,10 @@ struct Replay {
             const auto before=set.Bytes(Set::Of(a.at("piece"))),after=set.Bytes(Set::Of(b.at("piece")));
             require(a.at("format")==formats[i] && b.at("format")==formats[i] && before.size()==(i==6?5:4)*N &&
                     after.size()==before.size(),"target size or format");
-            std::memcpy(targets.upload.As<u8>()+4*i*N,before.data(),before.size());
+            if (i==0 && incoming) {
+                require(incoming->size()==before.size(),"bad incoming scene size");
+                std::memcpy(targets.upload.As<u8>(),incoming->data(),incoming->size());
+            } else std::memcpy(targets.upload.As<u8>()+4*i*N,before.data(),before.size());
             expected.insert(expected.end(),after.begin(),after.end());
         }
         content.d.Run([&](vk::CommandBuffer cb){
@@ -516,6 +527,30 @@ struct Replay {
         }
         return delta;
     }
+    void Carry(const json& s,const json& input) {
+        const auto n=s.at("n").get<u64>();
+        auto a=connected::Read(n,leading?"scene-reference":"first-reference",1,N*4);
+        auto b=connected::Read(n,leading?"scene-native":"first-native",1,N*4);
+        require(a==b,"different scene inputs");
+        auto draw=[&](const std::vector<Draw>& commands,const std::vector<u8>& in){
+            const auto delta=Run(s,commands,-1,nullptr,&in);
+            require(std::all_of(delta.begin()+1,delta.end(),[](auto v){return !v;}),
+                    "scene carry changed other targets");
+            const auto* start=targets.result.As<u8>();
+            return std::pair{std::vector<u8>(start,start+N*4),delta[0]};
+        };
+        // Bind resets the descriptor pool. Finish each arm before binding the next.
+        auto ref=draw(Bind(input,Mode::Reference),a);
+        const auto plannedDraws=Bind(input,Mode::Scene);
+        auto ours=draw(plannedDraws,b);
+        require(ref==ours,"different forward colour with matched inputs");
+        std::fill(b.begin(),b.end(),0);
+        require(draw(plannedDraws,b).first!=ref.first,"inactive forward colour carry");
+        connected::Write(n,leading?"first-reference":"second-reference",1,ref.first);
+        connected::Write(n,leading?"first-native":"second-native",1,ours.first);
+        std::cout<<"Matched S16 "<<(leading?"leading":"sorted")<<" "<<n
+                 <<" raw colour pixels "<<ours.second<<std::endl;
+    }
     void Check() {
         u32 count=0,exact=0,omitted=0,blend=0,stale=0,flatChanges=0;
         const json* prev=nullptr;
@@ -537,6 +572,7 @@ struct Replay {
             require(oracle==decltype(oracle){},"reference did not reproduce the original");
             if(leading) {
                 if(planned) {
+                    if(connected::Directory() && std::getenv("TLG_M5_FORWARD_CHAIN")) Carry(s,input);
                     reference=Bind(input,Mode::Scene);
                     const auto diff=Run(s,reference);
                     require(diff==oracle,"planned image differs "+json(diff).dump());
@@ -549,6 +585,7 @@ struct Replay {
                 prev=&s;
                 continue;
             }
+            if(connected::Directory() && std::getenv("TLG_M5_FORWARD_CHAIN")) Carry(s,input);
             auto list=Bind(input,Mode::Scene);
             auto delta=Run(s,list);
             std::cout<<"frame "<<f.at("n")<<" differences "<<json(delta)<<std::endl;

@@ -8,6 +8,9 @@ here="$(cd "$(dirname "$0")" && pwd)"
 out="$here/../../../out/scene-replay"
 work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
+# Only the clean run can publish its results to S16. The fault arms
+# reuse other inputs as symlinks and must never attempt another export.
+unset TLG_M5_FORWARD_CHAIN TLG_M5_SCENE_OUT
 export VK_LOADER_LAYERS_DISABLE='~implicit~'
 for stage in mask shadow; do
     export TLG_REPLAY_CHAIN="$work/$stage"

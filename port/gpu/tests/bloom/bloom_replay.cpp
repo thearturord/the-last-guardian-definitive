@@ -19,6 +19,7 @@
 #include <string>
 #include "scene_replay/dispatch.h"
 #include "scene_replay/post_api.h"
+#include "m5/published.h"
 extern "C" { __thread void* runtime_fault_recover = nullptr; }
 namespace {
 using dataset::u32, dataset::u64, dataset::u8, dataset::json;
@@ -79,6 +80,9 @@ int main(int argc, char** argv) {
     for (auto& [frame, list] : chains) {
         std::sort(list.begin(), list.end(), [](auto* a, auto* b) { return a->order < b->order; });
         const std::string where = "frame " + std::to_string(frame);
+        const auto width=set.about.at("frames_a_burst").get<u64>();
+        if(!width)End("empty burst");
+        const bool matched=m5_test::Active() && (frame+1)%width;
         const auto prog = [](const dataset::Dispatch* d) { return std::stoull(d->program, nullptr, 16) & 0xffffffffull; };
         const auto written = [](const dataset::Dispatch* d) -> const json& {
             for (const json& x : d->whole.at("images")) if (x.at("written").get<bool>()) return x;
@@ -139,6 +143,7 @@ int main(int argc, char** argv) {
             json& images = d.whole["images"];
             std::map<u64, std::pair<bloom::Tex, u32>> outs; // the written view's texture -> (texture role, level)
             if (s.program == bloom::Bright) {
+                if(matched)change.textures[storage(bloom::Tex::Scene)]=m5_test::Read(frame,"matched",320*180*4);
                 constexpr std::array<u32,3> slots{4,0,2};
                 const auto views = bloom::SlotsOf(s);
                 for (u32 i = 0; i < slots.size(); ++i) {
@@ -195,7 +200,9 @@ int main(int argc, char** argv) {
                 const u64 texture = x.at("texture").get<u64>();
                 const u32 level = x.at("base_mip").get<u32>();
                 const auto m = made.find({texture, level});
-                const u64 n = m == made.end() ? 1 : Differing(m->second, set.Bytes(dataset::Set::Of(x.at("after"))));
+                auto expected=set.Bytes(dataset::Set::Of(x.at("after")));
+                if(matched)expected=m5_test::Read(frame,m5_test::Mip(std::stoull(d->program,nullptr,16),level),expected.size());
+                const u64 n = m == made.end() ? 1 : Differing(m->second, expected);
                 const auto role = texture == storage(bloom::Tex::B) ? "bright" : texture == storage(bloom::Tex::X) ? "blur x" : texture == storage(bloom::Tex::A) ? "add" : "bloom";
                 Picture(n == 0, where + ", " + role + " mip " + std::to_string(level) + (m == made.end() ? ": not made" : ": " + std::to_string(n) + " texels are not the game's"));
                 ++levels;
@@ -215,7 +222,8 @@ int main(int argc, char** argv) {
         const json* view = nullptr;
         for (const json& x : images) if (!x.at("written").get<bool>() && x.at("parts").size() == 5) view = &x;
         if (view == nullptr) { Check(false, "Post 2 of frame " + std::to_string(frame + 1) + " reads no five-level view"); continue; }
-        const std::vector<u8> read = set.Bytes(dataset::Set::Of(view->at("before")));
+        auto read = set.Bytes(dataset::Set::Of(view->at("before")));
+        if(m5_test::Active())read=m5_test::Read(frame,"bloom",read.size());
         for (const auto& [m, bytes] : levels_made) {
             const auto [at, n] = LevelOf(*view, m);
             const bool same = n == bytes.size() && std::equal(bytes.begin(), bytes.end(), read.begin() + static_cast<std::ptrdiff_t>(at));
@@ -280,7 +288,22 @@ int main(int argc, char** argv) {
         }
     }
 #ifdef TLG_POST_LIBRARY
-    if (!corrupt) Check(ran == 72 && carried == 5 && levels == 90 && posts.size() == 6, "incomplete bloom replay");
+    if (!corrupt) {
+        // The original gate fixture is a single burst of six. A combined
+        // recording may have several bursts. Their first intervals have
+        // no observed prior bloom. Never chain across those gaps.
+        const u64 bursts = set.about.at("bursts").get<u64>();
+        const u64 frames = set.about.at("whole_frames").size();
+        bool dense = frames && bursts && burst >= 2 && frames % burst == 0 &&
+                     frames / burst == bursts && chains.size() == frames && posts.size() == frames;
+        for (u64 n = 0; dense && n < frames; ++n) {
+            const auto& item = set.about.at("whole_frames").at(n);
+            dense = chains.contains(n) && posts.contains(n) && item.at("n") == n &&
+                    item.at("seen_to_the_end") == true;
+        }
+        Check(dense && ran == frames * bloom::Steps && carried == frames - bursts &&
+              levels == 15 * frames, "incomplete bloom replay");
+    }
 #endif
     Check(content.d.validation == 0, "no message of the validation layer");
     std::printf("%s", matrix.c_str());

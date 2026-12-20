@@ -25,6 +25,7 @@
 #include <optional>
 #include <string>
 #include "dispatch.h"
+#include "m5/published.h"
 #include "post_api.h"
 #include "display_stage/api.h"
 #include "render_gpu/plan_barriers.h"
@@ -196,6 +197,7 @@ int main(int argc, char** argv) {
     std::map<u64, Async> asyncs;
     u32 asyncRun = 0;
     const auto runAsync = [&](const Interval& in, dataset::Again::Chain* chain) -> const Async* {
+        const bool matched=m5_test::Active() && (in.frame+1)%burst;
         Async out;
         out.facts = asyncFacts(in);
         const char* why = nullptr;
@@ -203,6 +205,7 @@ int main(int argc, char** argv) {
         const std::string where = "frame " + std::to_string(in.frame);
         if (!out.stage) { Check(false, where + ": the async half plans nothing: " + (why ? why : "?")); return nullptr; }
         std::map<u64, std::vector<u8>> made;
+        if(matched)made[out.facts.lit.storage]=m5_test::Read(in.frame,"matched",Bytes);
         for (u32 n = 0; n < 3; n++) {
             const PO::Command& c = out.stage->commands[n];
             const dataset::Dispatch& rec = *in.of.at(PO::Programs[n]);
@@ -221,7 +224,8 @@ int main(int argc, char** argv) {
             if (!o.refused.empty()) { Check(false, where + " " + PO::Names[n] + " could not be run: " + o.refused); return nullptr; }
             const u64 target = PO::StorageOf(&out.facts, nullptr, c.uav);
             made[target] = o.left.at(target);
-            const auto want = bytesOf(writtenOf(rec), "after");
+            auto want = bytesOf(writtenOf(rec), "after");
+            if(matched)want=m5_test::Read(in.frame,n==PO::DofYStep?"dofy":n==PO::DofXStep?"dofx":"post1",want.size());
             Picture(made[target] == want, where + ", " + PO::Names[n] + ": our command left the game's bytes");
         }
         out.t = made.at(out.facts.target.storage);
@@ -301,7 +305,7 @@ int main(int argc, char** argv) {
         a.source = Pic(aaTex[DS::Role::T]), a.area = Pic(aaTex[DS::Role::Area]), a.search = Pic(aaTex[DS::Role::Search]);
         a.edges = Pic(aaTex[DS::Role::Edges]), a.weights = Pic(aaTex[DS::Role::Weights]);
         // T as AA reads it: our Post 1 of the interval before, byte for byte what the game's AA read
-        const auto before24 = snapshotBytes(late, "before24");
+        const auto before24 = m5_test::Active()?m5_test::Read(frame-1,"post1",Bytes):snapshotBytes(late,"before24");
         const bool tLink = prev->second.t == before24 && aaTex[DS::Role::T]["piece"] == Snapshot(late, "before24");
         Picture(tLink, where + ": T as AA reads it is our Post 1 of frame " + std::to_string(frame - 1));
         links += tLink;
@@ -633,11 +637,21 @@ int main(int argc, char** argv) {
                 cb.copyImageToBuffer(image, general, back.Handle(), vk::BufferImageCopy{.bufferOffset = at, .imageSubresource = {colour, 0, 0, 1}, .imageExtent = {W, H, 1}}), at += Bytes;
             headless::Device::Everything(cb);
         };
+        if(m5_test::Active())std::printf("Published display input %llu\n",static_cast<unsigned long long>(frame-1));
         const auto plain = Variant{.t = &prev->second.t, .displayPlan = &plan->frame};
         const auto out = [&](u32 i) { return back.As<u8>() + i * Bytes; };
-        // the game's results
-        const auto edges = bytesOf(aaTex[DS::Role::Edges], "piece"), weights = bytesOf(aaTex[DS::Role::Weights], "piece");
-        const auto s = snapshotBytes(late, "after24"), t = bytesOf(i2[0], "after"), display = snapshotBytes(late, "hdrAfter");
+        // Ordinary runs use the game recording. The additional published
+        // run checks the original commands on the matched input instead.
+        auto edges = bytesOf(aaTex[DS::Role::Edges], "piece"), weights = bytesOf(aaTex[DS::Role::Weights], "piece");
+        auto s = snapshotBytes(late, "after24"), t = bytesOf(i2[0], "after"), display = snapshotBytes(late, "hdrAfter");
+        if(m5_test::Active()){
+            if(!bloomDir)End("published comparison requires native bloom");
+            edges=m5_test::Read(frame-1,"aa0",Bytes);
+            weights=m5_test::Read(frame-1,"aa1",Bytes);
+            s=m5_test::Read(frame-1,"aa2",Bytes);
+            t=m5_test::Read(frame-1,"post2",Bytes);
+            display=m5_test::Read(frame-1,"hdr",Bytes);
+        }
         if (edges.size() != Bytes || weights.size() != Bytes || s.size() != Bytes || t.size() != Bytes || display.size() != Bytes) { Check(false, where + ": short recorded pictures"); continue; }
         const auto held = [&](const std::string& tag) {
             const u64 ne = Differing(out(0), edges.data(), Bytes, 0x003fffffu), nw = Differing(out(1), weights.data(), Bytes), ns = Differing(out(2), s.data(), Bytes),
@@ -646,7 +660,7 @@ int main(int argc, char** argv) {
             Picture(nw == 0, where + tag + ", SMAA weights: " + std::to_string(nw) + " texels are not the game's");
             Picture(ns == 0, where + tag + ", SMAA blend (S): " + std::to_string(ns) + " texels are not the game's");
             Picture(nt == 0, where + tag + ", post 2 (T): " + std::to_string(nt) + " texels are not the game's");
-            Picture(nd == 0, where + tag + ", HDR conversion (display): " + std::to_string(nd) + " texels are not the game's");
+            Picture(nd == 0, where + tag + ", HDR conversion (display): " + std::to_string(nd) + " texels differ from the reference");
             return ne + nw + ns + nt + nd == 0;
         };
         device.Run([&](vk::CommandBuffer cb) { record(cb, plain); });

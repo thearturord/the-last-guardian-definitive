@@ -1055,6 +1055,13 @@ int main(int argc, char** argv) {
             for (std::size_t k = 0; k < count; ++k) {
                 u64 here = left[k].colours.size() != 3;
                 for (std::size_t p = 0; p < left[k].colours.size(); ++p) here += differing(left[k].colours[p], picture(first + k, p)), texels += left[k].colours[p].size() / Texel;
+                if (reach == Reach::Tiles && !here && published && std::getenv("TLG_M5_FORWARD_CHAIN")) {
+                    // Matched inputs for both S16 arms. Save the original-order
+                    // oracle separately so a damaged import cannot self-confirm.
+                    const auto i=first+k;
+                    connected::Write(frames[i].n,"scene-reference",1,picture(i,2));
+                    connected::Write(frames[i].n,"scene-native",1,left[k].colours[2]);
+                }
                 if (reach == Reach::Tiles) wrong += judge(first + k, left[k], true);
                 differ += here, equal_frames += here == 0;
                 // Diagnostic only. The strict comparison below still fails.

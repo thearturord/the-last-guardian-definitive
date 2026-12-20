@@ -5,7 +5,7 @@
 #include "post_links.h"
 #include <iomanip>
 #include <sstream>
-#include "scene_replay/dispatch.h"
+#include "scene_replay/facing_members.h"
 #include <iostream>
 #include <set>
 #include "finish.h"
@@ -55,41 +55,7 @@ bool Conforms(const Dispatch& d,Work p) {
     for(unsigned i=0;i<p.images;++i)if(p.WritesImage(i)!=d.whole.at("images").at(i).at("written").get<bool>())return false;
     return true;
 }
-// Group append order varies across workgroups. Count, arguments,
-// untouched suffix and the multiset of live indices must all be exact.
-// This is a separate verdict. It cannot certify any consuming draw.
-u32 Camera(const dataset::Set& set,const Dispatch& d) {
-    const auto select=set.Bytes(d.bindings.at(0).piece);
-    u32 camera{};
-    std::memcpy(&camera,select.data()+8,4);
-    if(camera>8)throw std::runtime_error("unexpected culling camera");
-    return camera;
-}
-// The same arguments, the same visible instances whatever their order, the same bytes behind them.
-// `ascending`: and the second list holds them in the order of the input.
-bool SameMembers(std::vector<u8> wantedArgs,std::vector<u8> wanted,const std::vector<u8>& args,std::vector<u8> actual,u32 camera,bool ascending=false) {
-    if(args.size()<24*camera+24 || args!=wantedArgs)return false;
-    u32 count{};
-    std::memcpy(&count,args.data()+24*camera+4,4);
-    if(actual.size()!=wanted.size() || count>wanted.size()/4)return false;
-    auto order=[&](auto& bytes,bool check){
-        std::vector<u32> ids(count);
-        if(count)std::memcpy(ids.data(),bytes.data(),count*4);
-        if(check && std::adjacent_find(ids.begin(),ids.end(),std::greater_equal<u32>{})!=ids.end())return false;
-        std::sort(ids.begin(),ids.end());
-        if(count)std::memcpy(bytes.data(),ids.data(),count*4);
-        return true;
-    };
-    order(wanted,false);
-    return order(actual,ascending) && wanted==actual;
-}
-bool Permuted(const dataset::Set& set,const Dispatch& d,const dataset::Again::Outcome& out) {
-    if(d.program!="00000000a3c4525b" || !out.refused.empty() || out.differ || !out.bytes_differ)return false;
-    u32 count{};
-    const auto args=set.Bytes(d.bindings.at(7).piece);
-    std::memcpy(&count,args.data()+24*Camera(set,d)+4,4);
-    return count && SameMembers(args,set.Bytes(d.bindings.at(8).piece),out.wrote.at(7),out.wrote.at(8),Camera(set,d));
-}
+using facing_members::Camera, facing_members::SameMembers, facing_members::Permuted;
 }
 int main(int argc,char** argv) try {
     if(argc!=3) throw std::runtime_error("expected a dataset and a private output directory");
