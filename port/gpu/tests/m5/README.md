@@ -580,3 +580,11 @@ The prefix report uses later observations to locate the actual pose batch
 in physical queue order. It estimates the interval from the final Hold to
 graphics publication. An earlier job without declared accesses is unknown.
 The report gives no permission to reorder jobs or bypass issue 74.
+
+For the pose prefix, run snapshots.py and handoff.py first on the same
+trace. The projection uses actual order, a retained ticket, closed input
+stamps and a private pose to estimate a contiguous prefix. It stops at
+the first interleaved command or unexplained input. The prefix uses facts
+from the ordinary handoff. No early decision can rely on those future facts.
+The trace emits QueueSubmit after submission. A later event establishes
+neither GPU start time nor time saved. Report split predecessors separately.
