@@ -4,6 +4,7 @@
 #include "native/display_stage/observe.h"
 #include "native/display_stage/target.h"
 #include "native/native_vkb_aa.h"
+#include "native/native_vkb_objects.h"
 #include "native/shadps4/video_core/renderer_vulkan/vk_instance.h"
 #include "native/vkb_core/vkb_device.h"
 #include "render_gpu/timer.h"
@@ -577,7 +578,10 @@ bool DisplayDraw(u64 ctx,u64 smaa,u64 global) {
         }
         if (!why) {
             CountDraw("issued");
-            if (!smaa) WatchHdrEnd(t.format);
+            if (!smaa) {
+                Vkb::PublishConversion(t.draw.rtv[0].id);
+                WatchHdrEnd(t.format);
+            }
             return true;
         }
         if (!drop || std::string_view(why)!="exercise_discard") return HandBack(why);

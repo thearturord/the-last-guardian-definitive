@@ -4765,18 +4765,65 @@ vk::Sampler SamplerForLookup(u64 object, u64 id, u64 key, bool compare, s32 bias
 }
 
 std::atomic<u64> g_display_texture{0}; ///< note 44: the engine texture id of the last image handed to the presenter
+namespace {
+struct PendingConversion {
+    u64 id{};
+    vk::Image image{};
+    std::shared_ptr<const void> pin;
+};
+PendingConversion conversion;
+std::atomic<u64> offered{}, unavailable{}, replaced{}, missedFlip{}, acquired{};
+std::array<std::atomic<u64>,4> consumed{};
+bool DisplayAudit() {
+    static const bool on=[] {
+        const auto* s=std::getenv("TLG_M4_PRESENT_LIFETIME");
+        return s && s[0]=='1' && !s[1];
+    }();
+    return on;
+}
+}
+void DisplayDone(DisplayReceipt receipt) {
+    ++consumed[static_cast<unsigned>(receipt)];
+}
+void PublishConversion(u64 targetView) {
+    if(!DisplayAudit())return;
+    std::scoped_lock lock{mutex};
+    ++offered;
+    if(conversion.pin) {
+        ++replaced;
+        conversion={};
+    }
+    const auto v=views.find(targetView);
+    if(v!=views.end()) {
+        const auto it=images.find(v->second.texture_id);
+        if(it!=images.end() && it->second.image && !it->second.deleted && !it->second.is_depth) {
+            const auto image=it->second.image;
+            const auto handle=reinterpret_cast<u64>(static_cast<VkImage>(image));
+            auto pin=borrowed.Pin({{render::DevicePins::Type::Image,handle}});
+            if(pin) {
+                conversion={it->first,image,std::move(pin)};
+                return;
+            }
+        }
+    }
+    ++unavailable;
+}
+
 bool DisplayImageAt(u64 address, DisplayImage& out) {
     if (!On() || !device_ready) {
         return false;
     }
     std::scoped_lock lock{mutex};
+    auto receipt=std::exchange(conversion,{});
     const auto at = image_at_address.find(address);
     if (at == image_at_address.end()) {
+        if(receipt.pin) ++missedFlip;
         c_display_missed.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
     const auto i = images.find(at->second);
     if (i == images.end() || i->second.is_depth) {
+        if(receipt.pin) ++missedFlip;
         c_display_missed.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
@@ -4786,7 +4833,13 @@ bool DisplayImageAt(u64 address, DisplayImage& out) {
         img.layout = vk::ImageLayout::eGeneral;
         Core::Vkb::Coord::NoteImageLayout(reinterpret_cast<u64>(static_cast<VkImage>(img.image)), static_cast<u32>(img.layout)); // C6 D10
     }
-    out = {img.image, img.format, img.width, img.height, img.mutable_format};
+    out = {img.image, img.format, img.width, img.height, {}, img.mutable_format};
+    if(receipt.pin) {
+        if(receipt.id==at->second && receipt.image==img.image && !img.deleted) {
+            ++acquired;
+            out.conversion=std::move(receipt.pin);
+        } else ++missedFlip;
+    }
     g_display_width.store(img.width, std::memory_order_relaxed), g_display_height.store(img.height, std::memory_order_relaxed);
     g_display_texture.store(at->second, std::memory_order_relaxed);
     c_display_found.fetch_add(1, std::memory_order_relaxed);
@@ -6256,6 +6309,10 @@ nlohmann::json ObjectsReport() {
                           {"cube_bindings_as_array", c_cube_as_array.load()},
                           {"xbox_pad", XboxPad::Report()},
                           {"texture_pack", TexturePack::Report()},
+                          {"conversion_lifetime", {{"enabled", DisplayAudit()}, {"published", offered.load()},
+                               {"unavailable", unavailable.load()}, {"replaced", replaced.load()}, {"wrong_buffer", missedFlip.load()},
+                               {"acquired", acquired.load()}, {"sample_completed", consumed[0].load()},
+                               {"frame_submitted", consumed[1].load()}, {"fence_completed", consumed[2].load()}, {"skipped", consumed[3].load()}}},
                           {"display", {{"presented_image_size", fmt::format("{}x{}", g_display_width.load(), g_display_height.load())},
                                        {"presented_from_our_image", c_display_found.load()}, {"no_image_at_the_display_buffer", c_display_missed.load()},
                                        {"never_drawn_into", c_display_not_general.load()}}},

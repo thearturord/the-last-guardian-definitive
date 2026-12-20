@@ -5,6 +5,7 @@
 
 #include <array>
 #include <atomic>
+#include <memory>
 
 #include <string>
 #include <nlohmann/json_fwd.hpp>
@@ -324,10 +325,17 @@ bool CopyFromGds(u64 gds_offset, u64 destination, u64 bytes);
 
 /// V4c: our image of the engine texture whose memory is display buffer `address` (the swap chain's render target), for the presenter: the image, its format and size. Our
 /// images are kept in the general layout; the presenter's barriers go from it and back. False: no such image.
+/// Optional M4 receipt for a native display conversion. The presenter
+/// samples this registry image into its own frame. Keep the two lifetimes
+/// separate; a render-stream timeline value cannot release both.
+void PublishConversion(u64 targetView);
+enum class DisplayReceipt { Sampled, Submitted, Fence, Skipped };
+void DisplayDone(DisplayReceipt receipt);
 struct DisplayImage {
     vk::Image image{};
     vk::Format format{};
     u32 width{}, height{};
+    std::shared_ptr<const void> conversion;
     bool mutable_format{}; ///< note 42: a view of another format (its sRGB twin) is allowed
 };
 bool DisplayImageAt(u64 address, DisplayImage& out);

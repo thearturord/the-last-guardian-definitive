@@ -34,6 +34,7 @@ struct Hashed {
     const u8* host;
     u64 bytes;
     u64 hash;
+    u64 handle{}, begin{};
 };
 struct Unit {
     u64 value;
@@ -54,6 +55,7 @@ struct Sample {
     u64 value, bytes;
     u8 cls;
     bool ahead;
+    u64 handle, begin, length, address;
 };
 std::mutex samples_m;
 std::deque<Sample> samples; ///< (samples_m) the last changes
@@ -69,7 +71,7 @@ std::atomic<u32> probe_detected{0}, probe_completed{0};
 std::atomic<bool> probe_cancel{false};
 
 /// A unit whose in-place input changed while the GPU had not completed it (`done` read after the hashing: a definite in-flight write)
-void NoteChanged(const Unit& u, u32 changed, u64 changed_bytes, bool ahead) {
+void NoteChanged(const Unit& u, u32 changed, u64 changed_bytes, bool ahead, const Hashed& first) {
     if (u.cls & ProbeClass) {
         probe_detected.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -82,7 +84,7 @@ void NoteChanged(const Unit& u, u32 changed, u64 changed_bytes, bool ahead) {
         c_changed_ahead.fetch_add(1, std::memory_order_relaxed);
     }
     std::scoped_lock lock{samples_m};
-    samples.push_back({u.value, changed_bytes, u.cls, ahead});
+    samples.push_back({u.value, changed_bytes, u.cls, ahead, first.handle, first.begin, first.bytes, reinterpret_cast<u64>(first.host)});
     if (samples.size() > 16) {
         samples.pop_front();
     }
@@ -124,15 +126,17 @@ void Thread() {
         for (auto it = inflight.begin(); it != inflight.end();) {
             u32 changed = 0;
             u64 changed_bytes = 0;
+            const Hashed* first=nullptr;
             for (const Hashed& h : it->ranges) {
                 u64 now = 0;
                 if (Hash(h.host, h.bytes, now) && now != h.hash) {
+                    if(!first) first=&h;
                     ++changed, changed_bytes += h.bytes;
                 }
             }
             if (changed != 0 && it->value > done_fn()) {
                 if (it->cls & ProbeClass) {
-                    NoteChanged(*it, changed, changed_bytes, false);
+                    NoteChanged(*it, changed, changed_bytes, false, *first);
                     it = inflight.erase(it);
                     continue;
                 }
@@ -142,7 +146,7 @@ void Thread() {
                 if (ahead) {
                     c_checked_ahead.fetch_add(1, std::memory_order_relaxed);
                 }
-                NoteChanged(*it, changed, changed_bytes, ahead);
+                NoteChanged(*it, changed, changed_bytes, ahead, *first);
                 it = inflight.erase(it);
             } else {
                 ++it;
@@ -196,7 +200,7 @@ void AtSubmit(u64 value, const Footprint& recorded, u8 cls) {
             c_unreadable.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
-        u.ranges.push_back({host, bytes, h});
+        u.ranges.push_back({host, bytes, h, r.handle, r.begin});
         c_ranges.fetch_add(1, std::memory_order_relaxed);
         c_bytes.fetch_add(bytes, std::memory_order_relaxed);
     }
@@ -290,7 +294,8 @@ nlohmann::json Report() {
     {
         std::scoped_lock lock{samples_m};
         for (const Sample& s : samples) {
-            last.push_back({{"value", s.value}, {"bytes", s.bytes}, {"class", s.cls}, {"issued_ahead", s.ahead}});
+            last.push_back({{"value", s.value}, {"bytes", s.bytes}, {"class", s.cls}, {"issued_ahead", s.ahead},
+                            {"first_range", {{"handle",s.handle}, {"begin",s.begin}, {"length",s.length}, {"address",s.address}}}});
         }
     }
     const u64 waiting = c_inflight.load();

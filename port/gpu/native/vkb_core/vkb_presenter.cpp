@@ -181,6 +181,8 @@ Presenter::~Presenter() {
     frame_scheduler.Finish();
     present_scheduler.Finish();
     const vk::Device device = instance.GetDevice();
+    for(auto& read:retired_reads)device.destroyImageView(read.view);
+    retired_reads.clear();
     for (auto& frame : present_frames) {
         if (frame.image) {
             vmaDestroyImage(instance.GetAllocator(), frame.image, frame.allocation);
@@ -261,6 +263,11 @@ Frame* Presenter::GetRenderFrame() {
     {
         TLG_PROF("present.wait_present_done");
         WaitFence(instance.GetDevice(), frame->present_done);
+        if(frame->from_conversion) {
+            Core::Vkb::DisplayDone(frame->conversion_sent ? Core::Vkb::DisplayReceipt::Fence : Core::Vkb::DisplayReceipt::Skipped);
+            frame->from_conversion=false;
+            frame->conversion_sent=false;
+        }
     }
     const bool hdr = hdr_output.load(std::memory_order_relaxed);
     if (frame->width != u32(expected_frame_width) || frame->height != u32(expected_frame_height) || frame->is_hdr != hdr || frame->format != FrameFormat(hdr)) {
@@ -436,14 +443,14 @@ Frame* Presenter::PrepareFrame(const Libraries::VkbVideoOut::BufferAttributeGrou
     }
     // the view lives until the GPU has read it: kept with its tick, destroyed by a later frame
     {
-        static std::deque<std::pair<u64, vk::ImageView>> retired;
-        retired.emplace_back(frame->ready_tick, image_view);
-        if (hudless_view) {
-            retired.emplace_back(frame->ready_tick, hudless_view);
-        }
-        while (!retired.empty() && frame_scheduler.IsFree(retired.front().first)) {
-            device.destroyImageView(retired.front().second);
-            retired.pop_front();
+        frame->from_conversion=bool(display.conversion);
+        retired_reads.push_back({frame->ready_tick, image_view, std::move(display.conversion)});
+        if (hudless_view) retired_reads.push_back({frame->ready_tick, hudless_view, {}});
+        while (!retired_reads.empty() && frame_scheduler.IsFree(retired_reads.front().tick)) {
+            const auto& read=retired_reads.front();
+            device.destroyImageView(read.view);
+            if(read.pin)Core::Vkb::DisplayDone(Core::Vkb::DisplayReceipt::Sampled);
+            retired_reads.pop_front();
         }
     }
 
@@ -721,6 +728,10 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool real, bool is_
     const u64 present_id = real && !is_reusing_frame ? std::exchange(frame->present_id, 0) : 0;
     Reflex::PresentStart(present_id);
     present_scheduler.Flush(info);
+    if(real && !is_reusing_frame && frame->from_conversion) {
+        frame->conversion_sent=true;
+        Core::Vkb::DisplayDone(Core::Vkb::DisplayReceipt::Submitted);
+    }
     {
         std::scoped_lock submit_lock{Scheduler::submit_mutex};
         if (!swapchain.Present(present_id) && window.GetWidth() != 0 && window.GetHeight() != 0) {
