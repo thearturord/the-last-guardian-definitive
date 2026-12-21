@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#include "igpu.h"
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -171,7 +172,7 @@ constexpr std::optional<Work> Plan(u64 program, std::span<const u64> bytes, std:
     case 0x572b61b9: {
         if(images.size()!=10 || bytes.size()!=6 || bytes[0]!=688 || bytes[1]!=608 ||
            bytes[2]!=16 || bytes[3]!=192 || bytes[4]!=1472 || bytes[5]!=94208) return {};
-        for(unsigned i=0;i<4;i++) if(images[i].format!=126 || images[i].width!=2048 || images[i].height!=2048) return {};
+        for(unsigned i=0;i<4;i++) if(images[i].format!=126 || images[i].width!=images[0].width || images[i].height!=images[0].width || !igpu::ShadowInput(images[i].width)) return {};
         // The four shaft textures: the 8x8 default, or a light's 512x512 projector texture. The recordings hold three defaults and one
         // projector; live (fogchk2, 19 Dec) 78 of 165 sampled frames had four defaults. Sampled only: their shape sets no group and no write.
         for(unsigned i=4;i<8;i++) if(!exact(i,44,8,8) && !exact(i,139,512,512))return {};

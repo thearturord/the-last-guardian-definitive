@@ -80,7 +80,7 @@ std::optional<Refusal> CheckTarget(const Snapshot& snap, const Selection& sel, c
 
 namespace {
 /// One casting section's packet, or why it cannot be drawn (everything it needs must be known)
-Result<Packet> SectionPacket(const Snapshot& snap, const InstanceRec& o, Key k, const MeshRec& mesh, u32 s, const MaterialRec& mat, const LightRec& light) {
+Result<Packet> SectionPacket(const Snapshot& snap, const InstanceRec& o, Key k, const MeshRec& mesh, u32 s, const MaterialRec& mat, const LightRec& light, const TargetLease& target) {
     const Section& sec = mesh.sections[s];
     const auto refuse = [&](const render::Code& c, const char* what) { return Refusal{c, k, what}; };
     if (mat.program == VertexProgram::Unknown) return refuse(Code::UnprovenFeature, "which vertex program the material uses is not known");
@@ -152,10 +152,14 @@ Result<Packet> SectionPacket(const Snapshot& snap, const InstanceRec& o, Key k, 
             p.variant = DepthVariant::GroupBlendCutout, p.blend_weights = mesh.blend_weights;
         }
         p.instances = g->instances, p.records = g->records;
-        if (g->rule == GroupRule::Sphere) {
+        // The sphere cull is optional. Only consume the kept list for a
+        // single-section blended mesh with this view's current arguments.
+        const bool current = g->list.valid() && g->args.valid() && g->pass <= 8 && g->list_frame == snap.Stamp().frame;
+        const bool visible = target.prefer_visible_groups && current && g->pass == target.slot + 1 && g->shape == GroupShape::Blend && mesh.sections.size() == 1;
+        if (g->rule == GroupRule::Sphere && !visible) {
             p.source = DrawSource::AllInstances;
         } else {
-            if (!g->list.valid() || !g->args.valid() || g->pass > 8 || g->list_frame != snap.Stamp().frame) {
+            if (!current) {
                 return refuse(Code::GroupListUnpublished, "the facing cull's list for this pass and frame");
             }
             p.source = DrawSource::ProducerList, p.list = g->list, p.args = g->args;
@@ -232,7 +236,7 @@ Result<Pass> DescribeImpl(const Snapshot& snap, const Selection& sel, const Targ
                 out.skipped.push_back({k, s, Skip::SurfaceKind});
                 continue;
             }
-            auto packet = SectionPacket(snap, *o, k, *mesh, s, *mat, *light);
+            auto packet = SectionPacket(snap, *o, k, *mesh, s, *mat, *light, target);
             if (!ok(packet)) {
                 if (!refused(std::get<Refusal>(std::move(packet)))) return *first;
                 continue;

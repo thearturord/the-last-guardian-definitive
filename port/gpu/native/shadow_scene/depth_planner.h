@@ -37,6 +37,7 @@ struct TargetLease {
     bool cached{};
     DepthState depth{};
     ListMode lists{ListMode::Unknown};
+    bool prefer_visible_groups{}; ///< reuse a published sphere list when available
     std::optional<u8> view_bits{}; ///< the frame view's byte + 0xa40: with any of 0xc, materials flagged 0x800 are left out (asked only when one occurs)
     Provenance provenance{Provenance::Unknown};
 };

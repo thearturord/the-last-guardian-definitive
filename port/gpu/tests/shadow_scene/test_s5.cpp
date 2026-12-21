@@ -141,6 +141,20 @@ void Blend() {
     const Pass p = Ok(b.Small(b.Seal()));
     CHECK(p.packets.size() == 1 && p.packets[0].variant == DepthVariant::GroupBlendCutout && p.packets[0].source == DrawSource::AllInstances && p.packets[0].blend_weights == b.extra[0]);
     const auto got = b.Draw(r);
+    const auto source = [&](u32 pass, bool stale, bool prefer) {
+        g.list = b.extra[0], g.args = b.extra[1], g.pass = pass;
+        g.list_frame = stale ? 0 : b.frame + 1;
+        CHECK(!b.store.Update(o.group, g));
+        const auto snapshot = b.Seal();
+        auto target = b.Target(snapshot);
+        target.prefer_visible_groups = prefer;
+        return Ok(Describe(snapshot, Ok(Select(snapshot, b.View())), target)).packets.at(0);
+    };
+    CHECK(source(1, false, false).source == DrawSource::AllInstances);
+    CHECK(source(1, true, true).source == DrawSource::AllInstances);
+    CHECK(source(2, false, true).source == DrawSource::AllInstances);
+    const auto visible = source(1, false, true);
+    CHECK(visible.source == DrawSource::ProducerList && visible.args_offset == 0x18 && visible.list == g.list && visible.args == g.args);
     CHECK(lowest >= 0.f && lowest < 0.05f && highest > 1.2f && highest <= 1.25f); // (u: 0 .. 1 of the first, 0.25 .. 1.25 of the second)
     Bench plain;
     std::vector<Vec3> bent;

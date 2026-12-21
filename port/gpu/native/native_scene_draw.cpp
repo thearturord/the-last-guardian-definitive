@@ -3610,7 +3610,7 @@ void SceneSnapshot(u64 scene, u64 fd) {
             // The late DSV check cannot rebuild skipped batches. Hold the
             // complete game list whenever this scene requests another size.
             const auto extent=R<u32>(R<u64>(R<u64>(R<u64>(Global(App))+0x48)+0x130)+0x44);
-            own_taken = frame_passes::shadow_extent::CanShorten(extent) &&
+            own_taken = frame_passes::shadow_extent::CanShorten(extent,igpu::ShadowSize()) &&
                         Core::ShadowOwn::Take(scene, p, R<u64>(fd + 0x31e20), own.rest);
             if (own_taken) { // (published first: a frame that cannot be is prepared whole)
                 const auto t1 = std::chrono::steady_clock::now();

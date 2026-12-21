@@ -2,6 +2,7 @@
 // gpu: the shadow scene's own Vulkan objects (pipelines, one depth image, a host buffer for the images read back) and the recording of a comparison.
 // No engine object, no frame stream: compare.cpp drives it in the game, tests/shadow_scene/vulkan on a software device.
 #pragma once
+#include "../frame_passes/igpu.h"
 #include <atomic>
 #include <span>
 #include <utility>
@@ -20,8 +21,8 @@ struct DeviceFacts {
 };
 class Gpu {
 public:
-    static constexpr u32 Size = 2048;
-    static constexpr u64 ImageBytes = u64{Size} * Size * 4;
+    static u32 Size() { return igpu::ShadowSize(); }
+    static u64 ImageBytes() { return u64{Size()} * Size() * 4; }
     /// Once; null: made (later calls answer the same)
     const char* Make(const DeviceFacts& d);
     void MakePipeline(const PipelineKey& key);
@@ -33,10 +34,10 @@ public:
     void Record(vk::CommandBuffer cmd, const SlotImage& slot, std::span<const std::span<const Command>> units, const Bindings& b) const;
     /// Diagnosis: bytes of a buffer behind image `i`'s place in the host buffer (recorded before Record, whose last barrier covers it)
     void CopyOut(vk::CommandBuffer cmd, const BufferBinding& from, u32 i, u64 at) const {
-        cmd.copyBuffer(from.buffer, host_.Handle(), vk::BufferCopy{.srcOffset = from.offset, .dstOffset = ImageBytes * i + at, .size = from.bytes});
+        cmd.copyBuffer(from.buffer, host_.Handle(), vk::BufferCopy{.srcOffset = from.offset, .dstOffset = ImageBytes() * i + at, .size = from.bytes});
     }
     /// Once the device finished the recording
-    [[nodiscard]] std::span<const float> Read(u32 i) const { return {host_.As<float>() + std::size_t{i} * Size * Size, std::size_t{Size} * Size}; }
+    [[nodiscard]] std::span<const float> Read(u32 i) const { return {host_.As<float>() + std::size_t{i} * Size() * Size(), std::size_t{Size()} * Size()}; }
 
 private:
     const char* Objects();

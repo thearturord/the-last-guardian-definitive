@@ -41,7 +41,7 @@ using namespace shadow::live;
 using json = nlohmann::json;
 namespace VStream = Core::Vkb::Stream;
 namespace {
-constexpr u32 Size = Gpu::Size;
+const u32 Size = Gpu::Size();
 
 u64 EnvU64(const char* name, u64 fallback) {
     const char* v = std::getenv(name);
@@ -252,7 +252,7 @@ void CompareMain() {
             for (std::size_t i = 0; i < image.size(); ++i) {
                 const std::string name = fmt::format("{}/shot_{:03}_{}.f32", s.folder, shot->number, i == 0 ? "game" : i == 1 ? "ours" : i >= 3 ? "extra" : shot->control ? "control" : "whole");
                 if (std::FILE* f = std::fopen(name.c_str(), "wb"); f != nullptr) {
-                    std::fwrite(image[i].data(), 1, Gpu::ImageBytes, f);
+                    std::fwrite(image[i].data(), 1, Gpu::ImageBytes(), f);
                     std::fclose(f);
                 }
             }
@@ -315,7 +315,7 @@ struct CompareJob final : VStream::Job {
                 if (!p.records.valid()) continue;
                 for (const Key& k : {p.records, p.list, p.args, p.blend_weights}) {
                     const auto x = k.valid() && !shot->copied.contains(k) ? b.buffer(k) : std::nullopt;
-                    if (!x || at + x->bytes > Gpu::ImageBytes) continue;
+                    if (!x || at + x->bytes > Gpu::ImageBytes()) continue;
                     g.CopyOut(cmd, *x, g.Images() - 1, at);
                     shot->copied[k] = {at, x->bytes}, at += (x->bytes + 15) & ~15ull;
                 }
@@ -493,7 +493,7 @@ std::string EnqueueCompare(const std::shared_ptr<Shot>& shot,u64 dsv_view,std::o
     if (const char* why = s.gpu.Make({device.GetDevice(), device.GetAllocator(), device.IsDepthClipEnableSupported(), SunZ()?0u:s.gpu_images})) return why;
     if (!Core::Vkb::ViewImageFor(dsv_view, shot->slot)) return "the slot's depth view is not known";
     const auto& slot = shot->slot;
-    if (slot.width != Size || slot.height != Size || slot.samples != 1 || (slot.format != vk::Format::eD32Sfloat && slot.format != vk::Format::eD32SfloatS8Uint)) return "the slot is not 2048 x 2048 D32";
+    if (slot.width != Size || slot.height != Size || slot.samples != 1 || (slot.format != vk::Format::eD32Sfloat && slot.format != vk::Format::eD32SfloatS8Uint)) return "the slot does not match the selected square D32 target";
     if (sun && (slot.range.baseArrayLayer!=*sun || slot.range.layerCount!=1 ||
                 slot.range.baseMipLevel || slot.format!=vk::Format::eD32Sfloat))
         return "wrong directional view";

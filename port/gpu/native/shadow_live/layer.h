@@ -47,6 +47,7 @@ struct DrawSet {
     Places places;               ///< of both lists
     u32 draws{};
     s64 triangles{};
+    u32 plant_lists{}, plant_direct{};
 };
 /// What a set's names are in the device, at one moment of the stream
 struct Bound {

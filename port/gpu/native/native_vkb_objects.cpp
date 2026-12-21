@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "native/frame_passes/igpu.h"
 
 #include "native/native_coord.h"
 #include "native/native_m5_inputs.h"
@@ -5213,7 +5214,7 @@ static bool ClearDepthStencilImpl(u64 view_id, u32 flags, float depth, u32 stenc
     if (sunLayer) {
         const auto& img=i->second;
         if(!camera || !img.image || img.deleted || img.type!=vk::ImageType::e2D || img.samples!=1 ||
-           img.width!=2048 || img.height!=2048 || img.depth!=1 || img.mips!=1 || img.layers!=4 ||
+           img.width!=igpu::ShadowSize() || img.height!=igpu::ShadowSize() || img.depth!=1 || img.mips!=1 || img.layers!=4 ||
            img.format!=vk::Format::eD32Sfloat || !v->second.view ||
            *sunLayer>=4 || range.baseArrayLayer!=*sunLayer || range.layerCount!=1 ||
            range.baseMipLevel || range.levelCount!=1 || flags!=1) return false;

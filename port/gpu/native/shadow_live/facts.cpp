@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "shadow_live/facts.h"
+#include "../frame_passes/igpu.h"
 #include <algorithm>
 #include <cstring>
 
@@ -230,9 +231,9 @@ std::optional<Refusal> Mirror::Edit(const ViewFacts& v, FrameStamp stamp) {
     LightRec l;
     l.eye = v.eye, l.clip_from_world = v.clip_from_world, l.camera = v.camera, l.cached = v.cached, l.provenance = Provenance::EngineImport;
     put(out.light, l);
-    constexpr u32 size = 2048;
+    const u32 size = igpu::ShadowSize();
     if (!out.atlas.valid()) {
-        constexpr u64 bytes = u64{size} * size * 4;
+        const u64 bytes = u64{size} * size * 4;
         out.atlas = edit.Make(ResourceRec{bytes, Provenance::PassOutput});
         out.table.Set({out.atlas, 1, 1, std::make_shared<const Backing>(Backing{1, 0, bytes, 1}), Readiness::Ready, 0, true, Provenance::EngineImport}), ++edits_.resources; // (an allocation of its own: it shares nothing with what is read)
     }

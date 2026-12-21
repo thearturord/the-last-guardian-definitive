@@ -239,6 +239,11 @@ static_assert([] {
 int main() {
     {
         using namespace shadow_extent;
+        static_assert(!igpu::Parse("", "1024", "1").small && !igpu::Parse("0", "1024", "1").visible_groups);
+        static_assert(!igpu::Parse("1", "1024x", "true").small && !igpu::Parse("1", "1024", "true").visible_groups);
+        static_assert(igpu::Parse("1", "1024", "1").small && igpu::Parse("1", "1024", "1").visible_groups);
+        static_assert(CanShorten(1024,1024) && !CanShorten(2048,1024) && !CanShorten(1024));
+        static_assert(ForFrame(2048,true,1024)==1024 && ForFrame(2048,false,1024)==2048);
         static_assert(CanShorten(2048) && !CanShorten(0) && !CanShorten(4096));
         static_assert(ForFrame(4096,true)==2048 && ForFrame(4096,false)==4096);
         static_assert(InFrame(0x1a60,0x1000,2) && !InFrame(0x1a60,0x1000,1));
@@ -466,6 +471,11 @@ int main() {
             return f;
         };
         const char* why=nullptr;
+        auto small=facts();
+        for(auto& shadow:small.shadows) shadow.shape={1024,1024,126};
+        if(bool(PlanFog(small,why)) != igpu::Get().small)return 1;
+        small.shadows[0].shape.height=2048;
+        if(PlanFog(small,why))return 1;
         const auto plan=PlanFog(facts(),why);
         if(!plan || plan->stage.compute[0].groups!=std::array<u32,3>{16,9,1} || plan->stage.compute[1].groups!=std::array<u32,3>{20,12,1} ||
            plan->stage.compute[2].groups!=std::array<u32,3>{20,12,1})return 1;

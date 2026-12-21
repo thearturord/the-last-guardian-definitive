@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "native/frame_passes/igpu.h"
 
 #include "slot_index.h"
 #include "binding_trial.h"
@@ -7985,7 +7986,7 @@ bool DescribeWithColour(const DrawDesc& desc, Core::C8::DrawRecord& out, u32& fo
 bool MatchesDepth(const Stream::Job& job,vk::ImageView expected) {
     const auto same=[&](const Stream::Pass& pass) {
         return !pass.color_count && pass.depth==expected && !pass.depth_has_stencil &&
-               pass.layers==1 && pass.extent==vk::Extent2D{2048,2048};
+               pass.layers==1 && pass.extent==vk::Extent2D{igpu::ShadowSize(),igpu::ShadowSize()};
     };
     if(const auto* b=dynamic_cast<const BatchJob*>(&job))return !b->draws.empty() && same(b->pass);
     if(const auto* d=dynamic_cast<const DrawJob*>(&job))return !d->AnyLate() && same(d->pass);

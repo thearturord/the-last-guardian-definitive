@@ -221,6 +221,7 @@ struct OwnState {
     std::atomic<u64> rebuilt{0}, game_cull_ns{0}, game_cull_views{0};
     u64 late_then{~u64{0}}; ///< (worker) late_materials when the lists were made
     Meter publish{.task = 1}, details, sync, plan, device{.task = 6}, total, prepare{.task = 7}, encode{.task = 8}, original;
+    std::atomic<u64> plant_lists{}, plant_direct{};
     std::atomic<u64> published{0}, not_published{0}, views{0}, draws{0}, second_selection{0}, late_materials{0}, lost_buffers{0}, lost_textures{0}, host_buffers{0}, edits{0};
 };
 /// One state a light, by its place in the scene's chain of light views (not by its atlas slot: a view keeps the slot it was given, whichever that is)
@@ -422,7 +423,7 @@ void KeepNotes(Planned& to, const ViewFacts& v, const shadow::live::Scene& scene
         for (u32 c = 0; c < 8; ++c) {
             const Vec3 p{o.box[(c & 1) != 0 ? 4 : 0], o.box[(c & 2) != 0 ? 5 : 1], o.box[(c & 4) != 0 ? 6 : 2]};
             const auto clip = [&](std::size_t k) { return p[0] * v.clip_from_world[k] + p[1] * v.clip_from_world[4 + k] + p[2] * v.clip_from_world[8 + k] + v.clip_from_world[12 + k]; };
-            const float x = (clip(0) / clip(3) * 0.5f + 0.5f) * 2048.f, y = (0.5f - clip(1) / clip(3) * 0.5f) * 2048.f;
+            const float x = (clip(0) / clip(3) * 0.5f + 0.5f) * float(Gpu::Size()), y = (0.5f - clip(1) / clip(3) * 0.5f) * float(Gpu::Size());
             at = {std::min(at[0], x), std::min(at[1], y), std::max(at[2], x), std::max(at[3], y)};
         }
         return json{static_cast<int>(at[0]), static_cast<int>(at[1]), static_cast<int>(at[2]), static_cast<int>(at[3])};
@@ -580,6 +581,10 @@ std::string MakeSet(OwnState& s, Pass&& pass, const shadow::live::Scene& scene, 
             const vk::Pipeline made = s.gpu_objects.Find(key);
             if (!made) return "a pipeline is not made";
             out.pipelines.emplace_back(key, made);
+        }
+        if (p.probe == 0 && p.variant == DepthVariant::GroupBlendCutout) {
+            if (p.source == DrawSource::ProducerList) ++out.plant_lists;
+            else ++out.plant_direct;
         }
         if (p.probe == 0) ++out.draws, out.triangles += p.index_count / 3 * (p.source == DrawSource::AllInstances ? p.instances : 1);
     }
@@ -788,7 +793,9 @@ std::string PlanView(OwnState& s, Input& in, const PassValues& with, Planned& ou
         s.plan_lists.Add(Since(t));
         auto part = Clock::now();
         if (!resting.empty()) std::erase_if(selection.casters, [&](const Key& k) { return rests.contains(v.objects[made.ObjectOf(k)].id); });
-        auto described = Describe(made.snap, selection, made.target); // (one section that cannot be drawn refuses the view)
+        auto target = made.target;
+        target.prefer_visible_groups = igpu::Get().visible_groups;
+        auto described = Describe(made.snap, selection, target); // (one section that cannot be drawn refuses the view)
         if (!ok(described)) return "plan refused: " + Text(std::get<Refusal>(described));
         drawing = std::get<Pass>(std::move(described));
         if (!known) for (const Skipped& x : drawing.skipped) drawable->objects[v.objects[made.ObjectOf(x.instance)].id].prepare = true;
@@ -1017,6 +1024,7 @@ std::string Submit(OwnState& s, const Input& in, const PassIn& pass, const PassV
     for (u32 slot=0; pass.packed_probe && slot<pass.probe_count; ++slot)
         if (auto* unused=std::exchange(pass.packed_probe[slot],nullptr))
             VStream::Outcheck::Abort(unused,"unused shadow diagnostic");
+    drawn.plant_lists = plan->rest.plant_lists, drawn.plant_direct = plan->rest.plant_direct;
     drawn.draws = plan->rest.draws, drawn.triangles = plan->rest.triangles;
     job->work = VStream::Work::Draw, job->weight = std::max(1u, drawn.draws), job->native = 1;
     job->plan = std::move(plan);
@@ -1142,7 +1150,6 @@ std::optional<u32> LightOf(u64 frame_view) {
     return std::nullopt;
 }
 bool HasShortenedView(u64 first, u32 count) {
-    static_assert(Gpu::Size==frame_passes::shadow_extent::Supported);
     for (u32 light=0;light<MostLights;++light) {
         OwnState& s=S(light);
         const std::scoped_lock lock{s.m};
@@ -1257,8 +1264,8 @@ static void ReadPass(OwnState& s, const PassIn& pass, PassValues& now, Core::Vkb
                      Core::Vkb::Attachment& target, std::string& why) {
     if (!Core::Vkb::ViewImageFor(pass.dsv_view, slot) || !Core::Vkb::AttachmentFor(pass.dsv_view, vk::Format::eUndefined, {}, target) || !target.view) {
         why = "the slot's depth view is not known";
-    } else if (slot.width != Gpu::Size || slot.height != Gpu::Size || slot.samples != 1 || (slot.format != vk::Format::eD32Sfloat && slot.format != vk::Format::eD32SfloatS8Uint)) {
-        why = "the slot is not 2048 x 2048 D32";
+    } else if (slot.width != Gpu::Size() || slot.height != Gpu::Size() || slot.samples != 1 || (slot.format != vk::Format::eD32Sfloat && slot.format != vk::Format::eD32SfloatS8Uint)) {
+        why = "the slot does not match the selected square D32 target";
     } else {
         now.format = slot.format;
         const auto look = Core::Vkb::Aa::LookFor(0);
@@ -1341,6 +1348,8 @@ bool Draw(const PassIn& pass, Drawn& out) {
         return false;
     }
     ++s.streak;
+    if (out.plant_lists) s.plant_lists.fetch_add(out.plant_lists, std::memory_order_relaxed);
+    if (out.plant_direct) s.plant_direct.fetch_add(out.plant_direct, std::memory_order_relaxed);
     s.views.fetch_add(1, std::memory_order_relaxed), s.draws.fetch_add(out.draws, std::memory_order_relaxed);
     s.total.Add(Since(t));
     return true;
@@ -1413,6 +1422,7 @@ json ReportOf(OwnState& s) {
     }
     const auto per_view = [&](const std::atomic<u64>& a) { return s.views != 0 ? static_cast<double>(a) / static_cast<double>(s.views) : 0.0; };
     return {{"on", On()}, {"live", Live()}, {"check", CheckOn()}, {"published", s.published.load()}, {"not_published", s.not_published.load()}, {"views_drawn", s.views.load()},
+            {"shadow_extent", Gpu::Size()}, {"plant_lists", s.plant_lists.load()}, {"plant_direct", s.plant_direct.load()},
             {"views_left_to_the_game", refused}, {"serial_calls", s.serial_calls.load()}, {"serial_unobserved", s.serial_unobserved.load()}, {"draws_per_view", per_view(s.draws)}, {"second_selection", s.second_selection.load()}, {"late_materials", s.late_materials.load()}, {"lists_made", s.rebuilt.load()},
             {"lost_buffers", s.lost_buffers.load()}, {"views_without_a_texture", s.lost_textures.load()}, {"host_buffers_per_view", per_view(s.host_buffers)}, {"records_edited_per_view", {{"all", per_view(s.edits)}, {"instances", per_view(s.edited_instances)}, {"meshes", per_view(s.edited_meshes)}, {"materials", per_view(s.edited_materials)}}},
             {"parts", g_parts.load()}, {"taken", s.taken.load()}, {"lost_views", s.cleared.load()}, {"faults", g_faults.load()},

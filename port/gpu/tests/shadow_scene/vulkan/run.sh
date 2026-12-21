@@ -21,6 +21,7 @@ shader depth.vert shadow_group_blend_vert -DGROUP -DBLEND -DCUTOUT; shader depth
 clang++ -std=c++23 -O1 -g -ffp-contract=off -Wno-nullability-completeness -I"$gpu/tests" -I"$gpu/native" -I"$gpu" -I"$gpu/shadps4" -I"$out/include" \
     "$here/software.cpp" "$live"/{gpu,encode,facts}.cpp "$gpu"/native/shadow_scene/*.cpp "$gpu"/native/render_core/*.cpp "$gpu"/native/render_gpu/*.cpp "$gpu/shadps4/video_core/renderer_vulkan/vk_common.cpp" -ldl -o "$out/software"
 VK_DRIVER_FILES="$icd" VK_ICD_FILENAMES="$icd" VK_LOADER_LAYERS_DISABLE='~implicit~' "$out/software"
+TLG_IGPU=1 TLG_IGPU_SHADOW=1024 TLG_IGPU_DETAIL=1 VK_DRIVER_FILES="$icd" VK_ICD_FILENAMES="$icd" VK_LOADER_LAYERS_DISABLE='~implicit~' "$out/software"
 clang++ -std=c++23 -O1 -g -fsanitize=address,undefined -ffp-contract=off -Wno-nullability-completeness -I"$gpu/shim" -I"$gpu/native" -I"$gpu" -I"$gpu/shadps4" -I"$out/include" \
     -I"$gpu/third_party/half/include" -I"$gpu/third_party/magic_enum/include" -I"$gpu/third_party/magic_enum/include/magic_enum" -isystem "$gpu/third_party/vulkan-headers/include" -DTLG_PORT=1 \
     "$here/layer_test.cpp" "$live/layer.cpp" -ldl -o "$out/layer"

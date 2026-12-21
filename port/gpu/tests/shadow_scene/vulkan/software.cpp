@@ -23,7 +23,8 @@ namespace {
 int g_checks = 0, g_failed = 0;
 #define CHECK(c) do { ++g_checks; if (!(c)) { ++g_failed; std::printf("FAIL line %d: %s\n", __LINE__, #c); } } while (0)
 using headless::Vk;
-constexpr u32 N = Gpu::Size;
+const u32 N = Gpu::Size();
+u64 CoverageFloor(u64 full) { return full * N * N / (igpu::Standard * igpu::Standard); }
 constexpr u64 Base = 0x100000, MemoryBytes = 32u << 20;
 
 struct Machine : headless::Device {
@@ -52,6 +53,7 @@ vk::Image MakeImage(Machine& m, vk::Format f, u32 size, u32 layers, vk::ImageUsa
 }
 void Setup(Machine& m) {
     m.Open(headless::Pick::Cpu, true);
+    CHECK(N == igpu::ShadowSize() && Gpu::ImageBytes() == u64{N} * N * 4);
     const VkBufferCreateInfo bci = vk::BufferCreateInfo{.size = MemoryBytes, .usage = vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eIndexBuffer | vk::BufferUsageFlagBits::eIndirectBuffer | vk::BufferUsageFlagBits::eTransferSrc};
     VmaAllocationCreateInfo a{};
     a.usage = VMA_MEMORY_USAGE_AUTO, a.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT, a.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
@@ -147,6 +149,7 @@ void Build(const ViewFacts& v, Made& out) {
     if (const auto bad = Import(v, out.scene)) stop(*bad);
     const auto sel = Select(out.scene.snap, RequestOf(v, out.scene));
     if (!ok(sel)) stop(std::get<Refusal>(sel));
+    out.scene.target.prefer_visible_groups = igpu::Get().visible_groups;
     auto audit = AuditView(out.scene.snap, std::get<Selection>(sel), out.scene.target);
     if (!ok(audit)) stop(std::get<Refusal>(audit));
     for (const Refusal& r : std::get<Audit>(audit).blockers) stop(r);
@@ -218,7 +221,7 @@ std::vector<float> Draw(Machine& m, const ViewFacts& v, DepthVariant expected) {
 void Same(const char* name, const std::vector<float>& got, const std::vector<float>& want) {
     const DepthDiff d = CompareDepth(got, want, N, 1.f);
     std::printf("%-22s %8llu texels drawn, %llu differ (largest %g, %u steps)\n", name, static_cast<unsigned long long>(d.drawn_ours), static_cast<unsigned long long>(d.differing), double(d.max_abs), d.max_steps);
-    CHECK(d.drawn_theirs > 100000 && d.differing == 0);
+    CHECK(d.drawn_theirs > CoverageFloor(100000) && d.differing == 0);
 }
 u64 Covered(const std::vector<float>& v) { return static_cast<u64>(std::count_if(v.begin(), v.end(), [](float f) { return f != 1.f; })); }
 
@@ -252,7 +255,8 @@ void Numbers(Machine& m) {
     v = Empty(), v.models[1] = Model(m, q, {0, 1, 2, 0, 2, 3});
     Add(v, 1, 1, 6), Add(v, 1, 1, 6).world[14] = 3, Add(v, 1, 1, 6).world[14] = -1;
     const auto three = Draw(m, v, DepthVariant::RigidOpaque);
-    CHECK(three[u64{N} * 900 + 1100] < want && three[u64{N} * 900 + 1100] < 1.f);
+    const auto sample = u64{N} * (900 * N / igpu::Standard) + 1100 * N / igpu::Standard;
+    CHECK(three[sample] < want && three[sample] < 1.f);
 }
 std::vector<float> Plain(Machine& m, const std::vector<Vertex>& placed, u64 material, const std::function<void(MaterialFact&)>& edit = {}) {
     ViewFacts v = Empty();
@@ -303,7 +307,7 @@ void Cutouts(Machine& m) {
     const auto own = [](bool dither) { return [=](MaterialFact& x) { x.own_word = 1, x.own_vertex_program = program::OwnC, x.flags |= dither ? 0x10 : 0, (*x.constants)[13] = 0.5f; }; };
     const auto dithered = Plain(m, s, 2, own(true));
     const DepthDiff more = CompareDepth(dithered, cut, N, 1.f);
-    CHECK(CompareDepth(Plain(m, s, 2, own(false)), cut, N, 1.f).differing == 0 && more.differing > 10000 && more.closer == more.differing);
+    CHECK(CompareDepth(Plain(m, s, 2, own(false)), cut, N, 1.f).differing == 0 && more.differing > CoverageFloor(10000) && more.closer == more.differing);
 }
 void PackedMesh(Machine& m) {
     const auto s = Soup(300, 2);
@@ -380,6 +384,12 @@ void Groups(Machine& m) {
             const auto p = [&](std::size_t r) { return ((1.f - w) * turned(r)) + (row(r) * w); };
             placed.push_back({p(0), p(1), p(2), {}, (v.u * 1.f + (0.f + a)) - (0.f > a ? -part : part), v.v});
         }
+    }
+    if (igpu::Get().visible_groups) {
+        // Independent expected vertices in the order of the published IDs.
+        std::vector<Vertex> subset;
+        for (u32 id : kept) subset.insert(subset.end(), placed.begin() + id * s.size(), placed.begin() + (id + 1) * s.size());
+        placed = std::move(subset);
     }
     Same("group, blended cutout", draw(group(records, true, kept), 2, DepthVariant::GroupBlendCutout, weights), Plain(m, placed, 2));
 }
@@ -488,7 +498,7 @@ void Still(Machine& m) {
     PassTimer timer;
     CHECK(timer.Make(m.device, m.vma, m.gpu.getProperties().limits.timestampPeriod) == nullptr);
     const auto first = whole_image();
-    CHECK(Covered(first) > 100000);
+    CHECK(Covered(first) > CoverageFloor(100000));
     StillLayer still{{.still = 2, .pause = 1, .growth = 10, .least = 10}};
     LayerBook book;
     const PassFacts facts{.camera = {}, .clip_from_world = v.clip_from_world, .second_reference = 0, .sampler = 1, .depth = whole.target.depth, .atlas = whole.target.atlas, .size = whole.target.size};

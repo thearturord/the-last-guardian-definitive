@@ -51,7 +51,7 @@ const char* Gpu::Objects() {
     if (lr != vk::Result::eSuccess) return "pipeline layout";
     layout_ = layout;
     if (d_.images == 0) return nullptr;
-    const VkImageCreateInfo ci{.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = static_cast<VkFormat>(d_.format), .extent = {Size, Size, 1}, .mipLevels = 1,
+    const VkImageCreateInfo ci{.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = static_cast<VkFormat>(d_.format), .extent = {Size(), Size(), 1}, .mipLevels = 1,
                                .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
                                .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
                                .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
@@ -63,7 +63,7 @@ const char* Gpu::Objects() {
                                                     .subresourceRange = {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1}});
     if (vr != vk::Result::eSuccess) return "our depth view";
     view_ = view;
-    if (!host_.Make(d_.allocator, ImageBytes * d_.images, gpu::HostBuffer::For::Reading)) return "readback buffer";
+    if (!host_.Make(d_.allocator, ImageBytes() * d_.images, gpu::HostBuffer::For::Reading)) return "readback buffer";
     return nullptr;
 }
 vk::Pipeline Gpu::Find(const PipelineKey& key) const {
@@ -113,7 +113,7 @@ void Gpu::Record(vk::CommandBuffer cmd, const SlotImage& slot, std::span<const s
     };
     const auto full = [&] { barrier(vk::PipelineStageFlagBits2::eAllCommands, vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite); };
     const auto copy = [&](vk::Image from, u32 mip, u32 layer, u64 at) {
-        const vk::BufferImageCopy region{.bufferOffset = at, .imageSubresource = {vk::ImageAspectFlagBits::eDepth, mip, layer, 1}, .imageExtent = {Size, Size, 1}};
+        const vk::BufferImageCopy region{.bufferOffset = at, .imageSubresource = {vk::ImageAspectFlagBits::eDepth, mip, layer, 1}, .imageExtent = {Size(), Size(), 1}};
         cmd.copyImageToBuffer(from, vk::ImageLayout::eGeneral, host_.Handle(), region);
     };
     full();
@@ -126,7 +126,7 @@ void Gpu::Record(vk::CommandBuffer cmd, const SlotImage& slot, std::span<const s
     for (std::size_t i = 0; i < units.size(); ++i) {
         Encode(cmd, units[i], b);
         full();
-        copy(vk::Image{image_}, 0, 0, ImageBytes * (i + 1));
+        copy(vk::Image{image_}, 0, 0, ImageBytes() * (i + 1));
         full();
     }
     barrier(vk::PipelineStageFlagBits2::eHost, vk::AccessFlagBits2::eHostRead);
@@ -136,7 +136,7 @@ const char* LayerImage::Make(vk::Device device, VmaAllocator allocator, vk::Form
     (void)device;
     if (tried_) return format == format_ ? why_ : "another format";
     tried_ = true, format_ = format;
-    const VkImageCreateInfo ci{.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = static_cast<VkFormat>(format), .extent = {Gpu::Size, Gpu::Size, 1}, .mipLevels = 1,
+    const VkImageCreateInfo ci{.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = static_cast<VkFormat>(format), .extent = {Gpu::Size(), Gpu::Size(), 1}, .mipLevels = 1,
                                .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
                                .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
                                .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
@@ -149,7 +149,7 @@ const char* LayerImage::Make(vk::Device device, VmaAllocator allocator, vk::Form
 namespace {
 vk::ImageCopy WholeSlot(const SlotImage& slot, bool from_slot) {
     const vk::ImageSubresourceLayers theirs{vk::ImageAspectFlagBits::eDepth, slot.mip, slot.layer, 1}, ours{vk::ImageAspectFlagBits::eDepth, 0, 0, 1};
-    return {.srcSubresource = from_slot ? theirs : ours, .dstSubresource = from_slot ? ours : theirs, .extent = {Gpu::Size, Gpu::Size, 1}};
+    return {.srcSubresource = from_slot ? theirs : ours, .dstSubresource = from_slot ? ours : theirs, .extent = {Gpu::Size(), Gpu::Size(), 1}};
 }
 } // namespace
 void LayerImage::Take(vk::CommandBuffer cmd, const SlotImage& slot) const {

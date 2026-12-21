@@ -647,9 +647,10 @@ u32 ShadowMapSize() {
     }
     u32 scale = static_cast<u32>(std::clamp(TlgSettings::Get().shadow_scale.load(), 1, 4));
     const u32 base = shadow_base.load(std::memory_order_relaxed);
-    if (frame_passes::shadow_extent::Exercise() && scale==1 && base==2048 &&
-        frame_passes::shadow_extent::ResizeStep()) scale=2;
-    const u32 want = base >= 64 && base <= 4096 ? base * (scale >= 4 ? 4 : scale >= 2 ? 2 : 1) : base;
+    const bool standard = base == igpu::Standard && scale == 1;
+    const bool resize = standard && frame_passes::shadow_extent::Exercise() && frame_passes::shadow_extent::ResizeStep();
+    if (resize && !igpu::Get().small) scale = 2;
+    const u32 want = standard && !resize ? igpu::ShadowSize() : base >= 64 && base <= 4096 ? base * (scale >= 4 ? 4 : scale >= 2 ? 2 : 1) : base;
     if (want != now) {
         W<u32>(field, want);
         shadow_size_writes.fetch_add(1, std::memory_order_relaxed);
@@ -2108,9 +2109,9 @@ void CullViews(u64 p) {
         std::memcpy(reinterpret_cast<void*>(v0 + 0x310), found, 16);
         if (const u64 sun = R<u64>(v0 + 0x2e8); sun != 0) {
             Cascades(p, v0, sun);
-        } else if (frame_passes::shadow_extent::Exercise()) {
+        } else if (frame_passes::shadow_extent::Exercise() || igpu::Get().small) {
             // The cave stops nominating a sun before its second spotlight
-            // settles. Exercise the same size publication on those frames.
+            // settles. Keep the same size publication on those frames.
             (void)ShadowMapSize();
         }
     }

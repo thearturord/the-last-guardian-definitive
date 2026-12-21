@@ -23,7 +23,7 @@ using namespace shadow;
 using namespace shadow::live;
 using dataset::json;
 namespace {
-constexpr u32 N = Gpu::Size;
+const u32 N = Gpu::Size();
 // Captured packed vertex modules and shadow_live/depth.vert index four vec4 rows.
 // A 48-byte slice can join parts of two matrices and misattribute a change.
 constexpr std::size_t MatrixBytes = 4 * 4 * sizeof(float);
@@ -757,6 +757,7 @@ void Skinning(const dataset::Set& set) {
 /// A box whose corners are all in front of the light (otherwise its place says nothing)
 bool clip_free(const std::array<float, 4>& b) { return b[0] > -1e5f && b[2] < 1e5f && b[1] > -1e5f && b[3] < 1e5f; }
 int main(int argc, char** argv) {
+    if (N != igpu::Standard) { std::fprintf(stderr, "Replay requires 2048 shadow fixtures.\n"); return 2; }
     if (argc < 2) return std::puts("replay DATASET [--light 2] [--cpu] [--frames A-B] [--json FILE]"), 2;
     headless::Pick pick = headless::Pick::Gpu;
     u64 first = 0, last = ~0ull;

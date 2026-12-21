@@ -867,11 +867,11 @@ u64 PS4_SYSV_ABI ViewScan(GuestHooks::MidContext* c) {
     W<u32>(Global(ParityBit), parity & 1);
     W<u32>(R<u64>(rd + 0x2d8) + 0x130d8, parity & 1);
     const u32 requested = R<u32>(R<u64>(R<u64>(R<u64>(Global(EngineCore)) + 0x48) + 0x130) + 0x44);
-    const bool shortened=Core::ShadowOwn::On() && !frame_passes::shadow_extent::CanShorten(requested) &&
+    const bool shortened=Core::ShadowOwn::On() && !frame_passes::shadow_extent::CanShorten(requested,igpu::ShadowSize()) &&
                          Core::ShadowOwn::HasShortenedView(frame_data+0x5d0,views);
-    const u32 resolution=frame_passes::shadow_extent::ForFrame(requested,shortened);
+    const u32 resolution=frame_passes::shadow_extent::ForFrame(requested,shortened,igpu::ShadowSize());
     if(frame_passes::shadow_extent::Exercise() && (shortened || R<u32>(rd+0x4118)!=resolution ||
-                                                 !frame_passes::shadow_extent::CanShorten(resolution)))
+                                                 !frame_passes::shadow_extent::CanShorten(resolution,igpu::ShadowSize())))
         std::fprintf(stderr,"m4-resize previous=%u requested=%u applied=%u shortened=%u step=%u\n",
             R<u32>(rd+0x4118),requested,resolution,unsigned(shortened),frame_passes::shadow_extent::steps.load());
     const bool forced = Core::C8::Graph::TakeResizeRequest(); // r3g5 H4 test hook (/c8_resize?engine=1): as a change to the same resolution

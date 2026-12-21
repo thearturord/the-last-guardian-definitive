@@ -29,7 +29,7 @@
 namespace Core::Vkb::Stream::Outcheck { struct Check; }
 namespace Core::ShadowOwn {
 [[nodiscard]] bool On();
-/// Side-effect free. A scene with shortened light lists still needs 2048 targets.
+/// Side-effect free. A scene with shortened light lists still needs its selected target extent.
 [[nodiscard]] bool HasShortenedView(u64 first, u32 count);
 [[nodiscard]] bool CheckOn();
 [[nodiscard]] bool Live(); ///< On and not switched off
@@ -77,6 +77,7 @@ struct PassIn {
 struct Drawn {
     u32 draws{};
     s64 triangles{};
+    u32 plant_lists{}, plant_direct{};
 };
 /// The spot worker, inside the pass's place in the stream. True: the slot is drawn by one job. False: it is not (only_ours: it is cleared).
 [[nodiscard]] bool Draw(const PassIn& in, Drawn& out);

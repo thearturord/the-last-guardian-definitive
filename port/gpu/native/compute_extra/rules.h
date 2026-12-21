@@ -8,6 +8,7 @@
 // rule against every recorded shape and against broken ones. A rule is written only where the groups follow from what is bound;
 // where they come from a count inside the constants (not in the census), the program is listed with that reason and refused.
 #pragma once
+#include "../frame_passes/igpu.h"
 #include <array>
 #include <optional>
 #include <span>
@@ -151,6 +152,10 @@ constexpr std::optional<Work> Plan(u64 program, std::span<const u64> bytes, std:
     const auto is = [&](unsigned i, u32 format, u32 w, u32 h, u32 d = 1) {
         return i < images.size() && images[i] == Image{w, h, format, d};
     };
+    const auto shadow = [&](unsigned i, unsigned first) {
+        return first < images.size() && igpu::ShadowInput(images[first].width) &&
+               is(i, 126, images[first].width, images[first].width);
+    };
     const auto square = [&](unsigned i, u32 format) { // (the water's grids: a square of a multiple of 8)
         return i < images.size() && images[i].format == format && images[i].width == images[i].height && images[i].depth == 1 &&
                images[i].width % 8 == 0 && images[i].width >= 8 && images[i].width <= 4096;
@@ -201,9 +206,9 @@ constexpr std::optional<Work> Plan(u64 program, std::span<const u64> bytes, std:
         if (!all({288, 112 * n, 176 * n, 128 * n, 8000, 1536, 32, 6400, 128 * n, 160})) return {};
         return Work{{groups(n, 64), 1, 1}, 10, 0, 0, (1u << 2) | (1u << 8), 0};
     }
-    // Rain: a thread a drop of 192 bytes (bindings 1 and 5), one 2048x2048 shadow map (format 126) and one sampler.
+    // Rain: a thread a drop of 192 bytes (bindings 1 and 5), one square shadow map (format 126) and one sampler.
     case 0xa213a5b9: {
-        if (bytes.size() != 7 || bytes[1] % 192 || images.size() != 1 || !is(0, 126, 2048, 2048)) return {};
+        if (bytes.size() != 7 || bytes[1] % 192 || images.size() != 1 || !shadow(0, 0)) return {};
         const u64 n = bytes[1] / 192;
         if (n > 65535ull * 64) return {};
         if (!all({224, 192 * n, 8000, 1536, 848, 192 * n, 160})) return {};
@@ -240,12 +245,12 @@ constexpr std::optional<Work> Plan(u64 program, std::span<const u64> bytes, std:
     // volumes in images 8 and 9, writes the second
     case 0x759de64b:
         if (!all({1472, 688, 16, 608}) || images.size() != 10) return {};
-        for (unsigned i = 0; i < 4; ++i) if (!is(i, 126, 2048, 2048) || !is(4 + i, 44, 8, 8)) return {};
+        for (unsigned i = 0; i < 4; ++i) if (!shadow(i, 0) || !is(4 + i, 44, 8, 8)) return {};
         if (!is(8, 97, 128, 72, 128) || !is(9, 97, 128, 72, 128)) return {};
         return Work{{16, 9, 1}, 4, 10, 2, 0, 1u << 9};
     // fogvolume: one layout, one grid (1x36: the volume's height), writes the 64x36x128 volume (format 76)
     case 0xcd3a202a:
-        if (!all({688, 848, 608, 112}) || images.size() != 2 || !is(0, 126, 2048, 2048) || !is(1, 76, 64, 36, 128)) return {};
+        if (!all({688, 848, 608, 112}) || images.size() != 2 || !shadow(0, 0) || !is(1, 76, 64, 36, 128)) return {};
         return Work{{1, 36, 1}, 4, 2, 1, 0, 0b10};
     // Lighting. The tile cull as native/lighting/deferred.cpp binds it: clear (one 24-byte argument block), depth range (32x32
     // tiles of the 320x180 depth, format 130), the reduce (a group a tile row)
@@ -287,7 +292,7 @@ constexpr std::optional<Work> Plan(u64 program, std::span<const u64> bytes, std:
     // 3x4x4 / 36x36x441, 4x2x3 / 36x36x81 seen); the program is one group whatever their size, so only their formats are checked.
     case 0x270e7baa:
         if (!all({352, 16384, 688, 192, 848, 94208, 32768, 163840}) || images.size() != 15) return {};
-        for (unsigned i = 10; i < 15; ++i) if (!is(i, 126, 2048, 2048)) return {};
+        for (unsigned i = 10; i < 15; ++i) if (!shadow(i, 10)) return {};
         for (unsigned i : {0u, 2u, 3u}) if (images[i].format != 98) return {};
         for (unsigned i : {1u, 4u, 5u, 6u, 7u, 8u, 9u}) if (images[i].format != 97 || images[i] != images[1]) return {};
         return Work{{1, 1, 1}, 8, 15, 2, 1u << 7, 0};
