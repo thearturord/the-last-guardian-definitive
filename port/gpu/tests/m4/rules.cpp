@@ -244,6 +244,9 @@ int main() {
         static_assert(igpu::Parse("1", "1024", "1").small && igpu::Parse("1", "1024", "1").visible_groups);
         constexpr auto low=igpu::Parse("low", "", "");
         static_assert(low.small && low.visible_groups && low.deferred_positions && low.share && !low.audit);
+        static_assert(low.sphere_ballot && !igpu::Parse("low","","","","","","0").sphere_ballot);
+        static_assert(!igpu::Parse("1","","").sphere_ballot && igpu::Parse("1","","","","","","1").sphere_ballot);
+        static_assert(!igpu::Parse("0","","","","","","1").sphere_ballot);
         static_assert(low.dry_alpha && !igpu::Parse("low","","","","","0").dry_alpha);
         static_assert(!igpu::Parse("1","","").dry_alpha && igpu::Parse("1","","","","","1").dry_alpha);
         static_assert(!igpu::Parse("0","","","","","1").dry_alpha && !igpu::Parse("low","","","","","true").dry_alpha);

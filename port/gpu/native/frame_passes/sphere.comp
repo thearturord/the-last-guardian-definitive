@@ -2,7 +2,14 @@
 #version 460
 // One group per list. Keep the order of the input even on wave32 devices.
 // The port aligns buffer views down and passes the byte excess in its push block.
+#ifdef BALLOT_WIDTH
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+layout(local_size_x=BALLOT_WIDTH) in;
+shared uint counts[128];
+#else
 layout(local_size_x=64) in;
+#endif
 layout(push_constant) uniform Offsets { layout(offset=16) uint packedOffsets[2]; };
 layout(binding=0,std430) readonly buffer Selection { uint selectWords[]; };
 layout(binding=1,std430) readonly buffer Cameras { float planes[]; };
@@ -24,7 +31,12 @@ bool inside(uint i, uint camera) {
     }
     return true;
 }
-shared uint ranks[64];
+#ifdef BALLOT_WIDTH
+const uint width = BALLOT_WIDTH;
+#else
+const uint width = 64;
+#endif
+shared uint ranks[width];
 shared uint total;
 void main(){
     uint lane=gl_LocalInvocationIndex;
@@ -36,13 +48,44 @@ void main(){
     uint countIndex=start(3)+camera*6+1;
     if(lane==0) total=args[countIndex];
     barrier();
-    for(uint base=first;base<=last;base+=64){
+#ifdef BALLOT_WIDTH
+    // Keep the list in input order. Each full subgroup counts a consecutive
+    // slice, then places its survivors after all preceding slices.
+    uint size = gl_SubgroupSize, groups = gl_NumSubgroups;
+    if(size*groups == width && groups <= 128u) {
+        uint place = gl_SubgroupID*size + gl_SubgroupInvocationID;
+        uint sum = total;
+        for(uint base=first; base<=last; base+=width) {
+            uint i = base+place;
+            bool keep = i<=last && inside(i,camera);
+            uvec4 kept = subgroupBallot(keep);
+            uint before = 0, all = subgroupBallotBitCount(kept);
+            if(groups > 1) {
+                if(subgroupElect()) counts[gl_SubgroupID] = all;
+                barrier();
+                all = 0;
+                for(uint g=0; g<groups; ++g) {
+                    uint n = counts[g];
+                    all += n;
+                    if(g<gl_SubgroupID) before += n;
+                }
+                barrier(); // finish reading before the next iteration
+            }
+            uint end = sum+before+subgroupBallotInclusiveBitCount(kept);
+            if(keep && end<=capacity) ids[start(4)+end-1] = i;
+            sum += all;
+        }
+        if(place==0) args[countIndex] = min(sum,capacity);
+        return;
+    }
+#endif
+    for(uint base=first;base<=last;base+=width){
         uint i=base+lane;
         bool keep=i<=last && inside(i,camera);
         ranks[lane]=keep ? 1 : 0;
         barrier();
         // Inclusive parallel prefix, then compact the surviving indices.
-        for(uint step=1;step<64;step*=2){
+        for(uint step=1;step<width;step*=2){
             uint addend=lane>=step ? ranks[lane-step] : 0;
             barrier();
             ranks[lane]+=addend;
@@ -51,7 +94,7 @@ void main(){
         uint end=total+ranks[lane];
         if(keep && end<=capacity) ids[start(4)+end-1]=i;
         barrier();
-        if(lane==63) total=end;
+        if(lane==width-1) total=end;
         barrier();
     }
     if(lane==0) args[countIndex]=min(total,capacity);

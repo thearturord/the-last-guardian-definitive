@@ -14,6 +14,7 @@
 #include "native/frame_passes/particles.h"
 #include "native/frame_passes/post.h"
 #include "video_core/host_shaders/m4_sphere.h"
+#include "video_core/host_shaders/m4_sphere_igpu.h"
 #include "video_core/host_shaders/m4_facing.h"
 #include "native/occlusion_live/own.h"
 #include "native/fog_live/own.h"
@@ -768,27 +769,33 @@ void Compile(u64 ctx, u64 shader, Variant& v) {
         return;
     }
     v.pipeline = pipeline;
+    // (ours is one group of 1,024 that counts places with subgroup ballots: the device must offer both to compute)
+    static const bool ballots = [] {
+        const auto p = instance->GetPhysicalDevice().getProperties2<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceSubgroupProperties>().get<vk::PhysicalDeviceSubgroupProperties>();
+        const auto l = instance->GetPhysicalDevice().getProperties().limits; // (and a group of 1,024, which the specification does not promise)
+        return (p.supportedStages & vk::ShaderStageFlagBits::eCompute) && (p.supportedOperations & vk::SubgroupFeatureFlagBits::eBallot) &&
+               l.maxComputeWorkGroupInvocations >= 1024 && l.maxComputeWorkGroupSize[0] >= 1024 && l.maxComputeSharedMemorySize >= 8192;
+    }();
     if (SphereOn() && v.info->pgm_hash == WideLoopShader2 && !v.wide2 && !v.async &&
         v.info->buffers.size() == 6 && v.info->images.empty() && v.info->samplers.empty()) {
-        auto [status, module] = device.createShaderModule({.codeSize = sizeof(M4_SPHERE), .pCode = M4_SPHERE});
-        if (status == vk::Result::eSuccess) {
+        // TLG_IGPU_SPHERE uses the same conservative device requirements as facing.
+        const auto makeSphere = [&](std::span<const u32> words) {
+            auto [status, module] = device.createShaderModule({.codeSize = words.size_bytes(), .pCode = words.data()});
+            if (status != vk::Result::eSuccess) return;
             auto native = ci;
             native.stage.module = module;
             auto made = device.createComputePipeline({}, native);
             device.destroyShaderModule(module);
             if (made.result == vk::Result::eSuccess) {
                 v.sphere = made.value;
-                v.sphere_module = Core::SceneCapture::KeepModule(M4_SPHERE);
+                v.sphere_module = Core::SceneCapture::KeepModule(words);
             }
-        }
+        };
+        if (igpu::Get().sphere_ballot && ballots) makeSphere(M4_SPHERE_IGPU);
+        if (igpu::Get().sphere_ballot)
+            std::fprintf(stderr, "iGPU sphere %s\n", v.sphere ? "ballot 512" : "fallback");
+        if (!v.sphere) makeSphere(M4_SPHERE);
     }
-    // (ours is one group of 1,024 that counts places with subgroup ballots: the device must offer both to compute)
-    static const bool ballots = [] {
-        const auto p = instance->GetPhysicalDevice().getProperties2<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceSubgroupProperties>().get<vk::PhysicalDeviceSubgroupProperties>();
-        const auto& l = instance->GetPhysicalDevice().getProperties().limits; // (and a group of 1,024, which the specification does not promise)
-        return (p.supportedStages & vk::ShaderStageFlagBits::eCompute) && (p.supportedOperations & vk::SubgroupFeatureFlagBits::eBallot) &&
-               l.maxComputeWorkGroupInvocations >= 1024 && l.maxComputeWorkGroupSize[0] >= 1024 && l.maxComputeSharedMemorySize >= 8192;
-    }();
     if (FacingOn() && ballots && (v.info->pgm_hash & 0xffffffffull) == WideLoopShaders[0] && !v.async &&
         v.info->buffers.size() == 10 && v.info->images.empty() && v.info->samplers.empty()) {
         auto [status, module] = device.createShaderModule({.codeSize = sizeof(M4_FACING), .pCode = M4_FACING});

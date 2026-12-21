@@ -10,6 +10,7 @@
 #include <set>
 #include "finish.h"
 #include "sphere.h"
+#include "sphere_igpu.h"
 #include "facing.h"
 #include "facing_v1.h"
 #include "facing_shared.h"
@@ -108,6 +109,7 @@ int main(int argc,char** argv) try {
     const bool always=size.minSubgroupSize==64 && size.maxSubgroupSize==64;
     dataset::Again again(set,content,asks || always ? 64 : 0, asks);
     dataset::Again sphere(set,content,asks || always ? 64 : 0, asks,"00000000eb218825",M4_SPHERE);
+    dataset::Again fastSphere(set,content,asks || always ? 64 : 0, asks,"00000000eb218825",M4_SPHERE_IGPU);
     dataset::Again facing(set,content,asks || always ? 64 : 0, asks,"00000000a3c4525b",M4_FACING);
     // The same program built with its other path alone (run.sh, ONLY_SHARED): the one for a device where a subgroup
     // does not hold the whole group, which shares a sum and waits at every step.
@@ -320,11 +322,15 @@ int main(int argc,char** argv) try {
         if(d.program=="00000000eb218825"){
             if(d.whole.at("push_offsets").at(0)!=16)throw std::runtime_error("sphere push offset");
             auto mine=sphere.Run(native);
+            auto fast=fastSphere.Run(native);
+            if(!fast.refused.empty() || !fast.bytes || fast.bytes_differ || fast.wrote!=mine.wrote)
+                throw std::runtime_error("iGPU sphere list or arguments differ at "+std::to_string(d.order));
             if(!mine.refused.empty() || !mine.bytes || mine.bytes_differ || mine.wrote!=out.wrote)
                 throw std::runtime_error("native sphere discrepancy "+std::to_string(d.order)+" "+mine.refused+" "+mine.first);
             if(d.whole.contains("reference_module")){
                 const auto code=set.Bytes(dataset::Set::Of(native.whole.at("module")));
-                if(code.size()!=sizeof(M4_SPHERE) || std::memcmp(code.data(),M4_SPHERE,sizeof(M4_SPHERE)))
+                if((code.size()!=sizeof(M4_SPHERE) || std::memcmp(code.data(),M4_SPHERE,sizeof(M4_SPHERE))) &&
+                   (code.size()!=sizeof(M4_SPHERE_IGPU) || std::memcmp(code.data(),M4_SPHERE_IGPU,sizeof(M4_SPHERE_IGPU))))
                     throw std::runtime_error("live sphere module differs from tested program");
                 auto original=native;
                 original.whole["module"]=d.whole.at("reference_module");
@@ -347,6 +353,9 @@ int main(int argc,char** argv) try {
                     for(unsigned i=0;i<6;++i)std::memcpy(planes.data()+16+96*camera+16*i+12,&distance,4);
                     dataset::Change moved{.buffers={{1,planes}}};
                     auto trial=sphere.Run(native,moved);
+                    auto changed=fastSphere.Run(native,moved);
+                    if(!changed.refused.empty() || changed.wrote!=trial.wrote)
+                        throw std::runtime_error("iGPU sphere camera control failed");
                     auto want=again.Run(ref,moved);
                     if(!trial.refused.empty() || !want.refused.empty() || !trial.bytes_differ || trial.wrote!=want.wrote)
                         throw std::runtime_error("sphere camera control failed");

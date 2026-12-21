@@ -10,6 +10,7 @@ TLG_IGPU=1 TLG_IGPU_SHADOW=1024 "$out/rules"
 TLG_IGPU=low "$out/rules"
 if [[ ${1:-} == --rules ]]; then exit 0; fi
 glslangValidator --target-env vulkan1.3 --vn M4_SPHERE -o "$out/sphere.h" native/frame_passes/sphere.comp
+glslangValidator --target-env vulkan1.3 -DBALLOT_WIDTH=512 --vn M4_SPHERE_IGPU -o "$out/sphere_igpu.h" native/frame_passes/sphere.comp
 glslangValidator --target-env vulkan1.3 --vn M4_FACING -o "$out/facing.h" native/frame_passes/facing.comp
 glslangValidator --target-env vulkan1.3 --vn M4_FACING_V1 -o "$out/facing_v1.h" tests/m4/facing_v1.comp
 glslangValidator --target-env vulkan1.3 -DONLY_SHARED --vn M4_FACING_SHARED -o "$out/facing_shared.h" native/frame_passes/facing.comp
@@ -45,7 +46,7 @@ if [[ ${1:-} == --particles || ${1:-} == --late-views || ${1:-} == --sun ]]; the
     exit 0
 fi
 if [[ -n ${M4_LIBRARY:-} ]]; then
-    python3 - "$M4_LIBRARY" "$out/sphere.h" "$out/facing.h" <<'SHADER'
+    python3 - "$M4_LIBRARY" "$out/sphere.h" "$out/sphere_igpu.h" "$out/facing.h" <<'SHADER'
 import mmap, re, struct, sys
 from pathlib import Path
 with open(sys.argv[1], "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as lib:
