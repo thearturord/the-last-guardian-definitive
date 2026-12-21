@@ -167,7 +167,7 @@ def describe(rows, resolver):
                     ('guest',guest),('path',paths),('scopes',scopes),('steps',steps),('sites_by_group',sites_by_group)]})
 
 
-def handoffs(events, intervals):
+def handoffs(events, intervals, *, points_out=None, graphics_only=False):
     """Match the condition by object and sender, never just nearest timestamp.
 
     The previous queue-1 batch contains more than a single shader. Keep its
@@ -217,7 +217,9 @@ def handoffs(events, intervals):
                     animation_to_cull=cull-anim,cull_to_draw=draw-cull,
                     scene_job=hi-lo,scene_to_post=post-draw,
                     animation_to_collect_end=done-anim,collect_end_to_cull=cull-done)
-        if i and intervals[i-1][1]==a:
+        if points_out is not None:
+            points_out.append(dict(post=post, reply=ack, collect_end=done, **times))
+        if not graphics_only and i and intervals[i-1][1]==a:
             kick,first,prev,gpu = events['joined',intervals[i-1][0]]
             require(kick<draw and first['cs']>=kick, 'wrong prior submission')
             item.update(prior_overlap=max(0,min(first['done'],prev)-first['cs']),

@@ -48,10 +48,11 @@ def align(starts, switches):
                 median_error_us=median(good)*1000)
 
 
-def kernel(path, capture):
+def kernel(path, capture, states_out=None):
     jobs = defaultdict(dict)
     switches = []
     schedule = defaultdict(list)
+    states = {}
     tracked = {int(k) for k,v in capture['threads'].items() if v=='ps4render' or v.startswith(('workerThread','vkb:'))}
     with path.open() as stream:
         for line in stream:
@@ -65,6 +66,9 @@ def kernel(path, capture):
                         switches.append(ts)
                     if before in tracked:
                         schedule[before].append((ts,False))
+                        if states_out is not None:
+                            state = re.search(r'prev_state=(\S+)',m[5])
+                            states[before,ts] = state[1] if state else '?'
                     if after in tracked:
                         schedule[after].append((ts,True))
                 continue
@@ -90,13 +94,17 @@ def kernel(path, capture):
                 j[f] -= cal['offset_ms']
     running = defaultdict(list)
     for tid,changes in schedule.items():
-        started = None
+        started = paused = None
         for ts,active in sorted(changes):
             if active:
+                if states_out is not None and paused is not None:
+                    states_out[tid].append((paused-cal['offset_ms'],ts-cal['offset_ms'],
+                                            states[tid,paused]))
                 started = ts-cal['offset_ms']
             elif started is not None:
                 running[tid].append((started,ts-cal['offset_ms']))
                 started = None
+            paused = None if active else ts
     roles = defaultdict(list)
     for tid,spans in running.items():
         name = capture['threads'][str(tid)]
@@ -452,7 +460,7 @@ def shadow_waits(folder, windows):
 
 
 def report(folder, profile, kernel_text, intervals_out=None, timeline_out=None, *, graphics_only=False,
-           submit_gate=False):
+           submit_gate=False, tracks_out=None):
     import first_batch
     pace = json.loads((folder/'pace.json').read_text())
     weight = pace['before']['head']['weight']
@@ -465,12 +473,16 @@ def report(folder, profile, kernel_text, intervals_out=None, timeline_out=None, 
     for entry in [*pace['windows'],capture]:
         for p in entry['head']['rows']:
             require(heads.setdefault(p['value'],p)==p, 'inconsistent receipt')
-    jobs,cal,running = kernel(kernel_text,capture)
+    states = defaultdict(list) if tracks_out is not None else None
+    jobs,cal,running = kernel(kernel_text,capture,states)
     commands,stages,events = timeline(profile/'log'/('timeline_'+folder.name+'.bin'))
     seq,others,matched = link(jobs,capture,heads,commands)
     rows,skipped,workers = frames(seq,others,heads,commands,stages,events,weight,running,intervals_out,
                                   graphics_only=graphics_only)
     irregular = sum(r.pop('irregular_query_order',0) for r in rows)
+    if tracks_out is not None:
+        tracks_out.update(seq=seq, others=others, heads=heads, commands=commands,
+                          stages=stages, running=running, states=states)
     if timeline_out is not None:
         timeline_out.update(events)
     separate = sum(r.pop('post2_separate') for r in rows)

@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Frame microscope · TLG</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0a1019;color:#edf3fb;font:15px/1.48 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1290px;margin:auto;padding:28px 4% 60px}header,.row,.actions{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+small,b,label{color:#7edbd1}small{font-size:12px;font-weight:650;letter-spacing:1.55px}h1{font-size:32px;letter-spacing:-1px;margin:2px 0 0}h2{font-size:17px;margin:0 0 10px}
+button,select{font:inherit;background:#192739;color:#f4f8ff;border:1px solid #40526a;padding:6px 12px;border-radius:6px}button:hover,select:hover{border-color:#7edbd1;cursor:pointer}
+section,article{background:#121c2a;border:1px solid #283647;border-radius:12px;margin:14px 0;padding:18px 22px}
+p{margin:9px 0 0;color:#aabed2;font-size:14px}#notice{background:#192638;padding:9px 15px;border-left:3px solid #7edbd1}
+#stats,.two{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:16px}.two{grid-template-columns:1fr 1fr}.two article{margin:0;min-width:0;overflow:auto}
+#stats div{padding:10px 18px;background:#121c2a;border-radius:8px;color:#afc2d6;font-size:13px}strong{display:block;color:white;font-size:26px;font-weight:620}
+#strip{height:60px;display:flex;align-items:flex-end;gap:2px;margin:16px 0 5px}#strip button{padding:0;flex:1;min-width:1px;border:0;border-radius:2px}#strip button:hover,#strip button.chosen{outline:2px solid white}
+.key{display:inline-flex;align-items:center;gap:5px;margin-right:15px;font-size:13px;color:#c5d5e7}.key i{width:9px;height:9px;border-radius:2px}
+#tracks{margin:10px 0}.lane{display:grid;align-items:center;grid-template-columns:150px 1fr;font-size:13px;color:#d0dfed;min-height:26px}
+.rail{height:21px;background:#0b1420;position:relative;background-image:linear-gradient(to right,#263447 1px,transparent 1px);background-size:20%}
+.seg{position:absolute;height:100%;top:0;min-width:1px;overflow:hidden;font-size:12px;white-space:nowrap;line-height:21px;color:#081522;text-align:center;border-radius:2px;font-weight:650;box-shadow:inset -1px 0 #111e30}
+.seg:hover{outline:1px solid white;z-index:3}.ticks{display:flex;justify-content:space-between;font-size:11px;color:#93acc3}
+table{width:100%;border-collapse:collapse;font-size:13px}td,th{padding:5px 6px;border-bottom:1px solid #253548;text-align:right}td:first-child,th:first-child{text-align:left}th{font-weight:550;color:#a7c0d8}
+details{margin-top:12px}summary{cursor:pointer;color:#a7cbe9}.list{overflow:auto;max-height:335px}
+#picked{font-size:17px;font-weight:600}.actions{justify-content:flex-start;gap:6px}#tasklist{font-size:14px;color:#bdd2ec;line-height:1.9}
+@media(max-width:820px){#stats{grid-template-columns:repeat(2,1fr)}.two{grid-template-columns:1fr}.lane{grid-template-columns:95px 1fr}section,article{padding:12px}main{padding:16px}.lane{font-size:11px}#strip{gap:1px}}
+</style>
+<main>
+<header><div><small>TLG &nbsp; / &nbsp; RENDER ENGINE &nbsp; + &nbsp; GAME TASKS</small><h1>Frame microscope</h1></div>
+<label>Capture &nbsp; <select id="run"></select></label></header>
+<p id="notice"></p>
+<div id="stats"></div>
+<section>
+<div class="row"><div id="picked"></div><div class="actions"><button id="prev" aria-label="Previous frame">←</button><button id="next" aria-label="Next frame">→</button><button id="largest">Longest</button><button id="hole">Most empty time</button><button id="median">Typical</button></div></div>
+<div id="strip"></div><div class="row"><p>One bar per interval. Select a frame to inspect it.</p><div id="keys"></div></div>
+</section>
+<section>
+<div class="row"><h2>Where the next submission arrives late</h2><div id="legend"></div></div>
+<div id="tracks"></div><div id="story"></div>
+<details><summary>Inspect each queue gap and its next submission</summary><div id="gaplist" class="list"></div></details>
+<details open><summary>Game tasks leading to this scene handoff</summary><div id="tasklist"></div></details>
+<details><summary id="taskhead"></summary><div id="taskdata" class="list"></div><p>Times relative to the graphics interval. Negative times belong to the previous interval. A task span covers its first through last observed worker, including pauses.</p></details>
+</section>
+<div class="two">
+<article><h2>Where slow frames diverge</h2><div id="groups"></div><p>Average milliseconds. The rows partition the entire interval, including time after submission. A longer row shows where to look. It does not predict the saving.</p></article>
+<article><h2>Render CPU during early gaps</h2><div id="samples"></div><details><summary>Which calls were on the stack?</summary><div class="list" id="sites"></div></details><p>Stack samples before the flip while the queue lacked submitted work. “Covered” samples have other work in flight or already submitted. Sample counts measure exposure, not removable time.</p></article>
+</div>
+<div id="deep"></div>
+<p id="meta"></p><p>Intervals run from one first-batch kernel dispatch to the next. Occupancy includes pending fences. Other GPU clients and queues may still run during gaps. The CPU and GPU tracks overlap. Their durations cannot be added.</p>
+</main>
+<script>
+'use strict';
+const data=/*DATA*/;
+const el=id=>document.getElementById(id), num=x=>x.toFixed(2), sum=a=>a.reduce((x,y)=>x+y,0);
+const esc=x=>String(x).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const palette=['#74b9ed','#ffa963','#59d9c0','#b89df2','#f8da7a','#8ca3bc'];
+const key=(c,t)=>'<span class="key"><i style="background:'+c+'"></i>'+esc(t)+'</span>';
+const table=(cols,rows)=>'<table>'+[cols,...rows].map((r,i)=>{const t=i?'td':'th';return '<tr>'+r.map(x=>'<'+t+'>'+esc(x)+'</'+t+'>').join('')+'</tr>'}).join('')+'</table>';
+const names=['occupied','before flip','release decision','before record','record next batch','before ioctl','after ioctl'];
+const labels=['Graphics occupied','Empty before flip','Until release decision','Until recorder starts','Recording next batch','Until driver call','Until kernel dispatch'];
+let frames,sel;
+function pick(i){
+ sel=Math.max(0,Math.min(frames.length-1,i));
+ const f=frames[sel],p=f.points,L=f.span, m=f.metrics;
+ el('picked').textContent='Frame '+f.id+'   ·   '+num(L)+' ms   /   '+num(m.empty??0)+' ms empty';
+ [...el('strip').children].forEach((b,i)=>b.className=i===sel?'chosen':'');
+ const bar=(l,r,c,title,txt='')=>{
+   const x=Math.max(0,l),y=Math.min(L,r);
+   if(y<=x)return '';
+   return '<span class="seg" style="left:'+100*x/L+'%;width:'+100*(y-x)/L+'%;background:'+palette[c]+'" title="'+esc(title)+' · '+num(l)+' to '+num(r)+' ms">'+((y-x)/L>.06?esc(txt):'')+'</span>';
+ };
+ const lane=(name,rows)=>'<div class="lane"><span>'+name+'</span><div class="rail">'+rows.join('')+'</div></div>';
+ let chart='<div class="lane"><span>Time in ms</span><div class="ticks">'+Array.from({length:6},(_,i)=>'<span>'+num(L*i/5)+'</span>').join('')+'</div></div>';
+ chart+=lane('Graphics context',f.queue.map(q=>bar(q.start,q.end,0,q.thread+' '+(q.value||''),'')).concat(f.gaps.map(g=>bar(g.start,g.end,g.phase==='after ioctl'?5:1,g.phase+' → '+g.target,'Gap'))));
+ chart+=lane('GPU commands',f.queue.filter(j=>j.gpu).map(j=>bar(...j.gpu,3,'Stream '+j.value,j.value)));
+ chart+=lane('Render on CPU',f.cpu.map(x=>bar(...x,2,'Scheduled')));
+ chart+=lane('Guest waits',f.waits.map(([l,r,s])=>{let label=({'0x800c546e9':'Scene','0x800c4e27f':'Submit'})[s]||s;return bar(l,r,4,label,label)}));
+ chart+=lane('Scene handoff',[bar(p.SceneDraw,p.post,3,'Scene dispatch to post','Scene'),bar(p.post,p.reply,4,'Post to reply','Reply'),bar(p.reply,p.flip,0,'Reply to flip','Until flip')]);
+ if('query' in p)chart+=lane('Query batch',[bar(p.query,p.queryFence,5,'Kick to fence, includes queueing and other commands','Kick to fence')]);
+ chart+=lane('Next batch',[bar(p.flip,p.begin,5,'Flip to record'),bar(p.begin,p.end,2,'First batch recording','Record'),bar(p.end,p.ioctl,3,'Record end to ioctl','Until driver call')]);
+ chart+=lane('Submitter CPU',f.submitter.on.map(x=>bar(...x,2,'On CPU')).concat(f.submitter.off.map(([l,r,s])=>bar(l,r,5,'Switched out in '+s,'Off CPU'))));
+ el('tracks').innerHTML=chart;
+ el('story').innerHTML='<p>The scene wait took <b>'+num(m.kick2_to_flip_request)+' ms</b>. Only <b>'+num(m.scene_wait_exposed)+' ms</b> overlapped an empty queue before the flip. The render thread was running for <b>'+num(m.pre_flip_render_on_cpu??0)+' ms</b> of the '+num(m.before_flip??0)+' ms early gap total.</p>';
+ const wait=p.ioctl-p.end;
+ if(wait>0)el('story').insertAdjacentHTML('beforeend','<p>Submission '+f.next+' reached the kernel <b>'+num(wait)+' ms</b> after recording ended. Its submitting thread ('+esc(f.submitter.thread)+') ran for <b>'+num(m.submit_running)+' ms</b> in that period. Grey spans show time off CPU.</p>');
+ const off={};
+ for(const [l,r,state] of f.submitter.off){
+   const t=Math.max(0,Math.min(p.ioctl,r)-Math.max(p.end,l));
+   if(t>0)off[state]=(off[state]||0)+t;
+ }
+ if(wait>1&&Object.keys(off).length)el('story').insertAdjacentHTML('beforeend','<p>Off CPU by switch-out state · '+Object.entries(off).map(([k,v])=>esc(({D:'Uninterruptible',R:'Runnable',S:'Sleeping'})[k]||k)+' '+num(v)+' ms').join(' · ')+'. The trace does not identify the kernel call responsible.</p>');
+ el('gaplist').innerHTML=table(['Next','From','To','Phase','Gap ms','Render CPU','Other GPU activity'],f.gaps.map(g=>[g.target,num(g.start),num(g.end),g.phase,num(g.end-g.start),num(g.cpu),num(g.other)]));
+ el('tasklist').textContent=f.tasks.filter(j=>'latest' in j).sort((a,b)=>a.dispatch-b.dispatch).map(j=>j.name).join(' → ');
+ el('taskhead').textContent='Inspect all '+f.tasks.length+' game tasks and their prerequisites';
+ const byid=new Map(f.tasks.map(j=>[j.id,j.name]));
+ el('taskdata').innerHTML=table(['Task','Dispatch','First','Last','Jobs','Depends on'],f.tasks.slice().sort((a,b)=>a.dispatch-b.dispatch).map(j=>[j.name,num(j.dispatch),j.count?num(j.start):'—',j.count?num(j.end):'—',j.count,j.deps.map(k=>byid.get(String(k))||'outside').join(', ')]));
+ el('tasklist').insertAdjacentHTML('beforeend','<p>Last observed completed prerequisite at each dispatch, including tasks that started in the prior interval. Short untraced jobs can interrupt the chain.</p>');
+ const peak=f.gaps.slice().sort((x,y)=>(y.end-y.start)-(x.end-x.start))[0];
+ if(peak)el('story').insertAdjacentHTML('afterbegin','<p>Largest single gap segment · <b>'+num(peak.end-peak.start)+' ms</b> '+esc(peak.phase)+' → '+esc(peak.target)+'</p>');
+ const d=f.detail;
+ if(!d){el('deep').innerHTML='<p>Per-job charges require a complete interval in a detailed capture.</p>';return;}
+ const costs=Object.entries(d.costs).sort((a,b)=>b[1]-a[1]);
+ const progs=Object.entries(d.programs).sort((a,b)=>(b[1].sameRanges||0)-(a[1].sameRanges||0));
+ el('deep').innerHTML='<div class="two"><article><h2>GPU timing slices</h2><div class="list">'+table(['Group','Charged ms'],costs.map(([n,v])=>[n,(v/1e6).toFixed(3)]))+'</div><p>These are adjacent timestamp differences. The detailed trace adds substantial overhead.</p></article><article><h2>Repeated compute work</h2><div class="list">'+table(['Shader','Calls','Grid','Ranges','Samples'],progs.map(([k,v])=>[v.name+' '+k,v.calls,v.sameGrid||0,v.sameRanges||0,v.sampled||0]))+'</div><p>Grid and Ranges count repeat candidates. Samples counts calls with readable input samples. Matching ranges alone cannot prove identical data.</p></article></div><section><h2>'+d.count+' stamped jobs · '+d.needs+' explicit links · '+d.conflicts+' range conflicts</h2><div class="list">'+table(['Largest charges','Job','Submit','ms','Uses','Prior conflicts'],d.graph.slice(0,12).map(j=>[j[2],j[0],j[1],(j[3]/1e6).toFixed(3),j[5],j[4].length]))+'</div><p>Conflicts are on observed ranges of the same handle in this frame. They are not necessarily stalls. Select a job below to inspect its neighbours. Explicit links are label waits observed during this interval, including CPU jobs.</p><details><summary>Inspect held signals</summary><div id="held"></div></details><div style="margin-top:14px"><label>Job <select id="job" style="max-width:90%"></select></label></div><div id="edges"></div></section>';
+ el('held').innerHTML=table(['Time','Wait job','Signal job'],d.held.map(j=>[num(j.time),j.wait,j.signal]));
+ const jobs=new Map(d.graph.map(j=>[j[0],j]));
+ const menu=el('job');
+ for(const j of d.graph)menu.add(new Option('#'+j[0]+' · '+j[2]+' · '+(j[3]/1e6).toFixed(4)+' ms',j[0]));
+ menu.onchange=()=>{
+   const job=jobs.get(+menu.value);
+   el('edges').replaceChildren();
+   for(const [text,edges] of [['Prior jobs',job[4]],['Later jobs',d.graph.flatMap(j=>j[4].filter(e=>e[0]===job[0]).map(e=>[j[0],e[1]]))]]){
+     const p=document.createElement('p');p.textContent=text+' · '+edges.length;el('edges').append(p);
+     for(const [id,t] of edges){let b=document.createElement('button');b.textContent=id+' '+t;b.title=jobs.get(id)[2];b.onclick=()=>{menu.value=id;menu.onchange()};el('edges').append(b)}
+   }
+   const note=document.createElement('p');note.textContent='Letters follow job order. WR means an earlier write and a later read. Empty lists cannot rule out aliasing, external side effects or cross-frame inputs.';el('edges').append(note);
+ };
+ menu.onchange();
+}
+function change(){
+ const run=data[el('run').selectedIndex],s=run.summary,G=s.groups,g=G.all;
+ frames=run.frames;
+ const detailed=frames.filter(f=>f.detail).length;
+ el('notice').textContent=(detailed?'Detailed capture · '+detailed+' complete job intervals. Use the lean trace for timing. ':'Lean capture · use this to measure exposed waits. ')+'Window rates before / during / after tracing    '+s.pace.map(num).join(' / ')+' updates per second.';
+ el('stats').innerHTML=[['Mean interval',g.metrics.span],['Graphics occupied',g.bins.occupied],['Waiting for submission',g.metrics.empty-g.bins['after ioctl']],['Submitted, awaiting dispatch',g.bins['after ioctl']]].map(([k,v])=>'<div>'+k+'<strong>'+num(v)+' ms</strong></div>').join('');
+ const strip=el('strip');strip.replaceChildren();let top=Math.max(...frames.map(f=>f.span));
+ frames.forEach((f,i)=>{let b=document.createElement('button');b.style.background=palette[+f.slow];b.style.height=100*f.span/top+'%';b.title='Frame '+f.id+' · '+num(f.span)+' ms';b.setAttribute('aria-label',b.title);b.onclick=()=>pick(i);strip.append(b)});
+ el('keys').innerHTML=key(palette[0],'Shorter 75%')+key(palette[1],'Longest 25%');
+ el('legend').innerHTML=key(palette[1],'Awaiting submission')+key(palette[5],'Queue or driver')+key(palette[4],'CPU wait');
+ el('groups').innerHTML=table(['Interval','Shorter','Longest','Change'],[...names,'total'].map((k,i)=>{let [a,b]=[G.short,G.slow].map(x=>k==='total'?x.metrics.span:x.bins[k]||0);return [labels[i]||'Total',num(a),num(b),(b>a?'+':'')+num(b-a)]}));
+ const n=sum(Object.values(g.samples));
+ el('samples').innerHTML=table(['Scope','Exposed','Share','Covered'],Object.entries(g.samples).sort((a,b)=>b[1]-a[1]).map(([k,v])=>[k,v,(v*100/n).toFixed(1)+'%',s.covered_samples[k]||0]));
+ el('sites').innerHTML=table(['Scope / step','Exposed samples'],Object.entries(s.sites).sort((a,b)=>b[1]-a[1]));
+ el('meta').textContent=(s.graphics_only?'Graphics only · query timing excluded · ':'')+s.frames+' complete intervals · '+s.clock.matches+' clock anchors · '+num(s.clock.median_error_us)+' µs median alignment residual · build '+s.library.slice(0,12);
+ const choices=frames.map((f,i)=>i);
+ const order=key=>choices.slice().sort((i,j)=>key(frames[i])-key(frames[j]));
+ el('largest').onclick=()=>pick(order(f=>f.span).at(-1));
+ el('hole').onclick=()=>pick(order(f=>f.metrics.empty).at(-1));
+ el('median').onclick=()=>pick(order(f=>f.span)[Math.floor(choices.length/2)]);
+ if(detailed)pick(frames.findIndex(f=>f.detail));else el('hole').onclick();
+}
+for(const r of data)el('run').add(new Option(r.summary.name+' · '+(r.frames.some(f=>f.detail)?'Job detail':'Timing')));
+el('prev').onclick=()=>pick(sel-1);el('next').onclick=()=>pick(sel+1);el('run').onchange=change;change();
+</script></html>
