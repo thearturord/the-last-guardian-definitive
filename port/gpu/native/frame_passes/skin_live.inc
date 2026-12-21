@@ -57,6 +57,14 @@ bool M4SkinRun::Init(u64 matrix_bytes) {
     std::call_once(s.init,[&]{
         DebugServer::Register("/m4_skin","M4 pose and normal dispatch ownership",
             [](const DebugServer::Params&){return SkinCounters().Report();});
+        if(binding_trial::meters)DebugServer::Register("/binding_trial","Decoder measurements",[](const DebugServer::Params& p) {
+            using namespace binding_trial;
+            auto i=p.find("mode");
+            if(i!=p.end() && i->second.size()==1 && i->second[0]>='0' && i->second[0]<='7')mode.store(i->second[0]-'0');
+            return nlohmann::json{{"mode",mode.load()},{"reused",reused.load()},{"checked",checked.load()},{"wrong",wrong.load()},
+                {"hint_wrong",hint_wrong.load()},{"hint_checked",hint_checked.load()},{"scratch",scratch.load()},{"hinted",hinted.load()},{"build",build.ns.load()},{"builds",build.calls.load()},
+                {"decode",decode.ns.load()},{"decodes",decode.calls.load()},{"layer",layer.ns.load()},{"layers",layer.calls.load()}};
+        });
         if(SkinMode()!=M4SkinMode::Check) {
             const auto& d=Core::Vkb::Device::Instance();
             if(const auto error=s.timer.Make(d.GetDevice(),d.GetAllocator(),d.GetPhysicalDevice().getProperties().limits.timestampPeriod))
@@ -111,7 +119,10 @@ bool M4SkinRun::Issue(u32 groups,bool fenced,u64 site) {
        (pose && cmd.matrix!=matrix) || cmd.shader!=R<u64>(ctx+(plan.async?0x1d10:0x4670))) {
         ++s.diverged;return refuse("boundary");
     }
+    const auto trial=binding_trial::mode.load(std::memory_order_relaxed);
+    binding_trial::Timer build_time(binding_trial::build);
     SKC::DispatchDesc d;
+    binding_trial::Scratch storage(d,(trial&2)!=0);
     const auto queue=plan.async?NativeDraw::AsyncContextQueue(ctx):Core::Vkb::GraphicsQueue;
     if(plan.async) {
         C8AsyncDescribeWords(reinterpret_cast<const u8*>(ctx),cmd.shader,cmd.groups,1,queue,d,nullptr,nullptr);
@@ -149,6 +160,8 @@ bool M4SkinRun::Issue(u32 groups,bool fenced,u64 site) {
         if((slot.kind==1 && slot.slot<srv.size() && srv[slot.slot]!=slot.object.object) ||
            (slot.kind==4 && uav[slot.slot]!=slot.object.object))return refuse("binding-version");
     }
+    build_time.stop();
+    binding_trial::Pending pending(&d,(trial&1) && SkinMode()!=M4SkinMode::Check);
     SKC::BufferWrites writes;
     SKC::NativeWhy why=SKC::NativeWhy::NotReady;
     if(!SKC::InspectBuffers(d,writes,why))return refuse(C8IcWhy(why));

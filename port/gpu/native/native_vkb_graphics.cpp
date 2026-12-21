@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include "slot_replay.h"
+#include "slot_index.h"
+#include "binding_trial.h"
 #include "native/native_gpu_costs.h"
 #include "native/frame_passes/particle_rows.h"
 #include "native/native_vkb_aa.h"
@@ -2763,6 +2764,16 @@ u64 GuardedObject(u64 object) {
 }
 /// C8b: the description's binding of a slot (null: not named); `slots` is sorted by (stage, kind, slot)
 const SlotBinding* FindSlot(const DrawDesc& in, u32 stage, u32 kind, u32 slot) {
+    if(binding_trial::particles && !slot_replay::path) {
+        static thread_local slot_replay::Index index;
+        const auto* hit=index.get(SlotsOf(in), {stage, kind, slot});
+        if(binding_trial::verify) {
+            ++binding_trial::hint_checked;
+            const auto* expected=slot_replay::lookup(SlotsOf(in),{stage,kind,slot});
+            if(expected!=hit){ ++binding_trial::hint_wrong; return expected; }
+        }
+        return hit;
+    }
     return slot_replay::find(SlotsOf(in), {stage, kind, slot});
 }
 /// C8b: TargetViews' array of a description (slots past the count empty; slot 7: the target-7 object)

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "slot_replay.h"
+#include "wetness/group_guard.h"
+#include "binding_trial.h"
 #include "native/post_live/own.h"
 #include "native/native_gpu_costs.h"
 #include "native/frame_passes/work.h"
@@ -704,6 +706,17 @@ void Compile(u64 ctx, u64 shader, Variant& v) {
         }
     }
     const vk::Device device = instance->GetDevice();
+    // TLG_WET_GROUP=1 opts the known translations into GPU-side
+    // force voting after shader store lookup. Do not change the stored code.
+    static const bool vote=[]{
+        const char* e=std::getenv("TLG_WET_GROUP");
+        return e && e[0]=='1' && !e[1];
+    }();
+    const u32 wet_hash=static_cast<u32>(v.info->pgm_hash);
+    if(vote && (wet_hash==0x08d09057 || wet_hash==0x3cc5f11c)) {
+        const bool changed=Core::WetRule::GuardLoop(spv);
+        std::fprintf(stderr,"wet group %08x %s\n",wet_hash,changed?"enabled":"unrecognized");
+    }
     Core::LightingOwn::ProgramSeen(static_cast<u32>(v.info->pgm_hash),spv);
     v.module = VkbVulkan::CompileSPV(spv, device);
     v.tap_module = Core::SceneCapture::KeepModule(spv);
@@ -2218,6 +2231,65 @@ bool CanDispatchNativeLocked(const DispatchDesc& in, Variant*& out, u64& key, Na
 }
 /// The description decoded against variant `v` (mutex held): per Source its object or owned bytes, the counter starts (Record's filter), the indirect argument
 /// address (TagDispatchIndirect's), and with `build_flat` the flat user data. False: a Source cannot be bound from it (`why` set); nothing was resolved.
+// Re-read mutable shader masks, counter views and flat user data after
+// pending maps and batches have been flushed, including on a prepared hit.
+bool FinishDispatchDecode(const DispatchDesc& in, const Variant& v, bool build_flat, Decoded& d, NativeWhy& why) {
+    const auto refuse = [&](NativeWhy w) { why=w; return false; };
+    d.gds_inits.clear();
+    d.flat=nullptr;
+    // the counters that start at a value: Record's filter (the shader's UAV mask, a buffer view with a counter, inside the 64 KiB GDS)
+    for (u32 mask = Rd<u32>(d.shader, 0x100), index = 0; mask != 0 && index < 8; mask >>= 1, ++index) {
+        const SlotRef* s = (mask & 1) != 0 ? FindRef(in, 4, index) : nullptr;
+        const u64 view = s != nullptr ? GuardedObject(s->object.object) : 0;
+        if (view == 0 || Rd<u32>(view, 0x44) != 1 || (Rd<u8>(view, 0x50) & 2) == 0) {
+            continue;
+        }
+        if (s->initial_count != 0xffffffffu && in.gds_base + index * 4ull + 4 <= (64u << 10)) {
+            d.gds_inits.push_back({in.gds_base + index * 4ull, s->initial_count});
+        }
+    }
+    if (v.has_flat && v.async) { // C8 async: every slot of the shader's masks named, the staging table at least the shader's size
+        bool named = static_cast<u32>(in.staging.size()) >= std::min<u32>(Rd<u16>(d.shader + 0x130, 0), 0x600);
+        ForEachAsyncSlot(d.shader, [&](u32 kind, u32 slot) { named = named && GuardedObject(DescObject(in, kind, slot)) != 0; });
+        if (!named) {
+            return refuse(NativeWhy::FlatUnresolved);
+        }
+        if (build_flat) {
+            const Core::NativeDraw::AsyncLayoutInputs inputs{.shader = d.shader,
+                                                             .staging = in.staging.data(),
+                                                             .staging_dwords = static_cast<u32>(in.staging.size()),
+                                                             .counter_range = in.counter_range,
+                                                             .gds_base = in.gds_base,
+                                                             .immediate = in.immediate,
+                                                             .global_table = in.global_table,
+                                                             .slot = &DescSlotWord,
+                                                             .self = &in};
+            Core::NativeDraw::BuildAsyncLayoutFrom(inputs, false, t_native_flat);
+            if (t_native_flat.unsupported_types != 0) {
+                return refuse(NativeWhy::FlatUnresolved);
+            }
+            d.flat = &t_native_flat;
+            c_native_flat_built.fetch_add(1, std::memory_order_relaxed);
+        }
+    } else if (v.has_flat) {
+        bool named = FlatTypesKnown(d.shader);
+        ForEachFlatSlot(d.shader, [&](u32 kind, u32 slot) { named = named && DescObject(in, kind, slot) != 0; });
+        if (!named) {
+            return refuse(NativeWhy::FlatUnresolved); // (a slot the tables hold that the description does not name, or an input that needs a context)
+        }
+        if (build_flat) {
+            Core::NativeDraw::SlotReader reader{};
+            reader.slot = &DescSlotWord, reader.self = &in;
+            Core::NativeDraw::BuildUserLayoutFrom(reader, 5, d.shader, 0x28, false, t_native_flat);
+            if (t_native_flat.unsupported_types != 0) {
+                return refuse(NativeWhy::FlatUnresolved);
+            }
+            d.flat = &t_native_flat;
+            c_native_flat_built.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    return true;
+}
 bool DecodeFromDesc(const DispatchDesc& in, const Variant& v, bool build_flat, Decoded& d, NativeWhy& why) {
     const auto refuse = [&](NativeWhy w) {
         why = w;
@@ -2283,57 +2355,15 @@ bool DecodeFromDesc(const DispatchDesc& in, const Variant& v, bool build_flat, D
         }
         d.samplers.push_back(object);
     }
-    // the counters that start at a value: Record's filter (the shader's UAV mask, a buffer view with a counter, inside the 64 KiB GDS)
-    for (u32 mask = Rd<u32>(d.shader, 0x100), index = 0; mask != 0 && index < 8; mask >>= 1, ++index) {
-        const SlotRef* s = (mask & 1) != 0 ? FindRef(in, 4, index) : nullptr;
-        const u64 view = s != nullptr ? GuardedObject(s->object.object) : 0;
-        if (view == 0 || Rd<u32>(view, 0x44) != 1 || (Rd<u8>(view, 0x50) & 2) == 0) {
-            continue;
-        }
-        if (s->initial_count != 0xffffffffu && in.gds_base + index * 4ull + 4 <= (64u << 10)) {
-            d.gds_inits.push_back({in.gds_base + index * 4ull, s->initial_count});
-        }
-    }
-    if (v.has_flat && v.async) { // C8 async: every slot of the shader's masks named, the staging table at least the shader's size
-        bool named = static_cast<u32>(in.staging.size()) >= std::min<u32>(Rd<u16>(d.shader + 0x130, 0), 0x600);
-        ForEachAsyncSlot(d.shader, [&](u32 kind, u32 slot) { named = named && GuardedObject(DescObject(in, kind, slot)) != 0; });
-        if (!named) {
-            return refuse(NativeWhy::FlatUnresolved);
-        }
-        if (build_flat) {
-            const Core::NativeDraw::AsyncLayoutInputs inputs{.shader = d.shader,
-                                                             .staging = in.staging.data(),
-                                                             .staging_dwords = static_cast<u32>(in.staging.size()),
-                                                             .counter_range = in.counter_range,
-                                                             .gds_base = in.gds_base,
-                                                             .immediate = in.immediate,
-                                                             .global_table = in.global_table,
-                                                             .slot = &DescSlotWord,
-                                                             .self = &in};
-            Core::NativeDraw::BuildAsyncLayoutFrom(inputs, false, t_native_flat);
-            if (t_native_flat.unsupported_types != 0) {
-                return refuse(NativeWhy::FlatUnresolved);
-            }
-            d.flat = &t_native_flat;
-            c_native_flat_built.fetch_add(1, std::memory_order_relaxed);
-        }
-    } else if (v.has_flat) {
-        bool named = FlatTypesKnown(d.shader);
-        ForEachFlatSlot(d.shader, [&](u32 kind, u32 slot) { named = named && DescObject(in, kind, slot) != 0; });
-        if (!named) {
-            return refuse(NativeWhy::FlatUnresolved); // (a slot the tables hold that the description does not name, or an input that needs a context)
-        }
-        if (build_flat) {
-            Core::NativeDraw::SlotReader reader{};
-            reader.slot = &DescSlotWord, reader.self = &in;
-            Core::NativeDraw::BuildUserLayoutFrom(reader, 5, d.shader, 0x28, false, t_native_flat);
-            if (t_native_flat.unsupported_types != 0) {
-                return refuse(NativeWhy::FlatUnresolved);
-            }
-            d.flat = &t_native_flat;
-            c_native_flat_built.fetch_add(1, std::memory_order_relaxed);
-        }
-    }
+    return FinishDispatchDecode(in,v,build_flat,d,why);
+}
+thread_local Decoded t_skin_issue;
+bool SameBindings(const Decoded& a, const Decoded& b) {
+    if(a.shader!=b.shader || a.async!=b.async || a.native!=b.native || a.indirect_address!=b.indirect_address ||
+       a.x!=b.x || a.y!=b.y || a.z!=b.z || a.gds_base!=b.gds_base || a.engine_cbs!=b.engine_cbs ||
+       a.buffers!=b.buffers || a.images!=b.images || a.samplers!=b.samplers || a.owned.size()!=b.owned.size())return false;
+    for(size_t i=0;i<a.owned.size();++i)
+        if(a.owned[i].data()!=b.owned[i].data() || a.owned[i].size()!=b.owned[i].size())return false;
     return true;
 }
 /// A decoded native dispatch forgets its description on every exit (no span into the caller's constants outlives the call)
@@ -2924,20 +2954,38 @@ DispatchResult DispatchNativeExImpl(const DispatchDesc& desc, const Site& site) 
     const u64 base = Core::NativeDraw::ImageBase();
     Core::Vkb::WorkCensus::Note("dispatch_native", base != 0 && site.ghidra != 0 ? base + site.ghidra - 0x1000000 : 0); // ("dispatch" stays the bypass count)
     std::scoped_lock lock{mutex};
-    const ForgetNative forget{t_decoded}; // (on every exit: no span into desc.constants outlives this call)
     Variant* v = nullptr;
     u64 key = 0;
     NativeWhy why = NativeWhy::NotReady;
-    if (!Ready() || !CanDispatchNativeLocked(desc, v, key, why) || !DecodeFromDesc(desc, *v, true, t_decoded, why)) {
+    // Always check generations and the current variant under the lock.
+    const bool ready=Ready() && CanDispatchNativeLocked(desc,v,key,why);
+    auto* cached=binding_trial::Pending::current;
+    bool use=ready && cached && cached->desc==&desc && cached->variant==v && cached->key==key &&
+             t_skin_issue.native==&desc && !desc.args.object;
+    if(use && binding_trial::verify) {
+        Decoded baseline;
+        ++binding_trial::checked;
+        if(!DecodeFromDesc(desc,*v,false,baseline,why) || !SameBindings(t_skin_issue,baseline)){
+            ++binding_trial::wrong;
+            use=false;
+        }
+    }
+    Decoded& issued=use?t_skin_issue:t_decoded;
+    const ForgetNative forget{issued};
+    binding_trial::Timer watch(binding_trial::decode,cached && cached->desc==&desc);
+    const bool ok=ready && (use ? FinishDispatchDecode(desc,*v,true,issued,why) : DecodeFromDesc(desc,*v,true,issued,why));
+    watch.stop();
+    if(use && binding_trial::meters)++binding_trial::reused;
+    if (!ok) {
         c_native_refused[std::min<size_t>(static_cast<size_t>(why), c_native_refused.size() - 1)].fetch_add(1, std::memory_order_relaxed);
         r.why = why;
         return r; // nothing was resolved, allocated or enqueued
     }
-    c_native_engine_constants.fetch_add(t_decoded.engine_cbs, std::memory_order_relaxed);
-    if (async ? DebugSkipAsync(*v, t_decoded.x, t_decoded.y, t_decoded.z) : DebugSkip(*v, t_decoded.x, t_decoded.y, t_decoded.z, t_decoded.indirect_address != 0)) {
+    c_native_engine_constants.fetch_add(issued.engine_cbs, std::memory_order_relaxed);
+    if (async ? DebugSkipAsync(*v, issued.x, issued.y, issued.z) : DebugSkip(*v, issued.x, issued.y, issued.z, issued.indirect_address != 0)) {
         return recorded(true); // (a kill experiment: skipped as a captured dispatch would be)
     }
-    if (!Submit(t_decoded, *v)) {
+    if (!Submit(issued, *v)) {
         c_native_submit_failed.fetch_add(1, std::memory_order_relaxed); // (dropped as a captured dispatch would be; the caller must not issue it again)
         r.outcome = Graphics::DrawOutcome::Dropped, r.drop = t_dispatch_drop == DispatchDrop::None ? DispatchDrop::Special : t_dispatch_drop;
         r.job_key = Graphics::NextNativeKey();
@@ -2952,8 +3000,16 @@ bool InspectBuffers(const DispatchDesc& desc, BufferWrites& out, NativeWhy& why)
     std::scoped_lock lock{mutex};
     Variant* v = nullptr;
     u64 key = 0;
+    auto* p=binding_trial::Pending::current;
+    const bool prepare=p && p->prepare && p->desc==&desc && !desc.args.object;
+    if(prepare) {
+        p->variant=nullptr;
+        p->clear=[](){ t_skin_issue.Reset(); };
+    }
     const ForgetNative forget{t_probe};
-    if (!Ready() || !CanDispatchNativeLocked(desc, v, key, why) || !DecodeFromDesc(desc, *v, false, t_probe, why)) return false;
+    if (!Ready() || !CanDispatchNativeLocked(desc, v, key, why) ||
+        !DecodeFromDesc(desc, *v, false, prepare?t_skin_issue:t_probe, why)) return false;
+    if(prepare){ p->variant=v; p->key=key; }
     why = NativeWhy::Unsupported;
     if (!v->info || v->buffers.size() > 31 || v->buffers.size() != v->info->buffers.size()) return false;
     out = {v->info->pgm_hash, u32(v->buffers.size()), u32(v->images.size()), u32(v->samplers.size())};

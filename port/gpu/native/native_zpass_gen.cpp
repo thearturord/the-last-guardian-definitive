@@ -14,6 +14,7 @@
 // declines a pass that has a key it has not learned or that two variants answered for. Nothing the loop does is guessed: a pass the generator does not model is run by the loop.
 
 #include "slot_replay.h"
+#include "binding_trial.h"
 #include <algorithm>
 #include <optional>
 #include <future>
@@ -17267,6 +17268,35 @@ bool ParKick(u64 rd, u64 desc, u32 view) {
             &head) ||
         !head.ok) {
         return c8_decline("par_pass_refused");
+    }
+    // A P1b worker cannot ask the render thread to learn an absent key
+    // after publishing its placeholder. Probe before copying or issuing
+    // anything. Decline to HandlePass's normal scan, engine loop and Learn.
+    // Restricted to legacy spot generation. A fresh worker scan still
+    // protects against invalidation after publication.
+    static const bool first_use=[] {
+        const auto* v=std::getenv("TLG_SPOT_FIRST_USE");
+        return v && v[0]=='1' && !v[1];
+    }();
+    if(first_use && !c8 && !Core::ShadowOwn::On()) {
+        auto& state=S();
+        Plan probe;
+        ScanArgs scan{&probe,rd,desc,&state.table,true};
+        CacheArgs cache{&state,rd};
+        bool learned=false;
+        {
+            std::scoped_lock lock{state.mutex};
+            learned=NativeDraw::GuardedCall([](void* p){CheckCacheImpl(*static_cast<CacheArgs*>(p));},&cache) &&
+                    NativeDraw::GuardedCall([](void* p){ScanImpl(*static_cast<ScanArgs*>(p));},&scan) &&
+                    probe.Ok();
+        }
+        if(!learned) {
+            static std::atomic<u64> handed{};
+            const auto n=++handed;
+            if(n<=8 || !(n%128)) std::fprintf(stderr,"first-use declined before handoff %llu view=%u steps=%zu\n",
+                  (unsigned long long)n,view,probe.steps.size());
+            return false;
+        }
     }
     const u32 slot = ParSnapshot(head.ctx, rd);
     if (slot == ParSlots) {

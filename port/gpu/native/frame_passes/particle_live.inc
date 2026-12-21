@@ -178,6 +178,8 @@ bool RunParticles(DPlan& ref) {
     auto& pass=t_c8_decal;
     if(!C8BuildDecalPass(candidate,pass))return refuse(pass.reason);
     if(pass.count!=candidate.steps.size())return refuse("incomplete");
+    binding_trial::Layer hints;
+    binding_trial::Timer watch_layer(binding_trial::layer);
     const auto mode=Particles();
     const bool exercise=mode==ParticleMode::Exercise;
     const bool compare=mode==ParticleMode::Compare || (exercise && (l.changed<8 || !l.caught));
