@@ -6,6 +6,7 @@
 #include "native/vkb_core/vkb_device.h"
 #include "native/native_a18_phantom.h"
 #include "render_core/content.h"
+#include "render_core/producer_range.h"
 #include "native/native_vkb_objects.h"
 #include "native/lighting_live/camera_depth.h"
 #include "native/native_vkb_pins.h"
@@ -842,7 +843,8 @@ render::ContentClock content_clock;
 struct Rewrite {
     u64 stamp{};
     Rewrite() = default;
-    Rewrite(u64 address, u64 bytes) {
+    Rewrite(u64 address, u64 bytes, u64 producer_ticket = 0) {
+        if (!producer_ticket) producer_range::changed(address, bytes);
         if (!track_contents.load(std::memory_order_relaxed) || bytes == 0) [[likely]] {
             return;
         }
@@ -1751,7 +1753,10 @@ constexpr u64 Page = 4096;
 std::mutex shadows_mutex;
 std::unordered_map<u64, std::vector<u8>> shadows; ///< by memory start: what was last sent
 std::atomic<u64> c_jobs{0}, c_pages{0}, c_changed_pages{0}, c_runs{0}, c_compare_ns{0};
+static_assert(Page == producer_range::Page);
+std::atomic<u64> c_published{}, c_reduced{}, c_audits{}, c_missed{}, c_candidate_pages{}, c_saved_pages{}, c_completed{};
 struct CompareJob final : Stream::Job {
+    u64 producer_ticket{}, device_id{};
     u64 memory{}, bytes{};
     BufferWindow src{};
     VkBuffer device{};
@@ -1770,17 +1775,27 @@ struct CompareJob final : Stream::Job {
             shadow = &shadows[memory];
         }
         const u8* now = reinterpret_cast<const u8*>(memory);
+        using producer_range::Scan;
+        using producer_range::mode;
+        using producer_range::Mode;
+        using producer_range::tracker;
+        const bool experiment = mode() != Mode::Off;
+        const Scan scan = experiment && (producer_ticket || tracker.touches(memory, bytes))
+            ? tracker.select(producer_ticket, memory, device_id, bytes, shadow->size() == bytes, mode())
+            : Scan{bytes};
+        bool missed = false;
         if (shadow->size() != bytes) {
             shadow->assign(now, now + bytes);
             runs.push_back({0, bytes});
         } else {
-            const u64 pages = (bytes + Page - 1) / Page;
+            const u64 pages = (scan.bytes(bytes) + Page - 1) / Page;
             u64 run_start = ~0ull;
             for (u64 i = 0; i < pages; ++i) {
                 const u64 a = i * Page, n = std::min(Page, bytes - a);
                 const bool diff = std::memcmp(now + a, shadow->data() + a, n) != 0;
                 if (diff) {
                     std::memcpy(shadow->data() + a, now + a, n);
+                    missed |= scan.outside(a);
                     c_changed_pages.fetch_add(1, std::memory_order_relaxed);
                     if (run_start == ~0ull) {
                         run_start = a;
@@ -1791,10 +1806,21 @@ struct CompareJob final : Stream::Job {
                 }
             }
             if (run_start != ~0ull) {
-                runs.push_back({run_start, bytes - run_start});
+                runs.push_back({run_start, scan.bytes(bytes) - run_start});
             }
             c_pages.fetch_add(pages, std::memory_order_relaxed);
         }
+        if (scan.ticket) {
+            tracker.finish(scan, missed);
+            if (scan.reduced) {
+                ++c_reduced;
+                c_candidate_pages += (bytes - scan.limit) / Page;
+                if (scan.audit) ++c_audits;
+                else c_saved_pages += (bytes - scan.limit) / Page;
+                if (missed) ++c_missed;
+            }
+        }
+        ++c_completed;
         c_runs.fetch_add(runs.size(), std::memory_order_relaxed);
         c_compare_ns.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()), std::memory_order_relaxed);
     }
@@ -1810,7 +1836,7 @@ struct CompareJob final : Stream::Job {
     }
 };
 /// True: handled (a compare-and-copy job is in the stream)
-bool Unmapped(u64 memory, u64 bytes) {
+bool Unmapped(u64 memory, u64 bytes, u64 producer_ticket) {
     if (!On() || bytes < MinBytesNow() || !device_ready || (DeviceBuffersMode() == 2 && [&] {
             std::scoped_lock lock{mutex};
             const Watched* w = WatchedAt(memory, bytes);
@@ -1819,7 +1845,7 @@ bool Unmapped(u64 memory, u64 bytes) {
         return false;
     }
     VkBuffer device{};
-    u64 offset = 0;
+    u64 offset = 0, device_id = 0;
     {
         std::scoped_lock lock{mutex};
         u64 start = 0;
@@ -1829,12 +1855,18 @@ bool Unmapped(u64 memory, u64 bytes) {
             return false;
         }
         device = d->buffer, offset = memory - start;
+        if (producer_ticket && !offset && d->end - start == bytes && !d->gpu_writes && !d->draws_write) {
+            device_id = d->id;
+        }
     }
     const BufferWindow src = SourceWindow(memory, bytes);
     if (!src.buffer) {
         return false;
     }
     auto job = std::make_unique<CompareJob>();
+    job->producer_ticket = producer_ticket;
+    job->device_id = device_id;
+    if (producer_ticket) ++c_published;
     job->work = Stream::Work::UploadCpuWritten;
     job->memory = memory, job->bytes = bytes, job->src = src, job->device = device, job->offset = offset;
     Stream::NoteBytes(Stream::Work::UploadCpuWritten, 0);
@@ -1844,13 +1876,18 @@ bool Unmapped(u64 memory, u64 bytes) {
 }
 nlohmann::json Report() {
     const double j = static_cast<double>(std::max<u64>(c_jobs.load(), 1));
-    return {{"on", On()}, {"jobs", c_jobs.load()}, {"pages_per_job", c_pages.load() / j}, {"changed_pages_per_job", c_changed_pages.load() / j},
+    return {{"mode", static_cast<int>(producer_range::mode())}, {"published", c_published.load()},
+            {"eligible", c_reduced.load()}, {"audits", c_audits.load()}, {"suffix_misses", c_missed.load()},
+            {"candidate_pages", c_candidate_pages.load()}, {"saved_pages", c_saved_pages.load()},
+            {"completed", c_completed.load()}, {"pages", c_pages.load()}, {"changed", c_changed_pages.load()},
+            {"runs", c_runs.load()}, {"compare_ns", c_compare_ns.load()},
+            {"on", On()}, {"jobs", c_jobs.load()}, {"pages_per_job", c_pages.load() / j}, {"changed_pages_per_job", c_changed_pages.load() / j},
             {"runs_per_job", c_runs.load() / j}, {"compare_us_per_job", c_compare_ns.load() / j / 1000.0}};
 }
 } // namespace Changed
 static void CpuWritten(u64 address, u64 size, bool freeze);
-static void Unmapped(u64 memory, u64 bytes, bool freeze) {
-    const Rewrite rewrite{memory, bytes};
+static void Unmapped(u64 memory, u64 bytes, bool freeze, u64 producer_ticket = 0) {
+    const Rewrite rewrite{memory, bytes, producer_ticket};
     c_dyn_unmaps.fetch_add(1, std::memory_order_relaxed);
     c_dyn_unmap_mb.fetch_add(bytes, std::memory_order_relaxed);
     PageCensus(memory, bytes);
@@ -1863,7 +1900,7 @@ static void Unmapped(u64 memory, u64 bytes, bool freeze) {
         return e && e[0] == '1';
     }();
     const bool direct = freeze || (light_publish && (bytes == 16384 || bytes == 94208));
-    if (!direct && Changed::Unmapped(memory, bytes)) return;
+    if (!direct && Changed::Unmapped(memory, bytes, producer_ticket)) return;
 #ifdef _WIN32
     if (!direct && Dirty::Unmapped(memory, bytes)) return;
 #endif
@@ -1872,6 +1909,9 @@ static void Unmapped(u64 memory, u64 bytes, bool freeze) {
     t_cpu_write_kind = 2;
 }
 void DynamicUnmapped(u64 memory, u64 bytes) { Unmapped(memory,bytes,false); }
+void ProducerUnmapped(producer_range::U memory, producer_range::U bytes, producer_range::U ticket) {
+    Unmapped(memory, bytes, false, ticket);
+}
 void PublishLightMap(u64 memory, u64 bytes) { Unmapped(memory,bytes,true); }
 void SetCpuWriteKind(u32 kind) {
     t_cpu_write_kind = kind;
@@ -1904,6 +1944,7 @@ void DynamicCheck(u64 memory, u64 bytes, bool at_unmap) {
 }
 
 void BufferCreated(const Object& buffer) {
+    producer_range::changed(buffer.address, buffer.bytes);
     if (!On() || !Ready()) {
         return;
     }
@@ -2130,6 +2171,7 @@ void ObjectDeletedNow(u64 id) {
         if (const auto d = device_buffers.find(b->second); d != device_buffers.end() && d->second.id == id) {
             doomed.push_back({due, {}, {}, {}, d->second.buffer, d->second.allocation});
             c_dev_bytes.fetch_sub(d->second.end - d->first, std::memory_order_relaxed);
+            producer_range::changed(d->first, d->second.end - d->first);
             devbuf_hash.erase(d->first); // Y7 census
             device_buffers.erase(d);
             BumpBufferEpoch(); // note 46: A1 memo answers may change
@@ -3699,6 +3741,7 @@ bool BufferGpuWrites(u64 address, u64 size) {
 }
 
 void DispatchWrites::Add(u64 address, u64 size) {
+    producer_range::changed(address, size);
     if (!track_contents.load(std::memory_order_relaxed)) [[likely]] {
         return;
     }

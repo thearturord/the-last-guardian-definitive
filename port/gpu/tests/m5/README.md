@@ -673,3 +673,42 @@ and cross-build comparisons. A job holding resolved bindings is not evidence
 that the buffers can be read before their producers publish them. CPU job
 scopes may contain waits. GPU gaps between stamped commands can include
 presentation and other work. Never use instrumented traces to claim FPS.
+
+## Producer-reported upload sizes
+
+This trial keeps the existing changed-page comparison and the M5 recording
+schedule. The default is off. Only an explicit in-place vertex-cluster update
+from the verified map caller can take the shortcut. Stale and unknown writes
+keep full comparisons. The counter snapshot is published every 64 calls, so use
+a launch-wide counter delta and separate frame timing intervals.
+
+* Leave TLG_VKB_PRODUCER_RANGE unset for baseline.
+* Set it to 1 to audit every predicted suffix and still compare the whole buffer.
+* Set it to 2 for the reduced scan with full periodic audits. Stop on any suffix
+  miss. An unannounced write could be stale until the next complete comparison.
+
+From port/gpu, use Python 3.14+ for recorded memory. The base sweeps contain
+only snapshots. They cannot verify that every live change was announced.
+
+```sh
+root=../../../../testdata
+g++ -std=c++20 -Wall -Wextra -Werror -O2 -Inative tests/m5/producer_range.cpp -o /tmp/producer-range
+/tmp/producer-range
+python3 -B tests/m5/producer_capture.py "$root"/scene-replay/{two1,cave3,light11,m4ref1,m5burst5}
+python3 -B -m unittest discover -s tests/m5 -p test_producer_range.py
+```
+
+Keep the normal library replay and S21 checks, isolated profiles, ownership and
+pixel controls. Use the existing M5 trace run with throughput arm b, followed by
+four uninstrumented pace launches in order 0, 2, 2, 0. Check the trace with
+seal.py and the timing windows with first_batch.py at weight zero. Then run
+
+```sh
+python3 -B tests/m5/range_report.py --audit 1 "$root"/gbuffer-own/lapprcheck1
+python3 -B tests/m5/range_report.py --audit 2 "$root"/gbuffer-own/lapprcheck2
+python3 -B tests/m5/range_report.py "$root"/gbuffer-own/{lappra1,lapprb1,lapprb2,lappra2}
+```
+
+Use the actual run directory names if a window fails the established M5 gate.
+Only lab counters and public code belong in the repository. Keep proprietary
+frame data and run logs in the workspace.

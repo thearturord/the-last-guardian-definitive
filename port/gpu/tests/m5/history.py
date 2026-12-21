@@ -28,7 +28,8 @@ def pieces(path, names):
             if key not in names:
                 src.seek(packed or size, 1)
                 continue
-            data = zstd.decompress(src.read(packed)) if packed else src.read(size)
+            # PieceWriter::Run stores incompressible data with packed == size.
+            data = zstd.decompress(src.read(packed)) if packed and packed != size else src.read(size)
             require(len(data) == size, 'short piece')
             out[key] = data
     return out

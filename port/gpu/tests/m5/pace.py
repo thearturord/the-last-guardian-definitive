@@ -21,7 +21,8 @@ def meters():
     recorder=stats['vkb']['compute']['stream']['recorder']
     stream=recorder['release_at_submit']
     workers=recorder['r4a_recorders_submissions_jobs_transition_jobs_worker_waits_batches'][0]
-    return dict(head=stream.get("first_batch"),workers=workers,splits=recorder['split_submits'],turn=recorder['in_turn'],
+    return dict(changed_pages=stats['vkb_objects'].get('changed_pages',{}),
+                head=stream.get("first_batch"),workers=workers,splits=recorder['split_submits'],turn=recorder['in_turn'],
                 seal=stream.get('frame_seal',{}),ahead=recorder['record_ahead'],
                 transfer=stream.get('transfer_plan',{}),m5=stream['m5'],
                 early=stream['released_early'],display=stats['vkb_objects']['conversion_lifetime'])
@@ -104,7 +105,8 @@ def main(observer=None):
         verdict=close(len(ms))
         if os.environ.get('M5_THROUGHPUT'):
             throughput.sample('end',n)
-        rows.append(dict(cpu_ms=1000*elapsed[0]/len(ms),other_cpu_ms=1000*elapsed[1]/len(ms),
+        rows.append(dict(pages_before=prev['changed_pages'],pages_after=cur['changed_pages'],
+                         cpu_ms=1000*elapsed[0]/len(ms),other_cpu_ms=1000*elapsed[1]/len(ms),
                          gfx_ms=1000*elapsed[2]/len(ms) if elapsed[2]>0 else None,
                          gpu_busy=statistics.mean(busy),
                          ahead=cur['ahead']['command_buffers']-prev['ahead']['command_buffers'],
