@@ -9,6 +9,24 @@ import frame_gaps as fg
 
 
 class FrameGaps(unittest.TestCase):
+    def test_submit_gate_uses_condition_and_sender(self):
+        threads = {'42':'ps4render_submi'}
+        e = {'render':[2],3:[(0,0,0),(9,0,0),(18,0,0)],
+             'flip_fences':[(9,6,8),(18,13,16)],
+             ('wait',2):[(3,7,'0x800c4e27f')],('submit_wait',2):[(3,7,55)],
+             ('signal',55):[(6.5,42)],('signal',56):[(6.9,42)],'submit_done':[(6.25,42)]}
+        report = fg.submit_waits(e,threads)
+        self.assertEqual(report['waited'],1)
+        self.assertEqual(report['signal_before_copy'],1)
+        self.assertEqual(report['mean_ms']['before_fence'],3)
+        self.assertEqual(report['mean_ms']['after_fence'],1)
+        self.assertEqual(report['mean_ms']['signal_to_return'],.5)
+        for field,bad in [(('signal',55),[(6.5,41)]),(('signal',55),[(8,42)]),
+                          ('submit_done',[(6.7,42)]),('submit_done',[(6.1,42),(6.3,42)]),
+                          (('submit_wait',2),[])]:
+            with self.assertRaises(ValueError):
+                fg.submit_waits({**e,field:bad},threads)
+
     def test_settle_counts_are_paired_and_weighted(self):
         def light(count,ms):
             return dict(lights=2,shadow_extent=1024,live=True,check=False,

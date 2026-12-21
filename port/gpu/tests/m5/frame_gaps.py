@@ -132,12 +132,18 @@ def timeline(path):
             events['workers'].append((lo,hi,tid,'%08x %s'%(fn,names.get(str(a),'unknown'))))
         elif k == 10:
             waits[h] = ((t-(a & ((1<<56)-1)))/1e6,t/1e6)
+            if a>>56 == 1:
+                events['last_cond',h] = (t,b)
         elif k == 35 and h in waits:
+            if a == 0x800c4e27f and events.get(('last_cond',h)) == (t,b):
+                events['submit_wait',h].append((*waits[h],b))
             events['wait',h].append((*waits.pop(h),hex(a)))
             if a==0x800c546e9:
                 events['request',h].append(b)
         elif k==11:
             events['signal',b].append((t/1e6,h))
+        elif k==15 and a==6:  # sceGnmSubmitDone, not the combined flip call
+            events['submit_done'].append((t/1e6,h))
         elif k==28 and b&255==2:
             events['task',names.get(str(a))].append(t/1e6)
         elif k == 3:
@@ -307,6 +313,9 @@ def frames(seq, others, heads, commands, stages, events, weight, running, interv
         kicks = [(t,q) for t,q,_ in events[29] if seq[i]['cs']<=t<seq[n]['cs']]
         flips = [t for t,_,_ in events[3] if seq[i]['cs']<=t<seq[n]['cs']]
         kicks,query = split_kicks(kicks,flips,graphics_only,shape[stream:])
+        # Last stream fence before the presenter's texture copy. Its signal
+        # can unblock the next flip before the compositor displays anything.
+        events['flip_fences'].append((flips[0],block[stream-1]['done'],block[stream]['done']))
         def role(j):
             if 'value' not in j:
                 return j['thread']
@@ -374,6 +383,45 @@ def frames(seq, others, heads, commands, stages, events, weight, running, interv
     return rows,skipped,{k:v/len(rows) for k,v in task_ms.most_common(8)}
 
 
+def submit_waits(events, threads):
+    """Partition measured waits on the guest submit token, on the host clock."""
+    render, = set(events['render'])
+    waits = events['submit_wait',render]
+    require(len(waits)==sum(site=='0x800c4e27f' for _,_,site in events['wait',render]),
+            'submit wait lost its condition identity')
+    objects = {o for _,_,o in waits}
+    require(len(objects)==1,'no unique submit condition')
+    signals = events['signal',objects.pop()]
+    flips = sorted(t for t,_,_ in events[3])
+    samples = []
+    for now,fence,copy in events['flip_fences']:
+        i = bisect_left(flips,now)
+        require(i>0 and flips[i]==now,'missing previous flip')
+        then = flips[i-1]
+        spans = [(a,b) for a,b,_ in waits if then<b<=now]
+        if not spans:
+            continue
+        require(len(spans)==1,'multiple submit waits in one frame')
+        start,end = spans[0]
+        wake = [(t,h) for t,h in signals if then<t<=now]
+        done = [(t,h) for t,h in events['submit_done'] if then<t<=now]
+        require(len(wake)==len(done)==1,'ambiguous submit completion')
+        signal,tid = wake[0]
+        submit,sender = done[0]
+        require(sender==tid and threads.get(str(tid))=='ps4render_submi' and
+                then<=start<=signal<=end and submit<=signal,'wrong submit waiter or sender')
+        until = min(end,max(start,fence))
+        samples.append(dict(total=end-start,before_fence=until-start,after_fence=end-until,
+                            fence_to_signal=signal-fence,done_to_signal=signal-submit,
+                            signal_to_return=end-signal,return_to_flip=now-end,
+                            signal_before_copy=int(signal<copy)))
+    require(samples,'no measured waits in joined frames')
+    before_copy = sum(r.pop('signal_before_copy') for r in samples)
+    return dict(waited=len(samples),signal_before_copy=before_copy,
+                mean_ms={k:mean(r[k] for r in samples) for k in samples[0]},
+                median_ms={k:median(r[k] for r in samples) for k in samples[0]})
+
+
 def shadow_waits(folder, windows):
     """TLG_M5_SHADOW_WAITS=1. These counters bracket pace windows, not kernel frames.
 
@@ -403,7 +451,8 @@ def shadow_waits(folder, windows):
                 per_light_ms=[v/counts[0]/1e6 for v in ns],pair_ms=sum(ns)/counts[0]/1e6)
 
 
-def report(folder, profile, kernel_text, intervals_out=None, timeline_out=None, *, graphics_only=False):
+def report(folder, profile, kernel_text, intervals_out=None, timeline_out=None, *, graphics_only=False,
+           submit_gate=False):
     import first_batch
     pace = json.loads((folder/'pace.json').read_text())
     weight = pace['before']['head']['weight']
@@ -434,6 +483,7 @@ def report(folder, profile, kernel_text, intervals_out=None, timeline_out=None, 
     shadows = (shadow_waits(folder,len(pace['windows']))
                if any(folder.glob('lights-*-*.json')) else None)
     return dict(separate_tail=separate,name=folder.name,weight=weight,clock=cal,link=matched,
+                submit_gate=submit_waits(events,capture['threads']) if submit_gate else None,
                 shadow_waits_across_windows=shadows,
                 graphics_only=graphics_only,irregular_query_order=irregular,
                 frames=len(rows),by_span_ms=groups,pre_flip_worker_core_ms=workers,
@@ -443,6 +493,8 @@ def report(folder, profile, kernel_text, intervals_out=None, timeline_out=None, 
 
 if __name__=='__main__':
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--submit-gate',action='store_true',
+                        help='match guest submit waits to the prior graphics fence and completion signal')
     parser.add_argument('--graphics-only',action='store_true',
                         help='retain graphics intervals across late physics kicks, omit all query attribution')
     for name in ('folder','profile','kernel_text'):
