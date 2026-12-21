@@ -97,7 +97,10 @@ def main(observer=None):
         elapsed=[x-y for x,y in zip(load(proc),start)]
         cur=meters()
         current=cur.get('transfer',{})
-        ms=sorted(d for t,d in b['frames'] if a<t<=b['now_ms'])
+        ordered=[(t,d) for t,d in b['frames'] if a<t<=b['now_ms']]
+        if any(u[0]>=v[0] for u,v in zip(ordered,ordered[1:])):
+            raise SystemExit('non-monotonic frame times')
+        ms=sorted(d for _,d in ordered)
         if len(ms)<30 or not all(0<d<2000 for d in ms):
             raise SystemExit('missing frame samples')
         if observer and n==1:
@@ -118,7 +121,7 @@ def main(observer=None):
                          transfers={k:current[k]-previous[k] for k in current if k!='mode'},
                          n=n,count=len(ms),ok=verdict['ok'],clock=statistics.mean(clocks),
                          fps=1000/statistics.mean(ms),median=statistics.median(ms),
-                         p95=ms[int(.95*len(ms))],p99=ms[int(.99*len(ms))],ms=ms))
+                         p95=ms[int(.95*len(ms))],p99=ms[int(.99*len(ms))],ms=ms,ordered_ms=[d for _,d in ordered]))
     report=dict(before=before,after=meters(),windows=rows)
     (folder/'pace.json').write_text(json.dumps(report))
     if not rows or not all(v['ok'] for v in rows):

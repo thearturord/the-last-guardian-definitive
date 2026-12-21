@@ -26,6 +26,27 @@ constexpr U base = 0x10000000;
 constexpr Map known{base, Capacity, base, 54, 0x1c4594d, 37 * Stride, Stride, 8, true};
 
 int main(int argc, char** argv) {
+    // A generation per Map can certify no additional page in the
+    // producer's prefix: every one intersects this write. Even identical
+    // calls may have one changed byte on any of those pages.
+    for (U records=1;records<Capacity/Stride;++records) {
+        const U written=records*Stride;
+        const U scanned=(written+Page-1)/Page*Page;
+        REQUIRE(scanned<=Capacity && scanned-Page<written && scanned>=written);
+    }
+    {
+        Tracker active;
+        Map m=known;
+        m.length=Capacity-Stride;
+        std::vector<unsigned char> data(Capacity);
+        for(U offset=0;offset<m.length;offset+=Page) {
+            const auto s=active.select(active.begin(m),base,m.id,Capacity,true,Mode::Use);
+            const U byte=std::min(offset+Page,m.length)-1;
+            data[byte]^=1;
+            REQUIRE(s.bytes(Capacity)>byte && data[byte]!=0);
+            active.finish(s,false);
+        }
+    }
     Tracker t;
     auto next = [&](Map m, Mode md = Mode::Use, bool baseline = true) {
         const auto s = t.select(t.begin(m), m.base, m.id, m.bytes, baseline, md);
