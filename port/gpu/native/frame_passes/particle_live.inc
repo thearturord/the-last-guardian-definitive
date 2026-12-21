@@ -10,6 +10,19 @@ bool ParticleParallel() {
     static const char* e=std::getenv("TLG_M5_PARTICLE_PLAN");
     return e && e[0]=='1';
 }
+bool ParticleTrial() {
+    static const bool enabled=[] {
+        auto setting=[](auto key)->std::string_view {
+            const char* p=std::getenv(key);
+            return p?p:"";
+        };
+        return PT::TrialEnabled(setting("TLG_IGPU"),setting("TLG_IGPU_PARTICLE_TRIAL"),
+            Particles()==ParticleMode::Own && CompositeEnabled(),
+            ParticleParallel() || !setting("TLG_M5_PARTICLE_FUSE").empty() ||
+            !setting("TLG_M5_PARTICLE_ROWS").empty());
+    }();
+    return enabled;
+}
 struct ParticleLayer {
     std::atomic<u64> offered{}, checked{}, same{}, changed{}, wrong{}, caught{}, blind{},
                      taken{}, draws{}, fallbacks{}, discarded{}, split{}, gpu{}, gpu_ns{}, cpu_ns{}, restored{};
@@ -22,12 +35,14 @@ struct ParticleLayer {
     }
 };
 struct ParticleState {
-    struct Entry { std::shared_ptr<const PT::Plan> plan; unsigned pending{}; std::shared_ptr<PT::ParticlePlan> task; };
+    struct Entry { std::shared_ptr<const PT::Plan> plan; unsigned pending{}; std::shared_ptr<PT::ParticlePlan> task; unsigned arm{}; };
     std::mutex mutex;
     std::unordered_map<u64,Entry> frames;
     std::map<std::string,u64> refused;
     std::atomic<u64> attempted{}, published{}, publish_ns{};
     std::atomic<u64> queued{}, ready{}, resolved{}, fused{}, rows{};
+    std::atomic<unsigned> requested{};
+    std::atomic<u64> trial_layers[4]{};
     ParticleLayer layers[2], composite, low;
     std::atomic<u64> detected[3]{}, blind[3]{};
     render::gpu::PassTimer timer;
@@ -54,10 +69,15 @@ void PublishParticles(u64 scene,u64 camera,u64 frame) {
     auto& s=ParticleData();
     std::call_once(s.endpoint,[]{
         DebugServer::Register("/m4_s21","S21 publication, full and reduced colour comparisons and staged replacements",
-            [](const DebugServer::Params&)->nlohmann::json {
+            [](const DebugServer::Params& args)->nlohmann::json {
                 auto& state=ParticleData();
                 std::scoped_lock lock{state.mutex};
-                return {{"mode",static_cast<int>(Particles())},{"attempted",state.attempted.load()},
+                if (const auto i=args.find("arm");i!=args.end() && ParticleTrial())
+                    state.requested=PT::TrialArm(i->second,state.requested.load());
+                return {{"trial",ParticleTrial()},{"arm",state.requested.load()},
+                    {"arms",{state.trial_layers[0].load(),state.trial_layers[1].load(),
+                             state.trial_layers[2].load(),state.trial_layers[3].load()}},
+                    {"mode",static_cast<int>(Particles())},{"attempted",state.attempted.load()},
                     {"published",state.published.load()},{"publish_ns",state.publish_ns.load()},
                     {"queued",state.queued.load()},{"ready",state.ready.load()},{"resolved",state.resolved.load()},
                     {"fused",state.fused.load()},{"rows",state.rows.load()},
@@ -76,7 +96,9 @@ void PublishParticles(u64 scene,u64 camera,u64 frame) {
     }
     PT::Publication pub;
     const char* why=nullptr;
-    auto task=ParticleParallel()?std::make_shared<PT::ParticlePlan>():nullptr;
+    const auto arm=ParticleTrial()?PT::PublishArm(s.requested.load(),
+        s.layers[1].taken.load()>=30,s.layers[0].taken.load()>=30):0u;
+    auto task=(ParticleParallel() || (arm&2u))?std::make_shared<PT::ParticlePlan>():nullptr;
     auto read=[&]{why=pub.Read(scene,camera,frame,task?&task->values:nullptr);};
     if(!ParticleRead(read))why="scene-fault";
     if(why)s.Note(why);
@@ -86,7 +108,7 @@ void PublishParticles(u64 scene,u64 camera,u64 frame) {
         if(s.frames.size()>=8)s.frames.clear();
         // Both readers can consume once. The result can still reject either
         // layer. Re-publication replaces the entry even on a failed read.
-        s.frames[frame]={nullptr,3,std::move(task)};
+        s.frames[frame]={nullptr,3,std::move(task),arm};
         ++s.published;
     } else {
         const unsigned pending=(!pub.plan->reduced.empty()?1u:0u)|(!pub.plan->full.empty()?2u:0u);
@@ -94,7 +116,7 @@ void PublishParticles(u64 scene,u64 camera,u64 frame) {
             auto saved=std::make_shared<PT::Plan>(std::move(*pub.plan));
             std::scoped_lock lock{s.mutex};
             if(s.frames.size()>=8)s.frames.clear(); // overflow -> fallback
-            s.frames[frame]={std::move(saved),pending,nullptr};
+            s.frames[frame]={std::move(saved),pending,nullptr,arm};
             ++s.published;
         }
     }
@@ -146,12 +168,14 @@ bool RunParticles(DPlan& ref) {
     const auto refuse=[&](const char* why){++l.fallbacks;s.Note(why);return false;};
     std::shared_ptr<const PT::Plan> pub;
     std::shared_ptr<PT::ParticlePlan> task;
+    unsigned arm=0;
     {
         std::scoped_lock lock{s.mutex};
         const auto i=s.frames.find(ref.desc);
         if(i!=s.frames.end() && (i->second.pending&(1u<<idx))) {
             pub=i->second.plan;
             task=i->second.task;
+            arm=i->second.arm;
             if(!(i->second.pending&=~(1u<<idx)))s.frames.erase(i);
         }
     }
@@ -187,7 +211,7 @@ bool RunParticles(DPlan& ref) {
     // every live generation, descriptor and decode before Submit. Keep the
     // extra non-mutating probe when the reference loop will run first.
     static const char* fuse=std::getenv("TLG_M5_PARTICLE_FUSE");
-    const bool fused=fuse && fuse[0]=='1' && !compare && !composition.checking;
+    const bool fused=((arm&1u) || (fuse && fuse[0]=='1')) && !compare && !composition.checking;
     auto& first=pass.draws[0].desc;
     if(first.rtv_count!=1 || !first.rtv[0].object || first.rtv[7].object)return refuse("targets");
     for(u32 i=0;i<pass.count;++i) {
@@ -292,6 +316,7 @@ bool RunParticles(DPlan& ref) {
     C8DecalEnd(candidate,pass,pass.count,live,false,dev);
     if(chain.rd)chain.layers|=1u<<idx;
     ++l.taken; l.draws+=pass.count; l.cpu_ns+=ParticleNs(start);
+    if(ParticleTrial()) ++s.trial_layers[arm];
     return true;
 }
 }

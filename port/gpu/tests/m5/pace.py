@@ -78,6 +78,13 @@ def main(observer=None):
         if observer and n==1:
             observer.begin(proc)
         if os.environ.get('M5_THROUGHPUT'):
+            if order:=os.environ.get('TLG_PARTICLE_WINDOWS'):
+                import particle_windows
+                arm=particle_windows.sequence(order)[n]
+                if throughput.arm!='b' or observer:
+                    raise ValueError('particle windows require untraced baseline')
+                throughput.report['particle_windows']=order
+                particle_windows.select(get,arm)
             throughput.sample('start',n)
         if os.environ.get('TLG_M5_SHADOW_WAITS') == '1':
             (folder/f'lights-{n}-before.json').write_text(json.dumps(get('shadow_own')))

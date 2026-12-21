@@ -83,11 +83,41 @@ def conflicts(order, uses):
         yield job, sorted(edges)
 
 
+def slot_zero(entries):
+    # CoordTrace::Input records a hash only when this buffer was CPU-readable.
+    # A missing hash is unknown. A matching one is not evidence of full equality.
+    zero = [(size,h) for slot,h,size in entries if slot == 0]
+    return zero[0] if len(zero)==1 and all(zero[0]) else None
+
+
+def normal_cycles(dispatches, uses):
+    # A scratch clear cannot be elided across the accumulation of another mesh.
+    # Require the exact scratch range and the normalize read, in GPU order.
+    seen, cycles = set(), set()
+    for pos,(job,p,grid,_) in enumerate(dispatches):
+        if p!=0x48ff2aab or len(uses.get(job,()))!=1:
+            continue
+        handle,image,l,r,w = uses[job][0]
+        if not w or image or not handle or r<=l:
+            continue
+        key = (handle,image,l,r)
+        if key in seen and pos>=3:
+            clear, add, norm = dispatches[pos-3:pos]
+            if (clear[1]==p and uses.get(clear[0])==uses[job] and
+                    add[1]==0x9a6cbac7 and (*key,1) in uses.get(add[0],()) and
+                    norm[1]==0xf9a5a832 and (*key,0) in uses.get(norm[0],())):
+                cycles.add(job)
+        seen.add(key)
+    return cycles
+
+
 def repeats(dispatches, uses, inputs):
     # Require exactly one dispatch per job for its access signature. Even a
     # matching signature may read new bytes, uniforms or a prior dispatch result.
     counts = Counter(j for j, _, _, _ in dispatches)
     shapes, signatures, hashes = set(), set(), set()
+    cycles = normal_cycles(dispatches, uses)
+    samples = defaultdict(set)
     rows = defaultdict(Counter)
     for j, program, grid, ns in dispatches:
         key = program, grid
@@ -103,9 +133,17 @@ def repeats(dispatches, uses, inputs):
             continue
         c['tested'] += 1
         sig = key, tuple(sorted(uses[j]))
+        param = slot_zero(inputs.get(j,()))
         if sig in signatures:
             c['sameRanges'] += 1
             c['rangeNs'] += ns
+            if j in cycles:
+                c['scratchConsumed'] += 1
+            if param is not None and None not in samples[sig]:
+                c['slot0Seen'] += 1
+                if param not in samples[sig]:
+                    c['newSlot0'] += 1
+        samples[sig].add(param)
         signatures.add(sig)
         sampled = inputs.get(j)
         if sampled and all(h and size for slot,h,size in sampled):

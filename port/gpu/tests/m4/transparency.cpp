@@ -2,6 +2,13 @@
 // Private S21 experiment. Import only the published camera and world objects.
 // Open the batch lists separately, after the plan is sealed.
 #include "frame_passes/particle_scene.h"
+#include "frame_passes/particle_trial.h"
+namespace trial=frame_passes::transparency;
+static_assert(trial::TrialEnabled("low","1",true,false));
+static_assert(!trial::TrialEnabled("","1",true,false) && !trial::TrialEnabled("low","",true,false));
+static_assert(!trial::TrialEnabled("low","1",false,false) && !trial::TrialEnabled("low","1",true,true));
+static_assert(trial::TrialArm("3",1)==3 && trial::TrialArm("4",1)==1 && trial::TrialArm("01",2)==2);
+static_assert(trial::PublishArm(3,true,true)==3 && !trial::PublishArm(3,true,false) && !trial::PublishArm(3,false,true));
 #include "geometry_live/facts.h"
 #include "shadow_live/reader.h"
 #include "scene_replay/dataset.h"

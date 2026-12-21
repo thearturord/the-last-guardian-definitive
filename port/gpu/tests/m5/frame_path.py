@@ -17,6 +17,7 @@ import struct
 from critical_jobs import Jobs
 from frame_gaps import overlap, report, require
 import preflip
+import recorder_waits
 
 
 class Tasks:
@@ -208,7 +209,11 @@ def analyze(folder,profile,kernel,kb,library,probe,graphics_only=False):
     pace = json.loads((folder/'pace.json').read_text())
     summary['pace'] = [w['fps'] for w in pace['windows']]
     summary['library'] = (folder/'lib.sha256').read_text().split()[0]
-    return dict(summary=summary, frames=frames)
+    result = dict(summary=summary, frames=frames)
+    with kernel.open() as stream:
+        waits = recorder_waits.split(stream)
+    summary['recorder_waits'] = recorder_waits.annotate(waits,result,folder.name)['totals']
+    return result
 
 
 if __name__ == '__main__':

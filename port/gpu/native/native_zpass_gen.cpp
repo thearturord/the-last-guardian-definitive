@@ -95,6 +95,7 @@
 #include "native/native_vkb_stream.h"
 #include "native/native_m5_snapshots.h"
 #include "native/frame_passes/particle_live.h"
+#include "native/frame_passes/particle_trial.h"
 #include "native/frame_passes/skin.h"
 #include "native/frame_passes/fullscreen.h"
 #include "native/frame_passes/particle_scene.h"

@@ -104,6 +104,15 @@ def main():
     aligned = os.environ.get('TLG_M5_ALIGN') == '1'
     if aligned:
         align()
+    trial = os.environ.get('TLG_PARTICLE_VERIFY')
+    if trial:
+        import particle_windows
+        require(os.environ.get('M5_THROUGHPUT')=='b' and trial in ('1','2','3'),
+                'particle verification requires baseline and one arm')
+        # Match the pace driver’s three-second warmup after the native gate.
+        time.sleep(3)
+        particle_windows.select(get,int(trial))
+        throughput.sample('start',0)
     start = snapshot('before')
     end_window = passes_window('two')
     if aligned:
@@ -146,6 +155,9 @@ def main():
                 'both lighting stages must resume on GPU')
     if os.environ.get('M5_THROUGHPUT'):
         throughput.sample('end',0)
+        if trial:
+            receipt = particle_windows.check(throughput.report['start0'],throughput.report['end0'],int(trial))
+            (folder/'particle-receipt.json').write_text(json.dumps(receipt))
     print(data, flush=True)
 
 
