@@ -13,6 +13,7 @@
 // function of fields of the snapshot (audit N6.3b, f). The generator learns key -> variant object from the passes the engine's loop runs (the first use of every key, the verify passes) and
 // declines a pass that has a key it has not learned or that two variants answered for. Nothing the loop does is guessed: a pass the generator does not model is run by the loop.
 
+#include "slot_replay.h"
 #include <algorithm>
 #include <optional>
 #include <future>

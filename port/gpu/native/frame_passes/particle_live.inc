@@ -265,7 +265,9 @@ bool RunParticles(DPlan& ref) {
     const bool inject=exercise && l.taken==3 && !l.discarded;
     bool ok=true;
     for(u32 i=0;i<pass.count;++i) {
-        const auto result=PGraphics::DrawNativeEx(pass.draws[i].desc,site);
+        const auto& desc=pass.draws[i].desc;
+        const auto result=slot_replay::capture('P',desc.ps.id,PGraphics::SlotsOf(desc),
+            [&]{return PGraphics::DrawNativeEx(desc,site);});
         if(result.outcome!=PGraphics::DrawOutcome::Recorded || (inject && i==pass.count/2)){ok=false;break;}
     }
     PGraphics::FlushBatch();

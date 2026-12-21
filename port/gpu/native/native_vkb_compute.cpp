@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "slot_replay.h"
 #include "native/post_live/own.h"
 #include "native/native_gpu_costs.h"
 #include "native/frame_passes/work.h"
@@ -2027,9 +2028,7 @@ void Record(u64 ctx, u64 shader, Variant& v, u32 x, u32 y, u32 z, u64 indirect_a
 // ---- C8f: the typed compute entry (native plan/c8/c8f-dispatch-native-contract.md, sections 2 and 3) ----------------------------------------------------
 /// The description's binding of a slot (null: not named); `slots` is sorted by (kind, slot)
 const SlotRef* FindRef(const DispatchDesc& in, u32 kind, u32 slot) {
-    const auto it = std::lower_bound(in.slots.begin(), in.slots.end(), std::pair<u32, u32>{kind, slot},
-                                     [](const SlotRef& s, const std::pair<u32, u32>& k) { return std::pair<u32, u32>{s.kind, s.slot} < k; });
-    return it != in.slots.end() && it->kind == kind && it->slot == slot ? &*it : nullptr;
+    return slot_replay::find(in.slots, {0, kind, slot});
 }
 u64 GuardedObject(u64 object) {
     return object != 0 && IsHeapPointer(object) && (object & 7) == 0 ? object : 0;

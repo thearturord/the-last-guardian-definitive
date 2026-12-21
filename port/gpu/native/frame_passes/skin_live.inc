@@ -229,7 +229,8 @@ bool M4SkinRun::Issue(u32 groups,bool fenced,u64 site) {
     if(ticket)SKS::Defer(SKS::Work::Other,[ticket](vk::CommandBuffer buf){
         SKS::BreakPass(buf);SkinCounters().timer.Start(buf,ticket);
     });
-    const auto res=SKC::DispatchNativeEx(d,where);
+    const auto res=slot_replay::capture(plan.async?'A':'C',d.cs.id,d.slots,
+        [&]{return SKC::DispatchNativeEx(d,where);});
     const bool inject=SkinMode()==M4SkinMode::Exercise && serial==12;
     if(res.outcome!=SKG::DrawOutcome::Recorded || res.killed || SKS::StagedJobs()<=u32(bool(ticket)) || inject) {
         SKS::StageDiscard();
