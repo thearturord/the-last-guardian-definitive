@@ -241,7 +241,23 @@ def link(jobs, capture, heads, commands):
         checked=checked, min_fence_lag=min(diffs), max_fence_lag=max(diffs))
 
 
-def frames(seq, others, heads, commands, stages, events, weight, running, intervals_out=None):
+def split_kicks(kicks, flips, graphics_only, tail):
+    """Keep flip boundaries independent from the physics thread in graphics-only mode."""
+    graphics = [(t,q) for t,q in kicks if q != 1]
+    require(len(graphics)==2 and graphics[0][1]==2 and 3<=graphics[1][1]<=5
+            and len(flips)==1, 'unexpected CPU sequence')
+    regular = len(kicks)==3 and kicks[1][1]==1
+    require(regular or graphics_only, 'unexpected CPU sequence')
+    # A query handed off after the flip can add a third post-display
+    # submission to the next interval. Do not assign query identities to it.
+    crossed = graphics_only and [q for _,q in kicks]==[1,2,1,graphics[-1][1]]
+    require(tail in ('PWVV','PWV','PVWV') or (crossed and tail=='PWVVV'),
+            'unknown frame tail '+tail)
+    return graphics, kicks[1][0] if regular else None
+
+
+def frames(seq, others, heads, commands, stages, events, weight, running, intervals_out=None,
+           *, graphics_only=False):
     # Classify by actual submitter. The cave has a repeatable pattern around
     # the flip, occasionally coalescing the two post-display stream submits.
     render, = set(events['render'])
@@ -285,13 +301,12 @@ def frames(seq, others, heads, commands, stages, events, weight, running, interv
         stream = 5+int(weight>0)
         shape = ''.join('V' if 'value' in j else 'P' if j['thread']=='ps4render'
                         else 'W' for j in block)
-        require(shape in {'V'*stream+s for s in ('PWVV','PWV','PVWV')}, 'unknown frame '+shape)
+        require(shape.startswith('V'*stream), 'unknown frame '+shape)
         a,b = seq[i]['run'],seq[n]['run']
         require(b>a,'nonpositive interval')
         kicks = [(t,q) for t,q,_ in events[29] if seq[i]['cs']<=t<seq[n]['cs']]
         flips = [t for t,_,_ in events[3] if seq[i]['cs']<=t<seq[n]['cs']]
-        require(len(kicks)==3 and [q for _,q in kicks[:2]]==[2,1] and
-                3<=kicks[2][1]<=5 and len(flips)==1, 'unexpected CPU sequence')
+        kicks,query = split_kicks(kicks,flips,graphics_only,shape[stream:])
         def role(j):
             if 'value' not in j:
                 return j['thread']
@@ -334,7 +349,10 @@ def frames(seq, others, heads, commands, stages, events, weight, running, interv
         row['kick2_to_flip_running'] = overlap(start,flip,running[render])
         row['kick2_to_flip_request'] = overlap(start,flip,waits.get('0x800c546e9',[]))
         row['kick2_to_flip_hold'] = overlap(start,flip,waits.get('0x800c4e27f',[]))
-        row['kick2_to_query'] = kicks[1][0]-start
+        if graphics_only:
+            row['irregular_query_order'] = int(query is None)
+        else:
+            row['kick2_to_query'] = query-start
         row['head_to_kick2'] = start-a
         row['head_to_display_fence'] = block[stream]['done']-a
         row['main'] = sum(commands[t][1]-commands[t][0] for t in range(v,w))
@@ -342,20 +360,50 @@ def frames(seq, others, heads, commands, stages, events, weight, running, interv
         row['post1_gpu'] = commands[v+stream][1]-commands[v+stream][0]
         row['post2_separate'] = int(w-v>stream+1)
         row['head_to_submit'] = seq[n]['cs']-p['decision']/1e6
-        row['query_kick_to_post1'] = next(j['cs'] for j in block
-                         if j.get('value')==v+stream)-kicks[1][0]
-        require(row['query_kick_to_post1']>=0, 'query not yet issued')
+        first = next(j for j in block if j.get('value')==v+stream)
+        if not graphics_only:
+            row['query_kick_to_post1'] = first['cs']-query
+            require(row['query_kick_to_post1']>=0, 'query not yet issued')
         if intervals_out is not None:
             intervals_out.append((a,b,flips[0],render,exposed,row))
-            first = next(j for j in block if j.get('value')==v+stream)
-            prev = max(j['done'] for j in block[:block.index(first)])
-            events['joined',a] = (kicks[1][0],first,prev, row['post1_gpu'])
+            if not graphics_only:
+                prev = max(j['done'] for j in block[:block.index(first)])
+                events['joined',a] = (query,first,prev,row['post1_gpu'])
         rows.append(row)
     require(len(rows)>=30, 'too few joined frames')
     return rows,skipped,{k:v/len(rows) for k,v in task_ms.most_common(8)}
 
 
-def report(folder, profile, kernel_text, intervals_out=None, timeline_out=None):
+def shadow_waits(folder, windows):
+    """TLG_M5_SHADOW_WAITS=1. These counters bracket pace windows, not kernel frames.
+
+    The planner threads overlap. Only the two Settle calls run in sequence
+    on SceneDraw. Report per pair of observations, never per GPU submission.
+    """
+    ns = [0,0]
+    counts = [0,0]
+    sizes = set()
+    for i in range(windows):
+        readings = [json.loads((folder/f'lights-{i}-{side}.json').read_text())
+                    for side in ('before','after')]
+        require(all(r and r.get('lights')==2 for r in readings),'need two lights')
+        for j in range(2):
+            a,b = [r['second_light'] if j else r for r in readings]
+            sizes.update((a['shadow_extent'],b['shadow_extent']))
+            require(a['live'] and b['live'] and not (a['check'] or b['check'])
+                    and all(a[k]==b[k] for k in ('lost_views','lost_buffers','faults')),
+                    'invalid shadow observations')
+            old,new = [r['totals']['settle'] for r in (a,b)]
+            require(new['n']>old['n'] and new['ns']>=old['ns'], 'missing or reset Settle')
+            counts[j] += new['n']-old['n']
+            ns[j] += new['ns']-old['ns']
+        require(counts[0]==counts[1],'unpaired Settle counts')
+    require(len(sizes)==1 and counts[0]>0,'missing or changed shadow extent')
+    return dict(extent=sizes.pop(),pairs=counts[0],
+                per_light_ms=[v/counts[0]/1e6 for v in ns],pair_ms=sum(ns)/counts[0]/1e6)
+
+
+def report(folder, profile, kernel_text, intervals_out=None, timeline_out=None, *, graphics_only=False):
     import first_batch
     pace = json.loads((folder/'pace.json').read_text())
     weight = pace['before']['head']['weight']
@@ -371,7 +419,9 @@ def report(folder, profile, kernel_text, intervals_out=None, timeline_out=None):
     jobs,cal,running = kernel(kernel_text,capture)
     commands,stages,events = timeline(profile/'log'/('timeline_'+folder.name+'.bin'))
     seq,others,matched = link(jobs,capture,heads,commands)
-    rows,skipped,workers = frames(seq,others,heads,commands,stages,events,weight,running,intervals_out)
+    rows,skipped,workers = frames(seq,others,heads,commands,stages,events,weight,running,intervals_out,
+                                  graphics_only=graphics_only)
+    irregular = sum(r.pop('irregular_query_order',0) for r in rows)
     if timeline_out is not None:
         timeline_out.update(events)
     separate = sum(r.pop('post2_separate') for r in rows)
@@ -381,7 +431,11 @@ def report(folder, profile, kernel_text, intervals_out=None, timeline_out=None):
     cut = len(rows)*3//4
     groups = {name:{k:mean(r[k] for r in samples) for k in keys}
               for name,samples in [('shorter',ordered[:cut]),('longer',ordered[cut:])]}
+    shadows = (shadow_waits(folder,len(pace['windows']))
+               if any(folder.glob('lights-*-*.json')) else None)
     return dict(separate_tail=separate,name=folder.name,weight=weight,clock=cal,link=matched,
+                shadow_waits_across_windows=shadows,
+                graphics_only=graphics_only,irregular_query_order=irregular,
                 frames=len(rows),by_span_ms=groups,pre_flip_worker_core_ms=workers,
                 excluded=skipped, mean_ms={k:mean(r[k] for r in rows) for k in keys},
                 median_ms={k:median(r[k] for r in rows) for k in keys})
@@ -389,6 +443,8 @@ def report(folder, profile, kernel_text, intervals_out=None, timeline_out=None):
 
 if __name__=='__main__':
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--graphics-only',action='store_true',
+                        help='retain graphics intervals across late physics kicks, omit all query attribution')
     for name in ('folder','profile','kernel_text'):
         parser.add_argument(name,type=Path)
     args = parser.parse_args()

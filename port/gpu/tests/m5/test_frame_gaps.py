@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
+import json
 import random
 from tempfile import TemporaryDirectory
 from pathlib import Path
@@ -8,6 +9,48 @@ import frame_gaps as fg
 
 
 class FrameGaps(unittest.TestCase):
+    def test_settle_counts_are_paired_and_weighted(self):
+        def light(count,ms):
+            return dict(lights=2,shadow_extent=1024,live=True,check=False,
+                        lost_views=0,lost_buffers=0,faults=0,
+                        totals=dict(settle=dict(n=count,ns=ms*1000000)))
+        with TemporaryDirectory() as root:
+            folder=Path(root)
+            for i,(before,after) in enumerate([(10,11),(20,23)]):
+                for side,n in [('before',before),('after',after)]:
+                    row=light(n,n*(i+1))
+                    row['second_light']=light(n,2*n)
+                    path=folder/f'lights-{i}-{side}.json'
+                    path.write_text(json.dumps(row))
+            result=fg.shadow_waits(folder,2)
+            self.assertEqual(result['pairs'],4)
+            self.assertEqual(result['per_light_ms'],[1.75,2])
+            self.assertEqual(result['pair_ms'],3.75)
+            for bad in [light(22,46),light(23,39),dict(light(23,46),faults=1),
+                        dict(light(23,46),shadow_extent=2048)]:
+                row['second_light']=bad
+                path.write_text(json.dumps(row))
+                with self.assertRaises(ValueError):
+                    fg.shadow_waits(folder,2)
+
+    def test_graphics_only_keeps_late_query_out_of_physics_metrics(self):
+        graphics = [(2,2),(4,5)]
+        for kicks in (graphics, [(1,1),*graphics], [(1,1),(2,2),(3,1),(4,5)]):
+            with self.assertRaisesRegex(ValueError,'CPU sequence'):
+                fg.split_kicks(kicks,[5],False,'PWV')
+            self.assertEqual(fg.split_kicks(kicks,[5],True,'PWV'),(graphics,None))
+        normal = [(2,2),(3,1),(4,5)]
+        self.assertEqual(fg.split_kicks(normal,[5],False,'PWV'),(graphics,3))
+        crossed = [(1,1)]+normal
+        self.assertEqual(fg.split_kicks(crossed,[5],True,'PWVVV'),(graphics,None))
+        for kicks,tail in [(normal,'PWVVV'),(crossed,'PWVVVV'),(crossed,'PVV')]:
+            with self.assertRaisesRegex(ValueError,'frame tail'):
+                fg.split_kicks(kicks,[5],True,tail)
+        for kicks,flips in [(normal,[]),(graphics,[5,6]),(normal[1:],[5]),
+                            (normal[:-1],[5]),(normal+[(6,2)],[5])]:
+            with self.assertRaisesRegex(ValueError,'CPU sequence'):
+                fg.split_kicks(kicks,flips,True,'PWV')
+
     def test_pulses(self):
         rng = random.Random(123)
         pulses = [20*i+rng.uniform(-3,3) for i in range(165)]

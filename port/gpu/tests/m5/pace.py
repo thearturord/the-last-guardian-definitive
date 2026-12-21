@@ -79,6 +79,8 @@ def main(observer=None):
             observer.begin(proc)
         if os.environ.get('M5_THROUGHPUT'):
             throughput.sample('start',n)
+        if os.environ.get('TLG_M5_SHADOW_WAITS') == '1':
+            (folder/f'lights-{n}-before.json').write_text(json.dumps(get('shadow_own')))
         close=passes_window('two')
         prev=meters()
         previous=prev.get('transfer',{})
@@ -108,6 +110,8 @@ def main(observer=None):
         verdict=close(len(ms))
         if os.environ.get('M5_THROUGHPUT'):
             throughput.sample('end',n)
+        if os.environ.get('TLG_M5_SHADOW_WAITS') == '1':
+            (folder/f'lights-{n}-after.json').write_text(json.dumps(get('shadow_own')))
         rows.append(dict(pages_before=prev['changed_pages'],pages_after=cur['changed_pages'],
                          cpu_ms=1000*elapsed[0]/len(ms),other_cpu_ms=1000*elapsed[1]/len(ms),
                          gfx_ms=1000*elapsed[2]/len(ms) if elapsed[2]>0 else None,
