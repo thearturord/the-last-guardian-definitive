@@ -9,10 +9,16 @@
 namespace igpu {
 inline constexpr std::uint32_t Standard = 2048, Small = 1024;
 struct Options {
-    bool small{}, visible_groups{};
+    bool small{}, visible_groups{}, deferred_positions{}, share{}, audit{};
 };
-constexpr Options Parse(std::string_view path, std::string_view shadow, std::string_view detail) {
-    return {path == "1" && shadow == "1024", path == "1" && detail == "1"};
+// "1" retains the individual experiments. "low" combines them, with
+// explicit per-feature overrides for comparisons on the same build.
+constexpr Options Parse(std::string_view path, std::string_view shadow, std::string_view detail,
+                        std::string_view wet = {}, std::string_view share = {}) {
+    const bool low = path == "low";
+    if (!low && path != "1") return {};
+    const auto on = [low](std::string_view option) { return option == "1" || (low && option.empty()); };
+    return {shadow == "1024" || (low && shadow.empty()), on(detail), on(wet), on(share), share == "check"};
 }
 inline const Options& Get() {
     static const Options options = [] {
@@ -20,7 +26,8 @@ inline const Options& Get() {
             if (const char* value = std::getenv(key)) return value;
             return {};
         };
-        return Parse(env("TLG_IGPU"), env("TLG_IGPU_SHADOW"), env("TLG_IGPU_DETAIL"));
+        return Parse(env("TLG_IGPU"), env("TLG_IGPU_SHADOW"), env("TLG_IGPU_DETAIL"),
+                     env("TLG_IGPU_WET"), env("TLG_IGPU_SHARE"));
     }();
     return options;
 }

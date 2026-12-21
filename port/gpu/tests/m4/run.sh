@@ -7,6 +7,7 @@ trap 'rm -rf -- "$out"' EXIT
 clang++ -std=c++23 -O1 -Wall -Inative tests/m4/rules.cpp native/occlusion_live/stage.cpp native/render_core/frame_plan.cpp -o "$out/rules"
 "$out/rules"
 TLG_IGPU=1 TLG_IGPU_SHADOW=1024 "$out/rules"
+TLG_IGPU=low "$out/rules"
 if [[ ${1:-} == --rules ]]; then exit 0; fi
 glslangValidator --target-env vulkan1.3 --vn M4_SPHERE -o "$out/sphere.h" native/frame_passes/sphere.comp
 glslangValidator --target-env vulkan1.3 --vn M4_FACING -o "$out/facing.h" native/frame_passes/facing.comp

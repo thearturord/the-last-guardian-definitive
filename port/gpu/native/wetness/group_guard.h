@@ -10,7 +10,7 @@ namespace Core::WetRule {
 // at the tail. Vote once per workgroup on the GPU's own data. Keep the loop
 // and its final writes intact, selecting a trip count of zero only when every
 // iteration would take the inactive branch. Unknown translations stay intact.
-inline bool GuardLoop(std::vector<std::uint32_t>& code) {
+inline bool GuardLoop(std::vector<std::uint32_t>& code, bool defer_positions = false) {
     using U = std::uint32_t;
     const bool paint = code.size() == 11752 / 4;
     if (!paint && code.size() != 8196 / 4) return false;
@@ -35,6 +35,15 @@ inline bool GuardLoop(std::vector<std::uint32_t>& code) {
     };
     const U ptr=next++, shared=next++, team=next++, fence=next++, limit=next++, stride=next++, flags=next++;
     const U merge=next++, trips=next++;
+    // With no acting force, the loop cannot use a transformed position.
+    // Move the position loads and transform behind the vote. The count
+    // load stays before the vote. Both paths retain the final clamp/store.
+    const U first_position = paint ? 117 : 103;
+    const U first_coord = paint ? 192 : 180;
+    const U compute = next, joined = next+1, coords = next+2;
+    if (defer_positions) next += 5;
+    unsigned coord_reads = 0, count_ops = 0;
+    std::vector<U> transform;
     unsigned entries=0, functions=0, guards=0, incoming=0, tests=0;
     for (std::size_t i=5; i<code.size();) {
         const U n=code[i]>>16, op=code[i]&65535;
@@ -53,6 +62,22 @@ inline bool GuardLoop(std::vector<std::uint32_t>& code) {
             emit(43,{ui,team,2}); emit(43,{ui,fence,264}); // AcquireRelease | WorkgroupMemory
             emit(43,{ui,limit,128}); emit(43,{ui,stride,16}); emit(43,{ui,flags,15});
             emit(59,{ptr,shared,4});
+        }
+        if (defer_positions && op==196 && n==5 && code[i+2]==first_position) {
+            // The input translations are pinned above. Save the straight-line
+            // preamble except for the two instructions loading the force count.
+            for (; i<code.size();) {
+                const U len=code[i]>>16, kind=code[i]&65535;
+                if (!len || i+len>code.size()) return false;
+                if (kind==249) break;
+                const bool keep=(kind==65 && len==6 && code[i+2]==count-1) ||
+                                (kind==61 && len==4 && code[i+2]==count);
+                if (keep) ++count_ops;
+                auto& dest=keep ? out : transform;
+                dest.insert(dest.end(),code.begin()+i,code.begin()+i+len);
+                i+=len;
+            }
+            continue;
         }
         if (op==249 && n==2 && code[i+1]==entry+1) {
             ++guards;
@@ -81,11 +106,29 @@ inline bool GuardLoop(std::vector<std::uint32_t>& code) {
             const U any=binary(171,boolean,active,zero), unknown=binary(172,boolean,count,limit);
             const U run=binary(166,boolean,any,unknown);
             emit(169,{ui,trips,run,count,zero});
+            if (defer_positions) {
+                if (transform.empty() || count_ops!=2) return false;
+                emit(247,{joined,2}); // DontFlatten
+                emit(250,{run,compute,joined});
+                emit(248,{compute});
+                out.insert(out.end(),transform.begin(),transform.end());
+                emit(249,{joined});
+                emit(248,{joined});
+                // Phi values for x,y,z. The zero side skips the loop entirely.
+                constexpr U f32=8, fzero=32;
+                for (U j=0;j<3;++j) emit(245,{f32,coords+j,first_coord+3*j,compute,fzero,merge});
+            }
         }
         out.insert(out.end(),code.begin()+i,code.begin()+i+n);
         if (op==245 && n==7 && code[i+4]==entry) {
-            out[out.size()-3]=merge;
+            out[out.size()-3]=defer_positions ? joined : merge;
             ++incoming;
+        }
+        if (defer_positions && op==131 && n==5) { // OpFSub using a transformed component
+            for (U j=0;j<3;++j) if (code[i+3]==first_coord+3*j) {
+                out[out.size()-2]=coords+j;
+                coord_reads |= 1u << j;
+            }
         }
         if (op==176 && n==5 && code[i+2]==condition && code[i+4]==count) {
             out.back()=trips;
@@ -93,6 +136,7 @@ inline bool GuardLoop(std::vector<std::uint32_t>& code) {
         }
         i+=n;
     }
+    if (defer_positions && coord_reads!=7) return false;
     if (entries!=1 || functions!=1 || guards!=1 || tests!=1 || incoming!=(paint?5u:3u)) return false;
     out[3]=next;
     code.swap(out);

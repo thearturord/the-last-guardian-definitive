@@ -104,14 +104,8 @@ struct HeadBatch {
 thread_local HeadBatch batch;
 enum class Share { Off, Audit, On };
 Share Sharing() {
-    static const Share mode = [] {
-        const auto* path = std::getenv("TLG_IGPU");
-        const auto* opt = std::getenv("TLG_IGPU_SHARE");
-        if (!path || std::string_view(path) != "1" || !opt) return Share::Off;
-        if (std::string_view(opt) == "check") return Share::Audit;
-        return std::string_view(opt) == "1" ? Share::On : Share::Off;
-    }();
-    return mode;
+    const auto& opt = igpu::Get();
+    return opt.audit ? Share::Audit : opt.share ? Share::On : Share::Off;
 }
 /// One frame's light view as the scene thread saw it
 struct Input {

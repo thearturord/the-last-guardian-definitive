@@ -3,6 +3,7 @@
 
 #include "slot_replay.h"
 #include "wetness/group_guard.h"
+#include "native/frame_passes/igpu.h"
 #include "binding_trial.h"
 #include "native/post_live/own.h"
 #include "native/native_gpu_costs.h"
@@ -713,9 +714,11 @@ void Compile(u64 ctx, u64 shader, Variant& v) {
         return e && e[0]=='1' && !e[1];
     }();
     const u32 wet_hash=static_cast<u32>(v.info->pgm_hash);
-    if(vote && (wet_hash==0x08d09057 || wet_hash==0x3cc5f11c)) {
-        const bool changed=Core::WetRule::GuardLoop(spv);
-        std::fprintf(stderr,"wet group %08x %s\n",wet_hash,changed?"enabled":"unrecognized");
+    const bool defer = igpu::Get().deferred_positions;
+    if((vote || defer) && (wet_hash==0x08d09057 || wet_hash==0x3cc5f11c)) {
+        const bool changed=Core::WetRule::GuardLoop(spv, defer);
+        std::fprintf(stderr,"wet group %08x %s%s\n",wet_hash,changed?"enabled":"unrecognized",
+                     changed && defer ? " deferred positions" : "");
     }
     Core::LightingOwn::ProgramSeen(static_cast<u32>(v.info->pgm_hash),spv);
     v.module = VkbVulkan::CompileSPV(spv, device);
