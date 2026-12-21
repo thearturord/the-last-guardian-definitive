@@ -104,8 +104,18 @@ template<bool indexed,class T> [[gnu::noinline]] uint64_t run(const Batch<T>& da
 }
 template<class T> void benchmark(char pass,Batch<T>& data) {
     if(data.empty())return;
-    size_t probes=0,miss=0;
-    for(const auto& c:data)for(auto q:c.probes){++probes;miss+=q.expected<0;}
+    // Count repeated requests independently of the timed loop. The same
+    // slot in a different command can name a different object or generation.
+    size_t probes=0,miss=0,distinct=0;
+    for(const auto& c:data){
+        std::set<Key> keys;
+        for(auto q:c.probes){
+            ++probes;
+            miss+=q.expected<0;
+            keys.insert(q.k);
+        }
+        distinct+=keys.size();
+    }
     check(probes>0 && verify(data));
     auto& bad=*std::find_if(data.begin(),data.end(),[](auto& c){return !c.probes.empty();});
     int& expected=bad.probes.front().expected;
@@ -113,7 +123,7 @@ template<class T> void benchmark(char pass,Batch<T>& data) {
     expected=expected==-1?0:-1;
     check(!verify(data));
     expected=before;
-    std::cout<<pass<<" commands="<<data.size()<<" lookups="<<probes<<" missing="<<miss<<" verified=1 corruption_caught=1\n";
+    std::cout<<pass<<" commands="<<data.size()<<" lookups="<<probes<<" missing="<<miss<<" repeated_within_command="<<probes-distinct<<" verified=1 corruption_caught=1\n";
     Index idx;
     auto reference=run<false>(data,idx);
     check(reference==run<true>(data,idx));
