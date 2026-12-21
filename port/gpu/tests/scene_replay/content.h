@@ -29,7 +29,8 @@ public:
         if (!change) if (const auto it = buffers_.find(n); it != buffers_.end()) return ++reused, it->second;
         auto bytes = set.Bytes(n);
         if (change) change(bytes);
-        const VkBufferCreateInfo ci = vk::BufferCreateInfo{.size = std::max<u64>(bytes.size(), 16), .usage = vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eIndexBuffer | vk::BufferUsageFlagBits::eIndirectBuffer};
+        VkBufferCreateInfo ci = vk::BufferCreateInfo{.size = std::max<u64>(bytes.size(), 16), .usage = vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eIndexBuffer | vk::BufferUsageFlagBits::eIndirectBuffer};
+        d.Share(ci);
         VmaAllocationCreateInfo a{};
         a.usage = VMA_MEMORY_USAGE_AUTO, a.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT, a.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         VkBuffer b{};

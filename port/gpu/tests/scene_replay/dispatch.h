@@ -38,10 +38,18 @@ public:
     // Optionally keep the same bindings for a second, uninterrupted chain. The
     // initial replay still supplies independent readbacks. The chain reads
     // prior products directly by storage, never from their host copies.
+    // Independent writes for a repeated workload. Each dispatch gets its own captured
+    // starting bytes and destination. This is intentionally separate from chain forwarding.
+    struct Scratch {
+        std::unique_ptr<render::gpu::HostBuffer> buffer;
+        std::vector<u8> before, after;
+    };
     struct Chain {
         std::map<u64, vk::Image> products;
         std::vector<std::function<void(vk::CommandBuffer)>> commands;
         std::vector<std::vector<std::pair<vk::Image, bool>>> accesses;
+        std::vector<Scratch>* scratch{};
+        std::vector<vk::Buffer> buffers;
     };
     Outcome Run(const Dispatch& d, const Change& change = {}, Chain* chain = nullptr) {
         Outcome o;
@@ -127,8 +135,9 @@ public:
             writes.push_back({.dstBinding = at++, .descriptorCount = 1, .descriptorType = type, .pImageInfo = &infos[i]});
         }
         if (chain) {
-            if (change.omit || std::any_of(written.begin(), written.end(), [](const auto& b) { return bool(b); }))
+            if (change.omit || (!chain->scratch && std::any_of(written.begin(), written.end(), [](const auto& b) { return bool(b); })))
                 return o.refused = "chain requires persistent read-only buffers", o;
+            for (const auto& b : buffers) chain->buffers.push_back(b.buffer);
             auto bound = infos;
             for (auto [i, view] : linked) bound[i].imageView = view;
             chain->accesses.push_back(std::move(accesses));
@@ -188,6 +197,13 @@ public:
             for (u64 k = 0; k < after.size(); ++k) {
                 ++o.bytes, o.bytes_changed += before[k] != after[k];
                 if (ours[k] != after[k] && o.bytes_differ++ == 0 && o.first.empty()) o.first = "buffer " + std::to_string(i) + " byte " + std::to_string(k);
+            }
+        }
+        if (chain && chain->scratch) {
+            for (std::size_t i = 0; i < written.size(); ++i) {
+                if (!written[i]) continue;
+                if (!d.bindings[i].written) return o.refused = "scratch requires recorded inputs", o;
+                chain->scratch->push_back({std::move(written[i]), set_.Bytes(Set::Of(w["written_before"][i])), set_.Bytes(d.bindings[i].piece)});
             }
         }
         return o;

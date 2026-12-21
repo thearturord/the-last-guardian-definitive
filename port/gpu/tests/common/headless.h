@@ -34,7 +34,18 @@ struct Device {
     bool expectReadAfterWrite{}; ///< record-only negative control
     int readAfterWrite{};
 
-    void Open(Pick pick, bool validate, Programs programs = Programs::Ours, bool shaderHazards = false) {
+    std::uint32_t computeFamily{};
+    // Only the explicit dual-queue replay can opt in. Both indices must
+    // outlive every call to the allocator.
+    std::array<std::uint32_t, 2> sharedFamilies{};
+    template<class Info> void Share(Info& ci) const {
+        if (sharedFamilies[1]) {
+            ci.sharingMode = VK_SHARING_MODE_CONCURRENT;
+            ci.queueFamilyIndexCount = 2;
+            ci.pQueueFamilyIndices = sharedFamilies.data();
+        }
+    }
+    void Open(Pick pick, bool validate, Programs programs = Programs::Ours, bool shaderHazards = false, bool separateCompute = false) {
         static vk::detail::DynamicLoader loader;
         VULKAN_HPP_DEFAULT_DISPATCHER.init(loader.getProcAddress<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr"));
         const vk::ApplicationInfo app{.apiVersion = VK_API_VERSION_1_3};
@@ -64,6 +75,19 @@ struct Device {
         std::printf("device: %s\n", gpu.getProperties().deviceName.data());
         const float one = 1.f;
         const vk::DeviceQueueCreateInfo q{.queueFamilyIndex = 0, .queueCount = 1, .pQueuePriorities = &one};
+        std::array<vk::DeviceQueueCreateInfo, 2> queues{q, q};
+        if (separateCompute) {
+            const auto families = gpu.getQueueFamilyProperties();
+            for (std::uint32_t i = 1; i < families.size(); ++i) {
+                if (families[i].queueCount && (families[i].queueFlags & vk::QueueFlagBits::eCompute) &&
+                    families[i].timestampValidBits == 64) { computeFamily = i; break; }
+            }
+            if (!computeFamily || families[0].timestampValidBits != 64) {
+                std::puts("no separate compute family with compatible timestamps");
+                std::exit(2);
+            }
+            queues[1].queueFamilyIndex = computeFamily;
+        }
         const bool materials = programs == Programs::Materials;
         std::vector<const char*> ext{VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME};
         if (materials) {
@@ -85,7 +109,7 @@ struct Device {
         if (materials) features.features.robustBufferAccess = features.features.independentBlend = features.features.shaderInt64 = features.features.shaderInt16 = true;
         if (materials) features.features.shaderStorageImageReadWithoutFormat = has.shaderStorageImageReadWithoutFormat, features.features.shaderStorageImageWriteWithoutFormat = has.shaderStorageImageWriteWithoutFormat,
                        features.features.shaderStorageImageExtendedFormats = has.shaderStorageImageExtendedFormats, features.features.shaderImageGatherExtended = has.shaderImageGatherExtended;
-        device = Vk(gpu.createDevice({.pNext = &features, .queueCreateInfoCount = 1, .pQueueCreateInfos = &q, .enabledExtensionCount = static_cast<std::uint32_t>(ext.size()), .ppEnabledExtensionNames = ext.data()}));
+        device = Vk(gpu.createDevice({.pNext = &features, .queueCreateInfoCount = separateCompute ? 2u : 1u, .pQueueCreateInfos = queues.data(), .enabledExtensionCount = static_cast<std::uint32_t>(ext.size()), .ppEnabledExtensionNames = ext.data()}));
         VULKAN_HPP_DEFAULT_DISPATCHER.init(device);
         queue = device.getQueue(0, 0), pool = Vk(device.createCommandPool({.queueFamilyIndex = 0}));
         VmaVulkanFunctions fn{};
@@ -114,7 +138,8 @@ struct Device {
         device.freeCommandBuffers(pool, cb);
     }
     vk::Image MakeImage(const vk::ImageCreateInfo& info) {
-        const VkImageCreateInfo ci = info;
+        VkImageCreateInfo ci = info;
+        Share(ci);
         VmaAllocationCreateInfo a{};
         a.usage = VMA_MEMORY_USAGE_AUTO;
         VkImage i{};
