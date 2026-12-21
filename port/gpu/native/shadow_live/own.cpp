@@ -93,6 +93,26 @@ struct Planned {
     struct Note { Key instance{}; u64 object{}, material{}; bool compared{}, posed{}; std::array<float, 16> clip_from_object{}; json place; std::optional<std::array<float, 40>> constants; u64 model{}; BufferFact vertices, indices, pieces; u32 section{}; MaterialFact fact{}; };
     std::vector<Note> notes; ///< check mode: what NoteCheck compares
 };
+// Single producer, one locked SceneDraw traversal. The readers below always
+// copy into the input owned by their planner. Neither planner touches these
+// heads. In particular, a section vector filled by planner 0 is never copied.
+struct HeadBatch {
+    bool open{};
+    u64 scene{}, list{};
+    std::vector<ObjectFact> heads;
+};
+thread_local HeadBatch batch;
+enum class Share { Off, Audit, On };
+Share Sharing() {
+    static const Share mode = [] {
+        const auto* path = std::getenv("TLG_IGPU");
+        const auto* opt = std::getenv("TLG_IGPU_SHARE");
+        if (!path || std::string_view(path) != "1" || !opt) return Share::Off;
+        if (std::string_view(opt) == "check") return Share::Audit;
+        return std::string_view(opt) == "1" ? Share::On : Share::Off;
+    }();
+    return mode;
+}
 /// One frame's light view as the scene thread saw it
 struct Input {
     enum class State : u8 { Free, Writing, Published, Taken };
@@ -102,6 +122,7 @@ struct Input {
     u64 frame_view{}, serial{};
     u64 label{};      ///< the content clock when it was copied (render_core/content.h)
     ViewFacts facts;
+    std::vector<Signature> by_place;
     std::unordered_map<u64, MaterialFact> materials;
     bool pending{}, decided{};     ///< our thread is at it; it will not be refused any more
     std::unique_ptr<Planned> plan;
@@ -159,6 +180,7 @@ struct Probes {
     }
 };
 struct OwnState {
+    std::atomic<u64> shared_views{}, shared_heads{}, audited_heads{}, changed_heads{}, list_misses{};
     std::mutex m; ///< the inputs' states, the material list, the refusals
     std::array<Input, 4> inputs;
     std::array<u64, 4> records{}; ///< the frame's view records this light was published under last (LightOf: whoever has one, its pass is this light's)
@@ -390,7 +412,8 @@ bool ReadDetails(OwnState& s, Input& in, std::size_t index) {
     ObjectFact& o = v.objects[index];
     if (!SameObject(o)) return false;
     ReadSections(o.id, o);
-    s.signatures[o.id] = ReadSignature(o.id);
+    if (Sharing() != Share::Off) in.by_place[index] = ReadSignature(o.id);
+    else s.signatures[o.id] = ReadSignature(o.id);
     if (!v.models.contains(o.model)) v.models[o.model] = ReadModel(o.model);
     for (const SectionFact& sec : o.sections) {
         if (sec.material == 0 || v.materials.contains(sec.material)) continue;
@@ -668,6 +691,11 @@ std::string PlanView(OwnState& s, Input& in, const PassValues& with, Planned& ou
     if (const char* why = MakeDevice(s, with.format)) return why;
     if (!again) v.models.clear(), v.materials.clear(), v.groups.clear(), s.signatures.clear(), s.probes.Poll(s.hidden), PollTimes(s);
     if (again && !Guarded([&] { for (auto& [id, g] : v.groups) g = ReadGroup(id, with.view_type); })) return "a read faulted";
+    const bool indexed = Sharing() != Share::Off;
+    if (indexed && !again) in.by_place.resize(v.objects.size());
+    const auto signature = [&](std::size_t i, u64 id) -> const Signature& {
+        return indexed ? in.by_place[i] : s.signatures[id];
+    };
     const u32 parts = g_parts.load(std::memory_order_relaxed);
     const bool layered = !again && (parts & PartStill) != 0, hide = !again && !layered && (parts & PartHidden) != 0;
     if (!again) {
@@ -706,6 +734,10 @@ std::string PlanView(OwnState& s, Input& in, const PassValues& with, Planned& ou
                 // (last frame's casters, by their places in the list; when the list changed, by name)
                 const bool placed = std::all_of(s.caster_places.begin(), s.caster_places.end(), [&](const auto& x) { return x.first < v.objects.size() && v.objects[x.first].id == x.second; });
                 if (!placed) {
+                    if (indexed) {
+                        s.last_casters.clear();
+                        for (const auto& place : s.caster_places) s.last_casters.insert(place.second);
+                    }
                     s.caster_places.clear();
                     for (std::size_t i = 0; i < v.objects.size(); ++i) if (s.last_casters.contains(v.objects[i].id)) s.caster_places.emplace_back(i, v.objects[i].id);
                 }
@@ -749,7 +781,8 @@ std::string PlanView(OwnState& s, Input& in, const PassValues& with, Planned& ou
             if (!Guarded([&] {
                     for (const Key& k : selection.casters) {
                         const std::size_t i = s.mirror.Get().ObjectOf(k);
-                        casters.insert(v.objects[i].id), s.caster_places.emplace_back(i, v.objects[i].id);
+                        if (!indexed) casters.insert(v.objects[i].id);
+                        s.caster_places.emplace_back(i, v.objects[i].id);
                         if (!v.objects[i].detailed && !rests.contains(v.objects[i].id)) missing = true, same = same && ReadDetails(s, in, i);
                     }
                 })) {
@@ -760,7 +793,7 @@ std::string PlanView(OwnState& s, Input& in, const PassValues& with, Planned& ou
             if (round != 0) return "the selection does not settle";
             s.second_selection.fetch_add(1, std::memory_order_relaxed);
         }
-        if (!again) s.last_casters = std::move(casters);
+        if (!again && !indexed) s.last_casters = std::move(casters);
 
         t = Clock::now();
         const shadow::live::Scene& made = s.mirror.Get();
@@ -770,7 +803,7 @@ std::string PlanView(OwnState& s, Input& in, const PassValues& with, Planned& ou
         const bool known = again || (before != nullptr && before->objects.size() == selection.casters.size() && s.late_materials.load(std::memory_order_relaxed) == s.late_then &&
                            std::all_of(s.caster_places.begin(), s.caster_places.end(), [&](const auto& x) {
                                const auto it = before->objects.find(x.second);
-                               return it != before->objects.end() && (rests.contains(x.second) || it->second.as == s.signatures[x.second]);
+                               return it != before->objects.end() && (rests.contains(x.second) || it->second.as == signature(x.first, x.second));
                            }));
         if (!known) {
             drawable = std::make_shared<Drawable>();
@@ -779,7 +812,7 @@ std::string PlanView(OwnState& s, Input& in, const PassValues& with, Planned& ou
             for (const auto& [id, m] : v.materials) materials.insert(id);
             for (const auto& [at, id] : s.caster_places) {
                 if (!rests.contains(id)) {
-                    drawable->objects[id] = {s.signatures[id], v.objects[at].group != 0};
+                    drawable->objects[id] = {signature(at, id), v.objects[at].group != 0};
                     continue;
                 }
                 drawable->objects[id] = before->objects.at(id);
@@ -1179,6 +1212,7 @@ void Plan(u32 light) {
     s.plan_wanted.notify_one();
 }
 bool Settle(u32 light) {
+    if (Sharing() != Share::Off) batch.open = false;
     OwnState& s = S(light);
     const auto t = Clock::now();
     const bool wanted = CheckOn() && Core::C8::Verify::WantSlotWithin(2); // (the render thread comes to this frame one or two presents later)
@@ -1196,6 +1230,12 @@ bool Settle(u32 light) {
     in->completed = in->owned && wanted;
     s.completed_for_check.fetch_add(in->completed, std::memory_order_relaxed);
     return in->completed;
+}
+void BeginLights() {
+    if (Sharing() != Share::Off) {
+        batch.scene = 0;
+        batch.open = true;
+    }
 }
 bool Publish(u64 scene, u64 view, u64 frame_view, bool taken) {
     if (!taken && !Live()) return false;
@@ -1235,7 +1275,52 @@ bool Publish(u64 scene, u64 view, u64 frame_view, bool taken) {
     Core::Vkb::TrackContents();
     in->label = Core::Vkb::ContentLabel();
     in->materials.clear();
-    const bool read = Guarded([&] { ReadViewHeads(scene, view, in->facts), ReadCamera(frame_view, in->facts); });
+    const bool share = Sharing() != Share::Off && batch.open && taken && Lights() == MostLights;
+    const bool first = share && *light == 0;
+    const bool second = share && *light == 1 && batch.scene == scene && scene != 0;
+    if (Sharing() != Share::Off && !first) batch.open = false;
+    if (first) batch.scene = 0;
+    const bool read = Guarded([&] {
+        using NativeGuest::R;
+        ViewFacts& facts = in->facts;
+        if (first) {
+            batch.list = R<u64>(scene + 0x88);
+            ReadLightOnly(view, facts);
+            ReadHeads(scene, [&](u32 n) { batch.heads.resize(n); },
+                      [&](u32 i) -> ObjectFact& { return batch.heads[i]; });
+            facts.objects = batch.heads;
+        } else if (second) {
+            bool match = batch.list == R<u64>(scene + 0x88) && batch.heads.size() == R<u32>(scene + 0x90);
+            for (std::size_t i = 0; match && i < batch.heads.size(); ++i)
+                match = batch.heads[i].id == R<u64>(batch.list + 8ull * i);
+            const bool audit = Sharing() == Share::Audit || CheckOn();
+            if (!match || audit) ReadViewHeads(scene, view, facts);
+            else ReadLightOnly(view, facts);
+            if (!match) ++s.list_misses;
+            else {
+                if (audit) {
+                    s.audited_heads += batch.heads.size();
+                    for (std::size_t i = 0; i < batch.heads.size(); ++i) {
+                        auto& fresh = facts.objects[i];
+                        fresh.sections.clear(); // ReadObjectHead leaves scratch space from the previous plan.
+                        const auto& saved = batch.heads[i];
+                        if (fresh != saved || std::memcmp(&fresh.box,&saved.box,sizeof saved.box) ||
+                            std::memcmp(&fresh.world,&saved.world,sizeof saved.world)) {
+                            ++s.changed_heads;
+                            match = false;
+                        }
+                    }
+                }
+                if (match) {
+                    facts.objects = batch.heads;
+                    ++s.shared_views;
+                    s.shared_heads += batch.heads.size();
+                }
+            }
+        } else ReadViewHeads(scene, view, facts);
+        ReadCamera(frame_view, facts);
+    });
+    if (first && read) batch.scene = scene;
     if (read && known != nullptr) {
         for (const u64 id : *known) { // (one guard each: a material that is gone must not cost the others)
             MaterialFact m;
@@ -1422,6 +1507,8 @@ json ReportOf(OwnState& s) {
     }
     const auto per_view = [&](const std::atomic<u64>& a) { return s.views != 0 ? static_cast<double>(a) / static_cast<double>(s.views) : 0.0; };
     return {{"on", On()}, {"live", Live()}, {"check", CheckOn()}, {"published", s.published.load()}, {"not_published", s.not_published.load()}, {"views_drawn", s.views.load()},
+            {"shared_views", s.shared_views.load()}, {"shared_heads", s.shared_heads.load()}, {"audited_heads", s.audited_heads.load()},
+            {"changed_heads", s.changed_heads.load()}, {"list_misses", s.list_misses.load()},
             {"shadow_extent", Gpu::Size()}, {"plant_lists", s.plant_lists.load()}, {"plant_direct", s.plant_direct.load()},
             {"views_left_to_the_game", refused}, {"serial_calls", s.serial_calls.load()}, {"serial_unobserved", s.serial_unobserved.load()}, {"draws_per_view", per_view(s.draws)}, {"second_selection", s.second_selection.load()}, {"late_materials", s.late_materials.load()}, {"lists_made", s.rebuilt.load()},
             {"lost_buffers", s.lost_buffers.load()}, {"views_without_a_texture", s.lost_textures.load()}, {"host_buffers_per_view", per_view(s.host_buffers)}, {"records_edited_per_view", {{"all", per_view(s.edits)}, {"instances", per_view(s.edited_instances)}, {"meshes", per_view(s.edited_meshes)}, {"materials", per_view(s.edited_materials)}}},

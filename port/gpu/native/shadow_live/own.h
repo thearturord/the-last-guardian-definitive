@@ -44,6 +44,8 @@ void SetFaults(u32 bits);
 /// The scene thread, scene lock held, before the game prepares light view `view` (its record `frame_view` is set up): true: ours takes the view, and only
 /// the objects in `rest` are still to be prepared.
 [[nodiscard]] bool Take(u64 scene, u64 view, u64 frame_view, std::vector<u64>& rest);
+/// Start one locked scene traversal. No object snapshot can be used in a later traversal.
+void BeginLights();
 /// The same thread: what the frame shows, copied out. Only the first light views (Lights). `taken`: Take said so; false then: the frame is not ours, prepare it whole.
 bool Publish(u64 scene, u64 view, u64 frame_view, bool taken);
 /// The same thread, what is to be prepared now is: the plan of what Publish copied starts on our own thread

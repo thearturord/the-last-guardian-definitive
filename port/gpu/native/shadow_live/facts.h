@@ -56,11 +56,13 @@ struct GroupFact {
     BufferFact records{}, list{}, args{}; ///< list and args: this light pass, as the engine's cull leaves them
 };
 struct SectionFact {
+    bool operator==(const SectionFact&) const = default;
     u64 id{}; ///< the engine's primitive (reports only)
     u64 material{};
     u32 first{}, triangles{};
 };
 struct ObjectFact {
+    bool operator==(const ObjectFact&) const = default;
     u64 id{};
     u32 state_low{}, state_high{}, flags{}, path{}; ///< + 0x30, + 0x38, + 0x34
     bool component{}, component_active{}, component_bypass{};

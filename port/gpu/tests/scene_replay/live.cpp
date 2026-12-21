@@ -15,6 +15,7 @@ int main(int argc, char** argv) {
     setenv("TLG_SHADOW_OWN", "1", 1), setenv("TLG_SHADOW_LIGHTS", "2", 1), setenv("TLG_VKB", "1", 1);
     static Library port;
     port.Open(argv[1], argv[2]);
+    auto* begin_lights = Find<void()>(port.lib, "_ZN4Core9ShadowOwn11BeginLightsEv");
     auto &set = port.set;
     auto &memory = port.memory;
     void* const lib = port.lib;
@@ -61,6 +62,7 @@ int main(int argc, char** argv) {
                 lay("cull"); // (the copy of the whole memory is made a moment later: what the passes read then was kept with them)
                 for (u32 n = 0; n < 2; ++n) taken[n] = take(scene, lights[n].view, lights[n].record, rest[n]);
                 lay("batches");
+                begin_lights();
                 for (u32 n = 0; n < 2; ++n) publish(scene, lights[n].view, lights[n].record, taken[n]), plan(n);
                 for (u32 n = 0; n < 2; ++n) settle(n);
                 memory.Lift(), lay("pass");
@@ -198,8 +200,20 @@ int main(int argc, char** argv) {
         if (corrupt && frames != 0) break;
     }
     if (corrupt) std::printf("%s with draws left out on purpose: %u checks, %u failed\n", failed != 0 ? "FAIL" : "PASS", checks, failed), std::fflush(stdout), std::_Exit(failed != 0);
+    const auto flag = [](const char* name) {
+        const char* value = std::getenv(name);
+        return std::string_view(value ? value : "");
+    };
+    const auto share = flag("TLG_IGPU_SHARE");
+    const bool active = flag("TLG_IGPU") == "1" && (share == "check" || share == "1");
     for (u32 n = 0; n < 2; ++n) {
         const auto& x = of(last, n);
+        const u64 shared = x["shared_heads"], audit = x["audited_heads"];
+        Check((shared > 0) == (active && n == 1) && x["changed_heads"] == 0 &&
+              audit == (share == "check" ? shared : 0), "shared object heads and independent read");
+        std::printf("light %u shared %llu heads, audited %llu, changed %s\n", n,
+                    static_cast<unsigned long long>(shared), static_cast<unsigned long long>(audit),
+                    x["changed_heads"].dump().c_str());
         const u64 drawn = x["views_drawn"], timed = gpu(x), ns = x["totals"]["gpu_ours_whole"]["ns"];
         std::printf("light %u: %llu views drawn, %llu timed by the GPU (mean %.2f ms), %.0f draws a view, taken %llu, buffers not found %llu, refused %s\n", n, static_cast<unsigned long long>(drawn), static_cast<unsigned long long>(timed), timed != 0 ? double(ns) / 1e6 / double(timed) : 0.,
                     x["draws_per_view"].get<double>(), static_cast<unsigned long long>(x["taken"].get<u64>()), static_cast<unsigned long long>(x["lost_buffers"].get<u64>()), x["views_left_to_the_game"].dump().c_str());

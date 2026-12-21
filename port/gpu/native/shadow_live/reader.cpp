@@ -139,9 +139,12 @@ void ReadHeads(u64 scene, const std::function<void(u32)>& size, const std::funct
         ReadObjectHead(R<u64>(list + 8ull * i), at(i));
     }
 }
-void ReadViewHeads(u64 scene, u64 w, ViewFacts& out) {
+void ReadLightOnly(u64 w, ViewFacts& out) {
     out.occluders.clear();
     ReadLightView(w, out);
+}
+void ReadViewHeads(u64 scene, u64 w, ViewFacts& out) {
+    ReadLightOnly(w, out);
     ReadHeads(scene, [&](u32 n) { out.objects.resize(n); }, [&](u32 i) -> ObjectFact& { return out.objects[i]; });
 }
 std::vector<u64> ReadEngineSelection(u64 w) {

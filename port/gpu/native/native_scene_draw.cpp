@@ -3595,6 +3595,7 @@ void SceneSnapshot(u64 scene, u64 fd) {
     static thread_local std::array<OwnLight, Core::ShadowOwn::MostLights> own_lights;
     for (OwnLight& l : own_lights) l.view = l.record = 0;
     u32 light = 0;
+    if (Core::ShadowOwn::On()) Core::ShadowOwn::BeginLights();
     // the plain views (+ 0x1bb38 chain)
     for (u64 p = R<u64>(scene + 0x1bb38); p != 0; p = R<u64>(p), ++light) {
         const bool own_place = light < Core::ShadowOwn::MostLights && Core::ShadowOwn::On();
