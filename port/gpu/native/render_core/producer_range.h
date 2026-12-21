@@ -11,8 +11,11 @@ constexpr U Stride = 112, Capacity = 64000 * Stride, Page = 4096;
 enum class Mode { Off, Check, Use };
 inline Mode mode() {
     static const Mode m = [] {
+        // Default to the audited fast path. Explicit 0 or invalid settings
+        // keep full scans. Mode 1 checks every candidate against a full scan.
         const auto* s = std::getenv("TLG_VKB_PRODUCER_RANGE");
-        if (s && s[0] && !s[1]) {
+        if (!s) return Mode::Use;
+        if (s[0] && !s[1]) {
             if (*s == '1') return Mode::Check;
             if (*s == '2') return Mode::Use;
         }

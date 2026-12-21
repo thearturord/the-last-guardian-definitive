@@ -676,15 +676,16 @@ presentation and other work. Never use instrumented traces to claim FPS.
 
 ## Producer-reported upload sizes
 
-This trial keeps the existing changed-page comparison and the M5 recording
-schedule. The default is off. Only an explicit in-place vertex-cluster update
+The default keeps the existing changed-page comparison and the M5 recording
+schedule. Only an explicit in-place vertex-cluster update
 from the verified map caller can take the shortcut. Stale and unknown writes
 keep full comparisons. The counter snapshot is published every 64 calls, so use
 a launch-wide counter delta and separate frame timing intervals.
 
-* Leave TLG_VKB_PRODUCER_RANGE unset for baseline.
+* Set TLG_VKB_PRODUCER_RANGE to 0 for the full-scan baseline.
 * Set it to 1 to audit every predicted suffix and still compare the whole buffer.
-* Set it to 2 for the reduced scan with full periodic audits. Stop on any suffix
+* Leave it unset or set it to 2 for reduced scans with a full audit every
+  64 eligible jobs. Stop on any suffix
   miss. An unannounced write could be stale until the next complete comparison.
 
 From port/gpu, use Python 3.14+ for recorded memory. The base sweeps contain
@@ -694,6 +695,10 @@ only snapshots. They cannot verify that every live change was announced.
 root=../../../../testdata
 g++ -std=c++20 -Wall -Wextra -Werror -O2 -Inative tests/m5/producer_range.cpp -o /tmp/producer-range
 /tmp/producer-range
+env -u TLG_VKB_PRODUCER_RANGE /tmp/producer-range 2
+for m in 0 1 2; do TLG_VKB_PRODUCER_RANGE="$m" /tmp/producer-range "$m" || exit 1; done
+TLG_VKB_PRODUCER_RANGE= /tmp/producer-range 0
+TLG_VKB_PRODUCER_RANGE=20 /tmp/producer-range 0
 python3 -B tests/m5/producer_capture.py "$root"/scene-replay/{two1,cave3,light11,m4ref1,m5burst5}
 python3 -B -m unittest discover -s tests/m5 -p test_producer_range.py
 ```
