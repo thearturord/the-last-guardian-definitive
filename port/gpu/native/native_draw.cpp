@@ -92,6 +92,7 @@
 #include "native/native_texture_version.h"
 #include "native/native_sync.h"
 #include "native/native_vkb.h"
+#include "render_core/producer_range.h"
 #include "native/native_m5_seal.h"
 #include "native/native_vkb_compute.h"
 #include "native/native_vkb_graphics.h"
@@ -6892,6 +6893,7 @@ struct PhaseClock {
 struct DynMap {
     u64 resource{}, memory{}, bytes{};
     u64 caller{}; ///< pointer trace census (debug): the Map's call site
+    u64 producer_ticket{}; // passed only at the matching explicit Unmap
 };
 thread_local DynMap t_dyn_map{};
 std::atomic<u64> c_dyn_taken_at_work{0};
@@ -10918,7 +10920,7 @@ u64 PS4_SYSV_ABI UnmapSlot(u64 ctx, u64 resource, u64 subresource) {
     }
     if (t_dyn_map.resource != 0 && t_dyn_map.resource == resource) {
         Core::Vkb::DynamicCheck(t_dyn_map.memory, t_dyn_map.bytes, true);
-        Core::Vkb::DynamicUnmapped(t_dyn_map.memory, t_dyn_map.bytes); // R3b: the in-place Map's writes into our device buffer
+        Core::Vkb::ProducerUnmapped(t_dyn_map.memory, t_dyn_map.bytes, t_dyn_map.producer_ticket); // R3b: the in-place Map's writes into our device buffer
         t_dyn_map = {};
         ::tlg_ptrtrace_pending_caller = 0;
     }
@@ -11007,6 +11009,16 @@ u64 PS4_SYSV_ABI TagMap(u64 ctx, u64 resource, u64 subresource, u64 type, u64 a4
             Core::Vkb::NoteBufferMap(Rd<u32>(resource, 0x184), static_cast<u32>(type), in_place, bytes);
             if (in_place && type != 1 && Core::Vkb::DynamicDeviceOn() && Rd<u32>(resource, 0x184) == 2) {
                 t_dyn_map = {resource, memory, bytes, ret - ImageBase() + 0x1000000};
+                if (producer_range::mode() != producer_range::Mode::Off) {
+                    if (bytes == producer_range::Capacity) {
+                        t_dyn_map.producer_ticket = producer_range::tracker.begin({
+                            memory, bytes, pointer, Rd<u64>(resource, 0x10), t_dyn_map.caller,
+                            size, Rd<u32>(resource, 0x194), Rd<u32>(resource, 0x188),
+                            type == 4 && subresource == 0 && static_cast<u32>(result) == 0});
+                    } else {
+                        producer_range::tracker.invalidate(memory, bytes);
+                    }
+                }
                 if (Core::Vkb::ContractCensusOn()) {
                     Core::Vkb::ContractNote(fmt::format("P in-place Map (caller {:#x})", ret - ImageBase() + 0x1000000));
                     ::tlg_ptrtrace_pending_caller = ret - ImageBase() + 0x1000000;
