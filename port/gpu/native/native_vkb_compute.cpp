@@ -5,6 +5,7 @@
 #include "wetness/group_guard.h"
 #include "wetness/elapse.h"
 #include "native/frame_passes/igpu.h"
+#include "native/frame_passes/feather.h"
 #include "binding_trial.h"
 #include "native/post_live/own.h"
 #include "native/native_gpu_costs.h"
@@ -725,6 +726,17 @@ void Compile(u64 ctx, u64 shader, Variant& v) {
     if (igpu::Get().dry_alpha && wet_hash == 0xcdb2ad36) {
         const bool changed = Core::WetRule::DeferDryAlpha(spv);
         std::fprintf(stderr, "wet elapse %08x %s\n", wet_hash, changed ? "deferred dry alpha" : "unrecognized");
+    }
+    // TLG_IGPU_FEATHERS compacts only the force loop. Keep the shader store
+    // and the update frequency independent of this iGPU setting.
+    if (igpu::Get().feather_forces && wet_hash == 0xee29a0b1) {
+        const auto group = instance->GetPhysicalDevice().getProperties2<vk::PhysicalDeviceProperties2,
+            vk::PhysicalDeviceSubgroupProperties>().get<vk::PhysicalDeviceSubgroupProperties>();
+        const bool compatible = (instance->IsSubgroupSize64Supported() || group.subgroupSize == 64) &&
+            (group.supportedStages & vk::ShaderStageFlagBits::eCompute) &&
+            (group.supportedOperations & vk::SubgroupFeatureFlagBits::eBallot);
+        const bool changed = compatible && igpu::CompactFeatherForces(spv);
+        std::fprintf(stderr, "iGPU feathers %s\n", changed ? "ordered forces" : "fallback");
     }
     Core::LightingOwn::ProgramSeen(static_cast<u32>(v.info->pgm_hash),spv);
     v.module = VkbVulkan::CompileSPV(spv, device);

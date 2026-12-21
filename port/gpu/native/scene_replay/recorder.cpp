@@ -448,6 +448,15 @@ bool GroupsOn() {
     }();
     return on;
 }
+// TLG_SCENE_CAPTURE_FUR=1 adds the feather simulation and its previous state
+// to the existing whole-dispatch group capture. Never active during play.
+static bool FurOn() {
+    static const bool on=[] {
+        const auto* p=std::getenv("TLG_SCENE_CAPTURE_FUR");
+        return GroupsOn() && p && std::string_view(p)=="1";
+    }();
+    return on;
+}
 static bool PostOn() {
     static const bool on=[] {
         const auto* p=std::getenv("TLG_SCENE_CAPTURE_POST");
@@ -645,6 +654,7 @@ bool WantsWhole(u64 hash, u32 groups_x) {
         const auto n=++s.lit.back().observed[hash];
         if(PostOn() && frame_passes::PostCount(hash))return n<=frame_passes::PostCount(hash);
         switch(hash) {
+        case 0xee29a0b1: return FurOn() && n<=16;
         case 0xeb218825: case 0xa3c4525b: return n<=8;
         case Core::Vkb::Wet::Elapse: case Core::Vkb::Wet::Intersect:
         case Core::Vkb::Wet::Force: case Core::Vkb::Wet::ForcePaint:
@@ -968,6 +978,7 @@ void Recorder::State::Close() {
     json came_by = json::object();
     for (const auto& [program, n] : came) came_by[fmt::format("{:016x}", program)] = n;
     j["whole_came_by"] = std::move(came_by);
+    if(FurOn()) j["fur_capture"]=true;
     if(EffectsOn()) j["effects_capture"]=true;
     if(PostOn()) j["post_capture"]=true;
     json by_frame = json::array(); // ("whole": {"frame"} of a dispatch is the place in this list)

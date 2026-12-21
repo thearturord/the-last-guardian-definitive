@@ -9,17 +9,18 @@
 namespace igpu {
 inline constexpr std::uint32_t Standard = 2048, Small = 1024;
 struct Options {
-    bool small{}, visible_groups{}, deferred_positions{}, share{}, audit{}, dry_alpha{}, sphere_ballot{};
+    bool small{}, visible_groups{}, deferred_positions{}, share{}, audit{}, dry_alpha{}, sphere_ballot{}, feather_forces{};
 };
 // "1" retains the individual experiments. "low" combines them, with
 // explicit per-feature overrides for comparisons on the same build.
 constexpr Options Parse(std::string_view path, std::string_view shadow, std::string_view detail,
                         std::string_view wet = {}, std::string_view share = {}, std::string_view dry = {},
-                        std::string_view sphere = {}) {
+                        std::string_view sphere = {}, std::string_view feathers = {}) {
     const bool low = path == "low";
     if (!low && path != "1") return {};
     const auto on = [low](std::string_view option) { return option == "1" || (low && option.empty()); };
-    return {shadow == "1024" || (low && shadow.empty()), on(detail), on(wet), on(share), share == "check", on(dry), on(sphere)};
+    return {shadow == "1024" || (low && shadow.empty()), on(detail), on(wet), on(share), share == "check", on(dry),
+            on(sphere), on(feathers)};
 }
 inline const Options& Get() {
     static const Options options = [] {
@@ -28,7 +29,8 @@ inline const Options& Get() {
             return {};
         };
         return Parse(env("TLG_IGPU"), env("TLG_IGPU_SHADOW"), env("TLG_IGPU_DETAIL"),
-                     env("TLG_IGPU_WET"), env("TLG_IGPU_SHARE"), env("TLG_IGPU_DRY"), env("TLG_IGPU_SPHERE"));
+                     env("TLG_IGPU_WET"), env("TLG_IGPU_SHARE"), env("TLG_IGPU_DRY"), env("TLG_IGPU_SPHERE"),
+                     env("TLG_IGPU_FEATHERS"));
     }();
     return options;
 }
