@@ -92,6 +92,7 @@ void Check(const VkbVulkan::Vkb::GraphicsPipelineKey& key, u32 depth_format, con
 /// After all plain pipelines it makes their record-mode twins (the pipelines the engine draws a pass's indexed draws with) from the list's
 /// record-mode stages, with the record profile and the global set, and skips the twins the game refuses (Graphics::RecordEligibleStage).
 /// TLG_VKB_PIPELINE_WARM_RECORD=0: plain pipelines only.
+bool SelectPacked(u64 list_id);
 void Start();
 
 /// The pipeline cache the warm-up and the game's pipelines share (made on first use; the device must be ready)

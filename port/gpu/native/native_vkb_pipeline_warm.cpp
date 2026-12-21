@@ -49,6 +49,19 @@ struct Converted {
     s64 vs_entry = -1, ps_entry = -1;
 };
 
+// A training run writes only identities of exact matches to the installed
+// shader list. A profile is a bounded priority list, never a source of
+// shaders, paths, or pipeline descriptions.
+struct PackedProfile {
+    FILE* training{};
+    std::unordered_set<std::string> seen;
+    std::vector<std::string> priority;
+    ~PackedProfile(){ if(training) std::fclose(training); }
+};
+PackedProfile& Packed() {
+    static PackedProfile packed;
+    return packed;
+}
 /// The inputs a list entry's stage was stored with (the store's lookup without the program words)
 struct WarmStage {
     u64 pgm = 0;
@@ -346,6 +359,14 @@ std::string OwnName(std::span<const u8> bytes) {
     return fmt::format("v_0x{:016x}.vkey", XXH3_64bits(bytes.data(), bytes.size()));
 }
 
+std::string PackedId(const Converted& c) {
+    const auto name=[&](VkbShader::SwStage stage, s64 entry) {
+        return ListStage{c.key.stage_hashes[static_cast<u32>(stage)],static_cast<u64>(entry)};
+    };
+    return OwnName(EncodeOwn(c.key,c.depth_format,name(VkbShader::SwStage::Vertex,c.vs_entry),
+                             name(VkbShader::SwStage::Fragment,c.ps_entry)));
+}
+
 /// A miss as an own key in the log (once per key and session), when both stages are list entries and it reads back the same
 void LogOwn(State& s, const Key& key, vk::Format depth_format, const StageInputs& vs_in, const StageInputs& ps_in) {
     const auto entry = [&](u64 pgm, const StageInputs& in, ListStage& out) {
@@ -579,6 +600,14 @@ void Check(const Key& key, u32 depth_format, const StageInputs& vs_in, const Sta
     std::vector<std::string> closest;
     for (const auto& c : it->second) {
         if (c.key == key && c.depth_format == fmt_in) {
+            auto& profile=Packed();
+            if(profile.training && profile.seen.size()<128) {
+                const auto id=PackedId(c);
+                if(profile.seen.insert(id).second) {
+                    std::fprintf(profile.training,"%s\n",id.c_str());
+                    std::fflush(profile.training);
+                }
+            }
             ++s.hits;
             s.hits_depth_variant += c.depth_variant ? 1 : 0;
             Total(s);
@@ -679,8 +708,23 @@ void Work() {
     {
         auto& s = St();
         std::scoped_lock lock{s.mutex};
-        all = s.all;
-        stages = s.stages;
+        const auto& order=Packed().priority;
+        if(order.empty()) {
+            all = s.all;
+            stages = s.stages;
+        } else {
+            std::unordered_map<std::string,const Converted*> known;
+            for(const auto& item:s.all)known.emplace(PackedId(item),&item);
+            for(const auto& id:order) {
+                auto k=known.find(id);
+                if(k==known.end())continue;
+                const auto& c=*k->second;
+                all.push_back(c);
+                for(auto index:{c.vs_entry,c.ps_entry})
+                    if(auto i=s.stages.find(index);i!=s.stages.end())stages.emplace(*i);
+            }
+            if(all.empty())return;
+        }
     }
     const auto& instance = Core::Vkb::Device::Instance();
     const vk::Device device = instance.GetDevice();
@@ -870,6 +914,36 @@ void Work() {
 }
 
 } // namespace
+
+// Called once, before NoteList publishes the keys. Never fall through to
+// a full warm-up for a missing, empty, stale or invalid profile.
+bool SelectPacked(u64 list_id) {
+    const char* write=std::getenv("TLG_PACKED_CAPTURE");
+    const char* read=std::getenv("TLG_PACKED_WARM");
+    if(!list_id || bool(write)==bool(read))return false;
+    auto& p=Packed();
+    const auto header=fmt::format("W1 {:016x}\n",list_id);
+    if(write) {
+        p.training=std::fopen(write,"wx");
+        if(p.training)std::fputs(header.c_str(),p.training);
+        return false;
+    }
+    FILE* f=std::fopen(read,"r");
+    if(!f)return false;
+    char line[64];
+    bool good=std::fgets(line,sizeof line,f) && line==header;
+    while(good && std::fgets(line,sizeof line,f)) {
+        const std::string id=line;
+        good=p.priority.size()<128 && id.size()==26 && id.starts_with("v_0x") &&
+             id.ends_with(".vkey\n") && id.find_first_not_of("0123456789abcdef",4)==20 &&
+             p.seen.insert(id).second;
+        if(good)p.priority.push_back(id.substr(0,25));
+    }
+    good=good && std::feof(f) && !std::ferror(f);
+    std::fclose(f);
+    if(!good)p.priority.clear();
+    return !p.priority.empty();
+}
 
 void Start() {
     if (!WarmOn()) {

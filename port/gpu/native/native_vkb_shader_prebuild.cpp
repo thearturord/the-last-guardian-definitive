@@ -738,7 +738,20 @@ void Run(const std::filesystem::path& store, const std::filesystem::path& list_p
     if (!pending.files.empty()) {
         RunRecipes(store, recipe_dir, pending);
     }
-    const bool warm = !list_path.empty() && RunList(store, list_path, game);
+    bool warm = false;
+    if (!list_path.empty() && game.empty()) {
+        // Packed installs have no host shader paths. Match metadata against
+        // real draws, then use only locally stored stages on a later run.
+        std::string error;
+        if (const auto list = Vulkan::ShaderList::Read(list_path,error)) {
+            warm=PipelineWarm::SelectPacked(ShaderList::FileId(list_path));
+            if(warm || std::getenv("TLG_PACKED_CAPTURE"))PipelineWarm::NoteList(*list);
+        }
+        std::scoped_lock lock{S().mutex};
+        S().outcome = warm ? "packed history" : "packed, no warm-up";
+    } else if(!list_path.empty()) {
+        warm=RunList(store,list_path,game);
+    }
     Finish();
     if (warm) {
         PipelineWarm::Start(); // the pipelines from the stored stages (native_vkb_pipeline_warm.h)
@@ -767,7 +780,7 @@ void Start(const std::filesystem::path& store_folder) {
             std::printf("Shader prebuild (new engine): no shader list for this game (shader-list/shaders.tlgsl, the normal renderer's; TLG_VKB_SHADER_LIST)\n");
             std::scoped_lock lock{S().mutex};
             S().outcome = "no list";
-        } else if (game = ShaderList::HostGameDir(); game.empty()) {
+        } else if (game = ShaderList::HostGameDir(); game.empty() && !std::getenv("TLG_PACKED_CAPTURE") && !std::getenv("TLG_PACKED_WARM")) {
             std::printf("Shader prebuild (new engine): the game folder is packed (.zar); the shader list is not read for it yet\n");
             list.clear();
             std::scoped_lock lock{S().mutex};
