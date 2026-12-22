@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Engine ownership plan A12: see native_animation.h. Written from the engine's code read in Ghidra (no decompiler output copied).
 
+#include "render_core/cheap.h"
 #include "native/native_intrin.h"
 
 #include <array>
@@ -480,6 +481,28 @@ bool IsA(u64 object, u64 type) {
     return false;
 }
 
+/// 0x01361120: a table of 512 lists of names is emptied (its count, + 0x1018, raised by the insert at 0x01ca0d9c alone, is set to 0 at the end). 156 characters that do nothing have it
+/// done to an empty table every frame: 4 KB read and written each. Cheap bit 5: a table whose count is 0 is left as it is. Every 64th time all 512 are looked at; one that is not
+/// empty ends this for good
+u64 PS4_SYSV_ABI NameTableClear(u64 table, u64, u64, u64, u64, u64, u64, u64) {
+    namespace K = render::cheap;
+    if (!K::On(32) || K::clears_wrong.load(std::memory_order_relaxed) != 0) {
+        return 0;
+    }
+    if (R<u32>(table + 0x1018) != 0) {
+        K::clears_done.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    if (K::clears_spared.fetch_add(1, std::memory_order_relaxed) % 64 == 0) {
+        for (u32 i = 0; i < 512; ++i) {
+            if (R<u64>(table + 8ull * i) != 0) {
+                K::clears_wrong.fetch_add(1, std::memory_order_relaxed);
+                return 0;
+            }
+        }
+    }
+    return 1ull << 63;
+}
 u64 PS4_SYSV_ABI IdleCharacterTick(u64 ext, u64, u64, u64, u64, u64, u64, u64) {
     // A12c (0x0159de60, the character extension's slot + 0x58: its animation job when the extension is not active, + 0x30 == 0), under the extension's spin
     // lock + 0x94: the pose buffer + 0x4db0 freed (when it holds entries) and dropped, the child animation objects of the right class (+ 0x68 list) told
@@ -2429,6 +2452,9 @@ void PlayPropertyOurs(float step, u64 m) {
 
 u64 FindHandler(const char* name) {
     const std::string_view n{name};
+    if (std::string_view{name} == "anim_name_table_clear") {
+        return reinterpret_cast<u64>(&NameTableClear);
+    }
     if (n == "anim_active_tick") {
         return reinterpret_cast<u64>(&ActiveTick);
     }

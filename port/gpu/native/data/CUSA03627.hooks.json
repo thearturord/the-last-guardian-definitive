@@ -567,6 +567,62 @@
       "expect": "554889e541574156"
     },
     {
+      "name": "NameIntern",
+      "ghidra": "0x1e45240",
+      "mode": "call",
+      "handler": "spatial_name_intern",
+      "expect": "554889e541574156"
+    },
+    {
+      "name": "ClassForEach",
+      "ghidra": "0x1d89d30",
+      "mode": "call",
+      "handler": "spatial_class_for_each",
+      "expect": "554889e541574156"
+    },
+    {
+      "name": "ClassWalk",
+      "ghidra": "0x1d89a30",
+      "mode": "call",
+      "handler": "spatial_class_walk",
+      "expect": "554889e541574156"
+    },
+    {
+      "name": "ClassCollect",
+      "ghidra": "0x1d897c0",
+      "mode": "call",
+      "handler": "spatial_class_collect",
+      "expect": "554889e541574156"
+    },
+    {
+      "name": "NodeTransforms",
+      "ghidra": "0x1d1c3b0",
+      "mode": "call",
+      "handler": "spatial_node_transforms",
+      "expect": "554889e541574156"
+    },
+    {
+      "name": "NodeBounds",
+      "ghidra": "0x1d1c410",
+      "mode": "call",
+      "handler": "spatial_node_bounds",
+      "expect": "554889e541574156"
+    },
+    {
+      "name": "NameTableClear",
+      "ghidra": "0x1361120",
+      "mode": "call",
+      "handler": "anim_name_table_clear",
+      "expect": "554889e541574156"
+    },
+    {
+      "name": "GraphSweep",
+      "ghidra": "0x1e4b170",
+      "mode": "call",
+      "handler": "frame_graph_sweep",
+      "expect": "554889e541574156"
+    },
+    {
       "name": "SchedPoll",
       "ghidra": "0x1e4b060",
       "mode": "call",

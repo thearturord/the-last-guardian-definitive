@@ -31,6 +31,7 @@
 #include <windows.h>
 #endif
 #ifdef TLG_PORT
+#include "render_core/cheap.h"
 #include "native/render_core/empty_gpu.h"
 #include "tlg_game_sema.h"
 #include "tlg_toggles.h" // sigjmp_buf, tlg_setjmp, runtime_fault_recover
@@ -7593,7 +7594,7 @@ u64 SchedPollAll(u64 m) {
 
 u64 PS4_SYSV_ABI SchedPoll(u64 manager, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 ret, u64 caller_rsp) {
     Core::GraphCensus::OnPoll(manager, ret);
-    const bool all = manager != 0 && (Core::TestDelay::SchedAll() || Core::TestDelay::DropDepsOn());
+    const bool all = manager != 0 && (Core::TestDelay::SchedAll() || Core::TestDelay::DropDepsOn() || render::cheap::On(16));
     if (!FrameTimeline::capture_active.load(std::memory_order_relaxed) || manager == 0) {
         return all ? SchedPollAll(manager) : 0;
     }
@@ -11001,7 +11002,7 @@ u64 PS4_SYSV_ABI TagMap(u64 ctx, u64 resource, u64 subresource, u64 type, u64 a4
             ::tlg_ptrtrace_pending_caller = 0;
         }
         // R3b census: the engine's Map runs here; the pointer it hands out is the buffer's own memory (in place) or another block (the frame ring)
-        const u64 original_map = Core::GuestHooks::OriginalEntry("Map");
+        static const u64 original_map = Core::GuestHooks::OriginalEntry("Map"); // (once: the hooks do not change)
         const u64 out_map = Rd<u64>(caller_rsp, 0);
         if (original_map != 0 && out_map != 0 && (out_map & 7) == 0) {
             if (Rd<u32>(resource, 0x184) == 2) {
@@ -11037,7 +11038,7 @@ u64 PS4_SYSV_ABI TagMap(u64 ctx, u64 resource, u64 subresource, u64 type, u64 a4
     static const bool staging_log = [] { const char* e = std::getenv("TLG_STAGING_LOG"); return e != nullptr && e[0] == '1'; }();
     if (staging_log && !Core::Vkb::On() && ctx != 0 && IsHeapPointer(resource) && (resource & 7) == 0 && Rd<u32>(resource, 0x124) >= 2 && Rd<u32>(resource, 0x124) <= 4 && type == 1 &&
         Rd<u32>(resource, 0x19c) == 3) {
-        const u64 original_map = Core::GuestHooks::OriginalEntry("Map");
+        static const u64 original_map = Core::GuestHooks::OriginalEntry("Map"); // (once: the hooks do not change)
         const u64 out_map = Rd<u64>(caller_rsp, 0);
         if (original_map != 0 && out_map != 0 && (out_map & 7) == 0) {
             const u64 result = reinterpret_cast<GuestMap7>(original_map)(ctx, resource, subresource, type, a4, size, out_map);
@@ -11069,14 +11070,22 @@ u64 PS4_SYSV_ABI TagMap(u64 ctx, u64 resource, u64 subresource, u64 type, u64 a4
         TextureUsage(resource) == 3) {
         // note 42: a staging texture mapped for reading (the CPU's auto-exposure reads a 16x16 R32F luminance texture this way every frame). The engine's Map runs and hands
         // out the texture's memory and row pitch; the result of our copy into it is written there before the caller reads it
-        const u64 original_map = Core::GuestHooks::OriginalEntry("Map");
+        static const u64 original_map = Core::GuestHooks::OriginalEntry("Map"); // (once: the hooks do not change)
         const u64 out_map = Rd<u64>(caller_rsp, 0);
         if (original_map != 0 && out_map != 0 && (out_map & 7) == 0) {
             const u64 result = reinterpret_cast<GuestMap7>(original_map)(ctx, resource, subresource, type, a4, size, out_map);
             const u64 pointer = Rd<u64>(out_map, 0);
             const u32 row_pitch = Rd<u32>(out_map, 8), depth_pitch = Rd<u32>(out_map, 0xc); // the engine's mapped subresource: pointer, row pitch, depth pitch
             if (pointer != 0) {
-                (void)Core::Vkb::StagingRead(Rd<u64>(resource, 0x10), static_cast<u32>(subresource), reinterpret_cast<u8*>(pointer), row_pitch, depth_pitch);
+                Core::Vkb::StagingView view;
+                if (type == 1 && render::cheap::On(8) && Core::Vkb::StagingRead(Rd<u64>(resource, 0x10), static_cast<u32>(subresource), nullptr, 0, 0, &view)) {
+                    const u64 data = reinterpret_cast<u64>(view.data); // (read only: the caller gets our copy itself, with its pitches; the texture's own memory keeps older bytes)
+                    std::memcpy(reinterpret_cast<void*>(out_map), &data, 8);
+                    std::memcpy(reinterpret_cast<void*>(out_map + 8), &view.row_pitch, 8);
+                    render::cheap::maps_direct.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    (void)Core::Vkb::StagingRead(Rd<u64>(resource, 0x10), static_cast<u32>(subresource), reinterpret_cast<u8*>(pointer), row_pitch, depth_pitch);
+                }
             }
             return 0x8000000000000000ull | (result & 0x7fffffffffffffffull);
         }
@@ -11087,7 +11096,7 @@ u64 PS4_SYSV_ABI TagMap(u64 ctx, u64 resource, u64 subresource, u64 type, u64 a4
         // the surface info) and records a GPU copy of that block into the texture in the game's command buffer (the old engine runs it; the new engine never does). The
         // game fills small dynamic textures this way every frame (the water height maps the wetness pass reads: without them every vertex under the water's rest
         // height turned wet). The engine's function runs; the block is copied into our image when the CPU is done with it (TakePendingTextureMap).
-        const u64 original_map = Core::GuestHooks::OriginalEntry("Map");
+        static const u64 original_map = Core::GuestHooks::OriginalEntry("Map"); // (once: the hooks do not change)
         const u64 out_map = Rd<u64>(caller_rsp, 0);
         if (original_map != 0 && out_map != 0 && (out_map & 7) == 0) {
             TakePendingTextureMap(); // an earlier texture Map of this thread is complete
@@ -11104,7 +11113,7 @@ u64 PS4_SYSV_ABI TagMap(u64 ctx, u64 resource, u64 subresource, u64 type, u64 a4
     }
     if (ctx != 0 && IsHeapPointer(resource) && (resource & 7) == 0 && Rd<u32>(resource, 0x124) == 1) {
         // a Map of a buffer: the game's function runs here and its result is returned
-        const u64 original_map = Core::GuestHooks::OriginalEntry("Map");
+        static const u64 original_map = Core::GuestHooks::OriginalEntry("Map"); // (once: the hooks do not change)
         const u64 out_map = Rd<u64>(caller_rsp, 0);
         if (original_map != 0 && out_map != 0 && (out_map & 7) == 0) {
             // native-v3-writers (TLG_MAP_RING=1): the game's Map writes a buffer in place when the buffer was last used (stamp [resource + 0x2c]) three or more frames ago, else into frame ring memory with
@@ -11132,7 +11141,7 @@ u64 PS4_SYSV_ABI TagMap(u64 ctx, u64 resource, u64 subresource, u64 type, u64 a4
         Rd<u32>(resource, 0x124) != 3) {
         return 0;
     }
-    const u64 original = Core::GuestHooks::OriginalEntry("Map");
+    static const u64 original = Core::GuestHooks::OriginalEntry("Map");
     const u64 out = Rd<u64>(caller_rsp, 0);
     if (original == 0 || out == 0 || (out & 7) != 0) {
         return 0;
@@ -13116,7 +13125,7 @@ u64 PS4_SYSV_ABI TextureUpdateSubresource(u64 context, u64 resource, u64 subreso
     (void)a5;
     if (Core::Vkb::On() && IsHeapPointer(resource)) [[unlikely]] {
         // V2f: a non-constant buffer is written in its own memory; when it is ours in device memory those bytes are copied in (after the engine's copy, which runs here)
-        if (const u64 original = Core::GuestHooks::OriginalEntry("TextureUpdateSubresource"); original != 0 && Rd<u32>(resource, 0x124) == 1 && (Rd<u32>(resource, 0x188) & 0x4) == 0) {
+        if (static const u64 original = Core::GuestHooks::OriginalEntry("TextureUpdateSubresource"); original != 0 && Rd<u32>(resource, 0x124) == 1 && (Rd<u32>(resource, 0x188) & 0x4) == 0) {
             Core::Vkb::WorkCensus::Note("update_buffer", ret); // D2 census (debug)
             Core::Vkb::WorkCensus::Scope scope{"UpdateSubresource"};
             reinterpret_cast<GuestFunction6>(original)(context, resource, subresource, box, data, 0);
@@ -13133,7 +13142,7 @@ u64 PS4_SYSV_ABI TextureUpdateSubresource(u64 context, u64 resource, u64 subreso
             }
             return 1ull << 63;
         }
-        if (const u64 original = Core::GuestHooks::OriginalEntry("TextureUpdateSubresource"); original != 0 && Rd<u32>(resource, 0x124) != 1) {
+        if (static const u64 original = Core::GuestHooks::OriginalEntry("TextureUpdateSubresource"); original != 0 && Rd<u32>(resource, 0x124) != 1) {
             Core::Vkb::WorkCensus::Note("update_texture", ret, static_cast<u64>(Rd<u32>(resource, 0x180)) * Rd<u32>(resource, 0x184)); // D2 census (debug): bytes = texels of the top level
             Core::Vkb::WorkCensus::Scope scope{"UpdateSubresource"};
             reinterpret_cast<GuestFunction6>(original)(context, resource, subresource, box, data, 0);
@@ -13152,7 +13161,7 @@ u64 PS4_SYSV_ABI ComputeUpdateSubresource(u64 context, u64 resource, u64 subreso
     (void)a5, (void)ret;
     if (Core::Vkb::On() && IsHeapPointer(resource)) [[unlikely]] {
         // V2f: a non-constant buffer is written in its own memory; when it is ours in device memory those bytes are copied in (after the engine's copy, which runs here)
-        if (const u64 original = Core::GuestHooks::OriginalEntry("ComputeUpdateSubresource"); original != 0 && Rd<u32>(resource, 0x124) == 1 && (Rd<u32>(resource, 0x188) & 0x4) == 0) {
+        if (static const u64 original = Core::GuestHooks::OriginalEntry("ComputeUpdateSubresource"); original != 0 && Rd<u32>(resource, 0x124) == 1 && (Rd<u32>(resource, 0x188) & 0x4) == 0) {
             Core::Vkb::WorkCensus::Note("update_buffer", ret); // D2 census (debug)
             Core::Vkb::WorkCensus::Scope scope{"UpdateSubresource"};
             reinterpret_cast<GuestFunction6>(original)(context, resource, subresource, box, data, 0);
@@ -13169,7 +13178,7 @@ u64 PS4_SYSV_ABI ComputeUpdateSubresource(u64 context, u64 resource, u64 subreso
             }
             return 1ull << 63;
         }
-        if (const u64 original = Core::GuestHooks::OriginalEntry("ComputeUpdateSubresource"); original != 0 && Rd<u32>(resource, 0x124) != 1) {
+        if (static const u64 original = Core::GuestHooks::OriginalEntry("ComputeUpdateSubresource"); original != 0 && Rd<u32>(resource, 0x124) != 1) {
             Core::Vkb::WorkCensus::Note("update_texture", ret, static_cast<u64>(Rd<u32>(resource, 0x180)) * Rd<u32>(resource, 0x184)); // D2 census (debug): bytes = texels of the top level
             Core::Vkb::WorkCensus::Scope scope{"UpdateSubresource"};
             reinterpret_cast<GuestFunction6>(original)(context, resource, subresource, box, data, 0);

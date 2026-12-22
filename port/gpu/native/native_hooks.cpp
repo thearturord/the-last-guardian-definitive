@@ -812,6 +812,15 @@ void InstallForEboot(VAddr base, u64 image_size, bool game_only) {
                 return h.value("query_trace_only", false);
             }), hooks.end());
         }
+        // Measurements only (TLG_HOOKS_LEAVE_OUT=Name,Name): these hooks are not made. A hook costs time at every call also when its handler does nothing, so "off" by a live switch is
+        // not the same as "never there" for functions called thousands of times a frame
+        if (const char* e = std::getenv("TLG_HOOKS_LEAVE_OUT"); e != nullptr && config.contains("hooks")) {
+            auto& hooks = config.at("hooks");
+            const std::string out = "," + std::string{e} + ",";
+            hooks.erase(std::remove_if(hooks.begin(), hooks.end(), [&](const auto& h) {
+                return out.find("," + h.value("name", std::string("?")) + ",") != std::string::npos;
+            }), hooks.end());
+        }
         // Havok probe (native_physics.cpp): its timing hooks only with TLG_HAVOK_PROBE=1
         if (const char* e = std::getenv("TLG_HAVOK_PROBE"); !(e != nullptr && e[0] == '1') && config.contains("hooks")) {
             auto& hooks = config.at("hooks");

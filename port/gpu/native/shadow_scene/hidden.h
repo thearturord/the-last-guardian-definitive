@@ -48,6 +48,10 @@ public:
     void Deliver(u64 measure, std::span<const u32> samples);
     /// The caller lost track of what changed: nothing is left out until it is measured again
     void Forget() { Break(); }
+    /// Forget, and keep nothing to look at again: for one that is not used
+    void Leave() {
+        if (!sections_.empty() || n_.holds) Break(), sections_.clear(), open_ = {};
+    }
     /// The measurement was never drawn
     void Drop(u64 measure);
     struct Counts {

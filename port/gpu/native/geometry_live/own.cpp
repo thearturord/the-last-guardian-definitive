@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "native/render_core/empty_gpu.h"
+#include "native/render_core/cheap.h"
 #include "native/render_core/moved_on.h"
 #include "geometry_live/runs.h"
 #include "geometry_live/own.h"

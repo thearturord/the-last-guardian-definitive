@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Engine ownership plan A13: see native_scripts.h. Written from the engine's code read in Ghidra (no decompiler output copied).
 
+#include "render_core/cheap.h"
 #include "native/native_intrin.h"
 #include <xmmintrin.h>
 
@@ -175,6 +176,15 @@ u64 PS4_SYSV_ABI ScriptGc(u64, u64, u64, u64, u64, u64, u64, u64) {
     ScriptLock lock{R<u64>(R<u64>(Global(App)) + 0x40)};
     const s32 heap_kb = Gc(lock.State(), GcCount, 0);
     W<s32>(Global(GcHeapKb), heap_kb);
+    // Cheap bit 11: the collector goes round without end, whether there is anything to collect or not. After a whole round it rests until the heap is 4 MB larger or 5 s have passed
+    static s32 rest_until_kb = 0;
+    static std::chrono::steady_clock::time_point rested_since{};
+    if (render::cheap::On(2048) && heap_kb < rest_until_kb && std::chrono::steady_clock::now() - rested_since < std::chrono::seconds(5)) {
+        gc_last_run_ns.store(0, std::memory_order_relaxed); // (the first run after a rest has the time of one frame at 30, not of the rest)
+        gc_heap_kb.store(heap_kb, std::memory_order_relaxed);
+        render::cheap::gc_rests.fetch_add(1, std::memory_order_relaxed);
+        return 1;
+    }
     Gc(lock.State(), GcRestart, 1);
     const u64 start = Call0(ReadTsc);
     float seconds = (static_cast<float>(heap_kb) * R<float>(Global(GcBudgetPerKb))) / R<float>(Global(TscRate));
@@ -213,6 +223,10 @@ u64 PS4_SYSV_ABI ScriptGc(u64, u64, u64, u64, u64, u64, u64, u64) {
         }
     }
     Gc(lock.State(), GcStop, 1);
+    rest_until_kb = finished ? Gc(lock.State(), GcCount, 0) + 4096 : 0;
+    if (finished) {
+        rested_since = std::chrono::steady_clock::now();
+    }
     gc_runs.fetch_add(1, std::memory_order_relaxed);
     (finished ? gc_cycles : gc_timeouts).fetch_add(1, std::memory_order_relaxed);
     return 1;

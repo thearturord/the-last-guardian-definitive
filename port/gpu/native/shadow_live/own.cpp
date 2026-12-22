@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // own: see own.h. Scene thread: object heads, camera and material values of the frame -> Input. Planner thread, the scene still locked: the casters' details,
 // the persistent scene, selection, plan, commands -> Planned. Spot worker: one job. Resolver: the buffers, the still layer's state. Recording thread: the draws.
+#include "render_core/cheap.h"
 #include "native/render_core/empty_gpu.h"
 #include "shadow_live/own.h"
 #include "shadow_live/serial.h"
@@ -767,7 +768,8 @@ std::string PlanView(OwnState& s, Input& in, const PassValues& with, Planned& ou
     const bool layered = !again && (parts & PartStill) != 0, hide = !again && !layered && (parts & PartHidden) != 0;
     if (!again) {
         const bool forget = s.forget.exchange(false, std::memory_order_relaxed);
-        if (forget || !hide) s.hidden.Forget();
+        if (!hide && render::cheap::On(512)) s.hidden.Leave();
+        else if (forget || !hide) s.hidden.Forget();
         if (!layered && s.still_set != nullptr) s.still.Forget(), s.still_set = nullptr;
         if (const auto names = s.layer.TakeRejected(); !names.empty()) s.still.Reject(names);
     }

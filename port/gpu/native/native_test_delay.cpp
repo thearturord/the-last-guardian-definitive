@@ -676,7 +676,10 @@ nlohmann::json ReportJson() {
     j["light_fill"] = {{"fills", c_light_fills.load()}, {"ns", c_light_fill_ns.load()}};
     j["skip_dispatch_below"] = skip_below.load();
     j["empty_gpu"] = render::empty_gpu.load();
-    j["cheap"] = {{"bits", render::cheap::bits.load()}, {"waits", render::cheap::waits.load()}, {"naps", render::cheap::naps.load()}, {"wait_ns", render::cheap::wait_ns.load()}};
+    j["cheap"] = {{"bits", render::cheap::bits.load()}, {"waits", render::cheap::waits.load()}, {"naps", render::cheap::naps.load()}, {"wait_ns", render::cheap::wait_ns.load()}, {"pools_made", render::cheap::pools_made.load()}, {"pools_kept", render::cheap::pools_kept.load()}, {"maps_direct", render::cheap::maps_direct.load()},
+                  {"idle_signals", render::cheap::idle_signals.load()}, {"idle_quiet", render::cheap::idle_quiet.load()}, {"sweeps", render::cheap::sweeps.load()}, {"sweep_waits", render::cheap::sweep_waits.load()}, {"clears_spared", render::cheap::clears_spared.load()}, {"clears_done", render::cheap::clears_done.load()}, {"clears_wrong", render::cheap::clears_wrong.load()},
+                  {"walk_nodes", render::cheap::walk_nodes.load()}, {"walk_calls", render::cheap::walk_calls.load()}, {"bound_nodes", render::cheap::bound_nodes.load()}, {"bound_calls", render::cheap::bound_calls.load()},
+                  {"names_quick", render::cheap::names_quick.load()}, {"names_slow", render::cheap::names_slow.load()}, {"names_undone", render::cheap::names_undone.load()}, {"lists_warmed", render::cheap::lists_warmed.load()}, {"objects_warmed", render::cheap::objects_warmed.load()}, {"gc_rests", render::cheap::gc_rests.load()}, {"names_game", render::cheap::names_game.load()}};
     j["skipped_dispatches"] = c_skipped_dispatches.load();
     return j;
 }

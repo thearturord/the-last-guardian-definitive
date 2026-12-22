@@ -55,6 +55,7 @@
 #include "render_core/frame_seal.h"
 #include "native/render_core/submission.h"
 #include "native/native_gpu_costs.h"
+#include "render_core/cheap.h"
 #include "render_core/hazards.h"
 #include "render_core/release.h"
 #include "render_core/side_lane.h"
@@ -823,8 +824,8 @@ void FullBarrierLocked(vk::CommandBuffer cmd) {
     if (Core::Vkb::CoordTrace::Armed()) [[unlikely]] {
         Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Checked, Core::Vkb::CoordTrace::Current(), 7u | 7u << 8 | 1u << 25);
     }
-    t_rec->written_since.Clear();
-    t_rec->read_since.Clear();
+    t_rec->written_since.Clear(render::cheap::On(512));
+    t_rec->read_since.Clear(render::cheap::On(512));
     t_rec->quiet_chain = true; // nothing is outstanding
     t_rec->chain_records.clear();
     t_rec->chain_slots.clear();
@@ -942,13 +943,13 @@ vk::CommandBuffer Begin() {
         t_rec->draw_stamps.clear();
         t_rec->last_stamp = ~0u;
         t_rec->current_work = Work::Count;
-        t_rec->cmd_written.Clear();
+        t_rec->cmd_written.Clear(render::cheap::On(512));
         // V4d: what earlier submissions (the upload batch, the frame before) wrote is visible to this one
         if (t_rec->ticket != 0 && Core::TestDelay::SegBarrierOff()) [[unlikely]] {
             // KILL EXPERIMENT only (/test_delay?seg_barrier_off=1, never a default, results may be wrong): a pre-recorded segment starts without the full barrier;
             // only the tracking is reset (as the barrier would), so its own hazards are still covered inside it. Bounds the GPU cost of those barriers.
-            t_rec->written_since.Clear();
-            t_rec->read_since.Clear();
+            t_rec->written_since.Clear(render::cheap::On(512));
+            t_rec->read_since.Clear(render::cheap::On(512));
             t_rec->quiet_chain = true;
             t_rec->chain_records.clear();
             t_rec->chain_slots.clear();

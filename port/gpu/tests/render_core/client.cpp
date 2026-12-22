@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // A second client of render_core, made up: a geometry pass into a color and a depth image, and a compute pass that lights it into a third. It has its own record
 // type, commands and rules, and links without the shadow code (build.sh). What it proves: a new pass needs no infrastructure of its own.
+#include <random>
 #include <string>
 #include <functional>
 #include <atomic>
@@ -496,6 +497,32 @@ void Hazards() {
     o.Note(2, 0, 4, 1), o.Note(2, 0, 4, 2); o.Barrier(2, 6, 7); CHECK(o.Touching(2, 0, 1, 2) == 3); // (a draw touched it too: not served)
     for (std::uint64_t i = 0; i < 40; ++i) o.Note(3, i * 10, i * 10 + 1, 2);
     CHECK(o.Of(3)->size() <= Outstanding::MostRanges && o.Touching(3, 5, 6, 1) == 2);
+    // the flat table gives the map's answers: the same random work done to both
+    std::mt19937_64 random{20261222};
+    const auto below = [&](std::uint64_t n) { return random() % n; };
+    Outstanding map, flat;
+    std::uint64_t asked = 0, touched = 0;
+    for (int round = 0; round < 400; ++round) {
+        map.Clear(false), flat.Clear(true);
+        const std::uint64_t names = 1 + below(round % 7 == 0 ? 2000 : 60), stride = 1 + below(3) * 0xfff;
+        for (int step = 0; step < 1500; ++step) {
+            const std::uint64_t name = (1 + below(names)) * stride, b = below(4000), e = below(8) == 0 ? ~0ull : b + 1 + below(500);
+            const auto kind = static_cast<Outstanding::Kinds>(1u << below(3));
+            if (const auto what = below(40); what < 24) {
+                map.Note(name, b, e, kind), flat.Note(name, b, e, kind);
+            } else if (what < 39) {
+                const auto want = map.Touching(name, b, e, kind);
+                CHECK(flat.Touching(name, b, e, kind) == want);
+                const auto *x = map.Of(name), *y = flat.Of(name);
+                CHECK((x == nullptr) == (y == nullptr) && (x == nullptr || x->size() == y->size()));
+                ++asked, touched += want != 0;
+            } else {
+                const auto from = static_cast<Outstanding::Kinds>(1 + below(7)), to = static_cast<Outstanding::Kinds>(below(2) ? 7 : 6);
+                map.Barrier(from, to, 7), flat.Barrier(from, to, 7);
+            }
+        }
+    }
+    CHECK(asked > 100000 && touched > 10000);
 }
 void Lane() {
     { // the gate: nothing of the program before a self-test that ran and passed, nothing after a fault

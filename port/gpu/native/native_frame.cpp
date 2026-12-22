@@ -8,6 +8,7 @@
 #ifdef __linux__
 #include <sys/prctl.h>
 #endif
+#include "render_core/cheap.h"
 #include "render_core/empty_gpu.h"
 #include "native/native_query_trace.h"
 #include <unordered_map>
@@ -482,6 +483,17 @@ u64 PS4_SYSV_ABI WorkerMain(u64 start, u64, u64, u64, u64, u64, u64, u64) {
             }
         }
     };
+    // The main thread sleeps on system + 0x1b0 while a worker is awake (+ 0x110) and no task is ready. The game wakes it each time a worker goes idle. Cheap bit 4: only the last
+    // one awake does; what the main thread waits for, a task's pending count at 1 or 0, changes on a worker in JobRun alone, which tells it (a lost wake-up cannot last: with
+    // nobody awake it does not sleep)
+    const auto idle_told = [&](bool last) {
+        if (last || !render::cheap::On(16)) {
+            CallG(SignalSema, R<u64>(system + 0x1b0), u64{1});
+            render::cheap::idle_signals.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            render::cheap::idle_quiet.fetch_add(1, std::memory_order_relaxed);
+        }
+    };
     t_jt_worker = true;
     u64 jt_mark = 0;
     for (;;) {
@@ -595,8 +607,7 @@ u64 PS4_SYSV_ABI WorkerMain(u64 start, u64, u64, u64, u64, u64, u64, u64) {
         } else if (take_blocked) { // nothing to do: asleep until work is posted
             finish_retries();
             leave_watch();
-            awake.fetch_sub(1);
-            CallG(SignalSema, R<u64>(system + 0x1b0), u64{1});
+            idle_told(awake.fetch_sub(1) == 1);
             const u64 s0 = jt ? JtNow() : 0;
             CallG(WaitSema, R<u64>(system + 0x1a8), u64{1}, u64{0});
             if (jt) {
@@ -630,8 +641,7 @@ u64 PS4_SYSV_ABI WorkerMain(u64 start, u64, u64, u64, u64, u64, u64, u64) {
             } else if (g_blocked_sleepers.fetch_add(1, std::memory_order_seq_cst), !g_blocked_watch.load(std::memory_order_seq_cst)) {
                 g_blocked_sleepers.fetch_sub(1, std::memory_order_seq_cst); // the watcher left meanwhile: try again (never asleep with nobody watching)
             } else { // another worker watches: asleep as an idle worker until work is posted or the watcher wakes us (registered above, before the check)
-                awake.fetch_sub(1);
-                CallG(SignalSema, R<u64>(system + 0x1b0), u64{1});
+                idle_told(awake.fetch_sub(1) == 1);
                 const u64 s0 = jt ? JtNow() : 0;
                 CallG(WaitSema, R<u64>(system + 0x1a8), u64{1}, u64{0});
                 if (jt) {
@@ -658,6 +668,44 @@ u64 PS4_SYSV_ABI WorkerMain(u64 start, u64, u64, u64, u64, u64, u64, u64) {
     return 1ull << 63; // the thread entry returns 0: the thread ends as after the engine's scePthreadExit(0)
 }
 
+namespace { void DropRef(u64 tcb, u64 object); }
+/// 0x01e4b170 (the job system's virtual + 0x80; cheap bit 4): the done list (+ 0x78, tail + 0x80, next + 0x90) loses every task whose jobs all finished. The game's own then sleeps
+/// once on + 0x1b0 even with the list empty, for a signal that need not come soon when workers do not signal for going idle: ours sleeps only while a task is left.
+u64 PS4_SYSV_ABI GraphSweep(u64 manager, u64, u64, u64, u64, u64, u64, u64) {
+    if (!render::cheap::On(16)) {
+        return 0;
+    }
+    const u64 tcb = GuestTcb();
+    u64 before = 0;
+    for (u64 node = R<u64>(manager + 0x78); node != 0;) {
+        const u64 next = R<u64>(node + 0x90);
+        if (R<u32>(node + 8) != 0xdeadc0deu) { // (the game holds and drops a reference here: the last one frees the task)
+            std::atomic_ref<u32>(*reinterpret_cast<u32*>(node + 8)).fetch_add(1);
+            DropRef(tcb, node);
+        }
+        const s32 pending = std::atomic_ref<s32>(*reinterpret_cast<s32*>(node + 0x78)).load(std::memory_order_acquire);
+        if (R<u32>(node + 0x80) == 3 ? pending == 1 : pending == 0) {
+            W<u64>(before != 0 ? before + 0x90 : manager + 0x78, next);
+            if (R<u64>(manager + 0x80) == node) {
+                W<u64>(manager + 0x80, before);
+            }
+            W<u64>(node + 0x90, 0);
+        } else {
+            before = node;
+        }
+        node = next;
+    }
+    render::cheap::sweeps.fetch_add(1, std::memory_order_relaxed);
+    if (R<u64>(manager + 0x78) != 0) {
+        if (std::atomic_ref<s32>(*reinterpret_cast<s32*>(manager + 0x110)).load(std::memory_order_acquire) != 0) {
+            render::cheap::sweep_waits.fetch_add(1, std::memory_order_relaxed);
+            CallG(WaitSema, R<u64>(manager + 0x1b0), u64{1}, u64{0});
+        } else {
+            CallG(0x024bdb48); // (the yield)
+        }
+    }
+    return 1ull << 63;
+}
 namespace {
 /// A16c's loop body (shared by the mid hook in the engine's app run and our own app run, A16 rest): returns when the app quits.
 void LoopBody(u64 app, u64 tcb) {
@@ -1026,7 +1074,7 @@ u64 PS4_SYSV_ABI JobRun(u64 system, u64 job, u64, u64, u64, u64, u64, u64) {
     if (owner != 0) {
         CallG(NodeSignal, owner + 0x58);
         Core::GraphCensus::OnJobEnd(owner);
-        result = R<s32>(owner + 0x78) > 0 ? 0 : 1;
+        result = R<s32>(owner + 0x78) > (render::cheap::On(16) ? 1 : 0) ? 0 : 1; // (1: a task that still runs its own body (state 3) counts as finished for those behind it)
     }
     job_runs.fetch_add(1, std::memory_order_relaxed);
     return (1ull << 63) | result;
@@ -1638,6 +1686,9 @@ u64 FindHandler(const char* name) {
     }
     if (n == "frame_job_run") {
         return reinterpret_cast<u64>(&JobRun);
+    }
+    if (n == "frame_graph_sweep") {
+        return reinterpret_cast<u64>(&GraphSweep);
     }
     if (n == "frame_graph_run") {
         return reinterpret_cast<u64>(&TaskGraphRun);

@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // cheap: the same work for less CPU. /test_delay?cheap=bits (live; TLG_CHEAP at start; 0 = off).
 // Bit 0: a task that waits for another thread's state word naps between two looks (the game burns a core there). Bit 1: bytes in memory shared with the GPU are read a cache
-// line at a time (uncached for the CPU: four bytes cost a trip to memory each). Neither changes a result.
+// line at a time (uncached for the CPU: four bytes cost a trip to memory each). Bit 2 (4): the descriptor pools of the sorted forward lists are used again, not made and
+// destroyed twice a frame. Bit 3 (8): a texture the game maps for reading is our mapped copy itself, not a second copy of it. Bit 4 (16): the main thread is woken when a task
+// may be finished, not each time a worker goes idle, and moves every ready task at once. Bit 5 (32): an empty table of names is not swept again. Bit 6 (64): the two walks over the
+// world's node tree fetch the next nodes ahead and do not call the game for a node that did not change. Bit 7 (128): a name asked for before is found
+// again without its chain. Bit 8 (256): the objects of a class are fetched ahead before the game goes over them. Bit 9 (512): what the
+// recorded commands touched is kept in a flat table, the leading draws name each resource once, the shadow planner does not walk a list it no longer uses. Bit 10 (1024):
+// a buffer is looked for by its address in a flat list of addresses. Bit 11 (2048): after a whole round the scripts' garbage collector rests until there is 4 MB more. Bit 12 (4096): the
+// next game objects are fetched ahead. None of them changes a result.
 #pragma once
 #include <atomic>
 #include <chrono>
@@ -16,6 +23,10 @@
 namespace render::cheap {
 inline std::atomic<std::uint32_t> bits{[] { const char* e = std::getenv("TLG_CHEAP"); return e != nullptr ? static_cast<std::uint32_t>(std::strtoul(e, nullptr, 10)) : 0u; }()};
 inline std::atomic<std::uint64_t> waits{0}, naps{0}, wait_ns{0};
+inline std::atomic<std::uint64_t> pools_made{0}, pools_kept{0}, maps_direct{0}, idle_signals{0}, idle_quiet{0}, sweeps{0}, sweep_waits{0}, clears_spared{0}, clears_done{0}, clears_wrong{0};
+inline std::atomic<std::uint64_t> walk_nodes{0}, walk_calls{0}, bound_nodes{0}, bound_calls{0};
+inline std::atomic<std::uint64_t> names_quick{0}, names_slow{0}, names_undone{0}, lists_warmed{0}, objects_warmed{0};
+inline std::atomic<std::uint64_t> gc_rests{0}, names_game{0};
 [[nodiscard]] inline bool On(std::uint32_t bit) { return (bits.load(std::memory_order_relaxed) & bit) != 0; }
 
 /// Until `ready()`: some 10 us of looks, then a nap of 20 us between two

@@ -6,6 +6,7 @@
 #include "wetness/group_guard.h"
 #include "wetness/elapse.h"
 #include "native/frame_passes/igpu.h"
+#include "render_core/cheap.h"
 #include "native/frame_passes/feather.h"
 #include "binding_trial.h"
 #include "native/post_live/own.h"
@@ -1644,7 +1645,14 @@ bool Submit(const Decoded& d, Variant& v) {
                 if(b.buffer && b.range>offset && !(offset%4))sizes[i]=b.range-offset;
                 if(v.info->buffers[i].is_written)mask|=1u<<i;
             }
-            particle_cmd=frame_passes::Particles(v.info->pgm_hash,{sizes.data(),n},{published_cb,496},mask);
+            // (cheap bit 1: the block lies in memory shared with the GPU, a plain copy reads it a few bytes at a time; read once by lines, then planned from our copy)
+            alignas(16) std::array<u8,496> block;
+            const u8* constants=published_cb;
+            if(render::cheap::On(2) && reinterpret_cast<std::uintptr_t>(published_cb)%4==0) {
+                render::cheap::ReadShared(block.data(),published_cb,block.size());
+                constants=block.data();
+            }
+            particle_cmd=frame_passes::Particles(v.info->pgm_hash,{sizes.data(),n},{constants,496},mask);
             if(particle_cmd && Core::SceneCapture::EffectsOn()) {
                 particle_source=buffer_infos[0];
                 particle_source.offset+=push.buf_offsets[0];

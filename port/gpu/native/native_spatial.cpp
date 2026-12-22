@@ -6,6 +6,7 @@
 #include <xmmintrin.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cmath>
@@ -18,7 +19,9 @@
 
 #include "native/native_c_path.h"
 #include "native/native_guest.h"
+#include "native/native_hooks.h"
 #include "native/native_spatial.h"
+#include "native/render_core/cheap.h"
 
 namespace Core::NativeSpatial {
 using namespace Core::NativeGuest;
@@ -64,6 +67,286 @@ u32 Intern(u64 text, u32 length) {
 }
 
 } // namespace
+
+// The world's node tree is walked twice a frame, every node each time: 0x01d1c3b0 (transforms: the node's virtual + 0x38, then its children) and 0x01d1c410 (bounds, the matrices of
+// the last frame, the number of nodes below). A node: flags + 0x20 (1 its matrix is old, 2 and 4 its bounds are) and + 0x24, lock + 0x2c, parent + 0x38, children + 0x40, their
+// number + 0x48. Most nodes have nothing to do and most of the time is waiting for memory, one node after the other. Cheap bit 6: the same walks, the same order, the nodes ahead
+// fetched early, the game called only for a node with something to do
+namespace {
+/// The order the nodes of a tree were visited in last time: only to fetch what comes next. Most nodes have one child or none, so the tree itself does not say it early enough. An old
+/// address does no harm: fetching ahead never faults and nothing is read through it
+struct WalkOrder {
+    std::atomic<bool> taken{};
+    u64 root{};
+    std::vector<std::array<u64, 2>> steps; // node, list of its children
+};
+std::array<WalkOrder, 2048> walk_orders;
+struct WalkCount {
+    explicit WalkCount(u64 root, u32 kind) : order(walk_orders[((root >> 4) * 0x9e3779b97f4a7c15ull >> 54) * 2 + kind]) {
+        mine = !order.taken.exchange(true, std::memory_order_acquire);
+        if (mine && order.root != root) {
+            order.root = root, order.steps.clear();
+        }
+    }
+    ~WalkCount() {
+        if (mine) {
+            order.steps.resize(nodes);
+            order.taken.store(false, std::memory_order_release);
+        }
+    }
+    WalkCount(const WalkCount&) = delete;
+    template <u32... Lines>
+    void Step(u64 node) {
+        if (mine) {
+            const auto fetch = [](u64 p) { _mm_prefetch(reinterpret_cast<const char*>(p), _MM_HINT_T0); };
+            if (nodes + 8 < order.steps.size()) {
+                const auto& far = order.steps[nodes + 8];
+                (fetch(far[0] + Lines), ...);
+                fetch(far[1]);
+            }
+            const std::array<u64, 2> now{node, R<u64>(node + 0x40)};
+            if (nodes >= order.steps.size()) {
+                order.steps.push_back(now);
+            } else if (order.steps[nodes] != now) {
+                order.steps[nodes] = now;
+            }
+        }
+        ++nodes;
+    }
+    WalkOrder& order;
+    bool mine{};
+    u64 nodes{}, calls{};
+};
+u32 Transforms(u64 node, WalkCount& w) {
+    w.Step<0, 0x40>(node);
+    u32 changed = 0;
+    const u64 update = R<u64>(R<u64>(node) + 0x38);
+    static const u64 plain = Global(0x01d1a360), bone = Global(0x01e23df0);
+    // Both take the node's lock, look at the flag and leave when it is clear. Who changes the node takes the lock before clearing the flag: flag clear, then lock free = done
+    const bool clean = (update == plain || update == bone) && (std::atomic_ref<u32>(*reinterpret_cast<u32*>(node + 0x20)).load(std::memory_order_acquire) & 1) == 0 &&
+                       std::atomic_ref<u32>(*reinterpret_cast<u32*>(node + 0x2c)).load(std::memory_order_acquire) == 0;
+    if (!clean) {
+        ++w.calls;
+        changed = static_cast<u32>(reinterpret_cast<u64(PS4_SYSV_ABI*)(u64)>(update)(node));
+    }
+    const u32 n = R<u32>(node + 0x48);
+    if (n == 0) {
+        return changed;
+    }
+    const u64 list = R<u64>(node + 0x40); // (the game too takes list and number once, after the node's own update)
+    for (u32 i = 0; i < n; ++i) {
+        changed += Transforms(R<u64>(list + 8ull * i), w);
+    }
+    return changed;
+}
+/// 64 bytes, written only when they differ (most do not, and a written line has to go back to memory)
+void Copy64(u64 to, u64 from) {
+    __m128i v[4], same = _mm_setzero_si128();
+    for (u32 i = 0; i < 4; ++i) {
+        v[i] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(from + 16ull * i));
+        same = _mm_or_si128(same, _mm_xor_si128(v[i], _mm_loadu_si128(reinterpret_cast<const __m128i*>(to + 16ull * i))));
+    }
+    if (_mm_movemask_epi8(_mm_cmpeq_epi8(same, _mm_setzero_si128())) != 0xffff) {
+        for (u32 i = 0; i < 4; ++i) {
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(to + 16ull * i), v[i]);
+        }
+    }
+}
+u32 Bounds(u64 node, u64 original, u32 frame, WalkCount& w) {
+    w.Step<0, 0x40, 0x80, 0x190, 0x1d0, 0x210>(node);
+    const u32 n = R<u32>(node + 0x48), kind = R<u32>(node + 0x24);
+    const auto game = reinterpret_cast<u64(PS4_SYSV_ABI*)(u64, u64)>(original);
+    if ((n == 0 && (kind & 0x40) != 0) || ((kind & 0x80) != 0 && (kind & 0x2000) == 0)) {
+        ++w.calls;
+        return static_cast<u32>(game(node, 0)); // (a node that is to go)
+    }
+    if ((kind & 8) != 0) {
+        Copy64(node + 0x1d0, node + 0x70);
+    } else if (R<u32>(node + 0x224) != frame) {
+        Copy64(node + 0x1d0, node + 0x190);
+        W<u32>(node + 0x224, frame);
+    }
+    Copy64(node + 0x190, node + 0x70);
+    const auto shown = [&](u32 v) {
+        if (R<u32>(node + 0x21c) != v) {
+            W<u32>(node + 0x21c, v);
+        }
+    };
+    if ((kind & 0x600) != 0) {
+        shown(~(kind >> 9) & 1);
+    } else if (const u64 parent = R<u64>(node + 0x38); parent != 0) {
+        const u32 region = R<u32>(parent + 0x220);
+        shown(region == 0xffffffffu ? R<u32>(parent + 0x21c) : R<u32>(node + 0x218) == region ? 1 : 0);
+    }
+    u32 below = 1;
+    if (n != 0) {
+        for (u32 i = 0; i < n; ++i) { // (the list is looked up again for each child, as the game does: a child may leave it)
+            const u64 list = R<u64>(node + 0x40);
+            if (const u64 child = R<u64>(list + 8ull * i); child != 0) {
+                below += Bounds(child, original, frame, w);
+            }
+        }
+    }
+    if (R<u64>(node + 0x230) != 0 || (R<u32>(node + 0x20) & 6) != 0) {
+        // Its bounds are old: the game's code for this node alone (1). What it does again before that gives the same as above
+        ++w.calls;
+        bool whole = true;
+        const u64 list = R<u64>(node + 0x40);
+        for (u32 i = 0; i < R<u32>(node + 0x48) && whole; ++i) {
+            whole = R<u64>(list + 8ull * i) != 0; // (alone, it does not expect an empty place)
+        }
+        game(node, whole ? 1 : 0);
+    }
+    if (R<u32>(node + 0x28) != below) {
+        W<u32>(node + 0x28, below);
+    }
+    return below;
+}
+} // namespace
+
+u64 PS4_SYSV_ABI NodeTransforms(u64 node, u64, u64, u64, u64, u64, u64, u64) {
+    if (!render::cheap::On(64) || node == 0) {
+        return 0;
+    }
+    WalkCount w{node, 0};
+    const u32 changed = Transforms(node, w);
+    render::cheap::walk_nodes.fetch_add(w.nodes, std::memory_order_relaxed), render::cheap::walk_calls.fetch_add(w.calls, std::memory_order_relaxed);
+    return 1ull << 63 | changed;
+}
+u64 PS4_SYSV_ABI NodeBounds(u64 node, u64 alone, u64, u64, u64, u64, u64, u64) {
+    static const u64 original = GuestHooks::OriginalEntry("NodeBounds");
+    thread_local bool inside = false; // (the game's own code for one node may come back here for its children)
+    if (!render::cheap::On(64) || node == 0 || static_cast<u32>(alone) != 0 || original == 0 || inside) {
+        return 0;
+    }
+    inside = true;
+    WalkCount w{node, 1};
+    const u32 below = Bounds(node, original, R<u32>(R<u64>(Global(App)) + 0x1a8), w);
+    inside = false;
+    render::cheap::bound_nodes.fetch_add(w.nodes, std::memory_order_relaxed), render::cheap::bound_calls.fetch_add(w.calls, std::memory_order_relaxed);
+    return 1ull << 63 | below;
+}
+
+// 0x01e45240 (text, hash, length, keep the text): the id of a name with one more reference; 65,536 chains of entries of 0x20 bytes at 0x02716230 (text, hash + 8, next + 0xc, references
+// + 0x10, length + 0x14, holds + 0x16), each chain under a bit lock in its head. Scripts ask for the same few names thousands of times a frame and every step of a chain is a wait for
+// memory. Cheap bit 7: the last answer for a hash is looked at first. The reference is taken before the text is compared and only from an entry that has one, so it cannot go away
+namespace {
+std::array<std::atomic<u64>, 8192> known_names{}; // hash in the upper half, id in the lower
+u64 QuickName(const char* text, u32 hash, u32 length, u64 known) {
+    const u32 id = static_cast<u32>(known);
+    if (id == 0 || static_cast<u32>(known >> 32) != hash) {
+        return 0;
+    }
+    const u64 entry = Global(0x02716230) + 0x20ull * id;
+    if (R<u32>(entry + 8) != hash) {
+        return 0;
+    }
+    std::atomic_ref<s32> refs(*reinterpret_cast<s32*>(entry + 0x10));
+    s32 have = refs.load(std::memory_order_relaxed);
+    do {
+        if (have <= 0) {
+            return 0; // (on its way out: the game's code knows how to bring it back)
+        }
+    } while (!refs.compare_exchange_weak(have, have + 1, std::memory_order_acq_rel, std::memory_order_relaxed));
+    if (R<u32>(entry + 8) == hash && R<u16>(entry + 0x14) == length && std::memcmp(reinterpret_cast<const void*>(R<u64>(entry)), text, length) == 0) {
+        return id;
+    }
+    render::cheap::names_undone.fetch_add(1, std::memory_order_relaxed);
+    if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        CallA(0x01e45a60, u64{id});
+    }
+    return 0;
+}
+/// The objects of a class (0x01d89d30, 0x01d89a30, 0x01d897c0: chains from + 0x60, their number + 0x68, objects + 0x88, a lock its owner may take again + 0x90, owner + 0x98, depth
+/// + 0xa0) are looked at through four pointers each, one after the other. Cheap bit 8: under the same lock the same four are fetched for 32 chains at a time first
+struct RegistryLock {
+    u64 at;
+    explicit RegistryLock(u64 registry) : at(registry) {
+        const u64 self = CallA(PthreadSelf);
+        if (R<u64>(at + 0x98) != self) {
+            CallA(MutexLock, at + 0x90);
+            W<u64>(at + 0x98, self);
+        }
+        W<s32>(at + 0xa0, R<s32>(at + 0xa0) + 1);
+    }
+    ~RegistryLock() {
+        const s32 depth = R<s32>(at + 0xa0) - 1;
+        W<s32>(at + 0xa0, depth);
+        if (depth == 0) {
+            W<u64>(at + 0x98, 0);
+            CallA(0x024bdbb8, at + 0x90);
+        }
+    }
+};
+void WarmRegistry(u64 registry) {
+    const u64 chains = R<u64>(registry + 0x60), names = Global(0x02716230);
+    const u32 count = R<u32>(registry + 0x68);
+    const auto fetch = [](u64 p) { _mm_prefetch(reinterpret_cast<const char*>(p), _MM_HINT_T0); };
+    std::array<u64, 32> at;
+    u64 seen = 0;
+    for (u32 first = 0; first < count;) {
+        u32 n = 0;
+        for (; first < count && n < at.size(); ++first) {
+            if (const u64 link = R<u64>(chains + 8ull * first); link != 0) {
+                at[n++] = link, fetch(link);
+            }
+        }
+        for (u32 i = 0; i < n; ++i) {
+            at[i] = R<u64>(at[i] + 8), fetch(at[i]);
+        }
+        for (u32 i = 0; i < n; ++i) {
+            at[i] = names + 0x20ull * R<u32>(at[i] + 0xc), fetch(at[i]);
+        }
+        for (u32 i = 0; i < n; ++i) {
+            if (const u64 live = R<u64>(at[i] + 0x18); live != 0) {
+                fetch(live);
+            }
+        }
+        seen += n;
+    }
+    render::cheap::lists_warmed.fetch_add(1, std::memory_order_relaxed), render::cheap::objects_warmed.fetch_add(seen, std::memory_order_relaxed);
+}
+u64 Warmed(u64 original, u64 registry, u64 a, u64 b, u64 c, u64 d, u64 e) {
+    if (!render::cheap::On(256) || original == 0 || registry == 0 || R<u32>(registry + 0x88) < 16) {
+        return 0;
+    }
+    const RegistryLock lock{registry};
+    WarmRegistry(registry);
+    return 1ull << 63 | reinterpret_cast<u64(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u64)>(original)(registry, a, b, c, d, e);
+}
+} // namespace
+
+u64 PS4_SYSV_ABI NameIntern(u64 text, u64 hash, u64 length, u64 keep, u64, u64, u64, u64) {
+    static const u64 original = GuestHooks::OriginalEntry("NameIntern");
+    const u32 h = static_cast<u32>(hash);
+    if (!render::cheap::On(128) || original == 0 || text == 0 || R<u8>(text) == 0) {
+        render::cheap::names_game.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    auto& place = known_names[(h ^ h >> 13) & 8191];
+    if (const u64 id = QuickName(reinterpret_cast<const char*>(text), h, static_cast<u32>(length), place.load(std::memory_order_relaxed)); id != 0) {
+        render::cheap::names_quick.fetch_add(1, std::memory_order_relaxed);
+        return 1ull << 63 | id;
+    }
+    const u64 id = reinterpret_cast<u64(PS4_SYSV_ABI*)(u64, u64, u64, u64)>(original)(text, hash, length, keep) & 0xffffffffu;
+    render::cheap::names_slow.fetch_add(1, std::memory_order_relaxed);
+    if (id != 0) {
+        place.store(u64{h} << 32 | id, std::memory_order_relaxed);
+    }
+    return 1ull << 63 | id;
+}
+u64 PS4_SYSV_ABI ClassForEach(u64 r, u64 a, u64 b, u64 c, u64 d, u64 e, u64, u64) {
+    static const u64 original = GuestHooks::OriginalEntry("ClassForEach");
+    return Warmed(original, r, a, b, c, d, e);
+}
+u64 PS4_SYSV_ABI ClassWalk(u64 r, u64 a, u64 b, u64 c, u64 d, u64 e, u64, u64) {
+    static const u64 original = GuestHooks::OriginalEntry("ClassWalk");
+    return Warmed(original, r, a, b, c, d, e);
+}
+u64 PS4_SYSV_ABI ClassCollect(u64 r, u64 a, u64 b, u64 c, u64 d, u64 e, u64, u64) {
+    static const u64 original = GuestHooks::OriginalEntry("ClassCollect");
+    return Warmed(original, r, a, b, c, d, e);
+}
 
 u64 PS4_SYSV_ABI PointTrackerTick(u64, u64, u64, u64, u64, u64, u64, u64) {
     if (Off("points")) {
@@ -1276,6 +1559,24 @@ u64 PS4_SYSV_ABI MeshBeforeTick(u64, u64, u64, u64, u64, u64, u64, u64) {
 
 u64 FindHandler(const char* name) {
     const std::string_view n{name};
+    if (n == "spatial_name_intern") {
+        return reinterpret_cast<u64>(&NameIntern);
+    }
+    if (n == "spatial_class_for_each") {
+        return reinterpret_cast<u64>(&ClassForEach);
+    }
+    if (n == "spatial_class_walk") {
+        return reinterpret_cast<u64>(&ClassWalk);
+    }
+    if (n == "spatial_class_collect") {
+        return reinterpret_cast<u64>(&ClassCollect);
+    }
+    if (n == "spatial_node_transforms") {
+        return reinterpret_cast<u64>(&NodeTransforms);
+    }
+    if (n == "spatial_node_bounds") {
+        return reinterpret_cast<u64>(&NodeBounds);
+    }
     if (n == "spatial_point_tracker") {
         return reinterpret_cast<u64>(&PointTrackerTick);
     }

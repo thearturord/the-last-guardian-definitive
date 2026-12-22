@@ -3,6 +3,8 @@
 // decompile read side by side; no decompiler output copied). Off with TLG_LEGACY_ENGINE_WORLD=1, per part with TLG_WORLD_OFF=gom,region,
 // step,events.
 
+#include <immintrin.h>
+#include "render_core/cheap.h"
 #include "native/native_intrin.h"
 
 #include <algorithm>
@@ -89,7 +91,24 @@ u64 PS4_SYSV_ABI GameObjectManagerTick(u64, u64, u64, u64, u64, u64, u64, u64) {
             next = next_bucket();
         }
         const u64 objects = R<u64>(node + 8);
+        const auto fetch = [](u64 p) { _mm_prefetch(reinterpret_cast<const char*>(p), _MM_HINT_T0); };
+        const bool ahead = render::cheap::On(4096);
+        if (ahead) {
+            for (s32 i = R<s32>(objects + 8) - 1, n = 0; i >= 0 && n < 5; --i, ++n) {
+                const u64 o = R<u64>(R<u64>(objects) + 8ull * static_cast<u32>(i));
+                fetch(o), fetch(o + 0x40);
+            }
+        }
         for (s32 i = R<s32>(objects + 8) - 1; i >= 0; --i) {
+            if (ahead && i >= 2) {
+                if (i >= 5) {
+                    const u64 far = R<u64>(R<u64>(objects) + 8ull * static_cast<u32>(i - 5));
+                    fetch(far), fetch(far + 0x40);
+                }
+                if (const u64 near = R<u64>(R<u64>(R<u64>(objects) + 8ull * static_cast<u32>(i - 2)) + 0x28); near != 0) {
+                    fetch(near + 0x120), fetch(near + 0x148);
+                }
+            }
             const u64 o = R<u64>(R<u64>(objects) + 8ull * static_cast<u32>(i));
             gom_objects.fetch_add(1, std::memory_order_relaxed);
             if (R<u32>(o + 8) == 1 && (R<u8>(o + 0x16) & 2) != 0) {

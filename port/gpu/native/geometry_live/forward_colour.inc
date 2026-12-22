@@ -89,6 +89,26 @@ struct SortedProof {
 };
 thread_local std::shared_ptr<SortedProof> sortedProof;
 thread_local Clock::time_point colourStart;
+/// The descriptor pools of finished jobs, to be used again (cheap bit 2): making one takes memory from the kernel, a job dies only when the GPU is through with it
+struct PoolShelf {
+    std::mutex m;
+    std::vector<std::pair<u32,vk::DescriptorPool>> free;
+    vk::DescriptorPool Take(u32 count) {
+        const std::scoped_lock lock{m};
+        const auto it=std::find_if(free.begin(),free.end(),[&](const auto& p){return p.first==count;});
+        if(it==free.end()) return {};
+        const auto pool=it->second;
+        free.erase(it);
+        return pool;
+    }
+    bool Keep(u32 count,vk::DescriptorPool pool,vk::Device dev) {
+        const std::scoped_lock lock{m};
+        if(free.size()>=8 || dev.resetDescriptorPool(pool)!=vk::Result::eSuccess) return false;
+        free.emplace_back(count,pool);
+        return true;
+    }
+};
+PoolShelf& Pools() { static auto* s=new PoolShelf; return *s; }
 struct ColourJob {
     std::shared_ptr<SortedProof> evidence;
     bool own{},leading{};
@@ -107,10 +127,11 @@ struct ColourJob {
     std::shared_ptr<const void> pins;
     HostBuffer read,blocks;
     vk::DescriptorPool pool;
+    u32 poolCount{};
     std::atomic<u64> done{};
     ~ColourJob() {
         auto& d=Vkb::Device::Instance();
-        if(pool) d.GetDevice().destroyDescriptorPool(pool);
+        if(pool && !(render::cheap::On(4) && Pools().Keep(poolCount,pool,d.GetDevice()))) d.GetDevice().destroyDescriptorPool(pool);
         for(u32 i=0;i<7;++i) {
             // Real targets are borrowed. Only views of our private copies
             // belong to this job, including partially prepared jobs.
@@ -128,9 +149,15 @@ struct ColourJob {
         using T=vk::DescriptorType;
         const std::array sizes{vk::DescriptorPoolSize{T::eStorageBuffer,count*64},
             vk::DescriptorPoolSize{T::eSampledImage,count*64},vk::DescriptorPoolSize{T::eSampler,count*32}};
-        auto made=d.GetDevice().createDescriptorPool({.maxSets=count,.poolSizeCount=3,.pPoolSizes=sizes.data()});
-        if(made.result!=vk::Result::eSuccess) return false;
-        pool=made.value;
+        poolCount=count;
+        if(render::cheap::On(4)) pool=Pools().Take(count);
+        if(pool) ++render::cheap::pools_kept;
+        else {
+            auto made=d.GetDevice().createDescriptorPool({.maxSets=count,.poolSizeCount=3,.pPoolSizes=sizes.data()});
+            if(made.result!=vk::Result::eSuccess) return false;
+            pool=made.value;
+            ++render::cheap::pools_made;
+        }
         if (own) return true;
         using U=vk::ImageUsageFlagBits;
         for(u32 i=0;i<7;++i) {
@@ -602,6 +629,11 @@ static bool LeadingDraw(u64 ctx,u64 count,u64 first,u64 base,u64 ret) {
     Defer([j,i](vk::CommandBuffer cb) {
         VStream::KeepForCommand(j);
         VStream::BreakPass(cb);
+        if(i==0 && render::cheap::On(512)) { // (every draw brought its own: the same image 15 times over)
+            const auto key=[](const VStream::Use& u) { return std::tuple(u.handle,u.begin,u.end,u.write,u.image); };
+            std::sort(j->uses.begin(),j->uses.end(),[&](const auto& a,const auto& b){return key(a)<key(b);});
+            j->uses.erase(std::unique(j->uses.begin(),j->uses.end(),[&](const auto& a,const auto& b){return key(a)==key(b);}),j->uses.end());
+        }
         VStream::Hazard(cb,j->uses,VStream::Agent::Graphics);
         if(!j->own) Everything(cb);
         j->Draw(cb,i);
