@@ -29,12 +29,9 @@ using namespace lighting;
 namespace {
 constexpr auto At=[](auto role){return static_cast<std::size_t>(role);};
 constexpr u32 ids[]={0xc7bc26c4,0xf3d1253d,0x775d0654};
-constexpr u32 Width=320, Height=180, Pixels=Width*Height;
-constexpr u64 Size=Pixels*4;
 constexpr auto Format=vk::Format::eB10G11R11UfloatPack32;
 const vk::ImageSubresourceRange range{vk::ImageAspectFlagBits::eColor,0,1,0,1};
 const vk::ImageSubresourceLayers layer{vk::ImageAspectFlagBits::eColor,0,0,1};
-const vk::Extent3D extent{Width,Height,1};
 struct Programs {
     std::mutex lock;
     std::shared_ptr<Encoder> encoder;
@@ -160,6 +157,9 @@ public:
     vk::ImageView view{};
     VmaAllocation allocation{};
     gpu::HostBuffer read;
+    vk::Extent3D extent{};
+    u32 Pixels{};
+    u64 Size{}; ///< bytes of one picture
     u64 serial{},release{};
     bool spoil{},tile{};
     std::shared_ptr<Route> route;
@@ -367,7 +367,9 @@ void Start(u64 rd,u64 camera,u64 targets) {
         facts.lights=exit->last.has_value();
         if (exit->secondary!=bool(facts.second_list)) return Refuse("changed secondary list");
     }
-    if (facts.width!=Width || facts.height!=Height) return Refuse("outside cave dimensions");
+    if (!facts.width || !facts.height) return Refuse("no dimensions");
+    t->extent=vk::Extent3D{facts.width,facts.height,1};
+    t->Pixels=facts.width*facts.height,t->Size=u64(t->Pixels)*4;
     auto result=Plan(facts,Reach::Lighting);
     if (!ok(result)) return Refuse(std::get<Refusal>(result).detail.c_str());
     const auto& d=std::get<Deferred>(result);
@@ -400,8 +402,8 @@ void Start(u64 rd,u64 camera,u64 targets) {
     }
     const auto colour=At(Image::SceneColour);
     Vkb::ViewImage image{};
-    if (!Vkb::ViewImageFor(d.images[colour].view,image) || image.width!=Width ||
-        image.height!=Height || image.samples!=1 || image.format!=Format ||
+    if (!Vkb::ViewImageFor(d.images[colour].view,image) || image.width!=facts.width ||
+        image.height!=facts.height || image.samples!=1 || image.format!=Format ||
         image.range.baseMipLevel || image.range.baseArrayLayer ||
         (image.view_format!=vk::Format::eUndefined && image.view_format!=Format))
         return Refuse("scene colour format");
@@ -547,7 +549,7 @@ bool Pair::Describe(S::UseSink& sink) const {
             if (!run->scratch || !run->read.Handle()) return false;
             sink.Add(S::ImageUse(run->scratch,true));
             sink.Add(S::ImageUse(run->scratch,false));
-            sink.Add(S::BufferUse(run->read.Handle(),2*stage*Size,2*Size,true));
+            sink.Add(S::BufferUse(run->read.Handle(),2*stage*run->Size,2*run->Size,true));
         }
     }
     return true;
@@ -594,7 +596,7 @@ void Pair::Before(vk::CommandBuffer cb) const {
         .image=run->scratch,.subresourceRange=range};
     cb.pipelineBarrier2({.imageMemoryBarrierCount=1,.pImageMemoryBarriers=&layout});
     cb.copyImage(run->original,vk::ImageLayout::eGeneral,run->scratch,vk::ImageLayout::eGeneral,
-                 vk::ImageCopy{layer,{},layer,{},extent});
+                 vk::ImageCopy{layer,{},layer,{},run->extent});
     Barrier(cb);
 }
 void Pair::After(vk::CommandBuffer cb) const {
@@ -615,7 +617,7 @@ void Pair::After(vk::CommandBuffer cb) const {
     }
     for (unsigned i=0;i<2;++i) cb.copyImageToBuffer(i?run->scratch:run->original,
         vk::ImageLayout::eGeneral,run->read.Handle(),
-        vk::BufferImageCopy{.bufferOffset=(2*stage+i)*Size,.imageSubresource=layer,.imageExtent=extent});
+        vk::BufferImageCopy{.bufferOffset=(2*stage+i)*run->Size,.imageSubresource=layer,.imageExtent=run->extent});
     Barrier(cb);
     S::WhenValue([t=run,i=stage](u64 value){t->clock[i].store(value);});
     run->recorded.fetch_or(1u<<stage);

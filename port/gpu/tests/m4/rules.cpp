@@ -352,6 +352,13 @@ int main() {
         if(!bent || *bent!=Work{{20,12,1},1,2,1,0,1})return 1;
         pair[1]=Image{320,180,122};
         if(Plan(0x8d146043,one,pair) || Plan(0x8d146043,blocks,pair))return 1;
+        views={Image{320,180,122},Image{640,360,130},Image{128,72,97,128}};pair={Image{320,180,122},Image{320,180,122}};
+        const auto wide=Plan(0x8bcef68b,blocks,views),bend=Plan(0x8d146043,one,pair);
+        if(!wide || *wide!=Work{{40,23,1},3,3,1,0,1} || !bend || *bend!=Work{{40,23,1},1,2,1,0,1})return 1;
+        views[2]=Image{64,36,97,128};
+        if(!Plan(0x8bcef68b,blocks,views))return 1; // (our smaller fog grid)
+        views[2]=Image{64,72,97,128};
+        if(Plan(0x8bcef68b,blocks,views))return 1;
     }
     {   // The occlusion as one stage of seven commands: planned in the game's order, its transients made by itself.
         using namespace render;
@@ -361,7 +368,11 @@ int main() {
         const auto stage=DeclareOcclusion({},k,lighting);
         if(!stage || stage->compute[0].groups!=std::array<u32,3>{5,3,1} || stage->compute[1].groups!=std::array<u32,3>{10,6,1} ||
            stage->compute[2].groups!=std::array<u32,3>{20,12,1} || stage->compute[3]!=stage->compute[2])return 1;
-        if(DeclareOcclusion({{640,360,130},{640,360,64}},k,lighting) || DeclareOcclusion({{320,180,130},{320,180,122}},k,lighting) ||
+        const auto larger=DeclareOcclusion({{640,360,130},{640,360,64}},k,lighting); // (another screen size: the same stage, its own groups)
+        if(!larger || larger->compute[0].groups!=std::array<u32,3>{10,6,1} || larger->compute[1].groups!=std::array<u32,3>{20,12,1} ||
+           larger->compute[2].groups!=std::array<u32,3>{40,23,1} || larger->compute[3]!=larger->compute[2])return 1;
+        if(DeclareOcclusion({{640,360,130},{320,180,64}},k,lighting) || DeclareOcclusion({{0,0,130},{0,0,64}},k,lighting) ||
+           DeclareOcclusion({{320,180,130},{320,180,122}},k,lighting) ||
            DeclareOcclusion({},k,{}))return 1;
         const std::array<PassUse,1> taken{PassUse{k.capsules,Stage::Pixel,true}};
         if(DeclareOcclusion({},k,taken))return 1;
@@ -447,7 +458,7 @@ int main() {
         if(PlanOcclusion(plain,why) || std::string_view{why}!="targets_share_storage")return 1;
         if(!refused([](OcclusionFacts& f){f.occluders=false;},"no_capsule_samples") ||
            !refused([](OcclusionFacts& f){f.depth.shape={640,360,130};f.normals.shape={640,360,64};f.lit.shape={640,360,122};
-                                          f.halfDepth.shape={320,180,130};f.capsules.shape=f.blur[0].shape=f.blur[1].shape={320,180,9};},"shape_without_a_rule") ||
+                                          f.halfDepth.shape={320,180,130};f.capsules.shape=f.blur[0].shape=f.blur[1].shape={320,180,9};},"block_size") || // (the small tile list)
            !refused([](OcclusionFacts& f){f.blur[1].shape={80,45,9};},"target_shape") ||
            !refused([](OcclusionFacts& f){f.capsules.shape.format=37;},"target_shape") ||
            !refused([](OcclusionFacts& f){f.tables[1].shape={256,1,103};},"table_shape") ||

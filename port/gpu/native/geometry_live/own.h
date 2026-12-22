@@ -15,6 +15,7 @@
 //   render thread, at the pass     Begin: plan there, rings, targets? Then Draw (ours) or After (compared). A frame the game did not prepare is always ours
 //   resolver and recording thread  buffers as they are in the stream then; the draws
 #pragma once
+#include "pose_blend.h"
 #include <array>
 #include <functional>
 #include "native/lighting/exit_state.h"
@@ -72,6 +73,8 @@ void Ready(u64 scene, u64 cull_view, u64 frame_view, bool foreign);
 /// True: these places are to be prepared after all, and the main list put in the view's order again
 [[nodiscard]] bool Settle(std::vector<u32>& complete);
 void NoteCompletion(u64 nanoseconds);
+/// The skinned models the step's camera showed, for its extra picture. `frame_view` not 0: of the step that is drawn next (its plan is waited for)
+void SkinnedPairs(std::vector<PoseBlend::Pair>& out, u64 frame_view = 0);
 /// The render thread, GBufferFirst: targets bound, velocity cleared. True: ours draws this frame, the game's depth lists and main list are not to be drawn
 [[nodiscard]] bool Begin(u64 render_device, u64 frame_view);
 /// The colour targets are cleared. `triangles`, `draws`: for the device's counters

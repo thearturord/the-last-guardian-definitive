@@ -188,7 +188,7 @@ bool RunParticles(DPlan& ref) {
     }
     if(!pub)return refuse("unpublished");
     if(!ref.Ok() || !Core::Vkb::Device::Ready() || PStream::Staging())return refuse("not-ready");
-    if(ref.width!=(idx?320:160) || ref.height!=(idx?180:90))return refuse("extent");
+    if(!ref.width || !ref.height)return refuse("extent");
     DPlan candidate;
     candidate.render_device=ref.render_device; candidate.ctx=ref.ctx; candidate.view=ref.view;
     candidate.a3=ref.a3; candidate.a4=ref.a4; candidate.desc=ref.desc; candidate.flags=ref.flags;
@@ -214,6 +214,8 @@ bool RunParticles(DPlan& ref) {
     const bool fused=((arm&1u) || (fuse && fuse[0]=='1')) && !compare && !composition.checking;
     auto& first=pass.draws[0].desc;
     if(first.rtv_count!=1 || !first.rtv[0].object || first.rtv[7].object)return refuse("targets");
+    if(Core::Vkb::ViewImage image; !Core::Vkb::ViewImageFor(first.rtv[0].id,image) || image.width!=ref.width || image.height!=ref.height)
+        return refuse("extent");
     for(u32 i=0;i<pass.count;++i) {
         const auto& d=pass.draws[i].desc;
         const auto& packet=*candidate.steps[i].particle;

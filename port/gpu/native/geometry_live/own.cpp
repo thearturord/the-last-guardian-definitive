@@ -203,7 +203,7 @@ struct OwnState {
     std::map<std::string, u64> refused, programs_refused;
     Mirror mirror; ///< the planner thread's
     render::runs::Cache cut_runs; ///< the planner thread's
-    struct { Input input; bool have{}; Mirror mirror; render::runs::Cache cut; Meter plan; u64 drawn{}, without{}, moved{}, moved_skinned{}; std::map<std::string, u64> refused; } extra; ///< (render thread) the last tick, for its extra frames
+    struct { Input input; bool have{}; Mirror mirror; render::runs::Cache cut; Meter plan; u64 drawn{}, without{}, moved{}, moved_skinned{}; std::map<std::string, u64> refused; std::shared_ptr<Planned> step_plan; } extra; ///< (render thread) the last tick, for its extra frames
     Meter runs_choice;
     std::atomic<u64> runs_frames{0}, runs_triangles{0}, runs_kept{0}, runs_unknown{0}, runs_ranges{0}, runs_meshes{0}, runs_ready{0}, runs_refused{0}, runs_changed{0};
 
@@ -1131,6 +1131,25 @@ bool Settle(std::vector<u32>& complete) {
     return true;
 }
 void NoteCompletion(u64 ns) { S().complete.Add(ns); }
+void SkinnedPairs(std::vector<PoseBlend::Pair>& out, u64 frame_view) {
+    OwnState& s = S();
+    const Input* in = s.extra.have ? &s.extra.input : nullptr;
+    if (frame_view != 0) { // (as Begin finds the frame; it is taken there)
+        in = nullptr;
+        std::unique_lock lock{s.m};
+        for (const Input& i : s.inputs) if (i.frame_view == frame_view && (i.state == Input::State::Pending || i.state == Input::State::Planned) && (in == nullptr || i.serial > in->serial)) in = &i;
+        if (in != nullptr) s.planned.wait(lock, [&] { return in->state != Input::State::Pending; });
+        if (in != nullptr && !in->why.empty()) in = nullptr;
+    }
+    if (in == nullptr) return;
+    const Facts& f = in->facts;
+    for (const BodyFact& b : f.bodies) {
+        if (b.object.path != 1 || b.previous_pose == 0) continue;
+        const auto now = f.models.find(b.object.model), before = f.models.find(b.previous_pose);
+        if (now == f.models.end() || before == f.models.end() || now->second.vertices.address == 0 || before->second.vertices.address == 0 || now->second.vertices.bytes != before->second.vertices.bytes) continue;
+        out.push_back({now->second.vertices.address, before->second.vertices.address, now->second.vertices.bytes, b.object.world, b.previous_world});
+    }
+}
 namespace {
 /// A frame the game cannot draw any more and whose plan cannot be used: planned again from its own facts, for the targets and clusters there are now
 std::string Again(Input& in) {
@@ -1150,7 +1169,28 @@ const lighting::GeometryExit* ExitFor(u64 view) {
     return view && view==exitView && publishedExit ? &*publishedExit : nullptr;
 }
 namespace {
-/// An extra frame of the last tick (/test_delay?extra_frames=N): that tick's facts planned again for the camera as it is in the view record now
+/// A step's facts planned again for the camera as it is in the view record now, its objects moved by `part` of what they moved in the step
+std::string PlanMoved(OwnState& s, Input& in, u64 frame_view, float part, std::shared_ptr<Planned>& out) {
+    if (!Guarded([&] { ReadCameraAgain(frame_view, in.facts), ReadClustersAgain(in.facts); })) return "the camera cannot be read";
+    s.extra.mirror = {};
+    if (part != 0) {
+        for (auto& b : in.facts.bodies) { // (as RefillObjects moves the game's blocks)
+            const auto now = b.object.world;
+            const bool moved = render::MovedOn(now.data(), b.previous_world.data(), part, b.object.world.data());
+            if (part > 0) b.previous_world = now; // (behind the step's own picture; half way it is in front of it)
+            s.extra.moved += moved, s.extra.moved_skinned += moved && b.object.path == 1;
+        }
+    }
+    auto plan = std::make_shared<Planned>();
+    const std::string why = MakePlan(in.facts, s.extra.mirror, *s.programs.Now(), s.targets.width, s.targets.height, nullptr, 0, *plan, nullptr, ForwardMode()!=0);
+    if (!why.empty()) return why;
+    if ((Core::TestDelay::TriangleRuns() & 1) != 0) { // (boxes of its own: the planner's thread is at the next tick)
+        s.extra.cut.Step([](u64 address, void* to, std::size_t bytes) { return Guarded([&] { std::memcpy(to, reinterpret_cast<const void*>(address), bytes); }); });
+        CullRuns(s.extra.mirror.Get(), in.facts.camera, plan->ours, s.extra.cut, plan->visible);
+    }
+    return out = std::move(plan), std::string{};
+}
+/// The second picture of a step (/test_delay?extra_frames=N): moved half a step on; or (PoseBlend::Between) the step itself, behind the half-way one
 bool BeginExtra(OwnState& s, u64 rd, u64 frame_view) {
     if (!s.extra.have || s.extra.input.frame_view != frame_view) return ++s.extra.without, false; // (the game prepared that tick: its own pass)
     const auto t = Clock::now();
@@ -1158,25 +1198,13 @@ bool BeginExtra(OwnState& s, u64 rd, u64 frame_view) {
     s.current = &in, in.owned = true, in.why.clear();
     std::string why = FindTargets(rd, s.targets);
     if (why.empty()) (void)FindSamplers(rd, s.samplers_depth, s.samplers_colour); // (what could be made, and the last pass's for the rest)
-    if (why.empty() && !Guarded([&] { ReadCameraAgain(frame_view, in.facts), ReadClustersAgain(in.facts); })) why = "the camera cannot be read";
-    if (why.empty()) {
-        s.extra.mirror = {};
-        if (Core::TestDelay::ExtraObjects() >= 2 && Core::TestDelay::ExtraFrames() == 1) { // (as RefillObjects moves the game's blocks: half a step, and the step's own place is the one before)
-            for (auto& b : in.facts.bodies) {
-                const auto now = b.object.world;
-                const bool moved = render::MovedOn(now.data(), b.previous_world.data(), 0.5f, b.object.world.data());
-                b.previous_world = now, s.extra.moved += moved, s.extra.moved_skinned += moved && b.object.path == 1;
-            }
-        }
-        auto plan = std::make_shared<Planned>();
-        why = MakePlan(in.facts, s.extra.mirror, *s.programs.Now(), s.targets.width, s.targets.height, nullptr, 0, *plan, nullptr, ForwardMode()!=0);
-        if (why.empty() && (Core::TestDelay::TriangleRuns() & 1) != 0) { // (boxes of its own: the planner's thread is at the next tick)
-            s.extra.cut.Step([](u64 address, void* to, std::size_t bytes) { return Guarded([&] { std::memcpy(to, reinterpret_cast<const void*>(address), bytes); }); });
-            CullRuns(s.extra.mirror.Get(), in.facts.camera, plan->ours, s.extra.cut, plan->visible);
-        }
-        if (why.empty()) why = MakeDrawJob(plan, true);
-        if (why.empty()) in.plan = std::move(plan);
+    std::shared_ptr<Planned> plan = std::exchange(s.extra.step_plan, nullptr);
+    if (why.empty() && !plan) {
+        const bool on = Core::TestDelay::ExtraObjects() >= 2 && Core::TestDelay::ExtraFrames() == 1 && !PoseBlend::Between();
+        why = PlanMoved(s, in, frame_view, on ? 0.5f : 0.0f, plan);
     }
+    if (why.empty()) why = MakeDrawJob(plan, true);
+    if (why.empty()) in.plan = std::move(plan);
     s.extra.plan.Add(Since(t));
     if (!why.empty()) {
         const std::scoped_lock lock{s.m};
@@ -1243,6 +1271,14 @@ bool Begin(u64 rd, u64 frame_view) {
     }
     const bool compare = !must && (mode == Mode::Check || mode == Mode::Verify) && why.empty() && s.current->compare;
     const bool own = must || ((mode == Mode::Own || mode == Mode::Verify) && !compare);
+    s.extra.step_plan = nullptr;
+    if (why.empty() && must && PoseBlend::HalfWay()) { // the half-way picture: planned here for where things stand in it; the step's own plan waits for the second one
+        const auto h = Clock::now();
+        std::shared_ptr<Planned> moved;
+        if (const std::string no = PlanMoved(s, *s.current, frame_view, -0.5f, moved); no.empty()) s.extra.step_plan = std::exchange(s.current->plan, std::move(moved));
+        else { const std::scoped_lock lock{s.m}; ++s.extra.refused["half way: " + no]; }
+        s.extra.plan.Add(Since(h));
+    }
     if (why.empty() && own) {
         const auto r = Clock::now();
         why = StepRings(*s.current->plan), s.rings.Add(Since(r));
@@ -1318,7 +1354,8 @@ namespace {
 // Reference and probe use the same camera. Copies of the initial and final
 // depth/stencil also prove that the additional geometry actually changed it.
 struct ForwardJob {
-    static constexpr u64 pixels=320*180;
+    u32 width{},height{};
+    u64 pixels{};
     std::shared_ptr<Planned> plan;
     std::array<ImageBinding,TargetCount> targets{};
     Bound bound;
@@ -1335,11 +1372,12 @@ struct ForwardJob {
         if (copy) vmaDestroyImage(Vkb::Device::Instance().GetAllocator(),static_cast<VkImage>(copy),allocation);
     }
     bool Private() {
+        width=plan->targets.width,height=plan->targets.height,pixels=u64(width)*height;
         auto& d=Vkb::Device::Instance();
         if (!read.Make(d.GetAllocator(),15*pixels,HostBuffer::For::Reading)) return false;
         using U=vk::ImageUsageFlagBits;
         const vk::ImageCreateInfo ci{.imageType=vk::ImageType::e2D,.format=vk::Format::eD32SfloatS8Uint,
-            .extent={320,180,1},.mipLevels=1,.arrayLayers=1,.samples=vk::SampleCountFlagBits::e1,
+            .extent={width,height,1},.mipLevels=1,.arrayLayers=1,.samples=vk::SampleCountFlagBits::e1,
             .usage=U::eTransferDst|U::eTransferSrc|U::eDepthStencilAttachment};
         VkImage image{};
         VmaAllocationCreateInfo alloc{};
@@ -1356,7 +1394,7 @@ struct ForwardJob {
         for (auto a:{vk::ImageAspectFlagBits::eDepth,vk::ImageAspectFlagBits::eStencil})
             cb.copyImageToBuffer(image,vk::ImageLayout::eGeneral,read.Handle(),
                 vk::BufferImageCopy{.bufferOffset=pixels*(5*index+(a==vk::ImageAspectFlagBits::eDepth?0:4)),
-                     .imageSubresource={a,0,0,1},.imageExtent={320,180,1}});
+                     .imageSubresource={a,0,0,1},.imageExtent={width,height,1}});
     }
     void Encode(vk::CommandBuffer cmd) {
         VStream::BreakPass(cmd);
@@ -1373,7 +1411,7 @@ struct ForwardJob {
                 .image=copy,.subresourceRange={Both,0,1,0,1}};
             cmd.pipelineBarrier2({.imageMemoryBarrierCount=1,.pImageMemoryBarriers=&b});
             Everything(cmd);
-            CopyImage(cmd,target.image,{Both,0,1,0,1},copy,DepthTarget,320,180);
+            CopyImage(cmd,target.image,{Both,0,1,0,1},copy,DepthTarget,width,height);
             Read(cmd,target.image,0);
             Everything(cmd);
             output[DepthTarget]={copy,view,vk::ImageLayout::eGeneral};
@@ -1401,7 +1439,7 @@ void PollForward() {
     std::erase_if(pendingForward,[&](const auto& job) {
         const auto v=job->done.load();
         if (!v || v>reached) return false;
-        constexpr auto n=ForwardJob::pixels;
+        const auto n=job->pixels;
         const auto* initial=job->read.template As<u8>();
         const auto* ours=initial+5*n;
         const auto* game=ours+5*n;
@@ -1448,7 +1486,7 @@ bool BeginForwardDepth(u64 rd,u64 camera,u64 dsv) {
     const bool ready=proof.Ready();
     const bool take=ForwardMode()==2 && mode==2 && ready && pendingForward.empty();
     if (!take && mode!=4 && (ready || pendingForward.size()>=3)) return false;
-    if (!p->ours[0].schedule || !p->draws || p->targets.width!=320 || p->targets.height!=180)
+    if (!p->ours[0].schedule || !p->draws || !p->targets.width || !p->targets.height)
         return refuse("shape");
     using NativeGuest::R;
     u64 dst{};

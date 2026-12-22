@@ -3689,9 +3689,9 @@ static bool CopyOne(u64 destination_id, u32 destination_sub, u64 source_id, u32 
         const auto eligible=[](const Image& img) {
             return !img.deleted && img.image && img.is_depth && img.type==vk::ImageType::e2D &&
                    img.format==vk::Format::eD32SfloatS8Uint && img.samples==1 && img.mips==1 &&
-                   img.layers==1 && img.width==320 && img.height==180 && img.depth==1;
+                   img.layers==1 && img.width && img.height && img.depth==1;
         };
-        if (!eligible(to) || !eligible(from) || from.image==to.image || !to.content || to.content!=rewrite.stamp) return false;
+        if (!eligible(to) || !eligible(from) || to.width!=from.width || to.height!=from.height || from.image==to.image || !to.content || to.content!=rewrite.stamp) return false;
         using Type=render::DevicePins::Type;
         const auto handle=[](const Image& i){return reinterpret_cast<u64>(static_cast<VkImage>(i.image));};
         hold=borrowed.Pin({{Type::Image,handle(from)},{Type::Image,handle(to)}});
@@ -5231,7 +5231,7 @@ bool SamplerInfoOf(vk::Sampler sampler, vk::SamplerCreateInfo& out) {
 static std::shared_ptr<const void> PinCameraClear(const Image& img,const View& view) {
     const auto& r=view.range;
     if (!img.image || img.deleted || img.type!=vk::ImageType::e2D || img.samples!=1 ||
-        img.width!=320 || img.height!=180 || img.depth!=1 || img.mips!=1 || img.layers!=1 ||
+        !img.width || !img.height || img.depth!=1 || img.mips!=1 || img.layers!=1 ||
         !view.view || r.baseMipLevel || r.baseArrayLayer || r.layerCount!=1 || r.levelCount!=1 ||
         (img.is_depth && img.format!=vk::Format::eD32SfloatS8Uint)) return {};
     return borrowed.Pin({{render::DevicePins::Type::Image,reinterpret_cast<u64>(static_cast<VkImage>(img.image))}});

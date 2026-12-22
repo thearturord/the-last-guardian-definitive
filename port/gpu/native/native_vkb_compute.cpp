@@ -65,6 +65,7 @@
 #include "native/native_vkb.h"
 #include "native/vkb_core/vkb_device.h"
 #include "native/native_vkb_write_window.h"
+#include "native/geometry_live/pose_blend.h"
 #include "native/native_vkb_objects.h"
 #include "native/native_coord.h"
 #include "native/native_m5_inputs.h"
@@ -1452,6 +1453,11 @@ bool Submit(const Decoded& d, Variant& v) {
                 c_window_empty.fetch_add(1, std::memory_order_relaxed);
             }
         }
+    }
+    if (Core::PoseBlend::On()) [[unlikely]] {
+        u64 written = 0;
+        for (size_t i = 0; i < v.info->buffers.size() && i < 64; ++i) written |= u64{v.info->buffers[i].is_written} << i;
+        Core::PoseBlend::NoteDispatch(v.info->pgm_hash, {guest_of.data(), std::min<size_t>(guest_of.size(), v.info->buffers.size())}, written);
     }
     const size_t image_start=uses.size();
     std::vector<ContentAsk> observed;

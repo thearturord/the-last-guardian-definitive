@@ -27,7 +27,7 @@ struct Temporal {
     }
     static constexpr bool Roles(Image colour,Image history,const std::array<Image,10>& read) {
         constexpr unsigned formats[]{122,130,64,76,97,97,130,122,122,37};
-        const auto screen=[](Image i){return i.width==320 && i.height==180;};
+        const auto screen=[&](Image i){return i.width && i.height && i.width==colour.width && i.height==colour.height;};
         if(!screen(colour) || !screen(history) || colour.format!=122 || history.format!=122 ||
            !colour.storage || !history.storage || colour.storage==history.storage)return false;
         for(unsigned i=0;i<read.size();++i){

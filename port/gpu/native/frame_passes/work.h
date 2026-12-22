@@ -14,6 +14,8 @@ namespace frame_passes {
 using u32=std::uint32_t;
 using u64=std::uint64_t;
 struct Image { u32 width{},height{},format{},depth{1}; constexpr bool operator==(const Image&) const=default; };
+/// The fog volume: the game's 128x72 cells a slice, or ours of half that (TLG_FOG_GRID=64x36). The 128 slices are checked with every shape.
+constexpr bool FogVolume(const Image& i) { return i.format==97 && ((i.width==128 && i.height==72) || (i.width==64 && i.height==36)); }
 // Our own facing cull (facing.comp) takes the bindings of the game's a3c4525b and runs as one group.
 inline constexpr u64 OwnFacing=0x1a3c4525bull;
 struct Work {
@@ -86,7 +88,7 @@ constexpr std::optional<Work> Plan(u64 program, std::span<const u64> bytes, std:
         return linear(batch.count,64,(1u<<4)|(extra?1u<<6:0)|(second?1u<<(tail-1):0)|(9u<<tail));
     }
     case 0x252f2091:
-        if(!bytes.empty() || images.size()!=2 || !exact(0,122,320,180) || !exact(1,100,16,16))return {};
+        if(!bytes.empty() || images.size()!=2 || images[0].format!=122 || images[0].depth!=1 || !exact(1,100,16,16))return {};
         return Work{{images[1].width,images[1].height,1},0,2,1,0,2};
 
     // The five other variants of cs_skinning the cave runs (census of shapes, recording m4ref1, 19 Dec 2026). All write
@@ -152,9 +154,9 @@ constexpr std::optional<Work> Plan(u64 program, std::span<const u64> bytes, std:
     case 0x1930bb5e: {
         if(images.size()!=5 || bytes.size()!=3 || bytes[1]!=4416 || bytes[2]!=32) return {};
         const auto dst=images[0];
-        if(dst.format!=9 || dst.width!=160 || dst.height!=90 ||
+        if(dst.format!=9 || !dst.width || !dst.height ||
            images[2].width!=dst.width*2 || images[2].height!=dst.height*2 ||
-           images[2].format!=64 || !exact(1,130,160,90) || !exact(3,103,90,1) || !exact(4,103,128,1)) return {};
+           images[2].format!=64 || !exact(1,130,dst.width,dst.height) || !exact(3,103,90,1) || !exact(4,103,128,1)) return {};
         const u32 x=(dst.width+15)/16,y=(dst.height+15)/16;
         if(bytes[0]!=u64(x)*y*8) return {};
         return Work{{x,y,1},3,5,2,0,1};
@@ -164,7 +166,7 @@ constexpr std::optional<Work> Plan(u64 program, std::span<const u64> bytes, std:
         // texels of the half-size depth. In the cave it runs 5x3 groups for 10x6 tiles. The third block, 128 bytes, changes every frame.
         if(images.size()!=2 || bytes.size()!=3 || bytes[0]!=4416 || bytes[2]!=128) return {};
         const auto dst=images[0];
-        if(dst.format!=9 || dst.width!=160 || dst.height!=90 || !exact(1,130,160,90)) return {};
+        if(dst.format!=9 || !dst.width || !dst.height || !exact(1,130,dst.width,dst.height)) return {};
         const u32 x=(dst.width+15)/16,y=(dst.height+15)/16;
         if(bytes[1]!=u64(x)*y*8) return {};
         return Work{{(x+1)/2,(y+1)/2,1},3,2,1,1u<<1,0};
@@ -176,19 +178,20 @@ constexpr std::optional<Work> Plan(u64 program, std::span<const u64> bytes, std:
         // The four shaft textures: the 8x8 default, or a light's 512x512 projector texture. The recordings hold three defaults and one
         // projector; live (fogchk2, 19 Dec) 78 of 165 sampled frames had four defaults. Sampled only: their shape sets no group and no write.
         for(unsigned i=4;i<8;i++) if(!exact(i,44,8,8) && !exact(i,139,512,512))return {};
-        for(unsigned i=8;i<10;i++) if(images[i].width!=128 || images[i].height!=72 || images[i].format!=97) return {};
-        return Work{{images[9].width/8,images[9].height/8,1},6,10,2,0,1u<<9};
+        for(unsigned i=8;i<10;i++) if(!FogVolume(images[i]) || images[i].width!=images[9].width || images[i].height!=images[9].height) return {};
+        return Work{{(images[9].width+7)/8,(images[9].height+7)/8,1},6,10,2,0,1u<<9};
     }
     // The two programs that follow the fog volume (census of shapes, m4ref1: one shape each, once a frame, groups of 8x8).
-    // lightvolumerasterize: the new volume and the view's depth into a 160x90 picture.
+    // lightvolumerasterize: the new volume and the view's depth into a picture of half the size.
     case 0x8bcef68b:
-        if(bytes.size()!=3 || bytes[0]!=16 || bytes[1]!=688 || bytes[2]!=608 || images.size()!=3 || !exact(0,122,160,90) ||
-           !exact(1,130,320,180) || !exact(2,97,128,72))return {};
-        return Work{{20,12,1},3,3,1,0,1};
+        if(bytes.size()!=3 || bytes[0]!=16 || bytes[1]!=688 || bytes[2]!=608 || images.size()!=3 || !exact(0,122,images[1].width/2,images[1].height/2) ||
+           !images[0].width || !images[0].height || images[1].format!=130 || images[1].depth!=1 || !FogVolume(images[2]))return {};
+        return Work{{(images[0].width+7)/8,(images[0].height+7)/8,1},3,3,1,0,1};
     // lightvolumechromaticaberration: that picture into a second one of the same size.
     case 0x8d146043:
-        if(bytes.size()!=1 || bytes[0]!=608 || images.size()!=2 || !exact(0,122,160,90) || !exact(1,122,160,90))return {};
-        return Work{{20,12,1},1,2,1,0,1};
+        if(bytes.size()!=1 || bytes[0]!=608 || images.size()!=2 || !images[0].width || !images[0].height ||
+           !exact(0,122,images[1].width,images[1].height) || images[1].format!=122 || images[1].depth!=1)return {};
+        return Work{{(images[0].width+7)/8,(images[0].height+7)/8,1},1,2,1,0,1};
     default: return {};
     }
 }

@@ -168,13 +168,13 @@ inline std::optional<Plan> PlanBloom(const Facts& f, const char*& why, u32 fault
     const auto& t = f.tex;
     const auto pic = [&](Tex x) -> const Facts::Picture& { return t[static_cast<u32>(x)]; };
     const Image base = pic(Tex::B).shape;
-    if (base != Image{160, 90, 122}) return refuse("pyramid_shape");
+    if (!base.width || !base.height || base.format != 122 || base.depth != 1) return refuse("pyramid_shape");
     for (Tex x : {Tex::B, Tex::X, Tex::A, Tex::Y}) {
         if (pic(x).shape != base) return refuse("pyramid_shape");
         if (pic(x).mips != 5) return refuse("pyramid_levels");
     }
     const Image scene = pic(Tex::Scene).shape;
-    if (scene != Image{320, 180, 122} || pic(Tex::Scene).mips != 1) return refuse("scene_shape");
+    if (scene.width / 2 != base.width || scene.height / 2 != base.height || scene.format != 122 || scene.depth != 1 || pic(Tex::Scene).mips != 1) return refuse("scene_shape");
     if (pic(Tex::Params).mips != 1 || pic(Tex::Input2).mips != 1 || pic(Tex::Input2).shape != scene || pic(Tex::Params).shape != Image{scene.width, scene.height, 37}) return refuse("input_shape");
     if (f.brightBytes != std::array<u64, 2>{16, 16}) return refuse("block_size");
     for (u64 b : f.blurBytes) if (b != 16) return refuse("block_size");

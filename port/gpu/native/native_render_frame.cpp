@@ -128,6 +128,8 @@
 #include "native/native_vkb_objects.h"
 #include "native/native_vkb_work_census.h"
 #include "native/shadow_live/own.h"
+#include "native/geometry_live/own.h"
+#include "native/geometry_live/pose_blend.h"
 #include "native/frame_passes/shadow_extent.h"
 #include "native/lighting_live/check.h"
 #include "native/native_zpass_gen.h"
@@ -1118,11 +1120,13 @@ alignas(16) u8 saved_block[0x1140];
 bool refilled = false;
 std::vector<NativeSceneDraw::SavedBlock> saved_objects;
 /// The main view and the objects' blocks for extra frame `done` of `max`; PutBack gives the tick its own again once the recorders have read them
-void MoveOn(u32 done, u32 max) {
+/// `part` not 0: this part of a step (-0.5: the half-way picture, drawn before the step's own)
+void MoveOn(u32 done, u32 max, float part = 0.0f) {
+    bool stays = false; // (half way over a camera cut there is nothing: the step itself twice)
     // the camera moved on: the main view rebuilt from the camera extrapolated to now (last two ticks), restored after the frame
     if (XCamOn() && !Core::TestDelay::FreezeSim() && x_main_ok && x_cam_cur.valid && x_cam_prev.valid && x_cam_cur.ns > x_cam_prev.ns) {
         const float tick = static_cast<float>(x_cam_cur.ns - x_cam_prev.ns);
-        const float f = Core::TestDelay::ExtraAlways() ? static_cast<float>(done + 1) / static_cast<float>(max + 1) : std::clamp(static_cast<float>(XNowNs() - x_cam_cur.ns) / tick, 0.0f, 1.0f);
+        const float f = part != 0 ? part : Core::TestDelay::ExtraAlways() ? static_cast<float>(done + 1) / static_cast<float>(max + 1) : std::clamp(static_cast<float>(XNowNs() - x_cam_cur.ns) / tick, 0.0f, 1.0f);
         float m[16], p[4];
         bool cut = false;
         for (int k = 0; k < 16; ++k) {
@@ -1141,6 +1145,7 @@ void MoveOn(u32 done, u32 max) {
         }
         if (cut) {
             x_cam_cuts.fetch_add(1, std::memory_order_relaxed);
+            stays = part < 0;
         } else {
             // the rotation part back to orthonormal rows (Gram-Schmidt), each row at its length this tick
             float* r0 = m;
@@ -1179,17 +1184,24 @@ void MoveOn(u32 done, u32 max) {
     }
     // the objects: their constant blocks hold the tick's camera (model x view, x projection): made again from the main view as it is now (refilled above), and
     // with TLG_EXTRA_FRAMES_OBJECTS=2 each model matrix moved on by the same fraction of a tick; put back with the view after the recorders
-    if (Core::TestDelay::ExtraObjects() != 0 && x_main_ok) {
+    if (Core::TestDelay::ExtraObjects() != 0 && x_main_ok && !stays) {
         float of = 0.0f;
         if (x_cam_cur.ns != 0 && x_cam_prev.ns != 0 && x_cam_cur.ns > x_cam_prev.ns) {
-            of = Core::TestDelay::ExtraAlways() ? static_cast<float>(done + 1) / static_cast<float>(max + 1) : std::clamp(static_cast<float>(XNowNs() - x_cam_cur.ns) / static_cast<float>(x_cam_cur.ns - x_cam_prev.ns), 0.0f, 1.0f);
+            of = part != 0 ? part : Core::TestDelay::ExtraAlways() ? static_cast<float>(done + 1) / static_cast<float>(max + 1) : std::clamp(static_cast<float>(XNowNs() - x_cam_cur.ns) / static_cast<float>(x_cam_cur.ns - x_cam_prev.ns), 0.0f, 1.0f);
         }
         const u32 made = NativeSceneDraw::RefillObjects(x_fd, x_main, of, Core::TestDelay::ExtraObjects() >= 2, saved_objects);
         (made != 0 ? x_obj_runs : x_obj_none).fetch_add(1, std::memory_order_relaxed);
         x_obj_blocks.fetch_add(made, std::memory_order_relaxed);
+        if (Core::PoseBlend::On()) {
+            std::vector<Core::PoseBlend::Pair> pairs;
+            Core::GeometryOwn::SkinnedPairs(pairs, part < 0 ? x_main : 0);
+            if (of != 0) Core::PoseBlend::MoveOn(std::move(pairs), of);
+            Core::PoseBlend::SetHalfWay(of < 0);
+        }
     }
 }
 void PutBack() {
+    if (Core::PoseBlend::On()) Core::PoseBlend::PutBack();
     NativeSceneDraw::RestoreObjects(saved_objects);
     if (!refilled) return;
     std::memcpy(reinterpret_cast<void*>(x_main), saved_rec, sizeof(saved_rec));
@@ -1461,6 +1473,8 @@ u64 PS4_SYSV_ABI ShadowAtlas(GuestHooks::MidContext* c) {
         tail_frames.fetch_add(1, std::memory_order_relaxed);
         return Global(RenderFrameEnd);
     }
+    const bool between = extras && Core::PoseBlend::Between() && !Core::TestDelay::FreezeSim() && x_main_ok && x_cam_cur.valid && x_cam_prev.valid;
+    if (between) MoveOn(0, 1, -0.5f);
     reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u32)>(Global(0x01c593d0))(rd, frame_data, main, rebuild_flag);
     Core::TestDelay::XCensusKind(-1);
     Core::TestDelay::NoteImage();
@@ -1469,7 +1483,7 @@ u64 PS4_SYSV_ABI ShadowAtlas(GuestHooks::MidContext* c) {
     // redesign twin bound (test only, /test_delay?twin=1): the scene of this same simulation state rendered a second time (RenderScene only: RenderFrame's
     // per-frame updates A4a-k, BeginRecording's queries and the flip stay once). Measures whether the render path (render thread, recorders, GPU) can
     // produce images faster than the coupled cadence: images a second = 2 x presents. Visual history (temporal resolve, fog, GPU particles) runs twice.
-    if (extras && Core::TestDelay::ExtraAlways() && Core::TestDelay::ExtraBeforeFlip() && !Core::TestDelay::FreezeSim()) {
+    if (between || (extras && Core::TestDelay::ExtraAlways() && Core::TestDelay::ExtraBeforeFlip() && !Core::PoseBlend::Between() && !Core::TestDelay::FreezeSim())) {
         // the tick's picture is shown from here, and the one moved on by half a tick is drawn into the same back buffer and flipped by the game: everything the flip
         // moves to the next frame is still this tick's (behind the flip the extra picture came out 35 to 45 % too bright, 2026-12-22)
         const u64 chain = R<u64>(rd + 0x2d0), context = chain != 0 ? R<u64>(chain + 0x40 + 8ull * R<u32>(chain + 0x38)) : 0;
@@ -1480,7 +1494,9 @@ u64 PS4_SYSV_ABI ShadowAtlas(GuestHooks::MidContext* c) {
             Core::Vkb::Stream::Drain();
             (Libraries::VkbVideoOut::TlgExtraPresent(index) ? x_presents : x_present_failed).fetch_add(1, std::memory_order_relaxed);
             x_last_index.store(index, std::memory_order_relaxed);
-            MoveOn(0, 1), x_moved = true;
+            if (between) Core::PoseBlend::SetHalfWay(false), PutBack();
+            else MoveOn(0, 1);
+            x_moved = true;
             NativeRenderScene::SetExtraImage(true), NativeRenderScene::SetDeferConsume(true);
             Core::TestDelay::XCensusKind(1);
             reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64, u64, u32)>(Global(0x01c593d0))(rd, frame_data, main, rebuild_flag);
@@ -1846,6 +1862,7 @@ nlohmann::json Report() {
             {"rest_labels", {{"before_jobs", label_a.load()}, {"after_exposure", label_b.load()}, {"instance_runs", instance_runs.load()}}},
             {"rest_tail_render_scene", tail_frames.load()},
             {"test_skip_scene_frames", skip_scene_frames.load()},
+            {"pose_blend", Core::PoseBlend::Report()},
             {"extra_frames", {{"presents", x_presents.load()}, {"present_failed", x_present_failed.load()}, {"compute_sent", x_compute_sent.load()}, {"compute_not_sent", x_compute_not.load()}, {"out_of_turn", x_out_of_turn.load()}, {"gaps_used", x_gaps_used.load()}, {"gaps_empty", x_gaps_empty.load()}, {"presenter_waits", x_presenter_waits.load()}, {"last_index", x_last_index.load()}, {"camera_refills", x_cam_refills.load()}, {"camera_cuts", x_cam_cuts.load()}, {"camera_no_view", x_cam_no_view.load()}, {"camera_frac_milli_sum", x_cam_frac_milli.load()}, {"object_refill_frames", x_obj_runs.load()}, {"object_blocks", x_obj_blocks.load()}, {"object_none", x_obj_none.load()}}}};
 }
 

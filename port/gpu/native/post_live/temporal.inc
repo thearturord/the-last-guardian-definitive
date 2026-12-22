@@ -92,7 +92,7 @@ bool Begin(Step& step,u64 rd,u64 ctx,u64 env,u64 lights,u64 v9,u32 index,const u
             blocked="raster_depth";return;
         }
         FrameFullscreen::DrawFacts f{.ps=R<u64>(ctx+0x4690),.target=R<u64>(plan->colour+0x50),
-            .dsv=R<u64>(R<u64>(rd+0x3a8)+0x48),.width=320,.height=180,.factors=0x02523930,.state=&fixed};
+            .dsv=R<u64>(R<u64>(rd+0x3a8)+0x48),.factors=0x02523930,.state=&fixed};
         if(!f.ps || !fixed.vs || !f.dsv || R<u64>(ctx+0x44d0)!=f.dsv)return;
         blocked="inputs";
         f.input_count=14;
@@ -103,8 +103,9 @@ bool Begin(Step& step,u64 rd,u64 ctx,u64 env,u64 lights,u64 v9,u32 index,const u
         blocked="resources";
         std::array<Contract::Image,10> read;
         for(u32 i=0;i<10;++i)read[i]=ImageOf(inputs[i]);
-        const auto history=ImageOf(plan->history);
-        if(!Contract::Roles(ImageOf(f.target),history,read))return;
+        const auto history=ImageOf(plan->history),target=ImageOf(f.target);
+        if(!Contract::Roles(target,history,read))return;
+        f.width=target.width,f.height=target.height;
         oldImage=read[7].storage;
         nextImage=history.storage;
         blocked="fixed";
@@ -129,7 +130,8 @@ bool Begin(Step& step,u64 rd,u64 ctx,u64 env,u64 lights,u64 v9,u32 index,const u
     if(blocked)return refuse(blocked);
     C8::DrawRecord record;
     if(!G::DescribeNative(d,record))return refuse("pipeline");
-    if(u32(record.vs)!=0x1568d230 || u32(record.ps)!=0x979e25c9){
+    // (ps_postprocess_postprocess_prepass2, 0000028e with the HDR output and 0000008e without: the same bindings)
+    if(u32(record.vs)!=0x1568d230 || (u32(record.ps)!=0x979e25c9 && u32(record.ps)!=0x09643d1d)){
         std::fprintf(stderr,"S20 programs %08x %08x\n",u32(record.vs),u32(record.ps));
         return refuse("variant");
     }

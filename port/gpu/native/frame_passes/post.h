@@ -20,19 +20,25 @@ constexpr unsigned PostCount(u64 program) {
     return 0;
 }
 
-// Only the observed cave layouts. The output mask is in descriptor order
+// The observed cave layouts, at any screen size: the first view gives it. The output mask is in descriptor order
 // among images. A storage view may precede the sampled views.
 inline std::optional<Work> PlanPost(u64 program,std::span<const u64> bytes,std::span<const PostView> views) {
     if(!PostCount(program) || views.empty() || views.size()>7 || bytes.size()>2)return {};
     for(auto& v:views)if(!v.texture || v.mip>3 || (v.levels!=1 && v.levels!=5))return {};
-    auto image=[&](unsigned i,u32 fmt,u32 w=320,u32 h=180,u32 d=1,u32 mip=0,u32 levels=1) {
+    // The bloom and the two blurs only see pictures of half the screen's size.
+    const bool small=program==BloomX || program==BloomY || program==BloomAdd || program==BilateralX || program==BilateralY;
+    const u32 W=small?0:views[0].size.width,H=small?0:views[0].size.height;
+    const u32 HW=small?views[0].size.width:W/2,HH=small?views[0].size.height:H/2;
+    if(!HW || !HH)return {};
+    auto image=[&](unsigned i,u32 fmt,u32 w=0,u32 h=0,u32 d=1,u32 mip=0,u32 levels=1) {
         if(i>=views.size())return false;
+        if(!w)w=W,h=H;
         const auto& v=views[i];
         return v.size.format==fmt && v.size.width==w && v.size.height==h && v.size.depth==d &&
                v.mip==mip && v.levels==levels;
     };
-    auto pyramid=[&](unsigned i){return image(i,122,160,90,1,0,5);};
-    auto level=[&](unsigned i,u32 m){return image(i,122,160u>>m,90u>>m,1,m);};
+    auto pyramid=[&](unsigned i){return image(i,122,HW,HH,1,0,5);};
+    auto level=[&](unsigned i,u32 m){return image(i,122,HW>>m,HH>>m,1,m);};
     auto grid=[&](u32 out,u32 x,u32 y,u32 samplers,u32 writes)->std::optional<Work>{
         for(unsigned i=0;i<views.size();++i) if(writes&(1u<<i))
             for(unsigned j=0;j<views.size();++j)if(i!=j && views[i].texture==views[j].texture &&
@@ -54,7 +60,7 @@ inline std::optional<Work> PlanPost(u64 program,std::span<const u64> bytes,std::
         return grid(out,8,8,add?1:0,1u<<out);
     }
     case BilateralX: case BilateralY:
-        if(!bytes.empty() || views.size()!=2 || !image(0,9,160,90) || !image(1,9,160,90))return {};
+        if(!bytes.empty() || views.size()!=2 || !image(0,9,HW,HH) || !image(1,9,HW,HH))return {};
         return grid(1,8,8,0,2);
     default: break;
     }
@@ -64,7 +70,7 @@ inline std::optional<Work> PlanPost(u64 program,std::span<const u64> bytes,std::
         if(views.size()!=3 || !image(1,130) || !image(2,122))return {};
         return grid(2,8,8,0,4);
     case Post1:
-        if(views.size()!=5 || !image(1,122) || !image(2,83) || !image(3,130) || !image(4,122,160,90))return {};
+        if(views.size()!=5 || !image(1,122) || !image(2,83) || !image(3,130) || !image(4,122,HW,HH))return {};
         return grid(0,8,8,2,1);
     case Post2:
         if(views.size()!=5 || !image(1,122) || !pyramid(2) || !image(3,44,64,64,64) || !image(4,44,64,64,64))return {};

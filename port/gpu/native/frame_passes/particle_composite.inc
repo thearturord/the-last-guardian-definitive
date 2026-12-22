@@ -7,6 +7,7 @@ struct Composition {
     u64 rd{}, frame{}, scene{}, reduced{}, low{}, smallDepth{}, depth{}, dsv{};
     bool checking{}, described{};
     unsigned layers{}, fault{};
+    u32 width{}, height{}; ///< the full picture's
     PCheck::Check* checks[2]{};
     std::vector<PGraphics::DrawDesc> strips[2];
     PGraphics::DrawDesc triangle;
@@ -98,8 +99,9 @@ ParticleScope::ParticleScope(bool eligible,u64 rd,u64 view,u64 set,u64 environme
     if(s.composite.wrong || s.low.wrong || s.composite.split)return;
     Composition& r=composition;
     auto gather=[&]{
-        if(R<u32>(set+0x80)!=1 || R<u32>(set+0x84)!=320 || R<u32>(set+0x88)!=180 ||
-           R<u32>(rd+0x4090)!=160 || R<u32>(rd+0x4094)!=90)return;
+        r.width=R<u32>(set+0x84); r.height=R<u32>(set+0x88);
+        if(R<u32>(set+0x80)!=1 || !r.width || !r.height ||
+           R<u32>(rd+0x4090)!=r.width/2 || R<u32>(rd+0x4094)!=r.height/2)return;
         r.frame=view;
         r.scene=R<u64>(set+0x50);
         r.reduced=R<u64>(rd+0x40a0);
@@ -156,7 +158,7 @@ bool CompositeTriangle(u64 rd,u64 ctx,u64 low,u64 smallDepth,u64 depth) {
         FrameFullscreen::DrawFacts f;
         f.ps=R<u64>(rd+0x8e8+0x70*16);
         f.target=r.scene; f.dsv=r.dsv;
-        f.width=320; f.height=180; f.blend_field=0x3d50;
+        f.width=r.width; f.height=r.height; f.blend_field=0x3d50;
         f.depth_state_field=0x3c18; f.factors=0x02523af0;
         f.inputs={r.low,r.smallDepth,r.depth,0}; f.input_count=4;
         if(!f.ps || !FrameFullscreen::DescribeDraw(rd,ctx,f,d) || PGraphics::WritesDepthStencil(*d.fixed))return;

@@ -41,14 +41,17 @@ struct OcclusionStage {
 /// Whole writes: the tile list, the capsule target and both blur targets (the replay starts them from other contents
 /// and gets the same bytes), the screen occlusion's target and the picture (their draws cover everything, see above).
 /// The half-depth draw keeps the stencil plane of its target: that image is not made new by the stage.
+/// 8 bytes for each tile of 16x16 texels of the half-size depth.
+constexpr u64 OcclusionTileBytes(const Image& half) { return u64((half.width+15)/16)*((half.height+15)/16)*8; }
 inline std::optional<OcclusionStage> DeclareOcclusion(const OcclusionShapes& in,const OcclusionKeys& k,
                                                       std::span<const render::PassUse> lighting) {
     using render::Stage;
-    if(in.depth.width!=320 || in.depth.height!=180 || in.depth.format!=130 || in.depth.depth!=1 ||
+    if(in.depth.width<2 || in.depth.height<2 || in.depth.format!=130 || in.depth.depth!=1 ||
        in.normals.width!=in.depth.width || in.normals.height!=in.depth.height || in.normals.format!=64 ||
        in.normals.depth!=1 || lighting.empty())return {};
     const Image half{in.depth.width/2,in.depth.height/2,130},mask{half.width,half.height,9};
-    const std::array<u64,3> cullBytes{4416,480,128},occlusionBytes{480,4416,32};
+    const u64 tiles=OcclusionTileBytes(half);
+    const std::array<u64,3> cullBytes{4416,tiles,128},occlusionBytes{tiles,4416,32};
     const std::array<Image,2> cullImages{mask,half};
     const std::array<Image,5> occlusionImages{mask,half,in.normals,Image{90,1,103},Image{128,1,103}};
     const std::array<PostView,2> first{PostView{mask,1},PostView{mask,2}},second{PostView{mask,2},PostView{mask,1}};
@@ -103,7 +106,7 @@ struct OcclusionPlan {
     OcclusionStage stage;
     u32 barriers{};
 };
-/// The stage planned for one frame, or why not (a static text). Refused: another size or format than the recorded one,
+/// The stage planned for one frame, or why not (a static text). Refused: another format than the recorded one,
 /// a frame without capsule samples unless explicitly enabled, a target that shares storage with an input or with another target,
 /// and whatever the frame planner refuses (a product read before it is made, a pass out of order).
 inline std::optional<OcclusionPlan> PlanOcclusion(const OcclusionFacts& f,const char*& why) {
@@ -115,7 +118,7 @@ inline std::optional<OcclusionPlan> PlanOcclusion(const OcclusionFacts& f,const 
     if(f.tables[0].shape!=Image{90,1,103} || f.tables[1].shape!=Image{128,1,103})return refuse("table_shape");
     if(f.lit.shape.width!=f.depth.shape.width || f.lit.shape.height!=f.depth.shape.height || !f.lit.shape.format || f.lit.shape.depth!=1)
         return refuse("picture_shape");
-    if(f.constantBytes!=4416 || f.tileBytes!=480)return refuse("block_size");
+    if(f.constantBytes!=4416 || f.tileBytes!=OcclusionTileBytes(half))return refuse("block_size");
     if(f.lighting.empty())return refuse("lighting_inputs");
     // What the stage writes must be its own memory: no target is an input, and no two targets are one.
     const std::array<u64,6> written{f.halfDepth.storage,f.tiles,f.capsules.storage,f.blur[0].storage,f.blur[1].storage,f.lit.storage};

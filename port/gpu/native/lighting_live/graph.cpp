@@ -118,7 +118,7 @@ bool Prepare(MaskJob& j,u64 rd,u64 view,u64 targets,u64 depth) {
         ds=depth?R<u64>(depth+0x10):0;
     })) return Note("camera read"),false;
     if (const auto* e=GeometryOwn::ExitFor(view)) f.lights=e->last.has_value();
-    if (camera.size()!=688 || !ds || f.width!=320 || f.height!=180 || mf.count!=2)
+    if (camera.size()!=688 || !ds || !f.width || !f.height || mf.count!=2)
         return Note("outside two-light camera"),false;
     auto mask=Plan(mf);
     if (!ok(mask)) return Note(std::get<Refusal>(mask).detail.c_str()),false;
@@ -227,7 +227,8 @@ struct Probe {
     VmaAllocation cm{},dm{};
     vk::ImageView cv{},dv{},sample{};
     gpu::HostBuffer read;
-    static constexpr u64 n=320*180;
+    u32 width{},height{};
+    u64 n{}; ///< texels
     std::atomic<u64> done{};
     ~Probe() {
         auto& d=Vkb::Device::Instance();
@@ -237,11 +238,12 @@ struct Probe {
     }
     bool Make() {
         auto& d=Vkb::Device::Instance();
+        width=job->plan.width,height=job->plan.height,n=u64(width)*height;
         if (!read.Make(d.GetAllocator(),18*n,gpu::HostBuffer::For::Reading)) return false;
         for (bool z:{false,true}) {
             using U=vk::ImageUsageFlagBits;
             auto fmt=z?depthFormat:colourFormat;
-            const vk::ImageCreateInfo ci{.imageType=vk::ImageType::e2D,.format=fmt,.extent={320,180,1},
+            const vk::ImageCreateInfo ci{.imageType=vk::ImageType::e2D,.format=fmt,.extent={width,height,1},
                 .mipLevels=1,.arrayLayers=1,.samples=vk::SampleCountFlagBits::e1,
                 .usage=U::eTransferDst|U::eTransferSrc|U::eSampled|(z?U::eDepthStencilAttachment:U::eColorAttachment)};
             VkImage img{};
@@ -275,7 +277,7 @@ struct Probe {
         }
         for (auto a:{A::eDepth,A::eStencil}) {
             const vk::ImageSubresourceLayers layer{a,0,0,1};
-            cb.copyImage(job->depth,general,depth,general,vk::ImageCopy{layer,{},layer,{},{320,180,1}});
+            cb.copyImage(job->depth,general,depth,general,vk::ImageCopy{layer,{},layer,{},{width,height,1}});
         }
         Schedule::Fence(cb);
         auto b=job->bindings;
@@ -289,7 +291,7 @@ struct Probe {
             auto image=a==A::eColor?(native?colour:job->target):(native?depth:job->depth);
             cb.copyImageToBuffer(image,vk::ImageLayout::eGeneral,read.Handle(),
                 vk::BufferImageCopy{.bufferOffset=n*((native?9:0)+(a==A::eColor?0:a==A::eDepth?4:8)),
-                    .imageSubresource={a,0,0,1},.imageExtent={320,180,1}});
+                    .imageSubresource={a,0,0,1},.imageExtent={width,height,1}});
         }
         Schedule::Fence(cb);
     }
@@ -394,9 +396,9 @@ bool BeginMask(u64 rd,u64 camera,u64 targets,u64 depth,u64 depthView) {
     std::erase_if(pending,[&](auto& p){
         if (!p->done.load() || p->done.load()>reached) return false;
         const auto* v=p->read.template As<u8>();
-        if (std::memcmp(v,v+9*Probe::n,9*Probe::n)) {
+        if (std::memcmp(v,v+9*p->n,9*p->n)) {
             ++d.diff;
-            auto pos=std::mismatch(v,v+9*Probe::n,v+9*Probe::n).first-v;
+            auto pos=std::mismatch(v,v+9*p->n,v+9*p->n).first-v;
             std::fprintf(stderr,"l4-mask mismatch byte=%zu\n",std::size_t(pos));
         } else ++d.matches;
         return true;
@@ -417,10 +419,10 @@ bool BeginMask(u64 rd,u64 camera,u64 targets,u64 depth,u64 depthView) {
     if (!ready || mode!=2) {
         if (ready && mode==1) {
             probe=std::make_shared<Probe>();
+            probe->job=j;
             if (!probe->Make()) { probe.reset(); Note("probe allocation"); }
             else {
                 ++d.attempts;
-                probe->job=j;
                 S::NoPrerecordNext();
                 S::Defer(S::Work::Other,[p=probe](vk::CommandBuffer cb){
                     S::KeepForCommand(p); p->Draw(cb);

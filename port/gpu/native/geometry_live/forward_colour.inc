@@ -118,7 +118,9 @@ struct ColourJob {
     u64 context{};
     u32 visited{};
     bool invalid{};
-    static constexpr u64 pixels=320*180, size=29*pixels;
+    vk::Extent2D screen{};
+    u64 pixels{}, size{}; ///< texels, and bytes of one version of all planes
+    void Shape(u32 w,u32 h) { screen=vk::Extent2D{w,h}; pixels=u64(w)*h; size=29*pixels; }
     std::array<vk::Image,7> original{},copy{};
     std::array<vk::ImageView,7> view{};
     std::array<VmaAllocation,7> allocations{};
@@ -162,7 +164,7 @@ struct ColourJob {
         using U=vk::ImageUsageFlagBits;
         for(u32 i=0;i<7;++i) {
             const vk::ImageCreateInfo ci{.imageType=vk::ImageType::e2D,.format=vk::Format(SortedFormats[i]),
-                .extent={320,180,1},.mipLevels=1,.arrayLayers=1,.samples=vk::SampleCountFlagBits::e1,
+                .extent={screen.width,screen.height,1},.mipLevels=1,.arrayLayers=1,.samples=vk::SampleCountFlagBits::e1,
                 .usage=U::eTransferDst|U::eTransferSrc|(i==6?U::eDepthStencilAttachment:U::eColorAttachment)};
             VkImage image{};
             VmaAllocationCreateInfo alloc{};
@@ -183,7 +185,7 @@ struct ColourJob {
             const auto& images=version==1?copy:original;
             cb.copyImageToBuffer(images[std::min(i,6u)],vk::ImageLayout::eGeneral,read.Handle(),
                 vk::BufferImageCopy{.bufferOffset=version*size+i*4*pixels,
-                    .imageSubresource={plane,0,0,1},.imageExtent={320,180,1}});
+                    .imageSubresource={plane,0,0,1},.imageExtent={screen.width,screen.height,1}});
         }
     }
     void Encode(vk::CommandBuffer cb) {
@@ -210,7 +212,7 @@ struct ColourJob {
             .dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.image=copy[i],.subresourceRange=Range(i)};
         cb.pipelineBarrier2({.imageMemoryBarrierCount=7,.pImageMemoryBarriers=barriers.data()});
         Everything(cb);
-        for(u32 i=0;i<7;++i) CopyImage(cb,original[i],Range(i),copy[i],i==6?DepthTarget:0,320,180);
+        for(u32 i=0;i<7;++i) CopyImage(cb,original[i],Range(i),copy[i],i==6?DepthTarget:0,screen.width,screen.height);
         Read(cb,0);
         Everything(cb);
     }
@@ -218,11 +220,11 @@ struct ColourJob {
         std::array<vk::RenderingAttachmentInfo,7> targets;
         for(u32 i=0;i<7;++i) targets[i]=vk::RenderingAttachmentInfo{.imageView=view[i],.imageLayout=vk::ImageLayout::eGeneral,
             .loadOp=vk::AttachmentLoadOp::eLoad,.storeOp=vk::AttachmentStoreOp::eStore};
-        const vk::Rect2D area{{0,0},{320,180}};
+        const vk::Rect2D area{{0,0},screen};
         cb.beginRendering({.renderArea=area,.layerCount=1,.colorAttachmentCount=6,.pColorAttachments=targets.data(),
             .pDepthAttachment=&targets[6],.pStencilAttachment=&targets[6]});
-        if(index==~0u) EncodeSorted(cb,draws);
-        else EncodeSorted(cb,std::span<const SortedDraw>(draws).subspan(index,1),true);
+        if(index==~0u) EncodeSorted(cb,draws,screen);
+        else EncodeSorted(cb,std::span<const SortedDraw>(draws).subspan(index,1),screen,true);
         cb.endRendering();
         Vkb::Graphics::ForgetDrawState();
     }
@@ -238,10 +240,10 @@ void PollColour() {
         const auto v=job->done.load();
         if(!v || v>reached) return false;
         const auto* start=job->read.template As<u8>();
-        const auto* ours=start+ColourJob::size;
-        const auto* game=ours+ColourJob::size;
-        const bool changed=std::memcmp(start,game,ColourJob::size)!=0;
-        const bool wrong=std::memcmp(ours,game,ColourJob::size)!=0;
+        const auto* ours=start+job->size;
+        const auto* game=ours+job->size;
+        const bool changed=std::memcmp(start,game,job->size)!=0;
+        const bool wrong=std::memcmp(ours,game,job->size)!=0;
         if(job->leading) {
             ++LS().checks;
             if(wrong) ++LS().wrong;
@@ -253,9 +255,9 @@ void PollColour() {
                 std::fprintf(stderr,"S16 first-list comparison failed draws=%zu late=%u",job->draws.size(),job->lateMaterials);
                 for(u32 i=0;i<8;++i) {
                     const u32 stride=i==7?1:4;
-                    const auto base=i*4*ColourJob::pixels;
+                    const auto base=i*4*job->pixels;
                     u32 diff=0;
-                    for(u64 j=0;j<ColourJob::pixels;++j) {
+                    for(u64 j=0;j<job->pixels;++j) {
                         auto off=base+j*stride;
                         diff+=std::memcmp(ours+off,game+off,stride)!=0;
                     }
@@ -278,8 +280,8 @@ void PollColour() {
         if(wrong) {
             for(u32 i=0;i<8;++i) {
                 u32 diff=0;
-                for(u64 j=0;j<ColourJob::pixels;++j) {
-                    const auto off=i*4*ColourJob::pixels+j*(i==7?1:4);
+                for(u64 j=0;j<job->pixels;++j) {
+                    const auto off=i*4*job->pixels+j*(i==7?1:4);
                     diff+=std::memcmp(ours+off,game+off,i==7?1:4)!=0;
                 }
                 std::fprintf(stderr," p%u=%u",i,diff);
@@ -406,7 +408,9 @@ static bool TrySorted(u64 rd,u64 camera,u64 env,bool leading=false) {
         Vkb::ViewImage image;
         Vkb::Attachment a;
         const auto format=vk::Format(SortedFormats[i]);
-        if(!Vkb::ViewImageFor(ids[i],image) || image.width!=320 || image.height!=180 ||
+        if(!Vkb::ViewImageFor(ids[i],image)) return refuse("target",i);
+        if(!i) j->Shape(image.width,image.height);
+        if(!image.width || !image.height || image.width!=j->screen.width || image.height!=j->screen.height ||
             image.range.baseMipLevel || image.range.baseArrayLayer || image.samples!=1 ||
             image.format!=format || image.has_stencil!=(i==6) ||
             !Vkb::AttachmentFor(ids[i],format,{},a) || !a.image || a.image!=image.image ||
