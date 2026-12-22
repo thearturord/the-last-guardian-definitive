@@ -21,5 +21,10 @@ bool OutsidePlane(const Plane& p, const Box& b);
 bool OutsideAny(const std::array<Plane, 6>& planes, const Box& b);
 bool OccludedBy(const OccluderVolume& v, const Box& b, float w);
 float CentreDistanceSquared(const Box& b, const Vec3& eye);
+/// Who can cast a shadow that `viewer` sees: the planes around the light's eye and the viewer's frustum together (outward, inside: n.p + d <= 0). A box outside one of them
+/// lies on no ray from the light to a visible point. `widen`: the frustum's sides opened by that factor. Empty: no such planes (nothing may be left out)
+std::vector<Plane> CasterHull(const Mat44& viewer, const Vec3& light, float widen);
+/// The part of a light's map (0 to 1, by area, the rectangle around it) that lies on visible points; 1 when it cannot be told
+float SeenPart(const Mat44& viewer, const Mat44& light_clip, const Vec3& light, float widen);
 } // namespace cull
 } // namespace render

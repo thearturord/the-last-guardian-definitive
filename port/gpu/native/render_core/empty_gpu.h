@@ -16,6 +16,10 @@ namespace render {
 /// physics world gets a step of no time and leaves by the game's own way out for that (nothing in it moves). Bit 11: only the first of its two rounds runs
 /// (needs TLG_HAVOK_PROBE=1; the world moves half the time). Clears, copies and barriers stay. The picture is wrong.
 inline std::atomic<std::uint64_t> empty_gpu{0};
+/// Bit 12: no instance groups (the creature's feathers, plants) in our spotlight passes; bit 13: none in our camera passes
+[[nodiscard]] inline bool NoGroups(bool light) {
+    return (empty_gpu.load(std::memory_order_relaxed) & (light ? 4096u : 8192u)) != 0;
+}
 [[nodiscard]] inline bool NoDraws(bool in_query = false) {
     return (empty_gpu.load(std::memory_order_relaxed) & 1) != 0 && !in_query;
 }

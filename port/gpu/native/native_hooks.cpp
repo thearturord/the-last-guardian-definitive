@@ -1160,6 +1160,13 @@ nlohmann::json JsCensusReport() {
             {"rows", rows}};
 }
 
+/// /test_delay?hook_report=N (TLG_HOOK_REPORT_EVERY=N at start; 1): the debug server's "hooks" report is made every Nth frame (0.8 ms of CPU each); "calls_last_frame" is that
+/// frame's. The files and the counters are kept every frame as before
+std::atomic<u32> report_every{[] { const char* e = std::getenv("TLG_HOOK_REPORT_EVERY"); return e != nullptr ? std::max(1u, static_cast<u32>(std::strtoul(e, nullptr, 10))) : 1u; }()};
+void SetReportEvery(u32 frames) {
+    report_every.store(std::max(1u, frames), std::memory_order_relaxed);
+}
+
 void OnFrame() {
     if (!hooks_ready.load(std::memory_order_acquire) || hooks.empty()) {
         return;
@@ -1193,6 +1200,7 @@ void OnFrame() {
         }
         fault_tail = head;
     }
+    const bool report = frame % report_every.load(std::memory_order_relaxed) == 0;
     nlohmann::json published_calls = nlohmann::json::object();
     const bool js_census = JsCensusMode() != 0;
     std::unique_lock<std::mutex> js_lock;
@@ -1228,7 +1236,9 @@ void OnFrame() {
             hook->last_count = total;
             continue;
         }
-        published_calls[hook->name] = {{"calls_last_frame", delta}, {"total", total}};
+        if (report) {
+            published_calls[hook->name] = {{"calls_last_frame", delta}, {"total", total}};
+        }
         if (delta != 0 && counts_file.is_open()) {
             counts_file << frame << ',' << hook->name << ',' << delta << ',' << total << '\n';
         }
@@ -1290,7 +1300,9 @@ void OnFrame() {
         }
         hook->last_count = total;
     }
-    DebugServer::Publish("hooks", std::move(published_calls));
+    if (report) {
+        DebugServer::Publish("hooks", std::move(published_calls));
+    }
     if (frame == 600) {
         for (const auto& hook : hooks) {
             LOG_INFO(Core, "guest hooks, total calls after 600 frames: {} = {}", hook->name,

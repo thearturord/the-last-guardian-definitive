@@ -722,7 +722,19 @@ void SubmitGraphics() {
     });
 }
 
+namespace {
+std::array<std::atomic<u32>, 65> last_pipe{}; ///< by queue: the pipe of its last submit + 1
+}
+bool SubmitComputeAgain(u32 queue) {
+    const u32 pipe = queue != 0 && queue < last_pipe.size() ? last_pipe[queue].load(std::memory_order_relaxed) : 0;
+    if (pipe == 0) {
+        return false;
+    }
+    SubmitCompute(queue, pipe - 1);
+    return true;
+}
 void SubmitCompute(u32 queue, u32 pipe_id) {
+    if (queue < last_pipe.size()) last_pipe[queue].store(pipe_id + 1, std::memory_order_relaxed);
     if (Seal::Setting()!=Seal::Mode::Off && queue && queue<=64) ++Seal::last_kick;
     c_submits[1].fetch_add(1, std::memory_order_relaxed);
     if (Stream::Ready() && OverlapOn()) {
@@ -771,7 +783,9 @@ void FlipNow(const NativeFlip::Request& request);
 bool FlipInTurn(const NativeFlip::Request& request);
 }
 
+std::atomic<u64> c_flips_asked{0};
 void Flip(const NativeFlip::Request& request) {
+    c_flips_asked.fetch_add(1, std::memory_order_relaxed);
     Core::TestDelay::AtFlip(); // sensitivity test only (TLG_TEST_DELAY_*, off unless set)
     if (Core::TestDelay::FlipInTurn() && FlipInTurn(request)) {
         return;
@@ -832,6 +846,10 @@ void FlipNow(const NativeFlip::Request& request) {
     Core::Vkb::CoordTrace::NoteFlip(); // COORD-1212 trace
 }
 } // namespace
+
+bool FlipsWaiting() {
+    return c_flips.load(std::memory_order_acquire) != c_flips_asked.load(std::memory_order_relaxed);
+}
 
 u64 GraphicsSubmits() {
     return c_submits[0].load(std::memory_order_relaxed);

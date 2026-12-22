@@ -80,6 +80,8 @@ u64 FaultStack(u32 index);
 /// Called once per presented frame: writes the call counts and recorded arguments.
 void OnFrame();
 
+void SetReportEvery(u32 frames); ///< /test_delay?hook_report=N
+
 /// C8 JS-layer census (TLG_C8_JS_CENSUS=1|2, debug, default off): the report of the debug server's /js_census (rows per inherited JS-layer function)
 [[nodiscard]] nlohmann::json JsCensusReport();
 

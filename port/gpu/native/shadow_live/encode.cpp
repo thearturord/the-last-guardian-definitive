@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "render_core/empty_gpu.h"
 #include "shadow_live/encode.h"
+#include <algorithm>
 
 namespace shadow::live {
 u32 BindingMask(DepthVariant v) {
@@ -47,6 +48,12 @@ bool Resolves(const ScheduleData& s, const Bindings& b, std::string& why) {
 u32 Encode(vk::CommandBuffer cb, std::span<const Command> unit, const Bindings& b) {
     u32 size = 0, left_out = 0, missing = 0; // (`missing`: a bit per binding that names something which is not there)
     bool no_index = false, no_pipeline = false;
+    u32 number = 0;
+    const render::runs::Visible* visible = b.visible;
+    if (visible != nullptr) {
+        const auto draws = std::count_if(unit.begin(), unit.end(), [](const Command& c) { return std::holds_alternative<cmd::Draw>(c) || std::holds_alternative<cmd::DrawGroup>(c) || std::holds_alternative<cmd::DrawIndirect>(c); });
+        if (static_cast<std::size_t>(draws) != visible->Draws() || visible->at.size() != visible->Draws() + 1) visible = nullptr;
+    }
     ImageBinding target{};
     PushConstants push{};
     DepthVariant variant{};
@@ -137,11 +144,20 @@ u32 Encode(vk::CommandBuffer cb, std::span<const Command> unit, const Bindings& 
             missing = i ? missing & ~(1u << AlphaTexture) : missing | 1u << AlphaTexture;
             if (i) texture = {.sampler = b.sampler(alpha->test.sampler), .imageView = i->view, .imageLayout = i->layout}, dirty = true;
         } else if (const auto* draw = std::get_if<cmd::Draw>(&c)) {
-            drawing(draw->count, [&] { if (!render::NoDraws()) cb.drawIndexed(draw->count, 1, draw->first, draw->base, 0); });
+            const u32 n = number++;
+            const bool cut = visible != nullptr && visible->whole[n] == 0;
+            if (cut && !probe && visible->at[n] == visible->at[n + 1]) continue; // (nothing of it is in the view; a query is still opened and answers none)
+            drawing(draw->count, [&] {
+                if (render::NoDraws()) return;
+                if (!cut) cb.drawIndexed(draw->count, 1, draw->first, draw->base, 0);
+                else for (u32 i = visible->at[n]; i < visible->at[n + 1]; ++i) cb.drawIndexed(visible->ranges[i].count, 1, visible->ranges[i].first, draw->base, 0);
+            });
         } else if (const auto* group = std::get_if<cmd::DrawGroup>(&c)) {
-            drawing(group->count * group->instances, [&] { if (!render::NoDraws()) cb.drawIndexed(group->count, group->instances, group->first, group->base, 0); });
+            ++number;
+            drawing(group->count * group->instances, [&] { if (!render::NoDraws() && !render::NoGroups(true)) cb.drawIndexed(group->count, group->instances, group->first, group->base, 0); });
         } else if (const auto* indirect = std::get_if<cmd::DrawIndirect>(&c)) {
-            if (const auto a = b.buffer(indirect->args)) drawing(0, [&] { if (!render::NoDraws()) cb.drawIndexedIndirect(a->buffer, a->offset + indirect->offset, 1, 0x18); });
+            ++number;
+            if (const auto a = b.buffer(indirect->args)) drawing(0, [&] { if (!render::NoDraws() && !render::NoGroups(true)) cb.drawIndexedIndirect(a->buffer, a->offset + indirect->offset, 1, 0x18); });
             else ++left_out, probe.reset();
         } else if (const auto* p = std::get_if<cmd::Probe>(&c)) {
             probe = p->index;

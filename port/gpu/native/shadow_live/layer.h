@@ -8,6 +8,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <vector>
+#include "render_core/triangle_runs.h"
 #include "native/native_vkb_objects.h"
 #include "shadow_live/facts.h"
 #include "shadow_live/gpu.h"
@@ -25,6 +26,7 @@ struct Places {
 };
 /// Commands and the names of what they read
 struct DrawSet {
+    render::runs::Visible visible; ///< (render_core/triangle_runs.h) by draw: the index ranges the light can see; empty: every draw whole
     struct Buffer {
         shadow::Key key;
         shadow::live::BufferFact at;

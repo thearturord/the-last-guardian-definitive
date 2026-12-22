@@ -8,6 +8,7 @@
 #include <shared_mutex>
 #include <span>
 #include <vector>
+#include "render_core/triangle_runs.h"
 #include "render_gpu/bindings.h"
 #include "geometry_scene/pass.h"
 
@@ -30,6 +31,7 @@ struct Bindings {
     std::function<std::optional<ImageBinding>(const Key&)> image; ///< sampled views and targets
     std::function<vk::Sampler(u32)> sampler;
     std::function<void(vk::CommandBuffer, u64 program, u32 indices)> behind_draw{}; ///< measuring only
+    const render::runs::Visible* visible{}; ///< by the unit's draws in their order: the index ranges the view can see. Null, or another number of draws: all of them
 };
 class Gpu {
 public:

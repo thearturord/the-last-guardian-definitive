@@ -2,6 +2,7 @@
 // Sensitivity test switches: see native_test_delay.h. Test only, all off unless set.
 
 #include "render_core/empty_gpu.h"
+#include "render_core/cheap.h"
 #include "native/native_c8.h"
 #include "native/native_c8_verify.h"
 #include "native/geometry_live/own.h"
@@ -48,6 +49,9 @@
 #endif
 #include <windows.h>
 #undef MemoryBarrier // (a Windows macro; vk::MemoryBarrier is used below)
+#else
+#include <cerrno>
+#include <sys/mman.h>
 #endif
 
 namespace Core::TestDelay {
@@ -63,6 +67,62 @@ u64 EnvUs(const char* name) {
 
 // the delays (us); start values from the environment, changed live by /test_delay
 std::atomic<u64> d_render{EnvUs("TLG_TEST_DELAY_RENDER_US")};
+/// /test_delay?huge=bits, once per bit, Linux only: asks the kernel to put memory that is in use into 2 MB pages (MADV_COLLAPSE, no rights needed, contents stay).
+/// 1 the game's memory (memfd), 2 the game's program, 4 private memory of the process (heaps). It cannot be taken back: compare the windows before and after
+std::atomic<u32> huge_asked{0};
+std::atomic<u64> huge_done[3]{}, huge_refused[3]{}, huge_ms{0};
+std::atomic<bool> huge_running{false};
+std::atomic<u32> huge_why[3][64]{}; ///< refusals by errno
+#ifndef _WIN32
+void CollapsePages(u32 bits) {
+    constexpr u64 Page = 2ull << 20;
+    const auto t0 = std::chrono::steady_clock::now();
+    struct Range { u64 lo, hi; int kind; };
+    std::vector<Range> ranges;
+    if (FILE* f = std::fopen("/proc/self/maps", "r")) {
+        char line[1024];
+        while (std::fgets(line, sizeof line, f)) {
+            unsigned long long lo{}, hi{}, offset{}, inode{};
+            char prot[8]{}, dev[16]{}, path[512]{};
+            if (std::sscanf(line, "%llx-%llx %7s %llx %15s %llu %511[^\n]", &lo, &hi, prot, &offset, dev, &inode, path) < 6 || prot[0] != 'r') continue;
+            const std::string_view name{path};
+            int kind = -1;
+            if (name.find("memfd:tlg-guest-memory") != name.npos) kind = 0;
+            else if (lo >= 0x800000000ull && hi <= 0x900000000ull) kind = 1;
+            else if (inode == 0 && prot[1] == 'w' && name.find("[stack") == name.npos) kind = 2;
+            if (kind >= 0 && (bits >> kind & 1)) ranges.push_back({(lo + Page - 1) & ~(Page - 1), hi & ~(Page - 1), kind});
+        }
+        std::fclose(f);
+    }
+    std::vector<unsigned char> resident(Page / 4096);
+    for (const auto& r : ranges) {
+        for (u64 at = r.lo; at < r.hi; at += Page) {
+            // only what is mostly in use: a merge fills the holes with new zero pages
+            if (::mincore(reinterpret_cast<void*>(at), Page, resident.data()) != 0) continue;
+            const auto used = std::count_if(resident.begin(), resident.end(), [](unsigned char c) { return (c & 1) != 0; });
+            if (used < 256) continue;
+            int why = 0;
+            for (int tries = 0; tries < 3; ++tries) {
+                why = ::madvise(reinterpret_cast<void*>(at), Page, 25 /* MADV_COLLAPSE */) == 0 ? 0 : errno;
+                if (why != EAGAIN) break;
+            }
+            (why == 0 ? huge_done : huge_refused)[r.kind].fetch_add(1, std::memory_order_relaxed);
+            if (why != 0) huge_why[r.kind][std::min(why, 63)].fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    huge_ms.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count()), std::memory_order_relaxed);
+    huge_running.store(false, std::memory_order_release);
+}
+void AskHugePages(u32 bits) {
+    if (huge_running.exchange(true, std::memory_order_acquire)) return;
+    bits &= ~huge_asked.fetch_or(bits);
+    if (bits == 0) { huge_running.store(false, std::memory_order_release); return; }
+    std::thread(CollapsePages, bits).detach();
+}
+#else
+void AskHugePages(u32) {}
+#endif
+std::atomic<u64> d_prepare{0}; ///< /test_delay?prepare=us only: the render thread, once a frame, when the scene is there and before it prepares the passes
 std::atomic<u64> d_resolver{EnvUs("TLG_TEST_DELAY_RESOLVER_US")};
 std::atomic<u64> d_record{EnvUs("TLG_TEST_DELAY_RECORD_US")};
 std::atomic<u64> d_gpu{EnvUs("TLG_TEST_DELAY_GPU_US")};
@@ -80,6 +140,9 @@ std::atomic<u64> c_render{0}, c_resolver{0}, c_record{0}, c_gpu{0}, c_present{0}
 std::atomic<bool> armed{false};
 std::atomic<bool> no_capture{false};
 std::atomic<u32> skip_shadows{0};
+std::atomic<u32> skin_early{[] { const char* e = std::getenv("TLG_SKIN_EARLY"); return e != nullptr && e[0] == '1' ? 1u : 0u; }()};
+std::atomic<u32> rest_bits{[] { const char* e = std::getenv("TLG_REST"); return e != nullptr ? static_cast<u32>(std::strtoul(e, nullptr, 10)) : 0u; }()};
+std::atomic<u32> triangle_runs{[] { const char* e = std::getenv("TLG_RUNS"); return e != nullptr ? static_cast<u32>(std::strtoul(e, nullptr, 10)) : 0u; }()};
 std::atomic<bool> no_cs_waw{false};
 std::atomic<bool> sched_all{false};
 std::atomic<u64> c_sched_polls{0}, c_sched_moved{0}, c_sched_multi{0}, c_sched_idle{0};
@@ -152,6 +215,9 @@ std::atomic<bool> gsplit{[] { const char* e = std::getenv("TLG_VKB_PAR_GSPLIT");
 std::atomic<u32> extra_objects{[] { const char* e = std::getenv("TLG_EXTRA_FRAMES_OBJECTS"); return e != nullptr ? static_cast<u32>(std::atoi(e)) : 0u; }()};
 std::atomic<u32> extra_still{[] { const char* e = std::getenv("TLG_EXTRA_FRAMES_STILL"); return e != nullptr ? static_cast<u32>(std::atoi(e)) : 0u; }()};
 std::atomic<u32> extra_s10{[] { const char* e = std::getenv("TLG_EXTRA_FRAMES_S10"); return e != nullptr ? static_cast<u32>(std::atoi(e)) : 0u; }()};
+std::atomic<bool> extra_before{[] { const char* e = std::getenv("TLG_EXTRA_BEFORE"); return e != nullptr && e[0] == '1'; }()};
+std::atomic<bool> extra_own{[] { const char* e = std::getenv("TLG_EXTRA_OWN"); return e != nullptr && e[0] == '1'; }()};
+std::atomic<bool> extra_always{[] { const char* e = std::getenv("TLG_EXTRA_ALWAYS"); return e != nullptr && e[0] == '1'; }()};
 std::atomic<u32> extra_frames{[] { const char* e = std::getenv("TLG_EXTRA_FRAMES"); return e != nullptr ? static_cast<u32>(std::atoi(e)) : 0u; }()};
 std::mutex own_mutex;
 struct OwnHandle {
@@ -477,7 +543,11 @@ nlohmann::json SpinJson() {
 
 nlohmann::json ReportJson() {
     nlohmann::json j;
-    j["us"] = {{"render", d_render.load()}, {"resolver", d_resolver.load()}, {"record", d_record.load()}, {"gpu", d_gpu.load()}, {"present", d_present.load()}};
+    j["huge"] = {{"asked", huge_asked.load()}, {"running", huge_running.load()}, {"ms", huge_ms.load()},
+                 {"done", {huge_done[0].load(), huge_done[1].load(), huge_done[2].load()}}, {"refused", {huge_refused[0].load(), huge_refused[1].load(), huge_refused[2].load()}}};
+    for (int kind = 0; kind < 3; ++kind) for (int e = 1; e < 64; ++e)
+        if (const u32 n = huge_why[kind][e].load(); n != 0) j["huge"]["why"].push_back({kind, e, n});
+    j["us"] = {{"render", d_render.load()}, {"prepare", d_prepare.load()}, {"resolver", d_resolver.load()}, {"record", d_record.load()}, {"gpu", d_gpu.load()}, {"present", d_present.load()}};
     j["ran"] = {{"render", c_render.load()}, {"resolver", c_resolver.load()}, {"record", c_record.load()}, {"gpu", c_gpu.load()}, {"gpu_skipped", c_gpu_skipped.load()},
                 {"present", c_present.load()}};
     j["gpu_spin"] = SpinJson(); // the GPU delay as it really ran (measured by timestamps)
@@ -498,6 +568,9 @@ nlohmann::json ReportJson() {
     j["no_capture"] = no_capture.load();
     j["c8"] = Core::C8::Live();
     j["skip_shadows"] = skip_shadows.load();
+    j["runs"] = triangle_runs.load();
+    j["rest"] = rest_bits.load();
+    j["skin_early"] = skin_early.load();
     j["no_cs_waw"] = no_cs_waw.load();
     j["sched_all"] = {{"on", sched_all.load()}, {"polls", c_sched_polls.load()}, {"moved", c_sched_moved.load()}, {"polls_moving_several", c_sched_multi.load()},
                       {"polls_idle", c_sched_idle.load()}};
@@ -603,6 +676,7 @@ nlohmann::json ReportJson() {
     j["light_fill"] = {{"fills", c_light_fills.load()}, {"ns", c_light_fill_ns.load()}};
     j["skip_dispatch_below"] = skip_below.load();
     j["empty_gpu"] = render::empty_gpu.load();
+    j["cheap"] = {{"bits", render::cheap::bits.load()}, {"waits", render::cheap::waits.load()}, {"naps", render::cheap::naps.load()}, {"wait_ns", render::cheap::wait_ns.load()}};
     j["skipped_dispatches"] = c_skipped_dispatches.load();
     return j;
 }
@@ -615,7 +689,7 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
         }
     };
     if (p.contains("off")) {
-        for (std::atomic<u64>* v : {&d_render, &d_resolver, &d_record, &d_gpu, &d_present}) {
+        for (std::atomic<u64>* v : {&d_render, &d_prepare, &d_resolver, &d_record, &d_gpu, &d_present}) {
             v->store(0, std::memory_order_relaxed);
         }
         no_capture.store(false, std::memory_order_relaxed);
@@ -818,11 +892,32 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     if (const auto it = p.find("video"); it != p.end()) { // every presented frame recorded for N seconds (user/screenshots, the Shift+F12 recorder)
         TlgCapture::RequestVideo(std::atof(it->second.c_str()));
     }
+    if (const auto it = p.find("extra_before"); it != p.end()) {
+        extra_before.store(it->second == "1");
+    }
+    if (const auto it = p.find("extra_own"); it != p.end()) {
+        extra_own.store(it->second == "1");
+    }
+    if (const auto it = p.find("extra_always"); it != p.end()) {
+        extra_always.store(it->second == "1");
+    }
     if (const auto it = p.find("extra_frames"); it != p.end()) {
         extra_frames.store(static_cast<u32>(std::atoi(it->second.c_str())), std::memory_order_relaxed);
     }
     if (const auto it = p.find("sr2_edge"); it != p.end()) {
         NativeSystems::SetSr2Edge(it->second == "1", false);
+    }
+    if (const auto it = p.find("watch_us"); it != p.end()) {
+        NativeFrame::SetWatchUs(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)));
+    }
+    if (const auto it = p.find("hook_report"); it != p.end()) {
+        GuestHooks::SetReportEvery(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)));
+    }
+    if (const auto it = p.find("cheap"); it != p.end()) {
+        render::cheap::bits.store(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)));
+    }
+    if (const auto it = p.find("job_pick"); it != p.end()) {
+        NativeFrame::SetJobPick(it->second == "1");
     }
     if (const auto it = p.find("ring_peek"); it != p.end()) {
         NativeFrame::SetRingPeek(it->second == "1");
@@ -916,6 +1011,15 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     if (const auto it = p.find("no_cs_waw"); it != p.end()) {
         no_cs_waw.store(it->second == "1", std::memory_order_relaxed);
     }
+    if (const auto it = p.find("skin_early"); it != p.end()) {
+        skin_early.store(it->second == "1" ? 1 : 0, std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("rest"); it != p.end()) {
+        rest_bits.store(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)), std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("runs"); it != p.end()) {
+        triangle_runs.store(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)), std::memory_order_relaxed);
+    }
     if (const auto it = p.find("skip_shadows"); it != p.end()) {
         skip_shadows.store(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)), std::memory_order_relaxed);
     }
@@ -923,6 +1027,10 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
         no_capture.store(it->second == "1", std::memory_order_relaxed);
     }
     set("render", d_render);
+    set("prepare", d_prepare);
+    if (const auto it = p.find("huge"); it != p.end()) {
+        AskHugePages(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)) & 7u);
+    }
     set("resolver", d_resolver);
     set("record", d_record);
     set("gpu", d_gpu);
@@ -1176,6 +1284,12 @@ void AtFlip() {
     }
     if ((d_resolver.load(std::memory_order_relaxed) | d_record.load(std::memory_order_relaxed) | d_gpu.load(std::memory_order_relaxed)) != 0) {
         armed.store(true, std::memory_order_relaxed);
+    }
+}
+
+void AtPrepare() {
+    if (const u64 us = d_prepare.load(std::memory_order_relaxed); us != 0) [[unlikely]] {
+        BusyWaitUs(us);
     }
 }
 
@@ -1774,6 +1888,27 @@ bool NoCsWaw() {
 bool NoCapture() {
     return no_capture.load(std::memory_order_relaxed);
 }
+bool ExtraBeforeFlip() {
+    return extra_before.load(std::memory_order_relaxed);
+}
+bool ExtraOwn() {
+    return extra_own.load(std::memory_order_relaxed);
+}
+bool ExtraAlways() {
+    return extra_always.load(std::memory_order_relaxed);
+}
+bool SkinEarly() {
+    return skin_early.load(std::memory_order_relaxed) != 0;
+}
+
+u32 RestBits() {
+    return rest_bits.load(std::memory_order_relaxed);
+}
+
+u32 TriangleRuns() {
+    return triangle_runs.load(std::memory_order_relaxed);
+}
+
 u32 SkipShadows() {
     return skip_shadows.load(std::memory_order_relaxed);
 }

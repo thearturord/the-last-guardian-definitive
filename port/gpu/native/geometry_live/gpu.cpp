@@ -105,7 +105,12 @@ bool Gpu::Resolves(const ScheduleData& s, const Bindings& b, std::string& why) c
 }
 u32 Gpu::Encode(vk::CommandBuffer cb, std::span<const Command> unit, const Bindings& b) const {
     const std::shared_lock lock{m_};
-    u32 left_out = 0;
+    u32 left_out = 0, draw = 0;
+    const render::runs::Visible* visible = b.visible;
+    if (visible != nullptr) {
+        const auto draws = std::count_if(unit.begin(), unit.end(), [](const Command& c) { return std::holds_alternative<cmd::Draw>(c) || std::holds_alternative<cmd::DrawIndirect>(c); });
+        if (static_cast<std::size_t>(draws) != visible->Draws() || visible->at.size() != visible->Draws() + 1) visible = nullptr;
+    }
     const Made* program = nullptr;
     u32 number = 0;
     const cmd::Buffers* buffers = nullptr;
@@ -183,12 +188,18 @@ u32 Gpu::Encode(vk::CommandBuffer cb, std::span<const Command> unit, const Bindi
             indexed = i && i->buffer;
             if (indexed) cb.bindIndexBuffer(i->buffer, i->offset, vk::IndexType::eUint16);
         } else if (const auto* x = std::get_if<cmd::Draw>(&c)) {
-            if (flush() && indexed) { if (!render::NoDraws()) cb.drawIndexed(x->count, 1, x->first, 0, 0); }
-            else ++left_out;
+            const u32 n = draw++;
+            if (visible != nullptr && visible->whole[n] == 0 && visible->at[n] == visible->at[n + 1]) continue; // (nothing of it is in the view)
+            if (flush() && indexed) {
+                if (render::NoDraws()) {}
+                else if (visible == nullptr || visible->whole[n] != 0) cb.drawIndexed(x->count, 1, x->first, 0, 0);
+                else for (u32 i = visible->at[n]; i < visible->at[n + 1]; ++i) cb.drawIndexed(visible->ranges[i].count, 1, visible->ranges[i].first, 0, 0);
+            } else ++left_out;
             if (b.behind_draw) b.behind_draw(cb, number, x->count);
         } else if (const auto* x = std::get_if<cmd::DrawIndirect>(&c)) {
+            ++draw;
             const auto a = b.buffer(x->args);
-            if (a && a->buffer && flush() && indexed) { if (!render::NoDraws()) cb.drawIndexedIndirect(a->buffer, a->offset + x->offset, 1, IndirectBytes); }
+            if (a && a->buffer && flush() && indexed) { if (!render::NoDraws() && !render::NoGroups(false)) cb.drawIndexedIndirect(a->buffer, a->offset + x->offset, 1, IndirectBytes); }
             else ++left_out;
             if (b.behind_draw) b.behind_draw(cb, number, 0);
         } else if (std::holds_alternative<cmd::End>(c)) cb.endRendering();

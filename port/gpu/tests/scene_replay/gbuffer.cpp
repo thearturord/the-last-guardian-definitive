@@ -11,6 +11,7 @@
 #include <set>
 #include "content.h"
 #include "render_core/takeover.h"
+#include "geometry_live/runs.h"
 #include "geometry_live/gpu.h"
 #include "geometry_live/plan.h"
 #include "geometry_live/verdict.h"
@@ -101,6 +102,9 @@ public:
             for (u32 i = 0; i < at.size(); ++i) cb.copyImageToBuffer(targets_[std::min(i, ColourCount)].image, vk::ImageLayout::eGeneral, back_.Handle(), at[i]);
             headless::Device::Everything(cb);
         });
+        if (std::getenv("TLG_TEST_TIME") != nullptr) Time(unit, b, [&](vk::CommandBuffer cb) {
+            for (u32 i = 0; i < at.size(); ++i) cb.copyBufferToImage(host_.Handle(), targets_[std::min(i, ColourCount)].image, vk::ImageLayout::eGeneral, at[i]);
+        });
         Shot out;
         for (u32 i = 0; i < at.size(); ++i) {
             auto& to = i < ColourCount ? out.colour[i] : i == ColourCount ? out.depth : out.stencil;
@@ -108,6 +112,55 @@ public:
             to.assign(from, from + part(i).size());
         }
         return out;
+    }
+    /// TLG_TEST_TIME=1: the pass again and again, each time over the same targets: whole, without a texel (an empty scissor behind the first draw), and draw by draw
+    void Time(std::span<const Command> unit, const Bindings& b, const std::function<void(vk::CommandBuffer)>& before) {
+        constexpr u32 Rounds = 24, Most = 4000;
+        const float period = d.gpu.getProperties().limits.timestampPeriod;
+        const auto pool = d.device.createQueryPool({.queryType = vk::QueryType::eTimestamp, .queryCount = Most}).value;
+        const auto measure = [&](int way) { // 0 whole, 1 no texels, 2 each draw
+            std::vector<double> total;
+            std::map<u32, std::vector<double>> each;
+            std::vector<std::pair<u32, u32>> what;
+            for (u32 round = 0; round < Rounds; ++round) {
+                u32 n = 0;
+                d.Run([&](vk::CommandBuffer cb) {
+                    cb.resetQueryPool(pool, 0, Most);
+                    before(cb), headless::Device::Everything(cb);
+                    Bindings with = b;
+                    what.clear();
+                    with.behind_draw = [&](vk::CommandBuffer c, u32 program, u32 count) {
+                        if (way == 1 && what.empty()) c.setScissorWithCount(vk::Rect2D{{0, 0}, {0, 0}});
+                        if (way == 2 && n + 2 < Most) c.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, pool, n++);
+                        what.emplace_back(program, count);
+                    };
+                    cb.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, pool, n++);
+                    (void)gpu.Encode(cb, unit, with);
+                    cb.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, pool, n++);
+                });
+                std::vector<u64> t(n);
+                (void)d.device.getQueryPoolResults(pool, 0, n, n * 8, t.data(), 8, vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait);
+                if (round < 4) continue; // (the clock rises)
+                total.push_back(static_cast<double>(t.back() - t.front()) * period / 1000);
+                if (way == 2) for (u32 i = 1; i + 1 < n; ++i) each[i - 1].push_back(static_cast<double>(t[i] - t[i - 1]) * period / 1000);
+            }
+            const auto middle = [](std::vector<double> v) { return std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(v.size() / 2), v.end()), v[v.size() / 2]; };
+            constexpr const char* Ways[]{"whole", "no texels", "each draw stamped"};
+            std::printf("TIME %-18s %7.1f us, %zu draws%s\n", Ways[way], middle(total), what.size(), b.visible != nullptr ? ", cut to the view" : "");
+            if (way != 2) return;
+            std::vector<std::tuple<double, u32, u32, u32>> rows;
+            for (const auto& [i, v] : each) rows.emplace_back(middle(v), i, what[i].first, what[i].second);
+            std::sort(rows.rbegin(), rows.rend());
+            std::map<u32, std::pair<double, u32>> by;
+            for (const auto& [us, i, program, count] : rows) by[program].first += us, ++by[program].second;
+            for (std::size_t i = 0; i < std::min<std::size_t>(rows.size(), 14); ++i) std::printf("   draw %3u program %3u %7u indices %6.1f us\n", std::get<1>(rows[i]), std::get<2>(rows[i]), std::get<3>(rows[i]), std::get<0>(rows[i]));
+            std::vector<std::tuple<double, u32, u32>> programs;
+            for (const auto& [p, v] : by) programs.emplace_back(v.first, p, v.second);
+            std::sort(programs.rbegin(), programs.rend());
+            for (std::size_t i = 0; i < std::min<std::size_t>(programs.size(), 12); ++i) std::printf("   program %3u: %3u draws %6.1f us\n", std::get<1>(programs[i]), std::get<2>(programs[i]), std::get<0>(programs[i]));
+        };
+        for (const int way : {0, 1, 0, 1, 2}) measure(way);
+        d.device.destroyQueryPool(pool);
     }
     /// The pass's constant blocks, in one buffer
     BufferBinding Blocks(const Pass& p, std::vector<u64>& at) {
@@ -217,6 +270,8 @@ public:
     std::vector<Command> all;
     bool Submit(std::vector<Command>&& unit) override { return all = std::move(unit), true; }
 };
+/// TLG_TEST_RUNS=1: what the next Run is cut to (render_core/triangle_runs.h), null otherwise
+const render::runs::Visible* g_visible = nullptr;
 /// A pass over `before`: compiled, recorded in spans, committed once, drawn
 std::optional<Shot> Run(const dataset::Set& set, const dataset::Frame& f, const Library& library, Device& device, const Names& names, Pass pass, const json& samplers, const Shot& before, std::string& why) {
     for (const Packet& p : pass.packets) if (!device.gpu.Has(p.program)) if (const char* no = device.gpu.AddProgram(p.program, library.Code(p.program)); no != nullptr) return why = no, std::nullopt;
@@ -227,6 +282,15 @@ std::optional<Shot> Run(const dataset::Set& set, const dataset::Frame& f, const 
     for (u32 i = static_cast<u32>(s->spans.size()); i-- > 0;) { // (any order)
         auto c = RecordSpan(s, i);
         if (!ok(c) || unit.Deliver(std::move(std::get<Chunk>(c)))) return why = "a span", std::nullopt;
+    }
+    if (std::getenv("TLG_TEST_TIME") != nullptr) for (const Packet& p : s->pass.packets) if (p.args.valid()) { // (what an indirect draw holds)
+        const auto c = f.buffers.find({names.ranges.at(p.args).first, names.ranges.at(p.args).second});
+        if (c == f.buffers.end() || !c->second.piece.valid()) continue;
+        const auto bytes = set.Bytes(c->second.piece);
+        u32 w[5]{};
+        if (p.args_offset + sizeof w <= bytes.size()) std::memcpy(w, bytes.data() + p.args_offset, sizeof w);
+        const auto name = library.Name(p.program);
+        std::printf("ARGS program %u (%llx/%llx): %u indices, %u instances, first %u, base %u, first instance %u: %u triangles\n", p.program, (unsigned long long)name.vertex, (unsigned long long)name.pixel, w[0], w[1], w[2], w[3], w[4], w[0] / 3 * w[1]);
     }
     Units out;
     if (unit.Commit(out, {s->pass.stamp.load, s->pass.depth})) return why = "the commit", std::nullopt;
@@ -249,7 +313,8 @@ std::optional<Shot> Run(const dataset::Set& set, const dataset::Frame& f, const 
                          if (!r) missing = " view " + std::to_string(names.views.at(k));
                          return r;
                      },
-                     .sampler = [&](u32 n) { const auto it = made.find(names.samplers[n]); return it != made.end() ? it->second : vk::Sampler{}; }};
+                     .sampler = [&](u32 n) { const auto it = made.find(names.samplers[n]); return it != made.end() ? it->second : vk::Sampler{}; },
+                     .visible = g_visible};
     if (!device.gpu.Resolves(*s, b, why)) return why += missing, std::nullopt;
     u32 left_out = 0;
     Shot shot = device.Draw(before, out.all, b, left_out);
@@ -655,8 +720,141 @@ struct Cost {
     }
 };
 /// What a frame's comparison is made of, for both passes: [0] depth, [1] colour
+/// TLG_TEST_TRIANGLES=1: how many of a pass's triangles can reach the picture at all, one by one and by runs of neighbours in the index buffer (a box each).
+/// Measuring only. `depth`: the finished picture's, so what is called hidden is the most an occlusion test could leave out
+struct TriangleCount {
+    struct Sum { u64 draws, triangles, outside, turned, tiny, kept, moved, unknown, packed, unread; std::array<u64, 4> run_outside, run_hidden, run_turned, run_draws, runs; };
+    std::array<Sum, 2> sum{};
+    static constexpr std::array<u32, 4> Runs{32, 64, 128, 256};
+    void Take(u32 which, const Pass& pass, const Ours& o, const dataset::Set& set, const dataset::Frame& f, u32 width, u32 height, const std::vector<u8>& depth) {
+        Sum& t = sum[which];
+        const auto bytes = [&](const Key& k) -> std::optional<std::vector<u8>> {
+            const auto r = o.scene.buffers.find(k);
+            if (r == o.scene.buffers.end()) return std::nullopt;
+            const auto c = f.buffers.find({r->second.address, r->second.bytes});
+            if (c == f.buffers.end() || !c->second.piece.valid()) return std::nullopt;
+            const auto v = set.Bytes(c->second.piece);
+            return std::vector<u8>(v.begin(), v.end());
+        };
+        std::map<Key, std::optional<std::vector<u8>>> held;
+        const auto& clip = o.r.facts.camera.clip;
+        for (const Packet& p : pass.packets) {
+            if (p.args.valid()) { ++t.unknown; continue; }
+            const auto& body = *o.scene.frame.Get<BodyRec>(p.instance);
+            const auto& model = *o.scene.frame.Get<ModelRec>(body.placed.mesh);
+            if (!held.contains(model.vertices)) held[model.vertices] = bytes(model.vertices);
+            if (!held.contains(p.indices)) held[p.indices] = bytes(p.indices);
+            const auto &v = held[model.vertices], &x = held[p.indices];
+            if (!v || !x) { ++t.unknown; continue; }
+            const std::optional<std::vector<u8>> *ids = nullptr, *rows = nullptr;
+            if (model.streams[0].valid()) {
+                for (const Key& k : {model.streams[0], model.streams[1]}) if (!held.contains(k)) held[k] = bytes(k);
+                rows = &held[model.streams[0]], ids = &held[model.streams[1]];
+                if (!*rows || !*ids) { ++t.unknown; continue; }
+                t.packed += p.index_count / 3;
+            }
+            /// Where the vertex of the pass's index number `k` stands in the body's space
+            const auto fetch = [&](u32 k, float* q) {
+                const std::size_t at = 2 * (std::size_t{p.first_index} + k);
+                u16 index = 0;
+                if (at + 2 > x->size()) return false;
+                std::memcpy(&index, x->data() + at, 2);
+                u32 id = index + body.placement, row = 0;
+                if (ids != nullptr) {
+                    if (std::size_t{id} * 4 + 4 > (*ids)->size()) return false;
+                    std::memcpy(&id, (*ids)->data() + std::size_t{id} * 4, 4), row = id >> 22, id &= 0x3fffff;
+                }
+                if (std::size_t{id} * 32 + 12 > v->size()) return false;
+                std::memcpy(q, v->data() + std::size_t{id} * 32, 12);
+                if (rows != nullptr) {
+                    float r[16];
+                    if (std::size_t{row} * 64 + 64 > (*rows)->size()) return false;
+                    std::memcpy(r, (*rows)->data() + std::size_t{row} * 64, 64);
+                    const float a = q[0], b = q[1], c = q[2];
+                    for (u32 j = 0; j < 3; ++j) q[j] = a * r[j] + b * r[4 + j] + c * r[8 + j] + r[12 + j];
+                }
+                return true;
+            };
+            std::array<float, 16> m{};
+            for (u32 i = 0; i < 4; ++i) for (u32 j = 0; j < 4; ++j) for (u32 k = 0; k < 4; ++k) m[i * 4 + j] += body.world[i * 4 + k] * clip[k * 4 + j];
+            const auto place = [&](const float* q) { std::array<float, 4> r; for (u32 j = 0; j < 4; ++j) r[j] = q[0] * m[j] + q[1] * m[4 + j] + q[2] * m[8 + j] + m[12 + j]; return r; };
+            const auto planes = [](const std::array<float, 4>& c) { return u32{c[0] < -c[3]} | u32{c[0] > c[3]} << 1 | u32{c[1] < -c[3]} << 2 | u32{c[1] > c[3]} << 3 | u32{c[2] < 0} << 4 | u32{c[2] > c[3]} << 5; };
+            const u32 n = p.index_count / 3;
+            ++t.draws, t.triangles += n, t.moved += body.placed.state_high == 1 ? n : 0;
+            std::vector<u8> fate(n);
+            for (u32 i = 0; i < n; ++i) {
+                std::array<std::array<float, 4>, 3> c;
+                bool good = true;
+                for (u32 k = 0; k < 3; ++k) {
+                    float q[3]{};
+                    if (!fetch(3 * i + k, q)) { good = false; break; }
+                    c[k] = place(q);
+                }
+                if (!good) { fate[i] = 9, ++t.unread; continue; }
+                if ((planes(c[0]) & planes(c[1]) & planes(c[2])) != 0) { fate[i] = 1, ++t.outside; continue; }
+                if (c[0][3] > 0 && c[1][3] > 0 && c[2][3] > 0) {
+                    float sx[3], sy[3];
+                    for (u32 k = 0; k < 3; ++k) sx[k] = (c[k][0] / c[k][3] * .5f + .5f) * width, sy[k] = (.5f - c[k][1] / c[k][3] * .5f) * height;
+                    const float area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]);
+                    if (area == 0 || (p.raster.cull == Cull::Back && area < 0)) { fate[i] = 2, ++t.turned; continue; }
+                    const auto none = [](float lo, float hi) { return std::ceil(lo - .5f - 1.f / 256) > std::floor(hi - .5f + 1.f / 256); };
+                    if (none(std::min({sx[0], sx[1], sx[2]}), std::max({sx[0], sx[1], sx[2]})) || none(std::min({sy[0], sy[1], sy[2]}), std::max({sy[0], sy[1], sy[2]}))) { fate[i] = 3, ++t.tiny; continue; }
+                }
+                ++t.kept;
+            }
+            for (u32 s = 0; s < Runs.size(); ++s) {
+                bool before = false;
+                for (u32 i = 0; i < n; i += Runs[s]) {
+                    const u32 end = std::min(n, i + Runs[s]);
+                    float lo[3]{1e30f, 1e30f, 1e30f}, hi[3]{-1e30f, -1e30f, -1e30f};
+                    bool good = true, turned = true;
+                    for (u32 k = i * 3; k < end * 3; ++k) {
+                        float q[3];
+                        if (!fetch(k, q)) { good = false; break; }
+                        for (u32 a = 0; a < 3; ++a) lo[a] = std::min(lo[a], q[a]), hi[a] = std::max(hi[a], q[a]);
+                    }
+                    for (u32 k = i; k < end; ++k) turned = turned && (fate[k] == 1 || fate[k] == 2);
+                    u32 out = 63; float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f, z0 = 1e9f; bool front = true;
+                    for (u32 k = 0; k < 8 && good; ++k) {
+                        const float q[3]{(k & 1 ? hi : lo)[0], (k & 2 ? hi : lo)[1], (k & 4 ? hi : lo)[2]};
+                        const auto c = place(q);
+                        out &= planes(c), front = front && c[3] > 0.01f;
+                        const float sx = (c[0] / c[3] * .5f + .5f) * width, sy = (.5f - c[1] / c[3] * .5f) * height;
+                        x0 = std::min(x0, sx), x1 = std::max(x1, sx), y0 = std::min(y0, sy), y1 = std::max(y1, sy), z0 = std::min(z0, c[2] / c[3]);
+                    }
+                    bool gone = false;
+                    ++t.runs[s];
+                    if (good && out != 0) t.run_outside[s] += end - i, gone = true;
+                    else if (good && front) {
+                        bool hidden = true;
+                        for (int y = std::max(0, int(std::floor(y0)) - 1); hidden && y <= std::min(int(height) - 1, int(std::floor(y1)) + 1); ++y)
+                            for (int xx = std::max(0, int(std::floor(x0)) - 1); hidden && xx <= std::min(int(width) - 1, int(std::floor(x1)) + 1); ++xx) {
+                                float d = 1; std::memcpy(&d, depth.data() + 4 * (std::size_t(y) * width + xx), 4);
+                                hidden = z0 > d;
+                            }
+                        if (hidden) t.run_hidden[s] += end - i, gone = true;
+                        else if (turned) t.run_turned[s] += end - i;
+                    }
+                    if (!gone) t.run_draws[s] += !before;
+                    before = !gone;
+                }
+            }
+        }
+    }
+    void Print(u64 frames) const {
+        for (u32 w = 0; w < 2; ++w) {
+            const Sum& t = sum[w];
+            const double n = std::max<double>(1, t.triangles), f = std::max<double>(1, frames);
+            std::printf("TRIANGLES %s, a frame: %.0f draws (%.0f by the GPU or unread), %.0f triangles (%.0f of moving bodies, %.0f packed, %.0f not readable): outside the view %.1f %%, turned away %.1f %%, no texel's centre %.1f %%, left %.1f %%\n", w == 0 ? "depth" : "colour",
+                        t.draws / f, t.unknown / f, t.triangles / f, t.moved / f, t.packed / f, t.unread / f, 100 * t.outside / n, 100 * t.turned / n, 100 * t.tiny / n, 100 * t.kept / n);
+            for (u32 s = 0; s < Runs.size(); ++s)
+                std::printf("   runs of %3u: %.0f a frame; outside %.1f %%, hidden (most) %.1f %%, wholly turned away besides %.1f %%; %.0f draws then\n", Runs[s], t.runs[s] / f, 100 * t.run_outside[s] / n, 100 * t.run_hidden[s] / n, 100 * t.run_turned[s] / n, t.run_draws[s] / f);
+        }
+    }
+} g_triangles;
 struct Game { Shot cleared, before, after; std::array<json, 2> text; std::array<std::optional<Pass>, 2> pass; std::array<std::unique_ptr<Names>, 2> names; };
 struct Raw { u64 frames{}, equal{}, texels{}; } g_raw;
+u64 g_runs_seen = 0, g_runs_frames = 0;
 u64 Texels(const Shot& a, const Shot& b) {
     u64 n = 0;
     std::vector<bool> other(a.stencil.size());
@@ -864,7 +1062,7 @@ int main(int argc, char** argv) {
     Read(set, memory, readings);
     {
         const auto v = Device::Views(set.passes.front().line["snapshots"]["before"]);
-        Persistent{}.Over(readings, records, catalogue, (*v[0])["size"][0], (*v[0])["size"][1]);
+        if (std::getenv("TLG_TEST_RUNS") == nullptr && std::getenv("TLG_TEST_TRIANGLES") == nullptr) Persistent{}.Over(readings, records, catalogue, (*v[0])["size"][0], (*v[0])["size"][1]);
     }
     // A structural test only. No reference shaders, textures or pixels are
     // inferred from a missing capture. Compare independently published bodies
@@ -979,6 +1177,10 @@ int main(int argc, char** argv) {
         std::sort(a.begin(), a.end()), std::sort(b.begin(), b.end());
         g_totals.Check("ours: the bodies the engine selected", a == b, at + ": " + std::to_string(a.size()) + " and " + std::to_string(b.size()));
         if (!g_totals.Check("ours: a plan", o.Make(records, o.r.facts.camera), at + ": " + o.refused)) continue;
+        if (std::getenv("TLG_TEST_TRIANGLES") != nullptr) {
+            g_triangles.Take(0, o.passes->depth, o, set, f, device.width, device.height, g.after.depth), g_triangles.Take(1, o.passes->colour, o, set, f, device.width, device.height, g.after.depth);
+            continue;
+        }
         const Names mine{o.scene, o.r.samplers};
         for (const u32 c : {0u, 1u}) Compare(c == 1 ? "colour pass" : "depth pass", at, c == 1 ? o.passes->colour : o.passes->depth, mine, *g.pass[c], *g.names[c], library);
         cost.Take(o, records, catalogue, device.width, device.height);
@@ -987,6 +1189,52 @@ int main(int argc, char** argv) {
         if (!g_totals.Check("ours: drawn", raw.has_value(), at + ": " + why)) continue;
         const u64 other = Texels(*raw, g.after);
         ++g_raw.frames, g_raw.equal += other == 0, g_raw.texels += other;
+        if (std::getenv("TLG_TEST_RUNS") != nullptr) {
+            render::runs::Cache cache{{.settle = 0, .budget = ~0ull >> 1}};
+            std::map<std::pair<u64, u64>, std::vector<u8>> unpacked;
+            const auto read = [&](u64 address, void* to, std::size_t bytes) { // (what the device had of the pass's buffers)
+                for (const auto& [at, c] : f.buffers) if (address >= at.first && address + bytes <= at.first + at.second && c.piece.valid()) {
+                    auto& v = unpacked[at];
+                    if (v.empty()) { const auto fresh = set.Bytes(c.piece); v.assign(fresh.begin(), fresh.end()); }
+                    if (address - at.first + bytes > v.size()) continue;
+                    return std::memcpy(to, v.data() + (address - at.first), bytes), true;
+                }
+                return false;
+            };
+            Pair pair;
+            for (const u32 c : {0u, 1u}) {
+                auto made = std::make_shared<ScheduleData>();
+                made->pass = c == 1 ? o.passes->colour : o.passes->depth, pair[c].schedule = made;
+            }
+            VisiblePair visible;
+            for (u32 i = 0; i < 3; ++i) cache.Step(read), CullRuns(o.scene, o.r.facts.camera, pair, cache, visible);
+            const auto t = std::chrono::steady_clock::now();
+            CullRuns(o.scene, o.r.facts.camera, pair, cache, visible);
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t).count();
+            const auto cut = [&]() -> std::optional<Shot> {
+                g_visible = &visible[0];
+                auto depth = Run(set, f, library, device, mine, o.passes->depth, g.text[0]["samplers"], g.cleared, why);
+                if (!depth) return g_visible = nullptr, std::nullopt;
+                Shot under = g.before;
+                under.depth = depth->depth, under.stencil = depth->stencil, g_visible = &visible[1];
+                auto shot = Run(set, f, library, device, mine, o.passes->colour, g.text[1]["samplers"], under, why);
+                return g_visible = nullptr, shot;
+            };
+            const auto shot = cut();
+            const auto n = cache.Count();
+            std::printf("RUNS %s: depth %llu of %llu triangles, colour %llu of %llu kept (%llu without boxes), %zu ranges for %zu draws, %llu meshes, %llu ready, %llu refused, choice %.0f us, texels that differ %lld\n", at.c_str(),
+                        (unsigned long long)visible[0].kept, (unsigned long long)visible[0].triangles, (unsigned long long)visible[1].kept, (unsigned long long)visible[1].triangles, (unsigned long long)visible[1].unknown, visible[1].ranges.size(),
+                        visible[1].Draws(), (unsigned long long)n.meshes, (unsigned long long)n.ready, (unsigned long long)n.refused, us, shot ? (long long)Texels(*raw, *shot) : -1ll);
+            if (f.Number() == first || g_runs_frames == 0) for (const std::string& w : cache.Why()) std::printf("   refused %s\n", w.c_str());
+            g_totals.Check("runs: cut to what the camera sees, every bit of the picture is the same", shot && Texels(*raw, *shot) == 0, at + ": " + why);
+            // the control: one more run left out of the largest cut draw must be seen in some frame
+            u32 most = 0;
+            for (u32 i = 0; i < visible[1].Draws(); ++i) if (visible[1].whole[i] == 0 && visible[1].at[i + 1] - visible[1].at[i] > visible[1].at[most + 1] - visible[1].at[most]) most = i;
+            for (u32 i = visible[1].at[most]; i < visible[1].at[most + 1]; ++i) visible[1].ranges[i].count = 0;
+            const auto broken = cut();
+            g_runs_seen += broken && Texels(*raw, *broken) != 0, ++g_runs_frames;
+            continue;
+        }
         if (const auto again = Whole(set, f, library, device, o, {o.passes->depth, o.passes->colour}, g, why)) g_totals.Check("ours: the same picture twice", Texels(*raw, *again) == 0, at);
         live_way.Frame(set, f, library, shelf, device, o.r, g, at);
         if (controls) Controls(set, f, library, records, device, o, g, at), controls = false;
@@ -1007,11 +1255,13 @@ int main(int argc, char** argv) {
         const auto shot = Whole(set, f, library, device, o, p, g, why);
         if (g_totals.Check("explained: drawn", shot.has_value(), at + ": " + why)) Same("explained: both our passes from the cleared targets on give the game's targets, every bit", at, *shot, g.after, device.width, true);
     }
+    if (g_runs_frames != 0) g_totals.Check("runs: a draw left out on purpose is seen", g_runs_seen != 0, std::to_string(g_runs_seen) + " of " + std::to_string(g_runs_frames));
     std::printf("RAW ours as it is: %llu of %llu frames equal in every bit, %llu texels differ in the others together; %llu constant blocks of a later version in the game's draws\n", static_cast<unsigned long long>(g_raw.equal), static_cast<unsigned long long>(g_raw.frames),
                 static_cast<unsigned long long>(g_raw.texels), static_cast<unsigned long long>(late_total));
     std::printf("LIVE WAY %llu texels differ as it is; cause: bodies at one distance %llu, later material version %llu, both %llu, none %llu\n", static_cast<unsigned long long>(live_way.raw), static_cast<unsigned long long>(live_way.causes[0]),
                 static_cast<unsigned long long>(live_way.causes[1]), static_cast<unsigned long long>(live_way.causes[2]), static_cast<unsigned long long>(live_way.unexplained));
     cost.Print();
+    if (std::getenv("TLG_TEST_TRIANGLES") != nullptr) g_triangles.Print(set.passes.size());
     for (const auto& [slot, w] : g_words) {
         std::printf("constants b%u: %llu blocks, %llu differ\n", slot, static_cast<unsigned long long>(w.blocks), static_cast<unsigned long long>(w.differing));
         u32 shown = 0;

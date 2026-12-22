@@ -342,6 +342,9 @@ void Collect(u64 object) {
 /// uploads and group dispatches) runs for the tick's first image only; later images draw the simulated particles.
 thread_local bool t_extra_image = false;
 std::atomic<u64> c_s10_extra_skipped{0};
+bool ExtraImage() {
+    return t_extra_image;
+}
 void SetExtraImage(bool extra) {
     t_extra_image = extra;
 }
@@ -524,7 +527,7 @@ void BuildAtmosphereBlock(u64 view, u8* out) {
 }
 std::atomic<u64> s13_frames{0}, s13_depth_flag{0}, s13_callbacks{0};
 std::atomic<u64> s14_frames{0}, s14_lit{0}, s14_first_compute{0}, s14_first_pixel{0}, s14_second_compute{0}, s14_second_pixel{0}, s14_special{0};
-std::atomic<u64> s15_frames{0}, s15_second_pass{0}, s15_ssao{0}, s15_ao_plain{0}, s15_ao_shadowed{0}, s15_jitter{0};
+std::atomic<u64> s15_frames{0}, s15_rests{0}, s15_second_pass{0}, s15_ssao{0}, s15_ao_plain{0}, s15_ao_shadowed{0}, s15_jitter{0};
 std::atomic<u64> s16_frames{0}, s16_forward{0}, s16_fullscreen{0};
 std::atomic<u64> s17_frames{0}, s17_fog{0}, s17_lit_slots{0};
 std::atomic<u64> s17b_frames{0}, s17b_march{0}, s17b_rebuilds{0}, s17b_errors{0};
@@ -4742,7 +4745,28 @@ u64 PS4_SYSV_ABI AmbientOcclusion(GuestHooks::MidContext* c) {
         s15_ssao.fetch_add(1, std::memory_order_relaxed);
     }
     W<u32>(sp + 0x370, static_cast<u32>(features) & 0x40);
-    if ((features & 0x40) != 0) {
+    // (rest bit 1: between two of its 30 steps a second the volume keeps its place in the history pair, and everything behind reads the last one)
+    const auto fog_rests = [&] {
+        static u64 last_holder = 0, last_shadowed = 0;
+        static bool ran = false;
+        static double due = 0;
+        static std::chrono::steady_clock::time_point before{};
+        const auto now = std::chrono::steady_clock::now();
+        const double since = std::chrono::duration<double>(now - before).count();
+        before = now;
+        const u64 env = reinterpret_cast<Call2>(Global(DefaultEnvTexture))(rd, R<u64>(view + 0x290)), holder = env != 0 ? R<u64>(env + 0x50) : 0, shadowed = R<u64>(rd + 0x4410);
+        const bool same = ran && holder == last_holder && shadowed == last_shadowed && R<s32>(view + 0xa4c) == -1;
+        last_holder = holder, last_shadowed = shadowed, ran = holder != 0;
+        due += since;
+        constexpr double Step = 1.0 / 30;
+        if ((Core::TestDelay::RestBits() & 1) != 0 && same && since < 0.25 && due < Step) {
+            s15_rests.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        due = std::clamp(due - Step, 0.0, Step);
+        return false;
+    };
+    if ((features & 0x40) != 0 && !fog_rests()) {
         const u64 globals = R<u64>(Global(0x0689eed8));
         const u64 env2_texture = reinterpret_cast<Call2>(Global(DefaultEnvTexture))(rd, R<u64>(view + 0x290));
         const u64 h = R<u64>(env2_texture + 0x50);
@@ -7080,7 +7104,7 @@ nlohmann::json Report() {
             {"s17b_fog_passes", {{"frames", s17b_frames.load()}, {"march", s17b_march.load()}, {"rebuilds", s17b_rebuilds.load()}, {"errors", s17b_errors.load()}}},
             {"s17_fog_constants", {{"frames", s17_frames.load()}, {"fog", s17_fog.load()}, {"lit_slots", s17_lit_slots.load()}, {"verify_frames", s17_verify_frames.load()}, {"verify_words", s17_verify_words.load()}, {"verify_differ", s17_verify_differ.load()}, {"verify_first", s17_verify_first.load()}}},
             {"s16_forward", {{"frames", s16_frames.load()}, {"forward_passes", s16_forward.load()}, {"fullscreen", s16_fullscreen.load()}}},
-            {"s15_ambient_occlusion", {{"frames", s15_frames.load()}, {"second_pass", s15_second_pass.load()}, {"ssao", s15_ssao.load()}, {"ao_plain", s15_ao_plain.load()},
+            {"s15_ambient_occlusion", {{"frames", s15_frames.load()}, {"rests", s15_rests.load()}, {"second_pass", s15_second_pass.load()}, {"ssao", s15_ssao.load()}, {"ao_plain", s15_ao_plain.load()},
                                        {"ao_shadowed", s15_ao_shadowed.load()}, {"jitter", s15_jitter.load()}}},
             {"s14_lighting", {{"frames", s14_frames.load()}, {"lit", s14_lit.load()}, {"first_compute", s14_first_compute.load()}, {"first_pixel", s14_first_pixel.load()},
                               {"second_compute", s14_second_compute.load()}, {"second_pixel", s14_second_pixel.load()}, {"special", s14_special.load()}}},

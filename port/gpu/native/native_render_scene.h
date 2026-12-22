@@ -142,6 +142,7 @@ u64 PS4_SYSV_ABI ObjectIdBuffers(GuestHooks::MidContext* context);
 void SetDeferConsume(bool defer);
 /// Decoupling stage 1: true while an image that is not the tick's first renders (tick-owned work such as S10's particle simulation is skipped).
 void SetExtraImage(bool extra);
+[[nodiscard]] bool ExtraImage(); ///< this thread renders an extra frame of the tick now
 /// Decoupling prototype: the releases RenderScene's S26 / S28 make (each drawn item drops the frame's reference) are kept instead of made (`collect`, the tick's real
 /// image) while SetDeferConsume is on, and made by ReleaseCollected after the tick's last frame
 void SetCollectConsume(bool collect);

@@ -267,7 +267,50 @@ struct Ring {
         ReleaseLock();
         return got;
     }
+    /// A job of this ring (the parked ones) whose sync word lets it run. A racy read: a hint only
+    [[nodiscard]] static bool MayRun(u64 job) {
+        const u64 sync = job != 0 ? R<u64>(job + 0x18) : 0;
+        return job != 0 && (sync == 0 || (sync > 0xffff && (R<u32>(sync) & R<u32>(job + 0x20)) == 0));
+    }
+    /// How many of the parked jobs may run, up to `most` (no lock)
+    [[nodiscard]] u32 Ready(u32 most) const {
+        const u32 read = R<u32>(base + 0xc), write = R<u32>(base + 0x10), size = R<u32>(base + 8);
+        if (write - read > size) {
+            return 0; // (torn)
+        }
+        const u64 at = R<u64>(base);
+        u32 n = 0;
+        for (u32 i = read; i != write && n < most; ++i) {
+            n += MayRun(R<u64>(at + 8ull * ((size - 1) & i)));
+        }
+        return n;
+    }
+    /// The first job that may run leaves the ring; the front one takes its place (the order of parked jobs means nothing: they are put back at the end again and again)
+    bool PopReady(u64 tcb, u64& job) const {
+        if (Ready(1) == 0) {
+            return false;
+        }
+        Acquire(tcb);
+        const u32 read = R<u32>(base + 0xc), write = R<u32>(base + 0x10), size = R<u32>(base + 8);
+        const u64 at = R<u64>(base);
+        bool got = false;
+        for (u32 i = read; i != write && !got; ++i) {
+            const u64 place = at + 8ull * ((size - 1) & i), found = R<u64>(place);
+            if (MayRun(found)) {
+                W<u64>(place, R<u64>(at + 8ull * ((size - 1) & read)));
+                W<u32>(base + 0xc, read + 1);
+                job = found, got = true;
+            }
+        }
+        ReleaseLock();
+        return got;
+    }
 };
+/// /test_delay?job_pick=1 (TLG_JOB_PICK=1 at start; off): a worker takes the parked job that may run, not one after the other with a wait between two looks; and the
+/// watcher that leaves wakes as many sleepers as there are such jobs and one to watch, not all of them
+const bool default_job_pick = [] { const char* e = std::getenv("TLG_JOB_PICK"); return e != nullptr && e[0] == '1'; }();
+std::atomic<bool> job_pick{default_job_pick};
+std::atomic<u64> c_picked{0}, c_wakes_spared{0};
 } // namespace
 
 u64 MainFrameCount() {
@@ -276,6 +319,9 @@ u64 MainFrameCount() {
 
 void SetJobSleep(bool enabled, bool reset) {
     job_sleep.store(reset ? default_job_sleep : enabled);
+}
+void SetJobPick(bool enabled) {
+    job_pick.store(enabled);
 }
 void SetRingPeek(bool enabled) {
     ring_peek.store(enabled);
@@ -364,13 +410,17 @@ u64 PS4_SYSV_ABI TaskGraphRun(u64 manager, u64 flag_a, u64 flag_b, u64, u64, u64
     return (1ull << 63) | all_ok;
 }
 
+std::atomic<u32> watch_us{50}; ///< /test_delay?watch_us=N
 /// 50 us off the core. Linux adds a thread's timer slack (50 us unless set) to each sleep: 1 us for the thread that watches
 void WatcherNap() {
 #ifdef __linux__
     thread_local const bool sharp = prctl(PR_SET_TIMERSLACK, 1000ul, 0ul, 0ul, 0ul) == 0;
     (void)sharp;
 #endif
-    std::this_thread::sleep_for(std::chrono::microseconds(50));
+    std::this_thread::sleep_for(std::chrono::microseconds(watch_us.load(std::memory_order_relaxed)));
+}
+void SetWatchUs(u32 us) {
+    watch_us.store(std::clamp(us, 1u, 1000u));
 }
 
 u64 PS4_SYSV_ABI WorkerMain(u64 start, u64, u64, u64, u64, u64, u64, u64) {
@@ -420,7 +470,12 @@ u64 PS4_SYSV_ABI WorkerMain(u64 start, u64, u64, u64, u64, u64, u64, u64) {
         watching = false;
         g_blocked_watch.store(false, std::memory_order_seq_cst);
         if (const s32 left = blocked_left(); left > 0) { // parked jobs remain: wake sleepers (one of them takes the watch)
-            const s32 wake = std::min(left, g_blocked_sleepers.load(std::memory_order_seq_cst));
+            s32 wake = std::min(left, g_blocked_sleepers.load(std::memory_order_seq_cst));
+            if (job_pick.load(std::memory_order_relaxed)) {
+                const s32 enough = static_cast<s32>(blocked.Ready(6)) + 1;
+                c_wakes_spared.fetch_add(static_cast<u64>(std::max(0, wake - enough)), std::memory_order_relaxed);
+                wake = std::min(wake, enough);
+            }
             if (wake > 0) {
                 CallG(SignalSema, R<u64>(system + 0x1a8), static_cast<u64>(wake));
                 c_watch_wakes.fetch_add(static_cast<u64>(wake), std::memory_order_relaxed);
@@ -469,7 +524,13 @@ u64 PS4_SYSV_ABI WorkerMain(u64 start, u64, u64, u64, u64, u64, u64, u64) {
         }
         u64 job = 0;
         bool got = kind < 6 && main_ring.Pop(tcb, job);
-        if (!got) {
+        const bool pick = job_pick.load(std::memory_order_relaxed);
+        if (!got && pick) {
+            got = blocked.PopReady(tcb, job);
+            c_picked.fetch_add(got, std::memory_order_relaxed);
+            take_blocked = got || blocked_left() <= 0; // (parked jobs left, none may run: the watch, not the sleep of an idle worker)
+            got = got || second.Pop(tcb, job) || third.Pop(tcb, job) || main_ring.Pop(tcb, job);
+        } else if (!got) {
             got = (take_blocked && blocked.Pop(tcb, job)) || second.Pop(tcb, job) || third.Pop(tcb, job) || main_ring.Pop(tcb, job);
         }
         if (got) {
@@ -1606,7 +1667,7 @@ nlohmann::json Report() {
             {"workers", {{"query_wake", query_wake.load()}, {"collect_retries", collect_retries.load()}, {"collect_cpu_ns", collect_cpu_ns.load()},
                          {"collect_sleeps", collect_sleeps.load()}, {"collect_woken", collect_woken.load()}, {"threads", worker_threads.load()}, {"jobs", worker_jobs.load() + PtSum(&PtStats::jobs)}, {"blocked", worker_blocked.load() + PtSum(&PtStats::blocked)}, {"idles", worker_idles.load() + PtSum(&PtStats::idles)},
                          {"exits", worker_exits.load()}, {"watch_takes", c_watch_takes.load()}, {"blocked_sleeps", c_blocked_sleeps.load()},
-                         {"watch_wakes", c_watch_wakes.load()}, {"legacy_spin", JobSpinLegacy()}, {"ring_peek", RingPeek()}, {"peek_skips", c_peek_skips.load() + PtSum(&PtStats::peek_skips)}, {"stats_perthread", stats_pt.load()}, {"nap_yield", NapYield()}, {"naps", jt_naps.load()}}},
+                         {"watch_wakes", c_watch_wakes.load()}, {"legacy_spin", JobSpinLegacy()}, {"ring_peek", RingPeek()}, {"job_pick", job_pick.load()}, {"picked", c_picked.load()}, {"wakes_spared", c_wakes_spared.load()}, {"peek_skips", c_peek_skips.load() + PtSum(&PtStats::peek_skips)}, {"stats_perthread", stats_pt.load()}, {"nap_yield", NapYield()}, {"naps", jt_naps.load()}}},
             {"job_times", [] {
                  std::scoped_lock lock{job_time_lock};
                  nlohmann::json list = nlohmann::json::array();

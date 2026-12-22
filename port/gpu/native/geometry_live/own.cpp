@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "native/render_core/empty_gpu.h"
+#include "native/render_core/moved_on.h"
+#include "geometry_live/runs.h"
 #include "geometry_live/own.h"
 #include "geometry_live/exit.h"
 #include "native/native_vkb_pins.h"
@@ -32,6 +34,7 @@
 #include "native/native_debug_server.h"
 #include "native/native_draw.h"
 #include "native/native_guest.h"
+#include "native/native_render_scene.h"
 #include "native/native_test_delay.h"
 #include "native/native_vkb.h"
 #include "native/native_vkb_aa.h"
@@ -198,6 +201,10 @@ struct OwnState {
     Input* on_scene{};                        ///< the scene thread's: the frame whose snapshot is being made
     std::map<std::string, u64> refused, programs_refused;
     Mirror mirror; ///< the planner thread's
+    render::runs::Cache cut_runs; ///< the planner thread's
+    struct { Input input; bool have{}; Mirror mirror; render::runs::Cache cut; Meter plan; u64 drawn{}, without{}, moved{}, moved_skinned{}; std::map<std::string, u64> refused; } extra; ///< (render thread) the last tick, for its extra frames
+    Meter runs_choice;
+    std::atomic<u64> runs_frames{0}, runs_triangles{0}, runs_kept{0}, runs_unknown{0}, runs_ranges{0}, runs_meshes{0}, runs_ready{0}, runs_refused{0}, runs_changed{0};
 
     // the render thread's, from Begin to the end of the pass
     Input* current{};
@@ -287,6 +294,15 @@ void PlannerThread() {
         const auto shelf = s.programs.Now();
         const std::string why = width == 0 ? "no pass has shown its targets yet" : (in->faults & fault::Refuse) != 0 ? "a fault was asked for" : MakePlan(in->facts, s.mirror, *shelf, width, height, in->compare ? &in->engine_order : nullptr, in->faults, *plan, &s.plan_parts, ForwardMode()!=0);
         s.plan.Add(Since(t));
+        if (why.empty() && (Core::TestDelay::TriangleRuns() & 1) != 0) { // (only the view's triangles: runs.h)
+            const auto cut = Clock::now();
+            s.cut_runs.Step([](u64 address, void* to, std::size_t bytes) { return Guarded([&] { std::memcpy(to, reinterpret_cast<const void*>(address), bytes); }); });
+            CullRuns(s.mirror.Get(), in->facts.camera, plan->ours, s.cut_runs, plan->visible);
+            s.runs_choice.Add(Since(cut));
+            const auto n = s.cut_runs.Count();
+            for (const auto& v : plan->visible) s.runs_triangles += v.triangles, s.runs_kept += v.kept, s.runs_unknown += v.unknown, s.runs_ranges += v.ranges.size();
+            s.runs_meshes = n.meshes, s.runs_ready = n.ready, s.runs_refused = n.refused, s.runs_changed = n.changed, ++s.runs_frames;
+        }
         if (why.empty()) {
             const auto& e = plan->edits;
             s.edits_bodies += e.bodies, s.edits_models += e.models, s.edits_surfaces += e.surfaces, s.edits_clusters += e.clusters, s.edits_resources += e.resources, s.edits_removed += e.removed, s.edits_resets += e.resets;
@@ -492,6 +508,7 @@ struct DrawJob final : Core::Vkb::CoordTrace::DrawConsumer {
             s.timer.Start(cmd, time[n]);
             if (d.schedule != nullptr) {
                 auto names = BindingsOf(*plan, bound, n, d.schedule->pass, blocks[n], targets);
+                if (plan->visible[n].Draws() != 0) names.visible = &plan->visible[n];
                 if (VStream::Costing() > 1) names.behind_draw = [part](vk::CommandBuffer c, u64 program, u32 indices) { VStream::CostStamp(c, Costs::Native, part, program, indices); };
                 s.left_out += s.programs.Backend().Encode(cmd, d.commands, names);
             }
@@ -789,6 +806,10 @@ void Release() {
     OwnState& s = S();
     if (s.current == nullptr) return;
     const std::scoped_lock lock{s.m};
+    if (s.current != &s.extra.input) { // (kept for the tick's extra frames: the game has not prepared what ours drew)
+        s.extra.have = Core::TestDelay::ExtraFrames() != 0 && s.current->owned && s.current->why.empty();
+        if (s.extra.have) std::swap(s.extra.input.facts, s.current->facts), s.extra.input.exit = std::move(s.current->exit), s.extra.input.frame_view = s.current->frame_view;
+    }
     s.current->state = Input::State::Free, s.current->plan = nullptr, s.current = nullptr;
 }
 /// `whatever`: nobody else can draw the frame, so what is not there is left out and counted
@@ -896,6 +917,8 @@ json Report() {
             {"bypass", {{"parts", s.parts.load()}, {"streak", s.streak.load()}, {"taken", s.taken.load()}, {"native_exits",s.native_exits.load()}, {"exit_refusals",s.exit_refusals.load()}, {"objects_not_prepared", s.objects_left.load()}, {"objects_still_prepared", s.objects_prepared.load()}, {"not_taken", not_taken},
                         {"completed_refused", s.completed_refused.load()}, {"completed", completed}, {"completed_for_comparison", s.completed_for_check.load()}, {"planned_again", late}, {"lost_frames", s.lost_frames.load()}, {"drawn_unshifted", s.unshifted.load()}, {"dropped", s.dropped.load()}}},
             {"read_twice", {{"frames", twice}, {"heads", between.heads}, {"sections", between.sections}, {"worlds", between.worlds}, {"poses", between.poses}, {"programs", between.programs}, {"models", between.models}, {"surfaces", between.surfaces}, {"constants", between.constants}}},
+            {"extra", {{"drawn", s.extra.drawn}, {"without", s.extra.without}, {"moved", s.extra.moved}, {"moved_skinned", s.extra.moved_skinned}, {"plan", s.extra.plan.Total()}, {"refused", s.extra.refused}}},
+            {"runs", {{"frames", s.runs_frames.load()}, {"triangles", s.runs_triangles.load()}, {"kept", s.runs_kept.load()}, {"without_boxes", s.runs_unknown.load()}, {"ranges", s.runs_ranges.load()}, {"meshes", s.runs_meshes.load()}, {"ready", s.runs_ready.load()}, {"refused", s.runs_refused.load()}, {"changed", s.runs_changed.load()}, {"choice", s.runs_choice.Total()}}},
             {"lost", {{"buffers", s.lost_buffers.load()}, {"draws_left_out", s.left_out.load()}}},
             {"programs", {{"kept", s.programs_kept.load()}, {"on_the_shelf", s.programs.Now()->records.size()}, {"not_for_this_pass", programs}}},
             {"planned", {{"bodies", s.bodies.load()}, {"seen", s.seen.load()}, {"draws", s.draws.load()}, {"sections_of_other_passes", s.elsewhere.load()}}},
@@ -992,7 +1015,7 @@ bool Decide(Input* in, u64 cull_view) {
     if ((mode != Mode::Own && mode != Mode::Verify) || (s.parts.load(std::memory_order_relaxed) & PartTake) == 0) return false;
     if (Core::Vkb::Aa::On()) return NotTaken("anti-aliasing"), false;
     if (s.streak.load(std::memory_order_relaxed) < render::StreakToTake) return NotTaken("not enough frames in a row"), false;
-    if (Core::TestDelay::ExtraFrames() != 0 || Core::GeometryCapture::On() || Core::C8::View::On() || Core::C8::PassOn(Core::C8::Pass::GBuffer) || Core::C8::PassOn(Core::C8::Pass::ZPass)) return NotTaken("somebody else needs the game's preparation"), false;
+    if ((Core::TestDelay::ExtraFrames() != 0 && !Core::TestDelay::ExtraOwn()) || Core::GeometryCapture::On() || Core::C8::View::On() || Core::C8::PassOn(Core::C8::Pass::GBuffer) || Core::C8::PassOn(Core::C8::Pass::ZPass)) return NotTaken("somebody else needs the game's preparation"), false;
     const auto t = Clock::now();
     render::Asked a;
     bool debug = false;
@@ -1122,6 +1145,45 @@ std::string Again(Input& in) {
 const lighting::GeometryExit* ExitFor(u64 view) {
     return view && view==exitView && publishedExit ? &*publishedExit : nullptr;
 }
+namespace {
+/// An extra frame of the last tick (/test_delay?extra_frames=N): that tick's facts planned again for the camera as it is in the view record now
+bool BeginExtra(OwnState& s, u64 rd, u64 frame_view) {
+    if (!s.extra.have || s.extra.input.frame_view != frame_view) return ++s.extra.without, false; // (the game prepared that tick: its own pass)
+    const auto t = Clock::now();
+    Input& in = s.extra.input;
+    s.current = &in, in.owned = true, in.why.clear();
+    std::string why = FindTargets(rd, s.targets);
+    if (why.empty()) (void)FindSamplers(rd, s.samplers_depth, s.samplers_colour); // (what could be made, and the last pass's for the rest)
+    if (why.empty() && !Guarded([&] { ReadCameraAgain(frame_view, in.facts), ReadClustersAgain(in.facts); })) why = "the camera cannot be read";
+    if (why.empty()) {
+        s.extra.mirror = {};
+        if (Core::TestDelay::ExtraObjects() >= 2 && Core::TestDelay::ExtraFrames() == 1) { // (as RefillObjects moves the game's blocks: half a step, and the step's own place is the one before)
+            for (auto& b : in.facts.bodies) {
+                const auto now = b.object.world;
+                const bool moved = render::MovedOn(now.data(), b.previous_world.data(), 0.5f, b.object.world.data());
+                b.previous_world = now, s.extra.moved += moved, s.extra.moved_skinned += moved && b.object.path == 1;
+            }
+        }
+        auto plan = std::make_shared<Planned>();
+        why = MakePlan(in.facts, s.extra.mirror, *s.programs.Now(), s.targets.width, s.targets.height, nullptr, 0, *plan, nullptr, ForwardMode()!=0);
+        if (why.empty() && (Core::TestDelay::TriangleRuns() & 1) != 0) { // (boxes of its own: the planner's thread is at the next tick)
+            s.extra.cut.Step([](u64 address, void* to, std::size_t bytes) { return Guarded([&] { std::memcpy(to, reinterpret_cast<const void*>(address), bytes); }); });
+            CullRuns(s.extra.mirror.Get(), in.facts.camera, plan->ours, s.extra.cut, plan->visible);
+        }
+        if (why.empty()) why = MakeDrawJob(plan, true);
+        if (why.empty()) in.plan = std::move(plan);
+    }
+    s.extra.plan.Add(Since(t));
+    if (!why.empty()) {
+        const std::scoped_lock lock{s.m};
+        ++s.extra.refused[why];
+        s.current->plan = nullptr, s.current = nullptr;
+        return false;
+    }
+    if (in.exit) exitView = frame_view, publishedExit = in.exit;
+    return ++s.extra.drawn, true;
+}
+} // namespace
 bool Begin(u64 rd, u64 frame_view) {
     forwardPlan.reset();
     colourPlan.reset();
@@ -1132,6 +1194,7 @@ bool Begin(u64 rd, u64 frame_view) {
     publishedExit.reset();
     OwnState& s = S();
     Release(), s.comparing = false, s.ready = nullptr;
+    if (Core::NativeRenderScene::ExtraImage()) return BeginExtra(s, rd, frame_view);
     const Mode mode = s.mode.load(std::memory_order_relaxed);
     const auto t = Clock::now();
     {

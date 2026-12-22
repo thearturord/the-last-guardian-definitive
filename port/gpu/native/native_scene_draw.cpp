@@ -21,6 +21,7 @@
 #include <mutex>
 #include <nlohmann/json.hpp>
 
+#include "native/render_core/moved_on.h"
 #include "common/logging/log.h"
 #include "native/native_c8_view.h"
 #include "native/native_c_path.h"
@@ -39,6 +40,7 @@
 #include "native/frame_passes/shadow_extent.h"
 #include "native/native_hooks.h"
 #include "native/native_scene_draw.h"
+#include "render_core/cheap.h"
 #include "native/vkb_core/vkb_reflex.h"
 #include "native/native_render_scene.h"
 #include "native/native_test_delay.h"
@@ -3722,9 +3724,7 @@ u32 RefillObjects(u64 fd, u64 view, float f, bool move, std::vector<SavedBlock>&
             float cur[16], prev[16], out[16];
             std::memcpy(cur, e.m.data(), 64);
             std::memcpy(prev, e.m.data() + 64, 64);
-            for (int k = 0; k < 16; ++k) {
-                out[k] = cur[k] + f * (cur[k] - prev[k]);
-            }
+            (void)render::MovedOn(cur, prev, f, out);
             std::memcpy(mbuf.data() + 0x190, out, 64);
             std::memcpy(mbuf.data() + 0x1d0, cur, 64);
         }
@@ -3754,9 +3754,7 @@ u64 PS4_SYSV_ABI SceneDrawTask(u64, u64, u64, u64, u64, u64, u64, u64) {
     const u64 fd = R<u64>(app + 0x58 + 8ull * side);
     std::atomic_ref<u32> state(*reinterpret_cast<u32*>(fd + 0x31ef8));
     if (state.load(std::memory_order_acquire) != 0) {
-        while (state.load(std::memory_order_acquire) != 3) {
-            _mm_pause();
-        }
+        render::cheap::Wait([&] { return state.load(std::memory_order_acquire) == 3; });
     }
     state.store(1, std::memory_order_release);
     Core::C8::View::NoteSceneDrawBegin(fd); // C8 rev3 (TLG_C8_SPOT_VIEW=1): a SceneDraw began (per-object overlap marking)
@@ -3776,8 +3774,22 @@ u64 PS4_SYSV_ABI SceneDrawTask(u64, u64, u64, u64, u64, u64, u64, u64) {
     return 1ull << 63;
 }
 
+/// 0x01d0afa0, whole (RenderFrameTask): the frame data goes to the render thread, and this task ends when that thread has begun with it (state 2 or more)
+u64 PS4_SYSV_ABI FramePost(u64, u64, u64, u64, u64, u64, u64, u64) {
+    const u64 app = R<u64>(Global(App));
+    const u64 fd = R<u64>(app + 0x58 + 8ull * R<u32>(app + 0x88));
+    W<u32>(fd + 0x31efc, 0);
+    CallA(0x01c551a0, fd);
+    std::atomic_ref<s32> state(*reinterpret_cast<s32*>(fd + 0x31ef8));
+    render::cheap::Wait([&] { return state.load(std::memory_order_acquire) > 1; });
+    return R<u64>(R<u64>(Global(0x02700698))); // (what the game's own leaves in the register: its stack guard)
+}
+
 u64 FindHandler(const char* name) {
     const std::string_view n{name};
+    if (n == "frame_post") {
+        return reinterpret_cast<u64>(&FramePost);
+    }
     if (n == "scene_draw_task") {
         return reinterpret_cast<u64>(&SceneDrawTask);
     }

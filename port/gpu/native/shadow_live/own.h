@@ -81,6 +81,8 @@ struct Drawn {
     s64 triangles{};
     u32 plant_lists{}, plant_direct{};
 };
+/// Before the frame's culls (rest bit 4): this light's map will stay as it is in this frame, its groups need no list. Its next pass keeps the word if the light stands still
+[[nodiscard]] bool PromiseRest(u32 light);
 /// The spot worker, inside the pass's place in the stream. True: the slot is drawn by one job. False: it is not (only_ours: it is cleared).
 [[nodiscard]] bool Draw(const PassIn& in, Drawn& out);
 // A declined plan leaves the full list available for serial fallback.

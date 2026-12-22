@@ -26,6 +26,8 @@ struct ColourAudit { u32 compared{}, different{}, filled{}, unresolved{}, named{
 ColourAudit ResolveColours(geometry::live::Facts& f, int withheld = -1);
 void ReadView(u64 frame_view, geometry::live::Facts& f);
 /// The clusters again, as they are now
+/// The view record as it is now: an extra frame of a tick has the camera moved on (native_render_frame.cpp ExtraFrames)
+void ReadCameraAgain(u64 frame_view, geometry::live::Facts& f);
 void ReadClustersAgain(geometry::live::Facts& f);
 /// Where its time goes, summed, in nanoseconds
 struct ReadSpent { std::atomic<u64> heads{0}, mark{0}, sections{0}, batches{0}, clusters{0}, states{0}; };

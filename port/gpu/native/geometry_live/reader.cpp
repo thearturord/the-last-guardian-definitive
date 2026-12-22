@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include "geometry_live/colour.h"
+#include "render_core/cheap.h"
 #include "shadow_live/reader.h"
 #ifdef SHADOW_READER_OFFLINE
 #include "scene_replay/guest.h"
@@ -37,7 +38,8 @@ Published ConstantBytes(u64 buffer, u32 most) {
         const u32 bytes = std::min(R<u32>(buffer + 0x180), most);
         if (address == 0 || bytes == 0) return {};
         Published p(bytes);
-        for (u32 i = 0; i + 4 <= bytes; i += 4) {
+        if (render::cheap::On(2) && address % 4 == 0) render::cheap::ReadShared(p.data(), reinterpret_cast<const void*>(address), bytes & ~3u);
+        else for (u32 i = 0; i + 4 <= bytes; i += 4) {
             const u32 w = R<u32>(address + i);
             std::memcpy(p.data() + i, &w, 4);
         }
@@ -328,6 +330,7 @@ std::optional<Refusal> ReadFrame(u64 scene, u64 cull_view, u64 frame_view, Facts
     return ReadBodies(f, nullptr), ReadView(frame_view, f), std::nullopt;
 }
 void ReadClustersAgain(Facts& f) { f.clusters.clear(), ReadAtPass(f); }
+void ReadCameraAgain(u64 frame_view, Facts& f) { ReadDrawingCamera(frame_view, f); }
 SurfaceFact ReadSurfaceNow(u64 material) { return ReadSurface(material); }
 bool ReadRings(const std::map<u64, ClusterFact>& planned, std::vector<RingNow>& out) {
     out.clear();

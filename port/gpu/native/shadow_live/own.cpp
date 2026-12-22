@@ -116,6 +116,7 @@ struct Input {
     bool completed{}; ///< check mode: owned, and the game's preparation was completed behind our plan
     u64 frame_view{}, serial{};
     u64 label{};      ///< the content clock when it was copied (render_core/content.h)
+    std::optional<Mat44> viewer; ///< the main view's matrix (its culling's): who can see the shadows
     ViewFacts facts;
     std::vector<Signature> by_place;
     std::unordered_map<u64, MaterialFact> materials;
@@ -214,7 +215,7 @@ struct OwnState {
     std::atomic<u32> contents_unknown{0}, contents_asked{0};
     Probes probes;
     /// A copy of the slot takes 1.03 ms at 180p's full clock and the layer's draws about 1.35 ns a triangle (cached1: 1.41 M, 1.9 ms): 0.8 M to be even
-    StillLayer still{{.worth = 2'400'000}};
+    StillLayer still{{.worth = igpu::ShadowSize() <= igpu::Small ? 600'000u : 2'400'000u}}; ///< (indices: a quarter of the texels, a quarter of the copy)
     std::shared_ptr<const DrawSet> still_set;
     u64 still_number{};
 
@@ -231,6 +232,10 @@ struct OwnState {
 
     Meter preparation_theirs, preparation_ours, hand_over_theirs, hand_over_ours, take{.task = 2};
     Meter planner{.task = 4}, settle{.task = 3}, completion, late_plan{.task = 5};
+    std::mutex runs_mutex; ///< (the planner's, and a late plan's)
+    render::runs::Cache cut_runs;
+    Meter runs_choice;
+    std::atomic<u64> runs_frames{0}, runs_triangles{0}, runs_kept{0}, runs_unknown{0}, runs_ranges{0}, runs_meshes{0}, runs_ready{0}, runs_refused{0}, runs_changed{0};
     std::atomic<u64> serial_calls{0}, serial_unobserved{0};
     std::atomic<u64> completed_refused{0}, completed_for_check{0}, checks_missed{0}, replanned{0}, replan_refused{0}, cleared{0}, groups_moved{0}, draws_left_out{0};
     std::atomic<u64> taken{0}, not_taken_new{0}, not_taken_changed{0}, not_taken_other{0}, still_prepared{0}, left_out{0}, rested{0}, woken{0}, edited_instances{0}, edited_meshes{0}, edited_materials{0}, left_out_triangles{0}, measuring{0};
@@ -239,6 +244,10 @@ struct OwnState {
     u64 late_then{~u64{0}}; ///< (worker) late_materials when the lists were made
     Meter publish{.task = 1}, details, sync, plan, device{.task = 6}, total, prepare{.task = 7}, encode{.task = 8}, original;
     std::atomic<u64> plant_lists{}, plant_direct{};
+    /// (/test_delay?rest=4) the map stays as it was drawn between two of the light's 30 updates a second: same place, same light. Used where the pass is submitted, one at a time
+    struct { std::mutex m; vk::Image image{}; u32 level{}, slice{}; Mat44 clip{}; double due{}; Clock::time_point before{}; bool promised{}; } kept;
+    std::atomic<u64> maps_kept{0}, promises{0}, promises_broken{0};
+    struct { std::atomic<u64> views{0}, planes{0}, packets{0}, unseen{0}, indices{0}, unseen_indices{0}, not_asked{0}, seen_permille{0}; } unseen; ///< casters whose shadow the main view cannot see
     std::atomic<u64> published{0}, not_published{0}, views{0}, draws{0}, second_selection{0}, late_materials{0}, lost_buffers{0}, lost_textures{0}, host_buffers{0}, edits{0};
 };
 /// One state a light, by its place in the scene's chain of light views (not by its atlas slot: a view keeps the slot it was given, whichever that is)
@@ -299,6 +308,7 @@ struct OwnJob final : Core::Vkb::CoordTrace::DrawConsumer {
     vk::Sampler sampler{};
     u64 alignment{1}, serial{}, label{};
     bool prepared{}, control{};
+    bool keeps{}; ///< nothing to draw: the slot holds the map of a moment ago
     LayerBook::Use use{LayerBook::Use::Draw};
     Layer::Fill fill;
     PassTimer::Ticket time;
@@ -311,6 +321,14 @@ struct OwnJob final : Core::Vkb::CoordTrace::DrawConsumer {
     void Prepare() override {
         const auto t = Clock::now();
         prepared = true;
+        if (keeps) {
+            resolved = true;
+            if (Core::Vkb::CoordTrace::Inputs::Watching(coord_id)) {
+                Core::Vkb::CoordTrace::Inputs inputs{coord_id};
+                inputs.Finish(1, true);
+            }
+            return;
+        }
         auto found = rest.FindBuffers(plan->rest);
         if (Fault(4) && !rest.buffers.empty()) rest.buffers[rest.buffers.size() / 2] = {}, ++found.missing;
         if (plan->layer != 0) {
@@ -345,6 +363,10 @@ struct OwnJob final : Core::Vkb::CoordTrace::DrawConsumer {
     }
     void Run(vk::CommandBuffer cmd) override {
         if (!prepared) Prepare();
+        if (keeps) {
+            VStream::RecordedNothing(); // (else it counts as work nobody described, and the physics queries wait for it)
+            return;
+        }
         const auto t = Clock::now();
         Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Native, Core::Vkb::CoordTrace::Current(), 1);
         const auto depends = [&](std::initializer_list<std::pair<const DrawSet*, const Bound*>> sets) {
@@ -361,6 +383,7 @@ struct OwnJob final : Core::Vkb::CoordTrace::DrawConsumer {
         const auto draw = [&](const DrawSet& set, const Bound& b) {
             depends({{&set, &b}});
             auto names = BindingsOf(set, b, plan->atlas, slot, sampler, layout, alignment, s.probes.pool);
+            if (set.visible.Draws() != 0) names.visible = &set.visible;
             if (VStream::Costing() > 1) names.behind_draw = &s == &S(0) ? &Behind<0> : &Behind<1>;
             s.draws_left_out.fetch_add(Encode(cmd, set.commands, names), std::memory_order_relaxed);
         };
@@ -563,6 +586,29 @@ void NoteCheck(OwnState& s, const Input& in, const PassIn& pass, const Planned& 
 /// A described pass -> finished commands and the names they use, all of them there now. Empty: done
 std::string MakeSet(OwnState& s, Pass&& pass, const shadow::live::Scene& scene, DrawSet& out) {
     if (pass.packets.empty() && !pass.keep) return "an empty pass";
+    if ((Core::TestDelay::TriangleRuns() & 2) != 0) { // (only the light's triangles: render_core/triangle_runs.h; in the order of the packets, which the unit keeps)
+        const auto cut = Clock::now();
+        const std::scoped_lock lock{s.runs_mutex};
+        s.cut_runs.Step([](u64 address, void* to, std::size_t bytes) { return Guarded([&] { std::memcpy(to, reinterpret_cast<const void*>(address), bytes); }); });
+        const auto at = [&](const Key& k) -> render::runs::Bytes {
+            const auto b = k.valid() ? scene.buffers.find(k) : scene.buffers.end();
+            return b != scene.buffers.end() ? render::runs::Bytes{b->second.address, b->second.bytes} : render::runs::Bytes{};
+        };
+        for (const Packet& p : pass.packets) {
+            const bool still = p.source == DrawSource::Single && !p.posed && p.topology == Topology::TriangleList && p.vertex_stride == 32 && p.position_offset == 0 && p.position == PositionFormat::Float3 && p.index_bytes == 2;
+            render::runs::Mesh mesh;
+            std::array<float, 16> clip{};
+            if (still) {
+                mesh = {.indices = at(p.index_buffer), .vertices = at(p.vertex_buffer), .ids = at(p.packed_ids), .rows = at(p.packed_matrices), .first = p.first_index, .count = p.index_count, .base = static_cast<u32>(p.base_vertex)};
+                for (u32 r = 0; r < 4; ++r) for (u32 c = 0; c < 4; ++c) clip[c * 4 + r] = p.clip_from_object[r * 4 + c];
+            }
+            const bool known = still && p.base_vertex >= 0 && mesh.indices.address != 0 && mesh.vertices.address != 0 && p.packed_ids.valid() == (mesh.ids.address != 0) && p.packed_matrices.valid() == (mesh.rows.address != 0);
+            s.cut_runs.Add(out.visible, known ? &mesh : nullptr, p.first_index, p.index_count, clip);
+        }
+        const auto n = s.cut_runs.Count();
+        ++s.runs_frames, s.runs_triangles += out.visible.triangles, s.runs_kept += out.visible.kept, s.runs_unknown += out.visible.unknown, s.runs_ranges += out.visible.ranges.size();
+        s.runs_meshes = n.meshes, s.runs_ready = n.ready, s.runs_refused = n.refused, s.runs_changed = n.changed, s.runs_choice.Add(Since(cut));
+    }
     auto compiled = Compile(std::move(pass), scene.table, {.packets_per_span = 4096});
     if (!ok(compiled)) return "unit refused: " + Text(std::get<Refusal>(compiled));
     const Schedule schedule = std::get<Schedule>(std::move(compiled));
@@ -675,6 +721,32 @@ ReadsFound Reads(OwnState& s, const shadow::live::Scene& scene, const Packet& p,
         if (joins && (!are[i].there || !are[i].watchable)) s.unwatchable[!are[i].there ? 0 : asks[i].view != 0 ? 1 : are[i].handle == 0 ? are[i].id == 0 ? 2 : 3 : 4].fetch_add(1, std::memory_order_relaxed);
     }
     return f;
+}
+/// /test_delay?rest=8 (test, off; 16: counted only): a caster drawn over the kept layer is left out when no point the main view sees can lie in its shadow. The view is opened by
+/// a quarter (a kept map serves the next frame's camera too, the fog reads a froxel beside it), a box grows by the reach of the filter. Not asked: what the culling does not ask either
+void LeaveUnseen(OwnState& s, const Input& in, const shadow::live::Scene& scene, Pass& drawing, bool leave) {
+    constexpr float Widen = 1.25f, Reach = 0.03f, Least = 0.25f;
+    const ViewFacts& v = in.facts;
+    const auto hull = render::cull::CasterHull(*in.viewer, v.eye, Widen);
+    auto& n = s.unseen;
+    n.views.fetch_add(1, std::memory_order_relaxed), n.planes.fetch_add(hull.size(), std::memory_order_relaxed);
+    n.seen_permille.fetch_add(static_cast<u64>(1000 * render::cull::SeenPart(*in.viewer, v.clip_from_world, v.eye, Widen)), std::memory_order_relaxed);
+    if (hull.empty()) return;
+    std::size_t left = drawing.packets.size();
+    std::erase_if(drawing.packets, [&](const Packet& p) {
+        const ObjectFact& o = v.objects[scene.ObjectOf(p.instance)];
+        n.packets.fetch_add(1, std::memory_order_relaxed), n.indices.fetch_add(p.index_count, std::memory_order_relaxed);
+        if (o.group != 0 || o.component_bypass || o.skin_force || p.source != DrawSource::Single || p.probe != 0 || (o.state_high == 1 && !o.skin_ready)) {
+            n.not_asked.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        render::Box b{{o.box[0], o.box[1], o.box[2]}, {o.box[4], o.box[5], o.box[6]}};
+        const float grow = Reach * std::sqrt(render::cull::CentreDistanceSquared(b, v.eye)) + Least;
+        for (std::size_t i = 0; i < 3; ++i) b.lo[i] -= grow, b.hi[i] += grow;
+        if (!std::any_of(hull.begin(), hull.end(), [&](const render::Plane& q) { return render::cull::OutsidePlane(q, b); })) return false;
+        n.unseen.fetch_add(1, std::memory_order_relaxed), n.unseen_indices.fetch_add(p.index_count, std::memory_order_relaxed);
+        return leave && --left != 0; // (a pass is never empty)
+    });
 }
 /// `again`: the pass came with other values than the plan's. The whole view once more, from the frame's own facts, with nothing left out; what is kept from
 /// frame to frame stays as the last plan left it
@@ -905,6 +977,7 @@ std::string PlanView(OwnState& s, Input& in, const PassValues& with, Planned& ou
     decided();
     const auto compile = Clock::now();
     out.atlas = scene.atlas;
+    if ((Core::TestDelay::RestBits() & 24) != 0 && in.viewer) LeaveUnseen(s, in, scene, drawing, (Core::TestDelay::RestBits() & 8) != 0);
     if (std::string why = MakeSet(s, std::move(drawing), scene, out.rest); !why.empty()) return why;
     for (const auto& [id, g] : v.groups) out.groups.emplace_back(id, g);
     s.plan_compile.Add(Since(compile)), s.plan.Add(Since(t));
@@ -917,6 +990,25 @@ std::string PlanView(OwnState& s, Input& in, const PassValues& with, Planned& ou
 }
 
 /// The plan as the pass's one job. Empty: submitted, `plan` is gone. `other`: the pass's values are not the plan's
+/// True: the slot holds this light's map of less than a thirtieth of a second ago
+bool Rests(OwnState& s, const Input& in, const PassIn& pass, const Core::Vkb::ViewImage& slot) {
+    auto& k = s.kept;
+    const std::scoped_lock lock{k.m};
+    const bool promised = std::exchange(k.promised, false);
+    const auto now = Clock::now();
+    const double since = std::chrono::duration<double>(now - k.before).count();
+    const bool same = k.image == slot.image && k.level == slot.range.baseMipLevel && k.slice == slot.range.baseArrayLayer && std::memcmp(&k.clip, &in.facts.clip_from_world, sizeof(k.clip)) == 0;
+    constexpr double Step = 1.0 / 30;
+    k.before = now, k.due += since;
+    if ((Core::TestDelay::RestBits() & 4) != 0 && same && since < 0.25 && (promised || k.due < Step) && !pass.leave_one_out && !pass.packed_probe && pass.check == ~u64{0}) {
+        s.maps_kept.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    s.promises_broken.fetch_add(promised, std::memory_order_relaxed);
+    k.due = same ? std::clamp(k.due - Step, 0.0, Step) : (&s == &S(0) ? 0 : Step / 2); // (two lights take turns)
+    k.image = slot.image, k.level = slot.range.baseMipLevel, k.slice = slot.range.baseArrayLayer, k.clip = in.facts.clip_from_world;
+    return false;
+}
 std::string Submit(OwnState& s, const Input& in, const PassIn& pass, const PassValues& now, const Core::Vkb::ViewImage& slot, const Core::Vkb::Attachment& target, std::unique_ptr<Planned>& plan, Drawn& drawn, bool& other) {
     const auto t = Clock::now();
     other = !now.Same(plan->with);
@@ -937,6 +1029,15 @@ std::string Submit(OwnState& s, const Input& in, const PassIn& pass, const PassV
         return "a group could not be read";
     }
     if (other) return "an instance group changed";
+    if (Rests(s, in, pass, slot)) {
+        if (plan->measure != 0) s.probes.not_drawn.store(plan->measure, std::memory_order_release);
+        const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue};
+        auto job = std::make_unique<OwnJob>(s); // (the frame still has its two spotlight passes: the early hand-over counts them, render_core/frame_seal.h)
+        job->keeps = true, job->slot = {target.image, target.view, vk::ImageLayout::eGeneral};
+        job->work = VStream::Work::Draw, job->weight = 1, job->native = 1, job->plan = std::move(plan);
+        VStream::Enqueue(std::move(job));
+        return {};
+    }
     for (auto& b : plan->rest.buffers) {
         for (const auto& [from, to] : moved) if (b.at == from) { b.at = to, s.groups_moved.fetch_add(1, std::memory_order_relaxed); break; }
     }
@@ -1279,6 +1380,12 @@ bool Publish(u64 scene, u64 view, u64 frame_view, bool taken) {
     const bool read = Guarded([&] {
         using NativeGuest::R;
         ViewFacts& facts = in->facts;
+        in->viewer.reset();
+        if (const u64 main = R<u64>(scene + 0x1bb28); main != 0) {
+            Mat44 m;
+            for (std::size_t i = 0; i < 16; ++i) m[i] = R<float>(main + 0x10 + 4 * i);
+            in->viewer = m;
+        }
         if (first) {
             batch.list = R<u64>(scene + 0x88);
             ReadLightOnly(view, facts);
@@ -1372,6 +1479,15 @@ bool ObserveFallback(u32 light, const PassIn& pass) {
     s.streak=0;
     return why.empty();
 }
+bool PromiseRest(u32 light) {
+    if ((Core::TestDelay::RestBits() & 4) == 0 || !On() || !Live() || light >= Lights()) return false;
+    OwnState& s = S(light);
+    const std::scoped_lock lock{s.kept.m};
+    const double since = std::chrono::duration<double>(Clock::now() - s.kept.before).count();
+    s.kept.promised = s.kept.image && since < 0.1 && s.kept.due + since < 1.0 / 30;
+    s.promises.fetch_add(s.kept.promised, std::memory_order_relaxed);
+    return s.kept.promised;
+}
 bool Draw(const PassIn& pass, Drawn& out) {
     OwnState& s = S(LightOf(pass.frame_view).value_or(0)); // (a view nobody planned: counted with the first light's refusals)
     const auto t = Clock::now();
@@ -1416,6 +1532,10 @@ bool Draw(const PassIn& pass, Drawn& out) {
         }
     }
     if (!why.empty() && measure != 0) s.probes.not_drawn.store(measure, std::memory_order_release);
+    if (!why.empty()) {
+        const std::scoped_lock kept{s.kept.m};
+        s.kept.image = nullptr;
+    }
     if (!why.empty() && pass.only_ours) { // nobody can draw the view any more: no shadow of it in this frame, and not another frame's
         const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue};
         why = (Core::Vkb::ClearDepthStencil(pass.dsv_view, 1, 1.f, 0) ? "CLEARED: " : "NOT EVEN CLEARED: ") + why;
@@ -1502,7 +1622,7 @@ json ReportOf(OwnState& s) {
         checks = s.checks, unwatched = s.unwatched;
     }
     const auto per_view = [&](const std::atomic<u64>& a) { return s.views != 0 ? static_cast<double>(a) / static_cast<double>(s.views) : 0.0; };
-    return {{"on", On()}, {"live", Live()}, {"check", CheckOn()}, {"published", s.published.load()}, {"not_published", s.not_published.load()}, {"views_drawn", s.views.load()},
+    return {{"on", On()}, {"live", Live()}, {"check", CheckOn()}, {"published", s.published.load()}, {"not_published", s.not_published.load()}, {"views_drawn", s.views.load()}, {"maps_kept", s.maps_kept.load()}, {"promises", s.promises.load()}, {"promises_broken", s.promises_broken.load()},
             {"shared_views", s.shared_views.load()}, {"shared_heads", s.shared_heads.load()}, {"audited_heads", s.audited_heads.load()},
             {"changed_heads", s.changed_heads.load()}, {"list_misses", s.list_misses.load()},
             {"shadow_extent", Gpu::Size()}, {"plant_lists", s.plant_lists.load()}, {"plant_direct", s.plant_direct.load()},
@@ -1510,7 +1630,8 @@ json ReportOf(OwnState& s) {
             {"lost_buffers", s.lost_buffers.load()}, {"views_without_a_texture", s.lost_textures.load()}, {"host_buffers_per_view", per_view(s.host_buffers)}, {"records_edited_per_view", {{"all", per_view(s.edits)}, {"instances", per_view(s.edited_instances)}, {"meshes", per_view(s.edited_meshes)}, {"materials", per_view(s.edited_materials)}}},
             {"parts", g_parts.load()}, {"taken", s.taken.load()}, {"lost_views", s.cleared.load()}, {"faults", g_faults.load()},
             {"recovery", {{"preparation_completed_in_the_frame", s.completed_refused.load()}, {"planned_again_for_other_values", s.replanned.load()}, {"planned_again_in_vain", s.replan_refused.load()}, {"slots_cleared", s.cleared.load()},
-                          {"draws_left_out", s.draws_left_out.load()}, {"group_buffers_moved", s.groups_moved.load()}}},
+                          {"unseen_casters", {{"views", s.unseen.views.load()}, {"planes", s.unseen.planes.load()}, {"packets", s.unseen.packets.load()}, {"unseen", s.unseen.unseen.load()}, {"triangles", s.unseen.indices.load() / 3}, {"unseen_triangles", s.unseen.unseen_indices.load() / 3}, {"not_asked", s.unseen.not_asked.load()}, {"seen_part_permille", s.unseen.seen_permille.load()}}},
+                          {"runs", {{"frames", s.runs_frames.load()}, {"triangles", s.runs_triangles.load()}, {"kept", s.runs_kept.load()}, {"without_boxes", s.runs_unknown.load()}, {"ranges", s.runs_ranges.load()}, {"meshes", s.runs_meshes.load()}, {"ready", s.runs_ready.load()}, {"refused", s.runs_refused.load()}, {"changed", s.runs_changed.load()}, {"choice", s.runs_choice.Total()}}}, {"draws_left_out", s.draws_left_out.load()}, {"group_buffers_moved", s.groups_moved.load()}}},
             {"group_records", groups}, {"first_unwatched", unwatched}, {"check_of_taken_views", {{"preparation_completed_behind_our_plan", s.completed_for_check.load()}, {"wanted_but_not_completed", s.checks_missed.load()}}},
             {"still", {{"holds", still.holds}, {"sections", still.members}, {"triangles", still.indices / 3}, {"layers_made", still.made}, {"lost_members", still.lost_members}, {"grown", still.grown}, {"forgotten", still.forgotten}, {"too_small", still.too_small}, {"asked_to_join", {{"joined", s.joined.load()}, {"kept_out", s.kept_out.load()}, {"not_there", s.unwatchable[0].load()}, {"a_texture", s.unwatchable[1].load()}, {"in_place_no_engine_buffer", s.unwatchable[2].load()}, {"in_place", s.unwatchable[3].load()}, {"written_by_the_gpu", s.unwatchable[4].load()}}},
                        {"copied", s.layer.n.copied.load()}, {"drawn_into_it", s.layer.n.made.load()}, {"drawn_only", s.layer.n.drawn.load()}, {"contents_changed", s.layer.n.rewritten.load()}, {"reads_changed", {{"another_object", s.layer.n.other_object.load()}, {"moved", s.layer.n.moved.load()}, {"buffer_written", s.layer.n.written_buffer.load()}, {"texture_written", s.layer.n.written_texture.load()}}}, {"members_sent_away", s.layer.n.rejected.load()}, {"sent_away_because", {{"it_kept_changing", s.layer.n.sent_changing.load()}, {"not_there", s.layer.n.sent_not_there.load()}, {"not_watchable", s.layer.n.sent_not_watchable.load()}}}, {"why", why_still},

@@ -9890,6 +9890,7 @@ struct M4SkinRun {
     bool Issue(u32 groups,bool fenced,u64 site);
 };
 
+std::atomic<u64> skin_early_frames{0};
 void GenerateSkin(Target& t, const SkinPlan& p, C8SkRun* c8 = nullptr, M4SkinRun* own = nullptr) {
     const u64 device = p.device, scene = p.scene, S_live = p.system;
     const u64 ctx = p.ctx;
@@ -9921,6 +9922,81 @@ void GenerateSkin(Target& t, const SkinPlan& p, C8SkRun* c8 = nullptr, M4SkinRun
         }
         published_pose_bytes=u64{offset}*64;
     }
+    // the views and the targets of one object (pass 2) and of its normals (pass 3)
+    const auto views = [&](const SkinNode& n, u64 node, std::array<u64, 11>& srv, std::array<u64, 8>& uav) {
+        srv[0] = R<u64>(n.v20 + 0x28);
+        srv[1] = R<u64>(n.rd8 + 0x28);
+        srv[2] = R<u64>(S_live + 0x20 + u64{static_cast<u32>(index)} * 8);
+        srv[3] = n.v64 != 0 ? R<u64>(n.v64 + 0x28) : 0;
+        srv[4] = n.v59 != 0 ? R<u64>(n.v59 + 0x28) : 0;
+        if (const u64 holder = R<u64>(node + 0xa0); holder != 0) {
+            const u64 data = HandleLookup(device, R<u64>(holder + 0x50));
+            srv[5] = R<u64>(data + 0x48);
+        }
+        srv[6] = n.v63 != 0 ? R<u64>(n.v63 + 0x28) : 0;
+        srv[7] = n.rd35 != 0 ? R<u64>(n.rd35 + 0x28) : 0;
+        srv[8] = n.b70 ? n.v_a0 : 0;
+        srv[9] = n.v180 != 0 ? R<u64>(n.v180 + 0x28) : 0;
+        srv[10] = n.v60 != 0 ? R<u64>(n.v60 + 0x28) : 0;
+        uav[0] = R<u64>(n.v21 + 0x30);
+        uav[2] = n.has_object4 ? R<u64>(n.v66 + 0x30) : 0;
+        uav[3] = n.rd5 != 0 ? R<u64>(n.rd5 + 0x30) : 0;
+        uav[5] = n.v69 != 0 ? R<u64>(n.v69 + 0x30) : 0;
+        uav[6] = n.b70 ? R<u64>(n.v50 + 0x30) : 0;
+        uav[7] = n.v65 != 0 ? R<u64>(n.v65 + 0x30) : 0;
+    };
+    const auto normal_views = [&](const SkinNode& n) {
+        const u64 inner = R<u64>(n.normals_rd + 0x20);
+        return std::array<u64, 3>{R<u64>(R<u64>(R<u64>(inner + 0x50) + 0x38) + 0x28), R<u64>(R<u64>(R<u64>(inner + 0x48) + 0x38) + 0x28), R<u64>(R<u64>(R<u64>(inner + 0x48) + 0x38) + 0x30)};
+    };
+    // (/test_delay?skin_early=1) ComputeFrame spins until the frame's state is 2, which the render thread writes after this function (ghidra 01c54bbd). All this function
+    // reads of the game is copied first; then the state is written here and the game goes on while the commands are recorded. The engine's own write comes later, the same.
+    struct Held {
+        alignas(16) std::array<u8, 0x120> node;
+        alignas(16) std::array<u8, 0x60> holder;
+        std::array<u8, 0x100> constants;
+        std::array<u64, 11> srv;
+        std::array<u64, 8> uav;
+        std::array<u64, 3> normal;
+    };
+    static thread_local std::vector<Held> held;
+    alignas(16) std::array<u8, 0x100> held_camera_object;
+    alignas(16) std::array<u8, 0x50> held_camera;
+    u64 camera = p.camera, camera_object = p.camera_object, time_at = p.context_global + 0x19c;
+    u32 held_time = 0;
+    std::atomic_ref<u32> frame_state(*reinterpret_cast<u32*>(scene + 0x31ef8));
+    const bool early = t.live && !p.async && c8 == nullptr && Core::TestDelay::SkinEarly() && frame_state.load(std::memory_order_acquire) == 1;
+    if (early) {
+        const auto copy = [](auto& to, u64 from) { std::memcpy(to.data(), reinterpret_cast<const void*>(from), to.size()); };
+        copy(held_camera_object, p.camera_object), copy(held_camera, p.camera), held_time = R<u32>(time_at);
+        camera = reinterpret_cast<u64>(held_camera.data()), camera_object = reinterpret_cast<u64>(held_camera_object.data()), time_at = reinterpret_cast<u64>(&held_time);
+        held.resize(p.nodes.size()); // (its size stands before any address in it is taken)
+        for (size_t k = 0; k < p.nodes.size(); ++k) {
+            const SkinNode& n = p.nodes[k];
+            Held& h = held[k];
+            copy(h.node, n.node);
+            h.srv = {}, h.uav = {}, h.normal = {};
+            if (n.active) {
+                views(n, n.node, h.srv, h.uav);
+            }
+            if (p.run_normals && n.normals) {
+                h.normal = normal_views(n);
+            }
+            if (const u64 holder = R<u64>(n.node + 0xa0); holder != 0) {
+                copy(h.holder, holder);
+                const u64 at = reinterpret_cast<u64>(h.holder.data());
+                std::memcpy(h.node.data() + 0xa0, &at, 8);
+            }
+            if (n.active && n.b70) {
+                std::memcpy(h.constants.data(), reinterpret_cast<const void*>(R<u64>(n.node + 0x108)), std::min<u32>(R<u32>(n.node + 0x110), 0x40) << 2);
+                const u64 at = reinterpret_cast<u64>(h.constants.data());
+                std::memcpy(h.node.data() + 0x108, &at, 8);
+            }
+        }
+        frame_state.store(2, std::memory_order_release);
+        skin_early_frames.fetch_add(1, std::memory_order_relaxed);
+    }
+    const auto node_at = [&](const SkinNode& n) { return early ? reinterpret_cast<u64>(held[static_cast<size_t>(&n - p.nodes.data())].node.data()) : n.node; };
     Core::Vkb::CoordTrace::PoseScope pose_scope{ring_memory,
         own && !p.async && published_pose_bytes<=own->matrix_capacity ? published_pose_bytes : 0};
     const std::array<u64, 3> cb_array{R<u64>(S_live + 0x1d0), R<u64>(S_live + 0x230), R<u64>(S_live + 0x340)};
@@ -10007,8 +10083,8 @@ void GenerateSkin(Target& t, const SkinPlan& p, C8SkRun* c8 = nullptr, M4SkinRun
         if (!n.active) {
             continue;
         }
-        const u64 node = n.node;
-        if (own) { own->mesh=node; own->matrix=matrix_offset; }
+        const u64 node = node_at(n);
+        if (own) { own->mesh=n.node; own->matrix=matrix_offset; }
         set_shader(R<u64>(device + 0x1008 + u64{n.variant} * 0x10));
         if (n.b70) {
             u32 dwords = R<u32>(node + 0x110);
@@ -10019,7 +10095,7 @@ void GenerateSkin(Target& t, const SkinPlan& p, C8SkRun* c8 = nullptr, M4SkinRun
             update_subresource(cb_array[2], 0x240, std::min<u32>(R<u32>(cb_array[2] + 0x180), 0x100));
         }
         if (p.view == 0) {
-            const u64 cam = p.camera_object;
+            const u64 cam = camera_object;
             const float f2 = R<float>(cam + 0x90), f3 = R<float>(cam + 0x98), f77 = -R<float>(cam + 0x94);
             sput.template operator()<float>(0x60, (f77 * R<float>(node + 0xb4) - f2 * R<float>(node + 0xb0)) - f3 * R<float>(node + 0xb8));
             sput.template operator()<float>(0x64, (f77 * R<float>(node + 0xc4) - f2 * R<float>(node + 0xc0)) - f3 * R<float>(node + 0xc8));
@@ -10035,12 +10111,12 @@ void GenerateSkin(Target& t, const SkinPlan& p, C8SkRun* c8 = nullptr, M4SkinRun
             sput.template operator()<u32>(0x6c, R<u32>(view + 0x2ac));
             sput_from(0x170, view + 0x140, 16);
         }
-        sput_from(0x180, p.camera + 0x30, 16);
+        sput_from(0x180, camera + 0x30, 16);
         sput.template operator()<u32>(0x50, R<u32>(node + 0x30));
         sput.template operator()<u32>(0x54, R<u32>(node + 0x50));
         sput.template operator()<u32>(0x58, matrix_offset);
-        sput.template operator()<u32>(0x5c, !(R<float>(p.context_global + 0x19c) < one_e5) ? 1u : 0u);
-        const u64 camera_flags = R<u64>(p.camera + 0x40);
+        sput.template operator()<u32>(0x5c, !(R<float>(time_at) < one_e5) ? 1u : 0u);
+        const u64 camera_flags = R<u64>(camera + 0x40);
         sput.template operator()<u32>(0x70, static_cast<u32>(camera_flags));
         sput.template operator()<u32>(0x74, static_cast<u32>(camera_flags >> 32));
         sput.template operator()<u64>(0x78, 0);
@@ -10075,30 +10151,15 @@ void GenerateSkin(Target& t, const SkinPlan& p, C8SkRun* c8 = nullptr, M4SkinRun
         update_subresource(cb_array[0], 0x50, std::min<u32>(R<u32>(cb_array[0] + 0x180), SkinBlockBytes));
         matrix_offset += R<u32>(node + 0x50);
         set_cb(0, 3, cb_array.data());
-        // the views and the targets
         std::array<u64, 11> srv{};
-        srv[0] = R<u64>(n.v20 + 0x28);
-        srv[1] = R<u64>(n.rd8 + 0x28);
-        srv[2] = R<u64>(S_live + 0x20 + u64{static_cast<u32>(index)} * 8);
-        srv[3] = n.v64 != 0 ? R<u64>(n.v64 + 0x28) : 0;
-        srv[4] = n.v59 != 0 ? R<u64>(n.v59 + 0x28) : 0;
-        if (const u64 holder = R<u64>(node + 0xa0); holder != 0) {
-            const u64 data = HandleLookup(device, R<u64>(holder + 0x50));
-            srv[5] = R<u64>(data + 0x48);
-        }
-        srv[6] = n.v63 != 0 ? R<u64>(n.v63 + 0x28) : 0;
-        srv[7] = n.rd35 != 0 ? R<u64>(n.rd35 + 0x28) : 0;
-        srv[8] = n.b70 ? n.v_a0 : 0;
-        srv[9] = n.v180 != 0 ? R<u64>(n.v180 + 0x28) : 0;
-        srv[10] = n.v60 != 0 ? R<u64>(n.v60 + 0x28) : 0;
-        set_srv(4, 11, srv.data());
         std::array<u64, 8> uav{};
-        uav[0] = R<u64>(n.v21 + 0x30);
-        uav[2] = n.has_object4 ? R<u64>(n.v66 + 0x30) : 0;
-        uav[3] = n.rd5 != 0 ? R<u64>(n.rd5 + 0x30) : 0;
-        uav[5] = n.v69 != 0 ? R<u64>(n.v69 + 0x30) : 0;
-        uav[6] = n.b70 ? R<u64>(n.v50 + 0x30) : 0;
-        uav[7] = n.v65 != 0 ? R<u64>(n.v65 + 0x30) : 0;
+        if (early) {
+            const Held& h = held[static_cast<size_t>(&n - p.nodes.data())];
+            srv = h.srv, uav = h.uav;
+        } else {
+            views(n, node, srv, uav);
+        }
+        set_srv(4, 11, srv.data());
         set_uav(0, 8, uav.data());
         dispatch((R<u32>(node + 0x34) + 0x3f) >> 6, false, SkinSiteDispatch);
     }
@@ -10117,10 +10178,10 @@ void GenerateSkin(Target& t, const SkinPlan& p, C8SkRun* c8 = nullptr, M4SkinRun
             if (!n.normals) {
                 continue;
             }
-            const u64 node = n.node;
+            const u64 node = node_at(n);
             const u64 object = R<u64>(node + 0x20);
-            if (own) own->mesh=node;
-            const u64 rd = n.normals_rd;
+            if (own) own->mesh=n.node;
+            const std::array<u64, 3> normal = early ? held[static_cast<size_t>(&n - p.nodes.data())].normal : normal_views(n);
             const u64 w38 = R<u64>(node + 0x38);
             const u32 triangles = static_cast<u32>(w38 >> 32), vertices = R<u32>(node + 0x34);
             sput.template operator()<u32>(0x350, static_cast<u32>(w38));
@@ -10133,8 +10194,7 @@ void GenerateSkin(Target& t, const SkinPlan& p, C8SkRun* c8 = nullptr, M4SkinRun
             set_shader(R<u64>(device + 0x1448));
             const u32 groups = (vertices + 0x3f) >> 6;
             dispatch(groups, true, SkinSiteClear);
-            const u64 inner = R<u64>(rd + 0x20);
-            const std::array<u64, 2> srv_a{R<u64>(R<u64>(R<u64>(inner + 0x50) + 0x38) + 0x28), R<u64>(R<u64>(R<u64>(inner + 0x48) + 0x38) + 0x28)};
+            const std::array<u64, 2> srv_a{normal[0], normal[1]};
             set_srv(0, 2, srv_a.data());
             set_shader(R<u64>(device + 0x1458));
             dispatch(((triangles / 3) + 0x3f) >> 6, true, SkinSiteCalculate);
@@ -10142,7 +10202,7 @@ void GenerateSkin(Target& t, const SkinPlan& p, C8SkRun* c8 = nullptr, M4SkinRun
             set_uav(0, 1, &zero);
             const std::array<u64, 2> srv_b{R<u64>(S_live + 0x378), 0};
             set_srv(0, 2, srv_b.data());
-            const u64 uav_normal = R<u64>(R<u64>(R<u64>(inner + 0x48) + 0x38) + 0x30);
+            const u64 uav_normal = normal[2];
             set_uav(0, 1, &uav_normal);
             set_shader(R<u64>(device + 0x1468));
             dispatch(groups, true, SkinSiteNormalize);
@@ -10367,14 +10427,16 @@ void WetLockRelease(u64 address) {
 }
 
 std::atomic<u64> wet_skipped_jobs{0};
-std::array<std::atomic<u64>, 4> wet_dispatches{}; // by phase: elapse, intersect, force; and the readbacks done
+std::array<std::atomic<u64>, 4> wet_dispatches{};
+std::atomic<u64> wet_rests{0}; // by phase: elapse, intersect, force; and the readbacks done
 std::atomic<u64> s_raced_wet_color{0};
 
 /// The blocks of the wet loop as functions of the engine's objects, so the verify run can build them again when it compares (the objects are rewritten by the game's thread).
-void WetBuildStep(u64 s, u64 G, std::array<u8, 16>& block) {
+/// `more`: the time of the frames that rested before this one (rest bit 2)
+void WetBuildStep(u64 s, u64 G, std::array<u8, 16>& block, float more = 0) {
     block = {};
     const u32 step = R<u32>(s + 0x1c8);
-    const u32 time = R<u32>(G + 0x19c);
+    const u32 time = more != 0 ? std::bit_cast<u32>(R<float>(G + 0x19c) + more) : R<u32>(G + 0x19c);
     std::memcpy(block.data(), &step, 4);
     std::memcpy(block.data() + 4, &time, 4);
 }
@@ -10609,6 +10671,15 @@ void GenerateWet(Target& t, const WetPlan& p, C8SkRun* c8 = nullptr) {
         W<s32>(Wsys + 0x74, 2);
     }
     const float dt = R<float>(G + 0x19c);
+    // (rest bit 2, one live run a frame: the time step and the water contact every second frame, with the time of both; the forces run in every frame)
+    static float rested = 0;
+    bool rests = false;
+    float more = 0;
+    if (live) {
+        rests = (Core::TestDelay::RestBits() & 2) != 0 && rested == 0 && dt > 0 && dt < 0.1f;
+        more = rested, rested = rests ? dt : 0;
+        wet_rests.fetch_add(rests, std::memory_order_relaxed);
+    }
     const u64 ring = static_cast<u64>(static_cast<s64>(R<s32>(Wsys + 0x78)) ^ 1);
     const u64 list_count_at = Wsys + 0xa8 + ring * 0x18;
     // the objects with render data that is in use (the list the engine builds before it starts)
@@ -10634,7 +10705,7 @@ void GenerateWet(Target& t, const WetPlan& p, C8SkRun* c8 = nullptr) {
     }
     set_shader(R<u64>(device + 0x1168));
     // ---- phase 1: the time step
-    if (system_count != 0) {
+    if (system_count != 0 && !rests) {
         bool any = false;
         for (u32 i = 0; i < system_count; ++i) {
             const u64 s = R<u64>(systems + u64{i} * 8);
@@ -10642,7 +10713,7 @@ void GenerateWet(Target& t, const WetPlan& p, C8SkRun* c8 = nullptr) {
                 continue;
             }
             std::array<u8, 16> block{};
-            WetBuildStep(s, G, block);
+            WetBuildStep(s, G, block, more);
             update(constants, Wsys + 0x80, block.data(), 16);
             wet_kind = 1;
             wet_system = s;
@@ -10675,7 +10746,7 @@ void GenerateWet(Target& t, const WetPlan& p, C8SkRun* c8 = nullptr) {
     }
     (void)dt;
     // ---- phase 2: the objects' boxes against the systems' boxes
-    if (R<u32>(list_count_at) != 0) {
+    if (R<u32>(list_count_at) != 0 && !rests) {
         set_shader(R<u64>(device + 0x1178));
         if (system_count != 0) {
             bool any = false;
@@ -11849,6 +11920,9 @@ void GenerateInst(Target& t, const InstPlan& p, C8IcRun* c8) {
         for (u32 k = 0; k < 9; ++k) {
             if (((mask >> (k & 0x1f)) & 1) == 0) {
                 continue;
+            }
+            if (live && k >= 1 && Core::ShadowOwn::PromiseRest(k - 1)) {
+                continue; // (rest bit 4: the light draws no map in this frame)
             }
             nodes([&](u64, u64 sys) {
                 if (sys == 0) {
@@ -18625,7 +18699,7 @@ nlohmann::json Report() {
         const ViewStats& sj = SS().v;
         nlohmann::json sk = {{"enabled", SCfg().on},
                              {"passes", sj.passes},
-                             {"loops_without_work", SS().loops_without_work},
+                             {"loops_without_work", SS().loops_without_work}, {"early_frames", skin_early_frames.load()},
                              {"generated_passes_without_the_loop", sj.generated},
                              {"generated_dispatches", sj.generated_draws},
                              {"passes_run_by_the_loop", sj.loop_passes},
@@ -18645,7 +18719,7 @@ nlohmann::json Report() {
                              {"generated_dispatches", wj.generated_draws},
                              {"passes_run_by_the_loop", wj.loop_passes},
                              {"jobs_skipped_for_render_data_created_late", wet_skipped_jobs.load()},
-                             {"dispatches_by_phase", {{"elapse", wet_dispatches[0].load()}, {"intersect", wet_dispatches[1].load()}, {"force", wet_dispatches[2].load()}, {"readbacks_done_live", wet_dispatches[3].load()}}},
+                             {"rests", wet_rests.load()}, {"dispatches_by_phase", {{"elapse", wet_dispatches[0].load()}, {"intersect", wet_dispatches[1].load()}, {"force", wet_dispatches[2].load()}, {"readbacks_done_live", wet_dispatches[3].load()}}},
                              {"switched_off_by_verify", wj.disabled},
                              {"scan_faults", wj.not_scanned}};
         nlohmann::json wdeclines = nlohmann::json::object();

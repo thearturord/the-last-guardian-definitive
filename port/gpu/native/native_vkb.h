@@ -92,8 +92,13 @@ void AsyncWait(u64 label);
 
 /// The game submitted the graphics queue (sceGnmSubmitCommandBuffers, sceGnmSubmitAndFlipCommandBuffers): its list runs
 void SubmitGraphics();
+/// A flip the game has asked for has not handed its picture to the presenter yet
+bool FlipsWaiting();
 /// sceGnmDingDong of `queue` (compute pipe `pipe_id`): its list runs
 void SubmitCompute(u32 queue, u32 pipe_id);
+/// An extra frame of a tick (native_render_frame.cpp): what its scene put on this compute queue goes now, as the game's flip sends it in front of the graphics.
+/// False: the game has not submitted this queue yet
+bool SubmitComputeAgain(u32 queue);
 /// The frame's flip (after SubmitGraphics of the same call): what the command processor did at the typed flip tail, in the same order
 void Flip(const NativeFlip::Request& request);
 

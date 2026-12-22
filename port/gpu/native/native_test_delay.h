@@ -26,6 +26,18 @@ void BusyWaitUs(u64 us);
 
 /// The render thread at the engine's flip (native_vkb.cpp Flip): its own delay, and the frame's delays for the recording side armed for the next graphics submit
 void AtFlip();
+/// (render thread) the frame's scene is there, its passes are not prepared yet: the delay `prepare`. AtFlip's delay comes after the frame was released and mostly
+/// shortens the wait for the next scene
+void AtPrepare();
+/// /test_delay?runs=bits (TLG_RUNS at start; off): still meshes draw only the runs of triangles the view can see (render_core/triangle_runs.h). 1 the camera's geometry, 2 the spotlights
+[[nodiscard]] u32 TriangleRuns();
+/// /test_delay?rest=bits (TLG_REST at start; off): simulations made for the console's 30 frames a second rest in the frames between. 1 the fog volume runs 30 times a
+/// second (the picture keeps the last one), 2 the wetness step and its water contact every second frame, with the time of both, 4 a spotlight whose light stands still draws its
+/// map 30 times a second
+[[nodiscard]] u32 RestBits();
+/// /test_delay?skin_early=1 (TLG_SKIN_EARLY at start; off): ComputeFrame's wait for the picture's skinning ends when the poses and everything else the skinning reads of the
+/// game are copied, not when its commands are recorded
+[[nodiscard]] bool SkinEarly();
 /// The render thread at the engine's graphics submit, before the submission job is enqueued: the armed recording side / GPU delays go into the stream
 void AtGraphicsSubmit();
 /// The presenter thread, before a present
@@ -118,6 +130,12 @@ void NoteLightFill(u64 ns); ///< C7e.2 E4 sizing: one material light-buffer fill
 nlohmann::json HavokRuntimeJson();
 /// Decoupling prototype (/test_delay?extra_frames=N): up to N extra frames of the last tick rendered and presented in the render thread's gap
 [[nodiscard]] u32 ExtraFrames();
+/// /test_delay?extra_always=1 (TLG_EXTRA_ALWAYS=1; off): the extra frames are drawn after every tick, also when the next one is there already, each moved on by its even share of a tick
+[[nodiscard]] bool ExtraAlways();
+/// /test_delay?extra_own=1 (TLG_EXTRA_OWN=1; off): our camera pass draws the extra frames too (geometry_live/own.cpp BeginExtra), so the game need not prepare it
+[[nodiscard]] bool ExtraOwn();
+/// /test_delay?extra_before=1 (TLG_EXTRA_BEFORE=1; off): with extra_always the one extra picture is drawn before the game's flip, not behind it
+[[nodiscard]] bool ExtraBeforeFlip();
 /// Extra frames test (/test_delay?extra_s10=1 or TLG_EXTRA_FRAMES_S10=1): the extra frames run RenderScene's S10 particle step too (normally skipped)
 [[nodiscard]] u32 ExtraS10();
 /// Extra frames test (/test_delay?extra_still=1, or TLG_EXTRA_FRAMES_STILL=1): the tick's camera (no extrapolation); =2 restore the view right after capture (old order)

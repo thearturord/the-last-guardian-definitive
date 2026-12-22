@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <set>
 #include "geometry_live/facts.h"
+#include "render_core/triangle_runs.h"
 namespace forward_scene { struct Section; }
 
 namespace geometry::live {
@@ -32,6 +33,7 @@ struct Planned {
     FrameStamp stamp{};
     Targets targets;
     Pair ours;
+    std::array<render::runs::Visible, 2> visible; ///< (runs.h) of `ours`, by draw; empty: every draw whole
     Used used;
     std::shared_ptr<Planned> forward; ///< independent S6 job with its own inputs, no back reference
     struct Section {
