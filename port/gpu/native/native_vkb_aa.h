@@ -89,6 +89,13 @@ void UseFrameState(const FrameState* state);
 /// passes test without writing: unjittered they flickered against the jittered depth, owner play 2026-11-16), except volumes that sample a scene depth (decals,
 /// lights rebuild positions from it); a redraw of a mesh drawn jittered with depth writes takes the shift too.
 [[nodiscard]] bool DrawJitter(u64 depth_view_id, bool depth_write, bool geometry, bool samples_depth, u64 mesh_key, std::array<float, 2>& jitter);
+/// TLG_AA_OWN=1 (default off): our own geometry and lighting passes stay on under an anti-aliasing or upscaler. The geometry takes the frame's offset as the game's draws
+/// do (PassJitter); the lighting reads the depth and takes none, by the rule above
+[[nodiscard]] bool OwnPasses();
+/// An anti-aliasing is on and our own passes must step aside for it
+[[nodiscard]] bool Blocks();
+/// The game's render thread, where a whole pass of ours into `depth_view_id` is recorded: the offset its geometry takes (0, 0: none)
+[[nodiscard]] std::array<float, 2> PassJitter(u64 depth_view_id);
 /// Issue 54: the redraw rule above knows a mesh by its index data (the first index's address and the index count), as the normal renderer; switch
 /// TLG_VKB_AA_MESH_KEY (=0: the old key, the counts and the vertex shader)
 [[nodiscard]] bool MeshKeySwitch();

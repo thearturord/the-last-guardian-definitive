@@ -145,6 +145,9 @@ add_host_shader(fs_tri.vert fs_tri_vert)
 add_host_shader(fsr.comp fsr_easu_comp SAMPLE_EASU=1)
 add_host_shader(fsr.comp fsr_rcas_comp SAMPLE_RCAS=1)
 add_host_shader(post_process.frag post_process_frag)
+# FSR 1 for the new engine's enlarge pass (native_vkb_aa.cpp SharpEnlarge): the same shader, written into an 8-bit image
+add_host_shader(fsr.comp fsr1_easu_8bit_comp SAMPLE_EASU=1 rgba16f=rgba8)
+add_host_shader(fsr.comp fsr1_rcas_8bit_comp SAMPLE_RCAS=1 rgba16f=rgba8)
 # tlg: SMAA 1x (MIT, smaa/) and AMD CAS (MIT, cas/) on the presented image (postfx_pass.cpp).
 add_host_shader(smaa.vert smaa_edges_vert SMAA_PASS=0)
 add_host_shader(smaa.frag smaa_edges_frag SMAA_PASS=0)

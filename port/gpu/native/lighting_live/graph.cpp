@@ -100,7 +100,7 @@ bool Prepare(MaskJob& j,u64 rd,u64 view,u64 targets,u64 depth) {
     using NativeGuest::R;
     const auto source=Atlas();
     if (!source || !source->Ready(view)) return Note("unpublished upstream"),false;
-    if (Vkb::Aa::On() || !NativePassLoops::CanPublishMask()) return Note("other mode"),false;
+    if (Vkb::Aa::Blocks() || !NativePassLoops::CanPublishMask()) return Note("other mode"),false;
     auto& cfg=device();
     auto& dev=Vkb::Device::Instance();
     auto& r=j.route=std::make_shared<Route>();
@@ -322,7 +322,7 @@ bool TryCameraClear(ClearSlot slot,u64 guestView,float depth) {
     auto& c=device().clears[ix(slot)];
     const int mode=GraphMode();
     if (mode==1 || mode==2) {
-        if (guestView && depth==1.0f && Vkb::SkipEnginePs4() && !Vkb::Aa::On() && !GeometryCapture::On()) {
+        if (guestView && depth==1.0f && Vkb::SkipEnginePs4() && !Vkb::Aa::Blocks() && !GeometryCapture::On()) {
             const Vkb::QueueScope lane{Vkb::GraphicsQueue};
             if (Vkb::ClearCamera(NativeGuest::R<u64>(guestView+0x10),slot==ClearSlot::Depth,c.transfers)) {
                 ++c.direct;
@@ -348,7 +348,7 @@ bool TryCameraDepth(u64 view,u64 ctx,u64 dst,u64 src) {
     const auto frame=Atlas();
     // S6 consumes the solid camera. Neither shadow worker must be waited on.
     if (frame && view && frame->camera.load()==view && (frame->mask.load()&12)==4 &&
-        !Vkb::Aa::On() && !GeometryCapture::On()) {
+        !Vkb::Aa::Blocks() && !GeometryCapture::On()) {
         const int mode=GraphMode();
         if (mode!=0 && mode!=3) {
             DepthCopy prepared{frame->id,view};

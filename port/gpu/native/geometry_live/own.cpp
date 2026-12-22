@@ -458,6 +458,7 @@ struct DrawJob final : Core::Vkb::CoordTrace::DrawConsumer {
     PairBlocks blocks;
     u64 alignment{};
     std::array<PassTimer::Ticket, 2> time;
+    std::array<float, 2> shift{}; ///< taken on the render thread (Aa::PassJitter)
     bool prepared{};
 
     [[nodiscard]] u8 PassKind() const override { return 1; }
@@ -509,6 +510,7 @@ struct DrawJob final : Core::Vkb::CoordTrace::DrawConsumer {
             s.timer.Start(cmd, time[n]);
             if (d.schedule != nullptr) {
                 auto names = BindingsOf(*plan, bound, n, d.schedule->pass, blocks[n], targets);
+                names.shift = shift;
                 if (plan->visible[n].Draws() != 0) names.visible = &plan->visible[n];
                 if (VStream::Costing() > 1) names.behind_draw = [part](vk::CommandBuffer c, u64 program, u32 indices) { VStream::CostStamp(c, Costs::Native, part, program, indices); };
                 s.left_out += s.programs.Backend().Encode(cmd, d.commands, names);
@@ -832,6 +834,7 @@ std::string MakeDrawJob(const std::shared_ptr<Planned>& plan, bool whatever) {
     }
     s.begin_images.Add(Since(t)), t = Clock::now();
     job->bound.samplers = {s.samplers_depth, s.samplers_colour};
+    job->shift = Core::Vkb::Aa::PassJitter(s.targets.image[DepthTarget].texture_id);
     for (u32 n = 0; n < 2; ++n) if (plan->ours[n].schedule != nullptr &&
         !job->blocks[n].Put(plan->ours[n].schedule->pass, s.alignment)) return "no memory for geometry constants";
     s.begin_blocks.Add(Since(t));
@@ -1014,7 +1017,7 @@ bool Decide(Input* in, u64 cull_view) {
     std::vector<u32>& prepare = in->rest;
     const Mode mode = s.mode.load(std::memory_order_relaxed);
     if ((mode != Mode::Own && mode != Mode::Verify) || (s.parts.load(std::memory_order_relaxed) & PartTake) == 0) return false;
-    if (Core::Vkb::Aa::On()) return NotTaken("anti-aliasing"), false;
+    if (Core::Vkb::Aa::Blocks()) return NotTaken("anti-aliasing"), false;
     if (s.streak.load(std::memory_order_relaxed) < render::StreakToTake) return NotTaken("not enough frames in a row"), false;
     if ((Core::TestDelay::ExtraFrames() != 0 && !Core::TestDelay::ExtraOwn()) || Core::GeometryCapture::On() || Core::C8::View::On() || Core::C8::PassOn(Core::C8::Pass::GBuffer) || Core::C8::PassOn(Core::C8::Pass::ZPass)) return NotTaken("somebody else needs the game's preparation"), false;
     const auto t = Clock::now();
@@ -1223,7 +1226,7 @@ bool Begin(u64 rd, u64 frame_view) {
         const std::scoped_lock lock{s.m};
         s.width = s.targets.width, s.height = s.targets.height;
     }
-    if (why.empty() && Core::Vkb::Aa::Running()) {
+    if (why.empty() && Core::Vkb::Aa::Running() && !Core::Vkb::Aa::OwnPasses()) {
         if (must) ++s.unshifted; // (it was switched on behind Take: one frame without its offset, not one without its geometry)
         else why = "anti-aliasing shifts the pass below a texel, which ours does not do yet";
     }

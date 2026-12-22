@@ -361,8 +361,8 @@ class Launcher(QObject):
             v = str(self._ini().get("frame_generation", "0"))
             return v if v in ("0", "1", "2") else "0"
         if key == "hdr":
-            # tlg.ini hdr (on by default, as the game: TlgSettings hdr{true}); the game outputs HDR10 only while Windows HDR is on for the screen
-            return tlg_run.ini_int(self._ini(), "hdr", 1) != 0
+            # tlg.ini hdr (off by default: TlgSettings hdr{false}); the game outputs HDR10 only while Windows HDR is on for the screen
+            return tlg_run.ini_int(self._ini(), "hdr", 0) != 0
         if key == "graphics_quality":
             return self._quality()
         if key in QUALITY_ROWS:

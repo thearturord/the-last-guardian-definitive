@@ -259,8 +259,8 @@ struct Values {
     std::atomic<int> engine_fps{120};
     std::atomic<bool> deferred_readback{true};
     std::atomic<bool> stale_readback{true};
-    /// The game's own HDR10 output (BT.2020 PQ) when Windows HDR is on (TLG_HDR overrides).
-    std::atomic<bool> hdr{true};
+    /// The game's own HDR10 output (BT.2020 PQ) when Windows HDR is on (TLG_HDR overrides). Off by default (owner, 2026-12-22).
+    std::atomic<bool> hdr{false};
     /// Photo mode with HDR on: next to the normal PNG also <name>-hdr.png, the HDR10 signal
     /// as it is (vk_presenter SaveScreenshot). Live.
     std::atomic<bool> photo_hdr{true};

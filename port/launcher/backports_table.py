@@ -67,8 +67,8 @@ MENU = [
           ('Shows one made-up image between two game frames: smoother motion, a little more input delay. '
            'DLSS needs NVIDIA RTX 40 or newer; FSR is not tied to one brand.'),
           choices=(('0', 'Off'), ('1', 'DLSS'), ('2', 'FSR 3.1'))),
-    _menu('Image', 'hdr', 'bool', '1', 'HDR',
-          "The game's own HDR10 output, used when HDR is on in Windows display settings. Recommended: on."),
+    _menu('Image', 'hdr', 'bool', '0', 'HDR',
+          "The game's own HDR10 output, used when HDR is on in Windows display settings. Off by default."),
     _menu('Effects', 'shadow_scale', 'choice', '1', 'Shadow resolution',
           ("Draws the shadow maps at 2x or 4x the game's 2048x2048 (default: Game). The main gain is much less shimmer of "
            'tree and leaf shadows, with any anti-aliasing. '

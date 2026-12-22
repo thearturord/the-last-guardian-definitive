@@ -42,6 +42,12 @@
 #include "tlg_toggles.h"
 // issue 57: the normal renderer's own TAA shader (compiled from their taa.comp in this build; only read, never changed)
 #include "video_core/host_shaders/taa_comp.h"
+#include "video_core/host_shaders/fsr1_easu_8bit_comp.h"
+#include "video_core/host_shaders/fsr1_rcas_8bit_comp.h"
+#define A_CPU 1
+#include "video_core/host_shaders/fsr/ffx_a.h"
+#include "video_core/host_shaders/fsr/ffx_fsr1.h"
+#undef A_CPU
 
 namespace {
 /// a device-wide wait: every queue must be left alone meanwhile (Vulkan), so the backend's recording and upload threads wait at the queue lock, as the
@@ -1386,6 +1392,30 @@ bool DrawJitter(u64 depth_view_id, bool depth_write, bool geometry, bool samples
     return on;
 }
 
+bool OwnPasses() {
+    static const bool on = [] { const char* e = std::getenv("TLG_AA_OWN"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+
+bool Blocks() {
+    return On() && !OwnPasses();
+}
+
+std::atomic<u64> c_pass_shifted{0}, c_pass_plain{0}, c_pass_other_frame{0}; ///< our passes with the offset, without it, and those whose frame was not the next combine's
+u64 pass_frame{~0ull};                                                      ///< render thread only
+std::array<float, 2> PassJitter(u64 depth_view_id) {
+    if (!On()) {
+        return {};
+    }
+    if (!JitterWanted() || !Running() || !IsSceneDepth(depth_view_id)) {
+        c_pass_plain.fetch_add(1, std::memory_order_relaxed);
+        return {};
+    }
+    c_pass_shifted.fetch_add(1, std::memory_order_relaxed);
+    pass_frame = frame_number;
+    return frame_jitter;
+}
+
 void NoteFrameCut(bool cut) {
     frame_cut.store(cut, std::memory_order_relaxed);
 }
@@ -1396,6 +1426,10 @@ bool TakeFrameCut() {
 
 std::array<float, 2> OnCombineQueued() {
     const std::array<float, 2> used = frame_jitter;
+    if (pass_frame != ~0ull && pass_frame != frame_number) {
+        c_pass_other_frame.fetch_add(1, std::memory_order_relaxed); // (our pass had another frame's offset, or the game drew this one)
+    }
+    pass_frame = ~0ull;
     if (CensusOn()) {
         std::scoped_lock lock{census_mutex};
         static u32 frames = 0;
@@ -1498,7 +1532,146 @@ bool UpscaleSession() {
     return Sizes().session;
 }
 
+// TLG_UPSCALE_FSR1=1 (default off): a frame drawn smaller than the output, with no anti-aliasing that upscales, is enlarged by AMD's FSR 1 (an edge-following enlarge,
+// then its sharpening) in place of the game's plain enlarge pass. It needs one finished frame only: no camera offset, no motion, no history.
+// TLG_UPSCALE_SHARP: the sharpening, 0 (that pass is left out) to 1 (AMD's strongest); unset 0.9 (AMD's usual 0.2 stops)
+bool SharpEnlargeOn() {
+    static const bool on = [] { const char* e = std::getenv("TLG_UPSCALE_FSR1"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+float SharpAmount() {
+    static const float amount = [] { const char* e = std::getenv("TLG_UPSCALE_SHARP"); return e != nullptr ? std::clamp(std::strtof(e, nullptr), 0.0f, 1.0f) : 0.9f; }();
+    return amount;
+}
+struct SharpEnlarge {
+    struct Img { VkImage image{}; VmaAllocation memory{}; vk::ImageView view{}; };
+    std::array<Img, 3> at{}; ///< the game's frame, enlarged, sharpened (8-bit, the encoded values as they are: FSR 1 wants them so). Of the run's fixed sizes: never remade
+    vk::DescriptorSetLayout set{};
+    vk::PipelineLayout layout{};
+    std::array<vk::Pipeline, 2> pipeline{};
+    vk::Sampler sampler{};
+    bool tried{}, broken{};
+};
+SharpEnlarge sharp; ///< (recording lock held)
+std::atomic<u64> c_sharp{0}, c_sharp_left{0};
+bool MakeSharp(const UpscaleSizes& z) {
+    if (sharp.tried) {
+        return !sharp.broken;
+    }
+    sharp.tried = sharp.broken = true;
+    const vk::Device device = instance->GetDevice();
+    for (u32 i = 0; i < 3; ++i) {
+        const vk::ImageCreateInfo ci{.imageType = vk::ImageType::e2D, .format = vk::Format::eR8G8B8A8Unorm, .extent = {i == 0 ? z.rw : z.ow, i == 0 ? z.rh : z.oh, 1}, .mipLevels = 1,
+                                     .arrayLayers = 1, .samples = vk::SampleCountFlagBits::e1, .tiling = vk::ImageTiling::eOptimal,
+                                     .usage = vk::ImageUsageFlagBits::eSampled | (i == 0 ? vk::ImageUsageFlagBits::eTransferDst : vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferSrc)};
+        const VkImageCreateInfo raw = static_cast<VkImageCreateInfo>(ci);
+        const VmaAllocationCreateInfo memory{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+        if (vmaCreateImage(instance->GetAllocator(), &raw, &memory, &sharp.at[i].image, &sharp.at[i].memory, nullptr) != VK_SUCCESS) {
+            return false;
+        }
+        const auto [r, view] = device.createImageView({.image = vk::Image{sharp.at[i].image}, .viewType = vk::ImageViewType::e2D, .format = ci.format,
+                                                       .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}});
+        if (r != vk::Result::eSuccess) {
+            return false;
+        }
+        sharp.at[i].view = view;
+    }
+    using D = vk::DescriptorType;
+    const auto compute = vk::ShaderStageFlagBits::eCompute;
+    const std::array<vk::DescriptorSetLayoutBinding, 3> bindings{{{.binding = 0, .descriptorType = D::eSampledImage, .descriptorCount = 1, .stageFlags = compute},
+                                                                 {.binding = 1, .descriptorType = D::eStorageImage, .descriptorCount = 1, .stageFlags = compute},
+                                                                 {.binding = 2, .descriptorType = D::eSampler, .descriptorCount = 1, .stageFlags = compute}}};
+    const auto [r1, set] = device.createDescriptorSetLayout({.flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR, .bindingCount = 3, .pBindings = bindings.data()});
+    const vk::PushConstantRange range{.stageFlags = compute, .offset = 0, .size = 80};
+    if (r1 != vk::Result::eSuccess) {
+        return false;
+    }
+    sharp.set = set;
+    const auto [r2, layout] = device.createPipelineLayout({.setLayoutCount = 1, .pSetLayouts = &sharp.set, .pushConstantRangeCount = 1, .pPushConstantRanges = &range});
+    const auto edge = vk::SamplerAddressMode::eClampToEdge;
+    const auto [r3, sampler] = device.createSampler({.magFilter = vk::Filter::eLinear, .minFilter = vk::Filter::eLinear, .addressModeU = edge, .addressModeV = edge, .addressModeW = edge});
+    if (r2 != vk::Result::eSuccess || r3 != vk::Result::eSuccess) {
+        return false;
+    }
+    sharp.layout = layout, sharp.sampler = sampler;
+    const std::array<std::span<const u32>, 2> codes{std::span<const u32>{FSR1_EASU_8BIT_COMP}, std::span<const u32>{FSR1_RCAS_8BIT_COMP}};
+    for (u32 i = 0; i < 2; ++i) {
+        const auto [rm, module] = device.createShaderModule({.codeSize = codes[i].size_bytes(), .pCode = codes[i].data()});
+        if (rm != vk::Result::eSuccess) {
+            return false;
+        }
+        const auto [r, pipeline] = device.createComputePipeline({}, {.stage = {.stage = compute, .module = module, .pName = "main"}, .layout = sharp.layout});
+        device.destroyShaderModule(module);
+        if (r != vk::Result::eSuccess) {
+            return false;
+        }
+        sharp.pipeline[i] = pipeline;
+    }
+    LOG_INFO(Render_Vulkan, "vkb aa: FSR 1 enlarges {}x{} to {}x{}, sharpening {}", z.rw, z.rh, z.ow, z.oh, SharpAmount());
+    return !(sharp.broken = false);
+}
+/// True: `target` holds the enlarged frame and the game's enlarge draw is not made
+bool RunSharpEnlarge(vk::CommandBuffer cmd, std::span<const vk::Image> reads, vk::Image target) {
+    const UpscaleSizes& z = Sizes();
+    Input c, t;
+    // the finished frame: 8-bit, the render size (the game's targets are allocated a few rows larger: the picture is the top left part)
+    for (const vk::Image image : reads) {
+        if (Input r; Facts(image, r) && !r.depth && Rgba8(r.format) && r.width >= z.rw && r.height >= z.rh && r.width < z.rw + 64 && r.height < z.rh + 64) {
+            c = r;
+            break;
+        }
+    }
+    if (instance == nullptr || !c.image || !Facts(target, t) || t.depth || !Rgba8(t.format) || t.width < z.ow || t.height < z.oh || !MakeSharp(z)) {
+        if (c_sharp_left.fetch_add(1, std::memory_order_relaxed) == 0) {
+            LOG_WARNING(Render_Vulkan, "vkb aa: FSR 1 cannot enlarge this frame ({} image(s) read, found {}, target {} {}x{}, made {}); the game's own pass draws", reads.size(),
+                        static_cast<bool>(c.image), vk::to_string(t.format), t.width, t.height, sharp.tried && !sharp.broken);
+        }
+        return false;
+    }
+    Core::Vkb::Stream::BreakPass(cmd);
+    Barrier(cmd);
+    std::array<vk::ImageMemoryBarrier2, 3> fresh{};
+    for (u32 i = 0; i < 3; ++i) { // (each frame writes all of them: their old contents are dropped)
+        fresh[i] = {.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands, .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                    .dstAccessMask = vk::AccessFlagBits2::eMemoryWrite, .oldLayout = vk::ImageLayout::eUndefined, .newLayout = vk::ImageLayout::eGeneral,
+                    .image = vk::Image{sharp.at[i].image}, .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}};
+    }
+    cmd.pipelineBarrier2({.imageMemoryBarrierCount = 3, .pImageMemoryBarriers = fresh.data()});
+    const auto copy = [&](vk::Image from, vk::Image to, u32 w, u32 h) {
+        const vk::ImageSubresourceLayers colour{vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+        cmd.copyImage(from, vk::ImageLayout::eGeneral, to, vk::ImageLayout::eGeneral, vk::ImageCopy{.srcSubresource = colour, .dstSubresource = colour, .extent = {w, h, 1}});
+        Barrier(cmd);
+    };
+    copy(c.image, vk::Image{sharp.at[0].image}, z.rw, z.rh);
+    const u32 passes = SharpAmount() > 0.0f ? 2 : 1;
+    for (u32 i = 0; i < passes; ++i) {
+        std::array<std::array<AU1, 4>, 5> constants{};
+        if (i == 0) {
+            const AF1 w = static_cast<AF1>(z.rw), h = static_cast<AF1>(z.rh);
+            FsrEasuCon(constants[0].data(), constants[1].data(), constants[2].data(), constants[3].data(), w, h, w, h, static_cast<AF1>(z.ow), static_cast<AF1>(z.oh));
+        } else {
+            FsrRcasCon(constants[0].data(), 2.0f * (1.0f - SharpAmount()));
+        }
+        const vk::DescriptorImageInfo in{.imageView = sharp.at[i].view, .imageLayout = vk::ImageLayout::eGeneral}, out{.imageView = sharp.at[i + 1].view, .imageLayout = vk::ImageLayout::eGeneral};
+        const vk::DescriptorImageInfo with{.sampler = sharp.sampler};
+        const std::array<vk::WriteDescriptorSet, 3> writes{{{.dstBinding = 0, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &in},
+                                                            {.dstBinding = 1, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &out},
+                                                            {.dstBinding = 2, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampler, .pImageInfo = &with}}};
+        cmd.bindPipeline(vk::PipelineBindPoint::eCompute, sharp.pipeline[i]);
+        cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, sharp.layout, 0, writes);
+        cmd.pushConstants(sharp.layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof constants, constants.data());
+        cmd.dispatch((z.ow + 15) / 16, (z.oh + 15) / 16, 1);
+        Barrier(cmd);
+    }
+    copy(vk::Image{sharp.at[passes].image}, target, z.ow, z.oh);
+    c_sharp.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
 bool RunUpscale(vk::CommandBuffer cmd, std::span<const vk::Image> reads, vk::Image target) {
+    if (SharpEnlargeOn() && !(On() && !failed && UpscaleNow())) {
+        return RunSharpEnlarge(cmd, reads, target);
+    }
     Pending p;
     {
         std::scoped_lock lock{mutex};
@@ -2390,6 +2563,7 @@ nlohmann::json Report() {
                      {"camera", false}}}, // no camera for its depth test (the normal renderer finds none in this game either)
             {"size", fmt::format("{}x{}", ctx_w, ctx_h)},
             {"fsr_camera", {{"real", c_fsr_camera_real.load()}, {"standin", c_fsr_camera_standin.load()}}},
+            {"sharp_enlarge", {{"on", SharpEnlargeOn()}, {"broken", sharp.broken}, {"frames", c_sharp.load()}, {"left_to_the_game", c_sharp_left.load()}}},
             {"upscale", {{"switch", UpscaleSwitch()}, {"session", Sizes().session}, {"render", fmt::format("{}x{}", Sizes().rw, Sizes().rh)},
                          {"output", fmt::format("{}x{}", Sizes().ow, Sizes().oh)}, {"now", UpscaleNow()}, {"context_output", fmt::format("{}x{}", ctx_ow, ctx_oh)},
                          {"runs", c_up_runs.load()}, {"draws_replaced", c_up_replaced.load()}, {"unusable", c_up_unusable.load()}, {"hdr_runs", c_up_hdr_runs.load()}, {"hdr_unusable", c_up_hdr_unusable.load()},
@@ -2404,6 +2578,7 @@ nlohmann::json Report() {
             {"history_resets_camera_cut", c_cut_resets.load()},
             {"jitter", JitterWanted()},
             {"jittered_draws", c_jittered.load()},
+            {"own_passes", {{"on", OwnPasses()}, {"shifted", c_pass_shifted.load()}, {"plain", c_pass_plain.load()}, {"other_frame", c_pass_other_frame.load()}}},
             {"jittered_mesh_redraws", c_jittered_meshes.load()},
             {"scene_depth_notes_on_workers", c_depth_notes_on_workers.load()},
             {"mesh_key_index_data", MeshKeySwitch()}, // issue 54

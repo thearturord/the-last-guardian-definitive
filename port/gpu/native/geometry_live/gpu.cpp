@@ -168,7 +168,7 @@ u32 Gpu::Encode(vk::CommandBuffer cb, std::span<const Command> unit, const Bindi
             const float w = static_cast<float>(x->width), h = static_cast<float>(x->height);
             const vk::Rect2D area{{0, 0}, {x->width, x->height}};
             cb.beginRendering({.renderArea = area, .layerCount = 1, .colorAttachmentCount = static_cast<u32>(colour.size()), .pColorAttachments = colour.data(), .pDepthAttachment = &d, .pStencilAttachment = &d});
-            cb.setViewportWithCount(vk::Viewport{0.f, h, w, -h, 0.f, 1.f}), cb.setScissorWithCount(area); // (the engine's clip space is y up)
+            cb.setViewportWithCount(vk::Viewport{b.shift[0], h + b.shift[1], w, -h, 0.f, 1.f}), cb.setScissorWithCount(area); // (the engine's clip space is y up)
             push.transform = {w / 2, h / 2, w / 2, -h / 2};
             cb.setDepthTestEnable(true), cb.setDepthWriteEnable(true), cb.setDepthCompareOp(vk::CompareOp::eLessOrEqual), cb.setStencilTestEnable(true), cb.setFrontFace(vk::FrontFace::eClockwise);
             cb.setStencilOp(vk::StencilFaceFlagBits::eFrontAndBack, vk::StencilOp::eKeep, vk::StencilOp::eReplace, vk::StencilOp::eKeep, vk::CompareOp::eAlways);
