@@ -9,6 +9,7 @@
 #include <thread>
 #include <nlohmann/json.hpp>
 
+#include "render_core/empty_gpu.h"
 #include "common/logging/log.h"
 #include "native/native_c_path.h"
 #include "native/native_draw.h"
@@ -136,7 +137,10 @@ u64 PS4_SYSV_ABI OutputThread(u64 thread, u64, u64, u64, u64, u64, u64, u64) {
         for (u32 i = 0; i < n; ++i) {
             W<u64>(Global(PortKinds) + 0x20ull * i + 0x18, buffers + 0x4000ull * i);
         }
-        CallA(Mixer, Global(PortKinds), u64{n}); // (ports, port count)
+        const bool no_mix = render::NoSoundMix(); // kill experiment only (off unless set)
+        if (!no_mix) {
+            CallA(Mixer, Global(PortKinds), u64{n}); // (ports, port count)
+        }
         u32 count = 0;
         for (u32 i = 0; i < n && count < 16; ++i) {
             u32 ready = 2;
@@ -145,6 +149,9 @@ u64 PS4_SYSV_ABI OutputThread(u64 thread, u64, u64, u64, u64, u64, u64, u64) {
                 params[count].data = buffers + 0x4000ull * i;
                 ++count;
             }
+        }
+        if (no_mix && count == 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5)); // (no port to pace the loop)
         }
         out_ports.fetch_add(count, std::memory_order_relaxed);
         const s32 r = static_cast<s32>(CallA(AudioOutOutputs, reinterpret_cast<u64>(params), u64{count}));

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "render_core/empty_gpu.h"
 #include "shadow_live/encode.h"
 
 namespace shadow::live {
@@ -136,11 +137,11 @@ u32 Encode(vk::CommandBuffer cb, std::span<const Command> unit, const Bindings& 
             missing = i ? missing & ~(1u << AlphaTexture) : missing | 1u << AlphaTexture;
             if (i) texture = {.sampler = b.sampler(alpha->test.sampler), .imageView = i->view, .imageLayout = i->layout}, dirty = true;
         } else if (const auto* draw = std::get_if<cmd::Draw>(&c)) {
-            drawing(draw->count, [&] { cb.drawIndexed(draw->count, 1, draw->first, draw->base, 0); });
+            drawing(draw->count, [&] { if (!render::NoDraws()) cb.drawIndexed(draw->count, 1, draw->first, draw->base, 0); });
         } else if (const auto* group = std::get_if<cmd::DrawGroup>(&c)) {
-            drawing(group->count * group->instances, [&] { cb.drawIndexed(group->count, group->instances, group->first, group->base, 0); });
+            drawing(group->count * group->instances, [&] { if (!render::NoDraws()) cb.drawIndexed(group->count, group->instances, group->first, group->base, 0); });
         } else if (const auto* indirect = std::get_if<cmd::DrawIndirect>(&c)) {
-            if (const auto a = b.buffer(indirect->args)) drawing(0, [&] { cb.drawIndexedIndirect(a->buffer, a->offset + indirect->offset, 1, 0x18); });
+            if (const auto a = b.buffer(indirect->args)) drawing(0, [&] { if (!render::NoDraws()) cb.drawIndexedIndirect(a->buffer, a->offset + indirect->offset, 1, 0x18); });
             else ++left_out, probe.reset();
         } else if (const auto* p = std::get_if<cmd::Probe>(&c)) {
             probe = p->index;

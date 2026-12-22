@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "render_core/empty_gpu.h"
 #include "lighting/gpu.h"
 
 namespace lighting {
@@ -74,6 +75,7 @@ void Gpu::Encode(vk::CommandBuffer cb, const Pass& pass, const Bindings& b) cons
     cb.bindPipeline(vk::PipelineBindPoint::eCompute, m.pipeline);
     cb.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m.layout, 0, n, writes.data());
     cb.pushConstants(m.layout, Where, 0, sizeof Push, Push.data());
+    if (render::NoDispatches()) return;
     if (const auto& a = b.buffers[At(Buffer::Arguments)]; pass.indirect) cb.dispatchIndirect(a.buffer, a.offset + pass.arguments);
     else cb.dispatch(pass.groups[0], pass.groups[1], pass.groups[2]);
 }

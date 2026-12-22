@@ -59,6 +59,25 @@ struct Touches {
     return false;
 }
 
+/// Why Depends said yes: for a report only
+struct Clash {
+    enum class Kind : std::uint8_t { None, Undeclared, NewPlace, FrameWrites, LaneWrites, BothWrite };
+    Kind kind{};
+    Touch frame{}, lane{};
+};
+[[nodiscard]] inline Clash Explain(const Touches& frame, const Touches& lane) {
+    if (frame.unknown || lane.unknown) return {Clash::Kind::Undeclared, {}, {}};
+    if (!frame.open) return {};
+    for (const Touch& l : lane.list) {
+        if (l.place >= frame.known) return {Clash::Kind::NewPlace, {}, l};
+        for (const Touch& f : frame.list) {
+            if (f.place == l.place && (f.write || l.write) && f.begin < l.end && l.begin < f.end)
+                return {f.write && l.write ? Clash::Kind::BothWrite : f.write ? Clash::Kind::FrameWrites : Clash::Kind::LaneWrites, f, l};
+        }
+    }
+    return {};
+}
+
 /// Readers (every recording thread) take no lock. Places are never given back: a buffer made later at a watched handle is compared as if it were the old one (a
 /// wait too many, never one too few)
 class Watch {
@@ -237,6 +256,11 @@ public:
         ticket_ = ticket;
     }
     [[nodiscard]] bool Out() const { return ticket_ != 0; }
+    /// (report) what unit `unit` of the frame and the lane's unit collide at
+    [[nodiscard]] Clash At(std::uint64_t unit, const Touches& lane) const {
+        for (const auto& [u, touches] : frame_) if (u == unit) return Explain(touches, lane);
+        return {};
+    }
     /// A unit of the frame is about to go out (null: nobody described it). The ticket it has to wait for, 0 none. The lane is finished up to `lane_done`: then the
     /// wait costs nothing, and the lane starts over
     [[nodiscard]] std::uint64_t Join(const Touches* frame, std::uint64_t lane_done) {

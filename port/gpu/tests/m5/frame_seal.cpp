@@ -39,6 +39,23 @@ int main() {
     assert(damaged.Finish()==Stop::Ready);
     assert(damaged.Add(0,0,0,false,2,0,false));
     assert(damaged.Finish()==Stop::MissingPass);
+    // Work recorded ahead: counted, in place, and refused as anything but graphics.
+    damaged=initial;
+    assert(damaged.Add(0,0,0,false,0,0,false,true) && damaged.recorded==1 && damaged.graphics==5);
+    assert(damaged.Finish()==Stop::Ready);
+    Seal ahead;
+    assert(ahead.Add(0,0,0,false,0,0,false,true) && ahead.Add(0,0,0,false,1,0,false,true) &&
+           ahead.Add(0,0,0,false,1,0,false,true) && ahead.Add(0,0,0,false,2,0,false,true));
+    assert(ahead.Finish()==Stop::Ready && ahead.recorded==4 && ahead.spots==2 && ahead.cameras==1);
+    for (int wrong=0;wrong<5;++wrong) {
+        damaged=initial;
+        const bool taken=wrong==0 ? damaged.Add(3,0,0,true,0,0,false,true)
+            : wrong==1 ? damaged.Add(0,1,44,false,0,0,false,true)
+            : wrong==2 ? damaged.Add(0,0,0,false,0,1,false,true)
+            : wrong==3 ? damaged.Add(0,0,0,true,0,0,false,true)
+                       : damaged.Add(0,0,0,false,0,0,true,true);
+        assert(!taken && damaged.recorded==0 && damaged.Finish()==(wrong==3 ? Stop::Engine : Stop::Unsupported));
+    }
     std::array<std::uint32_t,6> src{4,5,6,7,8,9};
     std::array<std::uint32_t,20> dst{};
     dst.fill(0xff000000u);

@@ -285,7 +285,7 @@ bool RunParticles(DPlan& ref) {
     if(!PStream::StageBegin())return refuse("stage");
     const auto ticket=s.timer.Take(idx);
     if(ticket)PStream::Defer(PStream::Work::Other,[ticket](vk::CommandBuffer cmd){
-        PStream::BreakPass(cmd); ParticleData().timer.Start(cmd,ticket);
+        PStream::OwnMemoryOnly(); PStream::BreakPass(cmd); ParticleData().timer.Start(cmd,ticket);
     });
     if(fused) ++s.fused;
     const bool inject=exercise && l.taken==3 && !l.discarded;
@@ -306,7 +306,7 @@ bool RunParticles(DPlan& ref) {
         return refuse(inject?"deliberate":"discard");
     }
     if(ticket)PStream::Defer(PStream::Work::Other,[ticket](vk::CommandBuffer cmd){
-        PStream::BreakPass(cmd);
+        PStream::OwnMemoryOnly(); PStream::BreakPass(cmd);
         auto& timer=ParticleData().timer;
         timer.Mark(cmd,ticket,1); timer.Finish(cmd,ticket,2);
     });

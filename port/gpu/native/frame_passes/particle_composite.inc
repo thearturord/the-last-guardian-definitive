@@ -183,7 +183,7 @@ bool CompositeTriangle(u64 rd,u64 ctx,u64 low,u64 smallDepth,u64 depth) {
     if(!PStream::StageBegin())return false;
     const auto ticket=s.timer.Take(2);
     if(ticket)PStream::Defer(PStream::Work::Other,[ticket](vk::CommandBuffer cmd){
-        PStream::BreakPass(cmd); ParticleData().timer.Start(cmd,ticket);
+        PStream::OwnMemoryOnly(); PStream::BreakPass(cmd); ParticleData().timer.Start(cmd,ticket);
     });
     const auto result=PGraphics::DrawNativeEx(d,CompositeSite);
     PGraphics::FlushBatch();
@@ -198,7 +198,7 @@ bool CompositeTriangle(u64 rd,u64 ctx,u64 low,u64 smallDepth,u64 depth) {
         return false;
     }
     if(ticket)PStream::Defer(PStream::Work::Other,[ticket](vk::CommandBuffer cmd){
-        PStream::BreakPass(cmd);
+        PStream::OwnMemoryOnly(); PStream::BreakPass(cmd);
         auto& timer=ParticleData().timer;
         timer.Mark(cmd,ticket,1);timer.Finish(cmd,ticket,2);
     });

@@ -5,6 +5,10 @@
 #include <chrono>
 #include <condition_variable>
 #include <ctime>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
+#include "render_core/empty_gpu.h"
 #include "native/native_query_trace.h"
 #include <unordered_map>
 #include "native/native_intrin.h"
@@ -360,6 +364,15 @@ u64 PS4_SYSV_ABI TaskGraphRun(u64 manager, u64 flag_a, u64 flag_b, u64, u64, u64
     return (1ull << 63) | all_ok;
 }
 
+/// 50 us off the core. Linux adds a thread's timer slack (50 us unless set) to each sleep: 1 us for the thread that watches
+void WatcherNap() {
+#ifdef __linux__
+    thread_local const bool sharp = prctl(PR_SET_TIMERSLACK, 1000ul, 0ul, 0ul, 0ul) == 0;
+    (void)sharp;
+#endif
+    std::this_thread::sleep_for(std::chrono::microseconds(50));
+}
+
 u64 PS4_SYSV_ABI WorkerMain(u64 start, u64, u64, u64, u64, u64, u64, u64) {
     if (LegacyOn()) {
         return 0;
@@ -546,8 +559,12 @@ u64 PS4_SYSV_ABI WorkerMain(u64 start, u64, u64, u64, u64, u64, u64, u64) {
                     watching = true;
                     c_watch_takes.fetch_add(1, std::memory_order_relaxed);
                 }
-                for (int i = 0; i < 32; ++i) {
-                    _mm_pause();
+                if (render::WatcherNaps()) { // test, off: see render_core/empty_gpu.h
+                    WatcherNap();
+                } else {
+                    for (int i = 0; i < 32; ++i) {
+                        _mm_pause();
+                    }
                 }
             } else if (g_blocked_sleepers.fetch_add(1, std::memory_order_seq_cst), !g_blocked_watch.load(std::memory_order_seq_cst)) {
                 g_blocked_sleepers.fetch_sub(1, std::memory_order_seq_cst); // the watcher left meanwhile: try again (never asleep with nobody watching)

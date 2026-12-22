@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "native/render_core/empty_gpu.h"
 #include "geometry_live/own.h"
 #include "geometry_live/exit.h"
 #include "native/native_vkb_pins.h"
@@ -776,13 +777,13 @@ void Defer(std::function<void(vk::CommandBuffer)> fn) {
 void StartGameTime(Timed kind) {
     OwnState& s = S();
     s.game_time = s.timer.Take(kind);
-    if (s.game_time) Defer([t = s.game_time](vk::CommandBuffer cmd) { VStream::BreakPass(cmd), S().timer.Start(cmd, t); });
+    if (s.game_time) Defer([t = s.game_time](vk::CommandBuffer cmd) { VStream::OwnMemoryOnly(), VStream::BreakPass(cmd), S().timer.Start(cmd, t); });
 }
 void StopGameTime() {
     OwnState& s = S();
     if (!s.game_time) return;
     Core::Vkb::Graphics::FlushBatch(); // (the pass's last draws)
-    Defer([t = std::exchange(s.game_time, {})](vk::CommandBuffer cmd) { VStream::BreakPass(cmd), S().timer.Mark(cmd, t, 1), S().timer.Finish(cmd, t, 2); });
+    Defer([t = std::exchange(s.game_time, {})](vk::CommandBuffer cmd) { VStream::OwnMemoryOnly(), VStream::BreakPass(cmd), S().timer.Mark(cmd, t, 1), S().timer.Finish(cmd, t, 2); });
 }
 void Release() {
     OwnState& s = S();
@@ -1091,6 +1092,7 @@ bool Settle(std::vector<u32>& complete) {
     const auto t = Clock::now();
     if (in->gate.load(std::memory_order_relaxed) == Input::Closed) in->gate.store(Input::Abandoned, std::memory_order_release), in->gate.notify_one();
     std::unique_lock lock{s.m};
+    if (render::NoGeometryPlanWait() && !in->read) return false; // (kill test, off: render_core/empty_gpu.h)
     s.planned.wait(lock, [&] { return in->read; });
     s.settle.Add(Since(t));
     if (!in->asked) return false;

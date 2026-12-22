@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "render_core/empty_gpu.h"
 #include "lighting/mask_gpu.h"
 
 namespace lighting {
@@ -106,7 +107,7 @@ void MaskGpu::Prefix(vk::CommandBuffer cb,const Mask& plan,const MaskBindings& b
         cb.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, volume_layout_, 0, volume);
         cb.pushConstants(volume_layout_, Both, 0, sizeof Push, Push.data());
         cb.bindVertexBuffers(0, b.block.buffer, b.block.offset + VolumeStart);
-        cb.draw(36, 1, static_cast<u32>(36 * i), 0);
+        if (!render::NoDraws()) cb.draw(36, 1, static_cast<u32>(36 * i), 0);
         if (2*i+1==draws) break;
         const vk::DescriptorImageInfo picture{{}, b.depth, General}, shadow{{}, b.shadows[i], General}, compares{b.sampler, {}, vk::ImageLayout::eUndefined};
         const std::array<vk::WriteDescriptorSet, 4> strip{{{.dstBinding = 0, .descriptorCount = 1, .descriptorType = T::eStorageBuffer, .pBufferInfo = &constants}, {.dstBinding = 1, .descriptorCount = 1, .descriptorType = T::eSampledImage, .pImageInfo = &picture},
@@ -115,7 +116,7 @@ void MaskGpu::Prefix(vk::CommandBuffer cb,const Mask& plan,const MaskBindings& b
         cb.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, strip_layout_, 0, strip);
         cb.pushConstants(strip_layout_, Both, 0, sizeof Push, Push.data());
         cb.bindVertexBuffers(0, b.block.buffer, b.block.offset + Corners);
-        cb.draw(4, 1, 0, 0);
+        if (!render::NoDraws()) cb.draw(4, 1, 0, 0);
     }
     cb.endRendering();
 }

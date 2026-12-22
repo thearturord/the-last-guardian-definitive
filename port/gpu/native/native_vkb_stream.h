@@ -358,6 +358,13 @@ void WatchWrites(std::vector<u64> handles, void (*seen)(u64 handle));
 void NoteWindow(vk::Buffer buffer, u64 memory, u64 base, u64 bytes);
 /// (inside a job's Run) it found nothing to do and recorded nothing: it needs no declaration
 void RecordedNothing();
+/// (inside a job's Run) an occlusion query is open in this recording
+[[nodiscard]] bool InQuery();
+/// (inside a job's Run) it recorded something, but only to memory no command of the game and no unit of the query lane can reach: a timer's queries and its own
+/// host buffer, a marker of the CPU. Never for a job that reads or writes a buffer of the game
+void OwnMemoryOnly();
+/// (inside a job's Run) what a job that does its own barriers uses: said to the query lane's watch only, no barrier comes of it
+void SayUses(std::span<const Use> uses);
 /// `value` is a submission on the lane: waits until it is done there (and not for the graphics queue's work before it) and returns true. False at once: it is not
 bool WaitLane(u64 value);
 [[nodiscard]] bool OnLane(u64 value);

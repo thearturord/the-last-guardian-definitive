@@ -594,6 +594,14 @@ void PS4_SYSV_ABI SpanExit(u64 id, u64 start) {
 }
 
 std::vector<std::string> span_names_installed;
+/// Kill test (/test_delay?skip_task=A+B, off): what each span's stub calls, the task itself or nothing at all.
+constexpr u32 MaxSkippable = 256;
+std::array<std::atomic<u64>, MaxSkippable> span_calls{}, span_originals{};
+std::atomic<u64> spans_skipped{0};
+u64 PS4_SYSV_ABI SkippedTask() {
+    spans_skipped.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+}
 VAddr stub_area_base = 0;
 
 u64 ExitStubImpl(u64 handler) {
@@ -664,6 +672,9 @@ void InstallSpans(VAddr base, u64 image_size) {
                 continue;
             }
             const u32 id = static_cast<u32>(span_names_installed.size());
+            if (id < MaxSkippable) {
+                span_originals[id].store(original), span_calls[id].store(original);
+            }
             const u8* stub = nullptr;
             const bool emitted = EmitInTrampolineArea(reinterpret_cast<const void*>(original), [&](Xbyak::CodeGenerator& c) {
                 stub = c.getCurr<const u8*>();
@@ -690,7 +701,12 @@ void InstallSpans(VAddr base, u64 image_size) {
                 c.pop(rsi);
                 c.pop(rdi);
                 c.sub(rsp, 8);
-                c.mov(rax, original);
+                if (id < MaxSkippable) {
+                    c.mov(rax, reinterpret_cast<u64>(&span_calls[id]));
+                    c.mov(rax, ptr[rax]);
+                } else {
+                    c.mov(rax, original);
+                }
                 c.call(rax); // the function itself, with the caller's own argument registers
                 c.mov(edi, r12d);
                 c.mov(rsi, rbx);
@@ -729,6 +745,20 @@ void InstallSpans(VAddr base, u64 image_size) {
 }
 
 } // namespace
+
+std::string SkipTasks(const std::string& names) {
+    std::string set;
+    for (u32 id = 0; id < std::min<size_t>(span_names_installed.size(), MaxSkippable); ++id) {
+        const std::string& n = span_names_installed[id];
+        const bool skip = ("+" + names + "+").find("+" + n + "+") != std::string::npos;
+        span_calls[id].store(skip ? reinterpret_cast<u64>(&SkippedTask) : span_originals[id].load(), std::memory_order_release);
+        set += skip ? (set.empty() ? "" : "+") + n : "";
+    }
+    return set;
+}
+u64 SkippedTasks() {
+    return spans_skipped.load(std::memory_order_relaxed);
+}
 
 u64 ExitStub(u64 exit_handler) {
     return ExitStubImpl(exit_handler);

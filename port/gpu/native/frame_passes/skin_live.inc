@@ -240,7 +240,7 @@ bool M4SkinRun::Issue(u32 groups,bool fenced,u64 site) {
     if(!SKS::StageBegin())return refuse("stage");
     const auto ticket=(serial%97==1 || (serial<=5 && !r.gpu.load())) ? s.timer.Take(i) : render::gpu::PassTimer::Ticket{};
     if(ticket)SKS::Defer(SKS::Work::Other,[ticket](vk::CommandBuffer buf){
-        SKS::BreakPass(buf);SkinCounters().timer.Start(buf,ticket);
+        SKS::OwnMemoryOnly();SKS::BreakPass(buf);SkinCounters().timer.Start(buf,ticket);
     });
     const auto res=slot_replay::capture(plan.async?'A':'C',d.cs.id,d.slots,
         [&]{return SKC::DispatchNativeEx(d,where);});
@@ -252,7 +252,7 @@ bool M4SkinRun::Issue(u32 groups,bool fenced,u64 site) {
         return refuse(inject?"deliberate":"discard");
     }
     if(ticket)SKS::Defer(SKS::Work::Other,[ticket](vk::CommandBuffer buf){
-        SKS::BreakPass(buf);auto& timer=SkinCounters().timer;
+        SKS::OwnMemoryOnly();SKS::BreakPass(buf);auto& timer=SkinCounters().timer;
         timer.Mark(buf,ticket,1);timer.Finish(buf,ticket,2);
     });
     if(SKS::StageCommit().split)++s.split;

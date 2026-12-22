@@ -18,6 +18,7 @@
 #include <fstream>
 #include <nlohmann/json.hpp>
 
+#include "native/render_core/empty_gpu.h"
 #include "common/logging/log.h"
 #include "native/native_guest.h"
 #include "native/native_hooks.h"
@@ -157,8 +158,15 @@ u64 PS4_SYSV_ABI Exit() {
     }
     return e.ret;
 }
+/// Kill test (render_core/empty_gpu.h, off): how many collide / solve graphs this step has started on its thread; 9 outside a step.
+thread_local u32 rounds[2] = {9, 9};
 template <u32 K>
 u64 PS4_SYSV_ABI Enter(u64, u64, u64, u64, u64, u64, u64 ret, u64 caller_rsp) {
+    if constexpr (K != MeshQuery) {
+        if (u32& n = rounds[K == Solve ? 1 : 0]; n < 9 && ++n == 2 && render::OneWorldRound()) [[unlikely]] {
+            return 0x8000000000000000ull; // (the second round is left out)
+        }
+    }
     if (!on.load(std::memory_order_relaxed) || depth >= 64) {
         return 0;
     }
@@ -482,7 +490,17 @@ void PhysicsUpdate(u64 p) {
         StepInfo step = Step(p);
         {
             Probe::StepScope probe{R<float>(p + 0x39c)};
+            const StepInfo whole = step;
+            const bool left_out = render::NoWorldStep(); // (kill test, off)
+            if (left_out) [[unlikely]] {
+                step.dt = 0.0f;
+            }
+            Probe::rounds[0] = Probe::rounds[1] = 0;
             reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64)>(Vcall(p, 0x60))(p, reinterpret_cast<u64>(&step));
+            Probe::rounds[0] = Probe::rounds[1] = 9;
+            if (left_out) [[unlikely]] {
+                step = whole; // (for the callback)
+            }
         }
         std::atomic_ref<u32>(*reinterpret_cast<u32*>(p + 0x360)).store(0);
         if (const u64 cb = R<u64>(p + 0x20); cb != 0) {

@@ -86,6 +86,9 @@ void OnFrame();
 /// A stub that a call hook can put in place of the return address of the hooked function: the function then returns into `exit_handler`
 /// (called with the return value registers saved; it returns the original return address). Created on first use.
 u64 ExitStub(u64 exit_handler);
+/// Kill test: the tasks of the spans file named here (joined by +) do nothing from now on, all others run. Returns the ones it found; none at any start.
+std::string SkipTasks(const std::string& names);
+u64 SkippedTasks();
 
 /// Entry of a call hook that runs the guest function itself (its handler calls it to run the original and look at the
 /// result); 0 when the hook does not exist.

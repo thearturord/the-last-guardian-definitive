@@ -16729,6 +16729,7 @@ void AoEdgePlaced(u64 ticket, u64 open_serial) {
 void AoEdgeMarker(u32 queue, u64 ticket, int which) {
     const Core::Vkb::QueueScope scope{queue};
     Core::Vkb::Stream::Defer(Core::Vkb::Stream::Work::Other, [ticket, which](vk::CommandBuffer) {
+        Core::Vkb::Stream::RecordedNothing();
         AoOrderEntry& x = AOE().ring[ticket & 63];
         if (x.ticket == ticket) {
             (which == 0 ? x.unit_value : which == 1 ? x.ao_before : x.ao_after).store(Core::Vkb::Stream::RecordingValueOrTicket(), std::memory_order_release);

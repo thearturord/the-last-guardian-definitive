@@ -73,6 +73,7 @@ void LiveFlushBatch() {
 void LiveProbe(std::shared_ptr<std::atomic<u64>> slot) {
     const Core::Vkb::QueueScope queue_scope{Core::Vkb::GraphicsQueue}; // issue 74: held with the unit's draws, released at the game's graphics submit
     Core::Vkb::Stream::Defer(Core::Vkb::Stream::Work::Other, [slot = std::move(slot)](vk::CommandBuffer) {
+        Core::Vkb::Stream::RecordedNothing();
         slot->store(Core::Vkb::Stream::RecordingValueOrTicket(), std::memory_order_release);
     });
 }

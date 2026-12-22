@@ -31,6 +31,7 @@
 #include <windows.h>
 #endif
 #ifdef TLG_PORT
+#include "native/render_core/empty_gpu.h"
 #include "tlg_game_sema.h"
 #include "tlg_toggles.h" // sigjmp_buf, tlg_setjmp, runtime_fault_recover
 #endif
@@ -9388,6 +9389,9 @@ void SkinRingRestore(const SkinRename& r) {
 
 u64 PS4_SYSV_ABI SkinWrites(u64 ring, u64 scene, u64 flag, u64 a3, u64 a4, u64 a5, u64 ret, u64 caller_rsp) {
     (void)a3, (void)a4, (void)a5, (void)ret, (void)caller_rsp;
+    if (render::NoPictureSkin() && (flag & 0xff) == 0) [[unlikely]] { // (kill test, off: render_core/empty_gpu.h)
+        return 1;
+    }
     if (SkinRingOn() && IsHeapPointer(ring) && IsHeapPointer(scene)) {
         bool work = false;
         Guarded([&]() -> u64 {

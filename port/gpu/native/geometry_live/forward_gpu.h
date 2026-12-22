@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#include "render_core/empty_gpu.h"
 #include "geometry_live/gpu.h"
 namespace geometry::live {
 struct SortedDraw {
@@ -36,7 +37,7 @@ inline void EncodeSorted(vk::CommandBuffer cb,std::span<const SortedDraw> draws,
         cb.pushConstants(h.layout,vk::ShaderStageFlagBits::eVertex|vk::ShaderStageFlagBits::eFragment,0,128,push.data());
         if(draw.vertex) cb.bindVertexBuffers(0,draw.vertex,draw.vertex_offset);
         cb.bindIndexBuffer(draw.index,draw.offset,vk::IndexType::eUint16);
-        cb.drawIndexed(draw.count,1,draw.first,0,0);
+        if (!render::NoDraws()) cb.drawIndexed(draw.count,1,draw.first,0,0);
     }
 }
 } // namespace geometry::live

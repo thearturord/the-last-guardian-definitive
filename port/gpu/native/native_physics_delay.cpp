@@ -14,6 +14,7 @@
 #include <fmt/format.h>
 #include <nlohmann/json.hpp>
 
+#include "render_core/empty_gpu.h"
 #include "native/native_c_path.h"
 #include "native/native_guest.h"
 #include "native/native_hooks.h"
@@ -270,7 +271,7 @@ void CollectResults(u64 d) {
         u32 one, pad2;
     } description{Global(CollectJob), 0, 0, 0, R<u64>(R<u64>(Global(0x0689eed8)) + 0x2c0), 1, 0};
     static const bool nowait = [] { const char* e = std::getenv("TLG_TEST_QUERY_NOWAIT"); return e != nullptr && e[0] == '1'; }(); // kill-experiment only
-    if (nowait) {
+    if (nowait || render::NoQueryWait()) {
         description.data = 0; // no sync word: the job is not parked on the query pass's label
     }
     const u64 job = CallA(JobCreate, reinterpret_cast<u64>(&description));

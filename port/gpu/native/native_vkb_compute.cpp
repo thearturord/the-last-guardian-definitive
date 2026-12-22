@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "render_core/empty_gpu.h"
 #include "slot_replay.h"
 #include "wetness/group_guard.h"
 #include "wetness/elapse.h"
@@ -1917,7 +1918,7 @@ bool Submit(const Decoded& d, Variant& v) {
     auto record=[snapshots,contract, trial=std::move(trial), tap_before = std::move(tap.before), tap = std::move(tap.copy), aa_jitter, aa_cut, fg_camera = std::move(fg_camera), dump_views = std::move(dump_views), dump_buffers, uses = std::move(uses), gds_inits = std::move(gds_inits), buffer_infos = std::move(buffer_infos), image_infos = std::move(image_infos),
                                            sampler_infos = std::move(sampler_infos), image_types = std::move(image_types), sphere, facing, pipeline = sphere ? v.sphere : facing ? v.facing : v.pipeline, layout = v.pipeline_layout, push,
                                            args_buffer, args_offset, x, y, z, particle, sid = Rd<u64>(shader, 0x10), hash = v.info->pgm_hash,
-                                           stageable = std::move(stageable), lantern, job_async = v.async, inputs = std::move(inputs), typed = d.native != nullptr](vk::CommandBuffer cmd) mutable {
+                                           stageable = std::move(stageable), lantern, job_async = v.async, inputs = std::move(inputs), typed = d.native != nullptr, program_hash = u64{v.info->pgm_hash}](vk::CommandBuffer cmd) mutable {
         if (snapshots) snapshots->Record(buffer_infos,push);
         // the async context's append / consume counters that start at a value: our GDS gets it in front of the dispatch (the engine's DMA packet on the console)
         for (const auto& [offset, init] : gds_inits) {
@@ -1969,7 +1970,7 @@ bool Submit(const Decoded& d, Variant& v) {
             }
             cmd.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
             stamp = Stream::Stamp(cmd);
-            if (no_dispatch) {
+            if (no_dispatch || render::NoDispatches(program_hash)) {
             } else if (args_buffer) {
                 cmd.dispatchIndirect(args_buffer, args_offset);
                 c_indirect.fetch_add(1, std::memory_order_relaxed);

@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "native/render_core/empty_gpu.h"
 #include "native/frame_passes/igpu.h"
 
 #include "native/native_coord.h"
@@ -430,7 +431,9 @@ void InitNewImages() {
     }
     Stream::DeferDeclared(Stream::Work::Other, std::move(declared), [list = std::move(list), zero](vk::CommandBuffer cmd) {
         boost::container::small_vector<vk::ImageMemoryBarrier2, 8> barriers;
+        boost::container::small_vector<Stream::Use, 8> uses; // (for the query lane's watch only)
         for (const NewImage& n : list) {
+            uses.push_back(Stream::ImageUse(n.image, true));
             barriers.push_back({.srcStageMask = vk::PipelineStageFlagBits2::eNone,
                                 .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
                                 .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
@@ -439,6 +442,7 @@ void InitNewImages() {
                                 .image = n.image,
                                 .subresourceRange = {n.aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS}});
         }
+        Stream::SayUses({uses.data(), uses.size()});
         cmd.pipelineBarrier2({.imageMemoryBarrierCount = static_cast<u32>(barriers.size()), .pImageMemoryBarriers = barriers.data()});
         // issue 227: the image starts as zeros (ZeroNewImages; this replaces the tint hunt's experiment switch TLG_VKB_CLEAR_NEW_IMAGES of 2026-11-16)
         if (zero) {
@@ -4736,7 +4740,8 @@ bool StagingRead(u64 texture_id, u32 sub, u8* out, u32 row_pitch, u32 depth_pitc
     u32 width = 0, height = 0, depth = 1, texel = 0;
     vk::Format format{};
     bool newest = true;
-    Stream::WaitInTurn(); // (the newest submitted copy is the one the flip's wait would have left here, not one a frame older)
+    const bool no_wait = render::NoReadbackWait(); // (kill test, off: render_core/empty_gpu.h)
+    if (!no_wait) Stream::WaitInTurn(); // (the newest submitted copy is the one the flip's wait would have left here, not one a frame older)
     {
         std::scoped_lock lock{staging_mutex};
         const auto it = staging_copies.find({texture_id, sub});
@@ -4744,13 +4749,16 @@ bool StagingRead(u64 texture_id, u32 sub, u8* out, u32 row_pitch, u32 depth_pitc
             return false;
         }
         const StagingRing& ring = it->second;
-        const u64 submitted = Stream::LastValue();
         const StagingCopy* best = nullptr;
-        for (const auto& c : ring.copies) {
-            if (c.buffer != VK_NULL_HANDLE && c.serial != 0 && c.value != ~0ull && c.value <= submitted && (best == nullptr || c.serial > best->serial)) {
-                best = &c;
+        const auto newest_up_to = [&](u64 value) {
+            for (const auto& c : ring.copies) {
+                if (c.buffer != VK_NULL_HANDLE && c.serial != 0 && c.value != ~0ull && c.value <= value && (best == nullptr || c.serial > best->serial)) {
+                    best = &c;
+                }
             }
-        }
+        };
+        if (no_wait) newest_up_to(Stream::CompletedValue());
+        if (best == nullptr) newest_up_to(Stream::LastValue()); // (nothing finished yet: as before)
         if (best == nullptr) {
             c_staging_unready.fetch_add(1, std::memory_order_relaxed); // nothing submitted yet (the first frames)
             return false;

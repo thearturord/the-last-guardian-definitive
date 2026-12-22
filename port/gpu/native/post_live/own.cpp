@@ -563,6 +563,7 @@ bool DisplayDraw(u64 ctx,u64 smaa,u64 global) {
             CG::FlushBatch();
             sample=counters.timer.Take(t.index);
             if(sample) Vkb::Stream::Defer(Vkb::Stream::Work::Other,[sample](vk::CommandBuffer cmd){
+                Vkb::Stream::OwnMemoryOnly();
                 Vkb::Stream::BreakPass(cmd);
                 Counters().timer.Start(cmd,sample);
             });
@@ -571,6 +572,7 @@ bool DisplayDraw(u64 ctx,u64 smaa,u64 global) {
         if(sample) {
             if(why) Counters().timer.Say(sample,4);
             Vkb::Stream::Defer(Vkb::Stream::Work::Other,[sample](vk::CommandBuffer cmd){
+                Vkb::Stream::OwnMemoryOnly();
                 Vkb::Stream::BreakPass(cmd);
                 Counters().timer.Mark(cmd,sample,1);
                 Counters().timer.Finish(cmd,sample,2);

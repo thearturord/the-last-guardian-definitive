@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "render_core/empty_gpu.h"
 #include "native/frame_passes/igpu.h"
 
 #include "slot_index.h"
@@ -4522,7 +4523,8 @@ struct BatchJob final : Stream::Job {
                 cmd.bindIndexBuffer(d.index_buffer, d.index_offset, d.index_type);
                 index_buffer = d.index_buffer, index_offset = d.index_offset, index_type = d.index_type;
             }
-            if (d.args_buffer) {
+            if (render::NoDraws(Stream::InQuery())) {
+            } else if (d.args_buffer) {
                 cmd.drawIndexedIndirect(d.args_buffer, d.args_offset, 1, 20);
             } else {
                 cmd.drawIndexed(d.count, d.instances, d.first, d.vertex_offset, 0);
@@ -4539,7 +4541,7 @@ struct BatchJob final : Stream::Job {
                     cmd.bindIndexBuffer(d.index_buffer, 0, d.index_type);
                     index_buffer = d.index_buffer, index_offset = 0, index_type = d.index_type;
                 }
-                cmd.drawIndexedIndirect(plan.args, g.args_offset, g.count, 20);
+                if (!render::NoDraws(Stream::InQuery())) cmd.drawIndexedIndirect(plan.args, g.args_offset, g.count, 20);
                 if (Stream::Costing() > 1) [[unlikely]] {
                     Stream::CostStamp(cmd, Core::Vkb::GpuCosts::Draw, 0, reinterpret_cast<u64>(static_cast<VkPipeline>(d.pipeline_row)), g.count);
                 }
@@ -5625,7 +5627,7 @@ void DrawJob::Run(vk::CommandBuffer cmd) {
         state.vertex_offsets.assign(vertex_offsets.begin(), vertex_offsets.end());
     }
     static const bool no_draw = [] { const char* e = std::getenv("TLG_VKB_NO_DRAW"); return e != nullptr && *e == '1'; }(); // kill experiment: everything but the draw
-    if (no_draw) {
+    if (no_draw || render::NoDraws(Stream::InQuery())) {
     } else if (vs_hash == Core::Vkb::Aa::SmaaVs && Core::Vkb::Aa::ClearGameSmaa()) [[unlikely]] {
         // F1: the native AA replaces the game's SMAA, and the anti-aliasing row's Off has none: its edge weights are cleared instead of drawn (their SkipGameSmaa)
         const vk::ClearAttachment clear{vk::ImageAspectFlagBits::eColor, 0, vk::ClearColorValue{std::array{0.0f, 0.0f, 0.0f, 0.0f}}};

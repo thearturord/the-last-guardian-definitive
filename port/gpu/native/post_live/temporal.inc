@@ -151,11 +151,11 @@ bool Begin(Step& step,u64 rd,u64 ctx,u64 env,u64 lights,u64 v9,u32 index,const u
         G::FlushBatch();
         auto ticket=drop?render::gpu::PassTimer::Ticket{}:timer.Take(u32(sequence));
         if(ticket)S::Defer(S::Work::Other,[ticket](vk::CommandBuffer cb){
-            S::BreakPass(cb); timer.Start(cb,ticket);
+            S::OwnMemoryOnly(); S::BreakPass(cb); timer.Start(cb,ticket);
         });
         const char* why=Issue(step,true,drop);
         if(ticket)S::Defer(S::Work::Other,[ticket](vk::CommandBuffer cb){
-            S::BreakPass(cb); timer.Mark(cb,ticket,1); timer.Finish(cb,ticket,2);
+            S::OwnMemoryOnly(); S::BreakPass(cb); timer.Mark(cb,ticket,1); timer.Finish(cb,ticket,2);
         });
         if(!why) {
             std::fprintf(stderr,"m4-temporal issued=%lu\n",(unsigned long)sequence);

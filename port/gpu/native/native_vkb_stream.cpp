@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "render_core/empty_gpu.h"
 #include "native/native_vkb_objects.h"
 #include "native/native_debug_server.h" // RareEvents::OpenItem
 #include "native/native_flight.h"
@@ -30,6 +31,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <typeinfo>
+#include <string>
 #include <mutex>
 #include <bit>
 #include <thread>
@@ -148,6 +151,8 @@ std::atomic<u64> lane_last_ticket{0};
 std::atomic<u64> c_lane_units{0}, c_lane_game_units{0}, c_lane_waits[3]{}, c_lane_joins{0}, c_lane_joins_free{0}, c_lane_images{0}, c_lane_behind_upload{0};
 std::array<std::atomic<u64>, 10> c_lane_refused{};
 std::array<std::atomic<u64>, 16> c_lane_undeclared{};
+std::mutex undeclared_names_mutex;
+std::map<std::string, u64> undeclared_names; ///< (report) by the job's type, which names the function it was made in
 u32 Recorders();
 /// Submissions note what they touch (the self-test runs, or it passed and the switch is on)
 bool LaneOn() {
@@ -1509,6 +1514,15 @@ thread_local bool t_recorded_nothing = false;
 void RecordedNothing() {
     t_recorded_nothing = true;
 }
+bool InQuery() {
+    return t_rec->query_open;
+}
+void OwnMemoryOnly() {
+    t_recorded_nothing = true;
+}
+void SayUses(std::span<const Use> uses) {
+    NoteTouches(uses);
+}
 void NoteWindow(vk::Buffer buffer, u64 memory, u64 base, u64 bytes) {
     lane_watch.Window(reinterpret_cast<u64>(static_cast<VkBuffer>(buffer)), memory, base, bytes);
 }
@@ -2270,11 +2284,23 @@ void RouteUnit(const SubmitItem& item, std::vector<vk::CommandBufferSubmitInfo>&
     Core::Vkb::Coord::NoteRouted(item.value, cv, static_cast<u32>(transfer.size()));
     Core::Vkb::Coord::NoteCollection(item.game_queue, item.value, cv);
 }
+struct LaneClash { u64 unit{}, waits_for{}, done{}; render::Clash at{}; };
+std::mutex lane_clash_mutex;
+std::array<LaneClash, 32> lane_clashes{}; ///< (report) the last ones
+std::array<u64, 6> lane_clash_kinds{};
+u64 lane_clash_n = 0, lane_clash_ahead = 0, lane_clash_passed = 0; ///< unfinished units up to the one it waits for, and those after it that it passes
 u64 lane_seen_upload = 0;    ///< (owner) the upload batch the lane waited for last
 /// (owner) a submission of the query lane: an empty one of its value on the graphics queue, and its work on the compute queue, behind the newest submission it depends on
 void LaneUnit(const SubmitItem& item, std::vector<vk::SemaphoreSubmitInfo>& signals, std::vector<vk::SubmitInfo2>& submits) {
     const u64 done = instance->GetDevice().getSemaphoreCounterValue(timeline).value;
     const render::SideLane::Wait wait = lane_order.Before(*item.touches, item.value, done);
+    if (wait.why == render::SideLane::Why::Conflict) {
+        const LaneClash clash{item.value, wait.unit, done, lane_order.At(wait.unit, *item.touches)};
+        std::scoped_lock lock{lane_clash_mutex};
+        lane_clashes[lane_clash_n++ % lane_clashes.size()] = clash;
+        ++lane_clash_kinds[static_cast<size_t>(clash.at.kind)];
+        lane_clash_ahead += wait.unit - done, lane_clash_passed += item.value - 1 - wait.unit;
+    }
     const u64 cv = ++owner_compute_next;
     signals.push_back({.semaphore = timeline, .value = item.value, .stageMask = vk::PipelineStageFlagBits2::eAllCommands});
     submits.push_back({.signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &signals.back()});
@@ -2950,6 +2976,8 @@ void RunJobBody(Job& job, bool lock_held) {
             if (lane_started && t_rec->touch_calls == touches_before && job.query == 0 && !t_recorded_nothing) { // (GPU work that declared nothing: it may touch anything)
                 t_rec->touches.unknown = true;
                 c_lane_undeclared[static_cast<size_t>(job.work) % c_lane_undeclared.size()].fetch_add(1, std::memory_order_relaxed);
+                std::scoped_lock names{undeclared_names_mutex};
+                ++undeclared_names[typeid(job).name()];
             }
             if (FootprintsOn()) [[unlikely]] { // C5a: what the footprint cannot vouch for
                 if (job.query != 0) {
@@ -3963,6 +3991,14 @@ using SealStop=render::FrameSeal::Stop;
 std::array<std::atomic<u64>,static_cast<size_t>(SealStop::Count)> seal_stops{};
 std::atomic<u64> seal_offers{},seal_released{},seal_matched{},seal_after{},seal_failed{};
 u64 seal_frame{},seal_value{},seal_seq{}; // shared recorder only
+// TLG_M5_RECORD_AHEAD=1 (off): the seal accepts graphics work that TLG_RECORD_AHEAD
+// recorded while it was held. Only the recording moved: the permission, the place
+// in the list and the timeline order stay those of the ordinary grant.
+bool SealAhead() {
+    static const bool on=[] { const char* e=std::getenv("TLG_M5_RECORD_AHEAD"); return e && e[0]=='1'; }();
+    return on;
+}
+std::atomic<u64> seal_ahead_jobs{},seal_ahead_frames{};
 struct SealSample {
     u64 address;
     std::vector<unsigned char> bytes;
@@ -4037,7 +4073,8 @@ bool Hold(std::unique_ptr<Job>& job, Emit&& emit) {
             (void)PrerecTake(job);
         } else if (const u32 level = Core::TestDelay::RecordAhead(); level != 0) {
             using Place = render::RecordAhead::Place;
-            const bool native = job->native != 0;
+            const auto native_tag = job->native;
+            const bool native = native_tag != 0;
             if (job->mark != 0) { // (no work. A signal says that the work in front of it is done: later is right too. A wait of the graphics queue may stop its release there)
                 if (job->mark == MarkWait && job->queue == Core::Vkb::GraphicsQueue) {
                     PrerecClose(c_prerec_cut_mark);
@@ -4050,6 +4087,7 @@ bool Hold(std::unique_ptr<Job>& job, Emit&& emit) {
                 if (place == Place::Later || !PrerecTake(job, level, native)) {
                     c_ahead_later.fetch_add(1, std::memory_order_relaxed);
                 } else if (native) {
+                    if (SealAhead()) job->native=native_tag; // the token stands for that pass (its segment holds nothing else)
                     PrerecClose(c_prerec_cut_old);
                 }
             }
@@ -4875,7 +4913,7 @@ void RecorderThread() {
             // it). TLG_VKB_RESOLVER_SPIN=<pause iterations> (default 2000, 0 off)
             static const u32 spin = [] { const char* e = std::getenv("TLG_VKB_RESOLVER_SPIN"); return e != nullptr ? static_cast<u32>(std::strtoul(e, nullptr, 10)) : 2000u; }();
             bool arrived = false;
-            for (u32 i = 0; i < spin; ++i) {
+            for (u32 i = 0, n = render::NoRecorderSpin() ? 0 : spin; i < n; ++i) {
                 if (queue_size.load(std::memory_order_relaxed) != 0) {
                     arrived = true;
                     break;
@@ -5017,10 +5055,10 @@ void ResolveFrameSeal(u64 frame,bool valid) {
     if (!valid) stop=SealStop::Previous;
     else if (seal_frame || seal_seq>=frame || !ReleaseAtSubmitOn() ||
         ScheduleMode()!=Scheduling::Native || !Core::Vkb::Seal::VolumesReady() ||
-        open_query || resume_query || open_lane || open_seg || PrerecordOn() ||
+        open_query || resume_query || open_lane || (open_seg && !SealAhead()) || PrerecordOn() ||
         ((route_ready || route_active.load()) && !lane_gate.AllowsSeal(
             dedicated_lane, lane_started, route_failed.load(), Core::Vkb::Coord::ComputeRoute())) ||
-        Core::TestDelay::RecordAhead() ||
+        (Core::TestDelay::RecordAhead() && !SealAhead()) ||
         Core::Vkb::Coord::Graph::On() || Core::Vkb::Coord::ProducerAuthorizationOn() ||
         c_released_early.load() || differences.load() || fallback.load() || seal_failed.load())
         stop=SealStop::Gate;
@@ -5028,7 +5066,8 @@ void ResolveFrameSeal(u64 frame,bool valid) {
         for (auto& h:held) {
             const auto& j=*h.job;
             if (!test.Add(j.queue,j.mark,j.mark?LabelOf(j):0,h.seq!=0,j.native,j.query,
-                          j.token || j.splice || h.consumer || (j.native && j.work!=Work::Draw))) break;
+                          (j.token && !SealAhead()) || j.splice || h.consumer || (j.native && j.work!=Work::Draw),
+                          j.token)) break;
         }
         stop=test.Finish();
     }
@@ -5050,6 +5089,11 @@ void ResolveFrameSeal(u64 frame,bool valid) {
     CoordTrace::Ev(Seal::Verdict,0,frame,static_cast<u64>(stop),
                    u64{test.graphics}|(u64{test.external}<<32));
     if (stop!=SealStop::Ready) return;
+    // As a game submit does: what is still being gathered ends here.
+    PrerecClose(c_prerec_cut_submit);
+    PrerecFlush();
+    seal_ahead_jobs.fetch_add(test.recorded,std::memory_order_relaxed);
+    seal_ahead_frames.fetch_add(test.recorded!=0,std::memory_order_relaxed);
     // The existing graphics and compute callbacks stay on their original
     // path. No increment of submit_seq, fake grant, or early label write.
     seal_frame=seal_seq=frame;
@@ -5072,9 +5116,10 @@ void ResolveFrameSeal(u64 frame,bool valid) {
             CoordTrace::Ev(CoordTrace::Release,job->coord_id);
             ++c_released;
             ++seal_released;
+            const bool token=job->token;
             AddToSubmission(std::move(job));
             if (decision && remaining==test.graphics+test.external)
-                Head::Mark(open_value,[=](auto& p){ p.frame=frame; p.decision=decision; });
+                Head::Mark(token ? last_released_value : open_value,[=](auto& p){ p.frame=frame; p.decision=decision; });
             --remaining;
             if (prefix.After(open_worker!=nullptr,open_jobs,
                              open_query || resume_query || open_lane || open_task,remaining!=0)) {
@@ -6776,7 +6821,23 @@ nlohmann::json LaneReport() { // exp-shadow-scene: the query lane
         }
     }
     static constexpr const char* states[] = {"untested", "testing", "passed", "failed"};
-    return {{"dedicated", dedicated_lane}, {"frame_seals",lane_seals.load()}, {"queue_made", lane_started}, {"gate", states[static_cast<size_t>(lane_gate.Now())]}, {"asked_for", Core::TestDelay::QueryLane()}, {"takes_the_games_queries", LaneMayTake(LaneQueue)},
+    nlohmann::json clashes;
+    {
+        std::scoped_lock lock{undeclared_names_mutex};
+        clashes["undeclared_by_type"] = undeclared_names;
+    }
+    {
+        static constexpr const char* kinds[] = {"none", "undeclared", "new_place", "frame_writes", "lane_writes", "both_write"};
+        std::scoped_lock lock{lane_clash_mutex};
+        for (size_t k = 0; k < lane_clash_kinds.size(); ++k) clashes["kinds"][kinds[k]] = lane_clash_kinds[k];
+        clashes["count"] = lane_clash_n, clashes["units_waited_through"] = lane_clash_ahead, clashes["units_passed"] = lane_clash_passed;
+        clashes["last"] = nlohmann::json::array();
+        for (u64 i = lane_clash_n > lane_clashes.size() ? lane_clash_n - lane_clashes.size() : 0; i < lane_clash_n; ++i) {
+            const LaneClash& c = lane_clashes[i % lane_clashes.size()];
+            clashes["last"].push_back({c.unit, c.waits_for, c.done, kinds[static_cast<size_t>(c.at.kind)], c.at.lane.place, c.at.frame.begin, c.at.frame.end, c.at.lane.begin, c.at.lane.end});
+        }
+    }
+    return {{"dedicated", dedicated_lane}, {"clashes", clashes}, {"frame_seals",lane_seals.load()}, {"queue_made", lane_started}, {"gate", states[static_cast<size_t>(lane_gate.Now())]}, {"asked_for", Core::TestDelay::QueryLane()}, {"takes_the_games_queries", LaneMayTake(LaneQueue)},
             {"units", c_lane_units.load()}, {"units_of_the_game", c_lane_game_units.load()},
             {"waited_for", {{"nothing_running", c_lane_waits[0].load()}, {"a_conflict", c_lane_waits[1].load()}, {"work_not_described", c_lane_waits[2].load()}, {"an_upload_batch", c_lane_behind_upload.load()}}},
             {"frame_waited_for_it", c_lane_joins.load()}, {"frame_found_it_done", c_lane_joins_free.load()}, {"with_an_image", c_lane_images.load()},
@@ -6817,7 +6878,7 @@ nlohmann::json ReleaseReport() {
                                {"completed",CoordTrace::UploadMode()!=CoordTrace::PacketMode::Off &&
                                             Ready() && timeline ? CompletedValue() : 0}}},
             {"first_batch",Head::Report()},
-            {"frame_seal",{{"mode",static_cast<u8>(Seal::Setting())},{"offered",seal_offers.load()},
+            {"frame_seal",{{"mode",static_cast<u8>(Seal::Setting())},{"ahead_jobs",seal_ahead_jobs.load()},{"ahead_frames",seal_ahead_frames.load()},{"offered",seal_offers.load()},
                 {"sent",seal_stops[0].load()},{"gate",seal_stops[1].load()},{"previous",seal_stops[2].load()},{"engine",seal_stops[3].load()},
                 {"label",seal_stops[4].load()},{"query",seal_stops[5].load()},{"shape",seal_stops[6].load()},
                 {"missing",seal_stops[7].load()},{"injected",seal_stops[8].load()},{"checked",seal_stops[9].load()},

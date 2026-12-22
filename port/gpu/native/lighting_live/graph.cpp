@@ -430,7 +430,7 @@ bool BeginMask(u64 rd,u64 camera,u64 targets,u64 depth,u64 depthView) {
         ++d.legacy;
         original=j;
         S::NoPrerecordNext();
-        S::Defer(S::Work::Other,[j](vk::CommandBuffer cb){Mark(cb,j,true,false);});
+        S::Defer(S::Work::Other,[j](vk::CommandBuffer cb){S::OwnMemoryOnly(); Mark(cb,j,true,false);});
         return false;
     }
     route=j->route;
@@ -438,6 +438,11 @@ bool BeginMask(u64 rd,u64 camera,u64 targets,u64 depth,u64 depthView) {
     S::Defer(S::Work::Other,[j](vk::CommandBuffer cb){
         S::KeepForCommand(j);
         Mark(cb,j,true,true);
+        // Its fences are its own. Buffers and images it uses, for the query lane.
+        const S::Use uses[]={S::BufferUse(j->bindings.camera.buffer,j->bindings.camera.offset,j->bindings.camera.bytes,false),
+            S::BufferUse(j->bindings.block.buffer,j->bindings.block.offset,j->bindings.block.bytes,false),
+            S::ImageUse(j->shadows[0],false),S::ImageUse(j->shadows[1],false),S::ImageUse(j->depth,true),S::ImageUse(j->target,true)};
+        S::SayUses(uses);
         Schedule::Fence(cb);
         j->route->order->Sync(cb,Chain::Shade);
         j->gpu->Encode(cb,j->plan,j->bindings);
@@ -470,6 +475,7 @@ void EndMask() {
     const Vkb::QueueScope lane{Vkb::GraphicsQueue};
     S::NoPrerecordNext();
     S::Defer(S::Work::Other,[j=original,p=probe](vk::CommandBuffer cb){
+        if (!p) S::OwnMemoryOnly();
         Mark(cb,j,false,false);
         if (p) {
             S::KeepForCommand(p);

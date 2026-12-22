@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Engine ownership plan A11: see native_readbacks.h. Written from the engine's code read in Ghidra (no decompiler output copied).
 
+#include "render_core/empty_gpu.h"
 #include "native/native_intrin.h"
 #include <xmmintrin.h>
 
@@ -165,7 +166,7 @@ thread_local StackMirror mirror;
 /// (its hits are lost). Bounds the chain's ~3 ms GPU wait. Never a default.
 bool QueryNoWait() {
     static const bool on = [] { const char* e = std::getenv("TLG_TEST_QUERY_NOWAIT"); return e != nullptr && e[0] == '1'; }();
-    return on;
+    return on || render::NoQueryWait();
 }
 std::atomic<u64> sr_nowait_skipped{0}, sr_nowait_read{0};
 std::atomic<u64> sr_calls{0}, sr_rays{0}, sr_rays_kept{0}, sr_boxes{0}, sr_boxes_kept{0}, sr_index{0}, sr_hits{0}, sr_items{0};

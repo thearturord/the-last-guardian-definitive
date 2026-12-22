@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // own: see own.h. Scene thread: object heads, camera and material values of the frame -> Input. Planner thread, the scene still locked: the casters' details,
 // the persistent scene, selection, plan, commands -> Planned. Spot worker: one job. Resolver: the buffers, the still layer's state. Recording thread: the draws.
+#include "native/render_core/empty_gpu.h"
 #include "shadow_live/own.h"
 #include "shadow_live/serial.h"
 #include <algorithm>
@@ -1213,6 +1214,7 @@ bool Settle(u32 light) {
     std::unique_lock lock{s.m};
     Input* in = std::exchange(s.to_settle, nullptr);
     if (in == nullptr) return false;
+    if (render::NoShadowPlanWait() && in->owned && in->pending && !in->decided) return false; // (kill test, off: render_core/empty_gpu.h)
     s.plan_done.wait(lock, [&] { return !in->pending || in->decided; });
     s.settle.Add(Since(t));
     if (!in->decided) {
@@ -1441,7 +1443,7 @@ PassTimer::Ticket BeginGame(u32 slot) {
     const auto ticket = s.timer.Take(slot == 0 ? GameSlot0 : GameSecondLight);
     if (ticket) {
         const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue};
-        VStream::Defer(VStream::Work::Other, [ticket](vk::CommandBuffer cmd) { VStream::BreakPass(cmd), S().timer.Start(cmd, ticket); });
+        VStream::Defer(VStream::Work::Other, [ticket](vk::CommandBuffer cmd) { VStream::OwnMemoryOnly(), VStream::BreakPass(cmd), S().timer.Start(cmd, ticket); });
     }
     return ticket;
 }
@@ -1455,7 +1457,7 @@ GameTimer::~GameTimer() {
     if (!ticket) return;
     Core::Vkb::Graphics::FlushBatch(); // (the pass's last draws)
     const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue};
-    VStream::Defer(VStream::Work::Other, [ticket](vk::CommandBuffer cmd) { VStream::BreakPass(cmd), S().timer.Mark(cmd, ticket, 1), S().timer.Finish(cmd, ticket, 2); });
+    VStream::Defer(VStream::Work::Other, [ticket](vk::CommandBuffer cmd) { VStream::OwnMemoryOnly(), VStream::BreakPass(cmd), S().timer.Mark(cmd, ticket, 1), S().timer.Finish(cmd, ticket, 2); });
 }
 void NoteCompletion(u32 light, u64 ns) {
     S(light).completion.Add(ns);
