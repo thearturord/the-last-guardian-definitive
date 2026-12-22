@@ -268,6 +268,7 @@ struct Image {
     u64 pad_key{}; ///< button icons (native_vkb_xbox_pad.h): the key of its top level when it holds one of the game's pad pictures, else 0
     u64 pack_key{}; ///< texture packs (native_vkb_texture_pack.h): the key of its top level while a pack is installed, else 0
     u32 contents_serial{}; ///< button icons, texture packs: moves at every new top level, so a key hashed from older contents is not stored over a newer one
+    bool listed{};             ///< made with the list of its view formats (TLG_VKB_TARGETS_FIXED=2)
     bool mutable_format{true}; ///< R5 test TLG_VKB_TARGETS_FIXED=1: false for color render targets made without MUTABLE_FORMAT (views in its own format only)
     u32 samples{1};            ///< C8b outcheck (ViewImageFor): the sample count it was made with
     u64 content{};             ///< S9 (TrackContents): the stamp of the last announced write
@@ -277,6 +278,33 @@ struct Image {
 bool TargetsFixed() {
     static const bool on = [] { const char* e = std::getenv("TLG_VKB_TARGETS_FIXED"); return e != nullptr && e[0] == '1'; }();
     return on;
+}
+/// TLG_VKB_TARGETS_FIXED=2: a colour target nothing stores into is made with the list of the formats it is viewed in (its own and the one other it is known to be seen as). RADV below GFX11 compresses a
+/// target (DCC: less memory traffic) only if it knows that list or if there is one format; a mutable image without a list is never compressed
+bool TargetsListed() {
+    static const bool on = [] { const char* e = std::getenv("TLG_VKB_TARGETS_FIXED"); return e != nullptr && e[0] == '2'; }();
+    return on;
+}
+vk::Format ColourTwin(vk::Format f) {
+    switch (f) {
+    case vk::Format::eR8G8B8A8Unorm: return vk::Format::eR8G8B8A8Srgb;
+    case vk::Format::eR8G8B8A8Srgb: return vk::Format::eR8G8B8A8Unorm;
+    case vk::Format::eB8G8R8A8Unorm: return vk::Format::eB8G8R8A8Srgb;
+    case vk::Format::eB8G8R8A8Srgb: return vk::Format::eB8G8R8A8Unorm;
+    case vk::Format::eA2R10G10B10UnormPack32: return vk::Format::eA2B10G10R10UnormPack32; // (the display picture; another order of the channels: with both on the list it is not compressed)
+    case vk::Format::eA2B10G10R10UnormPack32: return vk::Format::eA2R10G10B10UnormPack32;
+    default: return f;
+    }
+}
+std::atomic<u64> c_listed_targets{0}, c_listed_other{0};
+/// A view of a listed target in a format that is not on its list: against the rules of Vulkan, the picture may be wrong. Counted, the first ones named
+void NoteListed(vk::Format image, vk::Format view, u32 w, u32 h, const char* what) {
+    if (view == image || view == ColourTwin(image)) {
+        return;
+    }
+    if (c_listed_other.fetch_add(1, std::memory_order_relaxed) < 24) {
+        LOG_WARNING(Render_Vulkan, "vkb: listed target {}x{} {} seen as {} ({})", w, h, vk::to_string(image), vk::to_string(view), what);
+    }
 }
 std::atomic<u64> c_fixed_targets{0}, c_fixed_view_format_forced{0}, c_fixed_attachment_refused{0};
 struct View {
@@ -585,6 +613,13 @@ Image* MakeImage(const Object& texture) {
         img.mutable_format = false;
         c_fixed_targets.fetch_add(1, std::memory_order_relaxed);
     }
+    const std::array<vk::Format, 2> seen_as{img.format, ColourTwin(img.format)};
+    const vk::ImageFormatListCreateInfo list{.viewFormatCount = seen_as[0] == seen_as[1] ? 1u : 2u, .pViewFormats = seen_as.data()};
+    const bool listed = TargetsListed() && !img.is_depth && (texture.bind & BindRenderTarget) != 0 && (texture.bind & BindUnorderedAccess) == 0;
+    if (listed) {
+        img.listed = true;
+        c_listed_targets.fetch_add(1, std::memory_order_relaxed);
+    }
     if (img.cube_compatible && samples == 1) {
         flags |= vk::ImageCreateFlagBits::eCubeCompatible;
     }
@@ -593,6 +628,7 @@ Image* MakeImage(const Object& texture) {
     }
     img.samples = samples;
     const vk::ImageCreateInfo ci{
+        .pNext = listed ? &list : nullptr,
         .flags = flags,
         .imageType = img.type,
         .format = img.format,
@@ -1568,6 +1604,9 @@ void ViewCreated(const Object& view, const Object& resource) {
         if (const vk::Format f = ColorFormat(view.desc[0]); f != vk::Format::eUndefined) {
             format = f;
         }
+    }
+    if (img->listed) {
+        NoteListed(img->format, format, img->width, img->height, "view");
     }
     if (!img->mutable_format && format != img->format) {
         format = img->format;
@@ -5119,6 +5158,9 @@ bool AttachmentFor(u64 view_id, vk::Format format, vk::CommandBuffer cmd, Attach
             c_fixed_attachment_refused.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
+        if (!handle && img.listed) {
+            NoteListed(img.format, format, img.width, img.height, "attachment");
+        }
         if (!handle) {
             const u32 a = TexelBytes(format), b = TexelBytes(view.format);
             if (img.is_depth || a == 0 || a != b) {
@@ -6563,7 +6605,7 @@ nlohmann::json ObjectsReport() {
                           {"bind_by_object", BindByObjectReport()},
                           {"cb_in_place", PoolReport()}, // note 98
                           {"targets_fixed_test", {{"on", TargetsFixed()}, {"targets", c_fixed_targets.load()}, {"views_forced_to_the_image_format", c_fixed_view_format_forced.load()},
-                                                  {"attachments_refused", c_fixed_attachment_refused.load()}}},
+                                                  {"attachments_refused", c_fixed_attachment_refused.load()}, {"listed", c_listed_targets.load()}, {"listed_seen_otherwise", c_listed_other.load()}}},
                           {"staging_textures", {{"note", "note 42: copies into staging textures written back for the CPU's Map(READ)"}, {"copies", c_staging_copies.load()},
                                                 {"reads", c_staging_reads.load()}, {"not_ready", c_staging_unready.load()}, {"older", c_staging_older.load()}, {"unhandled", c_staging_unhandled.load()}, {"retired_with_texture", c_staging_retired.load()}}},
                           {"static_at_first_bind", {{"on", StaticAtBindOn()}, {"made", c_static_at_bind.load()}, {"zero_filled_no_source", c_static_at_bind_zero.load()}, {"mb", c_static_at_bind_mb.load() >> 20},

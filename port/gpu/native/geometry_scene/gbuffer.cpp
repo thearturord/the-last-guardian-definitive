@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "geometry_scene/gbuffer.h"
+#include "render_core/cheap.h"
 #include <algorithm>
 #include <map>
 
@@ -191,7 +192,8 @@ Result<Passes> Plan(const SceneFrame& frame, const Camera& camera, const Selecti
     // the depth pass: surfaces whose colour comes later, so that nothing behind them is shaded there, then the clusters, whose many small triangles would shade each texel often
     Builder early{camera, out.depth}, colour{camera, out.colour};
     struct Late { const Seen* seen; u32 section; };
-    std::vector<Late> cluster_sections;
+    std::vector<Late> cluster_sections; // (with cheap bit 13 every solid section)
+    const bool depth_first = render::cheap::On(8192);
     for (const Seen& seen : selection.bodies) {
         const BodyRec& b = *frame.Get<BodyRec>(seen.body);
         if ((b.placed.flags & 0x101020) != 0) { ++out.elsewhere; continue; } // (drawn by passes of their own)
@@ -222,7 +224,7 @@ Result<Passes> Plan(const SceneFrame& frame, const Camera& camera, const Selecti
                 if (auto bad = draw(early, s.depth, {c, 0x20, 0x20})) return *bad;
                 continue;
             }
-            if (cluster != nullptr) cluster_sections.push_back({&seen, i});
+            if (cluster != nullptr || (depth_first && s.depth < programs.size())) cluster_sections.push_back({&seen, i});
             if (auto bad = draw(colour, s.colour, {c, static_cast<u8>(b.marked ? 0x60 : 0x20), 0xff})) return *bad;
         }
     }
@@ -232,7 +234,7 @@ Result<Passes> Plan(const SceneFrame& frame, const Camera& camera, const Selecti
         const ModelSection& s = m.sections[l.section];
         const SurfaceRec& surface = *frame.Get<SurfaceRec>(s.surface);
         if (s.depth >= programs.size()) return Refusal{code::NoProgramYet, l.seen->body, "section " + std::to_string(l.section)};
-        if (auto bad = early.Draw(l.seen->body, b, m, l.section, surface, frame.Get<ClusterRec>(b.placed.group), s.depth, programs[s.depth], {(surface.flags & 0x26) != 0 ? Cull::None : Cull::Back, 0x20, 0xff})) return *bad;
+        if (auto bad = early.Draw(l.seen->body, b, m, l.section, surface, b.placed.instance_group ? frame.Get<ClusterRec>(b.placed.group) : nullptr, s.depth, programs[s.depth], {(surface.flags & 0x26) != 0 ? Cull::None : Cull::Back, 0x20, 0xff})) return *bad;
     }
     return out;
 }

@@ -8,7 +8,8 @@
 // again without its chain. Bit 8 (256): the objects of a class are fetched ahead before the game goes over them. Bit 9 (512): what the
 // recorded commands touched is kept in a flat table, the leading draws name each resource once, the shadow planner does not walk a list it no longer uses. Bit 10 (1024):
 // a buffer is looked for by its address in a flat list of addresses. Bit 11 (2048): after a whole round the scripts' garbage collector rests until there is 4 MB more. Bit 12 (4096): the
-// next game objects are fetched ahead. None of them changes a result.
+// next game objects are fetched ahead. Bit 13 (8192): all solid surfaces
+// of the camera are drawn into the depth buffer first, so that the colour pass shades each texel once (pays where there are many texels). None of them changes a result.
 #pragma once
 #include <atomic>
 #include <chrono>

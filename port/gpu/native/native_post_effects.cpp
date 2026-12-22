@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Engine ownership plan A10: see native_post_effects.h. Written from the engine's code read in Ghidra (no decompiler output copied).
 
+#include "tlg_settings.h"
 #include "native/post_live/own.h"
 #include "native/native_intrin.h"
 
@@ -1357,6 +1358,9 @@ bool PostFilterInputs(u64 device, u64 view, u32 second, PostInputs& in) {
     if (R<u8>(device + 0x18a51) != 0) {
         in.flags |= 0x400;
     }
+    if (TlgSettings::Get().dof.load(std::memory_order_relaxed) == 0) {
+        in.flags &= ~0x20u; // the menu's depth of field at 0 %: its two passes are not run and the last filter takes the scene itself (until now the setting did nothing here)
+    }
     in.a = R<u64>(device + 0x2e0);
     if (in.a == 0) {
         return false;
@@ -2479,8 +2483,15 @@ void TileSetupOurs(u64 t, u32 w, u32 h, u32 flags) {
     const u64 v = CallG(GuestNew, u64{0x50});
     std::memset(reinterpret_cast<void*>(v + 0xc), 0, 0x3c);
     W<u64>(t + 0x50, v);
-    W<u32>(v, 0x80);
-    W<u32>(v + 4, 0x48);
+    // Experiment (TLG_FOG_GRID=64x36, default the game's 128x72): cells of the fog volume across the view. It has the same size at every resolution, so at 320x180 a cell is 2.5 pixels wide
+    // and the fog is the third most expensive pass. The program takes both numbers from its constants (LV_Size, 0x01eeaff0); the 128 steps in depth are fixed in it
+    static const std::array<u32, 2> grid = [] {
+        unsigned x = 0, y = 0;
+        const char* e = std::getenv("TLG_FOG_GRID");
+        return e != nullptr && std::sscanf(e, "%ux%u", &x, &y) == 2 && x >= 16 && x <= 0x80 && y >= 9 && y <= 0x48 ? std::array<u32, 2>{x, y} : std::array<u32, 2>{0x80, 0x48};
+    }();
+    W<u32>(v, grid[0]);
+    W<u32>(v + 4, grid[1]);
     W<u32>(v + 8, 0x80);
     const u32 disp = R<u32>(Global(0x069b1820));
     const u64 block = CallG(GuestNewArray, u64{0x900000});
