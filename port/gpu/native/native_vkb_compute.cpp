@@ -2039,6 +2039,11 @@ bool Submit(const Decoded& d, Variant& v) {
             }
         }
     };
+    switch (static_cast<u32>(v.info->pgm_hash)) { // (testdata/frame-loop/async_overlap.py)
+    case 0x1171c360: case 0xa4f2ed2d: case 0x82c47ba4: case 0x7a83ef95: case 0x3720723f: case 0x13c0900c: Stream::SlackNext(1); break; // particles: drawn late in the frame
+    case 0x08d09057: case 0x3cc5f11c: case 0xcdb2ad36: case 0x07d8296d: Stream::SlackNext(2); break; // wetness: read by the next frame's feathers and water
+    default: break;
+    }
     if (contract) {
         Stream::Enqueue(std::make_unique<CoordTrace::Composite<decltype(record)>>(
             std::move(record),static_cast<u32>(v.info->pgm_hash),std::move(ordinary),std::move(possible.items)));

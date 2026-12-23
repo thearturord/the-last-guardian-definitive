@@ -234,6 +234,8 @@ const bool flip_in_turn_default = EnvOn("TLG_FLIP_IN_TURN");
 std::atomic<bool> flip_in_turn{flip_in_turn_default};
 const bool narrow_barriers_default = EnvOn("TLG_NARROW_BARRIERS");
 std::atomic<bool> narrow_barriers{narrow_barriers_default};
+std::atomic<bool> lane_first{std::getenv("TLG_LANE_FIRST") != nullptr && std::getenv("TLG_LANE_FIRST")[0] == '1'}; ///< /test_delay?lane_first=0/1: the physics question goes to the driver in front of the picture's work when it waits for none of it
+std::atomic<u32> async_lane{0}; ///< /test_delay?async_lane=0..3 (1: the particles, 2: wetness too, 3: all of it): the game's async compute on a queue of its own (TLG_ASYNC_LANE=1 at start makes the queue)
 std::atomic<bool> query_lane{false}; ///< (never from the environment: TLG_QUERY_LANE only makes the queue)
 std::atomic<bool> seg_barrier_off{false}; ///< C3 kill experiment (test only)
 std::atomic<bool> freeze_sim{false}; ///< equivalence test: extra frames of the same tick until cleared (test only)
@@ -892,6 +894,12 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     }
     if (const auto it = p.find("narrow_barriers"); it != p.end()) {
         narrow_barriers.store(it->second == "1", std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("async_lane"); it != p.end()) {
+        async_lane.store(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)), std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("lane_first"); it != p.end()) {
+        lane_first.store(it->second == "1", std::memory_order_relaxed);
     }
     if (const auto it = p.find("query_lane"); it != p.end()) {
         query_lane.store(it->second == "1", std::memory_order_relaxed);
@@ -1688,6 +1696,12 @@ bool FlipInTurn() {
 }
 bool NarrowBarriers() {
     return narrow_barriers.load(std::memory_order_relaxed);
+}
+u32 AsyncLane() {
+    return async_lane.load(std::memory_order_relaxed);
+}
+bool LaneFirst() {
+    return lane_first.load(std::memory_order_relaxed);
 }
 bool QueryLane() {
     return query_lane.load(std::memory_order_relaxed);

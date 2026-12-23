@@ -191,6 +191,8 @@ bool CutAfterPass();
 /// exp-shadow-scene (live /test_delay?query_lane=0/1; off at every start). It takes effect only with TLG_QUERY_LANE=1 at the start (which makes the second queue and does
 /// nothing else) and after /query_lane?selftest=1 passed in this run: the game's physics queries (its asynchronous compute queue 1) run on a
 /// compute queue of their own beside the frame, as on the console, and wait only for work that touched their memory (render_core/side_lane.h)
+u32 AsyncLane(); ///< the game's async compute on a queue of its own
+bool LaneFirst(); ///< the physics question in front of the picture in one hand-over to the driver
 [[nodiscard]] bool QueryLane();
 /// C3: a pre-recorded segment ends at this many draws (/test_delay?seg_cap=N; 0: the submission split's 512)
 [[nodiscard]] u32 SegCap();

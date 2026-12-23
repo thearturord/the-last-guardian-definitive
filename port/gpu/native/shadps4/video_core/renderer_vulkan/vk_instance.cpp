@@ -442,9 +442,12 @@ bool Instance::CreateDevice() {
     shared_families = {queue_family_index, coord_compute_family};
     static constexpr std::array queue_priorities = {1.0f, 1.0f, 1.0f};
     const bool coord_same_family = has_coord_compute && coord_compute_family == queue_family_index;
+    const char* async_env = std::getenv("TLG_ASYNC_LANE");
+    has_async_lane = async_env != nullptr && async_env[0] == '1' && want_lane && has_coord_compute && !coord_same_family && family_properties[coord_compute_family].queueCount >= 2;
+    LOG_INFO(Render_Vulkan, "queue for the game's async compute: {}", has_async_lane ? "yes" : "no");
     const std::array<vk::DeviceQueueCreateInfo, 2> queue_infos = {{
         {.queueFamilyIndex = queue_family_index, .queueCount = graphics_used + (coord_same_family ? 1u : 0u), .pQueuePriorities = queue_priorities.data()},
-        {.queueFamilyIndex = coord_compute_family, .queueCount = 1u, .pQueuePriorities = queue_priorities.data()},
+        {.queueFamilyIndex = coord_compute_family, .queueCount = has_async_lane ? 2u : 1u, .pQueuePriorities = queue_priorities.data()},
     }};
     const u32 queue_info_count = has_coord_compute && !coord_same_family ? 2u : 1u;
 
@@ -739,6 +742,7 @@ bool Instance::CreateDevice() {
     }
     if (has_coord_compute) {
         coord_compute_queue = device->getQueue(coord_compute_family, coord_compute_index);
+        if (has_async_lane) async_lane_queue = device->getQueue(coord_compute_family, 1);
     }
 
     if (calibrated_timestamps && TRACY_GPU_ENABLED) {

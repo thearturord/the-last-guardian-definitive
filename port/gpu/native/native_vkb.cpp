@@ -528,14 +528,16 @@ std::condition_variable pending_changed;
 std::deque<Pending> pending;
 std::condition_variable pending_lane_changed;
 std::deque<Pending> pending_lane; ///< exp-shadow-scene: the query lane's submits
+std::condition_variable pending_aside_changed;
+std::deque<Pending> pending_aside; ///< the game's other compute submits once they have a queue of their own: the picture's records do not wait for them
 std::array<u64, 2> frame_values{}; ///< the values of the last two graphics submits
 std::atomic<u64> c_overlap_waits{0}, c_overlap_wait_us{0}, c_overlap_most_pending{0}, c_completion_runs{0};
 
 /// `lane` (exp-shadow-scene): the query lane's submits have a thread of their own: the graphics queue's records, in front of them in the list, wait for the GPU's frame
-void CompletionThread(bool lane) {
-    Common::SetCurrentThreadName(lane ? "vkb:QueryDone" : "vkb:Completion");
-    std::deque<Pending>& mine = lane ? pending_lane : pending;
-    std::condition_variable& changed = lane ? pending_lane_changed : pending_changed;
+void CompletionThread(bool lane, bool aside) {
+    Common::SetCurrentThreadName(lane ? "vkb:QueryDone" : aside ? "vkb:AsyncDone" : "vkb:Completion");
+    std::deque<Pending>& mine = lane ? pending_lane : aside ? pending_aside : pending;
+    std::condition_variable& changed = lane ? pending_lane_changed : aside ? pending_aside_changed : pending_changed;
     for (;;) {
         Pending job;
         {
@@ -546,7 +548,7 @@ void CompletionThread(bool lane) {
         }
         Core::QueryTrace::NotePopped(job.query_seq);
         if (!lane || !Stream::WaitLane(job.value)) {
-            Stream::Wait(job.value);
+            Stream::WaitFor(job.value, job.graphics);
         }
         CoordTrace::Ev(CoordTrace::Complete,job.query_seq,job.value,lane,job.entries.size());
         Core::QueryTrace::NoteWaited(job.query_seq);
@@ -576,13 +578,21 @@ void CompletionThread(bool lane) {
 
 void Complete(u64 value, std::vector<Entry>&& entries, bool graphics, u32 pipe_id, std::chrono::steady_clock::time_point made = {}, u32 query_seq = 0) {
     static std::once_flag started;
-    std::call_once(started, [] { std::thread{CompletionThread, false}.detach(); });
+    std::call_once(started, [] { std::thread{CompletionThread, false, false}.detach(); });
     if (!graphics && Stream::OnLane(value)) {
         static std::once_flag lane_started;
-        std::call_once(lane_started, [] { std::thread{CompletionThread, true}.detach(); });
+        std::call_once(lane_started, [] { std::thread{CompletionThread, true, false}.detach(); });
         std::scoped_lock lock{pending_mutex};
         pending_lane.push_back({value, std::move(entries), graphics, pipe_id, made, query_seq});
         pending_lane_changed.notify_one();
+        return;
+    }
+    if (!graphics && Stream::AsyncUsed()) {
+        static std::once_flag aside_started;
+        std::call_once(aside_started, [] { std::thread{CompletionThread, false, true}.detach(); });
+        std::scoped_lock lock{pending_mutex};
+        pending_aside.push_back({value, std::move(entries), graphics, pipe_id, made, query_seq});
+        pending_aside_changed.notify_one();
         return;
     }
     std::scoped_lock lock{pending_mutex};
@@ -608,6 +618,7 @@ std::atomic<u64> c_lap_waits{0}, c_lap_wait_us{0}, c_lap_gave_up{0};
 // Only the two typed sites in JsSwapChain_SubmitAndFlip publish an EOP
 // pair. The compute kick and the previous-frame token wait lie between
 // them. The DCB chunk lists that follow are never read by this renderer.
+bool PictureDone(u64 index);
 namespace Seal {
 struct Tail { u64 prior,compute,label,stamp; };
 static thread_local Tail tail{};
@@ -620,7 +631,7 @@ void End() {
     if (!OverlapOn() || !Stream::Ready() || !ReleaseAtSubmit() || Core::FrameGate::Depth()!=1) return;
     const u64 frame=GraphicsSubmits()+1;
     const bool valid=t.label && t.stamp && t.prior && t.prior+1==frame &&
-                     last_kick==t.compute+1 && GraphicsSubmitDone(t.prior);
+                     last_kick==t.compute+1 && (Stream::AsyncUsed() ? PictureDone(t.prior) : GraphicsSubmitDone(t.prior));
     CoordTrace::Ev(Publish,0,frame,t.label,valid | (u64{t.stamp!=0}<<1) |
         (u64{t.prior+1==frame}<<2) | ((last_kick-t.compute)<<8));
     Stream::DeferUnlocked([frame,valid](vk::CommandBuffer) {
@@ -881,7 +892,7 @@ u64 PS4_SYSV_ABI OcclusionEndHook(u64 ctx, u64 address, u64, u64, u64, u64, u64)
     return 0;
 }
 
-bool GraphicsSubmitDone(u64 index) {
+bool GraphicsSubmitDoneBy(u64 index, u64 (*done)()) {
     if (index == 0) {
         return true;
     }
@@ -895,7 +906,14 @@ bool GraphicsSubmitDone(u64 index) {
     if (last - index >= SubmitValueRing) {
         return true; // long done (two frames on the GPU at most)
     }
-    return Stream::CompletedValue() >= submit_values[index % SubmitValueRing].load(std::memory_order_acquire);
+    return done() >= submit_values[index % SubmitValueRing].load(std::memory_order_acquire);
+}
+bool GraphicsSubmitDone(u64 index) {
+    return GraphicsSubmitDoneBy(index, Stream::CompletedValue);
+}
+/// The graphics queue has done it, as the console's end of pipe says it: what the game's async compute still does on its own queue has marks of its own
+bool PictureDone(u64 index) {
+    return GraphicsSubmitDoneBy(index, Stream::PictureDoneValue);
 }
 
 u64 GraphicsSubmitted() {

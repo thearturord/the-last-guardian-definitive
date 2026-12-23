@@ -81,6 +81,8 @@ enum Type : u8 {
     ProducerKeep, ///< a: graphics cut, b: count of retained reads, c: all declared reads
     SnapshotRead, ///< a: index | slot<<32 | pose<<62 | equal<<63, b: ring address, c: active bytes
     SnapshotBind, ///< a: index | replaced<<63, b/c: actual descriptor buffer and offset at record
+    SideUnit,     ///< a unit went to another queue: a: its value in the stream, b: its ticket there, c: 0 the physics question's queue, 1 the game's async compute
+    SideWait,     ///< who waits for whom across queues: a: the waiting unit's value, b: what it waits for (a stream value, or a ticket), c: whose count that is: 0 question, 1 async compute, 2 the picture
 };
 
 extern std::atomic<bool> g_armed;

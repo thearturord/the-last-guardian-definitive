@@ -121,6 +121,7 @@ struct Job {
     u8 g0_class{0xff}; ///< G0 census (TLG_G0_CENSUS=1): the pass class of the draw it was made for (0xff: none)
     u32 coord_id{0};   ///< COORD-1212 trace (armed /coord_trace): the job's id (0: not traced)
     bool no_prerecord{false}; ///< COORD-1212 C3: never recorded ahead of its release (its recording reads the submission's timeline value: readbacks, AA, dumps)
+    u8 slack{};               ///< a dispatch that is worth a queue of its own beside the picture (SlackNext): 1 its readers come late, 2 early in the next frame
     bool order_only{false};   ///< exp-shadow-scene: no_prerecord by policy alone: its recording does not read that value and nobody waits for it by it
     u8 native{};              ///< exp-shadow-scene: a native pass (1 the shadow slot, 2 the G-buffer): its inputs are its own from the moment it is made
     bool token{false};        ///< COORD-1212 C3: a held job's stand-in whose real job is recorded ahead (resolver internal)
@@ -332,6 +333,7 @@ void Drain();
 [[nodiscard]] bool OnRecorder();
 /// The value the GPU has passed on our timeline
 [[nodiscard]] u64 CompletedValue();
+u64 PictureDoneValue(); ///< the same for the graphics queue alone: the game's async compute in front of it may still run on its own queue. Not for lifetimes
 
 /// The stream's command buffer, locked for the caller while it records
 struct Recording {
@@ -368,6 +370,7 @@ void SayUses(std::span<const Use> uses);
 /// `value` is a submission on the lane: waits until it is done there (and not for the graphics queue's work before it) and returns true. False at once: it is not
 bool WaitLane(u64 value);
 [[nodiscard]] bool OnLane(u64 value);
+[[nodiscard]] bool AsyncUsed(); ///< some of the game's async compute went to a queue of its own
 /// The lane's newest submission, for GPU work that is submitted beside the stream (the upload batches): it waits for it. False: there is none, or it is done
 [[nodiscard]] bool LaneStillRuns(vk::Semaphore& semaphore, u64& value);
 /// R5 census TLG_VKB_HAZARD_LOG=1: the shader hash the next Hazard calls belong to (recording thread), for log/vkb_hazards.txt
@@ -447,8 +450,10 @@ void WhenValue(std::function<void(u64)> then);
 void KeepForCommand(std::shared_ptr<const void> owner);
 /// The next job this thread enqueues is never recorded ahead (its recording reads the exact timeline value; false: it does not, only its place is kept)
 void NoPrerecordNext(bool reads_value = true);
+void SlackNext(u8 slack); ///< for the next job this thread makes (Job::slack)
 /// Waits until the GPU has passed `value`
 void Wait(u64 value);
+void WaitFor(u64 value, bool picture_only); ///< picture_only: not for the game's async compute on its own queue (the console's graphics queue does not wait for the others either)
 
 /// A slice of the host ring (mapped, coherent; reused after the frames that use it are done)
 struct Slice {

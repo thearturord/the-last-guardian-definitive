@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <utility>
 #include <vector>
@@ -27,6 +28,7 @@ struct Touches {
     std::uint32_t known{};  ///< the places watched when the unit's recording began: it noted these, and may have missed every later one
     bool open{};            ///< it recorded something
     bool unknown{};         ///< it did something it did not declare
+    bool sealed{};          ///< in Seal's order
     void Open(std::uint32_t watched) {
         if (!open) open = true, known = watched;
     }
@@ -44,12 +46,32 @@ struct Touches {
             }
         }
         list.resize(out);
+        sealed = true;
     }
 };
 /// The frame's unit `frame` and the lane's unit `lane` need an order between them
 [[nodiscard]] inline bool Depends(const Touches& frame, const Touches& lane) {
     if (frame.unknown || lane.unknown) return true;
     if (!frame.open) return false; // (no work at all)
+    if (frame.sealed && lane.sealed) { // (both in order: place by place)
+        auto l = lane.list.begin();
+        auto f = frame.list.begin();
+        while (l != lane.list.end()) {
+            if (l->place >= frame.known) return true;
+            while (f != frame.list.end() && f->place < l->place) ++f;
+            if (f == frame.list.end()) return lane.list.back().place >= frame.known;
+            const auto place = l->place;
+            auto f_end = f;
+            while (f_end != frame.list.end() && f_end->place == place) ++f_end;
+            for (; l != lane.list.end() && l->place == place; ++l) {
+                for (auto x = f; x != f_end; ++x) {
+                    if ((x->write || l->write) && x->begin < l->end && l->begin < x->end) return true;
+                }
+            }
+            f = f_end;
+        }
+        return false;
+    }
     for (const Touch& l : lane.list) {
         if (l.place >= frame.known) return true;
         for (const Touch& f : frame.list) {
@@ -82,7 +104,7 @@ struct Clash {
 /// wait too many, never one too few)
 class Watch {
 public:
-    static constexpr std::uint32_t Slots = 4096, MostPlaces = Slots / 4, MostWindows = Slots / 4, None = ~0u;
+    static constexpr std::uint32_t Slots = 16384, MostPlaces = Slots / 4, MostWindows = Slots / 4, None = ~0u;
     /// `buffer` shows `bytes` bytes of the memory `memory` from `base` on. Said before its first use
     void Window(std::uint64_t buffer, std::uint64_t memory, std::uint64_t base, std::uint64_t bytes) {
         std::scoped_lock lock{mutex_};
@@ -137,8 +159,9 @@ private:
         std::atomic<std::uint64_t> key{};
         std::uint32_t place{}; ///< (written before `key`)
     };
-    static std::uint32_t Home(std::uint64_t key) { return static_cast<std::uint32_t>((key * 0x9E3779B97F4A7C15ull) >> 52) % Slots; }
+    static std::uint32_t Home(std::uint64_t key) { return static_cast<std::uint32_t>((key * 0x9E3779B97F4A7C15ull) >> 50) % Slots; }
     static void Add(Touches& to, const Touch& t) {
+        to.sealed = false;
         if (!to.list.empty()) { // (the same range again and again is the usual case)
             Touch& last = to.list.back();
             if (last.place == t.place && last.write == t.write && t.begin <= last.end && last.begin <= t.end) {
@@ -256,6 +279,10 @@ public:
         ticket_ = ticket;
     }
     [[nodiscard]] bool Out() const { return ticket_ != 0; }
+    /// The lane's ticket a unit of a third queue has to wait for, 0 none (it is not the frame: nothing starts over)
+    [[nodiscard]] std::uint64_t Newest(const Touches& other, std::uint64_t lane_done) const {
+        return ticket_ != 0 && (ticket_ <= lane_done || Depends(other, out_)) ? ticket_ : 0;
+    }
     /// (report) what unit `unit` of the frame and the lane's unit collide at
     [[nodiscard]] Clash At(std::uint64_t unit, const Touches& lane) const {
         for (const auto& [u, touches] : frame_) if (u == unit) return Explain(touches, lane);
@@ -273,5 +300,33 @@ private:
     std::deque<std::pair<std::uint64_t, Touches>> frame_; ///< the frame's units the device may still run
     Touches out_;                                         ///< the lane's units since the last wait of the frame for them
     std::uint64_t ticket_{};
+};
+
+/// The units of another queue, each known by itself: a unit of the frame waits for the newest one it really depends on, and what came after that goes on beside it.
+/// Used by the one thread that hands units to the device
+class SideUnits {
+public:
+    void Sent(std::uint64_t ticket, std::shared_ptr<const Touches> touches) { units_.emplace_back(ticket, std::move(touches)); }
+    /// The newest ticket somebody who does `with` has to wait for (null: nobody knows what it does; the queue is finished up to `done`), 0: none. What finished is named too:
+    /// waiting for it costs nothing and makes its writes visible
+    [[nodiscard]] std::uint64_t Newest(const Touches* with, std::uint64_t done) {
+        while (!units_.empty() && units_.front().first <= done) finished_ = units_.front().first, units_.pop_front();
+        for (auto it = units_.rbegin(); it != units_.rend(); ++it) {
+            if (with == nullptr || !it->second || Depends(*with, *it->second)) return it->first;
+        }
+        return finished_;
+    }
+    /// The same for a unit of the frame, whose queue waits in order: what one waited for, those behind it waited for too. `real`: it had not finished
+    [[nodiscard]] std::uint64_t Join(const Touches* frame, std::uint64_t done, bool& real) {
+        const std::uint64_t t = Newest(frame, done);
+        real = t > done;
+        if (t <= joined_) return 0;
+        joined_ = t;
+        return t;
+    }
+
+private:
+    std::deque<std::pair<std::uint64_t, std::shared_ptr<const Touches>>> units_; ///< those that may still run
+    std::uint64_t finished_{}, joined_{};
 };
 } // namespace render

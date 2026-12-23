@@ -106,8 +106,48 @@ std::deque<std::pair<u64, u64>> routed_pending; ///< (route_mutex) (graphics val
 u64 ComputeDone() {
     return route_ready ? instance->GetDevice().getSemaphoreCounterValue(compute_timeline).value : 0;
 }
+// The game's async compute (its queues 3, 4 and 5 in turn: particles, fog, wetness; the console ran it beside the picture) on a queue of its own, TLG_ASYNC_LANE=1 at start and
+// /test_delay?async_lane=1. As with the query lane a submission keeps its place and value in the stream (an empty submission there); its work goes to the other queue, behind
+// the newest work it really depends on, and later work of the picture waits only for the newest unit of it that it depends on
+bool async_started = false;               ///< (Init) there is such a queue
+vk::Semaphore async_timeline{};
+std::atomic<u32> async_out{0};            ///< units on their way or running
+std::atomic<bool> async_used{false};      ///< there was one
+std::deque<std::pair<u64, u64>> async_pending; ///< (route_mutex) (stream value, ticket) of units that may still run
+std::atomic<u64> c_async_units{0}, c_async_jobs{0}, c_async_waits{0}, c_async_free{0}, c_async_joins{0}, c_async_unknown{0};
+std::array<std::atomic<u64>, 6> c_async_refused{};
+u64 AsyncDone() {
+    return async_started ? instance->GetDevice().getSemaphoreCounterValue(async_timeline).value : 0;
+}
+bool AsyncOn();
+/// The ticket that must be done before stream value `value` and all in front of it count as done (0: none)
+u64 AsyncNeededFor(u64 value) {
+    if (async_out.load(std::memory_order_acquire) == 0) [[likely]] {
+        return 0;
+    }
+    std::scoped_lock lock{route_mutex};
+    u64 need = 0;
+    for (const auto& [v, ticket] : async_pending) {
+        if (v <= value) need = std::max(need, ticket);
+    }
+    return need;
+}
+u64 SafeOfRouted();
 /// The graphics timeline's value, held below the first routed unit whose compute work is not done
 u64 SafeCompleted() {
+    const u64 g = SafeOfRouted();
+    if (async_out.load(std::memory_order_acquire) == 0) [[likely]] {
+        return g;
+    }
+    const u64 done = AsyncDone();
+    std::scoped_lock lock{route_mutex};
+    while (!async_pending.empty() && async_pending.front().second <= done) {
+        async_pending.pop_front();
+        async_out.fetch_sub(1, std::memory_order_acq_rel);
+    }
+    return async_pending.empty() ? g : std::min(g, async_pending.front().first - 1);
+}
+u64 SafeOfRouted() {
     const u64 g = instance->GetDevice().getSemaphoreCounterValue(timeline).value;
     if (!route_active.load(std::memory_order_acquire)) [[likely]] {
         return g;
@@ -143,6 +183,7 @@ bool lane_started = false;  ///< (Init) TLG_QUERY_LANE=1 at the start and there 
 render::LaneGate lane_gate;
 bool dedicated_lane = false; // immutable after stream initialization
 std::atomic<u64> lane_seals{};
+std::atomic<u64> c_lane_first{0}; ///< runs whose question went to the driver in front of the picture's work
 std::atomic<u32> lane_unsent{0}; ///< lane units opened by the resolver and not yet on the queue (from then on route_active says it)
 render::Watch lane_watch;
 std::condition_variable lane_sent;
@@ -158,6 +199,10 @@ u32 Recorders();
 /// Submissions note what they touch (the self-test runs, or it passed and the switch is on)
 bool LaneOn() {
     return lane_started && lane_gate.Notes(Core::TestDelay::QueryLane());
+}
+/// The game's async compute goes to its own queue now (only while the query lane is on: that one's self-test vouches for the way both work)
+bool AsyncOn() {
+    return async_started && LaneOn() && Core::TestDelay::AsyncLane() != 0 && !route_failed.load(std::memory_order_relaxed);
 }
 /// The game's (or the self-test's) submit of `queue` may go to the lane
 bool LaneMayTake(u32 queue) {
@@ -655,6 +700,7 @@ struct Rec {
     u8 game_queue = 0xff; ///< C5b: a pre-recorded segment's game queue
     bool lane = false;         ///< exp-shadow-scene: the query lane's recording (route and pool_compute with it): what it touches is watched from now on
     bool lane_image = false;   ///< ... and it used an image: it goes the routed units' way (ownership transfer, behind everything)
+    bool aside = false;        ///< the recording of the game's async compute for its own queue (route and pool_compute with it)
     render::Touches touches;   ///< exp-shadow-scene: what it did to memory the lane uses
     u32 touch_calls = 0;
     bool pool_compute = false; ///< C5b: `pool` is of the compute queue's family (its command buffers may go to the compute queue only, and only they may)
@@ -799,7 +845,7 @@ void NoteTouches(std::span<const Use> uses) {
     }
     Rec& r = *t_rec;
     ++r.touch_calls;
-    if (!r.lane && !LaneOn()) {
+    if (!r.lane && !r.aside && !LaneOn()) {
         r.touches.unknown = true; // (switched off live: nothing is noted)
         return;
     }
@@ -809,8 +855,14 @@ void NoteTouches(std::span<const Use> uses) {
             continue;
         }
         if (u.image) {
-            r.lane_image |= r.lane;
-        } else if (r.lane) {
+            if (r.lane) {
+                r.lane_image = true;
+            } else if (r.aside) { // (an image is one place, known by its handle: no two share memory)
+                lane_watch.NoteLane(r.touches, u.handle, 0, ~0ull, u.write);
+            } else if (async_started) {
+                lane_watch.Note(r.touches, u.handle, 0, ~0ull, u.write);
+            }
+        } else if (r.lane || r.aside) {
             lane_watch.NoteLane(r.touches, u.handle, u.begin, u.end, u.write);
         } else {
             lane_watch.Note(r.touches, u.handle, u.begin, u.end, u.write);
@@ -1032,6 +1084,8 @@ void Init(const VkbVulkan::Instance& instance_) {
         lane_started = e != nullptr && e[0] == '1' && Recorders() > 1;
         const char* dedicated = std::getenv("TLG_M5_QUERY_LANE");
         dedicated_lane = lane_started && dedicated && dedicated[0] == '1';
+        async_started = lane_started && !route_same_family && instance->GetAsyncLaneQueue();
+        if (async_started) async_timeline = device.createSemaphore({.pNext = &type}).value;
     }
     Core::Vkb::Coord::SetComputeQueue(route_ready, route_family, route_same_family);
     RegisterCoordSelfTest();
@@ -1527,6 +1581,9 @@ void SayUses(std::span<const Use> uses) {
 void NoteWindow(vk::Buffer buffer, u64 memory, u64 base, u64 bytes) {
     lane_watch.Window(reinterpret_cast<u64>(static_cast<VkBuffer>(buffer)), memory, base, bytes);
 }
+bool AsyncUsed() {
+    return async_used.load(std::memory_order_acquire);
+}
 bool OnLane(u64 value) {
     if (!lane_started) {
         return false;
@@ -1961,6 +2018,7 @@ struct SubmitItem {
     bool route{};    ///< C5b: recorded for the compute queue (a whole segment, never parts, never sent ahead)
     u8 game_queue{0xff}; ///< C5b: the game queue of a pre-recorded segment (collection pairs its results with the compute value)
     bool lane{};     ///< exp-shadow-scene: a submission of the query lane
+    bool aside{};    ///< a submission of the game's async compute for its own queue
     std::shared_ptr<render::Touches> touches; ///< exp-shadow-scene: what it did to memory the lane uses (none: nobody knows)
     bool audit{};    ///< C6d: the submitter audits fp against the value's declaration after the queue submit (off the recording thread)
 };
@@ -2077,6 +2135,9 @@ void SubmitterPoke() {
 // until its compute work is done.
 std::vector<vk::CommandBufferSubmitInfo> rq_cmd_infos;
 render::SideLane lane_order; ///< (owner)
+render::SideLane async_order; ///< (owner) the stream's units in front of a unit of the async queue
+render::SideUnits async_units; ///< (owner) that queue's units
+u64 async_next = 0, async_seen_upload = 0;
 std::vector<vk::SemaphoreSubmitInfo> rq_waits, rq_signals;
 std::vector<vk::SubmitInfo2> rq_submits;
 u64 owner_compute_next = 0;                 ///< (owner) the last compute timeline value handed out
@@ -2176,7 +2237,7 @@ void RouteOwnerCollect() {
         device.freeCommandBuffers(owner_comp_pool, owner_comp_inflight.front().second);
         owner_comp_inflight.pop_front();
     }
-    if (owner_outstanding_cv == 0 && !lane_order.Out()) {
+    if (owner_outstanding_cv == 0 && !lane_order.Out()) { // (the async queue has a list of its own: async_pending)
         route_join_request.store(false, std::memory_order_relaxed);
         std::scoped_lock lock{route_mutex};
         if (routed_pending.empty()) {
@@ -2309,6 +2370,11 @@ void LaneUnit(const SubmitItem& item, std::vector<vk::SemaphoreSubmitInfo>& sign
     if (wait.unit != 0) {
         rq_waits.push_back({.semaphore = timeline, .value = wait.unit, .stageMask = vk::PipelineStageFlagBits2::eAllCommands});
     }
+    if (async_started) { // (the async compute it depends on is on yet another queue)
+        if (const u64 ticket = async_units.Newest(item.touches.get(), AsyncDone()); ticket != 0) {
+            rq_waits.push_back({.semaphore = async_timeline, .value = ticket, .stageMask = vk::PipelineStageFlagBits2::eAllCommands});
+        }
+    }
     vk::Semaphore uploads{};
     if (const u64 batch = Core::Vkb::Upload::LastBufferBatch(uploads); batch != lane_seen_upload) { // (the upload batches have a timeline of their own)
         lane_seen_upload = batch;
@@ -2320,6 +2386,12 @@ void LaneUnit(const SubmitItem& item, std::vector<vk::SemaphoreSubmitInfo>& sign
     }
     rq_signals.push_back({.semaphore = compute_timeline, .value = cv, .stageMask = vk::PipelineStageFlagBits2::eAllCommands});
     const u32 waits = static_cast<u32>(rq_waits.size()) - first_wait;
+    if (CoordTrace::Armed()) [[unlikely]] {
+        CoordTrace::Ev(CoordTrace::SideUnit, 0, item.value, cv, 0);
+        for (u32 i = first_wait; i < rq_waits.size(); ++i) {
+            if (rq_waits[i].semaphore != uploads) CoordTrace::Ev(CoordTrace::SideWait, 0, item.value, rq_waits[i].value, rq_waits[i].semaphore == timeline ? 2 : 1);
+        }
+    }
     rq_submits.push_back({.waitSemaphoreInfoCount = waits, .pWaitSemaphoreInfos = waits != 0 ? &rq_waits[first_wait] : nullptr,
                          .commandBufferInfoCount = static_cast<u32>(rq_cmd_infos.size()) - first, .pCommandBufferInfos = &rq_cmd_infos[first],
                          .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &rq_signals.back()});
@@ -2329,7 +2401,67 @@ void LaneUnit(const SubmitItem& item, std::vector<vk::SemaphoreSubmitInfo>& sign
     }
     route_active.store(true, std::memory_order_release);
     lane_order.Sent(item.value, cv, *item.touches);
+    if (async_started) async_order.Frame(item.value, {});
     c_lane_waits[static_cast<size_t>(wait.why)].fetch_add(1, std::memory_order_relaxed);
+}
+/// (owner) a submission of the game's async compute: an empty one of its value in the stream, and its work on its own queue. False: its queue refused it (then it goes on the graphics
+/// queue: the command buffers are of the other family, so its work is lost, said once). `flush` hands the graphics queue what was gathered so far
+template <class Flush>
+void AsyncUnit(const SubmitItem& item, std::vector<vk::SemaphoreSubmitInfo>& signals, std::vector<vk::SubmitInfo2>& submits, u64& gathered_from, Flush&& flush) {
+    std::shared_ptr<const render::Touches> touches = item.touches;
+    if (!touches) {
+        static const auto nobody = [] { auto t = std::make_shared<render::Touches>(); t->open = t->unknown = true; return std::shared_ptr<const render::Touches>{t}; }();
+        touches = nobody;
+        c_async_unknown.fetch_add(1, std::memory_order_relaxed);
+    }
+    const u64 done = instance->GetDevice().getSemaphoreCounterValue(timeline).value;
+    const render::SideLane::Wait wait = async_order.Before(*touches, item.value, done);
+    (wait.unit > done ? c_async_waits : c_async_free).fetch_add(1, std::memory_order_relaxed);
+    if (wait.unit >= gathered_from && gathered_from != 0) { // (nobody waits for what is not on its queue yet: the driver would hand everything over from a thread of its own)
+        flush();
+        gathered_from = 0;
+    }
+    std::array<vk::SemaphoreSubmitInfo, 3> waits{};
+    u32 n = 0;
+    if (wait.unit != 0) {
+        waits[n++] = vk::SemaphoreSubmitInfo{.semaphore = timeline, .value = wait.unit, .stageMask = vk::PipelineStageFlagBits2::eAllCommands};
+    }
+    if (const u64 ticket = lane_order.Newest(*touches, ComputeDone()); ticket != 0) { // (the physics question's units that touch the same)
+        waits[n++] = vk::SemaphoreSubmitInfo{.semaphore = compute_timeline, .value = ticket, .stageMask = vk::PipelineStageFlagBits2::eAllCommands};
+    }
+    vk::Semaphore uploads{};
+    if (const u64 up = Core::Vkb::Upload::LastBufferBatch(uploads); up != async_seen_upload) {
+        async_seen_upload = up;
+        waits[n++] = vk::SemaphoreSubmitInfo{.semaphore = uploads, .value = up, .stageMask = vk::PipelineStageFlagBits2::eAllCommands};
+    }
+    const u64 ticket = ++async_next;
+    if (CoordTrace::Armed()) [[unlikely]] { // (testdata/frame-loop/check_queues.py holds every pair of uses against these)
+        CoordTrace::Ev(CoordTrace::SideUnit, 0, item.value, ticket, 1);
+        for (u32 i = 0; i < n; ++i) {
+            if (waits[i].semaphore != uploads) CoordTrace::Ev(CoordTrace::SideWait, 0, item.value, waits[i].value, waits[i].semaphore == timeline ? 2 : 0);
+        }
+    }
+    {
+        std::scoped_lock lock{route_mutex};
+        async_pending.emplace_back(item.value, ticket);
+        async_out.fetch_add(1, std::memory_order_acq_rel); // (before the stream's value can be seen done)
+    }
+    std::array<vk::CommandBufferSubmitInfo, 2> cmds{};
+    for (u32 i = 0; i < item.count; ++i) cmds[i] = vk::CommandBufferSubmitInfo{.commandBuffer = item.cmds[i]};
+    const vk::SemaphoreSubmitInfo signal{.semaphore = async_timeline, .value = ticket, .stageMask = vk::PipelineStageFlagBits2::eAllCommands};
+    const vk::SubmitInfo2 submit{.waitSemaphoreInfoCount = n, .pWaitSemaphoreInfos = waits.data(), .commandBufferInfoCount = item.count, .pCommandBufferInfos = cmds.data(),
+                                 .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &signal};
+    if (const vk::Result result = instance->GetAsyncLaneQueue().submit2(submit); result != vk::Result::eSuccess) {
+        LOG_ERROR(Render_Vulkan, "vkb: the async compute queue refused a submission: {}; it stays closed from here on", vk::to_string(result));
+        route_failed.store(true);
+        lane_gate.Fault();
+        if (result != vk::Result::eErrorDeviceLost) (void)instance->GetDevice().signalSemaphore({.semaphore = async_timeline, .value = ticket});
+    }
+    async_units.Sent(ticket, std::move(touches));
+    async_order.Frame(item.value, {}), lane_order.Frame(item.value, {}); // (its number in the stream is an empty submission)
+    signals.push_back({.semaphore = timeline, .value = item.value, .stageMask = vk::PipelineStageFlagBits2::eAllCommands});
+    submits.push_back({.signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &signals.back()});
+    c_async_units.fetch_add(1, std::memory_order_relaxed);
 }
 /// (owner, its work is on the queue) who waits for the submission knows now what to wait for
 void LaneSent(u64 value) {
@@ -2423,12 +2555,55 @@ void SubmitterThread() {
         waits.clear(), rq_cmd_infos.clear(), rq_waits.clear(), rq_signals.clear(), rq_submits.clear();
         // (the infos are pointed into: reserve for the worst case so nothing moves)
         cmd_infos.reserve(run.size() * 4 + 4), signals.reserve(run.size() + 2), latencies.reserve(run.size() + 2), submits.reserve(run.size() * 2 + 2);
-        waits.reserve(run.size() + 2), rq_cmd_infos.reserve(run.size() * 4 + 4), rq_waits.reserve(run.size() * 2 + 2), rq_signals.reserve(run.size() * 2 + 2),
+        waits.reserve(run.size() * 2 + 2), rq_cmd_infos.reserve(run.size() * 4 + 4), rq_waits.reserve(run.size() * 3 + 2), rq_signals.reserve(run.size() * 2 + 2),
             rq_submits.reserve(run.size() * 2 + 2);
         RouteOwnerCollect();
         u64 signaled = 0;
         const u64 lane_done = lane_order.Out() ? ComputeDone() : 0;
+        const u64 aside_done = async_started ? AsyncDone() : 0;
+        size_t sent = 0;       // submissions of this run the graphics queue has already
+        u64 gathered_from = 0; // the first value of the picture among those it has not (0: none)
+        const auto flush = [&] {
+            if (sent == submits.size()) return;
+            std::scoped_lock queue_lock{VkbVulkan::Scheduler::submit_mutex};
+            if (const vk::Result result = instance->GetGraphicsQueue().submit2(vk::ArrayProxy<const vk::SubmitInfo2>{static_cast<u32>(submits.size() - sent), submits.data() + sent}); result != vk::Result::eSuccess) {
+                LOG_ERROR(Render_Vulkan, "vkb: frame stream submit (batched, {} submissions) failed: {}", submits.size() - sent, vk::to_string(result));
+            }
+            sent = submits.size();
+        };
+        const auto send_compute = [&] {
+            if (const vk::Result result = instance->GetCoordComputeQueue().submit2(rq_submits); result != vk::Result::eSuccess) {
+                LOG_ERROR(Render_Vulkan, "COORD-1212-bazzite: compute queue submit ({} submissions) failed: {}; the compute route is off from here on", rq_submits.size(),
+                          vk::to_string(result));
+                route_failed.store(true);
+                lane_gate.Fault();
+                Core::Vkb::Coord::NoteRouteFallback(Core::Vkb::Coord::RouteFallback::Failed);
+                // C6 (D11): graphics may already wait for these compute values: unless the device is gone, let the compute queue drain and signal its timeline
+                // from the host up to the last value handed out, so no graphics wait and no recycler (SafeCompleted) waits forever. The failed units' work is lost
+                // (logged above); the route stays off.
+                if (result != vk::Result::eErrorDeviceLost) {
+                    (void)instance->GetCoordComputeQueue().waitIdle();
+                    const vk::Device device = instance->GetDevice();
+                    if (device.getSemaphoreCounterValue(compute_timeline).value < owner_compute_next) {
+                        (void)device.signalSemaphore({.semaphore = compute_timeline, .value = owner_compute_next});
+                    }
+                }
+            }
+        };
         for (const SubmitItem& item : run) {
+            if (item.aside) {
+                if (!rq_submits.empty()) { // (the question's units in front of it: on their queue before somebody waits for them)
+                    flush();
+                    gathered_from = 0;
+                    std::scoped_lock queue_lock{VkbVulkan::Scheduler::submit_mutex};
+                    send_compute();
+                    rq_submits.clear();
+                }
+                AsyncUnit(item, signals, submits, gathered_from, flush);
+                signaled = item.value;
+                continue;
+            }
+            if (gathered_from == 0 && !item.lane) gathered_from = item.value;
             if (item.lane && item.touches) {
                 LaneUnit(item, signals, submits);
                 signaled = item.value;
@@ -2452,6 +2627,13 @@ void SubmitterThread() {
                     (ticket <= lane_done ? c_lane_joins_free : c_lane_joins).fetch_add(1, std::memory_order_relaxed);
                 }
             }
+            u64 aside_ticket = 0;
+            if (async_started) {
+                bool real = false;
+                aside_ticket = async_units.Join(item.last ? item.touches.get() : nullptr, aside_done, real);
+                if (aside_ticket != 0 && real) c_async_joins.fetch_add(1, std::memory_order_relaxed);
+                if (item.last && item.touches) async_order.Frame(item.value, *item.touches);
+            }
             if (item.last && item.touches) {
                 lane_order.Frame(item.value, *item.touches);
             }
@@ -2470,44 +2652,43 @@ void SubmitterThread() {
                 signals.push_back({.semaphore = timeline, .value = item.value, .stageMask = vk::PipelineStageFlagBits2::eAllCommands});
                 signaled = item.value;
             }
+            const size_t first_wait = waits.size();
+            if (CoordTrace::Armed()) [[unlikely]] {
+                if (join_cv != 0) CoordTrace::Ev(CoordTrace::SideWait, 0, item.value, join_cv, 0);
+                if (aside_ticket != 0) CoordTrace::Ev(CoordTrace::SideWait, 0, item.value, aside_ticket, 1);
+            }
             if (join_cv != 0) {
                 waits.push_back({.semaphore = compute_timeline, .value = join_cv, .stageMask = vk::PipelineStageFlagBits2::eAllCommands});
             }
+            if (aside_ticket != 0) {
+                waits.push_back({.semaphore = async_timeline, .value = aside_ticket, .stageMask = vk::PipelineStageFlagBits2::eAllCommands});
+            }
             latencies.push_back({.sType = VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV, .pNext = nullptr, .presentID = item.present_id});
-            submits.push_back({.pNext = signal && item.present_id != 0 ? &latencies.back() : nullptr, .waitSemaphoreInfoCount = join_cv != 0 ? 1u : 0u,
-                               .pWaitSemaphoreInfos = join_cv != 0 ? &waits.back() : nullptr, .commandBufferInfoCount = count,
+            submits.push_back({.pNext = signal && item.present_id != 0 ? &latencies.back() : nullptr, .waitSemaphoreInfoCount = static_cast<u32>(waits.size() - first_wait),
+                               .pWaitSemaphoreInfos = waits.size() != first_wait ? &waits[first_wait] : nullptr, .commandBufferInfoCount = count,
                                .pCommandBufferInfos = count != 0 ? &cmd_infos[first] : nullptr, .signalSemaphoreInfoCount = signal ? 1u : 0u,
                                .pSignalSemaphoreInfos = signal ? &signals.back() : nullptr});
         }
         {
+            // the physics question in front of the picture's submissions when it waits for none of them: the game waits for its answer, and handing a frame's work over takes the driver 0.1 to 0.3 ms
+            const bool lane_first = Core::TestDelay::LaneFirst() && !rq_submits.empty() && std::ranges::none_of(rq_waits, [&](const vk::SemaphoreSubmitInfo& w) { return w.semaphore == timeline && w.value >= run.front().value; });
+            if (lane_first) {
+                std::scoped_lock queue_lock{VkbVulkan::Scheduler::submit_mutex};
+                send_compute();
+                c_lane_first.fetch_add(1, std::memory_order_relaxed);
+            }
             std::scoped_lock queue_lock{VkbVulkan::Scheduler::submit_mutex};
             for (const SubmitItem& item : run) {
                 if (item.last) {
                     Core::Flight::Add(Core::Flight::Kind::QueueSubmit, 0, item.value, 0);
                 }
             }
-            if (const vk::Result result = instance->GetGraphicsQueue().submit2(submits); result != vk::Result::eSuccess) {
+            if (const vk::Result result = sent == submits.size() ? vk::Result::eSuccess : instance->GetGraphicsQueue().submit2(vk::ArrayProxy<const vk::SubmitInfo2>{static_cast<u32>(submits.size() - sent), submits.data() + sent}); result != vk::Result::eSuccess) {
                 LOG_ERROR(Render_Vulkan, "vkb: frame stream submit (batched, {} submissions) failed: {}", run.size(), vk::to_string(result));
             }
             // C5b: the compute queue's work after the graphics submissions it waits for (each routed unit waits for its own value; joins release resources back)
-            if (!rq_submits.empty()) {
-                if (const vk::Result result = instance->GetCoordComputeQueue().submit2(rq_submits); result != vk::Result::eSuccess) {
-                    LOG_ERROR(Render_Vulkan, "COORD-1212-bazzite: compute queue submit ({} submissions) failed: {}; the compute route is off from here on", rq_submits.size(),
-                              vk::to_string(result));
-                    route_failed.store(true);
-                    lane_gate.Fault();
-                    Core::Vkb::Coord::NoteRouteFallback(Core::Vkb::Coord::RouteFallback::Failed);
-                    // C6 (D11): graphics may already wait for these compute values: unless the device is gone, let the compute queue drain and signal its timeline
-                    // from the host up to the last value handed out, so no graphics wait and no recycler (SafeCompleted) waits forever. The failed units' work is lost
-                    // (logged above); the route stays off.
-                    if (result != vk::Result::eErrorDeviceLost) {
-                        (void)instance->GetCoordComputeQueue().waitIdle();
-                        const vk::Device device = instance->GetDevice();
-                        if (device.getSemaphoreCounterValue(compute_timeline).value < owner_compute_next) {
-                            (void)device.signalSemaphore({.semaphore = compute_timeline, .value = owner_compute_next});
-                        }
-                    }
-                }
+            if (!lane_first && !rq_submits.empty()) {
+                send_compute();
             }
         }
         for (const SubmitItem& item : run) {
@@ -2615,6 +2796,7 @@ u64 SubmitLocked(bool partial) {
     // C3b: the submission owner sends it (in value order, batched). C4/C5: any coordination path needs it; a part (partial) always goes through it.
     const bool batched = worker && (Core::TestDelay::BatchSubmit() || Core::Vkb::Coord::NeedsOwner() || partial || t_rec->route ||
                                     LaneOn() || lane_unsent.load(std::memory_order_acquire) != 0 || // (the lane may be switched off between a unit of it and this one)
+                                    t_rec->aside || async_used.load(std::memory_order_acquire) || // (from the first unit of that queue on: its order is the owner's)
                                     route_active.load(std::memory_order_acquire)); // (C5b: joins are the owner's)
     if (!batched && route_active.load(std::memory_order_acquire)) [[unlikely]] {
         Core::Vkb::Coord::NoteRouteFallback(Core::Vkb::Coord::RouteFallback::DirectPathActive); // a direct submit while compute work is not joined (counted)
@@ -2667,7 +2849,7 @@ u64 SubmitLocked(bool partial) {
         }
         item.game_queue = t_rec->game_queue;
         if (lane_started && !partial) {
-            item.lane = t_rec->lane;
+            item.lane = t_rec->lane, item.aside = t_rec->aside;
             if (t_rec->lane_image) { // (not seen so far: no query pass uses one)
                 c_lane_images.fetch_add(1, std::memory_order_relaxed);
             } else if (t_rec->touches.open || cmd_count == 0) {
@@ -2830,10 +3012,17 @@ void WhenValue(std::function<void(u64)> then) {
         then(RecValue());
     }
 }
+thread_local u8 t_slack_next = 0;
+void SlackNext(u8 slack) {
+    t_slack_next = slack;
+}
 void NoPrerecordNext(bool reads_value) {
     t_no_prerecord_next = true, t_order_only_next = !reads_value;
 }
 
+u64 PictureDoneValue() {
+    return instance != nullptr ? instance->GetDevice().getSemaphoreCounterValue(timeline).value : 0;
+}
 u64 CompletedValue() {
     return instance != nullptr ? SafeCompleted() : 0;
 }
@@ -3040,11 +3229,32 @@ std::atomic<u64> c_ahead_splices{0}, c_ahead_no_runner{0}, c_ahead_query_open{0}
 Worker* open_worker = nullptr;    ///< the resolver's open submission (none: null)
 Worker lane_worker;               ///< exp-shadow-scene: records the query lane's submissions (its command pool is of the compute family)
 bool open_lane = false;           ///< (resolver) what is added now belongs to one
+Worker async_worker;              ///< records the game's async compute for its own queue
+bool open_aside = false;          ///< (resolver) the open submission is one of those
 u64 open_value = 0;
 u32 open_jobs = 0;
 bool open_query = false;
 u64 open_query_address = 0; ///< D4-10: the block of the open query
 bool resume_query = false;  ///< D4-10: a submission closed inside a query: the next one begins with its continuation
+/// (resolver) may this released job go to the async queue
+bool GoesAside(const Job& job) {
+    // beside the picture the work takes about 2.6 times as long, and one queue's wait for the other costs 0.1 to 0.2 ms: what is read soon stays in line (level 1: only the
+    // particles aside, 2: wetness too, 3: all of it; testdata/frame-loop/async_overlap.py)
+    if (job.queue < 3 || job.queue > 5 || open_lane || !AsyncOn() || (Core::TestDelay::AsyncLane() < 3 && (job.slack == 0 || job.slack > Core::TestDelay::AsyncLane()))) {
+        return false;
+    }
+    const auto no = [](u32 why) {
+        c_async_refused[why].fetch_add(1, std::memory_order_relaxed);
+        return false;
+    };
+    if (job.token || job.splice || job.mark != 0 || !job.locked) return no(0);
+    if (open_query || resume_query || job.query != 0) return no(1);
+    if (job.no_prerecord && !job.order_only) return no(2); // (somebody may wait for the submission by its number alone)
+    if (!job.transitions.empty()) return no(3);
+    if (job.work != Work::Dispatch && job.work != Work::CopyBuffer && job.work != Work::Fill && job.work != Work::CopyGds) return no(4);
+    if (Core::Vkb::Coord::Graph::On() || Recorders() < 2) return no(5);
+    return true;
+}
 std::vector<Item> batch; ///< items for open_worker not handed over yet
 // ---------------------------------------------------------------------------------------------------- COORD-1212-bazzite C5f / C5g: graph-driven, pass-aware recording
 // With graph mode (/coord?graph=1, taken at a submission boundary) a stream submission is a task of the frame graph. The graph dispatches it into the ready
@@ -4548,6 +4758,10 @@ void AddToSubmission(std::unique_ptr<Job> job) {
         }
         return;
     }
+    const bool aside = async_started && GoesAside(*job);
+    if (open_worker != nullptr && aside != open_aside) {
+        (void)CloseSubmission(); // (a submission is for one queue)
+    }
     if (open_task != nullptr && job->locked && !open_query && Core::Vkb::Coord::Graph::PassCut() != 0 && open_task_kind_jobs >= Core::Vkb::Coord::Graph::PassCut() &&
         job->PassKind() != open_task->kind) {
         (void)CloseSubmission(); // C5g: a stream task ends where the pass kind changes (a new task for the new kind)
@@ -4555,7 +4769,19 @@ void AddToSubmission(std::unique_ptr<Job> job) {
     }
     if (open_worker == nullptr) {
         open_value = next_value.fetch_add(1, std::memory_order_relaxed) + 1;
-        open_worker = open_lane ? &lane_worker : &workers[open_value % Recorders()];
+        open_aside = aside;
+        if (aside) {
+            static std::once_flag started;
+            std::call_once(started, [] {
+                async_worker.rec.aside = async_worker.rec.route = true;
+                async_worker.rec.pool_compute = true;
+                async_worker.rec.pool = instance->GetDevice().createCommandPool({.flags = vk::CommandPoolCreateFlagBits::eResetCommandBuffer, .queueFamilyIndex = route_family}).value;
+                async_used.store(true, std::memory_order_release);
+                std::thread{WorkerThread, MaxWorkers + 1}.detach();
+            });
+        }
+        c_async_jobs.fetch_add(aside, std::memory_order_relaxed);
+        open_worker = aside ? &async_worker : open_lane ? &lane_worker : &workers[open_value % Recorders()];
         if (!open_lane && Core::Vkb::Coord::Graph::On() && Recorders() > 1) { // C5f: a task of the frame graph, recorded by the pool
             open_worker = &graph_sentinel;
             open_task = new PoolTask;
@@ -4730,11 +4956,11 @@ void ResolveBody(std::unique_ptr<Job> job) {
     AddToSubmission(std::move(job));
 }
 void WorkerThread(u32 index) {
-    Common::SetCurrentThreadName(index == MaxWorkers ? "vkb:Queries" : index == 0 ? "vkb:Record1" : index == 1 ? "vkb:Record2" : index == 2 ? "vkb:Record3" : "vkb:Record4");
+    Common::SetCurrentThreadName(index == MaxWorkers + 1 ? "vkb:Async" : index == MaxWorkers ? "vkb:Queries" : index == 0 ? "vkb:Record1" : index == 1 ? "vkb:Record2" : index == 2 ? "vkb:Record3" : "vkb:Record4");
     on_recorder = true;
     u64 measured=0;
     const bool timing=Head::Timing();
-    Worker& w = index == MaxWorkers ? lane_worker : workers[index];
+    Worker& w = index == MaxWorkers + 1 ? async_worker : index == MaxWorkers ? lane_worker : workers[index];
     t_rec = &w.rec;
     std::vector<Item> mine;
     for (;;) {
@@ -4899,8 +5125,13 @@ void RecorderThread() {
         if (Job* j = QueuePop(); j != nullptr) {
             job.reset(j);
             queue_size.fetch_sub(1, std::memory_order_seq_cst);
-        } else if (queue_size.load(std::memory_order_seq_cst) != 0) {
-            std::this_thread::yield(); // a producer is between its exchange and its link
+        } else if (queue_size.load(std::memory_order_seq_cst) != 0) { // a producer is between its count and its link: a few instructions, unless it lost its core there
+            static thread_local u32 looks = 0;
+            if ((++looks & 63) != 0) {
+                _mm_pause();
+            } else {
+                std::this_thread::yield();
+            }
             continue;
         } else {
             if (Recorders() > 1) {
@@ -5335,6 +5566,7 @@ void EnqueueImpl(std::unique_ptr<Job> job) {
     }
     c_jobs.fetch_add(1, std::memory_order_relaxed);
     TagQueue(*job); // issue 74 (before a splice takes it: its queue was taken where it was made)
+    job->slack = std::exchange(t_slack_next, u8{0});
     if (t_no_prerecord_next) [[unlikely]] { // C3
         job->no_prerecord = true, job->order_only = t_order_only_next;
         t_no_prerecord_next = t_order_only_next = false;
@@ -5389,8 +5621,9 @@ void EnqueueImpl(std::unique_ptr<Job> job) {
             std::this_thread::yield();
         }
     }
-    QueuePush(job.release());
+    // counted before it is linked: the resolver can take it the moment it is linked, and an empty count below zero looked like a full queue and like a producer at work
     const u64 size = queue_size.fetch_add(1, std::memory_order_seq_cst) + 1;
+    QueuePush(job.release());
     if (size > c_jobs_most.load(std::memory_order_relaxed)) {
         c_jobs_most.store(size, std::memory_order_relaxed);
     }
@@ -5749,6 +5982,9 @@ void WaitInTurn() {
 }
 
 void Wait(u64 value) {
+    WaitFor(value, false);
+}
+void WaitFor(u64 value, bool picture_only) {
     if (value >= TicketBase) [[unlikely]] { // C3: a ticket: its value once released (a wait before the release is not expected: counted, bounded)
         const auto t0 = std::chrono::steady_clock::now();
         u64 real = ResolveTicket(value);
@@ -5779,6 +6015,16 @@ void Wait(u64 value) {
             const vk::SemaphoreWaitInfo wait{.semaphoreCount = 1, .pSemaphores = &compute_timeline, .pValues = &cv};
             if (device.waitSemaphores(wait, 100'000'000ull) == vk::Result::eErrorDeviceLost) {
                 LOG_ERROR(Render_Vulkan, "vkb: device lost while waiting for the coordination compute queue");
+                route_failed.store(true);
+                return;
+            }
+        }
+    }
+    if (const u64 ticket = picture_only ? 0 : AsyncNeededFor(value); ticket != 0) { // (and the async compute in front of it)
+        while (AsyncDone() < ticket) {
+            const vk::SemaphoreWaitInfo wait{.semaphoreCount = 1, .pSemaphores = &async_timeline, .pValues = &ticket};
+            if (device.waitSemaphores(wait, 100'000'000ull) == vk::Result::eErrorDeviceLost) {
+                LOG_ERROR(Render_Vulkan, "vkb: device lost while waiting for the async compute queue");
                 route_failed.store(true);
                 return;
             }
@@ -6839,7 +7085,9 @@ nlohmann::json LaneReport() { // exp-shadow-scene: the query lane
             clashes["last"].push_back({c.unit, c.waits_for, c.done, kinds[static_cast<size_t>(c.at.kind)], c.at.lane.place, c.at.frame.begin, c.at.frame.end, c.at.lane.begin, c.at.lane.end});
         }
     }
-    return {{"dedicated", dedicated_lane}, {"clashes", clashes}, {"frame_seals",lane_seals.load()}, {"queue_made", lane_started}, {"gate", states[static_cast<size_t>(lane_gate.Now())]}, {"asked_for", Core::TestDelay::QueryLane()}, {"takes_the_games_queries", LaneMayTake(LaneQueue)},
+    return {{"async", {{"queue", async_started}, {"on", AsyncOn()}, {"units", c_async_units.load()}, {"waited_for_the_picture", c_async_waits.load()}, {"free", c_async_free.load()}, {"the_picture_waited", c_async_joins.load()},
+                       {"undescribed", c_async_unknown.load()}, {"refused_kind_query_number_layout_work_graph", {c_async_refused[0].load(), c_async_refused[1].load(), c_async_refused[2].load(), c_async_refused[3].load(), c_async_refused[4].load(), c_async_refused[5].load()}},
+                       {"places", lane_watch.Places()}, {"full", lane_watch.Full()}}}, {"dedicated", dedicated_lane}, {"sent_first", c_lane_first.load()}, {"clashes", clashes}, {"frame_seals",lane_seals.load()}, {"queue_made", lane_started}, {"gate", states[static_cast<size_t>(lane_gate.Now())]}, {"asked_for", Core::TestDelay::QueryLane()}, {"takes_the_games_queries", LaneMayTake(LaneQueue)},
             {"units", c_lane_units.load()}, {"units_of_the_game", c_lane_game_units.load()},
             {"waited_for", {{"nothing_running", c_lane_waits[0].load()}, {"a_conflict", c_lane_waits[1].load()}, {"work_not_described", c_lane_waits[2].load()}, {"an_upload_batch", c_lane_behind_upload.load()}}},
             {"frame_waited_for_it", c_lane_joins.load()}, {"frame_found_it_done", c_lane_joins_free.load()}, {"with_an_image", c_lane_images.load()},

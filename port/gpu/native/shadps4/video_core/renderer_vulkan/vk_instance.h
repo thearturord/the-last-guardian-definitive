@@ -91,6 +91,10 @@ public:
     vk::Queue GetCoordComputeQueue() const {
         return coord_compute_queue;
     }
+    /// The game's async compute beside the picture (TLG_ASYNC_LANE=1 at start): one more queue of the coordination queue's family; null: there is none
+    [[nodiscard]] vk::Queue GetAsyncLaneQueue() const {
+        return async_lane_queue;
+    }
     [[nodiscard]] u32 GetCoordComputeFamily() const {
         return coord_compute_family;
     }
@@ -600,6 +604,8 @@ private:
     vk::Queue async_queue;     ///< second queue of the graphics family (TLG_ASC_QUEUE=1), null otherwise
     bool has_async_queue{};
     vk::Queue coord_compute_queue; ///< C5b
+    vk::Queue async_lane_queue;
+    bool has_async_lane{};
     u32 coord_compute_family{~0u};
     u32 coord_compute_index{0};
     bool has_coord_compute{};
