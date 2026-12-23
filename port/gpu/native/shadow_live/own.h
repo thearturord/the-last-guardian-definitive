@@ -39,6 +39,9 @@ inline constexpr u32 MostLights = 2;
 void SetLights(u32 n);
 [[nodiscard]] u32 Lights(); ///< how many of the scene's light views are ours to take (0: not live)
 void SetParts(u32 bits);
+/// /test_delay?lamp_tiles=, TLG_LAMP_TILES (off): 1 the still layer is brought back only into the tiles the frame before drew over (gpu.h: TileMarks), 2 every texel is compared with the layer
+/// afterwards (slow), 4 a tile in five is left out on purpose (the comparison must see it)
+void SetTiles(u32 bits);
 /// Tests only (TLG_SHADOW_FAULT): every 16th time 1 a plan is refused, 2 the pass's values count as others, 4 a buffer is gone; 8 every 64th view cannot be drawn at all; with 16 added, each every 3rd time
 void SetFaults(u32 bits);
 /// The scene thread, scene lock held, before the game prepares light view `view` (its record `frame_view` is set up): true: ours takes the view, and only

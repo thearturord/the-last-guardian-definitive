@@ -1289,9 +1289,10 @@ void Roster(u64 p, u32 base, u64 array_lock, u32 shape_at, u32 back_at, u64 grou
 /// The engine's parallel walk over an array (`array`, count `n`): up to 0x13 entries the caller walks them all; above, four pool jobs
 /// (`job`, payload vtable `vtable`; payload + 0x10 the holder of the manager, + 0x18 the array, + 0x20 / + 0x24 the range, + 0x28 the
 /// done counter) take a fifth each and the caller walks the rest, then waits for the four.
+std::atomic<u32> spread_alone{[] { const char* e = std::getenv("TLG_SPREAD"); return e != nullptr ? static_cast<u32>(std::strtoul(e, nullptr, 10)) : 0u; }()}; ///< /test_delay?spread=N: up to N entries the caller walks them all (off: the game's 19)
 template <class Walk>
 void Spread(u64 job, u64 vtable, u64 holder, u64 array, u32 n, Walk walk) {
-    if (n <= 0x13) {
+    if (n <= std::max(0x13u, spread_alone.load(std::memory_order_relaxed))) {
         walk(0u, n);
         return;
     }
@@ -1415,6 +1416,10 @@ u64 PS4_SYSV_ABI PhysicsBeginHook(u64 p, u64, u64, u64, u64, u64, u64, u64) {
     return Own("begin", begin_runs, [p] { PhysicsBegin(p); }, GuestTcb());
 }
 } // namespace
+
+void SetSpread(u32 n) {
+    spread_alone.store(n);
+}
 
 u64 FindHandler(const char* name) {
     const std::string n = name;

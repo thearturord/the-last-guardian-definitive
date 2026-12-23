@@ -623,6 +623,13 @@
       "expect": "554889e541574156"
     },
     {
+      "name": "GraphChain",
+      "ghidra": "0x1e4a385",
+      "mode": "mid",
+      "handler": "frame_graph_chain",
+      "expect": "49837f5800"
+    },
+    {
       "name": "GraphSweep",
       "ghidra": "0x1e4b170",
       "mode": "call",

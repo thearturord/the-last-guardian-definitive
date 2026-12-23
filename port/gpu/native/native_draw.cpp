@@ -13556,6 +13556,9 @@ u64 PS4_SYSV_ABI SchedulerEnqueue(Core::GuestHooks::MidContext* c) {
     if (SchedulerWake::scheduler.load(std::memory_order_relaxed) != c->rdi && IsHeapPointer(c->rdi)) {
         SchedulerWake::scheduler.store(c->rdi, std::memory_order_relaxed);
     }
+    if (NativeFrame::KeepJob(c->rsi) || NativeFrame::PostJob(c->rdi, c->rsi)) {
+        return ImageBase() + (0x01e4a891 - 0x1000000); // (a lone `ret`: the job is posted nowhere)
+    }
     return K2Enqueue(c);
 }
 

@@ -145,6 +145,7 @@ std::array<std::atomic<u64>, MaxTaskIds> task_runs{};
 std::mutex task_names_mutex;
 std::array<std::string, MaxTaskIds> task_names; ///< every registered span (names given or not)
 std::string tasks_asked = [] { const char* e = std::getenv("TLG_TEST_DELAY_TASK"); return e != nullptr ? std::string{e} : std::string{}; }();
+std::string tasks_slow; ///< /test_delay?slow_task=
 std::string tasks_skipped; ///< /test_delay?skip_task= (kill test), under the same mutex
 
 std::atomic<u64> c_render{0}, c_resolver{0}, c_record{0}, c_gpu{0}, c_present{0}, c_gpu_skipped{0};
@@ -592,6 +593,8 @@ nlohmann::json ReportJson() {
     j["task_list"] = tasks_asked;
     j["skip_task"] = tasks_skipped;
     j["skip_task_runs"] = GuestHooks::SkippedTasks();
+    j["slow_task"] = tasks_slow;
+    j["slow_task_runs"] = GuestHooks::SlowTaskRuns();
     j["spans_registered"] = spans;
     j["no_capture"] = no_capture.load();
     j["c8"] = Core::C8::Live();
@@ -814,6 +817,9 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     if (const auto it = p.find("shadow_lights"); it != p.end()) { // how many of the scene's light views are ours to take (1, 2)
         Core::ShadowOwn::SetLights(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)));
     }
+    if (const auto it = p.find("lamp_tiles"); it != p.end()) {
+        Core::ShadowOwn::SetTiles(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)));
+    }
     if (const auto it = p.find("shadow_parts"); it != p.end()) { // 1 the game leaves the view's preparation out, 2 hidden sections are left out
         Core::ShadowOwn::SetParts(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)));
     }
@@ -952,6 +958,18 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     }
     if (const auto it = p.find("job_told"); it != p.end()) {
         NativeFrame::SetJobTold(it->second == "1");
+    }
+    if (const auto it = p.find("graph_chain"); it != p.end()) {
+        NativeFrame::SetGraphChain(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)));
+    }
+    if (const auto it = p.find("job_gate"); it != p.end()) {
+        NativeFrame::SetJobGate(it->second == "1");
+    }
+    if (const auto it = p.find("spread"); it != p.end()) {
+        NativePhysics::SetSpread(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)));
+    }
+    if (const auto it = p.find("job_workers"); it != p.end()) {
+        NativeFrame::SetJobWorkers(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)));
     }
     if (const auto it = p.find("job_pick"); it != p.end()) {
         NativeFrame::SetJobPick(it->second == "1");
@@ -1096,6 +1114,11 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     set("record", d_record);
     set("gpu", d_gpu);
     set("present", d_present);
+    if (const auto it = p.find("slow_task"); it != p.end()) {
+        const auto hz = p.find("slow_hz");
+        std::scoped_lock lock{task_names_mutex};
+        tasks_slow = GuestHooks::SlowTasks(it->second, hz != p.end() ? static_cast<u32>(std::strtoul(hz->second.c_str(), nullptr, 10)) : 0);
+    }
     if (const auto it = p.find("skip_task"); it != p.end()) {
         std::scoped_lock lock{task_names_mutex};
         tasks_skipped = GuestHooks::SkipTasks(it->second);

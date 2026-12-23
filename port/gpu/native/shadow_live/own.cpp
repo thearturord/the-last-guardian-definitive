@@ -224,6 +224,13 @@ struct OwnState {
     std::map<u64, GroupLook> group_looks; ///< check mode: do the groups' instance records change from view to view? (could they rest in the layer)
 
     Layer layer; ///< (its own lock)
+    TileMarks marks;
+    struct { bool holds{}; u64 serial{}; SlotImage slot; u32 turn{}; } tile; ///< (the resolver) the slot is the layer but for the tiles marked in buffer `turn`, as view `serial` left it
+    struct Extent { std::array<u64, 4> stamps{}; std::array<float, 4> lo{}, hi{}; bool known{}; };
+    std::map<std::array<u64, 6>, Extent> extents; ///< (planner) of the instance groups' meshes, by where their vertices and weights are; made again once those were written
+    std::atomic<u64> groups_by_box{0}, groups_by_pixel{0};
+    std::vector<std::pair<SlotImage, vk::ImageView>> compared_slots;         ///< (the recording thread, comparing only)
+    std::atomic<u64> tiles_restored{0}, tiles_whole{0}, tiles_compared{0};
     PassTimer timer;
     std::once_flag timer_made;
     std::mutex polling;
@@ -265,6 +272,7 @@ std::optional<u32> PlaceOf(u64 scene, u64 view) {
 }
 std::atomic<bool> g_live{true};
 std::atomic<u32> g_parts{[] { const char* e = std::getenv("TLG_SHADOW_PARTS"); return e != nullptr ? static_cast<u32>(std::strtoul(e, nullptr, 10)) : PartPreparation | PartHidden; }()};
+std::atomic<u32> g_tiles{[] { const char* e = std::getenv("TLG_LAMP_TILES"); return e != nullptr ? static_cast<u32>(std::strtoul(e, nullptr, 10)) : 0u; }()};
 std::atomic<u32> g_faults{[] { const char* e = std::getenv("TLG_SHADOW_FAULT"); return e != nullptr ? static_cast<u32>(std::strtoul(e, nullptr, 10)) : 0u; }()};
 bool Fault(u32 bit) {
     static std::array<std::atomic<u32>, 4> n{};
@@ -291,6 +299,7 @@ const char* MakeDevice(OwnState& s, vk::Format format) {
     const VkbVulkan::Instance& device = Core::Vkb::Device::Instance();
     if (const char* why = s.gpu_objects.Make({device.GetDevice(), device.GetAllocator(), device.IsDepthClipEnableSupported(), 0, format})) return why;
     s.probes.Make(device.GetDevice(), device.GetAllocator());
+    if (g_tiles.load(std::memory_order_relaxed) != 0 && Gpu::Size() <= TileMarks::Texels * TileMarks::Row) (void)s.marks.Make(device.GetDevice(), device.GetAllocator(), s.gpu_objects.SetLayout(), s.gpu_objects.Layout(), format); // (else the layer is copied whole)
     return nullptr;
 }
 
@@ -310,6 +319,9 @@ struct OwnJob final : Core::Vkb::CoordTrace::DrawConsumer {
     u64 alignment{1}, serial{}, label{};
     bool prepared{}, control{};
     bool keeps{}; ///< nothing to draw: the slot holds the map of a moment ago
+    bool alone{}; ///< nobody else draws into the slot in this frame (no comparison with the game's own pass)
+    bool marking{}, restoring{}; ///< (TileMarks) this pass says which tiles it reaches; only the tiles marked before are brought back
+    u32 turn{};
     LayerBook::Use use{LayerBook::Use::Draw};
     Layer::Fill fill;
     PassTimer::Ticket time;
@@ -324,6 +336,8 @@ struct OwnJob final : Core::Vkb::CoordTrace::DrawConsumer {
         prepared = true;
         if (keeps) {
             resolved = true;
+            if (s.tile.serial + 1 == serial) s.tile.serial = serial; // (the slot stays as it is)
+            else s.tile.holds = false;
             if (Core::Vkb::CoordTrace::Inputs::Watching(coord_id)) {
                 Core::Vkb::CoordTrace::Inputs inputs{coord_id};
                 inputs.Finish(1, true);
@@ -339,6 +353,15 @@ struct OwnJob final : Core::Vkb::CoordTrace::DrawConsumer {
                 found.missing += more.missing, found.in_place += more.in_place;
                 if (more.missing != 0) s.layer.Forget(); // (what it holds is not the layer)
             }
+        }
+        { // the slot is still ours from the view before: then only what was drawn over the layer has to go
+            const u32 on = g_tiles.load(std::memory_order_relaxed);
+            const bool same = s.tile.holds && s.tile.serial + 1 == serial && s.tile.slot.image == slot_place.image && s.tile.slot.mip == slot_place.mip && s.tile.slot.layer == slot_place.layer;
+            marking = (on & 1) != 0 && alone && !control && plan->layer != 0 && use != LayerBook::Use::Draw && !plan->rest.marking.empty() && s.marks.Made() && s.layer.image.View();
+            restoring = marking && same && use == LayerBook::Use::Copy;
+            turn = s.tile.turn + 1;
+            s.tile = {marking, serial, slot_place, turn};
+            if (use == LayerBook::Use::Copy && plan->layer != 0) (restoring ? s.tiles_restored : s.tiles_whole).fetch_add(1, std::memory_order_relaxed);
         }
         s.lost_buffers.fetch_add(found.missing, std::memory_order_relaxed), s.host_buffers.fetch_add(found.in_place, std::memory_order_relaxed);
         resolved = !found.missing && !plan->layer && !control;
@@ -362,6 +385,21 @@ struct OwnJob final : Core::Vkb::CoordTrace::DrawConsumer {
         }
         s.prepare.Add(Since(t));
     }
+    /// (measuring) every texel of the slot, before anything is drawn over it, against the layer
+    void CompareWithLayer(vk::CommandBuffer cmd) {
+        auto& known = s.compared_slots;
+        auto it = std::find_if(known.begin(), known.end(), [&](const auto& x) { return x.first.image == slot_place.image && x.first.mip == slot_place.mip && x.first.layer == slot_place.layer; });
+        if (it == known.end()) {
+            const auto [r, view] = Core::Vkb::Device::Instance().GetDevice().createImageView({.image = slot_place.image, .viewType = vk::ImageViewType::e2D, .format = s.format,
+                                                                                              .subresourceRange = {vk::ImageAspectFlagBits::eDepth, slot_place.mip, 1, slot_place.layer, 1}});
+            if (r != vk::Result::eSuccess) return;
+            it = known.insert(known.end(), {slot_place, view});
+        }
+        const BufferBinding found = s.marks.Found();
+        (void)VStream::Hazard(cmd, {VStream::ImageUse(slot.image, false), VStream::ImageUse(s.layer.image.Image(), false), VStream::BufferUse(found.buffer, found.offset, found.bytes, true)}, VStream::Agent::Graphics);
+        s.marks.Compare(cmd, layout, it->second, s.layer.image.View(), sampler);
+        s.tiles_compared.fetch_add(1, std::memory_order_relaxed);
+    }
     void Run(vk::CommandBuffer cmd) override {
         if (!prepared) Prepare();
         if (keeps) {
@@ -370,8 +408,10 @@ struct OwnJob final : Core::Vkb::CoordTrace::DrawConsumer {
         }
         const auto t = Clock::now();
         Core::Vkb::CoordTrace::Ev(Core::Vkb::CoordTrace::Native, Core::Vkb::CoordTrace::Current(), 1);
-        const auto depends = [&](std::initializer_list<std::pair<const DrawSet*, const Bound*>> sets) {
+        const auto tiles_use = [&](u32 which, bool write) { const BufferBinding b = s.marks.Of(which); return VStream::BufferUse(b.buffer, b.offset, b.bytes, write); };
+        const auto depends = [&](std::initializer_list<std::pair<const DrawSet*, const Bound*>> sets, bool marks) {
             std::vector<VStream::Use> uses{VStream::ImageUse(slot.image, true)};
+            if (marks) uses.push_back(tiles_use(turn, true));
             for (const auto& [set, b] : sets) {
                 for (const BufferBinding& x : b->buffers) if (x.buffer) uses.push_back(VStream::BufferUse(x.buffer, x.offset, x.bytes, false));
                 for (const ImageBinding& x : b->textures) if (x.image) uses.push_back(VStream::ImageUse(x.image, false));
@@ -381,9 +421,28 @@ struct OwnJob final : Core::Vkb::CoordTrace::DrawConsumer {
         const auto moves = [&](bool from_slot) {
             (void)VStream::Hazard(cmd, {VStream::ImageUse(slot.image, !from_slot), VStream::ImageUse(s.layer.image.Image(), from_slot)}, VStream::Agent::Transfer);
         };
-        const auto draw = [&](const DrawSet& set, const Bound& b) {
-            depends({{&set, &b}});
+        const auto draw = [&](const DrawSet& set, const Bound& b, bool marks = false) {
+            depends({{&set, &b}}, marks);
             auto names = BindingsOf(set, b, plan->atlas, slot, sampler, layout, alignment, s.probes.pool);
+            if (marks) {
+                std::vector<GroupReach> reach;
+                reach.reserve(set.groups.size());
+                for (const DrawSet::Group& g : set.groups) {
+                    GroupReach r = g.reach;
+                    const auto records = names.buffer(g.records), list = g.list.valid() ? names.buffer(g.list) : std::nullopt, args = g.args.valid() ? names.buffer(g.args) : std::nullopt;
+                    if (!records || (g.list.valid() && !list) || (g.args.valid() && !args)) continue; // (its draw is left out as well)
+                    r.records = *records;
+                    if (list) r.list = *list;
+                    if (args) r.args = {args->buffer, args->offset + g.args_offset, args->bytes};
+                    reach.push_back(r);
+                }
+                s.marks.Reach(cmd, layout, turn, reach, alignment);
+                s.marks.Bind(cmd, layout, turn);
+                names.pipeline = [&set](const PipelineKey& k) {
+                    const auto it = std::find_if(set.marking.begin(), set.marking.end(), [&](const auto& p) { return p.first == k; });
+                    return it != set.marking.end() ? it->second : vk::Pipeline{};
+                };
+            }
             if (set.visible.Draws() != 0) names.visible = &set.visible;
             if (VStream::Costing() > 1) names.behind_draw = &s == &S(0) ? &Behind<0> : &Behind<1>;
             s.draws_left_out.fetch_add(Encode(cmd, set.commands, names), std::memory_order_relaxed);
@@ -391,9 +450,17 @@ struct OwnJob final : Core::Vkb::CoordTrace::DrawConsumer {
         VStream::BreakPass(cmd);
         VStream::CostStamp(cmd, Costs::Native, Part(Costs::PartBefore));
         s.timer.Start(cmd, time);
+        if (marking) (void)VStream::Hazard(cmd, {tiles_use(turn, true)}, VStream::Agent::Transfer), s.marks.Clear(cmd, turn);
         if (plan->layer != 0) {
             if (use == LayerBook::Use::Copy) {
-                moves(false), s.layer.image.Give(cmd, slot_place);
+                const u32 on = g_tiles.load(std::memory_order_relaxed);
+                if (restoring) {
+                    (void)VStream::Hazard(cmd, {VStream::ImageUse(slot.image, true), VStream::ImageUse(s.layer.image.Image(), false), tiles_use(turn - 1, false)}, VStream::Agent::Graphics);
+                    s.marks.Restore(cmd, layout, slot, s.layer.image.View(), sampler, turn - 1, (on & 4) != 0);
+                } else {
+                    moves(false), s.layer.image.Give(cmd, slot_place);
+                }
+                if ((on & 2) != 0 && marking) CompareWithLayer(cmd);
             } else {
                 draw(*plan->still, still);
                 if (use == LayerBook::Use::Make) moves(true), s.layer.image.Take(cmd, slot_place), Layer::Watch(std::move(fill));
@@ -402,7 +469,7 @@ struct OwnJob final : Core::Vkb::CoordTrace::DrawConsumer {
             VStream::CostStamp(cmd, Costs::Native, Part(use == LayerBook::Use::Copy ? Costs::ShadowCopy : Costs::ShadowStill));
         }
         if (plan->measure != 0) cmd.resetQueryPool(s.probes.pool, 0, plan->probes);
-        draw(plan->rest, rest);
+        draw(plan->rest, rest, marking);
         if (plan->measure != 0) s.probes.Answer(cmd, plan->probes, plan->measure);
         VStream::CostStamp(cmd, Costs::Native, Part(Costs::ShadowDraws));
         const u32 marks = plan->layer != 0 ? 3 : 2;
@@ -584,8 +651,38 @@ void NoteCheck(OwnState& s, const Input& in, const PassIn& pass, const Planned& 
     if (s.checks.size() > 96) s.checks.erase(s.checks.begin());
 }
 
+/// The box of an instance group's mesh (every vertex of its buffer: whichever the draw's arguments pick) and the range of its blend weights. Null: not known, or it cannot be told when it changes
+const OwnState::Extent* ExtentOf(OwnState& s, const Packet& p, const shadow::live::Scene& scene) {
+    const auto at = [&](const Key& k) { const auto b = k.valid() ? scene.buffers.find(k) : scene.buffers.end(); return b != scene.buffers.end() ? b->second : BufferFact{}; };
+    const BufferFact vertices = at(p.vertex_buffer), weights = at(p.blend_weights);
+    const bool blend = p.variant == DepthVariant::GroupBlendCutout;
+    constexpr u64 Most = 4u << 20;
+    if (vertices.address == 0 || vertices.bytes > Most || weights.bytes > Most || p.position != PositionFormat::Float3 || p.vertex_stride < 12 || (blend && weights.address == 0)) return nullptr;
+    const std::array<Core::Vkb::ContentAsk, 2> asks{{{.address = vertices.address, .size = vertices.bytes}, {.address = weights.address, .size = weights.bytes}}};
+    std::array<Core::Vkb::ContentFacts, 2> now{};
+    const std::size_t n = blend ? 2 : 1;
+    Core::Vkb::PeekContents(std::span{asks}.first(n), std::span{now}.first(n));
+    for (std::size_t i = 0; i < n; ++i) if (!now[i].there || !now[i].watchable) return nullptr;
+    if (s.extents.size() > 512) s.extents.clear();
+    OwnState::Extent& e = s.extents[{vertices.address, vertices.bytes, p.vertex_stride, p.position_offset, blend ? weights.address : 0, blend ? weights.bytes : 0}];
+    const std::array<u64, 4> stamps{now[0].id, now[0].stamp + 1, now[1].id, now[1].stamp + 1};
+    if (e.stamps == stamps) return e.known ? &e : nullptr;
+    e = {.stamps = stamps, .lo = {1e30f, 1e30f, 1e30f, 0.f}, .hi = {-1e30f, -1e30f, -1e30f, 1.f}};
+    e.known = Guarded([&] {
+        for (u64 v = 0; (v + 1) * p.vertex_stride <= vertices.bytes; ++v) {
+            const auto xyz = NativeGuest::R<std::array<float, 3>>(vertices.address + v * p.vertex_stride + p.position_offset);
+            for (std::size_t i = 0; i < 3; ++i) e.lo[i] = std::min(e.lo[i], xyz[i]), e.hi[i] = std::max(e.hi[i], xyz[i]);
+        }
+        for (u64 v = 0; blend && (v + 1) * 16 <= weights.bytes; ++v) {
+            const float k = NativeGuest::R<float>(weights.address + v * 16);
+            e.lo[3] = std::min(e.lo[3], k), e.hi[3] = std::max(e.hi[3], k);
+        }
+    });
+    for (std::size_t i = 0; i < 4; ++i) e.known = e.known && std::isfinite(e.lo[i]) && std::isfinite(e.hi[i]) && e.lo[i] <= e.hi[i] && std::fabs(e.lo[i]) < 1e6f && std::fabs(e.hi[i]) < 1e6f;
+    return e.known ? &e : nullptr;
+}
 /// A described pass -> finished commands and the names they use, all of them there now. Empty: done
-std::string MakeSet(OwnState& s, Pass&& pass, const shadow::live::Scene& scene, DrawSet& out) {
+std::string MakeSet(OwnState& s, Pass&& pass, const shadow::live::Scene& scene, DrawSet& out, bool marks = false) {
     if (pass.packets.empty() && !pass.keep) return "an empty pass";
     if ((Core::TestDelay::TriangleRuns() & 2) != 0) { // (only the light's triangles: render_core/triangle_runs.h; in the order of the packets, which the unit keeps)
         const auto cut = Clock::now();
@@ -634,6 +731,7 @@ std::string MakeSet(OwnState& s, Pass&& pass, const shadow::live::Scene& scene, 
     }
     for (const auto& b : out.buffers) out.places.Put(b.key, static_cast<std::size_t>(&b - out.buffers.data()));
     for (const auto& x : out.textures) out.places.Put(x.key, out.buffers.size() + static_cast<std::size_t>(&x - out.textures.data())); // (what is gone when the job comes to it: its draws are left out)
+    std::vector<PipelineKey> by_pixel; // (tile marks) some draw with this pipeline has to say itself where it draws
     for (const Packet& p : schedule->pass.packets) {
         if (p.packed_matrices.valid() && Core::Vkb::CoordTrace::Boundaries())
             for (auto& b:out.buffers) if (b.key==p.packed_matrices)
@@ -647,11 +745,31 @@ std::string MakeSet(OwnState& s, Pass&& pass, const shadow::live::Scene& scene, 
             if (!made) return "a pipeline is not made";
             out.pipelines.emplace_back(key, made);
         }
+        if (marks && p.probe == 0) {
+            const OwnState::Extent* e = p.source != DrawSource::Single ? ExtentOf(s, p, scene) : nullptr;
+            if (e != nullptr) {
+                DrawSet::Group g{.records = p.records, .list = p.list, .args = p.source == DrawSource::ProducerList ? p.args : Key{}, .args_offset = p.args_offset};
+                for (std::size_t i = 0; i < 3; ++i) g.reach.centre[i] = (e->lo[i] + e->hi[i]) * .5f, g.reach.extent[i] = (e->hi[i] - e->lo[i]) * .5f * 1.0001f;
+                g.reach.centre[3] = e->lo[3], g.reach.extent[3] = e->hi[3];
+                g.reach.clip_from_world = p.clip_from_object, g.reach.most = p.instances, g.reach.blend = p.variant == DepthVariant::GroupBlendCutout;
+                out.groups.push_back(g);
+            } else if (std::none_of(by_pixel.begin(), by_pixel.end(), [&](const auto& k) { return k == key; })) {
+                by_pixel.push_back(key);
+            }
+            if (p.source != DrawSource::Single) (e != nullptr ? s.groups_by_box : s.groups_by_pixel).fetch_add(1, std::memory_order_relaxed);
+        }
         if (p.probe == 0 && p.variant == DepthVariant::GroupBlendCutout) {
             if (p.source == DrawSource::ProducerList) ++out.plant_lists;
             else ++out.plant_direct;
         }
         if (p.probe == 0) ++out.draws, out.triangles += p.index_count / 3 * (p.source == DrawSource::AllInstances ? p.instances : 1);
+    }
+    for (const auto& [key, made] : out.pipelines) {
+        if (!marks) break;
+        vk::Pipeline marking = made;
+        if (std::any_of(by_pixel.begin(), by_pixel.end(), [&](const auto& k) { return k == key; })) s.gpu_objects.MakePipeline(key, true), marking = s.gpu_objects.Find(key, true);
+        if (marking) out.marking.emplace_back(key, marking);
+        else marks = false, out.marking.clear(); // (then the layer is copied whole)
     }
     return {};
 }
@@ -980,7 +1098,7 @@ std::string PlanView(OwnState& s, Input& in, const PassValues& with, Planned& ou
     const auto compile = Clock::now();
     out.atlas = scene.atlas;
     if ((Core::TestDelay::RestBits() & 24) != 0 && in.viewer) LeaveUnseen(s, in, scene, drawing, (Core::TestDelay::RestBits() & 8) != 0);
-    if (std::string why = MakeSet(s, std::move(drawing), scene, out.rest); !why.empty()) return why;
+    if (std::string why = MakeSet(s, std::move(drawing), scene, out.rest, g_tiles.load(std::memory_order_relaxed) != 0 && s.marks.Made()); !why.empty()) return why;
     for (const auto& [id, g] : v.groups) out.groups.emplace_back(id, g);
     s.plan_compile.Add(Since(compile)), s.plan.Add(Since(t));
     if (measuring.number != 0) out.measure = s.probes.open = std::exchange(measuring.number, 0), out.probes = s.probes.count = probes;
@@ -1035,7 +1153,7 @@ std::string Submit(OwnState& s, const Input& in, const PassIn& pass, const PassV
         if (plan->measure != 0) s.probes.not_drawn.store(plan->measure, std::memory_order_release);
         const Core::Vkb::QueueScope queue{Core::Vkb::GraphicsQueue};
         auto job = std::make_unique<OwnJob>(s); // (the frame still has its two spotlight passes: the early hand-over counts them, render_core/frame_seal.h)
-        job->keeps = true, job->slot = {target.image, target.view, vk::ImageLayout::eGeneral};
+        job->keeps = true, job->serial = in.serial, job->slot = {target.image, target.view, vk::ImageLayout::eGeneral};
         job->work = VStream::Work::Draw, job->weight = 1, job->native = 1, job->plan = std::move(plan);
         VStream::Enqueue(std::move(job));
         return {};
@@ -1054,7 +1172,7 @@ std::string Submit(OwnState& s, const Input& in, const PassIn& pass, const PassV
     const VkbVulkan::Instance& device = Core::Vkb::Device::Instance();
     MakeTimer(s);
     job->slot = {target.image, target.view, vk::ImageLayout::eGeneral}, job->slot_place = {slot.image, slot.range.baseMipLevel, slot.range.baseArrayLayer};
-    job->layout = s.gpu_objects.Layout(), job->sampler = vk::Sampler{now.sampler}, job->alignment = device.StorageMinAlignment(), job->serial = in.serial, job->label = in.label, job->control = pass.leave_one_out;
+    job->layout = s.gpu_objects.Layout(), job->sampler = vk::Sampler{now.sampler}, job->alignment = device.StorageMinAlignment(), job->serial = in.serial, job->label = in.label, job->control = pass.leave_one_out, job->alone = pass.check == ~u64{0} && pass.packed_probe == nullptr;
     // (the control: the largest section. The second light's largest one stands behind others and its absence shows nowhere: there the four largest, of which the second and
     // the fourth are seen by some 290,000 and 390,000 texels in the cave - tests/scene_replay --light 2 --pieces, dataset two1)
     for (u32 n = pass.leave_one_out ? (&s == &S(0) ? 1 : 4) : 0; n != 0; --n) {
@@ -1227,6 +1345,9 @@ u32 Lights() {
 }
 void SetParts(u32 bits) {
     g_parts.store(bits, std::memory_order_relaxed);
+}
+void SetTiles(u32 bits) {
+    g_tiles.store(bits, std::memory_order_relaxed);
 }
 void SetFaults(u32 bits) {
     g_faults.store(bits, std::memory_order_relaxed);
@@ -1630,7 +1751,7 @@ json ReportOf(OwnState& s) {
             {"shadow_extent", Gpu::Size()}, {"plant_lists", s.plant_lists.load()}, {"plant_direct", s.plant_direct.load()},
             {"views_left_to_the_game", refused}, {"serial_calls", s.serial_calls.load()}, {"serial_unobserved", s.serial_unobserved.load()}, {"draws_per_view", per_view(s.draws)}, {"second_selection", s.second_selection.load()}, {"late_materials", s.late_materials.load()}, {"lists_made", s.rebuilt.load()},
             {"lost_buffers", s.lost_buffers.load()}, {"views_without_a_texture", s.lost_textures.load()}, {"host_buffers_per_view", per_view(s.host_buffers)}, {"records_edited_per_view", {{"all", per_view(s.edits)}, {"instances", per_view(s.edited_instances)}, {"meshes", per_view(s.edited_meshes)}, {"materials", per_view(s.edited_materials)}}},
-            {"parts", g_parts.load()}, {"taken", s.taken.load()}, {"lost_views", s.cleared.load()}, {"faults", g_faults.load()},
+            {"parts", g_parts.load()}, {"tiles", {{"on", g_tiles.load()}, {"made", s.marks.Made()}, {"restored", s.tiles_restored.load()}, {"whole", s.tiles_whole.load()}, {"compared", s.tiles_compared.load()}, {"groups_by_box", s.groups_by_box.load()}, {"groups_by_pixel", s.groups_by_pixel.load()}, {"looked", s.marks.Looked()}, {"texels_that_differ", s.marks.Differ()}}}, {"taken", s.taken.load()}, {"lost_views", s.cleared.load()}, {"faults", g_faults.load()},
             {"recovery", {{"preparation_completed_in_the_frame", s.completed_refused.load()}, {"planned_again_for_other_values", s.replanned.load()}, {"planned_again_in_vain", s.replan_refused.load()}, {"slots_cleared", s.cleared.load()},
                           {"unseen_casters", {{"views", s.unseen.views.load()}, {"planes", s.unseen.planes.load()}, {"packets", s.unseen.packets.load()}, {"unseen", s.unseen.unseen.load()}, {"triangles", s.unseen.indices.load() / 3}, {"unseen_triangles", s.unseen.unseen_indices.load() / 3}, {"not_asked", s.unseen.not_asked.load()}, {"seen_part_permille", s.unseen.seen_permille.load()}}},
                           {"runs", {{"frames", s.runs_frames.load()}, {"triangles", s.runs_triangles.load()}, {"kept", s.runs_kept.load()}, {"without_boxes", s.runs_unknown.load()}, {"ranges", s.runs_ranges.load()}, {"meshes", s.runs_meshes.load()}, {"ready", s.runs_ready.load()}, {"refused", s.runs_refused.load()}, {"changed", s.runs_changed.load()}, {"choice", s.runs_choice.Total()}}}, {"draws_left_out", s.draws_left_out.load()}, {"group_buffers_moved", s.groups_moved.load()}}},

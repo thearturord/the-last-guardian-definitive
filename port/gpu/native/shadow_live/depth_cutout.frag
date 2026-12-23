@@ -16,6 +16,9 @@ layout(push_constant, row_major) uniform Constants {
 } pc;
 layout(location = 0) in vec2 alpha_uv;
 layout(set = 0, binding = 9) uniform sampler2D albedo;
+#ifdef MARK
+layout(std430, set = 0, binding = 10) buffer Marks { uint marks[]; }; // (shadow_live/gpu.h: TileMarks)
+#endif
 void main() {
     precise float reference = pc.alpha_reference;
     if (pc.alpha_dither != 0 && reference < 1.0) {
@@ -26,4 +29,8 @@ void main() {
     const float u = uintBitsToFloat((floatBitsToUint(alpha_uv.x) & 0xfffffffeu) | (uint(gl_SampleID) & 1u));
     const float a = texture(albedo, vec2(u, alpha_uv.y)).a;
     if (reference > a || pc.alpha_floor > a) discard;
+#ifdef MARK
+    const uint at = (uint(gl_FragCoord.y) >> 5) * 64u + (uint(gl_FragCoord.x) >> 5); // (before the depth test: a tile too many, never one too few)
+    if (marks[at] == 0u) marks[at] = 1u;
+#endif
 }

@@ -44,8 +44,14 @@ struct DrawSet {
     std::vector<shadow::Command> commands;
     std::vector<Buffer> buffers;
     std::vector<Texture> textures;
-    std::vector<std::pair<shadow::live::PipelineKey, vk::Pipeline>> pipelines;
+    std::vector<std::pair<shadow::live::PipelineKey, vk::Pipeline>> pipelines, marking; ///< `marking`: the same ones that also write the tile marks (none: not asked for)
     std::vector<Member> members; ///< a layer's
+    struct Group { ///< (tile marks) an instance group whose mesh is known: its copies are marked by their boxes
+        shadow::Key records, list, args;
+        u64 args_offset{};
+        shadow::live::GroupReach reach; ///< all but the buffers
+    };
+    std::vector<Group> groups;
     Places places;               ///< of both lists
     u32 draws{};
     s64 triangles{};

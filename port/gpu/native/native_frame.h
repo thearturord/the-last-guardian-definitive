@@ -22,6 +22,11 @@ void SetWatchUs(u32 us); ///< /test_delay?watch_us=N (50): how long the worker t
 void SetJobTold(bool enabled); ///< /test_delay?job_told=0/1 (TLG_JOB_TOLD)
 /// Mid hook at 0x01254248 in DelayPrepareTick, right after it opened the characters' locks (+ 0x448, + 0x8c): the workers are told. "job_locks_opened"
 u64 PS4_SYSV_ABI JobLocksOpened(GuestHooks::MidContext* c);
+void SetGraphChain(u32 bits); ///< /test_delay?graph_chain=0..3
+void SetJobWorkers(u32 n);    ///< /test_delay?job_workers=N
+bool KeepJob(u64 job);
+bool PostJob(u64 system, u64 job);
+void SetJobGate(bool enabled); ///< /test_delay?job_gate=0/1
 void SetJobPick(bool enabled); ///< /test_delay?job_pick=0/1       ///< C7c O1 (TLG_JOB_RING_PEEK)
 void SetStatsPerThread(bool enabled); ///< C7 M1 (TLG_STATS_PERTHREAD)
 void SetNapYield(bool enabled);       ///< C7c O2 (TLG_NAP_YIELD)

@@ -90,6 +90,9 @@ void SetReportEvery(u32 frames); ///< /test_delay?hook_report=N
 u64 ExitStub(u64 exit_handler);
 /// Kill test: the tasks of the spans file named here (joined by +) do nothing from now on, all others run. Returns the ones it found; none at any start.
 std::string SkipTasks(const std::string& names);
+/// Test: the tasks named here run at most `hz` times a second (0: as before), not in every lap; then how many ran and rested
+std::string SlowTasks(const std::string& names, u32 hz);
+std::pair<u64, u64> SlowTaskRuns();
 u64 SkippedTasks();
 
 /// Entry of a call hook that runs the guest function itself (its handler calls it to run the original and look at the

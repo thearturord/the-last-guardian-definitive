@@ -22,8 +22,8 @@ struct PushConstants {
     u32 alpha_dither{}, cells{}, vertex_words{}, position_word{}, uv_word{}, uv_words{};
 };
 static_assert(sizeof(PushConstants) == 116); // (128 is what every device has)
-/// The one descriptor set (pushed): storage buffers 0 .. 8, the alpha texture 9
-enum Binding : u32 { Records, Kept, Vertices, Uvs, PackedIds, PackedMatrices, BlendWeights, CellIds, CellTable, AlphaTexture, BindingCount };
+/// The one descriptor set (pushed): storage buffers 0 .. 8, the alpha texture 9; for the tile marks (gpu.h) their buffer 10 and a second texture 11
+enum Binding : u32 { Records, Kept, Vertices, Uvs, PackedIds, PackedMatrices, BlendWeights, CellIds, CellTable, AlphaTexture, Marks, OtherTexture, BindingCount };
 /// The bindings a variant's shaders read
 u32 BindingMask(DepthVariant v);
 /// What distinguishes two pipelines (the vertex layout is not part of it: the shaders fetch by word offsets)

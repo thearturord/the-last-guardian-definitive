@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -15,6 +17,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 #include <fmt/ranges.h>
 #include <nlohmann/json.hpp>
@@ -602,6 +605,27 @@ u64 PS4_SYSV_ABI SkippedTask() {
     spans_skipped.fetch_add(1, std::memory_order_relaxed);
     return 0;
 }
+/// Test (/test_delay?slow_task=A+B&slow_hz=30, off): the named tasks run at most that many times a second (the console's 30), not in every lap. Timing only: they are told the time step
+/// of one lap, so what they move by time goes too slow. Two tasks named one after the other fall due in turn.
+std::atomic<u64> slow_ns{33'333'333}, slow_ran{0}, slow_rested{0};
+std::array<std::atomic<s64>, MaxSkippable> slow_due{};
+template <u32 Id>
+u64 PS4_SYSV_ABI SlowTask(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f) {
+    const s64 now = std::chrono::steady_clock::now().time_since_epoch().count(), step = static_cast<s64>(slow_ns.load(std::memory_order_relaxed));
+    const s64 due = slow_due[Id].load(std::memory_order_relaxed);
+    if (now < due - 1'000'000) {
+        slow_rested.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    slow_due[Id].store(std::max(due + step, now), std::memory_order_relaxed);
+    slow_ran.fetch_add(1, std::memory_order_relaxed);
+    return reinterpret_cast<u64(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u64)>(span_originals[Id].load(std::memory_order_relaxed))(a, b, c, d, e, f);
+}
+template <std::size_t... I>
+constexpr std::array<u64 (PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u64), sizeof...(I)> SlowTable(std::index_sequence<I...>) {
+    return {&SlowTask<static_cast<u32>(I)>...};
+}
+constexpr auto slow_table = SlowTable(std::make_index_sequence<MaxSkippable>{});
 VAddr stub_area_base = 0;
 
 u64 ExitStubImpl(u64 handler) {
@@ -746,6 +770,29 @@ void InstallSpans(VAddr base, u64 image_size) {
 
 } // namespace
 
+std::string SlowTasks(const std::string& names, u32 hz) {
+    if (hz != 0) {
+        slow_ns.store(1'000'000'000ull / hz);
+    }
+    std::string set;
+    s64 turn = std::chrono::steady_clock::now().time_since_epoch().count();
+    for (u32 id = 0; id < std::min<size_t>(span_names_installed.size(), MaxSkippable); ++id) {
+        const std::string& n = span_names_installed[id];
+        const u64 ours = reinterpret_cast<u64>(slow_table[id]), now = span_calls[id].load();
+        const bool slow = ("+" + names + "+").find("+" + n + "+") != std::string::npos;
+        if (slow) {
+            slow_due[id].store(turn), turn += static_cast<s64>(slow_ns.load() / 2);
+            span_calls[id].store(ours, std::memory_order_release);
+            set += (set.empty() ? "" : "+") + n;
+        } else if (now == ours) {
+            span_calls[id].store(span_originals[id].load(), std::memory_order_release);
+        }
+    }
+    return set;
+}
+std::pair<u64, u64> SlowTaskRuns() {
+    return {slow_ran.load(), slow_rested.load()};
+}
 std::string SkipTasks(const std::string& names) {
     std::string set;
     for (u32 id = 0; id < std::min<size_t>(span_names_installed.size(), MaxSkippable); ++id) {

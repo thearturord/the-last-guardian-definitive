@@ -6,8 +6,14 @@
 #include <condition_variable>
 #include <ctime>
 #ifdef __linux__
+#include <linux/futex.h>
+#include <sched.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #endif
+#include <array>
+#include <bit>
 #include "render_core/cheap.h"
 #include "render_core/empty_gpu.h"
 #include "native/native_query_trace.h"
@@ -237,6 +243,123 @@ u64 PtSum(std::atomic<u64> PtStats::*field) {
 void CountPeekSkip() {
     Count(&PtStats::peek_skips, c_peek_skips);
 }
+// ---- The workers' gate (/test_delay?job_gate=1, TLG_JOB_GATE=1 at start; off; Linux) ----
+// The game posts a job and signals the workers' semaphore (+ 0x1a8), always. A worker that ends a job takes the next one from the rings without taking a token from the semaphore,
+// so tokens pile up and every worker without work runs through all rings again until they are used up: 768 empty rounds a lap for 757 jobs. Here a job wakes a worker only if one
+// sleeps: each has a word of its own, and the poster picks the one whose core nobody of us runs on, the last one to fall asleep first (warm caches, the core not yet in deep
+// sleep). No wake-up is lost: a worker says that it sleeps, then looks at the rings once more; a poster puts the job on the ring, then looks who sleeps (full barriers between).
+std::atomic<bool> job_gate{[] { const char* e = std::getenv("TLG_JOB_GATE"); return e != nullptr && e[0] == '1'; }()};
+struct alignas(64) Seat {
+    std::atomic<u32> word{0};
+    std::atomic<s32> cpu{-1};
+    std::atomic<u64> since{0};
+};
+std::array<Seat, 32> seats;
+std::atomic<u32> seats_given{0};
+alignas(64) std::atomic<u32> gate_idle{0};                 ///< a bit for each worker asleep in its seat
+alignas(64) std::array<std::atomic<s32>, 64> cpu_ours{};   ///< our workers awake on this core (as of their last look)
+std::atomic<s32> sema_sleepers{0};                         ///< workers asleep on the game's semaphore (the other way, or the switch was off when they went)
+std::atomic<u64> c_gate_parked{0}, c_gate_wakes{0}, c_gate_free{0}, c_gate_nobody{0}, c_gate_sleeps{0}, c_gate_spared{0}, c_gate_nets{0};
+thread_local s32 t_cpu = -1;
+bool GateOn() {
+#ifdef __linux__
+    return job_gate.load(std::memory_order_relaxed);
+#else
+    return false;
+#endif
+}
+/// This thread is awake on the core it runs on now, or goes to sleep
+void GateHere(bool awake) {
+#ifdef __linux__
+    const s32 now = awake ? sched_getcpu() & 63 : -1;
+    if (now == t_cpu) {
+        return;
+    }
+    if (t_cpu >= 0) {
+        cpu_ours[t_cpu].fetch_sub(1, std::memory_order_relaxed);
+    }
+    if (now >= 0) {
+        cpu_ours[now].fetch_add(1, std::memory_order_relaxed);
+    }
+    t_cpu = now;
+#else
+    (void)awake;
+#endif
+}
+/// Up to `n` sleeping workers woken
+void GateWake(u32 n) {
+#ifdef __linux__
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    while (n != 0) {
+        const u32 idle = gate_idle.load(std::memory_order_seq_cst);
+        if (idle == 0) {
+            c_gate_nobody.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        u32 best = 0;
+        u64 most = 0;
+        for (u32 m = idle; m != 0; m &= m - 1) {
+            const u32 i = static_cast<u32>(std::countr_zero(m));
+            const s32 c = seats[i].cpu.load(std::memory_order_relaxed);
+            const u64 score = (seats[i].since.load(std::memory_order_relaxed) >> 1) | (c >= 0 && cpu_ours[c].load(std::memory_order_relaxed) == 0 ? 1ull << 63 : 0);
+            if (score >= most) {
+                best = i, most = score;
+            }
+        }
+        const u32 bit = 1u << best;
+        if ((gate_idle.fetch_and(~bit, std::memory_order_seq_cst) & bit) == 0) {
+            continue; // (somebody else took it, or it woke by itself)
+        }
+        seats[best].word.store(1, std::memory_order_release);
+        syscall(SYS_futex, &seats[best].word, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+        c_gate_wakes.fetch_add(1, std::memory_order_relaxed);
+        c_gate_free.fetch_add(most >> 63, std::memory_order_relaxed);
+        --n;
+    }
+#else
+    (void)n;
+#endif
+}
+/// Asleep in seat `i` for `most_us` at most, unless `work()` finds something once the sleep is announced. False: did not sleep
+template <class F, class G>
+bool GateSleep(u32 i, u32 most_us, F&& work, G&& going) {
+#ifdef __linux__
+    Seat& s = seats[i];
+    const u32 bit = 1u << i;
+    s.word.store(0, std::memory_order_relaxed);
+    s.cpu.store(t_cpu, std::memory_order_relaxed);
+    s.since.store(__rdtsc(), std::memory_order_relaxed);
+    gate_idle.fetch_or(bit, std::memory_order_seq_cst);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    const auto chosen = [&] { // somebody took our bit: the word is set or about to be
+        while (s.word.load(std::memory_order_acquire) == 0) {
+            _mm_pause();
+        }
+    };
+    if (work()) {
+        if ((gate_idle.fetch_and(~bit, std::memory_order_seq_cst) & bit) == 0) {
+            chosen();
+        }
+        c_gate_spared.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    GateHere(false);
+    going();
+    const timespec limit{static_cast<time_t>(most_us / 1000000), static_cast<long>(most_us % 1000000) * 1000};
+    syscall(SYS_futex, &s.word, FUTEX_WAIT_PRIVATE, 0, &limit, nullptr, 0);
+    if ((gate_idle.fetch_and(~bit, std::memory_order_seq_cst) & bit) == 0) {
+        chosen();
+    } else {
+        c_gate_nets.fetch_add(1, std::memory_order_relaxed);
+    }
+    GateHere(true);
+    c_gate_sleeps.fetch_add(1, std::memory_order_relaxed);
+    return true;
+#else
+    (void)i, (void)most_us, (void)work, (void)going;
+    return false;
+#endif
+}
 /// One of the job system's job rings: entries at + 0, size (a power of two) + 8, read + 0xc, write + 0x10, spin lock + 0x14.
 struct Ring {
     u64 base;
@@ -244,7 +367,16 @@ struct Ring {
         return std::atomic_ref<u32>(*reinterpret_cast<u32*>(base + 0x14));
     }
     void Acquire(u64 tcb) const {
+        u32 tries = 0;
         for (u32 free = 0; !Lock().compare_exchange_strong(free, 1); free = 0) {
+            if (GateOn()) { // (held for a few instructions: a short pause, not a timer)
+                if (++tries % 256 == 0) {
+                    std::this_thread::yield();
+                } else {
+                    _mm_pause();
+                }
+                continue;
+            }
             Nap(tcb, 100000, 1);
         }
     }
@@ -253,7 +385,7 @@ struct Ring {
         Lock().compare_exchange_strong(held, 0);
     }
     bool Pop(u64 tcb, u64& job) const {
-        if (RingPeek() && std::atomic_ref<u32>(*reinterpret_cast<u32*>(base + 0xc)).load(std::memory_order_acquire) ==
+        if ((RingPeek() || GateOn()) && std::atomic_ref<u32>(*reinterpret_cast<u32*>(base + 0xc)).load(std::memory_order_acquire) ==
                               std::atomic_ref<u32>(*reinterpret_cast<u32*>(base + 0x10)).load(std::memory_order_acquire)) {
             CountPeekSkip();
             return false; // empty at this read: the locked check would have found it empty too unless a push landed in between (the same race as before)
@@ -272,6 +404,10 @@ struct Ring {
     [[nodiscard]] static bool MayRun(u64 job) {
         const u64 sync = job != 0 ? R<u64>(job + 0x18) : 0;
         return job != 0 && (sync == 0 || (sync > 0xffff && (R<u32>(sync) & R<u32>(job + 0x20)) == 0));
+    }
+    /// Whether anything is on it (no lock)
+    [[nodiscard]] bool Any() const {
+        return std::atomic_ref<u32>(*reinterpret_cast<u32*>(base + 0xc)).load(std::memory_order_acquire) != std::atomic_ref<u32>(*reinterpret_cast<u32*>(base + 0x10)).load(std::memory_order_acquire);
     }
     /// How many of the parked jobs may run, up to `most` (no lock)
     [[nodiscard]] u32 Ready(u32 most) const {
@@ -355,6 +491,12 @@ void SetJobTold(bool enabled) {
 }
 u64 PS4_SYSV_ABI JobLocksOpened(GuestHooks::MidContext*) {
     const u64 system = R<u64>(Global(JobSystem));
+    if (GateOn() && system != 0) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        c_told_opened.fetch_add(1, std::memory_order_relaxed);
+        GateWake(Ring{system + 0x190}.Ready(7));
+        return 0;
+    }
     if (!job_told.load(std::memory_order_relaxed) || system == 0) {
         return 0;
     }
@@ -381,6 +523,9 @@ void SetQueryWake(bool enabled, bool reset) {
 }
 
 void NotifyQueryLabel(u64 address) {
+    if (GateOn() && address != 0) { // the physics answer is there: the job that reads it is parked on this word
+        GateWake(1);
+    }
     if (!query_wake || !address || WakeState().address.load() != address) {
         return;
     }
@@ -454,6 +599,231 @@ u64 PS4_SYSV_ABI TaskGraphRun(u64 manager, u64 flag_a, u64 flag_b, u64, u64, u64
     return (1ull << 63) | all_ok;
 }
 
+// ---- The one that finishes goes on (/test_delay?graph_chain=1, TLG_GRAPH_CHAIN=1 at start; off) ----
+// The game's graph run (0x01e4a040) hands out its tasks on the main thread alone: a worker that ends a task wakes the main thread, which looks for the tasks behind it and wakes a
+// worker for each. Two sleeps, two wake-ups and two searches for a free core between two tasks that follow each other. Here the worker that ends a task looks itself, under a short
+// lock, runs the first task that may go now and posts the others as before. What a task waits for, and when it counts as finished, is the game's own test. The main thread
+// sleeps until nothing is waiting any more; then the game's code goes on as ever (the sweep of the done list).
+namespace {
+std::atomic<u32> graph_chain{[] { const char* e = std::getenv("TLG_GRAPH_CHAIN"); return e != nullptr ? static_cast<u32>(std::strtoul(e, nullptr, 10)) : 0u; }()}; ///< 1 tasks, 2 follow-up jobs
+std::atomic<u32> job_workers{99}; ///< /test_delay?job_workers=N (test): only the first N workers take jobs
+std::atomic<u64> chain_manager{0};            ///< the job system whose graph runs in ChainLoop now (0: none, everybody does as before)
+std::atomic<u32> chain_lock{0}, chain_work{0}; ///< the lists' lock; raised by everybody who has news, so that the holder looks again
+std::atomic<u64> c_chain_runs{0}, c_chain_looks{0}, c_chain_taken{0}, c_chain_posted{0}, c_chain_busy{0}, c_chain_net{0}, c_chain_left{0}, c_chain_sleeps{0};
+thread_local bool t_keep = false; ///< a job set free now is the one this worker goes on with
+thread_local u64 t_kept = 0;
+std::atomic<u64> c_chain_kept{0};
+thread_local bool t_node_over = false; ///< the job that ran last on this thread was the last one its task waited for
+
+/// The game's own test (0x01e4b060): a task that still hands out its body (state 3) holds one count itself
+bool NodeOver(u64 node) {
+    const s32 pending = std::atomic_ref<s32>(*reinterpret_cast<s32*>(node + 0x78)).load(std::memory_order_acquire);
+    return std::atomic_ref<u32>(*reinterpret_cast<u32*>(node + 0x80)).load(std::memory_order_acquire) == 3 ? pending == 1 : pending == 0;
+}
+/// Every waiting task whose inputs are finished goes to the end of the ready list, in the waiting list's order. Under the lock
+void ChainPoll(u64 m) {
+    u64 before = 0;
+    for (u64 node = R<u64>(m + 0x58); node != 0;) {
+        const u64 after = R<u64>(node + 0x90), inputs = R<u64>(node + 0x40);
+        const u32 count = R<u32>(node + 0x48);
+        bool ok = true;
+        for (u32 i = 0; ok && i < count; ++i) {
+            ok = NodeOver(R<u64>(inputs + 8ull * i));
+        }
+        if (!ok) {
+            before = node;
+            node = after;
+            continue;
+        }
+        W<u64>(before == 0 ? m + 0x58 : before + 0x90, after);
+        if (R<u64>(m + 0x60) == node) {
+            W<u64>(m + 0x60, before);
+        }
+        W<u64>(node + 0x90, 0);
+        if (const u64 tail = R<u64>(m + 0x70); tail == 0) {
+            W<u64>(m + 0x68, node);
+        } else {
+            W<u64>(tail + 0x90, node);
+        }
+        W<u64>(m + 0x70, node);
+        node = after;
+    }
+}
+/// The front ready task handed out as the game does it (0x01e4a3b0 to 0x01e4a50f; its name for a profiler is not printed). `take`: its job is returned, not posted. Under the lock
+u64 ChainDispatch(u64 m, u64 node, u64 tcb, bool take) {
+    constexpr u64 NodeBody = 0x01e4a840, NewJob = 0x01e462c0, BodyRecord = 0x026d7090;
+    W<u64>(m + 0x68, R<u64>(node + 0x90));
+    W<u64>(node + 0x90, 0);
+    if (R<u64>(m + 0x68) == 0) {
+        W<u64>(m + 0x70, 0);
+    }
+    const u64 current = R<u64>(tcb - 0x18);
+    Call1(NodeStart, node); // (state 3, this thread's current task)
+    struct {
+        u64 callback;
+        u32 kind, pad0;
+        u64 signal, sync;
+        u32 mask, pad1;
+    } const what{Global(NodeBody), (R<u32>(node + 0x84) & 0x20) * 2 + 0x10, 0, 0, R<u64>(node + 0x88), 0xffffffffu, 0};
+    const u64 job = CallG(NewJob, reinterpret_cast<u64>(&what));
+    W<u64>(job + 0x30, Global(BodyRecord));
+    const u64 signal = R<u64>(job + 0x10);
+    W<u64>(job + 0x38, signal != 0 ? (u64{R<u32>(signal + 0x1c)} << 32) | R<u32>(signal + 0x20) : 0);
+    u64 mine = 0;
+    if (std::atomic_ref<u32>(*reinterpret_cast<u32*>(job + 0x28)).fetch_sub(1) == 1) {
+        const u64 system = R<u64>(Global(JobSystem));
+        if ((R<u8>(system + 0x100) & 1) != 0) {
+            CallG(RunJob, system, job, u64{0xffffffffu});
+        } else if (take) {
+            mine = job;
+            c_chain_taken.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64)>(Virtual(system, 0x70))(system, job);
+            c_chain_posted.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    W<u64>(tcb - 0x18, current);
+    W<u32>(node + 0x80, 4);
+    Call1(NodeRelease, node + 0x58);
+    if ((R<u8>(node + 0x84) & 6) == 0) {
+        if (const u64 tail = R<u64>(m + 0x80); tail != 0) {
+            W<u64>(tail + 0x90, node);
+        } else {
+            W<u64>(m + 0x78, node);
+        }
+        W<u64>(m + 0x80, node);
+        W<u64>(node + 0x90, 0);
+    }
+    return mine;
+}
+/// Somebody has news (a task is over, a run begins): everything that may go now is handed out. Returns the job a worker goes on with itself (0: none)
+u64 ChainAdvance(u64 tcb, bool take, bool worker = true) {
+    u64 mine = 0;
+    bool tell = false;
+    chain_work.fetch_add(1);
+    for (;;) {
+        u32 open = 0;
+        if (!chain_lock.compare_exchange_strong(open, 1)) { // the one at it looks again before it leaves
+            c_chain_busy.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+        const u32 seen = chain_work.load();
+        if (const u64 m = chain_manager.load(); m != 0) {
+            c_chain_looks.fetch_add(1, std::memory_order_relaxed);
+            for (;;) {
+                ChainPoll(m);
+                const u64 node = R<u64>(m + 0x68);
+                if (node == 0) {
+                    break;
+                }
+                if (worker && (R<u8>(node + 0x84) & 2) != 0 && R<s32>(node + 0x78) > 1) { // its jobs of the run before still go: the game waits for them here, on the main thread
+                    c_chain_left.fetch_add(1, std::memory_order_relaxed);
+                    tell = true;
+                    break;
+                }
+                if (const u64 job = ChainDispatch(m, node, tcb, take && mine == 0); job != 0) {
+                    mine = job;
+                }
+            }
+            tell = tell || (R<u64>(m + 0x58) == 0 && R<u64>(m + 0x68) == 0);
+        }
+        chain_lock.store(0);
+        if (chain_work.load() == seen) {
+            break;
+        }
+    }
+    if (tell && worker) {
+        CallG(SignalSema, R<u64>(R<u64>(Global(JobSystem)) + 0x1b0), u64{1});
+    }
+    return mine;
+}
+} // namespace
+void SetGraphChain(u32 bits) {
+    graph_chain.store(bits);
+}
+void SetJobWorkers(u32 n) {
+    job_workers.store(std::max(n, 2u));
+}
+/// The game posts a job (0x01e4ac30): the first one that the end of a worker's job sets free stays with that worker: no ring, nobody woken. True: kept
+bool KeepJob(u64 job) {
+    if (!t_keep || t_kept != 0) {
+        return false;
+    }
+    t_kept = job;
+    c_chain_kept.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+/// 0x01e4ac30 (job system, job) with the gate on: the job on its ring (kind bit 0x10: + 0x160, 0x20: + 0x178, else + 0x148), one sleeper woken. False: the game's own runs
+bool PostJob(u64 system, u64 job) {
+    if (!GateOn() || system != R<u64>(Global(JobSystem))) {
+        return false;
+    }
+    const Ring parked{system + 0x190};
+    const bool park = (IsTold(job) || R<u64>(job + 8) == Global(CollectCallback)) && !Ring::MayRun(job); // locked, and whoever unlocks it tells us: aside at once, not by way of a worker
+    const u32 kind = R<u32>(job + 0x24);
+    const Ring ring = park ? parked : Ring{system + ((kind & 0x10) != 0 ? 0x160 : (kind & 0x20) != 0 ? 0x178 : 0x148)};
+    ring.Acquire(GuestTcb());
+    const u32 write = R<u32>(ring.base + 0x10), size = R<u32>(ring.base + 8);
+    const bool room = static_cast<s32>(write - R<u32>(ring.base + 0xc)) < static_cast<s32>(size);
+    if (room) {
+        W<u64>(R<u64>(ring.base) + 8ull * static_cast<s32>((size - 1) & write), job);
+        std::atomic_ref<u32>(*reinterpret_cast<u32*>(ring.base + 0x10)).store(write + 1, std::memory_order_release);
+    }
+    ring.ReleaseLock();
+    if (!room) {
+        return false;
+    }
+    if (park) {
+        c_gate_parked.fetch_add(1, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (!Ring::MayRun(job)) {
+            return true;
+        }
+    }
+    if (const s32 old = sema_sleepers.load(std::memory_order_seq_cst); old > 0) {
+        CallG(SignalSema, R<u64>(system + 0x1a8), u64{1});
+    }
+    GateWake(1);
+    return true;
+}
+void SetJobGate(bool enabled) {
+    job_gate.store(enabled);
+}
+/// In the game's loop over the ready tasks, where none is ready any more (0x01e4a385, r15 = the job system)
+u64 PS4_SYSV_ABI ChainLoop(GuestHooks::MidContext* c) {
+    const u64 m = c->r15, system = R<u64>(Global(JobSystem));
+    if (LegacyOn() || (graph_chain.load(std::memory_order_relaxed) & 1) == 0 || m != system || R<u64>(m + 0x58) == 0) {
+        return 0;
+    }
+    u64 none = 0;
+    if (!chain_manager.compare_exchange_strong(none, m)) {
+        return 0;
+    }
+    c_chain_runs.fetch_add(1, std::memory_order_relaxed);
+    const u64 tcb = GuestTcb();
+    for (;;) {
+        ChainAdvance(tcb, false, false);
+        bool over = false;
+        for (u32 open = 0; !chain_lock.compare_exchange_strong(open, 1); open = 0) {
+            _mm_pause();
+        }
+        if (R<u64>(m + 0x58) == 0 && R<u64>(m + 0x68) == 0) {
+            chain_manager.store(0);
+            over = true;
+        }
+        chain_lock.store(0);
+        if (over) {
+            break;
+        }
+        c_chain_sleeps.fetch_add(1, std::memory_order_relaxed);
+        u32 timeout = 1000; // (a net: something that ends a task without a worker's job)
+        if (static_cast<s32>(CallG(WaitSema, R<u64>(system + 0x1b0), u64{1}, reinterpret_cast<u64>(&timeout))) != 0) {
+            c_chain_net.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    return 0; // nothing waits and nothing is ready: the game's loop ends at once
+}
+
 std::atomic<u32> watch_us{50}; ///< /test_delay?watch_us=N
 /// 50 us off the core. Linux adds a thread's timer slack (50 us unless set) to each sleep: 1 us for the thread that watches
 void WatcherNap() {
@@ -488,6 +858,8 @@ u64 PS4_SYSV_ABI WorkerMain(u64 start, u64, u64, u64, u64, u64, u64, u64) {
     std::atomic_ref<s32> awake(*reinterpret_cast<s32*>(system + 0x110));
     awake.fetch_add(1);
     worker_threads.fetch_add(1, std::memory_order_relaxed);
+    const u32 seat = seats_given.fetch_add(1) & 31;
+    bool look_often = false; // job_gate: this worker parked a job that nobody tells of
     const Ring main_ring{system + 0x160}, second{system + 0x148}, third{system + 0x178}, blocked{system + 0x190};
     const bool trace_queries = QueryTrace::On();
     u64 retry_start = 0, retries = 0, epoch = 0;
@@ -520,7 +892,9 @@ u64 PS4_SYSV_ABI WorkerMain(u64 start, u64, u64, u64, u64, u64, u64, u64) {
                 c_wakes_spared.fetch_add(static_cast<u64>(std::max(0, wake - enough)), std::memory_order_relaxed);
                 wake = std::min(wake, enough);
             }
-            if (wake > 0) {
+            if (GateOn()) {
+                GateWake(blocked.Ready(6) + 1);
+            } else if (wake > 0) {
                 CallG(SignalSema, R<u64>(system + 0x1a8), static_cast<u64>(wake));
                 c_watch_wakes.fetch_add(static_cast<u64>(wake), std::memory_order_relaxed);
             }
@@ -537,8 +911,10 @@ u64 PS4_SYSV_ABI WorkerMain(u64 start, u64, u64, u64, u64, u64, u64, u64) {
             render::cheap::idle_quiet.fetch_add(1, std::memory_order_relaxed);
         }
     };
+    const auto collect_told = [](u64 job) { return R<u64>(job + 8) == Global(CollectCallback); }; // (NotifyQueryLabel)
     t_jt_worker = true;
     u64 jt_mark = 0;
+    u64 next = 0; // graph_chain: the job this worker goes on with, on no ring
     for (;;) {
         const bool jt = Core::TestDelay::JobTimesOn();
         if (jt) {
@@ -577,8 +953,17 @@ u64 PS4_SYSV_ABI WorkerMain(u64 start, u64, u64, u64, u64, u64, u64, u64) {
                 reinterpret_cast<void(PS4_SYSV_ABI*)(u64)>(wait)(object);
             }
         }
-        u64 job = 0;
-        bool got = kind < 6 && main_ring.Pop(tcb, job);
+        const bool gate = GateOn();
+        if (gate) {
+            GateHere(true);
+        }
+        if (next == 0 && static_cast<u32>(kind) >= job_workers.load(std::memory_order_relaxed) && !watching) { // (test: this one stays away)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+        }
+        u64 job = next;
+        next = 0;
+        bool got = job != 0 || (kind < 6 && main_ring.Pop(tcb, job));
         const bool pick = job_pick.load(std::memory_order_relaxed);
         if (!got && pick) {
             got = blocked.PopReady(tcb, job);
@@ -612,7 +997,12 @@ u64 PS4_SYSV_ABI WorkerMain(u64 start, u64, u64, u64, u64, u64, u64, u64) {
                     W<u64>(R<u64>(blocked.base) + 8ull * static_cast<s32>((size - 1) & write), job);
                 }
                 blocked.ReleaseLock();
-                if (g_watch_asleep.load(std::memory_order_seq_cst) && !IsTold(job)) { // a job nobody tells of: the watcher has to look again
+                if (gate) {
+                    look_often = !IsTold(job) && !collect_told(job);
+                    if (Ring::MayRun(job)) { // it opened while it was parked
+                        GateWake(1);
+                    }
+                } else if (g_watch_asleep.load(std::memory_order_seq_cst) && !IsTold(job)) { // a job nobody tells of: the watcher has to look again
                     CallG(SignalSema, R<u64>(system + 0x1a8), static_cast<u64>(g_blocked_sleepers.load(std::memory_order_seq_cst) + 1));
                     c_told_other.fetch_add(1, std::memory_order_relaxed);
                 } else if (job_told.load(std::memory_order_relaxed) && Ring::MayRun(job)) { // its lock opened while it was parked: told by nobody else
@@ -630,10 +1020,20 @@ u64 PS4_SYSV_ABI WorkerMain(u64 start, u64, u64, u64, u64, u64, u64, u64) {
                 QueryTrace::NoteCollectRun(job);
             }
             leave_watch();
+            look_often = false;
             W<u64>(tcb - 0x40, 0);
             const u64 jt_cb = jt ? R<u64>(job + 8) : 0, jt_word = jt ? R<u64>(job + 0x30) : 0;
             const u64 j0 = jt ? JtNow() : 0;
-            if (static_cast<s32>(CallG(RunJob, system, job)) != 0) {
+            t_node_over = false;
+            const bool told = static_cast<s32>(CallG(RunJob, system, job)) != 0;
+            next = std::exchange(t_kept, u64{0});
+            if (chain_manager.load(std::memory_order_acquire) != 0) {
+                if (t_node_over) {
+                    if (const u64 task = ChainAdvance(tcb, next == 0); task != 0) {
+                        next = task;
+                    }
+                }
+            } else if (told) {
                 CallG(SignalSema, R<u64>(system + 0x1b0), u64{1});
             }
             if (jt) {
@@ -653,12 +1053,43 @@ u64 PS4_SYSV_ABI WorkerMain(u64 start, u64, u64, u64, u64, u64, u64, u64) {
                 }
             }
             Count(&PtStats::jobs, worker_jobs);
+        } else if (gate) { // nothing to do: asleep in the seat. One worker looks after the parked jobs now and then; those who open them tell us
+            finish_retries();
+            const bool parked = blocked_left() > 0;
+            if (!parked) {
+                look_often = false;
+            }
+            if (watching && !parked) {
+                watching = false;
+                g_blocked_watch.store(false, std::memory_order_seq_cst);
+            }
+            u32 most = 100000;
+            if (parked) {
+                if (bool open = false; watching || g_blocked_watch.compare_exchange_strong(open, true, std::memory_order_acq_rel)) {
+                    watching = true;
+                    most = 1000;
+                }
+                if (look_often) {
+                    most = watch_us.load(std::memory_order_relaxed);
+                }
+            }
+            const u64 s0 = jt ? JtNow() : 0;
+            const bool slept = GateSleep(seat, most, [&] { return main_ring.Any() || second.Any() || third.Any() || blocked.Ready(1) != 0; }, [&] { idle_told(awake.fetch_sub(1) == 1); });
+            if (slept) {
+                awake.fetch_add(1);
+            }
+            if (jt) {
+                jt_sleep_ns.fetch_add(JtNow() - s0, std::memory_order_relaxed);
+            }
+            Count(&PtStats::idles, worker_idles);
         } else if (take_blocked) { // nothing to do: asleep until work is posted
             finish_retries();
             leave_watch();
             idle_told(awake.fetch_sub(1) == 1);
             const u64 s0 = jt ? JtNow() : 0;
+            sema_sleepers.fetch_add(1);
             CallG(WaitSema, R<u64>(system + 0x1a8), u64{1}, u64{0});
+            sema_sleepers.fetch_sub(1);
             if (jt) {
                 jt_sleep_ns.fetch_add(JtNow() - s0, std::memory_order_relaxed);
             }
@@ -708,7 +1139,9 @@ u64 PS4_SYSV_ABI WorkerMain(u64 start, u64, u64, u64, u64, u64, u64, u64) {
             } else { // another worker watches: asleep as an idle worker until work is posted or the watcher wakes us (registered above, before the check)
                 idle_told(awake.fetch_sub(1) == 1);
                 const u64 s0 = jt ? JtNow() : 0;
+                sema_sleepers.fetch_add(1);
                 CallG(WaitSema, R<u64>(system + 0x1a8), u64{1}, u64{0});
+                sema_sleepers.fetch_sub(1);
                 if (jt) {
                     jt_sleep_ns.fetch_add(JtNow() - s0, std::memory_order_relaxed);
                 }
@@ -935,7 +1368,16 @@ u64 PopPool(u64 tcb, u64 ring) {
 }
 /// The engine's spin lock on a word: 0 -> 1, a 100 us nap between tries.
 void SpinLock(u64 tcb, u64 word) {
+    u32 tries = 0;
     for (u32 free = 0; !std::atomic_ref<u32>(*reinterpret_cast<u32*>(word)).compare_exchange_strong(free, 1); free = 0) {
+        if (GateOn()) {
+            if (++tries % 256 == 0) {
+                std::this_thread::yield();
+            } else {
+                _mm_pause();
+            }
+            continue;
+        }
         Nap(tcb, 100000, 1);
     }
 }
@@ -1106,6 +1548,7 @@ u64 PS4_SYSV_ABI JobRun(u64 system, u64 job, u64, u64, u64, u64, u64, u64) {
         return (1ull << 63) | result;
     }
     const u64 owner = R<u64>(job);
+    t_node_over = false;
     Core::GraphCensus::OnJobStart(owner); // stage 2b census (off unless TLG_GRAPH_CENSUS=1)
     const u64 previous = R<u64>(tcb - 0x18);
     W<u64>(tcb - 0x18, owner);
@@ -1126,7 +1569,9 @@ u64 PS4_SYSV_ABI JobRun(u64 system, u64 job, u64, u64, u64, u64, u64, u64) {
     }
     W<u64>(tcb - 0x18, previous);
     if (const u64 signal = R<u64>(job + 0x10); signal != 0) {
+        t_keep = t_jt_worker && (graph_chain.load(std::memory_order_relaxed) & 2) != 0;
         CallG(GroupRelease, system, signal);
+        t_keep = false;
     }
     SpinLock(tcb, system + 0xcc);
     const u32 write = R<u32>(system + 0xc8), size = R<u32>(system + 0xc0);
@@ -1139,6 +1584,7 @@ u64 PS4_SYSV_ABI JobRun(u64 system, u64 job, u64, u64, u64, u64, u64, u64) {
     if (owner != 0) {
         CallG(NodeSignal, owner + 0x58);
         Core::GraphCensus::OnJobEnd(owner);
+        t_node_over = NodeOver(owner);
         result = R<s32>(owner + 0x78) > (render::cheap::On(16) ? 1 : 0) ? 0 : 1; // (1: a task that still runs its own body (state 3) counts as finished for those behind it)
     }
     job_runs.fetch_add(1, std::memory_order_relaxed);
@@ -1758,6 +2204,9 @@ u64 FindHandler(const char* name) {
     if (n == "frame_graph_sweep") {
         return reinterpret_cast<u64>(&GraphSweep);
     }
+    if (n == "frame_graph_chain") {
+        return reinterpret_cast<u64>(&ChainLoop);
+    }
     if (n == "frame_graph_run") {
         return reinterpret_cast<u64>(&TaskGraphRun);
     }
@@ -1775,6 +2224,9 @@ nlohmann::json Report() {
             {"main_frames", main_frames.load()},
             {"graph", {{"runs", graph_runs.load()}, {"nodes", graph_nodes.load()}, {"ran", graph_ran.load()}, {"polls", graph_polls.load()},
                        {"failed", graph_failed.load()}}},
+            {"gate", {{"on", GateOn()}, {"wakes", c_gate_wakes.load()}, {"free_core", c_gate_free.load()}, {"nobody", c_gate_nobody.load()}, {"sleeps", c_gate_sleeps.load()}, {"spared", c_gate_spared.load()}, {"nets", c_gate_nets.load()}, {"parked", c_gate_parked.load()}}},
+            {"chain", {{"on", graph_chain.load()}, {"runs", c_chain_runs.load()}, {"looks", c_chain_looks.load()}, {"taken", c_chain_taken.load()}, {"posted", c_chain_posted.load()},
+                       {"busy", c_chain_busy.load()}, {"sleeps", c_chain_sleeps.load()}, {"net", c_chain_net.load()}, {"kept", c_chain_kept.load()}, {"left", c_chain_left.load()}}},
             {"startup", {{"enabled", !PartOff("startup")}, {"runs", startup_runs.load()}, {"user_heaps", startup_user_heaps.load()},
                          {"bails", startup_bails.load()}, {"args", startup_args.load()}, {"shutdowns", shutdowns.load()},
                          {"digest_engine", [] { std::scoped_lock lock(startup_lock); return startup_digest[0]; }()},
