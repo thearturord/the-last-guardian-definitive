@@ -35,14 +35,15 @@ void AtPrepare();
 /// triangles (runs=1). The boy's place comes from a script (testdata/frame-loop/boy.lua, "--TLGLOG boyat x y z"); without one of the last second nothing is left out
 void BoyAt(float x, float y, float z);
 /// False: off, or no place known. Else his place and the radius
-[[nodiscard]] bool NearBoy(float place[3], float& radius);
+[[nodiscard]] bool NearBoy(float place[3], float& radius);      ///< for the camera
+[[nodiscard]] bool NearBoyLamps(float place[3], float& radius); ///< for the views of the lamps and the sun: only with radius_lamps=1
 void CountRadius(u32 pass, bool left_out);
 /// EXPERIMENT, changes the picture: /test_delay?hide=word: scene objects whose name, or the name of one above them, holds the word are not drawn in any view ("-" ends it)
 [[nodiscard]] bool HiddenByName(u64 component);
-/// /test_delay?cull_list=1: every object the cull looks at in the next 0.2 s, once a view, with name, place and what became of it; /cull_list gives the rows (tests)
+/// /test_delay?cull_list=1: every object the cull looks at in the next 1.2 s, once a view, with name, place and what became of it; /cull_list gives the rows (tests)
 enum class CullWhy : u32 { Drawn, NotShown, Masked, NoPart, NotThisPass, SkinNotReady, Radius, OutOfView, Occluded, Name };
 [[nodiscard]] bool CullListOn();
-void CullListAdd(u32 pass, u64 view, u64 object, u64 component, CullWhy why);
+void CullListAdd(u32 pass, u32 layer, u64 view, u64 object, u64 component, CullWhy why);
 /// /test_delay?rest=bits (TLG_REST at start; off): simulations made for the console's 30 frames a second rest in the frames between. 1 the fog volume runs 30 times a
 /// second (the picture keeps the last one), 2 the wetness step and its water contact every second frame, with the time of both, 4 a spotlight whose light stands still draws its
 /// map 30 times a second
@@ -133,6 +134,8 @@ void XtickTag(u64 tag);
 [[nodiscard]] bool WideCull2();
 /// M4 (TLG_M4_FACING=1 builds our own facing cull; live /test_delay?m4_facing=0/1 dispatches ours or the game's widened program, for a cost comparison in one launch)
 [[nodiscard]] bool M4Facing();
+/// Low preset: how many of the instances planted on a surface (Trico's feathers) are drawn, native_test_delay.cpp says which number means what; 0 all
+[[nodiscard]] u32 Fewer();
 /// M4 (TLG_M4_AO=1: the occlusion stage is ours; live /test_delay?m4_ao=0/1 hands it to the game or to us, for both arms in one launch)
 [[nodiscard]] bool M4Ao();
 /// M4 (TLG_M4_FOG=1: the fog stage is ours; live /test_delay?m4_fog=0/1 hands it to the game or to us)

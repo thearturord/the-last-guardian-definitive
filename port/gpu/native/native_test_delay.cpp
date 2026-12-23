@@ -12,6 +12,7 @@
 #include "render_core/empty_gpu.h"
 #include "render_core/cheap.h"
 #include "render_core/leave_out.h"
+#include "tlg_settings.h"
 #include "native/native_c8.h"
 #include "native/native_c8_verify.h"
 #include "native/geometry_live/own.h"
@@ -164,6 +165,7 @@ std::atomic<bool> hide_on{false};
 std::atomic<s64> cull_list_until{0};
 std::mutex cull_list_mutex;
 std::map<std::tuple<u32, u64, u64>, nlohmann::json> cull_list;
+std::atomic<bool> radius_lamps{false}; ///< /test_delay?radius_lamps=1: what is outside the radius casts no lamp shadow either (light then falls where it must not: 23 Dec, cave)
 std::atomic<float> radius_m{[] { const char* e = std::getenv("TLG_RADIUS"); return e != nullptr ? std::strtof(e, nullptr) : 0.0f; }()};
 std::atomic<float> boy_x{0}, boy_y{0}, boy_z{0};
 std::atomic<s64> boy_ns{0}; ///< when the script last said so (0 never)
@@ -203,6 +205,7 @@ std::array<std::atomic<u64>, 2> xcensus_images{};
 std::atomic<bool> job_times_on{false};
 std::atomic<u64> c_light_fills{0}, c_light_fill_ns{0};
 std::atomic<bool> wide_cull2_on{[] { const char* e = std::getenv("TLG_VKB_WIDE_CULL2"); return e != nullptr && e[0] == '1'; }()};
+std::atomic<u32> fewer_copies{[] { const char* e = std::getenv("TLG_FEWER"); return e != nullptr ? static_cast<u32>(std::strtoul(e, nullptr, 10)) : 0u; }()}; ///< Low preset: Trico's feathers drawn, 0 all, 1 every 2nd, 2 every 2nd and every 4th for the lamps, 3 every 3rd and 4th (needs TLG_M4_FACING=1)
 std::atomic<bool> m4_facing_on{true}; ///< (only where TLG_M4_FACING=1 built the pipeline)
 std::atomic<bool> m4_ao_on{true};     ///< (only with TLG_M4_AO=1: the occlusion stage ours or the game's)
 std::atomic<bool> m4_fog_on{true};    ///< (only with TLG_M4_FOG=1: the fog stage ours or the game's)
@@ -594,7 +597,8 @@ nlohmann::json ReportJson() {
     j["c8"] = Core::C8::Live();
     j["skip_shadows"] = skip_shadows.load();
     j["runs"] = triangle_runs.load();
-    j["radius"] = {{"metres", radius_m.load()}, {"boy", {boy_x.load(), boy_y.load(), boy_z.load()}}, {"known", boy_ns.load() != 0}, {"kept_camera_lamp_sun", {c_radius_in[0].load(), c_radius_in[1].load(), c_radius_in[2].load()}},
+    j["low"] = {{"fewer", fewer_copies.load()}, {"dof", TlgSettings::Get().dof.load()}, {"ssr", TlgSettings::Get().ssr.load()}, {"motion_blur", TlgSettings::Get().motion_blur.load()}, {"ssao", TlgSettings::Get().ssao.load()}, {"bloom", TlgSettings::Get().bloom.load()}};
+    j["radius"] = {{"metres", radius_m.load()}, {"lamps_too", radius_lamps.load()}, {"boy", {boy_x.load(), boy_y.load(), boy_z.load()}}, {"known", boy_ns.load() != 0}, {"kept_camera_lamp_sun", {c_radius_in[0].load(), c_radius_in[1].load(), c_radius_in[2].load()}},
                    {"left_out", {c_radius_out[0].load(), c_radius_out[1].load(), c_radius_out[2].load()}}};
     j["rest"] = rest_bits.load();
     j["skin_early"] = skin_early.load();
@@ -967,6 +971,9 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     if (const auto it = p.find("m4_fog"); it != p.end()) {
         m4_fog_on.store(it->second == "1", std::memory_order_relaxed);
     }
+    if (const auto it = p.find("fewer"); it != p.end()) {
+        fewer_copies.store(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)), std::memory_order_relaxed);
+    }
     if (const auto it = p.find("m4_facing"); it != p.end()) {
         m4_facing_on.store(it->second == "1", std::memory_order_relaxed);
     }
@@ -1056,6 +1063,15 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     if (const auto it = p.find("radius"); it != p.end()) {
         radius_m.store(std::strtof(it->second.c_str(), nullptr), std::memory_order_relaxed);
     }
+    for (const auto& [key, value] : std::initializer_list<std::pair<const char*, std::atomic<int>*>>{
+             {"dof", &TlgSettings::Get().dof}, {"ssr", &TlgSettings::Get().ssr}, {"motion_blur", &TlgSettings::Get().motion_blur}, {"ssao", &TlgSettings::Get().ssao}, {"bloom", &TlgSettings::Get().bloom}}) {
+        if (const auto it = p.find(key); it != p.end()) { // (settings of the in-game menu, for this launch only: nothing is saved)
+            value->store(std::clamp(std::atoi(it->second.c_str()), 0, 100), std::memory_order_relaxed);
+        }
+    }
+    if (const auto it = p.find("radius_lamps"); it != p.end()) {
+        radius_lamps.store(it->second == "1", std::memory_order_relaxed);
+    }
     if (const auto it = p.find("hide"); it != p.end()) {
         const std::unique_lock lock{hide_mutex};
         hide_known.clear(), hide_word = it->second == "-" ? std::string{} : Lower(it->second), hide_on.store(!hide_word.empty(), std::memory_order_relaxed);
@@ -1063,7 +1079,7 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     }
     if (const auto it = p.find("cull_list"); it != p.end()) {
         const std::scoped_lock lock{cull_list_mutex};
-        cull_list.clear(), cull_list_until.store(std::chrono::steady_clock::now().time_since_epoch().count() + 200'000'000, std::memory_order_relaxed);
+        cull_list.clear(), cull_list_until.store(std::chrono::steady_clock::now().time_since_epoch().count() + 1'200'000'000, std::memory_order_relaxed);
     }
     if (const auto it = p.find("skip_shadows"); it != p.end()) {
         skip_shadows.store(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)), std::memory_order_relaxed);
@@ -1712,6 +1728,9 @@ void NoteLightFill(u64 ns) {
 bool WideCull2() {
     return wide_cull2_on.load(std::memory_order_relaxed);
 }
+u32 Fewer() {
+    return fewer_copies.load(std::memory_order_relaxed);
+}
 bool M4Facing() {
     return m4_facing_on.load(std::memory_order_relaxed);
 }
@@ -1956,8 +1975,11 @@ u32 RestBits() {
     return rest_bits.load(std::memory_order_relaxed);
 }
 
+bool NearBoyLamps(float place[3], float& radius) {
+    return radius_lamps.load(std::memory_order_relaxed) && NearBoy(place, radius);
+}
 void BoyAt(float x, float y, float z) {
-    render::leave_out::near.store(&NearBoy, std::memory_order_relaxed);
+    render::leave_out::near.store(&NearBoyLamps, std::memory_order_relaxed);
     boy_x.store(x, std::memory_order_relaxed), boy_y.store(y, std::memory_order_relaxed), boy_z.store(z, std::memory_order_relaxed);
     boy_ns.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_release);
 }
@@ -2018,7 +2040,7 @@ bool CullListOn() {
     const s64 until = cull_list_until.load(std::memory_order_relaxed);
     return until != 0 && std::chrono::steady_clock::now().time_since_epoch().count() < until;
 }
-void CullListAdd(u32 pass, u64 view, u64 object, u64 component, CullWhy why) {
+void CullListAdd(u32 pass, u32 layer, u64 view, u64 object, u64 component, CullWhy why) {
     const std::scoped_lock lock{cull_list_mutex};
     if (cull_list.contains({pass, view, object})) return;
     std::array<float, 8> box{};
@@ -2026,7 +2048,7 @@ void CullListAdd(u32 pass, u64 view, u64 object, u64 component, CullWhy why) {
     u64 group = 0;
     const bool has_box = Peek(component + 0x170, box);
     (void)Peek(object + 0x30, state), (void)Peek(object + 0xa0, group);
-    nlohmann::json row{{"pass", pass}, {"view", view}, {"object", object}, {"why", static_cast<u32>(why)}, {"skinned", state[1] == 1}, {"group", group != 0}, {"names", NamesUp(component)}};
+    nlohmann::json row{{"pass", pass}, {"layer", layer}, {"view", view}, {"object", object}, {"why", static_cast<u32>(why)}, {"skinned", state[1] == 1}, {"group", group != 0}, {"names", NamesUp(component)}};
     if (has_box && std::all_of(box.begin(), box.end(), [](float f) { return std::isfinite(f); })) row["box"] = {box[0], box[1], box[2], box[4], box[5], box[6]};
     cull_list.emplace(std::tuple{pass, view, object}, std::move(row));
 }

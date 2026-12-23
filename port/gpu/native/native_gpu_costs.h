@@ -42,6 +42,7 @@ extern std::atomic<u32> g_level;
 /// The GPU has finished a command buffer: its timestamps (steady ns) and their labels. A label says what ran up to its timestamp
 void Done(u64 value, u32 level, std::span<const u64> ns, std::span<const Label> labels);
 void Register(); ///< the endpoint, at the first flip
+[[nodiscard]] u64 JobName(const char* type); ///< label a of a job: its type, which names the function that made it (the dump's "jobs" says which)
 void NoteFull(); ///< a command buffer had no room for another timestamp
 /// The bytes a dispatch reads, small ones the CPU can see: hashed (0: not readable here). The trace gets them (CoordTrace::Input)
 void NoteInput(u32 index, const u8* bytes, u64 size);

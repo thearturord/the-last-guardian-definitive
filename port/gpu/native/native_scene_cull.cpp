@@ -922,7 +922,7 @@ void CullRange(u64 p, u64 j) {
         const bool by_field = static_cast<u32>(cat - 6) <= 5;
         float boy[3], radius = 0;
         const bool listing = Core::TestDelay::CullListOn();
-        const bool near_only = Core::TestDelay::NearBoy(boy, radius); // (experiment, off)
+        const bool near_only = pass == 0 ? Core::TestDelay::NearBoy(boy, radius) : Core::TestDelay::NearBoyLamps(boy, radius); // (experiment, off; what is outside still blocks light)
         for (s64 i = start;; ++i) {
             const u64 o = R<u64>(R<u64>(R<u64>(j + 0x30)) + 8 * i);
             const auto why = [&] {
@@ -961,7 +961,7 @@ void CullRange(u64 p, u64 j) {
                 if (Core::TestDelay::HiddenByName(d)) {
                     return Core::TestDelay::CullWhy::Name;
                 }
-                if (near_only) { // (its box as it stands; groups and forced ones too)
+                if (near_only && R<u64>(o + 0xa0) == 0) { // (its box as it stands, forced ones too. Not the groups, feathers and grass: the game moves them, and reads that back, only while a view holds them)
                     float d2 = 0;
                     for (u32 k = 0; k < 3; ++k) {
                         const float a = R<float>(d + 0x170 + 4 * k) - boy[k], b = boy[k] - R<float>(d + 0x180 + 4 * k), away = std::max({a, b, 0.0f});
@@ -1049,7 +1049,7 @@ void CullRange(u64 p, u64 j) {
                 return Core::TestDelay::CullWhy::Drawn;
             }();
             if (listing) {
-                Core::TestDelay::CullListAdd(pass, v, o, R<u64>(o + 0x28), why);
+                Core::TestDelay::CullListAdd(pass, static_cast<u32>(cat), v, o, R<u64>(o + 0x28), why);
             }
             if (!(i < R<s32>(j + 0x3c))) {
                 break;

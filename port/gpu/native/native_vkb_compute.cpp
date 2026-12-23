@@ -110,6 +110,7 @@ struct Variant {
     std::string sphere_module;
     vk::Pipeline facing{}; // our own facing cull (facing.comp): the bindings of the game's a3c4525b, one group, the list in the order of the input
     std::string facing_module;
+    std::array<vk::Pipeline, 3> fewer{}; // the same with fewer instances (Low preset, /test_delay?fewer=1..3)
     std::vector<Source> buffers, images, samplers;
     std::vector<vk::ImageViewType> image_types; ///< the view type the module declares for each image
     Core::NativeDraw::UserLayout live;            ///< the user data of the current dispatch (the flat user data buffer only)
@@ -818,11 +819,18 @@ void Compile(u64 ctx, u64 shader, Variant& v) {
             auto native = ci;
             native.stage.module = module;
             auto made = device.createComputePipeline({}, native);
-            device.destroyShaderModule(module);
             if (made.result == vk::Result::eSuccess) {
                 v.facing = made.value;
                 v.facing_module = Core::SceneCapture::KeepModule(M4_FACING);
             }
+            static constexpr std::array<std::array<u32, 2>, 3> Every{{{2, 2}, {2, 4}, {3, 4}}}; // (camera, lamps)
+            static constexpr std::array<vk::SpecializationMapEntry, 2> At{{{0, 0, 4}, {1, 4, 4}}};
+            for (std::size_t i = 0; i < Every.size(); ++i) {
+                const vk::SpecializationInfo special{.mapEntryCount = 2, .pMapEntries = At.data(), .dataSize = 8, .pData = Every[i].data()};
+                native.stage.pSpecializationInfo = &special;
+                if (auto few = device.createComputePipeline({}, native); few.result == vk::Result::eSuccess) v.fewer[i] = few.value;
+            }
+            device.destroyShaderModule(module);
         }
     }
     // the slot map: the same layout with a tag per slot, flattened by the shader's own table walker
@@ -1828,6 +1836,7 @@ bool Submit(const Decoded& d, Variant& v) {
         if (!sphere) sphere_fallback.fetch_add(1,std::memory_order_relaxed);
     }
     bool facing = false;
+    const u32 few = std::min(Core::TestDelay::Fewer(), 3u);
     if (FacingOn() && (v.info->pgm_hash & 0xffffffffull) == WideLoopShaders[0] && !no_dispatch && !Core::TestDelay::M4Facing()) {
         facing_off.fetch_add(1,std::memory_order_relaxed);
     } else if (FacingOn() && (v.info->pgm_hash & 0xffffffffull) == WideLoopShaders[0] && !no_dispatch) {
@@ -1930,7 +1939,7 @@ bool Submit(const Decoded& d, Variant& v) {
         if (snapshots->entries.empty()) snapshots.reset();
     }
     auto record=[snapshots,contract, trial=std::move(trial), tap_before = std::move(tap.before), tap = std::move(tap.copy), aa_jitter, aa_cut, fg_camera = std::move(fg_camera), dump_views = std::move(dump_views), dump_buffers, uses = std::move(uses), gds_inits = std::move(gds_inits), buffer_infos = std::move(buffer_infos), image_infos = std::move(image_infos),
-                                           sampler_infos = std::move(sampler_infos), image_types = std::move(image_types), sphere, facing, pipeline = sphere ? v.sphere : facing ? v.facing : v.pipeline, layout = v.pipeline_layout, push,
+                                           sampler_infos = std::move(sampler_infos), image_types = std::move(image_types), sphere, facing, pipeline = sphere ? v.sphere : facing ? (few != 0 && v.fewer[few - 1] ? v.fewer[few - 1] : v.facing) : v.pipeline, layout = v.pipeline_layout, push,
                                            args_buffer, args_offset, x, y, z, particle, sid = Rd<u64>(shader, 0x10), hash = v.info->pgm_hash,
                                            stageable = std::move(stageable), lantern, job_async = v.async, inputs = std::move(inputs), typed = d.native != nullptr, program_hash = u64{v.info->pgm_hash}](vk::CommandBuffer cmd) mutable {
         if (snapshots) snapshots->Record(buffer_infos,push);

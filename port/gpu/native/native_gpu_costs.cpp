@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <mutex>
 #include <vector>
 #include <nlohmann/json.hpp>
@@ -14,6 +15,8 @@ namespace Core::Vkb::GpuCosts {
 std::atomic<u32> g_level{0};
 namespace {
 constexpr std::size_t MostRows = 1u << 21;
+std::mutex job_names_mutex;
+std::map<u64, std::string> job_names;
 std::mutex m;
 std::vector<Row> rows;
 u64 lost = 0;
@@ -33,7 +36,12 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
         const auto path = Common::FS::GetUserPath(Common::FS::PathType::LogDir) / ((p.contains("name") ? p.at("name") : std::string{"gpu_costs"}) + ".costs");
         std::size_t written = 0;
         if (FILE* f = std::fopen(path.string().c_str(), "wb")) written = std::fwrite(rows.data(), sizeof(Row), rows.size(), f), std::fclose(f);
-        return {{"written", path.string()}, {"rows", rows.size()}, {"complete", written == rows.size()}, {"lost", lost}, {"no_room", full.load()}};
+        nlohmann::json jobs = nlohmann::json::object();
+        {
+            std::scoped_lock names{job_names_mutex};
+            for (const auto& [id, type] : job_names) jobs[std::to_string(id)] = type;
+        }
+        return {{"written", path.string()}, {"rows", rows.size()}, {"complete", written == rows.size()}, {"lost", lost}, {"no_room", full.load()}, {"jobs", std::move(jobs)}};
     }
     return {{"level", Level()}, {"rows", rows.size()}, {"lost", lost}, {"no_room", full.load()}};
 }
@@ -50,6 +58,11 @@ void Done(u64 value, u32 level, std::span<const u64> ns, std::span<const Label> 
         const Label& l = labels[i];
         rows.push_back({value, ns[i == 0 ? 0 : i - 1], ns[i], l.a, l.b, l.target, l.job, l.count, l.pass, static_cast<u32>(i), l.width, l.height, l.what, l.work, l.colours, static_cast<u8>(level), 0});
     }
+}
+u64 JobName(const char* type) {
+    std::scoped_lock lock{job_names_mutex};
+    job_names.try_emplace(reinterpret_cast<u64>(type), type);
+    return reinterpret_cast<u64>(type);
 }
 void Register() {
     Core::DebugServer::Register("/gpu_costs", "exp-shadow-scene: GPU time by job, pass, dispatch and native part: ?level=1|2 starts, ?level=0 ends, ?dump=1[&name=x] writes log/<name>.costs", Endpoint);

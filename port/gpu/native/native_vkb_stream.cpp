@@ -2972,7 +2972,8 @@ void RunJobBody(Job& job, bool lock_held) {
             job.Run(cmd);
             t_in_locked_run = false;
             if (t_rec->cost_level != 0 && t_rec->current) [[unlikely]] {
-                CostStamp(t_rec->current, Core::Vkb::GpuCosts::Job, 0);
+                const auto* wrapped = dynamic_cast<const FnJob<std::function<void(vk::CommandBuffer)>>*>(&job); // (what is in the wrapper names the function that made it)
+                CostStamp(t_rec->current, Core::Vkb::GpuCosts::Job, Core::Vkb::GpuCosts::JobName(wrapped != nullptr ? wrapped->f.target_type().name() : typeid(job).name()));
             }
             if (lane_started && t_rec->touch_calls == touches_before && job.query == 0 && !t_recorded_nothing) { // (GPU work that declared nothing: it may touch anything)
                 t_rec->touches.unknown = true;
