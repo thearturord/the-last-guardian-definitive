@@ -9,7 +9,9 @@
 // recorded commands touched is kept in a flat table, the leading draws name each resource once, the shadow planner does not walk a list it no longer uses. Bit 10 (1024):
 // a buffer is looked for by its address in a flat list of addresses. Bit 11 (2048): after a whole round the scripts' garbage collector rests until there is 4 MB more. Bit 12 (4096): the
 // next game objects are fetched ahead. Bit 13 (8192): all solid surfaces
-// of the camera are drawn into the depth buffer first, so that the colour pass shades each texel once (pays where there are many texels). None of them changes a result.
+// of the camera are drawn into the depth buffer first, so that the colour pass shades each texel once (pays where there are many texels).
+// Bits 0 to 12 change no result. BIT 13 DOES: walking in the cave, 100 to 2,800 texels of one object got another surface in every frame (lapkill304 to 306, compared with the
+// game's own pass; depth equal, none without the bit). Cause not found. Do not use it for a picture that has to be right.
 #pragma once
 #include <atomic>
 #include <chrono>

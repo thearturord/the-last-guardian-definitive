@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Compiled three times: in the game (memory as it is), in the game through a trace (reader_traced.cpp: SHADOW_READER_TRACED) and in the replay tool over a
 // capture at the same addresses (SHADOW_READER_OFFLINE). Every read goes through R.
+#include "render_core/leave_out.h"
 #include "shadow_live/reader.h"
 #include <algorithm>
 #include <cstring>
@@ -50,6 +51,7 @@ u64 ModelOf(u64 o) {
 void ReadObjectHead(u64 o, ObjectFact& f) {
     f.id = o, f.detailed = false;
     f.state_low = R<u32>(o + 0x30), f.state_high = R<u32>(o + 0x34), f.path = f.state_high, f.flags = R<u32>(o + 0x38);
+    if (render::leave_out::Hidden(R<u64>(o + 0x28))) f.state_low = 0; // (test: as if not shown)
     if (const u64 d = R<u64>(o + 0x28); d != 0) {
         f.component = true, f.component_active = R<u32>(d + 0x21c) != 0, f.component_bypass = (R<u8>(d + 0x24) & 0x10) != 0;
         f.box = Floats<8>(d + 0x170), f.world = Floats<16>(d + 0x190);

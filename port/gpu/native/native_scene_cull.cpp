@@ -19,6 +19,7 @@
 #include "native/native_c_path.h"
 #include "native/native_guest.h"
 #include "native/native_scene_cull.h"
+#include "native/native_test_delay.h"
 #include "native/frame_passes/shadow_extent.h"
 #include "native/shadow_live/own.h"
 #include "native/native_shadow_census.h"
@@ -919,23 +920,26 @@ void CullRange(u64 p, u64 j) {
         const u64 v = R<u64>(j + 0x28);
         const u64 list_at = v + 0x1b0 + 0x18 * static_cast<s64>(cat);
         const bool by_field = static_cast<u32>(cat - 6) <= 5;
+        float boy[3], radius = 0;
+        const bool listing = Core::TestDelay::CullListOn();
+        const bool near_only = Core::TestDelay::NearBoy(boy, radius); // (experiment, off)
         for (s64 i = start;; ++i) {
             const u64 o = R<u64>(R<u64>(R<u64>(j + 0x30)) + 8 * i);
-            [&] {
+            const auto why = [&] {
                 const u64 state = R<u64>(o + 0x30);
                 if (static_cast<u32>(state) == 0) {
-                    return;
+                    return Core::TestDelay::CullWhy::NotShown;
                 }
                 const u32 f = R<u32>(o + 0x38);
                 if ((f & 0x101) != 0) {
-                    return;
+                    return Core::TestDelay::CullWhy::Masked;
                 }
                 const u64 d = R<u64>(o + 0x28);
                 if (d == 0 || R<u32>(d + 0x21c) == 0) {
-                    return;
+                    return Core::TestDelay::CullWhy::NoPart;
                 }
                 if ((pass == 2 && (f & 0x109200) != 0) || (pass == 1 && (f & 0x101200) != 0) || (pass == 0 && (f & 0x400) != 0)) {
-                    return;
+                    return Core::TestDelay::CullWhy::NotThisPass;
                 }
                 const u32 forced = f & 0x101000;
                 bool test = (R<u8>(d + 0x24) & 0x10) == 0;
@@ -944,7 +948,7 @@ void CullRange(u64 p, u64 j) {
                     bool through = false;
                     if ((state >> 32) == 1) {
                         if (R<u32>(o + 0x18c) == 0) {
-                            return;
+                            return Core::TestDelay::CullWhy::SkinNotReady;
                         }
                         SkinBounds(o);
                         if (const u32 s = R<u32>(o + 0x188); static_cast<s32>(s) < 0) {
@@ -954,11 +958,26 @@ void CullRange(u64 p, u64 j) {
                     }
                     test = !through && forced == 0 && !attached;
                 }
+                if (Core::TestDelay::HiddenByName(d)) {
+                    return Core::TestDelay::CullWhy::Name;
+                }
+                if (near_only) { // (its box as it stands; groups and forced ones too)
+                    float d2 = 0;
+                    for (u32 k = 0; k < 3; ++k) {
+                        const float a = R<float>(d + 0x170 + 4 * k) - boy[k], b = boy[k] - R<float>(d + 0x180 + 4 * k), away = std::max({a, b, 0.0f});
+                        d2 += away * away;
+                    }
+                    const bool out = d2 > radius * radius;
+                    Core::TestDelay::CountRadius(pass, out);
+                    if (out) {
+                        return Core::TestDelay::CullWhy::Radius;
+                    }
+                }
                 if (test) {
                     const float lo[3] = {R<float>(d + 0x170), R<float>(d + 0x174), R<float>(d + 0x178)};
                     const float hi[3] = {R<float>(d + 0x180), R<float>(d + 0x184), R<float>(d + 0x188)};
                     if (OutsideAny(v + 0xd0, lo, hi)) {
-                        return;
+                        return Core::TestDelay::CullWhy::OutOfView;
                     }
                     const u32 n = R<u32>(v + 0x190);
                     if (n != 0) {
@@ -1000,7 +1019,7 @@ void CullRange(u64 p, u64 j) {
                                 open = all;
                             }
                             if (!open) {
-                                return;
+                                return Core::TestDelay::CullWhy::Occluded;
                             }
                         }
                     }
@@ -1027,7 +1046,11 @@ void CullRange(u64 p, u64 j) {
                 W<u64>(data + 16 * static_cast<s64>(at), o);
                 W<float>(data + 16 * static_cast<s64>(at) + 8, key);
                 objects_added.fetch_add(1, std::memory_order_relaxed);
+                return Core::TestDelay::CullWhy::Drawn;
             }();
+            if (listing) {
+                Core::TestDelay::CullListAdd(pass, v, o, R<u64>(o + 0x28), why);
+            }
             if (!(i < R<s32>(j + 0x3c))) {
                 break;
             }

@@ -31,6 +31,18 @@ void AtFlip();
 void AtPrepare();
 /// /test_delay?runs=bits (TLG_RUNS at start; off): still meshes draw only the runs of triangles the view can see (render_core/triangle_runs.h). 1 the camera's geometry, 2 the spotlights
 [[nodiscard]] u32 TriangleRuns();
+/// EXPERIMENT, changes the picture: /test_delay?radius=metres (TLG_RADIUS at start; 0 off): objects whose box is farther from the boy are not drawn in any view, nor are runs of
+/// triangles (runs=1). The boy's place comes from a script (testdata/frame-loop/boy.lua, "--TLGLOG boyat x y z"); without one of the last second nothing is left out
+void BoyAt(float x, float y, float z);
+/// False: off, or no place known. Else his place and the radius
+[[nodiscard]] bool NearBoy(float place[3], float& radius);
+void CountRadius(u32 pass, bool left_out);
+/// EXPERIMENT, changes the picture: /test_delay?hide=word: scene objects whose name, or the name of one above them, holds the word are not drawn in any view ("-" ends it)
+[[nodiscard]] bool HiddenByName(u64 component);
+/// /test_delay?cull_list=1: every object the cull looks at in the next 0.2 s, once a view, with name, place and what became of it; /cull_list gives the rows (tests)
+enum class CullWhy : u32 { Drawn, NotShown, Masked, NoPart, NotThisPass, SkinNotReady, Radius, OutOfView, Occluded, Name };
+[[nodiscard]] bool CullListOn();
+void CullListAdd(u32 pass, u64 view, u64 object, u64 component, CullWhy why);
 /// /test_delay?rest=bits (TLG_REST at start; off): simulations made for the console's 30 frames a second rest in the frames between. 1 the fog volume runs 30 times a
 /// second (the picture keeps the last one), 2 the wetness step and its water contact every second frame, with the time of both, 4 a spotlight whose light stands still draws its
 /// map 30 times a second

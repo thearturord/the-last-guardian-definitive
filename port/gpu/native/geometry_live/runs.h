@@ -7,7 +7,7 @@
 namespace geometry::live {
 using VisiblePair = std::array<render::runs::Visible, 2>;
 /// Still bodies only: no pose, no instance group, no special entry, no surface whose vertex program is given textures or vectors of its own (it may move vertices)
-inline void CullRuns(const Scene& scene, const Camera& camera, const Pair& passes, render::runs::Cache& cache, VisiblePair& out) {
+inline void CullRuns(const Scene& scene, const Camera& camera, const Pair& passes, render::runs::Cache& cache, VisiblePair& out, const float* boy = nullptr, float radius = 0) {
     const auto at = [&](const Key& k) -> render::runs::Bytes {
         const auto b = scene.buffers.find(k);
         return b != scene.buffers.end() ? render::runs::Bytes{b->second.address, b->second.bytes} : render::runs::Bytes{};
@@ -36,8 +36,10 @@ inline void CullRuns(const Scene& scene, const Camera& camera, const Pair& passe
                     }
                 }
             }
+            render::runs::Cache::Near near{.world = still ? body->world.data() : nullptr, .radius = radius};
+            if (boy != nullptr) near.place[0] = boy[0], near.place[1] = boy[1], near.place[2] = boy[2];
             const bool known = still && mesh.indices.address != 0 && mesh.vertices.address != 0 && (!model->streams[0].valid() || (mesh.rows.address != 0 && mesh.ids.address != 0));
-            cache.Add(out[n], known ? &mesh : nullptr, p.first_index, p.index_count, clip);
+            cache.Add(out[n], known ? &mesh : nullptr, p.first_index, p.index_count, clip, known && boy != nullptr ? &near : nullptr);
         }
     }
 }

@@ -298,7 +298,9 @@ void PlannerThread() {
         if (why.empty() && (Core::TestDelay::TriangleRuns() & 1) != 0) { // (only the view's triangles: runs.h)
             const auto cut = Clock::now();
             s.cut_runs.Step([](u64 address, void* to, std::size_t bytes) { return Guarded([&] { std::memcpy(to, reinterpret_cast<const void*>(address), bytes); }); });
-            CullRuns(s.mirror.Get(), in->facts.camera, plan->ours, s.cut_runs, plan->visible);
+            float boy[3], radius = 0;
+            const bool near_only = Core::TestDelay::NearBoy(boy, radius);
+            CullRuns(s.mirror.Get(), in->facts.camera, plan->ours, s.cut_runs, plan->visible, near_only ? boy : nullptr, radius);
             s.runs_choice.Add(Since(cut));
             const auto n = s.cut_runs.Count();
             for (const auto& v : plan->visible) s.runs_triangles += v.triangles, s.runs_kept += v.kept, s.runs_unknown += v.unknown, s.runs_ranges += v.ranges.size();

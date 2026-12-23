@@ -30,6 +30,7 @@
 #include "native/native_vkb_shader_prebuild.h"
 #include "native/native_c8_view.h"
 #include "native/native_c8_graph.h"
+#include "native/native_test_delay.h"
 #include "../tlggpu.h"
 #include <algorithm>
 #include <atomic>
@@ -1637,6 +1638,11 @@ extern "C" __attribute__((sysv_abi)) int tlg_lua_load(void* L, void* options, co
     static constexpr std::string_view Empty = "--";
     if (StartsWith(buffer, size, "--TLGLOG ")) {
         const std::string_view text(buffer + 9, size - 9);
+        if (text.starts_with("boyat ")) { // (every game step while the radius experiment runs: not printed)
+            float x = 0, y = 0, z = 0;
+            if (std::sscanf(std::string(text.substr(6)).c_str(), "%f %f %f", &x, &y, &z) == 3) Core::TestDelay::BoyAt(x, y, z);
+            return original(L, options, Empty.data(), Empty.size(), name);
+        }
         if (text == "grip replay go") {
             // tlg grip test: play the recorded run + jump (TLG_PAD_REPLAY) once the boy has control.
             if (const char* pf = std::getenv("TLG_PAD_FILE"); pf && *pf)

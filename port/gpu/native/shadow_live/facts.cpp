@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "render_core/leave_out.h"
 #include "shadow_live/facts.h"
 #include "../frame_passes/igpu.h"
 #include <algorithm>
@@ -276,6 +277,8 @@ std::optional<Refusal> Import(const ViewFacts& v, Scene& out) {
     return std::nullopt;
 }
 ViewRequest RequestOf(const ViewFacts& v, const Scene& s) {
-    return {.light = s.light, .category = 0, .scheduled = true, .occluders_supplied = true, .occluders = v.occluders};
+    float boy[3], radius = 0;
+    const bool near = render::leave_out::Near(boy, radius);
+    return {.light = s.light, .category = 0, .scheduled = true, .occluders_supplied = true, .occluders = v.occluders, .near = near ? std::array<float, 4>{boy[0], boy[1], boy[2], radius} : std::array<float, 4>{}};
 }
 } // namespace shadow::live

@@ -86,6 +86,14 @@ Result<Selection> Select(const Snapshot& snap, const ViewRequest& req) {
             refused = Refusal{Code::InvalidBounds, k, "bounds missing, inverted, non-finite or without a producer"};
             return;
         }
+        if (req.near[3] > 0) {
+            float d2 = 0;
+            for (std::size_t i = 0; i < 3; ++i) {
+                const float away = std::max({o.bounds.lo[i] - req.near[i], req.near[i] - o.bounds.hi[i], 0.0f});
+                d2 += away * away;
+            }
+            if (d2 > req.near[3] * req.near[3]) return decide(Verdict::OutsideFrustum, 6);
+        }
         if (test) {
             for (u8 i = 0; i < 6; ++i) { // (the engine's order: the first plane the box is outside of decides)
                 if (policy::OutsidePlane(planes[i], o.bounds)) return decide(Verdict::OutsideFrustum, i);

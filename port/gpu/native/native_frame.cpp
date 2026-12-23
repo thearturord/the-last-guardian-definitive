@@ -286,6 +286,19 @@ struct Ring {
         }
         return n;
     }
+    /// Whether every parked job is one the workers are told of (under the ring's lock)
+    template <class F>
+    [[nodiscard]] bool All(u64 tcb, F&& told) const {
+        Acquire(tcb);
+        const u32 write = R<u32>(base + 0x10), size = R<u32>(base + 8);
+        const u64 at = R<u64>(base);
+        bool all = true;
+        for (u32 i = R<u32>(base + 0xc); i != write && all; ++i) {
+            all = told(R<u64>(at + 8ull * ((size - 1) & i)));
+        }
+        ReleaseLock();
+        return all;
+    }
     /// The first job that may run leaves the ring; the front one takes its place (the order of parked jobs means nothing: they are put back at the end again and again)
     bool PopReady(u64 tcb, u64& job) const {
         if (Ready(1) == 0) {
@@ -312,6 +325,19 @@ struct Ring {
 const bool default_job_pick = [] { const char* e = std::getenv("TLG_JOB_PICK"); return e != nullptr && e[0] == '1'; }();
 std::atomic<bool> job_pick{default_job_pick};
 std::atomic<u64> c_picked{0}, c_wakes_spared{0};
+/// /test_delay?job_told=1 (TLG_JOB_TOLD=1 at start; off): the worker that watches the parked jobs sleeps on the job semaphore instead of looking every 50 us, as long as all
+/// of them are character animation jobs that wait for their extension's lock + 0x8c. DelayPrepareTick opens those locks and then tells the workers (JobLocksOpened). No
+/// wake-up is lost: a worker parks its job, then looks at the lock; the task opens the lock, then looks at the parked jobs (both with a full barrier between). ToldNetUs is
+/// a net under that; told_net counts how often it found a job that nobody had told of
+const bool default_job_told = [] { const char* e = std::getenv("TLG_JOB_TOLD"); return e != nullptr && e[0] == '1'; }();
+std::atomic<bool> job_told{default_job_told};
+std::atomic<bool> g_watch_asleep{false};
+std::atomic<u64> c_told_sleeps{0}, c_told_net{0}, c_told_opened{0}, c_told_wakes{0}, c_told_other{0}, c_watch_looks{0};
+constexpr u32 ToldNetUs = 2000;
+/// A character animation job (callback 0x01caa310, its extension + 0x40) that waits for the lock DelayPrepareTick opens
+bool IsTold(u64 job) {
+    return job != 0 && R<u64>(job + 8) == Global(0x01caa310) && R<u64>(job + 0x18) == R<u64>(job + 0x40) + 0x8c;
+}
 } // namespace
 
 u64 MainFrameCount() {
@@ -323,6 +349,23 @@ void SetJobSleep(bool enabled, bool reset) {
 }
 void SetJobPick(bool enabled) {
     job_pick.store(enabled);
+}
+void SetJobTold(bool enabled) {
+    job_told.store(enabled);
+}
+u64 PS4_SYSV_ABI JobLocksOpened(GuestHooks::MidContext*) {
+    const u64 system = R<u64>(Global(JobSystem));
+    if (!job_told.load(std::memory_order_relaxed) || system == 0) {
+        return 0;
+    }
+    c_told_opened.fetch_add(1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_seq_cst); // the locks are open before the parked jobs are looked at
+    const s32 asleep = g_blocked_sleepers.load(std::memory_order_seq_cst) + (g_watch_asleep.load(std::memory_order_seq_cst) ? 1 : 0);
+    if (const s32 wake = std::min(static_cast<s32>(Ring{system + 0x190}.Ready(8)), asleep); wake > 0) {
+        CallG(SignalSema, R<u64>(system + 0x1a8), static_cast<u64>(wake));
+        c_told_wakes.fetch_add(static_cast<u64>(wake), std::memory_order_relaxed);
+    }
+    return 0;
 }
 void SetRingPeek(bool enabled) {
     ring_peek.store(enabled);
@@ -569,6 +612,12 @@ u64 PS4_SYSV_ABI WorkerMain(u64 start, u64, u64, u64, u64, u64, u64, u64) {
                     W<u64>(R<u64>(blocked.base) + 8ull * static_cast<s32>((size - 1) & write), job);
                 }
                 blocked.ReleaseLock();
+                if (g_watch_asleep.load(std::memory_order_seq_cst) && !IsTold(job)) { // a job nobody tells of: the watcher has to look again
+                    CallG(SignalSema, R<u64>(system + 0x1a8), static_cast<u64>(g_blocked_sleepers.load(std::memory_order_seq_cst) + 1));
+                    c_told_other.fetch_add(1, std::memory_order_relaxed);
+                } else if (job_told.load(std::memory_order_relaxed) && Ring::MayRun(job)) { // its lock opened while it was parked: told by nobody else
+                    CallG(SignalSema, R<u64>(system + 0x1a8), u64{1});
+                }
                 take_blocked = false;
                 Count(&PtStats::blocked, worker_blocked);
                 if (jt) {
@@ -631,7 +680,23 @@ u64 PS4_SYSV_ABI WorkerMain(u64 start, u64, u64, u64, u64, u64, u64, u64) {
                     watching = true;
                     c_watch_takes.fetch_add(1, std::memory_order_relaxed);
                 }
-                if (render::WatcherNaps()) { // test, off: see render_core/empty_gpu.h
+                bool told = false;
+                if (pick && job_told.load(std::memory_order_relaxed)) {
+                    g_watch_asleep.store(true, std::memory_order_seq_cst); // (before the last look: whoever parks or opens after it wakes us)
+                    told = blocked.All(tcb, IsTold);
+                    if (told && blocked.Ready(1) == 0) {
+                        u32 timeout = ToldNetUs;
+                        c_told_sleeps.fetch_add(1, std::memory_order_relaxed);
+                        if (static_cast<s32>(CallG(WaitSema, R<u64>(system + 0x1a8), u64{1}, reinterpret_cast<u64>(&timeout))) != 0 && blocked.Ready(1) != 0) {
+                            c_told_net.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                    g_watch_asleep.store(false, std::memory_order_seq_cst);
+                }
+                c_watch_looks.fetch_add(1, std::memory_order_relaxed);
+                if (told) {
+                    // (slept above, or a job may run: around again)
+                } else if (render::WatcherNaps()) { // test, off: see render_core/empty_gpu.h
                     WatcherNap();
                 } else {
                     for (int i = 0; i < 32; ++i) {
@@ -1675,6 +1740,9 @@ u64 FindHandler(const char* name) {
     if (n == "frame_app_run") {
         return reinterpret_cast<u64>(&AppRun);
     }
+    if (n == "job_locks_opened") {
+        return reinterpret_cast<u64>(&JobLocksOpened);
+    }
     if (n == "frame_job_group") {
         return reinterpret_cast<u64>(&JobNewGroup);
     }
@@ -1718,7 +1786,7 @@ nlohmann::json Report() {
             {"workers", {{"query_wake", query_wake.load()}, {"collect_retries", collect_retries.load()}, {"collect_cpu_ns", collect_cpu_ns.load()},
                          {"collect_sleeps", collect_sleeps.load()}, {"collect_woken", collect_woken.load()}, {"threads", worker_threads.load()}, {"jobs", worker_jobs.load() + PtSum(&PtStats::jobs)}, {"blocked", worker_blocked.load() + PtSum(&PtStats::blocked)}, {"idles", worker_idles.load() + PtSum(&PtStats::idles)},
                          {"exits", worker_exits.load()}, {"watch_takes", c_watch_takes.load()}, {"blocked_sleeps", c_blocked_sleeps.load()},
-                         {"watch_wakes", c_watch_wakes.load()}, {"legacy_spin", JobSpinLegacy()}, {"ring_peek", RingPeek()}, {"job_pick", job_pick.load()}, {"picked", c_picked.load()}, {"wakes_spared", c_wakes_spared.load()}, {"peek_skips", c_peek_skips.load() + PtSum(&PtStats::peek_skips)}, {"stats_perthread", stats_pt.load()}, {"nap_yield", NapYield()}, {"naps", jt_naps.load()}}},
+                         {"watch_wakes", c_watch_wakes.load()}, {"legacy_spin", JobSpinLegacy()}, {"ring_peek", RingPeek()}, {"job_pick", job_pick.load()}, {"picked", c_picked.load()}, {"job_told", job_told.load()}, {"told_sleeps", c_told_sleeps.load()}, {"told_net", c_told_net.load()}, {"told_opened", c_told_opened.load()}, {"told_wakes", c_told_wakes.load()}, {"told_other", c_told_other.load()}, {"watch_looks", c_watch_looks.load()}, {"wakes_spared", c_wakes_spared.load()}, {"peek_skips", c_peek_skips.load() + PtSum(&PtStats::peek_skips)}, {"stats_perthread", stats_pt.load()}, {"nap_yield", NapYield()}, {"naps", jt_naps.load()}}},
             {"job_times", [] {
                  std::scoped_lock lock{job_time_lock};
                  nlohmann::json list = nlohmann::json::array();

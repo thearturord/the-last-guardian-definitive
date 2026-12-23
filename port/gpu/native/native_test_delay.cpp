@@ -1,13 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Sensitivity test switches: see native_test_delay.h. Test only, all off unless set.
 
+#include <cctype>
+#include <cmath>
+#include <map>
+#include <shared_mutex>
+#include <tuple>
+#include <unordered_map>
+#include <sys/uio.h>
+#include <unistd.h>
 #include "render_core/empty_gpu.h"
 #include "render_core/cheap.h"
+#include "render_core/leave_out.h"
 #include "native/native_c8.h"
 #include "native/native_c8_verify.h"
 #include "native/geometry_live/own.h"
 #include "native/shadow_live/own.h"
 #include "native/native_test_delay.h"
+#include "native/native_guest.h"
 #include "native/native_frame.h"
 #include "native/native_systems.h"
 #include "native/native_physics.h"
@@ -143,6 +153,21 @@ std::atomic<u32> skip_shadows{0};
 std::atomic<u32> skin_early{[] { const char* e = std::getenv("TLG_SKIN_EARLY"); return e != nullptr && e[0] == '1' ? 1u : 0u; }()};
 std::atomic<u32> rest_bits{[] { const char* e = std::getenv("TLG_REST"); return e != nullptr ? static_cast<u32>(std::strtoul(e, nullptr, 10)) : 0u; }()};
 std::atomic<u32> triangle_runs{[] { const char* e = std::getenv("TLG_RUNS"); return e != nullptr ? static_cast<u32>(std::strtoul(e, nullptr, 10)) : 0u; }()};
+std::string Lower(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+std::shared_mutex hide_mutex;
+std::string hide_word;                    ///< lower case; under hide_mutex, as the next one
+std::unordered_map<u64, bool> hide_known; ///< by component (forgotten with a new word: a test is short)
+std::atomic<bool> hide_on{false};
+std::atomic<s64> cull_list_until{0};
+std::mutex cull_list_mutex;
+std::map<std::tuple<u32, u64, u64>, nlohmann::json> cull_list;
+std::atomic<float> radius_m{[] { const char* e = std::getenv("TLG_RADIUS"); return e != nullptr ? std::strtof(e, nullptr) : 0.0f; }()};
+std::atomic<float> boy_x{0}, boy_y{0}, boy_z{0};
+std::atomic<s64> boy_ns{0}; ///< when the script last said so (0 never)
+std::array<std::atomic<u64>, 4> c_radius_in{}, c_radius_out{}; ///< by the cull's pass: 0 camera, 1 lamp, 2 sun
 std::atomic<bool> no_cs_waw{false};
 std::atomic<bool> sched_all{false};
 std::atomic<u64> c_sched_polls{0}, c_sched_moved{0}, c_sched_multi{0}, c_sched_idle{0};
@@ -569,6 +594,8 @@ nlohmann::json ReportJson() {
     j["c8"] = Core::C8::Live();
     j["skip_shadows"] = skip_shadows.load();
     j["runs"] = triangle_runs.load();
+    j["radius"] = {{"metres", radius_m.load()}, {"boy", {boy_x.load(), boy_y.load(), boy_z.load()}}, {"known", boy_ns.load() != 0}, {"kept_camera_lamp_sun", {c_radius_in[0].load(), c_radius_in[1].load(), c_radius_in[2].load()}},
+                   {"left_out", {c_radius_out[0].load(), c_radius_out[1].load(), c_radius_out[2].load()}}};
     j["rest"] = rest_bits.load();
     j["skin_early"] = skin_early.load();
     j["no_cs_waw"] = no_cs_waw.load();
@@ -919,6 +946,9 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     if (const auto it = p.find("cheap"); it != p.end()) {
         render::cheap::bits.store(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)));
     }
+    if (const auto it = p.find("job_told"); it != p.end()) {
+        NativeFrame::SetJobTold(it->second == "1");
+    }
     if (const auto it = p.find("job_pick"); it != p.end()) {
         NativeFrame::SetJobPick(it->second == "1");
     }
@@ -1022,6 +1052,18 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     }
     if (const auto it = p.find("runs"); it != p.end()) {
         triangle_runs.store(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)), std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("radius"); it != p.end()) {
+        radius_m.store(std::strtof(it->second.c_str(), nullptr), std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("hide"); it != p.end()) {
+        const std::unique_lock lock{hide_mutex};
+        hide_known.clear(), hide_word = it->second == "-" ? std::string{} : Lower(it->second), hide_on.store(!hide_word.empty(), std::memory_order_relaxed);
+        render::leave_out::hidden.store(hide_word.empty() ? nullptr : &HiddenByName, std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("cull_list"); it != p.end()) {
+        const std::scoped_lock lock{cull_list_mutex};
+        cull_list.clear(), cull_list_until.store(std::chrono::steady_clock::now().time_since_epoch().count() + 200'000'000, std::memory_order_relaxed);
     }
     if (const auto it = p.find("skip_shadows"); it != p.end()) {
         skip_shadows.store(static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)), std::memory_order_relaxed);
@@ -1258,6 +1300,12 @@ void RegisterEndpoint() {
         Core::DebugServer::Register("/test_layout",
                                     "K1 / K6 thread layout test: ?render=mask&backend=mask&engine=mask&havok=mask&other=mask (logical CPU bits), ?prio_<group>=-2..2 (thread priority), ?off=1; no arguments: the state",
                                     LayoutEndpoint);
+        Core::DebugServer::Register("/cull_list", "the objects of the last /test_delay?cull_list=1: pass (0 camera, 1 lamp, 2 sun), what became of each, names upwards, box", [](const Core::DebugServer::Params&) -> nlohmann::json {
+            const std::scoped_lock lock{cull_list_mutex};
+            nlohmann::json rows = nlohmann::json::array();
+            for (const auto& [k, row] : cull_list) rows.push_back(row);
+            return rows;
+        });
         Core::DebugServer::Register("/task_profile", "?seconds=8&hz=1000: samples every thread that runs engine task spans; per task the game-image addresses (spans file on)",
                                     TaskProfile);
         if (d_render.load() + d_resolver.load() + d_record.load() + d_gpu.load() + d_present.load() != 0 || !tasks_asked.empty()) {
@@ -1908,6 +1956,83 @@ u32 RestBits() {
     return rest_bits.load(std::memory_order_relaxed);
 }
 
+void BoyAt(float x, float y, float z) {
+    render::leave_out::near.store(&NearBoy, std::memory_order_relaxed);
+    boy_x.store(x, std::memory_order_relaxed), boy_y.store(y, std::memory_order_relaxed), boy_z.store(z, std::memory_order_relaxed);
+    boy_ns.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_release);
+}
+bool NearBoy(float place[3], float& radius) {
+    radius = radius_m.load(std::memory_order_relaxed);
+    if (!(radius > 0.0f)) return false;
+    const s64 at = boy_ns.load(std::memory_order_acquire);
+    if (at == 0 || std::chrono::steady_clock::now().time_since_epoch().count() - at > 1'000'000'000) return false;
+    place[0] = boy_x.load(std::memory_order_relaxed), place[1] = boy_y.load(std::memory_order_relaxed), place[2] = boy_z.load(std::memory_order_relaxed);
+    return true;
+}
+namespace {
+/// Our own memory, read so that a bad address is an answer and not a fault
+template <class T> bool Peek(u64 at, T& to) {
+    iovec here{&to, sizeof(T)}, there{reinterpret_cast<void*>(at), sizeof(T)};
+    return at > 0x10000 && process_vm_readv(getpid(), &here, 1, &there, 1, 0) == static_cast<ssize_t>(sizeof(T));
+}
+/// An engine object's name: id at + 0xc, text at [table 0x02716230 + 32 * id]
+std::string NameOf(u64 object) {
+    u32 id = 0;
+    u64 text = 0;
+    std::array<char, 96> t{};
+    if (!Peek(object + 0xc, id) || id == 0 || id > 4'000'000) return {};
+    if (!Peek(Core::NativeGuest::Global(0x02716230) + 32ull * id, text)) return {};
+    for (std::size_t i = 0; i + 1 < t.size(); ++i) {
+        if (!Peek(text + i, t[i]) || t[i] == 0) break;
+        if (t[i] < 0x20 || t[i] > 0x7e) return {};
+    }
+    return t.data();
+}
+std::vector<std::string> NamesUp(u64 object) {
+    std::vector<std::string> names;
+    for (u32 i = 0; i < 12 && object != 0; ++i) {
+        names.push_back(NameOf(object));
+        if (names.back() == "_world" || !Peek(object + 0x38, object)) break;
+    }
+    return names;
+}
+} // namespace
+bool HiddenByName(u64 component) {
+    if (!hide_on.load(std::memory_order_relaxed) || component == 0) return false;
+    {
+        const std::shared_lock lock{hide_mutex};
+        if (const auto it = hide_known.find(component); it != hide_known.end()) return it->second;
+    }
+    const std::unique_lock lock{hide_mutex};
+    bool hidden = false;
+    const std::vector<std::string> names = NamesUp(component);
+    for (std::size_t from = 0; from < hide_word.size();) { // (words between commas: any of them)
+        const std::size_t to = std::min(hide_word.find(',', from), hide_word.size());
+        const std::string word = hide_word.substr(from, to - from);
+        for (const std::string& n : names) hidden = hidden || (!word.empty() && Lower(n).find(word) != std::string::npos);
+        from = to + 1;
+    }
+    return hide_known[component] = hidden;
+}
+bool CullListOn() {
+    const s64 until = cull_list_until.load(std::memory_order_relaxed);
+    return until != 0 && std::chrono::steady_clock::now().time_since_epoch().count() < until;
+}
+void CullListAdd(u32 pass, u64 view, u64 object, u64 component, CullWhy why) {
+    const std::scoped_lock lock{cull_list_mutex};
+    if (cull_list.contains({pass, view, object})) return;
+    std::array<float, 8> box{};
+    std::array<u32, 2> state{};
+    u64 group = 0;
+    const bool has_box = Peek(component + 0x170, box);
+    (void)Peek(object + 0x30, state), (void)Peek(object + 0xa0, group);
+    nlohmann::json row{{"pass", pass}, {"view", view}, {"object", object}, {"why", static_cast<u32>(why)}, {"skinned", state[1] == 1}, {"group", group != 0}, {"names", NamesUp(component)}};
+    if (has_box && std::all_of(box.begin(), box.end(), [](float f) { return std::isfinite(f); })) row["box"] = {box[0], box[1], box[2], box[4], box[5], box[6]};
+    cull_list.emplace(std::tuple{pass, view, object}, std::move(row));
+}
+void CountRadius(u32 pass, bool left_out) {
+    (left_out ? c_radius_out : c_radius_in)[std::min(pass, 3u)].fetch_add(1, std::memory_order_relaxed);
+}
 u32 TriangleRuns() {
     return triangle_runs.load(std::memory_order_relaxed);
 }

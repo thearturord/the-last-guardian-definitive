@@ -415,6 +415,13 @@
       "expect": "418b842434010000"
     },
     {
+      "name": "JobLocksOpened",
+      "ghidra": "0x1254248",
+      "mode": "mid",
+      "handler": "job_locks_opened",
+      "expect": "418b842420010000"
+    },
+    {
       "name": "QueryCarryAfterReset",
       "ghidra": "0x12770b0",
       "mode": "call",

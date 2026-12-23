@@ -1534,13 +1534,14 @@ bool UpscaleSession() {
 
 // TLG_UPSCALE_FSR1=1 (default off): a frame drawn smaller than the output, with no anti-aliasing that upscales, is enlarged by AMD's FSR 1 (an edge-following enlarge,
 // then its sharpening) in place of the game's plain enlarge pass. It needs one finished frame only: no camera offset, no motion, no history.
-// TLG_UPSCALE_SHARP: the sharpening, 0 (that pass is left out) to 1 (AMD's strongest); unset 0.9 (AMD's usual 0.2 stops)
+// TLG_UPSCALE_SHARP: the sharpening, 0 (that pass is left out) to 1 (AMD's strongest); unset 0: the game sharpens already and so does the presenter (CAS, tlg.ini `sharpen`).
+// At 0.9 on top of those the picture got black outlines, like a drawing (lapkill310 to 313, seen by eye)
 bool SharpEnlargeOn() {
     static const bool on = [] { const char* e = std::getenv("TLG_UPSCALE_FSR1"); return e != nullptr && e[0] == '1'; }();
     return on;
 }
 float SharpAmount() {
-    static const float amount = [] { const char* e = std::getenv("TLG_UPSCALE_SHARP"); return e != nullptr ? std::clamp(std::strtof(e, nullptr), 0.0f, 1.0f) : 0.9f; }();
+    static const float amount = [] { const char* e = std::getenv("TLG_UPSCALE_SHARP"); return e != nullptr ? std::clamp(std::strtof(e, nullptr), 0.0f, 1.0f) : 0.0f; }();
     return amount;
 }
 struct SharpEnlarge {

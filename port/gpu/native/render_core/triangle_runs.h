@@ -45,7 +45,9 @@ public:
     /// Once per planned frame, before Add: makes boxes and looks at known meshes again, within the budget
     void Step(const Reader& read);
     /// The next draw of the pass. `clip`: row vectors, clip = (position, 1) * clip. Null mesh: not for us, drawn whole
-    void Add(Visible& out, const Mesh* mesh, std::uint32_t first, std::uint32_t count, const std::array<float, 16>& clip);
+    /// `near` (an experiment that changes the picture): runs whose box is farther than `radius` from `place` are left out too; `world`: row vectors
+    struct Near { const float* world{}; float place[3]{}, radius{}; };
+    void Add(Visible& out, const Mesh* mesh, std::uint32_t first, std::uint32_t count, const std::array<float, 16>& clip, const Near* near = nullptr);
     struct Counts { std::uint64_t meshes{}, ready{}, refused{}, changed{}, runs{}, looked{}; };
     [[nodiscard]] Counts Count() const;
     [[nodiscard]] std::vector<std::string> Why() const; ///< the refused meshes

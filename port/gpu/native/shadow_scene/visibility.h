@@ -3,6 +3,7 @@
 // The policy is the engine's pass-1 cull rule (CullRange, native_scene_cull.cpp 899-1024) applied to the sealed snapshot: no engine list,
 // no per-object visible bit, no prepared batch is read. The order is decided here (see Select).
 #pragma once
+#include <array>
 #include <span>
 #include <vector>
 #include "render_core/cull.h"
@@ -17,6 +18,7 @@ struct ViewRequest {
     bool scheduled{};         ///< the light has a shadow view this frame (inherited: CullViews 2065-2098 and the atlas assignment)
     bool occluders_supplied{}; ///< false: refuse as soon as a test would need them
     std::span<const OccluderVolume> occluders{};
+    std::array<float, 4> near{}; ///< an experiment, off at w = 0: boxes farther than w from xyz count as outside (/test_delay?radius=)
 };
 
 enum class Verdict : u8 {

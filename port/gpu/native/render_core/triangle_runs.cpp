@@ -114,7 +114,7 @@ void Cache::Step(const Reader& read) {
     }
 }
 
-void Cache::Add(Visible& out, const Mesh* mesh, std::uint32_t first, std::uint32_t count, const std::array<float, 16>& clip) {
+void Cache::Add(Visible& out, const Mesh* mesh, std::uint32_t first, std::uint32_t count, const std::array<float, 16>& clip, const Near* near) {
     if (out.at.empty()) out.at.push_back(0);
     const Entry* e = nullptr;
     if (mesh != nullptr && mesh->count > Triangles * 3 / 2) {
@@ -145,6 +145,16 @@ void Cache::Add(Visible& out, const Mesh* mesh, std::uint32_t first, std::uint32
             const float at = p[0] * b[0] + p[1] * b[1] + p[2] * b[2] + p[3], reach = p[4] * b[3] + p[5] * b[4] + p[6] * b[5];
             const float margin = 1e-4f * (p[4] * std::fabs(b[0]) + p[5] * std::fabs(b[1]) + p[6] * std::fabs(b[2]) + std::fabs(p[3]) + reach);
             in = in && !(at + reach < -margin); // (a NaN keeps the run)
+        }
+        if (in && near != nullptr) {
+            float d2 = 0;
+            for (std::uint32_t k = 0; k < 3; ++k) {
+                const float* w = near->world;
+                const float at = b[0] * w[k] + b[1] * w[4 + k] + b[2] * w[8 + k] + w[12 + k], reach = b[3] * std::fabs(w[k]) + b[4] * std::fabs(w[4 + k]) + b[5] * std::fabs(w[8 + k]);
+                const float away = std::max(std::fabs(at - near->place[k]) - reach, 0.0f);
+                d2 += away * away;
+            }
+            in = !(d2 > near->radius * near->radius);
         }
         if (!in) continue;
         const std::uint32_t from = first + r * Triangles * 3, size = std::min(Triangles * 3, count - r * Triangles * 3);
