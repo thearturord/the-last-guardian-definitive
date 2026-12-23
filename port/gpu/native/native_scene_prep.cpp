@@ -12,6 +12,7 @@
 #include "native/native_device.h"
 #include "native/native_draw.h"
 #include "native/native_scene_prep.h"
+#include "native/render_core/tally.h"
 
 namespace Core::NativeScenePrep {
 namespace {
@@ -126,7 +127,7 @@ bool ZeroOrNan(float v) {
 float ScrollStep(bool use_app, const float* step) {
     return use_app ? R<float>(R<u64>(Global(App)) + 0x194) : *step;
 }
-std::atomic<u64> material_animated{0}, material_updated{0}, material_buffers{0}, material_buffers_new{0};
+render::Tally material_animated{0}, material_updated{0}, material_buffers{0}, material_buffers_new{0};
 
 /// A material's light / constant buffer (+ 0x38): when the material has one to keep (+ 0x1e4), under its lock (+ 0x1e0, taken by 0x015fed00); a
 /// changed material (0x01d5ddf0) drops its old buffer (0x01c45a70 with the app's + 0x48), a material without one gets a new 0x500-byte buffer

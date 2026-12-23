@@ -20,6 +20,11 @@
 #include <windows.h>
 #include <wchar.h>
 #endif
+#ifdef __linux__
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
 /* Profiler hooks of the original fix (issue #41): the profiler is not in this build, so they do nothing. */
 #define OS_PROF(var,name) void *var=NULL
@@ -32,6 +37,7 @@ typedef struct Waiter {
     pthread_cond_t event;  /* the slow path's condition variable, made for this wait */
     pthread_cond_t *wake;  /* the condition variable a signal wakes (&event, or the waiting thread's own in the fast path) */
     uint64_t signaled_tsc; /* K4 meters: when a signal handed this waiter its count */
+    uint32_t *word, turn;  /* TLG_SEMA_DIRECT: the waiting thread's own wake word (NULL: the condition variable above) and the number that ends this wait */
     struct Waiter *next;
 } Waiter;
 typedef struct Sema {
@@ -197,6 +203,82 @@ static pthread_cond_t *thread_wake(void) {
     }
     return &wake;
 }
+/* TLG_SEMA_DIRECT=1 (off by default, Linux): a signal wakes its waiters after it gave the semaphore's lock back, and the woken thread does not take that lock again. With the condition variable
+ * the woken thread needs the lock its waker still holds, sleeps a second time on it and has to be woken twice. Who gets the tokens, and in which order, is decided under the lock as before.
+ * Every thread has one wake word, never freed (its waker may touch it after the thread went on or ended). Each wait has a number, one more than the thread's last; the word holds the newest
+ * number whose wait is over and only grows, so a waker that comes late (the wait timed out meanwhile) ends no other wait. For tests: live by a spin setting from 2^60 to 2^61. */
+#ifdef __linux__
+static uint32_t *thread_word(void) {
+    static _Thread_local uint32_t *word;
+    if (!word) {
+        word=aligned_alloc(64,64);
+        if (!word) { fputs("STOP: semaphore wake word: out of memory\n",stderr); exit(21); }
+        memset(word,0,64);
+    }
+    return word;
+}
+static int direct_mode(void) {
+    static int mode=-1;
+    int m=__atomic_load_n(&mode,__ATOMIC_RELAXED);
+    if (m<0) { const char *e=getenv("TLG_SEMA_DIRECT"); m=e && *e=='1'; __atomic_store_n(&mode,m,__ATOMIC_RELAXED); }
+    return m || __atomic_load_n(&runtime_sema_spin_cycles,__ATOMIC_RELAXED)>>60==1;
+}
+static void word_give(uint32_t *word,uint32_t turn) {
+    uint32_t v=__atomic_load_n(word,__ATOMIC_RELAXED);
+    while ((int32_t)(turn-v)>0) if (__atomic_compare_exchange_n(word,&v,turn,1,__ATOMIC_RELEASE,__ATOMIC_RELAXED)) {
+        syscall(SYS_futex,word,FUTEX_WAKE_PRIVATE,1,NULL,NULL,0);
+        return;
+    }
+}
+/* until the word reaches `turn`: 1, or until `end` (CLOCK_MONOTONIC; NULL: no limit): 0 */
+static int word_wait(uint32_t *word,uint32_t turn,const struct timespec *end) {
+    for (;;) {
+        const uint32_t v=__atomic_load_n(word,__ATOMIC_ACQUIRE);
+        if ((int32_t)(v-turn)>=0) return 1;
+        if (syscall(SYS_futex,word,FUTEX_WAIT_BITSET_PRIVATE,v,end,NULL,FUTEX_BITSET_MATCH_ANY)==-1) {
+            if (errno==ETIMEDOUT) return 0;
+            if (errno!=EAGAIN && errno!=EINTR) host_check(errno);
+        }
+    }
+}
+#else
+static int direct_mode(void) { return 0; }
+#endif
+/* TLG_LOCK_SPIN=N (0 = off, the default; 40 is about a microsecond): most locks of the game and of its semaphores are held for well under a microsecond, but a thread that finds one taken went to
+ * sleep in the kernel at once and had to be woken by the holder. It looks N times first. For tests: live, 40 looks, by a spin setting in the upper half of 2^60 to 2^61. */
+int runtime_lock_soon(pthread_mutex_t *m) {
+#ifdef __linux__
+    static int looks=-1;
+    int n=__atomic_load_n(&looks,__ATOMIC_RELAXED);
+    if (n<0) { const char *e=getenv("TLG_LOCK_SPIN"); n=e ? atoi(e) : 0; if (n<0) n=0; __atomic_store_n(&looks,n,__ATOMIC_RELAXED); }
+    if (!n && __atomic_load_n(&runtime_sema_spin_cycles,__ATOMIC_RELAXED)>>59==3) n=40;
+    for (int i=0;i<n;++i) {
+        _mm_pause();
+        if (!__atomic_load_n(&m->__data.__lock,__ATOMIC_RELAXED) && !pthread_mutex_trylock(m)) return 1;
+    }
+#else
+    (void)m;
+#endif
+    return 0;
+}
+static void sema_lock(Sema *s) { if (pthread_mutex_trylock(&s->mu) && !runtime_lock_soon(&s->mu)) pthread_mutex_lock(&s->mu); }
+typedef struct { uint32_t *word, turn; } Wake;
+#define WAKES 32
+/* under the semaphore's lock: the waiter is done; wake it now (condition variable) or with the others once the lock is free. Nothing of a direct waiter may be read after its wake */
+static void wake_later(Waiter *w,Wake *list,int *n) {
+    if (!w->word) { host_check(pthread_cond_signal(w->wake)); return; }
+#ifdef __linux__
+    if (*n<WAKES) { list[*n].word=w->word; list[(*n)++].turn=w->turn; }
+    else word_give(w->word,w->turn);
+#endif
+}
+static void wake_listed(const Wake *list,int n) {
+#ifdef __linux__
+    for (int i=0;i<n;++i) word_give(list[i].word,list[i].turn);
+#else
+    (void)list; (void)n;
+#endif
+}
 static int32_t wait_count_fast(uint32_t id,int32_t need,uint32_t *timeout,int block,uintptr_t frame) {
     static void *wait_site,*poll_site;
     if (!wait_site) { poll_site=tlggpu_prof_site("os.sem_poll",1); wait_site=tlggpu_prof_site("os.sem_wait",1); }
@@ -205,6 +287,7 @@ static int32_t wait_count_fast(uint32_t id,int32_t need,uint32_t *timeout,int bl
     if (!s) { tlggpu_prof_leave(p_call); return ERR(3); }
     if (block) meter(M_WAITS,1);
     uint64_t spin=block ? __atomic_load_n(&runtime_sema_spin_cycles,__ATOMIC_RELAXED) : 0;
+    if (spin>>60==1) spin=0; /* (direct wake for a test, no spin) */
     if (spin>>63) { /* K8: bit 63 = only the game's "main" thread spins (the engine's task manager) */
         static _Thread_local int is_main=-1;
         if (is_main<0) {
@@ -224,7 +307,7 @@ static int32_t wait_count_fast(uint32_t id,int32_t need,uint32_t *timeout,int bl
         if (hit) meter(M_SPIN_HITS,1);
     }
     OS_PROF(p_lock,"os.sem_lock_own (the semaphore's own lock, TLG_SEMA_FAST)");
-    pthread_mutex_lock(&s->mu);
+    sema_lock(s);
     tlggpu_prof_leave(p_lock);
     int32_t result=0;
     if (s->deleted) result=ERR(3);
@@ -235,6 +318,12 @@ static int32_t wait_count_fast(uint32_t id,int32_t need,uint32_t *timeout,int bl
     else {
         if (trace_waits()) fprintf(stderr,"Runtime: blocking wait on semaphore %u (need %d, count %d)\n",id,need,s->count);
         Waiter w={.need=need};
+#ifdef __linux__
+        if (direct_mode()) {
+            static _Thread_local uint32_t turns;
+            w.word=thread_word(); w.turn=++turns;
+        } else
+#endif
         w.wake=thread_wake();
         Waiter **tail=&s->first;
         while (*tail) tail=&(*tail)->next;
@@ -244,6 +333,20 @@ static int32_t wait_count_fast(uint32_t id,int32_t need,uint32_t *timeout,int bl
         runtime_wait_begin(timeout ? "semaphore (timed)" : "semaphore",(const void *)(uintptr_t)id,s->name,NULL,frame);
         OS_PROF(p_blocked,"wait.os_sem_blocked (game thread: a kernel semaphore has no count)");
         const uint64_t blocked_at=__rdtsc();
+#ifdef __linux__
+        if (w.word) {
+            pthread_mutex_unlock(&s->mu);
+            if (!word_wait(w.word,w.turn,timeout ? &end : NULL)) { /* too late, unless a signal came in just now */
+                pthread_mutex_lock(&s->mu);
+                if (!w.done) {
+                    Waiter **p=&s->first;
+                    while (*p!=&w) p=&(*p)->next;
+                    *p=w.next; w.result=ERR(60); w.done=1; __atomic_add_fetch(&timed_out,1,__ATOMIC_RELAXED);
+                }
+                pthread_mutex_unlock(&s->mu);
+            }
+        } else
+#endif
         while (!w.done) {
             int e=timeout ? pthread_cond_timedwait(w.wake,&s->mu,&end) : pthread_cond_wait(w.wake,&s->mu);
             if (e==ETIMEDOUT && !w.done) {
@@ -272,6 +375,7 @@ static int32_t wait_count_fast(uint32_t id,int32_t need,uint32_t *timeout,int bl
             uint64_t now=now_ns();
             *timeout=result ? 0 : (uint32_t)(now>=deadline ? 0 : (deadline-now)/1000);
         }
+        if (w.word) { tlggpu_prof_leave(p_call); return result; } /* (the lock is free already) */
     }
     pthread_mutex_unlock(&s->mu);
     tlggpu_prof_leave(p_call);
@@ -378,7 +482,8 @@ static int32_t signal_fast(uint32_t id,int32_t count) {
         return ERR(22);
     }
     OS_PROF(p_lock,"os.sem_lock_own (the semaphore's own lock, TLG_SEMA_FAST)");
-    pthread_mutex_lock(&s->mu);
+    Wake later[WAKES]; int n_later=0;
+    sema_lock(s);
     tlggpu_prof_leave(p_lock);
     int32_t result=0;
     if (s->deleted) result=ERR(3);
@@ -390,13 +495,14 @@ static int32_t signal_fast(uint32_t id,int32_t count) {
         while (*p) {
             Waiter *w=*p;
             if (w->need>s->count) { p=&w->next; continue; }
-            s->count-=w->need; *p=w->next; w->done=1;
-            w->signaled_tsc=__rdtsc(); meter(M_WAKES,1); ++woke;
-            host_check(pthread_cond_signal(w->wake));
+            s->count-=w->need; *p=w->next;
+            w->signaled_tsc=__rdtsc(); w->done=1; meter(M_WAKES,1); ++woke;
+            wake_later(w,later,&n_later);
         }
         if (s->hk && runtime_havok_probe_on()) { runtime_kind_meter(K_HK_SIGNALS,1); if (woke) runtime_kind_meter(K_HK_SIGNAL_WOKE,woke); }
     }
     pthread_mutex_unlock(&s->mu);
+    wake_listed(later,n_later);
     meter(M_SIGNALS,1); meter(M_SIGNAL_CYCLES,__rdtsc()-t0);
     return result;
 }
@@ -426,6 +532,9 @@ static int32_t wake_all(Sema *s,int32_t result) {
     while (s->first) {
         Waiter *w=s->first; s->first=w->next;
         w->result=result; w->done=1; ++count;
+#ifdef __linux__
+        if (w->word) { word_give(w->word,w->turn); continue; }
+#endif
         host_check(pthread_cond_signal(w->wake));
     }
     return count;

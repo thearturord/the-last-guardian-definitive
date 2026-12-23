@@ -115,6 +115,7 @@
 #include "native/native_untracked_ring.h"
 #include "core/memory.h"
 #include "core/address_space.h"
+#include "native/render_core/tally.h"
 
 /// pointer trace census (debug, 2026-11-19): the call site of this thread's in-place dynamic-buffer Map whose writes are not taken yet (0: none)
 thread_local unsigned long long tlg_ptrtrace_pending_caller = 0;
@@ -6942,7 +6943,7 @@ bool On() {
     return on;
 }
 thread_local u64 t_captured_draws = 0; ///< C8b: draws this thread's capture hook took (inline or not)
-std::atomic<u64> draws{0}, inline_draws{0}, dispatches{0}, indirect_dispatches{0}, async_dispatches{0};
+render::Tally draws{0}, inline_draws{0}, dispatches{0}, indirect_dispatches{0}, async_dispatches{0};
 std::atomic<u64> instance_resets{0}; ///< R5: draws whose instance count the engine's entry write set back to 1
 /// perf (heaviest save): our time on the engine thread per captured draw / dispatch (TakeDraw, TakeDispatch whole) and inside Graphics::Draw / Compute::Dispatch
 std::atomic<u64> take_draw_ns{0}, take_draw_n{0}, graphics_draw_ns{0}, take_dispatch_ns{0}, take_dispatch_n{0}, compute_dispatch_ns{0}, note_shader_ns{0};
@@ -12663,7 +12664,8 @@ struct SlotCopy {
 };
 std::mutex g_slot_ring_mutex;
 std::vector<SlotCopy> g_slot_copies; ///< slots copied since the last check (under g_slot_ring_mutex)
-std::atomic<u64> c_sr_calls{0}, c_sr_slots{0}, c_sr_bytes{0}, c_sr_skipped{0}, c_sr_alloc_failed{0}, c_sr_checked{0}, c_sr_changed{0}, c_sr_group_reset{0};
+render::Tally c_sr_slots{0}, c_sr_bytes{0};
+std::atomic<u64> c_sr_calls{0}, c_sr_skipped{0}, c_sr_alloc_failed{0}, c_sr_checked{0}, c_sr_changed{0}, c_sr_group_reset{0};
 
 void SlotRingCheck(const char* where) {
     std::vector<SlotCopy> copies;

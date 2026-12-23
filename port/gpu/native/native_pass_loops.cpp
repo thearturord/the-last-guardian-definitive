@@ -16,6 +16,7 @@
 #include <vector>
 #include <nlohmann/json.hpp>
 
+#include "native/env_once.h"
 #include "common/logging/log.h"
 #include "native/native_c8.h"
 #include "native/native_c8_verify.h"
@@ -45,7 +46,7 @@ bool LegacyOn() {
     return on;
 }
 bool Listed(const char* env, const char* name) {
-    const char* v = std::getenv(env);
+    const char* v = Core::EnvOnce(env);
     if (v == nullptr) {
         return false;
     }

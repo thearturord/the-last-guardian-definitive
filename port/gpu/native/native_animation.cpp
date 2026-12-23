@@ -25,6 +25,7 @@
 #include "native/native_animation.h"
 #include "native/native_draw.h"
 #include "native/native_hooks.h"
+#include "native/render_core/tally.h"
 
 namespace Core::NativeAnimation {
 namespace {
@@ -576,7 +577,7 @@ u64 PS4_SYSV_ABI SortVerifyAfter(GuestHooks::MidContext* c) {
 
 
 namespace {
-std::atomic<u64> body_runs{0}, body_evaluated{0}, body_moved{0}, body_turned{0};
+render::Tally body_runs{0}, body_evaluated{0}, body_moved{0}, body_turned{0};
 
 /// The engine's stack frame of 0x015a3130 mirrored byte for byte (records point into each other): At(off) = the engine's rbp - off.
 struct Frame {

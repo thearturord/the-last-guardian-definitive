@@ -98,6 +98,7 @@
 #include "native/native_c8.h"
 #include "native/native_c8_graph.h" // r3g5 H1: Reads (guest reads on the native record path)
 #include "native/native_vkb_work_census.h"
+#include "native/render_core/tally.h"
 
 
 extern "C" int runtime_memory_read_backing(uintptr_t address, void* data, uint64_t size);
@@ -1648,7 +1649,7 @@ Stream::Slice RowSlice(u64 size);
 /// C8d (P-A5): `site` 0 a lean row (FastRowT<true>), 1 a plain-path binding (BindStage); the written / reused counters are split by it
 Stream::Slice OwnedSlice(std::span<const u8> bytes, u32 site, u64 known_hash = 0);
 bool NativeOwnedOnceOn();
-std::atomic<u64> c_owned_copied{0}, c_owned_bytes_copied{0}; ///< W2: owned blocks the plain path copied per draw (no dedupe), and their bytes
+render::Tally c_owned_copied{0}, c_owned_bytes_copied{0}; ///< W2: owned blocks the plain path copied per draw (no dedupe), and their bytes
 bool BuildFlatFromDesc(const DrawDesc& in, const Stage& st, Core::NativeDraw::UserLayout& out);
 bool NativeRow(const Decoded& d, const Stage& st, u32* row, boost::container::small_vector<Stream::Use, 64>& uses, u64 serial);
 /// C8d (P-A5): a serial no batch has (FastRow pushes every hazard under it): the row of a native draw that opens a batch through Submit (per thread, as the tables)

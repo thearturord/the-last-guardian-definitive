@@ -95,6 +95,7 @@ static int32_t lock_mutex(GuestMutex **mutex, uintptr_t frame) {
     if (e) return e;
     GuestMutex *m = *mutex;
     int r = pthread_mutex_trylock(&m->native);
+    if (r == EBUSY && runtime_lock_soon(&m->native)) r = 0;
     if (r == EBUSY) {
         runtime_wait_begin("mutex", m, m->name, (const void *const *)&m->owner, frame);
         const int probe = runtime_havok_probe_on();

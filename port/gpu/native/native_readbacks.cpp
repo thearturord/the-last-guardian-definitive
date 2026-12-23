@@ -26,6 +26,7 @@
 #include "native/native_query_trace.h"
 #include "native/native_coord_trace.h"
 #include "native/native_vkb.h"
+#include "native/render_core/tally.h"
 
 namespace Core::NativeReadbacks {
 namespace {
@@ -169,7 +170,7 @@ bool QueryNoWait() {
     return on || render::NoQueryWait();
 }
 std::atomic<u64> sr_nowait_skipped{0}, sr_nowait_read{0};
-std::atomic<u64> sr_calls{0}, sr_rays{0}, sr_rays_kept{0}, sr_boxes{0}, sr_boxes_kept{0}, sr_index{0}, sr_hits{0}, sr_items{0};
+render::Tally sr_calls{0}, sr_rays{0}, sr_rays_kept{0}, sr_boxes{0}, sr_boxes_kept{0}, sr_index{0}, sr_hits{0}, sr_items{0};
 
 /// Records whose key (`key` offset, 32-bit) repeats keep the one with the smaller distance (+ 0xc), the engine's pairwise order.
 void Dedup(u64 records, u32 count, u32 stride, u32 key, u8* keep) {

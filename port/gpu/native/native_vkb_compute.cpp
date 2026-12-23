@@ -86,6 +86,7 @@
 #include "native/native_vkb_side_census.h"
 #include "native/shadps4/video_core/renderer_vulkan/vk_shader_boundary.h"
 #include "native/shadps4/video_core/renderer_vulkan/vk_shader_util.h"
+#include "native/render_core/tally.h"
 
 
 namespace Core::Vkb::Compute {
@@ -397,7 +398,7 @@ const VkbVulkan::Instance* instance = nullptr;
 
 std::atomic<u64> c_dispatches{0}, c_found{0}, c_compiled{0}, c_failed{0}, c_failed_unsupported_input{0}, c_failed_translation{0}, c_failed_pipeline{0},
     c_too_many_bindings{0}, c_compile_ns{0}, c_no_shader{0}, c_key_ns{0};
-std::atomic<u64> c_async_dispatches{0}, c_async_recorded{0}, c_async_unsupported{0}, c_gds_inits{0};
+render::Tally c_async_dispatches{0}, c_async_recorded{0}, c_async_unsupported{0}, c_gds_inits{0};
 std::atomic<u64> c_recorded{0}, c_indirect{0}, c_skip_not_compiled{0}, c_skip_multi_binding{0}, c_skip_buffer{0}, c_skip_image{0}, c_skip_image_type{0}, c_skip_sampler{0},
     c_skip_indirect_args{0}, c_skip_shared_memory{0}, c_skip_special{0}, c_flat_rebuilt{0}, c_record_ns{0};
 /// GPU time per shader (timestamps around every dispatch)

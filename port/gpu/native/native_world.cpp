@@ -32,6 +32,7 @@
 #include "native/native_systems.h"
 #include "native/native_spatial.h"
 #include "native/native_world.h"
+#include "native/render_core/tally.h"
 
 namespace Core::NativeWorld {
 using namespace Core::NativeGuest;
@@ -45,7 +46,8 @@ bool Off(const char* part) {
     return (legacy != nullptr && legacy[0] == '1') || (parts != nullptr && std::strstr(parts, part) != nullptr);
 }
 
-std::atomic<u64> gom_runs{0}, gom_queued{0}, gom_objects{0}, gom_moved{0}, gom_expired{0}, region_runs{0}, region_loads{0},
+render::Tally gom_objects{0}, gom_moved{0};
+std::atomic<u64> gom_runs{0}, gom_queued{0}, gom_expired{0}, region_runs{0}, region_loads{0},
     region_unloads{0}, step_runs{0}, step_jobs{0}, step_gathered[5]{}, event_runs[2]{}, event_handlers[2]{};
 
 

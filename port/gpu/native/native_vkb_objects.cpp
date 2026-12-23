@@ -29,6 +29,7 @@
 #include "native/shadps4/video_core/host_shaders/fill_pattern_comp.h"
 #include "native/shadps4/video_core/renderer_vulkan/vk_shader_util.h"
 #include "native/shadps4/video_core/renderer_vulkan/vk_platform.h"
+#include "native/render_core/tally.h"
 #include <vulkan/vulkan_format_traits.hpp>
 #include <condition_variable>
 #include <functional>
@@ -2722,7 +2723,8 @@ struct ObjectBufferMemo {
     bool ok{};
 };
 thread_local std::unique_ptr<std::array<ObjectBufferMemo, 4096>> t_object_buffers;
-std::atomic<u64> c_r7_ring_buffers{0}, c_r7_window_checks{0}, c_r7_window_differs{0}, c_r7_hits{0}, c_r7_resolves{0}, c_r7_whole_failed{0}, c_r7_range_fallback{0}, c_r7_past_end{0}, c_r7_ring_cb{0}, c_r7_cb_copied{0};
+render::Tally c_r7_ring_cb{0};
+std::atomic<u64> c_r7_ring_buffers{0}, c_r7_window_checks{0}, c_r7_window_differs{0}, c_r7_hits{0}, c_r7_resolves{0}, c_r7_whole_failed{0}, c_r7_range_fallback{0}, c_r7_past_end{0}, c_r7_cb_copied{0};
 std::atomic<u64> c_memo_memory_moved{0}; ///< entries that matched object, id and epoch but not memory or bytes (switch on: resolved again; off: the old window served)
 } // namespace
 void NoteConstantCopied() {
@@ -3278,7 +3280,7 @@ bool MemoOn() {
     static const bool on = [] { const char* e = std::getenv("TLG_VKB_MEMO"); return e == nullptr || e[0] != '0'; }();
     return on;
 }
-std::atomic<u64> c_memo_hits[3]{}, c_memo_misses[3]{}, c_memo_bumps[2]{};
+render::Tally c_memo_hits[3]{}, c_memo_misses[3]{}, c_memo_bumps[2]{};
 constexpr u32 MemoSize = 4096; // per thread, direct mapped
 struct BufferMemo {
     u64 address{}, size{}, epoch{~0ull};

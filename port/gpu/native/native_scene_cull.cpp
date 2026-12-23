@@ -28,6 +28,7 @@
 #include "native/native_vkb.h"
 #include "tlg_settings.h"
 #include "common/logging/log.h"
+#include "native/render_core/tally.h"
 
 namespace Core::NativeSceneCull {
 using namespace Core::NativeGuest;
@@ -177,8 +178,9 @@ bool Verify(const char* part) {
     static const char* v = std::getenv("TLG_SCENE_CULL_VERIFY");
     return v != nullptr && std::strstr(v, part) != nullptr;
 }
+render::Tally objects_added{0};
 std::atomic<u64> init_verify_runs{0}, init_verify_diffs{0}, planes_verify_runs{0}, planes_verify_diffs{0}, spawn_verify_runs{0},
-    spawn_verify_diffs{0}, spawn_runs{0}, jobs_queued{0}, ranges_run{0}, objects_added{0}, volumes_built{0}, subvolumes_built{0};
+    spawn_verify_diffs{0}, spawn_runs{0}, jobs_queued{0}, ranges_run{0}, volumes_built{0}, subvolumes_built{0};
 std::atomic<u64> spawn_diff_kind[8];
 
 /// x86 MINSS / MAXSS: the second operand when the first is not strictly smaller (larger), so NaN and equal values give the second.

@@ -22,6 +22,7 @@
 #include "native/native_camera.h"
 #include "native/native_draw.h"
 #include "native/native_hooks.h"
+#include "native/render_core/tally.h"
 
 namespace Core::NativeAi {
 namespace {
@@ -57,7 +58,7 @@ struct TaskSeen {
     u64 vtable = 0, count = 0;
 };
 std::map<u64, TaskSeen> census; // run function (ghidra) -> name, vtable, runs
-std::atomic<u64> census_calls{0}, census_no_task{0};
+render::Tally census_calls{0}, census_no_task{0};
 thread_local u64 t_task_run = 0, t_task = 0;
 } // namespace
 

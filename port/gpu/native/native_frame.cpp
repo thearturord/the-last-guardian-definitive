@@ -39,6 +39,7 @@
 #include "native/native_render_scene.h"
 #include "native/native_hooks.h"
 #include "native/vkb_core/vkb_reflex.h"
+#include "native/render_core/tally.h"
 
 namespace Core::NativeFrame {
 namespace {
@@ -86,7 +87,8 @@ constexpr u64 CreateEqueue = 0x024bf158, DeleteEqueue = 0x024bf178, AddHrTimer =
               MutexLock = 0x024bdbf8, MutexUnlock = 0x024bdbb8;
 
 std::atomic<u64> main_frames{0};
-std::atomic<u64> worker_threads{0}, worker_jobs{0}, worker_blocked{0}, worker_idles{0}, worker_exits{0};
+render::Tally worker_jobs{0};
+std::atomic<u64> worker_threads{0}, worker_blocked{0}, worker_idles{0}, worker_exits{0};
 // CollectJob (012558a0) parks on the query label. Only back off after
 // scanning the other queues. Never hold a guest pointer across the retry.
 constexpr u64 CollectCallback = 0x01729b90;
@@ -215,7 +217,7 @@ struct alignas(64) PtStats {
 constexpr u32 PtSlots = 64;
 PtStats pt_stats[PtSlots];
 std::atomic<u32> pt_next{0};
-alignas(64) std::atomic<u64> c_peek_skips{0};
+alignas(64) render::Tally c_peek_skips{0};
 PtStats* MyPt() {
     thread_local PtStats* mine = [] {
         const u32 i = pt_next.fetch_add(1, std::memory_order_relaxed);
@@ -224,7 +226,8 @@ PtStats* MyPt() {
     return mine;
 }
 /// Adds to the per-thread slot (stats_perthread on and a slot left) or to the shared counter.
-void Count(std::atomic<u64> PtStats::*field, std::atomic<u64>& shared) {
+template <class Shared>
+void Count(std::atomic<u64> PtStats::*field, Shared& shared) {
     if (stats_pt.load(std::memory_order_relaxed)) {
         if (PtStats* p = MyPt()) {
             (p->*field).store((p->*field).load(std::memory_order_relaxed) + 1, std::memory_order_relaxed); // single writer
@@ -1331,7 +1334,7 @@ u64 PS4_SYSV_ABI MainLoop(GuestHooks::MidContext* c) {
 // ---- A16 rest: the job system's calls (new group 0x01e45da0, new job 0x01e462c0, submit 0x01e46050, run 0x01e4baf0) ----
 namespace {
 constexpr u64 GetPrio = 0x024bf168, SetPrio = 0x024bdbe8, GroupRelease = 0x01e4bd50, NodeSignal = 0x01e4a8a0;
-std::atomic<u64> job_groups{0}, job_made{0}, job_submits{0}, job_submit_skipped{0}, job_runs{0}, job_runs_raised{0}, job_pool_waits{0};
+render::Tally job_groups{0}, job_made{0}, job_submits{0}, job_submit_skipped{0}, job_runs{0}, job_runs_raised{0}, job_pool_waits{0};
 std::atomic<u64> jv_same{0}, jv_differ{0};
 std::mutex jv_lock;
 std::string jv_first;

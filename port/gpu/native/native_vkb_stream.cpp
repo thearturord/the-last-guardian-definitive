@@ -17,6 +17,7 @@
 #include "native/native_m5_seal.h"
 #include "native/native_m5_head.h"
 #include "render_core/first_batch.h"
+#include "native/render_core/tally.h"
 
 #include <ctime>
 #include <cmath>
@@ -565,7 +566,7 @@ nlohmann::json TraceReport() {
     return out;
 }
 constexpr size_t MaxJobs = 16384;
-std::atomic<u64> c_hazard_checks{0}, c_hazard_barriers{0}, c_begin_barriers{0};
+render::Tally c_hazard_checks{0}, c_hazard_barriers{0}, c_begin_barriers{0};
 std::atomic<u64> c_sched_step_ns{0}, c_sched_step_n{0}, c_declare_ns{0}, c_declare_n{0}; ///< C6d (D25): the submitter's scheduling step; a held segment's declaration
 /// what made a barrier: [the command's kind][0 read after write, 1 write after write, 2 write after read][0 GDS, 1 null buffer, 2 other buffer, 3 image]
 std::atomic<u64> c_hazard_cause[6][3][4];
@@ -824,7 +825,7 @@ bool FootprintsOn() {
     return Core::Vkb::Coord::Sched() != 0 || Core::Vkb::Coord::ComputeRoute() || t_rec->route || // (a routed recording always: its ownership transfers need it)
            Core::Vkb::Coord::LateWrite::On();                                                    // (C6a: the late-write audit reads the recorded uses)
 }
-std::atomic<u64> c_publish_ns{0}, c_publish_n{0}; ///< C6d (D25): held jobs' publication into their segment's declaration (resolver)
+render::Tally c_publish_ns{0}, c_publish_n{0}; ///< C6d (D25): held jobs' publication into their segment's declaration (resolver)
 std::atomic<u64> c_fp_calls{0}, c_fp_uses{0}, c_fp_sampled_ns{0}, c_fp_sampled{0}; ///< C6d (D25): footprint collection while recording (1 call in 64 timed)
 thread_local u32 t_fp_tick = 0;
 void NoteFootprint(std::span<const Use> uses, u8 agents) {
@@ -3348,7 +3349,8 @@ u64 graphics_cuts = 0;
 /// A compute queue's job still held at the second graphics submit after it was held goes then (our objects are destroyed three graphics submits after their delete);
 /// more than MaxHeld held jobs: all go at once. Both are counted (released_early) and should never happen.
 constexpr size_t MaxHeld = 1u << 17;
-std::atomic<u64> c_held{0}, c_held_most{0}, c_released{0}, c_held_at_compute_cut{0}, c_held_at_graphics_cut{0}, c_released_early{0}, c_submit_no_queue{0};
+render::Tally c_held{0};
+std::atomic<u64> c_held_most{0}, c_released{0}, c_held_at_compute_cut{0}, c_held_at_graphics_cut{0}, c_released_early{0}, c_submit_no_queue{0};
 std::atomic<u64> c_signals_held{0}, c_waits_held{0}, c_wait_blocks{0}, c_done_later{0}, c_done_later_most_jobs{0}, c_wait_before_signal{0}, c_flip_graphics_waiting{0};
 std::atomic<bool> graphics_waiting{false}; ///< after the last cut: submitted device context work is still held behind a wait
 std::array<std::atomic<u64>, 65> c_held_by_queue{};

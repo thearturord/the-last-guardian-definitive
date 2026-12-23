@@ -1,5 +1,6 @@
 #ifndef TLG_RUNTIME_H
 #define TLG_RUNTIME_H
+#include <pthread.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -91,6 +92,7 @@ void runtime_pt_add(int idx, size_t *shared, int atomic);
 size_t runtime_pt_total(int idx);
 /* Havok probe (TLG_HAVOK_PROBE=1, runtime_sema.c): per thread kind meters, appended to the K4 meters */
 int runtime_havok_probe_on(void);
+int runtime_lock_soon(pthread_mutex_t *m); /* TLG_LOCK_SPIN: a taken lock is looked at for a moment before its thread sleeps; 1: the caller has it now */
 void runtime_mutex_meter(uint64_t cycles);
 void runtime_yield_meter(uintptr_t site, uint64_t cycles);
 uintptr_t runtime_time_resolve(const char *name);

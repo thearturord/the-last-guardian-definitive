@@ -17,6 +17,7 @@
 #include "native/native_c_path.h"
 #include "native/native_guest.h"
 #include "native/native_particles.h"
+#include "native/render_core/tally.h"
 
 namespace Core::NativeParticles {
 using namespace Core::NativeGuest;
@@ -1252,7 +1253,8 @@ u64 PS4_SYSV_ABI ProcTick(u64 proc, u64, u64, u64, u64, u64, u64, u64) {
 }
 
 namespace {
-std::atomic<u64> tp_ns{0}, tp_runs{0}, tp_events{0}, tp_slots{0}, tp_dropped{0}, tp_setups{0}, tp_running{0}, tp_overflow{0};
+render::Tally tp_slots{0};
+std::atomic<u64> tp_ns{0}, tp_runs{0}, tp_events{0}, tp_dropped{0}, tp_setups{0}, tp_running{0}, tp_overflow{0};
 
 float Kf(u64 ghidra) {
     return R<float>(Global(ghidra));
@@ -2265,7 +2267,7 @@ u64 PS4_SYSV_ABI ColSimTick(u64, u64, u64, u64, u64, u64, u64, u64) {
 }
 
 namespace {
-std::atomic<u64> sr_runs{0}, sr_items{0};
+render::Tally sr_runs{0}, sr_items{0};
 } // namespace
 u64 PS4_SYSV_ABI StepRangeJob(u64 job, u64, u64, u64, u64, u64, u64, u64) {
     if (Off("steprange")) {
