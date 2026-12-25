@@ -1401,8 +1401,11 @@ static void install_async_guard_more(Segment *segments, uint64_t count) {
  * STRUCTURED flag while the view keeps the structured format 0, and the view create (0x14999e0)
  * divides by an element size of 0. Failing that view is no fix: the consume then stores the
  * missing node and reads it (0xee6f01). So both sides take one lock, as the game's own source would
- * have to: the job update from the re-init call until the flags are back, each of the consume's 8
- * node builds from the build until the node is stored (the call to 0xe44c50 right after). Re-inits
+ * have to: the job update from the re-init call until the flags are back, each of the consume's 15
+ * node builds of this form (8, and 7 more in its refresh, 0xee7ccd on) from the build until the node
+ * is stored (the call to 0xe44c50 right after). TLG_REINIT_LOCK=2 leaves those 7 out. The consume's
+ * other 4 builds (0xee5c99, 0xee6089, 0xee79a6, 0xee7af0) are not locked: they are for entries with
+ * flag 0x100, and the job update registers the wrappers it re-inits without that flag. Re-inits
  * and node builds happen at loads, so the lock is almost never contended; a wait over 1 s goes on
  * without the lock and says so, so it can never hang the game. */
 static uint32_t reinit_owner;   /* thread id holding the lock, 0 = free */
@@ -1458,19 +1461,24 @@ static void reinit_stub(unsigned char *stub, uintptr_t hook, uintptr_t next) {
 }
 static void install_reinit_lock(Segment *segments, uint64_t count) {
     const char *mode = getenv("TLG_REINIT_LOCK");
-    if (mode && !strtoul(mode, NULL, 0)) return;
+    const unsigned long lock_mode = mode ? strtoul(mode, NULL, 0) : 1;
+    if (!lock_mode) return;
     /* each site is a call: stubs 0 and 1 take the lock and go on to the call's target, stub 2
-     * releases it first */
+     * releases it first; the last 14 are the refresh's 7 builds (mode 2: left out) */
     static const struct { uint64_t site, target; unsigned stub; } calls[] = {
         {0xe60c0f, 0xe44a80, 0}, {0xe60dd2, 0xe44a80, 0},   /* job update: the re-init */
         {0xee5240, 0xc45170, 1}, {0xee64d0, 0xc45170, 1}, {0xee6660, 0xc45170, 1}, {0xee67f0, 0xc45170, 1},
         {0xee6975, 0xc45170, 1}, {0xee6af5, 0xc45170, 1}, {0xee6c75, 0xc45170, 1}, {0xee6df3, 0xc45170, 1},
         {0xee525c, 0xe44c50, 2}, {0xee64ee, 0xe44c50, 2}, {0xee667e, 0xe44c50, 2}, {0xee680e, 0xe44c50, 2},
-        {0xee6993, 0xe44c50, 2}, {0xee6b13, 0xe44c50, 2}, {0xee6c93, 0xe44c50, 2}, {0xee6e11, 0xe44c50, 2}};
+        {0xee6993, 0xe44c50, 2}, {0xee6b13, 0xe44c50, 2}, {0xee6c93, 0xe44c50, 2}, {0xee6e11, 0xe44c50, 2},
+        {0xee7ccd, 0xc45170, 1}, {0xee7dcd, 0xc45170, 1}, {0xee7ecd, 0xc45170, 1}, {0xee7fc4, 0xc45170, 1},
+        {0xee80c1, 0xc45170, 1}, {0xee81d7, 0xc45170, 1}, {0xee82ce, 0xc45170, 1},
+        {0xee7ce8, 0xe44c50, 2}, {0xee7de8, 0xe44c50, 2}, {0xee7ee8, 0xe44c50, 2}, {0xee7fdf, 0xe44c50, 2},
+        {0xee80dc, 0xe44c50, 2}, {0xee81f2, 0xe44c50, 2}, {0xee82e9, 0xe44c50, 2}};
     /* job update: or [r12+0x5c], ebx (the flags back), made a call to stub 3 */
     static const unsigned char flags_back[5] = {0x41,0x09,0x5c,0x24,0x5c};
     static const uint64_t restores[2] = {0xe60c1e, 0xe60de1};
-    const unsigned ncalls = sizeof(calls) / sizeof(calls[0]);
+    const unsigned ncalls = sizeof(calls) / sizeof(calls[0]) - (lock_mode == 2 ? 14 : 0);
     for (unsigned i = 0; i < ncalls; ++i) {
         int32_t relative;
         if (!mapped(segments, count, calls[i].site, 5) || image[calls[i].site] != 0xe8) goto mismatch;

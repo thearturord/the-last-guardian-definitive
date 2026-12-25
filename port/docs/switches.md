@@ -58,7 +58,7 @@ The game loader: files, audio, input, system calls, game fixes and crash reports
 | `TLG_PAD_RECORD` | file path (default unset = off) | test | F9 starts and stops recording the pad state with timestamps into this file. |
 | `TLG_PAD_REPLAY` | file path (default unset) | test | Plays back a TLG_PAD_RECORD recording once the token `replay` appears in TLG_PAD_FILE. |
 | `TLG_RED_ZONE_REWRITE` | `0` = off, `1` = on (default on Windows, off on Linux) | test | Protects data the game keeps just below its stack pointer from Windows' fault handling (#29, #41); the launcher reads it to build the table. |
-| `TLG_REINIT_LOCK` | 0 (or any non-number) = off (default on) | debug | #19 load-crash fix: one lock around a buffer re-init and the render thread's rebuild of it; launcher Debug > Flags can turn it off. |
+| `TLG_REINIT_LOCK` | 0 (or any non-number) = off, 2 = without the seven builds in the refresh, as before 2026-12-25 (default 1 = all) | debug | #19 load-crash fix: one lock around a buffer re-init and the render thread's rebuild of it; launcher Debug > Flags can turn it off. |
 | `TLG_RESTART_COMMAND` | command line (default unset = no restart) | player | Command the game runs to restart itself (settings needing a restart, end credits); set by the launcher, empty in benchmarks so the game exits instead. |
 | `TLG_SAVE_TOAST` | `0` = off (default on) | player | Shows "Game saved" in the corner after each save. |
 | `TLG_SEMA_FAST` | value starting with `0` = off (default on) | debug | #41 fast semaphores: each has its own lock and an ID table; launcher Debug > Flags can turn it off. |
