@@ -127,6 +127,7 @@
 /// read (the particle node hook's matrix without the scale, the rotation and colour key blends without the second key), as the author's code did.
 /// 2026-12-10 (argument audit): also the skin palette reset without its source (native_scene_prep) and Trico's tail sound slot 0xa0 without the
 /// hit count (native_sound_task). The forward passes' 0x01c44560 has no old path since tabnul PR 40: the engine makes that call itself (hook after it).
+/// 2026-12-25 (issue 61): also the two slot writers 0x01e05330 without their distance (xmm0) and 0x01e07330 without the first vertex (the seventh, on the stack).
 /// Old path (2026-12-05, issue 227): TLG_LEGACY_UNDEFINED_IMAGES=1 leaves an image made without contents undefined instead of zeros (the water simulation then read
 /// leftover NaN values; the camera and the boy went wrong in the water scenes).
 namespace Core::Legacy {

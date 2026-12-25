@@ -12411,8 +12411,16 @@ void SlotRingCopy(u32 group, u32 first, u32 upto) {
     }
 }
 
-/// Runs the slot writer `name` itself and copies the slots it took (count at frame data + 0x31ea4, same group); false: the original runs as usual
-bool SlotRingRun(const char* name, u64 frame, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
+/// LEGACY(TLG_LEGACY_ENGINE_CALL_ARGS): =1 runs the two slot writers with their six register arguments only (the state before 2026-12-25, issue 61).
+bool SlotRingLegacyArgs() {
+    static const bool on = [] { const char* e = std::getenv("TLG_LEGACY_ENGINE_CALL_ARGS"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+
+/// Runs the slot writer `name` itself (`run(its address)` makes the call) and copies the slots it took (count at frame data + 0x31ea4, same group);
+/// false: the original runs as usual
+template <typename Run>
+bool SlotRingRun(const char* name, u64 frame, Run&& run) {
     if (!SlotRingOn() || !IsHeapPointer(frame)) {
         return false;
     }
@@ -12424,7 +12432,7 @@ bool SlotRingRun(const char* name, u64 frame, u64 a1, u64 a2, u64 a3, u64 a4, u6
     SlotRingCheck("next call");
     const u32 group = Rd<u32>(base + SceneSlotGroupGhidra - 0x1000000, 0);
     const u32 before = Rd<u32>(frame, 0x31ea4);
-    reinterpret_cast<GuestDraw6>(original)(frame, a1, a2, a3, a4, a5);
+    run(original);
     const u32 after = Rd<u32>(frame, 0x31ea4);
     const u32 group_after = Rd<u32>(base + SceneSlotGroupGhidra - 0x1000000, 0);
     if (group_after != group || after < before) {
@@ -12466,9 +12474,16 @@ void SlotRingAround(u64 frame, void (*body)(void*), void* ctx) {
     SlotRingCopy(group, before, after);
 }
 
-u64 PS4_SYSV_ABI SceneSlotWrites(u64 frame, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 ret) {
-    (void)a1, (void)a2, (void)a3, (void)a4, (void)a5, (void)ret;
-    if (SlotRingRun("SceneSlotWrites", frame, a1, a2, a3, a4, a5)) {
+u64 PS4_SYSV_ABI SceneSlotWrites(u64 frame, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 ret, u64 caller_rsp) {
+    (void)ret;
+    if (SlotRingRun("SceneSlotWrites", frame, [&](u64 original) {
+            if (SlotRingLegacyArgs()) {
+                reinterpret_cast<GuestDraw6>(original)(frame, a1, a2, a3, a4, a5);
+                return;
+            }
+            const float distance = *reinterpret_cast<const float*>(caller_rsp - 224); // xmm0, saved by the call stub (native_hooks.cpp EmitCallStub)
+            reinterpret_cast<u64(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u64, float)>(original)(frame, a1, a2, a3, a4, a5, distance);
+        })) {
         return 0x8000000000000000ull;
     }
     return 0;
@@ -12485,11 +12500,11 @@ void SetMatrixCallLog(std::vector<std::array<u64, 6>>* log) {
     t_matrix_call_log = log;
 }
 
-u64 PS4_SYSV_ABI SceneSlotWritesMatrices(u64 frame, u64 kind, u64 a1, u64 a2, u64 a3, u64 a4, u64 ret) {
+u64 PS4_SYSV_ABI SceneSlotWritesMatrices(u64 frame, u64 kind, u64 a1, u64 a2, u64 a3, u64 a4, u64 ret, u64 caller_rsp) {
     if (t_matrix_call_log != nullptr) {
         t_matrix_call_log->push_back({frame, kind, a1, a2, a3, a4});
     }
-    (void)a1, (void)a2, (void)a3, (void)a4, (void)ret;
+    (void)ret;
     static std::atomic<u64> calls{0}, slot_calls{0};
     const u64 n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
     if ((kind & 0xffffffffull) != 0x14) {
@@ -12498,7 +12513,14 @@ u64 PS4_SYSV_ABI SceneSlotWritesMatrices(u64 frame, u64 kind, u64 a1, u64 a2, u6
     if ((n & 255) == 1) {
         Core::DebugServer::Publish("scene_slot_matrix_writer", {{"calls", n}, {"calls_that_take_a_slot", slot_calls.load()}, {"note", "FUN_01e07330, announced before it runs (L3)"}});
     }
-    if ((kind & 0xffffffffull) != 0x14 && SlotRingRun("SceneSlotWritesMatrices", frame, kind, a1, a2, a3, a4)) {
+    if ((kind & 0xffffffffull) != 0x14 && SlotRingRun("SceneSlotWritesMatrices", frame, [&](u64 original) {
+            if (SlotRingLegacyArgs()) {
+                reinterpret_cast<GuestDraw6>(original)(frame, kind, a1, a2, a3, a4);
+                return;
+            }
+            const u64 start = *reinterpret_cast<const u64*>(caller_rsp); // the seventh argument (the first vertex) lies on the caller's stack
+            reinterpret_cast<u64(PS4_SYSV_ABI*)(u64, u64, u64, u64, u64, u64, u64)>(original)(frame, kind, a1, a2, a3, a4, start);
+        })) {
         return 0x8000000000000000ull;
     }
     return 0;
