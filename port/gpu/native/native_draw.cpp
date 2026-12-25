@@ -10071,19 +10071,23 @@ u64 PS4_SYSV_ABI QueryCarryAfterReset(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
     return 0;
 }
 
-/// Mid hook right after the scheduler ran a job's callback (01e4bb59, r12 = the job): the end of an AnimationTick module job (callback 01caa310, its object at job + 0x40)
-u64 PS4_SYSV_ABI AnimJobDone(Core::GuestHooks::MidContext* c) {
+/// Right after the scheduler ran a job's callback: the end of an AnimationTick module job (callback 01caa310, its object at job + 0x40)
+void AnimJobEnded(u64 job) {
     if (LockList::On()) {
         LockList::t_ext = 0; // a job ended on this thread
     }
-    if (!AnimQueryOrder::On() || AnimQueryOrder::t_ext == 0 || !IsHeapPointer(c->r12)) {
-        return 0;
+    if (!AnimQueryOrder::On() || AnimQueryOrder::t_ext == 0 || !IsHeapPointer(job)) {
+        return;
     }
-    if (Rd<u64>(c->r12, 8) - ImageBase() + 0x1000000 == 0x1caa310) {
+    if (Rd<u64>(job, 8) - ImageBase() + 0x1000000 == 0x1caa310) {
         AnimQueryOrder::ExtJobDone(AnimQueryOrder::t_ext); // the extension whose slot 9 this thread ran in this job
     } else {
         AnimQueryOrder::t_ext = 0; // slot 9 ran outside an AnimationTick job on this thread
     }
+}
+/// Mid hooks 01e4bb59 and 01e4bb95 (r12 = the job), in the engine's own job run (TLG_FRAME_OFF=jobs, or the old engine frame)
+u64 PS4_SYSV_ABI AnimJobDone(Core::GuestHooks::MidContext* c) {
+    AnimJobEnded(c->r12);
     return 0;
 }
 /// Call hook at the scheduler's group release (01e4bd50): from AnimationTick's end (return 0x1d0efa9) its job groups are released (debug for fix A)
@@ -15167,6 +15171,9 @@ u64 NextSeq() {
 } // namespace Core::NativeDraw
 
 namespace Core::NativeDraw {
+void JobCallbackDone(u64 job) {
+    AnimJobEnded(job);
+}
 bool GraphicsLabelFence(u64 address) {
     if (!Core::Vkb::On()) {
         return false;
