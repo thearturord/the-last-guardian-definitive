@@ -4,9 +4,15 @@
 // holds the constant by (frame time * 30), so the step is the real frame time and stays exactly 1 at 30 fps.
 //
 //   env_phase_dt   0x01e0f071  FUN_01e0eec0: phase = fract(phase + rate * (time scale * 1/30))        xmm1 = time scale (the constant is multiplied in the next instruction)
-//   particle_dt_a  0x01bcb5d1  FUN_01bcac40: count = max(1/30 * emission rate, 0) + carry               xmm0 = the constant
-//   particle_dt_b  0x01bcbf34  FUN_01bcac40: the same, the other emission mode                           xmm0
-//   particle_dt_c  0x01bcb790  FUN_01bcac40: the spread of the new particles over the frame (1/30 * ..)  xmm6
+// FUN_01bcac40 is a water ripple field (the damped wave equation on a grid) that drops fall on, not a particle system. It takes a whole number of
+// fixed 1/30 s steps per frame (dt * 30 + carry), at every frame rate:
+//   particle_dt_a  0x01bcb5d1  FUN_01bcac40: the frame's first drops = max(1/30 * rate, 0) + carry          xmm0 = the constant
+//   particle_dt_b  0x01bcbf34  FUN_01bcac40: the same for each further step of a frame longer than 1/30 s   xmm0
+//   particle_dt_c  0x01bcb790  FUN_01bcac40: the damping of one fixed step (damping * 1/30)                  xmm6
+//
+// So a short frame needs fewer drops (a: factor below 1), a long one takes further steps with a full portion each (a and b: factor at most 1), and the damping
+// belongs to a step and not to the frame (c: always 1). Until 2026-12-25 all three were scaled: twice the drops at 15 FPS, half the damping at 60 FPS.
+// TLG_LEGACY_GAME_TIME=1 brings that back, and the environment's scrolling without a frame time in the native culling (FrameFactor).
 //
 // The frame time is the engine clock's raw frame time (`[0x069a1b40 (ghidra)] + 0x190`, written by FUN_01d16480 every frame, before smoothing, the snap and the pause / slow motion
 // scale), so a paused game keeps its environment animating as the console does. Switch: `TLG_GAME_TIME=0` turns it off (the factor is 1).
@@ -48,6 +54,15 @@ bool Enabled() {
     static const bool on = [] {
         const char* e = std::getenv("TLG_GAME_TIME");
         return e == nullptr || e[0] != '0';
+    }();
+    return on;
+}
+
+/// TLG_LEGACY_GAME_TIME=1: the scaling as it was before 2026-12-25 (for comparisons).
+bool LegacyScaling() {
+    static const bool on = [] {
+        const char* e = std::getenv("TLG_LEGACY_GAME_TIME");
+        return e != nullptr && e[0] == '1';
     }();
     return on;
 }
@@ -238,7 +253,15 @@ u64 PS4_SYSV_ABI ScaleRegister(GuestHooks::MidContext* context) {
     const u64 n = calls[Site].fetch_add(1, std::memory_order_relaxed);
     float value;
     std::memcpy(&value, context->ymm[Reg], sizeof(value));
-    value *= Factor();
+    float factor = Factor();
+    if (!LegacyScaling()) {
+        if (Site == 1 || Site == 2) {
+            factor = std::min(factor, 1.0f); // a long frame takes further steps, each with its own portion
+        } else if (Site == 3) {
+            factor = 1.0f; // one fixed step
+        }
+    }
+    value *= factor;
     std::memcpy(context->ymm[Reg], &value, sizeof(value));
     if (Site == 0 && n % 600 == 0) {
         Report();
@@ -508,6 +531,10 @@ void NoteClock() {
         std::memcpy(&smooth, reinterpret_cast<const void*>(filter + 0x3a0), 4);
     }
     FrameTimeline::Record(FrameTimeline::GameClock, u64{raw} | (u64{step} << 32), FrameTimeline::Now(), u64{error} | (u64{smooth} << 32));
+}
+
+float FrameFactor() {
+    return LegacyScaling() ? 1.0f : Factor();
 }
 
 u64 FindHandler(const char* name) {
