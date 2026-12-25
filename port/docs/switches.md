@@ -25,7 +25,7 @@ The game loader: files, audio, input, system calls, game fixes and crash reports
 | `TLG_AUDIO_LIMITER` | `0` = off (default on) | debug | Stereo fold-down: `0` goes back to the plain clip instead of the limiter that turns loud peaks down. |
 | `TLG_AUDIO_STATS` | set to any value = on, even `0` (default off) | debug | Logs audio port timing and how long each audio decode batch takes (a slow batch stalls the game). |
 | `TLG_AUDIO_TRACE` | value starting with `1` = on (default off) | debug | Logs sound file opens, failed sound reads, decoder setups and failed decode jobs (first 400), to find missing game sounds. |
-| `TLG_BIND_GUARD` | 0 = off, 1 = fix, other numbers = log only (default 1) | debug | Load-crash guard: asks the render thread to refresh a job's bindings again so it never binds freed memory; launcher Debug > Flags can turn it off. |
+| `TLG_BIND_GUARD` | 0 = off, 1 = fix, other numbers = log only (default 1) | debug | Load-crash guard: asks the render thread to refresh a job's bindings again so it never binds freed memory; launcher Debug > Flags can turn it off. With the new engine it runs since 2026-12-25 (issue 59). |
 | `TLG_CLOBBER_RED_ZONE` | bytes; 1 = 128, 2..65536 as given, else off (default off; Linux only) | test | After each handled fault, zeroes that many bytes below the game's stack pointer, to reproduce the Windows red-zone corruption on Linux. |
 | `TLG_CPU_CHECK` | `0` = skip (default on) | debug | `0` skips the start-up check that the CPU has the instruction sets the game code needs. |
 | `TLG_DMEM_MB` | MiB, 5056..16384; outside that or unset = 5056 | player | Direct memory size reported to the game; set by the launcher when the larger graphics heap is applied. |
