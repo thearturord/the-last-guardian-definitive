@@ -16,6 +16,7 @@
 #include <nlohmann/json.hpp>
 
 #include "native/native_c_path.h"
+#include "native/native_game_time.h"
 #include "native/native_guest.h"
 #include "native/native_scene_cull.h"
 #include "native/native_vkb.h"
@@ -54,13 +55,13 @@ void Zero(u64 dst, u64 bytes) {
 }
 
 /// The environment's scrolling offsets (env + 0x70 .. + 0x9c): each advanced by its speed (+ 0xd4 .. + 0x100) times the env's rate
-/// (+ 0x134) / 30 and kept to its fraction; all zero while the env's flags (+ 0xd0) have bit 1.
+/// (+ 0x134) / 30, scaled by the frame time (the game means 30 FPS frames; its own code gets this from the hook env_phase_dt), and kept to its fraction; all zero while the env's flags (+ 0xd0) have bit 1.
 void EnvScroll(u64 e) {
     if ((R<u64>(e + 0xd0) & 2) != 0) {
         Zero(e + 0x70, 0x20);
         return;
     }
-    const float rate = R<float>(e + 0x134) * R<float>(Global(0x024f1b4c));
+    const float rate = R<float>(e + 0x134) * R<float>(Global(0x024f1b4c)) * NativeGameTime::FrameFactor();
     for (u32 i = 0; i < 8; ++i) {
         const float x = R<float>(e + 0xd4 + 4 * i) * rate + R<float>(e + 0x70 + 4 * i);
         W<float>(e + 0x70 + 4 * i, x - std::floor(x));
