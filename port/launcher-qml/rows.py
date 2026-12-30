@@ -87,7 +87,7 @@ PICTURE = [
 ]
 
 SMOOTH = [
-    row("upscaler", "Upscaler", "seg", "gpu", "Draws a smaller picture and makes it big again with DLSS, FSR or XeSS. The strongest help when the graphics card is too slow.", 3,
+    row("upscaler", "Upscaler", "seg", "gpu", "Draws a smaller picture and lets DLSS, FSR or XeSS fill in the rest, most of them by AI. Off until you choose it: no preset switches it on.", 3,
         source="RTX 4090, canyon, 4K: DLSS Quality +13 to 18 %, Performance +25 to 30 %", keys=("upscaler", "dlaa"),
         costText="Takes a lot of work off the graphics card."),
     row("preset", "Upscaler quality", "pick", "gpu", "How small the picture is drawn. Quality looks best, Performance is fastest.", 3, source="see upscaler", when="upscaler", costText="The smaller it is drawn, the less work for the graphics card."),

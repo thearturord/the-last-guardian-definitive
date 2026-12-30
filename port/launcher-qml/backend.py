@@ -88,6 +88,8 @@ class Launcher(values.Values, QObject):
         self._card_kind = ""      # 'integrated' / 'discrete'
         self._vram = None         # MB
         self._displays = None     # the monitors, found in the background
+        if not self._fresh and (off := presets.no_upscaler_yet(self._ini())):
+            self.write_ini(off)   # an upscaler is the player's own choice: without this Play would pick one (tlg_run.select_first_aa)
         self._dev_rows = rows.developer(values.ITEMS, tlg_run.DEBUG_FLAGS, FLAG_NAMES)
         self._status = ""
         self._busy = False
@@ -377,15 +379,9 @@ class Launcher(values.Values, QObject):
         return [value, name, False, f"{', '.join(missing)} {'is' if len(missing) == 1 else 'are'} not in the game folder"]
 
     # ---------------------------------------------------------------- the presets of the start screen (presets.py)
-    def _card_upscaler(self):
-        """The upscaler this card gets in Balanced, High and Ultra (DLSS on RTX, FSR 4 on RX 9000, else FSR 3.1); before the card is known the one it got last."""
-        if self._card:
-            return tlg_run.first_aa_pick(self._card, self._ini())
-        return self.settings.get(presets.UPSCALER) or ("fsr3" if self._upscaler() == "off" else self._upscaler())
-
     def _apply_preset(self, name):
         ini = self._ini()
-        write, gone = presets.apply(name, self.settings, ini, self._card_upscaler())
+        write, gone = presets.apply(name, self.settings, ini)
         tlg_run.save_settings(self.settings)
         path = self.ini_path()
         tlg_run.drop_ini_keys(path, gone)
@@ -404,7 +400,7 @@ class Launcher(values.Values, QObject):
 
     @Slot(result=str)
     def preset(self):
-        return presets.current(self.settings, self._ini(), self._card_upscaler())
+        return presets.current(self.settings, self._ini())
 
     def _differing_rows(self):
         name = self.preset()
@@ -413,8 +409,6 @@ class Launcher(values.Values, QObject):
         keys = presets.differing(name, self.settings, self._ini())
         found = []
         for r in rows.all_rows():
-            if r["key"] == "preset" and "upscaler" in keys:
-                continue           # one change, not two: the quality goes with the upscaler
             behind = set(r["keys"]) | ({r["key"][3:]} if r["key"].startswith("on:") else set())
             if r["fold"] and r["key"] in ("ssao", "ssr", "motion_blur", "bloom"):
                 continue           # its on/off row stands for it
@@ -516,7 +510,7 @@ class Launcher(values.Values, QObject):
                 self.write_ini({**self._plain_ini(self._plain_choice()), "preset": 0})
             else:
                 up = val if val in ("dlss", "fsr3", "fsr4", "xess") else "fsr3"
-                first = presets.FIRST_QUALITY.get(self.preset()) if self._upscaler() == "off" else None
+                first = presets.FIRST_QUALITY.get(self.preset(), presets.FIRST_QUALITY_ELSE) if self._upscaler() == "off" else None
                 self.write_ini({"aa_row": 1, "dlaa": 1, "upscaler": up, **({} if first is None else {"preset": first})})
             self._bump()
             return

@@ -27,8 +27,8 @@ def fresh():
     return dict(tlg_run.DEFAULT_SETTINGS), {}
 
 
-def put(name, settings, ini, upscaler='dlss'):
-    write, gone = presets.apply(name, settings, dict(ini), upscaler)
+def put(name, settings, ini):
+    write, gone = presets.apply(name, settings, dict(ini))
     ini = {k: v for k, v in ini.items() if k not in gone}
     ini.update({k: str(v) for k, v in write.items()})
     return ini
@@ -71,7 +71,7 @@ class PresetTests(unittest.TestCase):
             self.assertEqual(presets.current(settings, ini), name)
             self.assertEqual(presets.differing(name, settings, ini), set(), name)
             settings.pop(presets.CHOSEN)                       # a player who set the same by hand
-            self.assertEqual(presets.current(settings, ini, 'dlss'), name)
+            self.assertEqual(presets.current(settings, ini), name)
 
     def test_original_is_the_game_as_shipped(self):
         settings, ini = fresh()
@@ -104,34 +104,31 @@ class PresetTests(unittest.TestCase):
         ini = put('ultra', settings, ini)
         self.assertEqual((settings['frame_rate'], settings['resolution'], settings['vsync'], settings['draw_size']), ('120', '3840x2160', False, ''))
         self.assertNotIn(presets.KEPT, settings)
-        self.assertEqual((ini['shadow_scale'], tlg_run.loaded_upscaler(ini)), ('2', 'dlss'))
+        self.assertEqual((ini['shadow_scale'], tlg_run.loaded_upscaler(ini)), ('2', 'off'))
 
-    def test_integrated_leaves_the_upscaler_to_the_player(self):
-        def upscaler(ini):
-            return tlg_run.loaded_upscaler(ini), ini['preset']
-        settings, ini = fresh()
-        ini = put('laptop', settings, ini)
-        self.assertEqual(upscaler(ini), ('off', '0'))                     # a fresh install: none
-        ini.update(dlaa='1', upscaler='fsr3', preset='2')                 # the player's choice: no change of the preset, and it stays
-        self.assertEqual(presets.differing('laptop', settings, ini), set())
-        ini = put('laptop', settings, ini)
-        self.assertEqual(upscaler(ini), ('fsr3', '2'))
-        ini = put('high', settings, ini)
-        self.assertEqual(upscaler(ini), ('dlss', '0'))                    # High brings its own ...
-        ini = put('laptop', settings, ini)
-        self.assertEqual(upscaler(ini), ('fsr3', '2'))                    # ... and theirs comes back
-        ini.update(dlaa='0', preset='0')                                  # switched off: also a choice
-        ini = put('laptop', settings, put('original', settings, ini))
-        self.assertEqual(upscaler(ini), ('off', '0'))
-        ini = put('balanced', settings, ini)
-        ini['upscaler'] = 'fsr3'                                          # chosen under another preset: theirs as well
-        ini = put('laptop', settings, ini)
-        self.assertEqual(upscaler(ini), ('fsr3', '1'))
+    def test_no_preset_touches_the_upscaler(self):
+        """DLSS, FSR and XeSS change the picture by AI or guesswork: always the player's own choice."""
+        for name in presets.ORDER:
+            self.assertFalse(set(presets.ini_of(name)) & set(presets.UPSCALER_KEYS), name)
+            settings, ini = fresh()
+            ini = put(name, settings, ini)                                    # a fresh install: none
+            self.assertEqual((tlg_run.loaded_upscaler(ini), ini['preset']), ('off', '0'), name)
+            for chosen in ({'dlaa': '1', 'upscaler': 'dlss', 'preset': '2'}, {'dlaa': '1', 'upscaler': 'taa', 'preset': '0'}, {'dlaa': '0', 'upscaler': 'fsr3', 'preset': '0'}):
+                mine = {**ini, **chosen}
+                self.assertEqual(presets.differing(name, settings, mine), set(), name)
+                for other in presets.ORDER:
+                    after = put(other, dict(settings), mine)
+                    self.assertEqual({k: after[k] for k in chosen}, chosen, f'{name} -> {other}')
 
-    def test_a_player_without_a_preset_keeps_their_upscaler(self):
-        settings, ini = fresh()
-        ini = put('laptop', settings, {'aa_row': '1', 'dlaa': '1', 'upscaler': 'taa', 'preset': '0'})
-        self.assertEqual(tlg_run.loaded_upscaler(ini), 'taa')
+    def test_nothing_chosen_yet_means_none(self):
+        self.assertEqual(presets.no_upscaler_yet({}), {'aa_row': '1', 'dlaa': '0', 'preset': '0'})
+        self.assertEqual(presets.no_upscaler_yet({'aa_row': '1', 'upscaler': 'fsr3'}), {})
+        self.assertEqual(presets.no_upscaler_yet({'dlaa': '0'}), {})
+
+    def test_balanced_is_lighter_than_high_without_an_upscaler(self):
+        balanced, high = presets.ini_of('balanced'), presets.ini_of('high')
+        self.assertEqual({k for k in high if balanced[k] != high[k]}, {'shadow_distance', 'fog_detail'})
+        self.assertEqual((presets.settings_of('balanced')['draw_size'], presets.settings_of('high')['draw_size']), ('ps4pro', ''))
 
     def test_a_change_made_since_stays(self):
         settings, ini = fresh()

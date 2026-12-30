@@ -135,7 +135,7 @@ class WindowTests(unittest.TestCase):
     def test_2_presets_and_changes(self):
         self.level(0)
         self.click(self.named('preset_ultra'))
-        self.assertEqual((self.launcher.preset(), self.ini()['shadow_scale'], self.ini()['upscaler']), ('ultra', '2', 'fsr3'))
+        self.assertEqual((self.launcher.preset(), self.ini()['shadow_scale'], self.launcher.value('upscaler')), ('ultra', '2', 'off'))
         self.click(self.named('preset_original'))
         self.assertEqual((self.launcher.preset(), self.ini()['shadow_scale'], self.saved()['frame_rate']), ('original', '1', '30'))
         self.click(self.control('frame_rate', 'Seg'), x=100)      # the second of four
@@ -145,10 +145,14 @@ class WindowTests(unittest.TestCase):
         self.assertEqual((self.ini()['dlaa'], self.ini()['preset'], self.launcher.value('upscaler')), ('0', '0', 'off'))
         self.launcher.setValue('upscaler', 'fsr3')                 # switched on: at a quality that helps, and no change of the preset
         self.assertEqual((self.ini()['preset'], self.launcher.changedRows()), ('3', []))
+        self.click(self.named('preset_high'))                      # another preset leaves it as it is
+        self.assertEqual((self.ini()['preset'], self.launcher.value('upscaler'), self.launcher.changedRows()), ('3', 'fsr3', []))
         self.launcher.setValue('preset', '1'); self.launcher.setValue('upscaler', 'xess')
         self.assertEqual(self.ini()['preset'], '1')                # another upscaler keeps the quality
         self.launcher.setValue('upscaler', 'off')
         self.assertEqual((self.ini()['preset'], self.launcher.changedRows()), ('0', []))
+        self.launcher.setValue('upscaler', 'fsr3'); self.assertEqual(self.ini()['preset'], '1')    # not on a weak PC: Quality
+        self.launcher.setValue('upscaler', 'off')
 
     def test_3_tweak(self):
         self.level(0); self.click(self.named('preset_original')); self.level(1)
@@ -184,6 +188,7 @@ class WindowTests(unittest.TestCase):
         self.line('draw_size')
         self.launcher.setValue('upscaler', 'fsr3'); QTest.qWait(80)
         self.assertIsNone(self.find(lambda i: (r := i.property('r')) and getattr(r, 'toVariant', lambda: r)().get('key') == 'draw_size'))
+        self.launcher.setValue('upscaler', 'off')
         self.launcher.pickPreset('original'); self.launcher.setValue('resolution', '1920x1080')
         self.assertEqual(self.warnings, [])
 
