@@ -2,9 +2,9 @@
 
 Three levels, so nobody sees more than they need:
 
-1. **Start screen:** five presets (Laptop, Balanced, Original, High, Ultra), frame rate, screen, size, language, Play. A fresh install starts with
+1. **Start screen:** five presets (Integrated graphics, Balanced, Original, High, Ultra), frame rate, screen, size, language, Play. A fresh install starts with
    **Original**: the game as on the PS4 Pro (its look is the normal PS4's; on a 4K screen it is drawn at 3360 x 1890 and enlarged by the game's own
-   pass, `tlg_run.console_render_resolution`). On graphics inside the processor it starts with Laptop.
+   pass, `tlg_run.console_render_resolution`). On graphics inside the processor it starts with that preset.
 2. **Tweak:** every setting in five groups, the rarely used ones folded, a search field, "Undo changes". Each row says what it costs: graphics card,
    processor, free, or not measured yet. Dots are given to measured settings only.
 3. **Developer:** behind a switch: renderer, start points, logs, benchmark, test switches.

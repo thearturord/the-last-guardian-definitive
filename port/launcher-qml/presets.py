@@ -1,4 +1,5 @@
-"""presets.py: the five presets of the start screen (design: Laptop, Balanced, Original, High, Ultra). No Qt here, so the tests can run it.
+"""presets.py: the five presets of the start screen (Integrated graphics, Balanced, Original, High, Ultra). No Qt here, so the tests can run it. The first one is
+called "laptop" in the code and in the game's own menu; the launcher shows it as Integrated graphics (owner, 30 December 2026).
 
 A preset is what it puts into tlg.ini (the look: every key of preset_share's looks, the upscaler, the anti-aliasing) and into settings.json (only
 Laptop and Original: frame rate, VSync, the drawn size; Laptop also the screen size). What the player had there is kept in settings.json
@@ -15,7 +16,7 @@ CHOSEN = "launcher_preset"         # settings.json: the preset picked last
 UPSCALER = "launcher_preset_upscaler"  # settings.json: the upscaler this card got with it
 KEPT = "before_launcher_preset"    # settings.json: the player's own values a preset covers
 
-NAMES = {"laptop": "Laptop", "balanced": "Balanced", "original": "Original", "high": "High", "ultra": "Ultra"}
+NAMES = {"laptop": "Integrated graphics", "balanced": "Balanced", "original": "Original", "high": "High", "ultra": "Ultra"}
 WHAT = {
     "laptop": "Runs on weak PCs: 720p, 30 FPS",
     "balanced": "Smooth first, still pretty",
