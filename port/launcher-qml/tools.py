@@ -316,11 +316,13 @@ class Tools(QObject):
 
     @Slot(str)
     def saveTrophyKey(self, text):
-        """The key is checked against the game's own trophy file first; it stays in tlg.ini and is never shown again."""
+        """The key is checked against the game's own trophy file first; it stays in tlg.ini and the launcher settings and is never shown again."""
         folder = Path(game_image.safe_files_dir(self._game_dir())) / "sce_sys" if self._game_dir() else Path("")
         result, names = trophy_key.check(folder, text)
         if result not in ("format", "wrong"):
-            self.launcher.write_ini({"trophy_key": "".join(text.split())})
+            key = "".join(text.split())
+            self.launcher.settings["trophy_key"] = key  # the copy for a new version (tlg_run.keep_trophy_key); without it a removed key would come back
+            self.launcher.write_ini({"trophy_key": key}); tlg_run.save_settings(self.launcher.settings)
         self._say(TROPHY_TEXT[result].format(names=names)); self.listsChanged.emit()
 
     # ---------------------------------------------------------------- help

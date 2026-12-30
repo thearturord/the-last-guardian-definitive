@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from paths import ROOT
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
@@ -143,6 +144,14 @@ class WindowTests(unittest.TestCase):
     def group(self, name):
         self.level(1)
         self.click(self.text(name)); QTest.qWait(80)
+
+    def test_a_removed_trophy_key_stays_removed(self):
+        key = '0123456789ABCDEF' * 2
+        saved = lambda: (tlg_run.load_settings()['trophy_key'], tlg_run.read_ini(tlg_run.user_dir() / 'tlg.ini').get('trophy_key', ''))  # noqa: E731
+        with mock.patch.object(tools.trophy_key, 'check', return_value=('ok', 1)):
+            self.tools.saveTrophyKey(f' {key}\n'); self.assertEqual(saved(), (key, key))
+        with mock.patch.object(tools.trophy_key, 'check', return_value=('cleared', 0)):
+            self.tools.saveTrophyKey(''); self.assertEqual(saved(), ('', ''))      # the next start (load_settings) does not bring it back
 
     def test_1_first_start_is_original(self):
         self.assertEqual(self.launcher.preset(), 'original')
