@@ -106,6 +106,33 @@ class PresetTests(unittest.TestCase):
         self.assertNotIn(presets.KEPT, settings)
         self.assertEqual((ini['shadow_scale'], tlg_run.loaded_upscaler(ini)), ('2', 'dlss'))
 
+    def test_integrated_leaves_the_upscaler_to_the_player(self):
+        def upscaler(ini):
+            return tlg_run.loaded_upscaler(ini), ini['preset']
+        settings, ini = fresh()
+        ini = put('laptop', settings, ini)
+        self.assertEqual(upscaler(ini), ('off', '0'))                     # a fresh install: none
+        ini.update(dlaa='1', upscaler='fsr3', preset='2')                 # the player's choice: no change of the preset, and it stays
+        self.assertEqual(presets.differing('laptop', settings, ini), set())
+        ini = put('laptop', settings, ini)
+        self.assertEqual(upscaler(ini), ('fsr3', '2'))
+        ini = put('high', settings, ini)
+        self.assertEqual(upscaler(ini), ('dlss', '0'))                    # High brings its own ...
+        ini = put('laptop', settings, ini)
+        self.assertEqual(upscaler(ini), ('fsr3', '2'))                    # ... and theirs comes back
+        ini.update(dlaa='0', preset='0')                                  # switched off: also a choice
+        ini = put('laptop', settings, put('original', settings, ini))
+        self.assertEqual(upscaler(ini), ('off', '0'))
+        ini = put('balanced', settings, ini)
+        ini['upscaler'] = 'fsr3'                                          # chosen under another preset: theirs as well
+        ini = put('laptop', settings, ini)
+        self.assertEqual(upscaler(ini), ('fsr3', '1'))
+
+    def test_a_player_without_a_preset_keeps_their_upscaler(self):
+        settings, ini = fresh()
+        ini = put('laptop', settings, {'aa_row': '1', 'dlaa': '1', 'upscaler': 'taa', 'preset': '0'})
+        self.assertEqual(tlg_run.loaded_upscaler(ini), 'taa')
+
     def test_a_change_made_since_stays(self):
         settings, ini = fresh()
         settings['frame_rate'] = '120'

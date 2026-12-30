@@ -141,6 +141,14 @@ class WindowTests(unittest.TestCase):
         self.click(self.control('frame_rate', 'Seg'), x=100)      # the second of four
         self.assertEqual((self.saved()['frame_rate'], self.launcher.changedRows()), ('60', ['frame_rate']))
         self.assertIsNotNone(self.text('Original, 1 change'))
+        self.click(self.named('preset_laptop'))
+        self.assertEqual((self.ini()['dlaa'], self.ini()['preset'], self.launcher.value('upscaler')), ('0', '0', 'off'))
+        self.launcher.setValue('upscaler', 'fsr3')                 # switched on: at a quality that helps, and no change of the preset
+        self.assertEqual((self.ini()['preset'], self.launcher.changedRows()), ('3', []))
+        self.launcher.setValue('preset', '1'); self.launcher.setValue('upscaler', 'xess')
+        self.assertEqual(self.ini()['preset'], '1')                # another upscaler keeps the quality
+        self.launcher.setValue('upscaler', 'off')
+        self.assertEqual((self.ini()['preset'], self.launcher.changedRows()), ('0', []))
 
     def test_3_tweak(self):
         self.level(0); self.click(self.named('preset_original')); self.level(1)

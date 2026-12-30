@@ -516,7 +516,8 @@ class Launcher(values.Values, QObject):
                 self.write_ini({**self._plain_ini(self._plain_choice()), "preset": 0})
             else:
                 up = val if val in ("dlss", "fsr3", "fsr4", "xess") else "fsr3"
-                self.write_ini({"aa_row": 1, "dlaa": 1, "upscaler": up})
+                first = presets.FIRST_QUALITY.get(self.preset()) if self._upscaler() == "off" else None
+                self.write_ini({"aa_row": 1, "dlaa": 1, "upscaler": up, **({} if first is None else {"preset": first})})
             self._bump()
             return
         if key == "gpu_id":
