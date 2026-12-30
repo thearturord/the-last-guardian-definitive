@@ -9,6 +9,7 @@ Popup {
     modal: true
     anchors.centerIn: Overlay.overlay
     width: 520
+    scale: launcher.deck ? 1.35 : 1
     padding: 24
     background: Rectangle { radius: 12; color: Theme.panel; border.color: Theme.line }
     Overlay.modal: Rectangle { color: "#99000000" }

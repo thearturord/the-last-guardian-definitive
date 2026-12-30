@@ -126,6 +126,14 @@ class Tools(QObject):
         self._say(f"Saved as “{saved}”. It is in the game menu too." if saved else "Use another name: letters, digits, spaces, - or _.")
         self.listsChanged.emit()
 
+    @Slot()
+    def savePresetNow(self):
+        """A preset named after the date and time: on a Steam Deck nothing needs typing."""
+        name = time.strftime("%Y-%m-%d %H-%M")
+        if name in self.ownPresets():
+            name = time.strftime("%Y-%m-%d %H-%M-%S")
+        self.savePreset(name)
+
     @Slot(str)
     def loadPreset(self, name):
         found = dict(preset_share.game_presets(self._preset_folder())).get(name)

@@ -11,6 +11,18 @@ Three levels, so nobody sees more than they need:
    processor, free, or not measured yet. Dots are given to measured settings only.
 3. **Developer:** behind a switch: renderer, start points, logs, benchmark, test switches.
 
+## On a Steam Deck
+
+A window of its own (`DeckMain.qml`, 1280 x 800, full screen) with the same rows and presets, everything with the Deck's buttons or a finger: A choose /
+open / Play, B back / close, X undo changes (start screen: Help), Y Tweak, L1 / R1 the group, left / right the value, the menu button Play. Play has the
+focus at the start. The line at the bottom says what the buttons do at that moment. The keys do the same (arrows, Enter, Esc, X, Y, Page Up / Down, M).
+The controller is read through the port's helper (`deckpad.py`); it is stopped while the game runs.
+
+It opens on a Deck (DMI product `Jupiter` / `Galileo`, or `SteamDeck=1`); `--deck` forces it (1280 x 800 window on a PC) and `--no-deck` the PC window.
+Differences: the first preset is called **Steam Deck** and draws 1280 x 800 (a fresh start takes it, full screen); rows that have no use there are left
+out (`rows.DECK_HIDDEN`), DLSS too. In Game Mode there is no file chooser, folder window or browser: those places say that Desktop Mode is needed.
+A preset of your own is named after the date and time. No upscaler is switched on by any preset, here as on a PC.
+
 It replaces the look of the Tk launcher (`port/launcher/tlg_launcher.py`), not its logic: every setting, the start steps and Play go through the
 port's own `launcher/tlg_run.py`, so both launchers read and write the same `settings.json` and `tlg.ini` and can be used side by side. Tricks and fun
 things (helmet, horns, outfits) are in the game's own menu, not here.
@@ -20,10 +32,12 @@ things (helmet, horns, outfits) are in the game's own menu, not here.
 | `rows.py` | every setting: its place (group and heading, `LAYOUT`), words, control, cost label and where the label comes from. **A new setting gets its row here** (`tests/test_launcher_qml_settings.py` fails without one) |
 | `presets.py` | the five presets, and how a player's own values come back when one is left |
 | `values.py`, `backend.py` | reading and writing a row; the game folder, the pictures, Play |
-| `tools.py`, `buttons.py` | the pages behind Extras, Developer and Controls |
+| `tools.py`, `buttons.py` | the pages that open from Tweak (presets, saves, soundtrack, trophies, help, benchmark, buttons) |
+| `DeckMain.qml`, `Deck*.qml`, `deck.py`, `deckpad.py` | the Steam Deck window; `DeckFocus` moves the controller's focus over the PC window's pages |
 | `Main.qml` | the window; `StartPage`, `PresetBar`, `TweakPage`, and one file per page; `Seg`, `Pick`, `Toggle`, `Level`, `Cost`, `SettingLine` are the building blocks; colours in `Theme.qml` |
 
-`python main.py --shots DIR` saves a picture of every view. `tests/test_launcher_qml_window.py` clicks through the window without a screen.
+`python main.py --shots DIR` saves a picture of every view (with `--deck`: of the Deck window). `tests/test_launcher_qml_window.py` clicks through the
+PC window without a screen, `tests/test_launcher_qml_deck.py` drives the Deck window with keys, controller lines and touch.
 
 ## Run and build (Windows)
 

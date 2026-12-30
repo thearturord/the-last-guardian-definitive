@@ -18,9 +18,12 @@ Item {
             Layout.fillWidth: true
             implicitHeight: 44
             activeFocusOnTab: true
+            readonly property bool deckBack: true
+            readonly property Item ringItem: mark      // the controller's ring goes round the words, not the whole line
+            function press() { sub.back() }
             Keys.onReturnPressed: sub.back()
             Accessible.role: Accessible.Button; Accessible.name: "Back"
-            Rectangle { width: row.implicitWidth + 20; height: 36; x: -10; anchors.verticalCenter: parent.verticalCenter; radius: 8; color: mouse.containsMouse ? Theme.raised : "transparent"
+            Rectangle { id: mark; width: row.implicitWidth + 20; height: 36; x: -10; anchors.verticalCenter: parent.verticalCenter; radius: 8; color: mouse.containsMouse ? Theme.raised : "transparent"
                         border.color: head.activeFocus ? Theme.accent : "transparent" }
             Row { id: row; anchors.verticalCenter: parent.verticalCenter; spacing: 10
                   Text { text: "‹"; color: Theme.dim; font.pixelSize: 22; anchors.verticalCenter: parent.verticalCenter }

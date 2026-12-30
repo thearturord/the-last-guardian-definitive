@@ -80,8 +80,11 @@ class Launcher(values.Values, QObject):
     artChanged = Signal()
     problemsChanged = Signal()     # the game folder check (and the update merge offer) changed; declared before the properties that use it
 
-    def __init__(self):
+    def __init__(self, deck=False, game_mode=False):
+        """deck: the Steam Deck's window is shown; game_mode: in Steam's Game Mode, where no file chooser or browser can be used."""
         QObject.__init__(self)
+        presets.DECK = self._deck = deck
+        self._game_mode = game_mode
         self._fresh = not tlg_run.config_path().is_file() and not (tlg_run.user_dir() / "tlg.ini").is_file()
         self.settings = tlg_run.load_settings()
         self._card = None         # (vendor, device, name) of the graphics card in use, found in the background
@@ -184,6 +187,11 @@ class Launcher(values.Values, QObject):
     status = Property(str, _get_status, notify=statusChanged)
     busy = Property(bool, _get_busy, notify=busyChanged)
 
+    def _get_deck(self): return self._deck
+    def _get_game_mode(self): return self._game_mode
+    deck = Property(bool, _get_deck, constant=True)
+    gameMode = Property(bool, _get_game_mode, constant=True)
+
     revisionChanged = Signal()
 
     def _get_revision(self):
@@ -210,6 +218,8 @@ class Launcher(values.Values, QObject):
             kinds = {n: k for n, k in self._gpus}
             self._card_kind = kinds.get(name) or next((k for k in ("discrete", "integrated") if k in kinds.values()), "")
             if self._fresh and presets.CHOSEN not in self.settings:
+                if self._deck:       # the Deck's window has no row for it
+                    self.settings["display_mode"] = "Fullscreen"
                 self._apply_preset(presets.first_choice(self._card_kind))
             self._bump()
             self._vram = gfxlogic.detect_vram_mb(name or None)
@@ -395,7 +405,7 @@ class Launcher(values.Values, QObject):
     @Slot(result="QVariantList")
     def presets(self):
         best = presets.best_for(self._card_kind, self._vram)
-        return [{"id": n, "name": presets.NAMES[n], "what": presets.WHAT[n], "best": n == best, "gpu": presets.LOAD[n][0], "cpu": presets.LOAD[n][1],
+        return [{"id": n, "name": presets.name_of(n), "what": presets.what_of(n), "best": n == best, "gpu": presets.LOAD[n][0], "cpu": presets.LOAD[n][1],
                  "look": presets.LOAD[n][2]} for n in presets.ORDER]
 
     @Slot(result=str)
@@ -424,7 +434,8 @@ class Launcher(values.Values, QObject):
     # ---------------------------------------------------------------- the rows (rows.py)
     @Slot(str, result="QVariantList")
     def rows(self, group):
-        return self._dev_rows if group == "developer" else rows.START if group == "start" else rows.BY_GROUP.get(group, [])
+        found = self._dev_rows if group == "developer" else rows.START if group == "start" else rows.BY_GROUP.get(group, [])
+        return [r for r in found if r["key"] not in rows.DECK_HIDDEN] if self._deck else found
 
     @Slot(result="QVariantList")
     def groups(self):
@@ -538,6 +549,8 @@ class Launcher(values.Values, QObject):
         if key == "upscaler":
             rows = []
             for value, name in UPSCALERS:
+                if value == "dlss" and self._deck and self._upscaler() != "dlss":
+                    continue            # no NVIDIA card in a Deck (kept while chosen, so it can be switched away from)
                 if value == "dlss":
                     rows.append(self._needs_files(value, name, tlg_run.DLSS_FILES))
                 elif value == "fsr3":
@@ -558,6 +571,8 @@ class Launcher(values.Values, QObject):
         if key == "frame_generation":
             rows = []
             for value, name in FRAME_GENERATION:
+                if value == "1" and self._deck and self.value(key) != "1":
+                    continue
                 if value == "1":
                     rows.append(self._needs_files(value, name, tlg_run.DLSS_FG_FILES))
                 elif value == "2":

@@ -10,7 +10,7 @@ SubPage {
     property int tick: 0
     Connections { target: tools; function onListsChanged() { page.tick++ } }
     Ask { id: ask }
-    RowLayout { spacing: 8; Ghost { text: "Back up now"; enabled: !tools.working; onClicked: tools.backup() } Ghost { text: "Saves folder"; onClicked: tools.openSaves() } }
+    RowLayout { spacing: 8; Ghost { text: "Back up now"; enabled: !tools.working; onClicked: tools.backup() } Ghost { visible: !launcher.gameMode; text: "Saves folder"; onClicked: tools.openSaves() } }
     Flickable {
         Layout.fillWidth: true; Layout.fillHeight: true; Layout.topMargin: 10; contentHeight: list.implicitHeight; clip: true; boundsBehavior: Flickable.StopAtBounds
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }

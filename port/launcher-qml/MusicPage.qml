@@ -21,6 +21,8 @@ SubPage {
             required property var modelData
             readonly property bool head: modelData.index < 0
             width: view.width - 14; height: head ? 38 : 32; radius: 6
+            activeFocusOnTab: !head
+            function press() { tools.playTrack(modelData.index) }
             color: head ? "transparent" : page.now.track === modelData.index ? Theme.raised : pieceMouse.containsMouse ? "#1f1f22" : "transparent"
             Text { visible: piece.head; x: 10; anchors.bottom: parent.bottom; anchors.bottomMargin: 6; text: piece.modelData.head; color: Theme.dim; font.pixelSize: 12 }
             Text { x: 10; anchors.verticalCenter: parent.verticalCenter; text: piece.modelData.name; color: page.now.track === piece.modelData.index ? Theme.accent : Theme.text; font.pixelSize: 13; width: parent.width - 80; elide: Text.ElideRight }
@@ -37,6 +39,7 @@ SubPage {
             Layout.fillWidth: true; enabled: page.now.track >= 0; from: 0; to: page.now.length
             Binding on value { when: !at.pressed; value: page.now.at }
             onPressedChanged: if (!pressed) tools.seekMusic(value)
+            onMoved: if (!pressed) tools.seekMusic(value)      // a key or the controller
             background: Rectangle { x: at.leftPadding; y: at.height / 2 - 2; width: at.availableWidth; height: 4; radius: 2; color: Theme.line; Rectangle { width: at.visualPosition * parent.width; height: 4; radius: 2; color: Theme.accent } }
             handle: Rectangle { x: at.leftPadding + at.visualPosition * (at.availableWidth - width); y: at.height / 2 - 7; width: 14; height: 14; radius: 7; color: Theme.text }
         }

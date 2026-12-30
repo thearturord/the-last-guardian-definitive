@@ -8,6 +8,9 @@ drawn size; Laptop and Original also frame rate and VSync, Laptop the screen siz
 No preset touches the upscaler (owner, 30 December 2026: DLSS and its like change the picture by AI, so they are always the player's own choice):
 off until they choose one (no_upscaler_yet), and their choice stays whatever preset they pick.
 
+On a Steam Deck (DECK, set by the window) the first preset is shown as Steam Deck, draws the Deck's own screen (1280x800) and is what a
+fresh start takes.
+
 Original is the default: the game as on the PS4 Pro, which has the look of the normal PS4 (no better shadows, distances or effects) and draws
 3360 x 1890 on a 4K screen (tlg_run.console_render_resolution)."""
 import preset_share
@@ -40,6 +43,18 @@ INI_KEPT = ("frame_generation",)
 _NO_UPSCALER = {"aa_row": "1", "dlaa": "0", "preset": "0"}
 
 
+DECK = False      # the Steam Deck's window is shown (backend.Launcher sets it)
+DECK_NAME, DECK_WHAT, DECK_SIZE = "Steam Deck", "Made for this screen", "1280x800"
+
+
+def name_of(name):
+    return DECK_NAME if DECK and name == "laptop" else NAMES[name]
+
+
+def what_of(name):
+    return DECK_WHAT if DECK and name == "laptop" else WHAT[name]
+
+
 def _look(values, *without):
     """A look of preset_share without its upscaler, with the game's own anti-aliasing."""
     return {**{k: v for k, v in values.items() if k not in UPSCALER_KEYS and k not in without}, "game_smaa": "1"}
@@ -56,7 +71,8 @@ def no_upscaler_yet(ini):
 def settings_of(name):
     """settings.json values the preset forces."""
     if name == "laptop":
-        return {k: v for k, v in preset_share.LAPTOP_SETTINGS.items() if k in SETTINGS_KEYS} | {"draw_size": ""}
+        forced = {k: v for k, v in preset_share.LAPTOP_SETTINGS.items() if k in SETTINGS_KEYS} | {"draw_size": ""}
+        return forced | {"resolution": DECK_SIZE} if DECK else forced
     if name == "original":
         return {"frame_rate": "30", "vsync": True, "draw_size": "ps4pro"}
     return {"draw_size": "ps4pro" if name == "balanced" else ""}
@@ -135,7 +151,7 @@ def apply(name, settings, ini):
 def best_for(kind, vram_mb):
     """The preset the launcher marks for a card: 'integrated' / 'discrete' (tlg_run.gpu_list), its memory in MB or None. Never Ultra by itself:
     its 4096 shadow maps want up to half a GB more."""
-    if kind and "integrated" in kind.lower():
+    if DECK or kind and "integrated" in kind.lower():
         return "laptop"
     if vram_mb and vram_mb <= 8 * 1024 + 256:
         return "balanced"
@@ -143,5 +159,5 @@ def best_for(kind, vram_mb):
 
 
 def first_choice(kind):
-    """What a fresh install starts with: Original, on graphics inside the processor Laptop (Original is too heavy there)."""
-    return "laptop" if kind and "integrated" in kind.lower() else DEFAULT
+    """What a fresh install starts with: Original, on graphics inside the processor and on a Steam Deck Laptop (Original is too heavy there)."""
+    return "laptop" if DECK or kind and "integrated" in kind.lower() else DEFAULT

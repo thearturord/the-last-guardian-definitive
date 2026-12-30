@@ -17,9 +17,11 @@ SubPage {
     RowLayout {
         Layout.fillWidth: true
         spacing: 8
+        visible: !launcher.deck
         Field { id: name; Layout.fillWidth: true; placeholderText: "Name of the new preset"; onAccepted: save.clicked() }
         Ghost { id: save; text: "Save"; onClicked: { tools.savePreset(name.text); name.text = "" } }
     }
+    Ghost { visible: launcher.deck; text: "Save how it is now"; onClicked: tools.savePresetNow() }      // the date and time are its name
     Flickable {
         Layout.fillWidth: true; Layout.fillHeight: true; Layout.topMargin: 10; contentHeight: list.implicitHeight; clip: true; boundsBehavior: Flickable.StopAtBounds
         ColumnLayout {
@@ -34,5 +36,6 @@ SubPage {
             Text { visible: page.tick >= 0 && tools.ownPresets().length === 0; text: "None saved yet."; color: Theme.dim; font.pixelSize: 12; topPadding: 12 }
         }
     }
-    RowLayout { Layout.topMargin: 10; spacing: 8; Ghost { text: "Share as a file…"; onClicked: saveFile.open() } Ghost { text: "Load a file…"; onClicked: openFile.open() } }
+    Text { visible: launcher.gameMode; Layout.topMargin: 10; text: "Sharing a preset as a file, or loading one, needs Desktop Mode."; color: Theme.dim; font.pixelSize: 12 }
+    RowLayout { visible: !launcher.gameMode; Layout.topMargin: 10; spacing: 8; Ghost { text: "Share as a file…"; onClicked: saveFile.open() } Ghost { text: "Load a file…"; onClicked: openFile.open() } }
 }

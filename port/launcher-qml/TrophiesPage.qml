@@ -9,7 +9,10 @@ SubPage {
     message: tools.message
     property int tick: 0
     Connections { target: tools; function onListsChanged() { page.tick++ } }
+    Text { visible: launcher.gameMode; Layout.fillWidth: true; wrapMode: Text.Wrap; color: Theme.dim; font.pixelSize: 12
+           text: (page.tick >= 0 && tools.hasTrophyKey() ? "A key is saved. " : "") + "Typing a key needs a keyboard: open this launcher in Desktop Mode for it." }
     RowLayout {
+        visible: !launcher.gameMode
         Layout.fillWidth: true; spacing: 8
         Field { id: key; Layout.fillWidth: true; echoMode: TextInput.Password; placeholderText: page.tick >= 0 && tools.hasTrophyKey() ? "A key is saved. Type another to change it" : "Trophy key"; onAccepted: use.clicked() }
         Ghost { id: use; text: "Check and save"; onClicked: { tools.saveTrophyKey(key.text); key.text = "" } }

@@ -6,7 +6,8 @@ import QtQuick.Layouts
 SubPage {
     id: page
     title: "Buttons"
-    hint: "Click a field, then press the button or key you want there. Esc keeps the old one."
+    hint: launcher.deck ? "Choose a field, then press the button you want there. Wait a few seconds to keep the old one."
+                        : "Click a field, then press the button or key you want there. Esc keeps the old one."
     message: buttons.note
     property int tick: 0
     property string tab: "game"
@@ -26,10 +27,12 @@ SubPage {
         implicitWidth: 150; implicitHeight: 32; radius: 8
         color: waiting ? Theme.raised : Theme.bg
         border.color: waiting || slotMouse.containsMouse ? Theme.accent : Theme.line
+        activeFocusOnTab: true
+        function press() { if (!waiting) { buttons.listen(what); page.forceActiveFocus() } }
         Text { anchors.centerIn: parent; width: parent.width - 16; horizontalAlignment: Text.AlignHCenter; elide: Text.ElideRight
                text: slot.waiting ? "Press…" : slot.value; color: slot.waiting ? Theme.accent : slot.own ? Theme.text : Theme.dim; font.pixelSize: 12 }
         MouseArea { id: slotMouse; anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.LeftButton | Qt.RightButton; cursorShape: Qt.PointingHandCursor
-                    onClicked: (e) => { if (e.button === Qt.RightButton) buttons.reset(slot.what); else if (!slot.waiting) { buttons.listen(slot.what); page.forceActiveFocus() } }
+                    onClicked: (e) => { if (e.button === Qt.RightButton) buttons.reset(slot.what); else slot.press() }
                     ToolTip.visible: containsMouse && slot.own && !slot.waiting; ToolTip.delay: 500; ToolTip.text: "Right click: back to the default" }
     }
 
@@ -47,15 +50,16 @@ SubPage {
             id: list
             width: parent.width - 14; spacing: 0
             RowLayout { visible: page.tab === "game"; Layout.fillWidth: true; Item { Layout.fillWidth: true } Text { text: "Controller"; color: Theme.faint; font.pixelSize: 11; Layout.preferredWidth: 150; horizontalAlignment: Text.AlignHCenter }
-                        Item { implicitWidth: 0 } Text { text: "Keyboard and mouse"; color: Theme.faint; font.pixelSize: 11; Layout.preferredWidth: 150; horizontalAlignment: Text.AlignHCenter } }
+                        Item { implicitWidth: 0 } Text { visible: !launcher.deck; text: "Keyboard and mouse"; color: Theme.faint; font.pixelSize: 11; Layout.preferredWidth: 150; horizontalAlignment: Text.AlignHCenter } }
             Repeater {
                 model: page.tab === "game" && page.tick >= 0 ? buttons.actions() : []
                 delegate: ListRow { id: act; required property var modelData; implicitHeight: 42; title: modelData.label; detail: modelData.what
+                    visible: !launcher.deck || modelData.canPad      // without the keyboard fields such a line has nothing to choose
                     Slot { visible: act.modelData.canPad; what: "pad:" + act.modelData.id; value: act.modelData.pad; own: act.modelData.ownPad }
-                    Slot { what: "key:" + act.modelData.id; value: act.modelData.key; own: act.modelData.ownKey } }
+                    Slot { visible: !launcher.deck; what: "key:" + act.modelData.id; value: act.modelData.key; own: act.modelData.ownKey } }
             }
             Repeater {
-                model: page.tick < 0 || page.tab === "game" ? [] : page.tab === "combos" ? buttons.combos() : buttons.photo()
+                model: page.tick < 0 || page.tab === "game" ? [] : page.tab === "combos" ? buttons.combos().filter(c => !launcher.deck || c.id !== "quit") : buttons.photo()
                 delegate: ListRow { id: com; required property var modelData; title: modelData.label; Slot { implicitWidth: 210; what: com.modelData.id; value: com.modelData.value; own: com.modelData.own } }
             }
         }

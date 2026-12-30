@@ -65,6 +65,7 @@ class Buttons(QObject):
         super().__init__()
         self.launcher = launcher
         self.tool = None
+        self.keep = False          # the Steam Deck's window: the controller moves through it, so the helper stays when this page closes
         self._pads, self._pending, self._expect, self._last = {}, None, 0, None
         self._state = {}
         self._waiting = ""         # what the next press sets: 'key:cross', 'pad:cross', 'combo:pad_combo_menu', 'photo:pad_photo_up', 'quit'
@@ -198,10 +199,28 @@ class Buttons(QObject):
 
     @Slot()
     def stop(self):
+        """The Buttons page closes."""
+        if self.keep:
+            self.cancel()
+        else:
+            self.release()
+
+    def release(self):
+        """Stops the helper: the controller is not read any more."""
         self.timer.stop(); self._waiting = ""
         if self.tool:
             self.tool.stop(); self.tool = None
+        self._state = {}
         self.changed.emit()
+
+    @Slot()
+    def cancel(self):
+        """No longer waiting for a press."""
+        self._done()
+
+    def held(self):
+        """[(pressed bits, left stick x, left stick y)] of every controller."""
+        return [(self._pressed(s), s[1] / 32767, s[2] / 32767) for s in self._state.values()]
 
     def _shown(self):
         guid = self.launcher.settings.get("pad_guid", "auto")
@@ -237,6 +256,7 @@ class Buttons(QObject):
                 if before and self._last != pid and (now[0] & ~before[0] or any(abs(v) > 16000 for v in now[1:5])):
                     self._last, changed = pid, True
         if changed:
+            self._state = {pid: s for pid, s in self._state.items() if pid in self._pads or self._pending is not None}
             self.padChanged.emit(); self.changed.emit(); self.launcher._bump()
         state = self._state.get(self._shown())
         if state:
