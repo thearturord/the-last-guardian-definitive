@@ -2,7 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-// what everyone sees: five presets, the few settings that matter, Play
+// what everyone sees beside the five presets (PresetBar.qml): the chosen one in words, the few settings that matter, Play
 Item {
     id: page
     signal tweak()
@@ -33,51 +33,8 @@ Item {
                 width: flick.width
                 spacing: 0
 
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    spacing: 6
-                    Repeater {
-                        model: page.presets
-                        delegate: Rectangle {
-                            id: card
-                            required property var modelData
-                            readonly property bool on: page.current === modelData.id
-                            objectName: "preset_" + modelData.id
-                            Layout.fillWidth: true
-                            implicitHeight: 47
-                            radius: 9
-                            color: on ? Theme.raised : cardMouse.containsMouse ? "#1f1f22" : Theme.bg
-                            border.color: on || activeFocus ? Theme.accent : Theme.line
-                            activeFocusOnTab: true
-                            Behavior on color { ColorAnimation { duration: 120 } }
-                            Keys.onReturnPressed: launcher.pickPreset(modelData.id)
-                            Keys.onSpacePressed: launcher.pickPreset(modelData.id)
-                            Accessible.role: Accessible.RadioButton
-                            Accessible.name: modelData.name
-                            Accessible.checked: on
-                            Column {
-                                anchors.left: parent.left; anchors.leftMargin: 14
-                                anchors.right: badge.left; anchors.rightMargin: 8
-                                anchors.verticalCenter: parent.verticalCenter
-                                spacing: 2
-                                Text { text: card.modelData.name; color: card.on ? Theme.accent : Theme.text; font.pixelSize: 14; font.weight: Font.Medium }
-                                Text { text: card.modelData.what; color: Theme.dim; font.pixelSize: 11; width: parent.width; elide: Text.ElideRight }
-                            }
-                            Text {
-                                id: badge
-                                anchors.right: parent.right; anchors.rightMargin: 14
-                                anchors.verticalCenter: parent.verticalCenter
-                                width: visible ? implicitWidth : 0
-                                visible: card.modelData.best
-                                text: "Best for your PC"
-                                color: Theme.free
-                                font.pixelSize: 11
-                            }
-                            MouseArea { id: cardMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                        onClicked: { launcher.pickPreset(card.modelData.id); card.forceActiveFocus() } }
-                        }
-                    }
-                }
+                Text { text: page.shown ? page.shown.name : "Your own settings"; color: Theme.accent; font.pixelSize: 20; font.weight: Font.Medium }
+                Text { text: page.shown ? page.shown.what : "Pick a preset to start fresh."; color: Theme.dim; font.pixelSize: 12; topPadding: 3; Layout.fillWidth: true; elide: Text.ElideRight }
 
                 // what the chosen preset asks for, compared with the others
                 Item {
@@ -102,7 +59,6 @@ Item {
                         ToolTip.visible: loadHover.hovered; ToolTip.delay: 300
                         ToolTip.text: "Compared with the other presets"
                     }
-                    Text { visible: page.shown === undefined; anchors.verticalCenter: parent.verticalCenter; text: "Your own settings. Pick a preset to start fresh."; color: Theme.dim; font.pixelSize: 11 }
                 }
                 Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.line }
 

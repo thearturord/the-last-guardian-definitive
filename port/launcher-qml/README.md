@@ -2,10 +2,12 @@
 
 Three levels, so nobody sees more than they need:
 
-1. **Start screen:** five presets (Integrated graphics, Balanced, Original, High, Ultra), frame rate, screen, size, language, Play. A fresh install starts with
+1. **Start screen:** five presets side by side under the picture (Integrated graphics, Balanced, Original, High, Ultra); beside it the chosen one in words,
+   frame rate, screen, size, language, Play. A fresh install starts with
    **Original**: the game as on the PS4 Pro (its look is the normal PS4's; on a 4K screen it is drawn at 3360 x 1890 and enlarged by the game's own
    pass, `tlg_run.console_render_resolution`). On graphics inside the processor it starts with that preset. No preset touches the upscaler (DLSS, FSR, XeSS): it is off until the player chooses one, and their choice stays.
-2. **Tweak:** every setting in five groups, the rarely used ones folded, a search field, "Undo changes". Each row says what it costs: graphics card,
+2. **Tweak:** every setting in six groups (Display, Graphics, Sound, Controls, Interface, Game), with headings that are always visible and the rarely
+   used rows folded under them, a search field, "Undo changes". The start screen's rows stand there too. Each row says what it costs: graphics card,
    processor, free, or not measured yet. Dots are given to measured settings only.
 3. **Developer:** behind a switch: renderer, start points, logs, benchmark, test switches.
 
@@ -15,11 +17,11 @@ things (helmet, horns, outfits) are in the game's own menu, not here.
 
 | File | What |
 |---|---|
-| `rows.py` | every setting: its place, words, control, cost label and where the label comes from. **A new setting gets its row here** (`tests/test_launcher_qml_settings.py` fails without one) |
+| `rows.py` | every setting: its place (group and heading, `LAYOUT`), words, control, cost label and where the label comes from. **A new setting gets its row here** (`tests/test_launcher_qml_settings.py` fails without one) |
 | `presets.py` | the five presets, and how a player's own values come back when one is left |
 | `values.py`, `backend.py` | reading and writing a row; the game folder, the pictures, Play |
 | `tools.py`, `buttons.py` | the pages behind Extras, Developer and Controls |
-| `Main.qml` | the window; `StartPage`, `TweakPage`, and one file per page; `Seg`, `Pick`, `Toggle`, `Level`, `Cost`, `SettingLine` are the building blocks; colours in `Theme.qml` |
+| `Main.qml` | the window; `StartPage`, `PresetBar`, `TweakPage`, and one file per page; `Seg`, `Pick`, `Toggle`, `Level`, `Cost`, `SettingLine` are the building blocks; colours in `Theme.qml` |
 
 `python main.py --shots DIR` saves a picture of every view. `tests/test_launcher_qml_window.py` clicks through the window without a screen.
 

@@ -2,13 +2,13 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-// for those who want to change things: five groups, the rarely used things folded, every row with what it costs
+// for those who want to change things: six groups with their headings, the rarely used things folded, every row with what it costs
 Item {
     id: page
     signal back()
     signal opened(string page)
     signal chooseFolder()
-    property string group: "picture"
+    property string group: "display"
     property bool developer: false
     property string find: ""
     property var open: ({})                 // folds that are open: "group/title": true
@@ -18,26 +18,33 @@ Item {
     readonly property string presetName: { rev; const now = launcher.preset(); const p = launcher.presets().find(x => x.id === now); return p ? p.name : "Your own settings" }
     readonly property var groups: launcher.groups()
 
-    // rows and fold heads in one list; while searching: the rows of every group that hold the words
+    // headings, rows and fold heads in one list; while searching: the rows of every group that hold the words, with their place
     property var items: {
         const out = [], words = find.trim().toLowerCase()
         if (words !== "") {
             const all = developer ? groups.concat([["developer", "Developer"]]) : groups
-            for (const g of [["start", "Start screen"]].concat(all))
-                for (const r of launcher.rows(g[0]))
-                    if ((r.label + " " + r.text + " " + r.fold).toLowerCase().indexOf(words) >= 0) out.push({ row: r, where: r.fold ? g[1] + ", " + r.fold : g[1] })
+            for (const g of all)
+                for (const r of launcher.rows(g[0])) {
+                    const place = [g[1], r.head, r.fold].filter(x => x)
+                    if ((r.label + " " + r.text + " " + (r.head || "") + " " + r.fold).toLowerCase().indexOf(words) >= 0) out.push({ row: r, where: place.join(", ") })
+                }
             return out
         }
-        let fold = ""
-        for (const r of launcher.rows(group)) {
-            if (r.fold !== fold && r.fold !== "") out.push({ head: r.fold, count: launcher.rows(group).filter(x => x.fold === r.fold).length })
+        let part = "", fold = ""
+        const rows = launcher.rows(group)
+        for (const r of rows) {
+            const head = r.head || ""
+            if (head !== part) { out.push({ title: head, first: out.length === 0 }); part = head; fold = "" }
+            const id = foldId(head, r.fold)
+            if (r.fold !== "" && r.fold !== fold) out.push({ head: r.fold, id: id, count: rows.filter(x => x.fold === r.fold && (x.head || "") === head).length })
             fold = r.fold
-            if (r.fold === "" || open[group + "/" + r.fold]) out.push({ row: r, where: "" })
+            if (r.fold === "" || open[group + "/" + id]) out.push({ row: r, where: "" })
         }
         return out
     }
+    function foldId(head, title) { return head ? head + "/" + title : title }     // two headings may both have "Fine sliders"
     function clearSearch() { if (search.text === "") return false; search.text = ""; return true }   // Esc: first the search, then the page
-    function toggleFold(title) { const o = Object.assign({}, open); const k = group + "/" + title; o[k] = !o[k]; open = o }
+    function toggleFold(id) { const o = Object.assign({}, open); const k = group + "/" + id; o[k] = !o[k]; open = o }
     onGroupChanged: { told = null; flick.contentY = 0 }
 
     ColumnLayout {
@@ -113,7 +120,7 @@ Item {
                     Layout.fillWidth: true
                     Text { text: "Developer"; color: Theme.faint; font.pixelSize: 12; Layout.fillWidth: true; leftPadding: 12 }
                     Toggle { id: devSwitch; objectName: "devSwitch"; key: ""; Layout.preferredWidth: 48
-                             onCheckedChanged: { page.developer = checked; if (!checked && page.group === "developer") page.group = "picture" } }
+                             onCheckedChanged: { page.developer = checked; if (!checked && page.group === "developer") page.group = "display" } }
                 }
             }
 
@@ -140,7 +147,7 @@ Item {
                                 id: entry
                                 required property var modelData
                                 Layout.fillWidth: true
-                                sourceComponent: modelData.head !== undefined ? headC : lineC
+                                sourceComponent: modelData.title !== undefined ? titleC : modelData.head !== undefined ? headC : lineC
                                 Component {
                                     id: lineC
                                     SettingLine {
@@ -154,27 +161,35 @@ Item {
                                     }
                                 }
                                 Component {
+                                    id: titleC
+                                    Item {
+                                        implicitHeight: entry.modelData.first ? 34 : 50
+                                        Text { anchors.bottom: parent.bottom; anchors.bottomMargin: 8; text: entry.modelData.title; color: Theme.accent; font.pixelSize: 13; font.weight: Font.Medium }
+                                        Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.line }
+                                    }
+                                }
+                                Component {
                                     id: headC
                                     Item {
                                         id: head
-                                        readonly property bool isOpen: page.open[page.group + "/" + entry.modelData.head] === true
+                                        readonly property bool isOpen: page.open[page.group + "/" + entry.modelData.id] === true
                                         implicitHeight: 44
                                         activeFocusOnTab: true
-                                        Keys.onReturnPressed: page.toggleFold(entry.modelData.head)
-                                        Keys.onSpacePressed: page.toggleFold(entry.modelData.head)
+                                        Keys.onReturnPressed: page.toggleFold(entry.modelData.id)
+                                        Keys.onSpacePressed: page.toggleFold(entry.modelData.id)
                                         Accessible.role: Accessible.Button; Accessible.name: entry.modelData.head
                                         Rectangle { anchors.fill: parent; anchors.topMargin: 4; anchors.bottomMargin: 4; radius: 8; color: headMouse.containsMouse ? Theme.raised : "transparent"
                                                     border.color: head.activeFocus ? Theme.accent : "transparent" }
-                                        Text { anchors.verticalCenter: parent.verticalCenter; x: 10; text: (head.isOpen ? "▾  " : "▸  ") + entry.modelData.head; color: Theme.accent; font.pixelSize: 13 }
+                                        Text { anchors.verticalCenter: parent.verticalCenter; x: 10; text: (head.isOpen ? "▾  " : "▸  ") + entry.modelData.head; color: Theme.dim; font.pixelSize: 13 }
                                         Text { anchors.verticalCenter: parent.verticalCenter; anchors.right: parent.right; anchors.rightMargin: 10; text: entry.modelData.count; color: Theme.faint; font.pixelSize: 11 }
-                                        MouseArea { id: headMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: page.toggleFold(entry.modelData.head) }
+                                        MouseArea { id: headMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: page.toggleFold(entry.modelData.id) }
                                     }
                                 }
                             }
                         }
                         Text { visible: page.group === "controls" && page.find === ""; text: "None of these change the speed."; color: Theme.dim; font.pixelSize: 12; topPadding: 14 }
                         Text { visible: page.items.length === 0; text: "Nothing found."; color: Theme.dim; font.pixelSize: 13; topPadding: 16 }
-                        Text { visible: page.group === "extras" && page.find === ""; Layout.fillWidth: true; topPadding: 14; wrapMode: Text.Wrap; text: launcher.inGameNote(); color: Theme.dim; font.pixelSize: 12; lineHeight: 1.2 }
+                        Text { visible: page.group === "game" && page.find === ""; Layout.fillWidth: true; topPadding: 14; wrapMode: Text.Wrap; text: launcher.inGameNote(); color: Theme.dim; font.pixelSize: 12; lineHeight: 1.2 }
                         RowLayout {
                             visible: page.group === "developer" && page.find === ""
                             Layout.topMargin: 14

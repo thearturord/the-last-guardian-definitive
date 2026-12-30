@@ -22,7 +22,7 @@ ApplicationWindow {
     Shortcut { sequence: "Esc"; enabled: win.level > 0 && buttons.waiting === ""; onActivated: if (win.level !== 1 || !tweakPage.clearSearch()) win.back() }
     onClosing: { tools.shutdown(); buttons.stop(); Qt.quit() }
 
-    // away while playing, back afterwards (Extras: This launcher)
+    // away while playing, back afterwards (Game: This launcher)
     Timer { interval: 2000; running: launcher.status === "Playing" && launcher.value("close_on_play") === true && win.visible; onTriggered: win.hide() }
     Connections { target: launcher; function onBusyChanged() { if (!launcher.busy && !win.visible) { if (launcher.value("reopen_launcher") === true) { win.show(); win.requestActivate() } else Qt.quit() } } }
 
@@ -33,7 +33,18 @@ ApplicationWindow {
     RowLayout {
         anchors.fill: parent
         spacing: 0
-        Art { Layout.fillWidth: true; Layout.fillHeight: true }
+        ColumnLayout {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            spacing: 0
+            Art { Layout.fillWidth: true; Layout.fillHeight: true }
+            PresetBar {     // the five presets, only on the start screen
+                Layout.fillWidth: true
+                Layout.preferredHeight: win.level === 0 ? implicitHeight : 0
+                enabled: win.level === 0
+                Behavior on Layout.preferredHeight { NumberAnimation { duration: 260; easing.type: Easing.OutCubic } }
+            }
+        }
         Rectangle { Layout.fillHeight: true; Layout.preferredWidth: 1; color: Theme.line }
         Rectangle {
             id: panel

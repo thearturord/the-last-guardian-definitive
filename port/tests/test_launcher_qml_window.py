@@ -14,7 +14,7 @@ from paths import ROOT
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 os.environ.setdefault('QT_QUICK_BACKEND', 'software')
 try:
-    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtCore import QObject, QPoint, QPointF, Qt
     from PySide6.QtGui import QGuiApplication
     from PySide6.QtQml import QQmlApplicationEngine
     from PySide6.QtQuickControls2 import QQuickStyle
@@ -94,13 +94,31 @@ class WindowTests(unittest.TestCase):
         self.assertIsNotNone(found, name)
         return found
 
+    def reveal(self, item):
+        """Scrolls Tweak's list until the item is inside it."""
+        flick = self.window.findChild(QObject, 'tweakFlick')
+        inner = flick.property('contentItem')
+        up = item
+        while up is not None and up != inner:
+            up = up.parentItem()
+        if up is None:
+            return
+        y = item.mapToItem(inner, QPointF(0, 0)).y()
+        if y < flick.property('contentY') or y + item.height() > flick.property('contentY') + flick.height():
+            flick.setProperty('contentY', max(0, min(y, flick.property('contentHeight') - flick.height()))); QTest.qWait(60)
+
     def click(self, item, x=None, button=Qt.MouseButton.LeftButton):
+        self.reveal(item)
         at = item.mapToScene(QPointF(item.width() / 2 if x is None else x, item.height() / 2))
         QTest.mouseClick(self.window, button, Qt.KeyboardModifier.NoModifier, QPoint(round(at.x()), round(at.y())))
         QTest.qWait(60)
 
     def text(self, words):
         return self.find(lambda i: i.property('text') == words)
+
+    @staticmethod
+    def text_in(item, words):
+        return any(words in str(i.property('text') or '') for i in items(item))
 
     def line(self, key):
         def is_line(i):
@@ -155,7 +173,7 @@ class WindowTests(unittest.TestCase):
         self.launcher.setValue('upscaler', 'off')
 
     def test_3_tweak(self):
-        self.level(0); self.click(self.named('preset_original')); self.level(1)
+        self.level(0); self.click(self.named('preset_original')); self.group('Graphics')
         self.click(self.control('on:motion_blur', 'Toggle'))
         self.assertEqual((self.ini()['motion_blur'], self.launcher.changedRows()), ('0', ['on:motion_blur']))
         seg = self.control('shadows_far', 'Seg'); self.click(seg, x=seg.width() - 20)
@@ -166,7 +184,7 @@ class WindowTests(unittest.TestCase):
         self.assertTrue(self.control('on:motion_blur', 'Toggle').property('checked'))
 
     def test_4_fold_slider_and_search(self):
-        self.group('Picture')
+        self.group('Graphics')
         self.click(self.named('search'))
         for letter in 'gamma':
             QTest.keyClick(self.window, letter)
@@ -177,19 +195,58 @@ class WindowTests(unittest.TestCase):
         self.launcher.setValue('color_gamma', 1)
         self.click(self.named('search')); QTest.keyClick(self.window, Qt.Key.Key_Escape); QTest.qWait(60)
         self.assertEqual((self.named('search').property('text'), self.window.property('level')), ('', 1))
-        self.assertIsNone(self.find(lambda i: (r := i.property('r')) and getattr(r, 'toVariant', lambda: r)().get('key') == 'fov'))
+        self.assertIsNone(self.find(lambda i: (r := i.property('r')) and getattr(r, 'toVariant', lambda: r)().get('key') == 'color_gamma'))    # folded again
+        self.click(self.find(lambda i: i.property('isOpen') is False and i.property('activeFocusOnTab') is True and self.text_in(i, 'Fine sliders')))
+        self.assertIsNotNone(self.line('sharpness'))
 
     def test_5_every_group_opens(self):
-        for name in ('Smoothness', 'Screen and sound', 'Controls', 'Extras'):
+        for name in ('Display', 'Graphics', 'Sound', 'Controls', 'Interface', 'Game'):
             self.group(name)
         self.launcher.setValue('resolution', '3840x2160')
-        self.group('Smoothness')
+        self.group('Display')
         self.assertIn('3360 × 1890', self.launcher.options('draw_size')[1][1])
         self.line('draw_size')
         self.launcher.setValue('upscaler', 'fsr3'); QTest.qWait(80)
         self.assertIsNone(self.find(lambda i: (r := i.property('r')) and getattr(r, 'toVariant', lambda: r)().get('key') == 'draw_size'))
         self.launcher.setValue('upscaler', 'off')
         self.launcher.pickPreset('original'); self.launcher.setValue('resolution', '1920x1080')
+        self.assertEqual(self.warnings, [])
+
+    def test_5b_presets_in_a_row(self):
+        for width, height in ((1180, 700), (960, 600)):
+            self.window.setWidth(width); self.window.setHeight(height)
+            self.level(0)
+            cards = [self.named('preset_' + name) for name in ('laptop', 'balanced', 'original', 'high', 'ultra')]
+            places = [card.mapToScene(QPointF(0, 0)) for card in cards]
+            self.assertEqual(len({round(p.y()) for p in places}), 1, width)
+            self.assertEqual([p.x() for p in places], sorted(p.x() for p in places))
+            self.assertLessEqual(places[-1].x() + cards[-1].width(), width - 410)
+            self.assertLessEqual(places[0].y() + cards[0].height(), height)
+        self.window.setWidth(1180); self.window.setHeight(700)
+        bar = lambda: self.find(lambda i: i.objectName() == 'preset_original' and i.height() > 0)    # noqa: E731
+        self.level(1)
+        self.assertIsNone(bar())
+        self.window.setProperty('sub', 'saves'); self.window.setProperty('level', 2); QTest.qWait(400)
+        self.assertIsNone(bar())
+        self.level(0)
+        self.assertIsNotNone(bar())
+
+    def test_5c_headings_and_search_places(self):
+        self.group('Graphics')
+        for words in ('Textures', 'Shadows'):
+            self.assertIsNotNone(self.text(words), words)
+        self.group('Sound')
+        self.assertIsNotNone(self.line('audio_mute'))
+        self.click(self.named('search'))
+        for letter in 'wind on trico':
+            QTest.keyClick(self.window, letter)
+        QTest.qWait(80)
+        self.assertEqual(self.line('trico_feathers').property('group'), 'Graphics, Trico and nature, Fine sliders')
+        self.named('search').setProperty('text', 'mute the'); QTest.qWait(80)
+        self.assertEqual(self.line('audio_mute').property('group'), 'Sound')
+        self.named('search').setProperty('text', 'frame rate'); QTest.qWait(80)
+        self.assertEqual(self.line('frame_rate').property('group'), 'Display, Frame rate')      # once, at its place in the group
+        self.named('search').setProperty('text', ''); QTest.qWait(60)
         self.assertEqual(self.warnings, [])
 
     def test_6_buttons(self):
