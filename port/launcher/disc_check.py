@@ -85,8 +85,9 @@ def content_sets(archives):
                         found[key][name] = digest(archive.read(name))
         finally:
             archive.close()
-    return {key: f'{len(files)}/{digest("".join(f"{n} {h}\n" for n, h in sorted(files.items())).encode())}'
-            for key, files in found.items() if files}
+    def checksum(files):    # (its own function: Python before 3.12 takes no backslash inside an f-string's braces)
+        return digest(''.join(f'{n} {h}\n' for n, h in sorted(files.items())).encode())
+    return {key: f'{len(files)}/{checksum(files)}' for key, files in found.items() if files}
 
 
 def measure(game_dir):

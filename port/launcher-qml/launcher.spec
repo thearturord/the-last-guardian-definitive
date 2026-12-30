@@ -29,7 +29,7 @@ stdlib = {name for name in stdlib if name.split(".")[0] != "tkinter"}   # only t
 hidden = sorted(stdlib) + ["PIL.Image"]          # Pillow: some scripts draw images
 
 # no game art ships: the logos and engravings are read from the player's own game at run time (gameart.py)
-datas = [(str(HERE / "Main.qml"), "."), (str(HERE / "icon" / "mirror_feather_c_256.png"), "icon"),
+datas = [*[(str(p), ".") for p in (*HERE.glob("*.qml"), HERE / "qmldir")], (str(HERE / "icon" / "mirror_feather_c_256.png"), "icon"),
          (str(HERE / "fonts" / "CormorantGaramond-wght.ttf"), "fonts"), (str(HERE / "fonts" / "OFL.txt"), "fonts")]
 
 a = Analysis([str(HERE / "main.py")], pathex=[str(HERE)], datas=datas, hiddenimports=hidden,

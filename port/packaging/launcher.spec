@@ -49,7 +49,7 @@ if qml:
             elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
                 standard.add(node.module)
     standard = sorted(m for m in standard if m.split('.')[0] in sys.stdlib_module_names and m.split('.')[0] != 'tkinter')
-    qml_datas = [(str(qml / 'Main.qml'), '.'), (str(qml / 'icon' / 'mirror_feather_c_256.png'), 'icon'),
+    qml_datas = [*[(str(p), '.') for p in (*qml.glob('*.qml'), qml / 'qmldir')], (str(qml / 'icon' / 'mirror_feather_c_256.png'), 'icon'),
                  (str(qml / 'fonts' / 'CormorantGaramond-wght.ttf'), 'fonts'), (str(qml / 'fonts' / 'OFL.txt'), 'fonts')]
     q = Analysis([str(qml / 'main.py')], pathex=[str(qml), *paths], datas=qml_datas,
                  hiddenimports=hidden + standard + ['tlg_run', 'PIL.Image'], excludes=['tkinter'], noarchive=False)
