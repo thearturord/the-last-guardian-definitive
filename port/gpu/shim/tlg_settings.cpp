@@ -1090,7 +1090,7 @@ constexpr const char* StockLines = "dlaa=0\nsmaa=0\nfsr1=0\nsharpen=0\nshadow_sc
                                    "color_adjust=0\nlod_bias=0\naniso=0\ntexture_pack=off\ngrass_smooth=0\nhaze_fringe=100\n";
 
 // Laptop (issue 88; launcher preset_share GAME_LAPTOP): Low-end PC, and what costs a graphics chip inside the processor the most: half of the feathers, half of the fog's cells, no blur, no contact
-// shadows, no reflections in wet stone, far shadows redrawn less often. With an upscaler (dlaa=1): drawn small it needs one. The launcher's entry also sets 720p, FSR 3.1 and 30 FPS.
+// shadows, no reflections in wet stone, far shadows redrawn less often. The launcher's entry also sets 720p and 30 FPS.
 constexpr const char* LaptopLines = "smaa=0\nfsr1=0\nsharpen=0\nshadow_scale=0\nfov=70\ncolor_adjust=0\nlod_bias=0\naniso=0\ntexture_pack=off\ngrass_smooth=0\nhaze_fringe=100\n"
                                     "shadow_distance=50\nshadow_lite=1\nshadow_stagger=1\nmotion_blur=0\ndof=0\nssao=0\nssr=0\nfeather_count=50\nfog_detail=50\n";
 
@@ -1179,6 +1179,10 @@ std::vector<GraphicsPreset> ReadPresets() {
     return list;
 }
 
+std::string WithoutUpscaler(const std::string& text) { // for the built-in presets (tlg_settings.h); GraphicsText starts with its dlaa line
+    return text.rfind("dlaa=", 0) == 0 ? text.substr(text.find('\n') + 1) : text;
+}
+
 std::vector<GraphicsPreset>& Presets() {
     static std::vector<GraphicsPreset> list = ReadPresets();
     return list;
@@ -1194,18 +1198,22 @@ std::vector<std::string> GraphicsPresetNames() {
 void ApplyGraphicsPreset(int index) {
     if (index < 0 || index >= int(Presets().size())) return;
     auto& v = Get();
+    v.game_smaa = true;  // Stock is the game as shipped: its own SMAA (launcher preset_picked too)
+    if (index < BuiltInPresets) {
+        ApplyLines(v, WithoutUpscaler(Presets()[index].text));
+        return;
+    }
     ApplyLines(v, Presets()[index].text);
     // dlaa is the upscaler choice now (no AA row): Stock (dlaa=0) is Built-in, a preset with
     // dlaa=1 on Built-in picks the card's best upscaler.
     if (!v.dlaa && SelectedUpscaler() != UpscalerOff) SetUpscaler(UpscalerOff);
     if (v.dlaa && v.upscaler == UpscalerOff) SetUpscaler(DefaultAaUpscaler());
-    v.game_smaa = true;  // Stock is the game as shipped: its own SMAA (launcher preset_picked too)
 }
 
 int MatchingGraphicsPreset() {
     const std::string now = GraphicsText(Get());
     for (int i = 0; i < int(Presets().size()); ++i) {
-        if (Presets()[i].text == now) return i;
+        if (i < BuiltInPresets ? WithoutUpscaler(Presets()[i].text) == WithoutUpscaler(now) : Presets()[i].text == now) return i;
     }
     return -1;
 }
