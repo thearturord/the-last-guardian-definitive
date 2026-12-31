@@ -3,6 +3,7 @@
 // F2 FSR frame generation for the backend, on the portable FSR 3 frame generation API (see vkb_fsr_fg.h).
 
 #include "native/vkb_core/vkb_fsr_fg.h"
+#include "native/native_vkb_stream.h"
 
 #include <algorithm>
 #include <array>
@@ -180,11 +181,7 @@ bool FsrFg::Record(vk::CommandBuffer cmdbuf, vk::Image frame, vk::Image hudless,
     bool reset = inputs.reset;
     if (display_width != width || display_height != height || render_width != inputs.width || render_height != inputs.height ||
         (cam != nullptr && depth_inverted != inverted) || small_depth_format != inputs.depth_format) {
-        {
-            // the old images may still be in use by submitted work: every queue waits at the queue lock (as DlssGlue's IdleDevice)
-            std::scoped_lock queue_lock{Scheduler::submit_mutex};
-            (void)instance.GetDevice().waitIdle();
-        }
+        (void)Core::Vkb::Stream::WaitForCard(instance.GetDevice()); // the old images may still be in use by submitted work
         Destroy();
         if (!Create(width, height, inputs.width, inputs.height, depth_inverted, inputs.depth_format)) {
             LOG_ERROR(Render_Vulkan, "vkb frame generation (FSR): could not be created ({}x{}, from {}x{})", width, height, inputs.width, inputs.height);
