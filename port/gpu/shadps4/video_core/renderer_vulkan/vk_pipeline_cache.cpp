@@ -398,6 +398,8 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
             }
             return instance.GetDriverID() == vk::DriverId::eNvidiaProprietary ||
                    instance.GetDriverID() == vk::DriverId::eAmdProprietary ||
+                   instance.GetDriverID() == vk::DriverId::eIntelProprietaryWindows || // (an endless loop in 1930bb5e, the driver was lost)
+                   instance.GetDriverID() == vk::DriverId::eIntelOpenSourceMESA ||
                    instance.GetDriverID() == vk::DriverId::eMesaKosmickrisp;
         }(),
         .needs_buffer_offsets = instance.StorageMinAlignment() > 4,

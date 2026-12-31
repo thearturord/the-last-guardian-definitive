@@ -55,9 +55,10 @@ inline VkbShader::Profile ProfileFor(const VkbVulkan::Instance& instance) {
         .supports_shader_subgroup_clock = instance.IsShaderSubgroupClockSupported(),
         .needs_manual_interpolation = instance.IsFragmentShaderBarycentricSupported() && driver == vk::DriverId::eNvidiaProprietary,
         // issue 205: AMD's Windows driver also reorders shared memory accesses in the 64-thread lighting shaders without full barriers (wrongly lit screen
-        // blocks). Same fix as HayatoG/tlg_pc PR 69 by gitt-ca.
-        .needs_lds_barriers = driver == vk::DriverId::eNvidiaProprietary || driver == vk::DriverId::eAmdProprietary ||
-                              driver == vk::DriverId::eMesaKosmickrisp,
+        // blocks). Same fix as HayatoG/tlg_pc PR 69 by gitt-ca. Intel (31 December 2026, Iris Xe, Windows): runs a group of 64 in waves of 32 at most; the capsule
+        // occlusion 1930bb5e read its count of capsules before it was set, looped on without end and the driver was lost.
+        .needs_lds_barriers = driver == vk::DriverId::eNvidiaProprietary || driver == vk::DriverId::eAmdProprietary || driver == vk::DriverId::eIntelProprietaryWindows ||
+                              driver == vk::DriverId::eIntelOpenSourceMESA || driver == vk::DriverId::eMesaKosmickrisp,
         .needs_buffer_offsets = instance.StorageMinAlignment() > 4,
         .needs_unorm_fixup = driver == vk::DriverId::eMesaKosmickrisp,
         .needs_clip_distance_emulation = driver == vk::DriverId::eNvidiaProprietary,

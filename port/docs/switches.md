@@ -528,7 +528,7 @@ Vulkan renderer, upscalers, presentation and GPU tools.
 | `TLG_INTERP_INT_FIX` | `1` = on, other set value = off; unset = auto (NVIDIA without barycentrics, e.g. Pascal) | test | Forces the shader recompiler's integer interpolation workaround on or off. |
 | `TLG_JITTER_CONTROL` | path to a control file (default unset = off) | debug | File re-read every 0.5 s with draw-index ranges and skip/only/not/halfonly/halfnot shader hashes, map, follow, nomesh, nodecal: live per-draw jitter bisection. |
 | `TLG_JITTER_VIEWPORT` | exactly `1` = on (default off) | test | Puts the AA jitter back into the viewport offset (old way) instead of the vertex shader; for A/B of the AMD right/bottom edge band. |
-| `TLG_LDS_BARRIERS` | `1` = on, other set value = off; unset = auto (NVIDIA, AMD proprietary, KosmicKrisp) | test | Forces the shader recompiler's shared-memory (LDS) barriers on or off; without them AMD Windows lighting came out in 16x16 blocks. |
+| `TLG_LDS_BARRIERS` | `1` = on, other set value = off; unset = auto (NVIDIA, AMD proprietary, Intel, KosmicKrisp) | test | Forces the shader recompiler's shared-memory (LDS) barriers on or off; without them AMD Windows lighting came out in 16x16 blocks. |
 | `TLG_MEMORY_PRIORITY` | `1` = on; unset/other = off | player | Enables VK_EXT_memory_priority hints for VMA (RDNA2 idea, PR #172); launcher Debug > Flags sets 1. |
 | `TLG_MESH_SET` | `0` = off; unset/other = on (default on) | test | Keeps the per-frame list of jittered meshes in a hash set; 0 uses the slower linear list. |
 | `TLG_MOTION_SELECT_LOG` | `1` = on; unset/other = off | debug | Logs each G-buffer vertex shader once with its buffer sizes and whether object motion was selected, to find animated models the size rule misses. |
