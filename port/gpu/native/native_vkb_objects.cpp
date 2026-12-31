@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "native/engine_preset.h"
 #include "native/trims.h"
 #include "native/address_map.h"
 #include "native/picks.h"
@@ -254,8 +255,7 @@ bool TargetsFixed() {
 /// pictures, B8G8R8A8: the game also draws into them as R8G8B8A8). RADV below GFX11 compresses a target
 /// (DCC: less memory traffic) only if it knows that list or if there is one format; a mutable image without a list is never compressed
 bool TargetsListed() {
-    static const bool on = [] { const char* e = std::getenv("TLG_VKB_TARGETS_FIXED"); return e != nullptr && e[0] == '2'; }();
-    return on;
+    return Core::EnginePreset::TargetsListed();
 }
 vk::Format ColourTwin(vk::Format f) {
     switch (f) {

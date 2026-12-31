@@ -12,6 +12,10 @@
 //   the game's workers sleep while all that is left waits for others (TLG_JOB_BLOCKED_SLEEP, native_frame.cpp),   off                  on
 //     and Trico's questions keep their order (TLG_SR2_EDGE, native_systems.cpp). Not with the new engine
 //   lanes on the card with TLG_CARD_LANES=1 (LanesCardKnown, native_test_delay.cpp)                               by the load          not made
+//   the sun's near shadow maps are not cleared again while they are off and empty (TLG_SUN_CLEAR_ONCE)               off                  on
+//   colour targets carry the list of their formats (TLG_VKB_TARGETS_FIXED=2), so that Mesa's RADV below GFX11    off                  RADV only
+//     compresses them: less memory traffic
+//     (these two: 0 pixels differ in a frozen picture; measured on the Ryzen 4700U only, about 1 ms together of 34; on a card of its own not measured, so off)
 // A setting comes in here only with a measurement on both kinds of machine.
 #pragma once
 #include <atomic>
@@ -20,6 +24,7 @@ namespace Core::EnginePreset {
 enum class Kind : int { Unknown, Dedicated, Integrated };
 inline std::atomic<Kind> in_force{Kind::Unknown};
 inline std::atomic<bool> by_hand{false};
+inline std::atomic<bool> radv{false}; ///< the driver is Mesa's RADV
 /// The graphics card is chosen: settles the preset. `asked`: the player's setting (0 by the card, 1 dedicated, 2 integrated). True: the integrated one
 inline bool CardKnown(bool inside_the_processor, int asked) {
     by_hand.store(asked == 1 || asked == 2);
@@ -37,6 +42,16 @@ inline bool CardKnown(bool inside_the_processor, int asked) {
 [[nodiscard]] inline bool TricoOrder() {
     static const char *const e = std::getenv("TLG_SR2_EDGE"), *const engine = std::getenv("TLG_NEW_ENGINE");
     return e != nullptr && *e != 0 ? *e == '1' : WorkersSleep() && !(engine != nullptr && *engine == '1');
+}
+/// The sun's near shadow maps are not cleared every picture while they are off and empty
+[[nodiscard]] inline bool SunClearOnce() {
+    static const char* const e = std::getenv("TLG_SUN_CLEAR_ONCE");
+    return e != nullptr && *e != 0 ? *e == '1' : Integrated();
+}
+/// Colour targets are made with the list of the formats they are seen in
+[[nodiscard]] inline bool TargetsListed() {
+    static const char* const e = std::getenv("TLG_VKB_TARGETS_FIXED");
+    return e != nullptr && *e != 0 ? *e == '2' : Integrated() && radv.load(std::memory_order_relaxed);
 }
 [[nodiscard]] inline const char* Name() {
     const Kind k = in_force.load(std::memory_order_relaxed);

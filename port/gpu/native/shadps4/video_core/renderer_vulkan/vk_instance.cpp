@@ -827,6 +827,7 @@ void Instance::CollectDeviceParameters() {
         property_chain.get<vk::PhysicalDeviceDriverProperties>();
 
     driver_id = driver.driverID;
+    Core::EnginePreset::radv.store(driver_id == vk::DriverId::eMesaRadv); // (issue 88: before the first picture is made)
     vendor_name = driver.driverName.data();
 
     const std::string model_name{GetModelName()};

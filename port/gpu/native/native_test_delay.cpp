@@ -115,7 +115,7 @@ std::atomic<bool> gbuf_half{false};
 std::atomic<bool> gskip{false};
 std::atomic<int> par_decal{-1}, par_decal_min{-1};
 std::atomic<int> par_replay{-1}, par_replay_passes{-1}, par_replay_min{-1}, par_sun{-1};
-std::atomic<bool> sun_clear_once{[] { const char* e = std::getenv("TLG_SUN_CLEAR_ONCE"); return e != nullptr && *e == '1'; }()};
+std::atomic<int> sun_clear_once{-1}; // /test_delay?sun_clear=0|1; -1: as the engine preset says
 std::atomic<u32> lamp_turns{[] { const char* e = std::getenv("TLG_LAMP_TURNS"); return e != nullptr && *e != 0 ? static_cast<u32>(std::clamp(std::atoi(e), 1, 4)) : 0u; }()}; // 0: the setting lamp_turns
 std::atomic<bool> skip_list{true};
 std::atomic<bool> post_queue{[] { const char* e = std::getenv("TLG_VKB_POST_QUEUE"); return e != nullptr && e[0] == '1'; }()};
@@ -761,7 +761,7 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
         skip_list.store(it->second == "1", std::memory_order_relaxed);
     }
     if (const auto it = p.find("sun_clear"); it != p.end()) {
-        sun_clear_once.store(it->second == "1", std::memory_order_relaxed);
+        sun_clear_once.store(it->second == "1" ? 1 : 0, std::memory_order_relaxed);
     }
     if (const auto it = p.find("lamp_turns"); it != p.end()) {
         lamp_turns.store(static_cast<u32>(std::clamp(std::atoi(it->second.c_str()), 0, 4)), std::memory_order_relaxed);
@@ -1252,6 +1252,7 @@ void RegisterEndpoint() {
         Core::DebugServer::Register("/engine_preset", "the engine preset in force (issue 88, engine_preset.h) and the settings that hang on it", [](const Core::DebugServer::Params&) -> nlohmann::json {
             return {{"preset", Core::EnginePreset::Name()}, {"by_hand", Core::EnginePreset::by_hand.load()}, {"depth_scans_together", Core::Trims::On(Core::Trims::ScanTogether)},
                     {"question_ways", question_ways.load()}, {"workers_sleep", Core::EnginePreset::WorkersSleep()}, {"trico_order", Core::EnginePreset::TricoOrder()},
+                    {"sun_clear_once", SunClearOnce()}, {"targets_listed", Core::EnginePreset::TargetsListed()}, {"lamp_turns", LampTurns()},
                     {"threads_stay_awake", card_of_its_own.load() && std::thread::hardware_concurrency() >= 12}, {"lanes", CardAutoJson()}};
         });
         Core::DebugServer::Register("/trims", "the small savings of trims.h (/test_delay?trims=BITS): which are on, how often each engine lock was found taken, window clears", [](const Core::DebugServer::Params&) -> nlohmann::json {
@@ -1807,7 +1808,8 @@ bool PostQueueCheck() {
     return post_queue_check.load(std::memory_order_relaxed);
 }
 bool SunClearOnce() {
-    return sun_clear_once.load(std::memory_order_relaxed);
+    const int by_hand = sun_clear_once.load(std::memory_order_relaxed);
+    return by_hand >= 0 ? by_hand != 0 : Core::EnginePreset::SunClearOnce();
 }
 u32 LampTurns() {
     const u32 by_hand = lamp_turns.load(std::memory_order_relaxed);
