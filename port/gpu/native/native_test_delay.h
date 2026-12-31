@@ -153,6 +153,10 @@ inline std::atomic<bool> doorbell_old_lock{false};
 [[nodiscard]] int ParReplay();
 [[nodiscard]] int ParReplayPasses();
 [[nodiscard]] int ParReplayMin();
+/// /test_delay?lamp_turns=N (TLG_LAMP_TURNS): each lamp's shadow map is drawn in every Nth picture only (native_render_frame.cpp ShadowAtlas); 1 = in every one, as the game does
+[[nodiscard]] u32 LampTurns();
+/// /test_delay?sun_clear=1 (TLG_SUN_CLEAR_ONCE=1): the sun's two near shadow maps are not cleared again while they are off and still empty (native_render_scene.cpp CascadeShadows)
+[[nodiscard]] bool SunClearOnce();
 /// /test_delay?par_sun=0|1: the sun's two near shadow maps on a pass worker (native_zpass_gen.cpp ParSunOn); -1 = TLG_VKB_PAR_SUN decides
 [[nodiscard]] int ParSun();
 /// /test_delay?post_queue=0|1: the picture effects on a compute queue of their own (native_vkb_stream.cpp Aside); without it TLG_VKB_POST_QUEUE decides, which also has to be 1 at the start

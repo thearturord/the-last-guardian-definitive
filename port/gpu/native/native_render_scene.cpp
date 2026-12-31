@@ -657,6 +657,25 @@ static bool XKeepOn() {
     return on;
 }
 static u64 x_keep_frame = 0;
+/// The sun's near maps while they are off (cleared to 0, nothing drawn): what was cleared, so that the same clear is not made again every picture (Core::TestDelay::SunClearOnce).
+/// Made again every 30th picture all the same, should something unknown have written into the map.
+struct SunCleared {
+    u64 target = 0, texture = 0;
+    u32 size = 0, again = 0;
+};
+static SunCleared x_sun_cleared[2];
+static std::atomic<u64> x_sun_clears_left_out{0};
+static bool SunStillEmpty(u32 i, u64 target, u32 size, bool off) {
+    SunCleared& c = x_sun_cleared[i];
+    const u64 texture = R<u64>(target + 0x30);
+    if (off && Core::TestDelay::SunClearOnce() && c.target == target && c.texture == texture && c.size == size && c.again != 0) {
+        --c.again;
+        x_sun_clears_left_out.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    c = off ? SunCleared{target, texture, size, 30} : SunCleared{};
+    return false;
+}
 static u8 x_keep_saved[4][0xc0];
 static std::atomic<u64> x_keep_kept{0}, x_keep_drawn{0};
 
@@ -722,7 +741,7 @@ u64 PS4_SYSV_ABI CascadeShadows(GuestHooks::MidContext* c) {
         };
         for (u32 i = 0; i < cascades; ++i) {
             if (i < 2) {
-                if (!(near_on && (i == 1 || !(0.0f > R<float>(view + 0x9d0))) && keep(i))) {
+                if (!(near_on && (i == 1 || !(0.0f > R<float>(view + 0x9d0))) && keep(i)) && !SunStillEmpty(i, depth_target(i), R<u32>(rd + 0x4118), !near_on)) {
                     clear(i, near_on ? one : 0.0f);
                 }
             } else if (i == 2) {
@@ -5213,7 +5232,7 @@ nlohmann::json Report() {
             {"s4_scene_records", {{"frames", s4_frames.load()}, {"probes", s4_probes.load()}, {"items", s4_items.load()}, {"decals", s4_decals.load()},
                                   {"decal_lights", s4_decal_lights.load()}}},
             {"s2_scene_setup", {{"frames", s2_frames.load()}}},
-            {"s1_cascade_shadows", {{"frames", s1_frames.load()}, {"clears", s1_clears.load()}, {"static_copies", s1_static_copies.load()}, {"z_passes", s1_zpasses.load()}}},
+            {"s1_cascade_shadows", {{"frames", s1_frames.load()}, {"clears", s1_clears.load()}, {"static_copies", s1_static_copies.load()}, {"z_passes", s1_zpasses.load()}, {"sun_clears_left_out", x_sun_clears_left_out.load()}, {"kept_in_turns", x_keep_kept.load()}}},
             {"a6b_a_object_ids", {{"frames", ids_frames.load()}, {"items", ids_items.load()}, {"items_image0", ids_items_image[0].load()}, {"items_image1", ids_items_image[1].load()}, {"list", {{"tick_n", {ol_tick_n[0].load(), ol_tick_n[1].load(), ol_tick_n[2].load()}}, {"tick_sum", {ol_tick_sum[0].load(), ol_tick_sum[1].load(), ol_tick_sum[2].load()}}, {"img_n", {ol_img_n[0].load(), ol_img_n[1].load(), ol_img_n[2].load()}}, {"img_sum", {ol_img_sum[0].load(), ol_img_sum[1].load(), ol_img_sum[2].load()}}, {"published", {{"made", pub_made.load()}, {"used", pub_used.load()}, {"no_slot", pub_no_slot.load()}}}, {"prefix_same", ol_prefix_same.load()}, {"prefix_differ", ol_prefix_differ.load()}, {"shrunk", ol_shrunk.load()}}}, {"map_failed", ids_map_failed.load()}}}};
 }
 

@@ -115,6 +115,8 @@ std::atomic<bool> gbuf_half{false};
 std::atomic<bool> gskip{false};
 std::atomic<int> par_decal{-1}, par_decal_min{-1};
 std::atomic<int> par_replay{-1}, par_replay_passes{-1}, par_replay_min{-1}, par_sun{-1};
+std::atomic<bool> sun_clear_once{[] { const char* e = std::getenv("TLG_SUN_CLEAR_ONCE"); return e != nullptr && *e == '1'; }()};
+std::atomic<u32> lamp_turns{[] { const char* e = std::getenv("TLG_LAMP_TURNS"); return e != nullptr && *e != 0 ? static_cast<u32>(std::clamp(std::atoi(e), 1, 4)) : 1u; }()};
 std::atomic<bool> skip_list{true};
 std::atomic<bool> post_queue{[] { const char* e = std::getenv("TLG_VKB_POST_QUEUE"); return e != nullptr && e[0] == '1'; }()};
 std::atomic<bool> post_queue_no_labels{false};
@@ -757,6 +759,12 @@ nlohmann::json Endpoint(const Core::DebugServer::Params& p) {
     }
     if (const auto it = p.find("skip_list"); it != p.end()) {
         skip_list.store(it->second == "1", std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("sun_clear"); it != p.end()) {
+        sun_clear_once.store(it->second == "1", std::memory_order_relaxed);
+    }
+    if (const auto it = p.find("lamp_turns"); it != p.end()) {
+        lamp_turns.store(static_cast<u32>(std::clamp(std::atoi(it->second.c_str()), 1, 4)), std::memory_order_relaxed);
     }
     if (const auto it = p.find("par_sun"); it != p.end()) {
         par_sun.store(std::atoi(it->second.c_str()), std::memory_order_relaxed);
@@ -1797,6 +1805,12 @@ bool PostQueueNoLabels() {
 }
 bool PostQueueCheck() {
     return post_queue_check.load(std::memory_order_relaxed);
+}
+bool SunClearOnce() {
+    return sun_clear_once.load(std::memory_order_relaxed);
+}
+u32 LampTurns() {
+    return lamp_turns.load(std::memory_order_relaxed);
 }
 int ParSun() {
     return par_sun.load(std::memory_order_relaxed);

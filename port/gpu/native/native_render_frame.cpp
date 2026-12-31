@@ -957,6 +957,29 @@ u64 PS4_SYSV_ABI ComputeList(GuestHooks::MidContext* c) {
     return Global(ComputeListEnd);
 }
 
+/// Lamps in turns (Core::TestDelay::LampTurns): between its turns a lamp keeps its slot and the depth picture in it. Only while everything that picture was drawn with is the same bit for
+/// bit (the view's matrices, the target, its size and scale), so readers and picture always agree; what moves in the light then throws its shadow a picture late.
+struct LampSlot {
+    u64 frame = 0; ///< the atlas run that drew it, 0 = holds nothing to keep
+    u64 dsv = 0, texture = 0;
+    u32 size = 0;
+    float scale = 0.0f;
+    u8 matrices[0xc0]{};
+};
+LampSlot lamp_slots[4];
+u64 lamp_run = 0;
+std::atomic<u64> lamps_kept{0}, lamps_drawn{0}, lamps_unknown{0};
+LampSlot LampNow(u64 rd, u64 view, u32 slot) {
+    LampSlot now{.frame = lamp_run, .dsv = R<u64>(rd + 0x4168 + 8ull * slot), .size = R<u32>(rd + 0x4118), .scale = R<float>(R<u64>(view + 0x2c8) + 0xc)};
+    now.texture = R<u64>(now.dsv + 0x30);
+    std::memcpy(now.matrices, reinterpret_cast<const void*>(view), sizeof(now.matrices));
+    return now;
+}
+bool SameLamp(const LampSlot& held, const LampSlot& now, u32 turns) {
+    return held.frame != 0 && now.frame - held.frame <= turns && held.dsv == now.dsv && held.texture == now.texture && held.size == now.size && held.scale == now.scale &&
+           std::memcmp(held.matrices, now.matrices, sizeof(now.matrices)) == 0;
+}
+
 u64 PS4_SYSV_ABI ShadowAtlas(GuestHooks::MidContext* c) {
     if (LegacyOn()) {
         return 0;
@@ -971,6 +994,8 @@ u64 PS4_SYSV_ABI ShadowAtlas(GuestHooks::MidContext* c) {
     std::memset(reinterpret_cast<void*>(used), 0, 0x10);
     u32 mask = 0;
     const float one = R<float>(Global(ConstOne)), half = R<float>(Global(ConstHalf));
+    const u32 turns = Core::Vkb::On() ? Core::TestDelay::LampTurns() : 1;
+    ++lamp_run;
     for (u32 k = 0; k < R<u32>(rd + 0x4400); ++k) {
         const u32 index = R<u8>(main + 0xa44 + k);
         const u64 entry = rd + 0x41f0 + 0x10ull * index;
@@ -983,7 +1008,24 @@ u64 PS4_SYSV_ABI ShadowAtlas(GuestHooks::MidContext* c) {
             while (slot < 4 && R<u32>(used + 4ull * slot) != 0) {
                 ++slot;
             }
-            if (slot == 4) {
+            bool keep = false;
+            if (turns > 1 && slot < 4 && (R<u8>(R<u64>(entry) + 0xa41) & 1) == 0) {
+                bool known = false;
+                for (u32 s = 0; s < 4 && !known; ++s) {
+                    if (R<u32>(used + 4ull * s) == 0 && SameLamp(lamp_slots[s], LampNow(rd, R<u64>(entry), s), turns)) {
+                        slot = s, known = true;
+                    }
+                }
+                keep = known && (k + lamp_run) % turns != 0;
+                (keep ? lamps_kept : known ? lamps_drawn : lamps_unknown).fetch_add(1, std::memory_order_relaxed);
+            }
+            if (keep) {
+                W<u32>(used + 4ull * slot, 1);
+                W<u32>(entry + 8, slot);
+                if ((R<u32>(R<u64>(R<u64>(entry) + 0x2c8)) & 0x400) != 0) {
+                    mask |= 1u << slot;
+                }
+            } else if (slot == 4) {
                 atlas_full.fetch_add(1, std::memory_order_relaxed);
             } else {
                 const u64 view = R<u64>(entry);
@@ -1035,6 +1077,7 @@ u64 PS4_SYSV_ABI ShadowAtlas(GuestHooks::MidContext* c) {
                     }
                     reinterpret_cast<Call2>(Global(DecompressDepth))(R<u64>(rd + 0x2d8), R<u64>(dsv + 0x30));
                 }
+                lamp_slots[slot] = turns > 1 && (R<u8>(view + 0xa41) & 1) == 0 ? LampNow(rd, view, slot) : LampSlot{};
                 if ((data_flags & 0x400) != 0) {
                     mask |= 1u << slot;
                 }
@@ -1536,7 +1579,8 @@ nlohmann::json Report() {
             {"a4i_compute_list", {{"frames", list_frames.load()}, {"entries", list_entries.load()}, {"engine_frames", list_engine_frames.load()},
                                   {"missing_texture", list_missing_texture.load()}}},
             {"a4h_shadow_atlas", {{"frames", atlas_frames.load()}, {"new_views", atlas_new_views.load()}, {"cached_views", atlas_cached_views.load()},
-                                  {"z_passes", atlas_zpasses.load()}, {"border_quads", atlas_border_quads.load()}, {"atlas_full", atlas_full.load()}}},
+                                  {"z_passes", atlas_zpasses.load()}, {"border_quads", atlas_border_quads.load()}, {"atlas_full", atlas_full.load()},
+                                  {"lamps_in_turns", {{"turns", Core::TestDelay::LampTurns()}, {"kept", lamps_kept.load()}, {"drawn", lamps_drawn.load()}, {"first_or_changed", lamps_unknown.load()}}}}},
             {"a4g_auto_exposure", {{"frames", exposure_frames.load()}, {"map_failed", exposure_map_failed.load()}, {"no_entity", exposure_no_entity.load()},
                                    {"last_value", [] { const u32 v = exposure_last.load(); float f; std::memcpy(&f, &v, 4); return f; }()}}},
             {"a4f_render_jobs", {{"frames", job_frames.load()}, {"async", jobs_async.load()}, {"graphics", jobs_graphics.load()}}},
