@@ -363,7 +363,7 @@ DEFAULT_SETTINGS = {
     'menu_confirm': 'cross',       # cross | circle; menu-only, applied on next launch
     'frame_rate': '30',            # 30 | 60 | unlocked (scripts/tlg_patches.py; TLG_FPS wins)
     'resolution': '1920x1080',     # WxH (scripts/tlg_patches.py; TLG_RESOLUTION wins)
-    'draw_size': '',               # '' = the full size, 'ps4pro' = as on the PS4 Pro, 'three_quarters' (console_render_resolution); new launcher only
+    'draw_size': '',               # '' = the full size, 'ps4pro' = as on the PS4 Pro (console_render_resolution); new launcher only
     'gpu_readbacks': '2',          # TLG_READBACKS: 2 precise (the game reads GPU compute results), 0 fast
     'stick_deadzone': 10,          # percent; runtime_pad.c TLG_STICK_DEADZONE
     'stick_deadzone_right': 10,    # percent; TLG_STICK_DEADZONE_RIGHT
@@ -823,13 +823,10 @@ def console_render_resolution(settings, ini):
     """The size the PS4 Pro draws at (settings draw_size 'ps4pro', the new launcher's "Original" preset), or None. On a 4K screen the game's own
     first choice there is "1680x1890(cb)": every second point of 3360 x 1890, enlarged to 3840 x 2160 (mode table in the eboot, tlg_patches.py).
     Here all points of that size are drawn and the game's own pass enlarges them. Screens of up to 1890 lines are drawn at their full size. With an
-    upscaler (tlg.ini) its Quality row decides the size instead. 'three_quarters' (the preset for graphics inside the processor): 960 x 540 for a
-    1280 x 720 picture, enlarged by the same pass, no upscaler."""
-    if settings.get('draw_size') not in ('ps4pro', 'three_quarters') or loaded_upscaler(ini) != 'off':
+    upscaler (tlg.ini) its Quality row decides the size instead."""
+    if settings.get('draw_size') != 'ps4pro' or loaded_upscaler(ini) != 'off':
         return None
     width, height = (int(n) for n in resolution(settings).split('x'))
-    if settings['draw_size'] == 'three_quarters':
-        return f'{int(width * 3 / 8 + 0.5) * 2}x{int(height * 3 / 8 + 0.5) * 2}'
     if height <= CONSOLE_LINES:
         return None
     return f'{int(width * CONSOLE_LINES / height / 2 + 0.5) * 2}x{CONSOLE_LINES}'
