@@ -421,7 +421,7 @@
     "launcher.shadow_low": "Низкая (1024)",
     "launcher.shadow_high": "Высокая (4096)",
     "launcher.graphics_preset": "Графический пресет",
-    "launcher.graphics_preset_hint": "Все настройки внешнего вида и пак текстур разом. «Стандарт» — игра в исходном виде; сохраняйте свои пресеты здесь или во внутриигровом меню (Insert, вкладка «Изображение»). Старый или слабый ПК: выберите «Слабый ПК» («Стандарт» с дальностью теней 50% и облегчёнными тенями; ваше разрешение и FPS сохраняются). Steam Deck: выберите «Steam Deck (экспериментально)» — «Слабый ПК» плюс 1280x800, 30 FPS, без масштабирования и без генерации кадров; расскажите нам, как оно работает.",
+    "launcher.graphics_preset_hint": "Все настройки внешнего вида и пак текстур разом. «Стандарт» — игра в исходном виде; сохраняйте свои пресеты здесь или во внутриигровом меню (Insert, вкладка «Изображение»). Старый или слабый ПК: выберите «Слабый ПК» («Стандарт» с облегчёнными тенями и картами теней 1024; ваше разрешение и FPS сохраняются). Steam Deck: выберите «Steam Deck FSR 4» (экспериментально) — «Слабый ПК» плюс 1280x800, 30 FPS, FSR 4 в режиме «Качество», тайминг теней включён, без размытия в движении и без генерации кадров; расскажите нам, как оно работает.",
     "launcher.preset_save": "Сохранить как пресет",
     "launcher.preset_save_button": "Сохранить",
     "launcher.preset_save_bad": "Введите имя (латинские буквы, цифры, пробел, - или _; не Stock, Recommended, Low-end PC или Steam Deck).",
@@ -437,7 +437,7 @@
     "launcher.effect_fog_distance": "Дальность тумана",
     "launcher.effect_fog_distance_hint": "Где туман начинается и где достигает полной силы. По умолчанию 100% — как в оригинале; меньше — туман ближе.",
     "launcher.effect_shadow_distance": "Дальность теней",
-    "launcher.effect_shadow_distance_hint": "Как далеко объекты ещё получают чёткие тени. По умолчанию 100% — как в оригинале. 50% даёт от нескольких до 10% FPS на старых процессорах и Steam Deck; дальние тени становятся мягче, ближние не меняются.",
+    "launcher.effect_shadow_distance_hint": "Как далеко объекты ещё получают чёткие тени. По умолчанию 100% — как в оригинале. 50% даёт от нескольких до 10% FPS на старых процессорах и Steam Deck; дальше теней тогда нет совсем.",
     "launcher.effect_haze_fringe": "Цветная кайма дымки",
     "launcher.effect_haze_fringe_hint": "Хроматическая аберрация игры на световой дымке: жёлтые и синие края вокруг объектов на фоне тумана, сильнее всего к краям экрана. Чёткое сглаживание (DLAA, DLSS) делает её заметнее. По умолчанию 0% — чистые края; 100% — как в оригинале.",
     "launcher.effect_boy_wind": "Ветер для мальчика (волосы + одежда)",
@@ -686,7 +686,7 @@
     },
     "menu:shadow_distance": {
       "name": "Дальность теней",
-      "what": "Как далеко объекты ещё получают чёткие тени. По умолчанию 100% — как в оригинале. 50% даёт от нескольких до 10% FPS на старых процессорах и Steam Deck; дальние тени становятся мягче, ближние не меняются."
+      "what": "Как далеко объекты ещё получают чёткие тени. По умолчанию 100% — как в оригинале. 50% даёт от нескольких до 10% FPS на старых процессорах и Steam Deck; дальше теней тогда нет совсем."
     },
     "menu:haze_fringe": {
       "name": "Цветная кайма дымки",
@@ -1016,7 +1016,7 @@
     "Low-end PC": "Слабый ПК",
     "Graphics preset": "Графический пресет",
     "Custom": "Свой",
-    "Switches all settings on this tab and the texture pack at once, live. Stock is the game as shipped; Recommended is the default; Low-end PC is Stock with shadows at 50% distance, Lite shadows and 1024 shadow maps (new engine), for older or weaker PCs. Your own presets are files in the presets folder, also listed in the launcher.": "Переключает все настройки на этой вкладке и пак текстур разом, на лету. «Стандарт» — игра в исходном виде; «Рекомендуемый» — по умолчанию; «Слабый ПК» — «Стандарт» с дальностью теней 50%, облегчёнными тенями и картами теней 1024 (новый движок), для старых или слабых ПК. Ваши собственные пресеты — это файлы в папке пресетов, они также есть в лаунчере.",
+    "Switches all settings on this tab and the texture pack at once, live. Stock is the game as shipped; Recommended is the default; Low-end PC is Stock with Lite shadows and 1024 shadow maps (new engine), for older or weaker PCs; Laptop goes further for graphics inside the processor: half of the feathers and of the fog detail, no blur, no contact shadows, no reflections, meant for 720p with an upscaler. Your own presets are files in the presets folder, also listed in the launcher.": "Переключает все настройки на этой вкладке и пак текстур разом, на лету. «Стандарт» — игра в исходном виде; «Рекомендуемый» — по умолчанию; «Слабый ПК» — «Стандарт» с облегчёнными тенями и картами теней 1024 (новый движок), для старых или слабых ПК. Laptop идёт дальше для встроенной графики: вдвое меньше перьев и детализации тумана, без размытия, контактных теней и отражений; рассчитан на 720p с апскейлером. Ваши собственные пресеты — это файлы в папке пресетов, они также есть в лаунчере.",
     "Save as preset": "Сохранить как пресет",
     "Save": "Сохранить",
     "Delete": "Удалить",
@@ -1085,7 +1085,7 @@
     "Fog distance": "Дальность тумана",
     "Where the fog starts and reaches full strength. Default 100% is as shipped; lower brings the fog closer.": "Где туман начинается и где достигает полной силы. По умолчанию 100% — как в оригинале; меньше — туман ближе.",
     "Shadow distance": "Дальность теней",
-    "How far away objects still get sharp shadows. Default 100% is as shipped. 50% gives a few to 10% more FPS on older CPUs and the Steam Deck; far shadows get softer, near ones stay the same.": "Как далеко объекты ещё получают чёткие тени. По умолчанию 100% — как в оригинале. 50% даёт от нескольких до 10% FPS на старых процессорах и Steam Deck; дальние тени становятся мягче, ближние не меняются.",
+    "How far away objects still get sharp shadows. Default 100% is as shipped. 50% gives a few to 10% more FPS on older CPUs and the Steam Deck; farther away there are then no shadows at all.": "Как далеко объекты ещё получают чёткие тени. По умолчанию 100% — как в оригинале. 50% даёт от нескольких до 10% FPS на старых процессорах и Steam Deck; дальше теней тогда нет совсем.",
     "Off (default)": "Выкл. (по умолчанию)",
     "On (lighter)": "Вкл. (легче)",
     "Lite shadows": "Облегчённые тени",

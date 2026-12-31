@@ -373,7 +373,7 @@
     "launcher.shadow_low": "Faible (1024)",
     "launcher.shadow_high": "Élevé (4096)",
     "launcher.graphics_preset": "Préréglage graphique",
-    "launcher.graphics_preset_hint": "Tous les réglages d'image et le pack de textures en une fois. Stock est le jeu tel que sorti ; enregistrez les vôtres ici ou dans le menu du jeu (Inser, onglet Image). PC ancien ou modeste : choisissez PC modeste (Stock avec les ombres à 50 % de distance et les ombres allégées ; garde votre résolution et vos FPS). Steam Deck : choisissez Steam Deck (expérimental), PC modeste plus 1280x800, 30 FPS, sans upscaling et sans génération d'images : dites-nous comment ça tourne.",
+    "launcher.graphics_preset_hint": "Tous les réglages d'image et le pack de textures en une fois. Stock est le jeu tel que sorti ; enregistrez les vôtres ici ou dans le menu du jeu (Inser, onglet Image). PC ancien ou modeste : choisissez PC modeste (Stock avec les ombres allégées et des cartes d'ombres en 1024 ; garde votre résolution et vos FPS). Steam Deck : choisissez Steam Deck FSR 4 (expérimental), PC modeste plus 1280x800, 30 FPS, FSR 4 en Qualité, rythme des ombres activé, sans flou de mouvement et sans génération d'images : dites-nous comment ça tourne.",
     "launcher.preset_save": "Enregistrer comme préréglage",
     "launcher.preset_save_button": "Enregistrer",
     "launcher.preset_save_bad": "Tapez un nom (lettres, chiffres, espace, - ou _ ; pas Stock, Recommended, Low-end PC ni Steam Deck).",
@@ -387,7 +387,7 @@
     "launcher.effect_fog_distance": "Distance du brouillard",
     "launcher.effect_fog_distance_hint": "Où le brouillard commence et atteint sa pleine intensité. Par défaut 100% correspond au jeu d'origine ; plus bas rapproche le brouillard.",
     "launcher.effect_shadow_distance": "Distance des ombres",
-    "launcher.effect_shadow_distance_hint": "Jusqu'à quelle distance les objets gardent des ombres nettes. 100 % par défaut, comme à la sortie. 50 % donne de quelques % à 10 % de FPS en plus sur les anciens CPU et le Steam Deck ; les ombres lointaines deviennent plus douces, les proches restent identiques.",
+    "launcher.effect_shadow_distance_hint": "Jusqu'à quelle distance les objets gardent des ombres nettes. 100 % par défaut, comme à la sortie. 50 % donne de quelques % à 10 % de FPS en plus sur les anciens CPU et le Steam Deck ; plus loin, il n'y a alors plus aucune ombre.",
     "launcher.effect_haze_fringe": "Frange colorée de la brume",
     "launcher.effect_haze_fringe_hint": "L'aberration chromatique du jeu sur la brume lumineuse : bords jaunes et bleus autour des objets devant le brouillard, plus forts vers les bords de l'écran. Un anticrénelage net (DLAA, DLSS) la fait davantage ressortir. Par défaut 0% donne des bords propres ; 100% correspond au jeu d'origine.",
     "launcher.effect_boy_wind": "Vent sur le garçon (cheveux + vêtements)",
@@ -684,7 +684,7 @@
     },
     "menu:shadow_distance": {
       "name": "Distance des ombres",
-      "what": "Jusqu'à quelle distance les objets gardent des ombres nettes. 100 % par défaut, comme à la sortie. 50 % donne de quelques % à 10 % de FPS en plus sur les anciens CPU et le Steam Deck ; les ombres lointaines deviennent plus douces, les proches restent identiques."
+      "what": "Jusqu'à quelle distance les objets gardent des ombres nettes. 100 % par défaut, comme à la sortie. 50 % donne de quelques % à 10 % de FPS en plus sur les anciens CPU et le Steam Deck ; plus loin, il n'y a alors plus aucune ombre."
     },
     "menu:haze_fringe": {
       "name": "Frange colorée de la brume",
@@ -1074,7 +1074,7 @@
     "Fog distance": "Distance du brouillard",
     "Where the fog starts and reaches full strength. Default 100% is as shipped; lower brings the fog closer.": "Où le brouillard commence et atteint sa pleine intensité. Par défaut 100% correspond au jeu d'origine ; plus bas rapproche le brouillard.",
     "Shadow distance": "Distance des ombres",
-    "How far away objects still get sharp shadows. Default 100% is as shipped. 50% gives a few to 10% more FPS on older CPUs and the Steam Deck; far shadows get softer, near ones stay the same.": "Jusqu'à quelle distance les objets gardent des ombres nettes. 100 % par défaut, comme à la sortie. 50 % donne de quelques % à 10 % de FPS en plus sur les anciens CPU et le Steam Deck ; les ombres lointaines deviennent plus douces, les proches restent identiques.",
+    "How far away objects still get sharp shadows. Default 100% is as shipped. 50% gives a few to 10% more FPS on older CPUs and the Steam Deck; farther away there are then no shadows at all.": "Jusqu'à quelle distance les objets gardent des ombres nettes. 100 % par défaut, comme à la sortie. 50 % donne de quelques % à 10 % de FPS en plus sur les anciens CPU et le Steam Deck ; plus loin, il n'y a alors plus aucune ombre.",
     "Haze color fringe": "Frange colorée de la brume",
     "The game's chromatic aberration on the light haze: yellow and blue edges around objects against fog, strongest toward the screen edges. Sharp anti-aliasing (DLAA, DLSS) makes it stand out more. Default 0% gives clean edges; 100% is as shipped.": "L'aberration chromatique du jeu sur la brume lumineuse : bords jaunes et bleus autour des objets devant le brouillard, plus forts vers les bords de l'écran. Un anticrénelage net (DLAA, DLSS) la fait davantage ressortir. Par défaut 0% donne des bords propres ; 100% correspond au jeu d'origine.",
     "Wind and foliage": "Vent et végétation",
@@ -1365,7 +1365,7 @@
     "Lite shadows": "Ombres allégées",
     "On (lighter)": "Activé (plus léger)",
     "Leaves out the closest of the game's four shadow layers, as the game itself does in some areas. A few % more FPS on older CPUs and the Steam Deck; shadows close to the camera get a little softer. Off is as shipped.": "Supprime la plus proche des quatre couches d'ombre du jeu, comme le jeu le fait lui-même dans certaines zones. Quelques % de FPS en plus sur les CPU anciens et le Steam Deck ; les ombres proches de la caméra deviennent un peu plus douces. Désactivé est comme à la sortie.",
-    "Switches all settings on this tab and the texture pack at once, live. Stock is the game as shipped; Recommended is the default; Low-end PC is Stock with shadows at 50% distance, Lite shadows and 1024 shadow maps (new engine), for older or weaker PCs. Your own presets are files in the presets folder, also listed in the launcher.": "Change tous les réglages de cet onglet et le pack de textures en une fois, en direct. Stock est le jeu tel que sorti ; Recommandé est le réglage par défaut ; PC modeste est Stock avec les ombres à 50 % de distance, les ombres allégées et des cartes d'ombres en 1024 (nouveau moteur), pour les PC anciens ou modestes. Vos propres presets sont des fichiers dans le dossier presets, aussi listés dans le launcher.",
+    "Switches all settings on this tab and the texture pack at once, live. Stock is the game as shipped; Recommended is the default; Low-end PC is Stock with Lite shadows and 1024 shadow maps (new engine), for older or weaker PCs; Laptop goes further for graphics inside the processor: half of the feathers and of the fog detail, no blur, no contact shadows, no reflections, meant for 720p with an upscaler. Your own presets are files in the presets folder, also listed in the launcher.": "Change tous les réglages de cet onglet et le pack de textures en une fois, en direct. Stock est le jeu tel que sorti ; Recommandé est le réglage par défaut ; PC modeste est Stock avec les ombres allégées et des cartes d'ombres en 1024 (nouveau moteur), pour les PC anciens ou modestes. Laptop va plus loin pour les puces graphiques intégrées : moitié moins de plumes et de détail du brouillard, pas de flou, pas d'ombres de contact ni de reflets ; prévu pour du 720p avec un upscaler. Vos propres presets sont des fichiers dans le dossier presets, aussi listés dans le launcher.",
     "Set: press and hold two or more buttons together, then let go. The keyboard quit key needs Ctrl or Alt with a letter or number, or an F key. Insert opens this menu.": "Définir : maintenez deux boutons ou plus ensemble, puis relâchez. La touche clavier pour quitter demande Ctrl ou Alt avec une lettre ou un chiffre, ou une touche F. Inser ouvre ce menu.",
     "Quit game (keyboard)": "Quitter le jeu (clavier)",
     "Press the key, for example Ctrl+X...": "Appuyez sur la touche, par exemple Ctrl+X...",

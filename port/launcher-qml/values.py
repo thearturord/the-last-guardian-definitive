@@ -11,8 +11,8 @@ FLAGS = {flag[0]: flag for flag in tlg_run.DEBUG_FLAGS}
 INI_SWITCH = {"audio_mute": 0, "audio_surround": 0, "hide_hints": 0, "photo_invert_y": 1, "photo_hdr": 1, "trophy_popup": 0}
 INI_NUMBER = {"lod_bias": -4}
 SETTINGS_NUMBER = ("stick_deadzone", "stick_deadzone_right", "trigger_threshold", "vram_budget_mb")
-# Shadows far away: three keys of tlg.ini in one row
-FAR = {"full": {"shadow_distance": 100, "shadow_lite": 0, "shadow_stagger": 0}, "shorter": {"shadow_distance": 75, "shadow_lite": 0, "shadow_stagger": 0},
+# Shadows far away: three keys of tlg.ini in one row. Under 100 % distance everything farther away has no shadow at all, so no preset goes there
+FAR = {"full": {"shadow_distance": 100, "shadow_lite": 0, "shadow_stagger": 0}, "lighter": {"shadow_distance": 100, "shadow_lite": 1, "shadow_stagger": 1}, "shorter": {"shadow_distance": 75, "shadow_lite": 0, "shadow_stagger": 0},
        "shortest": {"shadow_distance": 50, "shadow_lite": 1, "shadow_stagger": 1}}
 FAR_DEFAULT = {"shadow_distance": 100, "shadow_lite": 0, "shadow_stagger": 0}
 SHORT = {  # shorter words than the table's, for a row of choices
@@ -156,7 +156,7 @@ class Values:
     def row_options(self, key):
         s = self.settings
         if key == "shadows_far":
-            rows = [["full", "Full"], ["shorter", "Shorter"], ["shortest", "Shortest"]]
+            rows = [["full", "Full"], ["lighter", "Lighter"], ["shorter", "75 %"], ["shortest", "50 %"]]
             return rows + [["custom", "Own mix"]] if self.row_value(key) == "custom" else rows
         if key == "draw_size":
             size = tlg_run.console_render_resolution({**s, "draw_size": "ps4pro"}, {"aa_row": "1", "dlaa": "0"})

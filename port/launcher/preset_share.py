@@ -55,9 +55,9 @@ GAME_RECOMMENDED = {'dlaa': '1', 'smaa': '0', 'fsr1': '0', 'sharpen': '1', 'shar
                     'texture_pack': 'off'}
 GAME_STOCK = {**GAME_RECOMMENDED, 'dlaa': '0', 'sharpen': '0', 'lod_bias': '0', 'aniso': '0', 'grass_smooth': '0',
               'haze_fringe': '100', 'color_adjust': '0', 'color_gamma': '1.00'}
-# Low-end PC (issues #85, #75): the Stock look (the lightest one) with shadows at 50% of their
-# distance, +3-10% FPS on a 4-core stand-in, hardly visible (user's live A/B 2026-11-16), and Lite
-# shadows (closest shadow layer left out, +6% in one stand-in run, look approved 2026-11-16). Built in
+# Low-end PC (issues #85, #75): the Stock look (the lightest one) with Lite shadows (closest shadow
+# layer left out, +6% in one stand-in run, look approved 2026-11-16). Shadow distance is Stock's 100%: with the 50% it
+# had until 2026-12-31 (+3-10% FPS on a 4-core stand-in) everything farther away had no shadow at all. Built in
 # on both sides (tlg_settings.cpp ReadPresets); it keeps the player's resolution and frame rate.
 # Issue 373: also shadow maps at 1024 (shadow_scale 0, half the game's 2048; the new engine only, the
 # Classic renderer keeps 2048): +3 to 11% FPS on a weak AMD laptop chip, the most at low render sizes.
@@ -65,13 +65,13 @@ GAME_STOCK = {**GAME_RECOMMENDED, 'dlaa': '0', 'sharpen': '0', 'lod_bias': '0', 
 # way by the in-game menu (tlg_settings.cpp ReadPresets).
 LOWEND_NAME = 'Low-end PC'
 LOWEND_SHADOW_1024 = os.environ.get('TLG_LEGACY_LOWEND_SHADOW', '') != '1'
-GAME_LOWEND = {**GAME_STOCK, 'shadow_distance': '50', 'shadow_lite': '1',
+GAME_LOWEND = {**GAME_STOCK, 'shadow_lite': '1',
                **({'shadow_scale': '0'} if LOWEND_SHADOW_1024 else {})}
 # Laptop (issue 88): the look for graphics inside the processor, built in on both sides (tlg_settings.cpp LaptopLines): Low-end PC with
 # half of the feathers and of the fog's cells, no blur, no contact shadows, no reflections, far shadows redrawn less often. It wants an
 # upscaler (dlaa 1). LAPTOP_SETTINGS / LAPTOP_INI: what the new launcher's "Laptop 720p" sets on top (launcher-qml/backend.py).
 LAPTOP_NAME = 'Laptop'
-GAME_LAPTOP = {**GAME_STOCK, 'dlaa': '1', 'shadow_scale': '0', 'shadow_distance': '50', 'shadow_lite': '1', 'shadow_stagger': '1',
+GAME_LAPTOP = {**GAME_STOCK, 'dlaa': '1', 'shadow_scale': '0', 'shadow_lite': '1', 'shadow_stagger': '1',
                'motion_blur': '0', 'dof': '0', 'ssao': '0', 'ssr': '0', 'feather_count': '50', 'fog_detail': '50'}
 # VSync off: with it a picture that misses its moment waits a whole screen beat more; on a Ryzen 4700U a third of the frame rate was lost.
 LAPTOP_SETTINGS = {'resolution': '1280x720', 'frame_rate': '30', 'renderer': 'vulkan', 'vsync': False}

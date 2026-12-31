@@ -371,7 +371,7 @@
     "launcher.shadow_low": "Baixo (1024)",
     "launcher.shadow_high": "Alto (4096)",
     "launcher.graphics_preset": "Predefinição gráfica",
-    "launcher.graphics_preset_hint": "Todas as configurações visuais e o pacote de texturas de uma vez. Stock é o jogo como foi lançado; salve os seus aqui ou no menu do jogo (Insert, aba Imagem). PC antigo ou mais fraco: escolha PC modesto (Stock com sombras a 50% da distância e sombras leves; mantém sua resolução e FPS). Steam Deck: escolha Steam Deck (experimental), PC modesto mais 1280x800, 30 FPS, sem upscaling e geração de quadros desligada: conte para nós como roda.",
+    "launcher.graphics_preset_hint": "Todas as configurações visuais e o pacote de texturas de uma vez. Stock é o jogo como foi lançado; salve os seus aqui ou no menu do jogo (Insert, aba Imagem). PC antigo ou mais fraco: escolha PC modesto (Stock com sombras leves e mapas de sombra de 1024; mantém sua resolução e FPS). Steam Deck: escolha Steam Deck FSR 4 (experimental), PC modesto mais 1280x800, 30 FPS, FSR 4 em Qualidade, ritmo das sombras ligado, desfoque de movimento e geração de quadros desligados: conte para nós como roda.",
     "launcher.preset_save": "Salvar como predefinição",
     "launcher.preset_save_button": "Salvar",
     "launcher.preset_save_bad": "Digite um nome (letras, números, espaço, - ou _; não Stock, Recommended, Low-end PC ou Steam Deck).",
@@ -385,7 +385,7 @@
     "launcher.effect_fog_distance": "Distância da neblina",
     "launcher.effect_fog_distance_hint": "Onde a neblina começa e chega à força total. Padrão 100% é o original; mais baixo traz a neblina mais perto.",
     "launcher.effect_shadow_distance": "Distância das sombras",
-    "launcher.effect_shadow_distance_hint": "Até que distância os objetos ainda recebem sombras nítidas. O padrão de 100% é como foi lançado. 50% dá de alguns a 10% mais FPS em CPUs antigas e no Steam Deck; sombras distantes ficam mais suaves, as próximas não mudam.",
+    "launcher.effect_shadow_distance_hint": "Até que distância os objetos ainda recebem sombras nítidas. O padrão de 100% é como foi lançado. 50% dá de alguns a 10% mais FPS em CPUs antigas e no Steam Deck; mais longe não há mais nenhuma sombra.",
     "launcher.effect_haze_fringe": "Franja colorida na névoa",
     "launcher.effect_haze_fringe_hint": "A aberração cromática do jogo na névoa de luz: bordas amarelas e azuis em volta de objetos contra a neblina, mais fortes perto das bordas da tela. O anti-aliasing nítido (DLAA, DLSS) a deixa mais visível. Padrão 0% deixa as bordas limpas; 100% é o original.",
     "launcher.effect_boy_wind": "Vento no menino (cabelo + roupa)",
@@ -682,7 +682,7 @@
     },
     "menu:shadow_distance": {
       "name": "Distância das sombras",
-      "what": "Até que distância os objetos ainda recebem sombras nítidas. O padrão de 100% é como foi lançado. 50% dá de alguns a 10% mais FPS em CPUs antigas e no Steam Deck; sombras distantes ficam mais suaves, as próximas não mudam."
+      "what": "Até que distância os objetos ainda recebem sombras nítidas. O padrão de 100% é como foi lançado. 50% dá de alguns a 10% mais FPS em CPUs antigas e no Steam Deck; mais longe não há mais nenhuma sombra."
     },
     "menu:haze_fringe": {
       "name": "Franja colorida na névoa",
@@ -1071,7 +1071,7 @@
     "Fog distance": "Distância da neblina",
     "Where the fog starts and reaches full strength. Default 100% is as shipped; lower brings the fog closer.": "Onde a neblina começa e chega à força total. Padrão 100% é o original; mais baixo traz a neblina mais perto.",
     "Shadow distance": "Distância das sombras",
-    "How far away objects still get sharp shadows. Default 100% is as shipped. 50% gives a few to 10% more FPS on older CPUs and the Steam Deck; far shadows get softer, near ones stay the same.": "Até que distância os objetos ainda recebem sombras nítidas. O padrão de 100% é como foi lançado. 50% dá de alguns a 10% mais FPS em CPUs antigas e no Steam Deck; sombras distantes ficam mais suaves, as próximas não mudam.",
+    "How far away objects still get sharp shadows. Default 100% is as shipped. 50% gives a few to 10% more FPS on older CPUs and the Steam Deck; farther away there are then no shadows at all.": "Até que distância os objetos ainda recebem sombras nítidas. O padrão de 100% é como foi lançado. 50% dá de alguns a 10% mais FPS em CPUs antigas e no Steam Deck; mais longe não há mais nenhuma sombra.",
     "Haze color fringe": "Franja colorida na névoa",
     "The game's chromatic aberration on the light haze: yellow and blue edges around objects against fog, strongest toward the screen edges. Sharp anti-aliasing (DLAA, DLSS) makes it stand out more. Default 0% gives clean edges; 100% is as shipped.": "A aberração cromática do jogo na névoa de luz: bordas amarelas e azuis em volta de objetos contra a neblina, mais fortes perto das bordas da tela. O anti-aliasing nítido (DLAA, DLSS) a deixa mais visível. Padrão 0% deixa as bordas limpas; 100% é o original.",
     "Wind and foliage": "Vento e vegetação",
@@ -1359,7 +1359,7 @@
     "Lite shadows": "Sombras leves",
     "On (lighter)": "Ligado (mais leve)",
     "Leaves out the closest of the game's four shadow layers, as the game itself does in some areas. A few % more FPS on older CPUs and the Steam Deck; shadows close to the camera get a little softer. Off is as shipped.": "Deixa de fora a mais próxima das quatro camadas de sombra do jogo, como o próprio jogo faz em algumas áreas. Alguns % a mais de FPS em CPUs antigas e no Steam Deck; as sombras perto da câmera ficam um pouco mais suaves. Desligado é como foi lançado.",
-    "Switches all settings on this tab and the texture pack at once, live. Stock is the game as shipped; Recommended is the default; Low-end PC is Stock with shadows at 50% distance, Lite shadows and 1024 shadow maps (new engine), for older or weaker PCs. Your own presets are files in the presets folder, also listed in the launcher.": "Troca todas as configurações desta aba e o pacote de texturas de uma vez, ao vivo. Stock é o jogo como foi lançado; Recomendado é o padrão; PC modesto é Stock com sombras a 50% da distância, sombras leves e mapas de sombra de 1024 (motor novo), para PCs antigos ou mais fracos. Seus presets são arquivos na pasta presets, também listados no launcher.",
+    "Switches all settings on this tab and the texture pack at once, live. Stock is the game as shipped; Recommended is the default; Low-end PC is Stock with Lite shadows and 1024 shadow maps (new engine), for older or weaker PCs; Laptop goes further for graphics inside the processor: half of the feathers and of the fog detail, no blur, no contact shadows, no reflections, meant for 720p with an upscaler. Your own presets are files in the presets folder, also listed in the launcher.": "Troca todas as configurações desta aba e o pacote de texturas de uma vez, ao vivo. Stock é o jogo como foi lançado; Recomendado é o padrão; PC modesto é Stock com sombras leves e mapas de sombra de 1024 (motor novo), para PCs antigos ou mais fracos. Laptop vai além para gráficos integrados: metade das penas e do detalhe da névoa, sem desfoque, sem sombras de contato, sem reflexos; pensado para 720p com um upscaler. Seus presets são arquivos na pasta presets, também listados no launcher.",
     "Set: press and hold two or more buttons together, then let go. The keyboard quit key needs Ctrl or Alt with a letter or number, or an F key. Insert opens this menu.": "Definir: segure dois ou mais botões juntos e depois solte. A tecla de sair do teclado precisa de Ctrl ou Alt com uma letra ou número, ou uma tecla F. Insert abre este menu.",
     "Quit game (keyboard)": "Sair do jogo (teclado)",
     "Press the key, for example Ctrl+X...": "Pressione a tecla, por exemplo Ctrl+X...",

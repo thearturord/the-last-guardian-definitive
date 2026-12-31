@@ -1092,7 +1092,7 @@ constexpr const char* StockLines = "dlaa=0\nsmaa=0\nfsr1=0\nsharpen=0\nshadow_sc
 // Laptop (issue 88; launcher preset_share GAME_LAPTOP): Low-end PC, and what costs a graphics chip inside the processor the most: half of the feathers, half of the fog's cells, no blur, no contact
 // shadows, no reflections in wet stone, far shadows redrawn less often. The launcher's entry also sets 720p and 30 FPS.
 constexpr const char* LaptopLines = "smaa=0\nfsr1=0\nsharpen=0\nshadow_scale=0\nfov=70\ncolor_adjust=0\nlod_bias=0\naniso=0\ntexture_pack=off\ngrass_smooth=0\nhaze_fringe=100\n"
-                                    "shadow_distance=50\nshadow_lite=1\nshadow_stagger=1\nmotion_blur=0\ndof=0\nssao=0\nssr=0\nfeather_count=50\nfog_detail=50\n";
+                                    "shadow_lite=1\nshadow_stagger=1\nmotion_blur=0\ndof=0\nssao=0\nssr=0\nfeather_count=50\nfog_detail=50\n";
 
 void ApplyLines(Values& v, const std::string& lines) {
     std::istringstream stream{lines};
@@ -1155,13 +1155,13 @@ struct GraphicsPreset {
 };
 
 std::vector<GraphicsPreset> ReadPresets() {
-    // Low-end PC (#85, #75): Stock with shadows at 50% distance and Lite shadows (launcher
+    // Low-end PC (#85, #75): Stock with Lite shadows, at the full distance: under 100% everything farther away has no shadow at all (launcher
     // preset_share GAME_LOWEND); since issue 373 also shadow maps at 1024 (shadow_scale 0, the new engine only: the
     // Classic renderer keeps 2048). TLG_LEGACY_LOWEND_SHADOW=1 leaves that out (the old preset), as the launcher does.
     static const bool lowend_1024 = [] { const char* e = std::getenv("TLG_LEGACY_LOWEND_SHADOW"); return e == nullptr || std::string(e) != "1"; }();
     std::vector<GraphicsPreset> list{{"Stock", Normalized(StockLines)},
                                      {"Recommended", Normalized("")},
-                                     {"Low-end PC", Normalized(std::string(StockLines) + "shadow_distance=50\nshadow_lite=1\n" +
+                                     {"Low-end PC", Normalized(std::string(StockLines) + "shadow_lite=1\n" +
                                                                 (lowend_1024 ? "shadow_scale=0\n" : ""))},
                                      {"Laptop", Normalized(LaptopLines)}};
     std::vector<std::filesystem::path> files;

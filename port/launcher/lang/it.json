@@ -400,7 +400,7 @@
     "launcher.shadow_low": "Basso (1024)",
     "launcher.shadow_high": "Alto (4096)",
     "launcher.graphics_preset": "Preset grafico",
-    "launcher.graphics_preset_hint": "Tutte le impostazioni dell'immagine e il pacchetto texture insieme. Stock è il gioco come all'uscita; salva i tuoi qui o nel menu di gioco (Ins, scheda Immagine). PC vecchio o modesto: scegli PC modesto (Stock con le ombre al 50% della distanza e ombre leggere; mantiene risoluzione e FPS). Steam Deck: scegli Steam Deck (sperimentale), PC modesto più 1280x800, 30 FPS, niente upscaling e generazione di fotogrammi spenta: facci sapere come va.",
+    "launcher.graphics_preset_hint": "Tutte le impostazioni dell'immagine e il pacchetto texture insieme. Stock è il gioco come all'uscita; salva i tuoi qui o nel menu di gioco (Ins, scheda Immagine). PC vecchio o modesto: scegli PC modesto (Stock con ombre leggere e mappe delle ombre a 1024; mantiene risoluzione e FPS). Steam Deck: scegli Steam Deck FSR 4 (sperimentale), PC modesto più 1280x800, 30 FPS, FSR 4 su Qualità, tempistica ombre attiva, motion blur e generazione di fotogrammi spenti: facci sapere come va.",
     "launcher.preset_save": "Salva come preset",
     "launcher.preset_save_button": "Salva",
     "launcher.preset_save_bad": "Scrivi un nome (lettere, cifre, spazio, - o _; non Stock, Recommended, Low-end PC o Steam Deck).",
@@ -414,7 +414,7 @@
     "launcher.effect_fog_distance": "Distanza della nebbia",
     "launcher.effect_fog_distance_hint": "Dove la nebbia inizia e raggiunge la piena intensità. Il predefinito 100% è come uscito; più basso avvicina la nebbia.",
     "launcher.effect_shadow_distance": "Distanza delle ombre",
-    "launcher.effect_shadow_distance_hint": "Fino a che distanza gli oggetti hanno ancora ombre nitide. Il 100% predefinito è come all'uscita. 50% dà da qualche punto a un 10% di FPS in più su CPU vecchie e su Steam Deck; le ombre lontane diventano più morbide, quelle vicine restano uguali.",
+    "launcher.effect_shadow_distance_hint": "Fino a che distanza gli oggetti hanno ancora ombre nitide. Il 100% predefinito è come all'uscita. 50% dà da qualche punto a un 10% di FPS in più su CPU vecchie e su Steam Deck; più lontano non ci sono più ombre.",
     "launcher.effect_haze_fringe": "Frange colorate della foschia",
     "launcher.effect_haze_fringe_hint": "L'aberrazione cromatica del gioco sulla foschia luminosa: bordi gialli e blu intorno agli oggetti contro la nebbia, più forti verso i bordi dello schermo. Un anti-aliasing nitido (DLAA, DLSS) la fa risaltare di più. Il predefinito 0% dà bordi puliti; 100% è come uscito.",
     "launcher.effect_boy_wind": "Vento sul ragazzo (capelli + vestiti)",
@@ -689,7 +689,7 @@
     },
     "menu:shadow_distance": {
       "name": "Distanza delle ombre",
-      "what": "Fino a che distanza gli oggetti hanno ancora ombre nitide. Il 100% predefinito è come all'uscita. 50% dà da qualche punto a un 10% di FPS in più su CPU vecchie e su Steam Deck; le ombre lontane diventano più morbide, quelle vicine restano uguali."
+      "what": "Fino a che distanza gli oggetti hanno ancora ombre nitide. Il 100% predefinito è come all'uscita. 50% dà da qualche punto a un 10% di FPS in più su CPU vecchie e su Steam Deck; più lontano non ci sono più ombre."
     },
     "menu:haze_fringe": {
       "name": "Frange colorate della foschia",
@@ -1083,7 +1083,7 @@
     "Fog distance": "Distanza della nebbia",
     "Where the fog starts and reaches full strength. Default 100% is as shipped; lower brings the fog closer.": "Dove la nebbia inizia e raggiunge la piena intensità. Il predefinito 100% è come uscito; più basso avvicina la nebbia.",
     "Shadow distance": "Distanza delle ombre",
-    "How far away objects still get sharp shadows. Default 100% is as shipped. 50% gives a few to 10% more FPS on older CPUs and the Steam Deck; far shadows get softer, near ones stay the same.": "Fino a che distanza gli oggetti hanno ancora ombre nitide. Il 100% predefinito è come all'uscita. 50% dà da qualche punto a un 10% di FPS in più su CPU vecchie e su Steam Deck; le ombre lontane diventano più morbide, quelle vicine restano uguali.",
+    "How far away objects still get sharp shadows. Default 100% is as shipped. 50% gives a few to 10% more FPS on older CPUs and the Steam Deck; farther away there are then no shadows at all.": "Fino a che distanza gli oggetti hanno ancora ombre nitide. Il 100% predefinito è come all'uscita. 50% dà da qualche punto a un 10% di FPS in più su CPU vecchie e su Steam Deck; più lontano non ci sono più ombre.",
     "Haze color fringe": "Frange colorate della foschia",
     "The game's chromatic aberration on the light haze: yellow and blue edges around objects against fog, strongest toward the screen edges. Sharp anti-aliasing (DLAA, DLSS) makes it stand out more. Default 0% gives clean edges; 100% is as shipped.": "L'aberrazione cromatica del gioco sulla foschia luminosa: bordi gialli e blu intorno agli oggetti contro la nebbia, più forti verso i bordi dello schermo. Un anti-aliasing nitido (DLAA, DLSS) la fa risaltare di più. Il predefinito 0% dà bordi puliti; 100% è come uscito.",
     "Wind and foliage": "Vento e vegetazione",
@@ -1376,7 +1376,7 @@
     "Lite shadows": "Ombre leggere",
     "On (lighter)": "Sì (più leggero)",
     "Leaves out the closest of the game's four shadow layers, as the game itself does in some areas. A few % more FPS on older CPUs and the Steam Deck; shadows close to the camera get a little softer. Off is as shipped.": "Toglie il più vicino dei quattro livelli d'ombra del gioco, come fa il gioco stesso in alcune zone. Qualche % di FPS in più su CPU vecchie e su Steam Deck; le ombre vicine alla telecamera diventano un po' più morbide. No è come all'uscita.",
-    "Switches all settings on this tab and the texture pack at once, live. Stock is the game as shipped; Recommended is the default; Low-end PC is Stock with shadows at 50% distance, Lite shadows and 1024 shadow maps (new engine), for older or weaker PCs. Your own presets are files in the presets folder, also listed in the launcher.": "Cambia tutte le impostazioni di questa scheda e il pacchetto texture insieme, dal vivo. Stock è il gioco come all'uscita; Consigliato è il predefinito; PC modesto è Stock con le ombre al 50% della distanza, ombre leggere e mappe delle ombre a 1024 (nuovo motore), per PC vecchi o modesti. I tuoi preset sono file nella cartella presets, elencati anche nel launcher.",
+    "Switches all settings on this tab and the texture pack at once, live. Stock is the game as shipped; Recommended is the default; Low-end PC is Stock with Lite shadows and 1024 shadow maps (new engine), for older or weaker PCs; Laptop goes further for graphics inside the processor: half of the feathers and of the fog detail, no blur, no contact shadows, no reflections, meant for 720p with an upscaler. Your own presets are files in the presets folder, also listed in the launcher.": "Cambia tutte le impostazioni di questa scheda e il pacchetto texture insieme, dal vivo. Stock è il gioco come all'uscita; Consigliato è il predefinito; PC modesto è Stock con ombre leggere e mappe delle ombre a 1024 (nuovo motore), per PC vecchi o modesti. Laptop va oltre per la grafica integrata: metà delle piume e del dettaglio della nebbia, niente sfocatura, ombre di contatto o riflessi; pensato per 720p con un upscaler. I tuoi preset sono file nella cartella presets, elencati anche nel launcher.",
     "Set: press and hold two or more buttons together, then let go. The keyboard quit key needs Ctrl or Alt with a letter or number, or an F key. Insert opens this menu.": "Imposta: tieni premuti insieme due o più tasti, poi rilascia. Il tasto per uscire da tastiera richiede Ctrl o Alt con una lettera o un numero, oppure un tasto F. Ins apre questo menu.",
     "Quit game (keyboard)": "Esci dal gioco (tastiera)",
     "Press the key, for example Ctrl+X...": "Premi il tasto, per esempio Ctrl+X...",

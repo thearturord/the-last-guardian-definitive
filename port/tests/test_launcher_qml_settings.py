@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / 'launcher'))
 sys.path.insert(0, str(ROOT / 'launcher-qml'))
 import backports_table  # noqa: E402
 import deck  # noqa: E402
+import preset_share  # noqa: E402
 import presets  # noqa: E402
 import rows  # noqa: E402
 import tlg_run  # noqa: E402
@@ -93,6 +94,14 @@ class PresetTests(unittest.TestCase):
             settings.pop(presets.CHOSEN)                       # a player who set the same by hand
             self.assertEqual(presets.current(settings, ini), name)
 
+    def test_no_preset_cuts_the_shadows_off(self):
+        """Under 100 % everything farther away has no shadow at all (s04_FirstAntenna _075_TricoAwakeBattle_001, the trees in the bright area)."""
+        for name in presets.ORDER:
+            settings, ini = fresh()
+            self.assertEqual(put(name, settings, ini).get('shadow_distance', '100'), '100', name)
+        for look in (preset_share.GAME_STOCK, preset_share.GAME_LOWEND, preset_share.GAME_LAPTOP, preset_share.DECK_FSR4_INI):
+            self.assertEqual(look.get('shadow_distance', '100'), '100')
+
     def test_original_is_the_game_as_shipped(self):
         settings, ini = fresh()
         ini = put('original', settings, ini)
@@ -147,7 +156,7 @@ class PresetTests(unittest.TestCase):
 
     def test_balanced_is_lighter_than_high_without_an_upscaler(self):
         balanced, high = presets.ini_of('balanced'), presets.ini_of('high')
-        self.assertEqual({k for k in high if balanced[k] != high[k]}, {'shadow_distance', 'fog_detail'})
+        self.assertEqual({k for k in high if balanced[k] != high[k]}, {'fog_detail'})
         self.assertEqual((presets.settings_of('balanced')['draw_size'], presets.settings_of('high')['draw_size']), ('ps4pro', ''))
 
     def test_a_change_made_since_stays(self):
@@ -180,7 +189,6 @@ class PresetTests(unittest.TestCase):
         self.assertEqual(ini['frame_generation'], '1')
 
     def test_the_first_laptop_entry_is_undone(self):
-        import preset_share
         settings, ini = fresh()
         settings['resolution'] = '2560x1440'
         ini = {k: str(v) for k, v in preset_share.enter_laptop(settings, ini).items()}

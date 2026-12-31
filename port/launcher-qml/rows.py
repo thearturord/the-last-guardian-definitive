@@ -110,7 +110,7 @@ LAYOUT = [
         part("Shadows", [
             row("shadow_scale", "Shadow resolution", "seg", "gpu", "How fine the shadows are drawn. High makes shadows of leaves calmer and needs up to half a GB more "
                 "video memory. Game too slow? Lower this first.", 2, source="1024 against 2048: 3 to 11 % on a weak AMD laptop; 4096 not measured"),
-            row("shadows_far", "Shadows far away", "seg", "cpu", "How far away things still get sharp shadows. Shorter helps older processors; shadows close to you stay.", 2,
+            row("shadows_far", "Shadows far away", "seg", "cpu", "Lighter keeps all shadows: close ones a little softer, far ones redrawn less often. At 75 % and 50 % things farther away have no shadow at all. Helps older processors.", 2,
                 source="distance 50 %: 3 to 10 %, lite 6 % (processor with 4 cores); timing alone not measured", keys=("shadow_distance", "shadow_lite", "shadow_stagger")),
             row("on:ssao", "Ambient occlusion", "toggle", "gpu", "Soft shadows in corners and under grass. Off looks flatter.", 1, source="about 5 % (laptop)", keys=()),
             row("leaf_ao", "Shade inside trees", "pick", "open", "Darkens the light inside tree crowns, which look flat and too bright in the original."),

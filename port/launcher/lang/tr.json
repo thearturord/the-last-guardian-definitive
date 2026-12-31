@@ -400,7 +400,7 @@
     "launcher.shadow_low": "Düşük (1024)",
     "launcher.shadow_high": "Yüksek (4096)",
     "launcher.graphics_preset": "Grafik ön ayarı",
-    "launcher.graphics_preset_hint": "Tüm görünüm ayarları ve doku paketi bir arada. Stock, oyunun çıktığı hâlidir; kendi ayarlarını burada veya oyun içi menüde (Insert, Görüntü sekmesi) kaydet. Eski veya zayıf PC: Düşük donanımlı PC'yi seç (gölgeler %50 mesafede ve hafif gölgelerle Stock; çözünürlüğün ve FPS'in aynı kalır). Steam Deck: Steam Deck (deneysel) seç; Düşük donanımlı PC artı 1280x800, 30 FPS, ölçekleme yok ve kare üretimi kapalı: nasıl çalıştığını bize anlat.",
+    "launcher.graphics_preset_hint": "Tüm görünüm ayarları ve doku paketi bir arada. Stock, oyunun çıktığı hâlidir; kendi ayarlarını burada veya oyun içi menüde (Insert, Görüntü sekmesi) kaydet. Eski veya zayıf PC: Düşük donanımlı PC'yi seç (hafif gölgeler ve 1024 gölge haritalarıyla Stock; çözünürlüğün ve FPS'in aynı kalır). Steam Deck: Steam Deck FSR 4'ü (deneysel) seç; Düşük donanımlı PC artı 1280x800, 30 FPS, FSR 4 Kalite, gölge zamanlaması açık, hareket bulanıklığı ve kare üretimi kapalı: nasıl çalıştığını bize anlat.",
     "launcher.preset_save": "Ön ayar olarak kaydet",
     "launcher.preset_save_button": "Kaydet",
     "launcher.preset_save_bad": "Bir ad yaz (harf, rakam, boşluk, - veya _; Stock, Recommended, Low-end PC ya da Steam Deck olamaz).",
@@ -414,7 +414,7 @@
     "launcher.effect_fog_distance": "Sis mesafesi",
     "launcher.effect_fog_distance_hint": "Sisin nerede başladığı ve tam yoğunluğa ulaştığı. Varsayılan %100 çıktığı hâlidir; daha düşük değer sisi yaklaştırır.",
     "launcher.effect_shadow_distance": "Gölge mesafesi",
-    "launcher.effect_shadow_distance_hint": "Nesnelerin ne kadar uzaktayken hâlâ keskin gölge aldığı. Varsayılan %100 çıkıştaki gibidir. %50, eski işlemcilerde ve Steam Deck'te birkaç ile %10 arası daha fazla FPS verir; uzak gölgeler yumuşar, yakındakiler aynı kalır.",
+    "launcher.effect_shadow_distance_hint": "Nesnelerin ne kadar uzaktayken hâlâ keskin gölge aldığı. Varsayılan %100 çıkıştaki gibidir. %50, eski işlemcilerde ve Steam Deck'te birkaç ile %10 arası daha fazla FPS verir; daha uzakta hiç gölge olmaz.",
     "launcher.effect_haze_fringe": "Pus renk saçağı",
     "launcher.effect_haze_fringe_hint": "Oyunun ışık pusundaki renk sapması: sise karşı nesnelerin çevresinde sarı ve mavi kenarlar, ekran kenarlarına doğru en güçlü. Keskin kenar yumuşatma (DLAA, DLSS) onu daha belirgin yapar. Varsayılan %0 temiz kenarlar verir; %100 çıktığı hâlidir.",
     "launcher.effect_boy_wind": "Çocukta rüzgâr (saç + giysi)",
@@ -689,7 +689,7 @@
     },
     "menu:shadow_distance": {
       "name": "Gölge mesafesi",
-      "what": "Nesnelerin ne kadar uzaktayken hâlâ keskin gölge aldığı. Varsayılan %100 çıkıştaki gibidir. %50, eski işlemcilerde ve Steam Deck'te birkaç ile %10 arası daha fazla FPS verir; uzak gölgeler yumuşar, yakındakiler aynı kalır."
+      "what": "Nesnelerin ne kadar uzaktayken hâlâ keskin gölge aldığı. Varsayılan %100 çıkıştaki gibidir. %50, eski işlemcilerde ve Steam Deck'te birkaç ile %10 arası daha fazla FPS verir; daha uzakta hiç gölge olmaz."
     },
     "menu:haze_fringe": {
       "name": "Pus renk saçağı",
@@ -1083,7 +1083,7 @@
     "Fog distance": "Sis mesafesi",
     "Where the fog starts and reaches full strength. Default 100% is as shipped; lower brings the fog closer.": "Sisin nerede başladığı ve tam yoğunluğa ulaştığı. Varsayılan %100 çıktığı hâlidir; daha düşük değer sisi yaklaştırır.",
     "Shadow distance": "Gölge mesafesi",
-    "How far away objects still get sharp shadows. Default 100% is as shipped. 50% gives a few to 10% more FPS on older CPUs and the Steam Deck; far shadows get softer, near ones stay the same.": "Nesnelerin ne kadar uzaktayken hâlâ keskin gölge aldığı. Varsayılan %100 çıkıştaki gibidir. %50, eski işlemcilerde ve Steam Deck'te birkaç ile %10 arası daha fazla FPS verir; uzak gölgeler yumuşar, yakındakiler aynı kalır.",
+    "How far away objects still get sharp shadows. Default 100% is as shipped. 50% gives a few to 10% more FPS on older CPUs and the Steam Deck; farther away there are then no shadows at all.": "Nesnelerin ne kadar uzaktayken hâlâ keskin gölge aldığı. Varsayılan %100 çıkıştaki gibidir. %50, eski işlemcilerde ve Steam Deck'te birkaç ile %10 arası daha fazla FPS verir; daha uzakta hiç gölge olmaz.",
     "Haze color fringe": "Pus renk saçağı",
     "The game's chromatic aberration on the light haze: yellow and blue edges around objects against fog, strongest toward the screen edges. Sharp anti-aliasing (DLAA, DLSS) makes it stand out more. Default 0% gives clean edges; 100% is as shipped.": "Oyunun ışık pusundaki renk sapması: sise karşı nesnelerin çevresinde sarı ve mavi kenarlar, ekran kenarlarına doğru en güçlü. Keskin kenar yumuşatma (DLAA, DLSS) onu daha belirgin yapar. Varsayılan %0 temiz kenarlar verir; %100 çıktığı hâlidir.",
     "Wind and foliage": "Rüzgâr ve bitki örtüsü",
@@ -1376,7 +1376,7 @@
     "Lite shadows": "Hafif gölgeler",
     "On (lighter)": "Açık (daha hafif)",
     "Leaves out the closest of the game's four shadow layers, as the game itself does in some areas. A few % more FPS on older CPUs and the Steam Deck; shadows close to the camera get a little softer. Off is as shipped.": "Oyunun dört gölge katmanından kameraya en yakın olanı çıkarır; oyun bazı bölgelerde bunu zaten kendisi yapar. Eski CPU'larda ve Steam Deck'te birkaç % daha fazla FPS; kameraya yakın gölgeler biraz yumuşar. Kapalı, oyunun çıktığı hâlidir.",
-    "Switches all settings on this tab and the texture pack at once, live. Stock is the game as shipped; Recommended is the default; Low-end PC is Stock with shadows at 50% distance, Lite shadows and 1024 shadow maps (new engine), for older or weaker PCs. Your own presets are files in the presets folder, also listed in the launcher.": "Bu sekmedeki tüm ayarları ve doku paketini tek seferde, canlı olarak değiştirir. Stock oyunun çıktığı hâli; Önerilen varsayılan; Düşük donanımlı PC, eski veya zayıf PC'ler için gölgeleri %50 mesafede, hafif gölgeli ve 1024 gölge haritalı (yeni motor) Stock'tur. Kendi ön ayarların presets klasöründeki dosyalardır, başlatıcıda da listelenir.",
+    "Switches all settings on this tab and the texture pack at once, live. Stock is the game as shipped; Recommended is the default; Low-end PC is Stock with Lite shadows and 1024 shadow maps (new engine), for older or weaker PCs; Laptop goes further for graphics inside the processor: half of the feathers and of the fog detail, no blur, no contact shadows, no reflections, meant for 720p with an upscaler. Your own presets are files in the presets folder, also listed in the launcher.": "Bu sekmedeki tüm ayarları ve doku paketini tek seferde, canlı olarak değiştirir. Stock oyunun çıktığı hâli; Önerilen varsayılan; Düşük donanımlı PC, eski veya zayıf PC'ler için hafif gölgeli ve 1024 gölge haritalı (yeni motor) Stock'tur. Laptop, tümleşik grafikler için daha ileri gider: tüylerin ve sis ayrıntısının yarısı, bulanıklık, temas gölgeleri ve yansımalar yok; ölçekleyicili 720p için düşünülmüştür. Kendi ön ayarların presets klasöründeki dosyalardır, başlatıcıda da listelenir.",
     "Set: press and hold two or more buttons together, then let go. The keyboard quit key needs Ctrl or Alt with a letter or number, or an F key. Insert opens this menu.": "Ayarla: iki veya daha fazla tuşu birlikte basılı tutun, sonra bırakın. Klavyedeki çıkış tuşu Ctrl veya Alt ile bir harf ya da rakam, veya bir F tuşu olmalıdır. Insert bu menüyü açar.",
     "Quit game (keyboard)": "Oyundan çık (klavye)",
     "Press the key, for example Ctrl+X...": "Tuşa basın, örneğin Ctrl+X...",

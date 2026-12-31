@@ -400,7 +400,7 @@
     "launcher.shadow_low": "Niskie (1024)",
     "launcher.shadow_high": "Wysokie (4096)",
     "launcher.graphics_preset": "Profil grafiki",
-    "launcher.graphics_preset_hint": "Wszystkie ustawienia wyglądu i paczka tekstur naraz. Stock to gra jak w dniu premiery; własne zapisz tutaj lub w menu w grze (Insert, karta Obraz). Starszy lub słabszy PC: wybierz Słabszy PC (Stock z cieniami na 50% odległości i lekkimi cieniami; zostawia twoją rozdzielczość i FPS). Steam Deck: wybierz Steam Deck (eksperymentalny), Słabszy PC plus 1280x800, 30 FPS, bez skalowania i bez generowania klatek: daj znać, jak działa.",
+    "launcher.graphics_preset_hint": "Wszystkie ustawienia wyglądu i paczka tekstur naraz. Stock to gra jak w dniu premiery; własne zapisz tutaj lub w menu w grze (Insert, karta Obraz). Starszy lub słabszy PC: wybierz Słabszy PC (Stock z lekkimi cieniami i mapami cieni 1024; zostawia twoją rozdzielczość i FPS). Steam Deck: wybierz Steam Deck FSR 4 (eksperymentalny), Słabszy PC plus 1280x800, 30 FPS, FSR 4 w trybie Jakość, włączone taktowanie cieni, bez rozmycia ruchu i bez generowania klatek: daj znać, jak działa.",
     "launcher.preset_save": "Zapisz jako profil",
     "launcher.preset_save_button": "Zapisz",
     "launcher.preset_save_bad": "Wpisz nazwę (litery, cyfry, spacja, - lub _; nie Stock, Recommended, Low-end PC ani Steam Deck).",
@@ -414,7 +414,7 @@
     "launcher.effect_fog_distance": "Odległość mgły",
     "launcher.effect_fog_distance_hint": "Gdzie mgła się zaczyna i osiąga pełną siłę. Domyślne 100% = jak wydano; niżej przybliża mgłę.",
     "launcher.effect_shadow_distance": "Odległość cieni",
-    "launcher.effect_shadow_distance_hint": "Jak daleko obiekty wciąż dostają ostre cienie. Domyślne 100% to stan z premiery. 50% daje od kilku do 10% więcej FPS na starszych procesorach i Steam Deck; dalekie cienie stają się miększe, bliskie bez zmian.",
+    "launcher.effect_shadow_distance_hint": "Jak daleko obiekty wciąż dostają ostre cienie. Domyślne 100% to stan z premiery. 50% daje od kilku do 10% więcej FPS na starszych procesorach i Steam Deck; dalej nie ma wtedy żadnych cieni.",
     "launcher.effect_haze_fringe": "Kolorowa obwódka mgiełki",
     "launcher.effect_haze_fringe_hint": "Aberracja chromatyczna gry na jasnej mgiełce: żółte i niebieskie krawędzie wokół obiektów na tle mgły, najsilniejsze ku krawędziom ekranu. Ostry antyaliasing (DLAA, DLSS) bardziej ją uwydatnia. Domyślne 0% daje czyste krawędzie; 100% = jak wydano.",
     "launcher.effect_boy_wind": "Wiatr chłopca (włosy + ubranie)",
@@ -689,7 +689,7 @@
     },
     "menu:shadow_distance": {
       "name": "Odległość cieni",
-      "what": "Jak daleko obiekty wciąż dostają ostre cienie. Domyślne 100% to stan z premiery. 50% daje od kilku do 10% więcej FPS na starszych procesorach i Steam Deck; dalekie cienie stają się miększe, bliskie bez zmian."
+      "what": "Jak daleko obiekty wciąż dostają ostre cienie. Domyślne 100% to stan z premiery. 50% daje od kilku do 10% więcej FPS na starszych procesorach i Steam Deck; dalej nie ma wtedy żadnych cieni."
     },
     "menu:haze_fringe": {
       "name": "Kolorowa obwódka mgiełki",
@@ -1083,7 +1083,7 @@
     "Fog distance": "Odległość mgły",
     "Where the fog starts and reaches full strength. Default 100% is as shipped; lower brings the fog closer.": "Gdzie mgła się zaczyna i osiąga pełną siłę. Domyślne 100% = jak wydano; niżej przybliża mgłę.",
     "Shadow distance": "Odległość cieni",
-    "How far away objects still get sharp shadows. Default 100% is as shipped. 50% gives a few to 10% more FPS on older CPUs and the Steam Deck; far shadows get softer, near ones stay the same.": "Jak daleko obiekty wciąż dostają ostre cienie. Domyślne 100% to stan z premiery. 50% daje od kilku do 10% więcej FPS na starszych procesorach i Steam Deck; dalekie cienie stają się miększe, bliskie bez zmian.",
+    "How far away objects still get sharp shadows. Default 100% is as shipped. 50% gives a few to 10% more FPS on older CPUs and the Steam Deck; farther away there are then no shadows at all.": "Jak daleko obiekty wciąż dostają ostre cienie. Domyślne 100% to stan z premiery. 50% daje od kilku do 10% więcej FPS na starszych procesorach i Steam Deck; dalej nie ma wtedy żadnych cieni.",
     "Haze color fringe": "Kolorowa obwódka mgiełki",
     "The game's chromatic aberration on the light haze: yellow and blue edges around objects against fog, strongest toward the screen edges. Sharp anti-aliasing (DLAA, DLSS) makes it stand out more. Default 0% gives clean edges; 100% is as shipped.": "Aberracja chromatyczna gry na jasnej mgiełce: żółte i niebieskie krawędzie wokół obiektów na tle mgły, najsilniejsze ku krawędziom ekranu. Ostry antyaliasing (DLAA, DLSS) bardziej ją uwydatnia. Domyślne 0% daje czyste krawędzie; 100% = jak wydano.",
     "Wind and foliage": "Wiatr i roślinność",
@@ -1376,7 +1376,7 @@
     "Lite shadows": "Lekkie cienie",
     "On (lighter)": "Wł. (lżej)",
     "Leaves out the closest of the game's four shadow layers, as the game itself does in some areas. A few % more FPS on older CPUs and the Steam Deck; shadows close to the camera get a little softer. Off is as shipped.": "Pomija najbliższą z czterech warstw cieni gry, tak jak gra sama robi w niektórych miejscach. Kilka % więcej FPS na starszych procesorach i Steam Decku; cienie blisko kamery są trochę bardziej miękkie. Wył. to gra jak w dniu premiery.",
-    "Switches all settings on this tab and the texture pack at once, live. Stock is the game as shipped; Recommended is the default; Low-end PC is Stock with shadows at 50% distance, Lite shadows and 1024 shadow maps (new engine), for older or weaker PCs. Your own presets are files in the presets folder, also listed in the launcher.": "Przełącza naraz wszystkie ustawienia tej karty i paczkę tekstur, na żywo. Stock to gra jak w dniu premiery; Zalecane to domyślne; Słabszy PC to Stock z cieniami na 50% odległości, lekkimi cieniami i mapami cieni 1024 (nowy silnik), dla starszych lub słabszych komputerów. Twoje presety to pliki w folderze presets, widoczne też w launcherze.",
+    "Switches all settings on this tab and the texture pack at once, live. Stock is the game as shipped; Recommended is the default; Low-end PC is Stock with Lite shadows and 1024 shadow maps (new engine), for older or weaker PCs; Laptop goes further for graphics inside the processor: half of the feathers and of the fog detail, no blur, no contact shadows, no reflections, meant for 720p with an upscaler. Your own presets are files in the presets folder, also listed in the launcher.": "Przełącza naraz wszystkie ustawienia tej karty i paczkę tekstur, na żywo. Stock to gra jak w dniu premiery; Zalecane to domyślne; Słabszy PC to Stock z lekkimi cieniami i mapami cieni 1024 (nowy silnik), dla starszych lub słabszych komputerów. Laptop idzie dalej dla grafiki zintegrowanej: połowa piór i szczegółów mgły, bez rozmycia, bez cieni kontaktowych i odbić; pomyślany dla 720p z upscalerem. Twoje presety to pliki w folderze presets, widoczne też w launcherze.",
     "Set: press and hold two or more buttons together, then let go. The keyboard quit key needs Ctrl or Alt with a letter or number, or an F key. Insert opens this menu.": "Ustaw: przytrzymaj razem dwa lub więcej przycisków, potem puść. Klawisz wyjścia na klawiaturze wymaga Ctrl lub Alt z literą lub cyfrą albo klawisza F. Insert otwiera to menu.",
     "Quit game (keyboard)": "Wyjście z gry (klawiatura)",
     "Press the key, for example Ctrl+X...": "Naciśnij klawisz, na przykład Ctrl+X...",

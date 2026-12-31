@@ -85,7 +85,7 @@ def ini_of(name):
     if name == "original":
         return {**_look(preset_share.GAME_STOCK), "frame_generation": "0"}
     if name == "balanced":
-        return {**_FULL, "shadow_distance": "75", "fog_detail": "50"}
+        return {**_FULL, "fog_detail": "50"}
     if name == "high":
         return dict(_FULL)
     if name == "ultra":
