@@ -386,9 +386,10 @@ std::string TexturePackDir(int index);
 
 /// Graphics presets: the look settings (Image tab, texture rows of the Lab tab) as one set.
 /// 0 = Stock (the game as shipped), 1 = Recommended (the defaults), 2 = Low-end PC (Stock with
-/// shadows at 50% distance, Lite shadows and 1024 shadow maps), then the files presets/<name>.ini next to tlg.ini, sorted. The
-/// launcher uses the same files.
-constexpr int BuiltInPresets = 3;
+/// Lite shadows and 1024 shadow maps), 3 = Laptop, then the files presets/<name>.ini next to tlg.ini, sorted. The
+/// launcher uses the same files. The built-in ones leave the upscaler as the player has it: DLSS, FSR and the like are their own choice
+/// (30 December 2026). A preset the player saved keeps it, as they saved it.
+constexpr int BuiltInPresets = 4;
 std::vector<std::string> GraphicsPresetNames();
 /// Sets the preset's values (live; the caller saves tlg.ini).
 void ApplyGraphicsPreset(int index);

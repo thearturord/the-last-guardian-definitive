@@ -22,6 +22,10 @@ import logtail  # noqa: E402
 import savemanager  # noqa: E402
 import start_points  # noqa: E402
 import practice_save  # noqa: E402
+import gfxlogic  # noqa: E402
+import presets  # noqa: E402
+import rows  # noqa: E402
+import values  # noqa: E402
 
 LANGUAGE_NAMES = {
     "auto": "System language", "en": "English", "fr": "Français", "fr_CA": "Français (Canada)", "de": "Deutsch", "it": "Italiano",
@@ -44,28 +48,21 @@ RENDERERS = [("default", "Classic"), ("vulkan", "Vulkan")]
 FRAME_GENERATION = [("0", "Off"), ("1", "DLSS"), ("2", "FSR")]
 # NVIDIA Reflex (settings.json reflex -> TLG_REFLEX, Vulkan renderer only): Auto = on while DLSS frame generation runs
 REFLEX = [("auto", "Auto"), ("on", "On"), ("boost", "Boost"), ("off", "Off")]
-# Graphics quality (owner 2026-12-09, launcher only): one row that sets the shadows and textures together, in tlg.ini keys the game reads at the
-# start (tlg_settings.cpp). The game's Lua applies the shadow distance, lite shadows and grass, so they work on both renderers; the Vulkan
-# renderer reads the texture filtering (issue 42); shadow resolution: the engine's own shadowMapSize on the Vulkan renderer (native_scene_cull.cpp), image enlarging on Classic. High = the defaults (a fresh tlg.ini).
-# Any other mix (changed in the in-game menu) shows as Custom.
-QUALITY_KEYS = ("shadow_distance", "shadow_lite", "grass_smooth", "aniso", "shadow_scale")
-QUALITY_DEFAULTS = {"shadow_distance": 100, "shadow_lite": 0, "grass_smooth": 1, "aniso": 16, "shadow_scale": 1}
-QUALITY = [
-    ("low", "Low", {"shadow_distance": 50, "shadow_lite": 1, "grass_smooth": 0, "aniso": 4, "shadow_scale": 1}),
-    ("medium", "Medium", {"shadow_distance": 75, "shadow_lite": 0, "grass_smooth": 1, "aniso": 8, "shadow_scale": 1}),
-    ("high", "High", dict(QUALITY_DEFAULTS)),
-    ("ultra", "Ultra", {**QUALITY_DEFAULTS, "shadow_scale": 2}),
-]
-# One entry more (issue 88): the look for graphics inside the processor and with it 1280x720 drawn at half, FSR 3.1, 30 FPS and no VSync (preset_share
-# LAPTOP_*). It touches more than the rows above, so what it changed is kept and comes back when another quality is picked.
-LAPTOP = ("laptop", "Laptop 720p")
 # Engine mode (issue 88, tlg.ini engine_preset, read at the start): how the engine spreads its work, never the look. Automatic: by the graphics card in use
-ENGINE_MODES = [("auto", "Automatic"), ("dedicated", "Dedicated card"), ("integrated", "Integrated graphics")]
-# Three of them also have their own row (Advanced settings): key -> [(value, label), ...]. Changing one may turn the quality to Custom
-QUALITY_ROWS = {
-    "shadow_scale": [("0", "1024"), ("1", "2048"), ("2", "4096")],
-    "aniso": [("0", "Game"), ("2", "2×"), ("4", "4×"), ("8", "8×"), ("16", "16×")],
-    "grass_smooth": [("0", "Every 4th frame"), ("1", "Every frame")],
+ENGINE_MODES = [("auto", "Automatic"), ("dedicated", "Dedicated"), ("integrated", "Integrated")]
+# the test switches (tlg_run.DEBUG_FLAGS) in words
+FLAG_NAMES = {
+    "log_gpu": "GPU messages", "log_vk_fault": "GPU crash report", "log_writes": "Game memory writes", "log_page_history": "Page history", "log_perf_diag": "GPU wait report",
+    "log_stop_report": "Slow frame report", "flag_hdr_hint_rule": "HDR hint box rule", "flag_bind_guard": "Bind guard", "flag_reinit_lock": "Re-init lock",
+    "flag_fault_nodrain": "Fault no-drain", "flag_pipeline_binaries": "Pipeline binaries", "flag_object_motion": "Object motion", "flag_granule": "Group buffer memory",
+    "flag_sema_fast": "Faster thread signals", "flag_vk_validation": "Vulkan validation", "game_tail_climb": "Tail climb fix", "game_trophy_test": "Trophy test",
+    "rdna_memory_priority": "RDNA2: memory priority", "rdna_wave64": "RDNA2: wave64", "rdna_sem_spin": "RDNA2: short spin-wait", "rdna_submit_draws": "RDNA2: early draw submit",
+    "deck_job_sleep": "Steam Deck: workers sleep", "deck_sr2_edge": "Steam Deck: order with sleeping workers",
+}
+# Shadow sharpness and texture filtering: tlg.ini numbers with their own words
+STEPS = {
+    "shadow_scale": (1, [("0", "Low"), ("1", "Medium"), ("2", "High")]),
+    "aniso": (16, [("0", "Game"), ("2", "2×"), ("4", "4×"), ("8", "8×"), ("16", "16×")]),
 }
 # keys kept in tlg.ini (the game's own file, also changed by the in-game menu); everything else is in settings.json
 INI_KEYS = ("aa", "upscaler", "preset", "frame_generation")
@@ -76,16 +73,27 @@ def pretty_point(stage, area):
     return f"{s}: {a.replace('_', ' ')}"
 
 
-class Launcher(QObject):
+class Launcher(values.Values, QObject):
     statusChanged = Signal()
     busyChanged = Signal()
     valuesChanged = Signal()
     artChanged = Signal()
     problemsChanged = Signal()     # the game folder check (and the update merge offer) changed; declared before the properties that use it
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, deck=False, game_mode=False):
+        """deck: the Steam Deck's window is shown; game_mode: in Steam's Game Mode, where no file chooser or browser can be used."""
+        QObject.__init__(self)
+        presets.DECK = self._deck = deck
+        self._game_mode = game_mode
+        self._fresh = not tlg_run.config_path().is_file() and not (tlg_run.user_dir() / "tlg.ini").is_file()
         self.settings = tlg_run.load_settings()
+        self._card = None         # (vendor, device, name) of the graphics card in use, found in the background
+        self._card_kind = ""      # 'integrated' / 'discrete'
+        self._vram = None         # MB
+        self._displays = None     # the monitors, found in the background
+        if not self._fresh and (off := presets.no_upscaler_yet(self._ini())):
+            self.write_ini(off)   # an upscaler is the player's own choice: without this Play would pick one (tlg_run.select_first_aa)
+        self._dev_rows = rows.developer(values.ITEMS, tlg_run.DEBUG_FLAGS, FLAG_NAMES)
         self._status = ""
         self._busy = False
         self._point = ""          # developer tools: a start point for the next Play ('' = from the save)
@@ -96,6 +104,7 @@ class Launcher(QObject):
         self._revision = 0        # bumped when the resolution or the anti-aliasing changes (the upscaling row reads both)
         self._art_lock = threading.Lock()
         threading.Thread(target=self._first_look, daemon=True).start()
+        threading.Thread(target=self._look_at_pc, daemon=True).start()
 
     # ---------------------------------------------------------------- the game's own pictures (never shipped)
     ART_DIR = tlg_run.config_path().parent / "art"
@@ -107,7 +116,7 @@ class Launcher(QObject):
         try:
             archive = game_image.game_path(game, gameart.ARCHIVE) if game else None
             present = archive is not None and archive.stat().st_size > 0
-        except OSError:
+        except (OSError, RuntimeError):        # RuntimeError: a .zar the game's own program cannot open
             present = False
         if not present:
             self._art = {}; self.artChanged.emit(); return
@@ -178,6 +187,11 @@ class Launcher(QObject):
     status = Property(str, _get_status, notify=statusChanged)
     busy = Property(bool, _get_busy, notify=busyChanged)
 
+    def _get_deck(self): return self._deck
+    def _get_game_mode(self): return self._game_mode
+    deck = Property(bool, _get_deck, constant=True)
+    gameMode = Property(bool, _get_game_mode, constant=True)
+
     revisionChanged = Signal()
 
     def _get_revision(self):
@@ -194,6 +208,26 @@ class Launcher(QObject):
 
     def _set_busy(self, on):
         self._busy = on; self.busyChanged.emit()
+
+    def _look_at_pc(self):
+        """The graphics card and the monitors (each a small program: not in the window's thread), and on a fresh install the first preset."""
+        try:
+            self._gpus = tlg_run.gpu_list()
+            self._card = tlg_run.gpu_card(self.settings)
+            name = self._card[2] if self._card else ""
+            kinds = {n: k for n, k in self._gpus}
+            self._card_kind = kinds.get(name) or next((k for k in ("discrete", "integrated") if k in kinds.values()), "")
+            if self._fresh and presets.CHOSEN not in self.settings:
+                if self._deck:       # the Deck's window has no row for it
+                    self.settings["display_mode"] = "Fullscreen"
+                self._apply_preset(presets.first_choice(self._card_kind))
+            self._bump()
+            self._vram = gfxlogic.detect_vram_mb(name or None)
+            self._displays = tlg_run.display_list()
+            self._bump()
+        except RuntimeError as error:
+            if "deleted" not in str(error):
+                raise
 
     def _first_look(self):
         """Is the game running already? Asked before anything reads the game folder: a .zar is read by the game's own program, and Windows'
@@ -308,14 +342,11 @@ class Launcher(QObject):
     hasErrors = Property(bool, _get_has_errors, notify=problemsChanged)
 
     # ---------------------------------------------------------------- values
-    def _ini(self):
-        return tlg_run.read_ini(tlg_run.user_dir() / "tlg.ini")
-
     # ---------------------------------------------------------------- anti-aliasing and upscaler (one tlg.ini model: dlaa, upscaler, game_smaa)
     def _upscaler(self):
         """The upscaler tlg.ini runs: dlss, fsr3 or fsr4 (dlaa=1 with that upscaler, as the game loads it), else off."""
         up = tlg_run.loaded_upscaler(self._ini())
-        return up if up in ("dlss", "fsr3", "fsr4") else "off"
+        return up if up in ("dlss", "fsr3", "fsr4", "xess") else "off"
 
     def _plain_choice(self):
         """The plain anti-aliasing: what tlg.ini runs when no upscaler does, else the one remembered for when the upscaler goes off."""
@@ -357,13 +388,70 @@ class Launcher(QObject):
             return [value, name, True, ""]
         return [value, name, False, f"{', '.join(missing)} {'is' if len(missing) == 1 else 'are'} not in the game folder"]
 
-    def _quality(self):
-        """The quality level tlg.ini matches, else custom."""
+    # ---------------------------------------------------------------- the presets of the start screen (presets.py)
+    def _apply_preset(self, name):
         ini = self._ini()
-        if preset_share.on_laptop(self.settings, ini):
-            return LAPTOP[0]
-        now = {k: tlg_run.ini_int(ini, k, QUALITY_DEFAULTS[k]) for k in QUALITY_KEYS}
-        return next((value for value, _name, wanted in QUALITY if wanted == now), "custom")
+        write, gone = presets.apply(name, self.settings, ini)
+        tlg_run.save_settings(self.settings)
+        path = self.ini_path()
+        tlg_run.drop_ini_keys(path, gone)
+        self.write_ini(write)
+
+    @Slot(str)
+    def pickPreset(self, name):
+        if name in presets.ORDER and not self._busy:
+            self._apply_preset(name); self.valuesChanged.emit(); self._bump()
+
+    @Slot(result="QVariantList")
+    def presets(self):
+        best = presets.best_for(self._card_kind, self._vram)
+        return [{"id": n, "name": presets.name_of(n), "what": presets.what_of(n), "best": n == best, "gpu": presets.LOAD[n][0], "cpu": presets.LOAD[n][1],
+                 "look": presets.LOAD[n][2]} for n in presets.ORDER]
+
+    @Slot(result=str)
+    def preset(self):
+        return presets.current(self.settings, self._ini())
+
+    def _differing_rows(self):
+        name = self.preset()
+        if not name:
+            return []
+        keys = presets.differing(name, self.settings, self._ini())
+        found = []
+        for r in rows.all_rows():
+            behind = set(r["keys"]) | ({r["key"][3:]} if r["key"].startswith("on:") else set())
+            if r["fold"] and r["key"] in ("ssao", "ssr", "motion_blur", "bloom"):
+                continue           # its on/off row stands for it
+            if behind & keys:
+                found.append(r["key"]); keys = keys - behind
+        return found
+
+    @Slot(result="QVariantList")
+    def changedRows(self):
+        """The rows that are not what the chosen preset set."""
+        return self._differing_rows()
+
+    # ---------------------------------------------------------------- the rows (rows.py)
+    @Slot(str, result="QVariantList")
+    def rows(self, group):
+        found = self._dev_rows if group == "developer" else rows.START if group == "start" else rows.BY_GROUP.get(group, [])
+        return [r for r in found if r["key"] not in rows.DECK_HIDDEN] if self._deck else found
+
+    @Slot(result="QVariantList")
+    def groups(self):
+        return [list(g) for g in rows.GROUPS]
+
+    @Slot(result=str)
+    def inGameNote(self):
+        return rows.IN_GAME
+
+    @Slot(str, result=bool)
+    def rowShown(self, when):
+        return self.shown(when)
+
+    @Slot(str, result=bool)
+    def rowUsable(self, when):
+        return self.usable(when)
 
     @Slot(str, result="QVariant")
     def value(self, key):
@@ -380,16 +468,18 @@ class Launcher(QObject):
         if key == "hdr":
             # tlg.ini hdr10 (off by default, as the game: TlgSettings hdr{false}); the game outputs HDR10 only while Windows HDR is on for the screen
             return tlg_run.ini_int(self._ini(), "hdr10", 0) != 0
-        if key == "graphics_quality":
-            return self._quality()
         if key == "engine_preset":
             v = str(self._ini().get("engine_preset", "auto"))
             return v if v in dict(ENGINE_MODES) else "auto"
-        if key in QUALITY_ROWS:
+        if key in STEPS:
             # the nearest offered value at or below the file's (the game rounds the same way: 3 filters as 2x, 3 shadows as 4096)
-            n = tlg_run.ini_int(self._ini(), key, QUALITY_DEFAULTS[key])
-            offered = [v for v, _name in QUALITY_ROWS[key] if int(v) <= n]
-            return offered[-1] if offered else QUALITY_ROWS[key][0][0]
+            default, choices = STEPS[key]
+            n = tlg_run.ini_int(self._ini(), key, default)
+            offered = [v for v, _name in choices if int(v) <= n]
+            return offered[-1] if offered else choices[0][0]
+        found = self.row_value(key)
+        if found is not None:
+            return found
         if key == "gpu_id":
             return str(s.get("gpu_id", -1))
         if key == "start_point":
@@ -406,71 +496,48 @@ class Launcher(QObject):
         if key == "start_point":
             self._point = str(val); return
         if key == "hdr":
-            path = tlg_run.user_dir() / "tlg.ini"; path.parent.mkdir(parents=True, exist_ok=True)
-            tlg_run.update_ini(path, {"hdr10": 1 if val else 0})
+            self.write_ini({"hdr10": 1 if val else 0}); self._bump()
             return
         if key == "engine_preset":
-            path = tlg_run.user_dir() / "tlg.ini"; path.parent.mkdir(parents=True, exist_ok=True)
-            tlg_run.update_ini(path, {"engine_preset": val if val in dict(ENGINE_MODES) else "auto"})
+            self.write_ini({"engine_preset": val if val in dict(ENGINE_MODES) else "auto"}); self._bump()
             return
-        if key == "graphics_quality":
-            wanted = next((w for value, _name, w in QUALITY if value == str(val)), None)
-            path = tlg_run.user_dir() / "tlg.ini"; path.parent.mkdir(parents=True, exist_ok=True)
-            if str(val) == LAPTOP[0]:
-                tlg_run.update_ini(path, preset_share.enter_laptop(self.settings, self._ini()))
-                tlg_run.save_settings(self.settings)
-                self.valuesChanged.emit()   # the resolution, renderer and frame rate rows are elsewhere
-                self._bump()
-            elif wanted:          # "custom" is only shown, never written
-                back, gone = preset_share.leave_laptop(self.settings, self._ini())
-                tlg_run.drop_ini_keys(path, gone)
-                tlg_run.update_ini(path, {**back, **wanted})
-                if back or gone:
-                    tlg_run.save_settings(self.settings)
-                    self.valuesChanged.emit()
-                self._bump()
-            return
-        if key in QUALITY_ROWS:
-            path = tlg_run.user_dir() / "tlg.ini"; path.parent.mkdir(parents=True, exist_ok=True)
-            tlg_run.update_ini(path, {key: int(val)})
-            self._bump()            # the Graphics quality row follows (a level, or Custom)
-            return
+        if key in STEPS:
+            self.write_ini({key: int(val)}); self._bump(); return
+        if self.set_row(key, val):
+            self._bump(); return
         if key in INI_KEYS:
-            path = tlg_run.user_dir() / "tlg.ini"; path.parent.mkdir(parents=True, exist_ok=True)
             if key == "preset":
-                tlg_run.update_ini(path, {"preset": int(val)})
+                self.write_ini({"preset": int(val)})
             elif key == "frame_generation":
-                tlg_run.update_ini(path, {"frame_generation": int(val)})
+                self.write_ini({"frame_generation": int(val)})
             elif key == "aa":
                 # the plain anti-aliasing: remembered apart (an upscaler takes tlg.ini's upscaler slot), written while no upscaler runs
                 self.settings["aa_plain"] = str(val); tlg_run.save_settings(self.settings)
                 if self._upscaler() == "off":
-                    tlg_run.update_ini(path, self._plain_ini(str(val)))
+                    self.write_ini(self._plain_ini(str(val)))
             elif val == "off":
                 # upscaler off: the plain anti-aliasing comes back, at the native size (no upscaler: a smaller frame would only get the game's
                 # own bilinear enlarge)
-                tlg_run.update_ini(path, {**self._plain_ini(self._plain_choice()), "preset": 0})
+                self.write_ini({**self._plain_ini(self._plain_choice()), "preset": 0})
             else:
-                up = val if val in ("dlss", "fsr3", "fsr4") else "fsr3"
-                tlg_run.update_ini(path, {"aa_row": 1, "dlaa": 1, "upscaler": up})
+                up = val if val in ("dlss", "fsr3", "fsr4", "xess") else "fsr3"
+                first = presets.FIRST_QUALITY.get(self.preset(), presets.FIRST_QUALITY_ELSE) if self._upscaler() == "off" else None
+                self.write_ini({"aa_row": 1, "dlaa": 1, "upscaler": up, **({} if first is None else {"preset": first})})
             self._bump()
             return
         if key == "gpu_id":
             val = int(val)
         elif key in ("mouse_sensitivity",):
             val = round(float(val), 2)
-        elif key in ("stick_deadzone",):
-            val = int(round(float(val))); self.settings["stick_deadzone_right"] = val
         self.settings[key] = val
         tlg_run.save_settings(self.settings)
         if key == "mouse_sensitivity":      # tlg.ini wins over settings.json for the mouse (the in-game menu changes it there too)
-            tlg_run.update_ini(tlg_run.user_dir() / "tlg.ini", {"mouse_sensitivity": f"{val:.2f}"})
+            self.write_ini({"mouse_sensitivity": f"{val:.2f}"})
         if key == "game_dir":
             self.refresh_status(); self.valuesChanged.emit(); self.load_art()
         if key == "game_language":
             self.artChanged.emit()          # Japanese shows the Japanese title
-        if key in ("resolution", "frame_rate", "renderer"):
-            self._bump()                    # the upscaling row's render sizes follow the output size; frame generation is off at 30 FPS; Reflex is Vulkan only
+        self._bump()                        # render sizes follow the screen size, made-up pictures are off at 30 FPS, the preset's line counts the changes
 
     @Slot(str, result="QVariantList")
     def options(self, key):
@@ -482,6 +549,8 @@ class Launcher(QObject):
         if key == "upscaler":
             rows = []
             for value, name in UPSCALERS:
+                if value == "dlss" and self._deck and self._upscaler() != "dlss":
+                    continue            # no NVIDIA card in a Deck (kept while chosen, so it can be switched away from)
                 if value == "dlss":
                     rows.append(self._needs_files(value, name, tlg_run.DLSS_FILES))
                 elif value == "fsr3":
@@ -490,19 +559,20 @@ class Launcher(QObject):
                     rows.append(self._fsr4_option())
                 else:
                     rows.append([value, name])
+            if os.name == "nt" or self._upscaler() == "xess":     # Intel's XeSS is Windows only; where it cannot run the game takes FSR 3.1 itself
+                rows.append(["xess", "XeSS"])
             return rows
         if key == "reflex": return [list(x) for x in REFLEX]
         if key == "engine_preset": return [list(x) for x in ENGINE_MODES]
-        if key == "graphics_quality":
-            rows = [list(LAPTOP)] + [[value, name] for value, name, _w in QUALITY]
-            return rows + [["custom", "Custom"]] if self._quality() == "custom" else rows
         if key == "shadow_scale" and self._renderer() != "vulkan":
             # the Classic Engine has no 1024 shadow maps (it keeps 2048 for them)
-            return [[v, name, v != "0", "Arico Engine only" if v == "0" else ""] for v, name in QUALITY_ROWS[key]]
-        if key in QUALITY_ROWS: return [list(x) for x in QUALITY_ROWS[key]]
+            return [[v, name, v != "0", "New engine only" if v == "0" else ""] for v, name in STEPS[key][1]]
+        if key in STEPS: return [list(x) for x in STEPS[key][1]]
         if key == "frame_generation":
             rows = []
             for value, name in FRAME_GENERATION:
+                if value == "1" and self._deck and self.value(key) != "1":
+                    continue
                 if value == "1":
                     rows.append(self._needs_files(value, name, tlg_run.DLSS_FG_FILES))
                 elif value == "2":
@@ -531,7 +601,7 @@ class Launcher(QObject):
             return [["-1", "Automatic"]] + [[str(i), name] for i, (name, _kind) in enumerate(self._gpus)]
         if key == "start_point":
             return [["", "From the save"]] + [[f"{s}:{a}", pretty_point(s, a)] for s, a in start_points.POINTS]
-        return []
+        return self.row_options(key) or []
 
     def last_save(self):
         try:

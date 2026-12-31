@@ -1,5 +1,6 @@
 # main.py : the new launcher (python main.py). Settings, Play and the developer tools work through the port's own launcher code (backend.py).
-#   --shots DIR : saves pictures of the three views (main, developer tools on, advanced settings) and quits
+#   --shots DIR : saves pictures of every view and quits
+#   --deck / --no-deck : the Steam Deck's window (DeckMain.qml) or the PC's (Main.qml); without either it follows the machine (deck.py)
 #   packaged, two ways:
 #     release: packaging/launcher.spec builds it as the beta launcher next to the Tk one, at the root of the release package
 #              (out/ and scripts/ beside the exe, the port's Python frozen in): tlg_run treats it as the packaged launcher.
@@ -44,28 +45,47 @@ from PySide6.QtGui import QFontDatabase  # noqa: E402
 _font = QFontDatabase.addApplicationFont(str(HERE / "fonts" / "CormorantGaramond-wght.ttf"))
 TITLE_FONT = (QFontDatabase.applicationFontFamilies(_font) or ["Georgia"])[0] if _font >= 0 else "Georgia"
 
+if app.platformName() == "offscreen" and sys.platform == "win32":       # --shots and tests without a screen: that mode finds no system font by itself
+    from PySide6.QtGui import QFont  # noqa: E402
+    for name in ("segoeui.ttf", "seguisb.ttf", "seguisym.ttf"):
+        QFontDatabase.addApplicationFont("C:/Windows/Fonts/" + name)
+    app.setFont(QFont("Segoe UI"))
+
 import backend  # noqa: E402  (after the application: it starts threads that emit Qt signals)
-launcher = backend.Launcher()
+import buttons  # noqa: E402
+import deck  # noqa: E402
+import deckpad  # noqa: E402
+import tools  # noqa: E402
+DECK = deck.is_deck(args)
+launcher = backend.Launcher(deck=DECK, game_mode=DECK and deck.game_mode())
+pages = tools.Tools(launcher)
+pad = buttons.Buttons(launcher)
+deck_pad = deckpad.DeckPad(pad, launcher) if DECK else None
+app.setQuitOnLastWindowClosed(False)      # the window hides while the game runs; closing it by hand quits, below
 engine = QQmlApplicationEngine()
+engine.rootContext().setContextProperty("tools", pages)
+engine.rootContext().setContextProperty("buttons", pad)
+if DECK:
+    engine.rootContext().setContextProperty("deckPad", deck_pad)
+engine.quit.connect(app.quit)
 engine.rootContext().setContextProperty("launcher", launcher)
 engine.rootContext().setContextProperty("titleFont", TITLE_FONT)
-engine.load(str(HERE / "Main.qml"))
+engine.load(str(HERE / ("DeckMain.qml" if DECK else "Main.qml")))
 if not engine.rootObjects():
     sys.exit(1)
 
-if "--shots" in sys.argv:
-    from PySide6.QtCore import QObject, QTimer
-    out = Path(sys.argv[sys.argv.index("--shots") + 1]); out.mkdir(parents=True, exist_ok=True)
-    win = engine.rootObjects()[0]
-    dev = win.findChild(QObject, "devSwitch")
-    steps = [("main", lambda: None), ("developer", lambda: dev.setProperty("checked", True)),
-             ("advanced", lambda: win.setProperty("advOpen", True))]
-    def step(i=0):
-        if i == len(steps):
-            app.quit(); return
-        name, act = steps[i]; act()
-        QTimer.singleShot(900, lambda: (win.grabWindow().save(str(out / f"{name}.png")), step(i + 1)))
-    QTimer.singleShot(1500, step)
+window = engine.rootObjects()[0]
+
+if DECK:
+    deck_pad.start()
+    if "--deck" not in args and "--shots" not in args:     # --deck alone: a 1280 x 800 window to try it on a PC
+        window.showFullScreen()
+
+if "--shots" in sys.argv:       # pictures of every view, for a look without clicking: --shots DIR
+    import shots  # noqa: E402
+    shots.take(app, window, launcher, pages, Path(sys.argv[sys.argv.index("--shots") + 1]))
 code = app.exec()
-del engine      # the window goes before the launcher object it reads
+pages.shutdown()
+deck_pad.close() if deck_pad else pad.stop()
+del window, engine      # the window goes before the launcher object it reads
 sys.exit(code)

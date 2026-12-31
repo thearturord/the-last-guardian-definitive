@@ -363,6 +363,7 @@ DEFAULT_SETTINGS = {
     'menu_confirm': 'cross',       # cross | circle; menu-only, applied on next launch
     'frame_rate': '30',            # 30 | 60 | unlocked (scripts/tlg_patches.py; TLG_FPS wins)
     'resolution': '1920x1080',     # WxH (scripts/tlg_patches.py; TLG_RESOLUTION wins)
+    'draw_size': '',               # '' = the full size, 'ps4pro' = as on the PS4 Pro (console_render_resolution); new launcher only
     'gpu_readbacks': '2',          # TLG_READBACKS: 2 precise (the game reads GPU compute results), 0 fast
     'stick_deadzone': 10,          # percent; runtime_pad.c TLG_STICK_DEADZONE
     'stick_deadzone_right': 10,    # percent; TLG_STICK_DEADZONE_RIGHT
@@ -815,6 +816,22 @@ def render_resolution(size, preset):
     return f'{int(width / scale / 2 + 0.5) * 2}x{int(height / scale / 2 + 0.5) * 2}'
 
 
+CONSOLE_LINES = 1890
+
+
+def console_render_resolution(settings, ini):
+    """The size the PS4 Pro draws at (settings draw_size 'ps4pro', the new launcher's "Original" preset), or None. On a 4K screen the game's own
+    first choice there is "1680x1890(cb)": every second point of 3360 x 1890, enlarged to 3840 x 2160 (mode table in the eboot, tlg_patches.py).
+    Here all points of that size are drawn and the game's own pass enlarges them. Screens of up to 1890 lines are drawn at their full size. With an
+    upscaler (tlg.ini) its Quality row decides the size instead."""
+    if settings.get('draw_size') != 'ps4pro' or loaded_upscaler(ini) != 'off':
+        return None
+    width, height = (int(n) for n in resolution(settings).split('x'))
+    if height <= CONSOLE_LINES:
+        return None
+    return f'{int(width * CONSOLE_LINES / height / 2 + 0.5) * 2}x{CONSOLE_LINES}'
+
+
 def supersampling(preset):
     return preset in (5, 6)
 
@@ -887,7 +904,8 @@ def prepare(settings, log=print):
     game = game_image.files_dir(settings['game_dir'])  # a .zar: its extracted small files
     # The Quality row (tlg.ini): the render size below (DLSS / FSR upscale) or above (supersampling,
     # experimental, with the GPU heap above 4 GiB) the output size.
-    render = render_resolution(resolution(settings), quality_preset(read_ini(user_dir() / 'tlg.ini')))
+    ini = read_ini(user_dir() / 'tlg.ini')
+    render = render_resolution(resolution(settings), quality_preset(ini)) or console_render_resolution(settings, ini)
     if backend_on(settings) and os.environ.get('TLG_VKB_UPSCALE') == '0':
         # Issue 188: the backend upscales too (native_vkb_aa.h UpscalePs: DLSS / FSR in place of the game's enlarge pass, else the game's own
         # pass). Switch TLG_VKB_UPSCALE=0: the old way, the game renders at the output size under the backend.

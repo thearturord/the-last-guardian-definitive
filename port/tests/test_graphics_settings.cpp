@@ -139,6 +139,18 @@ int main() {
     assert(v.display_mode == G::Windowed && v.fps_limit == 0 && v.resolution == -1 && v.engine_fps == 120);
     assert(v.rcas_strength == 75 && v.frames_queued == 1);
     assert(v.async_shaders);
+
+    // The built-in presets never touch the upscaler, whether one runs or not, and are recognized either way.
+    assert(TlgSettings::GraphicsPresetNames().size() >= size_t(TlgSettings::BuiltInPresets));
+    assert(TlgSettings::GraphicsPresetNames()[TlgSettings::BuiltInPresets - 1] == "Laptop");
+    for (const int upscaler : {int(TlgSettings::UpscalerOff), int(TlgSettings::UpscalerFsr3)}) {
+        for (int i = 0; i < TlgSettings::BuiltInPresets; ++i) {
+            TlgSettings::SetUpscaler(upscaler);
+            TlgSettings::ApplyGraphicsPreset(i);
+            assert(TlgSettings::SelectedUpscaler() == upscaler && v.dlaa == (upscaler != TlgSettings::UpscalerOff));
+            assert(TlgSettings::MatchingGraphicsPreset() == i);
+        }
+    }
     std::remove(path);
     std::puts("PASS: graphics settings");
 }
