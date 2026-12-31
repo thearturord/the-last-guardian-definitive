@@ -6,6 +6,7 @@ import QtQuick.Layouts
 Switch {
     id: sw
     property string key
+    opacity: enabled ? 1 : 0.4
     function refresh() { if (key !== "") checked = launcher.value(key) === true }
     Component.onCompleted: refresh()
     Connections { target: launcher; function onRevisionChanged() { sw.refresh() } }

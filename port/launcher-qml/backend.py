@@ -26,6 +26,8 @@ import gfxlogic  # noqa: E402
 import presets  # noqa: E402
 import rows  # noqa: E402
 import values  # noqa: E402
+import needs  # noqa: E402
+import update_check  # noqa: E402
 
 LANGUAGE_NAMES = {
     "auto": "System language", "en": "English", "fr": "Français", "fr_CA": "Français (Canada)", "de": "Deutsch", "it": "Italiano",
@@ -44,7 +46,7 @@ UPSCALERS = [("off", "Off"), ("dlss", "DLSS"), ("fsr3", "FSR 3.1"), ("fsr4", "FS
 PRESETS = [("0", "DLAA"),("1", "Quality"), ("2", "Balanced"), ("3", "Performance"), ("4", "Ultra performance")]
 RENDERERS = [("default", "Classic"), ("vulkan", "Vulkan")]
 # Frame generation (tlg.ini frame_generation: 0 off, 1 DLSS, 2 FSR, as the in-game menu): one made-up image between two game frames. Options carry a
-# third and fourth item when they can be greyed: usable, and why not (the files they need are missing)
+# third to fifth item when they can be greyed: usable, why not, the same in a few words (needs.option)
 FRAME_GENERATION = [("0", "Off"), ("1", "DLSS"), ("2", "FSR")]
 # NVIDIA Reflex (settings.json reflex -> TLG_REFLEX, Vulkan renderer only): Auto = on while DLSS frame generation runs
 REFLEX = [("auto", "Auto"), ("on", "On"), ("boost", "Boost"), ("off", "Off")]
@@ -78,6 +80,7 @@ class Launcher(values.Values, QObject):
     busyChanged = Signal()
     valuesChanged = Signal()
     artChanged = Signal()
+    filesAsked = Signal()          # show the window of missing files
     problemsChanged = Signal()     # the game folder check (and the update merge offer) changed; declared before the properties that use it
 
     def __init__(self, deck=False, game_mode=False):
@@ -370,23 +373,34 @@ class Launcher(values.Values, QObject):
         r = str(self.settings.get("renderer", tlg_run.DEFAULT_SETTINGS.get("renderer", "default")))
         return r if r in ("default", "vulkan") else "default"
 
-    def _fsr4_option(self):
-        """FSR 4, greyed out while it cannot run: its model files (fsr4_shaders) are missing, or the game's last check of the graphics card
-        (tlg.ini fsr4_supported, written by both renderers) said no. No check yet (a fresh tlg.ini): offered. The game falls back to FSR 3.1
-        itself when FSR 4 fails, so a greyed choice is only a hint."""
-        if not tlg_run.fsr4_installed():
-            return ["fsr4", "FSR 4", False, "the FSR 4 model files (fsr4_shaders) are not next to the launcher"]
-        if tlg_run.ini_int(self._ini(), "fsr4_supported", -1) == 0:
-            return ["fsr4", "FSR 4", False, "the game found that this graphics card cannot run FSR 4"]
-        return ["fsr4", "FSR 4", True, ""]
+    # ---------------------------------------------------------------- what an option needs (needs.py)
+    @Slot(str, result="QVariantMap")
+    def rowState(self, key):
+        """{usable, note, files}: can this row do anything now, the words under it, and are files missing (then the words open the window of missing files)."""
+        usable, note, files = needs.state(self, key, self._card)
+        return {"usable": usable, "note": note, "files": files}
 
-    @staticmethod
-    def _needs_files(value, name, files):
-        """An option greyed out (third item false, the fourth says why) while a file it loads is not next to the game."""
-        missing = tlg_run.missing_files(files)
-        if not missing:
-            return [value, name, True, ""]
-        return [value, name, False, f"{', '.join(missing)} {'is' if len(missing) == 1 else 'are'} not in the game folder"]
+    @Slot(result="QVariantList")
+    def missingFiles(self):
+        return needs.missing_parts(self._card)
+
+    @Slot()
+    def askFiles(self):
+        self.filesAsked.emit()
+
+    @Slot()
+    def checkFiles(self):
+        self._bump()                        # every row and choice looks again
+
+    @Slot(str)
+    def openPlace(self, folder):
+        """A folder of missingFiles(), and only those."""
+        if folder in {p["place"] for p in self.missingFiles()}:
+            Path(folder).mkdir(parents=True, exist_ok=True); tlg_run.open_external(Path(folder))
+
+    @Slot()
+    def openDownloads(self):
+        tlg_run.open_external(update_check.RELEASES)
 
     # ---------------------------------------------------------------- the presets of the start screen (presets.py)
     def _apply_preset(self, name):
@@ -434,7 +448,8 @@ class Launcher(values.Values, QObject):
     # ---------------------------------------------------------------- the rows (rows.py)
     @Slot(str, result="QVariantList")
     def rows(self, group):
-        found = self._dev_rows if group == "developer" else rows.START if group == "start" else rows.BY_GROUP.get(group, [])
+        found = (self._dev_rows if group == "developer" else rows.START if group == "start" else rows.deck_display() if self._deck and group == "display"
+                 else rows.BY_GROUP.get(group, []))
         return [r for r in found if r["key"] not in rows.DECK_HIDDEN] if self._deck else found
 
     @Slot(result="QVariantList")
@@ -551,16 +566,9 @@ class Launcher(values.Values, QObject):
             for value, name in UPSCALERS:
                 if value == "dlss" and self._deck and self._upscaler() != "dlss":
                     continue            # no NVIDIA card in a Deck (kept while chosen, so it can be switched away from)
-                if value == "dlss":
-                    rows.append(self._needs_files(value, name, tlg_run.DLSS_FILES))
-                elif value == "fsr3":
-                    rows.append([value, f"FSR {tlg_run.FSR_VERSION.get(self._renderer(), '3.1')}" if self._renderer() == "vulkan" else name])
-                elif value == "fsr4":
-                    rows.append(self._fsr4_option())
-                else:
-                    rows.append([value, name])
+                rows.append(needs.option(key, value, name, self._card))
             if os.name == "nt" or self._upscaler() == "xess":     # Intel's XeSS is Windows only; where it cannot run the game takes FSR 3.1 itself
-                rows.append(["xess", "XeSS"])
+                rows.append(needs.option(key, "xess", "XeSS", self._card))
             return rows
         if key == "reflex": return [list(x) for x in REFLEX]
         if key == "engine_preset": return [list(x) for x in ENGINE_MODES]
@@ -573,12 +581,7 @@ class Launcher(values.Values, QObject):
             for value, name in FRAME_GENERATION:
                 if value == "1" and self._deck and self.value(key) != "1":
                     continue
-                if value == "1":
-                    rows.append(self._needs_files(value, name, tlg_run.DLSS_FG_FILES))
-                elif value == "2":
-                    rows.append([value, f"FSR {tlg_run.FSR_VERSION.get(self._renderer(), '3.1')}"])
-                else:
-                    rows.append([value, name])
+                rows.append(needs.option(key, value, name, self._card))
             return rows
         if key == "preset":
             # the render size each level gives at the chosen output size (tlg_run.render_resolution: what the launcher patches the game to)

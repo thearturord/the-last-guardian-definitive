@@ -22,9 +22,11 @@ Item {
     property var items: {
         const out = [], words = find.trim().toLowerCase()
         if (words !== "") {
-            const all = developer ? groups.concat([["developer", "Developer"]]) : groups
+            const all = (developer ? groups.concat([["developer", "Developer"]]) : groups).concat([["start", "Start screen"]]), seen = {}     // last: the rows that stand only there
             for (const g of all)
                 for (const r of launcher.rows(g[0])) {
+                    if (seen[r.key]) continue
+                    seen[r.key] = true
                     const place = [g[1], r.head, r.fold].filter(x => x)
                     if ((r.label + " " + r.text + " " + (r.head || "") + " " + r.fold).toLowerCase().indexOf(words) >= 0) out.push({ row: r, where: place.join(", ") })
                 }
@@ -146,6 +148,7 @@ Item {
                             delegate: Loader {
                                 id: entry
                                 required property var modelData
+                                required property int index
                                 Layout.fillWidth: true
                                 sourceComponent: modelData.title !== undefined ? titleC : modelData.head !== undefined ? headC : lineC
                                 Component {
@@ -154,6 +157,7 @@ Item {
                                         r: entry.modelData.row
                                         group: entry.modelData.where
                                         showCost: page.group !== "controls" || page.find !== ""
+                                        noteAbove: { page.rev; const above = entry.index > 0 ? page.items[entry.index - 1] : null; return above && above.row ? launcher.rowState(above.row.key).note : "" }
                                         changed: page.changes.indexOf(r.key) >= 0
                                         onTold: (row) => page.told = row
                                         onOpened: (name) => page.opened(name)

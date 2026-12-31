@@ -41,6 +41,9 @@ update_check.check = lambda *_: None
 import backend  # noqa: E402
 import buttons  # noqa: E402
 import tools  # noqa: E402
+import needs  # noqa: E402
+GONE = {}     # needs.py part -> its missing files, as a test wants them
+needs.missing = lambda part: GONE.get(part, [])
 
 APP = QGuiApplication.instance() or QGuiApplication([])
 QQuickStyle.setStyle('Basic')
@@ -198,10 +201,15 @@ class WindowTests(unittest.TestCase):
         for letter in 'gamma':
             QTest.keyClick(self.window, letter)
         QTest.qWait(80)
+        self.assertFalse(self.launcher.rowState('color_gamma')['usable'])          # it hangs on Own colours
+        before = self.ini().get('color_gamma')
+        slider = self.control('color_gamma', 'Slider'); self.click(slider, x=slider.width() * 0.75)
+        self.assertEqual(self.ini().get('color_gamma'), before)
+        self.launcher.setValue('color_adjust', True); QTest.qWait(60)
         slider = self.control('color_gamma', 'Slider')
         self.click(slider, x=slider.width() * 0.75)
         self.assertGreater(float(self.ini()['color_gamma']), 1.1)
-        self.launcher.setValue('color_gamma', 1)
+        self.launcher.setValue('color_gamma', 1); self.launcher.pickPreset(self.launcher.preset())
         self.click(self.named('search')); QTest.keyClick(self.window, Qt.Key.Key_Escape); QTest.qWait(60)
         self.assertEqual((self.named('search').property('text'), self.window.property('level')), ('', 1))
         self.assertIsNone(self.find(lambda i: (r := i.property('r')) and getattr(r, 'toVariant', lambda: r)().get('key') == 'color_gamma'))    # folded again
@@ -308,6 +316,31 @@ class WindowTests(unittest.TestCase):
                 again = self.launcher.value(row['key'])
                 self.assertEqual(float(again) if row['kind'] == 'slider' else again, float(value) if row['kind'] == 'slider' else value, row['key'])
         self.assertEqual(self.launcher.changedRows(), [])
+
+
+    def test_9_missing_files_are_told(self):
+        self.window.setProperty('level', 0); QTest.qWait(400)
+        keys = [r['key'] for r in self.launcher.rows('start')]
+        self.assertEqual(keys[keys.index('resolution'):][:3], ['resolution', 'upscaler', 'preset'])      # the size and what goes with it, together on the start screen
+        self.assertNotIn('upscaler', [r['key'] for g in self.launcher.groups() for r in self.launcher.rows(g[0])])
+        def note():
+            return self.find(lambda i: i.objectName() == 'rowNote' and 'missing' in i.property('text'))
+        try:
+            self.launcher.checkFiles(); QTest.qWait(80); self.assertIsNone(note())
+            GONE['fsr4'] = ['fsr4_shaders (a folder)']; self.launcher.checkFiles(); QTest.qWait(80)
+            fsr4 = next(o for o in self.launcher.options('upscaler') if o[0] == 'fsr4')
+            self.assertEqual((fsr4[2], fsr4[4]), (False, 'file missing'))
+            self.assertIn('FSR 4: files are missing.', note().property('text'))
+            self.click(note()); QTest.qWait(250)
+            popup = self.window.findChild(QObject, 'missingFiles')
+            self.assertTrue(popup.property('visible'))
+            self.assertEqual([p['name'] for p in self.launcher.missingFiles()], ['FSR 4'])
+            GONE.clear(); self.click(self.named('checkFiles')) if self.find(lambda i: i.objectName() == 'checkFiles') else self.launcher.checkFiles()
+            QTest.qWait(80); self.assertEqual(self.launcher.missingFiles(), []); self.assertIsNone(note())
+            popup.close(); QTest.qWait(200)
+        finally:
+            GONE.clear(); self.launcher.checkFiles()
+        self.assertEqual(self.warnings, [])
 
 
 if __name__ == '__main__':

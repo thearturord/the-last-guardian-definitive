@@ -30,6 +30,7 @@ things (helmet, horns, outfits) are in the game's own menu, not here.
 | File | What |
 |---|---|
 | `rows.py` | every setting: its place (group and heading, `LAYOUT`), words, control, cost label and where the label comes from. **A new setting gets its row here** (`tests/test_launcher_qml_settings.py` fails without one) |
+| `needs.py` | What each option needs before it can work (a file, a graphics card, another option), for both windows: greys it and says why. A new option that hangs on something gets its rule here. |
 | `presets.py` | the five presets, and how a player's own values come back when one is left |
 | `values.py`, `backend.py` | reading and writing a row; the game folder, the pictures, Play |
 | `tools.py`, `buttons.py` | the pages that open from Tweak (presets, saves, soundtrack, trophies, help, benchmark, buttons) |

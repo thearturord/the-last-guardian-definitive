@@ -18,16 +18,39 @@ Item {
     readonly property bool shown: rev >= 0 && launcher.rowShown(r.when || "")
     visible: shown
     Layout.fillWidth: true
-    implicitHeight: shown ? Math.max(r.kind === "folder" ? 52 : start ? 46 : 43, name.implicitHeight + 10) : 0
-    enabled: rev >= 0 && launcher.rowUsable(r.when || "")
+    readonly property var state_: rev >= 0 && r.key ? launcher.rowState(r.key) : ({ usable: true, note: "", files: false })     // what it needs (needs.py)
+    readonly property bool usable: rev >= 0 && launcher.rowUsable(r.when || "") && state_.usable
+    property string noteAbove: ""           // the words of the row above: the same ones are not said again
+    readonly property bool told_: !state_.files && noteAbove !== "" && noteAbove === state_.note
+    readonly property int base: Math.max(r.kind === "folder" ? 52 : start ? 46 : 43, name.implicitHeight + 10)
+    implicitHeight: shown ? base + (noteText.visible ? noteText.implicitHeight + 9 : 0) : 0
 
     HoverHandler { onHoveredChanged: if (hovered) line.told(line.r) }
     Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.line }
 
+    // why it is grey, or what is still missing for it; with files missing a click shows which
+    Text {
+        id: noteText
+        objectName: "rowNote"
+        visible: text !== "" && !line.told_
+        y: line.base - 4
+        width: line.width
+        text: line.state_.note + (line.state_.files ? "  <u>Show</u>" : "")
+        textFormat: Text.StyledText
+        color: line.state_.files ? Theme.accent : Theme.dim
+        font.pixelSize: 11; wrapMode: Text.Wrap; lineHeight: 1.1
+        activeFocusOnTab: line.state_.files
+        Accessible.role: line.state_.files ? Accessible.Button : Accessible.StaticText; Accessible.name: line.state_.note
+        font.bold: activeFocus
+        Keys.onReturnPressed: launcher.askFiles()
+        Keys.onSpacePressed: launcher.askFiles()
+        MouseArea { anchors.fill: parent; enabled: line.state_.files; cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor; onClicked: launcher.askFiles() }
+    }
+
     Column {
         id: name
         width: line.labelWidth
-        anchors.verticalCenter: parent.verticalCenter
+        y: (line.base - height) / 2
         spacing: 1
         Row {
             spacing: 7
@@ -35,7 +58,7 @@ Item {
             Text {
                 text: line.r.label || ""
                 width: line.labelWidth - (line.changed ? 13 : 0) - 8
-                color: line.enabled ? Theme.text : Theme.faint
+                color: line.usable ? Theme.text : Theme.faint
                 font.pixelSize: 13
                 wrapMode: Text.Wrap; maximumLineCount: 2; elide: Text.ElideRight
             }
@@ -48,7 +71,8 @@ Item {
         anchors.left: name.right
         anchors.right: line.showCost ? costBox.left : parent.right
         anchors.rightMargin: line.showCost ? 18 : 0
-        anchors.verticalCenter: parent.verticalCenter
+        y: (line.base - height) / 2
+        enabled: line.usable
         sourceComponent: ({ seg: segC, pick: pickC, toggle: toggleC, slider: levelC, action: actionC, folder: folderC })[line.r.kind] || null
         onLoaded: if (item && item.activeFocusChanged) item.activeFocusChanged.connect(() => { if (item && item.activeFocus) line.told(line.r) })
     }
@@ -56,7 +80,7 @@ Item {
         id: costBox
         visible: line.showCost
         width: line.showCost ? 132 : 0
-        height: parent.height
+        height: line.base
         anchors.right: parent.right
         Cost {
             anchors.right: parent.right

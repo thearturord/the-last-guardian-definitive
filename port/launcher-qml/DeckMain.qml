@@ -31,14 +31,15 @@ ApplicationWindow {
         if (r.kind === "slider") return Number(v).toFixed(r.decimals) + r.unit
         return v
     }
+    function usable(r) { return launcher.rowUsable(r.when || "") && launcher.rowState(r.key).usable }
     function setSlider(r, value) {
-        if (!launcher.rowUsable(r.when || "")) return
+        if (!usable(r)) return
         const stepped = r.lo + Math.round((value - r.lo) / r.step) * r.step
         launcher.setValue(r.key, Number(Math.max(r.lo, Math.min(r.hi, stepped)).toFixed(4)))
     }
     // one step of a setting to the left or right; round: after the last choice comes the first
     function step(r, d, round) {
-        if (!launcher.rowUsable(r.when || "")) return
+        if (!usable(r)) return
         if (r.kind === "seg" || r.kind === "pick") {
             const offered = launcher.options(r.key).filter(o => o.length < 3 || o[2]), now = String(launcher.value(r.key))
             if (!offered.length) return
@@ -57,7 +58,7 @@ ApplicationWindow {
     function act(name) {
         if (launcher.busy) return                        // the game has the controller
         if (focus.popupTargets().length) {               // a question is open: answer it first
-            if (name === "b") { const no = focus.popupTargets().find(i => i.text === "Cancel"); if (no) no.clicked() }
+            if (name === "b") { const no = focus.popupTargets().find(i => i.text === "Cancel" || i.text === "Close"); if (no) no.clicked() }
             else focus.act(name)
             return
         }
@@ -99,6 +100,8 @@ ApplicationWindow {
     FolderDialog { id: folderDialog; title: "The game folder (CUSA03627, with eboot.bin)"; onAccepted: launcher.setGameFolder(selectedFolder) }
     FolderDialog { id: updateDialog; title: "The update 01.03 folder (with trico_bootp.psarc)"; onAccepted: launcher.chooseUpdateFolder(selectedFolder) }
     MergeConfirm { id: mergeConfirm }
+    MissingFiles { id: missingFiles }
+    Connections { target: launcher; function onFilesAsked() { missingFiles.open() } }
 
     Item {
         anchors.fill: parent

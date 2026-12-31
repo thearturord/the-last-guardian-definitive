@@ -6,6 +6,7 @@ import QtQuick.Layouts
 RowLayout {
     id: lv
     property string key
+    opacity: enabled ? 1 : 0.4
     property real from: 0
     property real to: 1
     property real step: 0.1

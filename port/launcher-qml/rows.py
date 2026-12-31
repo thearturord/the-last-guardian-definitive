@@ -38,16 +38,22 @@ def slider(key, label, lo, hi, step, unit, cost, text, decimals=0, **more):
     return row(key, label, "slider", cost, text, lo=lo, hi=hi, step=step, unit=unit, decimals=decimals, **more)
 
 
-# the rows of the start screen; each also stands in its group below
+# the rows of the start screen; each also stands in its group below, but for START_ONLY (the size and what goes with it belong together, owner 31 December 2026)
 START = [
     row("frame_rate", "Frame rate", "seg", "both", "How many pictures a second. The game was made for 30. Twice the pictures is twice the work for the whole PC.", 3,
         source="by its nature"),
     row("display_mode", "Screen", "seg", "", "Full screen, a window without a frame, or a normal window."),
     row("resolution", "Size", "pick", "gpu", "The size of the picture. Bigger is sharper and much more work for the graphics card. Too slow? Try an upscaler "
-        "in Tweak before you go smaller here.", 3, source="RTX 4090, canyon: 4K against DLSS Quality +13 to 18 %"),
+        "below before you go smaller here.", 3, source="RTX 4090, canyon: 4K against DLSS Quality +13 to 18 %"),
+    row("upscaler", "Upscaler", "pick", "gpu", "Draws a smaller picture and lets DLSS, FSR or XeSS fill in the rest, most of them by AI. Off until you choose it: no preset switches it on.", 3,
+        source="RTX 4090, canyon, 4K: DLSS Quality +13 to 18 %, Performance +25 to 30 %", keys=("upscaler", "dlaa"),
+        costText="Takes a lot of work off the graphics card."),
+    row("preset", "Upscaler quality", "pick", "gpu", "How small the picture is drawn. Quality looks best, Performance is fastest.", 3, source="see upscaler", when="upscaler",
+        costText="The smaller it is drawn, the less work for the graphics card."),
     row("game_language", "Language", "pick", "free", "Voices and texts of the game.", source="by its nature"),
 ]
 _START = {r["key"]: r for r in START}
+START_ONLY = ("upscaler", "preset")
 
 
 def part(head, rows, fold="", folded=()):
@@ -61,7 +67,7 @@ LAYOUT = [
         part("Screen", [
             _START["display_mode"],
             _START["resolution"],
-            row("draw_size", "Drawn at", "seg", "open", "Smaller is faster and edges get coarser; the game makes the picture big again by itself, no AI. On a 4K screen the PS4 Pro draws 3360 × 1890.",
+            row("draw_size", "Drawn at", "pick", "open", "Smaller is faster and edges get coarser; the game makes the picture big again by itself, no AI. On a 4K screen the PS4 Pro draws 3360 × 1890.",
                 source="three quarters of 720p: about 20 % (laptop); PS4 Pro size not measured", when="draw_size"),
             row("aa", "Anti-aliasing", "seg", "open", "SMAA is the game's own. TAA is calmer in motion and a little softer. With an upscaler this is done by the upscaler.",
                 keys=("smaa", "aa_row", "game_smaa"), when="no_upscaler"),
@@ -71,7 +77,7 @@ LAYOUT = [
         ]),
         part("Performance", [
             row("engine_preset", "Engine mode", "seg", "cpu", "How the game spreads its work, never how it looks. Automatic goes by your graphics card.", 1,
-                source="+5 % on the laptop with the normal engine", when="new_renderer",
+                source="+5 % on the laptop with the normal engine",
                 costText="Changes how the work is spread over the processor."),
             row("gpu_id", "Graphics card", "pick", "", "Automatic takes the one with the most memory."),
             row("shader_prebuild", "Prepare the graphics at the start", "toggle", "", "The first start after an update takes longer; then new places stutter less.",
@@ -81,19 +87,13 @@ LAYOUT = [
             _START["frame_rate"],
             row("vsync", "VSync", "toggle", "", "Waits for the screen, so the picture never tears. On a PC that is a little too slow it can cost a third of the pictures: "
                 "then switch it off.", note="depends on your PC", source="laptop: a third of the frame rate lost"),
+            row("frame_generation", "Frame generation", "seg", "open", "Shows one made-up picture between two real ones: twice as smooth to look at. Your buttons react a little later. "
+                "Not at 30 FPS.", note="slower reaction"),
             row("reflex", "NVIDIA Reflex", "seg", "", "Your buttons react faster. Auto switches it on together with DLSS frame generation.", note="faster reaction"),
             row("frames_queued", "Frames queued", "seg", "", "How many finished pictures may wait. More is steadier, but your buttons react later. 1 is best for most.", note="slower reaction"),
         ], "More", [
             row("fps_limit", "Frame rate limit", "pick", "", "Shows never more pictures than this."),
             row("credits_fps", "Frame rate of the end credits", "pick", "", "30 is best: above it the credits hitch at every cut."),
-        ]),
-        part("Upscaling, only if you want it", [
-            row("upscaler", "Upscaler", "seg", "gpu", "Draws a smaller picture and lets DLSS, FSR or XeSS fill in the rest, most of them by AI. Off until you choose it: no preset switches it on.", 3,
-                source="RTX 4090, canyon, 4K: DLSS Quality +13 to 18 %, Performance +25 to 30 %", keys=("upscaler", "dlaa"),
-                costText="Takes a lot of work off the graphics card."),
-            row("preset", "Upscaler quality", "pick", "gpu", "How small the picture is drawn. Quality looks best, Performance is fastest.", 3, source="see upscaler", when="upscaler", costText="The smaller it is drawn, the less work for the graphics card."),
-            row("frame_generation", "Frame generation", "seg", "open", "Shows one made-up picture between two real ones: twice as smooth to look at. Your buttons react a little later. "
-                "Not at 30 FPS.", note="slower reaction", when="not30"),
         ]),
     ]),
     ("graphics", "Graphics", [
@@ -276,8 +276,15 @@ DECK_HIDDEN = ("display_mode", "monitor", "gpu_id", "reflex", "mouse_enabled", "
 
 
 def all_rows(developer_rows=()):
-    """Every row once (the start screen's rows stand in their groups too)."""
-    return [*(r for g in BY_GROUP.values() for r in g), *developer_rows]
+    """Every row once (the start screen's rows stand in their groups too, but for START_ONLY)."""
+    return [*(_START[k] for k in START_ONLY), *(r for g in BY_GROUP.values() for r in g), *developer_rows]
+
+
+def deck_display():
+    """The Deck's Display group: its start screen has no room for the quality, so the upscaler stands here too, behind the size."""
+    found = list(BY_GROUP["display"])
+    at = next(i for i, r in enumerate(found) if r["key"] == "resolution") + 1
+    return found[:at] + [{**_START[k], "head": "Screen", "fold": ""} for k in START_ONLY] + found[at:]
 
 
 def covered(developer_rows=()):

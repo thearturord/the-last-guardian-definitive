@@ -37,6 +37,9 @@ import buttons  # noqa: E402
 import deckpad  # noqa: E402
 import presets  # noqa: E402
 import tools  # noqa: E402
+import needs  # noqa: E402
+
+GONE = {}     # needs.py part -> its missing files, as a test wants them
 
 APP = QGuiApplication.instance() or QGuiApplication([])
 QQuickStyle.setStyle('Basic')
@@ -94,7 +97,8 @@ class DeckWindowTests(unittest.TestCase):
                        mock.patch.object(tlg_run, 'launch', mock.Mock(side_effect=AssertionError('the game must not start'))),
                        mock.patch.object(tlg_run, 'open_external', mock.Mock()), mock.patch.object(pad_core, 'PadTool', FakeTool),
                        mock.patch.object(gfxlogic, 'detect_vram_mb', lambda name=None: 8192), mock.patch.object(update_check, 'check', lambda *_: None),
-                       mock.patch.object(game_check, 'check', lambda *_: []), mock.patch.object(presets, 'DECK', True)]
+                       mock.patch.object(game_check, 'check', lambda *_: []), mock.patch.object(presets, 'DECK', True),
+                       mock.patch.object(needs, 'missing', lambda part: GONE.get(part, []))]
         for p in cls.patches:
             p.start()
         FakeTool.made = []

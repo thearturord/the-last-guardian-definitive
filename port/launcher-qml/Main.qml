@@ -29,6 +29,8 @@ ApplicationWindow {
     FolderDialog { id: folderDialog; title: "The game folder (CUSA03627, with eboot.bin)"; onAccepted: launcher.setGameFolder(selectedFolder) }
     FolderDialog { id: updateDialog; title: "The update 01.03 folder (with trico_bootp.psarc)"; onAccepted: launcher.chooseUpdateFolder(selectedFolder) }
     MergeConfirm { id: mergeConfirm }
+    MissingFiles { id: missingFiles }
+    Connections { target: launcher; function onFilesAsked() { missingFiles.open() } }
 
     RowLayout {
         anchors.fill: parent

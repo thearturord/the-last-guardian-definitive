@@ -23,8 +23,19 @@ def pc_steps(window, launcher, pages):
     def small():
         search(""); window.setProperty("level", 0); window.setWidth(960); window.setHeight(600)
 
-    return [("start", lambda: None),
-            ("display", lambda: group("display", told="engine_preset")), ("display-end", end),
+    def upscalers(show):      # the list of upscalers, open
+        def walk(item):
+            yield item
+            for child in item.childItems():
+                yield from walk(child)
+        pick = next(i for i in walk(window.contentItem()) if i.property("key") == "upscaler" and i.property("listOpen") is not None)
+        pick.setProperty("listOpen", show)
+
+    def files(show):
+        window.findChild(QObject, "missingFiles").setProperty("visible", show)
+
+    return [("start", lambda: None), ("start-upscaler", lambda: upscalers(True)), ("start-files", lambda: (upscalers(False), files(True))),
+            ("display", lambda: (files(False), group("display", told="engine_preset"))), ("display-end", end),
             ("graphics", lambda: group("graphics")), ("graphics-open", lambda: group("graphics", ["Shadows/Fine sliders", "Light and fog/Fine sliders"])),
             ("graphics-end", end), ("sound", lambda: group("sound")), ("controls", lambda: group("controls")),
             ("interface", lambda: group("interface", ["FPS display/What it shows"])), ("game", lambda: group("game")), ("game-end", end),

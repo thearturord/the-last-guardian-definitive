@@ -49,7 +49,7 @@ class RowTests(unittest.TestCase):
     def test_groups_and_headings(self):
         self.assertEqual([name for _id, name in rows.GROUPS], ['Display', 'Graphics', 'Sound', 'Controls', 'Interface', 'Game'])
         headings = {group: list(dict.fromkeys(r['head'] for r in found)) for group, found in rows.BY_GROUP.items()}
-        self.assertEqual(headings, {'display': ['Screen', 'Performance', 'Frame rate', 'Upscaling, only if you want it'],
+        self.assertEqual(headings, {'display': ['Screen', 'Performance', 'Frame rate'],
                                     'graphics': ['Textures', 'Shadows', 'Light and fog', 'Trico and nature', 'Camera and colours'],
                                     'sound': [''], 'controls': ['Buttons', 'Controller', 'Mouse', 'Photo mode'],
                                     'interface': ['FPS display', 'Button hints', 'Languages'], 'game': ['When it starts', 'Yours', 'Game files', 'This launcher']})
@@ -125,15 +125,15 @@ class PresetTests(unittest.TestCase):
                 self.assertEqual(tlg_run.console_render_resolution({'draw_size': 'three_quarters', 'resolution': size}, original), drawn, size)
             self.assertIsNone(tlg_run.console_render_resolution({'draw_size': 'three_quarters', 'resolution': '1280x720'}, {'aa_row': '1', 'dlaa': '1', 'upscaler': 'fsr3'}))
 
-    def test_integrated_graphics_draws_less_and_turns_the_lamps(self):
+    def test_integrated_graphics_draws_720p_and_turns_the_lamps(self):
         settings, ini = fresh()
         settings['resolution'] = '3840x2160'
         ini = put('laptop', settings, ini)
-        self.assertEqual((settings['resolution'], settings['draw_size'], ini['lamp_turns'], tlg_run.loaded_upscaler(ini)), ('1280x720', 'three_quarters', '3', 'off'))
+        self.assertEqual((settings['resolution'], settings['draw_size'], ini['lamp_turns'], tlg_run.loaded_upscaler(ini)), ('1280x720', '', '3', 'off'))      # full 720p: who wants less picks it (owner, 31 December 2026)
         for name in presets.ORDER[1:]:     # no other preset does it
             other, theirs = dict(settings), put(name, dict(settings), ini)
             presets.apply(name, other, ini)
-            self.assertEqual((theirs['lamp_turns'], other['draw_size'] == 'three_quarters'), ('1', False), name)
+            self.assertEqual(theirs['lamp_turns'], '1', name)
 
     def test_own_values_come_back(self):
         settings, ini = fresh()

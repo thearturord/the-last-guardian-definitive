@@ -212,8 +212,4 @@ class Values:
 
     def usable(self, when):
         """Is it usable (else greyed)?"""
-        if when == "not30":
-            return tlg_run.frame_rate(self.settings) != "30"
-        if when == "new_renderer":
-            return self._renderer() == "vulkan"
-        return True
+        return True         # (a row greyed for what it needs: needs.state)

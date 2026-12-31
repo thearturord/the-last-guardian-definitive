@@ -30,7 +30,8 @@ Item {
     readonly property int focusIndex: Math.max(0, stops.findIndex(x => x.id === at))
     readonly property var focused: stops.length ? stops[focusIndex] : null
     readonly property var told: focused && focused.row ? focused.row : null
-    readonly property bool usable: !told || (rev >= 0 && launcher.rowUsable(told.when || ""))
+    readonly property var state_: rev >= 0 && told ? launcher.rowState(told.key) : ({ usable: true, note: "", files: false })      // what it needs (needs.py)
+    readonly property bool usable: !told || (rev >= 0 && launcher.rowUsable(told.when || "") && state_.usable)
     onGroupChanged: { at = ""; flick.contentY = 0 }
     onAtChanged: Qt.callLater(reveal)
     onStopsChanged: Qt.callLater(reveal)
@@ -56,6 +57,7 @@ Item {
         if (!item) return
         if (item.dev) win.developer = !win.developer
         else if (item.fold !== undefined) toggleFold(item.key)
+        else if (launcher.rowState(item.row.key).files) launcher.askFiles()     // which files, and where they belong
         else if (item.row.kind === "action") win.openSub(item.row.key.slice(5))
         else if (item.row.kind === "folder") { if (!launcher.gameMode) tweak.chooseFolder() }     // Game Mode has no file chooser: the panel says so
         else if (item.row.kind !== "slider") win.step(item.row, 1, true)
@@ -81,6 +83,7 @@ Item {
         const out = [], r = told
         if (focused && (focused.fold !== undefined || focused.dev)) out.push(["A", focused.dev ? (win.developer ? "Hide" : "Show") : open[group + "/" + focused.key] ? "Close" : "Open", "a"])
         else if (r && r.kind === "folder") { if (!launcher.gameMode) out.push(["A", "Choose", "a"]) }
+        else if (r && state_.files) out.push(["A", "What is missing", "a"])
         else if (r && r.kind === "action") out.push(["A", "Open", "a"])
         else if (r && usable) {
             out.push(["◂ ▸", "Change", ""])
@@ -130,7 +133,7 @@ Item {
                     readonly property var r: modelData.row
                     readonly property bool shown: modelData.title !== undefined || (tweak.rev >= 0 && launcher.rowShown(modelData.when))
                     readonly property bool focused: modelData.id !== undefined && tweak.focused !== null && modelData.id === tweak.focused.id
-                    readonly property bool usable: !r || (tweak.rev >= 0 && launcher.rowUsable(r.when || ""))
+                    readonly property bool usable: !r || (tweak.rev >= 0 && launcher.rowUsable(r.when || "") && launcher.rowState(r.key).usable)
                     readonly property string kind: r ? r.kind : modelData.dev ? "toggle" : ""
                     readonly property bool choice: kind === "seg" || kind === "pick"
                     width: list.width; visible: shown
@@ -204,7 +207,8 @@ Item {
             Text { objectName: "deckNote"; visible: text !== ""; width: parent.width; wrapMode: Text.Wrap; color: Theme.accent; font.pixelSize: 16
                    text: !tweak.told ? "" : tweak.told.kind === "folder"
                          ? String(tweak.rev >= 0 ? launcher.value("game_dir") : "") + (launcher.gameMode ? "\nChoosing another folder needs Desktop Mode." : "")
-                         : !tweak.usable ? "Not available with the settings as they are." : "" }
+                         : tweak.state_.note !== "" ? tweak.state_.note : !tweak.usable ? "Not available with the settings as they are." : ""
+                   MouseArea { anchors.fill: parent; enabled: tweak.state_.files; onClicked: launcher.askFiles() } }
             Column {       // the choices, the one in use marked
                 id: choices
                 width: parent.width; spacing: 2
@@ -220,7 +224,7 @@ Item {
                         opacity: modelData.length > 2 && !modelData[2] ? 0.4 : 1
                         Rectangle { width: 10; height: 10; radius: 5; anchors.verticalCenter: parent.verticalCenter; color: parent.on ? Theme.accent : "transparent"
                                     border.color: parent.on ? Theme.accent : Theme.faint }
-                        Text { text: parent.modelData[1]; color: parent.on ? Theme.text : Theme.dim; font.pixelSize: 17; anchors.verticalCenter: parent.verticalCenter }
+                        Text { text: parent.modelData[1] + (parent.modelData.length > 4 && !parent.modelData[2] ? "  (" + parent.modelData[4] + ")" : ""); color: parent.on ? Theme.text : Theme.dim; font.pixelSize: 17; anchors.verticalCenter: parent.verticalCenter }
                     }
                 }
             }

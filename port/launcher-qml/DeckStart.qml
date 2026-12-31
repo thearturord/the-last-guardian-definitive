@@ -12,7 +12,7 @@ Item {
     readonly property var presets: rev >= 0 ? launcher.presets() : []
     readonly property string current: rev >= 0 ? launcher.preset() : ""
     readonly property var changes: rev >= 0 ? launcher.changedRows() : []
-    readonly property var quick: [["display", "frame_rate"], ["display", "upscaler"], ["interface", "game_language"]]
+    readonly property var quick: [["display", "frame_rate"], ["start", "upscaler"], ["interface", "game_language"]]
     readonly property bool noFolder: rev >= 0 && String(launcher.value("game_dir")) === ""
     readonly property var problem: launcher.problems.length > 0 ? launcher.problems[0] : null
     readonly property var offer: launcher.mergeOffer
