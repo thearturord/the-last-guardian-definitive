@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <limits>
 #include "native/native_test_delay.h"
+#include "native/native_vkb_stream.h"
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "core/emulator_settings.h"
@@ -12,6 +13,7 @@
 #include "tlg_settings.h"
 #include "sdl_window.h"
 #include "native/shadps4/video_core/renderer_vulkan/vk_instance.h"
+#include "native/shadps4/video_core/renderer_vulkan/vk_scheduler.h"
 #include "native/shadps4/video_core/renderer_vulkan/vk_swapchain.h"
 #include "native/vkb_core/vkb_reflex.h"
 
@@ -27,11 +29,15 @@ Swapchain::Swapchain(const Instance& instance_, const Frontend::WindowSDL& windo
     FindPresentFormat();
     FindPresentMode();
 
+    std::scoped_lock queue_lock{Scheduler::submit_mutex};
     Create(window.GetWidth(), window.GetHeight());
 }
 
 Swapchain::~Swapchain() {
-    Destroy();
+    {
+        std::scoped_lock queue_lock{Scheduler::submit_mutex};
+        Destroy();
+    }
     instance.GetInstance().destroySurfaceKHR(surface);
 }
 
@@ -100,7 +106,7 @@ void Swapchain::SetHDR(bool hdr) {
         return;
     }
 
-    auto result = instance.GetDevice().waitIdle();
+    auto result = Core::Vkb::Stream::WaitForCardLocked(instance.GetDevice());
     if (result != vk::Result::eSuccess) {
         LOG_WARNING(ImGui, "Failed to wait for Vulkan device idle on mode change: {}",
                     vk::to_string(result));
@@ -233,7 +239,7 @@ void Swapchain::UpdateVsync() {
     if (TlgSettings::Get().vsync == vsync && wish == Core::TestDelay::PresentMode()) {
         return;
     }
-    if (const auto result = instance.GetDevice().waitIdle(); result != vk::Result::eSuccess) {
+    if (const auto result = Core::Vkb::Stream::WaitForCardLocked(instance.GetDevice()); result != vk::Result::eSuccess) {
         LOG_WARNING(Render_Vulkan, "Failed to wait for the device before a VSync change: {}",
                     vk::to_string(result));
     }
@@ -277,7 +283,7 @@ void Swapchain::SetSurfaceProperties() {
 void Swapchain::Destroy() {
     Reflex::SwapchainGone(); // F2b G4b: no Reflex call names it from here on, a sleeping tick is let go
     vk::Device device = instance.GetDevice();
-    const auto wait_result = device.waitIdle();
+    const auto wait_result = Core::Vkb::Stream::WaitForCardLocked(device);
     if (wait_result != vk::Result::eSuccess) {
         LOG_WARNING(Render_Vulkan, "Failed to wait for device to become idle: {}",
                     vk::to_string(wait_result));

@@ -12,7 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 
-#include "native/shadps4/video_core/renderer_vulkan/vk_scheduler.h"
+#include "native/native_vkb_stream.h"
 #include "common/logging/log.h"
 #include "../shadps4/video_core/renderer_vulkan/vk_dlss.h"
 #include "../dlss_bridge/tlg_dlss_bridge.h"
@@ -28,8 +28,7 @@ namespace {
 /// a device-wide wait: every queue must be left alone meanwhile (Vulkan), so the backend's recording and upload threads wait at the queue lock, as the
 /// presenter's swapchain recreate does (a wait without it lost the device, owner play 2026-11-16)
 void IdleDevice(vk::Device device) {
-    std::scoped_lock queue_lock{VkbVulkan::Scheduler::submit_mutex};
-    (void)device.waitIdle();
+    (void)Core::Vkb::Stream::WaitForCard(device);
 }
 } // namespace
 

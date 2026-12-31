@@ -428,6 +428,10 @@ bool WaitEarlierRecorded();
 void Wait(u64 value);
 /// Submissions kept back to go together with the next one (issue 91) go to the queue. Under Scheduler::submit_mutex, before anything else is submitted to the graphics queue
 void SendHeld();
+/// Waits until the card has done everything it was given (vkDeviceWaitIdle), and keeps every queue alone meanwhile. The only way to do it: a wait of one's own can stand still for ever
+/// (native_vkb_stream.cpp). `Locked`: the caller holds Scheduler::submit_mutex; the other one takes it
+[[nodiscard]] vk::Result WaitForCard(vk::Device device);
+[[nodiscard]] vk::Result WaitForCardLocked(vk::Device device);
 
 /// A slice of the host ring (mapped, coherent; reused after the frames that use it are done)
 struct Slice {
