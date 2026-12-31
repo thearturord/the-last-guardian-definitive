@@ -115,6 +115,9 @@ struct Values {
     /// Shadow timing (Arico Engine only): 0 = every shadow map every frame (default, as shipped), 1 = the far
     /// maps redrawn less often (nearest every frame, next every 2nd, far ones every 3rd); native_render_scene.cpp.
     std::atomic<int> shadow_stagger{0};
+    /// Lamp shadows (Arico Engine only, live): 1 = every lamp's shadow map every frame (default, as shipped), 2 or 3 = each one every 2nd / 3rd frame, the lamps taking turns, while
+    /// the lamp itself stands still; shadow_stagger is about the sun only. native_render_frame.cpp LampSlot.
+    std::atomic<int> lamp_turns{1};
     /// Feathers and other fur drawn (Arico Engine only, live): 100 = all (default), 50 = every second, 33 = every third; the rest moves on unseen (native_vkb_compute.cpp FeatherPipeline).
     std::atomic<int> feather_count{100};
     /// The fog's cells across the picture (Arico Engine only, from the next start): 100 = 128 x 72 as shipped, below = half of both; native_post_effects.cpp.

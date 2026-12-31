@@ -16,6 +16,7 @@ FAR = {"full": {"shadow_distance": 100, "shadow_lite": 0, "shadow_stagger": 0}, 
        "shortest": {"shadow_distance": 50, "shadow_lite": 1, "shadow_stagger": 1}}
 FAR_DEFAULT = {"shadow_distance": 100, "shadow_lite": 0, "shadow_stagger": 0}
 SHORT = {  # shorter words than the table's, for a row of choices
+    "lamp_turns": [("1", "Every picture"), ("2", "Every 2nd"), ("3", "Every 3rd")],
     "feather_count": [("100", "All"), ("50", "Half"), ("33", "A third")],
     "fog_detail": [("100", "Full"), ("50", "Half")],
     "frames_queued": [("1", "1"), ("2", "2"), ("0", "Any")],
@@ -67,7 +68,7 @@ class Values:
             now = {k: tlg_run.ini_int(ini, k, d) for k, d in FAR_DEFAULT.items()}
             return next((name for name, want in FAR.items() if want == now), "custom")
         if key == "draw_size":
-            return "ps4pro" if s.get("draw_size") == "ps4pro" else ""
+            return s.get("draw_size") if s.get("draw_size") in ("ps4pro", "three_quarters") else ""
         if key == "monitor":
             return f"{s.get('display_name', '')}|{int(s.get('display_index', -1))}" if s.get("display_name") else ""
         if key == "texture_pack":
@@ -117,7 +118,7 @@ class Values:
             if val in FAR:
                 self.write_ini(FAR[val])
         elif key == "draw_size":
-            s["draw_size"] = "ps4pro" if val == "ps4pro" else ""; tlg_run.save_settings(s)
+            s["draw_size"] = val if val in ("ps4pro", "three_quarters") else ""; tlg_run.save_settings(s)
         elif key == "monitor":
             name, _, index = str(val).rpartition("|")
             s["display_name"], s["display_index"] = (name, int(index)) if name else ("", -1)
@@ -160,7 +161,8 @@ class Values:
             return rows + [["custom", "Own mix"]] if self.row_value(key) == "custom" else rows
         if key == "draw_size":
             size = tlg_run.console_render_resolution({**s, "draw_size": "ps4pro"}, {"aa_row": "1", "dlaa": "0"})
-            return [["", "Full size"], ["ps4pro", f"As on PS4 Pro ({size.replace('x', ' × ')})" if size else "As on PS4 Pro"]]
+            less = tlg_run.console_render_resolution({**s, "draw_size": "three_quarters"}, {"aa_row": "1", "dlaa": "0"})
+            return [["", "Full size"]] + ([["ps4pro", f"As on PS4 Pro ({size.replace('x', ' × ')})" if size else "As on PS4 Pro"]] if size or s.get("draw_size") == "ps4pro" else []) + [["three_quarters", f"Three quarters ({less.replace('x', ' × ')})"]]
         if key == "monitor":
             rows = [["", "Main display"]]
             for d in self._displays or []:
@@ -204,8 +206,8 @@ class Values:
             return self._upscaler() != "off"
         if when == "no_upscaler":
             return self._upscaler() == "off"
-        if when == "console_size":     # only where it makes a difference: no upscaler, a screen of more lines than the Pro draws
-            return self._upscaler() == "off" and int(tlg_run.resolution(self.settings).split("x")[1]) > tlg_run.CONSOLE_LINES
+        if when == "draw_size":        # an upscaler has its own row for it
+            return self._upscaler() == "off"
         return True
 
     def usable(self, when):

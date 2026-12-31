@@ -121,6 +121,19 @@ class PresetTests(unittest.TestCase):
             big = {'draw_size': 'ps4pro', 'resolution': '3840x2160'}
             self.assertIsNone(tlg_run.console_render_resolution(big, {'aa_row': '1', 'dlaa': '1', 'upscaler': 'fsr3'}))
             self.assertIsNone(tlg_run.console_render_resolution({**big, 'draw_size': ''}, original))
+            for size, drawn in {'1280x720': '960x540', '1280x800': '960x600', '1920x1080': '1440x810', '3440x1440': '2580x1080'}.items():
+                self.assertEqual(tlg_run.console_render_resolution({'draw_size': 'three_quarters', 'resolution': size}, original), drawn, size)
+            self.assertIsNone(tlg_run.console_render_resolution({'draw_size': 'three_quarters', 'resolution': '1280x720'}, {'aa_row': '1', 'dlaa': '1', 'upscaler': 'fsr3'}))
+
+    def test_integrated_graphics_draws_less_and_turns_the_lamps(self):
+        settings, ini = fresh()
+        settings['resolution'] = '3840x2160'
+        ini = put('laptop', settings, ini)
+        self.assertEqual((settings['resolution'], settings['draw_size'], ini['lamp_turns'], tlg_run.loaded_upscaler(ini)), ('1280x720', 'three_quarters', '3', 'off'))
+        for name in presets.ORDER[1:]:     # no other preset does it
+            other, theirs = dict(settings), put(name, dict(settings), ini)
+            presets.apply(name, other, ini)
+            self.assertEqual((theirs['lamp_turns'], other['draw_size'] == 'three_quarters'), ('1', False), name)
 
     def test_own_values_come_back(self):
         settings, ini = fresh()

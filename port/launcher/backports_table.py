@@ -115,6 +115,10 @@ MENU = [
           ('Arico Engine only. Redraws the far shadow maps less often: the nearest every frame, the next every 2nd '
            'frame, the far ones every 3rd. A few FPS more on the Steam Deck; far shadows can trail moving objects '
            'by a frame. Every frame is as shipped.')),
+    _menu('Effects', 'lamp_turns', 'choice', '1', 'Lamp shadows',
+          ('Arico Engine only. How often the shadows of lamps are redrawn; the lamps take turns. For graphics inside the processor. '
+           'Shadows of moving things in lamp light come up to two frames late. Every frame is as shipped.'),
+          choices=(('1', 'Every frame'), ('2', 'Every 2nd frame'), ('3', 'Every 3rd frame'))),
     _menu('Effects', 'feather_count', 'choice', '100', 'Feathers',
           ('Arico Engine only. Draws every feather of Trico (and other fur), every second or every third, in the picture and '
            'in the shadows. The others still move, they are only not seen. For graphics inside the processor; Trico looks thinner.'),

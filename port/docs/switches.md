@@ -241,6 +241,7 @@ Most of these override a tlg.ini key for one launch; the in-game menu and the la
 | `TLG_SHADOW_DISTANCE` | number 0..400 (100) | player | Overrides tlg.ini `shadow_distance`: % of the game's shadow distance (menu 10..100). |
 | `TLG_SHADOW_LITE` | number 0..400, meant 0/1 (0) | player | Overrides tlg.ini `shadow_lite`: 1 leaves out the closest of four sun shadow layers. |
 | `TLG_SHADOW_STAGGER` | `0` \| `1` (tlg.ini `shadow_stagger`, default 0) | player | Overrides tlg.ini `shadow_stagger` (menu "Shadow timing"): Arico Engine (`TLG_VKB=1`) only, redraws the far sun shadow maps less often (nearest every frame, next every 2nd, far ones every 3rd). The Steam Deck entries turn it on. |
+| `TLG_LAMP_TURNS` | `1`, `2`, `3` (default: tlg.ini `lamp_turns`, 1) | player | Overrides tlg.ini `lamp_turns` (menu "Lamp shadows"): each lamp's shadow map is drawn in every 2nd or 3rd frame only, the lamps taking turns, while the lamp stands still. Arico Engine only, live (`/test_delay?lamp_turns=N`, 0 = the setting). |
 | `TLG_SHOW_FPS` | 0/1 (0) | player | Overrides tlg.ini `show_fps`: performance overlay (F10 toggles). |
 | `TLG_SLOT_LOCK` | `0` = off, else on (on) | debug | 0 = old way: no lock around the slot free list. |
 | `TLG_SLOT_STABLE` | `0` = off, else on (on) | debug | 0 = old way: slot blocks move when the list grows. |

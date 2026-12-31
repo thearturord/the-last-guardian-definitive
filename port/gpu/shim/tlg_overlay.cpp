@@ -1198,6 +1198,10 @@ void ImageTab() {
         ImGui::BeginDisabled(!BackendRuns()); // only the Arico Engine has it
         ChoiceRow(TR("Shadow timing"), s.shadow_stagger, stagger_labels, stagger_values, 2,
                   TR("Arico Engine only. Redraws the far shadow maps less often: the nearest every frame, the next every 2nd frame, the far ones every 3rd. A few FPS more on the Steam Deck; far shadows can trail moving objects by a frame. Every frame is as shipped."), d.shadow_stagger, 0);
+        static const char* const lamp_labels[] = {TR("Every frame (default)"), TR("Every 2nd frame"), TR("Every 3rd frame")};
+        static const int lamp_values[] = {1, 2, 3};
+        ChoiceRow(TR("Lamp shadows"), s.lamp_turns, lamp_labels, lamp_values, 3,
+                  TR("Arico Engine only. How often the shadows of lamps are redrawn; the lamps take turns. For graphics inside the processor. Shadows of moving things in lamp light come up to two frames late. Every frame is as shipped."), d.lamp_turns, 1);
         static const char* const feather_labels[] = {TR("All (default)"), TR("Half"), TR("A third")};
         static const int feather_values[] = {100, 50, 33};
         ChoiceRow(TR("Feathers"), s.feather_count, feather_labels, feather_values, 3,

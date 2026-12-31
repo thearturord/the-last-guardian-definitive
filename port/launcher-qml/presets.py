@@ -71,7 +71,7 @@ def no_upscaler_yet(ini):
 def settings_of(name):
     """settings.json values the preset forces."""
     if name == "laptop":
-        forced = {k: v for k, v in preset_share.LAPTOP_SETTINGS.items() if k in SETTINGS_KEYS} | {"draw_size": ""}
+        forced = {k: v for k, v in preset_share.LAPTOP_SETTINGS.items() if k in SETTINGS_KEYS} | {"draw_size": "three_quarters"}
         return forced | {"resolution": DECK_SIZE} if DECK else forced
     if name == "original":
         return {"frame_rate": "30", "vsync": True, "draw_size": "ps4pro"}

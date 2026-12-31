@@ -61,8 +61,8 @@ LAYOUT = [
         part("Screen", [
             _START["display_mode"],
             _START["resolution"],
-            row("draw_size", "Drawn at", "seg", "open", "On a 4K screen the PS4 Pro draws 3360 × 1890 and makes it big. Full size is sharper and slower.",
-                source="23 % fewer points than 4K; not measured", when="console_size"),
+            row("draw_size", "Drawn at", "seg", "open", "Smaller is faster and edges get coarser; the game makes the picture big again by itself, no AI. On a 4K screen the PS4 Pro draws 3360 × 1890.",
+                source="three quarters of 720p: about 20 % (laptop); PS4 Pro size not measured", when="draw_size"),
             row("aa", "Anti-aliasing", "seg", "open", "SMAA is the game's own. TAA is calmer in motion and a little softer. With an upscaler this is done by the upscaler.",
                 keys=("smaa", "aa_row", "game_smaa"), when="no_upscaler"),
             row("monitor", "Monitor", "pick", "", "The screen the game opens on.", keys=("display_name", "display_index")),
@@ -112,6 +112,8 @@ LAYOUT = [
                 "video memory. Game too slow? Lower this first.", 2, source="1024 against 2048: 3 to 11 % on a weak AMD laptop; 4096 not measured"),
             row("shadows_far", "Shadows far away", "seg", "cpu", "Lighter keeps all shadows: close ones a little softer, far ones redrawn less often. At 75 % and 50 % things farther away have no shadow at all. Helps older processors.", 2,
                 source="distance 50 %: 3 to 10 %, lite 6 % (processor with 4 cores); timing alone not measured", keys=("shadow_distance", "shadow_lite", "shadow_stagger")),
+            row("lamp_turns", "Lamp shadows redrawn", "seg", "gpu", "How often the shadows of lamps are drawn anew. Less often: shadows of moving things in lamp light come a little late. For graphics inside the processor.", 1,
+                source="every 2nd: about 8 %, every 3rd: about 11 % in the heaviest place (laptop)"),
             row("on:ssao", "Ambient occlusion", "toggle", "gpu", "Soft shadows in corners and under grass. Off looks flatter.", 1, source="about 5 % (laptop)", keys=()),
             row("leaf_ao", "Shade inside trees", "pick", "open", "Darkens the light inside tree crowns, which look flat and too bright in the original."),
         ], FINE, [

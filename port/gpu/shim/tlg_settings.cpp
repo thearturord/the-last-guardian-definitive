@@ -37,7 +37,7 @@ constexpr std::pair<const char*, Effect> EffectKeys[] = {
     {"trico_feathers", &Values::trico_feathers}, {"boy_wind", &Values::boy_wind}, {"tree_wind", &Values::tree_wind},
     {"fog_distance", &Values::fog_distance}, {"haze_fringe", &Values::haze_fringe},
     {"grass_smooth", &Values::grass_smooth}, {"shadow_lite", &Values::shadow_lite},
-    {"shadow_stagger", &Values::shadow_stagger}, {"feather_count", &Values::feather_count}, {"fog_detail", &Values::fog_detail}};
+    {"shadow_stagger", &Values::shadow_stagger}, {"lamp_turns", &Values::lamp_turns}, {"feather_count", &Values::feather_count}, {"fog_detail", &Values::fog_detail}};
 
 std::atomic<int>* EffectSetting(Values& v, const std::string& key) {
     for (const auto& [name, member] : EffectKeys)
@@ -587,6 +587,7 @@ void Load() {
         {"TLG_HDR", "hdr10"},                        {"TLG_FG", "frame_generation"},
         {"TLG_ARENA_RELEASE", "arena_release"},      {"TLG_GC_LIVE_BUDGET", "gc_live_budget"},
         {"TLG_SHADOW_DISTANCE", "shadow_distance"}, {"TLG_SHADOW_LITE", "shadow_lite"}, {"TLG_SHADOW_STAGGER", "shadow_stagger"},
+        {"TLG_LAMP_TURNS", "lamp_turns"},
         {"TLG_SHADOW_SCALE", "shadow_scale"},       {"TLG_ANISO", "aniso"},
         {"TLG_SHADER_PREBUILD", "shader_prebuild"}, {"TLG_ENGINE_PRESET", "engine_preset"},
         {"TLG_FEATHER_COUNT", "feather_count"},     {"TLG_FOG_DETAIL", "fog_detail"},
@@ -1092,7 +1093,7 @@ constexpr const char* StockLines = "dlaa=0\nsmaa=0\nfsr1=0\nsharpen=0\nshadow_sc
 // Laptop (issue 88; launcher preset_share GAME_LAPTOP): Low-end PC, and what costs a graphics chip inside the processor the most: half of the feathers, half of the fog's cells, no blur, no contact
 // shadows, no reflections in wet stone, far shadows redrawn less often. The launcher's entry also sets 720p and 30 FPS.
 constexpr const char* LaptopLines = "smaa=0\nfsr1=0\nsharpen=0\nshadow_scale=0\nfov=70\ncolor_adjust=0\nlod_bias=0\naniso=0\ntexture_pack=off\ngrass_smooth=0\nhaze_fringe=100\n"
-                                    "shadow_lite=1\nshadow_stagger=1\nmotion_blur=0\ndof=0\nssao=0\nssr=0\nfeather_count=50\nfog_detail=50\n";
+                                    "shadow_lite=1\nshadow_stagger=1\nlamp_turns=3\nmotion_blur=0\ndof=0\nssao=0\nssr=0\nfeather_count=50\nfog_detail=50\n";
 
 void ApplyLines(Values& v, const std::string& lines) {
     std::istringstream stream{lines};

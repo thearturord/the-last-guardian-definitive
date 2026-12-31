@@ -49,7 +49,7 @@ GAME_RECOMMENDED = {'dlaa': '1', 'smaa': '0', 'fsr1': '0', 'sharpen': '1', 'shar
                     'motion_blur': '100', 'vignette_add': '0', 'ssao': '100', 'ssr': '100',
                     'game_sharpen': '100', 'shadow_distance': '100', 'trico_feathers': '100',
                     'boy_wind': '100', 'tree_wind': '100', 'fog_distance': '100', 'haze_fringe': '0',
-                    'grass_smooth': '1', 'shadow_lite': '0', 'shadow_stagger': '0', 'feather_count': '100', 'fog_detail': '100',
+                    'grass_smooth': '1', 'shadow_lite': '0', 'shadow_stagger': '0', 'lamp_turns': '1', 'feather_count': '100', 'fog_detail': '100',
                     'color_adjust': '1', 'color_brightness': '0.00', 'color_contrast': '1.00',
                     'color_saturation': '1.00', 'color_gamma': '1.00', 'lod_bias': '-4', 'aniso': '16',
                     'texture_pack': 'off'}
@@ -71,7 +71,7 @@ GAME_LOWEND = {**GAME_STOCK, 'shadow_lite': '1',
 # half of the feathers and of the fog's cells, no blur, no contact shadows, no reflections, far shadows redrawn less often. It wants an
 # upscaler (dlaa 1). LAPTOP_SETTINGS / LAPTOP_INI: what the new launcher's "Laptop 720p" sets on top (launcher-qml/backend.py).
 LAPTOP_NAME = 'Laptop'
-GAME_LAPTOP = {**GAME_STOCK, 'dlaa': '1', 'shadow_scale': '0', 'shadow_lite': '1', 'shadow_stagger': '1',
+GAME_LAPTOP = {**GAME_STOCK, 'dlaa': '1', 'shadow_scale': '0', 'shadow_lite': '1', 'shadow_stagger': '1', 'lamp_turns': '3',
                'motion_blur': '0', 'dof': '0', 'ssao': '0', 'ssr': '0', 'feather_count': '50', 'fog_detail': '50'}
 # VSync off: with it a picture that misses its moment waits a whole screen beat more; on a Ryzen 4700U a third of the frame rate was lost.
 LAPTOP_SETTINGS = {'resolution': '1280x720', 'frame_rate': '30', 'renderer': 'vulkan', 'vsync': False}
