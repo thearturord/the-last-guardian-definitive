@@ -738,6 +738,98 @@ bool MakeBuffer(u64 size, VkBufferUsageFlags usage, bool host, OwnedBuffer& out)
     return true;
 }
 
+/// Crumbs (TLG_VKB_CRUMBS=1, a tool): which job hangs the card? In front of every job the card itself notes the job's number in memory the processor can read, after everything before
+/// it is done; after a lost device the report names the job each unfinished command buffer stopped in. Jobs run strictly one after another meanwhile, each run of draws in a pass of its own.
+namespace Crumbs {
+bool On() {
+    static const bool on = [] { const char* e = std::getenv("TLG_VKB_CRUMBS"); return e != nullptr && *e == '1'; }();
+    return on;
+}
+struct Crumb {
+    u64 tag;
+    u32 weight, width, height;
+    u8 work, queue, colors;
+};
+constexpr u32 Slots = 512; ///< command buffers looked back at
+struct Slot {
+    u64 generation = 0, value = 0;
+    bool side = false;
+    std::vector<Crumb> jobs;
+};
+std::array<Slot, Slots> slots;
+OwnedBuffer notes{};
+std::mutex m;
+std::atomic<bool> told{false};
+void Start(u64 generation, bool side) {
+    const std::scoped_lock lock{m};
+    if (notes.mapped == nullptr && !MakeBuffer(Slots * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, notes)) {
+        return;
+    }
+    Slot& s = slots[generation % Slots];
+    s.generation = generation, s.value = 0, s.side = side, s.jobs.clear();
+    static_cast<volatile u32*>(notes.mapped)[generation % Slots] = 0;
+}
+void Before(vk::CommandBuffer cmd, u64 generation, const Crumb& c) {
+    u32 number = 0;
+    {
+        const std::scoped_lock lock{m};
+        Slot& s = slots[generation % Slots];
+        if (notes.mapped == nullptr || s.generation != generation) {
+            return;
+        }
+        s.jobs.push_back(c), number = static_cast<u32>(s.jobs.size());
+    }
+    FullBarrierLocked(cmd);
+    cmd.fillBuffer(vk::Buffer{notes.buffer}, (generation % Slots) * 4, 4, number);
+    const vk::MemoryBarrier2 seen{.srcStageMask = vk::PipelineStageFlagBits2::eTransfer, .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                                  .dstStageMask = vk::PipelineStageFlagBits2::eHost, .dstAccessMask = vk::AccessFlagBits2::eHostRead};
+    cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &seen});
+}
+void After(u64 generation, u64 tag, u32 width, u32 height, u8 colors) {
+    const std::scoped_lock lock{m};
+    if (Slot& s = slots[generation % Slots]; s.generation == generation && !s.jobs.empty()) {
+        Crumb& c = s.jobs.back();
+        c.tag = tag, c.width = width, c.height = height, c.colors = colors;
+    }
+}
+void Sent(u64 generation, u64 value) {
+    const std::scoped_lock lock{m};
+    if (Slot& s = slots[generation % Slots]; s.generation == generation) {
+        s.value = value;
+    }
+}
+void Lost() {
+    if (!On() || told.exchange(true)) {
+        return;
+    }
+    const std::scoped_lock lock{m};
+    if (notes.mapped == nullptr) {
+        return;
+    }
+    std::vector<const Slot*> all;
+    for (const Slot& s : slots) {
+        if (s.generation != 0) {
+            all.push_back(&s);
+        }
+    }
+    std::sort(all.begin(), all.end(), [](const Slot* a, const Slot* b) { return a->generation < b->generation; });
+    for (const Slot* s : all) {
+        const u32 at = static_cast<volatile u32*>(notes.mapped)[s->generation % Slots];
+        if (s->jobs.empty() || at >= s->jobs.size()) { // (its last job was begun: finished, or it hangs in that one: the buffers behind it then stand at 0)
+            if (s != all.back() && at != 0 && static_cast<volatile u32*>(notes.mapped)[(s->generation + 1) % Slots] != 0) {
+                continue;
+            }
+        }
+        LOG_ERROR(Render_Vulkan, "vkb crumbs: command buffer {} (submission {}{}) stands at job {} of {}", s->generation, s->value, s->side ? ", side lane" : "", at, s->jobs.size());
+        for (u32 i = at > 3 ? at - 3 : 0; at != 0 && i < std::min<u32>(at + 1, static_cast<u32>(s->jobs.size())); ++i) {
+            const Crumb& c = s->jobs[i];
+            LOG_ERROR(Render_Vulkan, "vkb crumbs:   {} job {}: {} shader {:#x} weight {} queue {} {}x{} colours {}", i + 1 == at ? "HERE" : "    ", i + 1,
+                      c.work < WorkKinds ? WorkNames[c.work] : "?", c.tag, c.weight, c.queue, c.width, c.height, c.colors);
+        }
+    }
+}
+} // namespace Crumbs
+
 u64 SubmitLocked();
 void MakePool() {
     if (!t_rec->pool) {
@@ -785,6 +877,9 @@ vk::CommandBuffer Begin() {
         }
         c_begin_barriers.fetch_add(1, std::memory_order_relaxed);
         t_rec->steps.clear(), t_rec->step_pool = vk::QueryPool{}, t_rec->step_marks = 0;
+        if (Crumbs::On()) [[unlikely]] {
+            Crumbs::Start(t_rec->generation, t_rec->lane || t_rec->aside);
+        }
         if (StepTrace::on.load(std::memory_order_acquire)) [[unlikely]] {
             t_rec->step_pool = instance->GetDevice().createQueryPool({.queryType = vk::QueryType::eTimestamp, .queryCount = StepTrace::Marks}).value; // (kept: some pools per listing)
             t_rec->current.resetQueryPool(t_rec->step_pool, 0, StepTrace::Marks);
@@ -2519,7 +2614,11 @@ u64 SubmitLocked() {
         if (joins) {
         } else if (const vk::Result result = instance->GetGraphicsQueue().submit2(submit); result != vk::Result::eSuccess) {
             LOG_ERROR(Render_Vulkan, "vkb: frame stream submit failed: {}", vk::to_string(result));
+            Crumbs::Lost();
         }
+    }
+    if (Crumbs::On()) [[unlikely]] {
+        Crumbs::Sent(t_rec->generation, value);
     }
     mark(&Core::AnswerTrace::Asked::sub_called);
     StreamMark(FrameTimeline::StageStreamQueueSubmit, value);
@@ -2738,9 +2837,20 @@ void RunJob(Job& job, bool lock_held) {
                 }
                 hazard_tag = 0;
             }
+            const bool crumbs = Crumbs::On() && !t_rec->query_open;
+            if (crumbs) [[unlikely]] {
+                EndPassLocked();
+                Crumbs::Before(cmd, t_rec->generation, {.weight = job.weight, .work = static_cast<u8>(job.work), .queue = job.queue});
+                hazard_tag = 0;
+            }
+            const u64 crumb_generation = t_rec->generation;
             t_in_locked_run = true;
             job.Run(cmd);
             t_in_locked_run = false;
+            if (crumbs) [[unlikely]] {
+                Crumbs::After(crumb_generation, hazard_tag, t_rec->pass_open ? t_rec->open_pass.extent.width : 0, t_rec->pass_open ? t_rec->open_pass.extent.height : 0,
+                              static_cast<u8>(t_rec->pass_open ? t_rec->open_pass.color_count : 0));
+            }
             if (listed) [[unlikely]] {
                 StepTrace::Step& s = t_rec->steps.back();
                 s.tag = s.tag != 0 ? s.tag : hazard_tag, s.pass = t_rec->pass_open ? t_rec->step_pass : 0;
@@ -5640,6 +5750,7 @@ void Wait(u64 value) {
         const vk::SemaphoreWaitInfo wait{.semaphoreCount = 1, .pSemaphores = &timeline, .pValues = &value};
         if (device.waitSemaphores(wait, 100'000'000ull) == vk::Result::eErrorDeviceLost) {
             LOG_ERROR(Render_Vulkan, "vkb: device lost while waiting for the frame stream");
+            Crumbs::Lost();
             return;
         }
     }

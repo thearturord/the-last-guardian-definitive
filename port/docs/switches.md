@@ -912,6 +912,7 @@ Vulkan renderer, upscalers, presentation and GPU tools.
 | `TLG_VKB_SMAA_ROW_OFF` | `0` = off (default on) | debug | With the anti-aliasing row on Off, the game's own SMAA is cleared too; `0` = the old rule (cleared only while our AA runs). |
 | `TLG_VKB_SPIN_NS` | nanoseconds, 0 = off (default 0) | test | Adds that much busy time per draw on the render thread, to measure how much of it is on the frame's critical path. |
 | `TLG_VKB_SPLICE_AHEAD` | `0` = off (default on) | debug | The resolver does not wait at a worker pass that is still being made; `0` = it waits at each placeholder. Also live via `/test_delay?ahead=0\|1`. |
+| `TLG_VKB_CRUMBS` | `1` = on (default off) | debug | Names the job that hangs the graphics card: the card notes each job's number before it begins it, and after a lost device the log says where each command buffer stands (`vkb crumbs`). Slower: jobs run strictly one after another. |
 | `TLG_VKB_SPLIT` | jobs per submission, 0 = off (default 512; only with the recorder on) | test | The recording thread submits after that many jobs so the GPU starts on the frame early. |
 | `TLG_VKB_STAGE_CENSUS` | value starting with `1` = on (default off) | debug | Counts how often a shader stage resolves to exactly the same bindings as at the previous draw (note 52). |
 | `TLG_VKB_STALE_INSTANCES` | value starting with `1` = on (default off) | test | Brings back the old bug where a draw kept the instance count the decal loop left (A/B only). |
