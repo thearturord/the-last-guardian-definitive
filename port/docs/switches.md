@@ -945,7 +945,6 @@ Vulkan renderer, upscalers, presentation and GPU tools.
 | `TLG_VKB_TRANSLATE_REUSE` | `0` = off (default on) | debug | Reuses a shader translation from this session when the code and its settings match. |
 | `TLG_VKB_UPSCALE` | `0` = off (default on) | debug | The new engine renders at the Quality row's size and upscales (DLSS / FSR); `0` = renders at output size and the menu rows are greyed. Read by the game and the launcher. |
 | `TLG_VKB_WAITRENDER_CENSUS` | value starting with `1` = on (default off) | debug | Counts the call chains of every RenderDev::WaitRender call and how many found the render busy. |
-| `TLG_VKB_WIDE_CULL` | `0` = off (default on) | debug | Runs the game's 1x1x1 cull compute loop as a wide grid of groups; `0` = the game's loop as it is. |
 | `TLG_VKB_WORK_CENSUS` | value starting with `1` = on (default off) | debug | Counts every engine work call the hooks see (fills, copies, clears, draws, dispatches) by kind, call site and bytes. |
 | `TLG_VKB_XESS` | `0` = off (default on; Windows) | debug | The new engine runs XeSS native AA when chosen; `0` = FSR 3.1 with a notice. |
 | `TLG_VKB_ZPASS_CENSUS` | value starting with `1` = on (default off) | debug | Read-only scan of each Z pass before it runs: batch shapes, reasons the generator would give up, the engine loop's draws and time (note 107). |
