@@ -468,6 +468,8 @@ Buffer cache, texture cache, page manager and GPU memory budget.
 | `TLG_VKB_TEST_TICK_COPY_MB` | MB, 0 = off (default 0) | test | Copies that many MB inside a device buffer once a tick, to measure what a per-tick copy would cost (nothing reads it). |
 | `TLG_VKB_TEXTURE_PACK` | `0` = off (default on) | debug | The new engine swaps in texture pack pictures; `0` = no swap and the menu row is greyed. |
 | `TLG_VKB_UPLOAD_CENSUS` | value starting with `1` = on (default off) | debug | Counts CPU-written bytes by engine buffer and by caller (Unmap, UpdateSubresource, other); shown in `/stats`. |
+| `TLG_VKB_VOLUME_FILE_READ` | `0` = off (default on) | debug | A 3D texture the GPU writes (light grid) gets its contents when the game finished reading its file. Off: it keeps its first copy, which can be made before the file is in (false colours of the room light, issue 193). |
+| `TLG_VKB_VOLUME_READ_DELAY_MS` | milliseconds (default 0) | debug | Waits before the file of a texture that keeps its memory (light grids) is read, as a slow disk would: shows a first copy that was made too early. |
 | `TLG_VKB_VOLUME_FIRST_COPY` | `0` = off (default on) | debug | Each 3D texture the GPU writes (light grids, fog volumes) gets one copy of the engine's memory as soon as it is readable, so the light grids are not left empty (teal light in s10_Pit). |
 | `TLG_VKB_WATCH_VOLUMES` | value starting with `1` = on (default off) | debug | Arms a hardware write watch on the first probe volume textures to find the engine code that fills them; hits go to the log. |
 | `TLG_VKB_WRITE_WINDOWS` | value starting with `1` = on (default off) | test | A written buffer binding with a proven write window is tracked by that range only, not the whole binding. |
@@ -789,6 +791,7 @@ Vulkan renderer, upscalers, presentation and GPU tools.
 | `TLG_VKB_DESTROY_DELAY` | graphics submits `3`-`600` (default 3) | debug | How long our objects stay alive after the engine deletes them. |
 | `TLG_VKB_DEV_LOG` | value starting with `1` = on (default off) | debug | Writes the developer dumps at info level. |
 | `TLG_VKB_DLAA_FALLBACK` | `0` = old way (default on) | test | DLAA that cannot run hands over to FSR 4 or FSR 3.1. With 0, it is FSR 3.1 without DLSS and no AA if DLSS fails. |
+| `TLG_VKB_DLSS_LINEAR_INPUT` | `0` = old way (default on) | debug | The DLSS upscale is told that its picture is in linear light (the HDR flag). With 0 it is not, and moving things can leave a black trail in dark fog (issue 195). |
 | `TLG_VKB_DRAW_CENSUS` | value starting with `1` = on (default off) | debug | From submit `TLG_VKB_IMAGE_DUMP_AT`, for about 8 submissions, writes one line per draw to log/vkb_draw_dump.txt. |
 | `TLG_VKB_DRAW_CENSUS_TRIGGER` | file path (default unset) | debug | When this file appears, the draw census runs again (its first line is the label) and the file is deleted. |
 | `TLG_VKB_DRAW_DUMP` | hex shader hash (default off) | debug | The 100th, 400th and 1000th draw of that shader write what it samples to log/vkb_draw_dump.txt. |
