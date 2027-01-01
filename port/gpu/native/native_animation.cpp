@@ -26,6 +26,7 @@
 #include "native/new_engine/after_physics.h"
 #include "native/new_engine/engine.h"
 #include "native/native_draw.h"
+#include "native/native_guest.h"
 #include "native/native_hooks.h"
 
 namespace Core::NativeAnimation {
@@ -69,12 +70,13 @@ constexpr u64 UnregisterModule = 0x01cdcd90, DeferredDelete = 0x01cd54c0, Update
 constexpr u64 NewJobGroup = 0x01e45da0, NewJob = 0x01e462c0, SubmitJob = 0x01e46050, ReleaseGroup = 0x01e4bd50, FreeJob = 0x01e4baf0;
 constexpr u64 LibcFree = 0x024bdc08, AnimChildType = 0x0691f218, IdleStepA = 0x0159e070, IdleStepB = 0x01ca3700;
 constexpr u64 CharacterJob = 0x01caa310, CharacterJobVtable = 0x026e7b80, PostPhysicsJob = 0x01caa360, PostPhysicsJobVtable = 0x026e7ba0;
+constexpr u64 UpdateBonesJob = 0x015acc00, UpdateBonesJobVtable = 0x026d57d8;
 
 std::atomic<u64> sortv_runs{0}, sortv_same{0}, sortv_differ{0};
 thread_local std::vector<u64> sort_expected, sort_input;
 std::atomic<bool> sort_first_taken{false};
 std::string sort_first;
-std::atomic<u64> post_ticks{0}, post_jobs{0}, idle_ticks{0}, idle_buffers{0}, idle_children{0};
+std::atomic<u64> post_ticks{0}, post_jobs{0}, bone_ticks{0}, idle_ticks{0}, idle_buffers{0}, idle_children{0};
 std::mutex class_mutex;
 std::map<std::pair<u64, u64>, u64> class_counts; // debug census: (slot + 0x48 or + 0x58 target, slot + 0x50 target) per character job
 std::atomic<u64> ticks{0}, released{0}, added{0}, removed{0}, updated{0}, jobs{0}, stages{0}, engine_ticks{0};
@@ -877,6 +879,45 @@ void SetCounted(u64 slot, u64 value) {
 }
 constexpr u64 TypeAnimEntity = 0x069ae2e0, TypeRigEntity = 0x069b1a20;
 } // namespace
+
+u64 PS4_SYSV_ABI UpdateBonesTick(u64, u64, u64, u64, u64, u64, u64, u64) {
+    // the list (manager + 0xb8, count + 0xc0), what is left of it, and the helpers that began and ended (from -1, this thread counts as one): the job (0x015acc00) reads all four
+    const u64 app = R<u64>(Global(App));
+    const u64 list = R<u64>(app + 0xb8) + 0xb8;
+    WorldReadBegin();
+    alignas(4) s32 left = R<s32>(list + 8), ended = -1, began = -1;
+    std::atomic_ref<s32> left_ref(left), ended_ref(ended), began_ref(began);
+    constexpr s32 Helpers = 3;
+    for (s32 i = 0; i < Helpers; ++i) {
+        NativeGuest::Job(Global(UpdateBonesJob), 0, UpdateBonesJobVtable, [&](u64 job) {
+            W<u64>(job + 0x40, list);
+            W<u64>(job + 0x48, reinterpret_cast<u64>(&left));
+            W<u64>(job + 0x50, reinterpret_cast<u64>(&ended));
+            W<u64>(job + 0x58, reinterpret_cast<u64>(&began));
+        });
+    }
+    began_ref.fetch_add(1);
+    const float step = R<float>(app + 0x19c);
+    for (s32 i; (i = left_ref.fetch_sub(1)) > 0;) {
+        const u64 ext = R<u64>(R<u64>(list) + 8ull * static_cast<u32>(i - 1));
+        if (ext != 0 && R<u32>(ext + 0x30) != 0) {
+            reinterpret_cast<void(PS4_SYSV_ABI*)(u64, float)>(Virtual(ext, 0x80))(ext, step);
+        }
+    }
+    ended_ref.fetch_add(1);
+    const auto wait = [](auto done) {
+        for (u32 tries = 0; !done();) {
+            NativeGuest::Backoff(tries);
+        }
+    };
+    // Nothing is left: a helper that begins from here on touches no character. The game keeps the lock for those as well, and that can stop it for good: every other worker waits for the
+    // class lock, its holder waits for the readers of the world, and the helpers still lie in the queue. Task:WorldVolumes lets go of the lock here, and so does this
+    wait([&] { return ended_ref.load() == began_ref.load(); });
+    WorldReadEnd();
+    wait([&] { return ended_ref.load() == Helpers; }); // (they read what lies on this stack)
+    bone_ticks.fetch_add(1, std::memory_order_relaxed);
+    return 1;
+}
 
 /// A12e (0x015a0160, the character animation extension's active tick, mid hook at its entry; xmm0 = the step). It shares its address with the K2
 /// hook K2_TaskObject (the lock-list fix): hooks on one address chain, the later installed runs first, and this one returns past the function, so
@@ -2458,6 +2499,9 @@ u64 FindHandler(const char* name) {
     if (n == "anim_tick") {
         return reinterpret_cast<u64>(&AnimationTick);
     }
+    if (n == "anim_update_bones") {
+        return reinterpret_cast<u64>(&UpdateBonesTick);
+    }
     return 0;
 }
 
@@ -2466,6 +2510,7 @@ nlohmann::json Report() {
             {"tick", {{"ticks", ticks.load()}, {"engine_ticks", engine_ticks.load()}, {"released", released.load()}, {"added", added.load()},
                       {"removed", removed.load()}, {"updated", updated.load()}, {"jobs", jobs.load()}, {"stages", stages.load()}}},
             {"post_physics", {{"ticks", post_ticks.load()}, {"jobs", post_jobs.load()}}},
+            {"bones", {{"ticks", bone_ticks.load()}}},
             {"post_physics_body", {{"runs", body_runs.load()}, {"evaluated", body_evaluated.load()}, {"moved", body_moved.load()}, {"turned", body_turned.load()}}},
             {"active_tick", {{"runs", active_runs.load()}, {"rebuilds", active_rebuilds.load()}, {"evaluated", active_evals.load()}, {"culled", active_culled.load()},
                              {"events", active_events.load()}, {"ms", active_ns.load() / 1000000}, {"lock_ms", active_lock_ns.load() / 1000000}}},
